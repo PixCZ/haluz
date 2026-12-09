@@ -128,16 +128,17 @@ Response (single-line JSON on `stdout`):
 
 ## Security Model
 
-`haluz` ships as two separate binaries with zero network or async-runtime crates in `Cargo.lock`:
+### Architecture guarantees (all platforms)
 
-- **`haluz`** — strictly read-only MCP server, CLI, and NDJSON worker with zero file-writing or installer code compiled in.
-- **`haluz-setup`** — separate installer/uninstaller that enters a no-network, no-exec kernel sandbox whitelisting writes only to `~/.local/bin` and AI client config paths.
+- **Zero network dependencies**: no network or async-runtime crates in `Cargo.lock` (enforced in CI by `scripts/check.sh`).
+- **Two separate binaries**: `haluz` (MCP server, CLI, and NDJSON worker) never needs to write to disk and ships with no installer or config-editing code compiled in. `haluz-setup` is a separate binary so only the installer holds write logic for `~/.local/bin` and AI client config files when you explicitly run it.
 
-OS kernel enforcement:
+### OS kernel sandbox
 
-- **macOS (`sandbox_init` / Seatbelt)**: denies all disk writes (`file-write*`), all network access (`network*`), and all child process execution (`process-exec*`). Passing `haluz mcp <ROOT>` or `haluz json <ROOT>` also restricts file data reads to `<ROOT>` + OS runtime libraries and rejects any `path` outside `<ROOT>`.
-- **Linux (`prctl` + Landlock)**: locks filesystem access to read-only and blocks TCP bind/connect where supported by the kernel.
-- **Windows**: no OS kernel sandbox is implemented yet; the binary still has zero network crates compiled in and keeps `haluz` strictly separated from `haluz-setup`.
+| Binary        | macOS (`sandbox_init` / Seatbelt)                                                     | Linux (`prctl` + Landlock)                                           | Windows             |
+| ------------- | ------------------------------------------------------------------------------------- | -------------------------------------------------------------------- | ------------------- |
+| `haluz`       | No writes, no network, no `exec` (+ read-lock to `<ROOT>` in `mcp`/`json`)           | No writes, no `exec` (+ TCP bind/connect blocked on Landlock ABI v4+) | Not implemented yet |
+| `haluz-setup` | No network, no `exec`; writes whitelisted to `~/.local/bin` & AI client config paths  | Not implemented yet                                                  | Not implemented yet |
 
 Verify kernel enforcement on your machine at any time:
 
