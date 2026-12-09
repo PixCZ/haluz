@@ -1,0 +1,335 @@
+use std::env;
+use std::fs;
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::process;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use haluz::resolve::{ExploreRequest, explore};
+use haluz::sandbox::{enter_readonly_sandbox, run_sandbox_self_check, validate_path_within_root};
+
+#[derive(Deserialize)]
+struct JsonRpcRequest {
+    #[allow(dead_code)]
+    jsonrpc: Option<String>,
+    id: Option<Value>,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+#[derive(Deserialize)]
+struct CodeExploreArgs {
+    query: String,
+    path: Option<String>,
+    max_results: Option<usize>,
+    include_source: Option<bool>,
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+
+    match args.first().map(String::as_str) {
+        Some("--version" | "-V") => {
+            println!("haluz {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        Some("--help" | "-h") => {
+            print_help();
+            return;
+        }
+        Some("sandbox-check" | "--check-sandbox") => {
+            let out = fail_on_err(run_sandbox_self_check());
+            print!("{out}");
+            return;
+        }
+        _ => {}
+    }
+
+    if args.iter().any(|a| a == "--query" || a == "-q") {
+        run_cli(&args);
+        return;
+    }
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print_help();
+        return;
+    }
+
+    let locked_root = parse_mcp_root(&args);
+    run_mcp_stdio(locked_root.as_deref());
+}
+
+fn fail_on_err<T>(res: Result<T, String>) -> T {
+    match res {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: {e}");
+            process::exit(1);
+        }
+    }
+}
+
+fn parse_mcp_root(args: &[String]) -> Option<PathBuf> {
+    let mut i = 0;
+    let mut raw: Option<PathBuf> = None;
+    while i < args.len() {
+        match args[i].as_str() {
+            "mcp" | "--mcp" => {}
+            "--root" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    raw = Some(PathBuf::from(p));
+                }
+            }
+            other if !other.starts_with('-') && raw.is_none() => {
+                raw = Some(PathBuf::from(other));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    raw.map(|p| {
+        fail_on_err(
+            fs::canonicalize(&p).map_err(|e| format!("invalid MCP root `{}`: {e}", p.display())),
+        )
+    })
+}
+
+fn print_help() {
+    eprintln!(
+        "haluz {} — strictly read-only, sandboxed ripgrep + tree-sitter MCP server\n\
+         Usage:\n  \
+           haluz [mcp [<ROOT>] | --mcp]                       Start sandboxed read-only MCP server\n  \
+           haluz --query <QUERY> [--path <DIR>] [--max-results N] [--no-source]\n  \
+           haluz sandbox-check                                 Verify kernel read-only / no-net / no-exec sandbox\n\
+         To install or configure AI clients, use the separate `haluz-setup` binary.",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn run_cli(args: &[String]) {
+    fail_on_err(enter_readonly_sandbox(None));
+
+    let mut query: Option<String> = None;
+    let mut path = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut max_results = 20usize;
+    let mut include_source = true;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--query" | "-q" => {
+                i += 1;
+                query = args.get(i).cloned();
+            }
+            "--path" | "-p" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    path = PathBuf::from(p);
+                }
+            }
+            "--max-results" | "-n" => {
+                i += 1;
+                if let Some(n) = args.get(i).and_then(|s| s.parse().ok()) {
+                    max_results = n;
+                }
+            }
+            "--no-source" => include_source = false,
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let Some(query) = query else {
+        eprintln!("error: --query requires a value");
+        process::exit(2);
+    };
+
+    let req = ExploreRequest {
+        query,
+        path,
+        max_results,
+        include_source,
+    };
+    match explore(&req) {
+        Ok(out) => print!("{out}"),
+        Err(err) => {
+            eprintln!("error: {err}");
+            process::exit(1);
+        }
+    }
+}
+
+fn run_mcp_stdio(locked_root: Option<&Path>) {
+    fail_on_err(enter_readonly_sandbox(locked_root));
+
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let req: JsonRpcRequest = match serde_json::from_str(trimmed) {
+            Ok(r) => r,
+            Err(e) => {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": format!("Parse error: {e}") }
+                });
+                let _ = write_json_line(&mut out, &err_resp);
+                continue;
+            }
+        };
+
+        // Notifications have no `id` and must not receive a response.
+        let Some(id) = req.id else {
+            continue;
+        };
+
+        let response = handle_request(id, &req.method, req.params, locked_root);
+        if write_json_line(&mut out, &response).is_err() {
+            break;
+        }
+    }
+}
+
+fn write_json_line(out: &mut impl Write, val: &Value) -> io::Result<()> {
+    serde_json::to_writer(&mut *out, val)?;
+    out.write_all(b"\n")?;
+    out.flush()
+}
+
+fn handle_request(id: Value, method: &str, params: Value, locked_root: Option<&Path>) -> Value {
+    match method {
+        "initialize" => {
+            let proto = params
+                .get("protocolVersion")
+                .and_then(|v| v.as_str())
+                .unwrap_or("2024-11-05");
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": proto,
+                    "capabilities": { "tools": {} },
+                    "serverInfo": {
+                        "name": "haluz",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }
+            })
+        }
+        "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+        "tools/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "tools": [
+                    {
+                        "name": "code_explore",
+                        "description": "Type-aware code search via ripgrep + AST (20 languages: Java, TS, JS, C#, Rust, Go, C, C++, Python, PHP, Kotlin, Scala, Pascal, VB.NET, Ruby, Swift, Dart, Lua, Elixir, Zig). Resolves types, interfaces/traits, and overloads (e.g. 'UserService.save', 'UserService.save(User)').",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "query": {
+                                    "type": "string",
+                                    "description": "Symbol ('Type.method', 'Type.method(Arg1, Arg2)', 'Symbol') or search terms."
+                                },
+                                "path": {
+                                    "type": "string",
+                                    "description": "Project root directory (defaults to current working directory)."
+                                },
+                                "max_results": {
+                                    "type": "integer",
+                                    "description": "Max calls/defs to return (default 20).",
+                                    "default": 20
+                                },
+                                "include_source": {
+                                    "type": "boolean",
+                                    "description": "Include line-numbered definition source (default true).",
+                                    "default": true
+                                }
+                            },
+                            "required": ["query"]
+                        }
+                    }
+                ]
+            }
+        }),
+        "tools/call" => handle_tool_call(id, params, locked_root),
+        _ => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": format!("Method not found: {method}") }
+        }),
+    }
+}
+
+fn tool_err(id: Value, msg: String) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "content": [{ "type": "text", "text": msg }],
+            "isError": true
+        }
+    })
+}
+
+fn handle_tool_call(id: Value, params: Value, locked_root: Option<&Path>) -> Value {
+    let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    if name != "code_explore" {
+        return tool_err(id, format!("Unknown tool: {name}"));
+    }
+
+    let raw_args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let parsed: CodeExploreArgs = match serde_json::from_value(raw_args) {
+        Ok(a) => a,
+        Err(e) => return tool_err(id, format!("Invalid arguments: {e}")),
+    };
+
+    let target = parsed
+        .path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| match locked_root {
+            Some(r) => r.to_path_buf(),
+            None => env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        });
+    let root = match locked_root {
+        Some(locked) => match validate_path_within_root(&target, locked) {
+            Ok(p) => p,
+            Err(e) => return tool_err(id, e),
+        },
+        None => target,
+    };
+
+    let req = ExploreRequest {
+        query: parsed.query,
+        path: root,
+        max_results: parsed.max_results.unwrap_or(20).clamp(1, 200),
+        include_source: parsed.include_source.unwrap_or(true),
+    };
+
+    match explore(&req) {
+        Ok(text) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "content": [{ "type": "text", "text": text }],
+                "isError": false
+            }
+        }),
+        Err(err) => tool_err(id, err),
+    }
+}

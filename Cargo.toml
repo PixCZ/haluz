@@ -1,0 +1,57 @@
+[package]
+name = "haluz"
+version = "0.1.0"
+edition = "2024"
+description = "Stateless, sandboxed ripgrep + Tree-sitter type-aware MCP server"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/PixCZ/haluz"
+
+[dependencies]
+ignore = "0.4"
+grep-regex = "0.1"
+grep-searcher = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tree-sitter = "0.27"
+tree-sitter-java = "0.23"
+tree-sitter-typescript = "0.23"
+tree-sitter-javascript = "0.25"
+tree-sitter-c-sharp = "0.24"
+tree-sitter-rust = "0.24"
+tree-sitter-go = "0.25"
+tree-sitter-c = "0.24"
+tree-sitter-cpp = "0.23"
+tree-sitter-python = "0.25"
+tree-sitter-php = "0.25"
+tree-sitter-kotlin-ng = "1.1"
+tree-sitter-scala = "0.26"
+tree-sitter-pascal = "0.10"
+tree-sitter-vb-dotnet = "0.1"
+tree-sitter-ruby = "0.23"
+tree-sitter-swift = "0.7"
+tree-sitter-dart = "0.3"
+tree-sitter-lua = "0.5"
+tree-sitter-elixir = "0.3"
+tree-sitter-zig = "1.1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[lints.rust]
+unused_must_use = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+clone_on_copy = "deny"
+needless_return = "deny"
+redundant_field_names = "deny"
+undocumented_unsafe_blocks = "deny"
+disallowed_methods = "deny"

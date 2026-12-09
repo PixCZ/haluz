@@ -1,0 +1,246 @@
+# Release for a pushed tag (or a chosen existing tag via workflow_dispatch):
+# - `release`: creates the GitHub Release if missing, with notes from `packaging/release-notes/<tag>.md`
+#   plus Homebrew and Windows portable zip install instructions, and attaches a CycloneDX SBOM.
+# - `bottle`: builds the Apple Silicon Homebrew bottle from the tag's tarball using
+#   `packaging/homebrew/haluz.rb`, reinstalls from that bottle, runs `brew test`, and runs
+#   `haluz sandbox-check` outside `brew test`'s own Seatbelt wrapper. No secrets.
+# - `windows`: builds `haluz.exe` and `haluz-setup.exe` and packages `haluz-<ver>-x64.zip`. No secrets.
+# - `publish`: uploads the bottle and Windows zip to the release, pushes the formula (url, sha256,
+#   bottle block) to PixCZ/homebrew-tap using TAP_TOKEN, and attaches Sigstore SLSA provenance.
+#   Runs no cargo so dependency build scripts never execute with secrets present.
+# Actions are pinned to commit SHAs.
+name: Release
+run-name: Release ${{ inputs.tag || github.ref_name }}
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)publish, e.g. v0.1.0"
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  release:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Install cargo-cyclonedx
+        run: cargo install cargo-cyclonedx --version 0.5.10 --locked
+
+      - name: SBOM
+        run: |
+          cargo cyclonedx --format json --describe binaries --target aarch64-apple-darwin
+          mv haluz_bin.cdx.json "haluz-${TAG#v}.sbom.json"
+          rm -f haluz-setup_bin.cdx.json
+
+      - name: Create release if missing
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG exists; keeping its notes."
+            exit 0
+          fi
+          notes="packaging/release-notes/$TAG.md"
+          if [ -f "$notes" ]; then
+            { cat "$notes"; echo; } > notes.md
+          else
+            : > notes.md
+          fi
+          cat >> notes.md <<EOF
+          ## Install
+
+          ### macOS (Homebrew)
+
+          \`\`\`sh
+          brew tap PixCZ/tap
+          brew trust --formula pixcz/tap/haluz
+          brew install PixCZ/tap/haluz
+          haluz-setup setup
+          \`\`\`
+
+          Upgrade with \`brew upgrade haluz\`.
+
+          ### Windows (Portable ZIP)
+
+          Download \`haluz-${TAG#v}-x64.zip\` from the assets below, extract \`haluz.exe\` and \`haluz-setup.exe\` to a folder on \`PATH\`, and run \`haluz-setup setup\`.
+          EOF
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "haluz $TAG" --notes-file notes.md --generate-notes
+
+      - name: Attach SBOM
+        run: gh release upload "$TAG" "haluz-${TAG#v}.sbom.json" --repo "$GITHUB_REPOSITORY" --clobber
+
+      - name: Build provenance (SBOM)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: haluz-*.sbom.json
+
+  bottle:
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_FROM_API: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+
+      - name: Formula for the tag
+        run: |
+          url="https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${TAG}.tar.gz"
+          sha=$(curl -fsSL "$url" | shasum -a 256 | cut -d' ' -f1)
+          brew tap PixCZ/tap
+          if brew help trust >/dev/null 2>&1; then brew trust pixcz/tap; fi
+          tap_formula="$(brew --repository PixCZ/tap)/Formula/haluz.rb"
+          awk '/^class /{body=1} body' packaging/homebrew/haluz.rb |
+            sed -e "s|^  url \".*\"|  url \"${url}\"|" -e "s|^  sha256 \".*\"|  sha256 \"${sha}\"|" > "$tap_formula"
+          mkdir -p out
+          cp "$tap_formula" out/haluz.rb
+          grep -E '^  (url|sha256) ' out/haluz.rb
+
+      - name: Build bottle
+        run: |
+          brew install --build-bottle pixcz/tap/haluz
+          cd out
+          brew bottle --json --root-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}" pixcz/tap/haluz
+          ls -l
+
+      - name: Verify bottle
+        run: |
+          brew uninstall --formula pixcz/tap/haluz
+          brew install ./out/*.bottle*.tar.gz
+          brew test pixcz/tap/haluz
+          "$(brew --prefix pixcz/tap/haluz)/bin/haluz" sandbox-check
+
+      - name: Name bottle for the release URL
+        working-directory: out
+        run: |
+          jq -r '.[].bottle.tags[] | "\(.local_filename) \(.filename)"' ./*.bottle.json |
+            while read -r local remote; do mv "$local" "$remote"; done
+          ls -l
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bottle
+          path: out/
+          retention-days: 1
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build release binaries
+        run: cargo build --release --locked
+
+      - name: Smoke test binaries
+        shell: pwsh
+        run: |
+          .\target\release\haluz.exe --version
+          .\target\release\haluz-setup.exe --version
+          .\target\release\haluz.exe sandbox-check
+
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          $ver = $env:TAG.TrimStart('v')
+          New-Item -ItemType Directory -Force out | Out-Null
+          Compress-Archive -Path target/release/haluz.exe, target/release/haluz-setup.exe -DestinationPath "out/haluz-$ver-x64.zip" -Force
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows
+          path: out/
+          retention-days: 1
+
+  publish:
+    needs: [release, bottle, windows]
+    runs-on: macos-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_FROM_API: "1"
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bottle
+          path: out
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows
+          path: win
+
+      - name: Upload release assets
+        run: gh release upload "$TAG" out/*.bottle*.tar.gz win/*.zip --repo "$GITHUB_REPOSITORY" --clobber
+
+      # TAP_TOKEN: fine-grained token with Contents read/write on PixCZ/homebrew-tap only.
+      - name: Push formula to the tap
+        run: |
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::error::Secret TAP_TOKEN is missing; release assets were uploaded but the tap is unchanged."
+            exit 1
+          fi
+          brew tap PixCZ/tap
+          if brew help trust >/dev/null 2>&1; then brew trust pixcz/tap; fi
+          tap="$(brew --repository PixCZ/tap)"
+          cp out/haluz.rb "$tap/Formula/haluz.rb"
+          brew bottle --merge --write --no-commit out/*.bottle.json
+          cd "$tap"
+          git add Formula/haluz.rb
+          git diff --cached --stat
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "haluz ${TAG#v} (bottle)"
+          git push "https://x-access-token:${TAP_TOKEN}@github.com/PixCZ/homebrew-tap.git" HEAD:main
+
+      - name: Build provenance (assets)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            out/*.bottle*.tar.gz
+            win/*.zip

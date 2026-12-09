@@ -1,0 +1,439 @@
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LangId {
+    Java,
+    TypeScript,
+    JavaScript,
+    CSharp,
+    Rust,
+    Go,
+    C,
+    Cpp,
+    Python,
+    Php,
+    Kotlin,
+    Scala,
+    Pascal,
+    VisualBasic,
+    Ruby,
+    Swift,
+    Dart,
+    Lua,
+    Elixir,
+    Zig,
+}
+
+impl LangId {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LangId::Java => "java",
+            LangId::TypeScript => "typescript",
+            LangId::JavaScript => "javascript",
+            LangId::CSharp => "csharp",
+            LangId::Rust => "rust",
+            LangId::Go => "go",
+            LangId::C => "c",
+            LangId::Cpp => "cpp",
+            LangId::Python => "python",
+            LangId::Php => "php",
+            LangId::Kotlin => "kotlin",
+            LangId::Scala => "scala",
+            LangId::Pascal => "pascal",
+            LangId::VisualBasic => "vb",
+            LangId::Ruby => "ruby",
+            LangId::Swift => "swift",
+            LangId::Dart => "dart",
+            LangId::Lua => "lua",
+            LangId::Elixir => "elixir",
+            LangId::Zig => "zig",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span {
+    pub start_line: usize,
+    pub end_line: usize,
+    pub start_byte: usize,
+    pub end_byte: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeRef {
+    pub raw: String,
+    pub base: String,
+    pub unwrapped: Option<String>,
+}
+
+const WRAPPER_TYPES: &[&str] = &[
+    "Option",
+    "Result",
+    "Box",
+    "Arc",
+    "Rc",
+    "Ref",
+    "RefMut",
+    "MutexGuard",
+    "RwLockReadGuard",
+    "RwLockWriteGuard",
+    "Task",
+    "ValueTask",
+    "Promise",
+    "Optional",
+    "CompletableFuture",
+    "Future",
+    "List",
+    "Vec",
+    "Set",
+    "HashSet",
+    "Nullable",
+    "Readonly",
+    "Partial",
+];
+
+impl TypeRef {
+    pub fn from_raw(raw: &str) -> Self {
+        let trimmed = raw.trim().to_string();
+        let unwrapped = extract_unwrapped(&trimmed);
+        let base = normalize_type_name(&trimmed);
+        Self {
+            raw: trimmed,
+            base,
+            unwrapped,
+        }
+    }
+
+    /// Returns the most specific type name for method/field lookup (unwraps `Option<T>`, `Promise<T>`, etc.).
+    pub fn effective_type(&self) -> &str {
+        self.unwrapped.as_deref().unwrap_or(&self.base)
+    }
+
+    /// Normalizes common primitive spellings across supported languages for overload matching.
+    pub fn canonical_primitive(&self) -> Option<&'static str> {
+        canonical_primitive_name(&self.base)
+    }
+}
+
+pub fn canonical_primitive_name(name: &str) -> Option<&'static str> {
+    match name.to_ascii_lowercase().as_str() {
+        "int" | "integer" | "long" | "short" | "byte" | "sbyte" | "ushort" | "ulong" | "i8"
+        | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128"
+        | "usize" | "int8" | "int16" | "int32" | "int64" | "uint" | "uint8" | "uint16"
+        | "uint32" | "uint64" | "uintptr" | "size_t" | "ssize_t" | "int32_t" | "int64_t"
+        | "uint32_t" | "uint64_t" | "number" | "bigint" | "cardinal" | "word" => Some("int"),
+        "float" | "double" | "decimal" | "f32" | "f64" | "float32" | "float64" | "single"
+        | "real" | "extended" => Some("float"),
+        "string" | "str" | "string_view" | "ansistring" | "widestring" => Some("string"),
+        "bool" | "boolean" => Some("bool"),
+        "char" | "character" | "rune" | "ansichar" | "widechar" => Some("char"),
+        _ => None,
+    }
+}
+
+/// Normalizes a type expression down to its simple type identifier (`pkg.Foo<Bar>` -> `Foo`).
+pub fn normalize_type_name(raw: &str) -> String {
+    let mut s = raw.trim();
+
+    // Handle Go tuple returns like `(UserService, error)` -> take first non-error component.
+    if s.starts_with('(') && s.ends_with(')') {
+        let inner = &s[1..s.len() - 1];
+        if let Some(first) = split_top_level(inner, ',').into_iter().next() {
+            s = first.trim();
+        }
+    }
+
+    // Strip leading Rust/Go/TS modifiers and pointers.
+    loop {
+        let prev = s;
+        s = s.trim();
+        for prefix in [
+            "&mut ",
+            "&",
+            "*",
+            "mut ",
+            "readonly ",
+            "const ",
+            "dyn ",
+            "impl ",
+            "struct ",
+            "class ",
+            "enum ",
+            "union ",
+        ] {
+            if let Some(rest) = s.strip_prefix(prefix) {
+                s = rest;
+            }
+        }
+        // Strip Go slice prefix `[]T`
+        if let Some(rest) = s.strip_prefix("[]") {
+            s = rest;
+        }
+        // Strip lifetime `'a ` in `&'a Foo`
+        if s.starts_with('\'')
+            && let Some(idx) = s.find(char::is_whitespace)
+        {
+            s = &s[idx..];
+        }
+        if s == prev {
+            break;
+        }
+    }
+
+    // Strip trailing nullable `?`, pointer `*`, ref `&`, array `[]`, or union `| null` / `| undefined`
+    let mut s = s.trim();
+    if let Some((head, _)) = split_top_level_pair(s, '|') {
+        s = head.trim();
+    }
+    while let Some(rest) = s
+        .strip_suffix('?')
+        .or_else(|| s.strip_suffix("[]"))
+        .or_else(|| s.strip_suffix('&'))
+        .or_else(|| s.strip_suffix('*'))
+    {
+        s = rest.trim();
+    }
+
+    // Strip generic arguments `<...>` or `[...]`
+    if let Some(idx) = s.find(['<', '[']) {
+        s = s[..idx].trim();
+    }
+
+    // Strip package / namespace / module prefixes (`com.foo.Bar`, `crate::foo::Bar`, `\App\Bar`).
+    if let Some(idx) = s.rfind("::") {
+        s = &s[idx + 2..];
+    }
+    if let Some(idx) = s.rfind('.') {
+        s = &s[idx + 1..];
+    }
+    if let Some(idx) = s.rfind('\\') {
+        s = &s[idx + 1..];
+    }
+
+    s.trim().to_string()
+}
+
+fn extract_unwrapped(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    // Handle Go multi-value `(UserService, error)`
+    if trimmed.starts_with('(') && trimmed.ends_with(')') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let parts = split_top_level(inner, ',');
+        if let Some(first) = parts.first() {
+            let norm = normalize_type_name(first);
+            if !norm.is_empty() {
+                return Some(norm);
+            }
+        }
+    }
+
+    let base = normalize_type_name(trimmed);
+    if !WRAPPER_TYPES.contains(&base.as_str()) {
+        return None;
+    }
+    let start = trimmed.find('<')?;
+    let end = trimmed.rfind('>')?;
+    if end <= start + 1 {
+        return None;
+    }
+    let inner = &trimmed[start + 1..end];
+    let first = split_top_level(inner, ',').into_iter().next()?;
+    let inner_norm = normalize_type_name(first);
+    if inner_norm.is_empty() {
+        None
+    } else {
+        Some(inner_norm)
+    }
+}
+
+fn split_top_level(s: &str, sep: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth = (depth - 1).max(0),
+            c if c == sep && depth == 0 => {
+                parts.push(&s[start..idx]);
+                start = idx + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+fn split_top_level_pair(s: &str, sep: char) -> Option<(&str, &str)> {
+    let mut depth = 0i32;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth = (depth - 1).max(0),
+            c if c == sep && depth == 0 => {
+                return Some((&s[..idx], &s[idx + ch.len_utf8()..]));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+pub struct Import {
+    pub local_name: String,
+    pub original_name: String,
+    #[allow(dead_code)]
+    pub module_path: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct FieldDef {
+    pub name: String,
+    pub type_ref: Option<TypeRef>,
+    #[allow(dead_code)]
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeKind {
+    Class,
+    Interface,
+    Struct,
+    Trait,
+    Enum,
+    TypeAlias,
+}
+
+#[derive(Debug, Clone)]
+pub struct TypeDef {
+    pub name: String,
+    pub kind: TypeKind,
+    pub supertypes: Vec<String>,
+    pub fields: Vec<FieldDef>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParamDef {
+    pub name: String,
+    pub type_ref: Option<TypeRef>,
+    pub is_variadic: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SymbolKind {
+    Method,
+    Function,
+    Constructor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrimitiveType {
+    Int,
+    Float,
+    String,
+    Bool,
+    Char,
+    Null,
+}
+
+impl PrimitiveType {
+    pub fn canonical_name(self) -> &'static str {
+        match self {
+            PrimitiveType::Int => "int",
+            PrimitiveType::Float => "float",
+            PrimitiveType::String => "string",
+            PrimitiveType::Bool => "bool",
+            PrimitiveType::Char => "char",
+            PrimitiveType::Null => "null",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ReceiverExpr {
+    This,
+    Ident(String),
+    FieldChain(Vec<String>),
+    Constructed(String),
+    CallChain {
+        receiver: Option<Box<ReceiverExpr>>,
+        method: String,
+        arg_count: usize,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum ArgExpr {
+    Literal(PrimitiveType),
+    Constructed(String),
+    Ident(String),
+    Call {
+        receiver: Option<Box<ReceiverExpr>>,
+        method: String,
+        arg_count: usize,
+    },
+    Unknown,
+}
+
+#[derive(Debug, Clone)]
+pub enum TypeSource {
+    Explicit(TypeRef),
+    Constructed(String),
+    CallReturn {
+        receiver: Option<ReceiverExpr>,
+        method: String,
+        arg_count: usize,
+    },
+    FieldAccess {
+        receiver: ReceiverExpr,
+        field: String,
+    },
+    Alias(String),
+    Literal(PrimitiveType),
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalBinding {
+    pub name: String,
+    pub decl_byte: usize,
+    pub scope_span: Span,
+    pub source: TypeSource,
+}
+
+#[derive(Debug, Clone)]
+pub struct SymbolDef {
+    pub name: String,
+    pub owner_type: Option<String>,
+    pub trait_name: Option<String>,
+    pub kind: SymbolKind,
+    pub params: Vec<ParamDef>,
+    pub return_type: Option<TypeRef>,
+    pub signature: String,
+    pub span: Span,
+    pub locals: Vec<LocalBinding>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CallSite {
+    pub callee_name: String,
+    pub receiver: Option<ReceiverExpr>,
+    pub args: Vec<ArgExpr>,
+    pub enclosing_symbol: Option<usize>,
+    pub enclosing_type: Option<String>,
+    pub line: usize,
+    pub byte_offset: usize,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileFacts {
+    pub path: PathBuf,
+    pub lang: LangId,
+    pub imports: Vec<Import>,
+    pub types: Vec<TypeDef>,
+    pub symbols: Vec<SymbolDef>,
+    pub calls: Vec<CallSite>,
+}

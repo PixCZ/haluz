@@ -1,0 +1,633 @@
+use std::path::Path;
+
+use tree_sitter::{Language, Node, Tree};
+
+use crate::ir::{
+    ArgExpr, CallSite, FieldDef, FileFacts, Import, LangId, LocalBinding, ParamDef, PrimitiveType,
+    ReceiverExpr, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
+    normalize_type_name,
+};
+use crate::lang::{
+    LanguageLayer, compact_signature, find_enclosing_scope, line_snippet, named_child_count,
+    node_span, node_text, unwrap_parens,
+};
+
+pub struct RustLayer;
+
+impl LanguageLayer for RustLayer {
+    fn id(&self) -> LangId {
+        LangId::Rust
+    }
+
+    fn extensions(&self) -> &'static [&'static str] {
+        &["rs"]
+    }
+
+    fn ts_language(&self, _ext: &str) -> Language {
+        tree_sitter_rust::LANGUAGE.into()
+    }
+
+    fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
+        let mut facts = FileFacts {
+            path: path.to_path_buf(),
+            lang: LangId::Rust,
+            imports: Vec::new(),
+            types: Vec::new(),
+            symbols: Vec::new(),
+            calls: Vec::new(),
+        };
+        walk(tree.root_node(), source, None, None, None, &mut facts);
+        facts
+    }
+}
+
+fn walk(
+    node: Node<'_>,
+    src: &[u8],
+    cur_type: Option<&str>,
+    cur_trait: Option<&str>,
+    cur_sym: Option<usize>,
+    facts: &mut FileFacts,
+) {
+    match node.kind() {
+        "use_declaration" => {
+            if let Some(arg) = node.child_by_field_name("argument") {
+                extract_use(arg, src, &mut facts.imports);
+            }
+            return;
+        }
+        "struct_item" | "enum_item" | "trait_item" => {
+            let Some(name_node) = node.child_by_field_name("name") else {
+                return;
+            };
+            let name = node_text(name_node, src).to_string();
+            let kind = match node.kind() {
+                "enum_item" => TypeKind::Enum,
+                "trait_item" => TypeKind::Trait,
+                _ => TypeKind::Struct,
+            };
+            let mut fields = Vec::new();
+            if let Some(body) = node.child_by_field_name("body") {
+                if body.kind() == "field_declaration_list" {
+                    let mut bcur = body.walk();
+                    for f in body.named_children(&mut bcur) {
+                        if f.kind() == "field_declaration"
+                            && let Some(fn_node) = f.child_by_field_name("name")
+                        {
+                            let type_ref = f
+                                .child_by_field_name("type")
+                                .map(|t| TypeRef::from_raw(node_text(t, src)));
+                            fields.push(FieldDef {
+                                name: node_text(fn_node, src).to_string(),
+                                type_ref,
+                                span: node_span(f),
+                            });
+                        }
+                    }
+                } else if kind == TypeKind::Trait {
+                    let mut bcur = body.walk();
+                    for member in body.named_children(&mut bcur) {
+                        walk(member, src, Some(&name), Some(&name), None, facts);
+                    }
+                }
+            }
+            facts.types.push(TypeDef {
+                name,
+                kind,
+                supertypes: Vec::new(),
+                fields,
+                span: node_span(node),
+            });
+            return;
+        }
+        "impl_item" => {
+            let Some(type_node) = node.child_by_field_name("type") else {
+                return;
+            };
+            let target_type = normalize_type_name(node_text(type_node, src));
+            let trait_name = node
+                .child_by_field_name("trait")
+                .map(|t| normalize_type_name(node_text(t, src)));
+
+            if let Some(tr) = &trait_name {
+                if let Some(td) = facts.types.iter_mut().find(|t| t.name == target_type) {
+                    if !td.supertypes.contains(tr) {
+                        td.supertypes.push(tr.clone());
+                    }
+                } else {
+                    facts.types.push(TypeDef {
+                        name: target_type.clone(),
+                        kind: TypeKind::Struct,
+                        supertypes: vec![tr.clone()],
+                        fields: Vec::new(),
+                        span: node_span(node),
+                    });
+                }
+            }
+
+            if let Some(body) = node.child_by_field_name("body") {
+                let mut bcur = body.walk();
+                for member in body.named_children(&mut bcur) {
+                    walk(
+                        member,
+                        src,
+                        Some(&target_type),
+                        trait_name.as_deref(),
+                        None,
+                        facts,
+                    );
+                }
+            }
+            return;
+        }
+        "function_item" | "function_signature_item" => {
+            let Some(name_node) = node.child_by_field_name("name") else {
+                return;
+            };
+            let name = node_text(name_node, src).to_string();
+            let kind = if cur_type.is_some() {
+                SymbolKind::Method
+            } else {
+                SymbolKind::Function
+            };
+            let params = node
+                .child_by_field_name("parameters")
+                .map(|p| extract_params(p, src))
+                .unwrap_or_default();
+            let return_type = node
+                .child_by_field_name("return_type")
+                .map(|t| TypeRef::from_raw(node_text(t, src)));
+            let body = node.child_by_field_name("body");
+            let sig = compact_signature(src, node, body.map(|b| b.start_byte()));
+            let sym_idx = facts.symbols.len();
+            facts.symbols.push(SymbolDef {
+                name,
+                owner_type: cur_type.map(str::to_string),
+                trait_name: cur_trait.map(str::to_string),
+                kind,
+                params,
+                return_type,
+                signature: sig,
+                span: node_span(node),
+                locals: Vec::new(),
+            });
+            if let Some(b) = body {
+                walk(b, src, cur_type, cur_trait, Some(sym_idx), facts);
+            }
+            return;
+        }
+        "closure_expression" => {
+            if let Some(sym_idx) = cur_sym
+                && let Some(params_node) = node.child_by_field_name("parameters")
+            {
+                let scope_span = node_span(node);
+                let decl_byte = node.start_byte();
+                for p in extract_params(params_node, src) {
+                    if !p.name.is_empty()
+                        && let Some(tr) = p.type_ref
+                    {
+                        facts.symbols[sym_idx].locals.push(LocalBinding {
+                            name: p.name,
+                            decl_byte,
+                            scope_span,
+                            source: TypeSource::Explicit(tr),
+                        });
+                    }
+                }
+            }
+        }
+        "let_declaration" => {
+            if let Some(sym_idx) = cur_sym {
+                extract_let(node, src, sym_idx, facts);
+            }
+        }
+        "call_expression" => {
+            extract_call(node, src, cur_type, cur_sym, facts);
+        }
+        _ => {}
+    }
+
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        walk(child, src, cur_type, cur_trait, cur_sym, facts);
+    }
+}
+
+fn extract_use(node: Node<'_>, src: &[u8], out: &mut Vec<Import>) {
+    match node.kind() {
+        "use_as_clause" => {
+            let path = node
+                .child_by_field_name("path")
+                .map(|p| node_text(p, src).to_string())
+                .unwrap_or_default();
+            let orig = path.rsplit("::").next().unwrap_or(&path).to_string();
+            let alias = node
+                .child_by_field_name("alias")
+                .map(|a| node_text(a, src).to_string())
+                .unwrap_or_else(|| orig.clone());
+            if !orig.is_empty() {
+                out.push(Import {
+                    local_name: alias,
+                    original_name: orig,
+                    module_path: path,
+                });
+            }
+        }
+        "scoped_identifier" | "identifier" => {
+            let path = node_text(node, src).to_string();
+            let name = path.rsplit("::").next().unwrap_or(&path).to_string();
+            if !name.is_empty() && name != "self" && name != "*" {
+                out.push(Import {
+                    local_name: name.clone(),
+                    original_name: name,
+                    module_path: path,
+                });
+            }
+        }
+        "use_list" | "scoped_use_list" => {
+            let prefix = node
+                .child_by_field_name("path")
+                .map(|p| node_text(p, src).to_string());
+            let target = node.child_by_field_name("list").unwrap_or(node);
+            let mut cursor = target.walk();
+            for child in target.named_children(&mut cursor) {
+                if child.kind() == "identifier"
+                    && let Some(pfx) = &prefix
+                {
+                    let name = node_text(child, src).to_string();
+                    out.push(Import {
+                        local_name: name.clone(),
+                        original_name: name.clone(),
+                        module_path: format!("{pfx}::{name}"),
+                    });
+                } else {
+                    extract_use(child, src, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_params(params: Node<'_>, src: &[u8]) -> Vec<ParamDef> {
+    let mut out = Vec::new();
+    let mut cursor = params.walk();
+    for child in params.named_children(&mut cursor) {
+        if child.kind() == "parameter" {
+            let name = child
+                .child_by_field_name("pattern")
+                .map(|p| node_text(p, src).trim_start_matches("mut ").to_string())
+                .unwrap_or_default();
+            let type_ref = child
+                .child_by_field_name("type")
+                .map(|t| TypeRef::from_raw(node_text(t, src)));
+            out.push(ParamDef {
+                name,
+                type_ref,
+                is_variadic: false,
+            });
+        }
+    }
+    out
+}
+
+fn extract_let(node: Node<'_>, src: &[u8], sym_idx: usize, facts: &mut FileFacts) {
+    let Some(pat) = node.child_by_field_name("pattern") else {
+        return;
+    };
+    let pat_text = node_text(pat, src).trim().trim_start_matches("mut ").trim();
+    if pat_text.is_empty() || pat_text.contains('(') || pat_text.contains('{') {
+        return;
+    }
+    let scope_span = find_enclosing_scope(node);
+    let source = if let Some(ty) = node.child_by_field_name("type") {
+        TypeSource::Explicit(TypeRef::from_raw(node_text(ty, src)))
+    } else if let Some(val) = node.child_by_field_name("value") {
+        match infer_expr_source(val, src) {
+            Some(s) => s,
+            None => return,
+        }
+    } else {
+        return;
+    };
+
+    facts.symbols[sym_idx].locals.push(LocalBinding {
+        name: pat_text.to_string(),
+        decl_byte: node.start_byte(),
+        scope_span,
+        source,
+    });
+}
+
+fn extract_call(
+    node: Node<'_>,
+    src: &[u8],
+    cur_type: Option<&str>,
+    cur_sym: Option<usize>,
+    facts: &mut FileFacts,
+) {
+    let Some(func) = node.child_by_field_name("function") else {
+        return;
+    };
+    let func = unwrap_parens(func);
+    let (callee_name, receiver, line) = match func.kind() {
+        "field_expression" => {
+            let Some(field) = func.child_by_field_name("field") else {
+                return;
+            };
+            let recv = func
+                .child_by_field_name("value")
+                .and_then(|v| parse_receiver(v, src));
+            (
+                node_text(field, src).to_string(),
+                recv,
+                field.start_position().row + 1,
+            )
+        }
+        "scoped_identifier" => {
+            let Some(name_node) = func.child_by_field_name("name") else {
+                return;
+            };
+            let recv = func
+                .child_by_field_name("path")
+                .map(|p| ReceiverExpr::Ident(normalize_type_name(node_text(p, src))));
+            (
+                node_text(name_node, src).to_string(),
+                recv,
+                name_node.start_position().row + 1,
+            )
+        }
+        "identifier" => (
+            node_text(func, src).to_string(),
+            None,
+            func.start_position().row + 1,
+        ),
+        _ => return,
+    };
+
+    let args = node
+        .child_by_field_name("arguments")
+        .map(|a| parse_args(a, src))
+        .unwrap_or_default();
+
+    facts.calls.push(CallSite {
+        callee_name,
+        receiver,
+        args,
+        enclosing_symbol: cur_sym,
+        enclosing_type: cur_type.map(str::to_string),
+        line,
+        byte_offset: node.start_byte(),
+        snippet: line_snippet(src, line),
+    });
+}
+
+fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
+    let node = unwrap_rust_wrappers(node);
+    match node.kind() {
+        "struct_expression" => node
+            .child_by_field_name("name")
+            .map(|n| TypeSource::Constructed(normalize_type_name(node_text(n, src)))),
+        "call_expression" => {
+            let func = unwrap_parens(node.child_by_field_name("function")?);
+            let arg_count = named_child_count(node.child_by_field_name("arguments"));
+            match func.kind() {
+                "field_expression" => {
+                    let method = node_text(func.child_by_field_name("field")?, src).to_string();
+                    let receiver = func
+                        .child_by_field_name("value")
+                        .and_then(|v| parse_receiver(v, src));
+                    Some(TypeSource::CallReturn {
+                        receiver,
+                        method,
+                        arg_count,
+                    })
+                }
+                "scoped_identifier" => {
+                    let method = node_text(func.child_by_field_name("name")?, src).to_string();
+                    let type_name = func
+                        .child_by_field_name("path")
+                        .map(|p| normalize_type_name(node_text(p, src)));
+                    if matches!(method.as_str(), "new" | "default")
+                        && let Some(t) = type_name
+                    {
+                        return Some(TypeSource::Constructed(t));
+                    }
+                    Some(TypeSource::CallReturn {
+                        receiver: type_name.map(ReceiverExpr::Ident),
+                        method,
+                        arg_count,
+                    })
+                }
+                "identifier" => Some(TypeSource::CallReturn {
+                    receiver: None,
+                    method: node_text(func, src).to_string(),
+                    arg_count,
+                }),
+                _ => None,
+            }
+        }
+        "field_expression" => {
+            let val = node.child_by_field_name("value")?;
+            let field = node.child_by_field_name("field")?;
+            Some(TypeSource::FieldAccess {
+                receiver: parse_receiver(val, src)?,
+                field: node_text(field, src).to_string(),
+            })
+        }
+        "identifier" => Some(TypeSource::Alias(node_text(node, src).to_string())),
+        _ => parse_literal(node).map(TypeSource::Literal),
+    }
+}
+
+fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
+    let node = unwrap_rust_wrappers(node);
+    match node.kind() {
+        "self" => Some(ReceiverExpr::This),
+        "identifier" => {
+            let txt = node_text(node, src);
+            if txt == "self" {
+                Some(ReceiverExpr::This)
+            } else {
+                Some(ReceiverExpr::Ident(txt.to_string()))
+            }
+        }
+        "struct_expression" => node
+            .child_by_field_name("name")
+            .map(|n| ReceiverExpr::Constructed(normalize_type_name(node_text(n, src)))),
+        "field_expression" => {
+            let mut chain = Vec::new();
+            collect_field_chain(node, src, &mut chain);
+            if chain.is_empty() {
+                None
+            } else {
+                Some(ReceiverExpr::FieldChain(chain))
+            }
+        }
+        "call_expression" => {
+            let func = unwrap_parens(node.child_by_field_name("function")?);
+            let arg_count = named_child_count(node.child_by_field_name("arguments"));
+            match func.kind() {
+                "field_expression" => {
+                    let method = node_text(func.child_by_field_name("field")?, src).to_string();
+                    let receiver = func
+                        .child_by_field_name("value")
+                        .and_then(|v| parse_receiver(v, src))
+                        .map(Box::new);
+                    Some(ReceiverExpr::CallChain {
+                        receiver,
+                        method,
+                        arg_count,
+                    })
+                }
+                "scoped_identifier" => {
+                    let method = node_text(func.child_by_field_name("name")?, src).to_string();
+                    let path = func.child_by_field_name("path").map(|p| {
+                        Box::new(ReceiverExpr::Ident(normalize_type_name(node_text(p, src))))
+                    });
+                    if matches!(method.as_str(), "new" | "default")
+                        && let Some(p) = func.child_by_field_name("path")
+                    {
+                        return Some(ReceiverExpr::Constructed(normalize_type_name(node_text(
+                            p, src,
+                        ))));
+                    }
+                    Some(ReceiverExpr::CallChain {
+                        receiver: path,
+                        method,
+                        arg_count,
+                    })
+                }
+                "identifier" => Some(ReceiverExpr::CallChain {
+                    receiver: None,
+                    method: node_text(func, src).to_string(),
+                    arg_count,
+                }),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn collect_field_chain(node: Node<'_>, src: &[u8], out: &mut Vec<String>) {
+    let node = unwrap_rust_wrappers(node);
+    match node.kind() {
+        "self" => out.push("this".to_string()),
+        "identifier" => {
+            let txt = node_text(node, src);
+            out.push(if txt == "self" {
+                "this".to_string()
+            } else {
+                txt.to_string()
+            });
+        }
+        "field_expression" => {
+            if let Some(val) = node.child_by_field_name("value") {
+                collect_field_chain(val, src, out);
+            }
+            if let Some(field) = node.child_by_field_name("field") {
+                out.push(node_text(field, src).to_string());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
+    let mut out = Vec::new();
+    let mut cursor = args_node.walk();
+    for child in args_node.named_children(&mut cursor) {
+        let arg = unwrap_rust_wrappers(child);
+        let parsed = match arg.kind() {
+            "identifier" => ArgExpr::Ident(node_text(arg, src).to_string()),
+            "struct_expression" => arg
+                .child_by_field_name("name")
+                .map(|n| ArgExpr::Constructed(normalize_type_name(node_text(n, src))))
+                .unwrap_or(ArgExpr::Unknown),
+            "call_expression" => {
+                if let Some(func) = arg.child_by_field_name("function") {
+                    let func = unwrap_parens(func);
+                    let arg_count = named_child_count(arg.child_by_field_name("arguments"));
+                    match func.kind() {
+                        "field_expression" => func
+                            .child_by_field_name("field")
+                            .map(|f| ArgExpr::Call {
+                                receiver: func
+                                    .child_by_field_name("value")
+                                    .and_then(|v| parse_receiver(v, src))
+                                    .map(Box::new),
+                                method: node_text(f, src).to_string(),
+                                arg_count,
+                            })
+                            .unwrap_or(ArgExpr::Unknown),
+                        "scoped_identifier" => func
+                            .child_by_field_name("name")
+                            .map(|n| {
+                                let method = node_text(n, src).to_string();
+                                if matches!(method.as_str(), "new" | "default")
+                                    && let Some(p) = func.child_by_field_name("path")
+                                {
+                                    return ArgExpr::Constructed(normalize_type_name(node_text(
+                                        p, src,
+                                    )));
+                                }
+                                ArgExpr::Call {
+                                    receiver: func.child_by_field_name("path").map(|p| {
+                                        Box::new(ReceiverExpr::Ident(normalize_type_name(
+                                            node_text(p, src),
+                                        )))
+                                    }),
+                                    method,
+                                    arg_count,
+                                }
+                            })
+                            .unwrap_or(ArgExpr::Unknown),
+                        "identifier" => ArgExpr::Call {
+                            receiver: None,
+                            method: node_text(func, src).to_string(),
+                            arg_count,
+                        },
+                        _ => ArgExpr::Unknown,
+                    }
+                } else {
+                    ArgExpr::Unknown
+                }
+            }
+            _ => parse_literal(arg).map_or(ArgExpr::Unknown, ArgExpr::Literal),
+        };
+        out.push(parsed);
+    }
+    out
+}
+
+fn unwrap_rust_wrappers(mut node: Node<'_>) -> Node<'_> {
+    loop {
+        node = unwrap_parens(node);
+        match node.kind() {
+            "try_expression" | "await_expression" | "reference_expression" => {
+                if let Some(inner) = node
+                    .child_by_field_name("value")
+                    .or_else(|| node.named_child(0))
+                {
+                    node = inner;
+                    continue;
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    node
+}
+
+fn parse_literal(node: Node<'_>) -> Option<PrimitiveType> {
+    match node.kind() {
+        "integer_literal" => Some(PrimitiveType::Int),
+        "float_literal" => Some(PrimitiveType::Float),
+        "string_literal" | "raw_string_literal" => Some(PrimitiveType::String),
+        "boolean_literal" => Some(PrimitiveType::Bool),
+        "char_literal" => Some(PrimitiveType::Char),
+        _ => None,
+    }
+}

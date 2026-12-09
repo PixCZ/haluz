@@ -1,0 +1,99 @@
+# AGENTS.md
+
+Guide for coding agents working in this repository (`haluz`).
+`CLAUDE.md` imports this file; detailed rules live in `.claude/rules/code-style.md` and
+`.claude/rules/testing.md`.
+
+## Project
+
+**haluz** is a stateless, zero-dependency, CodeGraph-style **Model Context Protocol (MCP)** server
+in pure Rust powered internally by **ripgrep** (`ignore`, `grep-searcher`, `grep-regex`) and
+**Tree-sitter** ASTs across 20 languages.
+
+What users see lives in `README.md`.
+
+Core invariants:
+
+- **Stateless per query**: no `.codegraph/` index, no SQLite, no background daemon. Every query
+  builds an ephemeral `QuerySession` and drops it on completion.
+- **Zero network/telemetry**: zero network or async-runtime crates in `Cargo.lock`.
+  `src/sandbox.rs` is the sole place referencing `std::net` (strictly for `run_sandbox_self_check`
+  probing that the kernel denies sockets).
+- **Fail-closed OS kernel sandbox**:
+  - `haluz`: strictly read-only, no-network, no-exec (`sandbox_init` / Seatbelt on macOS,
+    `prctl` + Landlock on Linux) with zero file-writing or installer code compiled in.
+  - `haluz-setup`: separate binary that enters a no-network, no-exec, write-whitelisted sandbox
+    (`~/.local/bin` and AI client config paths) before touching disk.
+- **Single compact MCP tool (`code_explore`)**: keeps subagent prompts and token usage minimal.
+- **No panics in production paths**: `[lints.clippy]` in `Cargo.toml` denies `unwrap_used`,
+  `expect_used`, `panic`, `todo`, `unimplemented`, `undocumented_unsafe_blocks`, and
+  `disallowed_methods`.
+
+## Structure
+
+| Path                             | Purpose                                                                      |
+| -------------------------------- | ---------------------------------------------------------------------------- |
+| `src/main.rs`                    | `haluz` CLI & MCP stdio entrypoint (`mcp`, `--query`, `sandbox-check`)       |
+| `src/lib.rs`                     | Crate module exports                                                         |
+| `src/search.rs`                  | Parallel ripgrep walk (`ignore`) + short-circuit matcher (`grep-searcher`)   |
+| `src/ir.rs`                      | Normalized semantic IR (types, supertypes, fields, imports, symbols, calls)  |
+| `src/lang/`                      | `LanguageLayer` implementations using `tree-sitter-*` grammars (20 langs)    |
+| `src/resolve.rs`                 | Ephemeral `QuerySession`, type/overload/hierarchy resolver, compact output   |
+| `src/sandbox.rs`                 | macOS Seatbelt & Linux Landlock sandboxes + `run_sandbox_self_check`         |
+| `src/bin/haluz-setup/`           | Separate `haluz-setup` installer (`install`, `setup`, `uninstall`)           |
+| `tests/integration.rs`           | End-to-end language, MCP stdio, sandbox, and installer integration tests     |
+| `scripts/check.sh`               | Verification gate (`cargo fmt --check`, `clippy -D warnings`, `cargo test`)  |
+| `packaging/homebrew/haluz.rb`    | Source-build Homebrew formula (`PixCZ/homebrew-tap`)                         |
+| `packaging/winget/PixCZ.Haluz/`  | Portable winget manifest drafts (`PixCZ.Haluz`)                              |
+| `packaging/release-notes/`       | User-facing notes per tag (`vX.Y.Z.md`), placed on the GitHub Release        |
+| `.github/workflows/`             | CI (`check.sh` + release build), Audit (`cargo audit`), and Release          |
+| `.claude/rules/`                 | Style and testing rules                                                      |
+| `.claude/agents/cmd-runner.md`   | Subagent instructions for long build/test/audit command runs                 |
+
+## Working Mode: Write Less Code
+
+Follow Ponytail minimalism:
+
+- Map every call site before editing; choose the smallest complete solution using stdlib and
+  existing dependencies first. Never add a crate without a clear gap stdlib cannot cover.
+- Fix bugs once at the root in shared code rather than duplicating logic or adding special cases.
+- Clean-room & honesty: never invent unverified behavior or numbers, and never report an unrun
+  check as passing.
+- `unsafe` belongs strictly in OS sandbox FFI boundaries (`src/sandbox.rs`), and every `unsafe`
+  block must carry an accurate `// SAFETY:` comment.
+
+## Dev Loop & Checks
+
+- Quick compile check: `cargo check`
+- Full verification gate: `./scripts/check.sh` (`cargo fmt -- --check`,
+  `cargo clippy --all-targets -- -D warnings`, `cargo test`)
+- Release binaries: `cargo build --release --locked` (`target/release/haluz`,
+  `target/release/haluz-setup`)
+- Sandbox self-check: `./target/release/haluz sandbox-check`
+- Never touch real user configs (`~/.claude.json`, `~/.codex`, etc.) in tests; use isolated temp
+  directories.
+- Markdown tables: pad cells with spaces so columns align in plain text.
+
+## Release & Distribution
+
+- **GitHub repositories (owner `PixCZ`, license `GPL-3.0-or-later`)**:
+  - Main repo: `https://github.com/PixCZ/haluz` (`main` branch, annotated tags `vX.Y.Z`, GitHub
+    Releases).
+  - Homebrew tap repo: `https://github.com/PixCZ/homebrew-tap` (`Formula/haluz.rb`, installable via
+    `brew install PixCZ/tap/haluz`).
+- **Git & GitHub auth hygiene**: before committing or pushing in either `haluz` or `homebrew-tap`,
+  verify `gh api user --jq '.login'` returns `PixCZ` and that repo-local git config (`user.name`,
+  personal `user.email`, `user.useConfigOnly = true`, and repo-local `credential.helper` cleared
+  then set to `!/opt/homebrew/bin/gh auth git-credential`) is active rather than inherited global
+  config or keychain entries. Never embed email addresses in source, docs, or formulas.
+- **Release checklist**:
+  1. Check crate updates (`cargo update --dry-run --verbose` and `cargo audit`), apply
+     compatible/supported updates, and bump `version` in `Cargo.toml`.
+  2. Verify with `./scripts/check.sh` and `cargo build --release --locked`.
+  3. Write `packaging/release-notes/vX.Y.Z.md` (committed before tagging) with user-facing
+     highlights.
+  4. Commit on `main`, create annotated tag `vX.Y.Z`, and push `main` + `vX.Y.Z` to `PixCZ/haluz`.
+     The tag triggers `.github/workflows/release.yml`, which creates the GitHub Release, attaches
+     the CycloneDX SBOM `haluz-X.Y.Z.sbom.json`, builds & verifies the Apple Silicon Homebrew bottle,
+     builds the Windows portable zip `haluz-X.Y.Z-x64.zip`, pushes the updated formula to
+     `PixCZ/homebrew-tap` (requires `TAP_TOKEN` secret), and attaches SLSA provenance attestations.
