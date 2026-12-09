@@ -32,7 +32,7 @@ env:
 
 jobs:
   release:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: write
@@ -194,7 +194,7 @@ jobs:
 
   publish-macos:
     needs: [release, bottle]
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 20
     permissions:
       contents: write
