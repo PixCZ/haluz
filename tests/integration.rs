@@ -1303,3 +1303,130 @@ fn install_setup_uninstall_in_isolated_home() {
     assert!(!codex_after.contains("[mcp_servers.haluz]"));
     assert!(codex_after.contains("[mcp_servers.other]"));
 }
+
+#[test]
+fn cli_json_and_ndjson_app_mode() {
+    let fx = TempFixture::new("json_api");
+    let outside = TempFixture::new("json_outside");
+    fx.write(
+        "Svc.java",
+        r#"
+public class UserService {
+    public void save(User u) {}
+    public void save(String s, int n) {}
+}
+public class OrderService {
+    public void save(Order o) {}
+}
+class Caller {
+    void run(UserService us, OrderService os, User u, Order o) {
+        us.save(u);
+        us.save("x", 1);
+        os.save(o);
+    }
+}
+"#,
+    );
+
+    let bin = env!("CARGO_BIN_EXE_haluz");
+
+    // 1. One-shot `--query ... --json` with source
+    let out1 = Command::new(bin)
+        .args(["--query", "UserService.save(User)", "--path"])
+        .arg(fx.path())
+        .arg("--json")
+        .output()
+        .expect("run --json");
+    assert!(
+        out1.status.success(),
+        "--json failed: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let parsed1: Value = serde_json::from_slice(&out1.stdout).expect("valid JSON");
+    assert_eq!(parsed1["total_defs"], 1);
+    assert_eq!(parsed1["total_calls"], 1);
+    assert_eq!(parsed1["filtered_out"], 2);
+    assert_eq!(parsed1["defs"][0]["name"], "save");
+    assert_eq!(parsed1["defs"][0]["owner_type"], "UserService");
+    assert!(parsed1["defs"][0]["source"].as_str().is_some());
+    assert_eq!(parsed1["calls"][0]["line"], 11);
+    assert_eq!(parsed1["calls"][0]["confidence"], "exact");
+
+    // 2. `--no-source --json` omits `source`
+    let out2 = Command::new(bin)
+        .args(["--query", "UserService.save(User)", "--path"])
+        .arg(fx.path())
+        .args(["--no-source", "--json"])
+        .output()
+        .expect("run --no-source --json");
+    assert!(out2.status.success());
+    let parsed2: Value = serde_json::from_slice(&out2.stdout).expect("valid JSON");
+    assert!(parsed2["defs"][0].get("source").is_none());
+
+    // 3. `haluz json <ROOT>` NDJSON streaming mode (sandboxed + locked root)
+    let mut child = Command::new(bin)
+        .arg("json")
+        .arg(fx.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn haluz json");
+
+    let mut stdin = child.stdin.take().expect("stdin");
+    let stdout = child.stdout.take().expect("stdout");
+    let reader = BufReader::new(stdout);
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({ "id": "req-1", "query": "UserService.save(User)", "include_source": false })
+    )
+    .expect("write 1");
+    writeln!(
+        stdin,
+        "{}",
+        json!({ "id": 2, "query": "UserService.save", "path": outside.path().to_string_lossy() })
+    )
+    .expect("write 2");
+    writeln!(stdin, "{{not-valid-json").expect("write 3");
+    writeln!(
+        stdin,
+        "{}",
+        json!({ "id": 4, "query": "OrderService.save" })
+    )
+    .expect("write 4");
+    stdin.flush().expect("flush");
+    drop(stdin);
+
+    let responses: Vec<Value> = reader
+        .lines()
+        .map(|l| serde_json::from_str(&l.expect("line")).expect("json line"))
+        .collect();
+    let status = child.wait().expect("wait");
+    assert!(status.success(), "haluz json exited with failure");
+    assert_eq!(responses.len(), 4);
+
+    assert_eq!(responses[0]["id"], "req-1");
+    assert_eq!(responses[0]["total_calls"], 1);
+    assert!(responses[0].get("error").is_none());
+
+    assert_eq!(responses[1]["id"], 2);
+    assert!(
+        responses[1]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("access denied")
+    );
+
+    assert!(
+        responses[2]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Invalid JSON")
+    );
+
+    assert_eq!(responses[3]["id"], 4);
+    assert_eq!(responses[3]["total_calls"], 1);
+    assert_eq!(responses[3]["calls"][0]["line"], 13);
+}

@@ -43,6 +43,7 @@ Core invariants:
 | `src/bin/haluz-setup/`           | Separate `haluz-setup` installer (`install`, `setup`, `uninstall`)           |
 | `tests/integration.rs`           | End-to-end language, MCP stdio, sandbox, and installer integration tests     |
 | `scripts/check.sh`               | Verification gate (`cargo fmt --check`, `clippy -D warnings`, `cargo test`)  |
+| `scripts/create-dev-cert.sh`     | One-time self-signed `"haluz Dev"` `.p12` generator for release signing      |
 | `packaging/homebrew/haluz.rb`    | Source-build Homebrew formula (`PixCZ/homebrew-tap`)                         |
 | `packaging/winget/PixCZ.Haluz/`  | Portable winget manifest drafts (`PixCZ.Haluz`)                              |
 | `packaging/release-notes/`       | User-facing notes per tag (`vX.Y.Z.md`), placed on the GitHub Release        |
@@ -95,5 +96,7 @@ Follow Ponytail minimalism:
   4. Commit on `main`, create annotated tag `vX.Y.Z`, and push `main` + `vX.Y.Z` to `PixCZ/haluz`.
      The tag triggers `.github/workflows/release.yml`, which creates the GitHub Release, attaches
      the CycloneDX SBOM `haluz-X.Y.Z.sbom.json`, builds & verifies the Apple Silicon Homebrew bottle,
-     builds the Windows portable zip `haluz-X.Y.Z-x64.zip`, pushes the updated formula to
+     builds & signs the Windows portable zip `haluz-X.Y.Z-x64.zip`, pushes the updated formula to
      `PixCZ/homebrew-tap` (requires `TAP_TOKEN` secret), and attaches SLSA provenance attestations.
+     Code signing on macOS and Windows uses optional `SIGNING_CERT_P12` and
+     `SIGNING_CERT_PASSWORD` secrets (created once via `scripts/create-dev-cert.sh`).

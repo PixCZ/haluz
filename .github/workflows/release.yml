@@ -4,10 +4,12 @@
 # - `bottle`: builds the Apple Silicon Homebrew bottle from the tag's tarball using
 #   `packaging/homebrew/haluz.rb`, reinstalls from that bottle, runs `brew test`, and runs
 #   `haluz sandbox-check` outside `brew test`'s own Seatbelt wrapper. No secrets.
-# - `windows`: builds `haluz.exe` and `haluz-setup.exe` and packages `haluz-<ver>-x64.zip`. No secrets.
-# - `publish`: uploads the bottle and Windows zip to the release, pushes the formula (url, sha256,
-#   bottle block) to PixCZ/homebrew-tap using TAP_TOKEN, and attaches Sigstore SLSA provenance.
-#   Runs no cargo so dependency build scripts never execute with secrets present.
+# - `windows`: builds and smoke-tests `haluz.exe` and `haluz-setup.exe`. No secrets.
+# - `publish-macos` & `publish-windows`: optionally sign the built binaries with the self-signed
+#   "haluz Dev" certificate (`SIGNING_CERT_P12` + `SIGNING_CERT_PASSWORD`), package/upload release
+#   assets, push the updated Homebrew formula to `PixCZ/homebrew-tap` (`TAP_TOKEN`), and attach
+#   Sigstore SLSA provenance. Neither publish job runs `cargo`, so dependency build scripts never
+#   execute with secrets present.
 # Actions are pinned to commit SHAs.
 name: Release
 run-name: Release ${{ inputs.tag || github.ref_name }}
@@ -178,21 +180,20 @@ jobs:
           .\target\release\haluz-setup.exe --version
           .\target\release\haluz.exe sandbox-check
 
-      - name: Package portable zip
+      - name: Stage binaries
         shell: pwsh
         run: |
-          $ver = $env:TAG.TrimStart('v')
-          New-Item -ItemType Directory -Force out | Out-Null
-          Compress-Archive -Path target/release/haluz.exe, target/release/haluz-setup.exe -DestinationPath "out/haluz-$ver-x64.zip" -Force
+          New-Item -ItemType Directory -Force staged | Out-Null
+          Copy-Item target/release/haluz.exe, target/release/haluz-setup.exe staged/
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: windows
-          path: out/
+          name: windows-bins
+          path: staged/
           retention-days: 1
 
-  publish:
-    needs: [release, bottle, windows]
+  publish-macos:
+    needs: [release, bottle]
     runs-on: macos-latest
     timeout-minutes: 20
     permissions:
@@ -210,19 +211,63 @@ jobs:
           name: bottle
           path: out
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: windows
-          path: win
+      - name: Sign binaries in the bottle
+        env:
+          SIGNING_CERT_P12: ${{ secrets.SIGNING_CERT_P12 }}
+          SIGNING_CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
+        run: |
+          if [ -z "$SIGNING_CERT_P12" ] || [ -z "$SIGNING_CERT_PASSWORD" ]; then
+            echo "::warning::SIGNING_CERT_P12 or SIGNING_CERT_PASSWORD is not set; leaving bottle ad-hoc signed."
+            exit 0
+          fi
+          kc="$RUNNER_TEMP/signing.keychain-db"
+          kc_pass=$(openssl rand -hex 24)
+          security create-keychain -p "$kc_pass" "$kc"
+          security set-keychain-settings -lut 900 "$kc"
+          security unlock-keychain -p "$kc_pass" "$kc"
+          echo "$SIGNING_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$SIGNING_CERT_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_pass" "$kc" >/dev/null
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          identity=$(security find-identity -p codesigning "$kc" | awk '/"haluz Dev"/ { print $2; exit }')
+          if [ -z "$identity" ]; then
+            echo "::error::No \"haluz Dev\" identity in SIGNING_CERT_P12."
+            exit 1
+          fi
 
-      - name: Upload release assets
-        run: gh release upload "$TAG" out/*.bottle*.tar.gz win/*.zip --repo "$GITHUB_REPOSITORY" --clobber
+          bottle=$(echo out/*.bottle*.tar.gz)
+          dir="$RUNNER_TEMP/bottle"
+          mkdir -p "$dir"
+          tar -xzf "$bottle" -C "$dir"
+          bin_dir=$(echo "$dir"/haluz/*/bin)
+          codesign --force --keychain "$kc" --identifier "cz.pix.haluz" --sign "$identity" "$bin_dir/haluz"
+          codesign --force --keychain "$kc" --identifier "cz.pix.haluz.setup" --sign "$identity" "$bin_dir/haluz-setup"
+          codesign --verify --strict --verbose=2 "$bin_dir/haluz" "$bin_dir/haluz-setup"
+
+          COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -czf "$bottle" -C "$dir" haluz
+          sha=$(shasum -a 256 "$bottle" | cut -d' ' -f1)
+          json=$(echo out/*.bottle.json)
+          jq --arg sha "$sha" '(.[].bottle.tags[].sha256) = $sha' "$json" > "$json.new"
+          mv "$json.new" "$json"
+          jq -r '.[].bottle.tags[] | "\(.filename) \(.sha256)"' "$json"
+
+      - name: Cleanup signing keychain
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/cert.p12"
+          if [ -f "$RUNNER_TEMP/signing.keychain-db" ]; then
+            security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
+          fi
+
+      - name: Upload bottle to release
+        run: gh release upload "$TAG" out/*.bottle*.tar.gz --repo "$GITHUB_REPOSITORY" --clobber
 
       # TAP_TOKEN: fine-grained token with Contents read/write on PixCZ/homebrew-tap only.
       - name: Push formula to the tap
         run: |
           if [ -z "$TAP_TOKEN" ]; then
-            echo "::error::Secret TAP_TOKEN is missing; release assets were uploaded but the tap is unchanged."
+            echo "::error::Secret TAP_TOKEN is missing; bottle was uploaded but the tap is unchanged."
             exit 1
           fi
           brew tap PixCZ/tap
@@ -238,9 +283,75 @@ jobs:
           git commit -m "haluz ${TAG#v} (bottle)"
           git push "https://x-access-token:${TAP_TOKEN}@github.com/PixCZ/homebrew-tap.git" HEAD:main
 
-      - name: Build provenance (assets)
+      - name: Build provenance (bottle)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/*.bottle*.tar.gz
+
+  publish-windows:
+    needs: [release, windows]
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-bins
+          path: staged
+
+      - name: Sign Windows binaries
+        shell: pwsh
+        env:
+          SIGNING_CERT_P12: ${{ secrets.SIGNING_CERT_P12 }}
+          SIGNING_CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
+        run: |
+          if (-not ($env:SIGNING_CERT_P12 -and $env:SIGNING_CERT_P12.Trim() -and $env:SIGNING_CERT_PASSWORD)) {
+            Write-Host "SIGNING_CERT_P12 or SIGNING_CERT_PASSWORD not set; leaving Windows binaries unsigned." -ForegroundColor Yellow
+            exit 0
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP 'signing.p12'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGNING_CERT_P12.Trim()))
+          $secure = ConvertTo-SecureString -String $env:SIGNING_CERT_PASSWORD -AsPlainText -Force
+          $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
+            $pfx,
+            $secure,
+            [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::DefaultKeySet
+          )
+          foreach ($bin in @('staged/haluz.exe', 'staged/haluz-setup.exe')) {
+            Set-AuthenticodeSignature -FilePath $bin -Certificate $cert -HashAlgorithm SHA256 -TimestampServer 'http://timestamp.digicert.com' -ErrorAction Stop | Out-Null
+            $verify = Get-AuthenticodeSignature -FilePath $bin
+            if (-not $verify.SignerCertificate) { throw "Failed to sign $bin ($($verify.StatusMessage))" }
+            if (-not $verify.TimeStamperCertificate) { throw "$bin has no timestamp" }
+            Write-Host "Signed ${bin}: $($verify.SignerCertificate.Subject) ($($verify.Status))" -ForegroundColor Green
+          }
+
+      - name: Cleanup signing certificate
+        if: always()
+        shell: pwsh
+        run: Remove-Item (Join-Path $env:RUNNER_TEMP 'signing.p12') -Force -ErrorAction SilentlyContinue
+
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          $ver = $env:TAG.TrimStart('v')
+          New-Item -ItemType Directory -Force out | Out-Null
+          Compress-Archive -Path staged/haluz.exe, staged/haluz-setup.exe -DestinationPath "out/haluz-$ver-x64.zip" -Force
+
+      - name: Upload zip to release
+        shell: pwsh
+        run: |
+          $ver = $env:TAG.TrimStart('v')
+          gh release upload $env:TAG "out/haluz-$ver-x64.zip" --repo $env:GITHUB_REPOSITORY --clobber
+
+      - name: Build provenance (Windows)
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
-            out/*.bottle*.tar.gz
-            win/*.zip
+            out/*.zip
+            staged/haluz.exe
+            staged/haluz-setup.exe

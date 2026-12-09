@@ -12,29 +12,6 @@ Persistent code indexers and graph databases sound faster on paper, yet in pract
 - **Semantic precision without raw-grep noise**: resolves receiver types, local type inference (`var`, `:=`, `let`, `const`), return types across files, import aliases, interfaces/traits/inheritance, and method overloads instead of drowning agents in false-positive text matches.
 - **One compact MCP tool (`code_explore`)**: returns focused definitions and verified call sites in a single round-trip, keeping subagent prompts and token usage minimal — all running fail-closed inside an OS kernel sandbox.
 
-## Supported Languages (20)
-
-- **Java** (`.java`)
-- **TypeScript / TSX** (`.ts`, `.tsx`, `.mts`, `.cts`)
-- **JavaScript / JSX** (`.js`, `.jsx`, `.mjs`, `.cjs`)
-- **C#** (`.cs`)
-- **Rust** (`.rs`)
-- **Go** (`.go`)
-- **C** (`.c`, `.h`)
-- **C++** (`.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh`, `.hxx`)
-- **Python** (`.py`, `.pyi`)
-- **PHP** (`.php`)
-- **Kotlin** (`.kt`, `.kts`)
-- **Scala** (`.scala`, `.sc`)
-- **Pascal / Delphi** (`.pas`, `.pp`, `.dpr`, `.lpr`)
-- **Visual Basic .NET** (`.vb`)
-- **Ruby** (`.rb`)
-- **Swift** (`.swift`)
-- **Dart** (`.dart`)
-- **Lua** (`.lua`)
-- **Elixir** (`.ex`, `.exs`)
-- **Zig** (`.zig`)
-
 ## Install
 
 ### macOS (Homebrew)
@@ -42,7 +19,7 @@ Persistent code indexers and graph databases sound faster on paper, yet in pract
 ```sh
 brew tap PixCZ/tap
 brew install PixCZ/tap/haluz
-haluz-setup setup
+haluz-setup setup          # Register haluz in detected AI clients
 ```
 
 Upgrade with `brew upgrade haluz`.
@@ -53,35 +30,35 @@ Download `haluz-<version>-x64.zip` from [GitHub Releases](https://github.com/Pix
 
 ### From Source
 
-Builds two separate binaries:
-- `target/release/haluz` — strictly read-only MCP server & CLI (zero installer/write code compiled in)
-- `target/release/haluz-setup` — sandboxed installer/uninstaller (no-network, no-exec, write-whitelisted only to `~/.local/bin` & AI client configs)
-
 ```sh
 cargo build --release --locked
-./target/release/haluz-setup install          # Copies haluz to ~/.local/bin/haluz & registers in all detected AI clients
-./target/release/haluz-setup setup            # Registers sibling/specified haluz path in detected AI clients without copying
-./target/release/haluz-setup uninstall        # Removes haluz from AI clients and deletes ~/.local/bin/haluz
+./target/release/haluz-setup install          # Copy haluz to ~/.local/bin & register AI clients
+./target/release/haluz-setup setup            # Register current haluz path without copying
+./target/release/haluz-setup uninstall        # Remove haluz from AI clients & ~/.local/bin
 ```
 
 Add `--dry-run` to `install`, `setup`, or `uninstall` to preview changes without touching disk.
 
-Supported auto-detected AI clients: **Claude Code**, **Claude Desktop**, **Cursor**, **Windsurf**, **Gemini CLI**, **Antigravity**, **OpenCode**, **Codex CLI**, and **Zed**.
+Supported auto-detected AI clients (across all install methods): **Claude Code**, **Claude Desktop**, **Cursor**, **Windsurf**, **Gemini CLI**, **Antigravity**, **OpenCode**, **Codex CLI**, and **Zed**.
 
-## Security Model
+## Usage
 
-`haluz` runs **fail-closed inside an OS kernel sandbox** with zero network crates in `Cargo.lock` and zero file-writing code in the `haluz` binary:
+### MCP Tool: `code_explore`
 
-- **macOS (`sandbox_init` / Seatbelt)**: denies all disk writes (`file-write*`), all network access (`network*`), and all child process execution (`process-exec*`). Passing `haluz mcp <ROOT>` also restricts file data reads to `<ROOT>` + OS runtime libraries and rejects any `path` outside `<ROOT>`.
-- **Linux (`prctl` + Landlock)**: locks down filesystem access to read-only and blocks TCP bind/connect where supported by the kernel.
-- **Separate `haluz-setup` binary**: even the installer runs under a no-network, no-exec kernel sandbox that whitelists writes only to `~/.local/bin` and AI client config paths.
-- Verify enforcement on your machine at any time:
+Query examples:
+- `UserService.save` — only calls to `UserService.save` (and its interface/supertype/subtype hierarchy), filtering out `OrderService.save`, etc.
+- `UserService.save(User)` — filters both definitions and call sites to the `(User)` overload.
+- `UserService::save` or `UserService#save` — alternative qualifiers.
+- `UserController UserService save` — multi-term / natural query.
 
-```sh
-haluz sandbox-check
-```
+| Parameter        | Required | Default | Description                                                     |
+| ---------------- | -------- | ------- | --------------------------------------------------------------- |
+| `query`          | Yes      | —       | Symbol (`Type.method`, `Type.method(Args)`) or natural query    |
+| `path`           | No       | CWD     | Project root directory                                          |
+| `max_results`    | No       | `20`    | Maximum definitions and call sites returned (`1`–`200`)         |
+| `include_source` | No       | `true`  | Include line-numbered source code for matched definitions       |
 
-## Manual MCP Configuration
+### Manual MCP Configuration
 
 ```json
 {
@@ -94,54 +71,87 @@ haluz sandbox-check
 }
 ```
 
-### Tool: `code_explore`
+Pass an explicit workspace root (`"args": ["mcp", "/path/to/repo"]`) to lock reads to that directory and reject any `path` outside it.
 
-Parameters:
-- `query` *(required)*: Symbol or natural query, e.g.:
-  - `UserService.save` — only calls to `UserService.save` (and its interface/supertype/subtype hierarchy), filtering out `OrderService.save`, etc.
-  - `UserService.save(User)` — filters both definitions and call sites to the `(User)` overload.
-  - `UserService::save` or `UserService#save` — alternative qualifiers.
-  - `UserController UserService save` — multi-term / natural query.
-- `path` *(optional)*: Project root directory (defaults to current working directory).
-- `max_results` *(optional, default `20`)*: Max definitions/calls returned.
-- `include_source` *(optional, default `true`)*: Include line-numbered source code for matched definitions.
+### CLI & JSON API
 
-## CLI Usage
+One-shot queries (compact plain text by default, or `--json` for structured output):
 
 ```sh
 haluz --query "UserService.save(User)" --path /path/to/repo
-haluz --query "QuerySession.explore_symbol" --path . --no-source
+haluz --query "UserService.save" --path . --no-source
 haluz --query "UserService.save(User)" --path /path/to/repo --json
 ```
 
-## JSON API (for Apps & Scripts)
+For scripts and apps running multiple queries, use the sandboxed NDJSON stdin/stdout worker (zero process-spawn overhead across queries, optionally locked to `<ROOT>`):
 
-For non-MCP integrations, `haluz` provides a structured JSON output flag and a sandboxed NDJSON stdin/stdout stream (same read-only, no-network, no-exec sandbox as MCP mode):
+```sh
+haluz json /path/to/repo
+```
 
-- **One-shot CLI JSON:**
-  ```sh
-  haluz --query "UserService.save(User)" --path /path/to/repo --json
-  ```
-- **NDJSON worker stream (zero process-spawn overhead across queries, optionally locked to `<ROOT>`):**
-  ```sh
-  haluz json /path/to/repo
-  ```
-  Send one JSON object per line on `stdin` (optional `id` is echoed back):
-  ```json
-  {"id": 1, "query": "UserService.save(User)", "max_results": 20, "include_source": false}
-  ```
-  Response (single-line JSON on `stdout`):
-  ```json
-  {"id": 1, "query": "UserService.save(User)", "symbol": "save", "total_defs": 1, "total_calls": 1, "filtered_out": 2, "types": [], "defs": [...], "calls": [...], "callees": [...]}
-  ```
+Send one JSON object per line on `stdin` (an optional `id` is echoed back):
+
+```json
+{"id": 1, "query": "UserService.save(User)", "max_results": 20, "include_source": false}
+```
+
+Response (single-line JSON on `stdout`):
+
+```json
+{"id": 1, "query": "UserService.save(User)", "symbol": "save", "total_defs": 1, "total_calls": 1, "filtered_out": 2, "types": [], "defs": [...], "calls": [...], "callees": [...]}
+```
+
+## Supported Languages (20)
+
+| Language              | Extensions                                   |
+| --------------------- | -------------------------------------------- |
+| **C**                 | `.c`, `.h`                                   |
+| **C#**                | `.cs`                                        |
+| **C++**               | `.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh`, `.hxx` |
+| **Dart**              | `.dart`                                      |
+| **Elixir**            | `.ex`, `.exs`                                |
+| **Go**                | `.go`                                        |
+| **Java**              | `.java`                                      |
+| **JavaScript / JSX**  | `.js`, `.jsx`, `.mjs`, `.cjs`                |
+| **Kotlin**            | `.kt`, `.kts`                                |
+| **Lua**               | `.lua`                                       |
+| **Pascal / Delphi**   | `.pas`, `.pp`, `.dpr`, `.lpr`                |
+| **PHP**               | `.php`                                       |
+| **Python**            | `.py`, `.pyi`                                |
+| **Ruby**              | `.rb`                                        |
+| **Rust**              | `.rs`                                        |
+| **Scala**             | `.scala`, `.sc`                              |
+| **Swift**             | `.swift`                                     |
+| **TypeScript / TSX**  | `.ts`, `.tsx`, `.mts`, `.cts`                |
+| **Visual Basic .NET** | `.vb`                                        |
+| **Zig**               | `.zig`                                       |
+
+## Security Model
+
+`haluz` ships as two separate binaries with zero network or async-runtime crates in `Cargo.lock`:
+
+- **`haluz`** — strictly read-only MCP server, CLI, and NDJSON worker with zero file-writing or installer code compiled in.
+- **`haluz-setup`** — separate installer/uninstaller that enters a no-network, no-exec kernel sandbox whitelisting writes only to `~/.local/bin` and AI client config paths.
+
+OS kernel enforcement:
+
+- **macOS (`sandbox_init` / Seatbelt)**: denies all disk writes (`file-write*`), all network access (`network*`), and all child process execution (`process-exec*`). Passing `haluz mcp <ROOT>` or `haluz json <ROOT>` also restricts file data reads to `<ROOT>` + OS runtime libraries and rejects any `path` outside `<ROOT>`.
+- **Linux (`prctl` + Landlock)**: locks filesystem access to read-only and blocks TCP bind/connect where supported by the kernel.
+- **Windows**: no OS kernel sandbox is implemented yet; the binary still has zero network crates compiled in and keeps `haluz` strictly separated from `haluz-setup`.
+
+Verify kernel enforcement on your machine at any time:
+
+```sh
+haluz sandbox-check
+```
 
 ## Architecture
 
-1. **Candidate Search (`src/search.rs`)**: Parallel ripgrep directory walk (`ignore::WalkBuilder`) + fast short-circuiting match (`grep_searcher::Searcher`) filters a large repo down to candidate files in milliseconds.
+1. **Candidate Search (`src/search.rs`)**: Parallel ripgrep directory walk (`ignore::WalkBuilder`) + fast short-circuiting match (`grep_searcher::Searcher`) narrows a repository to candidate files in milliseconds.
 2. **Language Layer (`src/lang/`)**: Each language implements `LanguageLayer` using its `tree-sitter-*` grammar to extract a normalized semantic IR (`src/ir.rs`: types, supertypes, fields, imports, symbols, locals, and call sites).
-3. **Stateless Type & Overload Resolver (`src/resolve.rs`)**: Creates an ephemeral `QuerySession` per query (dropped immediately after), resolves receiver types, inferred locals, call chains, type hierarchies, and overload arguments, and formats a compact plain-text response.
+3. **Stateless Type & Overload Resolver (`src/resolve.rs`)**: Creates an ephemeral `QuerySession` per query (dropped immediately after), resolves receiver types, inferred locals, call chains, type hierarchies, and overload arguments, and formats compact plain text or structured JSON.
 
-## Adding a New Language
+### Adding a New Language
 
 1. Add the `tree-sitter-<lang>` crate to `Cargo.toml`.
 2. Create `src/lang/<lang>.rs` implementing `LanguageLayer`.

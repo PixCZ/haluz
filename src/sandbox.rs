@@ -247,7 +247,7 @@ fn os_enter_installer_sandbox(home: &Path) -> Result<(), String> {
 #[cfg(target_os = "linux")]
 mod linux_landlock {
     use std::ffi::CString;
-    use std::os::raw::{c_int, c_long, c_uint, c_ulong, c_void};
+    use std::os::raw::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
     use std::path::Path;
 
     const PR_SET_NO_NEW_PRIVS: c_int = 38;
@@ -307,7 +307,7 @@ mod linux_landlock {
             arg5: c_ulong,
         ) -> c_int;
         fn syscall(number: c_long, ...) -> c_long;
-        fn open(pathname: *const i8, flags: c_int) -> c_int;
+        fn open(pathname: *const c_char, flags: c_int, ...) -> c_int;
         fn close(fd: c_int) -> c_int;
     }
 

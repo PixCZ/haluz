@@ -2,9 +2,11 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+use serde::Serialize;
+
 use crate::ir::{
-    ArgExpr, CallSite, FileFacts, LocalBinding, ReceiverExpr, SymbolDef, TypeDef, TypeSource,
-    canonical_primitive_name, normalize_type_name,
+    ArgExpr, CallSite, FileFacts, LocalBinding, ReceiverExpr, SymbolDef, SymbolKind, TypeDef,
+    TypeKind, TypeSource, canonical_primitive_name, normalize_type_name,
 };
 use crate::lang::{all_extensions, parse_files_parallel};
 use crate::search::{
@@ -72,6 +74,176 @@ pub struct ExploreRequest {
     pub include_source: bool,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct TypeResult {
+    pub path: String,
+    pub name: String,
+    pub kind: &'static str,
+    pub supertypes: Vec<String>,
+    pub start_line: usize,
+    pub end_line: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DefResult {
+    pub path: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_type: Option<String>,
+    pub kind: &'static str,
+    pub signature: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(skip)]
+    source_truncated_lines: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CallResult {
+    pub path: String,
+    pub line: usize,
+    pub enclosing: String,
+    pub confidence: &'static str,
+    pub reason: String,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExploreResult {
+    pub query: String,
+    pub symbol: String,
+    pub total_defs: usize,
+    pub total_calls: usize,
+    pub filtered_out: usize,
+    pub types: Vec<TypeResult>,
+    pub defs: Vec<DefResult>,
+    pub calls: Vec<CallResult>,
+    pub callees: Vec<String>,
+    #[serde(skip)]
+    max_results: usize,
+    #[serde(skip)]
+    include_source: bool,
+}
+
+impl ExploreResult {
+    pub fn format_text(&self) -> String {
+        let mut out = String::new();
+        if self.symbol.is_empty() && self.total_defs == 0 && self.total_calls == 0 {
+            let _ = writeln!(
+                out,
+                "# {} — 0 defs, 0 calls (no searchable terms)",
+                self.query
+            );
+            return out;
+        }
+        if self.filtered_out > 0 {
+            let _ = writeln!(
+                out,
+                "# {} — {} def(s), {} call(s) (filtered {} other '{}' call(s))",
+                self.query, self.total_defs, self.total_calls, self.filtered_out, self.symbol
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "# {} — {} def(s), {} call(s)",
+                self.query, self.total_defs, self.total_calls
+            );
+        }
+
+        if !self.types.is_empty() || !self.defs.is_empty() {
+            out.push_str("\n## Defs\n");
+            for td in &self.types {
+                let sups = if td.supertypes.is_empty() {
+                    String::new()
+                } else {
+                    format!(" : {}", td.supertypes.join(", "))
+                };
+                let _ = writeln!(
+                    out,
+                    "- {}:{}-{} `type {}{}`",
+                    td.path, td.start_line, td.end_line, td.name, sups
+                );
+            }
+            for d in &self.defs {
+                let owner_tag = d
+                    .owner_type
+                    .as_deref()
+                    .map(|o| format!("[{o}] "))
+                    .unwrap_or_default();
+                let _ = writeln!(
+                    out,
+                    "- {}:{}-{} {owner_tag}`{}`",
+                    d.path, d.start_line, d.end_line, d.signature
+                );
+            }
+        }
+
+        if !self.calls.is_empty() {
+            out.push_str("\n## Calls\n");
+            for c in &self.calls {
+                let _ = writeln!(
+                    out,
+                    "- {}:{} in `{}` [{}: {}]\n  {}",
+                    c.path, c.line, c.enclosing, c.confidence, c.reason, c.snippet
+                );
+            }
+            if self.total_calls > self.calls.len() {
+                let _ = writeln!(
+                    out,
+                    "- ... ({} more calls truncated by max_results={})",
+                    self.total_calls - self.calls.len(),
+                    self.max_results
+                );
+            }
+        }
+
+        if !self.callees.is_empty() {
+            out.push_str("\n## Callees\n");
+            let shown: Vec<&str> = self.callees.iter().take(20).map(String::as_str).collect();
+            let _ = writeln!(out, "- {}", shown.join(", "));
+        }
+
+        if self.include_source && (!self.defs.is_empty() || !self.types.is_empty()) {
+            let has_any_src = self.defs.iter().any(|d| d.source.is_some())
+                || self.types.iter().any(|t| t.source.is_some());
+            if has_any_src {
+                out.push_str("\n## Source\n");
+                let mut total_lines = 0usize;
+                for d in &self.defs {
+                    let Some(src) = &d.source else { continue };
+                    let _ = writeln!(out, "### {}", d.path);
+                    for (offset, line_txt) in src.lines().enumerate() {
+                        let _ = writeln!(out, "{:>4}: {line_txt}", d.start_line + offset);
+                        total_lines += 1;
+                    }
+                    if d.source_truncated_lines > 0 {
+                        let _ = writeln!(out, "... ({} more lines)", d.source_truncated_lines);
+                    }
+                    if total_lines >= MAX_TOTAL_SOURCE_LINES {
+                        out.push_str("... (source truncated)\n");
+                        break;
+                    }
+                }
+                if self.defs.is_empty() {
+                    for t in &self.types {
+                        let Some(src) = &t.source else { continue };
+                        let _ = writeln!(out, "### {}", t.path);
+                        for (offset, line_txt) in src.lines().enumerate() {
+                            let _ = writeln!(out, "{:>4}: {line_txt}", t.start_line + offset);
+                        }
+                    }
+                }
+            }
+        }
+
+        out
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ParsedQuery {
     Qualified {
@@ -118,6 +290,10 @@ struct MatchedCall {
 }
 
 pub fn explore(req: &ExploreRequest) -> Result<String, String> {
+    explore_structured(req).map(|r| r.format_text())
+}
+
+pub fn explore_structured(req: &ExploreRequest) -> Result<ExploreResult, String> {
     if req.query.trim().is_empty() {
         return Err("query must not be empty".to_string());
     }
@@ -420,7 +596,7 @@ impl QuerySession {
         arg_types: Option<&[String]>,
         max_results: usize,
         include_source: bool,
-    ) -> Result<String, String> {
+    ) -> Result<ExploreResult, String> {
         let (candidates, exact_types, hierarchy_types) = if let Some(owner) = owner_type {
             // Qualified queries resolve completely from single-walk context — zero fallback walks.
             self.extra_walks_remaining = 0;
@@ -601,7 +777,7 @@ impl QuerySession {
 
         let callees = self.collect_outgoing_callees(&defs);
 
-        Ok(self.format_output(
+        Ok(self.build_result(
             raw_query,
             symbol,
             &defs,
@@ -620,7 +796,7 @@ impl QuerySession {
         ident: &str,
         max_results: usize,
         include_source: bool,
-    ) -> Result<String, String> {
+    ) -> Result<ExploreResult, String> {
         let candidates = self.search_ident(ident, MAX_SCAN_FILES)?;
         self.load_files_parallel(&candidates);
 
@@ -653,7 +829,7 @@ impl QuerySession {
         {
             // Type-centric query: return type def + methods + occurrences.
             let callees = self.collect_outgoing_callees(&sym_defs);
-            return Ok(self.format_output(
+            return Ok(self.build_result(
                 raw_query,
                 ident,
                 &sym_defs,
@@ -676,10 +852,18 @@ impl QuerySession {
         tokens: &[String],
         max_results: usize,
         include_source: bool,
-    ) -> Result<String, String> {
+    ) -> Result<ExploreResult, String> {
         if tokens.is_empty() {
-            return Ok(format!(
-                "# {raw_query} — 0 defs, 0 calls (no searchable terms)\n"
+            return Ok(self.build_result(
+                raw_query,
+                "",
+                &[],
+                &[],
+                &[],
+                0,
+                &[],
+                max_results,
+                include_source,
             ));
         }
         let candidates = self.search_any_ident(tokens, MAX_SCAN_FILES)?;
@@ -777,7 +961,7 @@ impl QuerySession {
         }
 
         let callees = self.collect_outgoing_callees(&defs);
-        Ok(self.format_output(
+        Ok(self.build_result(
             raw_query,
             &tokens.join(" "),
             &defs,
@@ -1270,7 +1454,7 @@ impl QuerySession {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn format_output(
+    fn build_result(
         &self,
         raw_query: &str,
         symbol_label: &str,
@@ -1281,144 +1465,121 @@ impl QuerySession {
         callees: &[String],
         max_results: usize,
         include_source: bool,
-    ) -> String {
-        let mut out = String::new();
-        let def_count = defs.len() + type_defs.len();
-        if filtered_out > 0 {
-            let _ = writeln!(
-                out,
-                "# {raw_query} — {def_count} def(s), {} call(s) (filtered {filtered_out} other '{symbol_label}' call(s))",
-                calls.len()
-            );
-        } else {
-            let _ = writeln!(
-                out,
-                "# {raw_query} — {def_count} def(s), {} call(s)",
-                calls.len()
-            );
+    ) -> ExploreResult {
+        let mut total_lines = 0usize;
+
+        let mut type_results = Vec::new();
+        for (idx, (path, td)) in type_defs.iter().take(max_results).enumerate() {
+            let mut source = None;
+            if include_source
+                && defs.is_empty()
+                && idx < 3
+                && total_lines < MAX_TOTAL_SOURCE_LINES
+                && let Some(src) = self.sources.get(path)
+            {
+                let start = td.span.start_line;
+                let end = td.span.end_line.min(start + MAX_SOURCE_LINES_PER_DEF - 1);
+                let lines: Vec<&str> = src
+                    .lines()
+                    .skip(start.saturating_sub(1))
+                    .take(end - start + 1)
+                    .collect();
+                total_lines += lines.len();
+                source = Some(lines.join("\n"));
+            }
+            type_results.push(TypeResult {
+                path: self.rel_path(path),
+                name: td.name.clone(),
+                kind: type_kind_str(td.kind),
+                supertypes: td.supertypes.clone(),
+                start_line: td.span.start_line,
+                end_line: td.span.end_line,
+                source,
+            });
         }
 
-        if !type_defs.is_empty() || !defs.is_empty() {
-            out.push_str("\n## Defs\n");
-            for (path, td) in type_defs.iter().take(max_results) {
-                let sups = if td.supertypes.is_empty() {
-                    String::new()
-                } else {
-                    format!(" : {}", td.supertypes.join(", "))
-                };
-                let _ = writeln!(
-                    out,
-                    "- {}:{}-{} `type {}{}`",
-                    self.rel_path(path),
-                    td.span.start_line,
-                    td.span.end_line,
-                    td.name,
-                    sups
-                );
-            }
-            for d in defs.iter().take(max_results) {
-                let owner_tag = d
-                    .def
-                    .owner_type
-                    .as_deref()
-                    .map(|o| format!("[{o}] "))
-                    .unwrap_or_default();
-                let _ = writeln!(
-                    out,
-                    "- {}:{}-{} {owner_tag}`{}`",
-                    self.rel_path(&d.path),
-                    d.def.span.start_line,
-                    d.def.span.end_line,
-                    d.def.signature
-                );
-            }
-        }
-
-        if !calls.is_empty() {
-            out.push_str("\n## Calls\n");
-            for c in calls.iter().take(max_results) {
-                let _ = writeln!(
-                    out,
-                    "- {}:{} in `{}` [{}: {}]\n  {}",
-                    self.rel_path(&c.path),
-                    c.line,
-                    c.enclosing,
-                    c.confidence.label(),
-                    c.reason,
-                    c.snippet
-                );
-            }
-            if calls.len() > max_results {
-                let _ = writeln!(
-                    out,
-                    "- ... ({} more calls truncated by max_results={max_results})",
-                    calls.len() - max_results
-                );
-            }
-        }
-
-        if !callees.is_empty() {
-            out.push_str("\n## Callees\n");
-            let shown: Vec<&str> = callees.iter().take(20).map(String::as_str).collect();
-            let _ = writeln!(out, "- {}", shown.join(", "));
-        }
-
-        if include_source && (!defs.is_empty() || !type_defs.is_empty()) {
-            out.push_str("\n## Source\n");
-            let mut total_lines = 0usize;
-            for d in defs.iter().take(5) {
-                if total_lines >= MAX_TOTAL_SOURCE_LINES {
-                    out.push_str("... (source truncated)\n");
-                    break;
-                }
-                let Some(src) = self.sources.get(&d.path) else {
-                    continue;
-                };
-                let _ = writeln!(out, "### {}", self.rel_path(&d.path));
+        let mut def_results = Vec::new();
+        for (idx, d) in defs.iter().take(max_results).enumerate() {
+            let mut source = None;
+            let mut truncated = 0usize;
+            if include_source
+                && idx < 5
+                && total_lines < MAX_TOTAL_SOURCE_LINES
+                && let Some(src) = self.sources.get(&d.path)
+            {
                 let start = d.def.span.start_line;
                 let end = d
                     .def
                     .span
                     .end_line
                     .min(start + MAX_SOURCE_LINES_PER_DEF - 1);
-                for (offset, line_txt) in src
+                let lines: Vec<&str> = src
                     .lines()
                     .skip(start.saturating_sub(1))
                     .take(end - start + 1)
-                    .enumerate()
-                {
-                    let _ = writeln!(out, "{:>4}: {line_txt}", start + offset);
-                    total_lines += 1;
-                }
-                if d.def.span.end_line > end {
-                    let _ = writeln!(out, "... ({} more lines)", d.def.span.end_line - end);
-                }
+                    .collect();
+                total_lines += lines.len();
+                truncated = d.def.span.end_line.saturating_sub(end);
+                source = Some(lines.join("\n"));
             }
-            if defs.is_empty() {
-                for (path, td) in type_defs.iter().take(3) {
-                    if total_lines >= MAX_TOTAL_SOURCE_LINES {
-                        break;
-                    }
-                    let Some(src) = self.sources.get(path) else {
-                        continue;
-                    };
-                    let _ = writeln!(out, "### {}", self.rel_path(path));
-                    let start = td.span.start_line;
-                    let end = td.span.end_line.min(start + MAX_SOURCE_LINES_PER_DEF - 1);
-                    for (offset, line_txt) in src
-                        .lines()
-                        .skip(start.saturating_sub(1))
-                        .take(end - start + 1)
-                        .enumerate()
-                    {
-                        let _ = writeln!(out, "{:>4}: {line_txt}", start + offset);
-                        total_lines += 1;
-                    }
-                }
-            }
+            def_results.push(DefResult {
+                path: self.rel_path(&d.path),
+                name: d.def.name.clone(),
+                owner_type: d.def.owner_type.clone(),
+                kind: symbol_kind_str(d.def.kind),
+                signature: d.def.signature.clone(),
+                start_line: d.def.span.start_line,
+                end_line: d.def.span.end_line,
+                source,
+                source_truncated_lines: truncated,
+            });
         }
 
-        out
+        let call_results = calls
+            .iter()
+            .take(max_results)
+            .map(|c| CallResult {
+                path: self.rel_path(&c.path),
+                line: c.line,
+                enclosing: c.enclosing.clone(),
+                confidence: c.confidence.label(),
+                reason: c.reason.clone(),
+                snippet: c.snippet.clone(),
+            })
+            .collect();
+
+        ExploreResult {
+            query: raw_query.to_string(),
+            symbol: symbol_label.to_string(),
+            total_defs: defs.len() + type_defs.len(),
+            total_calls: calls.len(),
+            filtered_out,
+            types: type_results,
+            defs: def_results,
+            calls: call_results,
+            callees: callees.to_vec(),
+            max_results,
+            include_source,
+        }
+    }
+}
+
+fn type_kind_str(kind: TypeKind) -> &'static str {
+    match kind {
+        TypeKind::Class => "class",
+        TypeKind::Interface => "interface",
+        TypeKind::Struct => "struct",
+        TypeKind::Trait => "trait",
+        TypeKind::Enum => "enum",
+        TypeKind::TypeAlias => "type_alias",
+    }
+}
+
+fn symbol_kind_str(kind: SymbolKind) -> &'static str {
+    match kind {
+        SymbolKind::Method => "method",
+        SymbolKind::Function => "function",
+        SymbolKind::Constructor => "constructor",
     }
 }
 

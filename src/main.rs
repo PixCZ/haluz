@@ -7,7 +7,7 @@ use std::process;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use haluz::resolve::{ExploreRequest, explore};
+use haluz::resolve::{ExploreRequest, explore, explore_structured};
 use haluz::sandbox::{enter_readonly_sandbox, run_sandbox_self_check, validate_path_within_root};
 
 #[derive(Deserialize)]
@@ -28,6 +28,13 @@ struct CodeExploreArgs {
     include_source: Option<bool>,
 }
 
+#[derive(Deserialize)]
+struct NdjsonRequest {
+    id: Option<Value>,
+    #[serde(flatten)]
+    explore: CodeExploreArgs,
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
 
@@ -45,6 +52,11 @@ fn main() {
             print!("{out}");
             return;
         }
+        Some("json") => {
+            let locked_root = parse_root_arg(&args);
+            run_ndjson_stdio(locked_root.as_deref());
+            return;
+        }
         _ => {}
     }
 
@@ -57,7 +69,7 @@ fn main() {
         return;
     }
 
-    let locked_root = parse_mcp_root(&args);
+    let locked_root = parse_root_arg(&args);
     run_mcp_stdio(locked_root.as_deref());
 }
 
@@ -71,12 +83,12 @@ fn fail_on_err<T>(res: Result<T, String>) -> T {
     }
 }
 
-fn parse_mcp_root(args: &[String]) -> Option<PathBuf> {
+fn parse_root_arg(args: &[String]) -> Option<PathBuf> {
     let mut i = 0;
     let mut raw: Option<PathBuf> = None;
     while i < args.len() {
         match args[i].as_str() {
-            "mcp" | "--mcp" => {}
+            "mcp" | "--mcp" | "json" => {}
             "--root" => {
                 i += 1;
                 if let Some(p) = args.get(i) {
@@ -92,7 +104,7 @@ fn parse_mcp_root(args: &[String]) -> Option<PathBuf> {
     }
     raw.map(|p| {
         fail_on_err(
-            fs::canonicalize(&p).map_err(|e| format!("invalid MCP root `{}`: {e}", p.display())),
+            fs::canonicalize(&p).map_err(|e| format!("invalid root `{}`: {e}", p.display())),
         )
     })
 }
@@ -102,7 +114,8 @@ fn print_help() {
         "haluz {} — strictly read-only, sandboxed ripgrep + tree-sitter MCP server\n\
          Usage:\n  \
            haluz [mcp [<ROOT>] | --mcp]                       Start sandboxed read-only MCP server\n  \
-           haluz --query <QUERY> [--path <DIR>] [--max-results N] [--no-source]\n  \
+           haluz json [<ROOT>]                                 Start sandboxed NDJSON stdin/stdout API\n  \
+           haluz --query <QUERY> [--path <DIR>] [--max-results N] [--no-source] [--json]\n  \
            haluz sandbox-check                                 Verify kernel read-only / no-net / no-exec sandbox\n\
          To install or configure AI clients, use the separate `haluz-setup` binary.",
         env!("CARGO_PKG_VERSION")
@@ -116,6 +129,7 @@ fn run_cli(args: &[String]) {
     let mut path = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut max_results = 20usize;
     let mut include_source = true;
+    let mut json_mode = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -137,6 +151,13 @@ fn run_cli(args: &[String]) {
                 }
             }
             "--no-source" => include_source = false,
+            "--json" => json_mode = true,
+            "--format" => {
+                i += 1;
+                if args.get(i).is_some_and(|v| v == "json") {
+                    json_mode = true;
+                }
+            }
             _ => {}
         }
         i += 1;
@@ -150,14 +171,109 @@ fn run_cli(args: &[String]) {
     let req = ExploreRequest {
         query,
         path,
-        max_results,
+        max_results: max_results.clamp(1, 200),
         include_source,
     };
-    match explore(&req) {
-        Ok(out) => print!("{out}"),
-        Err(err) => {
-            eprintln!("error: {err}");
-            process::exit(1);
+    if json_mode {
+        match explore_structured(&req) {
+            Ok(res) => match serde_json::to_string_pretty(&res) {
+                Ok(s) => println!("{s}"),
+                Err(e) => {
+                    println!(
+                        "{}",
+                        json!({ "error": format!("JSON serialization failed: {e}") })
+                    );
+                    process::exit(1);
+                }
+            },
+            Err(err) => {
+                println!("{}", json!({ "error": err }));
+                process::exit(1);
+            }
+        }
+    } else {
+        match explore(&req) {
+            Ok(out) => print!("{out}"),
+            Err(err) => {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
+        }
+    }
+}
+
+fn build_explore_request(
+    args: CodeExploreArgs,
+    locked_root: Option<&Path>,
+) -> Result<ExploreRequest, String> {
+    let target = args
+        .path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| match locked_root {
+            Some(r) => r.to_path_buf(),
+            None => env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        });
+    let root = match locked_root {
+        Some(locked) => validate_path_within_root(&target, locked)?,
+        None => target,
+    };
+    Ok(ExploreRequest {
+        query: args.query,
+        path: root,
+        max_results: args.max_results.unwrap_or(20).clamp(1, 200),
+        include_source: args.include_source.unwrap_or(true),
+    })
+}
+
+fn run_ndjson_stdio(locked_root: Option<&Path>) {
+    fail_on_err(enter_readonly_sandbox(locked_root));
+
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let req: NdjsonRequest = match serde_json::from_str(trimmed) {
+            Ok(r) => r,
+            Err(e) => {
+                let err_val = json!({ "error": format!("Invalid JSON: {e}") });
+                if write_json_line(&mut out, &err_val).is_err() {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let id = req.id;
+        let resp = match build_explore_request(req.explore, locked_root)
+            .and_then(|explore_req| explore_structured(&explore_req))
+            .and_then(|res| {
+                serde_json::to_value(res).map_err(|e| format!("JSON serialization failed: {e}"))
+            }) {
+            Ok(mut val) => {
+                if let (Some(req_id), Some(obj)) = (id, val.as_object_mut()) {
+                    obj.insert("id".to_string(), req_id);
+                }
+                val
+            }
+            Err(err) => {
+                let mut err_obj = serde_json::Map::new();
+                if let Some(req_id) = id {
+                    err_obj.insert("id".to_string(), req_id);
+                }
+                err_obj.insert("error".to_string(), Value::String(err));
+                Value::Object(err_obj)
+            }
+        };
+
+        if write_json_line(&mut out, &resp).is_err() {
+            break;
         }
     }
 }
@@ -299,26 +415,9 @@ fn handle_tool_call(id: Value, params: Value, locked_root: Option<&Path>) -> Val
         Err(e) => return tool_err(id, format!("Invalid arguments: {e}")),
     };
 
-    let target = parsed
-        .path
-        .map(PathBuf::from)
-        .unwrap_or_else(|| match locked_root {
-            Some(r) => r.to_path_buf(),
-            None => env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-        });
-    let root = match locked_root {
-        Some(locked) => match validate_path_within_root(&target, locked) {
-            Ok(p) => p,
-            Err(e) => return tool_err(id, e),
-        },
-        None => target,
-    };
-
-    let req = ExploreRequest {
-        query: parsed.query,
-        path: root,
-        max_results: parsed.max_results.unwrap_or(20).clamp(1, 200),
-        include_source: parsed.include_source.unwrap_or(true),
+    let req = match build_explore_request(parsed, locked_root) {
+        Ok(r) => r,
+        Err(e) => return tool_err(id, e),
     };
 
     match explore(&req) {
