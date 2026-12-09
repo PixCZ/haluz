@@ -339,7 +339,8 @@ fn handle_request(id: Value, method: &str, params: Value, locked_root: Option<&P
                     "serverInfo": {
                         "name": "haluz",
                         "version": env!("CARGO_PKG_VERSION")
-                    }
+                    },
+                    "instructions": "haluz is a stateless, zero-index, type-aware code search tool (20 languages). Call `code_explore` before reading files or grepping to locate symbol definitions (with line-numbered source), verified call sites, callees, and type hierarchies in one round-trip. Keep grep for plain-text/string searches."
                 }
             })
         }
@@ -351,30 +352,37 @@ fn handle_request(id: Value, method: &str, params: Value, locked_root: Option<&P
                 "tools": [
                     {
                         "name": "code_explore",
-                        "description": "Type-aware code search via ripgrep + AST (20 languages: Java, TS, JS, C#, Rust, Go, C, C++, Python, PHP, Kotlin, Scala, Pascal, VB.NET, Ruby, Swift, Dart, Lua, Elixir, Zig). Resolves types, interfaces/traits, and overloads (e.g. 'UserService.save', 'UserService.save(User)').",
+                        "description": "Call FIRST to find where a symbol is defined and called without reading whole files. Zero-index (always live). Returns line-numbered definition source (treat shown lines as read), type/overload-filtered call sites with enclosing functions, and callees. Query with symbol names, not prose: `Symbol`, `Type.method`, `Type.method(ArgType)`.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
                                 "query": {
                                     "type": "string",
-                                    "description": "Symbol ('Type.method', 'Type.method(Arg1, Arg2)', 'Symbol') or search terms."
+                                    "description": "Symbol name(s), not sentences: 'Symbol', 'Type.method', 'Type::method', 'Type.method(Arg1, Arg2)', or space-separated terms."
                                 },
                                 "path": {
                                     "type": "string",
-                                    "description": "Project root directory (defaults to current working directory)."
+                                    "description": "Absolute path to the project root directory (always pass the workspace root unless server is locked to a root)."
                                 },
                                 "max_results": {
                                     "type": "integer",
-                                    "description": "Max calls/defs to return (default 20).",
+                                    "description": "Max defs/calls to return (1-200, default 20).",
                                     "default": 20
                                 },
                                 "include_source": {
                                     "type": "boolean",
-                                    "description": "Include line-numbered definition source (default true).",
+                                    "description": "Include line-numbered definition source (default true; set false for call-site-only sweeps).",
                                     "default": true
                                 }
                             },
                             "required": ["query"]
+                        },
+                        "annotations": {
+                            "title": "Explore Codebase",
+                            "readOnlyHint": true,
+                            "destructiveHint": false,
+                            "idempotentHint": true,
+                            "openWorldHint": false
                         }
                     }
                 ]

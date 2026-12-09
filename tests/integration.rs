@@ -522,6 +522,13 @@ public class UserService {
     // Verify initialize
     assert_eq!(responses[0]["id"], 1);
     assert_eq!(responses[0]["result"]["serverInfo"]["name"], "haluz");
+    let instructions = responses[0]["result"]["instructions"]
+        .as_str()
+        .expect("initialize instructions");
+    assert!(
+        instructions.contains("code_explore"),
+        "instructions should reference code_explore: {instructions}"
+    );
 
     // Verify single dense tool
     let tools = responses[1]["result"]["tools"]
@@ -529,6 +536,8 @@ public class UserService {
         .expect("tools array");
     assert_eq!(tools.len(), 1, "expected exactly 1 MCP tool");
     assert_eq!(tools[0]["name"], "code_explore");
+    assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
+    assert_eq!(tools[0]["annotations"]["openWorldHint"], false);
 
     // Verify tools/call output
     assert_eq!(responses[2]["id"], 3);
@@ -1139,23 +1148,47 @@ fn install_setup_uninstall_in_isolated_home() {
     let fake_home = TempFixture::new("fake_home");
     let h = fake_home.path();
 
-    // Populate mock configs for all 9 AI clients.
+    // Populate mock configs for detected AI clients.
     fake_home.write(
         ".claude.json",
         r#"{"mcpServers":{"other":{"type":"stdio","command":"other-bin"}}}"#,
     );
-    fs::create_dir_all(h.join(".claude")).unwrap();
-    let claude_desktop_rel = if cfg!(target_os = "macos") {
-        "Library/Application Support/Claude/claude_desktop_config.json"
-    } else if cfg!(windows) {
-        "AppData/Roaming/Claude/claude_desktop_config.json"
-    } else {
-        ".config/Claude/claude_desktop_config.json"
-    };
+    fake_home.write(
+        ".claude/settings.json",
+        r#"{"permissions":{"allow":["Read"]}}"#,
+    );
+    let (claude_desktop_rel, vscode_rel, insiders_rel, copilot_jb_rel) =
+        if cfg!(target_os = "macos") {
+            (
+                "Library/Application Support/Claude/claude_desktop_config.json",
+                "Library/Application Support/Code/User/mcp.json",
+                "Library/Application Support/Code - Insiders/User/mcp.json",
+                ".config/github-copilot/intellij/mcp.json",
+            )
+        } else if cfg!(windows) {
+            (
+                "AppData/Roaming/Claude/claude_desktop_config.json",
+                "AppData/Roaming/Code/User/mcp.json",
+                "AppData/Roaming/Code - Insiders/User/mcp.json",
+                "AppData/Local/github-copilot/intellij/mcp.json",
+            )
+        } else {
+            (
+                ".config/Claude/claude_desktop_config.json",
+                ".config/Code/User/mcp.json",
+                ".config/Code - Insiders/User/mcp.json",
+                ".config/github-copilot/intellij/mcp.json",
+            )
+        };
     fake_home.write(claude_desktop_rel, r#"{"mcpServers":{}}"#);
+    fake_home.write(vscode_rel, r#"{"servers":{}}"#);
+    fake_home.write(insiders_rel, r#"{"servers":{}}"#);
+    fake_home.write(".copilot/mcp-config.json", r#"{"mcpServers":{}}"#);
+    fake_home.write(copilot_jb_rel, r#"{"servers":{}}"#);
     fake_home.write(".cursor/mcp.json", r#"{"mcpServers":{}}"#);
     fake_home.write(".codeium/windsurf/mcp_config.json", r#"{"mcpServers":{}}"#);
     fake_home.write(".gemini/settings.json", r#"{"mcpServers":{}}"#);
+    fake_home.write(".gemini/config/mcp_config.json", r#"{"mcpServers":{}}"#);
     fake_home.write(
         ".gemini/antigravity/mcp_config.json",
         r#"{"mcpServers":{}}"#,
@@ -1166,6 +1199,9 @@ fn install_setup_uninstall_in_isolated_home() {
         "# user comment\n[mcp_servers.other]\ncommand = \"other\"\nargs = [\"mcp\"]\n",
     );
     fake_home.write(".config/zed/settings.json", r#"{"context_servers":{}}"#);
+    fake_home.write(".junie/mcp/mcp.json", r#"{"mcpServers":{}}"#);
+    fake_home.write(".jetbrains/mcp/mcp.json", r#"{"mcpServers":{}}"#);
+    fake_home.write(".kiro/settings/mcp.json", r#"{"mcpServers":{}}"#);
 
     let setup_bin = env!("CARGO_BIN_EXE_haluz-setup");
     let haluz_bin = env!("CARGO_BIN_EXE_haluz");
@@ -1175,13 +1211,21 @@ fn install_setup_uninstall_in_isolated_home() {
         ".local/bin/haluz"
     };
 
+    let run_setup_cmd = |args: &[&str]| {
+        Command::new(setup_bin)
+            .args(args)
+            .env("HOME", h)
+            .env("USERPROFILE", h)
+            .env("APPDATA", h.join("AppData/Roaming"))
+            .env("LOCALAPPDATA", h.join("AppData/Local"))
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("COPILOT_HOME")
+            .output()
+            .expect("run haluz-setup")
+    };
+
     // 1. Dry-run must NOT create binary or modify configs.
-    let dry = Command::new(setup_bin)
-        .args(["install", "--dry-run"])
-        .env("HOME", h)
-        .env("USERPROFILE", h)
-        .output()
-        .expect("install dry-run");
+    let dry = run_setup_cmd(&["install", "--dry-run"]);
     assert!(
         dry.status.success(),
         "dry-run failed: {}",
@@ -1194,13 +1238,8 @@ fn install_setup_uninstall_in_isolated_home() {
         "dry-run modified .claude.json!"
     );
 
-    // 2. Real install (under kernel path-whitelisted sandbox) -> copies sibling `haluz` + configures all 9 clients.
-    let inst = Command::new(setup_bin)
-        .arg("install")
-        .env("HOME", h)
-        .env("USERPROFILE", h)
-        .output()
-        .expect("install");
+    // 2. Real install (under kernel path-whitelisted sandbox) -> copies sibling `haluz` + configures all clients.
+    let inst = run_setup_cmd(&["install"]);
     assert!(
         inst.status.success(),
         "install failed: stdout={} stderr={}",
@@ -1220,23 +1259,13 @@ fn install_setup_uninstall_in_isolated_home() {
         "installed haluz failed sandbox-check"
     );
 
-    // Idempotent 2nd install must not duplicate Codex TOML sections.
-    let inst2 = Command::new(setup_bin)
-        .arg("install")
-        .env("HOME", h)
-        .env("USERPROFILE", h)
-        .output()
-        .expect("install 2");
+    // Idempotent 2nd install must not duplicate Codex TOML sections or Claude allow rules.
+    let inst2 = run_setup_cmd(&["install"]);
     assert!(inst2.status.success());
 
     // `setup --bin` registers the explicit binary path without copying.
-    let setup_out = Command::new(setup_bin)
-        .args(["setup", "--bin"])
-        .arg(haluz_bin)
-        .env("HOME", h)
-        .env("USERPROFILE", h)
-        .output()
-        .expect("setup --bin");
+    let haluz_bin_str = haluz_bin.to_string();
+    let setup_out = run_setup_cmd(&["setup", "--bin", &haluz_bin_str]);
     assert!(
         setup_out.status.success(),
         "setup --bin failed: {}",
@@ -1254,6 +1283,20 @@ fn install_setup_uninstall_in_isolated_home() {
         )
     );
 
+    let claude_settings: Value =
+        serde_json::from_str(&fs::read_to_string(h.join(".claude/settings.json")).unwrap())
+            .unwrap();
+    let allow = claude_settings["permissions"]["allow"].as_array().unwrap();
+    assert_eq!(
+        allow
+            .iter()
+            .filter(|v| v.as_str() == Some("mcp__haluz__code_explore"))
+            .count(),
+        1,
+        "Claude allow rule missing or duplicated: {claude_settings}"
+    );
+    assert!(allow.iter().any(|v| v.as_str() == Some("Read")));
+
     let codex_toml = fs::read_to_string(h.join(".codex/config.toml")).unwrap();
     assert!(codex_toml.contains("# user comment"), "comment lost");
     assert!(
@@ -1269,28 +1312,47 @@ fn install_setup_uninstall_in_isolated_home() {
     for json_rel in [
         ".claude.json",
         claude_desktop_rel,
+        vscode_rel,
+        insiders_rel,
+        ".copilot/mcp-config.json",
+        copilot_jb_rel,
         ".cursor/mcp.json",
         ".codeium/windsurf/mcp_config.json",
         ".gemini/settings.json",
+        ".gemini/config/mcp_config.json",
         ".gemini/antigravity/mcp_config.json",
         ".config/zed/settings.json",
+        ".junie/mcp/mcp.json",
+        ".jetbrains/mcp/mcp.json",
+        ".kiro/settings/mcp.json",
     ] {
         let raw = fs::read_to_string(h.join(json_rel)).unwrap();
         assert!(raw.contains("haluz"), "{json_rel} missing haluz:\n{raw}");
     }
+
+    let vscode: Value =
+        serde_json::from_str(&fs::read_to_string(h.join(vscode_rel)).unwrap()).unwrap();
+    assert_eq!(vscode["servers"]["haluz"]["type"], "stdio");
+
+    let copilot_cli: Value =
+        serde_json::from_str(&fs::read_to_string(h.join(".copilot/mcp-config.json")).unwrap())
+            .unwrap();
+    assert_eq!(copilot_cli["mcpServers"]["haluz"]["type"], "stdio");
+    assert_eq!(copilot_cli["mcpServers"]["haluz"]["tools"], json!(["*"]));
+
+    let copilot_jb: Value =
+        serde_json::from_str(&fs::read_to_string(h.join(copilot_jb_rel)).unwrap()).unwrap();
+    assert_eq!(copilot_jb["servers"]["haluz"]["type"], "stdio");
+
     let opencode: Value = serde_json::from_str(
         &fs::read_to_string(h.join(".config/opencode/opencode.json")).unwrap(),
     )
     .unwrap();
     assert_eq!(opencode["mcp"]["haluz"]["type"], "local");
+    assert_eq!(opencode["mcp"]["haluz"]["enabled"], true);
 
-    // 3. Uninstall -> removes haluz from all 9 clients and deletes ~/.local/bin/haluz, preserving others.
-    let uninst = Command::new(setup_bin)
-        .arg("uninstall")
-        .env("HOME", h)
-        .env("USERPROFILE", h)
-        .output()
-        .expect("uninstall");
+    // 3. Uninstall -> removes haluz from all clients and deletes ~/.local/bin/haluz, preserving others.
+    let uninst = run_setup_cmd(&["uninstall"]);
     assert!(uninst.status.success());
     assert!(!installed_bin.exists(), "binary was not deleted");
 
@@ -1299,9 +1361,163 @@ fn install_setup_uninstall_in_isolated_home() {
     assert!(claude_after["mcpServers"].get("haluz").is_none());
     assert_eq!(claude_after["mcpServers"]["other"]["command"], "other-bin");
 
+    let claude_settings_after: Value =
+        serde_json::from_str(&fs::read_to_string(h.join(".claude/settings.json")).unwrap())
+            .unwrap();
+    let allow_after = claude_settings_after["permissions"]["allow"]
+        .as_array()
+        .unwrap();
+    assert!(!allow_after.iter().any(|v| v == "mcp__haluz__code_explore"));
+    assert!(allow_after.iter().any(|v| v == "Read"));
+
     let codex_after = fs::read_to_string(h.join(".codex/config.toml")).unwrap();
     assert!(!codex_after.contains("[mcp_servers.haluz]"));
     assert!(codex_after.contains("[mcp_servers.other]"));
+
+    for emptied_rel in [
+        vscode_rel,
+        ".copilot/mcp-config.json",
+        copilot_jb_rel,
+        ".gemini/config/mcp_config.json",
+        ".config/opencode/opencode.json",
+    ] {
+        let raw = fs::read_to_string(h.join(emptied_rel)).unwrap();
+        assert!(
+            !raw.contains("haluz"),
+            "{emptied_rel} still has haluz:\n{raw}"
+        );
+    }
+}
+
+#[test]
+fn installer_copilot_opencode_jsonc_targets_and_resilience() {
+    let fake_home = TempFixture::new("fake_home_jsonc");
+    let h = fake_home.path();
+    let xdg = h.join("custom_xdg");
+    let copilot_custom = h.join("custom_copilot");
+
+    fake_home.write(
+        "custom_xdg/opencode/opencode.jsonc",
+        r#"{
+  // Keep URL inside string intact:
+  "$schema": "https://opencode.ai/config.json",
+  /* block comment */
+  "mcp": {
+    "other": { "type": "local", "command": ["other"], },
+  },
+}"#,
+    );
+    fake_home.write(
+        "custom_xdg/github-copilot/intellij/mcp.json",
+        r#"{
+  // reference: https://docs.github.com/en/copilot
+  "servers": {
+    "spring-docs": { "type": "stdio", "command": "npx", "args": [] },
+  },
+}"#,
+    );
+    fake_home.write(".cursor/mcp.json", "{ broken json");
+
+    let setup_bin = env!("CARGO_BIN_EXE_haluz-setup");
+    let haluz_bin = env!("CARGO_BIN_EXE_haluz");
+
+    // 1. --target copilot writes all platform-supported Copilot variants (even if VS Code dir didn't exist yet)
+    // and respects COPILOT_HOME + XDG_CONFIG_HOME.
+    let copilot_out = Command::new(setup_bin)
+        .args(["setup", "--bin", haluz_bin, "--target", "copilot"])
+        .env("HOME", h)
+        .env("USERPROFILE", h)
+        .env("APPDATA", h.join("AppData/Roaming"))
+        .env("LOCALAPPDATA", h.join("AppData/Local"))
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("COPILOT_HOME", &copilot_custom)
+        .output()
+        .expect("setup --target copilot");
+    assert!(
+        copilot_out.status.success(),
+        "copilot target failed: {}",
+        String::from_utf8_lossy(&copilot_out.stderr)
+    );
+
+    let cli_cfg: Value =
+        serde_json::from_str(&fs::read_to_string(copilot_custom.join("mcp-config.json")).unwrap())
+            .unwrap();
+    assert_eq!(cli_cfg["mcpServers"]["haluz"]["tools"], json!(["*"]));
+
+    let jb_cfg: Value = serde_json::from_str(
+        &fs::read_to_string(xdg.join("github-copilot/intellij/mcp.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(jb_cfg["servers"]["haluz"]["type"], "stdio");
+    assert_eq!(jb_cfg["servers"]["spring-docs"]["command"], "npx");
+
+    // 2. Broken Cursor JSON must NOT block OpenCode JSONC setup!
+    let auto_out = Command::new(setup_bin)
+        .args(["setup", "--bin", haluz_bin])
+        .env("HOME", h)
+        .env("USERPROFILE", h)
+        .env("APPDATA", h.join("AppData/Roaming"))
+        .env("LOCALAPPDATA", h.join("AppData/Local"))
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("COPILOT_HOME", &copilot_custom)
+        .output()
+        .expect("setup with broken cursor");
+    assert!(auto_out.status.success());
+    let stdout = String::from_utf8_lossy(&auto_out.stdout);
+    assert!(
+        stdout.contains("[error] Cursor:"),
+        "expected cursor error:\n{stdout}"
+    );
+
+    let opencode: Value =
+        serde_json::from_str(&fs::read_to_string(xdg.join("opencode/opencode.jsonc")).unwrap())
+            .unwrap();
+    assert_eq!(opencode["$schema"], "https://opencode.ai/config.json");
+    assert_eq!(opencode["mcp"]["haluz"]["type"], "local");
+    assert_eq!(opencode["mcp"]["haluz"]["enabled"], true);
+    assert_eq!(opencode["mcp"]["other"]["command"], json!(["other"]));
+
+    // 3. print-config works inside read-only sandbox for opencode and copilot variants.
+    let print_out = Command::new(setup_bin)
+        .args(["print-config", "copilot", "--bin", haluz_bin])
+        .env("HOME", h)
+        .env("USERPROFILE", h)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("COPILOT_HOME", &copilot_custom)
+        .output()
+        .expect("print-config copilot");
+    assert!(print_out.status.success());
+    let printed = String::from_utf8_lossy(&print_out.stdout);
+    assert!(printed.contains("VS Code (Copilot)"), "{printed}");
+    assert!(printed.contains("GitHub Copilot CLI"), "{printed}");
+    assert!(printed.contains("GitHub Copilot (JetBrains)"), "{printed}");
+
+    let print_oc = Command::new(setup_bin)
+        .args(["print-config", "opencode", "--bin", haluz_bin])
+        .env("HOME", h)
+        .env("USERPROFILE", h)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .output()
+        .expect("print-config opencode");
+    assert!(print_oc.status.success());
+    let printed_oc = String::from_utf8_lossy(&print_oc.stdout);
+    assert!(printed_oc.contains("opencode.jsonc"), "{printed_oc}");
+    assert!(printed_oc.contains("\"enabled\": true"), "{printed_oc}");
+
+    // 4. Uninstall with --target opencode removes haluz from opencode.jsonc cleanly.
+    let uninst = Command::new(setup_bin)
+        .args(["uninstall", "--target", "opencode"])
+        .env("HOME", h)
+        .env("USERPROFILE", h)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .output()
+        .expect("uninstall opencode");
+    assert!(uninst.status.success());
+    let opencode_after: Value =
+        serde_json::from_str(&fs::read_to_string(xdg.join("opencode/opencode.jsonc")).unwrap())
+            .unwrap();
+    assert!(opencode_after["mcp"].get("haluz").is_none());
+    assert!(opencode_after["mcp"].get("other").is_some());
 }
 
 #[test]

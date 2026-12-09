@@ -5,20 +5,65 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
+const CLAUDE_PERMISSION: &str = "mcp__haluz__code_explore";
+
+#[derive(Clone, Copy)]
 enum ClientFormat {
     Json {
         top_key: &'static str,
+        jsonc: bool,
         build_entry: fn(&str) -> Value,
     },
     CodexToml,
 }
 
 struct ClientSpec {
+    id: &'static str,
     name: &'static str,
-    config_rel: &'static str,
-    detect_rel: &'static str,
+    config_path: PathBuf,
+    extra_uninstall_paths: Vec<PathBuf>,
+    detect_paths: Vec<PathBuf>,
+    platform_supported: bool,
     format: ClientFormat,
 }
+
+pub enum TargetFilter {
+    Auto,
+    All,
+    Specific {
+        ids: Vec<&'static str>,
+        strict_ids: Vec<&'static str>,
+    },
+}
+
+const VALID_IDS: &[&str] = &[
+    "claude-code",
+    "claude-desktop",
+    "vscode",
+    "vscode-insiders",
+    "copilot-cli",
+    "copilot-jetbrains",
+    "visual-studio",
+    "opencode",
+    "cursor",
+    "windsurf",
+    "gemini",
+    "antigravity",
+    "antigravity-legacy",
+    "codex",
+    "zed",
+    "junie",
+    "jetbrains-air",
+    "kiro",
+];
+
+const COPILOT_IDS: &[&str] = &[
+    "vscode",
+    "vscode-insiders",
+    "copilot-cli",
+    "copilot-jetbrains",
+    "visual-studio",
+];
 
 fn build_std_stdio_entry(bin: &str) -> Value {
     json!({
@@ -27,11 +72,20 @@ fn build_std_stdio_entry(bin: &str) -> Value {
     })
 }
 
-fn build_claude_code_entry(bin: &str) -> Value {
+fn build_typed_stdio_entry(bin: &str) -> Value {
     json!({
         "type": "stdio",
         "command": bin,
         "args": ["mcp"]
+    })
+}
+
+fn build_copilot_cli_entry(bin: &str) -> Value {
+    json!({
+        "type": "stdio",
+        "command": bin,
+        "args": ["mcp"],
+        "tools": ["*"]
     })
 }
 
@@ -52,108 +106,352 @@ fn build_zed_entry(bin: &str) -> Value {
     })
 }
 
-fn client_specs() -> Vec<ClientSpec> {
-    let claude_desktop_rel = if cfg!(target_os = "macos") {
-        "Library/Application Support/Claude/claude_desktop_config.json"
-    } else if cfg!(windows) {
-        "AppData/Roaming/Claude/claude_desktop_config.json"
+fn non_empty_env_path(key: &str) -> Option<PathBuf> {
+    env::var_os(key)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn app_config_dir(home: &Path) -> PathBuf {
+    if cfg!(windows) {
+        non_empty_env_path("APPDATA").unwrap_or_else(|| home.join("AppData/Roaming"))
+    } else if cfg!(target_os = "macos") {
+        home.join("Library/Application Support")
     } else {
-        ".config/Claude/claude_desktop_config.json"
-    };
-    let claude_desktop_detect = if cfg!(target_os = "macos") {
-        "Library/Application Support/Claude"
+        non_empty_env_path("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"))
+    }
+}
+
+fn xdg_config_dir(home: &Path) -> PathBuf {
+    non_empty_env_path("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"))
+}
+
+fn local_app_data_dir(home: &Path) -> PathBuf {
+    non_empty_env_path("LOCALAPPDATA").unwrap_or_else(|| home.join("AppData/Local"))
+}
+
+fn copilot_home_dir(home: &Path) -> PathBuf {
+    non_empty_env_path("COPILOT_HOME").unwrap_or_else(|| home.join(".copilot"))
+}
+
+fn copilot_jetbrains_dir(home: &Path) -> PathBuf {
+    if let Some(xdg) = non_empty_env_path("XDG_CONFIG_HOME") {
+        xdg.join("github-copilot")
     } else if cfg!(windows) {
-        "AppData/Roaming/Claude"
+        local_app_data_dir(home).join("github-copilot")
     } else {
-        ".config/Claude"
+        home.join(".config/github-copilot")
+    }
+}
+
+fn client_specs(home: &Path) -> Vec<ClientSpec> {
+    let app_dir = app_config_dir(home);
+    let xdg_dir = xdg_config_dir(home);
+    let local_dir = local_app_data_dir(home);
+    let copilot_dir = copilot_home_dir(home);
+    let copilot_jb_dir = copilot_jetbrains_dir(home);
+
+    let opencode_dir = xdg_dir.join("opencode");
+    let opencode_jsonc = opencode_dir.join("opencode.jsonc");
+    let opencode_json = opencode_dir.join("opencode.json");
+    let (opencode_path, opencode_extra) = if opencode_jsonc.exists() {
+        (opencode_jsonc, vec![opencode_json])
+    } else if opencode_json.exists() {
+        (opencode_json, vec![opencode_jsonc])
+    } else {
+        (opencode_jsonc, vec![opencode_json])
     };
+
+    let vscode_user = app_dir.join("Code/User");
+    let vscode_insiders_user = app_dir.join("Code - Insiders/User");
+    let claude_desktop_dir = if cfg!(target_os = "macos") || cfg!(windows) {
+        app_dir.join("Claude")
+    } else {
+        xdg_dir.join("Claude")
+    };
+    let zed_cfg = xdg_dir.join("zed/settings.json");
 
     vec![
         ClientSpec {
+            id: "claude-code",
             name: "Claude Code",
-            config_rel: ".claude.json",
-            detect_rel: ".claude",
+            config_path: home.join(".claude.json"),
+            extra_uninstall_paths: Vec::new(),
+            detect_paths: vec![home.join(".claude")],
+            platform_supported: true,
             format: ClientFormat::Json {
                 top_key: "mcpServers",
-                build_entry: build_claude_code_entry,
+                jsonc: false,
+                build_entry: build_typed_stdio_entry,
             },
         },
         ClientSpec {
+            id: "claude-desktop",
             name: "Claude Desktop",
-            config_rel: claude_desktop_rel,
-            detect_rel: claude_desktop_detect,
+            config_path: claude_desktop_dir.join("claude_desktop_config.json"),
+            extra_uninstall_paths: Vec::new(),
+            detect_paths: vec![claude_desktop_dir],
+            platform_supported: true,
             format: ClientFormat::Json {
                 top_key: "mcpServers",
+                jsonc: false,
                 build_entry: build_std_stdio_entry,
             },
         },
         ClientSpec {
-            name: "Cursor",
-            config_rel: ".cursor/mcp.json",
-            detect_rel: ".cursor",
+            id: "vscode",
+            name: "VS Code (Copilot)",
+            config_path: vscode_user.join("mcp.json"),
+            extra_uninstall_paths: Vec::new(),
+            detect_paths: vec![vscode_user],
+            platform_supported: true,
             format: ClientFormat::Json {
-                top_key: "mcpServers",
-                build_entry: build_std_stdio_entry,
+                top_key: "servers",
+                jsonc: true,
+                build_entry: build_typed_stdio_entry,
             },
         },
         ClientSpec {
-            name: "Windsurf",
-            config_rel: ".codeium/windsurf/mcp_config.json",
-            detect_rel: ".codeium/windsurf",
+            id: "vscode-insiders",
+            name: "VS Code Insiders (Copilot)",
+            config_path: vscode_insiders_user.join("mcp.json"),
+            extra_uninstall_paths: Vec::new(),
+            detect_paths: vec![vscode_insiders_user],
+            platform_supported: true,
             format: ClientFormat::Json {
-                top_key: "mcpServers",
-                build_entry: build_std_stdio_entry,
+                top_key: "servers",
+                jsonc: true,
+                build_entry: build_typed_stdio_entry,
             },
         },
         ClientSpec {
-            name: "Gemini CLI",
-            config_rel: ".gemini/settings.json",
-            detect_rel: ".gemini",
+            id: "copilot-cli",
+            name: "GitHub Copilot CLI",
+            config_path: copilot_dir.join("mcp-config.json"),
+            extra_uninstall_paths: Vec::new(),
+            detect_paths: vec![copilot_dir],
+            platform_supported: true,
             format: ClientFormat::Json {
                 top_key: "mcpServers",
-                build_entry: build_std_stdio_entry,
+                jsonc: false,
+                build_entry: build_copilot_cli_entry,
             },
         },
         ClientSpec {
-            name: "Antigravity",
-            config_rel: ".gemini/antigravity/mcp_config.json",
-            detect_rel: ".gemini/antigravity",
+            id: "copilot-jetbrains",
+            name: "GitHub Copilot (JetBrains)",
+            config_path: copilot_jb_dir.join("intellij/mcp.json"),
+            extra_uninstall_paths: Vec::new(),
+            detect_paths: vec![copilot_jb_dir.join("intellij"), copilot_jb_dir],
+            platform_supported: true,
             format: ClientFormat::Json {
-                top_key: "mcpServers",
-                build_entry: build_std_stdio_entry,
+                top_key: "servers",
+                jsonc: true,
+                build_entry: build_typed_stdio_entry,
             },
         },
         ClientSpec {
+            id: "visual-studio",
+            name: "Visual Studio (Copilot)",
+            config_path: home.join(".mcp.json"),
+            extra_uninstall_paths: Vec::new(),
+            detect_paths: vec![local_dir.join("Microsoft/VisualStudio")],
+            platform_supported: cfg!(windows),
+            format: ClientFormat::Json {
+                top_key: "servers",
+                jsonc: true,
+                build_entry: build_typed_stdio_entry,
+            },
+        },
+        ClientSpec {
+            id: "opencode",
             name: "OpenCode",
-            config_rel: ".config/opencode/opencode.json",
-            detect_rel: ".config/opencode",
+            config_path: opencode_path,
+            extra_uninstall_paths: opencode_extra,
+            detect_paths: vec![opencode_dir],
+            platform_supported: true,
             format: ClientFormat::Json {
                 top_key: "mcp",
+                jsonc: true,
                 build_entry: build_opencode_entry,
             },
         },
         ClientSpec {
+            id: "cursor",
+            name: "Cursor",
+            config_path: home.join(".cursor/mcp.json"),
+            extra_uninstall_paths: Vec::new(),
+            detect_paths: vec![home.join(".cursor")],
+            platform_supported: true,
+            format: ClientFormat::Json {
+                top_key: "mcpServers",
+                jsonc: false,
+                build_entry: build_std_stdio_entry,
+            },
+        },
+        ClientSpec {
+            id: "windsurf",
+            name: "Windsurf",
+            config_path: home.join(".codeium/windsurf/mcp_config.json"),
+            extra_uninstall_paths: Vec::new(),
+            detect_paths: vec![home.join(".codeium/windsurf")],
+            platform_supported: true,
+            format: ClientFormat::Json {
+                top_key: "mcpServers",
+                jsonc: false,
+                build_entry: build_std_stdio_entry,
+            },
+        },
+        ClientSpec {
+            id: "gemini",
+            name: "Gemini CLI",
+            config_path: home.join(".gemini/settings.json"),
+            extra_uninstall_paths: Vec::new(),
+            detect_paths: vec![home.join(".gemini")],
+            platform_supported: true,
+            format: ClientFormat::Json {
+                top_key: "mcpServers",
+                jsonc: false,
+                build_entry: build_std_stdio_entry,
+            },
+        },
+        ClientSpec {
+            id: "antigravity",
+            name: "Antigravity",
+            config_path: home.join(".gemini/config/mcp_config.json"),
+            extra_uninstall_paths: Vec::new(),
+            detect_paths: vec![home.join(".gemini/config")],
+            platform_supported: true,
+            format: ClientFormat::Json {
+                top_key: "mcpServers",
+                jsonc: false,
+                build_entry: build_std_stdio_entry,
+            },
+        },
+        ClientSpec {
+            id: "antigravity-legacy",
+            name: "Antigravity (legacy)",
+            config_path: home.join(".gemini/antigravity/mcp_config.json"),
+            extra_uninstall_paths: Vec::new(),
+            detect_paths: vec![home.join(".gemini/antigravity")],
+            platform_supported: true,
+            format: ClientFormat::Json {
+                top_key: "mcpServers",
+                jsonc: false,
+                build_entry: build_std_stdio_entry,
+            },
+        },
+        ClientSpec {
+            id: "codex",
             name: "Codex CLI",
-            config_rel: ".codex/config.toml",
-            detect_rel: ".codex",
+            config_path: home.join(".codex/config.toml"),
+            extra_uninstall_paths: Vec::new(),
+            detect_paths: vec![home.join(".codex")],
+            platform_supported: true,
             format: ClientFormat::CodexToml,
         },
         ClientSpec {
+            id: "zed",
             name: "Zed",
-            config_rel: ".config/zed/settings.json",
-            detect_rel: ".config/zed/settings.json",
+            config_path: zed_cfg.clone(),
+            extra_uninstall_paths: Vec::new(),
+            detect_paths: vec![zed_cfg],
+            platform_supported: true,
             format: ClientFormat::Json {
                 top_key: "context_servers",
+                jsonc: true,
                 build_entry: build_zed_entry,
+            },
+        },
+        ClientSpec {
+            id: "junie",
+            name: "JetBrains Junie",
+            config_path: home.join(".junie/mcp/mcp.json"),
+            extra_uninstall_paths: Vec::new(),
+            detect_paths: vec![home.join(".junie")],
+            platform_supported: true,
+            format: ClientFormat::Json {
+                top_key: "mcpServers",
+                jsonc: false,
+                build_entry: build_std_stdio_entry,
+            },
+        },
+        ClientSpec {
+            id: "jetbrains-air",
+            name: "JetBrains Air",
+            config_path: home.join(".jetbrains/mcp/mcp.json"),
+            extra_uninstall_paths: Vec::new(),
+            detect_paths: vec![app_dir.join("JetBrains/air"), home.join(".jetbrains")],
+            platform_supported: true,
+            format: ClientFormat::Json {
+                top_key: "mcpServers",
+                jsonc: false,
+                build_entry: build_std_stdio_entry,
+            },
+        },
+        ClientSpec {
+            id: "kiro",
+            name: "Kiro",
+            config_path: home.join(".kiro/settings/mcp.json"),
+            extra_uninstall_paths: Vec::new(),
+            detect_paths: vec![home.join(".kiro")],
+            platform_supported: true,
+            format: ClientFormat::Json {
+                top_key: "mcpServers",
+                jsonc: false,
+                build_entry: build_std_stdio_entry,
             },
         },
     ]
 }
 
+pub fn parse_target_filter(spec: &str) -> Result<TargetFilter, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return Ok(TargetFilter::Auto);
+    }
+    if trimmed.eq_ignore_ascii_case("all") {
+        return Ok(TargetFilter::All);
+    }
+
+    let mut ids = Vec::new();
+    let mut strict_ids = Vec::new();
+    for raw in trimmed.split(',') {
+        let tok = raw.trim().to_ascii_lowercase();
+        if tok.is_empty() {
+            continue;
+        }
+        if tok == "copilot" {
+            for &id in COPILOT_IDS {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            continue;
+        }
+        if let Some(&canonical) = VALID_IDS.iter().find(|&&id| id == tok) {
+            if !ids.contains(&canonical) {
+                ids.push(canonical);
+            }
+            if !strict_ids.contains(&canonical) {
+                strict_ids.push(canonical);
+            }
+        } else {
+            return Err(format!(
+                "unknown target `{tok}` (valid: auto, all, copilot, {})",
+                VALID_IDS.join(", ")
+            ));
+        }
+    }
+    if ids.is_empty() {
+        return Err("empty --target list".to_string());
+    }
+    Ok(TargetFilter::Specific { ids, strict_ids })
+}
+
 pub fn home_dir() -> Result<PathBuf, String> {
-    env::var_os("HOME")
-        .or_else(|| env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
+    non_empty_env_path("HOME")
+        .or_else(|| non_empty_env_path("USERPROFILE"))
         .ok_or_else(|| "HOME / USERPROFILE environment variable is not set".to_string())
 }
 
@@ -189,8 +487,12 @@ fn resolve_source_haluz(bin_override: Option<&Path>) -> Result<PathBuf, String> 
     }
 }
 
-/// Copies the `haluz` binary to `~/.local/bin/haluz` and registers it in all detected AI clients.
-pub fn run_install(bin_override: Option<&Path>, dry_run: bool) -> Result<String, String> {
+/// Copies the `haluz` binary to `~/.local/bin/haluz` and registers it in detected or targeted AI clients.
+pub fn run_install(
+    bin_override: Option<&Path>,
+    target: &TargetFilter,
+    dry_run: bool,
+) -> Result<String, String> {
     let home = home_dir()?;
     let source_bin = resolve_source_haluz(bin_override)?;
     let target_bin = installed_bin_path(&home);
@@ -214,91 +516,215 @@ pub fn run_install(bin_override: Option<&Path>, dry_run: bool) -> Result<String,
     }
 
     let bin_str = target_bin.to_string_lossy().into_owned();
-    register_clients(&home, &bin_str, dry_run, &mut out)?;
+    register_clients(&home, &bin_str, target, dry_run, &mut out);
     Ok(out)
 }
 
-/// Registers the `haluz` binary path directly in all detected AI clients without copying.
-pub fn run_setup(bin_override: Option<&Path>, dry_run: bool) -> Result<String, String> {
+/// Registers the `haluz` binary path directly in detected or targeted AI clients without copying.
+pub fn run_setup(
+    bin_override: Option<&Path>,
+    target: &TargetFilter,
+    dry_run: bool,
+) -> Result<String, String> {
     let home = home_dir()?;
     let source_bin = resolve_source_haluz(bin_override)?;
     let bin_str = source_bin.to_string_lossy().into_owned();
     let mut out = String::new();
     let _ = writeln!(out, "[binary] using {bin_str}");
-    register_clients(&home, &bin_str, dry_run, &mut out)?;
+    register_clients(&home, &bin_str, target, dry_run, &mut out);
     Ok(out)
 }
 
-/// Removes `haluz` from all detected AI clients and deletes `~/.local/bin/haluz` if present.
-pub fn run_uninstall(dry_run: bool) -> Result<String, String> {
+/// Removes `haluz` from detected or targeted AI clients and deletes `~/.local/bin/haluz` if present.
+pub fn run_uninstall(target: &TargetFilter, dry_run: bool) -> Result<String, String> {
     let home = home_dir()?;
     let mut out = String::new();
+    let mut claude_touched = false;
 
-    for spec in client_specs() {
-        let cfg_path = home.join(spec.config_rel);
-        if !cfg_path.exists() {
-            let _ = writeln!(out, "[skipped] {}: config not found", spec.name);
+    for spec in client_specs(&home) {
+        if !matches_target(&spec, target, true) {
             continue;
         }
-        let changed = match &spec.format {
-            ClientFormat::Json { top_key, .. } => remove_json_entry(&cfg_path, top_key, dry_run)?,
-            ClientFormat::CodexToml => remove_codex_toml_section(&cfg_path, dry_run)?,
-        };
-        let tag = if !changed {
-            "not present"
-        } else if dry_run {
-            "dry-run remove"
-        } else {
-            "removed"
-        };
-        let _ = writeln!(out, "[{tag}] {}: {}", spec.name, cfg_path.display());
+        if spec.id == "claude-code" {
+            claude_touched = true;
+        }
+
+        let mut paths = vec![spec.config_path];
+        paths.extend(spec.extra_uninstall_paths);
+        let mut any_exists = false;
+
+        for cfg_path in paths {
+            if !cfg_path.exists() {
+                continue;
+            }
+            any_exists = true;
+            let res = match &spec.format {
+                ClientFormat::Json { top_key, jsonc, .. } => {
+                    remove_json_entry(&cfg_path, top_key, *jsonc, dry_run)
+                }
+                ClientFormat::CodexToml => remove_codex_toml_section(&cfg_path, dry_run),
+            };
+            match res {
+                Ok(changed) => {
+                    let tag = if !changed {
+                        "not present"
+                    } else if dry_run {
+                        "dry-run remove"
+                    } else {
+                        "removed"
+                    };
+                    let _ = writeln!(out, "[{tag}] {}: {}", spec.name, cfg_path.display());
+                }
+                Err(e) => {
+                    let _ = writeln!(out, "[error] {}: {}: {e}", spec.name, cfg_path.display());
+                }
+            }
+        }
+
+        if !any_exists {
+            let _ = writeln!(out, "[skipped] {}: config not found", spec.name);
+        }
     }
 
-    let target_bin = installed_bin_path(&home);
-    if target_bin.exists() {
-        if dry_run {
-            let _ = writeln!(out, "[dry-run] would remove {}", target_bin.display());
-        } else {
-            fs::remove_file(&target_bin)
-                .map_err(|e| format!("failed to remove `{}`: {e}", target_bin.display()))?;
-            let _ = writeln!(out, "[removed] {}", target_bin.display());
+    if claude_touched {
+        let settings_path = home.join(".claude/settings.json");
+        if settings_path.exists() {
+            match update_claude_permissions(&settings_path, false, dry_run) {
+                Ok(true) => {
+                    let tag = if dry_run { "dry-run remove" } else { "removed" };
+                    let _ = writeln!(
+                        out,
+                        "[{tag}] Claude Code permission ({CLAUDE_PERMISSION}): {}",
+                        settings_path.display()
+                    );
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    let _ = writeln!(
+                        out,
+                        "[error] Claude Code permission: {}: {e}",
+                        settings_path.display()
+                    );
+                }
+            }
+        }
+    }
+
+    if matches!(target, TargetFilter::Auto | TargetFilter::All) {
+        let target_bin = installed_bin_path(&home);
+        if target_bin.exists() {
+            if dry_run {
+                let _ = writeln!(out, "[dry-run] would remove {}", target_bin.display());
+            } else {
+                fs::remove_file(&target_bin)
+                    .map_err(|e| format!("failed to remove `{}`: {e}", target_bin.display()))?;
+                let _ = writeln!(out, "[removed] {}", target_bin.display());
+            }
         }
     }
 
     Ok(out)
+}
+
+/// Prints ready-to-paste config snippets for the requested client target (`all`, `copilot`, or ID).
+pub fn run_print_config(target_arg: &str, bin_override: Option<&Path>) -> Result<String, String> {
+    let filter = parse_target_filter(target_arg)?;
+    let home = home_dir()?;
+    let bin_path = match bin_override {
+        Some(p) => resolve_source_haluz(Some(p))?
+            .to_string_lossy()
+            .into_owned(),
+        None => resolve_source_haluz(None)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| bin_filename().to_string()),
+    };
+
+    let mut out = String::new();
+    for spec in client_specs(&home) {
+        if !matches_target(&spec, &filter, false) {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        let _ = writeln!(out, "# {} ({})", spec.name, spec.config_path.display());
+        match &spec.format {
+            ClientFormat::Json {
+                top_key,
+                build_entry,
+                ..
+            } => {
+                let entry = build_entry(&bin_path);
+                let snippet = json!({ *top_key: { "haluz": entry } });
+                let pretty = serde_json::to_string_pretty(&snippet)
+                    .map_err(|e| format!("JSON serialize failed: {e}"))?;
+                let _ = writeln!(out, "{pretty}");
+            }
+            ClientFormat::CodexToml => {
+                let _ = write!(out, "{}", format_codex_toml_section(&bin_path));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn matches_target(spec: &ClientSpec, filter: &TargetFilter, for_uninstall: bool) -> bool {
+    match filter {
+        TargetFilter::Auto | TargetFilter::All => for_uninstall || spec.platform_supported,
+        TargetFilter::Specific { ids, strict_ids } => {
+            if !ids.contains(&spec.id) {
+                return false;
+            }
+            for_uninstall || spec.platform_supported || strict_ids.contains(&spec.id)
+        }
+    }
 }
 
 fn register_clients(
     home: &Path,
     bin_path: &str,
+    target: &TargetFilter,
     dry_run: bool,
     out: &mut String,
-) -> Result<(), String> {
-    for spec in client_specs() {
-        let cfg_path = home.join(spec.config_rel);
-        let detect_path = home.join(spec.detect_rel);
-        if !cfg_path.exists() && !detect_path.exists() {
-            let _ = writeln!(out, "[skipped] {}: not detected", spec.name);
+) {
+    let explicit = !matches!(target, TargetFilter::Auto);
+
+    for spec in client_specs(home) {
+        if !matches_target(&spec, target, false) {
+            if let TargetFilter::Specific { ids, .. } = target
+                && ids.contains(&spec.id)
+                && !spec.platform_supported
+            {
+                let _ = writeln!(out, "[skipped] {}: not supported on this OS", spec.name);
+            }
             continue;
         }
-        match &spec.format {
+
+        if !explicit {
+            let detected =
+                spec.config_path.exists() || spec.detect_paths.iter().any(|p| p.exists());
+            if !detected {
+                let _ = writeln!(out, "[skipped] {}: not detected", spec.name);
+                continue;
+            }
+        }
+
+        let res = match &spec.format {
             ClientFormat::Json {
                 top_key,
+                jsonc,
                 build_entry,
             } => {
                 let entry = build_entry(bin_path);
-                let existed = upsert_json_entry(&cfg_path, top_key, entry, dry_run)?;
-                let tag = if dry_run {
-                    "dry-run"
-                } else if existed {
-                    "updated"
-                } else {
-                    "installed"
-                };
-                let _ = writeln!(out, "[{tag}] {}: {}", spec.name, cfg_path.display());
+                upsert_json_entry(&spec.config_path, top_key, entry, *jsonc, dry_run)
             }
             ClientFormat::CodexToml => {
-                let existed = upsert_codex_toml_section(&cfg_path, bin_path, dry_run)?;
+                upsert_codex_toml_section(&spec.config_path, bin_path, dry_run)
+            }
+        };
+
+        match res {
+            Ok(existed) => {
                 let tag = if dry_run {
                     "dry-run"
                 } else if existed {
@@ -306,11 +732,103 @@ fn register_clients(
                 } else {
                     "installed"
                 };
-                let _ = writeln!(out, "[{tag}] {}: {}", spec.name, cfg_path.display());
+                let _ = writeln!(out, "[{tag}] {}: {}", spec.name, spec.config_path.display());
+
+                if spec.id == "claude-code" {
+                    let settings_path = home.join(".claude/settings.json");
+                    match update_claude_permissions(&settings_path, true, dry_run) {
+                        Ok(changed) => {
+                            let perm_tag = if dry_run {
+                                "dry-run"
+                            } else if changed {
+                                "allowed"
+                            } else {
+                                "already allowed"
+                            };
+                            let _ = writeln!(
+                                out,
+                                "[{perm_tag}] Claude Code permission ({CLAUDE_PERMISSION}): {}",
+                                settings_path.display()
+                            );
+                        }
+                        Err(e) => {
+                            let _ = writeln!(
+                                out,
+                                "[error] Claude Code permission: {}: {e}",
+                                settings_path.display()
+                            );
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = writeln!(
+                    out,
+                    "[error] {}: {}: {e}",
+                    spec.name,
+                    spec.config_path.display()
+                );
             }
         }
     }
-    Ok(())
+}
+
+fn update_claude_permissions(path: &Path, allow: bool, dry_run: bool) -> Result<bool, String> {
+    if !allow && !path.exists() {
+        return Ok(false);
+    }
+    let mut root = read_json_value(path, false)?;
+    let obj = root
+        .as_object_mut()
+        .ok_or_else(|| format!("expected JSON object at root of `{}`", path.display()))?;
+
+    if allow {
+        let perms = obj
+            .entry("permissions".to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        let perms_obj = perms.as_object_mut().ok_or_else(|| {
+            format!(
+                "expected `permissions` to be a JSON object in `{}`",
+                path.display()
+            )
+        })?;
+        let rules = perms_obj
+            .entry("allow".to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        let rules_arr = rules.as_array_mut().ok_or_else(|| {
+            format!(
+                "expected `permissions.allow` to be a JSON array in `{}`",
+                path.display()
+            )
+        })?;
+        if rules_arr
+            .iter()
+            .any(|v| v.as_str() == Some(CLAUDE_PERMISSION))
+        {
+            return Ok(false);
+        }
+        rules_arr.push(Value::String(CLAUDE_PERMISSION.to_string()));
+        if !dry_run {
+            write_json_pretty_atomic(path, &root)?;
+        }
+        Ok(true)
+    } else {
+        let Some(rules_arr) = obj
+            .get_mut("permissions")
+            .and_then(|v| v.as_object_mut())
+            .and_then(|p| p.get_mut("allow"))
+            .and_then(|a| a.as_array_mut())
+        else {
+            return Ok(false);
+        };
+        let before = rules_arr.len();
+        rules_arr.retain(|v| v.as_str() != Some(CLAUDE_PERMISSION));
+        let changed = rules_arr.len() != before;
+        if changed && !dry_run {
+            write_json_pretty_atomic(path, &root)?;
+        }
+        Ok(changed)
+    }
 }
 
 fn copy_binary_atomic(src: &Path, dst: &Path) -> Result<(), String> {
@@ -345,25 +863,123 @@ fn write_file_atomic(path: &Path, content: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn write_json_pretty_atomic(path: &Path, root: &Value) -> Result<(), String> {
+    let mut pretty =
+        serde_json::to_string_pretty(root).map_err(|e| format!("JSON serialize failed: {e}"))?;
+    pretty.push('\n');
+    write_file_atomic(path, &pretty)
+}
+
+fn strip_jsonc(input: &str) -> String {
+    // Pass 1: strip `//` and `/* */` comments outside string literals, preserving newlines.
+    let mut no_comments = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    let mut in_str = false;
+    let mut escaped = false;
+
+    while let Some(ch) = chars.next() {
+        if in_str {
+            no_comments.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+
+        if ch == '"' {
+            in_str = true;
+            no_comments.push(ch);
+        } else if ch == '/' && chars.peek() == Some(&'/') {
+            chars.next();
+            for next in chars.by_ref() {
+                if next == '\n' {
+                    no_comments.push('\n');
+                    break;
+                }
+            }
+        } else if ch == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            while let Some(next) = chars.next() {
+                if next == '\n' {
+                    no_comments.push('\n');
+                } else if next == '*' && chars.peek() == Some(&'/') {
+                    chars.next();
+                    break;
+                }
+            }
+        } else {
+            no_comments.push(ch);
+        }
+    }
+
+    // Pass 2: strip trailing commas before `}` or `]` outside string literals.
+    let mut out = String::with_capacity(no_comments.len());
+    let mut chars = no_comments.chars().peekable();
+    in_str = false;
+    escaped = false;
+
+    while let Some(ch) = chars.next() {
+        if in_str {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+
+        if ch == '"' {
+            in_str = true;
+            out.push(ch);
+        } else if ch == ',' {
+            let mut lookahead = chars.clone();
+            let mut next_sig = None;
+            for la in lookahead.by_ref() {
+                if !la.is_ascii_whitespace() {
+                    next_sig = Some(la);
+                    break;
+                }
+            }
+            if !matches!(next_sig, Some('}' | ']')) {
+                out.push(',');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+
+    out
+}
+
+fn read_json_value(path: &Path, jsonc: bool) -> Result<Value, String> {
+    if !path.exists() {
+        return Ok(Value::Object(Map::new()));
+    }
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+    let stripped = if jsonc { strip_jsonc(&raw) } else { raw };
+    if stripped.trim().is_empty() {
+        return Ok(Value::Object(Map::new()));
+    }
+    serde_json::from_str::<Value>(&stripped)
+        .map_err(|e| format!("invalid JSON in `{}`: {e}", path.display()))
+}
+
 fn upsert_json_entry(
     path: &Path,
     top_key: &str,
     entry: Value,
+    jsonc: bool,
     dry_run: bool,
 ) -> Result<bool, String> {
-    let mut root = if path.exists() {
-        let raw = fs::read_to_string(path)
-            .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
-        if raw.trim().is_empty() {
-            Value::Object(Map::new())
-        } else {
-            serde_json::from_str::<Value>(&raw)
-                .map_err(|e| format!("invalid JSON in `{}`: {e}", path.display()))?
-        }
-    } else {
-        Value::Object(Map::new())
-    };
-
+    let mut root = read_json_value(path, jsonc)?;
     let obj = root
         .as_object_mut()
         .ok_or_else(|| format!("expected JSON object at root of `{}`", path.display()))?;
@@ -380,22 +996,18 @@ fn upsert_json_entry(
     servers_obj.insert("haluz".to_string(), entry);
 
     if !dry_run {
-        let mut pretty = serde_json::to_string_pretty(&root)
-            .map_err(|e| format!("JSON serialize failed: {e}"))?;
-        pretty.push('\n');
-        write_file_atomic(path, &pretty)?;
+        write_json_pretty_atomic(path, &root)?;
     }
     Ok(existed)
 }
 
-fn remove_json_entry(path: &Path, top_key: &str, dry_run: bool) -> Result<bool, String> {
-    let raw = fs::read_to_string(path)
-        .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
-    if raw.trim().is_empty() {
-        return Ok(false);
-    }
-    let mut root: Value = serde_json::from_str(&raw)
-        .map_err(|e| format!("invalid JSON in `{}`: {e}", path.display()))?;
+fn remove_json_entry(
+    path: &Path,
+    top_key: &str,
+    jsonc: bool,
+    dry_run: bool,
+) -> Result<bool, String> {
+    let mut root = read_json_value(path, jsonc)?;
     let Some(obj) = root.as_object_mut() else {
         return Ok(false);
     };
@@ -404,12 +1016,14 @@ fn remove_json_entry(path: &Path, top_key: &str, dry_run: bool) -> Result<bool, 
     };
     let removed = servers.remove("haluz").is_some();
     if removed && !dry_run {
-        let mut pretty = serde_json::to_string_pretty(&root)
-            .map_err(|e| format!("JSON serialize failed: {e}"))?;
-        pretty.push('\n');
-        write_file_atomic(path, &pretty)?;
+        write_json_pretty_atomic(path, &root)?;
     }
     Ok(removed)
+}
+
+fn format_codex_toml_section(bin_path: &str) -> String {
+    let escaped_bin = bin_path.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("[mcp_servers.haluz]\ncommand = \"{escaped_bin}\"\nargs = [\"mcp\"]\n")
 }
 
 fn upsert_codex_toml_section(path: &Path, bin_path: &str, dry_run: bool) -> Result<bool, String> {
@@ -427,11 +1041,7 @@ fn upsert_codex_toml_section(path: &Path, bin_path: &str, dry_run: bool) -> Resu
     if !updated.is_empty() && !updated.ends_with("\n\n") {
         updated.push('\n');
     }
-    let escaped_bin = bin_path.replace('\\', "\\\\").replace('"', "\\\"");
-    let _ = writeln!(
-        updated,
-        "[mcp_servers.haluz]\ncommand = \"{escaped_bin}\"\nargs = [\"mcp\"]"
-    );
+    updated.push_str(&format_codex_toml_section(bin_path));
 
     if !dry_run {
         write_file_atomic(path, &updated)?;

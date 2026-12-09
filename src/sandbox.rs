@@ -119,7 +119,7 @@ pub fn run_sandbox_self_check() -> Result<String, String> {
 mod macos_seatbelt {
     use std::ffi::{CStr, CString};
     use std::os::raw::{c_char, c_int};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::ptr;
 
     unsafe extern "C" {
@@ -203,10 +203,52 @@ mod macos_seatbelt {
         apply_profile(&profile)
     }
 
+    fn resolve_sandbox_path(path: &Path) -> Option<PathBuf> {
+        if let Ok(canon) = std::fs::canonicalize(path) {
+            return Some(canon);
+        }
+        let mut missing = Vec::new();
+        let mut cur = path;
+        while !cur.exists() {
+            let name = cur.file_name()?;
+            missing.push(name.to_os_string());
+            cur = cur.parent()?;
+        }
+        let mut resolved = std::fs::canonicalize(cur).ok()?;
+        for part in missing.into_iter().rev() {
+            resolved.push(part);
+        }
+        Some(resolved)
+    }
+
     pub fn enter_installer(home: &Path) -> Result<(), String> {
         let canon = std::fs::canonicalize(home)
             .map_err(|e| format!("cannot canonicalize HOME `{}`: {e}", home.display()))?;
         let h = escape_scheme_str(&canon.to_string_lossy());
+        let mut extra_writes = String::new();
+        if let Some(copilot) = std::env::var_os("COPILOT_HOME").filter(|v| !v.is_empty())
+            && let Some(resolved) = resolve_sandbox_path(Path::new(&copilot))
+        {
+            let c = escape_scheme_str(&resolved.to_string_lossy());
+            extra_writes.push_str(&format!("  (subpath \"{c}\")\n"));
+        }
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty())
+            && let Some(resolved) = resolve_sandbox_path(Path::new(&xdg))
+        {
+            let x = escape_scheme_str(&resolved.to_string_lossy());
+            extra_writes.push_str(&format!(
+                "  (literal \"{x}\")\n\
+                 (subpath \"{x}/opencode\")\n\
+                 (subpath \"{x}/github-copilot\")\n\
+                 (subpath \"{x}/zed\")\n\
+                 (literal \"{x}/Code\")\n\
+                 (subpath \"{x}/Code/User\")\n\
+                 (literal \"{x}/Code - Insiders\")\n\
+                 (subpath \"{x}/Code - Insiders/User\")\n\
+                 (subpath \"{x}/Claude\")\n"
+            ));
+        }
+
         let profile = format!(
             "(version 1)\n\
              (deny default)\n\
@@ -218,15 +260,29 @@ mod macos_seatbelt {
                (subpath \"{h}/.local/bin\")\n\
                (literal \"{h}/.claude.json\")\n\
                (prefix \"{h}/.claude.json.haluz.tmp.\")\n\
+               (subpath \"{h}/.claude\")\n\
+               (literal \"{h}/.mcp.json\")\n\
+               (prefix \"{h}/.mcp.json.haluz.tmp.\")\n\
+               (literal \"{h}/Library/Application Support\")\n\
                (subpath \"{h}/Library/Application Support/Claude\")\n\
+               (literal \"{h}/Library/Application Support/Code\")\n\
+               (subpath \"{h}/Library/Application Support/Code/User\")\n\
+               (literal \"{h}/Library/Application Support/Code - Insiders\")\n\
+               (subpath \"{h}/Library/Application Support/Code - Insiders/User\")\n\
                (subpath \"{h}/.config/Claude\")\n\
                (subpath \"{h}/.cursor\")\n\
                (subpath \"{h}/.codeium/windsurf\")\n\
                (subpath \"{h}/.gemini\")\n\
+               (subpath \"{h}/.copilot\")\n\
                (literal \"{h}/.config\")\n\
                (subpath \"{h}/.config/opencode\")\n\
+               (subpath \"{h}/.config/github-copilot\")\n\
                (subpath \"{h}/.codex\")\n\
-               (subpath \"{h}/.config/zed\"))\n\
+               (subpath \"{h}/.config/zed\")\n\
+               (subpath \"{h}/.junie\")\n\
+               (subpath \"{h}/.jetbrains\")\n\
+               (subpath \"{h}/.kiro\")\n\
+               {extra_writes})\n\
              (deny network*)\n\
              (deny process-exec*)\n"
         );
@@ -248,7 +304,7 @@ fn os_enter_installer_sandbox(home: &Path) -> Result<(), String> {
 mod linux_landlock {
     use std::ffi::CString;
     use std::os::raw::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     const PR_SET_NO_NEW_PRIVS: c_int = 38;
     const O_PATH: c_int = 0o10000000;

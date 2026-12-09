@@ -32,14 +32,16 @@ Download `haluz-<version>-x64.zip` from [GitHub Releases](https://github.com/Pix
 
 ```sh
 cargo build --release --locked
-./target/release/haluz-setup install          # Copy haluz to ~/.local/bin & register AI clients
-./target/release/haluz-setup setup            # Register current haluz path without copying
-./target/release/haluz-setup uninstall        # Remove haluz from AI clients & ~/.local/bin
+./target/release/haluz-setup install                     # Copy haluz to ~/.local/bin & register AI clients
+./target/release/haluz-setup setup                       # Register current haluz path without copying
+./target/release/haluz-setup setup --target copilot      # Force-configure specific client(s) or group
+./target/release/haluz-setup print-config opencode       # Print ready-to-paste config snippet
+./target/release/haluz-setup uninstall                   # Remove haluz from AI clients & ~/.local/bin
 ```
 
 Add `--dry-run` to `install`, `setup`, or `uninstall` to preview changes without touching disk.
 
-Supported auto-detected AI clients (across all install methods): **Claude Code**, **Claude Desktop**, **Cursor**, **Windsurf**, **Gemini CLI**, **Antigravity**, **OpenCode**, **Codex CLI**, and **Zed**.
+Supported AI clients (auto-detected, or selectable via `--target`): **GitHub Copilot** (**VS Code**, **VS Code Insiders**, **Copilot CLI**, **JetBrains IDEs**, **Visual Studio**), **OpenCode** (`opencode.jsonc` / `opencode.json`), **Claude Code** (with `code_explore` auto-allow), **Claude Desktop**, **Cursor**, **Windsurf**, **Gemini CLI**, **Antigravity**, **Codex CLI**, **Zed**, **JetBrains Junie / Air**, and **Kiro**.
 
 ## Usage
 

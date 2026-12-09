@@ -4,7 +4,7 @@
 class Haluz < Formula
   desc "Stateless, sandboxed ripgrep + Tree-sitter type-aware MCP server"
   homepage "https://github.com/PixCZ/haluz"
-  url "https://github.com/PixCZ/haluz/archive/refs/tags/v0.1.0.tar.gz"
+  url "https://github.com/PixCZ/haluz/archive/refs/tags/v0.1.1.tar.gz"
   sha256 "REPLACE_WITH_RELEASE_TARBALL_SHA256"
   license "GPL-3.0-or-later"
   head "https://github.com/PixCZ/haluz.git", branch: "main"
@@ -18,7 +18,7 @@ class Haluz < Formula
 
   def caveats
     <<~EOS
-      To register haluz in your detected AI clients (Claude, Cursor, Codex, OpenCode, Zed, etc.):
+      To register haluz in your detected AI clients (GitHub Copilot, OpenCode, Claude, Antigravity, Cursor, Codex, etc.):
         haluz-setup setup
 
       To verify the OS kernel read-only / no-network / no-exec sandbox:
