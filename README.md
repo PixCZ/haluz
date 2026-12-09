@@ -6,6 +6,21 @@ Unlike plain text search, `haluz` resolves receiver types, local type inference 
 
 Exposes **1 compact MCP tool (`code_explore`)** to keep subagent prompts and token usage minimal.
 
+## Why haluz?
+
+Graph databases and persistent code indexers sound faster on paper, yet in real-world codebases **parallel on-demand disk scanning with ripgrep + parsing only the narrowed candidate files with Tree-sitter often beats any graph database**:
+
+- **Zero index, zero staleness**: no initial indexing wait, no `.codegraph/` directory, no SQLite lock contention, and no background daemon — results are 100% fresh immediately after every edit or `git checkout`.
+- **Semantic precision without raw-grep noise**: resolves receiver types, local type inference, return types across files, import aliases, interfaces/traits/inheritance, and method overloads instead of drowning agents in hundreds of false-positive text matches.
+- **Token-efficient for AI agents**: one compact `code_explore` tool returns focused definitions and verified call sites in a single round-trip, rather than forcing agents to grep and read whole files.
+
+## About the Name
+
+**haluz** (`/ˈha.luz/`, pronounced *"ha-looz"*) is a playful Czech word with a double meaning:
+
+- **Literally**: *a tree branch* — a nod to **Tree-sitter** ASTs and branches in your code.
+- **In Czech slang**: *a wild stroke of luck* or *something delightfully crazy* — fitting for a stateless disk scanner that turns out to outpace full graph databases.
+
 ## Supported Languages (20)
 
 - **Java** (`.java`)
@@ -105,7 +120,29 @@ Parameters:
 ```sh
 haluz --query "UserService.save(User)" --path /path/to/repo
 haluz --query "QuerySession.explore_symbol" --path . --no-source
+haluz --query "UserService.save(User)" --path /path/to/repo --json
 ```
+
+## JSON API (for Apps & Scripts)
+
+For non-MCP integrations, `haluz` provides a structured JSON output flag and a sandboxed NDJSON stdin/stdout stream (same read-only, no-network, no-exec sandbox as MCP mode):
+
+- **One-shot CLI JSON:**
+  ```sh
+  haluz --query "UserService.save(User)" --path /path/to/repo --json
+  ```
+- **NDJSON worker stream (zero process-spawn overhead across queries, optionally locked to `<ROOT>`):**
+  ```sh
+  haluz json /path/to/repo
+  ```
+  Send one JSON object per line on `stdin` (optional `id` is echoed back):
+  ```json
+  {"id": 1, "query": "UserService.save(User)", "max_results": 20, "include_source": false}
+  ```
+  Response (single-line JSON on `stdout`):
+  ```json
+  {"id": 1, "query": "UserService.save(User)", "symbol": "save", "total_defs": 1, "total_calls": 1, "filtered_out": 2, "types": [], "defs": [...], "calls": [...], "callees": [...]}
+  ```
 
 ## Architecture
 
