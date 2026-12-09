@@ -1,25 +1,16 @@
 # haluz
 
-Stateless, zero-dependency, CodeGraph-style **Model Context Protocol (MCP)** server in Rust powered internally by **ripgrep** (`ignore`, `grep-searcher`, `grep-regex`) and **Tree-sitter** ASTs.
+**Your SSD is faster than a graph database.**
 
-Unlike plain text search, `haluz` resolves receiver types, local type inference (`var`, `:=`, `let`, `const`), return-type inference across files, import aliases, interfaces/traits/inheritance, and method overloading — while staying **completely stateless** between queries (no `.codegraph/` index, no SQLite, no background daemon).
-
-Exposes **1 compact MCP tool (`code_explore`)** to keep subagent prompts and token usage minimal.
+**haluz** (`/ˈha.luz/`, *"ha-looz"*) — Czech for *a tree branch* (Tree-sitter ASTs) and slang for *a wild stroke of luck* — gives AI coding agents CodeGraph-level code intelligence across 20 languages with **zero index, zero SQLite, and zero background daemon**.
 
 ## Why haluz?
 
-Graph databases and persistent code indexers sound faster on paper, yet in real-world codebases **parallel on-demand disk scanning with ripgrep + parsing only the narrowed candidate files with Tree-sitter often beats any graph database**:
+Persistent code indexers and graph databases sound faster on paper, yet in practice **parallel on-demand disk scanning with ripgrep + parsing only the narrowed candidate files with Tree-sitter is often much faster than any graph database**:
 
-- **Zero index, zero staleness**: no initial indexing wait, no `.codegraph/` directory, no SQLite lock contention, and no background daemon — results are 100% fresh immediately after every edit or `git checkout`.
-- **Semantic precision without raw-grep noise**: resolves receiver types, local type inference, return types across files, import aliases, interfaces/traits/inheritance, and method overloads instead of drowning agents in hundreds of false-positive text matches.
-- **Token-efficient for AI agents**: one compact `code_explore` tool returns focused definitions and verified call sites in a single round-trip, rather than forcing agents to grep and read whole files.
-
-## About the Name
-
-**haluz** (`/ˈha.luz/`, pronounced *"ha-looz"*) is a playful Czech word with a double meaning:
-
-- **Literally**: *a tree branch* — a nod to **Tree-sitter** ASTs and branches in your code.
-- **In Czech slang**: *a wild stroke of luck* or *something delightfully crazy* — fitting for a stateless disk scanner that turns out to outpace full graph databases.
+- **Zero index, zero staleness**: no initial indexing wait, no `.codegraph/` clutter, no SQLite lock contention, and no background daemon — always 100% up to date immediately after edits or `git checkout`.
+- **Semantic precision without raw-grep noise**: resolves receiver types, local type inference (`var`, `:=`, `let`, `const`), return types across files, import aliases, interfaces/traits/inheritance, and method overloads instead of drowning agents in false-positive text matches.
+- **One compact MCP tool (`code_explore`)**: returns focused definitions and verified call sites in a single round-trip, keeping subagent prompts and token usage minimal — all running fail-closed inside an OS kernel sandbox.
 
 ## Supported Languages (20)
 
