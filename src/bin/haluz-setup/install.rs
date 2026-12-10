@@ -13,7 +13,7 @@ enum ClientFormat {
     Json {
         top_key: &'static str,
         jsonc: bool,
-        build_entry: fn(&str) -> Value,
+        build_entry: fn(&Launch) -> Value,
     },
     CodexToml,
 }
@@ -66,43 +66,111 @@ const COPILOT_IDS: &[&str] = &[
     "visual-studio",
 ];
 
-fn build_std_stdio_entry(bin: &str) -> Value {
+/// The `npx` package spec clients run; the release workflow moves `stable` to each new release.
+const NPX_SPEC: &str = "github:PixCZ/haluz#stable";
+
+/// How AI clients start haluz: an installed binary, or the self-updating npx launcher.
+struct Launch {
+    command: String,
+    args: Vec<String>,
+}
+
+impl Launch {
+    fn binary(bin: &str) -> Self {
+        Launch {
+            command: bin.to_string(),
+            args: vec!["mcp".to_string()],
+        }
+    }
+
+    fn npx() -> Self {
+        let args = ["-y", NPX_SPEC, "mcp"].map(String::from).to_vec();
+        if cfg!(windows) {
+            // `npx` is a `.cmd` script on Windows, and most clients spawn commands without a shell.
+            let mut cmd_args = vec!["/c".to_string(), "npx".to_string()];
+            cmd_args.extend(args);
+            Launch {
+                command: "cmd".to_string(),
+                args: cmd_args,
+            }
+        } else {
+            Launch {
+                command: "npx".to_string(),
+                args,
+            }
+        }
+    }
+}
+
+/// Clients start the launcher with `npx`, which fetches it from GitHub with `git`. A version check
+/// would need exec, so the launcher itself reports a too-old Node.js.
+pub fn check_npx_prerequisites() -> Result<(), String> {
+    let path = env::var_os("PATH").unwrap_or_default();
+    let exts: &[&str] = if cfg!(windows) {
+        &[".exe", ".cmd", ".bat"]
+    } else {
+        &[""]
+    };
+    let found = |name: &str| {
+        env::split_paths(&path).any(|dir| {
+            exts.iter()
+                .any(|ext| dir.join(format!("{name}{ext}")).is_file())
+        })
+    };
+    let missing: Vec<&str> = [("npx", "Node.js 18+ (npx)"), ("git", "git")]
+        .into_iter()
+        .filter(|(name, _)| !found(name))
+        .map(|(_, what)| what)
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "--npx needs {} on PATH; install it, or use `install` for a local copy that works offline",
+            missing.join(" and ")
+        ))
+    }
+}
+
+fn build_std_stdio_entry(l: &Launch) -> Value {
     json!({
-        "command": bin,
-        "args": ["mcp"]
+        "command": l.command,
+        "args": l.args
     })
 }
 
-fn build_typed_stdio_entry(bin: &str) -> Value {
+fn build_typed_stdio_entry(l: &Launch) -> Value {
     json!({
         "type": "stdio",
-        "command": bin,
-        "args": ["mcp"]
+        "command": l.command,
+        "args": l.args
     })
 }
 
-fn build_copilot_cli_entry(bin: &str) -> Value {
+fn build_copilot_cli_entry(l: &Launch) -> Value {
     json!({
         "type": "stdio",
-        "command": bin,
-        "args": ["mcp"],
+        "command": l.command,
+        "args": l.args,
         "tools": ["*"]
     })
 }
 
-fn build_opencode_entry(bin: &str) -> Value {
+fn build_opencode_entry(l: &Launch) -> Value {
+    let mut command = vec![l.command.clone()];
+    command.extend(l.args.iter().cloned());
     json!({
         "type": "local",
-        "command": [bin, "mcp"],
+        "command": command,
         "enabled": true
     })
 }
 
-fn build_zed_entry(bin: &str) -> Value {
+fn build_zed_entry(l: &Launch) -> Value {
     json!({
         "command": {
-            "path": bin,
-            "args": ["mcp"]
+            "path": l.command,
+            "args": l.args
         }
     })
 }
@@ -516,23 +584,32 @@ pub fn run_install(
         let _ = writeln!(out, "[binary] installed to {}", target_bin.display());
     }
 
-    let bin_str = target_bin.to_string_lossy().into_owned();
-    register_clients(&home, &bin_str, target, dry_run, &mut out);
+    let launch = Launch::binary(&target_bin.to_string_lossy());
+    register_clients(&home, &launch, target, dry_run, &mut out);
     Ok(out)
 }
 
-/// Registers the `haluz` binary path directly in detected or targeted AI clients without copying.
+/// Registers the `haluz` binary path (or, with `npx`, the self-updating launcher) in detected or
+/// targeted AI clients without copying.
 pub fn run_setup(
     bin_override: Option<&Path>,
+    npx: bool,
     target: &TargetFilter,
     dry_run: bool,
 ) -> Result<String, String> {
     let home = home_dir()?;
-    let source_bin = resolve_source_haluz(bin_override)?;
-    let bin_str = source_bin.to_string_lossy().into_owned();
     let mut out = String::new();
-    let _ = writeln!(out, "[binary] using {bin_str}");
-    register_clients(&home, &bin_str, target, dry_run, &mut out);
+    let launch = if npx {
+        let _ = writeln!(out, "[launcher] npx -y {NPX_SPEC} (updates itself)");
+        Launch::npx()
+    } else {
+        let bin_str = resolve_source_haluz(bin_override)?
+            .to_string_lossy()
+            .into_owned();
+        let _ = writeln!(out, "[binary] using {bin_str}");
+        Launch::binary(&bin_str)
+    };
+    register_clients(&home, &launch, target, dry_run, &mut out);
     Ok(out)
 }
 
@@ -639,16 +716,21 @@ pub fn run_uninstall(target: &TargetFilter, dry_run: bool) -> Result<String, Str
 }
 
 /// Prints ready-to-paste config snippets for the requested client target (`all`, `copilot`, or ID).
-pub fn run_print_config(target_arg: &str, bin_override: Option<&Path>) -> Result<String, String> {
+pub fn run_print_config(
+    target_arg: &str,
+    bin_override: Option<&Path>,
+    npx: bool,
+) -> Result<String, String> {
     let filter = parse_target_filter(target_arg)?;
     let home = home_dir()?;
-    let bin_path = match bin_override {
-        Some(p) => resolve_source_haluz(Some(p))?
-            .to_string_lossy()
-            .into_owned(),
-        None => resolve_source_haluz(None)
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| bin_filename().to_string()),
+    let launch = match bin_override {
+        None if npx => Launch::npx(),
+        Some(p) => Launch::binary(&resolve_source_haluz(Some(p))?.to_string_lossy()),
+        None => Launch::binary(
+            &resolve_source_haluz(None)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| bin_filename().to_string()),
+        ),
     };
 
     let mut out = String::new();
@@ -666,14 +748,14 @@ pub fn run_print_config(target_arg: &str, bin_override: Option<&Path>) -> Result
                 build_entry,
                 ..
             } => {
-                let entry = build_entry(&bin_path);
+                let entry = build_entry(&launch);
                 let snippet = json!({ *top_key: { "haluz": entry } });
                 let pretty = serde_json::to_string_pretty(&snippet)
                     .map_err(|e| format!("JSON serialize failed: {e}"))?;
                 let _ = writeln!(out, "{pretty}");
             }
             ClientFormat::CodexToml => {
-                let _ = write!(out, "{}", format_codex_toml_section(&bin_path));
+                let _ = write!(out, "{}", format_codex_toml_section(&launch));
             }
         }
     }
@@ -694,7 +776,7 @@ fn matches_target(spec: &ClientSpec, filter: &TargetFilter, for_uninstall: bool)
 
 fn register_clients(
     home: &Path,
-    bin_path: &str,
+    launch: &Launch,
     target: &TargetFilter,
     dry_run: bool,
     out: &mut String,
@@ -727,11 +809,11 @@ fn register_clients(
                 jsonc,
                 build_entry,
             } => {
-                let entry = build_entry(bin_path);
+                let entry = build_entry(launch);
                 upsert_json_entry(&spec.config_path, top_key, entry, *jsonc, dry_run)
             }
             ClientFormat::CodexToml => {
-                upsert_codex_toml_section(&spec.config_path, bin_path, dry_run)
+                upsert_codex_toml_section(&spec.config_path, launch, dry_run)
             }
         };
 
@@ -1076,12 +1158,17 @@ fn remove_json_entry(
     Ok(removed)
 }
 
-fn format_codex_toml_section(bin_path: &str) -> String {
-    let escaped_bin = bin_path.replace('\\', "\\\\").replace('"', "\\\"");
-    format!("[mcp_servers.haluz]\ncommand = \"{escaped_bin}\"\nargs = [\"mcp\"]\n")
+fn format_codex_toml_section(launch: &Launch) -> String {
+    let quote = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+    let args: Vec<String> = launch.args.iter().map(|a| quote(a)).collect();
+    format!(
+        "[mcp_servers.haluz]\ncommand = {}\nargs = [{}]\n",
+        quote(&launch.command),
+        args.join(", ")
+    )
 }
 
-fn upsert_codex_toml_section(path: &Path, bin_path: &str, dry_run: bool) -> Result<bool, String> {
+fn upsert_codex_toml_section(path: &Path, launch: &Launch, dry_run: bool) -> Result<bool, String> {
     let existing = if path.exists() {
         fs::read_to_string(path).map_err(|e| format!("failed to read `{}`: {e}", path.display()))?
     } else {
@@ -1096,7 +1183,7 @@ fn upsert_codex_toml_section(path: &Path, bin_path: &str, dry_run: bool) -> Resu
     if !updated.is_empty() && !updated.ends_with("\n\n") {
         updated.push('\n');
     }
-    updated.push_str(&format_codex_toml_section(bin_path));
+    updated.push_str(&format_codex_toml_section(launch));
 
     if !dry_run {
         write_file_atomic(path, &updated)?;

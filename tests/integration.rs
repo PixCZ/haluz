@@ -1235,6 +1235,82 @@ fn reinstall_replaces_binary_while_it_runs() {
 }
 
 #[test]
+fn setup_npx_registers_launcher_and_checks_prerequisites() {
+    let fake_home = TempFixture::new("npx_home");
+    let h = fake_home.path();
+    fake_home.write(".config/opencode/opencode.json", r#"{"mcp":{}}"#);
+    fake_home.write(".codex/config.toml", "");
+    let (npx, git) = if cfg!(windows) {
+        ("tools/npx.cmd", "tools/git.exe")
+    } else {
+        ("tools/npx", "tools/git")
+    };
+    fake_home.write(npx, "");
+    let run = |args: &[&str], path: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_haluz-setup"))
+            .args(args)
+            .env("HOME", h)
+            .env("USERPROFILE", h)
+            .env("APPDATA", h.join("AppData/Roaming"))
+            .env("LOCALAPPDATA", h.join("AppData/Local"))
+            .env_remove("XDG_CONFIG_HOME")
+            .env("PATH", path)
+            .output()
+            .expect("run haluz-setup")
+    };
+    let targets = ["setup", "--npx", "--target", "claude-code,opencode,codex"];
+
+    // git is missing: refuse instead of writing configs clients cannot start.
+    let out = run(&targets, &h.join("tools"));
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("git") && !err.contains("npx)"), "{err}");
+    assert!(!h.join(".claude.json").exists());
+
+    fake_home.write(git, "");
+    let out = run(&targets, &h.join("tools"));
+    assert!(
+        out.status.success(),
+        "setup --npx failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (command, args) = if cfg!(windows) {
+        (
+            "cmd",
+            json!(["/c", "npx", "-y", "github:PixCZ/haluz#stable", "mcp"]),
+        )
+    } else {
+        ("npx", json!(["-y", "github:PixCZ/haluz#stable", "mcp"]))
+    };
+    let claude: Value =
+        serde_json::from_str(&fs::read_to_string(h.join(".claude.json")).unwrap()).unwrap();
+    assert_eq!(claude["mcpServers"]["haluz"]["command"], command);
+    assert_eq!(claude["mcpServers"]["haluz"]["args"], args);
+    let opencode: Value = serde_json::from_str(
+        &fs::read_to_string(h.join(".config/opencode/opencode.json")).unwrap(),
+    )
+    .unwrap();
+    let mut oc_command = vec![json!(command)];
+    oc_command.extend(args.as_array().unwrap().iter().cloned());
+    assert_eq!(opencode["mcp"]["haluz"]["command"], json!(oc_command));
+    let codex = fs::read_to_string(h.join(".codex/config.toml")).unwrap();
+    assert!(
+        codex.contains(&format!("command = \"{command}\"\n"))
+            && codex.contains("\"github:PixCZ/haluz#stable\", \"mcp\"]"),
+        "{codex}"
+    );
+
+    let printed = run(&["print-config", "cursor", "--npx"], &h.join("tools"));
+    assert!(printed.status.success());
+    assert!(String::from_utf8_lossy(&printed.stdout).contains("github:PixCZ/haluz#stable"));
+
+    let install = run(&["install", "--npx"], &h.join("tools"));
+    assert_eq!(install.status.code(), Some(2));
+    let both = run(&["setup", "--npx", "--bin", "x"], &h.join("tools"));
+    assert_eq!(both.status.code(), Some(2));
+}
+
+#[test]
 fn install_setup_uninstall_in_isolated_home() {
     let fake_home = TempFixture::new("fake_home");
     let h = fake_home.path();

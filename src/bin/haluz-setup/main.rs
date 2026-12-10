@@ -25,6 +25,15 @@ fn main() {
 
     let cmd = args[0].as_str();
     let dry_run = args.iter().any(|a| a == "--dry-run");
+    let npx = args.iter().any(|a| a == "--npx");
+    if npx && cmd != "setup" && cmd != "print-config" {
+        eprintln!("error: --npx works only with `setup` and `print-config`");
+        process::exit(2);
+    }
+    if npx && args.iter().any(|a| a == "--bin" || a.starts_with("--bin=")) {
+        eprintln!("error: --npx and --bin exclude each other");
+        process::exit(2);
+    }
     let mut bin_override: Option<PathBuf> = None;
     let mut target_spec: Option<String> = None;
     let mut positional: Vec<String> = Vec::new();
@@ -32,7 +41,7 @@ fn main() {
     let mut i = 1;
     while i < args.len() {
         let arg = args[i].as_str();
-        if arg == "--dry-run" {
+        if arg == "--dry-run" || arg == "--npx" {
             i += 1;
             continue;
         }
@@ -75,7 +84,7 @@ fn main() {
             .as_deref()
             .or_else(|| positional.first().map(String::as_str))
             .unwrap_or("all");
-        match install::run_print_config(target, bin_override.as_deref()) {
+        match install::run_print_config(target, bin_override.as_deref(), npx) {
             Ok(out) => print!("{out}"),
             Err(e) => {
                 eprintln!("error: {e}");
@@ -100,6 +109,11 @@ fn main() {
             process::exit(1);
         }
     };
+    // Checked before the sandbox, which need not allow reading every PATH directory.
+    if npx && let Err(e) = install::check_npx_prerequisites() {
+        eprintln!("error: {e}");
+        process::exit(1);
+    }
     if let Err(e) = enter_installer_sandbox(&home) {
         eprintln!("error: {e}");
         process::exit(1);
@@ -107,7 +121,7 @@ fn main() {
 
     let res = match cmd {
         "install" => install::run_install(bin_override.as_deref(), &filter, dry_run),
-        "setup" => install::run_setup(bin_override.as_deref(), &filter, dry_run),
+        "setup" => install::run_setup(bin_override.as_deref(), npx, &filter, dry_run),
         "uninstall" => install::run_uninstall(&filter, dry_run),
         other => {
             eprintln!("error: unknown command `{other}`");
@@ -162,8 +176,9 @@ fn print_help() {
          Usage:\n  \
            haluz-setup install [--bin <PATH>] [--target <LIST>] [--dry-run]   Copy haluz to ~/.local/bin & register AI clients\n  \
            haluz-setup setup   [--bin <PATH>] [--target <LIST>] [--dry-run]   Register haluz path in AI clients without copying\n  \
+           haluz-setup setup --npx [--target <LIST>] [--dry-run]              Register the self-updating npx launcher instead\n  \
            haluz-setup uninstall [--target <LIST>] [--dry-run]                Remove haluz from AI clients & ~/.local/bin\n  \
-           haluz-setup print-config [<TARGET>] [--bin <PATH>]                 Print config snippet for a client\n\n\
+           haluz-setup print-config [<TARGET>] [--bin <PATH> | --npx]         Print config snippet for a client\n\n\
          Targets (--target): auto (default), all, copilot (all GitHub Copilot variants), or comma-separated:\n  \
            claude-code, claude-desktop, vscode, vscode-insiders, copilot-cli, copilot-jetbrains,\n  \
            visual-studio, opencode, cursor, windsurf, gemini, antigravity, antigravity-legacy,\n  \

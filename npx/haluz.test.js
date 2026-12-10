@@ -31,11 +31,11 @@ async function withServer(files, fn) {
   }
 }
 
-function run(base, cache) {
+function run(base, cache, args = ['mcp']) {
   const env = { ...process.env, HALUZ_DOWNLOAD_BASE: base, XDG_CACHE_HOME: cache };
   delete env.LOCALAPPDATA;
   return new Promise((resolve) =>
-    execFile(process.execPath, [launcher, 'mcp'], { env }, (err, stdout, stderr) =>
+    execFile(process.execPath, [launcher, ...args], { env }, (err, stdout, stderr) =>
       resolve({ code: err ? err.code : 0, stdout, stderr }),
     ),
   );
@@ -79,5 +79,25 @@ test('falls back to a cached older version while assets are missing', { skip: pr
   assert.equal(res.code, 0, res.stderr);
   assert.equal(res.stdout.trim(), 'old haluz mcp');
   assert.match(res.stderr, /using cached/);
+  fs.rmSync(cache, { recursive: true, force: true });
+});
+
+test('setup runs haluz-setup with --npx', { skip: process.platform === 'win32' }, async () => {
+  const cache = tmpCache();
+  // The previous haluz stays as the offline fallback until a new haluz replaces it.
+  const old = path.join(cache, 'haluz', '0.0.1', 'haluz');
+  fs.mkdirSync(path.dirname(old), { recursive: true });
+  fs.writeFileSync(old, '');
+  const setupAsset = `haluz-setup-${version}-${process.platform}-${process.arch}.gz`;
+  const setupGz = gzipSync('#!/bin/sh\necho "fake haluz-setup $*"\n');
+  const files = {
+    [setupAsset]: setupGz,
+    [`${setupAsset}.sha256`]: `${createHash('sha256').update(setupGz).digest('hex')}  ${setupAsset}\n`,
+  };
+  const res = await withServer(files, (base) => run(base, cache, ['setup', '--target', 'cursor']));
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(res.stdout.trim(), 'fake haluz-setup setup --npx --target cursor');
+  assert.equal(fs.existsSync(path.join(cache, 'haluz', version, 'haluz')), false);
+  assert.equal(fs.existsSync(old), true);
   fs.rmSync(cache, { recursive: true, force: true });
 });

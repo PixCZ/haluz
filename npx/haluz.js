@@ -2,7 +2,9 @@
 // Distribution only: this launcher exists so MCP clients can run haluz with
 // `npx -y github:PixCZ/haluz#stable mcp` straight from GitHub. It is never published to the npm
 // registry. It downloads this version's release binary once, verifies its SHA-256, caches it, and
-// runs it with the same arguments and stdio. The network access lives here only: the haluz binary
+// runs it with the same arguments and stdio. `setup`, `uninstall` and `print-config` run
+// `haluz-setup` instead (`setup`/`print-config` with `--npx`), so
+// `npx -y github:PixCZ/haluz#stable setup` registers this launcher in every detected AI client. The network access lives here only: the haluz binary
 // itself has no network code and runs inside its OS sandbox.
 'use strict';
 
@@ -15,10 +17,14 @@ const { gunzipSync } = require('node:zlib');
 
 const { version } = require('../package.json');
 
-// Must match the `haluz-<version>-<platform>-<arch>.gz` assets built by .github/workflows/release.yml.
+const argv = process.argv.slice(2);
+const tool = ['setup', 'uninstall', 'print-config'].includes(argv[0]) ? 'haluz-setup' : 'haluz';
+const toolArgs = ['setup', 'print-config'].includes(argv[0]) ? [argv[0], '--npx', ...argv.slice(1)] : argv;
+
+// Must match the `<tool>-<version>-<platform>-<arch>.gz` assets built by .github/workflows/release.yml.
 const SUPPORTED = ['darwin-arm64', 'win32-x64', 'linux-x64', 'linux-arm64'];
 const target = `${process.platform}-${process.arch}`;
-const asset = `haluz-${version}-${target}.gz`;
+const asset = `${tool}-${version}-${target}.gz`;
 // Override for local testing or an internal mirror.
 const base =
   process.env.HALUZ_DOWNLOAD_BASE || `https://github.com/PixCZ/haluz/releases/download/v${version}`;
@@ -26,7 +32,7 @@ const cacheRoot = path.join(
   process.env.LOCALAPPDATA || process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache'),
   'haluz',
 );
-const bin = path.join(cacheRoot, version, process.platform === 'win32' ? 'haluz.exe' : 'haluz');
+const bin = path.join(cacheRoot, version, process.platform === 'win32' ? `${tool}.exe` : tool);
 
 function fail(msg) {
   process.stderr.write(`haluz launcher: ${msg}\n`);
@@ -44,7 +50,7 @@ async function install() {
     throw new Error(`no prebuilt binary for ${target} (available: ${SUPPORTED.join(', ')})`);
   }
   if (typeof fetch !== 'function') throw new Error('needs Node.js 18 or newer');
-  process.stderr.write(`haluz launcher: downloading haluz ${version} for ${target}\n`);
+  process.stderr.write(`haluz launcher: downloading ${tool} ${version} for ${target}\n`);
   const [gz, sums] = await Promise.all([
     download(`${base}/${asset}`),
     download(`${base}/${asset}.sha256`),
@@ -63,7 +69,9 @@ async function install() {
     fs.rmSync(tmp, { force: true });
     if (!fs.existsSync(bin)) throw e;
   }
-  // Best effort: a version still running (Windows locks it) is removed on a later update.
+  // Best effort: a version still running (Windows locks it) is removed on a later update. Only a
+  // new `haluz` replaces old versions: they keep the fallback binary until then.
+  if (tool !== 'haluz') return;
   for (const old of fs.readdirSync(cacheRoot)) {
     if (old === version) continue;
     try {
@@ -95,7 +103,7 @@ async function main() {
       process.stderr.write(`haluz launcher: ${e.message}; using cached ${exe}\n`);
     }
   }
-  const child = spawn(exe, process.argv.slice(2), { stdio: 'inherit', windowsHide: true });
+  const child = spawn(exe, toolArgs, { stdio: 'inherit', windowsHide: true });
   child.on('error', (e) => fail(e.message));
   for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => child.kill(sig));
   child.on('exit', (code) => process.exit(code ?? 1));

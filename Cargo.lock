@@ -172,7 +172,7 @@ dependencies = [
 
 [[package]]
 name = "haluz"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "cortexkit-tree-sitter-scss",
  "grep-regex",

@@ -16,8 +16,16 @@ Persistent code indexers and graph databases sound faster on paper, yet in pract
 
 Pick one:
 
-- **`npx` line** (any platform, updates itself): paste one config entry into your AI client. Needs Node.js 18+ and `git`.
+- **`npx`** (any platform, updates itself): one command registers haluz in all your AI clients, or paste one config entry. Needs Node.js 18+ and `git`.
 - **Binary + `haluz-setup`** ([Homebrew](#macos-homebrew), [Windows zip](#windows-portable-zip), [Linux tarball](#linux-static-binaries-x64--arm64), [source](#from-source)): works offline; `haluz-setup` finds your AI clients and registers haluz in all of them.
+
+### Quick setup (`npx`)
+
+```sh
+npx -y github:PixCZ/haluz#stable setup
+```
+
+This finds your AI clients and adds the `npx` entry below to each of them (the [supported clients](#from-source) of `haluz-setup`, including Claude Code, VS Code, JetBrains, Cursor, and Antigravity). Restart the clients afterwards. Add `--target cursor,zed` to pick clients, `--dry-run` to preview; `npx -y github:PixCZ/haluz#stable print-config <client>` prints the snippet, and `npx -y github:PixCZ/haluz#stable uninstall` removes haluz again.
 
 ### Standard config (`npx`)
 
@@ -59,7 +67,7 @@ Add the standard config to `claude_desktop_config.json` (Settings → Developer 
 - macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`
 - Windows: `%APPDATA%\Claude\claude_desktop_config.json`
 
-Restart Claude Desktop.
+Restart Claude Desktop. On macOS, apps started from the Dock do not see your shell's `PATH`, so an `npx` from Homebrew or nvm may not be found (`spawn npx ENOENT`). Then use the [Homebrew binary](#macos-homebrew) with `haluz-setup setup` instead.
 
 </details>
 
@@ -230,11 +238,11 @@ Add the standard config to `~/.kiro/settings/mcp.json`.
 <details>
 <summary>Other clients</summary>
 
-Any MCP client that can start a local (stdio) server works: command `npx`, arguments `-y github:PixCZ/haluz#stable mcp`. `haluz-setup print-config <client>` prints a ready-to-paste snippet for the clients above.
+Any MCP client that can start a local (stdio) server works: command `npx`, arguments `-y github:PixCZ/haluz#stable mcp`. `npx -y github:PixCZ/haluz#stable print-config <client>` prints a ready-to-paste snippet for the clients above.
 
 </details>
 
-To uninstall, remove the entry from your client config and delete the cache directory (`~/.cache/haluz`, `%LOCALAPPDATA%\haluz` on Windows).
+To uninstall, run `npx -y github:PixCZ/haluz#stable uninstall` (or remove the entry by hand) and delete the cache directory (`~/.cache/haluz`, `%LOCALAPPDATA%\haluz` on Windows).
 
 ### macOS (Homebrew)
 
@@ -263,6 +271,7 @@ cargo build --release --locked
 ./target/release/haluz-setup install                     # Copy haluz to ~/.local/bin & register AI clients
 ./target/release/haluz-setup setup                       # Register current haluz path without copying
 ./target/release/haluz-setup setup --target copilot      # Force-configure specific client(s) or group
+./target/release/haluz-setup setup --npx                 # Register the self-updating npx launcher instead
 ./target/release/haluz-setup print-config opencode       # Print ready-to-paste config snippet
 ./target/release/haluz-setup uninstall                   # Remove haluz from AI clients & ~/.local/bin
 ```

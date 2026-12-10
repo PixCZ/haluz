@@ -14,8 +14,9 @@
 # - `publish`: creates the GitHub Release with notes from `packaging/release-notes/<tag>.md` and all
 #   assets in one step, moves the `stable` tag (what `npx github:PixCZ/haluz#stable` runs) to this
 #   release, and pushes the formula to `PixCZ/homebrew-tap` (`TAP_TOKEN`).
-# Every platform also ships `haluz-<version>-<platform>-<arch>.gz` + `.sha256`: the single binary
-# that the distribution-only npx launcher (`npx/haluz.js`) downloads. Names must match it.
+# Every platform also ships `haluz-<version>-<platform>-<arch>.gz` and
+# `haluz-setup-<version>-<platform>-<arch>.gz` + `.sha256`: the single binaries that the
+# distribution-only npx launcher (`npx/haluz.js`) downloads. Names must match it.
 # Jobs holding secrets never run `cargo`, so dependency build scripts never see them.
 # Actions are pinned to commit SHAs.
 name: Release
@@ -210,7 +211,9 @@ jobs:
           ver=${TAG#v}
           dir=target/${{ matrix.target }}/release
           mkdir -p staged
-          gzip -9 -c "$dir/haluz" > "staged/haluz-$ver-linux-${{ matrix.arch }}.gz"
+          for b in haluz haluz-setup; do
+            gzip -9 -c "$dir/$b" > "staged/$b-$ver-linux-${{ matrix.arch }}.gz"
+          done
           tar -czf "staged/haluz-$ver-linux-${{ matrix.arch }}.tar.gz" -C "$dir" haluz haluz-setup
           cd staged
           for f in *; do sha256sum "$f" > "$f.sha256"; done
@@ -288,16 +291,18 @@ jobs:
             security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
           fi
 
-      # Single gzipped binary for the npx launcher, taken from the (signed) bottle.
+      # Single gzipped binaries for the npx launcher, taken from the (signed) bottle.
       - name: Stage release assets
         run: |
           ver=${TAG#v}
           mkdir -p release "$RUNNER_TEMP/launcher"
           cp out/*.bottle*.tar.gz release/
           tar -xzf out/*.bottle*.tar.gz -C "$RUNNER_TEMP/launcher"
-          gzip -9 -c "$RUNNER_TEMP"/launcher/haluz/*/bin/haluz > "release/haluz-$ver-darwin-arm64.gz"
           cd release
-          shasum -a 256 "haluz-$ver-darwin-arm64.gz" > "haluz-$ver-darwin-arm64.gz.sha256"
+          for b in haluz haluz-setup; do
+            gzip -9 -c "$RUNNER_TEMP"/launcher/haluz/*/bin/$b > "$b-$ver-darwin-arm64.gz"
+            shasum -a 256 "$b-$ver-darwin-arm64.gz" > "$b-$ver-darwin-arm64.gz.sha256"
+          done
           ls -l
 
       - name: Merge bottle into the formula
@@ -382,14 +387,16 @@ jobs:
           New-Item -ItemType Directory -Force release | Out-Null
           Compress-Archive -Path staged/haluz.exe, staged/haluz-setup.exe -DestinationPath "release/haluz-$ver-x64.zip" -Force
 
-      # Single gzipped binary for the npx launcher, from the (signed) staged exe.
+      # Single gzipped binaries for the npx launcher, from the (signed) staged exes.
       - name: Stage launcher asset
         shell: bash
         run: |
           ver=${TAG#v}
-          gzip -9 -c staged/haluz.exe > "release/haluz-$ver-win32-x64.gz"
+          for b in haluz haluz-setup; do
+            gzip -9 -c "staged/$b.exe" > "release/$b-$ver-win32-x64.gz"
+            (cd release && sha256sum "$b-$ver-win32-x64.gz" > "$b-$ver-win32-x64.gz.sha256")
+          done
           cd release
-          sha256sum "haluz-$ver-win32-x64.gz" > "haluz-$ver-win32-x64.gz.sha256"
           ls -l
 
       - name: Build provenance (Windows)
@@ -476,7 +483,13 @@ jobs:
 
           ### Any platform via npx (installs and updates itself)
 
-          Needs Node.js 18+ and git. Add to your MCP client config:
+          Needs Node.js 18+ and git. Register haluz in every detected AI client:
+
+          \`\`\`sh
+          npx -y github:PixCZ/haluz#stable setup
+          \`\`\`
+
+          Or add to your MCP client config:
 
           \`\`\`json
           "haluz": { "command": "npx", "args": ["-y", "github:PixCZ/haluz#stable", "mcp"] }
