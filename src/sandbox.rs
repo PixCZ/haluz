@@ -304,7 +304,7 @@ fn os_enter_installer_sandbox(home: &Path) -> Result<(), String> {
 mod linux_landlock {
     use std::ffi::CString;
     use std::os::raw::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     const PR_SET_NO_NEW_PRIVS: c_int = 38;
     const O_PATH: c_int = 0o10000000;
