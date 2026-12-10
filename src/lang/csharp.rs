@@ -252,7 +252,12 @@ fn walk(
             let extended = node
                 .child_by_field_name("parameters")
                 .and_then(|p| named(p).into_iter().find(|c| c.kind() == "parameter"))
-                .filter(|p| node_text(*p, src).trim_start().starts_with("this "))
+                .filter(|p| {
+                    node_text(*p, src)
+                        .trim_start()
+                        .strip_prefix("this")
+                        .is_some_and(|r| r.starts_with(char::is_whitespace))
+                })
                 .and_then(|p| p.child_by_field_name("type"))
                 .map(|t| normalize_type_name(node_text(t, src)));
             let body = node.child_by_field_name("body");
@@ -799,11 +804,13 @@ fn typed_factory<'a>(inv: Node<'a>, src: &[u8]) -> Option<Factory<'a>> {
         return None;
     }
     let recv = func.child_by_field_name("expression")?;
-    // NSubstitute `repo.Received(1).Save()`: the same mock.
+    // NSubstitute `repo.Received(1).Save()`: the same mock; a file without NSubstitute has
+    // its own `Received`.
     if matches!(
         node_text(name, src),
         "Received" | "DidNotReceive" | "ReceivedWithAnyArgs" | "DidNotReceiveWithAnyArgs"
-    ) {
+    ) && src.windows(11).any(|w| w == b"NSubstitute")
+    {
         return Some(Factory::Same(recv));
     }
     let lambda = named(inv.child_by_field_name("arguments")?)

@@ -320,6 +320,12 @@ pub fn parse_files_parallel(
         if let Some(name) = focus {
             let f = &mut item.2;
             let is = |s: &str| s.eq_ignore_ascii_case(name);
+            // `getLastName()` / `setLastName(x)` for a `lastName` field query.
+            let accessor = |s: &str| {
+                ["get", "is", "set"]
+                    .iter()
+                    .any(|p| s.strip_prefix(p).is_some_and(is))
+            };
             let inside: Vec<bool> = f
                 .symbols
                 .iter()
@@ -327,6 +333,7 @@ pub fn parse_files_parallel(
                 .collect();
             f.calls.retain(|c| {
                 is(&c.callee_name)
+                    || accessor(&c.callee_name)
                     || c.enclosing_symbol
                         .is_some_and(|i| inside.get(i).copied().unwrap_or(false))
             });

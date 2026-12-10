@@ -1361,7 +1361,8 @@ export function Injectable() { return (t: any) => t; }
         files: &[
             (
                 "c/Ctx.cs",
-                r#"public interface IApplicationDbContext { DbSet<TodoList> TodoLists { get; } }
+                r#"using NSubstitute;
+public interface IApplicationDbContext { DbSet<TodoList> TodoLists { get; } }
 public class AppDbContext : IApplicationDbContext {
     public DbSet<TodoList> TodoLists => Set<TodoList>();
 }
@@ -1467,6 +1468,124 @@ export function paint(state: any, outlet: any) {
             Def("StorageExtensions.Touch", "Touch(this TodoList l"),
             Not("newElement", "[1].map(newElement)", "function ref"),
             Has("newElement", "[2].map(newElement)", "function ref"),
+        ],
+    },
+    Case {
+        lang: "round3",
+        files: &[
+            // Java beans: getter/setter calls count as field reads/writes.
+            (
+                "j/Owner.java",
+                r#"public class Owner {
+    private String lastName;
+    public String getLastName() {
+        return lastName;
+    }
+    public void setLastName(String v) {
+        this.lastName = v;
+    }
+}
+"#,
+            ),
+            (
+                "j/Pet.java",
+                "public class Pet { public String getLastName() { return \"\"; } }\n",
+            ),
+            (
+                "j/Person.java",
+                "@lombok.Getter\npublic class Person { private String email; }\n",
+            ),
+            (
+                "j/Use.java",
+                r#"public class Use {
+    void run(Owner owner, Pet pet, Person person) {
+        owner.getLastName();
+        owner.setLastName("x");
+        pet.getLastName();
+        person.getEmail();
+    }
+}
+"#,
+            ),
+            // Helper types reached through imports, in files not named after them.
+            (
+                "ts/storage.ts",
+                "export class Storage { save(n: number) {} }\n",
+            ),
+            (
+                "ts/data/models.ts",
+                "export class Repo<T> { find(id: number): T { return null as any; } }\n",
+            ),
+            (
+                "ts/app.ts",
+                "import { Repo } from './data/models.js';\nimport { Storage } from './storage';\nexport function run(repo: Repo<Storage>) {\n  repo.find(1).save(7);\n}\n",
+            ),
+            (
+                "py/storage.py",
+                "class Storage:\n    def save(self, n):\n        pass\n",
+            ),
+            (
+                "py/data/core.py",
+                "from storage import Storage\n\nclass Repo:\n    def store(self) -> Storage:\n        return Storage()\n",
+            ),
+            (
+                "py/services/core.py",
+                "from data.core import Repo\n\nclass Service:\n    def repo(self) -> Repo:\n        return Repo()\n",
+            ),
+            (
+                "py/app.py",
+                "from services.core import Service\n\ndef run(svc: Service):\n    svc.repo().store().save(8)\n",
+            ),
+            (
+                "go/storage/storage.go",
+                "package storage\n\ntype Storage struct{}\n\nfunc (s *Storage) Save(n int) {}\n",
+            ),
+            (
+                "go/repo/store.go",
+                "package repo\n\nimport \"example.com/app/storage\"\n\ntype Repo struct{}\n\nfunc (r *Repo) Store() *storage.Storage { return nil }\n",
+            ),
+            (
+                "go/service/svc.go",
+                "package service\n\nimport \"example.com/app/repo\"\n\ntype Service struct{}\n\nfunc (s *Service) Repo() *repo.Repo { return nil }\n",
+            ),
+            (
+                "go/main.go",
+                "package main\n\nimport \"example.com/app/service\"\n\nfunc run(svc *service.Service) {\n\tsvc.Repo().Store().Save(9)\n}\n",
+            ),
+            // Constructions of a type named like the queried method.
+            (
+                "go/site/site.go",
+                "package site\n\ntype Site struct{}\n\ntype P struct{}\n\nfunc (p *P) Site() *Site { return &Site{} }\n",
+            ),
+            // A trailing lambda is a call, not a struct literal.
+            (
+                "kt/Later.kt",
+                "fun <T> later(f: () -> T): T = f()\n\nval x = later { 1 }\n",
+            ),
+            // A `Received` that is not NSubstitute.
+            (
+                "cs/Inbox.cs",
+                r#"public class Inbox { public Inbox Received(int n) { return this; } public void Clear() {} }
+public class Mail { public void Clear() {} }
+public class UseInbox {
+    void Run(Mail mail) { mail.Received(1).Clear(); }
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Owner.lastName", "owner.getLastName()", "exact: Owner"),
+            Has("Owner.lastName", "owner.setLastName(", "exact: Owner"),
+            Not("Owner.lastName", "pet.getLastName()", ""),
+            Has("Owner.lastName", "return lastName", "access: Owner"),
+            Def("Owner.lastName", "getLastName()"),
+            Has("Person.email", "person.getEmail()", "exact: Person"),
+            Has("Storage.save", "repo.find(1).save(7)", "exact"),
+            Has("Storage.save", "svc.repo().store().save(8)", "exact"),
+            Has("Storage.Save", "svc.Repo().Store().Save(9)", "exact"),
+            Has("Site", "return &Site{}", "new"),
+            Has("later", "later { 1 }", "direct call"),
+            Not("Inbox.Clear", "mail.Received(1).Clear()", ""),
         ],
     },
     Case {

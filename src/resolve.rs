@@ -1004,6 +1004,8 @@ struct QuerySession {
     /// Source files from an owner query's walk keyed by `flat_name` of their stem; lets helper
     /// lookups go by file name.
     files_by_name: HashMap<String, Vec<PathBuf>>,
+    /// The same files by parent directory, for package imports (Go, Java, Kotlin).
+    files_by_dir: HashMap<PathBuf, Vec<PathBuf>>,
     truncated_files: usize,
     /// File passed as `path`; its matches sort first, before results are truncated.
     prefer_path: Option<PathBuf>,
@@ -1021,6 +1023,7 @@ impl QuerySession {
             extra_walks_remaining: 0,
             focus: None,
             files_by_name: HashMap::new(),
+            files_by_dir: HashMap::new(),
             truncated_files: 0,
             prefer_path: None,
         }
@@ -1080,10 +1083,143 @@ impl QuerySession {
         Ok(scan)
     }
 
+    /// Files that may declare `ty` as seen from `from`, found without a content walk: named
+    /// after it, else what an import of `from` points to (`import { Repo } from './data'`,
+    /// `from app.models import Repo`, Go/Java/Kotlin package directories, Rust modules).
+    /// shortcut: a C# type in a file named otherwise stays unresolved (namespaces do not map to
+    /// paths); a content walk would find it but doubles large-repo queries.
+    fn files_for_type(&self, ty: &str, from: &FileFacts) -> Vec<PathBuf> {
+        let named = self.files_named(ty);
+        if !named.is_empty() {
+            return named;
+        }
+        let mut out = Vec::new();
+        let ty = ty.split('<').next().unwrap_or(ty);
+        let (qual, base) = match ty.rsplit_once(['.', ':']) {
+            Some((q, b)) => (Some(q.trim_end_matches(':')), b),
+            None => (None, ty),
+        };
+        for imp in &from.imports {
+            if imp.local_name == base || qual.is_some_and(|q| imp.local_name == q) {
+                out.extend(self.import_files(&from.path, from.lang, imp));
+            }
+        }
+        // Go: an unqualified type lives in the same package, i.e. directory.
+        if from.lang == LangId::Go
+            && qual.is_none()
+            && let Some(same) = from.path.parent().and_then(|d| self.files_by_dir.get(d))
+        {
+            out.extend(same.iter().cloned());
+        }
+        out.sort();
+        out.dedup();
+        out.truncate(MAX_HELPER_FILES);
+        out
+    }
+
+    /// Source files an import refers to; empty when its module does not map to a path.
+    fn import_files(&self, from: &Path, lang: LangId, imp: &Import) -> Vec<PathBuf> {
+        let module = imp.module_path.trim_matches(['"', '\'', '`']);
+        let by_suffix = |segs: &[&str], init: &str| -> Vec<PathBuf> {
+            let Some(last) = segs.last() else {
+                return Vec::new();
+            };
+            let suffix: PathBuf = segs.iter().collect();
+            let package = suffix.join(init);
+            [flat_name(last), flat_name(init)]
+                .iter()
+                .filter_map(|k| self.files_by_name.get(k))
+                .flatten()
+                .filter(|p| {
+                    let bare = p.with_extension("");
+                    bare.ends_with(&suffix) || bare.ends_with(&package)
+                })
+                .cloned()
+                .collect()
+        };
+        // The longest directory suffix that exists: Go import paths carry a module prefix
+        // (`github.com/acme/app/service`) the checkout does not. Two segments at least, so an
+        // external `java.util` or `net/http` does not match every `util/` or `http/` directory.
+        let in_dir = |segs: &[&str]| -> Vec<PathBuf> {
+            let segs: Vec<&str> = segs.iter().copied().filter(|s| !s.is_empty()).collect();
+            (segs.len().min(2)..=segs.len())
+                .rev()
+                .map(|k| segs[segs.len() - k..].iter().collect::<PathBuf>())
+                .map(|suffix| {
+                    self.files_by_dir
+                        .iter()
+                        .filter(|(d, _)| d.ends_with(&suffix))
+                        .flat_map(|(_, fs)| fs.iter().cloned())
+                        .collect::<Vec<_>>()
+                })
+                .find(|fs| !fs.is_empty())
+                .unwrap_or_default()
+        };
+        match lang {
+            LangId::TypeScript | LangId::JavaScript if module.starts_with('.') => {
+                let mut target = from.parent().map(Path::to_path_buf).unwrap_or_default();
+                for seg in module.split('/') {
+                    match seg {
+                        "." | "" => {}
+                        ".." => {
+                            target.pop();
+                        }
+                        s => target.push(s),
+                    }
+                }
+                // ESM TypeScript imports `./repo.js` for `repo.ts`.
+                let bare = match target.extension().and_then(|e| e.to_str()) {
+                    Some("js" | "ts" | "tsx" | "jsx" | "mjs" | "cjs" | "mts" | "cts") => {
+                        target.with_extension("")
+                    }
+                    _ => target,
+                };
+                let Some(stem) = bare.file_name().and_then(|s| s.to_str()) else {
+                    return Vec::new();
+                };
+                [flat_name(stem), "index".to_string()]
+                    .iter()
+                    .filter_map(|k| self.files_by_name.get(k))
+                    .flatten()
+                    .filter(|p| p.with_extension("") == bare || p.parent() == Some(bare.as_path()))
+                    .cloned()
+                    .collect()
+            }
+            LangId::Python => {
+                let segs: Vec<&str> = module.split('.').filter(|s| !s.is_empty()).collect();
+                let mut files = by_suffix(&segs, "__init__");
+                // `from app import models`: the imported name may be the module itself.
+                let mut with_name = segs.clone();
+                with_name.push(&imp.original_name);
+                files.extend(by_suffix(&with_name, "__init__"));
+                files
+            }
+            LangId::Rust => {
+                let segs: Vec<&str> = module
+                    .split("::")
+                    .filter(|s| !matches!(*s, "" | "crate" | "self" | "super"))
+                    .collect();
+                // `use crate::store::Repo`: the module is `store`.
+                match segs.split_last() {
+                    Some((_, module_segs)) if !module_segs.is_empty() => {
+                        by_suffix(module_segs, "mod")
+                    }
+                    _ => Vec::new(),
+                }
+            }
+            LangId::Go => in_dir(&module.split('/').collect::<Vec<_>>()),
+            LangId::Java | LangId::Kotlin | LangId::Scala => {
+                let segs: Vec<&str> = module.split('.').collect();
+                // `com.acme.data.Repo`: the package directory `acme/data`.
+                segs.split_last()
+                    .map_or_else(Vec::new, |(_, pkg)| in_dir(pkg))
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// Source files named after `ty` (`Repo.java`, `repo.ts`, `repo_service.go` for
     /// `RepoService`): the usual home of its definition, found without reading file contents.
-    /// shortcut: a type in a file named otherwise (Go `service.go` with `RepoService`, Python
-    /// `__init__.py`) stays unresolved; a content walk finds it but doubles large-repo queries.
     fn files_named(&self, ty: &str) -> Vec<PathBuf> {
         let ty = ty.split('<').next().unwrap_or(ty);
         let base = ty.rsplit(['.', ':']).next().unwrap_or(ty);
@@ -1266,7 +1402,8 @@ impl QuerySession {
     ) -> Result<ExploreResult, String> {
         self.set_focus(Some(symbol));
         self.files_by_name.clear();
-        let (candidates, exact_types, hierarchy_types) = if let Some(owner) = owner_type {
+        self.files_by_dir.clear();
+        let (mut candidates, exact_types, hierarchy_types) = if let Some(owner) = owner_type {
             // Qualified queries mostly resolve from the files that mention the owner or member;
             // a helper's type in another file (`repo.find(1).save()` with `Repo` elsewhere) is
             // found by file name (`files_named`), as a content walk would double the query time.
@@ -1289,6 +1426,12 @@ impl QuerySession {
             )?;
             self.note_truncated(scan.truncated_files);
             for p in scan.source_files {
+                if let Some(dir) = p.parent() {
+                    self.files_by_dir
+                        .entry(dir.to_path_buf())
+                        .or_default()
+                        .push(p.clone());
+                }
                 if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
                     self.files_by_name
                         .entry(flat_name(stem))
@@ -1593,13 +1736,75 @@ impl QuerySession {
             }
         }
 
+        // Java beans read and write fields through `getLastName()` / `setLastName(x)`; Lombok
+        // generates them without a def, so their calls are searched either way.
+        let field_query =
+            !defs.is_empty() && defs.iter().all(|d| d.def.kind == SymbolKind::Variable);
+        let field_defs = if field_query {
+            defs.clone()
+        } else {
+            Vec::new()
+        };
+        let mut accessors: Vec<String> = Vec::new();
+        if field_query
+            && let Some(owner) = owner_type
+            && defs.iter().any(|d| {
+                self.files
+                    .get(&d.path)
+                    .is_some_and(|f| f.lang == LangId::Java)
+            })
+        {
+            let mut cap = symbol.chars();
+            let cap: String = cap
+                .next()
+                .map(|c| c.to_uppercase().chain(cap).collect())
+                .unwrap_or_default();
+            accessors = ["get", "is", "set"].map(|p| format!("{p}{cap}")).to_vec();
+            // shortcut: a second (Java-only) walk; fold the accessors into the first scan if
+            // field queries on large Java repos get slow.
+            let pat: Vec<String> = accessors
+                .iter()
+                .map(|a| ident_boundary_pattern(a))
+                .collect();
+            if let Ok(scan) =
+                find_candidate_files(&self.root, &pat.join("|"), &["java"], MAX_SCAN_FILES)
+            {
+                self.note_truncated(scan.total_matched.saturating_sub(scan.files.len()));
+                self.load_files_parallel(&scan.files);
+                let known: HashSet<PathBuf> = candidates.iter().cloned().collect();
+                candidates.extend(scan.files.into_iter().filter(|p| !known.contains(p)));
+            }
+            for path in &candidates {
+                let Some(facts) = self.files.get(path) else {
+                    continue;
+                };
+                for (idx, sym) in facts.symbols.iter().enumerate() {
+                    let owned = sym.owner_type.as_deref().is_some_and(|o| {
+                        o == owner
+                            || set_contains(&exact_types, o, false)
+                            || set_contains(&hierarchy_types, o, false)
+                    });
+                    if owned && accessors.contains(&sym.name) {
+                        defs.push(MatchedDef {
+                            path: path.clone(),
+                            sym_idx: idx,
+                            def: sym.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        let wanted = |name: &str, ci: bool| {
+            eq_name(name, symbol, ci) || accessors.iter().any(|a| eq_name(name, a, ci))
+        };
+
         let mut calls: Vec<MatchedCall> = Vec::new();
         let mut filtered_out = 0usize;
 
         for path in &candidates {
             let has_match = self.files.get(path).is_some_and(|f| {
                 let ci = f.lang.is_case_insensitive();
-                f.calls.iter().any(|c| eq_name(&c.callee_name, symbol, ci))
+                f.calls.iter().any(|c| wanted(&c.callee_name, ci))
             });
             if !has_match {
                 continue;
@@ -1609,7 +1814,7 @@ impl QuerySession {
             };
             let ci = facts.lang.is_case_insensitive();
             for call in &facts.calls {
-                if !eq_name(&call.callee_name, symbol, ci) {
+                if !wanted(&call.callee_name, ci) {
                     continue;
                 }
                 let mut confidence = Confidence::Exact;
@@ -1663,7 +1868,10 @@ impl QuerySession {
                         // vs Spring's): in languages without default arguments, a call no
                         // listed def can take is not a call of the queried method.
                         let strict = matches!(facts.lang, LangId::Java | LangId::Go | LangId::Rust);
-                        if strict && !defs.iter().any(|d| arity_fits(&d.def, call.args.len())) {
+                        if strict
+                            && !accessors.contains(&call.callee_name)
+                            && !defs.iter().any(|d| arity_fits(&d.def, call.args.len()))
+                        {
                             filtered_out += 1;
                             continue;
                         }
@@ -1684,6 +1892,19 @@ impl QuerySession {
                                 confidence = Confidence::Unresolved;
                                 "unresolved receiver".to_string()
                             }
+                        }
+                        // `new Site()`, Go `&Site{}`: a construction of a same-named type.
+                        None if self.sources.get(path).is_some_and(|src| {
+                            let at = src.get(call.byte_offset..).unwrap_or("");
+                            at.strip_prefix("new")
+                                .is_some_and(|r| r.starts_with(char::is_whitespace))
+                                || matches!(facts.lang, LangId::Go | LangId::Rust)
+                                    && at
+                                        .strip_prefix(call.callee_name.as_str())
+                                        .is_some_and(|r| r.trim_start().starts_with('{'))
+                        }) =>
+                        {
+                            "new".to_string()
                         }
                         None => "direct call".to_string(),
                     }
@@ -1733,11 +1954,11 @@ impl QuerySession {
             &hierarchy_types,
             &mut calls,
         );
-        if !defs.is_empty() && defs.iter().all(|d| d.def.kind == SymbolKind::Variable) {
+        if field_query {
             self.match_field_accesses(
                 &candidates,
                 symbol,
-                &defs,
+                &field_defs,
                 &exact_types,
                 &hierarchy_types,
                 &mut calls,
@@ -3075,7 +3296,7 @@ impl QuerySession {
         }
 
         let candidates = match target_owner.as_deref() {
-            Some(owner) if !self.files_by_name.is_empty() => self.files_named(owner),
+            Some(owner) if !self.files_by_name.is_empty() => self.files_for_type(owner, facts),
             _ if self.extra_walks_remaining > 0 => {
                 self.extra_walks_remaining -= 1;
                 self.search_ident(method, MAX_HELPER_FILES).ok()?.files
@@ -3148,7 +3369,10 @@ impl QuerySession {
         let candidates = if !supertypes.is_empty() {
             Vec::new()
         } else if !self.files_by_name.is_empty() {
-            self.files_named(owner_type)
+            match self.files.get(hint_file).cloned() {
+                Some(from) => self.files_for_type(owner_type, &from),
+                None => self.files_named(owner_type),
+            }
         } else if self.extra_walks_remaining > 0 {
             self.extra_walks_remaining -= 1;
             self.search_ident(owner_type, MAX_HELPER_FILES)
