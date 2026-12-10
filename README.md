@@ -60,6 +60,10 @@ Query examples:
 | `max_results`    | No       | `20`    | Maximum definitions and call sites returned (`1`–`200`)         |
 | `include_source` | No       | `true`  | Include line-numbered source code for matched definitions       |
 
+**Tip for lazy-loading MCP clients** (e.g. OpenCode Code Mode, Claude Code tool search): when a client hides MCP tool descriptions until searched, add a single pointer line to your global `AGENTS.md` / `CLAUDE.md` — no need to duplicate parameters, `haluz` provides its full schema on demand:
+
+> For symbol definitions, references, call sites, and type hierarchies, use the `haluz` MCP server (`code_explore`) first before grep or reading files.
+
 ### Manual MCP Configuration
 
 ```json
