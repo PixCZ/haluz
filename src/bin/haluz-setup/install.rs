@@ -175,6 +175,11 @@ fn build_zed_entry(l: &Launch) -> Value {
     })
 }
 
+/// `a/b` as native path components, so Windows output shows no mixed separators.
+fn rel(path: &str) -> PathBuf {
+    path.split('/').collect()
+}
+
 fn non_empty_env_path(key: &str) -> Option<PathBuf> {
     env::var_os(key)
         .filter(|v| !v.is_empty())
@@ -183,9 +188,9 @@ fn non_empty_env_path(key: &str) -> Option<PathBuf> {
 
 fn app_config_dir(home: &Path) -> PathBuf {
     if cfg!(windows) {
-        non_empty_env_path("APPDATA").unwrap_or_else(|| home.join("AppData/Roaming"))
+        non_empty_env_path("APPDATA").unwrap_or_else(|| home.join(rel("AppData/Roaming")))
     } else if cfg!(target_os = "macos") {
-        home.join("Library/Application Support")
+        home.join(rel("Library/Application Support"))
     } else {
         non_empty_env_path("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"))
     }
@@ -196,7 +201,7 @@ fn xdg_config_dir(home: &Path) -> PathBuf {
 }
 
 fn local_app_data_dir(home: &Path) -> PathBuf {
-    non_empty_env_path("LOCALAPPDATA").unwrap_or_else(|| home.join("AppData/Local"))
+    non_empty_env_path("LOCALAPPDATA").unwrap_or_else(|| home.join(rel("AppData/Local")))
 }
 
 fn copilot_home_dir(home: &Path) -> PathBuf {
@@ -209,7 +214,7 @@ fn copilot_jetbrains_dir(home: &Path) -> PathBuf {
     } else if cfg!(windows) {
         local_app_data_dir(home).join("github-copilot")
     } else {
-        home.join(".config/github-copilot")
+        home.join(rel(".config/github-copilot"))
     }
 }
 
@@ -231,14 +236,14 @@ fn client_specs(home: &Path) -> Vec<ClientSpec> {
         (opencode_jsonc, vec![opencode_json])
     };
 
-    let vscode_user = app_dir.join("Code/User");
-    let vscode_insiders_user = app_dir.join("Code - Insiders/User");
+    let vscode_user = app_dir.join(rel("Code/User"));
+    let vscode_insiders_user = app_dir.join(rel("Code - Insiders/User"));
     let claude_desktop_dir = if cfg!(target_os = "macos") || cfg!(windows) {
         app_dir.join("Claude")
     } else {
         xdg_dir.join("Claude")
     };
-    let zed_cfg = xdg_dir.join("zed/settings.json");
+    let zed_cfg = xdg_dir.join(rel("zed/settings.json"));
 
     vec![
         ClientSpec {
@@ -309,7 +314,7 @@ fn client_specs(home: &Path) -> Vec<ClientSpec> {
         ClientSpec {
             id: "copilot-jetbrains",
             name: "GitHub Copilot (JetBrains)",
-            config_path: copilot_jb_dir.join("intellij/mcp.json"),
+            config_path: copilot_jb_dir.join(rel("intellij/mcp.json")),
             extra_uninstall_paths: Vec::new(),
             detect_paths: vec![copilot_jb_dir.join("intellij"), copilot_jb_dir],
             platform_supported: true,
@@ -324,7 +329,7 @@ fn client_specs(home: &Path) -> Vec<ClientSpec> {
             name: "Visual Studio (Copilot)",
             config_path: home.join(".mcp.json"),
             extra_uninstall_paths: Vec::new(),
-            detect_paths: vec![local_dir.join("Microsoft/VisualStudio")],
+            detect_paths: vec![local_dir.join(rel("Microsoft/VisualStudio"))],
             platform_supported: cfg!(windows),
             format: ClientFormat::Json {
                 top_key: "servers",
@@ -348,7 +353,7 @@ fn client_specs(home: &Path) -> Vec<ClientSpec> {
         ClientSpec {
             id: "cursor",
             name: "Cursor",
-            config_path: home.join(".cursor/mcp.json"),
+            config_path: home.join(rel(".cursor/mcp.json")),
             extra_uninstall_paths: Vec::new(),
             detect_paths: vec![home.join(".cursor")],
             platform_supported: true,
@@ -361,9 +366,9 @@ fn client_specs(home: &Path) -> Vec<ClientSpec> {
         ClientSpec {
             id: "windsurf",
             name: "Windsurf",
-            config_path: home.join(".codeium/windsurf/mcp_config.json"),
+            config_path: home.join(rel(".codeium/windsurf/mcp_config.json")),
             extra_uninstall_paths: Vec::new(),
-            detect_paths: vec![home.join(".codeium/windsurf")],
+            detect_paths: vec![home.join(rel(".codeium/windsurf"))],
             platform_supported: true,
             format: ClientFormat::Json {
                 top_key: "mcpServers",
@@ -374,7 +379,7 @@ fn client_specs(home: &Path) -> Vec<ClientSpec> {
         ClientSpec {
             id: "gemini",
             name: "Gemini CLI",
-            config_path: home.join(".gemini/settings.json"),
+            config_path: home.join(rel(".gemini/settings.json")),
             extra_uninstall_paths: Vec::new(),
             detect_paths: vec![home.join(".gemini")],
             platform_supported: true,
@@ -387,9 +392,9 @@ fn client_specs(home: &Path) -> Vec<ClientSpec> {
         ClientSpec {
             id: "antigravity",
             name: "Antigravity",
-            config_path: home.join(".gemini/config/mcp_config.json"),
+            config_path: home.join(rel(".gemini/config/mcp_config.json")),
             extra_uninstall_paths: Vec::new(),
-            detect_paths: vec![home.join(".gemini/config")],
+            detect_paths: vec![home.join(rel(".gemini/config"))],
             platform_supported: true,
             format: ClientFormat::Json {
                 top_key: "mcpServers",
@@ -400,9 +405,9 @@ fn client_specs(home: &Path) -> Vec<ClientSpec> {
         ClientSpec {
             id: "antigravity-legacy",
             name: "Antigravity (legacy)",
-            config_path: home.join(".gemini/antigravity/mcp_config.json"),
+            config_path: home.join(rel(".gemini/antigravity/mcp_config.json")),
             extra_uninstall_paths: Vec::new(),
-            detect_paths: vec![home.join(".gemini/antigravity")],
+            detect_paths: vec![home.join(rel(".gemini/antigravity"))],
             platform_supported: true,
             format: ClientFormat::Json {
                 top_key: "mcpServers",
@@ -413,7 +418,7 @@ fn client_specs(home: &Path) -> Vec<ClientSpec> {
         ClientSpec {
             id: "codex",
             name: "Codex CLI",
-            config_path: home.join(".codex/config.toml"),
+            config_path: home.join(rel(".codex/config.toml")),
             extra_uninstall_paths: Vec::new(),
             detect_paths: vec![home.join(".codex")],
             platform_supported: true,
@@ -435,7 +440,7 @@ fn client_specs(home: &Path) -> Vec<ClientSpec> {
         ClientSpec {
             id: "junie",
             name: "JetBrains Junie",
-            config_path: home.join(".junie/mcp/mcp.json"),
+            config_path: home.join(rel(".junie/mcp/mcp.json")),
             extra_uninstall_paths: Vec::new(),
             detect_paths: vec![home.join(".junie")],
             platform_supported: true,
@@ -448,9 +453,9 @@ fn client_specs(home: &Path) -> Vec<ClientSpec> {
         ClientSpec {
             id: "jetbrains-air",
             name: "JetBrains Air",
-            config_path: home.join(".jetbrains/mcp/mcp.json"),
+            config_path: home.join(rel(".jetbrains/mcp/mcp.json")),
             extra_uninstall_paths: Vec::new(),
-            detect_paths: vec![app_dir.join("JetBrains/air"), home.join(".jetbrains")],
+            detect_paths: vec![app_dir.join(rel("JetBrains/air")), home.join(".jetbrains")],
             platform_supported: true,
             format: ClientFormat::Json {
                 top_key: "mcpServers",
@@ -461,7 +466,7 @@ fn client_specs(home: &Path) -> Vec<ClientSpec> {
         ClientSpec {
             id: "kiro",
             name: "Kiro",
-            config_path: home.join(".kiro/settings/mcp.json"),
+            config_path: home.join(rel(".kiro/settings/mcp.json")),
             extra_uninstall_paths: Vec::new(),
             detect_paths: vec![home.join(".kiro")],
             platform_supported: true,
@@ -529,7 +534,7 @@ fn bin_filename() -> &'static str {
 }
 
 fn installed_bin_path(home: &Path) -> PathBuf {
-    home.join(".local/bin").join(bin_filename())
+    home.join(rel(".local/bin")).join(bin_filename())
 }
 
 fn resolve_source_haluz(bin_override: Option<&Path>) -> Result<PathBuf, String> {
@@ -665,7 +670,7 @@ pub fn run_uninstall(target: &TargetFilter, dry_run: bool) -> Result<String, Str
     }
 
     if claude_touched {
-        let settings_path = home.join(".claude/settings.json");
+        let settings_path = home.join(rel(".claude/settings.json"));
         if settings_path.exists() {
             match update_claude_permissions(&settings_path, false, dry_run) {
                 Ok(true) => {
@@ -829,7 +834,7 @@ fn register_clients(
                 let _ = writeln!(out, "[{tag}] {}: {}", spec.name, spec.config_path.display());
 
                 if spec.id == "claude-code" {
-                    let settings_path = home.join(".claude/settings.json");
+                    let settings_path = home.join(rel(".claude/settings.json"));
                     match update_claude_permissions(&settings_path, true, dry_run) {
                         Ok(changed) => {
                             let perm_tag = if dry_run {
@@ -907,19 +912,23 @@ fn update_claude_permissions(path: &Path, allow: bool, dry_run: bool) -> Result<
         }
         Ok(true)
     } else {
-        let Some(rules_arr) = obj
-            .get_mut("permissions")
-            .and_then(|v| v.as_object_mut())
-            .and_then(|p| p.get_mut("allow"))
-            .and_then(|a| a.as_array_mut())
-        else {
+        let Some(perms) = obj.get_mut("permissions").and_then(|v| v.as_object_mut()) else {
+            return Ok(false);
+        };
+        let Some(rules_arr) = perms.get_mut("allow").and_then(|a| a.as_array_mut()) else {
             return Ok(false);
         };
         let before = rules_arr.len();
         rules_arr.retain(|v| v.as_str() != Some(CLAUDE_PERMISSION));
         let changed = rules_arr.len() != before;
+        if rules_arr.is_empty() {
+            perms.remove("allow");
+        }
+        if perms.is_empty() {
+            obj.remove("permissions");
+        }
         if changed && !dry_run {
-            write_json_pretty_atomic(path, &root)?;
+            write_or_remove_json(path, &root)?;
         }
         Ok(changed)
     }
@@ -1005,6 +1014,16 @@ fn write_json_pretty_atomic(path: &Path, root: &Value) -> Result<(), String> {
         serde_json::to_string_pretty(root).map_err(|e| format!("JSON serialize failed: {e}"))?;
     pretty.push('\n');
     write_file_atomic(path, &pretty)
+}
+
+/// Uninstall leaves no empty skeleton behind: a config with nothing left (typically one that setup
+/// created) is deleted instead of rewritten.
+fn write_or_remove_json(path: &Path, root: &Value) -> Result<(), String> {
+    if root.as_object().is_some_and(Map::is_empty) {
+        fs::remove_file(path).map_err(|e| format!("failed to remove `{}`: {e}", path.display()))
+    } else {
+        write_json_pretty_atomic(path, root)
+    }
 }
 
 fn strip_jsonc(input: &str) -> String {
@@ -1152,8 +1171,11 @@ fn remove_json_entry(
         return Ok(false);
     };
     let removed = servers.remove("haluz").is_some();
+    if servers.is_empty() {
+        obj.remove(top_key);
+    }
     if removed && !dry_run {
-        write_json_pretty_atomic(path, &root)?;
+        write_or_remove_json(path, &root)?;
     }
     Ok(removed)
 }
@@ -1196,7 +1218,12 @@ fn remove_codex_toml_section(path: &Path, dry_run: bool) -> Result<bool, String>
         .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
     let (updated, existed) = strip_toml_section(&existing, "[mcp_servers.haluz]");
     if existed && !dry_run {
-        write_file_atomic(path, &updated)?;
+        if updated.trim().is_empty() {
+            fs::remove_file(path)
+                .map_err(|e| format!("failed to remove `{}`: {e}", path.display()))?;
+        } else {
+            write_file_atomic(path, &updated)?;
+        }
     }
     Ok(existed)
 }

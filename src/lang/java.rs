@@ -9,8 +9,9 @@ use crate::ir::{
     normalize_type_name,
 };
 use crate::lang::{
-    LanguageLayer, compact_signature, find_enclosing_scope, named_child_count, node_span,
-    node_text, resolve_bounded_type_ref, unwrap_parens,
+    LanguageLayer, compact_signature, constructor_call, element_lambda_locals,
+    find_enclosing_scope, method_ref, named, named_child_count, node_span, node_text,
+    resolve_bounded_type_ref, unwrap_parens,
 };
 
 pub struct JavaLayer;
@@ -36,6 +37,7 @@ impl LanguageLayer for JavaLayer {
             types: Vec::new(),
             symbols: Vec::new(),
             calls: Vec::new(),
+            method_refs: Vec::new(),
         };
         let empty_bounds = HashMap::new();
         walk(
@@ -168,6 +170,21 @@ fn walk(
                         extract_fields(member, src, &class_bounds, &mut fields);
                     }
                 }
+                // Enum constants are static fields of the enum's own type (`Color.RED.label()`).
+                if kind == TypeKind::Enum {
+                    for c in named(body)
+                        .into_iter()
+                        .filter(|c| c.kind() == "enum_constant")
+                    {
+                        if let Some(n) = c.child_by_field_name("name") {
+                            fields.push(FieldDef {
+                                name: node_text(n, src).to_string(),
+                                type_ref: Some(TypeRef::from_raw(&type_name)),
+                                span: node_span(c),
+                            });
+                        }
+                    }
+                }
                 // Record components act as fields too.
                 if let Some(params) = node.child_by_field_name("parameters") {
                     for p in extract_params(params, src, &class_bounds) {
@@ -256,18 +273,125 @@ fn walk(
                 }
             }
         }
+        // `for (Storage s : all)`, `try (Storage t = ...)`, `o instanceof Storage m`.
+        "enhanced_for_statement" | "resource" | "instanceof_expression" => {
+            let ty = node
+                .child_by_field_name(if node.kind() == "instanceof_expression" {
+                    "right"
+                } else {
+                    "type"
+                })
+                .map(|t| node_text(t, src).trim())
+                .filter(|t| *t != "var");
+            if let (Some(sym_idx), Some(ty), Some(name)) =
+                (cur_sym, ty, node.child_by_field_name("name"))
+            {
+                let scope_span = if node.kind() == "instanceof_expression" {
+                    find_enclosing_scope(node)
+                } else {
+                    // The loop / try statement, resources included.
+                    let mut scope = node;
+                    while let Some(p) = scope.parent() {
+                        scope = p;
+                        if matches!(
+                            p.kind(),
+                            "enhanced_for_statement" | "try_with_resources_statement"
+                        ) {
+                            break;
+                        }
+                    }
+                    node_span(scope)
+                };
+                facts.symbols[sym_idx].locals.push(LocalBinding {
+                    name: node_text(name, src).to_string(),
+                    decl_byte: node.start_byte(),
+                    scope_span,
+                    source: TypeSource::Explicit(resolve_bounded_type_ref(ty, type_bounds)),
+                });
+            } else if node.kind() == "enhanced_for_statement"
+                && let (Some(sym_idx), Some(name), Some(value)) = (
+                    cur_sym,
+                    node.child_by_field_name("name"),
+                    node.child_by_field_name("value"),
+                )
+                && let Some(recv) = parse_receiver(value, src)
+            {
+                // `for (var s : all)`
+                facts.symbols[sym_idx].locals.push(LocalBinding {
+                    name: node_text(name, src).to_string(),
+                    decl_byte: node.start_byte(),
+                    scope_span: node_span(node),
+                    source: TypeSource::ElementOf(recv),
+                });
+            }
+        }
         "local_variable_declaration" => {
             if let Some(sym_idx) = cur_sym {
                 extract_local(node, src, sym_idx, type_bounds, facts);
             }
         }
+        // `Storage::save`, `this::save`, `s::save`; `Storage::new` constructs.
+        "method_reference" => {
+            let parts = named(node);
+            if let (Some(&first), Some(&last)) = (parts.first(), parts.last()) {
+                if node_text(node, src).trim_end().ends_with("::new") {
+                    facts.calls.extend(constructor_call(
+                        node,
+                        Some(first),
+                        Vec::new(),
+                        src,
+                        cur_type,
+                        cur_sym,
+                    ));
+                } else if parts.len() >= 2 && last.kind() == "identifier" {
+                    let receiver = match first.kind() {
+                        "this" => Some(ReceiverExpr::This),
+                        "identifier" | "field_access" | "method_invocation" => {
+                            parse_receiver(first, src)
+                        }
+                        _ => Some(ReceiverExpr::Ident(normalize_type_name(node_text(
+                            first, src,
+                        )))),
+                    };
+                    facts
+                        .method_refs
+                        .push(method_ref(node, last, receiver, src, cur_type, cur_sym));
+                }
+            }
+        }
+        "object_creation_expression" => {
+            let args = node
+                .child_by_field_name("arguments")
+                .map(|a| parse_args(a, src))
+                .unwrap_or_default();
+            let ty = node.child_by_field_name("type");
+            facts
+                .calls
+                .extend(constructor_call(node, ty, args, src, cur_type, cur_sym));
+        }
         "method_invocation" => {
             if let Some(name_node) = node.child_by_field_name("name") {
                 let callee = node_text(name_node, src).to_string();
-                let receiver = node
-                    .child_by_field_name("object")
+                let object = node.child_by_field_name("object");
+                let receiver = object
                     .and_then(|o| parse_receiver(o, src))
+                    .or_else(|| static_import_owner(&callee, facts).map(ReceiverExpr::Ident))
                     .or_else(|| cur_type.map(|_| ReceiverExpr::This));
+                if let (Some(sym_idx), Some(_), Some(recv), Some(args)) = (
+                    cur_sym,
+                    object,
+                    &receiver,
+                    node.child_by_field_name("arguments"),
+                ) {
+                    for lambda in named(args)
+                        .into_iter()
+                        .filter(|a| a.kind() == "lambda_expression")
+                    {
+                        let params = lambda_param_names(lambda, src);
+                        let locals = element_lambda_locals(&callee, recv, lambda, &params);
+                        facts.symbols[sym_idx].locals.extend(locals);
+                    }
+                }
                 let args = node
                     .child_by_field_name("arguments")
                     .map(|a| parse_args(a, src))
@@ -433,6 +557,13 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
             .child_by_field_name("type")
             .map(|t| TypeSource::Constructed(normalize_type_name(node_text(t, src)))),
         "method_invocation" => {
+            match typed_factory(node, src) {
+                Some(Factory::Class(t)) => {
+                    return Some(TypeSource::Explicit(TypeRef::from_raw(&t)));
+                }
+                Some(Factory::Wrap(inner)) => return infer_expr_source(inner, src),
+                None => {}
+            }
             let method = node_text(node.child_by_field_name("name")?, src).to_string();
             let receiver = node
                 .child_by_field_name("object")
@@ -464,6 +595,11 @@ fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
     let node = unwrap_parens(node);
     match node.kind() {
         "this" => Some(ReceiverExpr::This),
+        "cast_expression" => node
+            .child_by_field_name("type")
+            .map(|t| ReceiverExpr::Cast(normalize_type_name(node_text(t, src)))),
+        // `arr[0].save()`: arrays unwrap to their element type.
+        "array_access" => parse_receiver(node.child_by_field_name("array")?, src),
         "identifier" => Some(ReceiverExpr::Ident(node_text(node, src).to_string())),
         "object_creation_expression" => node
             .child_by_field_name("type")
@@ -478,6 +614,11 @@ fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
             }
         }
         "method_invocation" => {
+            match typed_factory(node, src) {
+                Some(Factory::Class(t)) => return Some(ReceiverExpr::Cast(t)),
+                Some(Factory::Wrap(inner)) => return parse_receiver(inner, src),
+                None => {}
+            }
             let method = node_text(node.child_by_field_name("name")?, src).to_string();
             let receiver = node
                 .child_by_field_name("object")
@@ -491,6 +632,75 @@ fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
             })
         }
         _ => None,
+    }
+}
+
+enum Factory<'a> {
+    /// `mock(Storage.class)`, `ctx.getBean(Storage.class)`: an instance of the class literal.
+    Class(String),
+    /// `Optional.ofNullable(s)`, `List.of(s)`: a container of `s`, which this resolver treats
+    /// as `s` itself (containers unwrap to their element).
+    Wrap(Node<'a>),
+}
+
+fn typed_factory<'a>(node: Node<'a>, src: &[u8]) -> Option<Factory<'a>> {
+    let method = node_text(node.child_by_field_name("name")?, src);
+    let first = named(node.child_by_field_name("arguments")?)
+        .into_iter()
+        .next()?;
+    if first.kind() == "class_literal"
+        && matches!(
+            method,
+            "mock" | "spy" | "getBean" | "getInstance" | "readValue" | "cast"
+        )
+    {
+        let ty = first.named_child(0)?;
+        return Some(Factory::Class(normalize_type_name(node_text(ty, src))));
+    }
+    let object = node_text(node.child_by_field_name("object")?, src);
+    let wraps = matches!(
+        object,
+        "Optional"
+            | "Stream"
+            | "List"
+            | "Set"
+            | "Arrays"
+            | "Collections"
+            | "Mono"
+            | "Flux"
+            | "CompletableFuture"
+    ) && matches!(
+        method,
+        "of" | "ofNullable"
+            | "asList"
+            | "singletonList"
+            | "singleton"
+            | "just"
+            | "justOrEmpty"
+            | "completedFuture"
+    );
+    wraps.then_some(Factory::Wrap(first))
+}
+
+/// `helper(1)` brought in by `import static app.Util.helper;` is a static call on `Util`.
+fn static_import_owner(callee: &str, facts: &FileFacts) -> Option<String> {
+    let import = facts.imports.iter().find(|i| i.local_name == callee)?;
+    let mut segs = import.module_path.rsplit('.');
+    segs.next();
+    segs.next()
+        .filter(|owner| owner.starts_with(|c: char| c.is_ascii_uppercase()))
+        .map(str::to_string)
+}
+
+/// Untyped lambda parameters: `s -> ...`, `(a, b) -> ...`.
+fn lambda_param_names(lambda: Node<'_>, src: &[u8]) -> Vec<String> {
+    match lambda.child_by_field_name("parameters") {
+        Some(p) if p.kind() == "identifier" => vec![node_text(p, src).to_string()],
+        Some(p) if p.kind() == "inferred_parameters" => named(p)
+            .into_iter()
+            .map(|n| node_text(n, src).to_string())
+            .collect(),
+        _ => Vec::new(),
     }
 }
 

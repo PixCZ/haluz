@@ -128,6 +128,7 @@ fn empty_facts(path: &Path, lang: LangId) -> FileFacts {
         types: Vec::new(),
         symbols: Vec::new(),
         calls: Vec::new(),
+        method_refs: Vec::new(),
     }
 }
 
@@ -165,7 +166,7 @@ fn walk_ruby(
             }
             return;
         }
-        "method" => {
+        "method" | "singleton_method" => {
             let Some(n) = node.child_by_field_name("name") else {
                 return;
             };
@@ -192,6 +193,26 @@ fn walk_ruby(
             return;
         }
         "assignment" => {
+            // `@store = Storage.new`: the instance variable becomes a typed field of the class.
+            if let (Some(owner), Some(l), Some(r)) = (
+                cur_type,
+                node.child_by_field_name("left"),
+                node.child_by_field_name("right"),
+            ) && l.kind() == "instance_variable"
+                && r.kind() == "call"
+                && r.child_by_field_name("method").map(|m| node_text(m, src)) == Some("new")
+                && let Some(rc) = r.child_by_field_name("receiver")
+                && let Some(td) = facts.types.iter_mut().rev().find(|t| t.name == owner)
+            {
+                let name = node_text(l, src).to_string();
+                if !td.fields.iter().any(|f| f.name == name) {
+                    td.fields.push(FieldDef {
+                        name,
+                        type_ref: Some(TypeRef::from_raw(node_text(rc, src))),
+                        span: node_span(node),
+                    });
+                }
+            }
             if let Some(sym_idx) = cur_sym
                 && let (Some(l), Some(r)) = (
                     node.child_by_field_name("left"),
@@ -257,6 +278,10 @@ fn ruby_recv(n: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
     match n.kind() {
         "self" => Some(ReceiverExpr::This),
         "identifier" | "constant" => Some(ReceiverExpr::Ident(node_text(n, src).to_string())),
+        "instance_variable" => Some(ReceiverExpr::FieldChain(vec![
+            "this".to_string(),
+            node_text(n, src).to_string(),
+        ])),
         _ => None,
     }
 }
@@ -404,13 +429,7 @@ fn walk_swift(
             {
                 let callee = node_text(suf, src).trim_start_matches('.').to_string();
                 let line = suf.start_position().row + 1;
-                let recv = match obj.kind() {
-                    "self_expression" => Some(ReceiverExpr::This),
-                    "simple_identifier" => {
-                        Some(ReceiverExpr::Ident(node_text(obj, src).to_string()))
-                    }
-                    _ => None,
-                };
+                let recv = chain_receiver(obj, src, "target", "suffix");
                 facts.calls.push(CallSite {
                     callee_name: callee,
                     receiver: recv,
@@ -420,6 +439,13 @@ fn walk_swift(
                     line,
                     byte_offset: node.start_byte(),
                 });
+            } else if let Some(target) = node.named_child(0)
+                && target.kind() == "simple_identifier"
+            {
+                // Inside a type a bare `save()` is an implicit `self.save()`.
+                let mut call = plain_call(target, src, cur_type, cur_sym, node);
+                call.receiver = cur_type.map(|_| ReceiverExpr::This);
+                facts.calls.push(call);
             }
         }
         _ => {}
@@ -451,6 +477,25 @@ fn swift_prop<'a>(
 }
 
 fn swift_infer(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
+    // `try Storage()` / `await Storage.make()` have the type of the wrapped call.
+    if matches!(node.kind(), "try_expression" | "await_expression") {
+        return swift_infer(node.child_by_field_name("expr")?, src);
+    }
+    // `Storage.create(5)`: the return type of a call on a receiver.
+    if node.kind() == "call_expression"
+        && let Some(nav) = node.named_child(0)
+        && nav.kind() == "navigation_expression"
+        && let (Some(obj), Some(suf)) = (
+            nav.child_by_field_name("target"),
+            nav.child_by_field_name("suffix"),
+        )
+    {
+        return Some(TypeSource::CallReturn {
+            receiver: chain_receiver(obj, src, "target", "suffix"),
+            method: node_text(suf, src).trim_start_matches('.').to_string(),
+            arg_count: 0,
+        });
+    }
     if node.kind() == "call_expression"
         && let Some(first) = node.named_child(0)
         && first.kind() == "simple_identifier"
@@ -497,11 +542,42 @@ fn walk_dart(
                     }
                 }
             }
+            // `final Storage store = ...;` / `Storage other;`: typed fields, for `this.store.x()`.
+            let mut fields = Vec::new();
+            if let Some(body) = node.child_by_field_name("body") {
+                let mut bc = body.walk();
+                for member in body.named_children(&mut bc) {
+                    let Some(decl) = member.named_child(0).filter(|d| d.kind() == "declaration")
+                    else {
+                        continue;
+                    };
+                    let mut dc = decl.walk();
+                    let kids: Vec<Node<'_>> = decl.named_children(&mut dc).collect();
+                    let Some(ty) = kids.iter().find(|k| k.kind() == "type") else {
+                        continue;
+                    };
+                    for list in kids
+                        .iter()
+                        .filter(|k| k.kind() == "initialized_identifier_list")
+                    {
+                        let mut lc = list.walk();
+                        for id in list.named_children(&mut lc) {
+                            if let Some(name) = id.child_by_field_name("name") {
+                                fields.push(FieldDef {
+                                    name: node_text(name, src).to_string(),
+                                    type_ref: Some(TypeRef::from_raw(node_text(*ty, src))),
+                                    span: node_span(id),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
             facts.types.push(TypeDef {
                 name: tname.clone(),
                 kind: TypeKind::Class,
                 supertypes,
-                fields: Vec::new(),
+                fields,
                 span: node_span(node),
             });
             if let Some(body) = node.child_by_field_name("body") {
@@ -591,13 +667,7 @@ fn walk_dart(
                     let line = prop.start_position().row + 1;
                     let recv = func
                         .child_by_field_name("object")
-                        .and_then(|o| match o.kind() {
-                            "this" => Some(ReceiverExpr::This),
-                            "identifier" => {
-                                Some(ReceiverExpr::Ident(node_text(o, src).to_string()))
-                            }
-                            _ => None,
-                        });
+                        .and_then(|o| chain_receiver(o, src, "object", "property"));
                     facts.calls.push(CallSite {
                         callee_name: node_text(prop, src).to_string(),
                         receiver: recv,
@@ -610,6 +680,11 @@ fn walk_dart(
                         line,
                         byte_offset: node.start_byte(),
                     });
+                } else if func.kind() == "identifier" {
+                    // Inside a class a bare `save()` is an implicit `this.save()`.
+                    let mut call = plain_call(func, src, cur_type, cur_sym, node);
+                    call.receiver = cur_type.map(|_| ReceiverExpr::This);
+                    facts.calls.push(call);
                 }
             }
         }
@@ -622,6 +697,21 @@ fn walk_dart(
 }
 
 fn dart_infer(val: Node<'_>, src: &[u8]) -> Option<TypeSource> {
+    // `Storage.create(5)`: the return type of a call on a receiver.
+    if val.kind() == "call_expression"
+        && let Some(f) = val.child_by_field_name("function")
+        && f.kind() == "member_expression"
+        && let (Some(obj), Some(prop)) = (
+            f.child_by_field_name("object"),
+            f.child_by_field_name("property"),
+        )
+    {
+        return Some(TypeSource::CallReturn {
+            receiver: chain_receiver(obj, src, "object", "property"),
+            method: node_text(prop, src).to_string(),
+            arg_count: named_child_count(val.child_by_field_name("arguments")),
+        });
+    }
     if val.kind() == "call_expression"
         && let Some(f) = val.child_by_field_name("function")
         && f.kind() == "identifier"
@@ -749,22 +839,22 @@ fn walk_lua(
                         .or_else(|| n.child_by_field_name("field")),
                 )
             {
-                let tbl_txt = node_text(tbl, src);
-                let recv = if tbl_txt == "self" {
-                    ReceiverExpr::This
-                } else {
-                    ReceiverExpr::Ident(tbl_txt.to_string())
-                };
                 let line = meth.start_position().row + 1;
                 facts.calls.push(CallSite {
                     callee_name: node_text(meth, src).to_string(),
-                    receiver: Some(recv),
+                    receiver: chain_receiver(tbl, src, "table", "field"),
                     args: Vec::new(),
                     enclosing_symbol: cur_sym,
                     enclosing_type: cur_type.map(str::to_string),
                     line,
                     byte_offset: node.start_byte(),
                 });
+            } else if let Some(n) = node.child_by_field_name("name")
+                && n.kind() == "identifier"
+            {
+                facts
+                    .calls
+                    .push(plain_call(n, src, cur_type, cur_sym, node));
             }
         }
         _ => {}
@@ -834,8 +924,46 @@ fn walk_elixir(
                     });
                     if let Some(b) = do_block {
                         walk_elixir(b, src, cur_type, Some(sym_idx), facts);
+                    } else if let Some(a) = args {
+                        // `def f(x), do: body`: the body sits in the keyword list after the head.
+                        let mut ac = a.walk();
+                        for ch in a.named_children(&mut ac).skip(1) {
+                            walk_elixir(ch, src, cur_type, Some(sym_idx), facts);
+                        }
                     }
                     return;
+                }
+                const SPECIAL_FORMS: &[&str] = &[
+                    "def",
+                    "defp",
+                    "defmacro",
+                    "defmacrop",
+                    "defstruct",
+                    "defimpl",
+                    "defprotocol",
+                    "defdelegate",
+                    "defguard",
+                    "alias",
+                    "import",
+                    "require",
+                    "use",
+                    "if",
+                    "unless",
+                    "case",
+                    "cond",
+                    "with",
+                    "for",
+                    "fn",
+                    "quote",
+                    "unquote",
+                    "receive",
+                    "try",
+                    "raise",
+                ];
+                if !SPECIAL_FORMS.contains(&kw) {
+                    facts
+                        .calls
+                        .push(plain_call(target, src, cur_type, cur_sym, node));
                 }
                 if kw == "alias"
                     && let Some(a) = args
@@ -969,6 +1097,35 @@ fn walk_zig(
                 }
             }
         }
+        // `test "name" { ... }`: in-file tests, so their calls list as tests.
+        "test_declaration" => {
+            let Some(block) = node
+                .named_children(&mut node.walk())
+                .find(|c| c.kind() == "block")
+            else {
+                return;
+            };
+            let sym_idx = facts.symbols.len();
+            // Named by the title, so a query for `test` does not list every test block.
+            let title = node
+                .named_children(&mut node.walk())
+                .find(|c| matches!(c.kind(), "string" | "identifier"))
+                .map(|c| node_text(c, src).trim_matches('"').to_string())
+                .filter(|t| !t.is_empty());
+            facts.symbols.push(SymbolDef {
+                name: title.unwrap_or_else(|| "test".to_string()),
+                owner_type: cur_type.map(str::to_string),
+                trait_name: None,
+                kind: SymbolKind::Test,
+                params: Vec::new(),
+                return_type: None,
+                signature: compact_signature(src, node, Some(block.start_byte())),
+                span: node_span(node),
+                locals: Vec::new(),
+            });
+            walk_zig(block, src, cur_type, Some(sym_idx), facts);
+            return;
+        }
         "function_declaration" => {
             let mut fn_name = None;
             let mut params = Vec::new();
@@ -1033,17 +1190,7 @@ fn walk_zig(
                 )
             {
                 let line = mem.start_position().row + 1;
-                let recv = match obj.kind() {
-                    "identifier" => {
-                        let t = node_text(obj, src);
-                        if t == "self" {
-                            Some(ReceiverExpr::This)
-                        } else {
-                            Some(ReceiverExpr::Ident(t.to_string()))
-                        }
-                    }
-                    _ => None,
-                };
+                let recv = chain_receiver(obj, src, "object", "member");
                 facts.calls.push(CallSite {
                     callee_name: node_text(mem, src).to_string(),
                     receiver: recv,
@@ -1053,6 +1200,12 @@ fn walk_zig(
                     line,
                     byte_offset: node.start_byte(),
                 });
+            } else if let Some(func) = node.child_by_field_name("function")
+                && func.kind() == "identifier"
+            {
+                facts
+                    .calls
+                    .push(plain_call(func, src, cur_type, cur_sym, node));
             }
         }
         _ => {}
@@ -1060,6 +1213,53 @@ fn walk_zig(
     let mut c = node.walk();
     for ch in node.named_children(&mut c) {
         walk_zig(ch, src, cur_type, cur_sym, facts);
+    }
+}
+
+/// Receiver of `a.b.c.method()`: the `a.b.c` part, for grammars that nest an object field and
+/// a member field (`self.store` becomes a this-rooted field chain).
+fn chain_receiver(node: Node<'_>, src: &[u8], obj: &str, member: &str) -> Option<ReceiverExpr> {
+    fn parts(n: Node<'_>, src: &[u8], obj: &str, member: &str, out: &mut Vec<String>) -> bool {
+        if let (Some(o), Some(m)) = (n.child_by_field_name(obj), n.child_by_field_name(member)) {
+            let ok = parts(o, src, obj, member, out);
+            out.push(node_text(m, src).trim_start_matches('.').to_string());
+            return ok;
+        }
+        let t = node_text(n, src);
+        let t = if matches!(t, "self" | "this") {
+            "this"
+        } else {
+            t
+        };
+        out.push(t.to_string());
+        !t.is_empty() && t.chars().all(|c| c.is_alphanumeric() || c == '_')
+    }
+    let mut chain = Vec::new();
+    if !parts(node, src, obj, member, &mut chain) {
+        return None;
+    }
+    Some(match chain.as_slice() {
+        [one] if one == "this" => ReceiverExpr::This,
+        [one] => ReceiverExpr::Ident(one.clone()),
+        _ => ReceiverExpr::FieldChain(chain),
+    })
+}
+
+fn plain_call(
+    callee: Node<'_>,
+    src: &[u8],
+    cur_type: Option<&str>,
+    cur_sym: Option<usize>,
+    call: Node<'_>,
+) -> CallSite {
+    CallSite {
+        callee_name: node_text(callee, src).to_string(),
+        receiver: None,
+        args: Vec::new(),
+        enclosing_symbol: cur_sym,
+        enclosing_type: cur_type.map(str::to_string),
+        line: callee.start_position().row + 1,
+        byte_offset: call.start_byte(),
     }
 }
 

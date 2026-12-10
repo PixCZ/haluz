@@ -25,8 +25,9 @@ Core invariants:
     `prctl` + Landlock on Linux) with zero file-writing or installer code compiled in. Windows
     uses Low Integrity + Job Object + `SetProcessMitigationPolicy`: no exec and no writes to
     Medium+-labelled paths, but no network block (reported `UNSUPPORTED`).
-  - `haluz-setup`: separate binary that enters a no-network, no-exec, write-whitelisted sandbox
-    (`~/.local/bin` and AI client config paths) before touching disk.
+  - `haluz-setup`: separate binary. On macOS it enters a no-network, no-exec, write-whitelisted
+    Seatbelt sandbox (`~/.local/bin` and AI client config paths) before touching disk; on Linux
+    and Windows `enter_installer_sandbox` is still a no-op.
 - **Single compact MCP tool (`code_explore`)**: keeps subagent prompts and token usage minimal.
 - **No panics in production paths**: `[lints.clippy]` in `Cargo.toml` denies `unwrap_used`,
   `expect_used`, `panic`, `todo`, `unimplemented`, `undocumented_unsafe_blocks`, and

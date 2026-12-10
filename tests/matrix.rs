@@ -1,0 +1,2197 @@
+//! Cross-language matrix: one scenario written in every language, checked with the same queries.
+//!
+//! Each fixture defines `Storage` (instance `save`, static `create`), an unrelated `Other` with
+//! its own `save`, a free function, and a caller that reaches them through a parameter (1), a
+//! local (3, 8), a field (4), a static call (5), a direct call (6) and a module path (7). The
+//! numeric argument tags each call so checks can name it by snippet.
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use haluz::resolve::{ExploreRequest, explore};
+
+/// `Has(query, snippet, tag)`: a listed call whose snippet contains `snippet` has `tag` in its
+/// `[...]` label. `Not(query, snippet, tag)`: no listed call matches both. `Def(query, text)`:
+/// the Defs section mentions `text`. `InTests(query, snippet)`: the call is listed under tests.
+enum Check {
+    InTests(&'static str, &'static str),
+    Has(&'static str, &'static str, &'static str),
+    Not(&'static str, &'static str, &'static str),
+    Def(&'static str, &'static str),
+}
+use Check::{Def, Has, InTests, Not};
+
+struct Case {
+    lang: &'static str,
+    files: &'static [(&'static str, &'static str)],
+    checks: &'static [Check],
+}
+
+const CASES: &[Case] = &[
+    Case {
+        lang: "rust",
+        files: &[(
+            "src/main.rs",
+            r#"pub struct Storage;
+pub struct Other;
+impl Storage {
+    pub fn create(n: i32) -> Storage { Storage }
+    pub fn save(&self, n: i32) {}
+}
+impl Other {
+    pub fn save(&self, n: i32) {}
+}
+pub fn write_atomic(n: i32) {}
+mod storage {
+    pub fn write_atomic(n: i32) {}
+}
+pub struct Service { store: Storage }
+impl Service {
+    fn go(&self) { self.store.save(4); }
+}
+pub fn run(s: Storage, o: Other, storage: Other) {
+    s.save(1);
+    o.save(2);
+    let x = Storage::create(5);
+    x.save(3);
+    let y = Storage {};
+    y.save(8);
+    write_atomic(6);
+    crate::storage::write_atomic(7);
+}
+#[test]
+fn saves() {
+    write_atomic(9);
+}
+"#,
+        )],
+        checks: &[
+            Has("Storage.save", "s.save(1)", "exact: Storage"),
+            Has("Storage.save", "x.save(3)", "exact: Storage"),
+            Has("Storage.save", "y.save(8)", "exact: Storage"),
+            Has("Storage.save", "store.save(4)", "exact: Storage"),
+            Not("Storage.save", "o.save(2)", ""),
+            Has("Storage.create", "create(5)", "exact"),
+            Has("write_atomic", "write_atomic(6)", "exact"),
+            Has("write_atomic", "storage::write_atomic(7)", "exact: direct"),
+            InTests("write_atomic", "write_atomic(9)"),
+            Def("src/main.rs", "Service"),
+            Def("src/main.rs", "write_atomic"),
+        ],
+    },
+    Case {
+        lang: "java",
+        files: &[(
+            "App.java",
+            r#"class Storage {
+    static Storage create(int n) { return new Storage(); }
+    void save(int n) {}
+}
+class Other {
+    void save(int n) {}
+}
+class Util {
+    static void writeAtomic(int n) {}
+}
+class Service {
+    private Storage store;
+    void go() { this.store.save(4); }
+}
+class App {
+    void run(Storage s, Other o) {
+        s.save(1);
+        o.save(2);
+        Storage x = Storage.create(5);
+        x.save(3);
+        var y = new Storage();
+        y.save(8);
+        Util.writeAtomic(6);
+        app.Util.writeAtomic(7);
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Storage.save", "s.save(1)", "exact: Storage"),
+            Has("Storage.save", "x.save(3)", "exact: Storage"),
+            Has("Storage.save", "y.save(8)", "exact: Storage"),
+            Has("Storage.save", "store.save(4)", "exact: Storage"),
+            Not("Storage.save", "o.save(2)", ""),
+            Has("Storage.create", "create(5)", "exact: Storage"),
+            Has("Util.writeAtomic", "Util.writeAtomic(6)", "exact: Util"),
+            Has("writeAtomic", "app.Util.writeAtomic(7)", ""),
+            Def("App.java", "Service"),
+            Def("App.java", "writeAtomic"),
+        ],
+    },
+    Case {
+        lang: "kotlin",
+        files: &[(
+            "App.kt",
+            r#"class Storage {
+    companion object {
+        fun create(n: Int): Storage = Storage()
+    }
+    fun save(n: Int) {}
+}
+class Other {
+    fun save(n: Int) {}
+}
+fun writeAtomic(n: Int) {}
+class Service(private val store: Storage) {
+    fun go() { this.store.save(4) }
+}
+fun run(s: Storage, o: Other) {
+    s.save(1)
+    o.save(2)
+    val x = Storage.create(5)
+    x.save(3)
+    val y = Storage()
+    y.save(8)
+    writeAtomic(6)
+}
+"#,
+        )],
+        checks: &[
+            Has("Storage.save", "s.save(1)", "exact: Storage"),
+            Has("Storage.save", "x.save(3)", "exact: Storage"),
+            Has("Storage.save", "y.save(8)", "exact: Storage"),
+            Has("Storage.save", "store.save(4)", "exact: Storage"),
+            Not("Storage.save", "o.save(2)", ""),
+            Has("Storage.create", "create(5)", "exact: Storage"),
+            Has("writeAtomic", "writeAtomic(6)", "exact: direct"),
+            Def("App.kt", "Service"),
+            Def("App.kt", "create"),
+        ],
+    },
+    Case {
+        lang: "scala",
+        files: &[(
+            "App.scala",
+            r#"class Storage {
+  def save(n: Int): Unit = {}
+}
+object Storage {
+  def create(n: Int): Storage = new Storage()
+}
+class Other {
+  def save(n: Int): Unit = {}
+}
+object Util {
+  def writeAtomic(n: Int): Unit = {}
+}
+class Service(store: Storage) {
+  def go(): Unit = { this.store.save(4) }
+}
+object App {
+  def run(s: Storage, o: Other): Unit = {
+    s.save(1)
+    o.save(2)
+    val x = Storage.create(5)
+    x.save(3)
+    val y = new Storage()
+    y.save(8)
+    Util.writeAtomic(6)
+  }
+}
+"#,
+        )],
+        checks: &[
+            Has("Storage.save", "s.save(1)", "exact: Storage"),
+            Has("Storage.save", "x.save(3)", "exact: Storage"),
+            Has("Storage.save", "y.save(8)", "exact: Storage"),
+            Has("Storage.save", "store.save(4)", "exact: Storage"),
+            Not("Storage.save", "o.save(2)", ""),
+            Has("Storage.create", "create(5)", "exact: Storage"),
+            Has("Util.writeAtomic", "writeAtomic(6)", "exact: Util"),
+            Def("App.scala", "Service"),
+            Def("App.scala", "writeAtomic"),
+        ],
+    },
+    Case {
+        lang: "csharp",
+        files: &[(
+            "App.cs",
+            r#"namespace App {
+class Storage {
+    public static Storage Create(int n) { return new Storage(); }
+    public void Save(int n) {}
+}
+class Other {
+    public void Save(int n) {}
+}
+static class Util {
+    public static void WriteAtomic(int n) {}
+}
+class Service {
+    private Storage store;
+    void Go() { this.store.Save(4); }
+}
+class Program {
+    void Run(Storage s, Other o) {
+        s.Save(1);
+        o.Save(2);
+        var x = Storage.Create(5);
+        x.Save(3);
+        var y = new Storage();
+        y.Save(8);
+        Util.WriteAtomic(6);
+        App.Util.WriteAtomic(7);
+    }
+}
+}
+"#,
+        )],
+        checks: &[
+            Has("Storage.Save", "s.Save(1)", "exact: Storage"),
+            Has("Storage.Save", "x.Save(3)", "exact: Storage"),
+            Has("Storage.Save", "y.Save(8)", "exact: Storage"),
+            Has("Storage.Save", "store.Save(4)", "exact: Storage"),
+            Not("Storage.Save", "o.Save(2)", ""),
+            Has("Storage.Create", "Create(5)", "exact: Storage"),
+            Has("Util.WriteAtomic", "Util.WriteAtomic(6)", "exact: Util"),
+            Has("WriteAtomic", "App.Util.WriteAtomic(7)", ""),
+            Def("App.cs", "Service"),
+            Def("App.cs", "WriteAtomic"),
+        ],
+    },
+    Case {
+        lang: "vb",
+        files: &[(
+            "App.vb",
+            r#"Namespace App
+Class Storage
+    Public Shared Function Create(n As Integer) As Storage
+        Return New Storage()
+    End Function
+    Public Sub Save(n As Integer)
+    End Sub
+End Class
+Class Other
+    Public Sub Save(n As Integer)
+    End Sub
+End Class
+Module Util
+    Public Sub WriteAtomic(n As Integer)
+    End Sub
+End Module
+Class Service
+    Private store As Storage
+    Sub Go()
+        Me.store.Save(4)
+    End Sub
+End Class
+Class Program
+    Sub Run(s As Storage, o As Other)
+        s.Save(1)
+        o.Save(2)
+        Dim x = Storage.Create(5)
+        x.Save(3)
+        Dim y As New Storage()
+        y.Save(8)
+        WriteAtomic(6)
+        Util.WriteAtomic(7)
+    End Sub
+End Class
+End Namespace
+"#,
+        )],
+        checks: &[
+            Has("Storage.Save", "s.Save(1)", "exact: Storage"),
+            Has("Storage.Save", "x.Save(3)", "exact: Storage"),
+            Has("Storage.Save", "y.Save(8)", "exact: Storage"),
+            Has("Storage.Save", "store.Save(4)", "exact: Storage"),
+            Not("Storage.Save", "o.Save(2)", ""),
+            Has("Storage.Create", "Create(5)", "exact: Storage"),
+            Has("WriteAtomic", "WriteAtomic(6)", "exact"),
+            Has("WriteAtomic", "Util.WriteAtomic(7)", "exact"),
+            Def("App.vb", "Service"),
+            Def("App.vb", "WriteAtomic"),
+        ],
+    },
+    Case {
+        lang: "go",
+        files: &[
+            (
+                "main.go",
+                r#"package main
+
+import "example.com/app/storage"
+
+type Storage struct{}
+
+func NewStorage(n int) *Storage { return &Storage{} }
+func (s *Storage) Save(n int)   {}
+
+type Other struct{}
+
+func (o *Other) Save(n int) {}
+func writeAtomic(n int)     {}
+
+type Service struct{ store *Storage }
+
+func (svc *Service) Go() { svc.store.Save(4) }
+
+func run(s *Storage, o *Other) {
+	s.Save(1)
+	o.Save(2)
+	x := NewStorage(5)
+	x.Save(3)
+	y := &Storage{}
+	y.Save(8)
+	writeAtomic(6)
+	storage.WriteAtomic(7)
+	st, _ := storage.New(1)
+	st.Close(16)
+}
+"#,
+            ),
+            (
+                "storage/storage.go",
+                "package storage\n\nfunc WriteAtomic(n int) {}\n\ntype Store struct{}\n\nfunc New(n int) (*Store, error) { return &Store{}, nil }\nfunc (s *Store) Close(n int) {}\n",
+            ),
+        ],
+        checks: &[
+            Has("Storage.Save", "s.Save(1)", "exact: Storage"),
+            Has("Storage.Save", "x.Save(3)", "exact: Storage"),
+            Has("Storage.Save", "y.Save(8)", "exact: Storage"),
+            Has("Storage.Save", "store.Save(4)", "exact: Storage"),
+            Not("Storage.Save", "o.Save(2)", ""),
+            Has("NewStorage", "NewStorage(5)", "exact: direct"),
+            Has("writeAtomic", "writeAtomic(6)", "exact: direct"),
+            Has("WriteAtomic", "storage.WriteAtomic(7)", "exact"),
+            Has("Store.Close", "st.Close(16)", "exact: Store"),
+            Def("main.go", "Service"),
+            Def("main.go", "writeAtomic"),
+        ],
+    },
+    Case {
+        lang: "c",
+        files: &[(
+            "app.c",
+            r#"typedef struct Storage { int n; } Storage;
+Storage* storage_create(int n) { return 0; }
+void storage_save(Storage* s, int n) {}
+static void write_atomic(int n) {}
+void run(Storage* s) {
+    storage_save(s, 1);
+    Storage* x = storage_create(5);
+    write_atomic(6);
+}
+"#,
+        )],
+        checks: &[
+            Has("storage_save", "storage_save(s, 1)", "exact: direct"),
+            Has("storage_create", "storage_create(5)", "exact: direct"),
+            Has("write_atomic", "write_atomic(6)", "exact: direct"),
+            Def("app.c", "Storage"),
+            Def("app.c", "write_atomic"),
+        ],
+    },
+    Case {
+        lang: "cpp",
+        files: &[(
+            "app.cpp",
+            r#"class Storage {
+public:
+    static Storage* create(int n) { return new Storage(); }
+    void save(int n) {}
+};
+class Other {
+public:
+    void save(int n) {}
+};
+namespace storage {
+void write_atomic(int n) {}
+}
+void write_atomic(int n) {}
+class Service {
+    Storage* store;
+    void go() { this->store->save(4); }
+};
+void run(Storage* s, Other* o, Other* storage) {
+    s->save(1);
+    o->save(2);
+    Storage* x = Storage::create(5);
+    x->save(3);
+    auto y = new Storage();
+    y->save(8);
+    write_atomic(6);
+    storage::write_atomic(7);
+}
+"#,
+        )],
+        checks: &[
+            Has("Storage.save", "s->save(1)", "exact: Storage"),
+            Has("Storage.save", "x->save(3)", "exact: Storage"),
+            Has("Storage.save", "y->save(8)", "exact: Storage"),
+            Has("Storage.save", "store->save(4)", "exact: Storage"),
+            Not("Storage.save", "o->save(2)", ""),
+            Has("Storage.create", "create(5)", "exact: Storage"),
+            Has("write_atomic", "write_atomic(6)", "exact: direct"),
+            Not("write_atomic", "storage::write_atomic(7)", "Other"),
+            Has("write_atomic", "storage::write_atomic(7)", "exact"),
+            Def("app.cpp", "Service"),
+            Def("app.cpp", "write_atomic"),
+        ],
+    },
+    Case {
+        lang: "python",
+        files: &[
+            (
+                "app.py",
+                r#"import storage
+
+
+class Storage:
+    @staticmethod
+    def create(n) -> "Storage":
+        return Storage()
+
+    def save(self, n):
+        pass
+
+
+class Other:
+    def save(self, n):
+        pass
+
+
+def write_atomic(n):
+    pass
+
+
+class Service:
+    def __init__(self, store: Storage):
+        self.store = store
+        self.cache = Storage()
+
+    def go(self):
+        self.store.save(4)
+
+    def go2(self):
+        self.cache.save(14)
+
+
+def run(s: Storage, o: Other):
+    s.save(1)
+    o.save(2)
+    x = Storage.create(5)
+    x.save(3)
+    y = Storage()
+    y.save(8)
+    write_atomic(6)
+    storage.write_atomic(7)
+"#,
+            ),
+            ("storage.py", "def write_atomic(n):\n    pass\n"),
+        ],
+        checks: &[
+            Has("Storage.save", "s.save(1)", "exact: Storage"),
+            Has("Storage.save", "x.save(3)", "exact: Storage"),
+            Has("Storage.save", "y.save(8)", "exact: Storage"),
+            Has("Storage.save", "store.save(4)", "exact: Storage"),
+            Not("Storage.save", "o.save(2)", ""),
+            Has("Storage.create", "create(5)", "exact: Storage"),
+            Has("write_atomic", "write_atomic(6)", "exact: direct"),
+            Has("write_atomic", "storage.write_atomic(7)", "exact"),
+            Has("Storage.save", "cache.save(14)", "exact: Storage"),
+            Def("app.py", "Service"),
+            Def("app.py", "write_atomic"),
+        ],
+    },
+    Case {
+        lang: "ruby",
+        files: &[(
+            "app.rb",
+            r#"class Storage
+  def self.create(n)
+    Storage.new
+  end
+
+  def save(n)
+  end
+end
+
+class Other
+  def save(n)
+  end
+end
+
+module Util
+  def self.write_atomic(n)
+  end
+end
+
+class Service
+  def initialize
+    @store = Storage.new
+  end
+
+  def go
+    @store.save(4)
+  end
+end
+
+def run(o)
+  o.save(2)
+  x = Storage.new
+  x.save(3)
+  Storage.create(5)
+  Util.write_atomic(6)
+  Util::write_atomic(7)
+end
+"#,
+        )],
+        checks: &[
+            Has("Storage.save", "x.save(3)", "exact: Storage"),
+            Has("Storage.save", "@store.save(4)", "exact: Storage"),
+            Not("Storage.save", "o.save(2)", ""),
+            Has("Storage.create", "create(5)", "exact: Storage"),
+            Has("Util.write_atomic", "Util.write_atomic(6)", "exact: Util"),
+            Has("Util.write_atomic", "Util::write_atomic(7)", "exact: Util"),
+            Def("app.rb", "Service"),
+            Def("app.rb", "write_atomic"),
+            Def("Util.write_atomic", "write_atomic"),
+        ],
+    },
+    Case {
+        lang: "php",
+        files: &[(
+            "app.php",
+            r#"<?php
+namespace App;
+
+class Storage {
+    public static function create(int $n): Storage { return new Storage(); }
+    public function save(int $n): void {}
+}
+class Other {
+    public function save(int $n): void {}
+}
+function write_atomic(int $n): void {}
+function make_storage() { return new Storage(); }
+class Service {
+    private Storage $store;
+    public function go(): void { $this->store->save(4); }
+}
+function run(Storage $s, Other $o): void {
+    $s->save(1);
+    $o->save(2);
+    $x = Storage::create(5);
+    $x->save(3);
+    $y = new Storage();
+    $y->save(8);
+    write_atomic(6);
+    \App\write_atomic(7);
+    make_storage()->save(17);
+    $z = make_storage();
+    $z->save(18);
+}
+"#,
+        )],
+        checks: &[
+            Has("Storage.save", "$s->save(1)", "exact: Storage"),
+            Has("Storage.save", "$x->save(3)", "exact: Storage"),
+            Has("Storage.save", "$y->save(8)", "exact: Storage"),
+            Has("Storage.save", "store->save(4)", "exact: Storage"),
+            Not("Storage.save", "$o->save(2)", ""),
+            Has("Storage.create", "create(5)", "exact: Storage"),
+            Has("write_atomic", "write_atomic(6)", "exact: direct"),
+            Has("write_atomic", "\\App\\write_atomic(7)", "exact"),
+            Has("Storage.save", "make_storage()->save(17)", "exact: Storage"),
+            Has("Storage.save", "$z->save(18)", "exact: Storage"),
+            Def("app.php", "Service"),
+            Def("app.php", "write_atomic"),
+        ],
+    },
+    Case {
+        lang: "typescript",
+        files: &[
+            (
+                "app.ts",
+                r#"import * as storage from './storage';
+
+export class Storage {
+  static create(n: number): Storage { return new Storage(); }
+  save(n: number): void {}
+}
+export class Other {
+  save(n: number): void {}
+}
+export function writeAtomic(n: number): void {}
+class Service {
+  constructor(private store: Storage) {}
+  go(): void { this.store.save(4); }
+}
+export function run(s: Storage, o: Other): void {
+  s.save(1);
+  o.save(2);
+  const x = Storage.create(5);
+  x.save(3);
+  const y = new Storage();
+  y.save(8);
+  writeAtomic(6);
+  storage.writeAtomic(7);
+  (s as any).save(19);
+}
+describe('storage', () => {
+  const p = new Storage();
+  it('saves', () => {
+    p.save(20);
+  });
+});
+"#,
+            ),
+            (
+                "storage.ts",
+                "export function writeAtomic(n: number): void {}\n",
+            ),
+        ],
+        checks: &[
+            Has("Storage.save", "s.save(1)", "exact: Storage"),
+            Has("Storage.save", "x.save(3)", "exact: Storage"),
+            Has("Storage.save", "y.save(8)", "exact: Storage"),
+            Has("Storage.save", "store.save(4)", "exact: Storage"),
+            Not("Storage.save", "o.save(2)", ""),
+            Has("Storage.create", "create(5)", "exact: Storage"),
+            Has("writeAtomic", "writeAtomic(6)", "exact: direct"),
+            Has("writeAtomic", "storage.writeAtomic(7)", "exact"),
+            Has("Storage.save", "(s as any).save(19)", "exact: Storage"),
+            Has("Storage.save", "p.save(20)", "exact: Storage"),
+            InTests("Storage.save", "p.save(20)"),
+            Def("app.ts", "Service"),
+            Def("app.ts", "writeAtomic"),
+        ],
+    },
+    Case {
+        lang: "javascript",
+        files: &[
+            (
+                "app.js",
+                r#"import * as storage from './storage.js';
+
+export class Storage {
+  static create(n) { return new Storage(); }
+  save(n) {}
+}
+export class Other {
+  save(n) {}
+}
+export function writeAtomic(n) {}
+class Service {
+  constructor() { this.store = new Storage(); }
+  go() { this.store.save(4); }
+}
+export function run(o) {
+  o.save(2);
+  const y = new Storage();
+  y.save(8);
+  writeAtomic(6);
+  storage.writeAtomic(7);
+  Storage.create(5);
+}
+"#,
+            ),
+            ("storage.js", "export function writeAtomic(n) {}\n"),
+        ],
+        checks: &[
+            Has("Storage.save", "y.save(8)", "exact: Storage"),
+            Has("Storage.save", "store.save(4)", "exact: Storage"),
+            Not("Storage.save", "o.save(2)", ""),
+            Has("Storage.create", "create(5)", "exact: Storage"),
+            Has("writeAtomic", "writeAtomic(6)", "exact: direct"),
+            Has("writeAtomic", "storage.writeAtomic(7)", "exact"),
+            Def("app.js", "Service"),
+            Def("app.js", "writeAtomic"),
+        ],
+    },
+    Case {
+        lang: "pascal",
+        files: &[(
+            "app.pas",
+            r#"unit App;
+
+interface
+
+type
+  TStorage = class
+  public
+    class function Make(n: Integer): TStorage;
+    procedure Save(n: Integer);
+  end;
+
+  TOther = class
+  public
+    procedure Save(n: Integer);
+  end;
+
+procedure WriteAtomic(n: Integer);
+
+implementation
+
+class function TStorage.Make(n: Integer): TStorage;
+begin
+  Result := TStorage.Create;
+end;
+
+procedure TStorage.Save(n: Integer);
+begin
+end;
+
+procedure TOther.Save(n: Integer);
+begin
+end;
+
+procedure WriteAtomic(n: Integer);
+begin
+end;
+
+procedure Run(s: TStorage; o: TOther);
+var
+  x: TStorage;
+begin
+  s.Save(1);
+  o.Save(2);
+  x := TStorage.Make(5);
+  x.Save(3);
+  WriteAtomic(6);
+end;
+
+end.
+"#,
+        )],
+        checks: &[
+            Has("TStorage.Save", "s.Save(1)", "exact: TStorage"),
+            Has("TStorage.Save", "x.Save(3)", "exact: TStorage"),
+            Not("TStorage.Save", "o.Save(2)", ""),
+            Has("TStorage.Make", "Make(5)", "exact: TStorage"),
+            Has("WriteAtomic", "WriteAtomic(6)", "exact: direct"),
+            Def("app.pas", "TStorage"),
+            Def("app.pas", "WriteAtomic"),
+        ],
+    },
+    Case {
+        lang: "swift",
+        files: &[(
+            "App.swift",
+            r#"class Storage {
+    static func create(_ n: Int) -> Storage { return Storage() }
+    func save(_ n: Int) {}
+}
+class Other {
+    func save(_ n: Int) {}
+}
+func writeAtomic(_ n: Int) {}
+class Service {
+    let store: Storage = Storage()
+    func go() { self.store.save(4) }
+}
+func run(s: Storage, o: Other) {
+    s.save(1)
+    o.save(2)
+    let x = Storage.create(5)
+    x.save(3)
+    let y = Storage()
+    y.save(8)
+    writeAtomic(6)
+    let t = try Storage()
+    t.save(15)
+}
+"#,
+        )],
+        checks: &[
+            Has("Storage.save", "s.save(1)", "exact: Storage"),
+            Has("Storage.save", "x.save(3)", "exact: Storage"),
+            Has("Storage.save", "y.save(8)", "exact: Storage"),
+            Has("Storage.save", "store.save(4)", "exact: Storage"),
+            Has("Storage.save", "t.save(15)", "exact: Storage"),
+            Not("Storage.save", "o.save(2)", ""),
+            Has("Storage.create", "create(5)", "exact: Storage"),
+            Has("writeAtomic", "writeAtomic(6)", "exact: direct"),
+            Def("App.swift", "Service"),
+            Def("App.swift", "writeAtomic"),
+        ],
+    },
+    Case {
+        lang: "dart",
+        files: &[(
+            "app.dart",
+            r#"class Storage {
+  static Storage create(int n) => Storage();
+  void save(int n) {}
+}
+class Other {
+  void save(int n) {}
+}
+void writeAtomic(int n) {}
+class Service {
+  final Storage store = Storage();
+  void go() { this.store.save(4); }
+}
+void run(Storage s, Other o) {
+  s.save(1);
+  o.save(2);
+  var x = Storage.create(5);
+  x.save(3);
+  var y = Storage();
+  y.save(8);
+  writeAtomic(6);
+}
+"#,
+        )],
+        checks: &[
+            Has("Storage.save", "s.save(1)", "exact: Storage"),
+            Has("Storage.save", "x.save(3)", "exact: Storage"),
+            Has("Storage.save", "y.save(8)", "exact: Storage"),
+            Has("Storage.save", "store.save(4)", "exact: Storage"),
+            Not("Storage.save", "o.save(2)", ""),
+            Has("Storage.create", "create(5)", "exact: Storage"),
+            Has("writeAtomic", "writeAtomic(6)", "exact: direct"),
+            Def("app.dart", "Service"),
+            Def("app.dart", "writeAtomic"),
+        ],
+    },
+    Case {
+        lang: "lua",
+        files: &[(
+            "app.lua",
+            r#"local Storage = {}
+Storage.__index = Storage
+
+function Storage.create(n)
+  return setmetatable({}, Storage)
+end
+
+function Storage:save(n)
+end
+
+local Other = {}
+
+function Other:save(n)
+end
+
+local function write_atomic(n)
+end
+
+local function run(o)
+  o:save(2)
+  local x = Storage.create(5)
+  write_atomic(6)
+end
+"#,
+        )],
+        checks: &[
+            Not("Storage.save", "o:save(2)", ""),
+            Has("Storage.create", "create(5)", "exact: Storage"),
+            Has("write_atomic", "write_atomic(6)", "exact: direct"),
+            Def("app.lua", "save"),
+            Def("app.lua", "write_atomic"),
+        ],
+    },
+    Case {
+        lang: "elixir",
+        files: &[(
+            "app.ex",
+            r#"defmodule Storage do
+  def create(n), do: %{n: n}
+  def save(s, n), do: s
+end
+
+defmodule Other do
+  def save(s, n), do: s
+end
+
+defmodule App do
+  defp write_atomic(n), do: n
+
+  def run(o) do
+    s = Storage.create(5)
+    Storage.save(s, 1)
+    Other.save(o, 2)
+    write_atomic(6)
+  end
+end
+"#,
+        )],
+        checks: &[
+            Has("Storage.save", "Storage.save(s, 1)", "exact: Storage"),
+            Not("Storage.save", "Other.save(o, 2)", ""),
+            Has("Storage.create", "create(5)", "exact: Storage"),
+            Has("write_atomic", "write_atomic(6)", "exact: direct"),
+            Def("app.ex", "save"),
+            Def("app.ex", "write_atomic"),
+        ],
+    },
+    Case {
+        lang: "zig",
+        files: &[(
+            "app.zig",
+            r#"const Storage = struct {
+    n: i32,
+    pub fn create(n: i32) Storage {
+        return Storage{ .n = n };
+    }
+    pub fn save(self: *Storage, n: i32) void {
+        _ = self;
+        _ = n;
+    }
+};
+const Other = struct {
+    pub fn save(self: *Other, n: i32) void {
+        _ = self;
+        _ = n;
+    }
+};
+fn writeAtomic(n: i32) void {
+    _ = n;
+}
+const Service = struct {
+    store: Storage,
+    fn go(self: *Service) void {
+        self.store.save(4);
+    }
+};
+pub fn run(s: *Storage, o: *Other) void {
+    s.save(1);
+    o.save(2);
+    var x = Storage.create(5);
+    x.save(3);
+    writeAtomic(6);
+}
+test "saves" {
+    writeAtomic(9);
+}
+"#,
+        )],
+        checks: &[
+            Has("Storage.save", "s.save(1)", "exact: Storage"),
+            Has("Storage.save", "x.save(3)", "exact: Storage"),
+            Has("Storage.save", "store.save(4)", "exact: Storage"),
+            Not("Storage.save", "o.save(2)", ""),
+            Has("Storage.create", "create(5)", "exact: Storage"),
+            Has("writeAtomic", "writeAtomic(6)", "exact: direct"),
+            InTests("writeAtomic", "writeAtomic(9)"),
+            Def("app.zig", "Service"),
+            Def("app.zig", "writeAtomic"),
+        ],
+    },
+];
+
+/// Inheritance and implicit `this`: `Base.save` must also list calls made through a subclass
+/// (`s.save(12)`, `this.save(11)`) and bare `save(10)` calls inside the class hierarchy.
+/// Gaps found by smoke tests on real projects: bare constructions, methods used as values,
+/// Go interface methods and package-qualified types, module constants in outlines, and
+/// queries by an import alias.
+const GAPS: &[Case] = &[
+    Case {
+        lang: "java-gaps",
+        files: &[(
+            "A.java",
+            r#"import java.util.List;
+import java.util.function.Supplier;
+class Storage {
+    void save(String s) {}
+    int size;
+    static Storage make() { return new Storage(); }
+}
+class App {
+    void run(List<String> xs, Storage st) {
+        xs.forEach(st::save);
+        xs.forEach(this::log);
+        Supplier<Storage> f = Storage::new;
+        System.out.println(st.size);
+    }
+    void log(String s) {}
+}
+"#,
+        )],
+        checks: &[
+            Has("Storage.save", "st::save", "method ref: Storage"),
+            Has("App.log", "this::log", "method ref: App"),
+            Has("Storage", "return new Storage()", "exact: new"),
+            Has("Storage", "Storage::new", "exact"),
+            Not("size", "st.size", ""),
+        ],
+    },
+    Case {
+        lang: "java-deep",
+        files: &[
+            (
+                "Storage.java",
+                r#"public class Storage implements AutoCloseable {
+    public void save(int n) {}
+    public Storage child() { return new Storage(); }
+    public static Builder builder() { return new Builder(); }
+    @Override public void close() {}
+    public static class Builder {
+        public Builder name(String n) { return this; }
+        public Storage build() { return new Storage(); }
+    }
+}
+"#,
+            ),
+            (
+                "Repo.java",
+                "public interface Repo<T> { T find(long id); }\n",
+            ),
+            (
+                "Color.java",
+                r#"public enum Color {
+    RED("r");
+    private final String code;
+    Color(String code) { this.code = code; }
+    public String label() { return code; }
+}
+"#,
+            ),
+            (
+                "Service.java",
+                r#"import java.util.List;
+public class Service {
+    private Storage storage;
+    private Repo<Storage> repo;
+    private List<Storage> all;
+    void run(Object o) {
+        Storage.builder().name("x").build().save(5);
+        for (Storage s : all) { s.save(6); }
+        try (Storage t = new Storage()) { t.save(7); }
+        if (o instanceof Storage m) { m.save(8); }
+        ((Storage) o).save(9);
+        repo.find(1L).save(11);
+        storage.child().save(12);
+        all.forEach(s -> s.save(13));
+        all.stream().filter(s -> s != null).forEach(s -> s.save(14));
+        Storage[] arr = new Storage[2];
+        arr[0].save(18);
+        all.get(0).save(19);
+        storage.filter(20).save(20);
+        Color.RED.label();
+    }
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Storage.save", "build().save(5)", "exact"),
+            Has("Storage.save", "s.save(6)", "exact"),
+            Has("Storage.save", "t.save(7)", "exact"),
+            Has("Storage.save", "m.save(8)", "exact"),
+            Has("Storage.save", "save(9)", "exact: Storage (cast)"),
+            Has("Storage.save", "save(11)", "exact"),
+            Has("Storage.save", "save(12)", "exact"),
+            Has("Storage.save", "save(13)", "exact: Storage (element)"),
+            Has("Storage.save", "save(14)", "exact: Storage (element)"),
+            Has("Storage.save", "save(18)", "exact"),
+            Has("Storage.save", "save(19)", "exact"),
+            Not("Storage.save", "save(20)", "exact"),
+            Has("Color.label", "Color.RED.label()", "exact"),
+        ],
+    },
+    Case {
+        lang: "csharp-deep",
+        files: &[
+            (
+                "Storage.cs",
+                r#"public interface IStorage { void Save(int n); }
+public class Storage : IStorage {
+    public string Name { get; set; } = "";
+    public void Save(int n) {}
+    public async Task<Storage> LoadAsync() => new Storage();
+}
+public enum Color { Red, Green }
+public record Point(int X, int Y);
+public static class StorageExtensions {
+    public static Storage Touch(this Storage s) => s;
+}
+"#,
+            ),
+            (
+                "Service.cs",
+                r#"using System.Linq;
+public class Service(IStorage injected) {
+    private readonly Storage _storage = new();
+    private readonly List<Storage> _all = new();
+    public async Task Run(object o, Storage[] arr) {
+        foreach (var s in _all) s.Save(5);
+        _all.ForEach(s => s.Save(6));
+        _all.Where(s => s != null).First().Save(7);
+        _storage?.Save(9);
+        if (o is Storage m) m.Save(10);
+        ((Storage)o).Save(11);
+        (o as Storage).Save(12);
+        arr[0].Save(13);
+        _all[0].Save(14);
+        (await _storage.LoadAsync()).Save(17);
+        _storage.Touch().Save(18);
+        injected.Save(19);
+        _storage.Bogus(25).Save(25);
+        var n = _storage.Name;
+        var c = Color.Red;
+        var p = new Point(1, 2);
+        var x = p.X;
+    }
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Storage.Save", "s.Save(5)", "exact: Storage (element)"),
+            Has("Storage.Save", "s.Save(6)", "exact: Storage (element)"),
+            Has("Storage.Save", "Save(7)", "exact"),
+            Has("Storage.Save", "Save(9)", "exact"),
+            Has("Storage.Save", "m.Save(10)", "exact"),
+            Has("Storage.Save", "Save(11)", "exact: Storage (cast)"),
+            Has("Storage.Save", "Save(12)", "exact: Storage (cast)"),
+            Has("Storage.Save", "Save(13)", "exact"),
+            Has("Storage.Save", "Save(14)", "exact"),
+            Has("Storage.Save", "Save(17)", "exact"),
+            Has("Storage.Save", "Save(18)", "exact"),
+            Has("Storage.Save", "injected.Save(19)", "hierarchy: IStorage"),
+            Not("Storage.Save", "Save(25)", "exact"),
+            Def("Storage.Touch", "Touch(this Storage s)"),
+            Def("Storage.Name", "Name { get; set; }"),
+            Has("Storage.Name", "_storage.Name", "exact: access: Storage"),
+            Def("Color", "type Color"),
+            Has("Color.Red", "Color.Red", "exact: access: Color"),
+            Has("Point.X", "p.X", "exact: access: Point"),
+        ],
+    },
+    Case {
+        lang: "ts-deep",
+        files: &[
+            (
+                "src/storage.ts",
+                r#"export interface IStorage { save(n: number): void; }
+export class Storage implements IStorage {
+  name = "";
+  save(n: number): void {}
+  get self(): Storage { return this; }
+}
+export enum Color { Red = "r", Green }
+"#,
+            ),
+            (
+                "src/utils.ts",
+                "export function parse(s: string): number { return 1; }\n",
+            ),
+            (
+                "src/service.ts",
+                r#"import { Storage, IStorage, Color } from './storage';
+import * as utils from './utils';
+export class Service {
+  private all: Storage[] = [];
+  constructor(private storage: Storage, private injected: IStorage) {}
+  run(o: unknown) {
+    for (const s of this.all) s.save(3);
+    this.all.forEach(s => s.save(4));
+    this.all.filter(s => !!s).forEach((s) => s.save(5));
+    (o as Storage).save(8);
+    (<Storage>o).save(9);
+    (o as any).save(91);
+    this.all[0].save(10);
+    this.storage.self.save(16);
+    this.injected.save(17);
+    if (o instanceof Storage) {
+      o.save(20);
+    }
+    const c = Color.Red;
+    const n = this.storage.name;
+    utils.parse("x");
+  }
+}
+"#,
+            ),
+            (
+                "go/storage/s.go",
+                "package storage\n\nfunc Open(p string) int { return 1 }\n",
+            ),
+            (
+                "go/app/a.go",
+                "package app\n\nimport \"ex/storage\"\n\nfunc Run() { storage.Open(\"x\") }\n",
+            ),
+        ],
+        checks: &[
+            Has("Storage.save", "s.save(3)", "exact: Storage (element)"),
+            Has("Storage.save", "s.save(4)", "exact: Storage (element)"),
+            Has("Storage.save", "s.save(5)", "exact: Storage (element)"),
+            Has("Storage.save", "save(8)", "exact: Storage (cast)"),
+            Has("Storage.save", "save(9)", "exact: Storage (cast)"),
+            Not("Storage.save", "save(91)", "exact"),
+            Has("Storage.save", "save(10)", "exact"),
+            Has("Storage.save", "self.save(16)", "exact"),
+            Has("Storage.save", "injected.save(17)", "hierarchy: IStorage"),
+            Has("Storage.save", "o.save(20)", "exact"),
+            Def("Color", "type Color"),
+            Has("Color.Red", "Color.Red", "exact: access: Color"),
+            Has("Storage.name", "storage.name", "exact: access: Storage"),
+            Has("Storage.self", "storage.self", "exact: access: Storage"),
+            Def("utils.parse", "function parse"),
+            Def("storage.Open", "func Open"),
+        ],
+    },
+    Case {
+        lang: "oss-regressions",
+        files: &[
+            (
+                "src/el.ts",
+                r#"import { ModuleRef } from '@nestjs/core';
+export const newElement = (n: number) => n;
+export const build = (k: number) => {
+  newElement(1);
+};
+export const drag = ({ newElement }: { newElement: number }) => {
+  use(newElement);
+};
+export const other = (newElement: number) => use(newElement);
+const helper = { get() { return 1; } };
+"#,
+            ),
+            (
+                "src/Todo.cs",
+                r#"public class TodoItem { public string Title { get; set; } }
+public interface IDb { DbSet<TodoItem> TodoItems { get; } }
+public class Handler {
+    private readonly IDb _context;
+    public async Task Handle(int id) {
+        var entity = await _context.TodoItems.FirstOrDefaultAsync(x => x.Id == id);
+        entity.Title = "x";
+    }
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("newElement", "newElement(1)", "exact"),
+            Not("newElement", "use(newElement)", "function ref"),
+            Not("ModuleRef.get", "get()", ""),
+            Has("TodoItem.Title", "entity.Title", "exact: access: TodoItem"),
+        ],
+    },
+    Case {
+        lang: "remaining-gaps",
+        files: &[
+            (
+                "j/Storage.java",
+                r#"import java.util.Optional;
+public class Storage {
+    private String name;
+    public void save(int n) {}
+    public Storage child() { return this; }
+    public String label() { return name; }
+}
+class Use {
+    void run(Storage storage, Repo repo) {
+        Optional.ofNullable(storage).ifPresent(s -> s.save(15));
+        Storage m = mock(Storage.class);
+        m.save(16);
+        storage.child().name = "x";
+    }
+}
+"#,
+            ),
+            (
+                "c/Todo.cs",
+                r#"public class TodoItem : BaseEntity {
+    private bool _done;
+    public string Title { get; set; }
+    public bool Done {
+        get => _done;
+        set { _done = value; AddDomainEvent(1); }
+    }
+    public string Show() => Title;
+}
+public class BaseEntity { public void AddDomainEvent(int e) {} }
+public class Tests {
+    void Run(List<TodoItem> items) {
+        var repo = Substitute.For<IRepo>();
+        repo.Load(1);
+        var sp = services.GetRequiredService<IRepo>();
+        sp.Load(2);
+        items.Select(s => s).ToList().ForEach(s => s.Show());
+    }
+}
+public interface IRepo { void Load(int n); }
+"#,
+            ),
+            (
+                "t/app.ts",
+                r#"export class Scene {
+  getElements = (id: string): number[] => {
+    return this.load(1);
+  };
+  load(n: number) { return []; }
+}
+export const actions = {
+  perform: (els: number[]) => {
+    helper(2);
+  },
+};
+@Injectable()
+export class Svc {}
+export function helper(n: number) {}
+export function Injectable() { return (t: any) => t; }
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Storage.save", "s.save(15)", "exact"),
+            Has("Storage.save", "m.save(16)", "exact"),
+            Has("Storage.name", "child().name", "exact: access: Storage"),
+            Has("Storage.name", "return name", "exact: access: Storage"),
+            Has("IRepo.Load", "repo.Load(1)", "exact"),
+            Has("IRepo.Load", "sp.Load(2)", "exact"),
+            Has("TodoItem.Show", "s.Show()", "exact"),
+            Has("TodoItem.Title", "=> Title", "exact: access: TodoItem"),
+            Has(
+                "BaseEntity.AddDomainEvent",
+                "AddDomainEvent(1)",
+                "in `TodoItem.Done`",
+            ),
+            Has("Scene.load", "this.load(1)", "in `Scene.getElements`"),
+            Def("Scene.getElements", "getElements"),
+            Def("perform", "perform"),
+            Has("Injectable", "@Injectable()", "in `Svc`"),
+            Has("helper", "helper(2)", "in `perform`"),
+        ],
+    },
+    Case {
+        lang: "oss-round2",
+        files: &[
+            (
+                "c/Ctx.cs",
+                r#"public interface IApplicationDbContext { DbSet<TodoList> TodoLists { get; } }
+public class AppDbContext : IApplicationDbContext {
+    public DbSet<TodoList> TodoLists => Set<TodoList>();
+}
+public interface IUser { string Id { get; } }
+public class TodoList { public string Title { get; set; } public int Price { get; set; } }
+public static class StorageExtensions { public static void Touch(this TodoList l, int n) {} }
+public interface IRepo { void Load(int n); }
+public class Box<A, B> { public string Title { get; set; } }
+public enum OrderStatus { Shipped }
+public class Order {
+    public OrderStatus OrderStatus { get; set; }
+    void Ship() {
+        Fail(OrderStatus.Shipped);
+        OrderStatus = OrderStatus.Shipped;
+    }
+    void Fail(OrderStatus status) {}
+}
+public class Handler {
+    private readonly IApplicationDbContext _context;
+    private readonly IUser _user;
+    async Task Run(Cmd request, EntityTypeBuilder<TodoList> builder, IRepo repo) {
+        var list = new TodoList { Title = request.Title };
+        var exists = await _context.TodoLists.AnyAsync(l => l.Title == "x");
+        builder.Property(t => t.Price);
+        var id = _user.Id;
+        repo.Received(1).Load(3);
+        list.Touch(4);
+        var b = new Box<string, int> { Title = "y" };
+    }
+}
+"#,
+            ),
+            (
+                "j/User.java",
+                "public class User { String getName() { return \"\"; } }\n",
+            ),
+            (
+                "j/Order.java",
+                "public class Order {\n    User user;\n    String n() {\n        return user.getName();\n    }\n    boolean b() {\n        return user instanceof Object;\n    }\n}\n",
+            ),
+            (
+                "page/page.go",
+                "package page\n\nimport \"x/resource\"\n\ntype Page interface {\n\tresource.Titled\n}\n",
+            ),
+            (
+                "resource/r.go",
+                "package resource\n\ntype Titled interface {\n\tTitle() string\n}\n",
+            ),
+            (
+                "navigation/menu.go",
+                "package navigation\n\ntype Page interface {\n\tTitle() string\n}\n",
+            ),
+            (
+                "cmd/list.go",
+                "package cmd\n\nimport \"x/page\"\n\nfunc f(p page.Page) string {\n\treturn p.Title()\n}\n",
+            ),
+            (
+                "t/render.ts",
+                r#"export function newElement(n: number) { return n; }
+export function render(state: any) {
+  const { newElement, scene } = state;
+  [1].map(newElement);
+}
+export function paint(state: any, outlet: any) {
+  const { newElement: renamed } = state;
+  const v = outlet[newElement];
+  [2].map(newElement);
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has(
+                "IApplicationDbContext.TodoLists",
+                "_context.TodoLists",
+                "access: IApplicationDbContext",
+            ),
+            Def(
+                "IApplicationDbContext.TodoLists",
+                "DbSet<TodoList> TodoLists { get; }",
+            ),
+            Has("IUser.Id", "_user.Id", "access: IUser"),
+            Has(
+                "TodoList.Title",
+                "Title = request.Title",
+                "access: TodoList",
+            ),
+            Has("TodoList.Title", "l.Title ==", "access: TodoList"),
+            Has("TodoList.Price", "t.Price", "access: TodoList"),
+            Has("Box.Title", "Title = \"y\"", "access: Box"),
+            Not("TodoList.Title", "Title = \"y\"", ""),
+            Not("Order.OrderStatus", "Fail(OrderStatus.Shipped)", ""),
+            Has(
+                "Order.OrderStatus",
+                "OrderStatus = OrderStatus.Shipped",
+                "access: Order",
+            ),
+            Not("Order.OrderStatus", "void Fail(OrderStatus status)", ""),
+            Has("Page.Title", "p.Title()", "page.Page"),
+            Has("Order.user", "return user.getName()", "access: Order"),
+            Has("Order.user", "user instanceof", "access: Order"),
+            Has("IRepo.Load", "Received(1).Load(3)", "exact"),
+            Def("StorageExtensions.Touch", "Touch(this TodoList l"),
+            Not("newElement", "[1].map(newElement)", "function ref"),
+            Has("newElement", "[2].map(newElement)", "function ref"),
+        ],
+    },
+    Case {
+        lang: "csharp-gaps",
+        files: &[(
+            "A.cs",
+            r#"using System;
+using System.Collections.Generic;
+class Storage {
+    public void Save(string s) {}
+    public int Count;
+    public static Storage Make() { return new Storage(); }
+}
+class App {
+    public event Action<string> Changed;
+    void Run(List<string> xs, Storage st) {
+        xs.ForEach(st.Save);
+        Changed += OnChanged;
+        Action<string> a = st.Save;
+        Console.WriteLine(st.Count);
+    }
+    void OnChanged(string s) {}
+}
+"#,
+        )],
+        checks: &[
+            Has("Storage.Save", "xs.ForEach(st.Save)", "method ref: Storage"),
+            Has("Storage.Save", "a = st.Save", "method ref: Storage"),
+            Has("App.OnChanged", "Changed += OnChanged", "method ref: App"),
+            Has("Storage", "return new Storage()", "exact: new"),
+            Not("Count", "st.Count", ""),
+        ],
+    },
+    Case {
+        lang: "ts-gaps",
+        files: &[
+            (
+                "src/storage.ts",
+                r#"export class Storage {
+  items: string[] = [];
+  save(s: string) {}
+  static make() { return new Storage(); }
+}
+export function parseLine(s: string) { return s; }
+export const MAX_ITEMS = 10;
+export const handler = () => 1;
+"#,
+            ),
+            (
+                "src/app.ts",
+                r#"import { Storage, parseLine } from './storage';
+import { Storage as Store } from './storage';
+export class App {
+  constructor(private st: Storage) {}
+  run(xs: string[]) {
+    xs.forEach(this.st.save);
+    xs.map(parseLine);
+    const f = this.st.save;
+    const h = { onSave: this.st.save };
+    console.log(this.st.items.length);
+    const x = new Store();
+    x.save('alias');
+  }
+}
+"#,
+            ),
+            (
+                "src/legacy.js",
+                "class Box {}\nfunction make() {\n  return new Box();\n}\n",
+            ),
+        ],
+        checks: &[
+            Has(
+                "Storage.save",
+                "forEach(this.st.save)",
+                "method ref: Storage",
+            ),
+            Has("Storage.save", "f = this.st.save", "method ref: Storage"),
+            Has(
+                "Storage.save",
+                "onSave: this.st.save",
+                "method ref: Storage",
+            ),
+            Has("parseLine", "xs.map(parseLine)", "function ref"),
+            Not("items", "this.st.items", ""),
+            Has("Storage", "return new Storage()", "exact: new"),
+            Has("Box", "return new Box()", "exact: new"),
+            Def("src/storage.ts", "const MAX_ITEMS"),
+            Def("Store", "type Storage"),
+            Has("Store.save", "x.save('alias')", "exact: Storage"),
+        ],
+    },
+    Case {
+        lang: "go-gaps",
+        files: &[
+            ("go.mod", "module example.com/app\n"),
+            (
+                "handlers/h.go",
+                "package handlers\n\ntype Handler struct{ Name string }\n\nfunc (h *Handler) GetLatestScan() {}\n\nfunc List() {}\n",
+            ),
+            (
+                "main.go",
+                r#"package main
+
+import (
+	"example.com/app/handlers"
+	"github.com/charmbracelet/bubbles/progress"
+)
+
+const MaxItems = 10
+
+var defaultName = "x"
+
+type Model struct {
+	bar progress.Model
+}
+
+type Holder struct {
+	view progress.Model
+	own  Model
+}
+
+type Viewer interface {
+	View() string
+	Close(code int) error
+}
+
+type Router struct{}
+
+func (r *Router) Get(p string, f func()) {}
+
+func (m Model) View() string { return m.bar.View() }
+
+func mk() *Model { return &Model{} }
+
+func run(r *Router, h *handlers.Handler, v Viewer) {
+	r.Get("/scans/latest", h.GetLatestScan)
+	r.Get("/list", handlers.List)
+	f := h.GetLatestScan
+	_ = f
+	println(h.Name)
+	v.Close(1)
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has(
+                "Handler.GetLatestScan",
+                "\"/scans/latest\", h.GetLatestScan",
+                "method ref",
+            ),
+            Has(
+                "Handler.GetLatestScan",
+                "f := h.GetLatestScan",
+                "method ref",
+            ),
+            Has("List", "handlers.List", "function ref: handlers"),
+            Not("Name", "h.Name", ""),
+            Def("Viewer.Close", "Close(code int) error"),
+            Has("Viewer.Close", "v.Close(1)", "exact: Viewer"),
+            Not("Model.View", "m.bar.View()", ""),
+            Not("Model", "view progress.Model", ""),
+            Has("Model", "own  Model", "field"),
+            Has("Model", "return &Model{}", "exact"),
+            Def("main.go", "const MaxItems"),
+            Def("main.go", "var defaultName"),
+        ],
+    },
+    Case {
+        lang: "constructors-and-constants",
+        files: &[
+            (
+                "d.cpp",
+                "class Storage {};\nStorage* make() {\n  return new Storage();\n}\n",
+            ),
+            (
+                "l.scala",
+                "class Storage\nobject M {\n  def make(): Any = new Storage()\n}\n",
+            ),
+            (
+                "c.php",
+                "<?php\nconst MAX = 3;\nclass Storage {}\nfunction make(): object {\n  return new Storage();\n}\n",
+            ),
+            (
+                "a.rs",
+                "pub const MAX: usize = 3;\nstatic NAME: &str = \"x\";\npub fn f() {}\n",
+            ),
+            ("p.py", "MAX = 3\nname: str = \"x\"\ndef f():\n    pass\n"),
+            (
+                "x.c",
+                "#define LIMIT 3\nstatic const int CAP = 4;\nint counter = 0;\nvoid f(void) {}\n",
+            ),
+            ("g.kt", "val MAX = 3\nconst val LIMIT = 4\nfun f() {}\n"),
+        ],
+        checks: &[
+            Has("Storage", "return new Storage();", "exact: new"),
+            Has("Storage", "new Storage()", "in `M.make`"),
+            Def("a.rs", "pub const MAX"),
+            Def("a.rs", "static NAME"),
+            Def("p.py", "MAX = 3"),
+            Def("x.c", "#define LIMIT 3"),
+            Def("x.c", "int counter = 0"),
+            Def("c.php", "const MAX = 3"),
+            Def("g.kt", "const val LIMIT"),
+        ],
+    },
+];
+
+const HIERARCHY: &[Case] = &[
+    Case {
+        lang: "java",
+        files: &[(
+            "App.java",
+            r#"class Base {
+    void save(int n) {}
+    void flush() { save(13); }
+}
+class Sub extends Base {
+    void go() {
+        save(10);
+        this.save(11);
+    }
+}
+class User {
+    void run(Sub s) { s.save(12); }
+}
+"#,
+        )],
+        checks: &[
+            Has("Base.save", "save(13)", "Base"),
+            Has("Base.save", "save(10)", "Sub"),
+            Has("Base.save", "this.save(11)", "Sub"),
+            Has("Base.save", "s.save(12)", "Sub"),
+        ],
+    },
+    Case {
+        lang: "kotlin",
+        files: &[(
+            "App.kt",
+            r#"open class Base {
+    fun save(n: Int) {}
+    fun flush() { save(13) }
+}
+class Sub : Base() {
+    fun go() {
+        save(10)
+        this.save(11)
+    }
+}
+fun run(s: Sub) { s.save(12) }
+"#,
+        )],
+        checks: &[
+            Has("Base.save", "save(13)", "Base"),
+            Has("Base.save", "save(10)", "Sub"),
+            Has("Base.save", "this.save(11)", "Sub"),
+            Has("Base.save", "s.save(12)", "Sub"),
+        ],
+    },
+    Case {
+        lang: "csharp",
+        files: &[(
+            "App.cs",
+            r#"class Base {
+    public void Save(int n) {}
+    void Flush() { Save(13); }
+}
+class Sub : Base {
+    void Go() {
+        Save(10);
+        this.Save(11);
+    }
+}
+class User {
+    void Run(Sub s) { s.Save(12); }
+}
+"#,
+        )],
+        checks: &[
+            Has("Base.Save", "Save(13)", "Base"),
+            Has("Base.Save", "Save(10)", "Sub"),
+            Has("Base.Save", "this.Save(11)", "Sub"),
+            Has("Base.Save", "s.Save(12)", "Sub"),
+        ],
+    },
+    Case {
+        lang: "scala",
+        files: &[(
+            "App.scala",
+            r#"class Base {
+  def save(n: Int): Unit = {}
+  def flush(): Unit = { save(13) }
+}
+class Sub extends Base {
+  def go(): Unit = {
+    save(10)
+    this.save(11)
+  }
+}
+object User {
+  def run(s: Sub): Unit = { s.save(12) }
+}
+"#,
+        )],
+        checks: &[
+            Has("Base.save", "save(13)", "Base"),
+            Has("Base.save", "save(10)", "Sub"),
+            Has("Base.save", "this.save(11)", "Sub"),
+            Has("Base.save", "s.save(12)", "Sub"),
+        ],
+    },
+    Case {
+        lang: "vb",
+        files: &[(
+            "App.vb",
+            r#"Class Base
+    Public Sub Save(n As Integer)
+    End Sub
+    Sub Flush()
+        Save(13)
+    End Sub
+End Class
+Class Sub2
+    Inherits Base
+    Sub Go()
+        Save(10)
+        Me.Save(11)
+    End Sub
+End Class
+Class User
+    Sub Run(s As Sub2)
+        s.Save(12)
+    End Sub
+End Class
+"#,
+        )],
+        checks: &[
+            Has("Base.Save", "Save(13)", "Base"),
+            Has("Base.Save", "Save(10)", "Sub2"),
+            Has("Base.Save", "Me.Save(11)", "Sub2"),
+            Has("Base.Save", "s.Save(12)", "Sub2"),
+        ],
+    },
+    Case {
+        lang: "cpp",
+        files: &[(
+            "app.cpp",
+            r#"class Base {
+public:
+    void save(int n) {}
+    void flush() { save(13); }
+};
+class Sub : public Base {
+public:
+    void go() {
+        save(10);
+        this->save(11);
+    }
+};
+void run(Sub* s) { s->save(12); }
+"#,
+        )],
+        checks: &[
+            Has("Base.save", "save(13)", "Base"),
+            Has("Base.save", "save(10)", "Sub"),
+            Has("Base.save", "this->save(11)", "Sub"),
+            Has("Base.save", "s->save(12)", "Sub"),
+        ],
+    },
+    Case {
+        lang: "swift",
+        files: &[(
+            "App.swift",
+            r#"class Base {
+    func save(_ n: Int) {}
+    func flush() { save(13) }
+}
+class Sub: Base {
+    func go() {
+        save(10)
+        self.save(11)
+    }
+}
+func run(s: Sub) { s.save(12) }
+"#,
+        )],
+        checks: &[
+            Has("Base.save", "save(13)", "Base"),
+            Has("Base.save", "save(10)", "Sub"),
+            Has("Base.save", "self.save(11)", "Sub"),
+            Has("Base.save", "s.save(12)", "Sub"),
+        ],
+    },
+    Case {
+        lang: "dart",
+        files: &[(
+            "app.dart",
+            r#"class Base {
+  void save(int n) {}
+  void flush() { save(13); }
+}
+class Sub extends Base {
+  void go() {
+    save(10);
+    this.save(11);
+  }
+}
+void run(Sub s) { s.save(12); }
+"#,
+        )],
+        checks: &[
+            Has("Base.save", "save(13)", "Base"),
+            Has("Base.save", "save(10)", "Sub"),
+            Has("Base.save", "this.save(11)", "Sub"),
+            Has("Base.save", "s.save(12)", "Sub"),
+        ],
+    },
+    Case {
+        lang: "python",
+        files: &[(
+            "app.py",
+            r#"class Base:
+    def save(self, n):
+        pass
+
+
+class Sub(Base):
+    def go(self):
+        self.save(11)
+
+
+def run(s: Sub):
+    s.save(12)
+"#,
+        )],
+        checks: &[
+            Has("Base.save", "self.save(11)", "Sub"),
+            Has("Base.save", "s.save(12)", "Sub"),
+        ],
+    },
+    Case {
+        lang: "typescript",
+        files: &[(
+            "app.ts",
+            r#"class Base {
+  save(n: number): void {}
+}
+class Sub extends Base {
+  go(): void { this.save(11); }
+}
+function run(s: Sub): void { s.save(12); }
+"#,
+        )],
+        checks: &[
+            Has("Base.save", "this.save(11)", "Sub"),
+            Has("Base.save", "s.save(12)", "Sub"),
+        ],
+    },
+    Case {
+        lang: "php",
+        files: &[(
+            "app.php",
+            r#"<?php
+class Base {
+    public function save(int $n): void {}
+}
+class Sub extends Base {
+    public function go(): void { $this->save(11); }
+}
+function run(Sub $s): void { $s->save(12); }
+"#,
+        )],
+        checks: &[
+            Has("Base.save", "$this->save(11)", "Sub"),
+            Has("Base.save", "$s->save(12)", "Sub"),
+        ],
+    },
+    Case {
+        lang: "ruby",
+        files: &[(
+            "app.rb",
+            r#"class Base
+  def save(n)
+  end
+
+  def flush
+    save(13)
+  end
+end
+
+class Sub < Base
+  def go
+    save(10)
+    self.save(11)
+  end
+end
+"#,
+        )],
+        checks: &[
+            Has("Base.save", "save(13)", "Base"),
+            Has("Base.save", "save(10)", "Sub"),
+            Has("Base.save", "self.save(11)", "Sub"),
+        ],
+    },
+    Case {
+        lang: "cpp-split",
+        files: &[
+            (
+                "component.h",
+                r#"namespace esphome {
+class Component {
+ public:
+  void mark_failed(int code);
+};
+class PollingComponent : public Component {
+ public:
+  virtual void update();
+};
+namespace sensor {
+class Sensor {
+ public:
+  void publish_state(float v);
+};
+}  // namespace sensor
+}  // namespace esphome
+"#,
+            ),
+            (
+                "component.cpp",
+                r#"#include "component.h"
+namespace esphome {
+void Component::mark_failed(int code) {}
+namespace sensor {
+void Sensor::publish_state(float v) {}
+}  // namespace sensor
+}  // namespace esphome
+"#,
+            ),
+            (
+                "adc.h",
+                r#"#include "component.h"
+namespace esphome {
+namespace adc {
+class ADCSensor : public sensor::Sensor, public PollingComponent {
+ public:
+  void setup();
+ protected:
+  sensor::Sensor *temperature_sensor_{nullptr};
+};
+}  // namespace adc
+}  // namespace esphome
+"#,
+            ),
+            (
+                "adc.cpp",
+                r#"#include "adc.h"
+namespace esphome {
+namespace adc {
+void ADCSensor::setup() {
+  this->mark_failed(1);
+  mark_failed(2);
+  this->temperature_sensor_->publish_state(3.0f);
+  temperature_sensor_->publish_state(4.0f);
+}
+}  // namespace adc
+}  // namespace esphome
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Component.mark_failed", "this->mark_failed(1)", "ADCSensor"),
+            Has("Component.mark_failed", "mark_failed(2)", "ADCSensor"),
+            Has("Sensor.publish_state", "publish_state(3.0f)", "Sensor"),
+            Has("Sensor.publish_state", "publish_state(4.0f)", "Sensor"),
+        ],
+    },
+];
+
+/// Listed calls as (`- path:line in `fn` [tag]`, snippet) pairs.
+fn entries(out: &str) -> Vec<(&str, &str)> {
+    let lines: Vec<&str> = out.lines().collect();
+    lines
+        .windows(2)
+        .filter(|w| w[0].starts_with("- ") && w[0].ends_with(']') && w[1].starts_with("  "))
+        .map(|w| (w[0], w[1].trim()))
+        .collect()
+}
+
+fn defs_section(out: &str) -> &str {
+    let Some(start) = out.find("## Defs") else {
+        return "";
+    };
+    let rest = &out[start..];
+    let end = rest[1..].find("\n## ").map_or(rest.len(), |i| i + 1);
+    &rest[..end]
+}
+
+static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+
+#[test]
+fn same_scenario_resolves_in_every_language() {
+    let mut failures = Vec::new();
+    for case in CASES.iter().chain(HIERARCHY).chain(GAPS) {
+        let dir: PathBuf = std::env::temp_dir().join(format!(
+            "haluz_matrix_{}_{}_{}",
+            case.lang,
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        for (rel, content) in case.files {
+            let full = dir.join(rel);
+            fs::create_dir_all(full.parent().expect("fixture parent")).expect("create dir");
+            fs::write(full, content).expect("write fixture");
+        }
+        for check in case.checks {
+            let (query, ok, what) = match check {
+                Has(q, snip, tag) | Not(q, snip, tag) => {
+                    let out = run(&dir, q);
+                    let hit = entries(&out)
+                        .iter()
+                        .any(|(head, s)| s.contains(snip) && head.contains(tag));
+                    let want = matches!(check, Has(..));
+                    let verb = if want { "missing" } else { "unexpected" };
+                    (q, hit == want, (format!("{verb} `{snip}` [{tag}]"), out))
+                }
+                InTests(q, snip) => {
+                    let out = run(&dir, q);
+                    let ok = out.find("## Tests & examples").is_some_and(|at| {
+                        entries(&out[at..]).iter().any(|(_, s)| s.contains(snip))
+                    });
+                    (q, ok, (format!("`{snip}` not listed as a test"), out))
+                }
+                Def(q, text) => {
+                    let out = run(&dir, q);
+                    let ok = defs_section(&out).contains(text);
+                    (q, ok, (format!("def `{text}` missing"), out))
+                }
+            };
+            if !ok {
+                failures.push(format!(
+                    "[{}] `{query}`: {}\n{}",
+                    case.lang,
+                    what.0,
+                    indent(&what.1)
+                ));
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+    assert!(
+        failures.is_empty(),
+        "{} matrix failure(s):\n\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+fn run(dir: &std::path::Path, query: &str) -> String {
+    explore(&ExploreRequest {
+        query: query.to_string(),
+        path: dir.to_path_buf(),
+        max_results: 50,
+        include_source: false,
+    })
+    .unwrap_or_else(|e| format!("error: {e}"))
+}
+
+fn indent(out: &str) -> String {
+    out.lines()
+        .filter(|l| !l.is_empty() && !l.starts_with("> "))
+        .take(25)
+        .map(|l| format!("    | {l}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn test_and_example_paths_are_classified_per_language_convention() {
+    use haluz::search::is_non_prod_path;
+    use std::path::Path;
+    let non_prod = [
+        "tests/integration.rs",
+        "benches/speed.rs",
+        "examples/demo.rs",
+        "src/test/java/app/StorageTest.java",
+        "app/src/test/kotlin/StorageTest.kt",
+        "src/Storage.Tests/StorageTests.cs",
+        "MyApp.UnitTests/StorageTests.cs",
+        "pkg/storage_test.go",
+        "test_storage.py",
+        "pkg/tests/test_storage.py",
+        "spec/storage_spec.rb",
+        "test/storage_test.exs",
+        "src/__tests__/storage.js",
+        "src/storage.test.ts",
+        "src/storage.spec.ts",
+        "cypress/e2e/login.cy.js",
+        "Tests/AppTests/StorageTests.swift",
+        "test/storage_test.dart",
+        "tests/Unit/StorageTest.php",
+        "internal/testutil/fake.go",
+        "benchmarks/run.py",
+    ];
+    let prod = [
+        "src/storage.rs",
+        "src/testimonials/card.tsx",
+        "src/components/TestimonialCard.tsx",
+        "src/latest/feed.ts",
+        "src/contest/rules.py",
+        "src/attestation.go",
+        "lib/testament.rb",
+        "src/Manifest.java",
+        "app/protest_handler.py",
+    ];
+    let wrong: Vec<String> = non_prod
+        .iter()
+        .filter(|p| !is_non_prod_path(Path::new(p)))
+        .map(|p| format!("should be test/example: {p}"))
+        .chain(
+            prod.iter()
+                .filter(|p| is_non_prod_path(Path::new(p)))
+                .map(|p| format!("should be production: {p}")),
+        )
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

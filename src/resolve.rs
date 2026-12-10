@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::ir::{
-    ArgExpr, CallSite, FileFacts, LangId, LocalBinding, ReceiverExpr, SymbolDef, SymbolKind,
-    TypeDef, TypeKind, TypeRef, TypeSource, canonical_primitive_name, normalize_type_name,
+    ArgExpr, CallSite, FileFacts, Import, LangId, LocalBinding, ReceiverExpr, Span, SymbolDef,
+    SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, canonical_primitive_name,
+    normalize_type_name, split_top_level,
 };
 use crate::lang::{
     all_extensions, for_path, line_from_byte, line_snippet_1based, line_snippet_at,
@@ -29,6 +30,8 @@ const MAX_TOTAL_SOURCE_LINES: usize = 200;
 const MAX_TYPE_SOURCE_PREVIEW_LINES: usize = 15;
 const MAX_TYPE_COMPACT_MEMBERS: usize = 30;
 const MAX_TEST_RESULTS: usize = 8;
+/// Most terms a multi-term query looks up one by one before falling back to scoring.
+const MAX_EXACT_TERMS: usize = 6;
 
 const EXTRA_TEXT_EXTENSIONS: &[&str] = &[
     "json",
@@ -177,6 +180,57 @@ pub struct ExploreResult {
 }
 
 impl ExploreResult {
+    /// Joins the result of another term of the same multi-term query. Terms can overlap
+    /// (`save UserService.save`), so repeated entries are dropped and not counted twice.
+    // shortcut: overlap beyond the shown entries (truncated by max_results) still counts twice.
+    fn absorb(&mut self, other: ExploreResult) {
+        // `other_list` is the sibling call list: one term may split prod/test calls while
+        // another keeps them all in `calls`, so a call must not land in both.
+        fn add<T>(
+            into: &mut Vec<T>,
+            other_list: &[T],
+            from: Vec<T>,
+            key: impl Fn(&T) -> (String, usize),
+        ) -> usize {
+            let mut dropped = 0;
+            for item in from {
+                if into.iter().chain(other_list).any(|x| key(x) == key(&item)) {
+                    dropped += 1;
+                } else {
+                    into.push(item);
+                }
+            }
+            dropped
+        }
+        let dup_defs = add(&mut self.types, &[], other.types, |t| {
+            (t.path.clone(), t.start_line)
+        }) + add(&mut self.defs, &[], other.defs, |d| {
+            (d.path.clone(), d.start_line)
+        });
+        let dup_calls = add(&mut self.calls, &self.test_calls, other.calls, |c| {
+            (c.path.clone(), c.line)
+        });
+        let dup_tests = add(&mut self.test_calls, &self.calls, other.test_calls, |c| {
+            (c.path.clone(), c.line)
+        });
+        self.symbol = format!("{} {}", self.symbol, other.symbol);
+        self.total_defs += other.total_defs.saturating_sub(dup_defs);
+        self.total_calls += other.total_calls.saturating_sub(dup_calls + dup_tests);
+        self.filtered_out += other.filtered_out;
+        self.truncated_files = self.truncated_files.max(other.truncated_files);
+        self.total_prod_calls += other.total_prod_calls.saturating_sub(dup_calls);
+        self.total_test_calls += other.total_test_calls.saturating_sub(dup_tests);
+        for c in other.callees {
+            if !self.callees.contains(&c) {
+                self.callees.push(c);
+            }
+        }
+        self.suggestions.extend(other.suggestions);
+        if self.result_kind != other.result_kind {
+            self.result_kind = ResultKind::Calls;
+        }
+    }
+
     pub fn format_text(&self) -> String {
         let mut out = String::new();
         if self.symbol.is_empty() && self.total_defs == 0 && self.total_calls == 0 {
@@ -245,6 +299,15 @@ impl ExploreResult {
                         d.path, d.start_line, d.end_line, d.signature
                     );
                 }
+                let shown = self.types.len() + self.defs.len();
+                if self.total_defs > shown {
+                    let _ = writeln!(
+                        out,
+                        "- ... ({} more defs truncated by max_results={})",
+                        self.total_defs - shown,
+                        self.max_results
+                    );
+                }
             }
         }
         if self.result_kind == ResultKind::TypeUsages && !self.defs.is_empty() {
@@ -289,7 +352,7 @@ impl ExploreResult {
         }
 
         if !self.test_calls.is_empty() {
-            out.push_str("\n## Tests\n");
+            out.push_str("\n## Tests & examples\n");
             for c in &self.test_calls {
                 let tag = if c.confidence == "unresolved" {
                     "[unresolved receiver]".to_string()
@@ -495,7 +558,11 @@ pub fn explore_structured_with_ceiling(
             .strip_prefix(&repo_root)
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| req.path.display().to_string());
-        let mut res = explore_at_root(req, &canon, None)?;
+        let mut res = match explore_at_root(req, &canon, None) {
+            // A file path may be relative to the repository root rather than the subdirectory.
+            Err(e) => return explore_at_root(req, &repo_root, None).map_err(|_| e),
+            Ok(r) => r,
+        };
         let is_outline = looks_like_file_path(req.query.trim()) && {
             let qp = Path::new(req.query.trim());
             let c = if qp.is_absolute() {
@@ -589,6 +656,11 @@ fn explore_at_root(
             }
         } else if trimmed_q.contains("..") {
             return Err(format!("access denied or file not found: `{trimmed_q}`"));
+        } else if (trimmed_q.contains('/') || trimmed_q.contains('\\'))
+            && for_path(q_path).is_some()
+        {
+            // A source path that does not exist must not fall through to a fuzzy text search.
+            return Err(format!("file not found: `{trimmed_q}`"));
         }
     }
 
@@ -602,7 +674,7 @@ fn explore_at_root(
             symbol,
             arg_types,
         } => {
-            let res = session.explore_symbol(
+            let mut res = session.explore_symbol(
                 &req.query,
                 owner_type.as_deref(),
                 &symbol,
@@ -611,6 +683,39 @@ fn explore_at_root(
                 req.max_results,
                 req.include_source,
             )?;
+            // `Store.save` where `Store` is `import { Storage as Store }`.
+            if res.total_defs == 0
+                && let Some(owner) = owner_type.as_deref()
+                && let Some(orig) = session.import_alias_target(owner)?
+            {
+                res = session.explore_symbol(
+                    &req.query,
+                    Some(&orig),
+                    &symbol,
+                    arg_types.as_deref(),
+                    false,
+                    req.max_results,
+                    req.include_source,
+                )?;
+                res.query = format!("{} (`{owner}` is an import alias of `{orig}`)", req.query);
+            }
+            // `Storage.Builder`: a nested type, not a member.
+            if res.total_defs == 0
+                && res.total_calls == 0
+                && arg_types.is_none()
+                && starts_uppercase(&symbol)
+            {
+                let nested = session.explore_single_ident(
+                    &req.query,
+                    &symbol,
+                    false,
+                    req.max_results,
+                    req.include_source,
+                )?;
+                if !nested.types.is_empty() {
+                    return Ok(nested);
+                }
+            }
             if res.total_defs == 0
                 && res.total_calls == 0
                 && req.query.trim().contains(char::is_whitespace)
@@ -635,6 +740,11 @@ fn explore_at_root(
             req.include_source,
         ),
         ParsedQuery::Natural(tokens) => {
+            if let Some(res) =
+                session.explore_terms(&req.query, &tokens, req.max_results, req.include_source)?
+            {
+                return Ok(res);
+            }
             session.explore_natural(&req.query, &tokens, req.max_results, req.include_source)
         }
     }
@@ -721,7 +831,11 @@ fn parse_query(raw: &str) -> ParsedQuery {
 
     // Natural-language / multi-term query.
     let tokens = extract_query_tokens(trimmed);
-    if tokens.len() == 2 && starts_uppercase(&tokens[0]) && !starts_uppercase(&tokens[1]) {
+    if tokens.len() == 2
+        && is_identifier(&tokens[0])
+        && starts_uppercase(&tokens[0])
+        && !starts_uppercase(&tokens[1])
+    {
         return ParsedQuery::Qualified {
             owner_type: Some(tokens[0].clone()),
             symbol: tokens[1].clone(),
@@ -885,6 +999,11 @@ struct QuerySession {
     return_type_cache: HashMap<(Option<String>, String, usize), Option<String>>,
     field_type_cache: HashMap<(String, String), Option<String>>,
     extra_walks_remaining: usize,
+    /// The queried member name; facts about other names are dropped at parse time.
+    focus: Option<String>,
+    /// Source files from an owner query's walk keyed by `flat_name` of their stem; lets helper
+    /// lookups go by file name.
+    files_by_name: HashMap<String, Vec<PathBuf>>,
     truncated_files: usize,
     /// File passed as `path`; its matches sort first, before results are truncated.
     prefer_path: Option<PathBuf>,
@@ -900,6 +1019,8 @@ impl QuerySession {
             return_type_cache: HashMap::new(),
             field_type_cache: HashMap::new(),
             extra_walks_remaining: 0,
+            focus: None,
+            files_by_name: HashMap::new(),
             truncated_files: 0,
             prefer_path: None,
         }
@@ -918,10 +1039,24 @@ impl QuerySession {
         if missing.is_empty() {
             return;
         }
-        for (path, content, facts) in parse_files_parallel(&missing) {
+        for (path, content, facts) in parse_files_parallel(&missing, self.focus.as_deref()) {
             self.sources.insert(path.clone(), content);
             self.files.insert(path, facts);
         }
+    }
+
+    /// Sets the name parsing trims facts to (`None`: keep all). Files trimmed for another name
+    /// (`Scan Finding` queries) lack facts this one needs, so they are parsed again.
+    fn set_focus(&mut self, name: Option<&str>) {
+        let stale = self
+            .focus
+            .as_deref()
+            .is_some_and(|old| name.is_none_or(|new| !old.eq_ignore_ascii_case(new)));
+        if stale {
+            self.files.clear();
+            self.sources.clear();
+        }
+        self.focus = name.map(str::to_string);
     }
 
     fn search_ident(&mut self, ident: &str, max_files: usize) -> Result<CandidateScan, String> {
@@ -943,6 +1078,22 @@ impl QuerySession {
             (max_files, scan.files.clone(), scan.total_matched),
         );
         Ok(scan)
+    }
+
+    /// Source files named after `ty` (`Repo.java`, `repo.ts`, `repo_service.go` for
+    /// `RepoService`): the usual home of its definition, found without reading file contents.
+    /// shortcut: a type in a file named otherwise (Go `service.go` with `RepoService`, Python
+    /// `__init__.py`) stays unresolved; a content walk finds it but doubles large-repo queries.
+    fn files_named(&self, ty: &str) -> Vec<PathBuf> {
+        let ty = ty.split('<').next().unwrap_or(ty);
+        let base = ty.rsplit(['.', ':']).next().unwrap_or(ty);
+        let mut files = self
+            .files_by_name
+            .get(&flat_name(base))
+            .cloned()
+            .unwrap_or_default();
+        files.truncate(MAX_HELPER_FILES);
+        files
     }
 
     fn search_any_ident(
@@ -1030,7 +1181,7 @@ impl QuerySession {
             .map(|td| (file_path.to_path_buf(), td))
             .collect();
         let mut seen_defs: HashSet<(usize, usize, String)> = HashSet::new();
-        let defs: Vec<MatchedDef> = facts
+        let mut defs: Vec<MatchedDef> = facts
             .symbols
             .iter()
             .enumerate()
@@ -1047,6 +1198,8 @@ impl QuerySession {
                 def: sym.clone(),
             })
             .collect();
+        // Read top to bottom: module constants are appended after the extractor's symbols.
+        defs.sort_by_key(|d| d.def.span.start_line);
 
         let mut outline_calls: Vec<MatchedCall> = Vec::new();
         if facts.lang == LangId::Html {
@@ -1111,8 +1264,12 @@ impl QuerySession {
         max_results: usize,
         include_source: bool,
     ) -> Result<ExploreResult, String> {
+        self.set_focus(Some(symbol));
+        self.files_by_name.clear();
         let (candidates, exact_types, hierarchy_types) = if let Some(owner) = owner_type {
-            // Qualified queries resolve completely from single-walk context — zero fallback walks.
+            // Qualified queries mostly resolve from the files that mention the owner or member;
+            // a helper's type in another file (`repo.find(1).save()` with `Repo` elsewhere) is
+            // found by file name (`files_named`), as a content walk would double the query time.
             self.extra_walks_remaining = 0;
             let exts = all_extensions();
             let owner_esc = regex_escape(owner);
@@ -1131,6 +1288,14 @@ impl QuerySession {
                 MAX_SYMBOL_ONLY_FILES,
             )?;
             self.note_truncated(scan.truncated_files);
+            for p in scan.source_files {
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    self.files_by_name
+                        .entry(flat_name(stem))
+                        .or_default()
+                        .push(p);
+                }
+            }
 
             let mut owner_parse_list = scan.owner_and_symbol.clone();
             let prod_owner_only: Vec<&PathBuf> = scan
@@ -1304,6 +1469,23 @@ impl QuerySession {
                     symbol_candidates.extend(companion_htmls);
                 }
             }
+            // `utils.parse` with `import * as utils from './utils'`: `utils.ts` names `parse`
+            // but not `utils`.
+            let modules: HashSet<String> = symbol_candidates
+                .iter()
+                .filter_map(|p| self.files.get(p))
+                .flat_map(|f| f.imports.iter())
+                .filter(|i| is_module_import(i, owner))
+                .map(module_dir_name)
+                .collect();
+            let module_files: Vec<PathBuf> = scan
+                .symbol_only
+                .iter()
+                .filter(|p| modules.iter().any(|m| in_module(p, m)))
+                .cloned()
+                .collect();
+            self.load_files_parallel(&module_files);
+            symbol_candidates.extend(module_files);
             symbol_candidates.sort();
             symbol_candidates.dedup();
             (symbol_candidates, exact, hierarchy)
@@ -1317,6 +1499,16 @@ impl QuerySession {
             (candidates, HashSet::new(), HashSet::new())
         };
 
+        // `storage.Open` / `utils.parse`: the owner is a package or namespace import, so free
+        // functions in that module are its members.
+        let owner_module = owner_type.and_then(|owner| {
+            candidates
+                .iter()
+                .filter_map(|p| self.files.get(p))
+                .flat_map(|f| f.imports.iter())
+                .find(|i| is_module_import(i, owner))
+                .map(module_dir_name)
+        });
         let mut defs: Vec<MatchedDef> = Vec::new();
         for path in &candidates {
             let Some(facts) = self.files.get(path) else {
@@ -1335,7 +1527,9 @@ impl QuerySession {
                             .as_deref()
                             .is_some_and(|t| eq_name(t, owner, ci))
                         || set_contains(&exact_types, sym_owner, ci)
-                        || set_contains(&hierarchy_types, sym_owner, ci);
+                        || set_contains(&hierarchy_types, sym_owner, ci)
+                        || (sym.owner_type.is_none()
+                            && owner_module.as_deref().is_some_and(|m| in_module(path, m)));
                     if !matches_owner {
                         continue;
                     }
@@ -1350,6 +1544,52 @@ impl QuerySession {
                     sym_idx: idx,
                     def: sym.clone(),
                 });
+            }
+        }
+        // `Storage.Name`, `Color.Red`: a field, property, constant or enum member.
+        let only_members = defs.iter().all(|d| d.def.kind == SymbolKind::Variable);
+        if let (true, None, Some(owner)) = (only_members, arg_types, owner_type) {
+            for path in &candidates {
+                let Some(facts) = self.files.get(path) else {
+                    continue;
+                };
+                let ci = facts.lang.is_case_insensitive();
+                let owners = facts.types.iter().filter(|td| {
+                    eq_name(&td.name, owner, ci)
+                        || set_contains(&exact_types, &td.name, ci)
+                        || set_contains(&hierarchy_types, &td.name, ci)
+                });
+                for (td, f) in owners.flat_map(|td| td.fields.iter().map(move |f| (td, f))) {
+                    // A property with accessor bodies is already listed as a symbol.
+                    if !eq_name(&f.name, symbol, ci)
+                        || defs
+                            .iter()
+                            .any(|d| d.path == *path && d.def.span.start_line == f.span.start_line)
+                    {
+                        continue;
+                    }
+                    let signature = self
+                        .sources
+                        .get(path)
+                        .and_then(|s| s.lines().nth(f.span.start_line.saturating_sub(1)))
+                        .map_or_else(|| f.name.clone(), |l| l.trim().to_string());
+                    defs.push(MatchedDef {
+                        path: path.clone(),
+                        // No symbol: a field has no body to collect callees from.
+                        sym_idx: usize::MAX,
+                        def: SymbolDef {
+                            name: f.name.clone(),
+                            owner_type: Some(td.name.clone()),
+                            trait_name: None,
+                            kind: SymbolKind::Variable,
+                            params: Vec::new(),
+                            return_type: f.type_ref.clone(),
+                            signature,
+                            span: f.span,
+                            locals: Vec::new(),
+                        },
+                    });
+                }
             }
         }
 
@@ -1386,9 +1626,47 @@ impl QuerySession {
                         continue;
                     };
                     let resolved_base = normalize_type_name(&resolved_ty);
+                    // `progress.Model` only matches a `Model` declared in `progress/`, or one
+                    // there that inherits the member (`page.Page` embedding `resource.Titled`).
+                    if let Some(pkg) = type_package(&resolved_ty)
+                        && !defs.iter().any(|d| {
+                            d.def
+                                .owner_type
+                                .as_deref()
+                                .is_some_and(|o| eq_name(o, &resolved_base, ci))
+                                && in_module(&d.path, pkg)
+                        })
+                        && !self.files.values().any(|f| {
+                            in_module(&f.path, pkg)
+                                && f.types.iter().any(|t| {
+                                    eq_name(&t.name, &resolved_base, ci)
+                                        && t.supertypes.iter().any(|sup| {
+                                            let base = normalize_type_name(sup);
+                                            let last = base.rsplit('.').next().unwrap_or(&base);
+                                            set_contains(&hierarchy_types, last, ci)
+                                        })
+                                })
+                        })
+                    {
+                        filtered_out += 1;
+                        continue;
+                    }
                     if set_contains(&exact_types, &resolved_base, ci) {
-                        format!("{resolved_base} ({how})")
+                        let shown = if type_package(&resolved_ty).is_some() {
+                            &resolved_ty
+                        } else {
+                            &resolved_base
+                        };
+                        format!("{shown} ({how})")
                     } else if set_contains(&hierarchy_types, &resolved_base, ci) {
+                        // A same-named supertype from elsewhere (`jakarta.validation.Validator`
+                        // vs Spring's): in languages without default arguments, a call no
+                        // listed def can take is not a call of the queried method.
+                        let strict = matches!(facts.lang, LangId::Java | LangId::Go | LangId::Rust);
+                        if strict && !defs.iter().any(|d| arity_fits(&d.def, call.args.len())) {
+                            filtered_out += 1;
+                            continue;
+                        }
                         confidence = Confidence::Hierarchy;
                         format!("{resolved_base} via hierarchy ({how})")
                     } else {
@@ -1428,14 +1706,7 @@ impl QuerySession {
                     }
                 }
 
-                let enclosing = call
-                    .enclosing_symbol
-                    .and_then(|idx| facts.symbols.get(idx))
-                    .map(|s| match &s.owner_type {
-                        Some(o) => format!("{o}.{}", s.name),
-                        None => s.name.clone(),
-                    })
-                    .unwrap_or_else(|| "<top-level>".to_string());
+                let enclosing = enclosing_label(&facts, call);
 
                 calls.push(MatchedCall {
                     path: path.clone(),
@@ -1451,6 +1722,26 @@ impl QuerySession {
 
         if owner_type.is_none() && selector_hint {
             self.collect_string_selector_matches(&candidates, symbol, &mut calls);
+        }
+
+        self.match_method_refs(
+            &candidates,
+            symbol,
+            owner_type,
+            &defs,
+            &exact_types,
+            &hierarchy_types,
+            &mut calls,
+        );
+        if !defs.is_empty() && defs.iter().all(|d| d.def.kind == SymbolKind::Variable) {
+            self.match_field_accesses(
+                &candidates,
+                symbol,
+                &defs,
+                &exact_types,
+                &hierarchy_types,
+                &mut calls,
+            );
         }
 
         calls.sort_by(|a, b| {
@@ -1482,6 +1773,335 @@ impl QuerySession {
         ))
     }
 
+    /// Methods used as values (`r.Get(path, h.List)`, `this::save`): listed only where the
+    /// receiver resolves to a type that defines the method (or, without a receiver, where a
+    /// free function of that name exists), so `foo(x.length)` never shows up as `length`.
+    #[allow(clippy::too_many_arguments)]
+    fn match_method_refs(
+        &mut self,
+        candidates: &[PathBuf],
+        symbol: &str,
+        owner_type: Option<&str>,
+        defs: &[MatchedDef],
+        exact_types: &HashSet<String>,
+        hierarchy_types: &HashSet<String>,
+        calls: &mut Vec<MatchedCall>,
+    ) {
+        let is_fn = |d: &&MatchedDef| d.def.kind != SymbolKind::Variable;
+        for path in candidates {
+            let Some(facts) = self.files.get(path) else {
+                continue;
+            };
+            let ci = facts.lang.is_case_insensitive();
+            if !facts
+                .method_refs
+                .iter()
+                .any(|r| eq_name(&r.callee_name, symbol, ci))
+            {
+                continue;
+            }
+            let facts = facts.clone();
+            for r in &facts.method_refs {
+                if !eq_name(&r.callee_name, symbol, ci)
+                    || calls.iter().any(|c| c.path == *path && c.line == r.line)
+                {
+                    continue;
+                }
+                // `f(newElement)` where `newElement` is a local or parameter, not the function.
+                let src = self.sources.get(path).map_or("", String::as_str);
+                let shadowed = r
+                    .enclosing_symbol
+                    .and_then(|i| facts.symbols.get(i))
+                    .is_some_and(|sym| {
+                        find_visible_local(&sym.locals, symbol, r.byte_offset, ci).is_some()
+                            || destructures(src, sym.span.start_byte, r.byte_offset, symbol)
+                            // Destructured `({ newElement, scene }) =>` params too.
+                            || sym.params.iter().any(|p| {
+                                p.name
+                                    .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+                                    .any(|t| eq_name(t, symbol, ci))
+                            })
+                    });
+                let matched = match &r.receiver {
+                    None => (owner_type.is_none()
+                        && !shadowed
+                        && defs
+                            .iter()
+                            .filter(is_fn)
+                            .any(|d| d.def.owner_type.is_none()))
+                    .then(|| (Confidence::Exact, "function ref".to_string())),
+                    Some(recv) => self
+                        .resolve_receiver_type(path, &facts, r, recv, 0)
+                        .and_then(|(ty, how)| {
+                            let base = normalize_type_name(&ty);
+                            let defined_in = |d: &MatchedDef| {
+                                d.def
+                                    .owner_type
+                                    .as_deref()
+                                    .is_some_and(|o| eq_name(o, &base, ci))
+                                    && type_package(&ty).is_none_or(|pkg| in_module(&d.path, pkg))
+                            };
+                            // `handlers.List`: a package function (lowercase import, not a class).
+                            let module = facts
+                                .imports
+                                .iter()
+                                .find(|i| {
+                                    i.local_name == base
+                                        && base.starts_with(|c: char| c.is_ascii_lowercase())
+                                })
+                                .map(module_dir_name);
+                            if let Some(m) = module {
+                                defs.iter()
+                                    .filter(is_fn)
+                                    .any(|d| d.def.owner_type.is_none() && in_module(&d.path, &m))
+                                    .then(|| (Confidence::Exact, format!("function ref: {base}")))
+                            } else if !defs.iter().filter(is_fn).any(defined_in) {
+                                None
+                            } else if owner_type.is_none() || set_contains(exact_types, &base, ci) {
+                                Some((Confidence::Exact, format!("method ref: {ty} ({how})")))
+                            } else if set_contains(hierarchy_types, &base, ci) {
+                                Some((
+                                    Confidence::Hierarchy,
+                                    format!("method ref: {ty} via hierarchy ({how})"),
+                                ))
+                            } else {
+                                None
+                            }
+                        }),
+                };
+                let Some((confidence, reason)) = matched else {
+                    continue;
+                };
+                let enclosing = enclosing_label(&facts, r);
+                calls.push(MatchedCall {
+                    path: path.clone(),
+                    line: r.line,
+                    enclosing,
+                    confidence,
+                    reason,
+                    snippet: self.call_snippet(path, r.byte_offset, r.line),
+                    sort_rank: 0,
+                });
+            }
+        }
+    }
+
+    /// Reads and writes of a field query's member (`s.name`, `this.name`, `a.b.name`,
+    /// `$this->name`): found in the source text, then kept only when the receiver resolves to an
+    /// owner of one of `fields`. Accesses without a receiver are not listed.
+    /// shortcut: receivers ending in a call (`get().name`) are skipped; record field-access
+    /// sites in the extractors if those matter.
+    fn match_field_accesses(
+        &mut self,
+        candidates: &[PathBuf],
+        symbol: &str,
+        fields: &[MatchedDef],
+        exact_types: &HashSet<String>,
+        hierarchy_types: &HashSet<String>,
+        calls: &mut Vec<MatchedCall>,
+    ) {
+        let is_ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+        // C# `OrderStatus OrderStatus`: a bare `OrderStatus.Shipped` names the enum.
+        let enum_files: Vec<PathBuf> = self
+            .files_named(symbol)
+            .into_iter()
+            .filter(|p| p.file_stem().is_some_and(|s| s == symbol))
+            .collect();
+        self.load_files_parallel(&enum_files);
+        let also_type = self.files.values().any(|f| {
+            f.types
+                .iter()
+                .any(|t| t.name == symbol && t.kind == TypeKind::Enum)
+        });
+        for path in candidates {
+            let (Some(facts), Some(src)) = (self.files.get(path), self.sources.get(path)) else {
+                continue;
+            };
+            let ci = facts.lang.is_case_insensitive();
+            let mut sites = Vec::new();
+            let mut implicit_sites = Vec::new();
+            // Java/C#/Kotlin/C++/Scala/VB read members without `this.`.
+            let implicit_this = matches!(
+                facts.lang,
+                LangId::Java
+                    | LangId::CSharp
+                    | LangId::Kotlin
+                    | LangId::Cpp
+                    | LangId::Scala
+                    | LangId::VisualBasic
+            );
+            for (at, _) in src.match_indices(symbol) {
+                let (before, after) = (&src[..at], &src[at + symbol.len()..]);
+                if after.starts_with(is_ident) || after.trim_start().starts_with('(') {
+                    continue;
+                }
+                let head = before
+                    .strip_suffix("?.")
+                    .or_else(|| before.strip_suffix('.'))
+                    .or_else(|| before.strip_suffix("->"));
+                let receiver = match head {
+                    Some(head) => match text_receiver(head) {
+                        Some(r) => r,
+                        None => continue,
+                    },
+                    // `new TodoItem { Title = x }` / `new TodoItem(1) { Title = x }`.
+                    None if let Some(ty) = initializer_type(before, after) => {
+                        ReceiverExpr::Constructed(ty)
+                    }
+                    None => {
+                        let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+                        let line_head = &before[line_start..];
+                        let next = after.split('\n').next().unwrap_or("").trim_start();
+                        let next_word: String = next.chars().take_while(|&c| is_ident(c)).collect();
+                        // `OrderStatus status` declares a variable of that type.
+                        let declares =
+                            matches!(facts.lang, LangId::Java | LangId::CSharp | LangId::Cpp)
+                                && !next_word.is_empty()
+                                && !matches!(
+                                    next_word.as_str(),
+                                    "is" | "as"
+                                        | "and"
+                                        | "or"
+                                        | "not"
+                                        | "switch"
+                                        | "with"
+                                        | "when"
+                                        | "instanceof"
+                                );
+                        if !implicit_this
+                            || declares
+                            || (also_type && next.starts_with('.'))
+                            || before.ends_with(is_ident)
+                            || line_head.contains("//")
+                            || line_head.trim_start().starts_with('*')
+                        {
+                            continue;
+                        }
+                        // Not the member's own declaration, not a local or parameter.
+                        if fields.iter().any(|d| {
+                            d.path == *path
+                                && d.def.span.start_byte <= at
+                                && at < d.def.span.end_byte.max(d.def.span.start_byte + 1)
+                        }) {
+                            continue;
+                        }
+                        implicit_sites.push(at);
+                        ReceiverExpr::This
+                    }
+                };
+                let line = before.matches('\n').count() + 1;
+                let innermost = |spans: &mut dyn Iterator<Item = (usize, Span)>| {
+                    spans
+                        .filter(|(_, sp)| sp.start_line <= line && line <= sp.end_line)
+                        .min_by_key(|(_, sp)| sp.end_line - sp.start_line)
+                        .map(|(i, _)| i)
+                };
+                let enclosing_symbol =
+                    innermost(&mut facts.symbols.iter().enumerate().map(|(i, s)| (i, s.span)));
+                let enclosing_type = enclosing_symbol
+                    .and_then(|i| facts.symbols[i].owner_type.clone())
+                    .or_else(|| {
+                        innermost(&mut facts.types.iter().enumerate().map(|(i, t)| (i, t.span)))
+                            .map(|i| facts.types[i].name.clone())
+                    });
+                sites.push(CallSite {
+                    callee_name: symbol.to_string(),
+                    receiver: Some(receiver),
+                    args: Vec::new(),
+                    enclosing_symbol,
+                    enclosing_type,
+                    line,
+                    byte_offset: at,
+                });
+            }
+            if sites.is_empty() {
+                continue;
+            }
+            let facts = facts.clone();
+            for site in &sites {
+                let Some(recv) = &site.receiver else {
+                    continue;
+                };
+                if calls.iter().any(|c| c.path == *path && c.line == site.line) {
+                    continue;
+                }
+                let shadowed = implicit_sites.contains(&site.byte_offset)
+                    && site
+                        .enclosing_symbol
+                        .and_then(|i| facts.symbols.get(i))
+                        .is_some_and(|sym| {
+                            find_visible_local(&sym.locals, symbol, site.byte_offset, ci).is_some()
+                                || sym.params.iter().any(|p| eq_name(&p.name, symbol, ci))
+                        });
+                if shadowed {
+                    continue;
+                }
+                let Some((ty, how)) = self.resolve_receiver_type(path, &facts, site, recv, 0)
+                else {
+                    continue;
+                };
+                let base = normalize_type_name(&ty);
+                if !set_contains(hierarchy_types, &base, ci)
+                    && !set_contains(exact_types, &base, ci)
+                    && !fields.iter().any(|d| {
+                        d.def
+                            .owner_type
+                            .as_deref()
+                            .is_some_and(|o| eq_name(o, &base, ci))
+                    })
+                {
+                    continue;
+                }
+                let confidence = if set_contains(hierarchy_types, &base, ci) {
+                    Confidence::Hierarchy
+                } else {
+                    Confidence::Exact
+                };
+                let enclosing = enclosing_label(&facts, site);
+                calls.push(MatchedCall {
+                    path: path.clone(),
+                    line: site.line,
+                    enclosing,
+                    confidence,
+                    reason: format!("access: {ty} ({how})"),
+                    snippet: self.call_snippet(path, site.byte_offset, site.line),
+                    sort_rank: 0,
+                });
+            }
+        }
+    }
+
+    /// The original name behind an import alias (`Storage` for `import { Storage as Store }`),
+    /// when no file defines `alias` itself.
+    fn import_alias_target(&mut self, alias: &str) -> Result<Option<String>, String> {
+        let scan = self.search_ident(alias, MAX_SCAN_FILES)?;
+        self.load_files_parallel(&scan.files);
+        let mut target = None;
+        for path in &scan.files {
+            let Some(facts) = self.files.get(path) else {
+                continue;
+            };
+            let ci = facts.lang.is_case_insensitive();
+            if facts.types.iter().any(|t| eq_name(&t.name, alias, ci))
+                || facts.symbols.iter().any(|s| eq_name(&s.name, alias, ci))
+            {
+                return Ok(None);
+            }
+            target = target.or_else(|| {
+                facts
+                    .imports
+                    .iter()
+                    .find(|i| {
+                        eq_name(&i.local_name, alias, ci)
+                            && !eq_name(&i.original_name, alias, ci)
+                            && is_identifier(&i.original_name)
+                    })
+                    .map(|i| i.original_name.clone())
+            });
+        }
+        Ok(target)
+    }
+
     fn explore_single_ident(
         &mut self,
         raw_query: &str,
@@ -1490,6 +2110,8 @@ impl QuerySession {
         max_results: usize,
         include_source: bool,
     ) -> Result<ExploreResult, String> {
+        // Type usages and static calls need every call of the candidate files.
+        self.set_focus(None);
         let scan = self.search_ident(ident, MAX_SCAN_FILES)?;
         self.note_truncated(scan.total_matched.saturating_sub(scan.files.len()));
         let candidates = scan.files;
@@ -1525,6 +2147,22 @@ impl QuerySession {
                     });
                 }
             }
+        }
+
+        // `Store` where `Store` is `import { Storage as Store }`: answer for `Storage`.
+        if type_defs.is_empty()
+            && sym_defs.is_empty()
+            && let Some(orig) = self.import_alias_target(ident)?
+        {
+            let mut res = self.explore_single_ident(
+                raw_query,
+                &orig,
+                selector_hint,
+                max_results,
+                include_source,
+            )?;
+            res.query = format!("{raw_query} (`{ident}` is an import alias of `{orig}`)");
+            return Ok(res);
         }
 
         if !type_defs.is_empty()
@@ -1707,6 +2345,80 @@ impl QuerySession {
         )))
     }
 
+    /// `load_json save_json`, `Limiter.process soft_limit`: each term gets the exact lookup it
+    /// would get alone, and the results are joined. Sentences and terms that match nothing
+    /// fall through to the scored search.
+    fn explore_terms(
+        &mut self,
+        raw_query: &str,
+        tokens: &[String],
+        max_results: usize,
+        include_source: bool,
+    ) -> Result<Option<ExploreResult>, String> {
+        // Many terms would mean one repo walk each.
+        if looks_like_sentence(raw_query) || tokens.len() > MAX_EXACT_TERMS {
+            return Ok(None);
+        }
+        // Two capitalized words (`UserService Save` in C#/Go) first read as owner + member;
+        // otherwise they are two independent names (`Scan Finding`).
+        if let [owner, member] = tokens
+            && [owner, member]
+                .iter()
+                .all(|t| is_identifier(t) && starts_uppercase(t))
+        {
+            let res = self.explore_symbol(
+                raw_query,
+                Some(owner),
+                member,
+                None,
+                false,
+                max_results,
+                include_source,
+            )?;
+            if res.total_defs > 0 {
+                return Ok(Some(res));
+            }
+        }
+        let mut merged: Option<ExploreResult> = None;
+        for tok in tokens {
+            let res = match parse_query(tok) {
+                ParsedQuery::Qualified {
+                    owner_type,
+                    symbol,
+                    arg_types,
+                } => self.explore_symbol(
+                    raw_query,
+                    owner_type.as_deref(),
+                    &symbol,
+                    arg_types.as_deref(),
+                    false,
+                    max_results,
+                    include_source,
+                )?,
+                ParsedQuery::SingleIdent {
+                    ident,
+                    selector_hint,
+                } => self.explore_single_ident(
+                    raw_query,
+                    &ident,
+                    selector_hint,
+                    max_results,
+                    include_source,
+                )?,
+                ParsedQuery::Natural(_) => return Ok(None),
+            };
+            // A term with no exact hit is likely a plain word (`request context`): score instead.
+            if res.total_defs == 0 && res.total_calls == 0 {
+                return Ok(None);
+            }
+            match &mut merged {
+                Some(m) => m.absorb(res),
+                None => merged = Some(res),
+            }
+        }
+        Ok(merged)
+    }
+
     /// Sentence-like or quoted queries search the literal phrase first; identifier-like ones
     /// (`request context`, `UserController save`) score definitions first and fall back to
     /// the phrase only when that finds nothing.
@@ -1743,6 +2455,7 @@ impl QuerySession {
         max_results: usize,
         include_source: bool,
     ) -> Result<ExploreResult, String> {
+        self.set_focus(None);
         if tokens.is_empty() {
             return Ok(self.build_result(
                 raw_query,
@@ -1840,14 +2553,7 @@ impl QuerySession {
                 if !tokens.iter().any(|t| eq_name(&call.callee_name, t, ci)) {
                     continue;
                 }
-                let enclosing = call
-                    .enclosing_symbol
-                    .and_then(|idx| facts.symbols.get(idx))
-                    .map(|s| match &s.owner_type {
-                        Some(o) => format!("{o}.{}", s.name),
-                        None => s.name.clone(),
-                    })
-                    .unwrap_or_else(|| "<top-level>".to_string());
+                let enclosing = enclosing_label(&facts, call);
                 let reason = call
                     .receiver
                     .as_ref()
@@ -1889,7 +2595,7 @@ impl QuerySession {
         recv: &ReceiverExpr,
         depth: u8,
     ) -> Option<(String, String)> {
-        if depth > 4 {
+        if depth > MAX_RESOLVE_DEPTH {
             return None;
         }
         match recv {
@@ -1901,6 +2607,7 @@ impl QuerySession {
                 let resolved = resolve_import_alias(facts, t);
                 Some((resolved, "new".to_string()))
             }
+            ReceiverExpr::Cast(t) => Some((resolve_import_alias(facts, t), "cast".to_string())),
             ReceiverExpr::Ident(name) => self.resolve_ident_type(
                 file_path,
                 facts,
@@ -1966,7 +2673,7 @@ impl QuerySession {
         name: &str,
         depth: u8,
     ) -> Option<(String, String)> {
-        if depth > 4 {
+        if depth > MAX_RESOLVE_DEPTH {
             return None;
         }
         let ci = facts.lang.is_case_insensitive();
@@ -1995,8 +2702,7 @@ impl QuerySession {
                 if eq_name(&param.name, name, ci)
                     && let Some(tr) = &param.type_ref
                 {
-                    let resolved = resolve_import_alias(facts, tr.effective_type());
-                    return Some((resolved, "param".to_string()));
+                    return Some((qualified_type(facts, tr), "param".to_string()));
                 }
             }
         }
@@ -2037,14 +2743,11 @@ impl QuerySession {
         source: &TypeSource,
         depth: u8,
     ) -> Option<(String, String)> {
-        if depth > 4 {
+        if depth > MAX_RESOLVE_DEPTH {
             return None;
         }
         match source {
-            TypeSource::Explicit(tr) => Some((
-                resolve_import_alias(facts, tr.effective_type()),
-                "local".to_string(),
-            )),
+            TypeSource::Explicit(tr) => Some((qualified_type(facts, tr), "local".to_string())),
             TypeSource::Constructed(t) => {
                 Some((resolve_import_alias(facts, t), "inferred new".to_string()))
             }
@@ -2091,9 +2794,28 @@ impl QuerySession {
                 depth + 1,
             ),
             TypeSource::Literal(p) => Some((p.canonical_name().to_string(), "literal".to_string())),
+            TypeSource::ElementOf(receiver) => {
+                let dummy_call = CallSite {
+                    callee_name: String::new(),
+                    receiver: Some(receiver.clone()),
+                    args: Vec::new(),
+                    enclosing_symbol: enclosing_sym,
+                    enclosing_type: enclosing_type.map(str::to_string),
+                    line: 0,
+                    byte_offset,
+                };
+                // Collections unwrap to their element (`List<Storage>` -> `Storage`).
+                let (ty, _) =
+                    self.resolve_receiver_type(file_path, facts, &dummy_call, receiver, depth + 1)?;
+                Some((ty, "element".to_string()))
+            }
         }
     }
 
+    /// Return type of `receiver.method(...)`, plus two library-agnostic rules: a generic `T`
+    /// comes from the receiver's declared type (`Repo<Storage>.find()` -> `Storage`), and
+    /// collection/stream/Optional/LINQ methods that keep the element (`stream()`, `filter`,
+    /// `get(0)`, `First()`) pass the receiver's element type on when no definition is found.
     #[allow(clippy::too_many_arguments)]
     fn resolve_call_return_type(
         &mut self,
@@ -2107,9 +2829,184 @@ impl QuerySession {
         arg_count: usize,
         depth: u8,
     ) -> Option<String> {
-        if depth > 4 {
+        let ret = self.resolve_declared_return_type(
+            file_path,
+            facts,
+            enclosing_sym,
+            enclosing_type,
+            byte_offset,
+            receiver,
+            method,
+            arg_count,
+            depth,
+        );
+        let Some(recv) = receiver else {
+            return ret;
+        };
+        match ret {
+            Some(t) if is_type_param(&t) => Some(
+                self.receiver_declared_type(
+                    facts,
+                    enclosing_sym,
+                    enclosing_type,
+                    byte_offset,
+                    recv,
+                )
+                .and_then(|raw| pick_generic_arg(&raw, &t))
+                .unwrap_or(t),
+            ),
+            Some(t) => Some(t),
+            None if ELEMENT_PRESERVING_METHODS.contains(&method)
+                && depth <= MAX_RESOLVE_DEPTH
+                && self.is_collection_receiver(
+                    facts,
+                    enclosing_sym,
+                    enclosing_type,
+                    byte_offset,
+                    recv,
+                ) =>
+            {
+                let dummy = CallSite {
+                    callee_name: method.to_string(),
+                    receiver: Some(recv.clone()),
+                    args: Vec::new(),
+                    enclosing_symbol: enclosing_sym,
+                    enclosing_type: enclosing_type.map(str::to_string),
+                    line: 0,
+                    byte_offset,
+                };
+                self.resolve_receiver_type(file_path, facts, &dummy, recv, depth + 1)
+                    .map(|(t, _)| t)
+            }
+            None => None,
+        }
+    }
+
+    /// Whether `recv` is known to be a collection, stream, Optional or task (`List<Storage>`,
+    /// `Storage[]`, or a chain of element-keeping calls on one), so an element-keeping method
+    /// without a definition may pass its element type on. A repo type whose method is merely
+    /// not loaded must not.
+    fn is_collection_receiver(
+        &self,
+        facts: &FileFacts,
+        enclosing_sym: Option<usize>,
+        enclosing_type: Option<&str>,
+        byte_offset: usize,
+        recv: &ReceiverExpr,
+    ) -> bool {
+        let is_collection = |raw: &str| {
+            let tr = TypeRef::from_raw(raw);
+            tr.unwrapped.is_some() || raw.trim_end().ends_with("[]")
+        };
+        match recv {
+            ReceiverExpr::CallChain {
+                receiver, method, ..
+            } => {
+                if ELEMENT_PRESERVING_METHODS.contains(&method.as_str()) {
+                    return receiver.as_deref().is_some_and(|r| {
+                        self.is_collection_receiver(
+                            facts,
+                            enclosing_sym,
+                            enclosing_type,
+                            byte_offset,
+                            r,
+                        )
+                    });
+                }
+                let ci = facts.lang.is_case_insensitive();
+                std::iter::once(facts)
+                    .chain(self.files.values())
+                    .flat_map(|f| f.symbols.iter())
+                    .filter(|s| eq_name(&s.name, method, ci))
+                    .filter_map(|s| s.return_type.as_ref())
+                    .any(|tr| is_collection(&tr.raw))
+            }
+            _ => self
+                .receiver_declared_type(facts, enclosing_sym, enclosing_type, byte_offset, recv)
+                .is_some_and(|raw| is_collection(&raw)),
+        }
+    }
+
+    /// Declared, unnormalized type of a variable or field receiver (`Repo<Storage>`), for its
+    /// generic arguments.
+    fn receiver_declared_type(
+        &self,
+        facts: &FileFacts,
+        enclosing_sym: Option<usize>,
+        enclosing_type: Option<&str>,
+        byte_offset: usize,
+        recv: &ReceiverExpr,
+    ) -> Option<String> {
+        let ci = facts.lang.is_case_insensitive();
+        let field_raw = |owner: &str, field: &str| {
+            std::iter::once(facts)
+                .chain(self.files.values())
+                .flat_map(|f| f.types.iter())
+                .filter(|t| eq_name(&t.name, owner, ci))
+                .flat_map(|t| t.fields.iter())
+                .find(|f| eq_name(&f.name, field, ci))
+                .and_then(|f| f.type_ref.as_ref())
+                .map(|tr| tr.raw.clone())
+        };
+        let name = match recv {
+            ReceiverExpr::Ident(n) => n.as_str(),
+            // `this.items`, `_context.TodoItems`, `this.ctx.Orders`: follow declared field types.
+            ReceiverExpr::FieldChain(parts) if parts.len() >= 2 => {
+                let (first, rest) = parts.split_first()?;
+                let mut raw = if first == "this" {
+                    enclosing_type?.to_string()
+                } else {
+                    self.receiver_declared_type(
+                        facts,
+                        enclosing_sym,
+                        enclosing_type,
+                        byte_offset,
+                        &ReceiverExpr::Ident(first.clone()),
+                    )?
+                };
+                for part in rest {
+                    raw = field_raw(&normalize_type_name(&raw), part)?;
+                }
+                return Some(raw);
+            }
+            _ => return None,
+        };
+        if let Some(sym) = enclosing_sym.and_then(|i| facts.symbols.get(i)) {
+            if let Some(b) = find_visible_local(&sym.locals, name, byte_offset, ci) {
+                return match &b.source {
+                    TypeSource::Explicit(tr) => Some(tr.raw.clone()),
+                    _ => None,
+                };
+            }
+            if let Some(tr) = sym
+                .params
+                .iter()
+                .find(|p| eq_name(&p.name, name, ci))
+                .and_then(|p| p.type_ref.as_ref())
+            {
+                return Some(tr.raw.clone());
+            }
+        }
+        field_raw(enclosing_type?, name)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_declared_return_type(
+        &mut self,
+        file_path: &Path,
+        facts: &FileFacts,
+        enclosing_sym: Option<usize>,
+        enclosing_type: Option<&str>,
+        byte_offset: usize,
+        receiver: Option<&ReceiverExpr>,
+        method: &str,
+        arg_count: usize,
+        depth: u8,
+    ) -> Option<String> {
+        if depth > MAX_RESOLVE_DEPTH {
             return None;
         }
+        let mut module = None;
         let target_owner = if let Some(recv) = receiver {
             let dummy = CallSite {
                 callee_name: method.to_string(),
@@ -2120,46 +3017,75 @@ impl QuerySession {
                 line: 0,
                 byte_offset,
             };
-            self.resolve_receiver_type(file_path, facts, &dummy, recv, depth + 1)
-                .map(|(ty, _)| normalize_type_name(&ty))
+            let ty = self
+                .resolve_receiver_type(file_path, facts, &dummy, recv, depth + 1)
+                .map(|(ty, _)| normalize_type_name(&ty));
+            let lowercase = |n: &str| n.starts_with(|c: char| c.is_ascii_lowercase());
+            // A lowercase import (`storage.New()`) or Rust/C/C++ path (`storage::open()`) names
+            // a module: only that module's free functions qualify, never a same-named one
+            // elsewhere.
+            module = match (&ty, recv) {
+                (Some(t), _) if lowercase(t) => facts
+                    .imports
+                    .iter()
+                    .find(|i| i.local_name == *t)
+                    .map(module_dir_name),
+                (None, ReceiverExpr::Ident(n))
+                    if lowercase(n)
+                        && matches!(facts.lang, LangId::Rust | LangId::C | LangId::Cpp) =>
+                {
+                    Some(n.clone())
+                }
+                _ => None,
+            };
+            ty.filter(|_| module.is_none())
         } else {
             None
         };
+        let lookup = |f: &FileFacts| match module.as_deref() {
+            Some(m) if !in_module(&f.path, m) => None,
+            m => find_return_type_in_facts(
+                f,
+                target_owner.as_deref(),
+                m.is_some(),
+                method,
+                arg_count,
+            ),
+        };
 
         // Check current file first to avoid unnecessary ripgrep when helper is local.
-        if let Some(ret) =
-            find_return_type_in_facts(facts, target_owner.as_deref(), method, arg_count)
-        {
+        if let Some(ret) = lookup(facts) {
             return Some(ret);
         }
 
-        let cache_key = (target_owner.clone(), method.to_string(), arg_count);
+        let owner_key = target_owner
+            .clone()
+            .or_else(|| module.as_ref().map(|m| format!("mod {m}")));
+        let cache_key = (owner_key, method.to_string(), arg_count);
         if let Some(cached) = self.return_type_cache.get(&cache_key) {
             return cached.clone();
         }
 
         // Check all already-loaded files in memory before touching the filesystem.
         for f in self.files.values() {
-            if let Some(ret) =
-                find_return_type_in_facts(f, target_owner.as_deref(), method, arg_count)
-            {
+            if let Some(ret) = lookup(f) {
                 self.return_type_cache.insert(cache_key, Some(ret.clone()));
                 return Some(ret);
             }
         }
 
-        if self.extra_walks_remaining == 0 {
-            self.return_type_cache.insert(cache_key, None);
-            return None;
-        }
-        self.extra_walks_remaining -= 1;
-
-        let candidates = self.search_ident(method, MAX_HELPER_FILES).ok()?.files;
+        let candidates = match target_owner.as_deref() {
+            Some(owner) if !self.files_by_name.is_empty() => self.files_named(owner),
+            _ if self.extra_walks_remaining > 0 => {
+                self.extra_walks_remaining -= 1;
+                self.search_ident(method, MAX_HELPER_FILES).ok()?.files
+            }
+            _ => Vec::new(),
+        };
         self.load_files_parallel(&candidates);
         for p in &candidates {
             if let Some(f) = self.files.get(p)
-                && let Some(ret) =
-                    find_return_type_in_facts(f, target_owner.as_deref(), method, arg_count)
+                && let Some(ret) = lookup(f)
             {
                 self.return_type_cache.insert(cache_key, Some(ret.clone()));
                 return Some(ret);
@@ -2175,7 +3101,8 @@ impl QuerySession {
         field_name: &str,
         hint_file: &Path,
     ) -> Option<String> {
-        self.resolve_field_type_rec(owner_type, field_name, hint_file, 0)
+        let owner = normalize_type_name(owner_type);
+        self.resolve_field_type_rec(&owner, field_name, hint_file, 0)
     }
 
     fn resolve_field_type_rec(
@@ -2218,27 +3145,33 @@ impl QuerySession {
             }
         }
 
-        if supertypes.is_empty() && self.extra_walks_remaining > 0 {
+        let candidates = if !supertypes.is_empty() {
+            Vec::new()
+        } else if !self.files_by_name.is_empty() {
+            self.files_named(owner_type)
+        } else if self.extra_walks_remaining > 0 {
             self.extra_walks_remaining -= 1;
-            if let Ok(scan) = self.search_ident(owner_type, MAX_HELPER_FILES) {
-                let candidates = scan.files;
-                self.load_files_parallel(&candidates);
-                for p in &candidates {
-                    let Some(facts) = self.files.get(p) else {
-                        continue;
-                    };
-                    let ci = facts.lang.is_case_insensitive();
-                    if let Some(found) = lookup_field_in_facts(facts, owner_type, field_name) {
-                        self.field_type_cache.insert(cache_key, Some(found.clone()));
-                        return Some(found);
-                    }
-                    for td in &facts.types {
-                        if eq_name(&td.name, owner_type, ci) {
-                            for sup in &td.supertypes {
-                                if !supertypes.contains(sup) {
-                                    supertypes.push(sup.clone());
-                                }
-                            }
+            self.search_ident(owner_type, MAX_HELPER_FILES)
+                .map(|s| s.files)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        self.load_files_parallel(&candidates);
+        for p in &candidates {
+            let Some(facts) = self.files.get(p) else {
+                continue;
+            };
+            let ci = facts.lang.is_case_insensitive();
+            if let Some(found) = lookup_field_in_facts(facts, owner_type, field_name) {
+                self.field_type_cache.insert(cache_key, Some(found.clone()));
+                return Some(found);
+            }
+            for td in &facts.types {
+                if eq_name(&td.name, owner_type, ci) {
+                    for sup in &td.supertypes {
+                        if !supertypes.contains(sup) {
+                            supertypes.push(sup.clone());
                         }
                     }
                 }
@@ -2398,6 +3331,15 @@ impl QuerySession {
     fn collect_type_usages(&self, candidates: &[PathBuf], ident: &str) -> Vec<MatchedCall> {
         let mut usages: Vec<MatchedCall> = Vec::new();
         let mut seen: HashSet<(PathBuf, usize)> = HashSet::new();
+        let def_files: Vec<&Path> = self
+            .files
+            .iter()
+            .filter(|(_, f)| {
+                let ci = f.lang.is_case_insensitive();
+                f.types.iter().any(|t| eq_name(&t.name, ident, ci))
+            })
+            .map(|(p, _)| p.as_path())
+            .collect();
 
         for path in candidates {
             let Some(facts) = self.files.get(path) else {
@@ -2405,6 +3347,12 @@ impl QuerySession {
             };
             let src = self.sources.get(path).map(String::as_str).unwrap_or("");
             let ci = facts.lang.is_case_insensitive();
+            // `progress.Model` is another package's `Model` unless the queried one lives there.
+            let mentions = |tr: &TypeRef, names: &[&str]| {
+                type_ref_mentions(tr, names, ci)
+                    && type_package(&qualified_type(facts, tr))
+                        .is_none_or(|pkg| def_files.iter().any(|p| in_module(p, pkg)))
+            };
 
             let mut local_names: Vec<&str> = vec![ident];
             for imp in &facts.imports {
@@ -2449,7 +3397,7 @@ impl QuerySession {
                 // 2. Fields / injected dependencies
                 for f in &td.fields {
                     if let Some(tr) = &f.type_ref
-                        && type_ref_mentions(tr, &local_names, ci)
+                        && mentions(tr, &local_names)
                     {
                         let line = find_token_line_in_span(
                             src,
@@ -2489,12 +3437,12 @@ impl QuerySession {
                     let in_params = sym.params.iter().any(|p| {
                         p.type_ref
                             .as_ref()
-                            .is_some_and(|tr| type_ref_mentions(tr, &local_names, ci))
+                            .is_some_and(|tr| mentions(tr, &local_names))
                     });
                     let in_ret = sym
                         .return_type
                         .as_ref()
-                        .is_some_and(|tr| type_ref_mentions(tr, &local_names, ci));
+                        .is_some_and(|tr| mentions(tr, &local_names));
                     if let Some(reason) = match (in_params, in_ret) {
                         (true, true) => Some("param, return"),
                         (true, false) => Some("param"),
@@ -2526,9 +3474,7 @@ impl QuerySession {
                 // 4a. Local bindings
                 for loc in &sym.locals {
                     let match_kind = match &loc.source {
-                        TypeSource::Explicit(tr) if type_ref_mentions(tr, &local_names, ci) => {
-                            Some("local")
-                        }
+                        TypeSource::Explicit(tr) if mentions(tr, &local_names) => Some("local"),
                         TypeSource::Constructed(t)
                             if local_names.iter().any(|n| eq_name(t, n, ci)) =>
                         {
@@ -2585,14 +3531,7 @@ impl QuerySession {
                     continue;
                 };
                 if seen.insert((path.clone(), call.line)) {
-                    let enclosing = call
-                        .enclosing_symbol
-                        .and_then(|idx| facts.symbols.get(idx))
-                        .map(|s| match &s.owner_type {
-                            Some(o) => format!("{o}.{}", s.name),
-                            None => s.name.clone(),
-                        })
-                        .unwrap_or_else(|| "<top-level>".to_string());
+                    let enclosing = enclosing_label(facts, call);
                     usages.push(MatchedCall {
                         path: path.clone(),
                         line: call.line,
@@ -2814,8 +3753,17 @@ impl QuerySession {
 
         let mut prod_calls: Vec<&MatchedCall> = Vec::new();
         let mut test_only_calls: Vec<&MatchedCall> = Vec::new();
+        let in_test_fn = |c: &MatchedCall| {
+            self.files.get(&c.path).is_some_and(|f| {
+                f.symbols.iter().any(|s| {
+                    s.kind == SymbolKind::Test
+                        && s.span.start_line <= c.line
+                        && c.line <= s.span.end_line
+                })
+            })
+        };
         for c in &calls {
-            if is_non_prod_path(Path::new(&self.rel_path(&c.path))) {
+            if is_non_prod_path(Path::new(&self.rel_path(&c.path))) || in_test_fn(c) {
                 test_only_calls.push(c);
             } else {
                 prod_calls.push(c);
@@ -3045,6 +3993,8 @@ fn symbol_kind_str(kind: SymbolKind) -> &'static str {
         SymbolKind::Method => "method",
         SymbolKind::Function => "function",
         SymbolKind::Constructor => "constructor",
+        SymbolKind::Test => "test",
+        SymbolKind::Variable => "variable",
     }
 }
 
@@ -3085,23 +4035,371 @@ fn lookup_field_in_facts(facts: &FileFacts, owner_type: &str, field_name: &str) 
             if eq_name(&f.name, field_name, ci)
                 && let Some(tr) = &f.type_ref
             {
-                return Some(resolve_import_alias(facts, tr.effective_type()));
+                return Some(qualified_type(facts, tr));
             }
         }
     }
     None
 }
 
+/// Bound on nested type resolution (receiver -> local -> call chain -> ...); stream chains like
+/// `all.stream().filter(..).forEach(s -> ..)` need about six levels.
+const MAX_RESOLVE_DEPTH: u8 = 8;
+
+/// Library methods that keep a collection's element type (see `resolve_call_return_type`).
+const ELEMENT_PRESERVING_METHODS: &[&str] = &[
+    // Java streams / collections / Optional
+    "stream",
+    "parallelStream",
+    "filter",
+    "sorted",
+    "distinct",
+    "peek",
+    "limit",
+    "skip",
+    "toList",
+    "collect",
+    "get",
+    "getFirst",
+    "getLast",
+    "findFirst",
+    "findAny",
+    "orElse",
+    "orElseThrow",
+    "orElseGet",
+    "iterator",
+    "next",
+    "poll",
+    "pop",
+    "element",
+    "join",
+    // C# LINQ / EF Core / tasks
+    "Where",
+    "OrderBy",
+    "OrderByDescending",
+    "ThenBy",
+    "ThenByDescending",
+    "Skip",
+    "Take",
+    "SkipWhile",
+    "TakeWhile",
+    "Distinct",
+    "DistinctBy",
+    "Reverse",
+    "ToList",
+    "ToArray",
+    "ToHashSet",
+    "AsEnumerable",
+    "AsQueryable",
+    "AsNoTracking",
+    "Include",
+    "ThenInclude",
+    "First",
+    "FirstOrDefault",
+    "Last",
+    "LastOrDefault",
+    "Single",
+    "SingleOrDefault",
+    "ElementAt",
+    "ElementAtOrDefault",
+    "Find",
+    "FindLast",
+    "MinBy",
+    "MaxBy",
+    "ToListAsync",
+    "ToArrayAsync",
+    "FirstAsync",
+    "FirstOrDefaultAsync",
+    "SingleAsync",
+    "SingleOrDefaultAsync",
+    "FindAsync",
+    "GetAwaiter",
+    "GetResult",
+    "Result",
+    // TS/JS arrays and promises
+    "slice",
+    "concat",
+    "reverse",
+    "sort",
+    "toSorted",
+    "toReversed",
+    "find",
+    "findLast",
+    "at",
+    "shift",
+    "asObservable",
+];
+
+/// `T`, `E`, `TEntity`: a generic parameter rather than a concrete type.
+fn is_type_param(t: &str) -> bool {
+    let mut chars = t.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) => c.is_ascii_uppercase(),
+        (Some('T'), Some(c)) => {
+            c.is_ascii_uppercase() && t.chars().all(|c| c.is_ascii_alphanumeric())
+        }
+        _ => false,
+    }
+}
+
+/// The generic argument a type parameter stands for in `raw` (`Repo<Storage, Long>`): values
+/// (`V`, `TValue`) are last, everything else (`T`, `K`, `TEntity`) first.
+fn pick_generic_arg(raw: &str, param: &str) -> Option<String> {
+    let start = raw.find('<')?;
+    let end = raw.rfind('>')?;
+    let args = split_top_level(raw.get(start + 1..end)?, ',');
+    let arg = if matches!(param, "V" | "TValue") {
+        args.last()
+    } else {
+        args.first()
+    }?;
+    let ty = normalize_type_name(arg);
+    (!ty.is_empty() && !is_type_param(&ty)).then_some(ty)
+}
+
+/// Go `progress.Model` (an imported package's type) stays qualified as `<package dir>.Model`,
+/// so it is not mistaken for a local `Model`; other types resolve to their bare name.
+fn qualified_type(facts: &FileFacts, tr: &TypeRef) -> String {
+    let base = resolve_import_alias(facts, tr.effective_type());
+    if facts.lang != LangId::Go {
+        return base;
+    }
+    let suffix = format!(".{}", tr.effective_type());
+    tr.raw
+        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+        .find_map(|tok| tok.strip_suffix(suffix.as_str()))
+        .and_then(|q| facts.imports.iter().find(|i| i.local_name == q))
+        .map_or(base, |imp| {
+            format!("{}.{}", module_dir_name(imp), tr.effective_type())
+        })
+}
+
+/// The package dir of a type qualified by [`qualified_type`] (`progress` in `progress.Model`).
+fn type_package(ty: &str) -> Option<&str> {
+    ty.rsplit_once('.')
+        .map(|(pkg, _)| pkg)
+        .filter(|p| !p.is_empty())
+}
+
+/// Directory or file stem a module import lives in: the last segment of `"github.com/x/storage"`.
+fn module_dir_name(import: &Import) -> String {
+    let path = import
+        .module_path
+        .trim_matches(|c| c == '"' || c == '\'' || c == '`');
+    path.rsplit(['/', '\\', ':', '.'])
+        .find(|seg| !seg.is_empty())
+        .unwrap_or(&import.local_name)
+        .to_string()
+}
+
+/// Receiver of a member access from the source text before its `.`: `s`, `this.a.b`,
+/// `$this`, `get()`, `repo.find(1)`, `items[0]`, `x!`.
+fn text_receiver(head: &str) -> Option<ReceiverExpr> {
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let head = head.trim_end_matches('!');
+    if let Some(inner) = head.strip_suffix(']') {
+        let open = matching_open(inner, '[', ']')?;
+        return text_receiver(&inner[..open]);
+    }
+    if let Some(inner) = head.strip_suffix(')') {
+        let open = matching_open(inner, '(', ')')?;
+        let args = &inner[open + 1..];
+        let before = &inner[..open];
+        let name_start = before.trim_end_matches(is_ident).len();
+        let method = &before[name_start..];
+        if method.is_empty() || method.starts_with(|c: char| c.is_ascii_digit()) {
+            return None;
+        }
+        let rest = &before[..name_start];
+        let receiver = match rest
+            .strip_suffix("?.")
+            .or_else(|| rest.strip_suffix('.'))
+            .or_else(|| rest.strip_suffix("->"))
+        {
+            Some(r) => Some(Box::new(text_receiver(r)?)),
+            None if rest.ends_with(is_ident) => return None,
+            None => None,
+        };
+        let mut depth = 0i32;
+        let commas = args
+            .chars()
+            .filter(|c| {
+                match c {
+                    '(' | '[' | '{' | '<' => depth += 1,
+                    ')' | ']' | '}' | '>' => depth -= 1,
+                    _ => {}
+                }
+                *c == ',' && depth == 0
+            })
+            .count();
+        let arg_count = if args.trim().is_empty() {
+            0
+        } else {
+            commas + 1
+        };
+        return Some(ReceiverExpr::CallChain {
+            receiver,
+            method: method.to_string(),
+            arg_count,
+        });
+    }
+    let start = head
+        .trim_end_matches(|c: char| is_ident(c) || c == '.')
+        .len();
+    let text = &head[start..];
+    if text.is_empty() || head[..start].ends_with([')', ']', '>', '?', '!']) {
+        return None;
+    }
+    let parts: Vec<String> = text
+        .split('.')
+        .map(|p| p.trim_start_matches('$').to_string())
+        .collect();
+    if parts
+        .iter()
+        .any(|p| p.is_empty() || p.starts_with(|c: char| c.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some(match parts.as_slice() {
+        [one] if matches!(one.as_str(), "this" | "self" | "Me") => ReceiverExpr::This,
+        [one] => ReceiverExpr::Ident(one.clone()),
+        _ => ReceiverExpr::FieldChain(parts),
+    })
+}
+
+/// Lowercase name without `.`, `_`, `-`, so `repo_service`, `repo.service` and `RepoService`
+/// compare equal.
+fn flat_name(s: &str) -> String {
+    s.chars()
+        .filter(|c| !matches!(c, '.' | '_' | '-'))
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Whether `src[from..to]` declares `name` through destructuring (`const { name } = ...`,
+/// `let [a, name] = ...`), which the extractors do not record as typed locals.
+fn destructures(src: &str, from: usize, to: usize, name: &str) -> bool {
+    let Some(body) = src.get(from..to) else {
+        return false;
+    };
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    ["const", "let", "var"].iter().any(|kw| {
+        body.match_indices(kw).any(|(i, _)| {
+            if body[..i].ends_with(is_ident) {
+                return false;
+            }
+            let rest = body[i + kw.len()..].trim_start();
+            let (inner, end) = match (rest.strip_prefix('{'), rest.strip_prefix('[')) {
+                (Some(r), _) => (r, '}'),
+                (_, Some(r)) => (r, ']'),
+                _ => return false,
+            };
+            // `{ key: bound = default }` binds `bound`; nested patterns keep their innermost name.
+            inner.split(end).next().is_some_and(|pat| {
+                pat.split(',').any(|item| {
+                    let bound = item.rsplit(':').next().unwrap_or(item);
+                    let bound = bound.split('=').next().unwrap_or(bound);
+                    bound.trim_matches(|c: char| !is_ident(c)) == name
+                })
+            })
+        })
+    })
+}
+
+/// Type of the object initializer `new T { ..., ` that `before` ends inside of, when the member
+/// is assigned there (`{ Title = ` or `, Title = `); collection initializers have no `=`.
+fn initializer_type(before: &str, after: &str) -> Option<String> {
+    let assigned = after.trim_start().strip_prefix('=');
+    if !before.trim_end().ends_with(['{', ',']) || assigned.is_none_or(|a| a.starts_with('=')) {
+        return None;
+    }
+    let open = matching_open(before, '{', '}')?;
+    let mut pre = before[..open].trim_end();
+    if let Some(inner) = pre.strip_suffix(')') {
+        pre = inner[..matching_open(inner, '(', ')')?].trim_end();
+    }
+    // Type args may contain spaces (`Dictionary<string, int>`), so skip them as one group.
+    let name_end = match pre.strip_suffix('>') {
+        Some(inner) => matching_open(inner, '<', '>')?,
+        None => pre.len(),
+    };
+    let ty_start = pre[..name_end]
+        .trim_end_matches(|c: char| c.is_alphanumeric() || matches!(c, '_' | '.'))
+        .len();
+    let ty = &pre[ty_start..];
+    let new_kw = pre[..ty_start].trim_end();
+    let is_new = new_kw
+        .strip_suffix("new")
+        .is_some_and(|b| !b.ends_with(|c: char| c.is_alphanumeric() || c == '_'));
+    (!ty.is_empty() && is_new).then(|| normalize_type_name(ty))
+}
+
+/// Byte index of the bracket opening the group that ends `s` (the closer already stripped).
+fn matching_open(s: &str, open: char, close: char) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, c) in s.char_indices().rev() {
+        if c == close {
+            depth += 1;
+        } else if c == open {
+            if depth == 0 {
+                return Some(i);
+            }
+            depth -= 1;
+        }
+    }
+    None
+}
+
+/// `Storage.save` for a call inside it; the type for a decorator or field initializer.
+fn enclosing_label(facts: &FileFacts, call: &CallSite) -> String {
+    call.enclosing_symbol
+        .and_then(|idx| facts.symbols.get(idx))
+        .map(|s| match &s.owner_type {
+            Some(o) => format!("{o}.{}", s.name),
+            None => s.name.clone(),
+        })
+        .or_else(|| call.enclosing_type.clone())
+        .unwrap_or_else(|| "<top-level>".to_string())
+}
+
+/// `import * as utils from './utils'`, Go `import "x/storage"`: the import is the module named
+/// `owner` itself, not a class imported from a package (`import { ModuleRef } from '@nestjs/core'`).
+fn is_module_import(import: &Import, owner: &str) -> bool {
+    import.local_name == owner && module_dir_name(import).eq_ignore_ascii_case(owner)
+}
+
+/// Whether `def` accepts `n` arguments (Rust methods list `self` among params).
+fn arity_fits(def: &SymbolDef, n: usize) -> bool {
+    let params: Vec<_> = def
+        .params
+        .iter()
+        .filter(|p| !matches!(p.name.as_str(), "self" | "&self" | "&mut self" | "mut self"))
+        .collect();
+    params.len() == n || params.last().is_some_and(|p| p.is_variadic) && n + 1 >= params.len()
+}
+
+/// `storage` lives in `storage/…` (Go package, Rust `storage/mod.rs`) or `storage.rs`.
+fn in_module(path: &Path, module: &str) -> bool {
+    let stem = path.file_stem().and_then(|s| s.to_str());
+    path.parent()
+        .into_iter()
+        .flat_map(Path::components)
+        .filter_map(|c| c.as_os_str().to_str())
+        .chain(stem)
+        .any(|seg| seg.eq_ignore_ascii_case(module))
+}
+
 fn find_return_type_in_facts(
     facts: &FileFacts,
     owner_type: Option<&str>,
+    free_only: bool,
     method: &str,
     arg_count: usize,
 ) -> Option<String> {
     let ci = facts.lang.is_case_insensitive();
     let mut fallback = None;
     for sym in &facts.symbols {
-        if !eq_name(&sym.name, method, ci) {
+        if !eq_name(&sym.name, method, ci) || (free_only && sym.owner_type.is_some()) {
             continue;
         }
         if let Some(owner) = owner_type
@@ -3115,7 +4413,7 @@ fn find_return_type_in_facts(
         let Some(ret) = &sym.return_type else {
             continue;
         };
-        let resolved = resolve_import_alias(facts, ret.effective_type());
+        let resolved = qualified_type(facts, ret);
         if resolved.is_empty() || resolved == "void" {
             continue;
         }

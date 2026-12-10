@@ -172,7 +172,7 @@ fn interactive_install() {
 
 fn print_help() {
     eprintln!(
-        "haluz-setup {} — sandboxed installer for haluz (no-network, no-exec, path-whitelisted)\n\
+        "haluz-setup {} — installer for haluz (sandboxed on macOS: no-network, no-exec, path-whitelisted)\n\
          Usage:\n  \
            haluz-setup install [--bin <PATH>] [--target <LIST>] [--dry-run]   Copy haluz to ~/.local/bin & register AI clients\n  \
            haluz-setup setup   [--bin <PATH>] [--target <LIST>] [--dry-run]   Register haluz path in AI clients without copying\n  \

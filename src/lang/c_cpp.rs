@@ -8,8 +8,8 @@ use crate::ir::{
     normalize_type_name,
 };
 use crate::lang::{
-    LanguageLayer, compact_signature, find_enclosing_scope, named_child_count, node_span,
-    node_text, unwrap_parens,
+    LanguageLayer, compact_signature, constructor_call, find_enclosing_scope, named_child_count,
+    node_span, node_text, path_receiver, unwrap_parens,
 };
 
 pub struct CLayer;
@@ -24,7 +24,12 @@ impl LanguageLayer for CLayer {
         &["c", "h"]
     }
 
-    fn ts_language(&self, _ext: &str) -> Option<Language> {
+    fn ts_language(&self, ext: &str) -> Option<Language> {
+        // `.h` is shared by C and C++; the C++ grammar also parses C headers, while the C
+        // grammar loses every class and namespace in a C++ header.
+        if ext.eq_ignore_ascii_case("h") {
+            return Some(tree_sitter_cpp::LANGUAGE.into());
+        }
         Some(tree_sitter_c::LANGUAGE.into())
     }
 
@@ -59,6 +64,7 @@ fn extract_c_cpp(lang: LangId, path: &Path, source: &[u8], tree: &Tree) -> FileF
         types: Vec::new(),
         symbols: Vec::new(),
         calls: Vec::new(),
+        method_refs: Vec::new(),
     };
     walk(tree.root_node(), source, None, None, &mut facts);
     facts
@@ -191,6 +197,16 @@ fn walk(
         }
         "call_expression" => {
             extract_call(node, src, cur_type, cur_sym, facts);
+        }
+        "new_expression" => {
+            let args = node
+                .child_by_field_name("arguments")
+                .map(|a| parse_args(a, src))
+                .unwrap_or_default();
+            let ty = node.child_by_field_name("type");
+            facts
+                .calls
+                .extend(constructor_call(node, ty, args, src, cur_type, cur_sym));
         }
         _ => {}
     }
@@ -400,7 +416,7 @@ fn extract_call(
             };
             let recv = func
                 .child_by_field_name("scope")
-                .map(|s| ReceiverExpr::Ident(normalize_type_name(node_text(s, src))));
+                .and_then(|s| path_receiver(s, src));
             (
                 node_text(name_node, src).to_string(),
                 recv,
@@ -449,6 +465,8 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
                     arg_count,
                 }),
                 "qualified_identifier" => Some(TypeSource::CallReturn {
+                    // Keep lowercase namespaces (`ns::make()`) so the resolver can restrict
+                    // the lookup to that module.
                     receiver: func
                         .child_by_field_name("scope")
                         .map(|s| ReceiverExpr::Ident(normalize_type_name(node_text(s, src)))),

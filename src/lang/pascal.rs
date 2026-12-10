@@ -34,6 +34,7 @@ impl LanguageLayer for PascalLayer {
             types: Vec::new(),
             symbols: Vec::new(),
             calls: Vec::new(),
+            method_refs: Vec::new(),
         };
         walk(tree.root_node(), source, None, None, &mut facts);
         facts

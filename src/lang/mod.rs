@@ -21,7 +21,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tree_sitter::{Language, Node, Tree};
 
-use crate::ir::{FileFacts, LangId, Span, TypeRef, normalize_type_name};
+use crate::ir::{
+    ArgExpr, CallSite, FileFacts, LangId, LocalBinding, ReceiverExpr, Span, SymbolDef, SymbolKind,
+    TypeRef, TypeSource, normalize_type_name,
+};
 use crate::search::MAX_FILE_BYTES;
 
 pub trait LanguageLayer: Send + Sync {
@@ -115,25 +118,229 @@ pub fn parse_file(path: &Path, source: &[u8]) -> Option<FileFacts> {
     if let Some(lang) = layer.ts_language(ext) {
         let mut parser = tree_sitter::Parser::new();
         parser.set_language(&lang).ok()?;
-        let tree = parser.parse(source, None)?;
-        Some(layer.extract(path, source, &tree))
+        let tree = c_header_fallback(layer.id(), ext, source, parser.parse(source, None)?);
+        let mut facts = layer.extract(path, source, &tree);
+        facts
+            .symbols
+            .extend(top_level_vars(layer.id(), tree.root_node(), source));
+        Some(facts)
     } else {
         Some(layer.extract_source(path, source))
     }
 }
 
+/// Module-level constants and variables (`const MaxItems = 10`, `static NAME`, `MAX = 3`), so a
+/// file outline and a name query list them. Appended after the extractor's symbols, so call
+/// sites' symbol indices stay valid.
+// shortcut: Go, Rust, TS/JS, Python, C/C++, PHP and Kotlin only, top level only (no namespaces or
+// `mod` blocks); add other grammars' node kinds when needed.
+fn top_level_vars(lang: LangId, root: Node<'_>, src: &[u8]) -> Vec<SymbolDef> {
+    let mut out = Vec::new();
+    let mut cursor = root.walk();
+    for child in root.named_children(&mut cursor) {
+        collect_top_level_var(lang, child, src, &mut out);
+    }
+    out
+}
+
+fn collect_top_level_var(lang: LangId, node: Node<'_>, src: &[u8], out: &mut Vec<SymbolDef>) {
+    let mut push = |name: Node<'_>, decl: Node<'_>, keyword: &str| {
+        let mut span = node_span(decl);
+        // `#define` owns its trailing newline, which would end it on the next line.
+        if node_text(decl, src).ends_with('\n') && span.end_line > span.start_line {
+            span.end_line -= 1;
+        }
+        out.push(SymbolDef {
+            name: node_text(name, src).to_string(),
+            owner_type: None,
+            trait_name: None,
+            kind: SymbolKind::Variable,
+            params: Vec::new(),
+            return_type: None,
+            signature: format!("{keyword}{}", compact_signature(src, decl, None)),
+            span,
+            locals: Vec::new(),
+        });
+    };
+    match (lang, node.kind()) {
+        (LangId::Go, "const_declaration" | "var_declaration") => {
+            let keyword = if node.kind() == "const_declaration" {
+                "const "
+            } else {
+                "var "
+            };
+            let specs = named(node).into_iter().flat_map(|c| {
+                if c.kind() == "var_spec_list" {
+                    named(c)
+                } else {
+                    vec![c]
+                }
+            });
+            for spec in specs.filter(|s| matches!(s.kind(), "const_spec" | "var_spec")) {
+                let mut c = spec.walk();
+                for name in spec.children_by_field_name("name", &mut c) {
+                    push(name, spec, keyword);
+                }
+            }
+        }
+        (LangId::Rust, "const_item" | "static_item") => {
+            if let Some(name) = node.child_by_field_name("name") {
+                push(name, node, "");
+            }
+        }
+        (LangId::TypeScript | LangId::JavaScript, "export_statement") => {
+            if let Some(decl) = node.child_by_field_name("declaration") {
+                collect_top_level_var(lang, decl, src, out);
+            }
+        }
+        (
+            LangId::TypeScript | LangId::JavaScript,
+            "lexical_declaration" | "variable_declaration",
+        ) => {
+            for d in named(node)
+                .into_iter()
+                .filter(|d| d.kind() == "variable_declarator")
+            {
+                // `const f = () => ...` is already a function symbol.
+                let is_fn = d.child_by_field_name("value").is_some_and(|v| {
+                    matches!(
+                        v.kind(),
+                        "arrow_function" | "function_expression" | "function"
+                    )
+                });
+                if let Some(name) = d
+                    .child_by_field_name("name")
+                    .filter(|n| n.kind() == "identifier")
+                    && !is_fn
+                {
+                    push(name, node, "");
+                }
+            }
+        }
+        (LangId::Python, "expression_statement") => {
+            if let Some(name) = node
+                .named_child(0)
+                .filter(|a| a.kind() == "assignment")
+                .and_then(|a| a.child_by_field_name("left"))
+                .filter(|l| l.kind() == "identifier")
+            {
+                push(name, node, "");
+            }
+        }
+        (LangId::C | LangId::Cpp, "preproc_def") => {
+            if let Some(name) = node.child_by_field_name("name") {
+                push(name, node, "");
+            }
+        }
+        (LangId::C | LangId::Cpp, "declaration") => {
+            let mut c = node.walk();
+            for mut d in node.children_by_field_name("declarator", &mut c) {
+                // `int *p = 0;` nests the name under init/pointer/array declarators; a
+                // `function_declarator` is a prototype, not a variable.
+                while matches!(
+                    d.kind(),
+                    "init_declarator" | "pointer_declarator" | "array_declarator"
+                ) {
+                    match d.child_by_field_name("declarator") {
+                        Some(inner) => d = inner,
+                        None => break,
+                    }
+                }
+                if d.kind() == "identifier" {
+                    push(d, node, "");
+                }
+            }
+        }
+        (LangId::Php, "const_declaration") => {
+            for el in named(node)
+                .into_iter()
+                .filter(|e| e.kind() == "const_element")
+            {
+                if let Some(name) = named(el).into_iter().find(|n| n.kind() == "name") {
+                    push(name, node, "");
+                }
+            }
+        }
+        (LangId::Kotlin, "property_declaration") => {
+            if let Some(name) = named(node)
+                .into_iter()
+                .find(|n| n.kind() == "variable_declaration")
+                .and_then(|v| named(v).into_iter().find(|n| n.kind() == "identifier"))
+            {
+                push(name, node, "");
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn named<'a>(n: Node<'a>) -> Vec<Node<'a>> {
+    let mut c = n.walk();
+    n.named_children(&mut c).collect()
+}
+
+/// `.h` parses as C++ first; a pure C header that uses C++ keywords as names
+/// (`struct node *new`, `int class`) breaks that grammar, so it falls back to C when C parses
+/// cleanly.
+fn c_header_fallback(
+    id: LangId,
+    ext: &str,
+    source: &[u8],
+    tree: tree_sitter::Tree,
+) -> tree_sitter::Tree {
+    if id != LangId::C || !ext.eq_ignore_ascii_case("h") || !tree.root_node().has_error() {
+        return tree;
+    }
+    let mut parser = tree_sitter::Parser::new();
+    if parser
+        .set_language(&tree_sitter_c::LANGUAGE.into())
+        .is_err()
+    {
+        return tree;
+    }
+    match parser.parse(source, None) {
+        Some(c) if !c.root_node().has_error() => c,
+        _ => tree,
+    }
+}
+
 /// Reads and parses a batch of files in parallel using `std::thread::scope`,
 /// reusing one `tree_sitter::Parser` per worker thread with lock-free work stealing.
-pub fn parse_files_parallel(paths: &[PathBuf]) -> Vec<(PathBuf, String, FileFacts)> {
+/// With `focus`, only calls and method refs of that name, plus calls made inside symbols of
+/// that name or owner (their callees), are kept: one query looks up one name, and every call of
+/// a large repo would dominate memory.
+pub fn parse_files_parallel(
+    paths: &[PathBuf],
+    focus: Option<&str>,
+) -> Vec<(PathBuf, String, FileFacts)> {
     if paths.is_empty() {
         return Vec::new();
     }
+    let trim = |mut item: (PathBuf, String, FileFacts)| {
+        if let Some(name) = focus {
+            let f = &mut item.2;
+            let is = |s: &str| s.eq_ignore_ascii_case(name);
+            let inside: Vec<bool> = f
+                .symbols
+                .iter()
+                .map(|s| is(&s.name) || s.owner_type.as_deref().is_some_and(is))
+                .collect();
+            f.calls.retain(|c| {
+                is(&c.callee_name)
+                    || c.enclosing_symbol
+                        .is_some_and(|i| inside.get(i).copied().unwrap_or(false))
+            });
+            f.method_refs.retain(|r| is(&r.callee_name));
+        }
+        item
+    };
     if paths.len() <= 2 {
         let mut parser = tree_sitter::Parser::new();
         let mut cur_lang: Option<(&'static str, LangId)> = None;
         return paths
             .iter()
             .filter_map(|p| parse_one_reusing(p, &mut parser, &mut cur_lang))
+            .map(trim)
             .collect();
     }
 
@@ -153,7 +360,7 @@ pub fn parse_files_parallel(paths: &[PathBuf]) -> Vec<(PathBuf, String, FileFact
                         break;
                     };
                     if let Some(item) = parse_one_reusing(path, &mut parser, &mut cur_lang) {
-                        out.push(item);
+                        out.push(trim(item));
                     }
                 }
                 out
@@ -239,7 +446,12 @@ fn parse_one_reusing(
             *cur_lang = Some((static_ext, id));
         }
         let tree = parser.parse(content.as_bytes(), None)?;
-        layer.extract(path, content.as_bytes(), &tree)
+        let tree = c_header_fallback(id, ext, content.as_bytes(), tree);
+        let mut facts = layer.extract(path, content.as_bytes(), &tree);
+        facts
+            .symbols
+            .extend(top_level_vars(id, tree.root_node(), content.as_bytes()));
+        facts
     } else {
         layer.extract_source(path, content.as_bytes())
     };
@@ -326,6 +538,197 @@ pub fn compact_signature(src: &[u8], node: Node<'_>, body_start_byte: Option<usi
     } else {
         trimmed.to_string()
     }
+}
+
+/// Receiver of `path::name()` in Rust and C++. A lowercase last segment (`crate::storage`,
+/// `std`) is a module or namespace, so the call is a plain function call; resolving it to a
+/// same-named variable would be wrong.
+// shortcut: lowercase class names (`my_class::create()`) also lose their receiver; check the
+// declared namespaces if that shows up in real code.
+pub fn path_receiver(path: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
+    const PRIMITIVES: &[&str] = &[
+        "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize",
+        "f32", "f64", "bool", "char", "str",
+    ];
+    let text = node_text(path, src);
+    let last = text.rsplit("::").next().unwrap_or(text);
+    if last.starts_with(|c: char| c.is_ascii_lowercase()) && !PRIMITIVES.contains(&last) {
+        return None;
+    }
+    Some(ReceiverExpr::Ident(normalize_type_name(text)))
+}
+
+/// `new Storage(a)` / `&Storage{}` as a call to `Storage`, so a type query lists bare
+/// constructions (`return new Storage()`) the way Python's `Storage()` calls already list.
+pub fn constructor_call(
+    node: Node<'_>,
+    type_node: Option<Node<'_>>,
+    args: Vec<ArgExpr>,
+    src: &[u8],
+    cur_type: Option<&str>,
+    cur_sym: Option<usize>,
+) -> Option<CallSite> {
+    let name = normalize_type_name(node_text(type_node?, src));
+    if name.is_empty() {
+        return None;
+    }
+    Some(CallSite {
+        callee_name: name,
+        receiver: None,
+        args,
+        enclosing_symbol: cur_sym,
+        enclosing_type: cur_type.map(str::to_string),
+        line: node.start_position().row + 1,
+        byte_offset: node.start_byte(),
+    })
+}
+
+/// A method used as a value (see [`FileFacts::method_refs`]); `name` is the method's name node.
+pub fn method_ref(
+    node: Node<'_>,
+    name: Node<'_>,
+    receiver: Option<ReceiverExpr>,
+    src: &[u8],
+    cur_type: Option<&str>,
+    cur_sym: Option<usize>,
+) -> CallSite {
+    CallSite {
+        callee_name: node_text(name, src).to_string(),
+        receiver,
+        args: Vec::new(),
+        enclosing_symbol: cur_sym,
+        enclosing_type: cur_type.map(str::to_string),
+        line: name.start_position().row + 1,
+        byte_offset: node.start_byte(),
+    }
+}
+
+/// Iteration methods whose lambda gets the receiver's elements (`all.forEach(s -> ...)`,
+/// `items.Where(x => ...)`, `arr.map(s => ...)`, `opt.ifPresent(s -> ...)`).
+const ELEMENT_LAMBDA_METHODS: &[&str] = &[
+    // Java streams / collections / Optional
+    "forEach",
+    "forEachOrdered",
+    "filter",
+    "map",
+    "flatMap",
+    "anyMatch",
+    "allMatch",
+    "noneMatch",
+    "ifPresent",
+    "ifPresentOrElse",
+    "removeIf",
+    "peek",
+    "takeWhile",
+    "dropWhile",
+    "mapToInt",
+    "mapToLong",
+    "mapToDouble",
+    "sorted",
+    "min",
+    "max",
+    "thenAccept",
+    "thenApply",
+    // C# LINQ / List<T>
+    "ForEach",
+    "Where",
+    "Select",
+    "SelectMany",
+    "Any",
+    "All",
+    "First",
+    "FirstOrDefault",
+    "Last",
+    "LastOrDefault",
+    "Single",
+    "SingleOrDefault",
+    "Count",
+    "Sum",
+    "Average",
+    "Min",
+    "Max",
+    "MinBy",
+    "MaxBy",
+    "OrderBy",
+    "OrderByDescending",
+    "ThenBy",
+    "ThenByDescending",
+    "GroupBy",
+    "ToDictionary",
+    "ToLookup",
+    "DistinctBy",
+    "Exists",
+    "Find",
+    "FindAll",
+    "FindIndex",
+    "FindLast",
+    "RemoveAll",
+    "TrueForAll",
+    "SkipWhile",
+    "TakeWhile",
+    "ContinueWith",
+    "AnyAsync",
+    "AllAsync",
+    "CountAsync",
+    "SumAsync",
+    "FirstAsync",
+    "FirstOrDefaultAsync",
+    "SingleAsync",
+    "SingleOrDefaultAsync",
+    // EF Core model builders: `builder.Property(o => o.Status)`
+    "Property",
+    "HasKey",
+    "HasIndex",
+    "HasOne",
+    "HasMany",
+    "OwnsOne",
+    "OwnsMany",
+    "Navigation",
+    "Ignore",
+    // TS/JS arrays, promises, observables
+    "find",
+    "findIndex",
+    "findLast",
+    "findLastIndex",
+    "some",
+    "every",
+    "sort",
+    "toSorted",
+    "then",
+    "subscribe",
+    "tap",
+];
+
+/// Comparators get two elements (`sort((a, b) => ...)`).
+const COMPARATOR_METHODS: &[&str] = &["sort", "sorted", "toSorted", "min", "max"];
+
+/// Bindings for the untyped `params` of `lambda` passed to `receiver.method(...)`: they are
+/// elements of the receiver's collection (see [`ELEMENT_LAMBDA_METHODS`]).
+pub fn element_lambda_locals(
+    method: &str,
+    receiver: &ReceiverExpr,
+    lambda: Node<'_>,
+    params: &[String],
+) -> Vec<LocalBinding> {
+    if !ELEMENT_LAMBDA_METHODS.contains(&method) {
+        return Vec::new();
+    }
+    let take = if COMPARATOR_METHODS.contains(&method) {
+        2
+    } else {
+        1
+    };
+    params
+        .iter()
+        .take(take)
+        .filter(|p| !p.is_empty() && *p != "_")
+        .map(|p| LocalBinding {
+            name: p.clone(),
+            decl_byte: lambda.start_byte(),
+            scope_span: node_span(lambda),
+            source: TypeSource::ElementOf(receiver.clone()),
+        })
+        .collect()
 }
 
 pub fn unwrap_parens<'a>(mut node: Node<'a>) -> Node<'a> {

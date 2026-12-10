@@ -9,7 +9,7 @@ use crate::ir::{
 };
 use crate::lang::{
     LanguageLayer, compact_signature, find_enclosing_scope, named_child_count, node_span,
-    node_text, unwrap_parens,
+    node_text, path_receiver, unwrap_parens,
 };
 
 pub struct RustLayer;
@@ -35,6 +35,7 @@ impl LanguageLayer for RustLayer {
             types: Vec::new(),
             symbols: Vec::new(),
             calls: Vec::new(),
+            method_refs: Vec::new(),
         };
         walk(tree.root_node(), source, None, None, None, &mut facts);
         facts
@@ -145,7 +146,9 @@ fn walk(
                 return;
             };
             let name = node_text(name_node, src).to_string();
-            let kind = if cur_type.is_some() {
+            let kind = if in_test_code(node, src) {
+                SymbolKind::Test
+            } else if cur_type.is_some() {
                 SymbolKind::Method
             } else {
                 SymbolKind::Function
@@ -359,7 +362,7 @@ fn extract_call(
             };
             let recv = func
                 .child_by_field_name("path")
-                .map(|p| ReceiverExpr::Ident(normalize_type_name(node_text(p, src))));
+                .and_then(|p| path_receiver(p, src));
             (
                 node_text(name_node, src).to_string(),
                 recv,
@@ -618,6 +621,8 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
                         return Some(TypeSource::Constructed(t));
                     }
                     Some(TypeSource::CallReturn {
+                        // Keep lowercase module paths (`storage::open()`) so the resolver can
+                        // restrict the lookup to that module.
                         receiver: type_name.map(ReceiverExpr::Ident),
                         method,
                         arg_count,
@@ -642,6 +647,35 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
         "identifier" => Some(TypeSource::Alias(node_text(node, src).to_string())),
         _ => parse_literal(node).map(TypeSource::Literal),
     }
+}
+
+/// `#[test]`, `#[tokio::test]`, or anything inside a `#[cfg(test)] mod`.
+fn in_test_code(node: Node<'_>, src: &[u8]) -> bool {
+    let mut cur = Some(node);
+    while let Some(n) = cur {
+        if matches!(n.kind(), "function_item" | "mod_item" | "impl_item") {
+            let mut prev = n.prev_named_sibling();
+            while let Some(p) = prev {
+                match p.kind() {
+                    "attribute_item" => {
+                        let inner = node_text(p, src)
+                            .trim_start_matches("#[")
+                            .trim_end_matches(']')
+                            .trim();
+                        let path = inner.split('(').next().unwrap_or(inner);
+                        if inner == "cfg(test)" || path.rsplit("::").next() == Some("test") {
+                            return true;
+                        }
+                    }
+                    "line_comment" | "block_comment" => {}
+                    _ => break,
+                }
+                prev = p.prev_named_sibling();
+            }
+        }
+        cur = n.parent();
+    }
+    false
 }
 
 fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
@@ -686,9 +720,10 @@ fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
                 }
                 "scoped_identifier" => {
                     let method = node_text(func.child_by_field_name("name")?, src).to_string();
-                    let path = func.child_by_field_name("path").map(|p| {
-                        Box::new(ReceiverExpr::Ident(normalize_type_name(node_text(p, src))))
-                    });
+                    let path = func
+                        .child_by_field_name("path")
+                        .and_then(|p| path_receiver(p, src))
+                        .map(Box::new);
                     if matches!(method.as_str(), "new" | "default")
                         && let Some(p) = func.child_by_field_name("path")
                     {
@@ -777,11 +812,10 @@ fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
                                     )));
                                 }
                                 ArgExpr::Call {
-                                    receiver: func.child_by_field_name("path").map(|p| {
-                                        Box::new(ReceiverExpr::Ident(normalize_type_name(
-                                            node_text(p, src),
-                                        )))
-                                    }),
+                                    receiver: func
+                                        .child_by_field_name("path")
+                                        .and_then(|p| path_receiver(p, src))
+                                        .map(Box::new),
                                     method,
                                     arg_count,
                                 }

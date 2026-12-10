@@ -8,8 +8,8 @@ use crate::ir::{
     normalize_type_name,
 };
 use crate::lang::{
-    LanguageLayer, compact_signature, find_enclosing_scope, named_child_count, node_span,
-    node_text, unwrap_parens,
+    LanguageLayer, compact_signature, constructor_call, find_enclosing_scope, named_child_count,
+    node_span, node_text, unwrap_parens,
 };
 
 pub struct ScalaLayer;
@@ -35,6 +35,7 @@ impl LanguageLayer for ScalaLayer {
             types: Vec::new(),
             symbols: Vec::new(),
             calls: Vec::new(),
+            method_refs: Vec::new(),
         };
         walk(tree.root_node(), source, None, None, &mut facts);
         facts
@@ -183,6 +184,17 @@ fn walk(
         }
         "call_expression" => {
             extract_call(node, src, cur_type, cur_sym, facts);
+        }
+        "instance_expression" => {
+            let args = node
+                .named_children(&mut node.walk())
+                .find(|c| c.kind() == "arguments")
+                .map(|a| parse_args(a, src))
+                .unwrap_or_default();
+            let ty = node.named_child(0);
+            facts
+                .calls
+                .extend(constructor_call(node, ty, args, src, cur_type, cur_sym));
         }
         _ => {}
     }

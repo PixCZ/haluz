@@ -9,8 +9,9 @@ use crate::ir::{
     normalize_type_name,
 };
 use crate::lang::{
-    LanguageLayer, compact_signature, find_enclosing_scope, named_child_count, node_span,
-    node_text, resolve_bounded_type_ref, unwrap_parens,
+    LanguageLayer, compact_signature, constructor_call, element_lambda_locals,
+    find_enclosing_scope, method_ref, named, named_child_count, node_span, node_text,
+    resolve_bounded_type_ref, unwrap_parens,
 };
 
 pub struct CSharpLayer;
@@ -36,6 +37,7 @@ impl LanguageLayer for CSharpLayer {
             types: Vec::new(),
             symbols: Vec::new(),
             calls: Vec::new(),
+            method_refs: Vec::new(),
         };
         let empty_bounds = HashMap::new();
         walk(
@@ -103,7 +105,8 @@ fn walk(
         "class_declaration"
         | "interface_declaration"
         | "struct_declaration"
-        | "record_declaration" => {
+        | "record_declaration"
+        | "enum_declaration" => {
             let Some(name_node) = node.child_by_field_name("name") else {
                 return;
             };
@@ -111,6 +114,7 @@ fn walk(
             let kind = match node.kind() {
                 "interface_declaration" => TypeKind::Interface,
                 "struct_declaration" => TypeKind::Struct,
+                "enum_declaration" => TypeKind::Enum,
                 _ => TypeKind::Class,
             };
 
@@ -119,8 +123,19 @@ fn walk(
             let mut fields = Vec::new();
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
-                if child.kind() == "base_list" {
-                    collect_base_list(child, src, &mut supertypes);
+                match child.kind() {
+                    "base_list" => collect_base_list(child, src, &mut supertypes),
+                    // Primary constructor / positional record parameters are members.
+                    "parameter_list" => {
+                        for p in extract_params(child, src, &class_bounds) {
+                            fields.push(FieldDef {
+                                name: p.name,
+                                type_ref: p.type_ref,
+                                span: node_span(child),
+                            });
+                        }
+                    }
+                    _ => {}
                 }
             }
 
@@ -130,6 +145,15 @@ fn walk(
                     match member.kind() {
                         "field_declaration" => {
                             extract_field_decl(member, src, &class_bounds, &mut fields)
+                        }
+                        "enum_member_declaration" => {
+                            if let Some(n) = member.child_by_field_name("name") {
+                                fields.push(FieldDef {
+                                    name: node_text(n, src).to_string(),
+                                    type_ref: Some(TypeRef::from_raw(&type_name)),
+                                    span: node_span(member),
+                                });
+                            }
                         }
                         "property_declaration" => {
                             if let Some(pname) = member.child_by_field_name("name") {
@@ -164,6 +188,44 @@ fn walk(
             }
             return;
         }
+        // `int Done { get => _done; set { _done = value; AddEvent(); } }`, `int X => Y();`:
+        // accessor bodies get the property as their symbol.
+        "property_declaration"
+            if cur_sym.is_none()
+                && named(node).iter().any(|c| {
+                    c.kind() == "arrow_expression_clause"
+                        || (c.kind() == "accessor_list"
+                            && named(*c)
+                                .iter()
+                                .any(|a| a.child_by_field_name("body").is_some()))
+                }) =>
+        {
+            let Some(name_node) = node.child_by_field_name("name") else {
+                return;
+            };
+            let body_start = named(node)
+                .into_iter()
+                .find(|c| matches!(c.kind(), "accessor_list" | "arrow_expression_clause"))
+                .map(|c| c.start_byte());
+            let sym_idx = facts.symbols.len();
+            facts.symbols.push(SymbolDef {
+                name: node_text(name_node, src).to_string(),
+                owner_type: cur_type.map(str::to_string),
+                trait_name: None,
+                kind: SymbolKind::Variable,
+                params: Vec::new(),
+                return_type: node
+                    .child_by_field_name("type")
+                    .map(|t| resolve_bounded_type_ref(node_text(t, src), type_bounds)),
+                signature: compact_signature(src, node, body_start),
+                span: node_span(node),
+                locals: Vec::new(),
+            });
+            for child in named(node) {
+                walk(child, src, cur_type, Some(sym_idx), type_bounds, facts);
+            }
+            return;
+        }
         "method_declaration" | "constructor_declaration" => {
             let Some(name_node) = node.child_by_field_name("name") else {
                 return;
@@ -186,13 +248,21 @@ fn walk(
                 .child_by_field_name("parameters")
                 .map(|p| extract_params(p, src, &sym_bounds))
                 .unwrap_or_default();
+            // Extension method `static Storage Touch(this Storage s)`: a member of `Storage`.
+            let extended = node
+                .child_by_field_name("parameters")
+                .and_then(|p| named(p).into_iter().find(|c| c.kind() == "parameter"))
+                .filter(|p| node_text(*p, src).trim_start().starts_with("this "))
+                .and_then(|p| p.child_by_field_name("type"))
+                .map(|t| normalize_type_name(node_text(t, src)));
             let body = node.child_by_field_name("body");
             let sig = compact_signature(src, node, body.map(|b| b.start_byte()));
             let sym_idx = facts.symbols.len();
             facts.symbols.push(SymbolDef {
                 name,
-                owner_type: cur_type.map(str::to_string),
-                trait_name: None,
+                // `StorageExtensions.Touch` still finds it through the declaring class.
+                trait_name: extended.as_ref().and(cur_type).map(str::to_string),
+                owner_type: extended.or_else(|| cur_type.map(str::to_string)),
                 kind,
                 params,
                 return_type,
@@ -225,6 +295,44 @@ fn walk(
                 }
             }
         }
+        // `foreach (Storage s in xs)`, `foreach (var s in xs)`, `o is Storage m`.
+        "foreach_statement" | "declaration_pattern" => {
+            let (name, ty) = if node.kind() == "foreach_statement" {
+                (
+                    node.child_by_field_name("left"),
+                    node.child_by_field_name("type"),
+                )
+            } else {
+                (
+                    node.child_by_field_name("name"),
+                    node.child_by_field_name("type"),
+                )
+            };
+            let source = match ty {
+                Some(t) if t.kind() != "implicit_type" && node_text(t, src) != "var" => Some(
+                    TypeSource::Explicit(resolve_bounded_type_ref(node_text(t, src), type_bounds)),
+                ),
+                _ => node
+                    .child_by_field_name("right")
+                    .and_then(|r| parse_receiver(r, src))
+                    .map(TypeSource::ElementOf),
+            };
+            if let (Some(sym_idx), Some(name), Some(source)) = (cur_sym, name, source)
+                && name.kind() == "identifier"
+            {
+                let scope_span = if node.kind() == "foreach_statement" {
+                    node_span(node)
+                } else {
+                    find_enclosing_scope(node)
+                };
+                facts.symbols[sym_idx].locals.push(LocalBinding {
+                    name: node_text(name, src).to_string(),
+                    decl_byte: node.start_byte(),
+                    scope_span,
+                    source,
+                });
+            }
+        }
         "local_declaration_statement" => {
             if let Some(sym_idx) = cur_sym {
                 extract_local(node, src, sym_idx, type_bounds, facts);
@@ -232,6 +340,35 @@ fn walk(
         }
         "invocation_expression" => {
             extract_invocation(node, src, cur_type, cur_sym, facts);
+        }
+        // Method groups: `list.ForEach(s.Save)`, `btn.Click += OnClick`, `Func<int> f = s.Get`.
+        "argument" => {
+            if let Some(v) = named(node).last() {
+                value_ref(*v, src, cur_type, cur_sym, facts);
+            }
+        }
+        "assignment_expression" => {
+            if let Some(v) = node.child_by_field_name("right") {
+                value_ref(v, src, cur_type, cur_sym, facts);
+            }
+        }
+        "variable_declarator" => {
+            if let Some(v) = named(node)
+                .last()
+                .filter(|v| v.kind() != "identifier" || named(node).len() > 1)
+            {
+                value_ref(*v, src, cur_type, cur_sym, facts);
+            }
+        }
+        "object_creation_expression" => {
+            let args = node
+                .child_by_field_name("arguments")
+                .map(|a| parse_args(a, src))
+                .unwrap_or_default();
+            let ty = node.child_by_field_name("type");
+            facts
+                .calls
+                .extend(constructor_call(node, ty, args, src, cur_type, cur_sym));
         }
         _ => {}
     }
@@ -395,6 +532,31 @@ fn declarator_init(decl: Node<'_>) -> Option<Node<'_>> {
         })
 }
 
+fn value_ref(
+    v: Node<'_>,
+    src: &[u8],
+    cur_type: Option<&str>,
+    cur_sym: Option<usize>,
+    facts: &mut FileFacts,
+) {
+    let site = match v.kind() {
+        "member_access_expression" => member_parts(v).map(|(name, expr)| {
+            let receiver = expr.and_then(|o| parse_receiver(o, src));
+            method_ref(v, name, receiver, src, cur_type, cur_sym)
+        }),
+        "identifier" => Some(method_ref(
+            v,
+            v,
+            cur_type.map(|_| ReceiverExpr::This),
+            src,
+            cur_type,
+            cur_sym,
+        )),
+        _ => None,
+    };
+    facts.method_refs.extend(site);
+}
+
 fn extract_invocation(
     node: Node<'_>,
     src: &[u8],
@@ -406,26 +568,35 @@ fn extract_invocation(
         return;
     };
     let func = unwrap_parens(func);
-    let (callee_name, receiver, line) = match func.kind() {
-        "member_access_expression" => {
-            let Some(name_node) = func.child_by_field_name("name") else {
-                return;
-            };
-            let recv = func
-                .child_by_field_name("expression")
-                .and_then(|o| parse_receiver(o, src));
+    let (callee_name, receiver, line) = match member_parts(func) {
+        Some((name_node, expr)) => {
+            let recv = expr.and_then(|o| parse_receiver(o, src));
+            if let (Some(sym_idx), Some(r), Some(args)) =
+                (cur_sym, &recv, node.child_by_field_name("arguments"))
+            {
+                let callee = node_text(name_node, src);
+                for lambda in named(args)
+                    .into_iter()
+                    .filter_map(|a| a.named_child(0))
+                    .filter(|a| a.kind() == "lambda_expression")
+                {
+                    let params = lambda_param_names(lambda, src);
+                    let locals = element_lambda_locals(callee, r, lambda, &params);
+                    facts.symbols[sym_idx].locals.extend(locals);
+                }
+            }
             (
                 node_text(name_node, src).to_string(),
                 recv,
                 name_node.start_position().row + 1,
             )
         }
-        "identifier" => (
-            node_text(func, src).to_string(),
+        None if matches!(func.kind(), "identifier" | "generic_name") => (
+            node_text(plain_name(func), src).to_string(),
             cur_type.map(|_| ReceiverExpr::This),
             func.start_position().row + 1,
         ),
-        _ => return,
+        None => return,
     };
 
     let args = node
@@ -451,40 +622,44 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
             .child_by_field_name("type")
             .map(|t| TypeSource::Constructed(normalize_type_name(node_text(t, src)))),
         "invocation_expression" => {
+            match typed_factory(node, src) {
+                Some(Factory::Class(t)) => {
+                    return Some(TypeSource::Explicit(TypeRef::from_raw(&t)));
+                }
+                Some(Factory::Same(r)) => return parse_receiver(r, src).map(TypeSource::ElementOf),
+                None => {}
+            }
             let func = unwrap_parens(node.child_by_field_name("function")?);
             let arg_count = named_child_count(node.child_by_field_name("arguments"));
-            match func.kind() {
-                "member_access_expression" => {
-                    let method = node_text(func.child_by_field_name("name")?, src).to_string();
-                    let receiver = func
-                        .child_by_field_name("expression")
-                        .and_then(|e| parse_receiver(e, src));
-                    Some(TypeSource::CallReturn {
-                        receiver,
-                        method,
-                        arg_count,
-                    })
-                }
-                "identifier" => Some(TypeSource::CallReturn {
+            match member_parts(func) {
+                Some((name, expr)) => Some(TypeSource::CallReturn {
+                    receiver: expr.and_then(|e| parse_receiver(e, src)),
+                    method: node_text(name, src).to_string(),
+                    arg_count,
+                }),
+                None if func.kind() == "identifier" => Some(TypeSource::CallReturn {
                     receiver: None,
                     method: node_text(func, src).to_string(),
                     arg_count,
                 }),
-                _ => None,
+                None => None,
             }
         }
-        "member_access_expression" => {
-            let expr = node.child_by_field_name("expression")?;
-            let name = node.child_by_field_name("name")?;
+        "member_access_expression" | "conditional_access_expression" => {
+            let (name, expr) = member_parts(node)?;
             Some(TypeSource::FieldAccess {
-                receiver: parse_receiver(expr, src)?,
+                receiver: parse_receiver(expr?, src)?,
                 field: node_text(name, src).to_string(),
             })
         }
         "identifier" => Some(TypeSource::Alias(node_text(node, src).to_string())),
-        "cast_expression" => node
-            .child_by_field_name("type")
-            .map(|t| TypeSource::Explicit(TypeRef::from_raw(node_text(t, src)))),
+        "cast_expression" | "as_expression" => {
+            cast_type(node).map(|t| TypeSource::Explicit(TypeRef::from_raw(node_text(t, src))))
+        }
+        "element_access_expression" => node
+            .child_by_field_name("expression")
+            .and_then(|e| parse_receiver(e, src))
+            .map(TypeSource::ElementOf),
         _ => parse_literal(node).map(TypeSource::Literal),
     }
 }
@@ -492,12 +667,12 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
 fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
     let node = unwrap_await_and_parens(node);
     match node.kind() {
-        "this_expression" => Some(ReceiverExpr::This),
+        "this_expression" | "this" => Some(ReceiverExpr::This),
         "identifier" => Some(ReceiverExpr::Ident(node_text(node, src).to_string())),
         "object_creation_expression" => node
             .child_by_field_name("type")
             .map(|t| ReceiverExpr::Constructed(normalize_type_name(node_text(t, src)))),
-        "member_access_expression" => {
+        "member_access_expression" | "conditional_access_expression" => {
             let mut chain = Vec::new();
             collect_member_chain(node, src, &mut chain);
             if chain.is_empty() {
@@ -507,29 +682,32 @@ fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
             }
         }
         "invocation_expression" => {
+            match typed_factory(node, src) {
+                Some(Factory::Class(t)) => return Some(ReceiverExpr::Cast(t)),
+                Some(Factory::Same(r)) => return parse_receiver(r, src),
+                None => {}
+            }
             let func = unwrap_parens(node.child_by_field_name("function")?);
             let arg_count = named_child_count(node.child_by_field_name("arguments"));
-            match func.kind() {
-                "member_access_expression" => {
-                    let method = node_text(func.child_by_field_name("name")?, src).to_string();
-                    let receiver = func
-                        .child_by_field_name("expression")
-                        .and_then(|e| parse_receiver(e, src))
-                        .map(Box::new);
-                    Some(ReceiverExpr::CallChain {
-                        receiver,
-                        method,
-                        arg_count,
-                    })
-                }
-                "identifier" => Some(ReceiverExpr::CallChain {
+            match member_parts(func) {
+                Some((name, expr)) => Some(ReceiverExpr::CallChain {
+                    receiver: expr.and_then(|e| parse_receiver(e, src)).map(Box::new),
+                    method: node_text(name, src).to_string(),
+                    arg_count,
+                }),
+                None if func.kind() == "identifier" => Some(ReceiverExpr::CallChain {
                     receiver: None,
                     method: node_text(func, src).to_string(),
                     arg_count,
                 }),
-                _ => None,
+                None => None,
             }
         }
+        "cast_expression" | "as_expression" => {
+            cast_type(node).map(|t| ReceiverExpr::Cast(normalize_type_name(node_text(t, src))))
+        }
+        // `arr[0].Save()`: the element type of the indexed collection.
+        "element_access_expression" => parse_receiver(node.child_by_field_name("expression")?, src),
         _ => None,
     }
 }
@@ -537,17 +715,131 @@ fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
 fn collect_member_chain(node: Node<'_>, src: &[u8], out: &mut Vec<String>) {
     let node = unwrap_parens(node);
     match node.kind() {
-        "this_expression" => out.push("this".to_string()),
+        "this_expression" | "this" => out.push("this".to_string()),
         "identifier" => out.push(node_text(node, src).to_string()),
-        "member_access_expression" => {
-            if let Some(expr) = node.child_by_field_name("expression") {
-                collect_member_chain(expr, src, out);
-            }
-            if let Some(name) = node.child_by_field_name("name") {
+        "member_access_expression" | "conditional_access_expression" => {
+            if let Some((name, expr)) = member_parts(node) {
+                if let Some(expr) = expr {
+                    collect_member_chain(expr, src, out);
+                }
                 out.push(node_text(name, src).to_string());
             }
         }
         _ => {}
+    }
+}
+
+/// Member name and target of `a.B` or `a?.B`.
+fn member_parts(node: Node<'_>) -> Option<(Node<'_>, Option<Node<'_>>)> {
+    match node.kind() {
+        "member_access_expression" => Some((
+            plain_name(node.child_by_field_name("name")?),
+            node.child_by_field_name("expression"),
+        )),
+        "conditional_access_expression" => {
+            let binding = named(node)
+                .into_iter()
+                .find(|c| c.kind() == "member_binding_expression")?;
+            Some((
+                plain_name(binding.child_by_field_name("name")?),
+                node.child_by_field_name("condition"),
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// `Get` of `Get<Storage>`: calls and queries use the bare method name.
+fn plain_name(name: Node<'_>) -> Node<'_> {
+    if name.kind() == "generic_name" {
+        name.named_child(0).unwrap_or(name)
+    } else {
+        name
+    }
+}
+
+enum Factory<'a> {
+    /// `Substitute.For<IRepo>()`, `sp.GetRequiredService<IRepo>()`: an instance of the type
+    /// argument (containers like `OfType<T>()` unwrap to it as well).
+    Class(String),
+    /// `xs.Select(s => s)`: the receiver itself.
+    Same(Node<'a>),
+}
+
+fn typed_factory<'a>(inv: Node<'a>, src: &[u8]) -> Option<Factory<'a>> {
+    let func = unwrap_parens(inv.child_by_field_name("function")?);
+    let name = match func.kind() {
+        "member_access_expression" => func.child_by_field_name("name")?,
+        "generic_name" => func,
+        _ => return None,
+    };
+    if name.kind() == "generic_name" {
+        let method = node_text(name.named_child(0)?, src);
+        let args = named(name.named_child(1)?);
+        if let [ty] = args.as_slice()
+            && matches!(
+                method,
+                "For"
+                    | "ForPartsOf"
+                    | "Of"
+                    | "GetRequiredService"
+                    | "GetService"
+                    | "GetRequiredKeyedService"
+                    | "GetKeyedService"
+                    | "Resolve"
+                    | "CreateInstance"
+                    | "OfType"
+                    | "Cast"
+                    | "Deserialize"
+                    | "Get"
+            )
+        {
+            return Some(Factory::Class(normalize_type_name(node_text(*ty, src))));
+        }
+        return None;
+    }
+    let recv = func.child_by_field_name("expression")?;
+    // NSubstitute `repo.Received(1).Save()`: the same mock.
+    if matches!(
+        node_text(name, src),
+        "Received" | "DidNotReceive" | "ReceivedWithAnyArgs" | "DidNotReceiveWithAnyArgs"
+    ) {
+        return Some(Factory::Same(recv));
+    }
+    let lambda = named(inv.child_by_field_name("arguments")?)
+        .into_iter()
+        .next()?
+        .named_child(0)?;
+    let body = lambda.child_by_field_name("body")?;
+    let identity = node_text(name, src) == "Select"
+        && lambda.kind() == "lambda_expression"
+        && lambda_param_names(lambda, src).first().map(String::as_str)
+            == Some(node_text(body, src));
+    identity.then_some(Factory::Same(recv))
+}
+
+/// Target type of `(Storage)o` or `o as Storage`.
+fn cast_type(node: Node<'_>) -> Option<Node<'_>> {
+    node.child_by_field_name(if node.kind() == "as_expression" {
+        "right"
+    } else {
+        "type"
+    })
+}
+
+/// Untyped parameter names of `s => ...` or `(a, b) => ...`.
+fn lambda_param_names(lambda: Node<'_>, src: &[u8]) -> Vec<String> {
+    match lambda.child_by_field_name("parameters") {
+        Some(p) if p.kind() == "implicit_parameter" || p.kind() == "identifier" => {
+            vec![node_text(p, src).to_string()]
+        }
+        Some(p) => named(p)
+            .into_iter()
+            .filter(|c| c.kind() == "parameter" && c.child_by_field_name("type").is_none())
+            .filter_map(|c| c.child_by_field_name("name"))
+            .map(|n| node_text(n, src).to_string())
+            .collect(),
+        None => Vec::new(),
     }
 }
 
@@ -571,24 +863,18 @@ fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
                 if let Some(func) = arg.child_by_field_name("function") {
                     let func = unwrap_parens(func);
                     let arg_count = named_child_count(arg.child_by_field_name("arguments"));
-                    match func.kind() {
-                        "member_access_expression" => func
-                            .child_by_field_name("name")
-                            .map(|n| ArgExpr::Call {
-                                receiver: func
-                                    .child_by_field_name("expression")
-                                    .and_then(|e| parse_receiver(e, src))
-                                    .map(Box::new),
-                                method: node_text(n, src).to_string(),
-                                arg_count,
-                            })
-                            .unwrap_or(ArgExpr::Unknown),
-                        "identifier" => ArgExpr::Call {
+                    match member_parts(func) {
+                        Some((n, expr)) => ArgExpr::Call {
+                            receiver: expr.and_then(|e| parse_receiver(e, src)).map(Box::new),
+                            method: node_text(n, src).to_string(),
+                            arg_count,
+                        },
+                        None if func.kind() == "identifier" => ArgExpr::Call {
                             receiver: None,
                             method: node_text(func, src).to_string(),
                             arg_count,
                         },
-                        _ => ArgExpr::Unknown,
+                        None => ArgExpr::Unknown,
                     }
                 } else {
                     ArgExpr::Unknown

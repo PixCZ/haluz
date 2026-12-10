@@ -12,12 +12,47 @@ Persistent code indexers and graph databases sound faster on paper, yet in pract
 - **Semantic precision without raw-grep noise**: resolves receiver types, local type inference (`var`, `:=`, `let`, `const`), return types across files, import aliases, interfaces/traits/inheritance, and method overloads instead of drowning agents in false-positive text matches.
 - **One compact MCP tool (`code_explore`)**: returns focused definitions and verified call sites in a single round-trip, keeping subagent prompts and token usage minimal — all running fail-closed inside an OS kernel sandbox.
 
+## Supported Languages (23)
+
+C, C#, C++, CSS / SCSS / Sass / Less, Dart, Elixir, Go, HTML templates (Angular, Vue, Svelte), Java, JavaScript / JSX, Kotlin, Lua, Pascal / Delphi, PHP, Python, Ruby, Rust, SQL / T-SQL, Scala, Swift, TypeScript / TSX, Visual Basic .NET, and Zig.
+
+<details>
+<summary>File extensions</summary>
+
+| Language                          | Extensions                                   |
+| --------------------------------- | -------------------------------------------- |
+| **C**                             | `.c`, `.h`                                   |
+| **C#**                            | `.cs`                                        |
+| **C++**                           | `.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh`, `.hxx` |
+| **CSS / SCSS / Sass / Less**      | `.css`, `.scss`, `.sass`, `.less`            |
+| **Dart**                          | `.dart`                                      |
+| **Elixir**                        | `.ex`, `.exs`                                |
+| **Go**                            | `.go`                                        |
+| **HTML / Angular / Vue / Svelte** | `.html`, `.htm`, `.vue`, `.svelte`           |
+| **Java**                          | `.java`                                      |
+| **JavaScript / JSX**              | `.js`, `.jsx`, `.mjs`, `.cjs`                |
+| **Kotlin**                        | `.kt`, `.kts`                                |
+| **Lua**                           | `.lua`                                       |
+| **Pascal / Delphi**               | `.pas`, `.pp`, `.dpr`, `.lpr`                |
+| **PHP**                           | `.php`                                       |
+| **Python**                        | `.py`, `.pyi`                                |
+| **Ruby**                          | `.rb`                                        |
+| **Rust**                          | `.rs`                                        |
+| **SQL / T-SQL**                   | `.sql`, `.tsql`, `.psql`, `.ddl`, `.dml`     |
+| **Scala**                         | `.scala`, `.sc`                              |
+| **Swift**                         | `.swift`                                     |
+| **TypeScript / TSX**              | `.ts`, `.tsx`, `.mts`, `.cts`                |
+| **Visual Basic .NET**             | `.vb`                                        |
+| **Zig**                           | `.zig`                                       |
+
+</details>
+
 ## Install
 
-Pick one:
+Two ways, both register haluz in your AI clients for you:
 
-- **`npx`** (any platform, updates itself): one command registers haluz in all your AI clients, or paste one config entry. Needs Node.js 18+ and `git`.
-- **Binary + `haluz-setup`** ([Homebrew](#macos-homebrew), [Windows zip](#windows-portable-zip), [Linux tarball](#linux-static-binaries-x64--arm64), [source](#from-source)): works offline; `haluz-setup` finds your AI clients and registers haluz in all of them.
+- **[`npx`](#quick-setup-npx)** (any platform, updates itself): needs Node.js 18+ and `git`, and internet access whenever a client starts haluz.
+- **[Binary + `haluz-setup`](#offline-install-binary)** (Homebrew, Windows zip, Linux tarball, source): works offline; update by installing a newer release.
 
 ### Quick setup (`npx`)
 
@@ -25,9 +60,11 @@ Pick one:
 npx -y github:PixCZ/haluz#stable setup
 ```
 
-This finds your AI clients and adds the `npx` entry below to each of them (the [supported clients](#from-source) of `haluz-setup`, including Claude Code, VS Code, JetBrains, Cursor, and Antigravity). Restart the clients afterwards. Add `--target cursor,zed` to pick clients, `--dry-run` to preview; `npx -y github:PixCZ/haluz#stable print-config <client>` prints the snippet, and `npx -y github:PixCZ/haluz#stable uninstall` removes haluz again.
+This finds your AI clients and adds the [standard `npx` entry](#configure-a-client-by-hand) to each of them, then you restart the clients. Add `--target cursor,zed` to pick clients or `--dry-run` to preview. `npx -y github:PixCZ/haluz#stable print-config <client>` prints the snippet for one client.
 
-### Standard config (`npx`)
+Supported clients (auto-detected, or picked with `--target`): **GitHub Copilot** (**VS Code**, **VS Code Insiders**, **Copilot CLI**, **JetBrains IDEs**, **Visual Studio**), **OpenCode** (`opencode.jsonc` / `opencode.json`), **Claude Code** (with `code_explore` auto-allow), **Claude Desktop**, **Cursor**, **Windsurf**, **Gemini CLI**, **Antigravity**, **Codex CLI**, **Zed**, **JetBrains Junie / Air**, and **Kiro**.
+
+### Configure a client by hand
 
 Most clients accept this entry in their MCP config file:
 
@@ -42,11 +79,7 @@ Most clients accept this entry in their MCP config file:
 }
 ```
 
-Nothing is published to the npm registry: `npx` runs the launcher ([`npx/haluz.js`](npx/haluz.js)) straight from this GitHub repository at the `stable` tag, which the release workflow moves only once every asset of a new release is online. On first start the launcher downloads the binary for your platform (macOS arm64, Windows x64, Linux x64/arm64) from GitHub Releases, verifies its SHA-256, and caches it in `~/.cache/haluz` (`%LOCALAPPDATA%\haluz` on Windows). Every client start asks GitHub where `stable` points, so new releases arrive automatically, and haluz does not start without internet access. Only the launcher downloads; the haluz binary itself has no network code and runs in its sandbox.
-
-On Windows, if a client fails to start `npx`, use `"command": "cmd", "args": ["/c", "npx", "-y", "github:PixCZ/haluz#stable", "mcp"]`.
-
-Installed a binary instead? Use the same entries below with `"command"` set to the absolute path of `haluz` (for example `~/.local/bin/haluz`) and `"args": ["mcp"]`, or let `haluz-setup` write them for you.
+On Windows, if a client fails to start `npx`, use `"command": "cmd", "args": ["/c", "npx", "-y", "github:PixCZ/haluz#stable", "mcp"]`. For an installed binary, set `"command"` to the absolute path of `haluz` (for example `~/.local/bin/haluz`) and `"args": ["mcp"]`.
 
 <details>
 <summary>Claude Code</summary>
@@ -204,7 +237,7 @@ Add the standard config to `~/.gemini/settings.json`.
 <details>
 <summary>Antigravity</summary>
 
-Add the standard config to `~/.gemini/config/mcp_config.json` (Agent panel → **…** → MCP Servers → Manage → View raw config).
+Add the standard config to `~/.gemini/config/mcp_config.json`. Check it in the Agent panel under **…** (Additional Options) → **MCP Servers**, which lists active servers and their tools.
 
 </details>
 
@@ -242,9 +275,13 @@ Any MCP client that can start a local (stdio) server works: command `npx`, argum
 
 </details>
 
-To uninstall, run `npx -y github:PixCZ/haluz#stable uninstall` (or remove the entry by hand) and delete the cache directory (`~/.cache/haluz`, `%LOCALAPPDATA%\haluz` on Windows).
+### How the `npx` launcher works
 
-### macOS (Homebrew)
+Nothing is published to the npm registry: `npx` runs the launcher ([`npx/haluz.js`](npx/haluz.js)) straight from this GitHub repository at the `stable` tag, which the release workflow moves only once every asset of a new release is online. On first start the launcher downloads the binary for your platform (macOS arm64, Windows x64, Linux x64/arm64) from GitHub Releases, verifies its SHA-256, and caches it in `~/.cache/haluz` (`%LOCALAPPDATA%\haluz` on Windows). Every client start asks GitHub where `stable` points, so new releases arrive automatically, and haluz does not start without internet access. Only the launcher downloads; the haluz binary itself has no network code and runs in its sandbox.
+
+### Offline install (binary)
+
+#### macOS (Homebrew)
 
 ```sh
 brew tap PixCZ/tap
@@ -254,17 +291,17 @@ haluz-setup setup          # Register haluz in detected AI clients
 
 Upgrade with `brew upgrade haluz`.
 
-### Windows (Portable ZIP)
+#### Windows (Portable ZIP)
 
 Download `haluz-<version>-x64.zip` from [GitHub Releases](https://github.com/PixCZ/haluz/releases), extract it anywhere, and double-click `haluz-setup.exe`. It copies `haluz.exe` to `%USERPROFILE%\.local\bin` and registers it in detected AI clients (same as `haluz-setup install`). `PATH` is not needed: clients get the absolute path.
 
 If Windows shows "Windows protected your PC", click **More info → Run anyway**. SmartScreen is reputation-based: it warns about downloaded binaries that few users have run yet. Without a trusted code-signing certificate that reputation is tied to each release's exact file, so every new version starts from zero.
 
-### Linux (static binaries, x64 & arm64)
+#### Linux (static binaries, x64 & arm64)
 
 Download `haluz-<version>-linux-x64.tar.gz` or `haluz-<version>-linux-arm64.tar.gz` from [GitHub Releases](https://github.com/PixCZ/haluz/releases), extract it, and run `./haluz-setup install`. The binaries are statically linked (musl), so they run on any distribution.
 
-### From Source
+#### From Source
 
 ```sh
 cargo build --release --locked
@@ -278,7 +315,10 @@ cargo build --release --locked
 
 Add `--dry-run` to `install`, `setup`, or `uninstall` to preview changes without touching disk.
 
-Supported AI clients (auto-detected, or selectable via `--target`): **GitHub Copilot** (**VS Code**, **VS Code Insiders**, **Copilot CLI**, **JetBrains IDEs**, **Visual Studio**), **OpenCode** (`opencode.jsonc` / `opencode.json`), **Claude Code** (with `code_explore` auto-allow), **Claude Desktop**, **Cursor**, **Windsurf**, **Gemini CLI**, **Antigravity**, **Codex CLI**, **Zed**, **JetBrains Junie / Air**, and **Kiro**.
+### Uninstall
+
+- `npx` setup: `npx -y github:PixCZ/haluz#stable uninstall` (or remove the entry by hand), then delete the cache directory (`~/.cache/haluz`, `%LOCALAPPDATA%\haluz` on Windows).
+- Binary: `haluz-setup uninstall` removes haluz from AI clients and `~/.local/bin`; with Homebrew, then `brew uninstall haluz`.
 
 ## Usage
 
@@ -336,34 +376,6 @@ Response (single-line JSON on `stdout`):
 ```json
 {"id": 1, "query": "UserService.save(User)", "symbol": "save", "total_defs": 1, "total_calls": 1, "filtered_out": 2, "types": [], "defs": [...], "calls": [...], "callees": [...]}
 ```
-
-## Supported Languages (23)
-
-| Language                          | Extensions                                   |
-| --------------------------------- | -------------------------------------------- |
-| **C**                             | `.c`, `.h`                                   |
-| **C#**                            | `.cs`                                        |
-| **C++**                           | `.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh`, `.hxx` |
-| **CSS / SCSS / Sass / Less**      | `.css`, `.scss`, `.sass`, `.less`            |
-| **Dart**                          | `.dart`                                      |
-| **Elixir**                        | `.ex`, `.exs`                                |
-| **Go**                            | `.go`                                        |
-| **HTML / Angular / Vue / Svelte** | `.html`, `.htm`, `.vue`, `.svelte`           |
-| **Java**                          | `.java`                                      |
-| **JavaScript / JSX**              | `.js`, `.jsx`, `.mjs`, `.cjs`                |
-| **Kotlin**                        | `.kt`, `.kts`                                |
-| **Lua**                           | `.lua`                                       |
-| **Pascal / Delphi**               | `.pas`, `.pp`, `.dpr`, `.lpr`                |
-| **PHP**                           | `.php`                                       |
-| **Python**                        | `.py`, `.pyi`                                |
-| **Ruby**                          | `.rb`                                        |
-| **Rust**                          | `.rs`                                        |
-| **SQL / T-SQL**                   | `.sql`, `.tsql`, `.psql`, `.ddl`, `.dml`     |
-| **Scala**                         | `.scala`, `.sc`                              |
-| **Swift**                         | `.swift`                                     |
-| **TypeScript / TSX**              | `.ts`, `.tsx`, `.mts`, `.cts`                |
-| **Visual Basic .NET**             | `.vb`                                        |
-| **Zig**                           | `.zig`                                       |
 
 ## Security Model
 

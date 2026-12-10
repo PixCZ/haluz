@@ -35,6 +35,7 @@ impl LanguageLayer for PythonLayer {
             types: Vec::new(),
             symbols: Vec::new(),
             calls: Vec::new(),
+            method_refs: Vec::new(),
         };
         walk(tree.root_node(), source, None, None, &mut facts);
         facts
@@ -49,6 +50,29 @@ fn walk(
     facts: &mut FileFacts,
 ) {
     match node.kind() {
+        // `import storage` / `import a.b` binds the first name; `import a.b as ab` binds `ab`.
+        "import_statement" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                let (path, local) = match child.kind() {
+                    "aliased_import" => (
+                        child.child_by_field_name("name"),
+                        child.child_by_field_name("alias"),
+                    ),
+                    "dotted_name" => (Some(child), child.named_child(0)),
+                    _ => continue,
+                };
+                if let (Some(path), Some(local)) = (path, local) {
+                    let full = node_text(path, src).to_string();
+                    facts.imports.push(Import {
+                        local_name: node_text(local, src).to_string(),
+                        original_name: full.clone(),
+                        module_path: full,
+                    });
+                }
+            }
+            return;
+        }
         "import_from_statement" => {
             let module = node
                 .child_by_field_name("module_name")
@@ -270,6 +294,12 @@ fn extract_assignment(
             {
                 field_ty = p.type_ref.clone();
             }
+        }
+        // `self.cache = Storage()`: the constructed class.
+        if field_ty.is_none()
+            && let Some(TypeSource::Constructed(t)) = right.and_then(|r| infer_expr_source(r, src))
+        {
+            field_ty = Some(TypeRef::from_raw(&t));
         }
         if let Some(td) = facts.types.iter_mut().rfind(|t| t.name == owner)
             && !td.fields.iter().any(|f| f.name == fname)

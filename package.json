@@ -1,7 +1,7 @@
 {
   "//": "Distribution only: lets MCP clients run haluz with `npx -y github:PixCZ/haluz#stable mcp` straight from GitHub. Never published to the npm registry (private). npx/haluz.js downloads the release binary from GitHub Releases. Keep version equal to Cargo.toml (scripts/check.sh enforces it).",
   "name": "haluz",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "private": true,
   "description": "Stateless, type-aware code search MCP server (launcher for the prebuilt haluz binary)",
   "license": "GPL-3.0-or-later",

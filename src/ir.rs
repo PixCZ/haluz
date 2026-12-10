@@ -100,6 +100,44 @@ const WRAPPER_TYPES: &[&str] = &[
     "Nullable",
     "Readonly",
     "Partial",
+    // Collections and streams: their effective type is the element, so `all.forEach(s -> ...)`
+    // and `items[0]` reach `Storage` through `List<Storage>` / `IEnumerable<Storage>`.
+    "Collection",
+    "Iterable",
+    "Iterator",
+    "Stream",
+    "ArrayList",
+    "LinkedList",
+    "Queue",
+    "Deque",
+    "ArrayDeque",
+    "SortedSet",
+    "TreeSet",
+    "LinkedHashSet",
+    "IEnumerable",
+    "IAsyncEnumerable",
+    "IQueryable",
+    "IList",
+    "ICollection",
+    "IReadOnlyList",
+    "IReadOnlyCollection",
+    "ISet",
+    "ObservableCollection",
+    "ImmutableList",
+    "ImmutableArray",
+    "DbSet",
+    "EntityTypeBuilder",
+    "EntityEntry",
+    "Array",
+    "ReadonlyArray",
+    "Observable",
+    "Subject",
+    "BehaviorSubject",
+    "ReplaySubject",
+    "Signal",
+    "WritableSignal",
+    "Mono",
+    "Flux",
 ];
 
 impl TypeRef {
@@ -144,6 +182,13 @@ pub fn canonical_primitive_name(name: &str) -> Option<&'static str> {
 /// Normalizes a type expression down to its simple type identifier (`pkg.Foo<Bar>` -> `Foo`).
 pub fn normalize_type_name(raw: &str) -> String {
     let mut s = raw.trim();
+
+    // Python forward references: `-> "Storage"`.
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        s = &s[1..s.len() - 1];
+    }
 
     // Handle Go tuple returns like `(UserService, error)` -> take first non-error component.
     if s.starts_with('(') && s.ends_with(')') {
@@ -256,7 +301,7 @@ fn extract_unwrapped(raw: &str) -> Option<String> {
     }
 }
 
-fn split_top_level(s: &str, sep: char) -> Vec<&str> {
+pub fn split_top_level(s: &str, sep: char) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut depth = 0i32;
     let mut start = 0usize;
@@ -337,6 +382,10 @@ pub enum SymbolKind {
     Method,
     Function,
     Constructor,
+    /// A function in test-only code (`#[test]`, `#[cfg(test)] mod`); its calls list as tests.
+    Test,
+    /// A module-level constant or variable (`const MaxItems = 10`, `static NAME: &str`).
+    Variable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -373,6 +422,8 @@ pub enum ReceiverExpr {
         method: String,
         arg_count: usize,
     },
+    /// `((Storage) o).save()`, `(o as Storage).Save()`: the cast's target type.
+    Cast(String),
 }
 
 #[derive(Debug, Clone)]
@@ -403,6 +454,9 @@ pub enum TypeSource {
     },
     Alias(String),
     Literal(PrimitiveType),
+    /// An element of a collection: a lambda parameter in `all.forEach(s -> ...)`, or the
+    /// variable of `foreach (var s in all)` / `for (const s of all)`.
+    ElementOf(ReceiverExpr),
 }
 
 #[derive(Debug, Clone)]
@@ -445,6 +499,10 @@ pub struct FileFacts {
     pub types: Vec<TypeDef>,
     pub symbols: Vec<SymbolDef>,
     pub calls: Vec<CallSite>,
+    /// Methods used as values, not called (`r.Get(path, h.List)`, `this::save`,
+    /// `arr.map(this.onClick)`). Kept apart from `calls` because `foo(x.length)` looks the
+    /// same; the resolver lists one only when its receiver type defines the method.
+    pub method_refs: Vec<CallSite>,
 }
 
 impl FileFacts {
@@ -456,6 +514,7 @@ impl FileFacts {
             types: Vec::new(),
             symbols: Vec::new(),
             calls: Vec::new(),
+            method_refs: Vec::new(),
         }
     }
 }

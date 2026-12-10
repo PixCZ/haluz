@@ -8,8 +8,8 @@ use crate::ir::{
     normalize_type_name,
 };
 use crate::lang::{
-    LanguageLayer, compact_signature, find_enclosing_scope, named_child_count, node_span,
-    node_text, unwrap_parens,
+    LanguageLayer, compact_signature, constructor_call, find_enclosing_scope, method_ref, named,
+    named_child_count, node_span, node_text, unwrap_parens,
 };
 
 pub struct GoLayer;
@@ -35,6 +35,7 @@ impl LanguageLayer for GoLayer {
             types: Vec::new(),
             symbols: Vec::new(),
             calls: Vec::new(),
+            method_refs: Vec::new(),
         };
         walk(tree.root_node(), source, None, None, None, &mut facts);
         facts
@@ -88,7 +89,22 @@ fn walk(
                     }
                     (TypeKind::Struct, supertypes, fields)
                 }
-                "interface_type" => (TypeKind::Interface, Vec::new(), Vec::new()),
+                "interface_type" => {
+                    let mut supertypes = Vec::new();
+                    let mut cursor = ty.walk();
+                    for child in ty.named_children(&mut cursor) {
+                        match child.kind() {
+                            // Method specs are definitions, so `Viewer.Close` has a def.
+                            "method_elem" => extract_interface_method(child, src, &name, facts),
+                            // Embedded `io.Reader` acts as a supertype.
+                            "type_elem" => {
+                                supertypes.push(normalize_type_name(node_text(child, src)))
+                            }
+                            _ => {}
+                        }
+                    }
+                    (TypeKind::Interface, supertypes, Vec::new())
+                }
                 _ => (TypeKind::TypeAlias, Vec::new(), Vec::new()),
             };
             facts.types.push(TypeDef {
@@ -171,9 +187,16 @@ fn walk(
                 }
             }
         }
-        "short_var_declaration" => {
-            if let Some(sym_idx) = cur_sym {
+        "short_var_declaration" | "assignment_statement" => {
+            if node.kind() == "short_var_declaration"
+                && let Some(sym_idx) = cur_sym
+            {
                 extract_short_var(node, src, cur_recv_var, sym_idx, facts);
+            }
+            if let Some(right) = node.child_by_field_name("right") {
+                for v in named(right) {
+                    value_ref(v, false, src, cur_type, cur_recv_var, cur_sym, facts);
+                }
             }
         }
         "var_declaration" => {
@@ -183,6 +206,38 @@ fn walk(
         }
         "call_expression" => {
             extract_call(node, src, cur_type, cur_recv_var, cur_sym, facts);
+            // Method values as callbacks: `r.Get(path, h.List)`, `http.HandleFunc(p, handle)`.
+            if let Some(args) = node.child_by_field_name("arguments") {
+                for a in named(args) {
+                    value_ref(a, true, src, cur_type, cur_recv_var, cur_sym, facts);
+                }
+            }
+        }
+        // `f := m.View`, `x.cb = s.Handle`, `Handler{Serve: s.Serve}`.
+        "keyed_element" => {
+            if let Some(v) = node
+                .child_by_field_name("value")
+                .and_then(|v| v.named_child(0))
+            {
+                value_ref(v, false, src, cur_type, cur_recv_var, cur_sym, facts);
+            }
+        }
+        // `Storage{}` / `&Storage{}`; slice and map literals are not constructions.
+        "composite_literal" => {
+            let ty = node.child_by_field_name("type").filter(|t| {
+                matches!(
+                    t.kind(),
+                    "type_identifier" | "qualified_type" | "generic_type"
+                )
+            });
+            facts.calls.extend(constructor_call(
+                node,
+                ty,
+                Vec::new(),
+                src,
+                cur_type,
+                cur_sym,
+            ));
         }
         _ => {}
     }
@@ -379,6 +434,50 @@ fn extract_var_decl(
             source,
         });
     }
+}
+
+fn value_ref(
+    v: Node<'_>,
+    allow_ident: bool,
+    src: &[u8],
+    cur_type: Option<&str>,
+    recv_var: Option<&str>,
+    cur_sym: Option<usize>,
+    facts: &mut FileFacts,
+) {
+    let site = match v.kind() {
+        "selector_expression" => v.child_by_field_name("field").map(|name| {
+            let receiver = v
+                .child_by_field_name("operand")
+                .and_then(|o| parse_receiver(o, src, recv_var));
+            method_ref(v, name, receiver, src, cur_type, cur_sym)
+        }),
+        "identifier" if allow_ident => Some(method_ref(v, v, None, src, cur_type, cur_sym)),
+        _ => None,
+    };
+    facts.method_refs.extend(site);
+}
+
+fn extract_interface_method(node: Node<'_>, src: &[u8], owner: &str, facts: &mut FileFacts) {
+    let Some(name_node) = node.child_by_field_name("name") else {
+        return;
+    };
+    facts.symbols.push(SymbolDef {
+        name: node_text(name_node, src).to_string(),
+        owner_type: Some(owner.to_string()),
+        trait_name: None,
+        kind: SymbolKind::Method,
+        params: node
+            .child_by_field_name("parameters")
+            .map(|p| extract_params(p, src))
+            .unwrap_or_default(),
+        return_type: node
+            .child_by_field_name("result")
+            .map(|r| TypeRef::from_raw(node_text(r, src))),
+        signature: compact_signature(src, node, None),
+        span: node_span(node),
+        locals: Vec::new(),
+    });
 }
 
 fn extract_call(

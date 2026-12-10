@@ -16,6 +16,7 @@ pub fn enter_readonly_sandbox(root_dir: Option<&Path>) -> Result<(), String> {
 
 /// Enters a no-network, no-exec OS kernel sandbox for `haluz-setup`,
 /// restricting disk writes strictly to `~/.local/bin` and AI client config paths.
+/// Only macOS implements it; on Linux and Windows it is a no-op for now.
 pub fn enter_installer_sandbox(home: &Path) -> Result<(), String> {
     os_enter_installer_sandbox(home)
 }

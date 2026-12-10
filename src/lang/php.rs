@@ -8,8 +8,8 @@ use crate::ir::{
     normalize_type_name,
 };
 use crate::lang::{
-    LanguageLayer, compact_signature, find_enclosing_scope, named_child_count, node_span,
-    node_text, unwrap_parens,
+    LanguageLayer, compact_signature, constructor_call, find_enclosing_scope, named_child_count,
+    node_span, node_text, unwrap_parens,
 };
 
 pub struct PhpLayer;
@@ -35,6 +35,7 @@ impl LanguageLayer for PhpLayer {
             types: Vec::new(),
             symbols: Vec::new(),
             calls: Vec::new(),
+            method_refs: Vec::new(),
         };
         walk(tree.root_node(), source, None, None, &mut facts);
         facts
@@ -183,6 +184,7 @@ fn walk(
             } else {
                 node.child_by_field_name("return_type")
                     .map(|t| TypeRef::from_raw(node_text(t, src)))
+                    .or_else(|| returned_new_type(node.child_by_field_name("body")?, src, cur_type))
             };
             let body = node.child_by_field_name("body");
             let sig = compact_signature(src, node, body.map(|b| b.start_byte()));
@@ -223,6 +225,19 @@ fn walk(
         | "scoped_call_expression"
         | "function_call_expression" => {
             extract_call(node, src, cur_type, cur_sym, facts);
+        }
+        "object_creation_expression" => {
+            let args = node
+                .named_children(&mut node.walk())
+                .find(|c| c.kind() == "arguments")
+                .map(|a| parse_args(a, src))
+                .unwrap_or_default();
+            let ty = node
+                .named_child(0)
+                .filter(|t| matches!(t.kind(), "name" | "qualified_name"));
+            facts
+                .calls
+                .extend(constructor_call(node, ty, args, src, cur_type, cur_sym));
         }
         _ => {}
     }
@@ -318,6 +333,23 @@ fn extract_call(
         line,
         byte_offset: node.start_byte(),
     });
+}
+
+/// Untyped factory `function make() { return new Storage(); }` returns `Storage`.
+/// shortcut: only top-level `return new X` statements of the body; nested branches are not
+/// inspected, extend if real code needs it.
+fn returned_new_type(body: Node<'_>, src: &[u8], cur_type: Option<&str>) -> Option<TypeRef> {
+    let mut cursor = body.walk();
+    body.named_children(&mut cursor)
+        .filter(|s| s.kind() == "return_statement")
+        .find_map(|s| match infer_expr_source(s.named_child(0)?, src)? {
+            // `return new static()` / `new self()` builds the enclosing class.
+            TypeSource::Constructed(t) if t == "static" || t == "self" => {
+                cur_type.map(TypeRef::from_raw)
+            }
+            TypeSource::Constructed(t) => Some(TypeRef::from_raw(&t)),
+            _ => None,
+        })
 }
 
 fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {

@@ -435,6 +435,269 @@ func Run(u User, ord Order) {
 }
 
 #[test]
+fn module_calls_c_headers_test_blocks_and_php_static_factory() {
+    let fx = TempFixture::new("review_fixes");
+    // Two Go packages both define `New`: `cache.New()` must not take `server.New`'s type.
+    fx.write("go.mod", "module example.com/app\n");
+    fx.write(
+        "cache/cache.go",
+        r#"package cache
+
+type Cache struct{}
+
+func New() *Cache { return &Cache{} }
+
+func (c *Cache) Get(k string) string { return k }
+"#,
+    );
+    fx.write(
+        "server/server.go",
+        r#"package server
+
+import "example.com/app/cache"
+
+type Server struct{}
+
+func New() *Server { return &Server{} }
+
+func (s *Server) Get(k string) string { return k }
+
+func Run() {
+    c := cache.New()
+    c.Get("go-module")
+}
+"#,
+    );
+    // Rust: `storage::open()` must not take `File::open`'s type.
+    fx.write(
+        "src/storage.rs",
+        "pub struct Store;\nimpl Store { pub fn put(&self) {} }\npub fn open() -> Store { Store }\n",
+    );
+    fx.write(
+        "src/file.rs",
+        r#"pub struct File;
+impl File {
+    pub fn open() -> File { File }
+    pub fn put(&self) {}
+}
+fn run() {
+    let s = storage::open();
+    s.put(); // rust-module
+}
+"#,
+    );
+    // A pure C header with C++ keywords as names still yields its functions.
+    fx.write(
+        "include/list.h",
+        "struct node { struct node *next; };\nstatic inline int list_insert(struct node *new, struct node *head) { return 0; }\n",
+    );
+    // TS test blocks are named by their title; `describe.each` callbacks count as tests.
+    fx.write(
+        "web/store.ts",
+        "export class Box {\n  fill(n: number) {}\n}\nexport function test() {}\n",
+    );
+    fx.write(
+        "web/box.spec.ts",
+        r#"import { Box } from './store';
+describe('box', () => { it('fills', () => {}); });
+describe.each([1])('each %i', (n) => {
+  const b = new Box();
+  b.fill(n);
+});
+"#,
+    );
+    // PHP `return new static()` builds the enclosing class.
+    fx.write(
+        "php/Repo.php",
+        r#"<?php
+class Repo {
+    public static function make() { return new static(); }
+    public function find($id) {}
+}
+function run() {
+    $r = Repo::make();
+    $r->find(7);
+}
+"#,
+    );
+
+    let out = run_explore(fx.path(), "Cache.Get");
+    assert!(
+        out.contains("c.Get(\"go-module\")"),
+        "Go cache.New() call lost:\n{out}"
+    );
+    let out = run_explore(fx.path(), "Server.Get");
+    assert!(
+        !out.contains("go-module"),
+        "Go cache.New() took server.New's type:\n{out}"
+    );
+
+    let out = run_explore(fx.path(), "Store.put");
+    assert!(
+        out.contains("rust-module"),
+        "Rust storage::open() call lost:\n{out}"
+    );
+    let out = run_explore(fx.path(), "File.put");
+    assert!(
+        !out.contains("rust-module"),
+        "Rust storage::open() took File::open's type:\n{out}"
+    );
+
+    let out = run_explore(fx.path(), "list_insert");
+    assert!(
+        out.contains("list.h:2"),
+        "pure C header lost its function:\n{out}"
+    );
+
+    let out = run_explore(fx.path(), "test");
+    assert!(
+        out.contains("store.ts:4"),
+        "real `test` function missing:\n{out}"
+    );
+    assert!(
+        !out.contains("box.spec.ts:2"),
+        "test block listed as a definition:\n{out}"
+    );
+    let out = run_explore(fx.path(), "Box.fill");
+    assert!(
+        out.contains("in `each %i` [exact: Box"),
+        "describe.each callback is not a resolved test scope:\n{out}"
+    );
+
+    let out = run_explore(fx.path(), "Repo.find");
+    assert!(
+        out.contains("$r->find(7)"),
+        "PHP `new static()` factory not resolved:\n{out}"
+    );
+}
+
+#[test]
+fn rust_module_paths_test_code_multi_terms_and_outline_truncation() {
+    let fx = TempFixture::new("rs_paths");
+    fx.write(
+        "src/storage.rs",
+        r#"pub struct ProfileStorage;
+
+pub fn write_atomic(path: &str) {}
+pub fn load_json(path: &str) {}
+pub fn save_json(path: &str) {
+    write_atomic(path);
+}
+"#,
+    );
+    fx.write(
+        "src/presets.rs",
+        r#"pub fn save_preset(storage: &crate::storage::ProfileStorage, path: &str) {
+    crate::storage::write_atomic(path);
+    crate::storage::load_json(path);
+}
+"#,
+    );
+    fx.write(
+        "src/limiter.rs",
+        r#"pub struct PeakLimiter;
+impl PeakLimiter {
+    pub fn process(&mut self) {}
+}
+pub fn soft_limit(x: f32) -> f32 { x }
+pub fn run(l: &mut PeakLimiter) {
+    l.process();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn helper(l: &mut PeakLimiter) {
+        l.process();
+    }
+}
+#[cfg(not(test))]
+pub fn prod_only(l: &mut PeakLimiter) {
+    l.process();
+}
+#[test]
+fn top_level_test(l: &mut PeakLimiter) {
+    l.process();
+}
+"#,
+    );
+
+    // A module path is not a receiver, even when a parameter shares the module's name.
+    let out = run_explore(fx.path(), "write_atomic");
+    assert!(
+        out.contains("presets.rs:2 in `save_preset` [exact: direct call]"),
+        "module-qualified call misresolved:\n{out}"
+    );
+
+    // Every term gets the exact lookup it would get alone.
+    let out = run_explore(fx.path(), "load_json save_json");
+    assert!(
+        out.contains("presets.rs:3 in `save_preset` [exact: direct call]")
+            && out.contains("`pub fn save_json(path: &str)`"),
+        "multi-term query lost exact results:\n{out}"
+    );
+    let out = run_explore(fx.path(), "PeakLimiter.process soft_limit");
+    assert!(
+        out.contains("[PeakLimiter] `pub fn process(&mut self)`")
+            && out.contains("`pub fn soft_limit(x: f32) -> f32`"),
+        "qualified term dropped from multi-term query:\n{out}"
+    );
+
+    // Two capitalized names that are not owner + member are two independent terms.
+    let out = run_explore(fx.path(), "PeakLimiter ProfileStorage");
+    assert!(
+        out.contains("struct PeakLimiter") && out.contains("struct ProfileStorage"),
+        "two type names not both found:\n{out}"
+    );
+
+    // Calls from `#[cfg(test)]` and `#[test]` code list as tests; `cfg(not(test))` is production.
+    let out = run_explore(fx.path(), "PeakLimiter.process");
+    let tests_at = out.find("## Tests & examples").expect("test section");
+    let at = |needle: &str| {
+        out.find(needle)
+            .unwrap_or_else(|| panic!("{needle}:\n{out}"))
+    };
+    assert!(
+        at("limiter.rs:14 in `helper`") > tests_at
+            && at("limiter.rs:23 in `top_level_test`") > tests_at
+            && at("limiter.rs:7 in `run`") < tests_at
+            && at("limiter.rs:19 in `prod_only`") < tests_at,
+        "test code not separated:\n{out}"
+    );
+
+    // Overlapping terms list each call once.
+    let out = run_explore(fx.path(), "process PeakLimiter.process");
+    assert_eq!(
+        out.matches("limiter.rs:7 in `run`").count(),
+        1,
+        "overlapping terms repeated a call:\n{out}"
+    );
+
+    // An outline cut by max_results says so.
+    let out = explore(&ExploreRequest {
+        query: "src/storage.rs".to_string(),
+        path: fx.path().to_path_buf(),
+        max_results: 2,
+        include_source: false,
+    })
+    .expect("explore succeeds");
+    assert!(
+        out.contains("(1 more defs truncated by max_results=2)"),
+        "outline truncation not reported:\n{out}"
+    );
+
+    // A missing source path is an error, not a fuzzy text search.
+    let err = explore(&ExploreRequest {
+        query: "src/nope.rs".to_string(),
+        path: fx.path().to_path_buf(),
+        max_results: 50,
+        include_source: false,
+    })
+    .expect_err("missing file must fail");
+    assert!(err.contains("file not found"), "unexpected error: {err}");
+}
+
+#[test]
 fn natural_query_and_mcp_stdio_end_to_end() {
     let fx = TempFixture::new("mcp");
     fx.write(
@@ -1311,6 +1574,61 @@ fn setup_npx_registers_launcher_and_checks_prerequisites() {
 }
 
 #[test]
+fn uninstall_restores_configs_and_removes_files_it_created() {
+    let fake_home = TempFixture::new("restore_home");
+    let h = fake_home.path();
+    // Unsorted keys, in the writer's own pretty format, so a round trip must be byte-identical.
+    let settings =
+        "{\n  \"model\": \"x\",\n  \"env\": {\n    \"B\": \"1\",\n    \"A\": \"2\"\n  }\n}\n";
+    fake_home.write(".claude/settings.json", settings);
+    fake_home.write(".claude.json", r#"{"zeta":1,"alpha":2}"#);
+    fs::create_dir_all(h.join(".cursor")).unwrap();
+    fake_home.write(".codex/config.toml", "");
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_haluz-setup"))
+            .args(args)
+            .env("HOME", h)
+            .env("USERPROFILE", h)
+            .env("APPDATA", h.join("AppData/Roaming"))
+            .env("LOCALAPPDATA", h.join("AppData/Local"))
+            .output()
+            .expect("run haluz-setup");
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let targets = "claude-code,cursor,codex";
+    let haluz_bin = env!("CARGO_BIN_EXE_haluz");
+    let installed = run(&["setup", "--bin", haluz_bin, "--target", targets]);
+    assert!(h.join(".cursor/mcp.json").is_file(), "{installed}");
+    let claude = fs::read_to_string(h.join(".claude.json")).unwrap();
+    assert!(
+        claude.find("zeta").unwrap() < claude.find("alpha").unwrap(),
+        "key order lost: {claude}"
+    );
+    if cfg!(windows) {
+        assert!(
+            installed.contains(r".claude\settings.json"),
+            "mixed separators: {installed}"
+        );
+    }
+
+    run(&["uninstall", "--target", targets]);
+    assert_eq!(
+        fs::read_to_string(h.join(".claude/settings.json")).unwrap(),
+        settings
+    );
+    assert!(!h.join(".cursor/mcp.json").exists());
+    assert!(!h.join(".codex/config.toml").exists());
+    let claude: Value =
+        serde_json::from_str(&fs::read_to_string(h.join(".claude.json")).unwrap()).unwrap();
+    assert_eq!(claude, json!({"zeta": 1, "alpha": 2}));
+}
+
+#[test]
 fn install_setup_uninstall_in_isolated_home() {
     let fake_home = TempFixture::new("fake_home");
     let h = fake_home.path();
@@ -1548,10 +1866,10 @@ fn install_setup_uninstall_in_isolated_home() {
         ".gemini/config/mcp_config.json",
         ".config/opencode/opencode.json",
     ] {
-        let raw = fs::read_to_string(h.join(emptied_rel)).unwrap();
+        // These held nothing but haluz, so uninstall deletes them instead of leaving `{}`.
         assert!(
-            !raw.contains("haluz"),
-            "{emptied_rel} still has haluz:\n{raw}"
+            !h.join(emptied_rel).exists(),
+            "{emptied_rel} was left behind"
         );
     }
 }

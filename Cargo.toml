@@ -1,6 +1,6 @@
 [package]
 name = "haluz"
-version = "0.2.5"
+version = "0.2.6"
 edition = "2024"
 description = "Stateless, sandboxed ripgrep + Tree-sitter type-aware MCP server"
 license = "GPL-3.0-or-later"
@@ -11,7 +11,7 @@ ignore = "0.4"
 grep-regex = "0.1"
 grep-searcher = "0.1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] } # keep users' config key order
 tree-sitter = "0.27"
 tree-sitter-java = "0.23"
 tree-sitter-typescript = "0.23"

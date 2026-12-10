@@ -44,6 +44,8 @@ pub struct TwoPhaseScan {
     pub owner_and_symbol: Vec<PathBuf>,
     pub owner_only: Vec<PathBuf>,
     pub symbol_only: Vec<PathBuf>,
+    /// Every supported source file seen, matching or not, for lookups by file name.
+    pub source_files: Vec<PathBuf>,
     pub truncated_files: usize,
 }
 
@@ -149,6 +151,7 @@ pub fn scan_owner_and_symbol(
     let owner_and_symbol = Arc::new(Mutex::new(Vec::new()));
     let owner_only = Arc::new(Mutex::new(Vec::new()));
     let symbol_only = Arc::new(Mutex::new(Vec::new()));
+    let source_files = Arc::new(Mutex::new(Vec::new()));
 
     let walker = WalkBuilder::new(root)
         .threads(worker_threads())
@@ -165,6 +168,7 @@ pub fn scan_owner_and_symbol(
         let owner_and_symbol = Arc::clone(&owner_and_symbol);
         let owner_only = Arc::clone(&owner_only);
         let symbol_only = Arc::clone(&symbol_only);
+        let source_files = Arc::clone(&source_files);
         let mut searcher = SearcherBuilder::new()
             .binary_detection(BinaryDetection::quit(b'\x00'))
             .heap_limit(Some(MAX_FILE_BYTES as usize))
@@ -179,6 +183,9 @@ pub fn scan_owner_and_symbol(
                 return WalkState::Continue;
             }
             let path = entry.path();
+            if let Ok(mut g) = source_files.lock() {
+                g.push(path.to_path_buf());
+            }
 
             let mut sink = FirstMatchSink { found: false };
             if searcher.search_path(&m_combined, path, &mut sink).is_err() || !sink.found {
@@ -252,6 +259,10 @@ pub fn scan_owner_and_symbol(
         owner_and_symbol: oas,
         owner_only: oo,
         symbol_only: so,
+        source_files: source_files
+            .lock()
+            .map_err(|_| "search lock poisoned".to_string())?
+            .clone(),
         truncated_files,
     })
 }
@@ -338,34 +349,48 @@ fn sort_paths_prod_first(paths: &mut [PathBuf]) {
     });
 }
 
+/// Test, example and benchmark code, by the directory and file-name conventions of each
+/// ecosystem. Whole path segments are compared, so `src/testimonials/` stays production.
 pub fn is_non_prod_path(path: &Path) -> bool {
-    let raw = path.to_string_lossy();
-    let s = if raw.contains('\\') {
-        std::borrow::Cow::Owned(raw.replace('\\', "/"))
-    } else {
-        raw
+    const DIRS: &[&str] = &[
+        "test",
+        "tests",
+        "spec",
+        "specs",
+        "__tests__",
+        "__mocks__",
+        "testing",
+        "testutil",
+        "testutils",
+        "testdata",
+        "e2e",
+        "cypress",
+        "playwright",
+        "examples",
+        "example",
+        "benchmarks",
+        "benches",
+        "bench",
+    ];
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let mut segs: Vec<&str> = raw.split('/').filter(|s| !s.is_empty()).collect();
+    let Some(file) = segs.pop() else {
+        return false;
     };
-    s.starts_with("test/")
-        || s.starts_with("tests/")
-        || s.starts_with("Test/")
-        || s.starts_with("Tests/")
-        || s.starts_with("spec/")
-        || s.starts_with("examples/")
-        || s.starts_with("benchmarks/")
-        || s.starts_with("e2e/")
-        || s.starts_with("cypress/")
-        || s.starts_with("playwright/")
-        || s.contains("/test")
-        || s.contains("/Test")
-        || s.contains("_test.")
-        || s.contains(".test.")
-        || s.contains(".spec.")
-        || s.contains(".e2e.")
-        || s.contains(".cy.")
-        || s.contains("/tests/")
-        || s.contains("/e2e/")
-        || s.contains("/cypress/")
-        || s.contains("/playwright/")
-        || s.contains("/benchmarks/")
-        || s.contains("/examples/")
+    let dir_hit = segs.iter().any(|d| {
+        let lower = d.to_ascii_lowercase();
+        // C# test projects: `MyApp.Tests`, `MyApp.UnitTests`, `MyApp.IntegrationTests`.
+        DIRS.contains(&lower.as_str()) || lower.ends_with(".tests") || lower.ends_with("unittests")
+    });
+    let stem = file.split('.').next().unwrap_or(file);
+    dir_hit
+        || file.starts_with("test_")
+        || ["_test.", "_spec.", ".test.", ".spec.", ".e2e.", ".cy."]
+            .iter()
+            .any(|m| file.contains(m))
+        // `StorageTest.java`, `StorageTests.swift`, `StorageSpec.scala`: a capitalized suffix,
+        // so `Latest.java` / `Manifest.java` stay production.
+        || ["Test", "Tests", "Spec"]
+            .iter()
+            .any(|suffix| stem.len() > suffix.len() && stem.ends_with(suffix))
 }
