@@ -1047,6 +1047,23 @@ fn sandbox_enforces_readonly_no_network_no_exec() {
             stdout.contains("exec: DENIED (PASS)"),
             "missing exec deny:\n{stdout}"
         );
+    } else if cfg!(target_os = "windows") {
+        assert!(
+            stdout.contains("write: DENIED (PASS)"),
+            "missing write deny:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("exec: DENIED (PASS)"),
+            "missing exec deny:\n{stdout}"
+        );
+        // Policies available on every supported Windows must report APPLIED, so a silent
+        // SKIPPED (e.g. a wrong struct size read as ERROR_INVALID_PARAMETER) fails CI.
+        for policy in ["dynamic_code", "ext_points", "child_process"] {
+            assert!(
+                stdout.contains(&format!("{policy}=APPLIED")),
+                "mitigation {policy} not applied:\n{stdout}"
+            );
+        }
     }
 }
 
@@ -2350,4 +2367,534 @@ fn windows_backslash_non_prod_paths_detected() {
     assert!(is_non_prod_path(Path::new(r"tests\unit.rs")));
     assert!(is_non_prod_path(Path::new(r"app\e2e\login.ts")));
     assert!(!is_non_prod_path(Path::new(r"src\data\TaskRepository.kt")));
+}
+
+#[test]
+fn deterministic_candidate_scan_and_thread_cap() {
+    use haluz::search::{MAX_WORKER_THREADS, find_candidate_files, worker_threads};
+
+    let wt = worker_threads();
+    assert!((1..=MAX_WORKER_THREADS).contains(&wt));
+
+    let fx = TempFixture::new("det_scan");
+    for i in 0..10 {
+        fx.write(
+            &format!("src/mod_{i:02}.rs"),
+            "pub fn f() { let _ = MARKER_TOKEN; }\n",
+        );
+        fx.write(
+            &format!("tests/test_{i:02}.rs"),
+            "fn t() { let _ = MARKER_TOKEN; }\n",
+        );
+    }
+
+    let first =
+        find_candidate_files(fx.path(), r"\bMARKER_TOKEN\b", &["rs"], 5).expect("scan succeeds");
+    assert_eq!(first.total_matched, 20);
+    assert_eq!(first.files.len(), 5);
+    assert!(
+        first
+            .files
+            .iter()
+            .all(|p| p.to_string_lossy().contains("src")),
+        "prod paths should precede tests: {:?}",
+        first.files
+    );
+
+    for _ in 0..4 {
+        let again = find_candidate_files(fx.path(), r"\bMARKER_TOKEN\b", &["rs"], 5)
+            .expect("repeat scan succeeds");
+        assert_eq!(again.total_matched, 20);
+        assert_eq!(again.files, first.files);
+    }
+}
+
+#[test]
+fn phrase_text_query_finds_exact_string_match() {
+    let fx = TempFixture::new("phrase_q");
+    fx.write(
+        "globals.py",
+        r#"
+def get_ctx():
+    raise RuntimeError("Working outside of application context.")
+
+def connect():
+    raise ConnectionError("Connection refused by upstream")
+
+def fail_disk():
+    return "ERR_DISK_FULL"
+"#,
+    );
+    fx.write(
+        "other.py",
+        r#"
+def context():
+    pass
+
+def application():
+    pass
+"#,
+    );
+    fx.write(
+        "i18n/messages.json",
+        "{\n  \"auth_expired\": \"Session expired please sign in\"\n}\n",
+    );
+
+    for q in [
+        "Working outside of application context",
+        "\"Working outside of application context\"",
+    ] {
+        let out = run_explore(fx.path(), q);
+        assert!(
+            out.contains("## Matches")
+                && out.contains("globals.py:3 in `get_ctx` [exact: literal match]")
+                && !out.contains("other.py"),
+            "phrase query `{q}` failed:\n{out}"
+        );
+    }
+
+    // 2-word capitalized error phrase falls back cleanly from `Qualified` to literal match.
+    let two_word = run_explore(fx.path(), "Connection refused");
+    assert!(
+        two_word.contains("## Matches")
+            && two_word.contains("globals.py:6 in `connect` [exact: literal match]"),
+        "two-word phrase query failed:\n{two_word}"
+    );
+
+    // Literal text inside non-code config/i18n files (e.g. `.json`).
+    let json_match = run_explore(fx.path(), "Session expired please sign in");
+    assert!(
+        json_match.contains("## Matches")
+            && json_match.contains("i18n/messages.json:2 in `<top-level>` [exact: literal match]"),
+        "JSON literal text query failed:\n{json_match}"
+    );
+
+    // Single-word quoted literal finds exact match without breaking unquoted SingleIdent.
+    let quoted_err = run_explore(fx.path(), "\"ERR_DISK_FULL\"");
+    assert!(
+        quoted_err.contains("## Matches")
+            && quoted_err.contains("globals.py:9 in `fail_disk` [exact: literal match]"),
+        "quoted single token query failed:\n{quoted_err}"
+    );
+}
+
+#[test]
+fn path_scope_expands_file_and_empty_subdir_and_rejects_broad_dirs() {
+    let fx = TempFixture::new("scope_exp");
+    fx.write(".git/HEAD", "ref: refs/heads/main\n");
+    fx.write(
+        "src/a.go",
+        r#"
+package main
+
+type Command struct{}
+
+func (c *Command) Execute() {}
+
+func fromA() {
+    c := &Command{}
+    c.Execute()
+}
+"#,
+    );
+    fx.write(
+        "src/b.go",
+        r#"
+package main
+
+func fromB() {
+    c := &Command{}
+    c.Execute()
+}
+"#,
+    );
+    fx.write("doc/notes.md", "# Documentation\n");
+
+    // 1. Passing a file path expands to repo root and prioritizes matches from that file.
+    let file_out = run_explore(&fx.path().join("src/b.go"), "Command.Execute");
+    assert!(
+        file_out.contains("> Scope: expanded from file `b.go`")
+            && file_out.contains("2 call(s)")
+            && file_out.contains("src/a.go:10")
+            && file_out.contains("src/b.go:6"),
+        "file path expansion failed:\n{file_out}"
+    );
+    let pos_b = file_out.find("src/b.go:6").unwrap_or(usize::MAX);
+    let pos_a = file_out.find("src/a.go:10").unwrap_or(usize::MAX);
+    assert!(
+        pos_b < pos_a,
+        "expected passed file `b.go` to be boosted first:\n{file_out}"
+    );
+
+    // 2. Passing an empty/unrelated subdir auto-expands to repo root when nothing matches there.
+    let sub_out = run_explore(&fx.path().join("doc"), "Command.Execute");
+    assert!(
+        sub_out.contains("> Scope: no matches in subdirectory `doc`, expanded to repository root")
+            && sub_out.contains("2 call(s)"),
+        "empty subdir expansion failed:\n{sub_out}"
+    );
+
+    // 3. Filesystem root is rejected.
+    let broad = if cfg!(windows) {
+        PathBuf::from(r"C:\")
+    } else {
+        PathBuf::from("/")
+    };
+    let err = haluz::resolve::explore(&haluz::resolve::ExploreRequest {
+        query: "Command.Execute".to_string(),
+        path: broad,
+        max_results: 20,
+        include_source: false,
+    })
+    .expect_err("broad root directory should be rejected");
+    assert!(
+        err.contains("refusing to scan broad directory"),
+        "unexpected broad dir error: {err}"
+    );
+}
+
+#[test]
+fn multilevel_java_hierarchy_and_generic_bounds() {
+    let fx = TempFixture::new("java_hier");
+    fx.write(
+        "src/JRDataSource.java",
+        r#"
+public interface JRDataSource {
+    boolean next();
+}
+"#,
+    );
+    fx.write(
+        "src/MidDataSource.java",
+        r#"
+public abstract class MidDataSource implements JRDataSource {
+}
+"#,
+    );
+    fx.write(
+        "src/LeafCsvDataSource.java",
+        r#"
+public class LeafCsvDataSource extends MidDataSource {
+    public boolean next() { return false; }
+}
+"#,
+    );
+    fx.write(
+        "src/DataSourceCollection.java",
+        r#"
+public class DataSourceCollection<D extends JRDataSource> {
+    protected D cur;
+    public boolean step() {
+        return cur.next();
+    }
+}
+"#,
+    );
+    fx.write(
+        "src/Runner.java",
+        r#"
+public class Runner {
+    void go() {
+        LeafCsvDataSource ds = new LeafCsvDataSource();
+        ds.next();
+    }
+}
+"#,
+    );
+
+    let out = run_explore(fx.path(), "JRDataSource.next");
+    assert!(
+        out.contains("LeafCsvDataSource")
+            && out.contains("src/Runner.java:5")
+            && out.contains("src/DataSourceCollection.java:5"),
+        "multi-level hierarchy or generic bound missed:\n{out}"
+    );
+}
+
+#[test]
+fn kotlin_hierarchy_walks_open_intermediates_and_skips_siblings() {
+    let fx = TempFixture::new("kt_hier");
+    fx.write(
+        "Shape.kt",
+        "abstract class Shape { abstract fun area(): Int }\n",
+    );
+    // `Mid2` mentions neither `Shape` nor `area`; only a walk below the `open` `Mid` finds it.
+    // The annotation repeats the name, which must not hide the `open` modifier.
+    fx.write("Mid.kt", "@Tag(\"Mid\") open class Mid : Shape()\n");
+    fx.write("Mid2.kt", "open class Mid2 : Mid()\n");
+    fx.write(
+        "Leaf.kt",
+        "class Leaf : Mid2() { override fun area() = 1 }\n",
+    );
+    fx.write("UseLeaf.kt", "fun useLeaf(l: Leaf) = l.area()\n");
+    fx.write(
+        "Circle.kt",
+        "class Circle : Shape() { override fun area() = 2 }\n",
+    );
+    fx.write(
+        "Square.kt",
+        "class Square : Shape() { override fun area() = 3 }\n",
+    );
+    fx.write("UseSquare.kt", "fun useSquare(s: Square) = s.area()\n");
+    fx.write("UseShape.kt", "fun useShape(s: Shape) = s.area()\n");
+
+    let down = run_explore(fx.path(), "Shape.area");
+    assert!(
+        down.contains("Leaf.kt:1") && down.contains("UseLeaf.kt:1"),
+        "descendant behind open intermediates missed:\n{down}"
+    );
+
+    let up = run_explore(fx.path(), "Circle.area");
+    assert!(
+        up.contains("UseShape.kt:1") && !up.contains("Square.kt") && !up.contains("UseSquare.kt"),
+        "ancestor call missed or sibling leaked into hierarchy:\n{up}"
+    );
+}
+
+#[test]
+fn kotlin_one_line_bodies_and_modified_interfaces_keep_defs() {
+    let fx = TempFixture::new("kt_oneline");
+    // tree-sitter-kotlin-ng wraps this whole file in one ERROR node without the reparse fallback.
+    fx.write(
+        "Shapes.kt",
+        "interface Area { fun area(): Int }\nclass Disk : Area { override fun area() = 1 }\n",
+    );
+    // `public interface` must stay an interface, or nothing below it is walked.
+    fx.write("Named.kt", "interface Named { fun label(): String }\n");
+    fx.write("Named2.kt", "public interface Named2 : Named\n");
+    fx.write("Named3.kt", "public interface Named3 : Named2\n");
+    fx.write(
+        "Leaf.kt",
+        "class Leaf : Named3 { override fun label() = \"l\" }\n",
+    );
+
+    let area = run_explore(fx.path(), "Area.area");
+    assert!(
+        area.contains("Shapes.kt:1") && area.contains("Shapes.kt:2"),
+        "one-line Kotlin bodies lost their defs:\n{area}"
+    );
+    let label = run_explore(fx.path(), "Named.label");
+    assert!(
+        label.contains("Leaf.kt:1"),
+        "implementor below a `public interface` missed:\n{label}"
+    );
+}
+
+#[test]
+fn generic_bounds_and_hierarchy_in_csharp_ts_kotlin() {
+    // Interface -> abstract class -> leaf, a holder bounded by the interface, and an unrelated
+    // `Other.area` whose calls must stay excluded.
+    // (file, code, query, call lines, excluded line, def lines)
+    let cases = [
+        (
+            "a.cs",
+            r#"interface IShape { double Area(); }
+abstract class Base : IShape { public abstract double Area(); }
+class Circle : Base { public override double Area() { return 1; } }
+class Holder<T> where T : IShape {
+    T item;
+    double Run() { return item.Area(); }
+}
+class User {
+    void Go() {
+        Circle c = new Circle();
+        var d = new Circle();
+        c.Area();
+        d.Area();
+    }
+}
+class Other { double Area() { return 0; } void X() { Area(); } }
+"#,
+            "IShape.Area",
+            &[6, 12, 13][..],
+            16,
+            &[1, 2, 3][..],
+        ),
+        (
+            "a.ts",
+            r#"interface Shape { area(): number }
+abstract class Base implements Shape { abstract area(): number }
+class Circle extends Base { area(): number { return 1 } }
+class Holder<T extends Shape> {
+  constructor(private item: T) {}
+  run() { return this.item.area() }
+}
+function go() {
+  const c = new Circle()
+  const d: Circle = new Circle()
+  c.area()
+  d.area()
+}
+class Other { area() { return 0 } x() { return this.area() } }
+"#,
+            "Shape.area",
+            &[6, 11, 12][..],
+            14,
+            // Line 2 is the `abstract area()` declaration in the intermediate class.
+            &[1, 2, 3][..],
+        ),
+        (
+            "a.kt",
+            r#"interface Shape {
+    fun area(): Double
+}
+
+abstract class Base : Shape
+
+class Circle : Base() {
+    override fun area(): Double = 1.0
+}
+
+class Holder<T : Shape>(val item: T) {
+    fun run() = item.area()
+}
+
+fun go() {
+    val c = Circle()
+    val d: Circle = Circle()
+    c.area()
+    d.area()
+}
+
+class Other {
+    fun area() = 0.0
+    fun x() = area()
+}
+"#,
+            "Shape.area",
+            &[12, 18, 19][..],
+            24,
+            &[2, 8][..],
+        ),
+    ];
+    for (file, code, query, want, other, defs) in cases {
+        let fx = TempFixture::new("generic_bounds");
+        fx.write(file, code);
+        let out = run_explore(fx.path(), query);
+        for line in want {
+            assert!(
+                out.contains(&format!("{file}:{line} ")),
+                "{file}:{line} missing:\n{out}"
+            );
+        }
+        assert!(
+            !out.contains(&format!("{file}:{other}")),
+            "unrelated Other call leaked:\n{out}"
+        );
+        for line in defs {
+            assert!(
+                out.contains(&format!("{file}:{line}-")),
+                "{file}:{line} def missing:\n{out}"
+            );
+        }
+    }
+}
+
+#[test]
+fn identifier_like_natural_query_prefers_definitions_over_comment_text() {
+    let fx = TempFixture::new("natural_vs_literal");
+    fx.write(
+        "ctx.py",
+        "class Request:\n    def context(self):\n        pass\n\n# the request context is pushed per request\n",
+    );
+    let out = run_explore(fx.path(), "request context");
+    assert!(
+        out.contains("ctx.py:2") && !out.contains("## Matches"),
+        "natural query was hijacked by a literal comment match:\n{out}"
+    );
+}
+
+#[test]
+fn file_path_scope_ranks_that_file_before_truncation() {
+    let fx = TempFixture::new("file_priority");
+    fx.write("lib.py", "def save():\n    pass\n");
+    for name in ["a1", "a2", "a3", "a4", "a5"] {
+        fx.write(&format!("{name}.py"), "from lib import save\nsave()\n");
+    }
+    fx.write("zz.py", "from lib import save\nsave()\n");
+    let out = explore(&ExploreRequest {
+        query: "save".to_string(),
+        path: fx.path().join("zz.py"),
+        max_results: 2,
+        include_source: false,
+    })
+    .expect("explore succeeds");
+    assert!(
+        out.contains("zz.py:2"),
+        "file passed in `path` was truncated away:\n{out}"
+    );
+}
+
+#[test]
+fn file_path_under_hidden_dir_keeps_its_own_results() {
+    let fx = TempFixture::new("hidden_file_scope");
+    fx.write(".git/HEAD", "ref: refs/heads/main\n");
+    fx.write(".config/tool.py", "def save():\n    pass\n\nsave()\n");
+    fx.write("app.py", "def other():\n    pass\n");
+    let out = explore(&ExploreRequest {
+        query: "save".to_string(),
+        path: fx.path().join(".config").join("tool.py"),
+        max_results: 20,
+        include_source: false,
+    })
+    .expect("explore succeeds");
+    assert!(
+        out.contains("tool.py:1"),
+        "file under a hidden dir lost its own defs:\n{out}"
+    );
+}
+
+#[test]
+fn compact_type_query_members_and_source_preview() {
+    let fx = TempFixture::new("compact_ty");
+    let mut code = String::from("class BigService {\n");
+    for i in 0..35 {
+        code.push_str(&format!("    fun m{i:02}() {{}}\n"));
+    }
+    code.push_str("}\n");
+    fx.write("BigService.kt", &code);
+    fx.write("Caller.kt", "fun use(s: BigService) {}\n");
+
+    let out = haluz::resolve::explore(&haluz::resolve::ExploreRequest {
+        query: "BigService".to_string(),
+        path: fx.path().to_path_buf(),
+        max_results: 20,
+        include_source: true,
+    })
+    .expect("explore succeeds");
+
+    assert!(
+        out.contains("## Members")
+            && out.contains("m00:2, m01:3")
+            && out.contains("more members)")
+            && out.contains("omitted; read this range if full body is needed"),
+        "compact type output missing expected summary/truncation:\n{out}"
+    );
+}
+
+#[test]
+fn typo_suggestion_levenshtein_and_unresolved_receiver_label() {
+    let fx = TempFixture::new("typo_unres");
+    fx.write(
+        "app.py",
+        r#"
+class Blueprint:
+    pass
+
+def run():
+    unknown().ping()
+"#,
+    );
+
+    let typo = run_explore(fx.path(), "Blueprnt");
+    assert!(
+        typo.contains("## Did you mean") && typo.contains("Blueprint"),
+        "Levenshtein typo suggestion failed:\n{typo}"
+    );
+
+    let unres = run_explore(fx.path(), "ping");
+    assert!(
+        unres.contains("[unresolved receiver]") && !unres.contains("[exact: unresolved receiver]"),
+        "unresolved receiver label wrong:\n{unres}"
+    );
 }

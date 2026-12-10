@@ -54,6 +54,7 @@ Query examples:
 - `UserService::save` or `UserService#save` — alternative qualifiers.
 - `src/app/app.component.ts` or `schema.sql` — file outline (definitions, types, or component/event bindings in templates).
 - `.btn-primary`, `#login-btn`, `<gov-button>`, `--surface-bg`, `sp_Blitz`, or `dbo.Orders` — CSS/SCSS selectors & tokens, HTML/Angular/Vue/Svelte components & hooks, and SQL/T-SQL tables, views, procedures, and `EXEC`/join references.
+- `"Working outside of application context"` or `Connection refused` — exact literal fulltext search across source files and config/text files (`.json`, `.yaml`, `.toml`, `.xml`, `.md`, …), reporting enclosing functions where available.
 - `UserController UserService save` — multi-term / natural query.
 
 | Parameter        | Required | Default | Description                                                               |
@@ -147,10 +148,10 @@ Response (single-line JSON on `stdout`):
 
 ### OS kernel sandbox
 
-| Binary        | macOS (`sandbox_init` / Seatbelt)                                                     | Linux (`prctl` + Landlock)                                           | Windows             |
-| ------------- | ------------------------------------------------------------------------------------- | -------------------------------------------------------------------- | ------------------- |
-| `haluz`       | No writes, no network, no `exec` (+ read-lock to `<ROOT>` in `mcp`/`json`)           | No writes, no `exec` (+ TCP bind/connect blocked on Landlock ABI v4+) | Not implemented yet |
-| `haluz-setup` | No network, no `exec`; writes whitelisted to `~/.local/bin` & AI client config paths  | Not implemented yet                                                  | Not implemented yet |
+| Binary        | macOS (`sandbox_init` / Seatbelt)                                                    | Linux (`prctl` + Landlock)                                            | Windows                                                                                                                     |
+| ------------- | ------------------------------------------------------------------------------------ | --------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `haluz`       | No writes, no network, no `exec` (+ read-lock to `<ROOT>` in `mcp`/`json`)           | No writes, no `exec` (+ TCP bind/connect blocked on Landlock ABI v4+) | Low Integrity (blocks user/system writes), no `exec` (Job + mitigation), CFG/CET + best-effort DLL/dynamic-code mitigations |
+| `haluz-setup` | No network, no `exec`; writes whitelisted to `~/.local/bin` & AI client config paths | Not implemented yet                                                   | Not implemented yet                                                                                                         |
 
 Verify kernel enforcement on your machine at any time:
 

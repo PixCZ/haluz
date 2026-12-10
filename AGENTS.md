@@ -21,7 +21,9 @@ Core invariants:
   probing that the kernel denies sockets).
 - **Fail-closed OS kernel sandbox**:
   - `haluz`: strictly read-only, no-network, no-exec (`sandbox_init` / Seatbelt on macOS,
-    `prctl` + Landlock on Linux) with zero file-writing or installer code compiled in.
+    `prctl` + Landlock on Linux) with zero file-writing or installer code compiled in. Windows
+    uses Low Integrity + Job Object + `SetProcessMitigationPolicy`: no exec and no writes to
+    Medium+-labelled paths, but no network block (reported `UNSUPPORTED`).
   - `haluz-setup`: separate binary that enters a no-network, no-exec, write-whitelisted sandbox
     (`~/.local/bin` and AI client config paths) before touching disk.
 - **Single compact MCP tool (`code_explore`)**: keeps subagent prompts and token usage minimal.

@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
 PackageIdentifier: PixCZ.Haluz
-PackageVersion: 0.2.1
+PackageVersion: 0.2.2
 PackageLocale: en-US
 Publisher: Jiri Nemec
 PublisherUrl: https://github.com/PixCZ
@@ -27,6 +27,6 @@ Tags:
   - code-search
   - developer-tools
   - cli
-ReleaseNotesUrl: https://github.com/PixCZ/haluz/releases/tag/v0.2.1
+ReleaseNotesUrl: https://github.com/PixCZ/haluz/releases/tag/v0.2.2
 ManifestType: defaultLocale
 ManifestVersion: 1.6.0

@@ -14,13 +14,14 @@ pub mod ts_js;
 pub mod vb;
 pub mod web;
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tree_sitter::{Language, Node, Tree};
 
-use crate::ir::{FileFacts, LangId, Span};
+use crate::ir::{FileFacts, LangId, Span, TypeRef, normalize_type_name};
 use crate::search::MAX_FILE_BYTES;
 
 pub trait LanguageLayer: Send + Sync {
@@ -136,10 +137,7 @@ pub fn parse_files_parallel(paths: &[PathBuf]) -> Vec<(PathBuf, String, FileFact
             .collect();
     }
 
-    let n_threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(paths.len());
+    let n_threads = crate::search::worker_threads().min(paths.len());
     let next = AtomicUsize::new(0);
 
     std::thread::scope(|scope| {
@@ -252,6 +250,16 @@ fn parse_one_reusing(
 
 pub fn node_text<'a>(node: Node<'_>, src: &'a [u8]) -> &'a str {
     node.utf8_text(src).unwrap_or("")
+}
+
+/// Resolves a generic type parameter (e.g. `D` in `<D extends JRDataSource>`) to its upper bound.
+pub fn resolve_bounded_type_ref(raw: &str, bounds: &HashMap<String, String>) -> TypeRef {
+    let norm = normalize_type_name(raw);
+    if let Some(bound) = bounds.get(&norm) {
+        TypeRef::from_raw(bound)
+    } else {
+        TypeRef::from_raw(raw)
+    }
 }
 
 pub fn node_span(node: Node<'_>) -> Span {

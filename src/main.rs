@@ -7,7 +7,7 @@ use std::process;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use haluz::resolve::{ExploreRequest, explore, explore_structured};
+use haluz::resolve::{ExploreRequest, explore_structured, explore_structured_with_ceiling};
 use haluz::sandbox::{enter_readonly_sandbox, run_sandbox_self_check, validate_path_within_root};
 
 #[derive(Deserialize)]
@@ -192,8 +192,8 @@ fn run_cli(args: &[String]) {
             }
         }
     } else {
-        match explore(&req) {
-            Ok(out) => print!("{out}"),
+        match explore_structured(&req) {
+            Ok(res) => print!("{}", res.format_text()),
             Err(err) => {
                 eprintln!("error: {err}");
                 process::exit(1);
@@ -205,14 +205,15 @@ fn run_cli(args: &[String]) {
 fn build_explore_request(
     args: CodeExploreArgs,
     locked_root: Option<&Path>,
+    default_root: Option<&Path>,
 ) -> Result<ExploreRequest, String> {
-    let target = args
-        .path
-        .map(PathBuf::from)
-        .unwrap_or_else(|| match locked_root {
-            Some(r) => r.to_path_buf(),
-            None => env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-        });
+    let target =
+        args.path
+            .map(PathBuf::from)
+            .unwrap_or_else(|| match locked_root.or(default_root) {
+                Some(r) => r.to_path_buf(),
+                None => env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            });
     let root = match locked_root {
         Some(locked) => validate_path_within_root(&target, locked)?,
         None => target,
@@ -251,8 +252,8 @@ fn run_ndjson_stdio(locked_root: Option<&Path>) {
         };
 
         let id = req.id;
-        let resp = match build_explore_request(req.explore, locked_root)
-            .and_then(|explore_req| explore_structured(&explore_req))
+        let resp = match build_explore_request(req.explore, locked_root, None)
+            .and_then(|explore_req| explore_structured_with_ceiling(&explore_req, locked_root))
             .and_then(|res| {
                 serde_json::to_value(res).map_err(|e| format!("JSON serialization failed: {e}"))
             }) {
@@ -284,6 +285,7 @@ fn run_mcp_stdio(locked_root: Option<&Path>) {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
+    let mut mcp_default_root: Option<PathBuf> = None;
 
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
@@ -310,7 +312,13 @@ fn run_mcp_stdio(locked_root: Option<&Path>) {
             continue;
         };
 
-        let response = handle_request(id, &req.method, req.params, locked_root);
+        let response = handle_request(
+            id,
+            &req.method,
+            req.params,
+            locked_root,
+            &mut mcp_default_root,
+        );
         if write_json_line(&mut out, &response).is_err() {
             break;
         }
@@ -323,9 +331,74 @@ fn write_json_line(out: &mut impl Write, val: &Value) -> io::Result<()> {
     out.flush()
 }
 
-fn handle_request(id: Value, method: &str, params: Value, locked_root: Option<&Path>) -> Value {
+fn parse_file_uri(raw: &str) -> Option<PathBuf> {
+    let rest = raw
+        .strip_prefix("file:///")
+        .or_else(|| raw.strip_prefix("file://localhost/"));
+    let path = match rest {
+        Some(rest) => {
+            let decoded = percent_decode(rest)?;
+            if cfg!(windows) {
+                decoded
+            } else {
+                format!("/{decoded}")
+            }
+        }
+        // A plain `rootPath` is not a URI: `%` in it is literal.
+        None if !raw.contains("://") => raw.to_string(),
+        None => return None,
+    };
+    let p = PathBuf::from(path);
+    p.exists().then_some(p)
+}
+
+/// Decodes `%XX` escapes (`file:///c%3A/...`, UTF-8 folder names); `None` on invalid UTF-8.
+fn percent_decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = b
+            .get(i + 1..i + 3)
+            .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|h| std::str::from_utf8(h).ok());
+        if b[i] == b'%'
+            && let Some(v) = hex.and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(v);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn handle_request(
+    id: Value,
+    method: &str,
+    params: Value,
+    locked_root: Option<&Path>,
+    mcp_default_root: &mut Option<PathBuf>,
+) -> Value {
     match method {
         "initialize" => {
+            if locked_root.is_none() {
+                let root_uri = params
+                    .get("workspaceFolders")
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|f| f.get("uri"))
+                    .and_then(|u| u.as_str())
+                    .or_else(|| params.get("rootUri").and_then(|u| u.as_str()))
+                    .or_else(|| params.get("rootPath").and_then(|u| u.as_str()));
+                if let Some(uri) = root_uri
+                    && let Some(path) = parse_file_uri(uri)
+                {
+                    *mcp_default_root = Some(path);
+                }
+            }
             let proto = params
                 .get("protocolVersion")
                 .and_then(|v| v.as_str())
@@ -388,7 +461,7 @@ fn handle_request(id: Value, method: &str, params: Value, locked_root: Option<&P
                 ]
             }
         }),
-        "tools/call" => handle_tool_call(id, params, locked_root),
+        "tools/call" => handle_tool_call(id, params, locked_root, mcp_default_root.as_deref()),
         _ => json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -408,7 +481,12 @@ fn tool_err(id: Value, msg: String) -> Value {
     })
 }
 
-fn handle_tool_call(id: Value, params: Value, locked_root: Option<&Path>) -> Value {
+fn handle_tool_call(
+    id: Value,
+    params: Value,
+    locked_root: Option<&Path>,
+    default_root: Option<&Path>,
+) -> Value {
     let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
     if name != "code_explore" {
         return tool_err(id, format!("Unknown tool: {name}"));
@@ -423,20 +501,40 @@ fn handle_tool_call(id: Value, params: Value, locked_root: Option<&Path>) -> Val
         Err(e) => return tool_err(id, format!("Invalid arguments: {e}")),
     };
 
-    let req = match build_explore_request(parsed, locked_root) {
+    let req = match build_explore_request(parsed, locked_root, default_root) {
         Ok(r) => r,
         Err(e) => return tool_err(id, e),
     };
 
-    match explore(&req) {
-        Ok(text) => json!({
+    match explore_structured_with_ceiling(&req, locked_root) {
+        Ok(res) => json!({
             "jsonrpc": "2.0",
             "id": id,
             "result": {
-                "content": [{ "type": "text", "text": text }],
+                "content": [{ "type": "text", "text": res.format_text() }],
                 "isError": false
             }
         }),
         Err(err) => tool_err(id, err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::percent_decode;
+
+    #[test]
+    fn percent_decode_handles_drive_letters_utf8_and_stray_percent() {
+        assert_eq!(
+            percent_decode("c%3A/My%20Dir").as_deref(),
+            Some("c:/My Dir")
+        );
+        assert_eq!(
+            percent_decode("/p%C5%99%C3%ADklad").as_deref(),
+            Some("/příklad")
+        );
+        assert_eq!(percent_decode("/100%/x%2").as_deref(), Some("/100%/x%2"));
+        assert_eq!(percent_decode("/bad%FF"), None);
+        assert_eq!(percent_decode("/x%+5").as_deref(), Some("/x%+5"));
     }
 }

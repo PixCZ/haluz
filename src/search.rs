@@ -1,7 +1,6 @@
 use std::fs::File;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use grep_regex::RegexMatcherBuilder;
@@ -9,6 +8,15 @@ use grep_searcher::{BinaryDetection, SearcherBuilder, Sink, SinkMatch};
 use ignore::{WalkBuilder, WalkState};
 
 pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+pub const MAX_WORKER_THREADS: usize = 8;
+
+/// Returns a bounded worker thread count so massive CPUs never spawn runaway thread pools.
+pub fn worker_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, MAX_WORKER_THREADS)
+}
 
 struct FirstMatchSink {
     found: bool,
@@ -27,10 +35,16 @@ impl Sink for FirstMatchSink {
     }
 }
 
+pub struct CandidateScan {
+    pub files: Vec<PathBuf>,
+    pub total_matched: usize,
+}
+
 pub struct TwoPhaseScan {
     pub owner_and_symbol: Vec<PathBuf>,
     pub owner_only: Vec<PathBuf>,
     pub symbol_only: Vec<PathBuf>,
+    pub truncated_files: usize,
 }
 
 /// Escapes regex metacharacters so an identifier can be interpolated into a pattern.
@@ -49,21 +63,21 @@ pub fn regex_escape(s: &str) -> String {
 }
 
 /// Scans `root` in parallel using ripgrep's `ignore` and `grep-searcher` crates
-/// and returns up to `max_files` sorted candidate paths matching `pattern`.
+/// and returns up to `max_files` deterministically sorted candidate paths matching `pattern`.
 pub fn find_candidate_files(
     root: &Path,
     pattern: &str,
     extensions: &[&str],
     max_files: usize,
-) -> Result<Vec<PathBuf>, String> {
+) -> Result<CandidateScan, String> {
     let matcher = RegexMatcherBuilder::new()
         .build(pattern)
         .map_err(|e| format!("invalid search pattern `{pattern}`: {e}"))?;
 
     let results: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
-    let count = Arc::new(AtomicUsize::new(0));
 
     let walker = WalkBuilder::new(root)
+        .threads(worker_threads())
         .hidden(true)
         .git_ignore(true)
         .git_global(true)
@@ -73,16 +87,12 @@ pub fn find_candidate_files(
     walker.run(|| {
         let matcher = matcher.clone();
         let results = Arc::clone(&results);
-        let count = Arc::clone(&count);
         let mut searcher = SearcherBuilder::new()
             .binary_detection(BinaryDetection::quit(b'\x00'))
             .heap_limit(Some(MAX_FILE_BYTES as usize))
             .build();
 
         Box::new(move |entry| {
-            if count.load(Ordering::Relaxed) >= max_files {
-                return WalkState::Quit;
-            }
             let Ok(entry) = entry else {
                 return WalkState::Continue;
             };
@@ -92,15 +102,11 @@ pub fn find_candidate_files(
             let path = entry.path();
 
             let mut sink = FirstMatchSink { found: false };
-            if searcher.search_path(&matcher, path, &mut sink).is_ok() && sink.found {
-                let prev = count.fetch_add(1, Ordering::Relaxed);
-                if prev < max_files {
-                    if let Ok(mut guard) = results.lock() {
-                        guard.push(path.to_path_buf());
-                    }
-                } else {
-                    return WalkState::Quit;
-                }
+            if searcher.search_path(&matcher, path, &mut sink).is_ok()
+                && sink.found
+                && let Ok(mut guard) = results.lock()
+            {
+                guard.push(path.to_path_buf());
             }
             WalkState::Continue
         })
@@ -111,8 +117,12 @@ pub fn find_candidate_files(
         .map_err(|_| "search results lock poisoned".to_string())?
         .clone();
     sort_paths_prod_first(&mut files);
+    let total_matched = files.len();
     files.truncate(max_files);
-    Ok(files)
+    Ok(CandidateScan {
+        files,
+        total_matched,
+    })
 }
 
 /// Performs ONE single parallel ripgrep walk over `root`, partitioning matching files into
@@ -139,9 +149,9 @@ pub fn scan_owner_and_symbol(
     let owner_and_symbol = Arc::new(Mutex::new(Vec::new()));
     let owner_only = Arc::new(Mutex::new(Vec::new()));
     let symbol_only = Arc::new(Mutex::new(Vec::new()));
-    let sym_only_count = Arc::new(AtomicUsize::new(0));
 
     let walker = WalkBuilder::new(root)
+        .threads(worker_threads())
         .hidden(true)
         .git_ignore(true)
         .git_global(true)
@@ -155,7 +165,6 @@ pub fn scan_owner_and_symbol(
         let owner_and_symbol = Arc::clone(&owner_and_symbol);
         let owner_only = Arc::clone(&owner_only);
         let symbol_only = Arc::clone(&symbol_only);
-        let sym_only_count = Arc::clone(&sym_only_count);
         let mut searcher = SearcherBuilder::new()
             .binary_detection(BinaryDetection::quit(b'\x00'))
             .heap_limit(Some(MAX_FILE_BYTES as usize))
@@ -206,9 +215,7 @@ pub fn scan_owner_and_symbol(
                     }
                 }
                 (false, true) => {
-                    if sym_only_count.fetch_add(1, Ordering::Relaxed) < max_symbol_only
-                        && let Ok(mut g) = symbol_only.lock()
-                    {
+                    if let Ok(mut g) = symbol_only.lock() {
                         g.push(path.to_path_buf());
                     }
                 }
@@ -234,6 +241,9 @@ pub fn scan_owner_and_symbol(
     sort_paths_prod_first(&mut oas);
     sort_paths_prod_first(&mut oo);
     sort_paths_prod_first(&mut so);
+    // Owner-only overflow is not counted: callers parse only a small prefix of that list anyway.
+    let truncated_files =
+        oas.len().saturating_sub(max_owner) + so.len().saturating_sub(max_symbol_only);
     oas.truncate(max_owner);
     oo.truncate(max_owner);
     so.truncate(max_symbol_only);
@@ -242,6 +252,7 @@ pub fn scan_owner_and_symbol(
         owner_and_symbol: oas,
         owner_only: oo,
         symbol_only: so,
+        truncated_files,
     })
 }
 
@@ -258,10 +269,7 @@ pub fn filter_paths_matching(
         .build(pattern)
         .map_err(|e| format!("invalid search pattern `{pattern}`: {e}"))?;
 
-    let n_threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(paths.len());
+    let n_threads = worker_threads().min(paths.len());
     let chunk_size = paths.len().div_ceil(n_threads);
 
     let mut out = std::thread::scope(|scope| {

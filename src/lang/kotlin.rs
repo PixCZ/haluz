@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 
 use tree_sitter::{Language, Node, Tree};
@@ -9,7 +10,7 @@ use crate::ir::{
 };
 use crate::lang::{
     LanguageLayer, compact_signature, find_enclosing_scope, named_child_count, node_span,
-    node_text, unwrap_parens,
+    node_text, resolve_bounded_type_ref, unwrap_parens,
 };
 
 pub struct KotlinLayer;
@@ -36,9 +37,81 @@ impl LanguageLayer for KotlinLayer {
             symbols: Vec::new(),
             calls: Vec::new(),
         };
-        walk(tree.root_node(), source, None, None, &mut facts);
+        let empty_bounds = HashMap::new();
+        let patched = if tree.root_node().has_error() {
+            reparse_with_member_semis(source)
+        } else {
+            None
+        };
+        walk(
+            patched.as_ref().unwrap_or(tree).root_node(),
+            source,
+            None,
+            None,
+            &empty_bounds,
+            &mut facts,
+        );
         facts
     }
+}
+
+/// tree-sitter-kotlin-ng can wrap a whole file in one ERROR node when a one-line body ends
+/// without a member separator (`{ fun a(): Int }`). Rewriting `" }"` as `";}"` keeps every
+/// byte offset valid, so facts still slice the original source; used only if it parses cleanly.
+fn reparse_with_member_semis(source: &[u8]) -> Option<Tree> {
+    let mut patched = source.to_vec();
+    for i in 1..patched.len() {
+        if patched[i] == b'}' && patched[i - 1] == b' ' {
+            patched[i - 1] = b';';
+        }
+    }
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_kotlin_ng::LANGUAGE.into())
+        .ok()?;
+    let tree = parser.parse(&patched, None)?;
+    (!tree.root_node().has_error()).then_some(tree)
+}
+
+fn extract_kotlin_type_bounds(
+    node: Node<'_>,
+    src: &[u8],
+    parent: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut bounds = parent.clone();
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if child.kind() != "type_parameters" {
+            continue;
+        }
+        let mut tcur = child.walk();
+        for tp in child.named_children(&mut tcur) {
+            if tp.kind() != "type_parameter" {
+                continue;
+            }
+            let mut param_name = None;
+            let mut bound_type = None;
+            let mut pcur = tp.walk();
+            for sub in tp.named_children(&mut pcur) {
+                match sub.kind() {
+                    "identifier" | "type_identifier" if param_name.is_none() => {
+                        param_name = Some(node_text(sub, src).trim().to_string());
+                    }
+                    "user_type" | "nullable_type" if bound_type.is_none() => {
+                        let norm = normalize_type_name(node_text(sub, src));
+                        if !norm.is_empty() {
+                            bound_type = Some(norm);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let (Some(p), Some(b)) = (param_name, bound_type) {
+                bounds.insert(p, b);
+            }
+        }
+    }
+    bounds
 }
 
 fn walk(
@@ -46,6 +119,7 @@ fn walk(
     src: &[u8],
     cur_type: Option<&str>,
     cur_sym: Option<usize>,
+    type_bounds: &HashMap<String, String>,
     facts: &mut FileFacts,
 ) {
     match node.kind() {
@@ -75,12 +149,14 @@ fn walk(
                 return;
             };
             let type_name = node_text(name_node, src).to_string();
-            let is_interface = node_text(node, src).trim_start().starts_with("interface ");
+            let mut kw = node.walk();
+            let is_interface = node.children(&mut kw).any(|c| c.kind() == "interface");
             let kind = if is_interface {
                 TypeKind::Interface
             } else {
                 TypeKind::Class
             };
+            let class_bounds = extract_kotlin_type_bounds(node, src, type_bounds);
             let mut supertypes = Vec::new();
             let mut fields = Vec::new();
             let mut body_node = None;
@@ -100,7 +176,7 @@ fn walk(
                         }
                     }
                     "primary_constructor" => {
-                        extract_ctor_fields(child, src, &mut fields);
+                        extract_ctor_fields(child, src, &class_bounds, &mut fields);
                     }
                     "class_body" => body_node = Some(child),
                     _ => {}
@@ -110,7 +186,7 @@ fn walk(
                 let mut bcur = body.walk();
                 for member in body.named_children(&mut bcur) {
                     if member.kind() == "property_declaration"
-                        && let Some((name, tr, _)) = parse_property_decl(member, src)
+                        && let Some((name, tr, _)) = parse_property_decl(member, src, &class_bounds)
                     {
                         fields.push(FieldDef {
                             name,
@@ -132,7 +208,7 @@ fn walk(
             if let Some(body) = body_node {
                 let mut bcur = body.walk();
                 for child in body.named_children(&mut bcur) {
-                    walk(child, src, Some(&type_name), None, facts);
+                    walk(child, src, Some(&type_name), None, &class_bounds, facts);
                 }
             }
             return;
@@ -142,6 +218,7 @@ fn walk(
                 return;
             };
             let name = node_text(name_node, src).to_string();
+            let sym_bounds = extract_kotlin_type_bounds(node, src, type_bounds);
             let kind = if cur_type.is_some() {
                 SymbolKind::Method
             } else {
@@ -154,9 +231,10 @@ fn walk(
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
                 match child.kind() {
-                    "function_value_parameters" => params = extract_params(child, src),
+                    "function_value_parameters" => params = extract_params(child, src, &sym_bounds),
                     "user_type" | "nullable_type" | "function_type" => {
-                        return_type = Some(TypeRef::from_raw(node_text(child, src)));
+                        return_type =
+                            Some(resolve_bounded_type_ref(node_text(child, src), &sym_bounds));
                     }
                     "function_body" => body = Some(child),
                     _ => {}
@@ -177,13 +255,13 @@ fn walk(
                 locals: Vec::new(),
             });
             if let Some(b) = body {
-                walk(b, src, cur_type, Some(sym_idx), facts);
+                walk(b, src, cur_type, Some(sym_idx), &sym_bounds, facts);
             }
             return;
         }
         "property_declaration" => {
             if let Some(sym_idx) = cur_sym
-                && let Some((name, tr, val_node)) = parse_property_decl(node, src)
+                && let Some((name, tr, val_node)) = parse_property_decl(node, src, type_bounds)
             {
                 let source = if let Some(t) = tr {
                     Some(TypeSource::Explicit(t))
@@ -208,11 +286,16 @@ fn walk(
 
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        walk(child, src, cur_type, cur_sym, facts);
+        walk(child, src, cur_type, cur_sym, type_bounds, facts);
     }
 }
 
-fn extract_ctor_fields(ctor: Node<'_>, src: &[u8], fields: &mut Vec<FieldDef>) {
+fn extract_ctor_fields(
+    ctor: Node<'_>,
+    src: &[u8],
+    type_bounds: &HashMap<String, String>,
+    fields: &mut Vec<FieldDef>,
+) {
     let mut cursor = ctor.walk();
     for child in ctor.named_children(&mut cursor) {
         if child.kind() != "class_parameters" {
@@ -228,7 +311,7 @@ fn extract_ctor_fields(ctor: Node<'_>, src: &[u8], fields: &mut Vec<FieldDef>) {
                     match sub.kind() {
                         "identifier" => name = Some(node_text(sub, src).to_string()),
                         "user_type" | "nullable_type" => {
-                            tr = Some(TypeRef::from_raw(node_text(sub, src)))
+                            tr = Some(resolve_bounded_type_ref(node_text(sub, src), type_bounds))
                         }
                         _ => {}
                     }
@@ -245,7 +328,11 @@ fn extract_ctor_fields(ctor: Node<'_>, src: &[u8], fields: &mut Vec<FieldDef>) {
     }
 }
 
-fn extract_params(params: Node<'_>, src: &[u8]) -> Vec<ParamDef> {
+fn extract_params(
+    params: Node<'_>,
+    src: &[u8],
+    type_bounds: &HashMap<String, String>,
+) -> Vec<ParamDef> {
     let mut out = Vec::new();
     let mut cursor = params.walk();
     for child in params.named_children(&mut cursor) {
@@ -259,7 +346,7 @@ fn extract_params(params: Node<'_>, src: &[u8]) -> Vec<ParamDef> {
             match sub.kind() {
                 "identifier" if name.is_empty() => name = node_text(sub, src).to_string(),
                 "user_type" | "nullable_type" | "function_type" => {
-                    tr = Some(TypeRef::from_raw(node_text(sub, src)))
+                    tr = Some(resolve_bounded_type_ref(node_text(sub, src), type_bounds))
                 }
                 _ => {}
             }
@@ -276,6 +363,7 @@ fn extract_params(params: Node<'_>, src: &[u8]) -> Vec<ParamDef> {
 fn parse_property_decl<'a>(
     node: Node<'a>,
     src: &[u8],
+    type_bounds: &HashMap<String, String>,
 ) -> Option<(String, Option<TypeRef>, Option<Node<'a>>)> {
     let mut name = None;
     let mut tr = None;
@@ -288,7 +376,7 @@ fn parse_property_decl<'a>(
                 match sub.kind() {
                     "identifier" if name.is_none() => name = Some(node_text(sub, src).to_string()),
                     "user_type" | "nullable_type" | "function_type" => {
-                        tr = Some(TypeRef::from_raw(node_text(sub, src)))
+                        tr = Some(resolve_bounded_type_ref(node_text(sub, src), type_bounds))
                     }
                     _ => {}
                 }
