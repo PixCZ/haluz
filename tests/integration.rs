@@ -2338,3 +2338,16 @@ fn test_html_file_outline() {
         "HTML file outline missing components/bindings:\n{outline}"
     );
 }
+
+#[test]
+fn windows_backslash_non_prod_paths_detected() {
+    use haluz::search::is_non_prod_path;
+    use std::path::Path;
+
+    assert!(is_non_prod_path(Path::new(
+        r"src\test\TasksViewModelTest.kt"
+    )));
+    assert!(is_non_prod_path(Path::new(r"tests\unit.rs")));
+    assert!(is_non_prod_path(Path::new(r"app\e2e\login.ts")));
+    assert!(!is_non_prod_path(Path::new(r"src\data\TaskRepository.kt")));
+}

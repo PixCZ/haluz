@@ -331,7 +331,12 @@ fn sort_paths_prod_first(paths: &mut [PathBuf]) {
 }
 
 pub fn is_non_prod_path(path: &Path) -> bool {
-    let s = path.to_string_lossy();
+    let raw = path.to_string_lossy();
+    let s = if raw.contains('\\') {
+        std::borrow::Cow::Owned(raw.replace('\\', "/"))
+    } else {
+        raw
+    };
     s.starts_with("test/")
         || s.starts_with("tests/")
         || s.starts_with("Test/")
