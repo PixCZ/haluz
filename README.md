@@ -14,6 +14,18 @@ Persistent code indexers and graph databases sound faster on paper, yet in pract
 
 ## Install
 
+### Any platform via `npx` (installs and updates itself)
+
+Add one entry to your MCP client config. Needs Node.js 18+ and `git`. Nothing is published to the npm registry: `npx` runs the launcher straight from this GitHub repository at the `stable` tag, which the release workflow moves only once every asset of a new release is online.
+
+```json
+"haluz": { "command": "npx", "args": ["-y", "github:PixCZ/haluz#stable", "mcp"] }
+```
+
+Claude Code: `claude mcp add haluz -- npx -y "github:PixCZ/haluz#stable" mcp`
+
+On first start, the launcher ([`npx/haluz.js`](npx/haluz.js)) downloads the binary for your platform (macOS arm64, Windows x64, Linux x64/arm64) from GitHub Releases, verifies its SHA-256, and caches it in `~/.cache/haluz` (`%LOCALAPPDATA%\haluz` on Windows). Every client start asks GitHub where `stable` points, so new releases arrive automatically, and haluz does not start without internet access. Only the launcher downloads; the haluz binary itself still has no network code and runs in its sandbox. On Windows, some clients need `"command": "cmd", "args": ["/c", "npx", ...]`.
+
 ### macOS (Homebrew)
 
 ```sh
@@ -29,6 +41,10 @@ Upgrade with `brew upgrade haluz`.
 Download `haluz-<version>-x64.zip` from [GitHub Releases](https://github.com/PixCZ/haluz/releases), extract it anywhere, and double-click `haluz-setup.exe`. It copies `haluz.exe` to `%USERPROFILE%\.local\bin` and registers it in detected AI clients (same as `haluz-setup install`). `PATH` is not needed: clients get the absolute path.
 
 If Windows shows "Windows protected your PC", click **More info → Run anyway**. SmartScreen is reputation-based: it warns about downloaded binaries that few users have run yet. Without a trusted code-signing certificate that reputation is tied to each release's exact file, so every new version starts from zero.
+
+### Linux (static binaries, x64 & arm64)
+
+Download `haluz-<version>-linux-x64.tar.gz` or `haluz-<version>-linux-arm64.tar.gz` from [GitHub Releases](https://github.com/PixCZ/haluz/releases), extract it, and run `./haluz-setup install`. The binaries are statically linked (musl), so they run on any distribution.
 
 ### From Source
 

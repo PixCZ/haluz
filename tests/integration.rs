@@ -1174,6 +1174,67 @@ fn setup_without_args_and_terminal_prints_help() {
 }
 
 #[test]
+fn reinstall_replaces_binary_while_it_runs() {
+    // Windows locks a running exe against overwrite; an AI client may be running haluz during an update.
+    let fake_home = TempFixture::new("running_home");
+    let h = fake_home.path();
+    let bin_name = if cfg!(windows) { "haluz.exe" } else { "haluz" };
+    let installed = h.join(".local/bin").join(bin_name);
+    let install = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_haluz-setup"))
+            .args(["install", "--target", "claude-code"])
+            .env("HOME", h)
+            .env("USERPROFILE", h)
+            .env("APPDATA", h.join("AppData/Roaming"))
+            .env("LOCALAPPDATA", h.join("AppData/Local"))
+            .output()
+            .expect("run haluz-setup");
+        assert!(
+            out.status.success(),
+            "install failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let parked = || {
+        fs::read_dir(installed.parent().unwrap())
+            .unwrap()
+            .filter(|e| {
+                let name = e.as_ref().unwrap().file_name();
+                name.to_string_lossy().contains(".old.")
+            })
+            .count()
+    };
+
+    install();
+    let mut running = Command::new(&installed)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn installed haluz");
+    install();
+    assert!(installed.is_file());
+    assert!(
+        running.try_wait().unwrap().is_none(),
+        "haluz exited early, so the lock was not exercised"
+    );
+
+    running.kill().unwrap();
+    running.wait().unwrap();
+    // Defender may hold the just-exited exe briefly; cleanup is best effort, so retry.
+    let mut left = usize::MAX;
+    for _ in 0..10 {
+        install();
+        left = parked();
+        if left == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert_eq!(left, 0, "parked old binary was not cleaned up");
+}
+
+#[test]
 fn install_setup_uninstall_in_isolated_home() {
     let fake_home = TempFixture::new("fake_home");
     let h = fake_home.path();

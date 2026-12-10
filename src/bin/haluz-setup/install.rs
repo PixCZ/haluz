@@ -2,6 +2,7 @@ use std::env;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 
@@ -612,13 +613,24 @@ pub fn run_uninstall(target: &TargetFilter, dry_run: bool) -> Result<String, Str
 
     if matches!(target, TargetFilter::Auto | TargetFilter::All) {
         let target_bin = installed_bin_path(&home);
+        if !dry_run {
+            remove_parked_binaries(&target_bin);
+        }
         if target_bin.exists() {
             if dry_run {
                 let _ = writeln!(out, "[dry-run] would remove {}", target_bin.display());
-            } else {
-                fs::remove_file(&target_bin)
-                    .map_err(|e| format!("failed to remove `{}`: {e}", target_bin.display()))?;
+            } else if fs::remove_file(&target_bin).is_ok() {
                 let _ = writeln!(out, "[removed] {}", target_bin.display());
+            } else {
+                // Still running (Windows lock): park it so client configs stay consistently removed.
+                let old = park_binary(&target_bin)
+                    .map_err(|e| format!("{e} (close AI clients running it and retry)"))?;
+                let _ = writeln!(
+                    out,
+                    "[removed] {} (in use; delete `{}` after closing AI clients)",
+                    target_bin.display(),
+                    old.display()
+                );
             }
         }
     }
@@ -844,8 +856,51 @@ fn copy_binary_atomic(src: &Path, dst: &Path) -> Result<(), String> {
         fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))
             .map_err(|e| format!("failed to chmod binary: {e}"))?;
     }
-    fs::rename(&tmp, dst).map_err(|e| format!("failed to place `{}`: {e}", dst.display()))?;
+    // The parked copy keeps serving a running client until it restarts.
+    let parked = if cfg!(windows) && dst.exists() {
+        Some(park_binary(dst)?)
+    } else {
+        None
+    };
+    if let Err(e) = fs::rename(&tmp, dst) {
+        if let Some(old) = &parked {
+            let _ = fs::rename(old, dst);
+        }
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("failed to place `{}`: {e}", dst.display()));
+    }
+    remove_parked_binaries(dst);
     Ok(())
+}
+
+/// Renames `bin` to a unique `<name>.old.<pid>.<nanos>` beside it. Windows cannot overwrite or
+/// delete a running exe (an AI client may hold haluz open) but can rename it.
+fn park_binary(bin: &Path) -> Result<PathBuf, String> {
+    remove_parked_binaries(bin);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let old = PathBuf::from(format!(
+        "{}.old.{}.{nanos}",
+        bin.display(),
+        std::process::id()
+    ));
+    fs::rename(bin, &old).map_err(|e| format!("failed to move aside `{}`: {e}", bin.display()))?;
+    Ok(old)
+}
+
+/// Best effort: a parked copy that is still running stays until the next install/uninstall.
+fn remove_parked_binaries(bin: &Path) {
+    let (Some(dir), Some(name)) = (bin.parent(), bin.file_name()) else {
+        return;
+    };
+    let prefix = format!("{}.old.", name.to_string_lossy());
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn write_file_atomic(path: &Path, content: &str) -> Result<(), String> {

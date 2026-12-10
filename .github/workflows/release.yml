@@ -1,15 +1,22 @@
-# Release for a pushed tag (or a chosen existing tag via workflow_dispatch):
-# - `release`: creates the GitHub Release if missing, with notes from `packaging/release-notes/<tag>.md`
-#   plus Homebrew and Windows portable zip install instructions, and attaches a CycloneDX SBOM.
+# Release for a pushed tag (or a chosen existing tag via workflow_dispatch). Build and sign jobs
+# only produce artifacts; the final `publish` job releases everything at once, so users never see a
+# half-uploaded release:
+# - `sbom`: CycloneDX SBOM. No secrets.
 # - `bottle`: builds the Apple Silicon Homebrew bottle from the tag's tarball using
 #   `packaging/homebrew/haluz.rb`, reinstalls from that bottle, runs `brew test`, and runs
 #   `haluz sandbox-check` outside `brew test`'s own Seatbelt wrapper. No secrets.
 # - `windows`: builds and smoke-tests `haluz.exe` and `haluz-setup.exe`. No secrets.
-# - `publish-macos` & `publish-windows`: optionally sign the built binaries with the self-signed
-#   "haluz Dev" certificate (`SIGNING_CERT_P12` + `SIGNING_CERT_PASSWORD`), package/upload release
-#   assets, push the updated Homebrew formula to `PixCZ/homebrew-tap` (`TAP_TOKEN`), and attach
-#   Sigstore SLSA provenance. Neither publish job runs `cargo`, so dependency build scripts never
-#   execute with secrets present.
+# - `linux`: builds static (musl) x64 and arm64 binaries on native runners and smoke-tests them.
+#   No secrets.
+# - `sign-macos` & `sign-windows`: optionally sign the built binaries with the self-signed
+#   "haluz Dev" certificate (`SIGNING_CERT_P12` + `SIGNING_CERT_PASSWORD`), package them, merge the
+#   bottle into the Homebrew formula, and attach Sigstore SLSA provenance. No upload.
+# - `publish`: creates the GitHub Release with notes from `packaging/release-notes/<tag>.md` and all
+#   assets in one step, moves the `stable` tag (what `npx github:PixCZ/haluz#stable` runs) to this
+#   release, and pushes the formula to `PixCZ/homebrew-tap` (`TAP_TOKEN`).
+# Every platform also ships `haluz-<version>-<platform>-<arch>.gz` + `.sha256`: the single binary
+# that the distribution-only npx launcher (`npx/haluz.js`) downloads. Names must match it.
+# Jobs holding secrets never run `cargo`, so dependency build scripts never see them.
 # Actions are pinned to commit SHAs.
 name: Release
 run-name: Release ${{ inputs.tag || github.ref_name }}
@@ -31,15 +38,9 @@ env:
   TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
-  release:
+  sbom:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    permissions:
-      contents: write
-      id-token: write
-      attestations: write
-    env:
-      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -57,49 +58,15 @@ jobs:
       - name: SBOM
         run: |
           cargo cyclonedx --format json --describe binaries --target aarch64-apple-darwin
-          mv haluz_bin.cdx.json "haluz-${TAG#v}.sbom.json"
+          mkdir -p out
+          mv haluz_bin.cdx.json "out/haluz-${TAG#v}.sbom.json"
           rm -f haluz-setup_bin.cdx.json
 
-      - name: Create release if missing
-        run: |
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Release $TAG exists; keeping its notes."
-            exit 0
-          fi
-          notes="packaging/release-notes/$TAG.md"
-          if [ -f "$notes" ]; then
-            { cat "$notes"; echo; } > notes.md
-          else
-            : > notes.md
-          fi
-          cat >> notes.md <<EOF
-          ## Install
-
-          ### macOS (Homebrew)
-
-          \`\`\`sh
-          brew tap PixCZ/tap
-          brew trust --formula pixcz/tap/haluz
-          brew install PixCZ/tap/haluz
-          haluz-setup setup
-          \`\`\`
-
-          Upgrade with \`brew upgrade haluz\`.
-
-          ### Windows (Portable ZIP)
-
-          Download \`haluz-${TAG#v}-x64.zip\` from the assets below, extract it anywhere, and double-click \`haluz-setup.exe\` (copies \`haluz.exe\` to \`%USERPROFILE%\\.local\\bin\` and registers it in detected AI clients).
-          EOF
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "haluz $TAG" --notes-file notes.md --generate-notes
-
-      - name: Attach SBOM
-        run: gh release upload "$TAG" "haluz-${TAG#v}.sbom.json" --repo "$GITHUB_REPOSITORY" --clobber
-
-      - name: Build provenance (SBOM)
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          subject-path: haluz-*.sbom.json
+          name: sbom
+          path: out/
+          retention-days: 7
 
   bottle:
     runs-on: macos-15
@@ -151,7 +118,7 @@ jobs:
         with:
           name: bottle
           path: out/
-          retention-days: 1
+          retention-days: 7
 
   windows:
     runs-on: windows-latest
@@ -192,19 +159,78 @@ jobs:
         with:
           name: windows-bins
           path: staged/
-          retention-days: 1
+          retention-days: 7
 
-  publish-macos:
-    needs: [release, bottle]
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, target: x86_64-unknown-linux-musl, arch: x64 }
+          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, arch: arm64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      CC_x86_64_unknown_linux_musl: musl-gcc
+      CC_aarch64_unknown_linux_musl: musl-gcc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+
+      - name: Toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-tools
+          rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+          rustup default stable
+          rustc --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build static binaries
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Smoke test binaries
+        run: |
+          dir=target/${{ matrix.target }}/release
+          for b in haluz haluz-setup; do
+            file "$dir/$b"
+            file "$dir/$b" | grep -Eq 'statically linked|static-pie linked' || { echo "::error::$b is not statically linked"; exit 1; }
+          done
+          "$dir/haluz" --version
+          "$dir/haluz-setup" --version
+          "$dir/haluz" sandbox-check
+
+      - name: Stage assets
+        run: |
+          ver=${TAG#v}
+          dir=target/${{ matrix.target }}/release
+          mkdir -p staged
+          gzip -9 -c "$dir/haluz" > "staged/haluz-$ver-linux-${{ matrix.arch }}.gz"
+          tar -czf "staged/haluz-$ver-linux-${{ matrix.arch }}.tar.gz" -C "$dir" haluz haluz-setup
+          cd staged
+          for f in *; do sha256sum "$f" > "$f.sha256"; done
+          ls -l
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-${{ matrix.arch }}
+          path: staged/
+          retention-days: 7
+
+  sign-macos:
+    needs: [bottle]
     runs-on: macos-15
     timeout-minutes: 20
     permissions:
-      contents: write
+      contents: read
       id-token: write
       attestations: write
     env:
-      GH_TOKEN: ${{ github.token }}
-      TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_INSTALL_FROM_API: "1"
     steps:
@@ -262,44 +288,56 @@ jobs:
             security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
           fi
 
-      - name: Upload bottle to release
-        run: gh release upload "$TAG" out/*.bottle*.tar.gz --repo "$GITHUB_REPOSITORY" --clobber
-
-      # TAP_TOKEN: fine-grained token with Contents read/write on PixCZ/homebrew-tap only.
-      - name: Push formula to the tap
+      # Single gzipped binary for the npx launcher, taken from the (signed) bottle.
+      - name: Stage release assets
         run: |
-          if [ -z "$TAP_TOKEN" ]; then
-            echo "::error::Secret TAP_TOKEN is missing; bottle was uploaded but the tap is unchanged."
-            exit 1
-          fi
+          ver=${TAG#v}
+          mkdir -p release "$RUNNER_TEMP/launcher"
+          cp out/*.bottle*.tar.gz release/
+          tar -xzf out/*.bottle*.tar.gz -C "$RUNNER_TEMP/launcher"
+          gzip -9 -c "$RUNNER_TEMP"/launcher/haluz/*/bin/haluz > "release/haluz-$ver-darwin-arm64.gz"
+          cd release
+          shasum -a 256 "haluz-$ver-darwin-arm64.gz" > "haluz-$ver-darwin-arm64.gz.sha256"
+          ls -l
+
+      - name: Merge bottle into the formula
+        run: |
           brew tap PixCZ/tap
           if brew help trust >/dev/null 2>&1; then brew trust pixcz/tap; fi
           tap="$(brew --repository PixCZ/tap)"
           cp out/haluz.rb "$tap/Formula/haluz.rb"
           brew bottle --merge --write --no-commit out/*.bottle.json
-          cd "$tap"
-          git add Formula/haluz.rb
-          git diff --cached --stat
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -m "haluz ${TAG#v} (bottle)"
-          git push "https://x-access-token:${TAP_TOKEN}@github.com/PixCZ/homebrew-tap.git" HEAD:main
+          mkdir -p formula
+          cp "$tap/Formula/haluz.rb" formula/haluz.rb
+          grep -A3 '^  bottle do' formula/haluz.rb
 
-      - name: Build provenance (bottle)
+      - name: Build provenance (macOS)
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: out/*.bottle*.tar.gz
+          subject-path: |
+            release/*.bottle*.tar.gz
+            release/haluz-*-darwin-arm64.gz
 
-  publish-windows:
-    needs: [release, windows]
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-macos
+          path: release/
+          retention-days: 7
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: formula
+          path: formula/
+          retention-days: 7
+
+  sign-windows:
+    needs: [windows]
     runs-on: windows-latest
     timeout-minutes: 20
     permissions:
-      contents: write
+      contents: read
       id-token: write
       attestations: write
-    env:
-      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -341,19 +379,178 @@ jobs:
         shell: pwsh
         run: |
           $ver = $env:TAG.TrimStart('v')
-          New-Item -ItemType Directory -Force out | Out-Null
-          Compress-Archive -Path staged/haluz.exe, staged/haluz-setup.exe -DestinationPath "out/haluz-$ver-x64.zip" -Force
+          New-Item -ItemType Directory -Force release | Out-Null
+          Compress-Archive -Path staged/haluz.exe, staged/haluz-setup.exe -DestinationPath "release/haluz-$ver-x64.zip" -Force
 
-      - name: Upload zip to release
-        shell: pwsh
+      # Single gzipped binary for the npx launcher, from the (signed) staged exe.
+      - name: Stage launcher asset
+        shell: bash
         run: |
-          $ver = $env:TAG.TrimStart('v')
-          gh release upload $env:TAG "out/haluz-$ver-x64.zip" --repo $env:GITHUB_REPOSITORY --clobber
+          ver=${TAG#v}
+          gzip -9 -c staged/haluz.exe > "release/haluz-$ver-win32-x64.gz"
+          cd release
+          sha256sum "haluz-$ver-win32-x64.gz" > "haluz-$ver-win32-x64.gz.sha256"
+          ls -l
 
       - name: Build provenance (Windows)
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
-            out/*.zip
+            release/*.zip
+            release/*.gz
             staged/haluz.exe
             staged/haluz-setup.exe
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-windows
+          path: release/
+          retention-days: 7
+
+  publish:
+    needs: [sbom, linux, sign-macos, sign-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: linux-*
+          merge-multiple: true
+          path: dist
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sbom
+          path: dist
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: formula
+          path: formula
+
+      - name: Build provenance (Linux, SBOM)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/haluz-*-linux-*.gz
+            dist/*.sbom.json
+
+      # `gh release create` uploads every asset to a draft and only then publishes it.
+      - name: Publish release with all assets
+        id: release
+        run: |
+          ls -l dist
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG exists; keeping its notes and replacing assets."
+            gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+            # An interrupted earlier run can leave a draft, whose assets are not public.
+            gh release edit "$TAG" --draft=false --repo "$GITHUB_REPOSITORY"
+            exit 0
+          fi
+          notes="packaging/release-notes/$TAG.md"
+          if [ -f "$notes" ]; then
+            { cat "$notes"; echo; } > notes.md
+          else
+            : > notes.md
+          fi
+          cat >> notes.md <<EOF
+          ## Install
+
+          ### Any platform via npx (installs and updates itself)
+
+          Needs Node.js 18+ and git. Add to your MCP client config:
+
+          \`\`\`json
+          "haluz": { "command": "npx", "args": ["-y", "github:PixCZ/haluz#stable", "mcp"] }
+          \`\`\`
+
+          ### macOS (Homebrew)
+
+          \`\`\`sh
+          brew tap PixCZ/tap
+          brew trust --formula pixcz/tap/haluz
+          brew install PixCZ/tap/haluz
+          haluz-setup setup
+          \`\`\`
+
+          Upgrade with \`brew upgrade haluz\`.
+
+          ### Windows (Portable ZIP)
+
+          Download \`haluz-${TAG#v}-x64.zip\` from the assets below, extract it anywhere, and double-click \`haluz-setup.exe\` (copies \`haluz.exe\` to \`%USERPROFILE%\\.local\\bin\` and registers it in detected AI clients).
+
+          ### Linux (static binaries)
+
+          Download \`haluz-${TAG#v}-linux-x64.tar.gz\` or \`haluz-${TAG#v}-linux-arm64.tar.gz\` from the assets below, extract it, and run \`./haluz-setup install\`.
+          EOF
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "haluz $TAG" --notes-file notes.md --generate-notes
+
+      # TAP_TOKEN: fine-grained token with Contents read/write on PixCZ/homebrew-tap only.
+      - name: Push formula to the tap
+        run: |
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::error::Secret TAP_TOKEN is missing; the release is out but the tap is unchanged."
+            exit 1
+          fi
+          git clone --depth 1 "https://x-access-token:${TAP_TOKEN}@github.com/PixCZ/homebrew-tap.git" tap
+          cp formula/haluz.rb tap/Formula/haluz.rb
+          cd tap
+          git add Formula/haluz.rb
+          if git diff --cached --quiet; then
+            echo "Formula unchanged."
+            exit 0
+          fi
+          git diff --cached --stat
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "haluz ${TAG#v} (bottle)"
+          git push origin HEAD:main
+
+      # npx users follow the `stable` tag, so it moves only after every asset is online.
+      # GITHUB_TOKEN may be refused moving a ref across commits that change .github/workflows
+      # (no `workflows` permission); then set STABLE_TOKEN: fine-grained token with Contents and
+      # Workflows read/write on PixCZ/haluz only.
+      - name: Point the stable tag at this release
+        # Independent of the tap push above: npx users only need the release assets.
+        if: ${{ !cancelled() && steps.release.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ secrets.STABLE_TOKEN || github.token }}
+        run: |
+          newest=$(git ls-remote --tags --refs "https://github.com/${GITHUB_REPOSITORY}.git" 'v*' |
+            sed 's|.*refs/tags/||' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+          if [ "$newest" != "$TAG" ]; then
+            echo "$TAG is not the newest final tag ($newest); leaving stable unchanged."
+            exit 0
+          fi
+          sha=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${TAG}" --jq .sha)
+          refs="repos/${GITHUB_REPOSITORY}/git/refs"
+          if ! gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/stable" >/dev/null 2>&1; then
+            gh api -X POST "$refs" -f ref=refs/tags/stable -f sha="$sha" >/dev/null
+          elif ! gh api -X PATCH "$refs/tags/stable" -f sha="$sha" -F force=true >/dev/null; then
+            echo "::warning::Moving stable was refused; recreating it."
+            gh api -X DELETE "$refs/tags/stable"
+            gh api -X POST "$refs" -f ref=refs/tags/stable -f sha="$sha" >/dev/null || {
+              echo "::error::Could not recreate stable; add the STABLE_TOKEN secret and re-run publish."
+              exit 1
+            }
+          fi
+          echo "stable -> $TAG ($sha)"

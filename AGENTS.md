@@ -18,7 +18,8 @@ Core invariants:
   builds an ephemeral `QuerySession` and drops it on completion.
 - **Zero network/telemetry**: zero network or async-runtime crates in `Cargo.lock`.
   `src/sandbox.rs` is the sole place referencing `std::net` (strictly for `run_sandbox_self_check`
-  probing that the kernel denies sockets).
+  probing that the kernel denies sockets). The distribution-only npx launcher (`npx/haluz.js`) is
+  not part of the crate; it downloads release binaries and must stay the only networked piece.
 - **Fail-closed OS kernel sandbox**:
   - `haluz`: strictly read-only, no-network, no-exec (`sandbox_init` / Seatbelt on macOS,
     `prctl` + Landlock on Linux) with zero file-writing or installer code compiled in. Windows
@@ -45,6 +46,7 @@ Core invariants:
 | `src/bin/haluz-setup/`           | Separate `haluz-setup` installer (`install`, `setup`, `uninstall`)           |
 | `tests/integration.rs`           | End-to-end language, MCP stdio, sandbox, and installer integration tests     |
 | `scripts/check.sh`               | Verification gate (`cargo fmt --check`, `clippy -D warnings`, `cargo test`)  |
+| `package.json`, `npx/haluz.js`   | Distribution-only npx launcher from GitHub (never published to npm)          |
 | `scripts/create-dev-cert.sh`     | One-time self-signed `"haluz Dev"` `.p12` generator for release signing      |
 | `packaging/homebrew/haluz.rb`    | Source-build Homebrew formula (`PixCZ/homebrew-tap`)                         |
 | `packaging/winget/PixCZ.Haluz/`  | Portable winget manifest drafts (`PixCZ.Haluz`)                              |
@@ -91,14 +93,16 @@ Follow Ponytail minimalism:
   config or keychain entries. Never embed email addresses in source, docs, or formulas.
 - **Release checklist**:
   1. Check crate updates (`cargo update --dry-run --verbose` and `cargo audit`), apply
-     compatible/supported updates, and bump `version` in `Cargo.toml`.
+     compatible/supported updates, and bump `version` in `Cargo.toml` and `package.json`.
   2. Verify with `./scripts/check.sh` and `cargo build --release --locked`.
   3. Write `packaging/release-notes/vX.Y.Z.md` (committed before tagging) with user-facing
      highlights.
   4. Commit on `main`, create annotated tag `vX.Y.Z`, and push `main` + `vX.Y.Z` to `PixCZ/haluz`.
-     The tag triggers `.github/workflows/release.yml`, which creates the GitHub Release, attaches
-     the CycloneDX SBOM `haluz-X.Y.Z.sbom.json`, builds & verifies the Apple Silicon Homebrew bottle,
-     builds & signs the Windows portable zip `haluz-X.Y.Z-x64.zip`, pushes the updated formula to
-     `PixCZ/homebrew-tap` (requires `TAP_TOKEN` secret), and attaches SLSA provenance attestations.
+     The tag triggers `.github/workflows/release.yml`: it builds the CycloneDX SBOM, the verified
+     Apple Silicon Homebrew bottle, the signed Windows portable zip `haluz-X.Y.Z-x64.zip`, static
+     (musl) Linux x64/arm64 tarballs, and the gzipped per-platform binaries the npx launcher
+     downloads, with SLSA provenance. A final `publish` job then creates the GitHub Release with all
+     assets at once, moves the `stable` tag (followed by `npx github:PixCZ/haluz#stable`), and pushes
+     the formula to `PixCZ/homebrew-tap` (requires `TAP_TOKEN` secret). Never move `stable` by hand.
      Code signing on macOS and Windows uses optional `SIGNING_CERT_P12` and
      `SIGNING_CERT_PASSWORD` secrets (created once via `scripts/create-dev-cert.sh`).

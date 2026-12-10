@@ -1,5 +1,6 @@
 # Verification gate (scripts/check.sh on Unix, fmt/clippy/test on Windows) plus the release build
-# across macOS, Linux, and Windows on every push and pull request. No secrets, read-only.
+# across macOS, Linux, and Windows on every push and pull request, and the static Linux (musl)
+# builds that release.yml publishes. No secrets, read-only.
 # Actions are pinned to commit SHAs.
 name: CI
 
@@ -72,3 +73,47 @@ jobs:
 
       - name: Release build
         run: cargo build --release --locked
+
+  # Same static musl build and smoke test as release.yml `linux`, so breakage shows up before a tag.
+  linux-static:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, target: x86_64-unknown-linux-musl }
+          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      CC_x86_64_unknown_linux_musl: musl-gcc
+      CC_aarch64_unknown_linux_musl: musl-gcc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-tools
+          rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+          rustup default stable
+          rustc --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build static binaries
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Smoke test binaries
+        run: |
+          dir=target/${{ matrix.target }}/release
+          for b in haluz haluz-setup; do
+            file "$dir/$b"
+            file "$dir/$b" | grep -Eq 'statically linked|static-pie linked' || { echo "::error::$b is not statically linked"; exit 1; }
+          done
+          "$dir/haluz" --version
+          "$dir/haluz-setup" --version
+          "$dir/haluz" sandbox-check
