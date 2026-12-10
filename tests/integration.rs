@@ -1161,6 +1161,19 @@ class App {
 }
 
 #[test]
+fn setup_without_args_and_terminal_prints_help() {
+    // The Windows double-click prompt must never trigger for scripts/CI (non-terminal stdin).
+    let out = Command::new(env!("CARGO_BIN_EXE_haluz-setup"))
+        .stdin(Stdio::null())
+        .output()
+        .expect("run haluz-setup");
+    assert!(out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Usage:"), "{stderr}");
+    assert!(!stderr.contains("[Y/n]"), "{stderr}");
+}
+
+#[test]
 fn install_setup_uninstall_in_isolated_home() {
     let fake_home = TempFixture::new("fake_home");
     let h = fake_home.path();

@@ -1,6 +1,7 @@
 mod install;
 
 use std::env;
+use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 use std::process;
 
@@ -8,6 +9,11 @@ use haluz::sandbox::{enter_installer_sandbox, enter_readonly_sandbox};
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
+    // Double-click from Explorer starts us with no args in a fresh console window that closes on exit.
+    if args.is_empty() && cfg!(windows) && io::stdin().is_terminal() {
+        interactive_install();
+        return;
+    }
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
         print_help();
         return;
@@ -116,6 +122,37 @@ fn main() {
             eprintln!("error: {e}");
             process::exit(1);
         }
+    }
+}
+
+/// Asks once, runs `install` with defaults, and keeps the window open so the result stays readable.
+fn interactive_install() {
+    eprint!(
+        "haluz-setup {} (run `haluz-setup --help` for all commands)\n\n\
+         Install haluz into ~/.local/bin and register it in detected AI clients? [Y/n] ",
+        env!("CARGO_PKG_VERSION")
+    );
+    let mut answer = String::new();
+    // EOF (Ctrl+Z) or a read error counts as "no".
+    let confirmed = matches!(io::stdin().read_line(&mut answer), Ok(n) if n > 0)
+        && !answer.trim().to_ascii_lowercase().starts_with('n');
+    if !confirmed {
+        return;
+    }
+    let res = install::parse_target_filter("auto").and_then(|filter| {
+        let home = install::home_dir()?;
+        enter_installer_sandbox(&home)?;
+        install::run_install(None, &filter, false)
+    });
+    let ok = res.is_ok();
+    match res {
+        Ok(out) => print!("{out}"),
+        Err(e) => eprintln!("error: {e}"),
+    }
+    eprint!("\nPress Enter to close...");
+    let _ = io::stdin().read_line(&mut answer);
+    if !ok {
+        process::exit(1);
     }
 }
 

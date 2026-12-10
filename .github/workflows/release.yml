@@ -88,7 +88,7 @@ jobs:
 
           ### Windows (Portable ZIP)
 
-          Download \`haluz-${TAG#v}-x64.zip\` from the assets below, extract \`haluz.exe\` and \`haluz-setup.exe\` to a folder on \`PATH\`, and run \`haluz-setup setup\`.
+          Download \`haluz-${TAG#v}-x64.zip\` from the assets below, extract it anywhere, and double-click \`haluz-setup.exe\` (copies \`haluz.exe\` to \`%USERPROFILE%\\.local\\bin\` and registers it in detected AI clients).
           EOF
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "haluz $TAG" --notes-file notes.md --generate-notes
