@@ -1,6 +1,6 @@
 [package]
 name = "haluz"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 description = "Stateless, sandboxed ripgrep + Tree-sitter type-aware MCP server"
 license = "GPL-3.0-or-later"
@@ -26,13 +26,16 @@ tree-sitter-php = "0.25"
 tree-sitter-kotlin-ng = "1.1"
 tree-sitter-scala = "0.26"
 tree-sitter-pascal = "0.10"
-tree-sitter-vb-dotnet = "0.1"
 tree-sitter-ruby = "0.23"
 tree-sitter-swift = "0.7"
 tree-sitter-dart = "0.3"
 tree-sitter-lua = "0.5"
 tree-sitter-elixir = "0.3"
 tree-sitter-zig = "1.1"
+tree-sitter-html = "0.23"
+tree-sitter-css = "0.25"
+cortexkit-tree-sitter-scss = "1.0"
+tree-sitter-sequel-tsql = "0.4"
 
 [profile.release]
 opt-level = 3

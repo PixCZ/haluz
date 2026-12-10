@@ -340,7 +340,7 @@ fn handle_request(id: Value, method: &str, params: Value, locked_root: Option<&P
                         "name": "haluz",
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": "haluz is a stateless, zero-index, type-aware code search tool (20 languages). Call `code_explore` before reading files or grepping to locate symbol definitions (with line-numbered source), verified call sites, callees, and type hierarchies in one round-trip. Keep grep for plain-text/string searches."
+                    "instructions": "haluz is a stateless, zero-index, type-aware code search tool (23 languages, including SQL/T-SQL, HTML/Angular/Vue/Svelte templates, and CSS/SCSS/Less). Call `code_explore` before reading files or grepping to locate symbol definitions (with line-numbered source), verified call sites, callees, type usages, and web selectors/hooks in one round-trip. Keep grep for plain-text/string searches."
                 }
             })
         }
@@ -352,13 +352,13 @@ fn handle_request(id: Value, method: &str, params: Value, locked_root: Option<&P
                 "tools": [
                     {
                         "name": "code_explore",
-                        "description": "Call FIRST to find where a symbol is defined and called without reading whole files. Zero-index (always live). Returns line-numbered definition source (treat shown lines as read), type/overload-filtered call sites with enclosing functions, and callees. Query with symbol names, not prose: `Symbol`, `Type.method`, `Type.method(ArgType)`.",
+                        "description": "Call FIRST to find where a symbol or web selector is defined and used without reading whole files. Zero-index (always live). Returns line-numbered definition source (treat shown lines as read), type/overload-filtered call sites and type usages with enclosing functions, callees, HTML/CSS selectors/custom elements/data-test hooks, or file outline when given a file path. Query with symbol names, selectors, or file path: `Symbol`, `Type.method`, `Type.method(ArgType)`, `.css-class`, `<gov-button>`, `path/to/file.ext`.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
                                 "query": {
                                     "type": "string",
-                                    "description": "Symbol name(s), not sentences: 'Symbol', 'Type.method', 'Type::method', 'Type.method(Arg1, Arg2)', or space-separated terms."
+                                    "description": "Symbol name(s), CSS/HTML selector, or relative file path, not sentences: 'Symbol', 'Type.method', 'Type::method', 'Type.method(Arg1, Arg2)', '.class', '<custom-tag>', 'data-test', 'src/foo.rs', or space-separated terms."
                                 },
                                 "path": {
                                     "type": "string",

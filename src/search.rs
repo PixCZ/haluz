@@ -1,3 +1,5 @@
+use std::fs::File;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -158,6 +160,7 @@ pub fn scan_owner_and_symbol(
             .binary_detection(BinaryDetection::quit(b'\x00'))
             .heap_limit(Some(MAX_FILE_BYTES as usize))
             .build();
+        let mut buf: Vec<u8> = Vec::new();
 
         Box::new(move |entry| {
             let Ok(entry) = entry else {
@@ -173,12 +176,23 @@ pub fn scan_owner_and_symbol(
                 return WalkState::Continue;
             }
 
+            // Read matched file once in memory for the owner/symbol split.
+            buf.clear();
+            let Ok(file) = File::open(path) else {
+                return WalkState::Continue;
+            };
+            if file.take(MAX_FILE_BYTES + 1).read_to_end(&mut buf).is_err()
+                || buf.len() as u64 > MAX_FILE_BYTES
+            {
+                return WalkState::Continue;
+            }
+
             let mut s_owner = FirstMatchSink { found: false };
             let has_owner =
-                searcher.search_path(&m_owner, path, &mut s_owner).is_ok() && s_owner.found;
+                searcher.search_slice(&m_owner, &buf, &mut s_owner).is_ok() && s_owner.found;
 
             let mut s_sym = FirstMatchSink { found: false };
-            let has_sym = searcher.search_path(&m_symbol, path, &mut s_sym).is_ok() && s_sym.found;
+            let has_sym = searcher.search_slice(&m_symbol, &buf, &mut s_sym).is_ok() && s_sym.found;
 
             match (has_owner, has_sym) {
                 (true, true) => {
@@ -287,12 +301,25 @@ fn is_supported_source_file(entry: &ignore::DirEntry, extensions: &[&str]) -> bo
     if !entry.file_type().is_some_and(|ft| ft.is_file()) {
         return false;
     }
+    if let Some(name) = entry.path().file_name().and_then(|n| n.to_str())
+        && (ends_with_ci(name, ".min.css")
+            || ends_with_ci(name, ".min.js")
+            || ends_with_ci(name, ".min.html"))
+    {
+        return false;
+    }
     let Some(ext) = entry.path().extension().and_then(|e| e.to_str()) else {
         return false;
     };
     extensions
         .iter()
         .any(|allowed| allowed.eq_ignore_ascii_case(ext))
+}
+
+fn ends_with_ci(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.get(s.len() - suffix.len()..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
 }
 
 fn sort_paths_prod_first(paths: &mut [PathBuf]) {
@@ -303,14 +330,29 @@ fn sort_paths_prod_first(paths: &mut [PathBuf]) {
     });
 }
 
-fn is_non_prod_path(path: &Path) -> bool {
+pub fn is_non_prod_path(path: &Path) -> bool {
     let s = path.to_string_lossy();
-    s.contains("/test")
+    s.starts_with("test/")
+        || s.starts_with("tests/")
+        || s.starts_with("Test/")
+        || s.starts_with("Tests/")
+        || s.starts_with("spec/")
+        || s.starts_with("examples/")
+        || s.starts_with("benchmarks/")
+        || s.starts_with("e2e/")
+        || s.starts_with("cypress/")
+        || s.starts_with("playwright/")
+        || s.contains("/test")
         || s.contains("/Test")
         || s.contains("_test.")
         || s.contains(".test.")
         || s.contains(".spec.")
+        || s.contains(".e2e.")
+        || s.contains(".cy.")
         || s.contains("/tests/")
+        || s.contains("/e2e/")
+        || s.contains("/cypress/")
+        || s.contains("/playwright/")
         || s.contains("/benchmarks/")
         || s.contains("/examples/")
 }

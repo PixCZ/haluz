@@ -1646,3 +1646,695 @@ class Caller {
     assert_eq!(responses[3]["total_calls"], 1);
     assert_eq!(responses[3]["calls"][0]["line"], 13);
 }
+
+#[test]
+fn type_usages_show_implementations_fields_params_locals_and_clean_source() {
+    let fx = TempFixture::new("type_usages");
+    fx.write(
+        "src/data/TaskRepository.kt",
+        r#"
+package data
+
+interface TaskRepository {
+    fun getTasks(): List<String>
+    fun createTask(title: String): String
+}
+"#,
+    );
+    fx.write(
+        "src/data/DefaultTaskRepository.kt",
+        r#"
+package data
+
+// TaskRepository comment that must not appear in usages
+class DefaultTaskRepository : TaskRepository {
+    override fun getTasks(): List<String> = emptyList()
+    override fun createTask(title: String): String = title
+}
+"#,
+    );
+    fx.write(
+        "src/ui/TasksViewModel.kt",
+        r#"
+package ui
+
+import data.TaskRepository as RepoAlias
+
+class TasksViewModel(private val repo: RepoAlias) {
+    fun load(extra: TaskRepository): RepoAlias {
+        val localRepo: TaskRepository = extra
+        return localRepo
+    }
+}
+"#,
+    );
+    fx.write(
+        "src/test/TasksViewModelTest.kt",
+        r#"
+package test
+
+import data.TaskRepository
+
+class FakeRepo : TaskRepository {
+    override fun getTasks(): List<String> = emptyList()
+    override fun createTask(title: String): String = title
+}
+"#,
+    );
+
+    let out = run_explore(fx.path(), "TaskRepository");
+    assert!(out.contains("## Usages"), "missing Usages section:\n{out}");
+    assert!(
+        out.contains("DefaultTaskRepository.kt:5"),
+        "implements missing:\n{out}"
+    );
+    assert!(
+        out.contains("[exact: implements]"),
+        "implements reason missing:\n{out}"
+    );
+    assert!(
+        out.contains("TasksViewModel.kt:6"),
+        "field injection missing:\n{out}"
+    );
+    assert!(
+        out.contains("[exact: field]"),
+        "field reason missing:\n{out}"
+    );
+    assert!(
+        out.contains("TasksViewModel.kt:7"),
+        "param/return missing:\n{out}"
+    );
+    assert!(
+        out.contains("TasksViewModel.kt:8"),
+        "local binding missing:\n{out}"
+    );
+    assert!(out.contains("## Tests"), "test section missing:\n{out}");
+    assert!(
+        out.contains("TasksViewModelTest.kt:6"),
+        "test impl missing:\n{out}"
+    );
+    assert!(
+        !out.contains("TaskRepository comment that must not appear"),
+        "comment noise leaked:\n{out}"
+    );
+    assert!(
+        !out.contains("import data.TaskRepository as RepoAlias"),
+        "import noise leaked:\n{out}"
+    );
+    assert!(
+        out.contains("interface TaskRepository {"),
+        "clean interface source missing:\n{out}"
+    );
+}
+
+#[test]
+fn rust_macro_calls_and_tests_section_split() {
+    let fx = TempFixture::new("rust_macros");
+    fx.write(
+        "crates/globset/src/lib.rs",
+        r#"
+pub struct GlobSet;
+
+impl GlobSet {
+    pub fn is_match(&self, path: &str) -> bool {
+        !path.is_empty()
+    }
+}
+
+pub fn check_prod(globs: &GlobSet, p: &str) -> bool {
+    globs.is_match(p)
+}
+"#,
+    );
+    fx.write(
+        "crates/globset/tests/serde_impl_test.rs",
+        r#"
+use globset::GlobSet;
+
+fn make_set() -> GlobSet {
+    GlobSet
+}
+
+#[test]
+fn glob_set_deserialize() {
+    let set: GlobSet = make_set();
+    assert!(set.is_match("src/lib.rs"));
+    assert!(!set.is_match("Cargo.lock"));
+}
+"#,
+    );
+
+    let out = run_explore(fx.path(), "GlobSet.is_match");
+    assert!(out.contains("## Calls"), "missing prod Calls:\n{out}");
+    assert!(out.contains("lib.rs:11"), "missing prod call:\n{out}");
+    assert!(out.contains("## Tests"), "missing Tests section:\n{out}");
+    assert!(
+        out.contains("serde_impl_test.rs:11"),
+        "missing first macro test call:\n{out}"
+    );
+    assert!(
+        out.contains("serde_impl_test.rs:12"),
+        "missing second macro test call:\n{out}"
+    );
+    assert!(
+        out.contains("[exact: GlobSet (local)]"),
+        "macro call receiver not resolved:\n{out}"
+    );
+}
+
+#[test]
+fn vb_dotnet_real_world_bom_region_implements_with_and_rem_safety() {
+    let fx = TempFixture::new("vb_real");
+    fx.write(
+        "UserDataBase.vb",
+        "\u{feff}' Header comment
+Imports System.Threading
+Imports UStates = App.UserMedia.States
+
+Namespace API.Base
+    Friend MustInherit Class UserDataBase : Implements IUserData, IThrower
+#Region \"Events\"
+        Private ReadOnly Responser As MyClient
+        Friend Sub RemoveHandlers()
+            RemoveHandler SomeObj.Changed, AddressOf OnChanged
+        End Sub
+#End Region
+        Protected Sub DownloadData()
+            DownloadContent(CancellationToken.None)
+        End Sub
+        Protected MustOverride Sub DownloadContent(ByVal Token As CancellationToken)
+        Protected Sub DownloadContentDefault(ByVal Token As CancellationToken)
+        End Sub
+    End Class
+
+    Friend Class TwitterUser : Inherits UserDataBase
+        Protected Overrides Sub DownloadContent(ByVal Token As CancellationToken)
+            With Responser : .Mode = 1 : .ResetStatus() : End With
+            DownloadContentDefault(Token)
+            DoBar()
+        End Sub
+        Private Sub DoBar()
+        End Sub
+    End Class
+End Namespace
+",
+    );
+
+    let udb = run_explore(fx.path(), "UserDataBase");
+    assert!(
+        udb.contains("type UserDataBase : IUserData, IThrower"),
+        "UserDataBase type or supertypes missing:\n{udb}"
+    );
+    assert!(
+        udb.contains("TwitterUser") && udb.contains("[exact: implements]"),
+        "TwitterUser inheritance missing:\n{udb}"
+    );
+    assert!(
+        udb.contains("RemoveHandlers"),
+        "RemoveHandlers truncated by REM rule:\n{udb}"
+    );
+
+    let dc = run_explore(fx.path(), "DownloadContent");
+    assert!(
+        dc.contains("UserDataBase.vb:16") && dc.contains("UserDataBase.vb:22"),
+        "DownloadContent defs missing:\n{dc}"
+    );
+    assert!(
+        dc.contains("UserDataBase.vb:14 in `UserDataBase.DownloadData`"),
+        "DownloadContent bare call missing:\n{dc}"
+    );
+    assert!(
+        dc.contains("UserDataBase.DownloadContentDefault()")
+            || dc.contains("TwitterUser.DownloadContentDefault()"),
+        "DownloadContentDefault mangled:\n{dc}"
+    );
+    assert!(
+        !dc.contains(".wnloadContent") && !dc.contains("- wnloadContent"),
+        "Do prefix stripped from DownloadContentDefault:\n{dc}"
+    );
+
+    let db = run_explore(fx.path(), "DoBar");
+    assert!(
+        db.contains("UserDataBase.vb:25 in `TwitterUser.DownloadContent`"),
+        "bare DoBar() call missing:\n{db}"
+    );
+
+    let db_ci = run_explore(fx.path(), "dobar");
+    assert!(
+        db_ci.contains("## Did you mean") && db_ci.contains("DoBar"),
+        "case-insensitive suggestion for DoBar missing:\n{db_ci}"
+    );
+}
+
+#[test]
+fn windows_1250_legacy_encoding_fallback() {
+    let fx = TempFixture::new("cp1250");
+    // Write raw Windows-1250 bytes: "' Příliš žluťoučký kůň\r\n" + VB class
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes.extend_from_slice(b"' P\xF8\xEDli\x9A \x9Elu\x9Dou\xE8k\xFD k\xF9\xF2\r\n");
+    bytes.extend_from_slice(
+        b"Public Class LegacyService\r\n    Public Sub Run()\r\n        Process()\r\n    End Sub\r\n    Public Sub Process()\r\n    End Sub\r\nEnd Class\r\n",
+    );
+    fs::write(fx.path().join("Legacy.vb"), bytes).expect("write cp1250 file");
+
+    let out = run_explore(fx.path(), "LegacyService.Process");
+    assert!(
+        out.contains("Legacy.vb:6-7 [LegacyService]"),
+        "CP1250 file def missing:\n{out}"
+    );
+    assert!(
+        out.contains("Legacy.vb:4 in `LegacyService.Run`"),
+        "CP1250 file call missing:\n{out}"
+    );
+}
+
+#[test]
+fn file_outline_did_you_mean_and_path_traversal_guard() {
+    let fx = TempFixture::new("outline_suggest");
+    let outside = TempFixture::new("outline_outside");
+    outside.write("Secret.java", "public class Secret { void leak() {} }\n");
+    fx.write(
+        "src/UserService.java",
+        r#"
+public class UserService {
+    public void saveUser(String name) {}
+    public String loadUser(int id) { return ""; }
+}
+"#,
+    );
+
+    // 1. File outline
+    let outline = run_explore(fx.path(), "src/UserService.java");
+    assert!(
+        outline.contains("type UserService")
+            && outline.contains("saveUser")
+            && outline.contains("loadUser"),
+        "outline missing members:\n{outline}"
+    );
+    assert!(
+        !outline.contains("## Source"),
+        "outline should stay compact without Source block:\n{outline}"
+    );
+
+    // 2. Similar-name suggestion on miss
+    let typo = run_explore(fx.path(), "saveUse");
+    assert!(
+        typo.contains("## Did you mean") && typo.contains("saveUser"),
+        "suggestions missing:\n{typo}"
+    );
+
+    // 3. Path traversal rejection
+    let err = explore(&ExploreRequest {
+        query: format!(
+            "../{}/Secret.java",
+            outside.path().file_name().unwrap().to_string_lossy()
+        ),
+        path: fx.path().to_path_buf(),
+        max_results: 20,
+        include_source: true,
+    });
+    assert!(err.is_err(), "traversal query should fail: {err:?}");
+}
+
+#[test]
+fn angular_html_css_and_e2e_navigation() {
+    let fx = TempFixture::new("angular_web");
+    fx.write(
+        "src/app/cit-header/cit-header.component.ts",
+        r#"
+export class CitHeaderComponent {
+    onToggleMenu(ev: unknown): void {}
+    removeGeneratedSubmenuAriaLabels(root: Element): void {
+        const items = root.querySelectorAll('.js-deferred-items-container > gov-button');
+        console.log(items);
+    }
+}
+"#,
+    );
+    fx.write(
+        "src/app/cit-header/cit-header.component.html",
+        r#"<nav class="gov-navigation">
+    <gov-button
+        data-test="more-btn"
+        aria-label="Další"
+        class="js-deferred-items-container"
+        (gov-click)="onToggleMenu($event)">
+        Další
+    </gov-button>
+</nav>
+"#,
+    );
+    fx.write(
+        "src/app/cit-header/cit-header.component.scss",
+        r#":root {
+    --gov-primary: #005;
+}
+.gov-navigation {
+    &__item {
+        color: var(--gov-primary);
+    }
+}
+.js-deferred-items-container {
+    display: flex;
+}
+gov-button {
+    cursor: pointer;
+}
+"#,
+    );
+    fx.write(
+        "e2e/header.spec.ts",
+        r#"
+test('more button works', async ({ page }) => {
+    await page.locator('[data-test="more-btn"]').click();
+    await page.locator('gov-button').first().waitFor();
+});
+"#,
+    );
+
+    // 1. Companion Angular TS + HTML binding
+    let toggle = run_explore(fx.path(), "CitHeaderComponent.onToggleMenu");
+    assert!(
+        toggle.contains("cit-header.component.ts:3-3"),
+        "TS method def missing:\n{toggle}"
+    );
+    assert!(
+        toggle.contains("cit-header.component.html:6"),
+        "HTML (gov-click) binding missing:\n{toggle}"
+    );
+
+    // 2. Custom element `<gov-button>` across CSS, HTML, TS selector, and E2E tests
+    for q in ["gov-button", "<gov-button>"] {
+        let out = run_explore(fx.path(), q);
+        assert!(
+            out.contains("cit-header.component.scss:12-14"),
+            "CSS rule missing for {q}:\n{out}"
+        );
+        assert!(
+            out.contains("cit-header.component.html:2"),
+            "HTML tag usage missing for {q}:\n{out}"
+        );
+        assert!(
+            out.contains("cit-header.component.ts:5") && out.contains("selector/string"),
+            "TS selector match missing for {q}:\n{out}"
+        );
+        assert!(
+            out.contains("## Tests") && out.contains("header.spec.ts:4"),
+            "E2E test locator missing for {q}:\n{out}"
+        );
+    }
+
+    // 3. CSS class `.gov-navigation`
+    let nav = run_explore(fx.path(), ".gov-navigation");
+    assert!(
+        nav.contains("cit-header.component.scss:4-8"),
+        "SCSS rule missing:\n{nav}"
+    );
+    assert!(
+        nav.contains("cit-header.component.html:1"),
+        "HTML class usage missing:\n{nav}"
+    );
+
+    // 4. CSS custom property `--gov-primary`
+    let var_out = run_explore(fx.path(), "--gov-primary");
+    assert!(
+        var_out.contains("cit-header.component.scss:2-2"),
+        "CSS custom prop def missing:\n{var_out}"
+    );
+    assert!(
+        var_out.contains("cit-header.component.scss:6"),
+        "var(--gov-primary) usage missing:\n{var_out}"
+    );
+
+    // 5. `data-test`, `more-btn`, and `aria-label`
+    let dt = run_explore(fx.path(), "data-test");
+    assert!(
+        dt.contains("cit-header.component.html:3") && dt.contains("header.spec.ts:3"),
+        "data-test matches missing:\n{dt}"
+    );
+
+    let more = run_explore(fx.path(), "more-btn");
+    assert!(
+        more.contains("cit-header.component.html:3-3") && more.contains("header.spec.ts:3"),
+        "more-btn def or E2E test missing:\n{more}"
+    );
+
+    let aria = run_explore(fx.path(), "aria-label");
+    assert!(
+        aria.contains("cit-header.component.html:4"),
+        "aria-label usage missing:\n{aria}"
+    );
+
+    // 6. HTML file outline
+    let outline = run_explore(fx.path(), "src/app/cit-header/cit-header.component.html");
+    assert!(
+        outline.contains("more-btn"),
+        "HTML outline missing data-test symbol:\n{outline}"
+    );
+}
+
+#[test]
+fn vue_sfc_script_template_and_style() {
+    let fx = TempFixture::new("vue_sfc");
+    fx.write(
+        "src/components/Counter.vue",
+        r#"<template>
+  <gov-button class="counter-btn" @click="increment">Count</gov-button>
+</template>
+
+<script setup lang="ts">
+function increment() {
+  console.log('inc');
+}
+</script>
+
+<style scoped>
+.counter-btn {
+  color: red;
+}
+</style>
+"#,
+    );
+
+    let inc = run_explore(fx.path(), "increment");
+    assert!(
+        inc.contains("Counter.vue:6-8") && inc.contains("Counter.vue:2"),
+        "Vue script def or template @click call missing:\n{inc}"
+    );
+
+    let btn = run_explore(fx.path(), ".counter-btn");
+    assert!(
+        btn.contains("Counter.vue:12-14") && btn.contains("Counter.vue:2"),
+        "Vue style rule or template class missing:\n{btn}"
+    );
+}
+
+#[test]
+fn sql_tsql_tables_views_procedures_and_exec_calls() {
+    let fx = TempFixture::new("sql_tsql");
+    fx.write(
+        "schema.sql",
+        r#"
+CREATE TABLE dbo.Users (
+    Id INT PRIMARY KEY,
+    Email NVARCHAR(255) NOT NULL
+);
+
+CREATE TABLE dbo.Orders (
+    Id INT PRIMARY KEY,
+    UserId INT REFERENCES dbo.Users(Id)
+);
+
+CREATE VIEW dbo.ActiveOrders AS
+SELECT o.Id, u.Email
+FROM dbo.Orders o
+JOIN dbo.Users u ON u.Id = o.UserId;
+"#,
+    );
+    fx.write(
+        "procs.sql",
+        r#"
+CREATE PROCEDURE dbo.GetUserOrders(@UserId INT)
+AS
+BEGIN
+    SELECT Id FROM dbo.Orders WHERE UserId = @UserId;
+    EXEC dbo.AuditLog @UserId;
+END
+GO
+
+CREATE PROCEDURE dbo.AuditLog(@UserId INT)
+AS
+BEGIN
+    INSERT INTO dbo.Users (Id, Email) VALUES (@UserId, 'a@b.cz');
+END
+GO
+
+CREATE FUNCTION dbo.CalcTotal(@Amount DECIMAL(10, 2))
+RETURNS DECIMAL(10, 2)
+AS
+BEGIN
+    RETURN @Amount;
+END
+GO
+
+EXEC dbo.GetUserOrders 42;
+"#,
+    );
+
+    // 1. Table usages (`Users`: CREATE TABLE + FK REFERENCES + VIEW JOIN + PROC INSERT)
+    let users = run_explore(fx.path(), "Users");
+    assert!(
+        users.contains("schema.sql:2-5 `type Users`"),
+        "Users table def missing:\n{users}"
+    );
+    assert!(
+        users.contains("schema.sql:9")
+            && users.contains("schema.sql:15")
+            && users.contains("procs.sql:13"),
+        "Users FK/JOIN/INSERT usages missing:\n{users}"
+    );
+    assert!(
+        users.contains("Id INT PRIMARY KEY"),
+        "Users DDL source missing:\n{users}"
+    );
+
+    // 2. Stored procedure definition + EXEC call + callees
+    let proc = run_explore(fx.path(), "GetUserOrders");
+    assert!(
+        proc.contains("procs.sql:2-7 [dbo]"),
+        "GetUserOrders def missing:\n{proc}"
+    );
+    assert!(
+        proc.contains("procs.sql:25") && proc.contains("EXEC dbo.GetUserOrders 42"),
+        "EXEC GetUserOrders call missing:\n{proc}"
+    );
+    assert!(
+        proc.contains("Orders()") && proc.contains("AuditLog()"),
+        "GetUserOrders callees missing:\n{proc}"
+    );
+
+    let proc_qual = run_explore(fx.path(), "dbo.GetUserOrders");
+    assert!(
+        proc_qual.contains("procs.sql:2-7 [dbo]") && proc_qual.contains("procs.sql:25"),
+        "schema-qualified dbo.GetUserOrders failed:\n{proc_qual}"
+    );
+
+    // 3. Function definition
+    let func = run_explore(fx.path(), "CalcTotal");
+    assert!(
+        func.contains("procs.sql:17-22 [dbo]"),
+        "CalcTotal function def missing:\n{func}"
+    );
+
+    // 4. SQL file outline
+    let outline = run_explore(fx.path(), "schema.sql");
+    assert!(
+        outline.contains("type Users")
+            && outline.contains("type Orders")
+            && outline.contains("type ActiveOrders"),
+        "SQL file outline missing objects:\n{outline}"
+    );
+}
+
+#[test]
+fn test_tsql_unparenthesized_and_create_or_alter() {
+    let fx = TempFixture::new("tsql_proc");
+    fx.write(
+        "blitz.sql",
+        r#"
+ALTER PROCEDURE [dbo].[sp_Blitz]
+    @Help TINYINT = 0,
+    @OutputType VARCHAR(20) = 'TABLE'
+AS
+BEGIN
+    SELECT 1;
+END
+GO
+
+CREATE OR ALTER PROCEDURE dbo.GetReport
+    @Top INT = 10
+AS
+BEGIN
+    SELECT * FROM dbo.Orders;
+END
+GO
+"#,
+    );
+
+    let blitz = run_explore(fx.path(), "sp_Blitz");
+    assert!(
+        blitz.contains("# sp_Blitz — 1 def(s)") && blitz.contains("blitz.sql:2-8 [dbo]"),
+        "sp_Blitz def missing:\n{blitz}"
+    );
+    assert!(
+        run_explore(fx.path(), "VARCHAR").contains("0 def(s)"),
+        "VARCHAR must not be indexed as procedure name"
+    );
+
+    let report = run_explore(fx.path(), "GetReport");
+    assert!(
+        report.contains("# GetReport — 1 def(s)")
+            && report.contains("blitz.sql:11-16 [dbo]")
+            && report.contains("Orders()"),
+        "CREATE OR ALTER GetReport failed:\n{report}"
+    );
+}
+
+#[test]
+fn test_scss_comments_and_outline_dedup() {
+    let fx = TempFixture::new("scss_cmt");
+    fx.write(
+        "nav.scss",
+        r#"
+.outer {
+  // Comment mentioning .fake-class and .other
+  .real-nav {
+    &.active { color: red; }
+  }
+}
+"#,
+    );
+
+    let fake = run_explore(fx.path(), ".fake-class");
+    assert!(
+        fake.contains("0 def(s)"),
+        "commented selector leaked into defs:\n{fake}"
+    );
+
+    let real_nav = run_explore(fx.path(), ".real-nav");
+    assert!(
+        real_nav.contains("# .real-nav — 2 def(s)")
+            && !real_nav.contains("fake-class")
+            && real_nav.contains(".outer .real-nav")
+            && real_nav.contains(".outer .real-nav.active"),
+        "clean nested SCSS selector failed:\n{real_nav}"
+    );
+
+    let outline = run_explore(fx.path(), "nav.scss");
+    assert_eq!(
+        outline.matches(".outer .real-nav.active").count(),
+        1,
+        "multi-class selector rule should appear once in outline:\n{outline}"
+    );
+}
+
+#[test]
+fn test_html_file_outline() {
+    let fx = TempFixture::new("html_out");
+    fx.write(
+        "template.html",
+        r#"
+<div class="wrapper">
+  <gov-button (govClick)="handleSave()" data-test="save-btn">Save</gov-button>
+</div>
+"#,
+    );
+
+    let outline = run_explore(fx.path(), "template.html");
+    assert!(
+        outline.contains("template.html:3")
+            && outline.contains("<gov-button")
+            && outline.contains("handleSave"),
+        "HTML file outline missing components/bindings:\n{outline}"
+    );
+}

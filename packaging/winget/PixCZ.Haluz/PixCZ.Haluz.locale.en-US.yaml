@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
 PackageIdentifier: PixCZ.Haluz
-PackageVersion: 0.1.1
+PackageVersion: 0.2.0
 PackageLocale: en-US
 Publisher: Jiri Nemec
 PublisherUrl: https://github.com/PixCZ
@@ -14,7 +14,7 @@ Copyright: Copyright (c) 2026 Jiri Nemec
 ShortDescription: Stateless, sandboxed ripgrep + Tree-sitter type-aware MCP server.
 Description: |-
   haluz is a stateless, zero-dependency, CodeGraph-style Model Context Protocol (MCP) server
-  powered internally by ripgrep and Tree-sitter ASTs across 20 programming languages.
+  powered internally by ripgrep and Tree-sitter ASTs across 23 programming languages.
   - Resolves receiver types, local type inference, return types across files, import aliases,
     interfaces/traits/inheritance, and method overloads with no index or background daemon.
   - Exposes one compact MCP tool (code_explore) to keep subagent token usage minimal.
@@ -27,6 +27,6 @@ Tags:
   - code-search
   - developer-tools
   - cli
-ReleaseNotesUrl: https://github.com/PixCZ/haluz/releases/tag/v0.1.1
+ReleaseNotesUrl: https://github.com/PixCZ/haluz/releases/tag/v0.2.0
 ManifestType: defaultLocale
 ManifestVersion: 1.6.0

@@ -7,8 +7,8 @@ use crate::ir::{
     SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, normalize_type_name,
 };
 use crate::lang::{
-    LanguageLayer, compact_signature, find_enclosing_scope, line_snippet, named_child_count,
-    node_span, node_text, unwrap_parens,
+    LanguageLayer, compact_signature, find_enclosing_scope, named_child_count, node_span,
+    node_text, unwrap_parens,
 };
 
 pub struct RubyLayer;
@@ -25,8 +25,8 @@ impl LanguageLayer for RubyLayer {
     fn extensions(&self) -> &'static [&'static str] {
         &["rb"]
     }
-    fn ts_language(&self, _ext: &str) -> Language {
-        tree_sitter_ruby::LANGUAGE.into()
+    fn ts_language(&self, _ext: &str) -> Option<Language> {
+        Some(tree_sitter_ruby::LANGUAGE.into())
     }
     fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
         let mut facts = empty_facts(path, LangId::Ruby);
@@ -42,8 +42,8 @@ impl LanguageLayer for SwiftLayer {
     fn extensions(&self) -> &'static [&'static str] {
         &["swift"]
     }
-    fn ts_language(&self, _ext: &str) -> Language {
-        tree_sitter_swift::LANGUAGE.into()
+    fn ts_language(&self, _ext: &str) -> Option<Language> {
+        Some(tree_sitter_swift::LANGUAGE.into())
     }
     fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
         let mut facts = empty_facts(path, LangId::Swift);
@@ -59,8 +59,8 @@ impl LanguageLayer for DartLayer {
     fn extensions(&self) -> &'static [&'static str] {
         &["dart"]
     }
-    fn ts_language(&self, _ext: &str) -> Language {
-        tree_sitter_dart::LANGUAGE.into()
+    fn ts_language(&self, _ext: &str) -> Option<Language> {
+        Some(tree_sitter_dart::LANGUAGE.into())
     }
     fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
         let mut facts = empty_facts(path, LangId::Dart);
@@ -76,8 +76,8 @@ impl LanguageLayer for LuaLayer {
     fn extensions(&self) -> &'static [&'static str] {
         &["lua"]
     }
-    fn ts_language(&self, _ext: &str) -> Language {
-        tree_sitter_lua::LANGUAGE.into()
+    fn ts_language(&self, _ext: &str) -> Option<Language> {
+        Some(tree_sitter_lua::LANGUAGE.into())
     }
     fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
         let mut facts = empty_facts(path, LangId::Lua);
@@ -93,8 +93,8 @@ impl LanguageLayer for ElixirLayer {
     fn extensions(&self) -> &'static [&'static str] {
         &["ex", "exs"]
     }
-    fn ts_language(&self, _ext: &str) -> Language {
-        tree_sitter_elixir::LANGUAGE.into()
+    fn ts_language(&self, _ext: &str) -> Option<Language> {
+        Some(tree_sitter_elixir::LANGUAGE.into())
     }
     fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
         let mut facts = empty_facts(path, LangId::Elixir);
@@ -110,8 +110,8 @@ impl LanguageLayer for ZigLayer {
     fn extensions(&self) -> &'static [&'static str] {
         &["zig"]
     }
-    fn ts_language(&self, _ext: &str) -> Language {
-        tree_sitter_zig::LANGUAGE.into()
+    fn ts_language(&self, _ext: &str) -> Option<Language> {
+        Some(tree_sitter_zig::LANGUAGE.into())
     }
     fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
         let mut facts = empty_facts(path, LangId::Zig);
@@ -242,7 +242,6 @@ fn walk_ruby(
                     enclosing_type: cur_type.map(str::to_string),
                     line,
                     byte_offset: node.start_byte(),
-                    snippet: line_snippet(src, line),
                 });
             }
         }
@@ -420,7 +419,6 @@ fn walk_swift(
                     enclosing_type: cur_type.map(str::to_string),
                     line,
                     byte_offset: node.start_byte(),
-                    snippet: line_snippet(src, line),
                 });
             }
         }
@@ -611,7 +609,6 @@ fn walk_dart(
                         enclosing_type: cur_type.map(str::to_string),
                         line,
                         byte_offset: node.start_byte(),
-                        snippet: line_snippet(src, line),
                     });
                 }
             }
@@ -767,7 +764,6 @@ fn walk_lua(
                     enclosing_type: cur_type.map(str::to_string),
                     line,
                     byte_offset: node.start_byte(),
-                    snippet: line_snippet(src, line),
                 });
             }
         }
@@ -884,7 +880,6 @@ fn walk_elixir(
                         enclosing_type: cur_type.map(str::to_string),
                         line,
                         byte_offset: node.start_byte(),
-                        snippet: line_snippet(src, line),
                     });
                 }
             }
@@ -1057,7 +1052,6 @@ fn walk_zig(
                     enclosing_type: cur_type.map(str::to_string),
                     line,
                     byte_offset: node.start_byte(),
-                    snippet: line_snippet(src, line),
                 });
             }
         }

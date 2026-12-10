@@ -8,8 +8,8 @@ use crate::ir::{
     normalize_type_name,
 };
 use crate::lang::{
-    LanguageLayer, compact_signature, find_enclosing_scope, line_snippet, named_child_count,
-    node_span, node_text, unwrap_parens,
+    LanguageLayer, compact_signature, find_enclosing_scope, named_child_count, node_span,
+    node_text, unwrap_parens,
 };
 
 pub struct RustLayer;
@@ -23,8 +23,8 @@ impl LanguageLayer for RustLayer {
         &["rs"]
     }
 
-    fn ts_language(&self, _ext: &str) -> Language {
-        tree_sitter_rust::LANGUAGE.into()
+    fn ts_language(&self, _ext: &str) -> Option<Language> {
+        Some(tree_sitter_rust::LANGUAGE.into())
     }
 
     fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
@@ -204,6 +204,15 @@ fn walk(
         "call_expression" => {
             extract_call(node, src, cur_type, cur_sym, facts);
         }
+        "macro_invocation" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                if child.kind() == "token_tree" {
+                    extract_macro_calls(child, src, cur_type, cur_sym, facts);
+                }
+            }
+            return;
+        }
         _ => {}
     }
 
@@ -378,8 +387,203 @@ fn extract_call(
         enclosing_type: cur_type.map(str::to_string),
         line,
         byte_offset: node.start_byte(),
-        snippet: line_snippet(src, line),
     });
+}
+
+fn extract_macro_calls(
+    tt: Node<'_>,
+    src: &[u8],
+    cur_type: Option<&str>,
+    cur_sym: Option<usize>,
+    facts: &mut FileFacts,
+) {
+    let mut cursor = tt.walk();
+    let children: Vec<Node<'_>> = tt.children(&mut cursor).collect();
+
+    for (j, child) in children.iter().enumerate() {
+        if child.kind() == "token_tree" {
+            extract_macro_calls(*child, src, cur_type, cur_sym, facts);
+            if j >= 1
+                && node_text(*child, src).starts_with('(')
+                && children[j - 1].kind() == "identifier"
+            {
+                let callee = node_text(children[j - 1], src);
+                if matches!(
+                    callee,
+                    "if" | "while"
+                        | "for"
+                        | "match"
+                        | "return"
+                        | "loop"
+                        | "unsafe"
+                        | "async"
+                        | "move"
+                        | "fn"
+                        | "let"
+                        | "mut"
+                        | "ref"
+                        | "pub"
+                        | "struct"
+                        | "enum"
+                        | "impl"
+                        | "trait"
+                        | "type"
+                        | "where"
+                        | "in"
+                        | "as"
+                ) {
+                    continue;
+                }
+                let k = j - 1;
+                let receiver = parse_macro_receiver(&children, k, src);
+                let args = parse_macro_args(*child, src);
+                facts.calls.push(CallSite {
+                    callee_name: callee.to_string(),
+                    receiver,
+                    args,
+                    enclosing_symbol: cur_sym,
+                    enclosing_type: cur_type.map(str::to_string),
+                    line: children[k].start_position().row + 1,
+                    byte_offset: children[k].start_byte(),
+                });
+            }
+        }
+    }
+}
+
+fn parse_macro_receiver(
+    children: &[Node<'_>],
+    callee_idx: usize,
+    src: &[u8],
+) -> Option<ReceiverExpr> {
+    if callee_idx < 2 {
+        return None;
+    }
+    let sep = node_text(children[callee_idx - 1], src);
+    if sep == "::" {
+        let prev = children[callee_idx - 2];
+        if prev.kind() == "identifier" {
+            return Some(ReceiverExpr::Ident(node_text(prev, src).to_string()));
+        }
+        return None;
+    }
+    if sep != "." {
+        return None;
+    }
+
+    // Check if the expression right before `.` is a method call `recv.foo().bar()`
+    let before_dot = callee_idx - 2;
+    if children[before_dot].kind() == "token_tree"
+        && node_text(children[before_dot], src).starts_with('(')
+        && before_dot >= 1
+        && children[before_dot - 1].kind() == "identifier"
+    {
+        let m_idx = before_dot - 1;
+        let method = node_text(children[m_idx], src).to_string();
+        let recv = parse_macro_receiver(children, m_idx, src).map(Box::new);
+        let arg_count = parse_macro_args(children[before_dot], src).len();
+        return Some(ReceiverExpr::CallChain {
+            receiver: recv,
+            method,
+            arg_count,
+        });
+    }
+
+    // Walk backwards collecting `self.a.b` or `ident`
+    let mut parts = Vec::new();
+    let mut idx = before_dot;
+    loop {
+        let n = children[idx];
+        if n.kind() != "identifier" && n.kind() != "self" {
+            break;
+        }
+        let txt = node_text(n, src);
+        parts.push(if txt == "self" {
+            "this".to_string()
+        } else {
+            txt.to_string()
+        });
+        if idx >= 2 && node_text(children[idx - 1], src) == "." {
+            idx -= 2;
+            continue;
+        }
+        break;
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    parts.reverse();
+    if parts.len() == 1 {
+        if parts[0] == "this" {
+            Some(ReceiverExpr::This)
+        } else {
+            Some(ReceiverExpr::Ident(parts.remove(0)))
+        }
+    } else {
+        Some(ReceiverExpr::FieldChain(parts))
+    }
+}
+
+fn parse_macro_args(paren_tt: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
+    let raw = node_text(paren_tt, src).trim();
+    let inner = raw
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or("")
+        .trim();
+    if inner.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut start = 0usize;
+    for (idx, ch) in inner.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = (depth - 1).max(0),
+            ',' if depth == 0 => {
+                out.push(classify_macro_arg(&inner[start..idx]));
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        out.push(classify_macro_arg(tail));
+    }
+    out
+}
+
+fn classify_macro_arg(raw: &str) -> ArgExpr {
+    let s = raw.trim();
+    if s.starts_with('"') && s.ends_with('"') {
+        ArgExpr::Literal(PrimitiveType::String)
+    } else if s == "true" || s == "false" {
+        ArgExpr::Literal(PrimitiveType::Bool)
+    } else if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || b == b'_') {
+        ArgExpr::Literal(PrimitiveType::Int)
+    } else if !s.is_empty()
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && s.as_bytes()[0].is_ascii_alphabetic()
+    {
+        ArgExpr::Ident(s.to_string())
+    } else {
+        ArgExpr::Unknown
+    }
 }
 
 fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {

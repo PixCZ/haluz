@@ -22,6 +22,9 @@ pub enum LangId {
     Lua,
     Elixir,
     Zig,
+    Html,
+    Css,
+    Sql,
 }
 
 impl LangId {
@@ -47,7 +50,14 @@ impl LangId {
             LangId::Lua => "lua",
             LangId::Elixir => "elixir",
             LangId::Zig => "zig",
+            LangId::Html => "html",
+            LangId::Css => "css",
+            LangId::Sql => "sql",
         }
+    }
+
+    pub fn is_case_insensitive(self) -> bool {
+        matches!(self, LangId::VisualBasic | LangId::Pascal | LangId::Sql)
     }
 }
 
@@ -425,7 +435,6 @@ pub struct CallSite {
     pub enclosing_type: Option<String>,
     pub line: usize,
     pub byte_offset: usize,
-    pub snippet: String,
 }
 
 #[derive(Debug, Clone)]
@@ -436,4 +445,17 @@ pub struct FileFacts {
     pub types: Vec<TypeDef>,
     pub symbols: Vec<SymbolDef>,
     pub calls: Vec<CallSite>,
+}
+
+impl FileFacts {
+    pub fn empty(path: &std::path::Path, lang: LangId) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            lang,
+            imports: Vec::new(),
+            types: Vec::new(),
+            symbols: Vec::new(),
+            calls: Vec::new(),
+        }
+    }
 }

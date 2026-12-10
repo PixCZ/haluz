@@ -5,22 +5,28 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::ir::{
-    ArgExpr, CallSite, FileFacts, LocalBinding, ReceiverExpr, SymbolDef, SymbolKind, TypeDef,
-    TypeKind, TypeSource, canonical_primitive_name, normalize_type_name,
+    ArgExpr, CallSite, FileFacts, LangId, LocalBinding, ReceiverExpr, SymbolDef, SymbolKind,
+    TypeDef, TypeKind, TypeRef, TypeSource, canonical_primitive_name, normalize_type_name,
 };
-use crate::lang::{all_extensions, parse_files_parallel};
+use crate::lang::{
+    all_extensions, for_path, line_from_byte, line_snippet_1based, line_snippet_at,
+    parse_files_parallel,
+};
+use crate::sandbox::validate_path_within_root;
 use crate::search::{
-    filter_paths_matching, find_candidate_files, regex_escape, scan_owner_and_symbol,
+    filter_paths_matching, find_candidate_files, is_non_prod_path, regex_escape,
+    scan_owner_and_symbol,
 };
 
 const MAX_OWNER_FILES: usize = 250;
-const MAX_OWNER_ONLY_PARSE: usize = 80;
+const MAX_OWNER_ONLY_PARSE: usize = 50;
+const MAX_OWNER_ONLY_TEST_PARSE: usize = 15;
 const MAX_SYMBOL_ONLY_FILES: usize = 600;
 const MAX_SCAN_FILES: usize = 250;
 const MAX_HELPER_FILES: usize = 40;
-const MAX_EXTRA_WALKS: usize = 3;
 const MAX_SOURCE_LINES_PER_DEF: usize = 80;
 const MAX_TOTAL_SOURCE_LINES: usize = 200;
+const MAX_TEST_RESULTS: usize = 8;
 
 const IGNORED_UNIVERSAL_TYPES: &[&str] = &[
     "Object",
@@ -122,11 +128,21 @@ pub struct ExploreResult {
     pub types: Vec<TypeResult>,
     pub defs: Vec<DefResult>,
     pub calls: Vec<CallResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub test_calls: Vec<CallResult>,
     pub callees: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggestions: Vec<String>,
     #[serde(skip)]
     max_results: usize,
     #[serde(skip)]
     include_source: bool,
+    #[serde(skip)]
+    is_type_query: bool,
+    #[serde(skip)]
+    total_prod_calls: usize,
+    #[serde(skip)]
+    total_test_calls: usize,
 }
 
 impl ExploreResult {
@@ -140,16 +156,17 @@ impl ExploreResult {
             );
             return out;
         }
+        let item_noun = if self.is_type_query { "usage" } else { "call" };
         if self.filtered_out > 0 {
             let _ = writeln!(
                 out,
-                "# {} — {} def(s), {} call(s) (filtered {} other '{}' call(s))",
+                "# {} — {} def(s), {} {item_noun}(s) (filtered {} other '{}' call(s))",
                 self.query, self.total_defs, self.total_calls, self.filtered_out, self.symbol
             );
         } else {
             let _ = writeln!(
                 out,
-                "# {} — {} def(s), {} call(s)",
+                "# {} — {} def(s), {} {item_noun}(s)",
                 self.query, self.total_defs, self.total_calls
             );
         }
@@ -183,7 +200,11 @@ impl ExploreResult {
         }
 
         if !self.calls.is_empty() {
-            out.push_str("\n## Calls\n");
+            if self.is_type_query {
+                out.push_str("\n## Usages\n");
+            } else {
+                out.push_str("\n## Calls\n");
+            }
             for c in &self.calls {
                 let _ = writeln!(
                     out,
@@ -191,12 +212,30 @@ impl ExploreResult {
                     c.path, c.line, c.enclosing, c.confidence, c.reason, c.snippet
                 );
             }
-            if self.total_calls > self.calls.len() {
+            if self.total_prod_calls > self.calls.len() {
                 let _ = writeln!(
                     out,
-                    "- ... ({} more calls truncated by max_results={})",
-                    self.total_calls - self.calls.len(),
+                    "- ... ({} more {item_noun}s truncated by max_results={})",
+                    self.total_prod_calls - self.calls.len(),
                     self.max_results
+                );
+            }
+        }
+
+        if !self.test_calls.is_empty() {
+            out.push_str("\n## Tests\n");
+            for c in &self.test_calls {
+                let _ = writeln!(
+                    out,
+                    "- {}:{} in `{}` [{}: {}]\n  {}",
+                    c.path, c.line, c.enclosing, c.confidence, c.reason, c.snippet
+                );
+            }
+            if self.total_test_calls > self.test_calls.len() {
+                let _ = writeln!(
+                    out,
+                    "- ... ({} more test {item_noun}s)",
+                    self.total_test_calls - self.test_calls.len()
                 );
             }
         }
@@ -207,12 +246,29 @@ impl ExploreResult {
             let _ = writeln!(out, "- {}", shown.join(", "));
         }
 
+        if !self.suggestions.is_empty() {
+            out.push_str("\n## Did you mean\n");
+            let _ = writeln!(out, "- {}", self.suggestions.join(", "));
+        }
+
         if self.include_source && (!self.defs.is_empty() || !self.types.is_empty()) {
             let has_any_src = self.defs.iter().any(|d| d.source.is_some())
                 || self.types.iter().any(|t| t.source.is_some());
             if has_any_src {
                 out.push_str("\n## Source\n");
                 let mut total_lines = 0usize;
+                for t in &self.types {
+                    let Some(src) = &t.source else { continue };
+                    let _ = writeln!(out, "### {}", t.path);
+                    for (offset, line_txt) in src.lines().enumerate() {
+                        let _ = writeln!(out, "{:>4}: {line_txt}", t.start_line + offset);
+                        total_lines += 1;
+                    }
+                    if total_lines >= MAX_TOTAL_SOURCE_LINES {
+                        out.push_str("... (source truncated)\n");
+                        return out;
+                    }
+                }
                 for d in &self.defs {
                     let Some(src) = &d.source else { continue };
                     let _ = writeln!(out, "### {}", d.path);
@@ -226,15 +282,6 @@ impl ExploreResult {
                     if total_lines >= MAX_TOTAL_SOURCE_LINES {
                         out.push_str("... (source truncated)\n");
                         break;
-                    }
-                }
-                if self.defs.is_empty() {
-                    for t in &self.types {
-                        let Some(src) = &t.source else { continue };
-                        let _ = writeln!(out, "### {}", t.path);
-                        for (offset, line_txt) in src.lines().enumerate() {
-                            let _ = writeln!(out, "{:>4}: {line_txt}", t.start_line + offset);
-                        }
                     }
                 }
             }
@@ -251,7 +298,10 @@ enum ParsedQuery {
         symbol: String,
         arg_types: Option<Vec<String>>,
     },
-    SingleIdent(String),
+    SingleIdent {
+        ident: String,
+        selector_hint: bool,
+    },
     Natural(Vec<String>),
 }
 
@@ -287,6 +337,7 @@ struct MatchedCall {
     confidence: Confidence,
     reason: String,
     snippet: String,
+    sort_rank: u8,
 }
 
 pub fn explore(req: &ExploreRequest) -> Result<String, String> {
@@ -299,6 +350,25 @@ pub fn explore_structured(req: &ExploreRequest) -> Result<ExploreResult, String>
     }
     if !req.path.exists() {
         return Err(format!("path does not exist: {}", req.path.display()));
+    }
+
+    let trimmed_q = req.query.trim();
+    if looks_like_file_path(trimmed_q) {
+        let q_path = Path::new(trimmed_q);
+        let candidate = if q_path.is_absolute() {
+            q_path.to_path_buf()
+        } else {
+            req.path.join(q_path)
+        };
+        if candidate.exists() {
+            let safe_path = validate_path_within_root(&candidate, &req.path)?;
+            if safe_path.is_file() && for_path(&safe_path).is_some() {
+                let mut session = QuerySession::new(req.path.clone());
+                return session.explore_file_outline(&req.query, &safe_path, req.max_results);
+            }
+        } else if trimmed_q.contains("..") {
+            return Err(format!("access denied or file not found: `{trimmed_q}`"));
+        }
     }
 
     let parsed = parse_query(&req.query);
@@ -314,12 +384,20 @@ pub fn explore_structured(req: &ExploreRequest) -> Result<ExploreResult, String>
             owner_type.as_deref(),
             &symbol,
             arg_types.as_deref(),
+            false,
             req.max_results,
             req.include_source,
         ),
-        ParsedQuery::SingleIdent(ident) => {
-            session.explore_single_ident(&req.query, &ident, req.max_results, req.include_source)
-        }
+        ParsedQuery::SingleIdent {
+            ident,
+            selector_hint,
+        } => session.explore_single_ident(
+            &req.query,
+            &ident,
+            selector_hint,
+            req.max_results,
+            req.include_source,
+        ),
         ParsedQuery::Natural(tokens) => {
             session.explore_natural(&req.query, &tokens, req.max_results, req.include_source)
         }
@@ -357,6 +435,26 @@ fn parse_query(raw: &str) -> ParsedQuery {
     }
 
     if !trimmed.contains(char::is_whitespace) {
+        // HTML tag query `<gov-button>` -> `gov-button`
+        if let Some(inner) = trimmed.strip_prefix('<').and_then(|s| s.strip_suffix('>'))
+            && (is_identifier(inner) || is_web_identifier(inner))
+        {
+            return ParsedQuery::SingleIdent {
+                ident: inner.to_string(),
+                selector_hint: true,
+            };
+        }
+        // CSS selector query `.gov-navigation` / `#main-nav`
+        if let Some(rest) = trimmed
+            .strip_prefix('.')
+            .or_else(|| trimmed.strip_prefix('#'))
+            && (is_identifier(rest) || is_web_identifier(rest))
+        {
+            return ParsedQuery::SingleIdent {
+                ident: rest.to_string(),
+                selector_hint: true,
+            };
+        }
         if let Some((owner, sym)) = split_qualified_name(trimmed) {
             return ParsedQuery::Qualified {
                 owner_type: Some(owner),
@@ -365,7 +463,16 @@ fn parse_query(raw: &str) -> ParsedQuery {
             };
         }
         if is_identifier(trimmed) {
-            return ParsedQuery::SingleIdent(trimmed.to_string());
+            return ParsedQuery::SingleIdent {
+                ident: trimmed.to_string(),
+                selector_hint: false,
+            };
+        }
+        if is_web_identifier(trimmed) {
+            return ParsedQuery::SingleIdent {
+                ident: trimmed.to_string(),
+                selector_hint: true,
+            };
         }
     }
 
@@ -387,7 +494,10 @@ fn parse_query(raw: &str) -> ParsedQuery {
                 arg_types: None,
             };
         }
-        return ParsedQuery::SingleIdent(tok.clone());
+        return ParsedQuery::SingleIdent {
+            ident: tok.clone(),
+            selector_hint: is_web_identifier(tok),
+        };
     }
     ParsedQuery::Natural(tokens)
 }
@@ -425,6 +535,14 @@ fn is_identifier(s: &str) -> bool {
         && s.chars()
             .next()
             .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+}
+
+fn is_web_identifier(s: &str) -> bool {
+    !s.is_empty()
+        && s.contains('-')
+        && s.chars().any(|c| c.is_ascii_alphabetic())
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '$'))
 }
 
 fn starts_uppercase(s: &str) -> bool {
@@ -498,7 +616,7 @@ fn extract_query_tokens(raw: &str) -> Vec<String> {
     ];
     let mut out = Vec::new();
     for raw_tok in
-        raw.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.' && c != ':')
+        raw.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | ':' | '-'))
     {
         let tok = raw_tok.trim_matches(|c: char| c == '.' || c == ':');
         if tok.len() < 2 {
@@ -535,7 +653,7 @@ impl QuerySession {
             ident_search_cache: HashMap::new(),
             return_type_cache: HashMap::new(),
             field_type_cache: HashMap::new(),
-            extra_walks_remaining: MAX_EXTRA_WALKS,
+            extra_walks_remaining: 0,
         }
     }
 
@@ -563,7 +681,7 @@ impl QuerySession {
             return Ok(res);
         }
         let exts = all_extensions();
-        let pat = format!(r"(?-u)\b{}\b", regex_escape(ident));
+        let pat = ident_boundary_pattern(ident);
         let found = find_candidate_files(&self.root, &pat, &exts, max_files)?;
         self.ident_search_cache
             .insert(ident.to_string(), (max_files, found.clone()));
@@ -576,24 +694,130 @@ impl QuerySession {
         max_files: usize,
     ) -> Result<Vec<PathBuf>, String> {
         let exts = all_extensions();
-        let alts: Vec<String> = idents.iter().map(|s| regex_escape(s)).collect();
-        let pat = format!(r"(?-u)\b({})\b", alts.join("|"));
+        let alts: Vec<String> = idents.iter().map(|s| ident_boundary_pattern(s)).collect();
+        let pat = alts.join("|");
         find_candidate_files(&self.root, &pat, &exts, max_files)
     }
 
     fn rel_path(&self, path: &Path) -> String {
-        path.strip_prefix(&self.root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .into_owned()
+        if let Ok(rel) = path.strip_prefix(&self.root) {
+            return rel.to_string_lossy().into_owned();
+        }
+        if let Ok(canon_root) = std::fs::canonicalize(&self.root)
+            && let Ok(rel) = path.strip_prefix(&canon_root)
+        {
+            return rel.to_string_lossy().into_owned();
+        }
+        path.to_string_lossy().into_owned()
     }
 
+    fn call_snippet(&self, path: &Path, byte_offset: usize, line: usize) -> String {
+        self.sources.get(path).map_or_else(String::new, |src| {
+            let s = line_snippet_at(src, byte_offset);
+            if s.is_empty() {
+                line_snippet_1based(src, line)
+            } else {
+                s
+            }
+        })
+    }
+
+    fn explore_file_outline(
+        &mut self,
+        raw_query: &str,
+        file_path: &Path,
+        max_results: usize,
+    ) -> Result<ExploreResult, String> {
+        let paths = vec![file_path.to_path_buf()];
+        self.load_files_parallel(&paths);
+        let Some(facts) = self.files.get(file_path) else {
+            return Err(format!("could not parse file `{}`", file_path.display()));
+        };
+        let type_defs: Vec<(PathBuf, TypeDef)> = facts
+            .types
+            .iter()
+            .cloned()
+            .map(|td| (file_path.to_path_buf(), td))
+            .collect();
+        let mut seen_defs: HashSet<(usize, usize, String)> = HashSet::new();
+        let defs: Vec<MatchedDef> = facts
+            .symbols
+            .iter()
+            .enumerate()
+            .filter(|(_, sym)| {
+                seen_defs.insert((
+                    sym.span.start_line,
+                    sym.span.end_line,
+                    sym.signature.clone(),
+                ))
+            })
+            .map(|(idx, sym)| MatchedDef {
+                path: file_path.to_path_buf(),
+                sym_idx: idx,
+                def: sym.clone(),
+            })
+            .collect();
+
+        let mut outline_calls: Vec<MatchedCall> = Vec::new();
+        if facts.lang == LangId::Html {
+            let src_bytes = self.sources.get(file_path).map(String::as_bytes);
+            let mut seen_calls: HashSet<(usize, String)> = HashSet::new();
+            for c in &facts.calls {
+                let is_custom_tag =
+                    src_bytes.and_then(|b| b.get(c.byte_offset.saturating_sub(1))) == Some(&b'<');
+                let is_test_hook = c.callee_name.starts_with("data-test")
+                    || c.callee_name.starts_with("data-cy")
+                    || c.callee_name.starts_with("data-qa");
+                if (c.receiver.is_some() || is_custom_tag || is_test_hook)
+                    && seen_calls.insert((c.line, c.callee_name.clone()))
+                {
+                    let reason = if is_custom_tag {
+                        "component"
+                    } else if is_test_hook {
+                        "test hook"
+                    } else {
+                        "template binding"
+                    };
+                    outline_calls.push(MatchedCall {
+                        path: file_path.to_path_buf(),
+                        line: c.line,
+                        enclosing: c
+                            .enclosing_type
+                            .clone()
+                            .unwrap_or_else(|| "<top-level>".to_string()),
+                        confidence: Confidence::Exact,
+                        reason: reason.to_string(),
+                        snippet: self.call_snippet(file_path, c.byte_offset, c.line),
+                        sort_rank: 0,
+                    });
+                }
+            }
+        }
+
+        let label = self.rel_path(file_path);
+        Ok(self.build_result(
+            raw_query,
+            &label,
+            &defs,
+            &type_defs,
+            &outline_calls,
+            0,
+            &[],
+            &[],
+            max_results,
+            false,
+            false,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn explore_symbol(
         &mut self,
         raw_query: &str,
         owner_type: Option<&str>,
         symbol: &str,
         arg_types: Option<&[String]>,
+        selector_hint: bool,
         max_results: usize,
         include_source: bool,
     ) -> Result<ExploreResult, String> {
@@ -618,8 +842,19 @@ impl QuerySession {
             )?;
 
             let mut owner_parse_list = scan.owner_and_symbol.clone();
-            for p in scan.owner_only.iter().take(MAX_OWNER_ONLY_PARSE) {
-                owner_parse_list.push(p.clone());
+            let prod_owner_only: Vec<&PathBuf> = scan
+                .owner_only
+                .iter()
+                .filter(|p| !is_non_prod_path(Path::new(&self.rel_path(p))))
+                .collect();
+            if !prod_owner_only.is_empty() {
+                for p in prod_owner_only.into_iter().take(MAX_OWNER_ONLY_PARSE) {
+                    owner_parse_list.push(p.clone());
+                }
+            } else {
+                for p in scan.owner_only.iter().take(MAX_OWNER_ONLY_TEST_PARSE) {
+                    owner_parse_list.push(p.clone());
+                }
             }
             self.load_files_parallel(&owner_parse_list);
 
@@ -637,10 +872,32 @@ impl QuerySession {
                     symbol_candidates.extend(phase2);
                 }
             }
+            // Link companion Angular `.html` templates matching loaded `.ts` component files.
+            if !scan.symbol_only.is_empty() {
+                let sym_only_set: HashSet<&PathBuf> = scan.symbol_only.iter().collect();
+                let mut companion_htmls: Vec<PathBuf> = Vec::new();
+                for p in &owner_parse_list {
+                    if p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("ts"))
+                    {
+                        let html_p = p.with_extension("html");
+                        if sym_only_set.contains(&html_p) && !companion_htmls.contains(&html_p) {
+                            companion_htmls.push(html_p);
+                        }
+                    }
+                }
+                if !companion_htmls.is_empty() {
+                    self.load_files_parallel(&companion_htmls);
+                    symbol_candidates.extend(companion_htmls);
+                }
+            }
             symbol_candidates.sort();
             symbol_candidates.dedup();
             (symbol_candidates, exact, hierarchy)
         } else {
+            // Only allow 1 helper lookup when overload argument types need resolving.
+            self.extra_walks_remaining = usize::from(arg_types.is_some());
             let candidates = self.search_ident(symbol, MAX_SCAN_FILES)?;
             self.load_files_parallel(&candidates);
             (candidates, HashSet::new(), HashSet::new())
@@ -651,16 +908,20 @@ impl QuerySession {
             let Some(facts) = self.files.get(path) else {
                 continue;
             };
+            let ci = facts.lang.is_case_insensitive();
             for (idx, sym) in facts.symbols.iter().enumerate() {
-                if sym.name != symbol {
+                if !eq_name(&sym.name, symbol, ci) {
                     continue;
                 }
                 if let Some(owner) = owner_type {
                     let sym_owner = sym.owner_type.as_deref().unwrap_or("");
-                    let matches_owner = sym_owner == owner
-                        || sym.trait_name.as_deref() == Some(owner)
-                        || exact_types.contains(sym_owner)
-                        || hierarchy_types.contains(sym_owner);
+                    let matches_owner = eq_name(sym_owner, owner, ci)
+                        || sym
+                            .trait_name
+                            .as_deref()
+                            .is_some_and(|t| eq_name(t, owner, ci))
+                        || set_contains(&exact_types, sym_owner, ci)
+                        || set_contains(&hierarchy_types, sym_owner, ci);
                     if !matches_owner {
                         continue;
                     }
@@ -678,20 +939,25 @@ impl QuerySession {
             }
         }
 
-        // If `UserService.UserService(...)` wasn't matched as owner+method, also allow constructors
-        // where `owner_type == symbol` already works above, or `Type.new`.
         let mut calls: Vec<MatchedCall> = Vec::new();
         let mut filtered_out = 0usize;
 
         for path in &candidates {
+            let has_match = self.files.get(path).is_some_and(|f| {
+                let ci = f.lang.is_case_insensitive();
+                f.calls.iter().any(|c| eq_name(&c.callee_name, symbol, ci))
+            });
+            if !has_match {
+                continue;
+            }
             let Some(facts) = self.files.get(path).cloned() else {
                 continue;
             };
+            let ci = facts.lang.is_case_insensitive();
             for call in &facts.calls {
-                if call.callee_name != symbol {
+                if !eq_name(&call.callee_name, symbol, ci) {
                     continue;
                 }
-                // Check receiver / owner type match.
                 let mut confidence = Confidence::Exact;
 
                 let reason = if owner_type.is_some() {
@@ -706,9 +972,9 @@ impl QuerySession {
                         continue;
                     };
                     let resolved_base = normalize_type_name(&resolved_ty);
-                    if exact_types.contains(&resolved_base) {
+                    if set_contains(&exact_types, &resolved_base, ci) {
                         format!("{resolved_base} ({how})")
-                    } else if hierarchy_types.contains(&resolved_base) {
+                    } else if set_contains(&hierarchy_types, &resolved_base, ci) {
                         confidence = Confidence::Hierarchy;
                         format!("{resolved_base} via hierarchy ({how})")
                     } else {
@@ -730,7 +996,6 @@ impl QuerySession {
                     }
                 };
 
-                // Check overload arg types if specified.
                 if let Some(expected_args) = arg_types {
                     let variadic = defs
                         .iter()
@@ -763,9 +1028,14 @@ impl QuerySession {
                     enclosing,
                     confidence,
                     reason,
-                    snippet: call.snippet.clone(),
+                    snippet: self.call_snippet(path, call.byte_offset, call.line),
+                    sort_rank: 0,
                 });
             }
+        }
+
+        if owner_type.is_none() && selector_hint {
+            self.collect_string_selector_matches(&candidates, symbol, &mut calls);
         }
 
         calls.sort_by(|a, b| {
@@ -776,6 +1046,11 @@ impl QuerySession {
         });
 
         let callees = self.collect_outgoing_callees(&defs);
+        let suggestions = if defs.is_empty() && calls.is_empty() && filtered_out == 0 {
+            self.suggest_similar_names(symbol)
+        } else {
+            Vec::new()
+        };
 
         Ok(self.build_result(
             raw_query,
@@ -785,8 +1060,10 @@ impl QuerySession {
             &calls,
             filtered_out,
             &callees,
+            &suggestions,
             max_results,
             include_source,
+            false,
         ))
     }
 
@@ -794,6 +1071,7 @@ impl QuerySession {
         &mut self,
         raw_query: &str,
         ident: &str,
+        selector_hint: bool,
         max_results: usize,
         include_source: bool,
     ) -> Result<ExploreResult, String> {
@@ -802,17 +1080,27 @@ impl QuerySession {
 
         let mut type_defs: Vec<(PathBuf, TypeDef)> = Vec::new();
         let mut sym_defs: Vec<MatchedDef> = Vec::new();
+        let mut ci_any = false;
         for path in &candidates {
             let Some(facts) = self.files.get(path) else {
                 continue;
             };
+            let ci = facts.lang.is_case_insensitive();
+            if ci {
+                ci_any = true;
+            }
             for td in &facts.types {
-                if td.name == ident {
+                if eq_name(&td.name, ident, ci) {
                     type_defs.push((path.clone(), td.clone()));
                 }
             }
             for (idx, sym) in facts.symbols.iter().enumerate() {
-                if sym.name == ident || sym.owner_type.as_deref() == Some(ident) {
+                if eq_name(&sym.name, ident, ci)
+                    || sym
+                        .owner_type
+                        .as_deref()
+                        .is_some_and(|o| eq_name(o, ident, ci))
+                {
                     sym_defs.push(MatchedDef {
                         path: path.clone(),
                         sym_idx: idx,
@@ -823,27 +1111,90 @@ impl QuerySession {
         }
 
         if !type_defs.is_empty()
-            && sym_defs
-                .iter()
-                .all(|d| d.def.owner_type.as_deref() == Some(ident))
+            && sym_defs.iter().all(|d| {
+                d.def
+                    .owner_type
+                    .as_deref()
+                    .is_some_and(|o| eq_name(o, ident, ci_any))
+            })
         {
-            // Type-centric query: return type def + methods + occurrences.
+            // Type-centric query: return type def + methods + semantic usages.
+            let usages = self.collect_type_usages(&candidates, ident);
             let callees = self.collect_outgoing_callees(&sym_defs);
             return Ok(self.build_result(
                 raw_query,
                 ident,
                 &sym_defs,
                 &type_defs,
-                &[],
+                &usages,
                 0,
                 &callees,
+                &[],
                 max_results,
                 include_source,
+                true,
             ));
         }
 
         // Otherwise run full symbol search (finds defs + calls).
-        self.explore_symbol(raw_query, None, ident, None, max_results, include_source)
+        self.explore_symbol(
+            raw_query,
+            None,
+            ident,
+            None,
+            selector_hint,
+            max_results,
+            include_source,
+        )
+    }
+
+    fn collect_string_selector_matches(
+        &self,
+        candidates: &[PathBuf],
+        selector: &str,
+        calls: &mut Vec<MatchedCall>,
+    ) {
+        let already: HashSet<(&PathBuf, usize)> = calls.iter().map(|c| (&c.path, c.line)).collect();
+        let mut additions: Vec<MatchedCall> = Vec::new();
+        for path in candidates {
+            let Some(facts) = self.files.get(path) else {
+                continue;
+            };
+            if !matches!(facts.lang, LangId::TypeScript | LangId::JavaScript) {
+                continue;
+            }
+            let Some(src) = self.sources.get(path) else {
+                continue;
+            };
+            for (idx, line_txt) in src.lines().enumerate() {
+                let line_num = idx + 1;
+                if already.contains(&(path, line_num)) {
+                    continue;
+                }
+                if line_contains_selector_in_string(line_txt, selector) {
+                    let enclosing = facts
+                        .symbols
+                        .iter()
+                        .filter(|s| s.span.start_line <= line_num && line_num <= s.span.end_line)
+                        .min_by_key(|s| s.span.end_line - s.span.start_line)
+                        .map(|s| match &s.owner_type {
+                            Some(o) => format!("{o}.{}", s.name),
+                            None => s.name.clone(),
+                        })
+                        .unwrap_or_else(|| "<top-level>".to_string());
+                    additions.push(MatchedCall {
+                        path: path.clone(),
+                        line: line_num,
+                        enclosing,
+                        confidence: Confidence::Probable,
+                        reason: "selector/string".to_string(),
+                        snippet: line_txt.trim().chars().take(160).collect(),
+                        sort_rank: 0,
+                    });
+                }
+            }
+        }
+        calls.extend(additions);
     }
 
     fn explore_natural(
@@ -862,8 +1213,10 @@ impl QuerySession {
                 &[],
                 0,
                 &[],
+                &[],
                 max_results,
                 include_source,
+                false,
             ));
         }
         let candidates = self.search_any_ident(tokens, MAX_SCAN_FILES)?;
@@ -929,11 +1282,21 @@ impl QuerySession {
         // Find calls among matched symbols / tokens.
         let mut calls: Vec<MatchedCall> = Vec::new();
         for path in &candidates {
+            let has_match = self.files.get(path).is_some_and(|f| {
+                let ci = f.lang.is_case_insensitive();
+                f.calls
+                    .iter()
+                    .any(|c| tokens.iter().any(|t| eq_name(&c.callee_name, t, ci)))
+            });
+            if !has_match {
+                continue;
+            }
             let Some(facts) = self.files.get(path).cloned() else {
                 continue;
             };
+            let ci = facts.lang.is_case_insensitive();
             for call in &facts.calls {
-                if !tokens.contains(&call.callee_name) {
+                if !tokens.iter().any(|t| eq_name(&call.callee_name, t, ci)) {
                     continue;
                 }
                 let enclosing = call
@@ -955,7 +1318,8 @@ impl QuerySession {
                     enclosing,
                     confidence: Confidence::Probable,
                     reason,
-                    snippet: call.snippet.clone(),
+                    snippet: self.call_snippet(path, call.byte_offset, call.line),
+                    sort_rank: 0,
                 });
             }
         }
@@ -969,8 +1333,10 @@ impl QuerySession {
             &calls,
             0,
             &callees,
+            &[],
             max_results,
             include_source,
+            false,
         ))
     }
 
@@ -1062,7 +1428,8 @@ impl QuerySession {
         if depth > 4 {
             return None;
         }
-        if name == "this" || name == "self" {
+        let ci = facts.lang.is_case_insensitive();
+        if name.eq_ignore_ascii_case("this") || name.eq_ignore_ascii_case("self") {
             return enclosing_type.map(|t| (t.to_string(), "this/self".to_string()));
         }
 
@@ -1070,7 +1437,7 @@ impl QuerySession {
             && let Some(sym) = facts.symbols.get(sym_idx)
         {
             // 1. Local bindings (prefer latest visible binding before `byte_offset`).
-            if let Some(binding) = find_visible_local(&sym.locals, name, byte_offset) {
+            if let Some(binding) = find_visible_local(&sym.locals, name, byte_offset, ci) {
                 return self.resolve_type_source(
                     file_path,
                     facts,
@@ -1084,7 +1451,7 @@ impl QuerySession {
 
             // 2. Method/function parameters.
             for param in &sym.params {
-                if param.name == name
+                if eq_name(&param.name, name, ci)
                     && let Some(tr) = &param.type_ref
                 {
                     let resolved = resolve_import_alias(facts, tr.effective_type());
@@ -1100,10 +1467,16 @@ impl QuerySession {
             return Some((field_ty, "field".to_string()));
         }
 
-        // 4. Static/associated call on a type name (`UserService.save()` or `US.save()`).
+        // 4. Static/associated call on a type name (`UserService.save()` or `US.save()`), or SQL schema (`dbo.Proc`).
         let unaliased = resolve_import_alias(facts, name);
-        if facts.types.iter().any(|t| t.name == unaliased)
-            || facts.imports.iter().any(|i| i.local_name == name)
+        if facts.lang == LangId::Sql {
+            return Some((unaliased, "schema".to_string()));
+        }
+        if facts.types.iter().any(|t| eq_name(&t.name, &unaliased, ci))
+            || facts
+                .imports
+                .iter()
+                .any(|i| eq_name(&i.local_name, name, ci))
             || starts_uppercase(&unaliased)
         {
             return Some((unaliased, "static".to_string()));
@@ -1161,7 +1534,6 @@ impl QuerySession {
                     enclosing_type: enclosing_type.map(str::to_string),
                     line: 0,
                     byte_offset,
-                    snippet: String::new(),
                 };
                 let (base_ty, _) =
                     self.resolve_receiver_type(file_path, facts, &dummy_call, receiver, depth + 1)?;
@@ -1206,7 +1578,6 @@ impl QuerySession {
                 enclosing_type: enclosing_type.map(str::to_string),
                 line: 0,
                 byte_offset,
-                snippet: String::new(),
             };
             self.resolve_receiver_type(file_path, facts, &dummy, recv, depth + 1)
                 .map(|(ty, _)| normalize_type_name(&ty))
@@ -1290,12 +1661,13 @@ impl QuerySession {
         // Search already-loaded files in memory first.
         let mut supertypes = Vec::new();
         for facts in self.files.values() {
+            let ci = facts.lang.is_case_insensitive();
             if let Some(found) = lookup_field_in_facts(facts, owner_type, field_name) {
                 self.field_type_cache.insert(cache_key, Some(found.clone()));
                 return Some(found);
             }
             for td in &facts.types {
-                if td.name == owner_type {
+                if eq_name(&td.name, owner_type, ci) {
                     for sup in &td.supertypes {
                         if !supertypes.contains(sup) {
                             supertypes.push(sup.clone());
@@ -1313,12 +1685,13 @@ impl QuerySession {
                     let Some(facts) = self.files.get(p) else {
                         continue;
                     };
+                    let ci = facts.lang.is_case_insensitive();
                     if let Some(found) = lookup_field_in_facts(facts, owner_type, field_name) {
                         self.field_type_cache.insert(cache_key, Some(found.clone()));
                         return Some(found);
                     }
                     for td in &facts.types {
-                        if td.name == owner_type {
+                        if eq_name(&td.name, owner_type, ci) {
                             for sup in &td.supertypes {
                                 if !supertypes.contains(sup) {
                                     supertypes.push(sup.clone());
@@ -1425,18 +1798,40 @@ impl QuerySession {
 
     fn collect_outgoing_callees(&mut self, defs: &[MatchedDef]) -> Vec<String> {
         let mut out = Vec::new();
+        if defs.is_empty() {
+            return out;
+        }
+        let saved_walks = self.extra_walks_remaining;
+        self.extra_walks_remaining = 0;
+
+        let mut by_path: HashMap<&PathBuf, Vec<usize>> = HashMap::new();
+        let mut ordered_paths: Vec<&PathBuf> = Vec::new();
         for d in defs {
-            let Some(facts) = self.files.get(&d.path).cloned() else {
+            let entry = by_path.entry(&d.path).or_insert_with(|| {
+                ordered_paths.push(&d.path);
+                Vec::new()
+            });
+            entry.push(d.sym_idx);
+        }
+
+        'outer: for path in ordered_paths {
+            let Some(facts) = self.files.get(path).cloned() else {
+                continue;
+            };
+            let Some(sym_indices) = by_path.get(path) else {
                 continue;
             };
             for call in &facts.calls {
-                if call.enclosing_symbol != Some(d.sym_idx) {
+                let Some(encl) = call.enclosing_symbol else {
+                    continue;
+                };
+                if !sym_indices.contains(&encl) {
                     continue;
                 }
                 let label = match &call.receiver {
                     Some(recv) => {
                         if let Some((ty, _)) =
-                            self.resolve_receiver_type(&d.path, &facts, call, recv, 0)
+                            self.resolve_receiver_type(path, &facts, call, recv, 0)
                         {
                             format!("{ty}.{}()", call.callee_name)
                         } else {
@@ -1447,10 +1842,287 @@ impl QuerySession {
                 };
                 if !out.contains(&label) {
                     out.push(label);
+                    if out.len() >= 20 {
+                        break 'outer;
+                    }
                 }
             }
         }
+
+        self.extra_walks_remaining = saved_walks;
         out
+    }
+
+    fn collect_type_usages(&self, candidates: &[PathBuf], ident: &str) -> Vec<MatchedCall> {
+        let mut usages: Vec<MatchedCall> = Vec::new();
+        let mut seen: HashSet<(PathBuf, usize)> = HashSet::new();
+
+        for path in candidates {
+            let Some(facts) = self.files.get(path) else {
+                continue;
+            };
+            let src = self.sources.get(path).map(String::as_str).unwrap_or("");
+            let ci = facts.lang.is_case_insensitive();
+
+            let mut local_names: Vec<&str> = vec![ident];
+            for imp in &facts.imports {
+                if eq_name(&imp.original_name, ident, ci)
+                    && !local_names.iter().any(|n| eq_name(n, &imp.local_name, ci))
+                {
+                    local_names.push(imp.local_name.as_str());
+                }
+            }
+
+            // 1. Supertypes (`implements` / `extends`)
+            for td in &facts.types {
+                if eq_name(&td.name, ident, ci) {
+                    continue;
+                }
+                if td
+                    .supertypes
+                    .iter()
+                    .any(|s| local_names.iter().any(|n| eq_name(s, n, ci)))
+                {
+                    let line = find_token_line_in_span(
+                        src,
+                        td.span.start_line,
+                        td.span.end_line.min(td.span.start_line + 8),
+                        &local_names,
+                        ci,
+                    )
+                    .unwrap_or(td.span.start_line);
+                    if seen.insert((path.clone(), line)) {
+                        usages.push(MatchedCall {
+                            path: path.clone(),
+                            line,
+                            enclosing: td.name.clone(),
+                            confidence: Confidence::Exact,
+                            reason: "implements".to_string(),
+                            snippet: line_snippet_1based(src, line),
+                            sort_rank: 0,
+                        });
+                    }
+                }
+
+                // 2. Fields / injected dependencies
+                for f in &td.fields {
+                    if let Some(tr) = &f.type_ref
+                        && type_ref_mentions(tr, &local_names, ci)
+                    {
+                        let line = find_token_line_in_span(
+                            src,
+                            f.span.start_line,
+                            f.span.end_line,
+                            &local_names,
+                            ci,
+                        )
+                        .unwrap_or(f.span.start_line);
+                        if seen.insert((path.clone(), line)) {
+                            usages.push(MatchedCall {
+                                path: path.clone(),
+                                line,
+                                enclosing: td.name.clone(),
+                                confidence: Confidence::Exact,
+                                reason: "field".to_string(),
+                                snippet: line_snippet_1based(src, line),
+                                sort_rank: 1,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // 3. Function/method parameters, return types, and local bindings
+            for sym in &facts.symbols {
+                let enclosing = match &sym.owner_type {
+                    Some(o) => format!("{o}.{}", sym.name),
+                    None => sym.name.clone(),
+                };
+                let is_own_method = sym
+                    .owner_type
+                    .as_deref()
+                    .is_some_and(|o| eq_name(o, ident, ci));
+
+                if !is_own_method {
+                    let in_params = sym.params.iter().any(|p| {
+                        p.type_ref
+                            .as_ref()
+                            .is_some_and(|tr| type_ref_mentions(tr, &local_names, ci))
+                    });
+                    let in_ret = sym
+                        .return_type
+                        .as_ref()
+                        .is_some_and(|tr| type_ref_mentions(tr, &local_names, ci));
+                    if let Some(reason) = match (in_params, in_ret) {
+                        (true, true) => Some("param, return"),
+                        (true, false) => Some("param"),
+                        (false, true) => Some("return"),
+                        (false, false) => None,
+                    } {
+                        let line = find_token_line_in_span(
+                            src,
+                            sym.span.start_line,
+                            sym.span.end_line.min(sym.span.start_line + 12),
+                            &local_names,
+                            ci,
+                        )
+                        .unwrap_or(sym.span.start_line);
+                        if seen.insert((path.clone(), line)) {
+                            usages.push(MatchedCall {
+                                path: path.clone(),
+                                line,
+                                enclosing: enclosing.clone(),
+                                confidence: Confidence::Exact,
+                                reason: reason.to_string(),
+                                snippet: line_snippet_1based(src, line),
+                                sort_rank: 2,
+                            });
+                        }
+                    }
+                }
+
+                // 4a. Local bindings
+                for loc in &sym.locals {
+                    let match_kind = match &loc.source {
+                        TypeSource::Explicit(tr) if type_ref_mentions(tr, &local_names, ci) => {
+                            Some("local")
+                        }
+                        TypeSource::Constructed(t)
+                            if local_names.iter().any(|n| eq_name(t, n, ci)) =>
+                        {
+                            Some("new")
+                        }
+                        _ => None,
+                    };
+                    if let Some(kind) = match_kind {
+                        let line = line_from_byte(src, loc.decl_byte);
+                        if seen.insert((path.clone(), line)) {
+                            usages.push(MatchedCall {
+                                path: path.clone(),
+                                line,
+                                enclosing: enclosing.clone(),
+                                confidence: Confidence::Exact,
+                                reason: kind.to_string(),
+                                snippet: line_snippet_1based(src, line),
+                                sort_rank: 3,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // 4b. Static calls & constructor invocations
+            for call in &facts.calls {
+                let reason = match &call.receiver {
+                    Some(ReceiverExpr::Constructed(t))
+                        if local_names.iter().any(|n| eq_name(t, n, ci)) =>
+                    {
+                        Some("new")
+                    }
+                    Some(ReceiverExpr::Ident(t))
+                        if local_names.iter().any(|n| eq_name(t, n, ci)) =>
+                    {
+                        Some("static")
+                    }
+                    _ if local_names.iter().any(|n| eq_name(&call.callee_name, n, ci)) => {
+                        if facts.lang == LangId::Sql {
+                            Some("ref")
+                        } else {
+                            Some("new")
+                        }
+                    }
+                    _ if call.args.iter().any(|a| {
+                        matches!(a, ArgExpr::Constructed(t) if local_names.iter().any(|n| eq_name(t, n, ci)))
+                    }) =>
+                    {
+                        Some("new")
+                    }
+                    _ => None,
+                };
+                let Some(kind) = reason else {
+                    continue;
+                };
+                if seen.insert((path.clone(), call.line)) {
+                    let enclosing = call
+                        .enclosing_symbol
+                        .and_then(|idx| facts.symbols.get(idx))
+                        .map(|s| match &s.owner_type {
+                            Some(o) => format!("{o}.{}", s.name),
+                            None => s.name.clone(),
+                        })
+                        .unwrap_or_else(|| "<top-level>".to_string());
+                    usages.push(MatchedCall {
+                        path: path.clone(),
+                        line: call.line,
+                        enclosing,
+                        confidence: Confidence::Exact,
+                        reason: kind.to_string(),
+                        snippet: self.call_snippet(path, call.byte_offset, call.line),
+                        sort_rank: 3,
+                    });
+                }
+            }
+        }
+
+        usages.sort_by(|a, b| {
+            let a_test = is_non_prod_path(Path::new(&self.rel_path(&a.path)));
+            let b_test = is_non_prod_path(Path::new(&self.rel_path(&b.path)));
+            a_test
+                .cmp(&b_test)
+                .then_with(|| a.sort_rank.cmp(&b.sort_rank))
+                .then_with(|| a.path.cmp(&b.path))
+                .then_with(|| a.line.cmp(&b.line))
+        });
+
+        usages
+    }
+
+    fn suggest_similar_names(&mut self, ident: &str) -> Vec<String> {
+        if ident.len() < 2 {
+            return Vec::new();
+        }
+        let exts = all_extensions();
+        let pat = format!(r"(?i-u){}", regex_escape(ident));
+        let Ok(paths) = find_candidate_files(&self.root, &pat, &exts, 30) else {
+            return Vec::new();
+        };
+        self.load_files_parallel(&paths);
+
+        let lower_q = ident.to_ascii_lowercase();
+        let mut ranked: Vec<(u8, String)> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        for p in &paths {
+            let Some(facts) = self.files.get(p) else {
+                continue;
+            };
+            let names = facts
+                .types
+                .iter()
+                .map(|t| t.name.as_str())
+                .chain(facts.symbols.iter().map(|s| s.name.as_str()));
+            for name in names {
+                if name.len() < 2 {
+                    continue;
+                }
+                let lower_n = name.to_ascii_lowercase();
+                let rank = if lower_n == lower_q {
+                    0
+                } else if lower_n.starts_with(&lower_q) {
+                    1
+                } else if lower_n.contains(&lower_q) || lower_q.contains(&lower_n) {
+                    2
+                } else {
+                    continue;
+                };
+                if seen.insert(name.to_string()) {
+                    ranked.push((rank, name.to_string()));
+                }
+            }
+        }
+
+        ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        ranked.into_iter().take(8).map(|(_, n)| n).collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1463,17 +2135,19 @@ impl QuerySession {
         calls: &[MatchedCall],
         filtered_out: usize,
         callees: &[String],
+        suggestions: &[String],
         max_results: usize,
         include_source: bool,
+        is_type_query: bool,
     ) -> ExploreResult {
         let mut total_lines = 0usize;
 
         let mut type_results = Vec::new();
         for (idx, (path, td)) in type_defs.iter().take(max_results).enumerate() {
             let mut source = None;
-            if include_source
-                && defs.is_empty()
-                && idx < 3
+            let want_type_src = include_source && (is_type_query || defs.is_empty());
+            if want_type_src
+                && idx < 2
                 && total_lines < MAX_TOTAL_SOURCE_LINES
                 && let Some(src) = self.sources.get(path)
             {
@@ -1498,11 +2172,13 @@ impl QuerySession {
             });
         }
 
+        let has_type_source = type_results.iter().any(|t| t.source.is_some());
         let mut def_results = Vec::new();
         for (idx, d) in defs.iter().take(max_results).enumerate() {
             let mut source = None;
             let mut truncated = 0usize;
             if include_source
+                && !(is_type_query && has_type_source)
                 && idx < 5
                 && total_lines < MAX_TOTAL_SOURCE_LINES
                 && let Some(src) = self.sources.get(&d.path)
@@ -1535,18 +2211,43 @@ impl QuerySession {
             });
         }
 
-        let call_results = calls
-            .iter()
-            .take(max_results)
-            .map(|c| CallResult {
-                path: self.rel_path(&c.path),
-                line: c.line,
-                enclosing: c.enclosing.clone(),
-                confidence: c.confidence.label(),
-                reason: c.reason.clone(),
-                snippet: c.snippet.clone(),
-            })
-            .collect();
+        let to_call_result = |c: &MatchedCall| CallResult {
+            path: self.rel_path(&c.path),
+            line: c.line,
+            enclosing: c.enclosing.clone(),
+            confidence: c.confidence.label(),
+            reason: c.reason.clone(),
+            snippet: c.snippet.clone(),
+        };
+
+        let mut prod_calls: Vec<&MatchedCall> = Vec::new();
+        let mut test_only_calls: Vec<&MatchedCall> = Vec::new();
+        for c in calls {
+            if is_non_prod_path(Path::new(&self.rel_path(&c.path))) {
+                test_only_calls.push(c);
+            } else {
+                prod_calls.push(c);
+            }
+        }
+
+        let (call_results, test_call_results, total_prod_calls, total_test_calls) =
+            if !prod_calls.is_empty() && !test_only_calls.is_empty() {
+                let prod_res = prod_calls
+                    .iter()
+                    .take(max_results)
+                    .map(|c| to_call_result(c))
+                    .collect();
+                let test_cap = max_results.min(MAX_TEST_RESULTS);
+                let test_res = test_only_calls
+                    .iter()
+                    .take(test_cap)
+                    .map(|c| to_call_result(c))
+                    .collect();
+                (prod_res, test_res, prod_calls.len(), test_only_calls.len())
+            } else {
+                let main_res = calls.iter().take(max_results).map(to_call_result).collect();
+                (main_res, Vec::new(), calls.len(), 0)
+            };
 
         ExploreResult {
             query: raw_query.to_string(),
@@ -1557,11 +2258,142 @@ impl QuerySession {
             types: type_results,
             defs: def_results,
             calls: call_results,
+            test_calls: test_call_results,
             callees: callees.to_vec(),
+            suggestions: suggestions.to_vec(),
             max_results,
             include_source,
+            is_type_query,
+            total_prod_calls,
+            total_test_calls,
         }
     }
+}
+
+fn looks_like_file_path(q: &str) -> bool {
+    !q.contains(char::is_whitespace)
+        && (q.contains('/') || q.contains('\\') || for_path(Path::new(q)).is_some())
+}
+
+fn ident_boundary_pattern(ident: &str) -> String {
+    let bytes = ident.as_bytes();
+    let left = if bytes
+        .first()
+        .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        r"\b"
+    } else {
+        r"(?:^|[^A-Za-z0-9_])"
+    };
+    let right = if bytes
+        .last()
+        .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        r"\b"
+    } else {
+        r"(?:$|[^A-Za-z0-9_])"
+    };
+    format!(r"(?-u){left}{}{right}", regex_escape(ident))
+}
+
+fn line_contains_selector_in_string(line: &str, selector: &str) -> bool {
+    if !line.contains(selector) {
+        return false;
+    }
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if matches!(b, b'\'' | b'"' | b'`') {
+            let q = b;
+            let start = i + 1;
+            i += 1;
+            while i < bytes.len() && bytes[i] != q {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            let lit = &line[start..i];
+            if contains_selector_token(lit, selector) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn contains_selector_token(haystack: &str, needle: &str) -> bool {
+    let mut offset = 0usize;
+    while let Some(rel) = haystack[offset..].find(needle) {
+        let start = offset + rel;
+        let end = start + needle.len();
+        let left_ok = start == 0 || !is_selector_ident_byte(haystack.as_bytes()[start - 1]);
+        let right_ok = end == haystack.len() || !is_selector_ident_byte(haystack.as_bytes()[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
+fn is_selector_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn eq_name(a: &str, b: &str, ci: bool) -> bool {
+    if ci {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+fn set_contains(set: &HashSet<String>, name: &str, ci: bool) -> bool {
+    if ci {
+        set.iter().any(|s| s.eq_ignore_ascii_case(name))
+    } else {
+        set.contains(name)
+    }
+}
+
+fn type_ref_mentions(tr: &TypeRef, names: &[&str], ci: bool) -> bool {
+    if names.iter().any(|n| {
+        eq_name(&tr.base, n, ci) || tr.unwrapped.as_deref().is_some_and(|u| eq_name(u, n, ci))
+    }) {
+        return true;
+    }
+    tr.raw
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$')
+        .any(|tok| !tok.is_empty() && names.iter().any(|n| eq_name(tok, n, ci)))
+}
+
+fn find_token_line_in_span(
+    src: &str,
+    start_line: usize,
+    end_line: usize,
+    names: &[&str],
+    ci: bool,
+) -> Option<usize> {
+    let start = start_line.max(1);
+    let end = end_line.max(start);
+    for (offset, line_txt) in src
+        .lines()
+        .enumerate()
+        .skip(start - 1)
+        .take(end - start + 1)
+    {
+        if line_txt
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$')
+            .any(|tok| !tok.is_empty() && names.iter().any(|n| eq_name(tok, n, ci)))
+        {
+            return Some(offset + 1);
+        }
+    }
+    None
 }
 
 fn type_kind_str(kind: TypeKind) -> &'static str {
@@ -1587,19 +2419,23 @@ fn find_visible_local<'a>(
     locals: &'a [LocalBinding],
     name: &str,
     byte_offset: usize,
+    ci: bool,
 ) -> Option<&'a LocalBinding> {
     locals
         .iter()
         .filter(|b| {
-            b.name == name && b.decl_byte < byte_offset && byte_offset <= b.scope_span.end_byte
+            eq_name(&b.name, name, ci)
+                && b.decl_byte < byte_offset
+                && byte_offset <= b.scope_span.end_byte
         })
         .max_by_key(|b| b.decl_byte)
 }
 
 fn resolve_import_alias(facts: &FileFacts, name: &str) -> String {
     let norm = normalize_type_name(name);
+    let ci = facts.lang.is_case_insensitive();
     for imp in &facts.imports {
-        if imp.local_name == norm {
+        if eq_name(&imp.local_name, &norm, ci) {
             return imp.original_name.clone();
         }
     }
@@ -1607,12 +2443,13 @@ fn resolve_import_alias(facts: &FileFacts, name: &str) -> String {
 }
 
 fn lookup_field_in_facts(facts: &FileFacts, owner_type: &str, field_name: &str) -> Option<String> {
+    let ci = facts.lang.is_case_insensitive();
     for td in &facts.types {
-        if td.name != owner_type {
+        if !eq_name(&td.name, owner_type, ci) {
             continue;
         }
         for f in &td.fields {
-            if f.name == field_name
+            if eq_name(&f.name, field_name, ci)
                 && let Some(tr) = &f.type_ref
             {
                 return Some(resolve_import_alias(facts, tr.effective_type()));
@@ -1628,13 +2465,17 @@ fn find_return_type_in_facts(
     method: &str,
     arg_count: usize,
 ) -> Option<String> {
+    let ci = facts.lang.is_case_insensitive();
     let mut fallback = None;
     for sym in &facts.symbols {
-        if sym.name != method {
+        if !eq_name(&sym.name, method, ci) {
             continue;
         }
         if let Some(owner) = owner_type
-            && sym.owner_type.as_deref() != Some(owner)
+            && !sym
+                .owner_type
+                .as_deref()
+                .is_some_and(|o| eq_name(o, owner, ci))
         {
             continue;
         }
@@ -1710,14 +2551,15 @@ fn collect_owner_context(
         let Some(facts) = loaded.get(path) else {
             continue;
         };
+        let ci = facts.lang.is_case_insensitive();
         for td in &facts.types {
-            if td.name == owner {
+            if eq_name(&td.name, owner, ci) {
                 for sup in &td.supertypes {
                     if !IGNORED_UNIVERSAL_TYPES.contains(&sup.as_str()) {
                         hierarchy.insert(sup.clone());
                     }
                 }
-            } else if td.supertypes.iter().any(|s| s == owner) {
+            } else if td.supertypes.iter().any(|s| eq_name(s, owner, ci)) {
                 hierarchy.insert(td.name.clone());
             }
         }
@@ -1730,8 +2572,14 @@ fn collect_owner_context(
         let Some(facts) = loaded.get(path) else {
             continue;
         };
+        let ci = facts.lang.is_case_insensitive();
         for sym in &facts.symbols {
-            if sym.owner_type.as_deref() == Some(owner) || sym.name == queried_symbol {
+            if sym
+                .owner_type
+                .as_deref()
+                .is_some_and(|o| eq_name(o, owner, ci))
+                || eq_name(&sym.name, queried_symbol, ci)
+            {
                 continue;
             }
             if GENERIC_PRODUCER_NAMES.contains(&sym.name.as_str()) || sym.name.len() < 3 {
@@ -1739,19 +2587,19 @@ fn collect_owner_context(
             }
             if let Some(ret) = &sym.return_type {
                 let ret_name = resolve_import_alias(facts, ret.effective_type());
-                if exact.contains(&ret_name) || hierarchy.contains(&ret_name) {
+                if set_contains(&exact, &ret_name, ci) || set_contains(&hierarchy, &ret_name, ci) {
                     extra_set.insert(sym.name.clone());
                 }
             }
         }
         for td in &facts.types {
-            if td.name == owner || IGNORED_UNIVERSAL_TYPES.contains(&td.name.as_str()) {
+            if eq_name(&td.name, owner, ci) || IGNORED_UNIVERSAL_TYPES.contains(&td.name.as_str()) {
                 continue;
             }
             for f in &td.fields {
                 if let Some(tr) = &f.type_ref {
                     let f_ty = resolve_import_alias(facts, tr.effective_type());
-                    if exact.contains(&f_ty) || hierarchy.contains(&f_ty) {
+                    if set_contains(&exact, &f_ty, ci) || set_contains(&hierarchy, &f_ty, ci) {
                         extra_set.insert(td.name.clone());
                         break;
                     }

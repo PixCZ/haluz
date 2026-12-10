@@ -8,8 +8,8 @@ use crate::ir::{
     normalize_type_name,
 };
 use crate::lang::{
-    LanguageLayer, compact_signature, find_enclosing_scope, line_snippet, named_child_count,
-    node_span, node_text, unwrap_parens,
+    LanguageLayer, compact_signature, find_enclosing_scope, named_child_count, node_span,
+    node_text, unwrap_parens,
 };
 
 pub struct ScalaLayer;
@@ -23,8 +23,8 @@ impl LanguageLayer for ScalaLayer {
         &["scala", "sc"]
     }
 
-    fn ts_language(&self, _ext: &str) -> Language {
-        tree_sitter_scala::LANGUAGE.into()
+    fn ts_language(&self, _ext: &str) -> Option<Language> {
+        Some(tree_sitter_scala::LANGUAGE.into())
     }
 
     fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
@@ -257,7 +257,6 @@ fn extract_call(
         enclosing_type: cur_type.map(str::to_string),
         line,
         byte_offset: node.start_byte(),
-        snippet: line_snippet(src, line),
     });
 }
 

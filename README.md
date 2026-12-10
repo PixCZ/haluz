@@ -2,7 +2,7 @@
 
 **Your SSD is faster than a graph database.**
 
-**haluz** (`/ˈha.luz/`, *"ha-looz"*) — Czech for *a tree branch* (Tree-sitter ASTs) and slang for *a wild stroke of luck* — gives AI coding agents CodeGraph-level code intelligence across 20 languages with **zero index, zero SQLite, and zero background daemon**.
+**haluz** (`/ˈha.luz/`, *"ha-looz"*) — Czech for *a tree branch* (Tree-sitter ASTs) and slang for *a wild stroke of luck* — gives AI coding agents CodeGraph-level code intelligence across 23 languages with **zero index, zero SQLite, and zero background daemon**.
 
 ## Why haluz?
 
@@ -50,15 +50,18 @@ Supported AI clients (auto-detected, or selectable via `--target`): **GitHub Cop
 Query examples:
 - `UserService.save` — only calls to `UserService.save` (and its interface/supertype/subtype hierarchy), filtering out `OrderService.save`, etc.
 - `UserService.save(User)` — filters both definitions and call sites to the `(User)` overload.
+- `UserRepository` — finds type definition, members, implementations, and usages (fields, params, locals) plus `Did you mean` suggestions if nothing matches.
 - `UserService::save` or `UserService#save` — alternative qualifiers.
+- `src/app/app.component.ts` or `schema.sql` — file outline (definitions, types, or component/event bindings in templates).
+- `.btn-primary`, `#login-btn`, `<gov-button>`, `--surface-bg`, `sp_Blitz`, or `dbo.Orders` — CSS/SCSS selectors & tokens, HTML/Angular/Vue/Svelte components & hooks, and SQL/T-SQL tables, views, procedures, and `EXEC`/join references.
 - `UserController UserService save` — multi-term / natural query.
 
-| Parameter        | Required | Default | Description                                                     |
-| ---------------- | -------- | ------- | --------------------------------------------------------------- |
-| `query`          | Yes      | —       | Symbol (`Type.method`, `Type.method(Args)`) or natural query    |
-| `path`           | No       | CWD     | Project root directory                                          |
-| `max_results`    | No       | `20`    | Maximum definitions and call sites returned (`1`–`200`)         |
-| `include_source` | No       | `true`  | Include line-numbered source code for matched definitions       |
+| Parameter        | Required | Default | Description                                                               |
+| ---------------- | -------- | ------- | ------------------------------------------------------------------------- |
+| `query`          | Yes      | —       | Symbol (`Type.method`), type, selector/tag, file path (outline), or text  |
+| `path`           | No       | CWD     | Project root directory                                                    |
+| `max_results`    | No       | `20`    | Maximum definitions and call sites returned (`1`–`200`)                   |
+| `include_source` | No       | `true`  | Include line-numbered source code for matched definitions                 |
 
 **Tip for lazy-loading MCP clients** (e.g. OpenCode Code Mode, Claude Code tool search): when a client hides MCP tool descriptions until searched, add a single pointer line to your global `AGENTS.md` / `CLAUDE.md` — no need to duplicate parameters, `haluz` provides its full schema on demand:
 
@@ -107,30 +110,33 @@ Response (single-line JSON on `stdout`):
 {"id": 1, "query": "UserService.save(User)", "symbol": "save", "total_defs": 1, "total_calls": 1, "filtered_out": 2, "types": [], "defs": [...], "calls": [...], "callees": [...]}
 ```
 
-## Supported Languages (20)
+## Supported Languages (23)
 
-| Language              | Extensions                                   |
-| --------------------- | -------------------------------------------- |
-| **C**                 | `.c`, `.h`                                   |
-| **C#**                | `.cs`                                        |
-| **C++**               | `.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh`, `.hxx` |
-| **Dart**              | `.dart`                                      |
-| **Elixir**            | `.ex`, `.exs`                                |
-| **Go**                | `.go`                                        |
-| **Java**              | `.java`                                      |
-| **JavaScript / JSX**  | `.js`, `.jsx`, `.mjs`, `.cjs`                |
-| **Kotlin**            | `.kt`, `.kts`                                |
-| **Lua**               | `.lua`                                       |
-| **Pascal / Delphi**   | `.pas`, `.pp`, `.dpr`, `.lpr`                |
-| **PHP**               | `.php`                                       |
-| **Python**            | `.py`, `.pyi`                                |
-| **Ruby**              | `.rb`                                        |
-| **Rust**              | `.rs`                                        |
-| **Scala**             | `.scala`, `.sc`                              |
-| **Swift**             | `.swift`                                     |
-| **TypeScript / TSX**  | `.ts`, `.tsx`, `.mts`, `.cts`                |
-| **Visual Basic .NET** | `.vb`                                        |
-| **Zig**               | `.zig`                                       |
+| Language                          | Extensions                                   |
+| --------------------------------- | -------------------------------------------- |
+| **C**                             | `.c`, `.h`                                   |
+| **C#**                            | `.cs`                                        |
+| **C++**                           | `.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh`, `.hxx` |
+| **CSS / SCSS / Sass / Less**      | `.css`, `.scss`, `.sass`, `.less`            |
+| **Dart**                          | `.dart`                                      |
+| **Elixir**                        | `.ex`, `.exs`                                |
+| **Go**                            | `.go`                                        |
+| **HTML / Angular / Vue / Svelte** | `.html`, `.htm`, `.vue`, `.svelte`           |
+| **Java**                          | `.java`                                      |
+| **JavaScript / JSX**              | `.js`, `.jsx`, `.mjs`, `.cjs`                |
+| **Kotlin**                        | `.kt`, `.kts`                                |
+| **Lua**                           | `.lua`                                       |
+| **Pascal / Delphi**               | `.pas`, `.pp`, `.dpr`, `.lpr`                |
+| **PHP**                           | `.php`                                       |
+| **Python**                        | `.py`, `.pyi`                                |
+| **Ruby**                          | `.rb`                                        |
+| **Rust**                          | `.rs`                                        |
+| **SQL / T-SQL**                   | `.sql`, `.tsql`, `.psql`, `.ddl`, `.dml`     |
+| **Scala**                         | `.scala`, `.sc`                              |
+| **Swift**                         | `.swift`                                     |
+| **TypeScript / TSX**              | `.ts`, `.tsx`, `.mts`, `.cts`                |
+| **Visual Basic .NET**             | `.vb`                                        |
+| **Zig**                           | `.zig`                                       |
 
 ## Security Model
 
