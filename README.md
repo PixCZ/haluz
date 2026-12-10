@@ -14,17 +14,227 @@ Persistent code indexers and graph databases sound faster on paper, yet in pract
 
 ## Install
 
-### Any platform via `npx` (installs and updates itself)
+Pick one:
 
-Add one entry to your MCP client config. Needs Node.js 18+ and `git`. Nothing is published to the npm registry: `npx` runs the launcher straight from this GitHub repository at the `stable` tag, which the release workflow moves only once every asset of a new release is online.
+- **`npx` line** (any platform, updates itself): paste one config entry into your AI client. Needs Node.js 18+ and `git`.
+- **Binary + `haluz-setup`** ([Homebrew](#macos-homebrew), [Windows zip](#windows-portable-zip), [Linux tarball](#linux-static-binaries-x64--arm64), [source](#from-source)): works offline; `haluz-setup` finds your AI clients and registers haluz in all of them.
+
+### Standard config (`npx`)
+
+Most clients accept this entry in their MCP config file:
 
 ```json
-"haluz": { "command": "npx", "args": ["-y", "github:PixCZ/haluz#stable", "mcp"] }
+{
+  "mcpServers": {
+    "haluz": {
+      "command": "npx",
+      "args": ["-y", "github:PixCZ/haluz#stable", "mcp"]
+    }
+  }
+}
 ```
 
-Claude Code (all projects): `claude mcp add --scope user haluz -- npx -y "github:PixCZ/haluz#stable" mcp`. Without `--scope user`, Claude Code registers it only for the directory you ran the command in. The command only writes the config; haluz downloads itself when Claude Code next starts, and `claude mcp list` should show it as connected.
+Nothing is published to the npm registry: `npx` runs the launcher ([`npx/haluz.js`](npx/haluz.js)) straight from this GitHub repository at the `stable` tag, which the release workflow moves only once every asset of a new release is online. On first start the launcher downloads the binary for your platform (macOS arm64, Windows x64, Linux x64/arm64) from GitHub Releases, verifies its SHA-256, and caches it in `~/.cache/haluz` (`%LOCALAPPDATA%\haluz` on Windows). Every client start asks GitHub where `stable` points, so new releases arrive automatically, and haluz does not start without internet access. Only the launcher downloads; the haluz binary itself has no network code and runs in its sandbox.
 
-On first start, the launcher ([`npx/haluz.js`](npx/haluz.js)) downloads the binary for your platform (macOS arm64, Windows x64, Linux x64/arm64) from GitHub Releases, verifies its SHA-256, and caches it in `~/.cache/haluz` (`%LOCALAPPDATA%\haluz` on Windows). Every client start asks GitHub where `stable` points, so new releases arrive automatically, and haluz does not start without internet access. Only the launcher downloads; the haluz binary itself still has no network code and runs in its sandbox. On Windows, some clients need `"command": "cmd", "args": ["/c", "npx", ...]`.
+On Windows, if a client fails to start `npx`, use `"command": "cmd", "args": ["/c", "npx", "-y", "github:PixCZ/haluz#stable", "mcp"]`.
+
+Installed a binary instead? Use the same entries below with `"command"` set to the absolute path of `haluz` (for example `~/.local/bin/haluz`) and `"args": ["mcp"]`, or let `haluz-setup` write them for you.
+
+<details>
+<summary>Claude Code</summary>
+
+```sh
+claude mcp add --scope user haluz -- npx -y "github:PixCZ/haluz#stable" mcp
+```
+
+Without `--scope user`, Claude Code registers haluz only for the directory you ran the command in. The command only writes the config; haluz downloads itself when Claude Code next starts. Check with `claude mcp list`.
+
+</details>
+
+<details>
+<summary>Claude Desktop</summary>
+
+Add the standard config to `claude_desktop_config.json` (Settings → Developer → Edit Config):
+
+- macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`
+- Windows: `%APPDATA%\Claude\claude_desktop_config.json`
+
+Restart Claude Desktop.
+
+</details>
+
+<details>
+<summary>Codex CLI</summary>
+
+```sh
+codex mcp add haluz -- npx -y "github:PixCZ/haluz#stable" mcp
+```
+
+Or add to `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.haluz]
+command = "npx"
+args = ["-y", "github:PixCZ/haluz#stable", "mcp"]
+```
+
+</details>
+
+<details>
+<summary>OpenCode</summary>
+
+```sh
+opencode mcp add --global haluz -- npx -y "github:PixCZ/haluz#stable" mcp
+```
+
+This writes to `~/.config/opencode/opencode.json`:
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "haluz": {
+        "type": "local",
+        "command": ["npx", "-y", "github:PixCZ/haluz#stable", "mcp"]
+      }
+    }
+  }
+}
+```
+
+Check with `opencode mcp list`.
+
+</details>
+
+<details>
+<summary>VS Code (GitHub Copilot)</summary>
+
+```sh
+code --add-mcp '{"name":"haluz","command":"npx","args":["-y","github:PixCZ/haluz#stable","mcp"]}'
+```
+
+Or run **MCP: Open User Configuration** and add to `mcp.json` (note `servers`, not `mcpServers`):
+
+```json
+{
+  "servers": {
+    "haluz": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "github:PixCZ/haluz#stable", "mcp"]
+    }
+  }
+}
+```
+
+VS Code Insiders: same, with `code-insiders`.
+
+</details>
+
+<details>
+<summary>GitHub Copilot CLI</summary>
+
+Add to `~/.copilot/mcp-config.json`:
+
+```json
+{
+  "mcpServers": {
+    "haluz": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "github:PixCZ/haluz#stable", "mcp"],
+      "tools": ["*"]
+    }
+  }
+}
+```
+
+</details>
+
+<details>
+<summary>JetBrains IDEs (IntelliJ IDEA, PyCharm, Rider, …)</summary>
+
+**GitHub Copilot plugin**: add the `servers` block from the VS Code section to `mcp.json` (Copilot Chat → Agent mode → tools icon → **Add more tools…** opens it):
+
+- macOS/Linux: `~/.config/github-copilot/intellij/mcp.json`
+- Windows: `%LOCALAPPDATA%\github-copilot\intellij\mcp.json`
+
+**Junie**: add the standard config to `~/.junie/mcp/mcp.json`.
+
+**JetBrains AI Assistant**: Settings → Tools → AI Assistant → Model Context Protocol (MCP) → **Add**, choose JSON, and paste the standard config.
+
+</details>
+
+<details>
+<summary>Visual Studio (Windows)</summary>
+
+Add the `servers` block from the VS Code section to `%USERPROFILE%\.mcp.json`.
+
+</details>
+
+<details>
+<summary>Cursor</summary>
+
+Add the standard config to `~/.cursor/mcp.json` (Settings → MCP → **Add new global MCP server**).
+
+</details>
+
+<details>
+<summary>Windsurf</summary>
+
+Add the standard config to `~/.codeium/windsurf/mcp_config.json`.
+
+</details>
+
+<details>
+<summary>Gemini CLI</summary>
+
+Add the standard config to `~/.gemini/settings.json`.
+
+</details>
+
+<details>
+<summary>Antigravity</summary>
+
+Add the standard config to `~/.gemini/config/mcp_config.json` (Agent panel → **…** → MCP Servers → Manage → View raw config).
+
+</details>
+
+<details>
+<summary>Zed</summary>
+
+Add to `~/.config/zed/settings.json`:
+
+```json
+{
+  "context_servers": {
+    "haluz": {
+      "command": {
+        "path": "npx",
+        "args": ["-y", "github:PixCZ/haluz#stable", "mcp"]
+      }
+    }
+  }
+}
+```
+
+</details>
+
+<details>
+<summary>Kiro</summary>
+
+Add the standard config to `~/.kiro/settings/mcp.json`.
+
+</details>
+
+<details>
+<summary>Other clients</summary>
+
+Any MCP client that can start a local (stdio) server works: command `npx`, arguments `-y github:PixCZ/haluz#stable mcp`. `haluz-setup print-config <client>` prints a ready-to-paste snippet for the clients above.
+
+</details>
+
+To uninstall, remove the entry from your client config and delete the cache directory (`~/.cache/haluz`, `%LOCALAPPDATA%\haluz` on Windows).
 
 ### macOS (Homebrew)
 
@@ -86,20 +296,9 @@ Query examples:
 
 > For symbol definitions, references, call sites, and type hierarchies, use the `haluz` MCP server (`code_explore`) first before grep or reading files.
 
-### Manual MCP Configuration
+### Locking haluz to one workspace
 
-```json
-{
-  "mcpServers": {
-    "haluz": {
-      "command": "haluz",
-      "args": ["mcp"]
-    }
-  }
-}
-```
-
-Pass an explicit workspace root (`"args": ["mcp", "/path/to/repo"]`) to lock reads to that directory and reject any `path` outside it.
+Append a workspace root after `mcp` (`"args": ["-y", "github:PixCZ/haluz#stable", "mcp", "/path/to/repo"]`, or `["mcp", "/path/to/repo"]` for an installed binary) to lock reads to that directory and reject any `path` outside it.
 
 ### CLI & JSON API
 
