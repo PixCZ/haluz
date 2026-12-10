@@ -140,7 +140,9 @@ pub fn run_sandbox_self_check() -> Result<String, String> {
         }
         Err(e)
             if e.kind() == ErrorKind::PermissionDenied
-                || (cfg!(target_os = "windows") && e.raw_os_error() == Some(1816)) =>
+                // 1816: job active-process limit; 367: child-process mitigation policy.
+                || (cfg!(target_os = "windows")
+                    && matches!(e.raw_os_error(), Some(1816 | 367))) =>
         {
             report.push_str("exec: DENIED (PASS)\n");
         }

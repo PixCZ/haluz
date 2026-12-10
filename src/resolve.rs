@@ -973,6 +973,16 @@ impl QuerySession {
     }
 
     fn rel_path(&self, path: &Path) -> String {
+        let rel = self.rel_path_native(path);
+        // One output format on every OS; on Unix `\\` is a legal file-name byte, so keep it.
+        if cfg!(windows) {
+            rel.replace('\\', "/")
+        } else {
+            rel
+        }
+    }
+
+    fn rel_path_native(&self, path: &Path) -> String {
         if let Ok(rel) = path.strip_prefix(&self.root) {
             if rel.as_os_str().is_empty() {
                 // The root is a single file.
