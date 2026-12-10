@@ -22,7 +22,7 @@ Add one entry to your MCP client config. Needs Node.js 18+ and `git`. Nothing is
 "haluz": { "command": "npx", "args": ["-y", "github:PixCZ/haluz#stable", "mcp"] }
 ```
 
-Claude Code: `claude mcp add haluz -- npx -y "github:PixCZ/haluz#stable" mcp`
+Claude Code (all projects): `claude mcp add --scope user haluz -- npx -y "github:PixCZ/haluz#stable" mcp`. Without `--scope user`, Claude Code registers it only for the directory you ran the command in. The command only writes the config; haluz downloads itself when Claude Code next starts, and `claude mcp list` should show it as connected.
 
 On first start, the launcher ([`npx/haluz.js`](npx/haluz.js)) downloads the binary for your platform (macOS arm64, Windows x64, Linux x64/arm64) from GitHub Releases, verifies its SHA-256, and caches it in `~/.cache/haluz` (`%LOCALAPPDATA%\haluz` on Windows). Every client start asks GitHub where `stable` points, so new releases arrive automatically, and haluz does not start without internet access. Only the launcher downloads; the haluz binary itself still has no network code and runs in its sandbox. On Windows, some clients need `"command": "cmd", "args": ["/c", "npx", ...]`.
 

@@ -2,7 +2,7 @@
 # only produce artifacts; the final `publish` job releases everything at once, so users never see a
 # half-uploaded release:
 # - `sbom`: CycloneDX SBOM. No secrets.
-# - `bottle`: builds the Apple Silicon Homebrew bottle from the tag's tarball using
+# - `macos-bottle`: builds the Apple Silicon Homebrew bottle from the tag's tarball using
 #   `packaging/homebrew/haluz.rb`, reinstalls from that bottle, runs `brew test`, and runs
 #   `haluz sandbox-check` outside `brew test`'s own Seatbelt wrapper. No secrets.
 # - `windows`: builds and smoke-tests `haluz.exe` and `haluz-setup.exe`. No secrets.
@@ -68,7 +68,7 @@ jobs:
           path: out/
           retention-days: 7
 
-  bottle:
+  macos-bottle:
     runs-on: macos-15
     timeout-minutes: 45
     env:
@@ -223,7 +223,7 @@ jobs:
           retention-days: 7
 
   sign-macos:
-    needs: [bottle]
+    needs: [macos-bottle]
     runs-on: macos-15
     timeout-minutes: 20
     permissions:
