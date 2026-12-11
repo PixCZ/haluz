@@ -609,6 +609,15 @@ fn walk(
                 value_ref(v, false, src, cur_type, cur_sym, facts);
             }
         }
+        // `<Button />`, `<Ui.Card>` use a component; lowercase `<div>` is an intrinsic element.
+        "jsx_opening_element" | "jsx_self_closing_element" => {
+            if let Some(name) = node.child_by_field_name("name").filter(|n| {
+                n.kind() == "member_expression"
+                    || node_text(*n, src).starts_with(char::is_uppercase)
+            }) {
+                value_ref(name, true, src, cur_type, cur_sym, facts);
+            }
+        }
         "new_expression" => {
             let args = node
                 .child_by_field_name("arguments")

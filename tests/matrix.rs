@@ -2804,6 +2804,82 @@ export class M { m(a: string): void; m(a: number): void; m(a: any) {} }
             Def("M.m", "m(a: number): void"),
         ],
     },
+    // Stylesheet dialects: SCSS modules and placeholders, indented Sass, Less vars and mixins.
+    Case {
+        lang: "scss-sass-less",
+        files: &[
+            (
+                "styles/_tokens.scss",
+                "$primary: #333;\n@mixin flex-center($dir: row) { display: flex; }\n@function rem($px) { @return $px / 16 * 1rem; }\n%btn-base { padding: 0; }\n@keyframes fade-in { from { opacity: 0; } }\n",
+            ),
+            (
+                "styles/main.scss",
+                "@use 'tokens' as t;\n.btn {\n  @extend %btn-base;\n  color: t.$primary;\n  margin: t.rem(8px);\n  @include t.flex-center(column);\n  animation: fade-in 1s;\n  background: url(//cdn.x/a.png);\n  &-primary { color: red; }\n  .inner { color: blue; }\n}\n",
+            ),
+            (
+                "styles/_vars.sass",
+                "$accent: #0af\n=sass-mixin($x)\n  color: $x\n",
+            ),
+            (
+                "styles/card.sass",
+                "@use 'vars' as v\n.sass-card\n  color: v.$accent\n  +sass-mixin(red)\n  .sass-inner\n    margin: 0\n",
+            ),
+            (
+                "styles/vars.less",
+                "@less-primary: #428bca;\n.bordered(@width: 2px) { border: @width solid black; }\n.rounded { border-radius: 4px; }\n.args(@a; @b: 2px) { width: @a; }\n",
+            ),
+            (
+                "styles/main.less",
+                ".less-card {\n  color: @less-primary;\n  .bordered(4px);\n  &:extend(.rounded all);\n  .less-inner { margin: 0; }\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("$primary", "color: t.$primary", "direct call"),
+            Has("flex-center", "@include t.flex-center", "direct call"),
+            Has("rem", "t.rem(8px)", "direct call"),
+            Def("%btn-base", "_tokens.scss"),
+            Has("%btn-base", "@extend %btn-base", "direct call"),
+            Has("fade-in", "animation: fade-in", "direct call"),
+            Def(".btn-primary", "main.scss"),
+            Def(".inner", ".btn .inner"),
+            Def(".sass-card", "card.sass"),
+            Def(".sass-inner", ".sass-card .sass-inner"),
+            Def("sass-mixin", "_vars.sass"),
+            Has("sass-mixin", "+sass-mixin(red)", "direct call"),
+            Has("$accent", "color: v.$accent", "direct call"),
+            Def("@less-primary", "vars.less"),
+            Has("@less-primary", "color: @less-primary", "direct call"),
+            Has(".bordered", ".bordered(4px)", "direct call"),
+            Has(".rounded", "&:extend(.rounded all)", "direct call"),
+            Def(".less-inner", ".less-card .less-inner"),
+            Def(".args", "vars.less"),
+        ],
+    },
+    // Svelte brace values with `>`/spaces, JSX component tags and CSS-module reads.
+    Case {
+        lang: "svelte-jsx-web",
+        files: &[
+            (
+                "src/Bump.svelte",
+                "<script>\n  function bump(n) {}\n</script>\n<p>{'{'}</p>\n<button on:click={() => bump(1)} class:big={n > 2} data-testid=\"sv-bump\">+</button>\n",
+            ),
+            ("src/Button.module.css", ".primaryBtn { color: red; }\n"),
+            (
+                "src/Button.tsx",
+                "import styles from './Button.module.css';\nexport function Button() {\n  return <button className={styles.primaryBtn}>a</button>;\n}\n",
+            ),
+            (
+                "src/Page.jsx",
+                "import { Button } from './Button';\nexport const Page = () => <section><Button /></section>;\n",
+            ),
+        ],
+        checks: &[
+            Has("bump", "bump(1)", "direct call"),
+            Def("sv-bump", "Bump.svelte"),
+            Has("Button", "<Button />", "exact"),
+            Has(".primaryBtn", "styles.primaryBtn", "selector/string"),
+        ],
+    },
 ];
 
 const HIERARCHY: &[Case] = &[

@@ -1116,7 +1116,21 @@ impl QuerySession {
             });
         }
         let exts = all_extensions();
-        let pat = ident_boundary_pattern(ident);
+        let mut pat = ident_boundary_pattern(ident);
+        // `.btn { &-primary {} &__icon {} }` defines `btn-primary` / `btn__icon` without the text.
+        let nestable = ident.contains('-') || ident.contains("__");
+        for (at, _) in ident
+            .match_indices(['-', '_'])
+            .filter(|&(at, _)| nestable && at > 0)
+        {
+            let suffix = &ident[at..];
+            if suffix.bytes().any(|b| b.is_ascii_alphanumeric()) {
+                pat.push_str(&format!(
+                    "|(?-u)&{}(?:$|[^A-Za-z0-9_-])",
+                    regex_escape(suffix)
+                ));
+            }
+        }
         let scan = find_candidate_files(&self.root, &pat, &exts, max_files)?;
         self.ident_search_cache.insert(
             ident.to_string(),
@@ -2702,12 +2716,23 @@ impl QuerySession {
             let Some(src) = self.sources.get(path) else {
                 continue;
             };
+            // CSS modules: `import styles from './x.module.scss'` reads `.foo` as `styles.foo`.
+            let module_reads: Vec<String> = facts
+                .imports
+                .iter()
+                .filter(|i| i.module_path.contains(".module."))
+                .map(|i| format!("{}.{selector}", i.local_name))
+                .collect();
             for (idx, line_txt) in src.lines().enumerate() {
                 let line_num = idx + 1;
                 if already.contains(&(path, line_num)) {
                     continue;
                 }
-                if line_contains_selector_in_string(line_txt, selector) {
+                if line_contains_selector_in_string(line_txt, selector)
+                    || module_reads
+                        .iter()
+                        .any(|r| contains_selector_token(line_txt, r))
+                {
                     let enclosing = facts
                         .symbols
                         .iter()
@@ -4517,7 +4542,7 @@ fn contains_selector_token(haystack: &str, needle: &str) -> bool {
         if left_ok && right_ok {
             return true;
         }
-        offset = start + 1;
+        offset = start + haystack[start..].chars().next().map_or(1, char::len_utf8);
     }
     false
 }

@@ -26,15 +26,94 @@ impl LanguageLayer for HtmlLayer {
     fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
         let mut facts = FileFacts::empty(path, LangId::Html);
         let companion = derive_angular_component_type(path);
-        walk_template(
-            path,
-            source,
-            tree.root_node(),
-            companion.as_deref(),
-            &mut facts,
-        );
+        let svelte = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("svelte"));
+        let reparsed = svelte
+            .then(|| mask_svelte_braces(source))
+            .flatten()
+            .and_then(|masked| {
+                let mut parser = Parser::new();
+                let lang: Language = tree_sitter_html::LANGUAGE.into();
+                parser.set_language(&lang).ok()?;
+                parser.parse(&masked, None)
+            });
+        let root = reparsed.as_ref().unwrap_or(tree).root_node();
+        walk_template(path, source, root, companion.as_deref(), &mut facts);
         facts
     }
+}
+
+/// Svelte `{a > b}` / `on:click={() => f()}`: the HTML grammar ends a tag at the `>` and an
+/// unquoted value at a space. A same-length copy (the walk reads the original) with `<`/`>`
+/// inside braces blanked and `={...}` values quoted as `="..."` parses whole.
+fn mask_svelte_braces(src: &[u8]) -> Option<Vec<u8>> {
+    let mut out = src.to_vec();
+    let (mut i, mut depth, mut changed, mut quoted) = (0usize, 0usize, false, false);
+    // A string inside braces: `{'{'}`, `f("}")` do not change the depth.
+    let mut string: Option<u8> = None;
+    while let Some(&b) = src.get(i) {
+        if depth == 0 && b == b'<' {
+            // Script and style bodies are raw text with their own braces; so are comments.
+            let rest = src.get(i + 1..).unwrap_or_default();
+            if rest.starts_with(b"!--") {
+                i += rest
+                    .windows(3)
+                    .position(|w| w == b"-->")
+                    .map_or(rest.len(), |p| p + 4);
+                continue;
+            }
+            let raw = [&b"script"[..], b"style"].into_iter().find(|t| {
+                rest.get(..t.len())
+                    .is_some_and(|h| h.eq_ignore_ascii_case(t))
+            });
+            if let Some(t) = raw {
+                let close = [b"</", t].concat();
+                i += rest
+                    .windows(close.len())
+                    .position(|w| w.eq_ignore_ascii_case(&close))
+                    .map_or(rest.len(), |p| p + close.len());
+                continue;
+            }
+        }
+        let in_string = string.is_some();
+        if let Some(q) = string {
+            if b == b'\\' {
+                i += 1;
+            } else if b == q {
+                string = None;
+            }
+        } else if depth > 0 && matches!(b, b'"' | b'\'' | b'`') {
+            string = Some(b);
+        }
+        let swap = match b {
+            b'{' if in_string => None,
+            b'}' if in_string => None,
+            b'{' if depth == 0 && i > 0 && src.get(i - 1) == Some(&b'=') => {
+                quoted = true;
+                Some(b'"')
+            }
+            b'}' if depth == 1 && quoted => {
+                quoted = false;
+                Some(b'"')
+            }
+            b'"' if quoted => Some(b'\''),
+            b'<' | b'>' if depth > 0 => Some(b' '),
+            _ => None,
+        };
+        match b {
+            b'{' if !in_string => depth += 1,
+            b'}' if !in_string => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if let (Some(c), Some(o)) = (swap, out.get_mut(i)) {
+            *o = c;
+            changed = true;
+        }
+        i += 1;
+    }
+    // Unbalanced braces would blank every later tag: keep the plain parse then.
+    (changed && depth == 0).then_some(out)
 }
 
 fn walk_template(
@@ -105,21 +184,16 @@ pub fn extract_angular_decorator(deco: Node<'_>, src: &[u8], class: &str, facts:
                 }
             }
             (Some("Component"), "styles") => {
-                let lang: Language = tree_sitter_css::LANGUAGE.into();
                 let parts = if val.kind() == "array" {
                     let mut c = val.walk();
                     val.named_children(&mut c).collect()
                 } else {
                     vec![val]
                 };
-                for range in parts.into_iter().filter_map(string_body) {
-                    let mut css = Parser::new();
-                    if css.set_language(&lang).is_ok()
-                        && css.set_included_ranges(&[range]).is_ok()
-                        && let Some(tree) = css.parse(src, None)
-                    {
-                        walk_css(tree.root_node(), src, &[], 0, 0, facts);
-                    }
+                for r in parts.into_iter().filter_map(string_body) {
+                    let css = src.get(r.start_byte..r.end_byte).unwrap_or_default();
+                    let (row, byte) = (r.start_point.row, r.start_byte);
+                    extract_style(css, Dialect::Css, None, row, byte, facts);
                 }
             }
             (Some("Component" | "Directive"), "selector") | (Some("Pipe"), "name")
@@ -186,11 +260,14 @@ impl LanguageLayer for CssLayer {
     fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
         let mut facts = FileFacts::empty(path, LangId::Css);
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        let fixed = self
-            .ts_language(ext)
-            .and_then(|lang| reparse_blank_nth_args(tree, source, &lang));
-        let root = fixed.as_ref().unwrap_or(tree).root_node();
-        walk_css(root, source, &[], 0, 0, &mut facts);
+        extract_style(
+            source,
+            Dialect::from_name(ext),
+            Some(tree),
+            0,
+            0,
+            &mut facts,
+        );
         facts
     }
 }
@@ -320,31 +397,11 @@ fn extract_embedded_script(raw: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut Fil
 }
 
 fn extract_embedded_style(raw: Node<'_>, lang_attr: &str, src: &[u8], facts: &mut FileFacts) {
-    let style_bytes = &src[raw.start_byte()..raw.end_byte()];
-    let css_lang = if lang_attr.eq_ignore_ascii_case("scss")
-        || lang_attr.eq_ignore_ascii_case("sass")
-        || lang_attr.eq_ignore_ascii_case("less")
-    {
-        tree_sitter_scss::language()
-    } else {
-        tree_sitter_css::LANGUAGE.into()
-    };
-    let mut parser = Parser::new();
-    if parser.set_language(&css_lang).is_err() {
-        return;
-    }
-    let Some(tree) = parser.parse(style_bytes, None) else {
-        return;
-    };
-    let tree = reparse_blank_nth_args(&tree, style_bytes, &css_lang).unwrap_or(tree);
-    walk_css(
-        tree.root_node(),
-        style_bytes,
-        &[],
-        raw.start_position().row,
-        raw.start_byte(),
-        facts,
-    );
+    let style = src
+        .get(raw.start_byte()..raw.end_byte())
+        .unwrap_or_default();
+    let (row, byte) = (raw.start_position().row, raw.start_byte());
+    extract_style(style, Dialect::from_name(lang_attr), None, row, byte, facts);
 }
 
 fn extract_tag(tag_node: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut FileFacts) {
@@ -375,7 +432,7 @@ fn extract_tag(tag_node: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut FileFacts)
         let attr_name = node_text(name_node, ctx.src);
         let attr_line = name_node.start_position().row + 1;
         let attr_byte = name_node.start_byte();
-        let val_node = extract_attr_value_node(attr);
+        let val_node = extract_attr_value_node(attr, ctx.src);
 
         // `#ref`, `let-item`, and slot props `#item="{ row }"` / `v-slot="{ row }"` are locals.
         if let Some(name) = attr_name
@@ -865,8 +922,12 @@ fn find_bare_handler_in_cst(
     }
 }
 
-fn extract_attr_value_node(attr: Node<'_>) -> Option<Node<'_>> {
+fn extract_attr_value_node<'a>(attr: Node<'a>, src: &[u8]) -> Option<Node<'a>> {
     if let Some(q) = find_child_kind(attr, "quoted_attribute_value") {
+        // A Svelte `{...}` value quoted by `mask_svelte_braces` keeps its braces.
+        if src.get(q.start_byte()) == Some(&b'{') {
+            return Some(q);
+        }
         return find_child_kind(q, "attribute_value");
     }
     find_child_kind(attr, "attribute_value")
@@ -878,7 +939,7 @@ fn find_attr_value(tag: Node<'_>, src: &[u8], name: &str) -> Option<String> {
         if attr.kind() == "attribute"
             && let Some(n) = find_child_kind(attr, "attribute_name")
             && node_text(n, src).eq_ignore_ascii_case(name)
-            && let Some(v) = extract_attr_value_node(attr)
+            && let Some(v) = extract_attr_value_node(attr, src)
         {
             return Some(node_text(v, src).to_string());
         }
@@ -969,18 +1030,435 @@ fn shift_span(span: &mut Span, base_line: usize, base_byte: usize) {
 
 // --- CSS / SCSS / Less via tree-sitter-css & tree-sitter-scss ---
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dialect {
+    Css,
+    Scss,
+    Sass,
+    Less,
+}
+
+impl Dialect {
+    /// By file extension or `<style lang>`.
+    fn from_name(name: &str) -> Self {
+        match name.to_ascii_lowercase().as_str() {
+            "scss" => Self::Scss,
+            "sass" => Self::Sass,
+            "less" => Self::Less,
+            _ => Self::Css,
+        }
+    }
+}
+
+/// Defs and uses of one stylesheet (a file, `<style>` block or Angular `styles:` string) whose
+/// first byte is at `base_line`/`base_byte` of the file. `parsed` is reused when it still fits.
+fn extract_style(
+    src: &[u8],
+    dialect: Dialect,
+    parsed: Option<&Tree>,
+    base_line: usize,
+    base_byte: usize,
+    facts: &mut FileFacts,
+) {
+    let converted = (dialect == Dialect::Sass).then(|| sass_to_scss(&String::from_utf8_lossy(src)));
+    let text = converted.as_ref().map_or(src, |(c, _)| c.as_bytes());
+    let lang: Language = if dialect == Dialect::Css {
+        tree_sitter_css::LANGUAGE.into()
+    } else {
+        tree_sitter_scss::language()
+    };
+    let (masked, refs) = scan_style(text, dialect);
+    let tree = match parsed {
+        Some(t) if converted.is_none() && masked == text => t.clone(),
+        _ => {
+            let mut parser = Parser::new();
+            let Some(t) = parser
+                .set_language(&lang)
+                .ok()
+                .and_then(|()| parser.parse(&masked, None))
+            else {
+                return;
+            };
+            t
+        }
+    };
+    let tree = reparse_blank_nth_args(&tree, &masked, &lang).unwrap_or(tree);
+    let (first_sym, first_call) = (facts.symbols.len(), facts.calls.len());
+    walk_css(tree.root_node(), text, &[], base_line, facts);
+    if dialect == Dialect::Css {
+        // Plain CSS has no user functions: `rgba()` is no use of a same-named JS function.
+        let mut k = 0;
+        facts.calls.retain(|c| {
+            k += 1;
+            k <= first_call || c.callee_name.starts_with("--")
+        });
+    }
+    for (at, row, name) in refs {
+        facts
+            .calls
+            .push(bare_call(&name, None, base_line + row + 1, at));
+    }
+    // Sass was rewritten on the same rows; map byte offsets back column by column.
+    let (from, to) = (line_starts(text), line_starts(src));
+    let fix = |b: usize| {
+        base_byte
+            + converted.as_ref().map_or(b, |(_, shifts)| {
+                map_offset(b, &from, &to, src.len(), shifts)
+            })
+    };
+    for s in facts.symbols.iter_mut().skip(first_sym) {
+        s.span.start_byte = fix(s.span.start_byte);
+        s.span.end_byte = fix(s.span.end_byte);
+    }
+    for c in facts.calls.iter_mut().skip(first_call) {
+        c.byte_offset = fix(c.byte_offset);
+    }
+}
+
+fn line_starts(s: &[u8]) -> Vec<usize> {
+    std::iter::once(0)
+        .chain(
+            s.iter()
+                .enumerate()
+                .filter(|&(_, &b)| b == b'\n')
+                .map(|(i, _)| i + 1),
+        )
+        .collect()
+}
+
+/// The byte at the same row and column (clamped to the line) of another text; `shifts[row]` =
+/// `(indent, delta)` undoes a prefix that grew by `delta` bytes at `indent` (`+m` -> `@include m`).
+fn map_offset(
+    b: usize,
+    from: &[usize],
+    to: &[usize],
+    to_len: usize,
+    shifts: &[(usize, usize)],
+) -> usize {
+    let row = from.partition_point(|&s| s <= b).saturating_sub(1);
+    let col = b.saturating_sub(from.get(row).copied().unwrap_or(0));
+    let (indent, delta) = shifts.get(row).copied().unwrap_or_default();
+    let col = if col >= indent + delta {
+        col - delta
+    } else {
+        col.min(indent)
+    };
+    let start = to.get(row).copied().unwrap_or(to_len);
+    let end = to.get(row + 1).map_or(to_len, |e| e.saturating_sub(1));
+    (start + col).min(end)
+}
+
+/// Indented Sass as SCSS, row for row: `{`, `;` and `}` are appended to line ends, `=m` and
+/// `+m` become `@mixin m` and `@include m`.
+/// shortcut: no multi-line selectors or values beyond `,` continuations; a full Sass grammar
+/// would be needed for those.
+fn sass_to_scss(src: &str) -> (String, Vec<(usize, usize)>) {
+    let lines: Vec<&str> = src.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+    let mut comment_indent: Option<usize> = None;
+    let indents: Vec<Option<usize>> = lines
+        .iter()
+        .map(|l| {
+            let body = l.trim_start();
+            let indent = l.len() - body.len();
+            if body.is_empty() {
+                return None;
+            }
+            if comment_indent.is_some_and(|c| indent > c) {
+                return None;
+            }
+            comment_indent = None;
+            if body.starts_with("//") || body.starts_with("/*") {
+                comment_indent = Some(indent);
+                return None;
+            }
+            Some(indent)
+        })
+        .collect();
+    let mut open: Vec<usize> = Vec::new();
+    let mut out = Vec::with_capacity(lines.len());
+    let mut shifts = vec![(0, 0); lines.len()];
+    for (i, line) in lines.iter().enumerate() {
+        let Some(indent) = indents.get(i).copied().flatten() else {
+            out.push((*line).to_string());
+            continue;
+        };
+        let next = indents.iter().skip(i + 1).find_map(|n| *n).unwrap_or(0);
+        let body = line.trim_start();
+        // A trailing `// note` stays after what is appended; `url(http://x)` has no space before.
+        let cut = body
+            .match_indices("//")
+            .find(|&(p, _)| body[..p].ends_with([' ', '\t']))
+            .map_or(body.len(), |(p, _)| p);
+        let (code, note) = body.split_at(cut);
+        let code = code.trim_end();
+        let mut s = line[..indent].to_string();
+        let keyword = match code.as_bytes() {
+            [b'=', c, ..] if c.is_ascii_alphabetic() => "@mixin ",
+            [b'+', c, ..] if c.is_ascii_alphabetic() => "@include ",
+            _ => "",
+        };
+        if keyword.is_empty() {
+            s += code;
+        } else {
+            s += keyword;
+            s += &code[1..];
+            if let Some(sh) = shifts.get_mut(i) {
+                *sh = (indent, keyword.len() - 1);
+            }
+        }
+        if next > indent {
+            s += " {";
+            open.push(indent);
+        } else if !code.ends_with(',') {
+            s.push(';');
+        }
+        while open.last().is_some_and(|&o| o >= next) {
+            open.pop();
+            s += " }";
+        }
+        if !note.is_empty() {
+            s.push(' ');
+            s += note;
+        }
+        out.push(s);
+    }
+    (out.join("\n"), shifts)
+}
+
+/// One pass over a stylesheet. Returns a same-length copy that the grammar parses cleanly
+/// (comments, `@extend` and Less mixin-call statements blanked, `ns.` member prefixes blanked,
+/// Less `@var` as `$var`) and the uses found as `(byte, row, name)`: `@include`/`@extend`
+/// targets, Less mixin calls, `$var`/Less `@var` reads and `animation` keyframes names.
+/// Selector-like names are sigil-less, like the defs (`%ph`, `@var` -> `ph`, `var`).
+fn scan_style(text: &[u8], dialect: Dialect) -> (Vec<u8>, Vec<(usize, usize, String)>) {
+    let mut out = text.to_vec();
+    let mut refs: Vec<(usize, usize, String)> = Vec::new();
+    let sassy = dialect != Dialect::Css;
+    let less = dialect == Dialect::Less;
+    let ident_end = |from: usize| {
+        from + text
+            .get(from..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(|&&b| is_css_ident_byte(b))
+            .count()
+    };
+    let blank = |out: &mut Vec<u8>, from: usize, to: usize| {
+        for b in out.iter_mut().take(to).skip(from) {
+            if *b != b'\n' {
+                *b = b' ';
+            }
+        }
+    };
+    let (mut i, mut row, mut stmt, mut at_start) = (0usize, 0usize, 0usize, true);
+    let mut quote: Option<u8> = None;
+    let mut paren = 0usize;
+    while let Some(&b) = text.get(i) {
+        if b == b'\n' {
+            row += 1;
+        }
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 1;
+                row += usize::from(text.get(i) == Some(&b'\n'));
+            } else if b == q || b == b'\n' {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        let next = text.get(i + 1).copied();
+        // Not `http://x` or `url(//cdn/x)`.
+        let line_comment = sassy
+            && b == b'/'
+            && next == Some(b'/')
+            && !text[..i]
+                .iter()
+                .rev()
+                .find(|c| !c.is_ascii_whitespace())
+                .is_some_and(|c| matches!(c, b':' | b'('));
+        if line_comment || (b == b'/' && next == Some(b'*')) {
+            let end = if line_comment {
+                text[i..]
+                    .iter()
+                    .position(|&c| c == b'\n')
+                    .map_or(text.len(), |p| i + p)
+            } else {
+                text[i + 2..]
+                    .windows(2)
+                    .position(|w| w == b"*/")
+                    .map_or(text.len(), |p| i + 2 + p + 2)
+            };
+            row += text[i..end].iter().filter(|&&c| c == b'\n').count();
+            blank(&mut out, i, end);
+            i = end;
+            continue;
+        }
+        match b {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'{' | b'}' => paren = 0,
+            _ => {}
+        }
+        // Less separates arguments with `;` too: `.m(@a; @b: 2px)`.
+        if matches!(b, b'{' | b'}') || (b == b';' && paren == 0) {
+            let st = text.get(stmt..i).unwrap_or_default();
+            let st_row = row.saturating_sub(st.iter().filter(|&&c| c == b'\n').count());
+            let word = |w: &[u8]| {
+                st.starts_with(w) && st.get(w.len()).is_some_and(|c| c.is_ascii_whitespace())
+            };
+            let less_extend = less && st.starts_with(b"&:extend(");
+            if sassy && b != b'{' && (word(b"@extend") || less_extend) {
+                for (p, _) in st.iter().enumerate().filter(|&(p, &c)| {
+                    matches!(c, b'%' | b'.') && p > 0 && !is_css_ident_byte(st[p - 1])
+                }) {
+                    let end = ident_end(stmt + p + 1);
+                    if end > stmt + p + 1 {
+                        let name = String::from_utf8_lossy(&text[stmt + p + 1..end]).into_owned();
+                        refs.push((stmt + p + 1, st_row, name));
+                    }
+                }
+                blank(&mut out, stmt, i + usize::from(b == b';'));
+            } else if sassy && word(b"@include") {
+                let start = stmt
+                    + 8
+                    + st[8..]
+                        .iter()
+                        .take_while(|c| c.is_ascii_whitespace())
+                        .count();
+                let mut name_at = start;
+                let mut end = ident_end(start);
+                if text.get(end) == Some(&b'.') {
+                    blank(&mut out, start, end + 1);
+                    name_at = end + 1;
+                    end = ident_end(name_at);
+                }
+                if end > name_at {
+                    let name = String::from_utf8_lossy(&text[name_at..end]).into_owned();
+                    refs.push((name_at, st_row, name));
+                }
+            } else if less
+                && b != b'{'
+                && matches!(st.first(), Some(b'.' | b'#'))
+                && !st.starts_with(b"#{")
+            {
+                // `.bordered(4px);`, `.rounded;`, `#ns > .m();`: the last name before `(`.
+                let head = st.iter().position(|&c| c == b'(').unwrap_or(st.len());
+                if let Some(p) = st[..head].iter().rposition(|&c| matches!(c, b'.' | b'#')) {
+                    let end = ident_end(stmt + p + 1);
+                    if end > stmt + p + 1 {
+                        let name = String::from_utf8_lossy(&text[stmt + p + 1..end]).into_owned();
+                        refs.push((stmt + p + 1, st_row, name));
+                    }
+                }
+                blank(&mut out, stmt, i + usize::from(b == b';'));
+            } else if b != b'{'
+                && (st.starts_with(b"animation:")
+                    || st.starts_with(b"animation-name:")
+                    || st.starts_with(b"animation "))
+            {
+                // shortcut: every plain word of the value is taken as a keyframes name, so
+                // keywords (`ease`, `infinite`) become unresolved uses too.
+                let colon = st.iter().position(|&c| c == b':').unwrap_or(st.len());
+                let mut p = colon;
+                while p < st.len() {
+                    let at = stmt + p;
+                    let starts = st[p].is_ascii_alphabetic()
+                        || (st[p] == b'-' && st.get(p + 1).is_some_and(u8::is_ascii_alphabetic));
+                    if starts
+                        && !is_css_ident_byte(st[p - 1])
+                        && !matches!(st[p - 1], b'$' | b'@' | b'.')
+                    {
+                        let end = ident_end(at);
+                        if text.get(end) != Some(&b'(') {
+                            let name = String::from_utf8_lossy(&text[at..end]).into_owned();
+                            let r = st_row + st[..p].iter().filter(|&&c| c == b'\n').count();
+                            refs.push((at, r, name));
+                        }
+                        p = end - stmt;
+                    } else {
+                        p += 1;
+                    }
+                }
+            }
+            stmt = i + 1;
+            at_start = true;
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        let first = std::mem::take(&mut at_start);
+        if first {
+            stmt = i;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if (sassy && b == b'$') || (less && b == b'@') {
+            let end = ident_end(i + 1);
+            if end > i + 1 {
+                let after = text[end..].iter().find(|c| !c.is_ascii_whitespace());
+                let is_def = after == Some(&b':');
+                if b == b'@' {
+                    // `@media`, `@import`: an at-rule starts a statement and is no assignment.
+                    if first && !is_def {
+                        i = end;
+                        continue;
+                    }
+                    out[i] = b'$';
+                }
+                if !is_def {
+                    let from = if b == b'@' { i + 1 } else { i };
+                    let name = String::from_utf8_lossy(&text[from..end]).into_owned();
+                    refs.push((from, row, name));
+                }
+                // `t.$primary`: the namespace is blanked so `$primary` parses as a variable.
+                let ns_end = i.saturating_sub(1);
+                if b == b'$' && text.get(ns_end) == Some(&b'.') {
+                    let ns = text[..ns_end]
+                        .iter()
+                        .rev()
+                        .take_while(|&&c| is_css_ident_byte(c))
+                        .count();
+                    blank(&mut out, ns_end - ns, i);
+                }
+                i = end;
+                continue;
+            }
+        } else if sassy && !less && b == b'.' && i > 0 && is_css_ident_byte(text[i - 1]) {
+            // `math.div(`, `t.rem(`: a module member call, not a `.class` selector.
+            let end = ident_end(i + 1);
+            let ns = text[..i]
+                .iter()
+                .rev()
+                .take_while(|&&c| is_css_ident_byte(c))
+                .count();
+            let before = text.get((i - ns).wrapping_sub(1)).copied();
+            if end > i + 1
+                && text.get(end) == Some(&b'(')
+                && !before.is_some_and(|c| matches!(c, b'.' | b'#' | b'%' | b'&' | b'$' | b'@'))
+            {
+                blank(&mut out, i - ns, i + 1);
+            }
+        }
+        i += 1;
+    }
+    (out, refs)
+}
+
 fn walk_css(
     node: Node<'_>,
     src: &[u8],
     parent_selectors: &[String],
     base_line: usize,
-    base_byte: usize,
     facts: &mut FileFacts,
 ) {
     match node.kind() {
         "rule_set" => {
             let mut span = node_span(node);
-            shift_span(&mut span, base_line, base_byte);
+            shift_span(&mut span, base_line, 0);
             let mut next_parents = Vec::new();
             if let Some(selectors_node) = find_child_kind(node, "selectors") {
                 let mut seen: HashSet<String> = HashSet::new();
@@ -1037,7 +1515,7 @@ fn walk_css(
                 };
                 let mut bcur = block.walk();
                 for ch in block.named_children(&mut bcur) {
-                    walk_css(ch, src, active_parents, base_line, base_byte, facts);
+                    walk_css(ch, src, active_parents, base_line, facts);
                 }
             }
             return;
@@ -1046,7 +1524,7 @@ fn walk_css(
             if let Some(name_node) = node.child_by_field_name("name") {
                 let name = node_text(name_node, src).to_string();
                 let mut span = node_span(node);
-                shift_span(&mut span, base_line, base_byte);
+                shift_span(&mut span, base_line, 0);
                 let block_start = find_child_kind(node, "block").map(|b| b.start_byte());
                 facts.symbols.push(SymbolDef {
                     name,
@@ -1063,7 +1541,7 @@ fn walk_css(
             if let Some(block) = find_child_kind(node, "block") {
                 let mut bcur = block.walk();
                 for ch in block.named_children(&mut bcur) {
-                    walk_css(ch, src, parent_selectors, base_line, base_byte, facts);
+                    walk_css(ch, src, parent_selectors, base_line, facts);
                 }
             }
             return;
@@ -1072,7 +1550,7 @@ fn walk_css(
             if let Some(name_node) = find_child_kind(node, "keyframes_name") {
                 let name = node_text(name_node, src).to_string();
                 let mut span = node_span(node);
-                shift_span(&mut span, base_line, base_byte);
+                shift_span(&mut span, base_line, 0);
                 facts.symbols.push(SymbolDef {
                     name,
                     owner_type: None,
@@ -1087,27 +1565,16 @@ fn walk_css(
             }
             return;
         }
-        "include_statement" => {
-            if let Some(id_node) = find_child_kind(node, "identifier") {
-                facts.calls.push(CallSite {
-                    callee_name: node_text(id_node, src).to_string(),
-                    receiver: None,
-                    args: Vec::new(),
-                    enclosing_symbol: None,
-                    enclosing_type: None,
-                    line: base_line + id_node.start_position().row + 1,
-                    byte_offset: base_byte + id_node.start_byte(),
-                });
-            }
-        }
         "declaration" => {
             if let Some(prop_node) = find_child_kind(node, "property_name") {
                 let prop = node_text(prop_node, src).trim();
-                if (prop.starts_with("--") || prop.starts_with('$')) && is_css_ident(prop) {
+                // Less `@var:` (parsed as `$var:` after masking) is named without its sigil.
+                let name = prop.strip_prefix('@').unwrap_or(prop);
+                if (prop.starts_with("--") || prop.starts_with(['$', '@'])) && is_css_ident(name) {
                     let mut span = node_span(node);
-                    shift_span(&mut span, base_line, base_byte);
+                    shift_span(&mut span, base_line, 0);
                     facts.symbols.push(SymbolDef {
-                        name: prop.to_string(),
+                        name: name.to_string(),
                         owner_type: None,
                         trait_name: None,
                         kind: SymbolKind::Function,
@@ -1119,7 +1586,7 @@ fn walk_css(
                     });
                 }
             }
-            collect_var_calls(node, src, base_line, base_byte, facts);
+            collect_var_calls(node, src, base_line, facts);
             return;
         }
         _ => {}
@@ -1127,7 +1594,7 @@ fn walk_css(
 
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        walk_css(child, src, parent_selectors, base_line, base_byte, facts);
+        walk_css(child, src, parent_selectors, base_line, facts);
     }
 }
 
@@ -1185,6 +1652,12 @@ fn collect_cst_selector_tokens(node: Node<'_>, src: &[u8], out: &mut Vec<String>
                 if !name.is_empty() {
                     out.push(name.to_string());
                 }
+            }
+        }
+        // SCSS `%name` placeholder, named without its sigil like `.class` and `#id`.
+        "placeholder" => {
+            if let Some(id) = find_child_kind(node, "identifier") {
+                out.push(node_text(id, src).to_string());
             }
         }
         "tag_name" => {
@@ -1280,38 +1753,33 @@ fn extract_selector_tokens(sel: &str, out: &mut Vec<String>) {
     }
 }
 
-fn collect_var_calls(
-    node: Node<'_>,
-    src: &[u8],
-    base_line: usize,
-    base_byte: usize,
-    facts: &mut FileFacts,
-) {
+/// `var(--x)` reads a custom property; any other call (`rem(8px)`, `t.rem(8px)` with the
+/// namespace masked) is a use of the SCSS `@function` of that name.
+fn collect_var_calls(node: Node<'_>, src: &[u8], base_line: usize, facts: &mut FileFacts) {
     if node.kind() == "call_expression"
         && let Some(fn_node) = find_child_kind(node, "function_name")
-        && node_text(fn_node, src).eq_ignore_ascii_case("var")
-        && let Some(args_node) = find_child_kind(node, "arguments")
     {
-        let mut acur = args_node.walk();
-        if let Some(first_arg) = args_node.named_children(&mut acur).next() {
-            let txt = node_text(first_arg, src).trim();
-            if txt.starts_with("--") && is_css_ident(txt) {
-                facts.calls.push(CallSite {
-                    callee_name: txt.to_string(),
-                    receiver: None,
-                    args: Vec::new(),
-                    enclosing_symbol: None,
-                    enclosing_type: None,
-                    line: base_line + first_arg.start_position().row + 1,
-                    byte_offset: base_byte + first_arg.start_byte(),
-                });
-            }
+        let name = node_text(fn_node, src);
+        let arg = find_child_kind(node, "arguments").and_then(|a| a.named_child(0));
+        let target = if name.eq_ignore_ascii_case("var") {
+            arg.filter(|a| {
+                let t = node_text(*a, src).trim();
+                t.starts_with("--") && is_css_ident(t)
+            })
+        } else {
+            is_css_ident(name).then_some(fn_node)
+        };
+        if let Some(t) = target {
+            let line = base_line + t.start_position().row + 1;
+            let name = node_text(t, src).trim();
+            facts
+                .calls
+                .push(bare_call(name, None, line, t.start_byte()));
         }
-        return;
     }
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        collect_var_calls(child, src, base_line, base_byte, facts);
+        collect_var_calls(child, src, base_line, facts);
     }
 }
 
