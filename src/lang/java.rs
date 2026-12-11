@@ -488,6 +488,7 @@ fn extract_params(
                     name,
                     type_ref,
                     is_variadic: false,
+                    is_optional: false,
                 });
             }
             "spread_parameter" => {
@@ -507,6 +508,7 @@ fn extract_params(
                     name,
                     type_ref,
                     is_variadic: true,
+                    is_optional: false,
                 });
             }
             _ => {}

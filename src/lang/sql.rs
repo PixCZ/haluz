@@ -647,6 +647,7 @@ fn extract_sql_params(args_node: Node<'_>, src: &[u8]) -> Vec<ParamDef> {
                 name: p_name,
                 type_ref: p_type,
                 is_variadic: false,
+                is_optional: false,
             });
         }
     }

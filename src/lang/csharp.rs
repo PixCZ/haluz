@@ -476,22 +476,32 @@ fn extract_params(
 ) -> Vec<ParamDef> {
     let mut out = Vec::new();
     let mut cursor = params.walk();
-    for child in params.named_children(&mut cursor) {
-        if child.kind() != "parameter" {
-            continue;
-        }
-        let is_variadic = node_text(child, src).trim_start().starts_with("params ");
-        let name = child
-            .child_by_field_name("name")
-            .map(|n| node_text(n, src).to_string())
-            .unwrap_or_default();
-        let type_ref = child
-            .child_by_field_name("type")
-            .map(|t| resolve_bounded_type_ref(node_text(t, src), type_bounds));
+    for child in params.children(&mut cursor) {
+        // `params T[] rest` is no `parameter` node: its type and name follow the keyword inline.
+        let (name, type_node, is_variadic, is_optional) = match child.kind() {
+            "parameter" => {
+                let mut c = child.walk();
+                let is_optional = child.children(&mut c).any(|k| k.kind() == "=");
+                (
+                    child.child_by_field_name("name"),
+                    child.child_by_field_name("type"),
+                    false,
+                    is_optional,
+                )
+            }
+            "params" => {
+                let ty = child.next_named_sibling();
+                (ty.and_then(|t| t.next_named_sibling()), ty, true, false)
+            }
+            _ => continue,
+        };
         out.push(ParamDef {
-            name,
-            type_ref,
+            name: name
+                .map(|n| node_text(n, src).to_string())
+                .unwrap_or_default(),
+            type_ref: type_node.map(|t| resolve_bounded_type_ref(node_text(t, src), type_bounds)),
             is_variadic,
+            is_optional,
         });
     }
     out
@@ -883,14 +893,25 @@ fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
     let mut out = Vec::new();
     let mut cursor = args_node.walk();
     for child in args_node.named_children(&mut cursor) {
+        // `M(b: x)` binds by name, not position; its first named child is the parameter name.
+        let name = child
+            .child_by_field_name("name")
+            .map(|n| node_text(n, src).to_string());
         let inner = if child.kind() == "argument" {
-            child.named_child(0).unwrap_or(child)
+            child
+                .named_child(u32::from(name.is_some()))
+                .unwrap_or(child)
         } else {
             child
         };
         let arg = unwrap_await_and_parens(inner);
         let parsed = match arg.kind() {
             "identifier" => ArgExpr::Ident(node_text(arg, src).to_string()),
+            // `(IRequest<T>) x` has the cast type, as `new T()` has `T`.
+            "cast_expression" => arg
+                .child_by_field_name("type")
+                .map(|t| ArgExpr::Constructed(normalize_type_name(node_text(t, src))))
+                .unwrap_or(ArgExpr::Unknown),
             "object_creation_expression" => arg
                 .child_by_field_name("type")
                 .map(|t| ArgExpr::Constructed(normalize_type_name(node_text(t, src))))
@@ -918,7 +939,13 @@ fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
             }
             _ => parse_literal(arg).map_or(ArgExpr::Unknown, ArgExpr::Literal),
         };
-        out.push(parsed);
+        out.push(match name {
+            Some(name) => ArgExpr::Named {
+                name,
+                value: Box::new(parsed),
+            },
+            None => parsed,
+        });
     }
     out
 }

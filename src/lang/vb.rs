@@ -1060,6 +1060,7 @@ fn parse_single_param(seg: &[Tok]) -> Option<ParamDef> {
         name,
         type_ref,
         is_variadic,
+        is_optional: false,
     })
 }
 

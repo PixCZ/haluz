@@ -462,6 +462,8 @@ pub struct ParamDef {
     pub name: String,
     pub type_ref: Option<TypeRef>,
     pub is_variadic: bool,
+    /// Has a default value (C# `int b = 2`): callers may leave it out.
+    pub is_optional: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -524,6 +526,11 @@ pub enum ArgExpr {
         receiver: Option<Box<ReceiverExpr>>,
         method: String,
         arg_count: usize,
+    },
+    /// `M(b: x)` in C#: the value binds to the parameter named `b`, not by position.
+    Named {
+        name: String,
+        value: Box<ArgExpr>,
     },
     Unknown,
 }

@@ -347,6 +347,7 @@ fn extract_params(params: Node<'_>, src: &[u8]) -> Vec<ParamDef> {
                 name: String::new(),
                 type_ref,
                 is_variadic,
+                is_optional: false,
             });
         } else {
             for name in names {
@@ -354,6 +355,7 @@ fn extract_params(params: Node<'_>, src: &[u8]) -> Vec<ParamDef> {
                     name,
                     type_ref: type_ref.clone(),
                     is_variadic,
+                    is_optional: false,
                 });
             }
         }

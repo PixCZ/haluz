@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::ir::{
-    ArgExpr, CallSite, FileFacts, Import, LangId, LocalBinding, ReceiverExpr, Span, SymbolDef,
-    SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, callback_param_type,
+    ArgExpr, CallSite, FileFacts, Import, LangId, LocalBinding, ParamDef, ReceiverExpr, Span,
+    SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, callback_param_type,
     canonical_primitive_name, dictionary_args, normalize_type_name, split_top_level,
 };
 use crate::lang::{
@@ -1917,6 +1917,42 @@ impl QuerySession {
                 if !wanted(&call.callee_name, ci) {
                     continue;
                 }
+                // C# overloads: a call no queried method can take binds to another overload
+                // (`writer.WriteLineAsync()` on a `TextWriter` subclass overriding only the
+                // one-argument form), whatever its receiver. Overrides share the owner's
+                // signature, so the owner's own defs decide; subclass overloads are other methods.
+                if facts.lang == LangId::CSharp
+                    && let Some(owner) = owner_type
+                    && !defs.is_empty()
+                    && defs.iter().all(|d| d.def.kind == SymbolKind::Method)
+                {
+                    let owned = |d: &&MatchedDef| {
+                        [&d.def.owner_type, &d.def.trait_name]
+                            .iter()
+                            .any(|o| o.as_deref().is_some_and(|o| eq_name(o, owner, ci)))
+                    };
+                    let own: Vec<&MatchedDef> = if defs.iter().any(|d| owned(&d)) {
+                        defs.iter().filter(owned).collect()
+                    } else {
+                        defs.iter().collect()
+                    };
+                    // Only primitive parameters are judged: skip resolving arguments otherwise.
+                    let judged = own
+                        .iter()
+                        .any(|d| d.def.params.iter().any(|p| cs_primitive_param(p).is_some()));
+                    let arg_types: Vec<Option<String>> = call
+                        .args
+                        .iter()
+                        .map(|a| judged.then(|| self.resolve_arg_type(path, &facts, call, a))?)
+                        .collect();
+                    if !own
+                        .iter()
+                        .any(|d| Self::cs_def_accepts(call, &d.def, &arg_types))
+                    {
+                        filtered_out += 1;
+                        continue;
+                    }
+                }
                 let mut confidence = Confidence::Exact;
 
                 // The contextual type of `.name()` is unknown: keep it only if the owner defines it.
@@ -1982,6 +2018,17 @@ impl QuerySession {
                         };
                         format!("{shown} ({how})")
                     } else if set_contains(&hierarchy_types, &resolved_base, ci) {
+                        // A receiver typed as an external base (`TextWriter`) can dispatch to any
+                        // override; attributing it to this derived override is speculative and
+                        // shows up as hierarchy FP noise. Keep only repo-known hierarchy receivers.
+                        let repo_type = self
+                            .files
+                            .values()
+                            .any(|f| f.types.iter().any(|t| eq_name(&t.name, &resolved_base, ci)));
+                        if !repo_type {
+                            filtered_out += 1;
+                            continue;
+                        }
                         // `Request.forwarded_priority` calls a class method; a module included
                         // in `Request` adds only instance methods.
                         // shortcut: `extend Mod` (class-level) is recorded like `include`, so its
@@ -3710,6 +3757,11 @@ impl QuerySession {
 
         let mut all_known = true;
         for (idx, arg) in call.args.iter().enumerate() {
+            // `M(b: x)` binds by name; positional expected types cannot judge it.
+            if matches!(arg, ArgExpr::Named { .. }) {
+                all_known = false;
+                continue;
+            }
             let exp_idx = if variadic && idx >= expected.len() {
                 expected.len() - 1
             } else {
@@ -3732,6 +3784,39 @@ impl QuerySession {
         } else {
             Confidence::Probable
         })
+    }
+
+    /// Whether C# method `def` can take `call`: its arity fits and no argument of known type
+    /// is plainly unconvertible to its parameter (`Challenge(props, scheme)` with an
+    /// `AuthenticationProperties` against `string`). `recv.Ext(..)` fills the `this` parameter.
+    fn cs_def_accepts(call: &CallSite, def: &SymbolDef, arg_types: &[Option<String>]) -> bool {
+        let n = call.args.len();
+        let ext = def.trait_name.is_some();
+        'shift: for shift in 0..=usize::from(ext) {
+            if !arity_fits(def, n + shift) {
+                continue;
+            }
+            for (i, arg) in call.args.iter().enumerate() {
+                let param = match arg {
+                    ArgExpr::Named { name, .. } => {
+                        def.params.iter().find(|p| eq_name(&p.name, name, true))
+                    }
+                    // Positional extras beyond the list land in `params T[] rest`.
+                    _ => def
+                        .params
+                        .get(i + shift)
+                        .or_else(|| def.params.last().filter(|p| p.is_variadic)),
+                };
+                if let Some(param) = param
+                    && let Some(actual) = arg_types[i].as_deref()
+                    && !cs_param_accepts(param, actual)
+                {
+                    continue 'shift;
+                }
+            }
+            return true;
+        }
+        false
     }
 
     fn resolve_arg_type(
@@ -3771,6 +3856,7 @@ impl QuerySession {
                 0,
             ),
             ArgExpr::Unknown => None,
+            ArgExpr::Named { value, .. } => self.resolve_arg_type(file_path, facts, call, value),
         }
     }
 
@@ -4891,7 +4977,11 @@ fn arity_fits(def: &SymbolDef, n: usize) -> bool {
         .iter()
         .filter(|p| !matches!(p.name.as_str(), "self" | "&self" | "&mut self" | "mut self"))
         .collect();
-    params.len() == n || params.last().is_some_and(|p| p.is_variadic) && n + 1 >= params.len()
+    let required = params
+        .iter()
+        .filter(|p| !p.is_optional && !p.is_variadic)
+        .count();
+    n >= required && (n <= params.len() || params.last().is_some_and(|p| p.is_variadic))
 }
 
 /// `storage` lives in `storage/…` (Go package, Rust `storage/mod.rs`) or `storage.rs`.
@@ -5008,6 +5098,34 @@ fn def_matches_arg_types(sym: &SymbolDef, expected: &[String]) -> bool {
         }
     }
     true
+}
+
+/// The primitive a C# parameter demands (`params int[] xs` takes `int`): only primitive
+/// parameters are judged, as user types rarely convert implicitly to `string`/`int`.
+fn cs_primitive_param(param: &ParamDef) -> Option<&'static str> {
+    let ty = normalize_type_name(param.type_ref.as_ref()?.effective_type());
+    let target = if param.is_variadic {
+        ty.strip_suffix("[]").unwrap_or(&ty)
+    } else {
+        &ty
+    };
+    canonical_primitive_name(&normalize_type_name(target))
+}
+
+/// Whether a C# value of `actual` may pass as `param`; among primitives only `string`/`bool`
+/// mismatches are judged (numbers widen implicitly).
+fn cs_param_accepts(param: &ParamDef, actual: &str) -> bool {
+    let Some(p) = cs_primitive_param(param) else {
+        return true;
+    };
+    let a = normalize_type_name(actual);
+    match canonical_primitive_name(&a) {
+        Some(pa) => pa == p || ![pa, p].iter().any(|t| matches!(*t, "string" | "bool")),
+        None => {
+            matches!(a.as_str(), "null" | "object" | "Object" | "dynamic" | "var")
+                || is_type_param(&a)
+        }
+    }
 }
 
 fn types_compatible(actual: &str, expected: &str) -> bool {

@@ -2106,6 +2106,66 @@ class App {
             Not("Count", "st.Count", ""),
         ],
     },
+    // C# optional/`params` parameters, named arguments, and overload argument types.
+    Case {
+        lang: "csharp-overloads",
+        files: &[(
+            "Overloads.cs",
+            r#"using System;
+class Storage {
+    public void Save(string s) {}
+    public void Save(string s, int retries = 2) {}
+    public void SaveAll(params string[] names) {}
+    public void Log(int level = 0, string msg = "x") {}
+}
+class Opt {
+    public void Send(string text, int retries = 2) {}
+}
+class NumBox {
+    public void Save(int n) {}
+}
+class App {
+    void Run(Storage st, Opt opt, NumBox box, object raw) {
+        st.Save("one");
+        st.Save("two", 3);
+        st.Save(s: "named");
+        st.SaveAll("a", "b");
+        st.SaveAll();
+        st.Log(msg: "hi");
+        st.Log(msg: 7);
+        st.SaveAll(7);
+        opt.Send("hi");
+        box.Save("text");
+        box.Save(4);
+        box.Save((string)raw);
+        box.Save((int)raw);
+        var cast = (Storage)raw;
+        cast.Save("cast");
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Storage.Save", "st.Save(\"one\")", "exact: Storage"),
+            Has("Storage.Save", "st.Save(\"two\", 3)", "exact: Storage"),
+            Has("Storage.Save", "st.Save(s: \"named\")", "exact: Storage"),
+            Has("Storage.Save", "cast.Save(\"cast\")", "exact: Storage"),
+            Has("Storage.SaveAll", "st.SaveAll()", "exact: Storage"),
+            Has(
+                "Storage.SaveAll",
+                "st.SaveAll(\"a\", \"b\")",
+                "exact: Storage",
+            ),
+            Not("Storage.SaveAll", "st.SaveAll(7)", ""),
+            Has("Storage.Log", "st.Log(msg: \"hi\")", "exact: Storage"),
+            Not("Storage.Log", "st.Log(msg: 7)", ""),
+            Has("Opt.Send", "opt.Send(\"hi\")", "exact: Opt"),
+            Has("NumBox.Save", "box.Save(4)", "exact: NumBox"),
+            Not("NumBox.Save", "box.Save(\"text\")", ""),
+            Not("NumBox.Save", "box.Save((string)raw)", ""),
+            Has("NumBox.Save", "box.Save((int)raw)", "NumBox"),
+        ],
+    },
     Case {
         lang: "ts-gaps",
         files: &[

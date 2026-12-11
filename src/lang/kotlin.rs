@@ -356,6 +356,7 @@ fn extract_params(
             name,
             type_ref: tr,
             is_variadic: false,
+            is_optional: false,
         });
     }
     out

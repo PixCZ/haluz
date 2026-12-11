@@ -480,6 +480,7 @@ fn walk_swift(
                             name: pname,
                             type_ref: ptr,
                             is_variadic: false,
+                            is_optional: false,
                         });
                     }
                     "user_type" => return_type = Some(TypeRef::from_raw(node_text(ch, src))),
@@ -727,6 +728,7 @@ fn walk_dart(
                                     name: node_text(pn, src).to_string(),
                                     type_ref: ptr,
                                     is_variadic: false,
+                                    is_optional: false,
                                 });
                             }
                         }
@@ -1316,6 +1318,7 @@ fn walk_zig(
                                         .child_by_field_name("type")
                                         .map(|t| TypeRef::from_raw(node_text(t, src))),
                                     is_variadic: false,
+                                    is_optional: false,
                                 });
                             }
                         }

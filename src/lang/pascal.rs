@@ -257,6 +257,7 @@ fn extract_params(args: Node<'_>, src: &[u8]) -> Vec<ParamDef> {
                 name,
                 type_ref,
                 is_variadic: false,
+                is_optional: false,
             });
         }
     }

@@ -780,12 +780,14 @@ fn extract_params(
                 name,
                 type_ref,
                 is_variadic,
+                is_optional: false,
             });
         } else if child.kind() == "identifier" {
             out.push(ParamDef {
                 name: node_text(child, src).to_string(),
                 type_ref: None,
                 is_variadic: false,
+                is_optional: false,
             });
         }
     }

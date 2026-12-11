@@ -267,6 +267,7 @@ fn extract_params(params: Node<'_>, src: &[u8]) -> Vec<ParamDef> {
                 name,
                 type_ref,
                 is_variadic: child.kind() == "variadic_parameter",
+                is_optional: false,
             });
         }
     }
