@@ -11,7 +11,7 @@ use crate::ir::{
 };
 use crate::lang::{
     all_extensions, for_path, line_from_byte, line_snippet_1based, line_snippet_at,
-    parse_files_parallel, read_source_utf8_or_cp1250,
+    parse_files_parallel, read_source_utf8_or_cp1250, web::pascal_case,
 };
 use crate::sandbox::validate_path_within_root;
 use crate::search::{
@@ -1688,6 +1688,12 @@ impl QuerySession {
                         }
                     }
                 }
+                // `UserCard.title`: `UserCard.vue` declares its props without naming itself.
+                companion_htmls.extend(self.files_named(owner).into_iter().filter(|p| {
+                    sym_only_set.contains(p)
+                        && p.extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("vue") || e == "svelte")
+                }));
                 if !companion_htmls.is_empty() {
                     self.load_files_parallel(&companion_htmls);
                     symbol_candidates.extend(companion_htmls);
@@ -1718,8 +1724,37 @@ impl QuerySession {
             self.extra_walks_remaining = usize::from(arg_types.is_some());
             let scan = self.search_ident(symbol, MAX_SCAN_FILES)?;
             self.note_truncated(scan.total_matched.saturating_sub(scan.files.len()));
-            let candidates = scan.files;
+            let mut candidates = scan.files;
             self.load_files_parallel(&candidates);
+            // `import UserCard from './UserCard.vue'`: a single-file component is named only by
+            // its file, which need not mention `UserCard` or `<user-card>`.
+            let pascal = pascal_case(symbol);
+            let sfc: Vec<PathBuf> = candidates
+                .iter()
+                .filter_map(|p| Some((p.parent()?, self.files.get(p)?)))
+                .flat_map(|(dir, f)| f.imports.iter().map(move |i| (dir, i)))
+                .filter(|(_, i)| i.local_name == pascal)
+                .filter_map(|(dir, i)| {
+                    let m = i.module_path.trim_matches(['"', '\'', '`']);
+                    let rel = m.strip_suffix(".vue").or(m.strip_suffix(".svelte"))?;
+                    rel.starts_with('.').then(|| {
+                        let mut target = dir.to_path_buf();
+                        for seg in m.split('/') {
+                            match seg {
+                                "." | "" => {}
+                                ".." => {
+                                    target.pop();
+                                }
+                                s => target.push(s),
+                            }
+                        }
+                        target
+                    })
+                })
+                .filter(|p| p.is_file() && !candidates.contains(p))
+                .collect();
+            self.load_files_parallel(&sfc);
+            candidates.extend(sfc);
             (candidates, HashSet::new(), HashSet::new())
         };
 
@@ -2122,6 +2157,15 @@ impl QuerySession {
                                 self.resolve_receiver_type(path, &facts, call, recv, 0)
                             {
                                 format!("{ty} ({how})")
+                            } else if matches!(recv, ReceiverExpr::Constructed(t) if t.starts_with('<'))
+                            {
+                                // A binding on a component the repo does not define: a kebab
+                                // `(gov-click)` is a DOM event, any other name an outside prop.
+                                if !call.callee_name.contains('-') {
+                                    filtered_out += 1;
+                                    continue;
+                                }
+                                "direct call".to_string()
                             } else {
                                 confidence = Confidence::Unresolved;
                                 "unresolved receiver".to_string()
@@ -2175,8 +2219,20 @@ impl QuerySession {
             }
         }
 
-        if owner_type.is_none() && selector_hint {
-            self.collect_string_selector_matches(&candidates, symbol, &defs, &mut calls);
+        // `getByTestId('login')`, `cy.get('[data-cy=login]')` use a `data-testid="login"` hook.
+        let hook_def = defs.iter().any(|d| {
+            ["data-test", "data-cy", "data-qa"]
+                .iter()
+                .any(|h| d.def.signature.contains(h))
+        });
+        if owner_type.is_none() && (selector_hint || hook_def) {
+            self.collect_string_selector_matches(
+                &candidates,
+                symbol,
+                &defs,
+                !selector_hint,
+                &mut calls,
+            );
         }
 
         self.match_method_refs(
@@ -2697,6 +2753,8 @@ impl QuerySession {
         candidates: &[PathBuf],
         selector: &str,
         defs: &[MatchedDef],
+        // Only lines that look up a test hook: a plain word like `login` is in many strings.
+        hook_only: bool,
         calls: &mut Vec<MatchedCall>,
     ) {
         // A def line (an Angular `selector: 'app-x'`) is not also a use of itself.
@@ -2726,6 +2784,9 @@ impl QuerySession {
             for (idx, line_txt) in src.lines().enumerate() {
                 let line_num = idx + 1;
                 if already.contains(&(path, line_num)) {
+                    continue;
+                }
+                if hook_only && !["TestId", "data-"].iter().any(|h| line_txt.contains(h)) {
                     continue;
                 }
                 if line_contains_selector_in_string(line_txt, selector)
@@ -3109,6 +3170,18 @@ impl QuerySession {
                 .enclosing_type
                 .as_ref()
                 .map(|t| (t.clone(), "this/self".to_string())),
+            // `<app-child [item]>`: the class whose selector def (loaded as a producer of the
+            // queried owner) names the tag.
+            // `<UserCard :title>`: the `.vue`/`.svelte` file def, loaded with the prop it declares.
+            ReceiverExpr::Constructed(t) if t.starts_with('<') => {
+                let tag = t.trim_matches(['<', '>']);
+                std::iter::once(facts)
+                    .chain(self.files.values())
+                    .flat_map(|f| &f.symbols)
+                    .filter(|s| s.name == tag && s.owner_type.is_none())
+                    .find_map(|s| s.return_type.as_ref())
+                    .map(|r| (r.base.clone(), t.clone()))
+            }
             ReceiverExpr::Constructed(t) => {
                 let resolved = resolve_import_alias(facts, t);
                 Some((resolved, "new".to_string()))
@@ -4644,7 +4717,8 @@ fn resolve_import_alias(facts: &FileFacts, name: &str) -> String {
     let norm = normalize_type_name(name);
     let ci = facts.lang.is_case_insensitive();
     for imp in &facts.imports {
-        if eq_name(&imp.local_name, &norm, ci) {
+        // A whole-module import (Sass `@use 'x' as ns`) keeps its local name.
+        if eq_name(&imp.local_name, &norm, ci) && imp.original_name != "*" {
             return imp.original_name.clone();
         }
     }
@@ -5004,7 +5078,8 @@ fn enclosing_label(facts: &FileFacts, call: &CallSite) -> String {
 /// `import * as utils from './utils'`, Go `import "x/storage"`: the import is the module named
 /// `owner` itself, not a class imported from a package (`import { ModuleRef } from '@nestjs/core'`).
 fn is_module_import(import: &Import, owner: &str) -> bool {
-    import.local_name == owner && module_dir_name(import).eq_ignore_ascii_case(owner)
+    import.local_name == owner
+        && (import.original_name == "*" || module_dir_name(import).eq_ignore_ascii_case(owner))
 }
 
 /// Whether `def` accepts `n` arguments (Rust methods list `self` among params).
@@ -5028,7 +5103,9 @@ fn in_module(path: &Path, module: &str) -> bool {
         .into_iter()
         .flat_map(Path::components)
         .filter_map(|c| c.as_os_str().to_str())
+        // A Sass partial `_x.scss` is the module `x`.
         .chain(stem)
+        .chain(stem.and_then(|s| s.strip_prefix('_')))
         .any(|seg| seg.eq_ignore_ascii_case(module))
 }
 

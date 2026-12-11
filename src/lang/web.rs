@@ -3,7 +3,9 @@ use std::path::Path;
 
 use tree_sitter::{Language, Node, Parser, Range, Tree};
 
-use crate::ir::{CallSite, FileFacts, LangId, ReceiverExpr, Span, SymbolDef, SymbolKind};
+use crate::ir::{
+    CallSite, FileFacts, Import, LangId, ReceiverExpr, Span, SymbolDef, SymbolKind, TypeRef,
+};
 use crate::lang::ts_js::TypeScriptLayer;
 use crate::lang::{LanguageLayer, compact_signature, node_span, node_text, top_level_vars};
 
@@ -40,8 +42,64 @@ impl LanguageLayer for HtmlLayer {
             });
         let root = reparsed.as_ref().unwrap_or(tree).root_node();
         walk_template(path, source, root, companion.as_deref(), &mut facts);
+        // A single-file component is defined by its file: `UserCard.vue` is `UserCard`, used as
+        // `<UserCard>` or `<user-card>`.
+        if let Some(name) = sfc_component(path) {
+            let kebab = kebab_case(&name);
+            let line_end = source
+                .iter()
+                .position(|&b| b == b'\n')
+                .unwrap_or(source.len());
+            let file = path
+                .file_name()
+                .and_then(|f| f.to_str())
+                .unwrap_or_default();
+            let kebab = kebab.contains('-').then_some(kebab);
+            for n in std::iter::once(name.clone())
+                .chain(kebab)
+                .filter(|n| is_css_ident(n))
+            {
+                facts.symbols.push(SymbolDef {
+                    name: n,
+                    owner_type: None,
+                    trait_name: None,
+                    kind: SymbolKind::Function,
+                    params: Vec::new(),
+                    return_type: Some(TypeRef::from_raw(&name)),
+                    signature: format!("component {name} ({file})"),
+                    span: Span {
+                        start_line: 1,
+                        end_line: 1,
+                        start_byte: 0,
+                        end_byte: line_end,
+                    },
+                    locals: Vec::new(),
+                });
+            }
+        }
         facts
     }
+}
+
+/// The component a `.vue` / `.svelte` file defines, named after the file in PascalCase.
+fn sfc_component(path: &Path) -> Option<String> {
+    let ext = path.extension()?.to_str()?;
+    if !(ext.eq_ignore_ascii_case("vue") || ext.eq_ignore_ascii_case("svelte")) {
+        return None;
+    }
+    Some(pascal_case(path.file_stem()?.to_str()?)).filter(|n| !n.is_empty())
+}
+
+/// `UserCard` -> `user-card`.
+fn kebab_case(s: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in s.char_indices() {
+        if c.is_uppercase() && i > 0 {
+            out.push('-');
+        }
+        out.extend(c.to_lowercase());
+    }
+    out
 }
 
 /// Svelte `{a > b}` / `on:click={() => f()}`: the HTML grammar ends a tag at the `>` and an
@@ -209,7 +267,8 @@ pub fn extract_angular_decorator(deco: Node<'_>, src: &[u8], class: &str, facts:
                             trait_name: None,
                             kind: SymbolKind::Function,
                             params: Vec::new(),
-                            return_type: None,
+                            // `<app-x [item]>` binds members of the class the selector yields.
+                            return_type: Some(TypeRef::from_raw(class)),
                             signature: format!("{} -> class {class}", node_text(pair, src)),
                             span: node_span(pair),
                             locals: Vec::new(),
@@ -366,6 +425,23 @@ fn extract_embedded_script(raw: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut Fil
         tree.root_node(),
         script_bytes,
     ));
+    if let Some(comp) = sfc_component(ctx.path) {
+        let mut members = Vec::new();
+        component_members(tree.root_node(), script_bytes, &mut members);
+        for (node, name) in members {
+            sub.symbols.push(SymbolDef {
+                name,
+                owner_type: Some(comp.clone()),
+                trait_name: None,
+                kind: SymbolKind::Variable,
+                params: Vec::new(),
+                return_type: None,
+                signature: compact_ws(node_text(node, script_bytes)),
+                span: node_span(node),
+                locals: Vec::new(),
+            });
+        }
+    }
     let sym_offset = facts.symbols.len();
 
     facts.imports.extend(sub.imports);
@@ -396,6 +472,76 @@ fn extract_embedded_script(raw: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut Fil
     facts.calls.extend(sub.calls);
 }
 
+/// Props and events a component script declares: Vue `defineProps<{ title: string }>()`,
+/// `defineProps({ title: String })` / `(['title'])`, `defineEmits<{ (e: 'save'): void }>()` /
+/// `<{ save: [] }>` / `(['save'])`, and Svelte 5 `let { title } = $props()`.
+fn component_members<'a>(node: Node<'a>, src: &[u8], out: &mut Vec<(Node<'a>, String)>) {
+    let text = |n: Node<'_>| node_text(n, src).trim_matches(['\'', '"', '`']).to_string();
+    let callee = |n: Node<'_>| n.child_by_field_name("function").map(|f| node_text(f, src));
+    let mut cursor = node.walk();
+    let kids = |n: Node<'a>| {
+        let mut c = n.walk();
+        n.named_children(&mut c).collect::<Vec<_>>()
+    };
+    match node.kind() {
+        "call_expression" if matches!(callee(node), Some("defineProps" | "defineEmits")) => {
+            let typed = node
+                .child_by_field_name("type_arguments")
+                .and_then(|t| t.named_child(0))
+                .filter(|t| t.kind() == "object_type");
+            for m in typed.map(kids).unwrap_or_default() {
+                let name = match m.kind() {
+                    "property_signature" => m.child_by_field_name("name"),
+                    // `(e: 'save', id: number): void`: the event is the first parameter's type.
+                    "call_signature" => m
+                        .child_by_field_name("parameters")
+                        .and_then(|p| p.named_child(0))
+                        .and_then(|p| p.child_by_field_name("type"))
+                        .and_then(|t| t.named_child(0))
+                        .and_then(|t| t.named_child(0))
+                        .filter(|s| s.kind() == "string"),
+                    _ => None,
+                };
+                out.extend(name.map(|n| (m, text(n))));
+            }
+            let arg = node
+                .child_by_field_name("arguments")
+                .and_then(|a| a.named_child(0));
+            for m in arg.map(kids).unwrap_or_default() {
+                let name = match (arg.map(|a| a.kind()), m.kind()) {
+                    (Some("array"), "string")
+                    | (Some("object"), "shorthand_property_identifier") => Some(m),
+                    (Some("object"), "pair") => m.child_by_field_name("key"),
+                    _ => None,
+                };
+                out.extend(name.map(|n| (m, text(n))));
+            }
+        }
+        "variable_declarator"
+            if node
+                .child_by_field_name("value")
+                .is_some_and(|v| v.kind() == "call_expression" && callee(v) == Some("$props")) =>
+        {
+            let pattern = node
+                .child_by_field_name("name")
+                .filter(|p| p.kind() == "object_pattern");
+            for m in pattern.map(kids).unwrap_or_default() {
+                let name = match m.kind() {
+                    "shorthand_property_identifier_pattern" => Some(m),
+                    "pair_pattern" => m.child_by_field_name("key"),
+                    "object_assignment_pattern" => m.child_by_field_name("left"),
+                    _ => None,
+                };
+                out.extend(name.map(|n| (m, text(n))));
+            }
+        }
+        _ => {}
+    }
+    for child in node.named_children(&mut cursor) {
+        component_members(child, src, out);
+    }
+}
+
 fn extract_embedded_style(raw: Node<'_>, lang_attr: &str, src: &[u8], facts: &mut FileFacts) {
     let style = src
         .get(raw.start_byte()..raw.end_byte())
@@ -409,16 +555,31 @@ fn extract_tag(tag_node: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut FileFacts)
         return;
     };
     let tag_name = node_text(tag_name_node, ctx.src);
-    if tag_name.contains('-') || tag_name.chars().next().is_some_and(char::is_uppercase) {
-        facts.calls.push(CallSite {
-            callee_name: tag_name.to_string(),
-            receiver: None,
-            args: Vec::new(),
-            enclosing_symbol: None,
-            enclosing_type: ctx.companion.map(str::to_string),
-            line: tag_name_node.start_position().row + 1,
-            byte_offset: tag_name_node.start_byte(),
-        });
+    let upper = tag_name.starts_with(char::is_uppercase);
+    let sfc = ctx
+        .path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("vue") || e.eq_ignore_ascii_case("svelte"));
+    // The child an attribute binds into: an Angular selector, or the SFC a Vue `<user-card>`
+    // names in PascalCase.
+    let component = (upper || tag_name.contains('-')).then(|| {
+        if sfc && !upper {
+            pascal_case(tag_name)
+        } else {
+            tag_name.to_string()
+        }
+    });
+    if let Some(comp) = &component {
+        let (line, byte) = (
+            tag_name_node.start_position().row + 1,
+            tag_name_node.start_byte(),
+        );
+        facts
+            .calls
+            .push(bare_call(tag_name, ctx.companion, line, byte));
+        if comp != tag_name {
+            facts.calls.push(bare_call(comp, ctx.companion, line, byte));
+        }
     }
 
     let mut cursor = tag_node.walk();
@@ -433,6 +594,16 @@ fn extract_tag(tag_node: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut FileFacts)
         let attr_line = name_node.start_position().row + 1;
         let attr_byte = name_node.start_byte();
         let val_node = extract_attr_value_node(attr, ctx.src);
+        let braced = val_node.is_some_and(|v| node_text(v, ctx.src).starts_with('{'));
+        let binding = component
+            .as_ref()
+            .and_then(|_| component_binding(attr_name, sfc || upper || braced));
+        if let Some(name) = &binding {
+            facts.calls.push(CallSite {
+                receiver: Some(ReceiverExpr::Constructed(format!("<{tag_name}>"))),
+                ..bare_call(name, ctx.companion, attr_line, attr_byte)
+            });
+        }
 
         // `#ref`, `let-item`, and slot props `#item="{ row }"` / `v-slot="{ row }"` are locals.
         if let Some(name) = attr_name
@@ -538,7 +709,7 @@ fn extract_tag(tag_node: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut FileFacts)
                 }
             }
         } else if let Some(ev_name) = parse_event_binding_name(attr_name) {
-            if ev_name.contains('-') {
+            if ev_name.contains('-') && binding.is_none() {
                 facts.calls.push(CallSite {
                     callee_name: ev_name.to_string(),
                     receiver: None,
@@ -993,7 +1164,56 @@ fn find_matching_paren(bytes: &[u8], open: usize) -> Option<usize> {
     None
 }
 
-fn is_test_hook_attr(name: &str) -> bool {
+/// The child prop or event an attribute of a component tag binds: Angular `[item]`, `(saved)`,
+/// `[(value)]`; Vue `:title` / `v-bind:title` (kebab props as camelCase), `@save` / `v-on:save`;
+/// Svelte `bind:value`, `on:save`; with `plain`, `title="x"` / Svelte `title={x}` too.
+fn component_binding(attr: &str, plain: bool) -> Option<String> {
+    let inner = |open: &str, close: &str| attr.strip_prefix(open)?.strip_suffix(close);
+    let event = |n: &str| n.split(['.', '|']).next().map(str::to_string);
+    let prop = if let Some(n) = inner("[(", ")]").or_else(|| inner("[", "]")) {
+        n.to_string()
+    } else if let Some(n) = inner("(", ")") {
+        return event(n).filter(|n| is_css_ident(n));
+    } else if let Some(n) = ["@", "v-on:", "on:"]
+        .iter()
+        .find_map(|p| attr.strip_prefix(p))
+    {
+        return event(n).filter(|n| is_css_ident(n));
+    } else if let Some(n) = [":", "v-bind:", "bind:"]
+        .iter()
+        .find_map(|p| attr.strip_prefix(p))
+    {
+        camel_case(n)
+    } else if plain && !["v-", "data-", "aria-"].iter().any(|p| attr.starts_with(p)) {
+        camel_case(attr)
+    } else {
+        return None;
+    };
+    let native = [
+        "class", "style", "id", "key", "ref", "slot", "is", "ngClass", "ngStyle",
+    ];
+    (is_css_ident(&prop) && !native.contains(&prop.as_str())).then_some(prop)
+}
+
+/// `user-card` -> `userCard`.
+fn camel_case(s: &str) -> String {
+    let mut parts = s.split('-');
+    let head = parts.next().unwrap_or_default().to_string();
+    head + &parts.map(pascal_case).collect::<String>()
+}
+
+/// `user-card` -> `UserCard`.
+pub(crate) fn pascal_case(s: &str) -> String {
+    s.split(['-', '_'])
+        .flat_map(|seg| {
+            let mut c = seg.chars();
+            c.next()
+                .map(|f| f.to_uppercase().chain(c).collect::<String>())
+        })
+        .collect()
+}
+
+pub(crate) fn is_test_hook_attr(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
         "data-test" | "data-testid" | "data-test-id" | "data-cy" | "data-qa"
@@ -1067,7 +1287,7 @@ fn extract_style(
     } else {
         tree_sitter_scss::language()
     };
-    let (masked, refs) = scan_style(text, dialect);
+    let (masked, refs, namespaced) = scan_style(text, dialect);
     let tree = match parsed {
         Some(t) if converted.is_none() && masked == text => t.clone(),
         _ => {
@@ -1098,6 +1318,13 @@ fn extract_style(
             .calls
             .push(bare_call(&name, None, base_line + row + 1, at));
     }
+    // `ns.$x`, `@include ns.m`, `ns.f()` read the module `@use 'x' as ns` imported.
+    for c in facts.calls.iter_mut().skip(first_call) {
+        if let Some((_, ns)) = namespaced.iter().find(|(at, _)| *at == c.byte_offset) {
+            c.receiver = Some(ReceiverExpr::Ident(ns.clone()));
+        }
+    }
+    facts.imports.extend(style_imports(&masked));
     // Sass was rewritten on the same rows; map byte offsets back column by column.
     let (from, to) = (line_starts(text), line_starts(src));
     let fix = |b: usize| {
@@ -1113,6 +1340,42 @@ fn extract_style(
     for c in facts.calls.iter_mut().skip(first_call) {
         c.byte_offset = fix(c.byte_offset);
     }
+}
+
+/// Sass `@use 'x' as ns;` / `@use 'x';` (namespace `x`) / `@forward` / `@import 'a', 'b';` as
+/// whole-module imports (`original_name` `*`), the module path without its extension.
+fn style_imports(masked: &[u8]) -> Vec<Import> {
+    let text = String::from_utf8_lossy(masked);
+    let mut out = Vec::new();
+    for st in text.split([';', '{', '}']).map(str::trim) {
+        let Some(rest) = ["@use", "@forward", "@import"]
+            .iter()
+            .find_map(|k| st.strip_prefix(k))
+            .filter(|r| r.starts_with([' ', '\t', '\n', '\'', '"']))
+        else {
+            continue;
+        };
+        let alias = rest
+            .split_once(" as ")
+            .map(|(_, a)| a.split_whitespace().next().unwrap_or_default());
+        for module in rest.split(['\'', '"']).skip(1).step_by(2) {
+            let module = [".scss", ".sass", ".less", ".css"]
+                .iter()
+                .find_map(|e| module.strip_suffix(e))
+                .unwrap_or(module);
+            // `@use 'sass:math'` is `math`.
+            let file = module.rsplit(['/', ':']).next().unwrap_or(module);
+            let local = alias.unwrap_or_else(|| file.trim_start_matches('_'));
+            if !module.is_empty() && local != "*" {
+                out.push(Import {
+                    local_name: local.to_string(),
+                    original_name: "*".to_string(),
+                    module_path: module.to_string(),
+                });
+            }
+        }
+    }
+    out
 }
 
 fn line_starts(s: &[u8]) -> Vec<usize> {
@@ -1148,19 +1411,61 @@ fn map_offset(
     (start + col).min(end)
 }
 
-/// Indented Sass as SCSS, row for row: `{`, `;` and `}` are appended to line ends, `=m` and
-/// `+m` become `@mixin m` and `@include m`.
-/// shortcut: no multi-line selectors or values beyond `,` continuations; a full Sass grammar
-/// would be needed for those.
+/// Indented Sass as SCSS, row for row: `{`, `;` and `}` are appended to statement ends, `=m`
+/// and `+m` become `@mixin m` and `@include m`. A statement goes on over lines ending in `,` or
+/// while a `(` / `[` is open (`$map: (` ... `)`, `+m(1,` ... `2)`).
 fn sass_to_scss(src: &str) -> (String, Vec<(usize, usize)>) {
     let lines: Vec<&str> = src.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+    // Where a trailing `// note` starts; `url(http://x)` has no space before its `//`.
+    let cuts: Vec<usize> = lines
+        .iter()
+        .map(|l| {
+            l.match_indices("//")
+                .find(|&(p, _)| p == 0 || l[..p].ends_with([' ', '\t']))
+                .map_or(l.len(), |(p, _)| p)
+        })
+        .collect();
+    // Lines that start inside an open bracket continue the statement before them.
+    let mut depth = 0usize;
+    // Indent of the statement that opened the bracket.
+    let mut start = 0usize;
+    let mut quote: Option<char> = None;
+    let cont: Vec<bool> = lines
+        .iter()
+        .zip(&cuts)
+        .map(|(l, &cut)| {
+            let body = l.trim_start();
+            let indent = l.len() - body.len();
+            // A continuation is indented past its statement or closes the bracket, so a stray
+            // `(` (in a comment) cannot swallow the rest of the file.
+            let inside =
+                depth > 0 && (body.is_empty() || indent > start || body.starts_with([')', ']']));
+            if !inside {
+                depth = 0;
+                start = indent;
+            }
+            for c in l[..cut].chars() {
+                match (quote, c) {
+                    (Some(q), _) if c == q => quote = None,
+                    (Some(_), _) => {}
+                    (None, '"' | '\'') => quote = Some(c),
+                    (None, '(' | '[') => depth += 1,
+                    (None, ')' | ']') => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+            quote = None;
+            inside
+        })
+        .collect();
     let mut comment_indent: Option<usize> = None;
     let indents: Vec<Option<usize>> = lines
         .iter()
-        .map(|l| {
+        .zip(&cont)
+        .map(|(l, &inside)| {
             let body = l.trim_start();
             let indent = l.len() - body.len();
-            if body.is_empty() {
+            if body.is_empty() || inside {
                 return None;
             }
             if comment_indent.is_some_and(|c| indent > c) {
@@ -1175,22 +1480,22 @@ fn sass_to_scss(src: &str) -> (String, Vec<(usize, usize)>) {
         })
         .collect();
     let mut open: Vec<usize> = Vec::new();
-    let mut out = Vec::with_capacity(lines.len());
+    let mut out: Vec<String> = lines.iter().map(|l| (*l).to_string()).collect();
     let mut shifts = vec![(0, 0); lines.len()];
     for (i, line) in lines.iter().enumerate() {
         let Some(indent) = indents.get(i).copied().flatten() else {
-            out.push((*line).to_string());
             continue;
         };
-        let next = indents.iter().skip(i + 1).find_map(|n| *n).unwrap_or(0);
-        let body = line.trim_start();
-        // A trailing `// note` stays after what is appended; `url(http://x)` has no space before.
-        let cut = body
-            .match_indices("//")
-            .find(|&(p, _)| body[..p].ends_with([' ', '\t']))
-            .map_or(body.len(), |(p, _)| p);
-        let (code, note) = body.split_at(cut);
-        let code = code.trim_end();
+        // The statement's last line, where its `{` / `;` / `}` go.
+        let last = i + cont.iter().skip(i + 1).take_while(|&&c| c).count();
+        let next = indents.iter().skip(last + 1).find_map(|n| *n).unwrap_or(0);
+        let split = |j: usize| {
+            let l = lines.get(j).copied().unwrap_or_default();
+            let (code, note) = l.split_at(cuts.get(j).copied().unwrap_or(l.len()).min(l.len()));
+            (code.trim_end().to_string(), note)
+        };
+        let (code, note) = split(i);
+        let code = &code[indent.min(code.len())..];
         let mut s = line[..indent].to_string();
         let keyword = match code.as_bytes() {
             [b'=', c, ..] if c.is_ascii_alphabetic() => "@mixin ",
@@ -1206,33 +1511,48 @@ fn sass_to_scss(src: &str) -> (String, Vec<(usize, usize)>) {
                 *sh = (indent, keyword.len() - 1);
             }
         }
+        let (mut end, end_note) = if last == i {
+            (s, note)
+        } else {
+            if let Some(o) = out.get_mut(i) {
+                *o = format!("{s}{}{note}", if note.is_empty() { "" } else { " " });
+            }
+            split(last)
+        };
         if next > indent {
-            s += " {";
+            end += " {";
             open.push(indent);
-        } else if !code.ends_with(',') {
-            s.push(';');
+        } else if !end.ends_with(',') {
+            end.push(';');
         }
         while open.last().is_some_and(|&o| o >= next) {
             open.pop();
-            s += " }";
+            end += " }";
         }
-        if !note.is_empty() {
-            s.push(' ');
-            s += note;
+        if !end_note.is_empty() {
+            end.push(' ');
+            end += end_note;
         }
-        out.push(s);
+        if let Some(o) = out.get_mut(last) {
+            *o = end;
+        }
     }
     (out.join("\n"), shifts)
 }
+
+/// The masked text, the uses `(byte, row, name)`, and the `ns.` module of a use at `byte`.
+type ScannedStyle = (Vec<u8>, Vec<(usize, usize, String)>, Vec<(usize, String)>);
 
 /// One pass over a stylesheet. Returns a same-length copy that the grammar parses cleanly
 /// (comments, `@extend` and Less mixin-call statements blanked, `ns.` member prefixes blanked,
 /// Less `@var` as `$var`) and the uses found as `(byte, row, name)`: `@include`/`@extend`
 /// targets, Less mixin calls, `$var`/Less `@var` reads and `animation` keyframes names.
 /// Selector-like names are sigil-less, like the defs (`%ph`, `@var` -> `ph`, `var`).
-fn scan_style(text: &[u8], dialect: Dialect) -> (Vec<u8>, Vec<(usize, usize, String)>) {
+fn scan_style(text: &[u8], dialect: Dialect) -> ScannedStyle {
     let mut out = text.to_vec();
     let mut refs: Vec<(usize, usize, String)> = Vec::new();
+    let mut namespaced: Vec<(usize, String)> = Vec::new();
+    let lossy = |from: usize, to: usize| String::from_utf8_lossy(&text[from..to]).into_owned();
     let sassy = dialect != Dialect::Css;
     let less = dialect == Dialect::Less;
     let ident_end = |from: usize| {
@@ -1330,6 +1650,7 @@ fn scan_style(text: &[u8], dialect: Dialect) -> (Vec<u8>, Vec<(usize, usize, Str
                 let mut end = ident_end(start);
                 if text.get(end) == Some(&b'.') {
                     blank(&mut out, start, end + 1);
+                    namespaced.push((end + 1, lossy(start, end)));
                     name_at = end + 1;
                     end = ident_end(name_at);
                 }
@@ -1357,8 +1678,32 @@ fn scan_style(text: &[u8], dialect: Dialect) -> (Vec<u8>, Vec<(usize, usize, Str
                     || st.starts_with(b"animation-name:")
                     || st.starts_with(b"animation "))
             {
-                // shortcut: every plain word of the value is taken as a keyframes name, so
-                // keywords (`ease`, `infinite`) become unresolved uses too.
+                // Every plain word of the value but the animation keywords is a keyframes name.
+                const KEYWORDS: &[&str] = &[
+                    "ease",
+                    "ease-in",
+                    "ease-out",
+                    "ease-in-out",
+                    "linear",
+                    "step-start",
+                    "step-end",
+                    "infinite",
+                    "normal",
+                    "reverse",
+                    "alternate",
+                    "alternate-reverse",
+                    "none",
+                    "forwards",
+                    "backwards",
+                    "both",
+                    "running",
+                    "paused",
+                    "initial",
+                    "inherit",
+                    "unset",
+                    "revert",
+                    "revert-layer",
+                ];
                 let colon = st.iter().position(|&c| c == b':').unwrap_or(st.len());
                 let mut p = colon;
                 while p < st.len() {
@@ -1370,8 +1715,10 @@ fn scan_style(text: &[u8], dialect: Dialect) -> (Vec<u8>, Vec<(usize, usize, Str
                         && !matches!(st[p - 1], b'$' | b'@' | b'.')
                     {
                         let end = ident_end(at);
-                        if text.get(end) != Some(&b'(') {
-                            let name = String::from_utf8_lossy(&text[at..end]).into_owned();
+                        let name = lossy(at, end);
+                        if text.get(end) != Some(&b'(')
+                            && !KEYWORDS.iter().any(|k| k.eq_ignore_ascii_case(&name))
+                        {
                             let r = st_row + st[..p].iter().filter(|&&c| c == b'\n').count();
                             refs.push((at, r, name));
                         }
@@ -1422,6 +1769,7 @@ fn scan_style(text: &[u8], dialect: Dialect) -> (Vec<u8>, Vec<(usize, usize, Str
                         .rev()
                         .take_while(|&&c| is_css_ident_byte(c))
                         .count();
+                    namespaced.push((i, lossy(ns_end - ns, ns_end)));
                     blank(&mut out, ns_end - ns, i);
                 }
                 i = end;
@@ -1440,12 +1788,13 @@ fn scan_style(text: &[u8], dialect: Dialect) -> (Vec<u8>, Vec<(usize, usize, Str
                 && text.get(end) == Some(&b'(')
                 && !before.is_some_and(|c| matches!(c, b'.' | b'#' | b'%' | b'&' | b'$' | b'@'))
             {
+                namespaced.push((i + 1, lossy(i - ns, i)));
                 blank(&mut out, i - ns, i + 1);
             }
         }
         i += 1;
     }
-    (out, refs)
+    (out, refs, namespaced)
 }
 
 fn walk_css(

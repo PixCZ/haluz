@@ -8,7 +8,7 @@ use crate::ir::{
     ReceiverExpr, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
     normalize_type_name,
 };
-use crate::lang::web::extract_angular_decorator;
+use crate::lang::web::{extract_angular_decorator, is_test_hook_attr};
 use crate::lang::{
     LanguageLayer, callback_param_locals, compact_signature, constructor_call,
     element_lambda_locals, find_enclosing_scope, method_ref, named, named_child_count, node_span,
@@ -616,6 +616,33 @@ fn walk(
                     || node_text(*n, src).starts_with(char::is_uppercase)
             }) {
                 value_ref(name, true, src, cur_type, cur_sym, facts);
+            }
+            // `data-testid="login"` defines a test hook, as in HTML.
+            let mut c = node.walk();
+            for attr in node
+                .named_children(&mut c)
+                .filter(|a| a.kind() == "jsx_attribute")
+            {
+                let (Some(key), Some(val)) = (attr.named_child(0), attr.named_child(1)) else {
+                    continue;
+                };
+                let hook = node_text(val, src).trim_matches(['\'', '"']);
+                if is_test_hook_attr(node_text(key, src))
+                    && val.kind() == "string"
+                    && !hook.is_empty()
+                {
+                    facts.symbols.push(SymbolDef {
+                        name: hook.to_string(),
+                        owner_type: None,
+                        trait_name: None,
+                        kind: SymbolKind::Function,
+                        params: Vec::new(),
+                        return_type: None,
+                        signature: node_text(attr, src).to_string(),
+                        span: node_span(attr),
+                        locals: Vec::new(),
+                    });
+                }
             }
         }
         "new_expression" => {

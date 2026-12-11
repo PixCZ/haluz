@@ -2834,9 +2834,9 @@ export class M { m(a: string): void; m(a: number): void; m(a: any) {} }
             ),
         ],
         checks: &[
-            Has("$primary", "color: t.$primary", "direct call"),
-            Has("flex-center", "@include t.flex-center", "direct call"),
-            Has("rem", "t.rem(8px)", "direct call"),
+            Has("$primary", "color: t.$primary", "exact: t (static)"),
+            Has("flex-center", "@include t.flex-center", "exact: t (static)"),
+            Has("rem", "t.rem(8px)", "exact: t (static)"),
             Def("%btn-base", "_tokens.scss"),
             Has("%btn-base", "@extend %btn-base", "direct call"),
             Has("fade-in", "animation: fade-in", "direct call"),
@@ -2846,7 +2846,7 @@ export class M { m(a: string): void; m(a: number): void; m(a: any) {} }
             Def(".sass-inner", ".sass-card .sass-inner"),
             Def("sass-mixin", "_vars.sass"),
             Has("sass-mixin", "+sass-mixin(red)", "direct call"),
-            Has("$accent", "color: v.$accent", "direct call"),
+            Has("$accent", "color: v.$accent", "exact: v (static)"),
             Def("@less-primary", "vars.less"),
             Has("@less-primary", "color: @less-primary", "direct call"),
             Has(".bordered", ".bordered(4px)", "direct call"),
@@ -2878,6 +2878,162 @@ export class M { m(a: string): void; m(a: number): void; m(a: any) {} }
             Def("sv-bump", "Bump.svelte"),
             Has("Button", "<Button />", "exact"),
             Has(".primaryBtn", "styles.primaryBtn", "selector/string"),
+        ],
+    },
+    // Parent template bindings reach the child's `@Input`/`@Output` and signal `input()`/`output()`.
+    Case {
+        lang: "angular-child-bindings",
+        files: &[
+            (
+                "src/app/child.component.ts",
+                "import { Component, Input, Output, EventEmitter, input, output } from '@angular/core';\n@Component({ selector: 'app-child', template: '<b></b>' })\nexport class ChildComponent {\n  @Input() item: any;\n  @Output() saved = new EventEmitter<number>();\n  label = input<string>('');\n  closed = output<void>();\n}\n",
+            ),
+            (
+                "src/app/parent.component.html",
+                "<app-child\n  [item]=\"x\"\n  (saved)=\"onSave($event)\"\n  [label]=\"'a'\"\n  (closed)=\"onClose()\"></app-child>\n<gov-button (gov-click)=\"t()\" [size]=\"s\"></gov-button>\n",
+            ),
+        ],
+        checks: &[
+            Has(
+                "ChildComponent.item",
+                "[item]=\"x\"",
+                "exact: ChildComponent (<app-child>)",
+            ),
+            Has("ChildComponent.saved", "(saved)=", "exact: ChildComponent"),
+            Has("ChildComponent.label", "[label]=", "exact: ChildComponent"),
+            Has(
+                "ChildComponent.closed",
+                "(closed)=",
+                "exact: ChildComponent",
+            ),
+            Not("ChildComponent.item", "(saved)=", ""),
+            // An outside web component: its DOM event stays findable, its props are not ours.
+            Has("gov-click", "(gov-click)", "direct call"),
+            Not("size", "[size]", ""),
+        ],
+    },
+    // Vue/Svelte single-file components: the file is the def, props and emits are members.
+    Case {
+        lang: "vue-svelte-sfc",
+        files: &[
+            (
+                "src/UserCard.vue",
+                "<template>\n  <div>{{ title }}</div>\n</template>\n<script setup lang=\"ts\">\nconst props = defineProps<{ title: string; count?: number }>()\nconst emit = defineEmits<{ (e: 'save'): void; (e: 'remove', id: number): void }>()\n</script>\n",
+            ),
+            (
+                "src/OldCard.vue",
+                "<template><i>{{ name }}</i></template>\n<script setup>\ndefineProps({ name: String, size: { type: Number } })\ndefineEmits(['pick'])\n</script>\n",
+            ),
+            (
+                "src/App.vue",
+                "<template>\n  <UserCard :title=\"t\" @save=\"onSave\" />\n  <user-card :count=\"1\" @remove=\"onRemove\" />\n  <OldCard :name=\"n\" @pick=\"onPick\" />\n  <el-button :type=\"t\" />\n</template>\n<script setup lang=\"ts\">\nimport UserCard from './UserCard.vue'\nimport OldCard from './OldCard.vue'\n</script>\n",
+            ),
+            (
+                "src/Badge.svelte",
+                "<script>\n  let { title, onSave } = $props();\n</script>\n<b>{title}</b>\n",
+            ),
+            (
+                "src/Old.svelte",
+                "<script>\n  export let label;\n</script>\n",
+            ),
+            (
+                "src/Page.svelte",
+                "<script>\n  import Badge from './Badge.svelte';\n  import Old from './Old.svelte';\n</script>\n<Badge onSave={save} />\n<Old label=\"y\" />\n",
+            ),
+        ],
+        checks: &[
+            Def("UserCard", "UserCard.vue"),
+            Def("user-card", "UserCard.vue"),
+            Has("UserCard", "<user-card", "direct call"),
+            Def("title", "title: string"),
+            Has("title", ":title=\"t\"", "exact: UserCard"),
+            Def("UserCard.count", "count?: number"),
+            Has("UserCard.count", ":count=\"1\"", "exact: UserCard"),
+            Def("save", "(e: 'save')"),
+            Has("save", "@save=", "exact: UserCard"),
+            Has("remove", "@remove=", "exact: UserCard"),
+            Def("size", "OldCard.vue"),
+            Has("name", ":name=\"n\"", "exact: OldCard"),
+            Def("pick", "OldCard.vue"),
+            Has("pick", "@pick=", "exact: OldCard"),
+            Def("Badge", "Badge.svelte"),
+            Def("onSave", "[Badge]"),
+            Has("onSave", "onSave={save}", "exact: Badge"),
+            Has("label", "<Old label", "exact: Old"),
+            Not("type", ":type", ""),
+        ],
+    },
+    // Sass modules: `@use 'x' as ns` imports `_x.scss`, so `ns.$gap` is not the `_y.scss` one.
+    Case {
+        lang: "scss-use-imports",
+        files: &[
+            ("styles/_x.scss", "$gap: 4px;\n@mixin pad { margin: 0; }\n"),
+            (
+                "styles/_y.scss",
+                "$gap: 9px;\n@mixin pad { margin: 1px; }\n",
+            ),
+            (
+                "styles/main.scss",
+                "@use 'x' as ns;\n.a {\n  margin: ns.$gap;\n  @include ns.pad;\n}\n",
+            ),
+            (
+                "styles/cdn.scss",
+                ".cdn { background: url(//cdn.x/a.png); animation: cdn-spin 1s; }\n@keyframes cdn-spin { to { opacity: 1; } }\n",
+            ),
+        ],
+        checks: &[
+            Def("ns.$gap", "_x.scss"),
+            Has("ns.$gap", "margin: ns.$gap", "exact: ns"),
+            Has("ns.pad", "@include ns.pad", "exact: ns"),
+            // `//` after `url(` is no line comment.
+            Has("cdn-spin", "animation: cdn-spin", "direct call"),
+        ],
+    },
+    // JSX test hooks are defs, found from tests by id; animation keywords are no keyframes uses.
+    Case {
+        lang: "jsx-hooks-css-animation",
+        files: &[
+            (
+                "src/Login.tsx",
+                "export function Login() {\n  return <form data-testid=\"login\"><button data-cy=\"submit-btn\">x</button></form>;\n}\n",
+            ),
+            (
+                "src/Login.test.tsx",
+                "it('logs in', () => {\n  screen.getByTestId('login');\n  cy.get('[data-cy=submit-btn]');\n  fetch('/api/login');\n});\n",
+            ),
+            (
+                "src/a.css",
+                "@keyframes spin { to { opacity: 1; } }\n.x { animation: spin 1s ease infinite alternate both; }\n",
+            ),
+            (
+                "src/b.ts",
+                "export function ease() {}\nexport function infinite() {}\n",
+            ),
+        ],
+        checks: &[
+            Def("login", "Login.tsx"),
+            Has("login", "getByTestId('login')", "selector/string"),
+            Not("login", "/api/login", ""),
+            Def("submit-btn", "Login.tsx"),
+            Has("submit-btn", "[data-cy=submit-btn]", "selector/string"),
+            Has("spin", "animation: spin", "direct call"),
+            Not("ease", "animation: spin", ""),
+            Not("infinite", "animation: spin", ""),
+        ],
+    },
+    // Indented Sass statements spanning lines inside `(` ... `)`.
+    Case {
+        lang: "sass-multiline",
+        files: &[(
+            "a.sass",
+            "$breakpoints: (\n  small: 576px,\n  large: 992px\n)\n=m($a,\n  $b)\n  color: $a\n.after-mixin\n  +m(1,\n    2)\n  .inner-x\n    margin: 0\n//\n  see (docs\n.after-note\n  .note-inner\n    margin: 0\n",
+        )],
+        checks: &[
+            Def("$breakpoints", "large: 992px )"),
+            Def("m", "@mixin m($a, $b)"),
+            Def(".inner-x", ".after-mixin .inner-x"),
+            // An unclosed `(` in a comment does not continue into the rules after it.
+            Def(".note-inner", ".after-note .note-inner"),
         ],
     },
 ];
