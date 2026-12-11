@@ -37,6 +37,8 @@ impl LanguageLayer for KotlinLayer {
             symbols: Vec::new(),
             calls: Vec::new(),
             method_refs: Vec::new(),
+            top_locals: Vec::new(),
+            fn_aliases: Vec::new(),
         };
         let empty_bounds = HashMap::new();
         let patched = if tree.root_node().has_error() {

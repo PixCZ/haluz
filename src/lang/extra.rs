@@ -7,8 +7,8 @@ use crate::ir::{
     SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, normalize_type_name,
 };
 use crate::lang::{
-    LanguageLayer, compact_signature, find_enclosing_scope, named, named_child_count, node_span,
-    node_text, type_alias_import, unwrap_parens,
+    LanguageLayer, compact_signature, element_lambda_locals_in, find_enclosing_scope, named,
+    named_child_count, node_span, node_text, type_alias_import, unwrap_parens,
 };
 
 pub struct RubyLayer;
@@ -129,6 +129,8 @@ fn empty_facts(path: &Path, lang: LangId) -> FileFacts {
         symbols: Vec::new(),
         calls: Vec::new(),
         method_refs: Vec::new(),
+        top_locals: Vec::new(),
+        fn_aliases: Vec::new(),
     }
 }
 
@@ -197,7 +199,52 @@ fn walk_ruby(
             }
             return;
         }
+        // `rescue Err => e`: `e` is an `Err` inside the clause.
+        "rescue" => {
+            let exceptions = named(node).into_iter().find(|c| c.kind() == "exceptions");
+            let variable = named(node)
+                .into_iter()
+                .find(|c| c.kind() == "exception_variable")
+                .and_then(|v| v.named_child(0));
+            if let (Some(sym_idx), Some(ex), Some(var)) = (cur_sym, exceptions, variable)
+                && ex.named_child_count() == 1
+                && let Some(class) = ex.named_child(0)
+                && matches!(class.kind(), "constant" | "scope_resolution")
+            {
+                facts.symbols[sym_idx].locals.push(LocalBinding {
+                    name: node_text(var, src).to_string(),
+                    decl_byte: node.start_byte(),
+                    scope_span: node_span(node),
+                    source: TypeSource::Explicit(TypeRef::from_raw(node_text(class, src))),
+                });
+            }
+        }
         "assignment" => {
+            // `orders = [Order.new]`: a literal array of constructed objects is a collection.
+            if let (Some(sym_idx), Some(l), Some(r)) = (
+                cur_sym,
+                node.child_by_field_name("left"),
+                node.child_by_field_name("right"),
+            ) && l.kind() == "identifier"
+                && r.kind() == "array"
+                && let Some(first) = r.named_child(0)
+                && first.kind() == "call"
+                && first
+                    .child_by_field_name("method")
+                    .map(|m| node_text(m, src))
+                    == Some("new")
+                && let Some(class) = first.child_by_field_name("receiver")
+            {
+                facts.symbols[sym_idx].locals.push(LocalBinding {
+                    name: node_text(l, src).to_string(),
+                    decl_byte: node.start_byte(),
+                    scope_span: find_enclosing_scope(node),
+                    source: TypeSource::Explicit(TypeRef::from_raw(&format!(
+                        "Array<{}>",
+                        node_text(class, src)
+                    ))),
+                });
+            }
             // `@store = Storage.new`: the instance variable becomes a typed field of the class.
             if let (Some(owner), Some(l), Some(r)) = (
                 cur_type,
@@ -272,6 +319,38 @@ fn walk_ruby(
                 });
                 let name = node_text(m, src);
                 let bare = node.child_by_field_name("receiver").is_none();
+                // `orders.each { |o| o.ship }`: untyped block params are collection elements.
+                if let (Some(sym_idx), Some(recv_node), Some(block)) = (
+                    cur_sym,
+                    node.child_by_field_name("receiver"),
+                    node.child_by_field_name("block"),
+                ) && let Some(recv) = ruby_recv(recv_node, src)
+                {
+                    let names: Vec<String> = named(block)
+                        .into_iter()
+                        .find(|c| c.kind() == "block_parameters")
+                        .map(|bp| {
+                            named(bp)
+                                .into_iter()
+                                .map(|p| {
+                                    if p.kind() == "identifier" {
+                                        node_text(p, src).to_string()
+                                    } else {
+                                        String::new()
+                                    }
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let locals = element_lambda_locals_in(
+                        &["each", "select", "reject", "collect", "detect", "find_all"],
+                        name,
+                        &recv,
+                        block,
+                        &names,
+                    );
+                    facts.symbols[sym_idx].locals.extend(locals);
+                }
                 // Spec blocks (`it "x" do`) and top-level lambdas become a test scope so their
                 // locals (`req = Rack::MockRequest.new(app)`) resolve, as TS does for `describe`.
                 if cur_sym.is_none()

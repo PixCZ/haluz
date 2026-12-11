@@ -36,6 +36,8 @@ impl LanguageLayer for PhpLayer {
             symbols: Vec::new(),
             calls: Vec::new(),
             method_refs: Vec::new(),
+            top_locals: Vec::new(),
+            fn_aliases: Vec::new(),
         };
         walk(tree.root_node(), source, None, None, &mut facts);
         facts

@@ -369,6 +369,28 @@ pub fn split_top_level(s: &str, sep: char) -> Vec<&str> {
 /// `TypeSource::CallbackParam`.
 pub fn callback_param_type(raw: &str, idx: usize) -> Option<TypeRef> {
     let s = raw.trim();
+    // Rust `impl Fn(&Order)`, `&dyn FnMut(Order)`, `Box<dyn Fn(&Order) -> bool>`.
+    let rust = s
+        .trim_start_matches('&')
+        .trim_start_matches("Box<")
+        .trim_start_matches("mut ")
+        .trim_start_matches("impl ")
+        .trim_start_matches("dyn ");
+    if let Some(rest) = ["FnOnce(", "FnMut(", "Fn("]
+        .iter()
+        .find_map(|p| rust.strip_prefix(p))
+    {
+        let close = rest.find(')')?;
+        let arg = split_top_level(rest.get(..close)?, ',')
+            .into_iter()
+            .nth(idx)?;
+        let tr = TypeRef::from_raw(
+            arg.trim()
+                .trim_start_matches('&')
+                .trim_start_matches("mut "),
+        );
+        return (!tr.base.is_empty()).then_some(tr);
+    }
     if !s.starts_with('(') {
         let s = s.trim_end_matches('?');
         let start = s.find('<')?;
@@ -568,6 +590,9 @@ pub enum TypeSource {
     ElementOf(ReceiverExpr),
     /// The type of a receiver expression, for `var x = m["k"]`.
     Receiver(ReceiverExpr),
+    /// A name that is bound here with a type we do not know (`a, o = load()`, `const { o } = x`):
+    /// it only hides a same-named module-level variable.
+    Opaque,
     /// An untyped parameter of a callback: `streamSSE(c, s => ...)` with the callee declaring
     /// `cb: (s: SSEStreamingApi) => ...` (`arg_index` 1, `param_index` 0). With no `param_index`,
     /// the callee's parameter itself: C# `Make(out var f)`.
@@ -624,9 +649,52 @@ pub struct FileFacts {
     /// `arr.map(this.onClick)`). Kept apart from `calls` because `foo(x.length)` looks the
     /// same; the resolver lists one only when its receiver type defines the method.
     pub method_refs: Vec<CallSite>,
+    /// Locals of module-level code (Python scripts, `const o = new Order()` in a script), which
+    /// belongs to no symbol: looked up when a call has no enclosing symbol.
+    pub top_locals: Vec<LocalBinding>,
+    /// `type Handler = (c: Context) => void`: alias name and function-type text, so a callback
+    /// parameter typed by the alias still gives its closure parameters a type.
+    pub fn_aliases: Vec<(String, String)>,
 }
 
 impl FileFacts {
+    /// Drops `Opaque` module-level bindings that hide nothing: only a typed binding of the same
+    /// name makes one matter, and closures can add thousands of them.
+    pub fn prune_opaque_top_locals(&mut self) {
+        let typed: std::collections::HashSet<String> = self
+            .top_locals
+            .iter()
+            .filter(|b| !matches!(b.source, TypeSource::Opaque))
+            .map(|b| b.name.clone())
+            .collect();
+        self.top_locals
+            .retain(|b| !matches!(b.source, TypeSource::Opaque) || typed.contains(&b.name));
+        // Sorted by name so lookups bisect: a script can hold tens of thousands of callbacks.
+        self.top_locals
+            .sort_by(|a, b| a.name.cmp(&b.name).then(a.decl_byte.cmp(&b.decl_byte)));
+    }
+
+    /// The module-level binding of `name` visible at `byte_offset` (needs the sorted order).
+    pub fn top_local(&self, name: &str, byte_offset: usize, ci: bool) -> Option<&LocalBinding> {
+        let visible =
+            |b: &&LocalBinding| b.decl_byte < byte_offset && byte_offset <= b.scope_span.end_byte;
+        if ci {
+            return self
+                .top_locals
+                .iter()
+                .filter(|b| b.name.eq_ignore_ascii_case(name))
+                .filter(visible)
+                .max_by_key(|b| b.decl_byte);
+        }
+        let lo = self.top_locals.partition_point(|b| b.name.as_str() < name);
+        let hi = self.top_locals.partition_point(|b| b.name.as_str() <= name);
+        let bucket = &self.top_locals[lo..hi];
+        // Sorted by declaration: walking back from the last one before the use, the first whose
+        // scope still covers it is the latest visible binding.
+        let before = bucket.partition_point(|b| b.decl_byte < byte_offset);
+        bucket[..before].iter().rev().find(|b| visible(b))
+    }
+
     pub fn empty(path: &std::path::Path, lang: LangId) -> Self {
         Self {
             path: path.to_path_buf(),
@@ -636,6 +704,8 @@ impl FileFacts {
             symbols: Vec::new(),
             calls: Vec::new(),
             method_refs: Vec::new(),
+            top_locals: Vec::new(),
+            fn_aliases: Vec::new(),
         }
     }
 }

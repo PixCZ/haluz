@@ -36,6 +36,8 @@ impl LanguageLayer for ScalaLayer {
             symbols: Vec::new(),
             calls: Vec::new(),
             method_refs: Vec::new(),
+            top_locals: Vec::new(),
+            fn_aliases: Vec::new(),
         };
         walk(tree.root_node(), source, None, None, &mut facts);
         facts
@@ -83,7 +85,26 @@ fn walk(
                 .map(|t| normalize_type_name(node_text(t, src)))
                 .filter(|t| !t.is_empty());
             if let (Some(owner), Some(body)) = (receiver, node.child_by_field_name("body")) {
+                let first = facts.symbols.len();
                 walk(body, src, Some(&owner), None, facts);
+                // The extension's own parameter (`o` in `extension (o: Order)`) is in scope
+                // inside every method it declares.
+                let param = node
+                    .child_by_field_name("parameters")
+                    .and_then(|p| p.named_child(0))
+                    .and_then(|p| {
+                        Some(ParamDef {
+                            name: node_text(p.child_by_field_name("name")?, src).to_string(),
+                            type_ref: Some(TypeRef::from_raw(&owner)),
+                            is_variadic: false,
+                            is_optional: false,
+                        })
+                    });
+                if let Some(param) = param {
+                    for sym in &mut facts.symbols[first..] {
+                        sym.params.push(param.clone());
+                    }
+                }
             }
             return;
         }

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 
 use tree_sitter::{Language, Node, Tree};
@@ -8,8 +9,9 @@ use crate::ir::{
     normalize_type_name,
 };
 use crate::lang::{
-    LanguageLayer, compact_signature, find_enclosing_scope, named_child_count, node_span,
-    node_text, path_receiver, type_alias_import, unwrap_parens,
+    LanguageLayer, callback_param_locals, compact_signature, element_lambda_locals_in,
+    find_enclosing_scope, named, named_child_count, node_span, node_text, path_receiver,
+    type_alias_import, unwrap_parens,
 };
 
 pub struct RustLayer;
@@ -36,6 +38,8 @@ impl LanguageLayer for RustLayer {
             symbols: Vec::new(),
             calls: Vec::new(),
             method_refs: Vec::new(),
+            top_locals: Vec::new(),
+            fn_aliases: Vec::new(),
         };
         walk(tree.root_node(), source, None, None, None, &mut facts);
         facts
@@ -174,10 +178,21 @@ fn walk(
             } else {
                 SymbolKind::Function
             };
-            let params = node
+            let fn_bounds = fn_trait_bounds(node, src);
+            let mut params = node
                 .child_by_field_name("parameters")
                 .map(|p| extract_params(p, src))
                 .unwrap_or_default();
+            // `f: F` with `F: Fn(&Order)`: the parameter's type is the callable bound.
+            for p in &mut params {
+                if let Some(b) = p
+                    .type_ref
+                    .as_ref()
+                    .and_then(|t| fn_bounds.get(t.raw.trim()))
+                {
+                    p.type_ref = Some(TypeRef::from_raw(b));
+                }
+            }
             let return_type = node
                 .child_by_field_name("return_type")
                 .map(|t| TypeRef::from_raw(node_text(t, src)));
@@ -223,6 +238,30 @@ fn walk(
         "let_declaration" => {
             if let Some(sym_idx) = cur_sym {
                 extract_let(node, src, sym_idx, facts);
+            }
+        }
+        // `for o in &orders` / `for o in orders.iter()`: `o` is an element of the collection.
+        "for_expression" => {
+            if let (Some(sym_idx), Some(pat), Some(value)) = (
+                cur_sym,
+                node.child_by_field_name("pattern"),
+                node.child_by_field_name("value"),
+            ) {
+                let pat = if pat.kind() == "reference_pattern" {
+                    pat.named_child(0).unwrap_or(pat)
+                } else {
+                    pat
+                };
+                if pat.kind() == "identifier"
+                    && let Some(recv) = parse_receiver(value, src)
+                {
+                    facts.symbols[sym_idx].locals.push(LocalBinding {
+                        name: node_text(pat, src).to_string(),
+                        decl_byte: node.start_byte(),
+                        scope_span: node_span(node),
+                        source: TypeSource::ElementOf(recv),
+                    });
+                }
             }
         }
         "call_expression" => {
@@ -399,6 +438,36 @@ fn extract_call(
         _ => return,
     };
 
+    // Untyped closure params: elements of the receiver's collection (`orders.iter().for_each(|o|
+    // ..)`), else the callee's declared `Fn(&T)` (`each(&orders, |o| ..)`).
+    if let (Some(sym_idx), Some(args_node)) = (cur_sym, node.child_by_field_name("arguments")) {
+        let args = named(args_node);
+        for (arg_index, lambda) in args
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.kind() == "closure_expression")
+        {
+            let names = closure_param_names(*lambda, src);
+            let mut locals = receiver
+                .as_ref()
+                .map(|r| {
+                    element_lambda_locals_in(RUST_ITER_METHODS, &callee_name, r, *lambda, &names)
+                })
+                .unwrap_or_default();
+            if locals.is_empty() {
+                locals = callback_param_locals(
+                    receiver.as_ref(),
+                    &callee_name,
+                    args.len(),
+                    arg_index,
+                    *lambda,
+                    &names,
+                );
+            }
+            facts.symbols[sym_idx].locals.extend(locals);
+        }
+    }
+
     let args = node
         .child_by_field_name("arguments")
         .map(|a| parse_args(a, src))
@@ -413,6 +482,78 @@ fn extract_call(
         line,
         byte_offset: node.start_byte(),
     });
+}
+
+/// Iterator adapters whose closure takes the collection's elements.
+const RUST_ITER_METHODS: &[&str] = &[
+    "for_each",
+    "any",
+    "all",
+    "filter_map",
+    "inspect",
+    "position",
+    "take_while",
+    "skip_while",
+    "find_map",
+];
+
+/// `fn each<F: Fn(&Order)>(..)` / `where F: Fn(&Order)`: callable bounds by type parameter name.
+fn fn_trait_bounds(func: Node<'_>, src: &[u8]) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let mut add = |name: Option<Node<'_>>, bounds: Option<Node<'_>>| {
+        if let (Some(n), Some(b)) = (name, bounds) {
+            let text = node_text(b, src).trim().trim_start_matches(':').trim();
+            if ["Fn(", "FnMut(", "FnOnce("]
+                .iter()
+                .any(|p| text.starts_with(p))
+            {
+                out.insert(node_text(n, src).to_string(), text.to_string());
+            }
+        }
+    };
+    if let Some(tp) = func.child_by_field_name("type_parameters") {
+        for c in named(tp) {
+            add(
+                c.child_by_field_name("name"),
+                c.child_by_field_name("bounds"),
+            );
+        }
+    }
+    for c in named(func)
+        .into_iter()
+        .filter(|c| c.kind() == "where_clause")
+    {
+        for pred in named(c) {
+            add(
+                pred.child_by_field_name("left"),
+                pred.child_by_field_name("bounds"),
+            );
+        }
+    }
+    out
+}
+
+/// Names of an untyped closure's parameters: `|o|`, `|&o|`, `|(i, o)|` yields none for the tuple.
+fn closure_param_names(closure: Node<'_>, src: &[u8]) -> Vec<String> {
+    let Some(params) = closure.child_by_field_name("parameters") else {
+        return Vec::new();
+    };
+    named(params)
+        .into_iter()
+        .map(|p| {
+            // `&o` wraps the name in a reference pattern.
+            let inner = if p.kind() == "reference_pattern" {
+                p.named_child(0).unwrap_or(p)
+            } else {
+                p
+            };
+            if inner.kind() == "identifier" {
+                node_text(inner, src).to_string()
+            } else {
+                String::new()
+            }
+        })
+        .collect()
 }
 
 /// `rgtest!(name, |dir: Dir, mut cmd: TestCommand| {..})`: typed closure params inside macro

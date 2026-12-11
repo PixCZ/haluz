@@ -3950,6 +3950,947 @@ void run(Item i) { i.save(); }
         )],
         checks: &[Has("Item.save", "i.save()", "Item")],
     },
+    Case {
+        lang: "rust-closure-param",
+        files: &[(
+            "app.rs",
+            r#"pub struct Order;
+impl Order {
+    pub fn ship(&self) {}
+}
+
+pub struct Other;
+impl Other {
+    pub fn ship(&self) {}
+}
+
+pub fn each<F: Fn(&Order)>(xs: &[Order], f: F) {
+    for x in xs {
+        f(x);
+    }
+}
+
+pub fn run(orders: Vec<Order>, d: Other) {
+    each(&orders, |o| o.ship());
+    d.ship();
+}
+"#,
+        )],
+        checks: &[
+            Has("Order.ship", "o.ship()", "Order"),
+            Not("Order.ship", "d.ship()", "Other"),
+            Def("Order.ship", "ship"),
+        ],
+    },
+    Case {
+        lang: "rust-for-loop-element",
+        files: &[(
+            "app.rs",
+            r#"pub struct Order;
+impl Order {
+    pub fn ship(&self) {}
+}
+
+pub struct Other;
+impl Other {
+    pub fn ship(&self) {}
+}
+
+pub fn run(orders: Vec<Order>, d: Other) {
+    for o in &orders {
+        o.ship();
+    }
+    for o in orders.iter() {
+        o.ship(); // iter form
+    }
+    d.ship();
+}
+"#,
+        )],
+        checks: &[
+            Has("Order.ship", "o.ship(); // iter form", "Order"),
+            Not("Order.ship", "d.ship()", "Other"),
+            Def("Order.ship", "ship"),
+            Has("Order.ship", "o.ship();", "Order"),
+        ],
+    },
+    Case {
+        lang: "rust-iter-map",
+        files: &[(
+            "app.rs",
+            r#"pub struct Order;
+impl Order {
+    pub fn ship(&self) {}
+}
+
+pub struct Other;
+impl Other {
+    pub fn ship(&self) {}
+}
+
+pub fn run(orders: Vec<Order>, d: Other) {
+    orders.iter().for_each(|o| o.ship());
+    d.ship();
+}
+"#,
+        )],
+        checks: &[
+            Has("Order.ship", "o.ship()", "Order"),
+            Not("Order.ship", "d.ship()", "Other"),
+            Def("Order.ship", "ship"),
+        ],
+    },
+    Case {
+        lang: "python-module-level-locals",
+        files: &[(
+            "app.py",
+            r#"class Order:
+    def ship(self):
+        pass
+
+
+class Other:
+    def ship(self):
+        pass
+
+
+o = Order()
+o.ship()
+d = Other()
+d.ship()
+"#,
+        )],
+        checks: &[
+            Has("Order.ship", "o.ship()", "Order"),
+            Not("Order.ship", "d.ship()", "Other"),
+            Def("Order.ship", "ship"),
+        ],
+    },
+    Case {
+        lang: "python-comprehension-element",
+        files: &[(
+            "app.py",
+            r#"class Order:
+    def ship(self):
+        pass
+
+
+class Other:
+    def ship(self):
+        pass
+
+
+def run(orders: list[Order], d: Other):
+    [o.ship() for o in orders]
+    d.ship()
+"#,
+        )],
+        checks: &[
+            Has("Order.ship", "o.ship()", "Order"),
+            Not("Order.ship", "d.ship()", "Other"),
+            Def("Order.ship", "ship"),
+        ],
+    },
+    Case {
+        lang: "python-with-as",
+        files: &[(
+            "app.py",
+            r#"class Order:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def ship(self):
+        pass
+
+
+class Other:
+    def ship(self):
+        pass
+
+
+def run(d: Other):
+    with Order() as o:
+        o.ship()
+    d.ship()
+"#,
+        )],
+        checks: &[
+            Has("Order.ship", "o.ship()", "Order"),
+            Not("Order.ship", "d.ship()", "Other"),
+            Def("Order.ship", "ship"),
+        ],
+    },
+    Case {
+        lang: "python-module-global-in-function",
+        files: &[(
+            "app.py",
+            r#"class Order:
+    def ship(self):
+        pass
+
+
+class Other:
+    def ship(self):
+        pass
+
+
+GLOBAL_ORDER = Order()
+OTHER = Other()
+
+
+def run():
+    GLOBAL_ORDER.ship()
+    OTHER.ship()
+"#,
+        )],
+        checks: &[
+            Has("Order.ship", "GLOBAL_ORDER.ship()", "Order"),
+            Not("Order.ship", "OTHER.ship()", "Other"),
+            Def("Order.ship", "ship"),
+        ],
+    },
+    Case {
+        lang: "typescript-module-level-const",
+        files: &[(
+            "a.ts",
+            r#"class Order { ship(): void {} }
+class Other { ship(): void {} }
+
+const o = new Order();
+o.ship();
+const d = new Other();
+d.ship();
+
+function run() {
+  o.ship();
+}
+"#,
+        )],
+        checks: &[
+            Has("Order.ship", "o.ship();", "Order"),
+            Not("Order.ship", "d.ship()", "Other"),
+            Def("Order.ship", "ship"),
+        ],
+    },
+    Case {
+        lang: "ruby-block-param",
+        files: &[(
+            "app.rb",
+            r#"class Order
+  def ship
+  end
+end
+
+class Other
+  def ship
+  end
+end
+
+def run
+  orders = [Order.new]
+  orders.each { |o| o.ship }
+  d = Other.new
+  d.ship
+end
+"#,
+        )],
+        checks: &[
+            Has("Order.ship", "o.ship", "Order"),
+            Not("Order.ship", "d.ship", "Other"),
+            Def("Order.ship", "ship"),
+        ],
+    },
+    Case {
+        lang: "ruby-rescue-binding",
+        files: &[(
+            "app.rb",
+            r#"class Err < StandardError
+  def boom
+  end
+end
+
+class Err2 < StandardError
+  def boom
+  end
+end
+
+def run
+  begin
+    raise Err
+  rescue Err => e
+    e.boom
+  rescue Err2 => d
+    d.boom
+  end
+end
+"#,
+        )],
+        checks: &[
+            Has("Err.boom", "e.boom", "Err"),
+            Not("Err.boom", "d.boom", "Err2"),
+            Def("Err.boom", "boom"),
+        ],
+    },
+    Case {
+        lang: "pascal-program-level-var",
+        files: &[(
+            "app.pas",
+            r#"program App;
+
+type
+  TOrder = class
+  public
+    procedure Ship;
+  end;
+
+  TOther = class
+  public
+    procedure Ship;
+  end;
+
+procedure TOrder.Ship;
+begin
+end;
+
+procedure TOther.Ship;
+begin
+end;
+
+var
+  O: TOrder;
+  D: TOther;
+
+procedure Run;
+begin
+  O.Ship;
+  D.Ship;
+end;
+
+begin
+  O := TOrder.Create;
+  D := TOther.Create;
+  Run;
+end.
+"#,
+        )],
+        checks: &[
+            Has("TOrder.Ship", "O.Ship;", "TOrder"),
+            Not("TOrder.Ship", "D.Ship;", "TOther"),
+            Def("TOrder.Ship", "Ship"),
+        ],
+    },
+    Case {
+        lang: "go-generic-call",
+        files: &[(
+            "main.go",
+            r#"package main
+
+type Order struct{ ok bool }
+
+func (o Order) Ship() {}
+
+type Other struct{}
+
+func (o Other) Map(xs []Order) {}
+
+func Map[T any](xs []T) {}
+
+func run(orders []Order, d Other) {
+	Map[Order](orders)
+	d.Map(orders)
+}
+
+func main() {
+	run(nil, Other{})
+}
+"#,
+        )],
+        checks: &[Has("Map", "Map[Order](orders)", ""), Def("Map", "Map")],
+    },
+    Case {
+        lang: "cpp-trailing-return",
+        files: &[(
+            "main.cpp",
+            r#"struct Order {
+  void ship() {}
+};
+
+struct Other {
+  void ship() {}
+};
+
+auto make() -> Order {
+  return Order();
+}
+
+void run(Other d) {
+  make().ship();
+  d.ship();
+}
+
+int main() {
+  run(Other());
+  return 0;
+}
+"#,
+        )],
+        checks: &[
+            Has("Order.ship", "make().ship();", "Order"),
+            Not("Order.ship", "d.ship();", "Other"),
+            Def("Order.ship", "ship"),
+        ],
+    },
+    Case {
+        lang: "csharp-collection-direct-call",
+        files: &[(
+            "App.cs",
+            r#"using System.Collections.Generic;
+
+public class Cart
+{
+    public void Clear() { }
+}
+
+public class App
+{
+    public void Run(Cart cart, List<Cart> carts)
+    {
+        cart.Clear();
+        carts.Clear();
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Cart.Clear", "cart.Clear();", "Cart"),
+            Not("Cart.Clear", "carts.Clear();", "Cart"),
+            Def("Cart.Clear", "Clear"),
+        ],
+    },
+    Case {
+        lang: "csharp-wrapper-named-user-type",
+        files: &[(
+            "App.cs",
+            r#"public class Order { }
+
+public class Result<T>
+{
+    public T Value;
+    public void AddError(string message) { }
+}
+
+public class Other
+{
+    public void AddError(string message) { }
+}
+
+public class App
+{
+    public void Run(Other other)
+    {
+        Result<Order> r = new Result<Order>();
+        r.AddError("x");
+        other.AddError("y");
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Result.AddError", "r.AddError(\"x\");", "Result"),
+            Not("Result.AddError", "other.AddError", "Result"),
+            Def("Result.AddError", "AddError"),
+        ],
+    },
+    Case {
+        lang: "scala-extension-receiver",
+        files: &[(
+            "app.scala",
+            r#"class Order {
+  def ship(): Unit = ()
+}
+
+class Other {
+  def ship(): Unit = ()
+}
+
+extension (o: Order) def shipTwice(): Unit = o.ship()
+
+object App {
+  def run(d: Other): Unit = d.ship()
+}
+"#,
+        )],
+        checks: &[
+            Has("Order.ship", "o.ship()", "Order"),
+            Not("Order.ship", "d.ship()", "Other"),
+            Def("Order.ship", "ship"),
+        ],
+    },
+    Case {
+        lang: "python-param-shadows-module",
+        files: &[(
+            "app.py",
+            r#"class Order:
+    def save(self):
+        pass
+
+
+class Other:
+    def save(self):
+        pass
+
+
+o = Order()
+
+
+def f(o):
+    o.save()  # in-f
+
+
+def g(src):
+    a, o = src()
+    o.save()  # in-g
+
+
+def h():
+    o.save()  # in-h
+"#,
+        )],
+        checks: &[
+            Has("Order.save", "o.save()  # in-h", "Order"),
+            Not("Order.save", "o.save()  # in-f", "Order"),
+            Not("Order.save", "o.save()  # in-g", "Order"),
+        ],
+    },
+    Case {
+        lang: "javascript-commonjs-static",
+        files: &[
+            (
+                "order.js",
+                r#"class Order {
+  static create() {}
+}
+module.exports = Order;
+"#,
+            ),
+            (
+                "use.js",
+                r#"const Order = require('./order');
+
+function f() {
+  Order.create();
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Order.create", "Order.create();", ""),
+            Def("Order.create", "create"),
+        ],
+    },
+    Case {
+        lang: "pascal-field-beats-global",
+        files: &[(
+            "app.pas",
+            r#"unit App;
+
+interface
+
+type
+  TOrder = class
+    procedure Save;
+  end;
+
+  TOther = class
+    procedure Save;
+  end;
+
+  TRepo = class
+    Item: TOther;
+    procedure Run;
+  end;
+
+var
+  Item: TOrder;
+
+implementation
+
+procedure TOrder.Save;
+begin
+end;
+
+procedure TOther.Save;
+begin
+end;
+
+procedure TRepo.Run;
+begin
+  Item.Save;
+end;
+
+end.
+"#,
+        )],
+        checks: &[
+            Has("TOther.Save", "Item.Save;", "TOther"),
+            Not("TOther.Save", "Item.Save;", "TOrder"),
+        ],
+    },
+    Case {
+        lang: "python-class-attr-not-module",
+        files: &[(
+            "app.py",
+            r#"class Order:
+    def save(self):
+        pass
+
+
+class Holder:
+    o = Order()
+
+    def m(self):
+        o.save()
+"#,
+        )],
+        checks: &[
+            Not("Order.save", "o.save()", "Order"),
+            Def("Order.save", "save"),
+        ],
+    },
+    Case {
+        lang: "python-module-list-in-function",
+        files: &[(
+            "app.py",
+            r#"class Cart:
+    def clear(self):
+        pass
+
+
+carts: list[Cart] = []
+
+
+def reset():
+    carts.clear()
+"#,
+        )],
+        checks: &[
+            Not("Cart.clear", "carts.clear()", "Cart"),
+            Def("Cart.clear", "clear"),
+        ],
+    },
+    Case {
+        lang: "csharp-user-list-class",
+        files: &[(
+            "App.cs",
+            r#"public class Cart { }
+
+public class List<T>
+{
+    public void Clear() { }
+}
+
+public class App
+{
+    public void Run(List<Cart> carts)
+    {
+        carts.Clear();
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("List.Clear", "carts.Clear();", "List"),
+            Def("List.Clear", "Clear"),
+        ],
+    },
+    Case {
+        lang: "python-with-top-level",
+        files: &[(
+            "app.py",
+            r#"class Order:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        pass
+
+    def save(self):
+        pass
+
+
+with Order() as o:
+    o.save()
+"#,
+        )],
+        checks: &[
+            Has("Order.save", "o.save()", "Order"),
+            Def("Order.save", "save"),
+        ],
+    },
+    Case {
+        lang: "typescript-destructure-shadows",
+        files: &[(
+            "a.ts",
+            r#"class Order { save(): void {} }
+declare function load(): { o: { save(): void } };
+
+const o = new Order();
+
+function f() {
+  const { o } = load();
+  o.save(); // in-f
+}
+
+function g() {
+  o.save(); // in-g
+}
+"#,
+        )],
+        checks: &[
+            Has("Order.save", "o.save(); // in-g", "Order"),
+            Not("Order.save", "o.save(); // in-f", "Order"),
+        ],
+    },
+    Case {
+        lang: "typescript-lambda-param-shadows",
+        files: &[(
+            "a.ts",
+            r#"class Order { save(): void {} }
+class Other { save(): void {} }
+const o = new Order();
+function f(xs: Other[]) {
+  xs.forEach(o => o.save());          // typed lambda param
+  [1].map(o => o.save());             // unknown element (in-map)
+  const g = (o: Other) => o.save();   // typed arrow param
+}
+function h() { o.save(); }            // real use (in-h)
+"#,
+        )],
+        checks: &[
+            Has("Order.save", "o.save(); }            // real use", "Order"),
+            Not("Order.save", "[1].map(o => o.save());", "Order"),
+            Not("Order.save", "xs.forEach(o => o.save())", "Order"),
+            Not("Order.save", "const g = (o: Other)", "Order"),
+        ],
+    },
+    Case {
+        lang: "python-param-variants-shadow",
+        files: &[(
+            "app.py",
+            r#"class Order:
+    def save(self):
+        pass
+
+
+o = Order()
+
+
+def a(o=None):
+    o.save()  # in-a
+
+
+def b(*o):
+    o.save()  # in-b
+
+
+def c(**o):
+    o.save()  # in-c
+
+
+def d(*o: int):
+    o.save()  # in-d
+
+
+def e(d):
+    [o.save() for k, o in d.items()]  # in-e
+    (o := d)
+    o.save()  # in-f
+
+
+def real():
+    o.save()  # in-real
+"#,
+        )],
+        checks: &[
+            Has("Order.save", "o.save()  # in-real", "Order"),
+            Not("Order.save", "# in-a", "Order"),
+            Not("Order.save", "# in-b", "Order"),
+            Not("Order.save", "# in-c", "Order"),
+            Not("Order.save", "# in-d", "Order"),
+            Not("Order.save", "# in-e", "Order"),
+            Not("Order.save", "# in-f", "Order"),
+        ],
+    },
+    Case {
+        lang: "typescript-binders-shadow",
+        files: &[(
+            "a.ts",
+            r#"class Order { save(): void {} }
+const o = new Order();
+declare const m: Map<string, Order>;
+
+function a({ o }: any) {
+  o.save(); // in-a
+}
+function b([x, o]: any) {
+  o.save(); // in-b
+}
+function c() {
+  try {
+    throw 1;
+  } catch (o) {
+    o.save(); // in-c
+  }
+}
+function d() {
+  for (const [k, o] of m) {
+    o.save(); // in-d
+  }
+}
+function real() {
+  o.save(); // in-real
+}
+"#,
+        )],
+        checks: &[
+            Has("Order.save", "o.save(); // in-real", "Order"),
+            Not("Order.save", "// in-a", "Order"),
+            Not("Order.save", "// in-b", "Order"),
+            Not("Order.save", "// in-c", "Order"),
+            Not("Order.save", "// in-d", "Order"),
+        ],
+    },
+    Case {
+        lang: "go-type-assertion",
+        files: &[(
+            "a.go",
+            r#"package main
+
+type Command struct{}
+
+func (c *Command) UseLine() string { return "" }
+
+type Other struct{}
+
+func (o *Other) UseLine() string { return "" }
+
+func usage(in interface{}, x interface{}) {
+	c := in.(*Command)
+	_ = c.UseLine()
+	o := x.(*Other)
+	_ = o.UseLine()
+}
+"#,
+        )],
+        checks: &[
+            Has("Command.UseLine", "c.UseLine()", "Command"),
+            Not("Command.UseLine", "o.UseLine()", "Command"),
+            Def("Command.UseLine", "UseLine"),
+        ],
+    },
+    Case {
+        lang: "typescript-bare-name-builtin",
+        files: &[(
+            "a.ts",
+            r#"class Router {
+  match(path: string): boolean { return true; }
+}
+
+function run(router: Router, text: string, u: URL, m: Map<string, number>) {
+  router.match('/x');
+  text.match(/a/);
+  const s = JSON.stringify(u);
+  return u.toString() + m.get('a');
+}
+"#,
+        )],
+        checks: &[
+            Has("match", "router.match('/x')", "Router"),
+            Not("match", "text.match(/a/)", ""),
+            Def("match", "match"),
+        ],
+    },
+    Case {
+        lang: "typescript-handler-alias",
+        files: &[(
+            "a.ts",
+            r#"class Context { json(): void {} }
+class Other { json(): void {} }
+type Handler = (c: Context) => void;
+function on(path: string, h: Handler) {}
+on('/', (c) => c.json());
+"#,
+        )],
+        checks: &[
+            Has("Context.json", "(c) => c.json()", "Context"),
+            Def("Context.json", "json"),
+        ],
+    },
+    Case {
+        lang: "typescript-handler-method",
+        files: &[(
+            "a.ts",
+            r#"class Context { json(): void {} }
+class Other { json(): void {} }
+type Handler = (c: Context) => void;
+class App {
+  get(path: string, h: Handler): this { return this; }
+}
+const app = new App();
+app.get('/', (c) => c.json());
+"#,
+        )],
+        checks: &[
+            Has("Context.json", "(c) => c.json()", "Context"),
+            Def("Context.json", "json"),
+        ],
+    },
+    Case {
+        lang: "go-pkg-name-differs",
+        files: &[
+            (
+                "command.go",
+                r#"package cobra
+
+type Command struct{}
+
+func (c *Command) InitDefaultHelpFlag() {}
+
+type Other struct{}
+
+func (o *Other) InitDefaultHelpFlag() {}
+"#,
+            ),
+            (
+                "doc/man.go",
+                r#"package doc
+
+import "example.com/cobra"
+
+func genMan(cmd *cobra.Command, o *cobra.Other) {
+	cmd.InitDefaultHelpFlag()
+	o.InitDefaultHelpFlag()
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has(
+                "Command.InitDefaultHelpFlag",
+                "cmd.InitDefaultHelpFlag()",
+                "Command",
+            ),
+            Not(
+                "Command.InitDefaultHelpFlag",
+                "o.InitDefaultHelpFlag()",
+                "Command",
+            ),
+            Def("Command.InitDefaultHelpFlag", "InitDefaultHelpFlag"),
+        ],
+    },
 ];
 
 const HIERARCHY: &[Case] = &[

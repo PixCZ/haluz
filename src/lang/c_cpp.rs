@@ -8,8 +8,8 @@ use crate::ir::{
     normalize_type_name,
 };
 use crate::lang::{
-    LanguageLayer, compact_signature, constructor_call, find_enclosing_scope, named_child_count,
-    node_span, node_text, path_receiver, type_alias_import, unwrap_parens,
+    LanguageLayer, compact_signature, constructor_call, find_enclosing_scope, named,
+    named_child_count, node_span, node_text, path_receiver, type_alias_import, unwrap_parens,
 };
 
 pub struct CLayer;
@@ -65,6 +65,8 @@ fn extract_c_cpp(lang: LangId, path: &Path, source: &[u8], tree: &Tree) -> FileF
         symbols: Vec::new(),
         calls: Vec::new(),
         method_refs: Vec::new(),
+        top_locals: Vec::new(),
+        fn_aliases: Vec::new(),
     };
     walk(tree.root_node(), source, None, None, &mut facts);
     facts
@@ -189,8 +191,13 @@ fn walk(
             } else {
                 SymbolKind::Function
             };
-            let return_type = node
-                .child_by_field_name("type")
+            // `auto make() -> Order`: the trailing return type names the type.
+            let trailing = named(fn_decl)
+                .into_iter()
+                .find(|c| c.kind() == "trailing_return_type")
+                .and_then(|t| t.named_child(0));
+            let return_type = trailing
+                .or_else(|| node.child_by_field_name("type"))
                 .map(|t| TypeRef::from_raw(node_text(t, src)));
             let params = fn_decl
                 .child_by_field_name("parameters")

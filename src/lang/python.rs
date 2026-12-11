@@ -8,8 +8,8 @@ use crate::ir::{
     normalize_type_name,
 };
 use crate::lang::{
-    LanguageLayer, compact_signature, find_enclosing_scope, named_child_count, node_span,
-    node_text, unwrap_parens,
+    LanguageLayer, compact_signature, find_enclosing_scope, named, named_child_count, node_span,
+    node_text, top_level_scope, unwrap_parens,
 };
 
 pub struct PythonLayer;
@@ -36,6 +36,8 @@ impl LanguageLayer for PythonLayer {
             symbols: Vec::new(),
             calls: Vec::new(),
             method_refs: Vec::new(),
+            top_locals: Vec::new(),
+            fn_aliases: Vec::new(),
         };
         walk(tree.root_node(), source, None, None, &mut facts);
         facts
@@ -210,34 +212,167 @@ fn walk(
                 }
                 v => (v, node.child_by_field_name("alias")),
             };
-            if let (Some(sym_idx), Some(ty), Some(alias)) = (
-                cur_sym,
+            if let (Some(ty), Some(alias)) = (
                 ty.filter(|t| matches!(t.kind(), "identifier" | "attribute")),
                 alias,
             ) {
-                facts.symbols[sym_idx].locals.push(LocalBinding {
-                    name: node_text(alias, src).to_string(),
-                    decl_byte: node.start_byte(),
-                    scope_span: node_span(node),
-                    source: TypeSource::Explicit(TypeRef::from_raw(node_text(ty, src))),
-                });
+                push_local(
+                    facts,
+                    cur_sym,
+                    LocalBinding {
+                        name: node_text(alias, src).to_string(),
+                        decl_byte: node.start_byte(),
+                        scope_span: node_span(node),
+                        source: TypeSource::Explicit(TypeRef::from_raw(node_text(ty, src))),
+                    },
+                );
             }
         }
         // `for o in orders:` binds `o` to the elements of `orders`.
         "for_statement" => {
-            if let (Some(sym_idx), Some(left), Some(right)) = (
-                cur_sym,
+            if let Some(left) = node.child_by_field_name("left")
+                && left.kind() != "identifier"
+            {
+                let mut names = Vec::new();
+                opaque_targets(left, src, &mut names);
+                for name in names {
+                    push_local(
+                        facts,
+                        cur_sym,
+                        LocalBinding {
+                            name,
+                            decl_byte: node.start_byte(),
+                            scope_span: node_span(node),
+                            source: TypeSource::Opaque,
+                        },
+                    );
+                }
+            }
+            if let (Some(left), Some(right)) = (
                 node.child_by_field_name("left")
                     .filter(|l| l.kind() == "identifier"),
                 node.child_by_field_name("right")
                     .and_then(|r| parse_receiver(r, src)),
             ) {
-                facts.symbols[sym_idx].locals.push(LocalBinding {
-                    name: node_text(left, src).to_string(),
-                    decl_byte: node.start_byte(),
-                    scope_span: node_span(node),
-                    source: TypeSource::ElementOf(right),
-                });
+                push_local(
+                    facts,
+                    cur_sym,
+                    LocalBinding {
+                        name: node_text(left, src).to_string(),
+                        decl_byte: node.start_byte(),
+                        scope_span: node_span(node),
+                        source: TypeSource::ElementOf(right),
+                    },
+                );
+            }
+        }
+        // `(o := load())` binds `o` with an unknown type.
+        "named_expression" => {
+            if let Some(name) = node
+                .child_by_field_name("name")
+                .filter(|n| n.kind() == "identifier")
+            {
+                push_local(
+                    facts,
+                    cur_sym,
+                    LocalBinding {
+                        name: node_text(name, src).to_string(),
+                        decl_byte: node.start_byte(),
+                        scope_span: if cur_sym.is_none() {
+                            top_level_scope(node)
+                        } else {
+                            find_enclosing_scope(node)
+                        },
+                        source: TypeSource::Opaque,
+                    },
+                );
+            }
+        }
+        // `[o.ship() for k, o in d.items()]`: tuple targets bind names of unknown type.
+        "for_in_clause"
+            if node
+                .child_by_field_name("left")
+                .is_some_and(|l| l.kind() != "identifier") =>
+        {
+            let mut names = Vec::new();
+            if let Some(left) = node.child_by_field_name("left") {
+                opaque_targets(left, src, &mut names);
+            }
+            for name in names {
+                push_local(
+                    facts,
+                    cur_sym,
+                    LocalBinding {
+                        name,
+                        decl_byte: node.parent().map_or(node.start_byte(), |p| p.start_byte()),
+                        scope_span: node.parent().map_or_else(|| node_span(node), node_span),
+                        source: TypeSource::Opaque,
+                    },
+                );
+            }
+        }
+        // `[o.ship() for o in orders]`: the comprehension variable is an element too.
+        "for_in_clause" => {
+            if let (Some(left), Some(right)) = (
+                node.child_by_field_name("left")
+                    .filter(|l| l.kind() == "identifier"),
+                node.child_by_field_name("right")
+                    .and_then(|r| parse_receiver(r, src)),
+            ) {
+                push_local(
+                    facts,
+                    cur_sym,
+                    LocalBinding {
+                        name: node_text(left, src).to_string(),
+                        // The element expression precedes the clause: bind from the `[`.
+                        decl_byte: node.parent().map_or(node.start_byte(), |p| p.start_byte()),
+                        scope_span: node.parent().map_or_else(|| node_span(node), node_span),
+                        source: TypeSource::ElementOf(right),
+                    },
+                );
+            }
+        }
+        // `with Order() as o:` (assuming `__enter__` returns the object itself).
+        "as_pattern" if node.parent().is_some_and(|p| p.kind() == "with_item") => {
+            if let (Some(val), Some(alias)) =
+                (node.named_child(0), node.child_by_field_name("alias"))
+                && let Some(source) = infer_expr_source(val, src)
+            {
+                push_local(
+                    facts,
+                    cur_sym,
+                    LocalBinding {
+                        name: node_text(alias, src).to_string(),
+                        decl_byte: node.start_byte(),
+                        scope_span: if cur_sym.is_none() {
+                            top_level_scope(node)
+                        } else {
+                            find_enclosing_scope(node)
+                        },
+                        source,
+                    },
+                );
+            }
+        }
+        // `lambda o: ..` and tuple loop targets bind names of unknown type.
+        "lambda" => {
+            if let Some(params) = node.child_by_field_name("parameters") {
+                let mut names = Vec::new();
+                for p in named(params) {
+                    opaque_targets(p, src, &mut names);
+                }
+                for name in names {
+                    push_local(
+                        facts,
+                        cur_sym,
+                        LocalBinding {
+                            name,
+                            decl_byte: node.start_byte(),
+                            scope_span: node_span(node),
+                            source: TypeSource::Opaque,
+                        },
+                    );
+                }
             }
         }
         "call" => {
@@ -268,6 +403,24 @@ fn extract_params(params: Node<'_>, src: &[u8]) -> Vec<ParamDef> {
                     });
                 }
             }
+            // `o=None`, `*o`, `**o`: bound names even though their type is not recorded.
+            "default_parameter" | "list_splat_pattern" | "dictionary_splat_pattern" => {
+                let id = child
+                    .child_by_field_name("name")
+                    .or_else(|| child.named_child(0))
+                    .filter(|n| n.kind() == "identifier");
+                if let Some(id) = id {
+                    let name = node_text(id, src);
+                    if name != "self" && name != "cls" {
+                        out.push(ParamDef {
+                            name: name.to_string(),
+                            type_ref: None,
+                            is_variadic: child.kind() != "default_parameter",
+                            is_optional: child.kind() == "default_parameter",
+                        });
+                    }
+                }
+            }
             "typed_parameter" | "typed_default_parameter" => {
                 let mut name = String::new();
                 let mut pcur = child.walk();
@@ -281,6 +434,17 @@ fn extract_params(params: Node<'_>, src: &[u8]) -> Vec<ParamDef> {
                     && let Some(n) = child.child_by_field_name("name")
                 {
                     name = node_text(n, src).to_string();
+                }
+                // `*args: X` / `**kw: X`: the name sits in a splat pattern.
+                if name.is_empty()
+                    && let Some(id) = named(child)
+                        .into_iter()
+                        .find(|c| {
+                            matches!(c.kind(), "list_splat_pattern" | "dictionary_splat_pattern")
+                        })
+                        .and_then(|c| c.named_child(0))
+                {
+                    name = node_text(id, src).to_string();
                 }
                 if name == "self" || name == "cls" || name.is_empty() {
                     continue;
@@ -355,8 +519,27 @@ fn extract_assignment(
         return;
     }
 
-    let Some(sym_idx) = cur_sym else { return };
     if left.kind() != "identifier" {
+        // `a, o = load()`: the names are bound with a type we do not know.
+        let mut names = Vec::new();
+        opaque_targets(left, src, &mut names);
+        for name in names {
+            push_local_outside_class(
+                facts,
+                cur_type,
+                cur_sym,
+                LocalBinding {
+                    name,
+                    decl_byte: node.start_byte(),
+                    scope_span: if cur_sym.is_none() {
+                        top_level_scope(node)
+                    } else {
+                        find_enclosing_scope(node)
+                    },
+                    source: TypeSource::Opaque,
+                },
+            );
+        }
         return;
     }
     let name = node_text(left, src).to_string();
@@ -370,12 +553,55 @@ fn extract_assignment(
     } else {
         return;
     };
-    facts.symbols[sym_idx].locals.push(LocalBinding {
-        name,
-        decl_byte: node.start_byte(),
-        scope_span: find_enclosing_scope(node),
-        source,
-    });
+    push_local_outside_class(
+        facts,
+        cur_type,
+        cur_sym,
+        LocalBinding {
+            name,
+            decl_byte: node.start_byte(),
+            scope_span: if cur_sym.is_none() {
+                top_level_scope(node)
+            } else {
+                find_enclosing_scope(node)
+            },
+            source,
+        },
+    );
+}
+
+/// Module-level code has no symbol: its locals go to `top_locals`.
+fn push_local(facts: &mut FileFacts, cur_sym: Option<usize>, binding: LocalBinding) {
+    match cur_sym {
+        Some(i) => facts.symbols[i].locals.push(binding),
+        None => facts.top_locals.push(binding),
+    }
+}
+
+/// Like `push_local`, but class-body names (`class A: o = Order()`) are attributes, which no
+/// method sees by bare name: they are not module-level variables.
+fn push_local_outside_class(
+    facts: &mut FileFacts,
+    cur_type: Option<&str>,
+    cur_sym: Option<usize>,
+    binding: LocalBinding,
+) {
+    if cur_sym.is_some() || cur_type.is_none() {
+        push_local(facts, cur_sym, binding);
+    }
+}
+
+/// Identifiers bound by a tuple/list target (`a, o = load()`): names of unknown type.
+fn opaque_targets(left: Node<'_>, src: &[u8], out: &mut Vec<String>) {
+    match left.kind() {
+        "identifier" => out.push(node_text(left, src).to_string()),
+        "pattern_list" | "tuple_pattern" | "list_pattern" | "list_splat_pattern" => {
+            for c in named(left) {
+                opaque_targets(c, src, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn extract_call(

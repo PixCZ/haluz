@@ -8,7 +8,8 @@ use crate::ir::{
     normalize_type_name,
 };
 use crate::lang::{
-    LanguageLayer, compact_signature, find_enclosing_scope, node_span, node_text, unwrap_parens,
+    LanguageLayer, compact_signature, find_enclosing_scope, named, node_span, node_text,
+    top_level_scope, unwrap_parens,
 };
 
 pub struct PascalLayer;
@@ -35,6 +36,8 @@ impl LanguageLayer for PascalLayer {
             symbols: Vec::new(),
             calls: Vec::new(),
             method_refs: Vec::new(),
+            top_locals: Vec::new(),
+            fn_aliases: Vec::new(),
         };
         walk(tree.root_node(), source, None, None, &mut facts);
         facts
@@ -175,6 +178,23 @@ fn walk(
         }
         "exprCall" => {
             extract_call(node, src, cur_type, cur_sym, facts);
+        }
+        // Program/unit-level `var O: TOrder;` is visible to every routine below it.
+        "declVars" if cur_sym.is_none() => {
+            let scope_span = top_level_scope(node);
+            for child in named(node).into_iter().filter(|c| c.kind() == "declVar") {
+                if let (Some(n), Some(t)) = (
+                    child.child_by_field_name("name"),
+                    child.child_by_field_name("type"),
+                ) {
+                    facts.top_locals.push(LocalBinding {
+                        name: node_text(n, src).to_string(),
+                        decl_byte: child.start_byte(),
+                        scope_span,
+                        source: TypeSource::Explicit(TypeRef::from_raw(node_text(t, src))),
+                    });
+                }
+            }
         }
         _ => {}
     }

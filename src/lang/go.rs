@@ -36,6 +36,8 @@ impl LanguageLayer for GoLayer {
             symbols: Vec::new(),
             calls: Vec::new(),
             method_refs: Vec::new(),
+            top_locals: Vec::new(),
+            fn_aliases: Vec::new(),
         };
         walk(tree.root_node(), source, None, None, None, &mut facts);
         facts
@@ -228,6 +230,26 @@ fn walk(
                     decl_byte: node.start_byte(),
                     scope_span: node_span(stmt),
                     source: TypeSource::ElementOf(recv),
+                });
+            }
+        }
+        // `Map[Order](xs)` parses as a conversion to the generic type `Map[Order]`: a call of
+        // the generic function (a real conversion matches no function, so it lists nothing).
+        "type_conversion_expression" => {
+            if let Some(name) = node
+                .child_by_field_name("type")
+                .filter(|t| t.kind() == "generic_type")
+                .and_then(|t| t.child_by_field_name("type"))
+                .filter(|n| n.kind() == "type_identifier")
+            {
+                facts.calls.push(CallSite {
+                    callee_name: node_text(name, src).to_string(),
+                    receiver: None,
+                    args: Vec::new(),
+                    enclosing_symbol: cur_sym,
+                    enclosing_type: cur_type.map(str::to_string),
+                    line: name.start_position().row + 1,
+                    byte_offset: node.start_byte(),
                 });
             }
         }
@@ -520,7 +542,17 @@ fn extract_call(
     let Some(func) = node.child_by_field_name("function") else {
         return;
     };
-    let func = unwrap_parens(func);
+    let mut func = unwrap_parens(func);
+    // `Map[Order](xs)`: explicit type arguments wrap the callee.
+    if matches!(
+        func.kind(),
+        "index_expression" | "type_instantiation_expression"
+    ) && let Some(inner) = func
+        .child_by_field_name("operand")
+        .or_else(|| func.named_child(0))
+    {
+        func = unwrap_parens(inner);
+    }
     let (callee_name, receiver, line) = match func.kind() {
         "selector_expression" => {
             let Some(field) = func.child_by_field_name("field") else {
@@ -565,6 +597,10 @@ fn infer_expr_source(node: Node<'_>, src: &[u8], recv_var: Option<&str>) -> Opti
         "composite_literal" => node
             .child_by_field_name("type")
             .map(|t| TypeSource::Constructed(normalize_type_name(node_text(t, src)))),
+        // `c := in.(*Command)`: the asserted type.
+        "type_assertion_expression" => node
+            .child_by_field_name("type")
+            .map(|t| TypeSource::Explicit(TypeRef::from_raw(node_text(t, src)))),
         "call_expression" => {
             let func = unwrap_parens(node.child_by_field_name("function")?);
             let arg_count = named_child_count(node.child_by_field_name("arguments"));

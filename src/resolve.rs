@@ -1276,6 +1276,17 @@ impl QuerySession {
 
     /// Source files named after `ty` (`Repo.java`, `repo.ts`, `repo_service.go` for
     /// `RepoService`): the usual home of its definition, found without reading file contents.
+    /// Whether `path` is in the package/module `pkg`: by directory name, or (Go) by its `package`
+    /// clause, since the checkout folder of a library root rarely carries the package name.
+    fn in_package(&self, path: &Path, pkg: &str) -> bool {
+        in_module(path, pkg)
+            || self.sources.get(path).is_some_and(|src| {
+                src.lines()
+                    .take(60)
+                    .any(|l| l.strip_prefix("package ").is_some_and(|n| n.trim() == pkg))
+            })
+    }
+
     fn files_named(&self, ty: &str) -> Vec<PathBuf> {
         let ty = ty.split('<').next().unwrap_or(ty);
         let base = ty.rsplit(['.', ':']).next().unwrap_or(ty);
@@ -2033,6 +2044,26 @@ impl QuerySession {
                         filtered_out += 1;
                         continue;
                     };
+                    // `carts.Clear()` on a `List<Cart>` is the list's own member, not `Cart.Clear`.
+                    if COLLECTION_OWN_METHODS.contains(&call.callee_name.as_str())
+                        && self
+                            .receiver_declared_type(
+                                &facts,
+                                call.enclosing_symbol,
+                                call.enclosing_type.as_deref(),
+                                call.byte_offset,
+                                recv,
+                            )
+                            .is_some_and(|raw| {
+                                is_plain_collection(&raw)
+                                    // A repo type named like the collection owns its members.
+                                    && !owner_type
+                                        .is_some_and(|o| eq_name(o, &TypeRef::from_raw(&raw).base, ci))
+                            })
+                    {
+                        filtered_out += 1;
+                        continue;
+                    }
                     let Some((resolved_ty, how)) =
                         self.resolve_receiver_type(path, &facts, call, recv, 0)
                     else {
@@ -2048,10 +2079,10 @@ impl QuerySession {
                                 .owner_type
                                 .as_deref()
                                 .is_some_and(|o| eq_name(o, &resolved_base, ci))
-                                && in_module(&d.path, pkg)
+                                && self.in_package(&d.path, pkg)
                         })
                         && !self.files.values().any(|f| {
-                            in_module(&f.path, pkg)
+                            self.in_package(&f.path, pkg)
                                 && f.types.iter().any(|t| {
                                     eq_name(&t.name, &resolved_base, ci)
                                         && t.supertypes.iter().any(|sup| {
@@ -2156,6 +2187,26 @@ impl QuerySession {
                             if let Some((ty, how)) =
                                 self.resolve_receiver_type(path, &facts, call, recv, 0)
                             {
+                                // A bare name lists every same-named call, but a built-in type
+                                // (`string.match`, `JSON.stringify`, `Map.set`) the repo does not
+                                // define itself cannot be calling a repo definition.
+                                let base = normalize_type_name(&ty);
+                                if !defs.is_empty()
+                                    && BUILTIN_RECEIVER_TYPES.contains(&base.as_str())
+                                    && !defs.iter().any(|d| {
+                                        d.def
+                                            .owner_type
+                                            .as_deref()
+                                            .is_some_and(|o| eq_name(o, &base, ci))
+                                    })
+                                    && !facts.types.iter().any(|t| eq_name(&t.name, &base, ci))
+                                    && !self.files.values().any(|f| {
+                                        f.types.iter().any(|t| eq_name(&t.name, &base, ci))
+                                    })
+                                {
+                                    filtered_out += 1;
+                                    continue;
+                                }
                                 format!("{ty} ({how})")
                             } else if matches!(recv, ReceiverExpr::Constructed(t) if t.starts_with('<'))
                             {
@@ -2357,7 +2408,8 @@ impl QuerySession {
                                     .owner_type
                                     .as_deref()
                                     .is_some_and(|o| eq_name(o, &base, ci))
-                                    && type_package(&ty).is_none_or(|pkg| in_module(&d.path, pkg))
+                                    && type_package(&ty)
+                                        .is_none_or(|pkg| self.in_package(&d.path, pkg))
                             };
                             // `handlers.List`: a package function (lowercase import, not a class).
                             let module = facts
@@ -3350,6 +3402,33 @@ impl QuerySession {
             return Some((field_ty, "field".to_string()));
         }
 
+        // Module-level variables are visible inside functions after their own locals, params
+        // and fields; a same-named parameter hides them even when its type is unknown.
+        let param_shadows = enclosing_sym
+            .and_then(|i| facts.symbols.get(i))
+            .is_some_and(|sym| {
+                // A destructured parameter's name is its pattern text (`{ o }`, `[a, o]`).
+                sym.params.iter().any(|p| {
+                    p.name
+                        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+                        .any(|t| eq_name(t, name, ci))
+                })
+            });
+        if !param_shadows
+            && let Some(binding) = facts.top_local(name, byte_offset, ci)
+            && let Some(found) = self.resolve_type_source(
+                file_path,
+                facts,
+                enclosing_sym,
+                enclosing_type,
+                binding.decl_byte,
+                &binding.source,
+                depth + 1,
+            )
+        {
+            return Some(found);
+        }
+
         // 4. Static/associated call on a type name (`UserService.save()` or `US.save()`), or SQL schema (`dbo.Proc`).
         let unaliased = resolve_import_alias(facts, name);
         if facts.lang == LangId::Sql {
@@ -3431,6 +3510,7 @@ impl QuerySession {
                 depth + 1,
             ),
             TypeSource::Literal(p) => Some((p.canonical_name().to_string(), "literal".to_string())),
+            TypeSource::Opaque => None,
             TypeSource::Receiver(receiver) => {
                 let dummy_call = CallSite {
                     callee_name: String::new(),
@@ -3692,32 +3772,31 @@ impl QuerySession {
             }
             _ => return None,
         };
-        if let Some(sym) = enclosing_sym.and_then(|i| facts.symbols.get(i)) {
-            if let Some(b) = find_visible_local(&sym.locals, name, byte_offset, ci) {
-                return match &b.source {
-                    TypeSource::Explicit(tr) => Some(tr.raw.clone()),
-                    TypeSource::Constructed(t) => Some(t.clone()),
-                    // `var u = n[0]`; the declaration offset keeps the lookup finite.
-                    TypeSource::Receiver(r) => self.receiver_declared_type(
-                        facts,
-                        enclosing_sym,
-                        enclosing_type,
-                        b.decl_byte,
-                        r,
-                    ),
-                    _ => None,
-                };
+        let sym = enclosing_sym.and_then(|i| facts.symbols.get(i));
+        let declared = |this: &Self, b: &LocalBinding| match &b.source {
+            TypeSource::Explicit(tr) => Some(tr.raw.clone()),
+            TypeSource::Constructed(t) => Some(t.clone()),
+            // `var u = n[0]`; the declaration offset keeps the lookup finite.
+            TypeSource::Receiver(r) => {
+                this.receiver_declared_type(facts, enclosing_sym, enclosing_type, b.decl_byte, r)
             }
-            if let Some(tr) = sym
-                .params
-                .iter()
-                .find(|p| eq_name(&p.name, name, ci))
-                .and_then(|p| p.type_ref.as_ref())
-            {
-                return Some(tr.raw.clone());
-            }
+            _ => None,
+        };
+        if let Some(b) = sym.and_then(|s| find_visible_local(&s.locals, name, byte_offset, ci)) {
+            return declared(self, b);
         }
-        field_raw(enclosing_type?, name)
+        if let Some(sym) = sym
+            && let Some(p) = sym.params.iter().find(|p| eq_name(&p.name, name, ci))
+        {
+            return p.type_ref.as_ref().map(|tr| tr.raw.clone());
+        }
+        if let Some(raw) = field_raw(enclosing_type.unwrap_or_default(), name) {
+            return Some(raw);
+        }
+        if let Some(b) = facts.top_local(name, byte_offset, ci) {
+            return declared(self, b);
+        }
+        None
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4158,7 +4237,7 @@ impl QuerySession {
             let mentions = |tr: &TypeRef, names: &[&str]| {
                 type_ref_mentions(tr, names, ci)
                     && type_package(&qualified_type(facts, tr))
-                        .is_none_or(|pkg| def_files.iter().any(|p| in_module(p, pkg)))
+                        .is_none_or(|pkg| def_files.iter().any(|p| self.in_package(p, pkg)))
             };
 
             let mut local_names: Vec<&str> = vec![ident];
@@ -4863,6 +4942,151 @@ const MOCK_IDENTITY_METHODS: &[&str] = &[
     "DidNotReceiveWithAnyArgs",
 ];
 
+/// Built-in value and library types whose members are never a repo definition (see the bare-name
+/// branch of call matching): language primitives, strings, web/runtime globals, core collections.
+const BUILTIN_RECEIVER_TYPES: &[&str] = &[
+    "string",
+    "str",
+    "String",
+    "number",
+    "Number",
+    "bigint",
+    "boolean",
+    "bool",
+    "Boolean",
+    "symbol",
+    "int",
+    "Integer",
+    "long",
+    "Long",
+    "short",
+    "byte",
+    "char",
+    "Character",
+    "float",
+    "double",
+    "Double",
+    "decimal",
+    "usize",
+    "isize",
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "i32",
+    "i64",
+    "f32",
+    "f64",
+    "object",
+    "Object",
+    "any",
+    "unknown",
+    "void",
+    "JSON",
+    "Math",
+    "Array",
+    "Date",
+    "RegExp",
+    "Map",
+    "Set",
+    "WeakMap",
+    "WeakSet",
+    "Promise",
+    "URL",
+    "URLSearchParams",
+    "Headers",
+    "FormData",
+    "Blob",
+    "ArrayBuffer",
+    "Uint8Array",
+    "Int8Array",
+    "Uint16Array",
+    "Uint32Array",
+    "Float32Array",
+    "Float64Array",
+    "Buffer",
+    "Deno",
+    "Bun",
+    "TextEncoder",
+    "TextDecoder",
+    "AbortController",
+    "TemplateStringsArray",
+    "bytes",
+    "list",
+    "dict",
+    "set",
+    "tuple",
+    "frozenset",
+];
+
+/// Members every collection type has itself: called on a collection they never reach its elements.
+const COLLECTION_OWN_METHODS: &[&str] = &[
+    "Add",
+    "AddRange",
+    "Clear",
+    "Contains",
+    "Count",
+    "Remove",
+    "RemoveAt",
+    "RemoveAll",
+    "Insert",
+    "IndexOf",
+    "Sort",
+    "Reverse",
+    "ToArray",
+    "CopyTo",
+    "add",
+    "addAll",
+    "remove",
+    "clear",
+    "contains",
+    "size",
+    "isEmpty",
+    "indexOf",
+    "sort",
+    "toArray",
+    "push",
+    "pop",
+    "peek",
+    "offer",
+    "poll",
+    "append",
+    "extend",
+    "insert",
+    "len",
+    "is_empty",
+];
+
+/// A plain collection type (`List<Cart>`, `Vec<Cart>`, `list[Cart]`), not a wrapper such as
+/// `Optional<Cart>` or `Task<Cart>` whose members are the element's.
+fn is_plain_collection(raw: &str) -> bool {
+    let tr = TypeRef::from_raw(raw);
+    tr.unwrapped.is_some()
+        && matches!(
+            tr.base.as_str(),
+            "List"
+                | "IList"
+                | "ICollection"
+                | "IEnumerable"
+                | "HashSet"
+                | "ISet"
+                | "Set"
+                | "Collection"
+                | "ArrayList"
+                | "LinkedList"
+                | "Queue"
+                | "Stack"
+                | "Deque"
+                | "Vec"
+                | "VecDeque"
+                | "list"
+                | "set"
+                | "frozenset"
+                | "IReadOnlyList"
+                | "IReadOnlyCollection"
+        )
+}
+
 /// Library methods that keep a collection's element type (see `resolve_call_return_type`).
 const ELEMENT_PRESERVING_METHODS: &[&str] = &[
     // Java streams / collections / Optional
@@ -4890,6 +5114,14 @@ const ELEMENT_PRESERVING_METHODS: &[&str] = &[
     "pop",
     "element",
     "join",
+    // Rust iterators over a collection keep its element type
+    "iter",
+    "iter_mut",
+    "into_iter",
+    "cloned",
+    "copied",
+    "rev",
+    "take",
     // Rust Option / Result
     "unwrap",
     "expect",
@@ -5000,18 +5232,26 @@ fn pick_generic_arg(raw: &str, param: &str) -> Option<String> {
 /// Go `progress.Model` (an imported package's type) stays qualified as `<package dir>.Model`,
 /// so it is not mistaken for a local `Model`; other types resolve to their bare name.
 fn qualified_type(facts: &FileFacts, tr: &TypeRef) -> String {
-    let base = resolve_import_alias(facts, tr.effective_type());
+    // A type this file defines under a wrapper's name (`class Result<T>`) is that type itself,
+    // not its type argument. shortcut: same file only, a definition elsewhere still unwraps.
+    let ci = facts.lang.is_case_insensitive();
+    let defined_here =
+        tr.unwrapped.is_some() && facts.types.iter().any(|t| eq_name(&t.name, &tr.base, ci));
+    let effective = if defined_here {
+        tr.base.as_str()
+    } else {
+        tr.effective_type()
+    };
+    let base = resolve_import_alias(facts, effective);
     if facts.lang != LangId::Go {
         return base;
     }
-    let suffix = format!(".{}", tr.effective_type());
+    let suffix = format!(".{effective}");
     tr.raw
         .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
         .find_map(|tok| tok.strip_suffix(suffix.as_str()))
         .and_then(|q| facts.imports.iter().find(|i| i.local_name == q))
-        .map_or(base, |imp| {
-            format!("{}.{}", module_dir_name(imp), tr.effective_type())
-        })
+        .map_or(base, |imp| format!("{}.{effective}", module_dir_name(imp)))
 }
 
 /// The package dir of a type qualified by [`qualified_type`] (`progress` in `progress.Model`).
@@ -5290,7 +5530,15 @@ fn find_return_type_in_facts(
                 .get(a + shift)
                 .and_then(|prm| prm.type_ref.as_ref())
                 .and_then(|t| match p {
-                    Some(p) => callback_param_type(&t.raw, p),
+                    Some(p) => {
+                        // `h: Handler` with `type Handler = (c: Context) => void` in this file.
+                        let raw = facts
+                            .fn_aliases
+                            .iter()
+                            .find(|(n, _)| eq_name(n, &t.base, ci))
+                            .map_or(t.raw.as_str(), |(_, v)| v.as_str());
+                        callback_param_type(raw, p)
+                    }
                     None => Some(t.clone()),
                 }),
         };

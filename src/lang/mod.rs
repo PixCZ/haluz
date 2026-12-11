@@ -122,6 +122,7 @@ pub fn parse_file(path: &Path, source: &[u8]) -> Option<FileFacts> {
         let tree = ts_generic_line_fallback(layer.id(), ext, source, tree);
         let tree = export_macro_fallback(layer.id(), source, tree);
         let mut facts = layer.extract(path, source, &tree);
+        facts.prune_opaque_top_locals();
         facts
             .symbols
             .extend(top_level_vars(layer.id(), tree.root_node(), source));
@@ -594,6 +595,7 @@ fn parse_one_reusing(
         let tree = ts_generic_line_fallback(id, ext, content.as_bytes(), tree);
         let tree = export_macro_fallback(id, content.as_bytes(), tree);
         let mut facts = layer.extract(path, content.as_bytes(), &tree);
+        facts.prune_opaque_top_locals();
         facts
             .symbols
             .extend(top_level_vars(id, tree.root_node(), content.as_bytes()));
@@ -870,7 +872,19 @@ pub fn element_lambda_locals(
     lambda: Node<'_>,
     params: &[String],
 ) -> Vec<LocalBinding> {
-    if !ELEMENT_LAMBDA_METHODS.contains(&method) {
+    element_lambda_locals_in(ELEMENT_LAMBDA_METHODS, method, receiver, lambda, params)
+}
+
+/// [`element_lambda_locals`] with a language's own iteration methods (Ruby `each`, Rust
+/// `for_each`), which must not apply to other languages' same-named functions.
+pub fn element_lambda_locals_in(
+    methods: &[&str],
+    method: &str,
+    receiver: &ReceiverExpr,
+    lambda: Node<'_>,
+    params: &[String],
+) -> Vec<LocalBinding> {
+    if !methods.contains(&method) && !ELEMENT_LAMBDA_METHODS.contains(&method) {
         return Vec::new();
     }
     let take = if COMPARATOR_METHODS.contains(&method) {
@@ -962,6 +976,22 @@ pub fn find_enclosing_scope(node: Node<'_>) -> Span {
         }
     }
     node_span(node)
+}
+
+/// Scope of a module-level binding: its enclosing block, else the whole file (a script's
+/// `o = Order()` is visible to every later statement).
+pub fn top_level_scope(node: Node<'_>) -> Span {
+    let mut root = node;
+    while let Some(p) = root.parent() {
+        root = p;
+    }
+    let scope = find_enclosing_scope(node);
+    let own = node_span(node);
+    if scope.start_byte == own.start_byte && scope.end_byte == own.end_byte {
+        node_span(root)
+    } else {
+        scope
+    }
 }
 
 pub fn named_child_count(node: Option<Node<'_>>) -> usize {

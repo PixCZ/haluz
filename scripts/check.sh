@@ -31,3 +31,9 @@ fi
 cargo fmt -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+
+# Per-construct fixtures kept outside git (`.claude/local`): run them when present, against the
+# debug binary `cargo test` just built.
+if [ -f .claude/local/eval/gaps.py ]; then
+    HALUZ_BIN="$PWD/target/debug/haluz" python3 .claude/local/eval/gaps.py
+fi

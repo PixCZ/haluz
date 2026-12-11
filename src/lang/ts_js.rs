@@ -12,7 +12,7 @@ use crate::lang::web::{extract_angular_decorator, is_test_hook_attr};
 use crate::lang::{
     LanguageLayer, callback_param_locals, compact_signature, constructor_call,
     element_lambda_locals, find_enclosing_scope, method_ref, named, named_child_count, node_span,
-    node_text, resolve_bounded_type_ref, unwrap_parens,
+    node_text, resolve_bounded_type_ref, top_level_scope, unwrap_parens,
 };
 
 pub struct TypeScriptLayer;
@@ -67,6 +67,8 @@ fn extract_ts_js(lang: LangId, path: &Path, source: &[u8], tree: &Tree) -> FileF
         symbols: Vec::new(),
         calls: Vec::new(),
         method_refs: Vec::new(),
+        top_locals: Vec::new(),
+        fn_aliases: Vec::new(),
     };
     let empty_bounds = HashMap::new();
     walk(
@@ -129,6 +131,35 @@ fn walk(
     type_bounds: &HashMap<String, String>,
     facts: &mut FileFacts,
 ) {
+    // Closure params hide same-named module-level variables. Registered one byte early so a
+    // typed binding for the same param (callback/element) at the closure start wins.
+    if matches!(node.kind(), "arrow_function" | "function_expression") {
+        let mut names = Vec::new();
+        if let Some(p) = node.child_by_field_name("parameter") {
+            pattern_names(p, src, &mut names);
+        }
+        if let Some(params) = node.child_by_field_name("parameters") {
+            for p in named(params) {
+                pattern_names(
+                    p.child_by_field_name("pattern").unwrap_or(p),
+                    src,
+                    &mut names,
+                );
+            }
+        }
+        for name in names {
+            let binding = LocalBinding {
+                name,
+                decl_byte: node.start_byte().saturating_sub(1),
+                scope_span: node_span(node),
+                source: TypeSource::Opaque,
+            };
+            match cur_sym {
+                Some(sym_idx) => facts.symbols[sym_idx].locals.push(binding),
+                None => facts.top_locals.push(binding),
+            }
+        }
+    }
     match node.kind() {
         "import_statement" => {
             extract_imports(node, src, &mut facts.imports);
@@ -143,6 +174,15 @@ fn walk(
                 return;
             };
             let type_name = node_text(name_node, src).to_string();
+            // `type Handler = (c: Context) => void`: remembered for callback parameter typing.
+            if node.kind() == "type_alias_declaration"
+                && let Some(value) = node.child_by_field_name("value")
+                && value.kind() == "function_type"
+            {
+                facts
+                    .fn_aliases
+                    .push((type_name.clone(), node_text(value, src).to_string()));
+            }
             let kind = match node.kind() {
                 "interface_declaration" => TypeKind::Interface,
                 "type_alias_declaration" => TypeKind::TypeAlias,
@@ -436,20 +476,58 @@ fn walk(
         }
         // `for (const s of xs)`: `s` is an element of `xs` (`for ... in` yields keys).
         "for_in_statement" => {
-            if let (Some(sym_idx), Some(left), Some(right)) = (
-                cur_sym,
+            if let (Some(left), Some(right)) = (
                 node.child_by_field_name("left"),
                 node.child_by_field_name("right"),
-            ) && left.kind() == "identifier"
-                && (0..node.child_count()).any(|i| node.child(i).is_some_and(|c| c.kind() == "of"))
-                && let Some(recv) = parse_receiver(right, src)
-            {
-                facts.symbols[sym_idx].locals.push(LocalBinding {
-                    name: node_text(left, src).to_string(),
-                    decl_byte: node.start_byte(),
-                    scope_span: node_span(node),
-                    source: TypeSource::ElementOf(recv),
-                });
+            ) {
+                let is_of = (0..node.child_count())
+                    .any(|i| node.child(i).is_some_and(|c| c.kind() == "of"));
+                let mut push = |name: String, source: TypeSource| {
+                    let binding = LocalBinding {
+                        name,
+                        decl_byte: node.start_byte(),
+                        scope_span: node_span(node),
+                        source,
+                    };
+                    match cur_sym {
+                        Some(sym_idx) => facts.symbols[sym_idx].locals.push(binding),
+                        None => facts.top_locals.push(binding),
+                    }
+                };
+                if left.kind() == "identifier" {
+                    if is_of && let Some(recv) = parse_receiver(right, src) {
+                        push(
+                            node_text(left, src).to_string(),
+                            TypeSource::ElementOf(recv),
+                        );
+                    }
+                } else {
+                    // `for (const [k, o] of m)`: names of unknown type.
+                    let mut names = Vec::new();
+                    pattern_names(left, src, &mut names);
+                    for name in names {
+                        push(name, TypeSource::Opaque);
+                    }
+                }
+            }
+        }
+        // `catch (o)` binds `o` with an unknown type.
+        "catch_clause" => {
+            if let Some(param) = node.child_by_field_name("parameter") {
+                let mut names = Vec::new();
+                pattern_names(param, src, &mut names);
+                for name in names {
+                    let binding = LocalBinding {
+                        name,
+                        decl_byte: node.start_byte(),
+                        scope_span: node_span(node),
+                        source: TypeSource::Opaque,
+                    };
+                    match cur_sym {
+                        Some(sym_idx) => facts.symbols[sym_idx].locals.push(binding),
+                        None => facts.top_locals.push(binding),
+                    }
+                }
             }
         }
         // `if (o instanceof Storage) o.save()`: narrowed inside the consequence.
@@ -496,8 +574,8 @@ fn walk(
                         .map(|(p, r)| (node_text(p, src), Some(r))),
                     _ => None,
                 });
-            if let (Some(sym_idx), Some((method, recv)), Some(args)) =
-                (cur_sym, callee, node.child_by_field_name("arguments"))
+            if let (Some((method, recv)), Some(args)) =
+                (callee, node.child_by_field_name("arguments"))
             {
                 let args = named(args);
                 for (arg_index, &lambda) in args
@@ -534,7 +612,11 @@ fn walk(
                             &params,
                         );
                     }
-                    facts.symbols[sym_idx].locals.extend(locals);
+                    // A module-level `app.get('/', (c) => ..)` has no enclosing symbol.
+                    match cur_sym {
+                        Some(sym_idx) => facts.symbols[sym_idx].locals.extend(locals),
+                        None => facts.top_locals.extend(locals),
+                    }
                 }
             }
             // Callbacks: `arr.map(parseLine)`, `el.on('x', this.onClick)`.
@@ -835,6 +917,30 @@ fn extract_params(
     out
 }
 
+/// Names bound by a destructuring pattern (`{ a, b: c }`, `[x, ...rest]`).
+fn pattern_names(node: Node<'_>, src: &[u8], out: &mut Vec<String>) {
+    match node.kind() {
+        "identifier" | "shorthand_property_identifier_pattern" => {
+            out.push(node_text(node, src).to_string());
+        }
+        // `{ a = Order() }`: only the target binds, not the default value.
+        "assignment_pattern" | "object_assignment_pattern" => {
+            if let Some(target) = node.named_child(0) {
+                pattern_names(target, src, out);
+            }
+        }
+        "object_pattern" | "array_pattern" | "pair_pattern" | "rest_pattern" => {
+            for c in named(node) {
+                // A `pair_pattern`'s key is a property name, not a binding.
+                if c.kind() != "property_identifier" {
+                    pattern_names(c, src, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn extract_var_decls(
     node: Node<'_>,
     src: &[u8],
@@ -843,7 +949,11 @@ fn extract_var_decls(
     type_bounds: &HashMap<String, String>,
     facts: &mut FileFacts,
 ) {
-    let scope_span = find_enclosing_scope(node);
+    let scope_span = if cur_sym.is_none() {
+        top_level_scope(node)
+    } else {
+        find_enclosing_scope(node)
+    };
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         if child.kind() != "variable_declarator" {
@@ -888,9 +998,26 @@ fn extract_var_decls(
             continue;
         }
 
-        if let Some(sym_idx) = cur_sym
-            && name_node.kind() == "identifier"
-        {
+        // `const { o } = load()` / `const [a, o] = xs`: bound names of unknown type, which hide a
+        // same-named module-level variable.
+        if matches!(name_node.kind(), "object_pattern" | "array_pattern") {
+            let mut names = Vec::new();
+            pattern_names(name_node, src, &mut names);
+            for name in names {
+                let binding = LocalBinding {
+                    name,
+                    decl_byte: child.start_byte(),
+                    scope_span,
+                    source: TypeSource::Opaque,
+                };
+                match cur_sym {
+                    Some(sym_idx) => facts.symbols[sym_idx].locals.push(binding),
+                    None => facts.top_locals.push(binding),
+                }
+            }
+            continue;
+        }
+        if name_node.kind() == "identifier" {
             let name = node_text(name_node, src).to_string();
             let source = if let Some(ann) = child.child_by_field_name("type") {
                 TypeSource::Explicit(resolve_bounded_type_ref(
@@ -905,12 +1032,17 @@ fn extract_var_decls(
             } else {
                 continue;
             };
-            facts.symbols[sym_idx].locals.push(LocalBinding {
+            let binding = LocalBinding {
                 name,
                 decl_byte: child.start_byte(),
                 scope_span,
                 source,
-            });
+            };
+            // Module-level `const o = new Order()` belongs to no symbol.
+            match cur_sym {
+                Some(sym_idx) => facts.symbols[sym_idx].locals.push(binding),
+                None => facts.top_locals.push(binding),
+            }
         }
     }
 }
