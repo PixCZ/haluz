@@ -3036,6 +3036,920 @@ export class M { m(a: string): void; m(a: number): void; m(a: any) {} }
             Def(".note-inner", ".after-note .note-inner"),
         ],
     },
+    Case {
+        lang: "python-except-as",
+        files: &[(
+            "app.py",
+            r#"class Err(Exception):
+    def boom(self):
+        pass
+
+
+class Err2(Exception):
+    def boom(self):
+        pass
+
+
+def run():
+    try:
+        raise Err()
+    except Err as e:
+        e.boom()
+    except Err2 as d:
+        d.boom()
+
+
+if __name__ == "__main__":
+    run()
+"#,
+        )],
+        checks: &[
+            Has("Err.boom", "e.boom()", "Err"),
+            Not("Err.boom", "d.boom()", "Err2"),
+            Def("Err.boom", "boom"),
+        ],
+    },
+    Case {
+        lang: "python-list-element",
+        files: &[(
+            "app.py",
+            r#"class Order:
+    def ship(self):
+        pass
+
+
+class Other:
+    def ship(self):
+        pass
+
+
+def run(orders: list[Order], d: Other):
+    for o in orders:
+        o.ship()
+    d.ship()
+
+
+if __name__ == "__main__":
+    run([Order()], Other())
+"#,
+        )],
+        checks: &[
+            Has("Order.ship", "o.ship()", "Order"),
+            Not("Order.ship", "d.ship()", "Other"),
+            Def("Order.ship", "ship"),
+        ],
+    },
+    Case {
+        lang: "go-type-alias",
+        files: &[(
+            "main.go",
+            r#"package main
+
+type Order struct{}
+
+func (Order) Ship() {}
+
+type Other struct{}
+
+func (Other) Ship() {}
+
+type A = Order
+
+func main() {
+    var a A
+    a.Ship()
+    var d Other
+    d.Ship()
+}
+"#,
+        )],
+        checks: &[
+            Has("Order.Ship", "a.Ship()", "Order"),
+            Not("Order.Ship", "d.Ship()", "Other"),
+            Def("Order.Ship", "Ship"),
+        ],
+    },
+    Case {
+        lang: "rust-type-alias",
+        files: &[(
+            "app.rs",
+            r#"pub struct Order {}
+
+impl Order {
+    pub fn ship(&self) {}
+}
+
+pub struct Other {}
+
+impl Other {
+    pub fn ship(&self) {}
+}
+
+type A = Order;
+
+pub fn run() {
+    let a: A = Order {};
+    a.ship();
+    let d = Other {};
+    d.ship();
+}
+"#,
+        )],
+        checks: &[
+            Has("Order.ship", "a.ship()", "Order"),
+            Not("Order.ship", "d.ship()", "Other"),
+            Def("Order.ship", "ship"),
+        ],
+    },
+    Case {
+        lang: "kotlin-typealias",
+        files: &[(
+            "app.kt",
+            r#"class Order {
+    fun ship() {}
+}
+
+class Other {
+    fun ship() {}
+}
+
+typealias A = Order
+
+fun run() {
+    val a: A = Order()
+    a.ship()
+    val d = Other()
+    d.ship()
+}
+"#,
+        )],
+        checks: &[
+            Has("Order.ship", "a.ship()", "Order"),
+            Not("Order.ship", "d.ship()", "Other"),
+            Def("Order.ship", "ship"),
+        ],
+    },
+    Case {
+        lang: "swift-typealias",
+        files: &[(
+            "app.swift",
+            r#"class Order {
+    func ship() {}
+}
+
+class Other {
+    func ship() {}
+}
+
+typealias A = Order
+
+func run() {
+    var a: A = Order()
+    a.ship()
+    let d = Other()
+    d.ship()
+}
+"#,
+        )],
+        checks: &[
+            Has("Order.ship", "a.ship()", "Order"),
+            Not("Order.ship", "d.ship()", "Other"),
+            Def("Order.ship", "ship"),
+        ],
+    },
+    Case {
+        lang: "java-annotation-element",
+        files: &[(
+            "App.java",
+            r#"import java.lang.annotation.*;
+
+@Retention(RetentionPolicy.RUNTIME)
+@interface Marker {
+    String value();
+}
+
+@Retention(RetentionPolicy.RUNTIME)
+@interface Other {
+    String value();
+}
+
+@Marker(value = "x") class A {}
+
+@Other(value = "y") class B {}
+"#,
+        )],
+        checks: &[
+            Has("Marker.value", "@Marker(value", "Marker"),
+            Not("Marker.value", "@Other(value", "Other"),
+            Def("Marker.value", "value"),
+        ],
+    },
+    Case {
+        lang: "cpp-catch-binding",
+        files: &[(
+            "main.cpp",
+            r#"struct Err {
+    void boom() {}
+};
+
+struct Err2 {
+    void boom() {}
+};
+
+void run() {
+    try {
+        throw Err{};
+    } catch (Err& e) {
+        e.boom();
+    } catch (Err2& d) {
+        d.boom();
+    }
+}
+
+int main() {
+    run();
+    return 0;
+}
+"#,
+        )],
+        checks: &[
+            Has("Err.boom", "e.boom()", "Err"),
+            Not("Err.boom", "d.boom()", "Err2"),
+            Def("Err.boom", "boom"),
+        ],
+    },
+    Case {
+        lang: "php-catch-binding",
+        files: &[(
+            "app.php",
+            r#"<?php
+class Err extends Exception {
+    public function boom() {}
+}
+
+class Err2 extends Exception {
+    public function boom() {}
+}
+
+function run() {
+    try {
+        throw new Err();
+    } catch (Err $e) {
+        $e->boom();
+    } catch (Err2 $d) {
+        $d->boom();
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Err.boom", "$e->boom()", "Err"),
+            Not("Err.boom", "$d->boom()", "Err2"),
+            Def("Err.boom", "boom"),
+        ],
+    },
+    Case {
+        lang: "php-trait-use",
+        files: &[(
+            "app.php",
+            r#"<?php
+trait T {
+    function tt() {}
+}
+
+class Order {
+    use T;
+    function go() {
+        $this->tt();
+    }
+}
+
+class Other {
+    function tt() {}
+    function go2() {
+        $this->tt();
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("T.tt", "$this->tt();", "Order via hierarchy"),
+            Def("T.tt", "tt"),
+        ],
+    },
+    Case {
+        lang: "dart-new-expression",
+        files: &[(
+            "app.dart",
+            r#"class Order {
+  void ship() {}
+}
+
+class Other {
+  void ship() {}
+}
+
+void run() {
+  var o = new Order();
+  o.ship();
+  var d = Other();
+  d.ship();
+}
+"#,
+        )],
+        checks: &[
+            Has("Order.ship", "o.ship()", "Order"),
+            Not("Order.ship", "d.ship()", "Other"),
+            Def("Order.ship", "ship"),
+        ],
+    },
+    Case {
+        lang: "dart-mixin-def",
+        files: &[(
+            "app.dart",
+            r#"mixin M {
+  void ship() {}
+}
+
+class Order with M {}
+
+class Other {
+  void ship() {}
+}
+
+void run() {
+  var o = Order();
+  o.ship();
+  var d = Other();
+  d.ship();
+}
+"#,
+        )],
+        checks: &[
+            Has("M.ship", "o.ship()", "Order via hierarchy"),
+            Not("M.ship", "d.ship()", "Other"),
+            Def("M.ship", "ship"),
+        ],
+    },
+    Case {
+        lang: "dart-enhanced-enum-method",
+        files: &[(
+            "app.dart",
+            r#"enum Color {
+  red;
+  void paint() {}
+}
+
+class Other {
+  void paint() {}
+}
+
+void run() {
+  Color.red.paint();
+  var d = Other();
+  d.paint();
+}
+"#,
+        )],
+        checks: &[
+            Has("Color.paint", "Color.red.paint()", "Color"),
+            Not("Color.paint", "d.paint()", "Other"),
+            Def("Color.paint", "paint"),
+        ],
+    },
+    Case {
+        lang: "dart-null-aware",
+        files: &[(
+            "app.dart",
+            r#"class Order {
+  void ship() {}
+}
+
+class Other {
+  void ship() {}
+}
+
+void run() {
+  Order? f = Order();
+  f?.ship();
+  var d = Other();
+  d.ship();
+}
+"#,
+        )],
+        checks: &[
+            Has("Order.ship", "f?.ship()", "Order"),
+            Not("Order.ship", "d.ship()", "Other"),
+            Def("Order.ship", "ship"),
+        ],
+    },
+    Case {
+        lang: "kotlin-callable-reference",
+        files: &[(
+            "app.kt",
+            r#"class Order {
+    fun ship() {}
+}
+
+class Other {
+    fun ship() {}
+}
+
+fun run(list: List<Order>, others: List<Other>) {
+    list.forEach(Order::ship)
+    others.forEach(Other::ship)
+}
+"#,
+        )],
+        checks: &[
+            Has("Order.ship", "Order::ship", "Order"),
+            Not("Order.ship", "Other::ship", "Other"),
+            Def("Order.ship", "ship"),
+        ],
+    },
+    Case {
+        lang: "scala-enum-def",
+        files: &[(
+            "app.scala",
+            r#"enum Color {
+  case Red
+  def paint(): Unit = ()
+}
+
+class Other {
+  def paint(): Unit = ()
+}
+
+object App {
+  def run(): Unit = {
+    Color.Red.paint()
+    val d = new Other()
+    d.paint()
+  }
+}
+"#,
+        )],
+        checks: &[
+            Has("Color.paint", "Color.Red.paint()", "Color"),
+            Not("Color.paint", "d.paint()", "Other"),
+            Def("Color.paint", "paint"),
+        ],
+    },
+    Case {
+        lang: "scala-extension-method",
+        files: &[(
+            "app.scala",
+            r#"class Order
+class Other {
+  def ship2(): Unit = ()
+}
+
+extension (o: Order) def ship2(): Unit = ()
+
+object App {
+  def run(): Unit = {
+    val o = new Order()
+    o.ship2()
+    val d = new Other()
+    d.ship2()
+  }
+}
+"#,
+        )],
+        checks: &[
+            Has("ship2", "o.ship2()", "Order"),
+            Def("ship2", "ship2"),
+            Has("Order.ship2", "o.ship2()", "Order"),
+            Not("Order.ship2", "d.ship2()", "Other"),
+            Def("Order.ship2", "ship2"),
+        ],
+    },
+    Case {
+        lang: "zig-struct-init",
+        files: &[(
+            "app.zig",
+            r#"pub const Order = struct {
+    x: i32,
+    pub fn ship(self: Order) void {
+        _ = self;
+    }
+};
+
+pub const Other = struct {
+    x: i32,
+    pub fn ship(self: Other) void {
+        _ = self;
+    }
+};
+
+pub fn run() void {
+    const o = Order{ .x = 1 };
+    o.ship();
+    const d = Other{ .x = 2 };
+    d.ship();
+}
+"#,
+        )],
+        checks: &[
+            Has("Order.ship", "o.ship()", "Order"),
+            Not("Order.ship", "d.ship()", "Other"),
+            Def("Order.ship", "ship"),
+        ],
+    },
+    Case {
+        lang: "zig-optional-type",
+        files: &[(
+            "app.zig",
+            r#"pub const Order = struct {
+    x: i32,
+    pub fn ship(self: *Order) void {
+        _ = self;
+    }
+};
+
+pub const Other = struct {
+    x: i32,
+    pub fn ship(self: *Other) void {
+        _ = self;
+    }
+};
+
+pub fn run(p: ?*Order) void {
+    p.?.ship();
+    var d = Other{ .x = 2 };
+    d.ship();
+}
+"#,
+        )],
+        checks: &[
+            Has("Order.ship", "p.?.ship()", "Order"),
+            Not("Order.ship", "d.ship()", "Other"),
+            Def("Order.ship", "ship"),
+        ],
+    },
+    Case {
+        lang: "zig-enum-method",
+        files: &[(
+            "app.zig",
+            r#"pub const Color = enum {
+    red,
+    pub fn paint(self: Color) void {
+        _ = self;
+    }
+};
+
+pub const Other = struct {
+    pub fn paint(self: Other) void {
+        _ = self;
+    }
+};
+
+pub fn run() void {
+    const c: Color = .red;
+    c.paint();
+    const d: Other = .{};
+    d.paint();
+}
+"#,
+        )],
+        checks: &[
+            Has("Color.paint", "c.paint()", "Color"),
+            Not("Color.paint", "d.paint()", "Other"),
+            Def("Color.paint", "paint"),
+        ],
+    },
+    Case {
+        lang: "vb-cast-inference",
+        files: &[(
+            "app.vb",
+            r#"Public Class Order
+    Public Sub Ship()
+    End Sub
+End Class
+
+Public Class Other
+    Public Sub Ship()
+    End Sub
+End Class
+
+Module App
+    Sub Run(o As Object, d As Other)
+        Dim t = DirectCast(o, Order)
+        t.Ship()
+        d.Ship()
+    End Sub
+End Module
+"#,
+        )],
+        checks: &[
+            Has("Order.Ship", "t.Ship()", "Order"),
+            Not("Order.Ship", "d.Ship()", "Other"),
+            Def("Order.Ship", "Ship"),
+        ],
+    },
+    Case {
+        lang: "vb-foreach-element",
+        files: &[(
+            "app.vb",
+            r#"Imports System.Collections.Generic
+
+Public Class Order
+    Public Sub Ship()
+    End Sub
+End Class
+
+Public Class Other
+    Public Sub Ship()
+    End Sub
+End Class
+
+Module App
+    Sub Run()
+        Dim items As New List(Of Order)
+        For Each x In items
+            x.Ship()
+        Next
+        Dim d As New Other()
+        d.Ship()
+    End Sub
+End Module
+"#,
+        )],
+        checks: &[
+            Has("Order.Ship", "x.Ship()", "Order"),
+            Not("Order.Ship", "d.Ship()", "Other"),
+            Def("Order.Ship", "Ship"),
+        ],
+    },
+    Case {
+        lang: "vb-lambda-param",
+        files: &[(
+            "app.vb",
+            r#"Public Class Order
+    Public Sub Ship()
+    End Sub
+End Class
+
+Public Class Other
+    Public Sub Ship()
+    End Sub
+End Class
+
+Module App
+    Sub Run()
+        Dim f = Sub(z As Order) z.Ship()
+        Dim d As New Other()
+        d.Ship()
+    End Sub
+End Module
+"#,
+        )],
+        checks: &[
+            Has("Order.Ship", "z.Ship()", "Order"),
+            Not("Order.Ship", "d.Ship()", "Other"),
+            Def("Order.Ship", "Ship"),
+        ],
+    },
+    Case {
+        lang: "swift-init-def",
+        files: &[(
+            "app.swift",
+            r#"class Order {
+    init(n: Int) {}
+}
+
+class Other {
+    init(n: Int) {}
+}
+
+func run() {
+    let o = Order(n: 1)
+    let d = Other(n: 2)
+}
+"#,
+        )],
+        checks: &[
+            Has("Order.init", "Order(n: 1)", "Order"),
+            Not("Order.init", "Other(n: 2)", "Other"),
+            Def("Order.init", "init"),
+        ],
+    },
+    Case {
+        lang: "c-typedef",
+        files: &[(
+            "app.c",
+            r#"typedef struct {
+    int x;
+} Point;
+
+typedef struct {
+    int x;
+} Other;
+
+void move(Point *p) {
+    p->x = 1;
+}
+
+void reset(Other *o) {
+    o->x = 0;
+}
+"#,
+        )],
+        checks: &[Not("Point", "Other *o", "Point"), Def("Point", "Point")],
+    },
+    Case {
+        lang: "rust-assoc-type-not-alias",
+        files: &[(
+            "main.rs",
+            r#"struct Order;
+impl Order { fn ship(&self) {} }
+struct Item;
+impl Item { fn ship(&self) {} }
+struct A;
+impl Iterator for A {
+    type Item = Order;
+    fn next(&mut self) -> Option<Order> { None }
+}
+fn use_item(i: Item) {
+    i.ship();
+}
+"#,
+        )],
+        checks: &[Has("Item.ship", "i.ship()", "Item")],
+    },
+    Case {
+        lang: "swift-nested-typealias",
+        files: &[(
+            "app.swift",
+            r#"struct Order { func ship() {} }
+struct Element { func ship() {} }
+struct Bag {
+    typealias Element = Order
+}
+func run(e: Element) {
+    e.ship()
+}
+"#,
+        )],
+        checks: &[Has("Element.ship", "e.ship()", "Element")],
+    },
+    Case {
+        lang: "vb-cast-then-call",
+        files: &[(
+            "app.vb",
+            r#"Public Class Line
+    Public Sub Ship()
+    End Sub
+End Class
+Public Class Order
+    Public Sub Ship()
+    End Sub
+    Public Function GetLine() As Line
+        Return New Line()
+    End Function
+End Class
+Module App
+    Sub Run(o As Object)
+        Dim b = DirectCast(o, Order).GetLine()
+        b.Ship()
+    End Sub
+End Module
+"#,
+        )],
+        checks: &[Has("Line.Ship", "b.Ship()", "Line")],
+    },
+    Case {
+        lang: "java-method-annotation",
+        files: &[(
+            "App.java",
+            r#"@interface Marker { String value(); }
+@interface Other { String value(); }
+class A {
+    @Marker(value = "m") void f() {}
+    @Marker("short") void g() {}
+    @Other(value = "o") void h() {}
+}
+"#,
+        )],
+        checks: &[
+            Has("Marker.value", "@Marker(value = \"m\") void f()", "Marker"),
+            Has("Marker.value", "@Marker(\"short\") void g()", "Marker"),
+            Not("Marker.value", "@Other(value", "Other"),
+            Def("Marker.value", "value"),
+        ],
+    },
+    Case {
+        lang: "cpp-template-receiver",
+        files: &[(
+            "main.cpp",
+            r#"template <typename T>
+struct Bx {
+    void put(T v) {}
+};
+
+struct Other {
+    void put(int v) {}
+};
+
+void run(Bx<int>& c, Other& d) {
+    c.put(1);
+    d.put(2);
+}
+"#,
+        )],
+        checks: &[
+            Has("Bx.put", "c.put(1)", "Bx"),
+            Not("Bx.put", "d.put(2)", "Other"),
+            Def("Bx.put", "put"),
+        ],
+    },
+    Case {
+        lang: "cpp-using-alias",
+        files: &[(
+            "main.cpp",
+            r#"struct Order {
+    void ship() {}
+};
+
+struct Other {
+    void ship() {}
+};
+
+using Alias = Order;
+
+void run() {
+    Alias a;
+    a.ship();
+    Other d;
+    d.ship();
+}
+"#,
+        )],
+        checks: &[
+            Has("Order.ship", "a.ship()", "Order"),
+            Not("Order.ship", "d.ship()", "Other"),
+            Def("Order.ship", "ship"),
+        ],
+    },
+    Case {
+        lang: "cpp-reference-params",
+        files: &[(
+            "a.cpp",
+            r#"struct Order { void ship() {} };
+struct Other { void ship() {} };
+void r1(Order& c, Other& d) { c.ship(); d.ship(); }
+void r2(const Order& c) { c.ship(); }
+"#,
+        )],
+        checks: &[
+            Has("Order.ship", "c.ship(); d.ship();", "Order"),
+            Has("Order.ship", "const Order& c) { c.ship(); }", "Order"),
+            Def("Order.ship", "ship"),
+        ],
+    },
+    Case {
+        lang: "cpp-member-alias-not-alias",
+        files: &[(
+            "a.cpp",
+            r#"struct Order { void ship() {} };
+struct Item { void ship() {} };
+struct Holder {
+    using Item = Order;
+};
+void run(Item& i) { i.ship(); }
+"#,
+        )],
+        checks: &[Has("Item.ship", "i.ship()", "Item")],
+    },
+    Case {
+        lang: "rust-fn-scoped-alias",
+        files: &[(
+            "main.rs",
+            r#"struct Order;
+impl Order { fn save(&self) {} }
+struct Item;
+impl Item { fn save(&self) {} }
+fn a() { type T = Order; let x: T = Order; x.save(); }
+fn b() { type T = Item; let y: T = Item; y.save(); }
+"#,
+        )],
+        checks: &[
+            Not("Order.save", "y.save()", "Order"),
+            Def("Order.save", "save"),
+        ],
+    },
+    Case {
+        lang: "cpp-template-member-alias",
+        files: &[(
+            "a.cpp",
+            r#"struct Item { void save() {} };
+struct Order { void save() {} };
+struct Box { template <class T> using Ptr = Order; };
+void run(Item i) { i.save(); }
+"#,
+        )],
+        checks: &[Has("Item.save", "i.save()", "Item")],
+    },
 ];
 
 const HIERARCHY: &[Case] = &[
@@ -3113,6 +4027,176 @@ class User {
             Has("Base.Save", "Save(10)", "Sub"),
             Has("Base.Save", "this.Save(11)", "Sub"),
             Has("Base.Save", "s.Save(12)", "Sub"),
+        ],
+    },
+    Case {
+        lang: "csharp-var-generic-new",
+        files: &[(
+            "App.cs",
+            r#"using System.Collections.Generic;
+using System.Linq;
+class Order { public string Name { get; set; } public void Ship() {} }
+class Other { public string Name { get; set; } public void Ship() {} }
+class Cart { public void Clear() {} }
+class Result<T> { public void AddError(string e) {} }
+class App {
+    void Run() {
+        var carts = new List<Cart>();
+        carts.Clear();
+        var res = new Result<Order>();
+        res.AddError("x");
+        var l3 = new List<Order>();
+        var a = l3.Where(o => o.Name == "x");
+        l3.ForEach(z => z.Ship());
+        var m = new Dictionary<Other, Order>();
+        foreach (var v in m.Values) v.Ship();
+        foreach (var k in m.Keys) k.Ship();
+        m.Values.ToList().ForEach(w => w.Ship());
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Order.Name", "o.Name == \"x\"", "Order"),
+            Has("Order.Ship", "z.Ship()", "Order"),
+            Not("Other.Ship", "z.Ship()", ""),
+            Has("Order.Ship", "v.Ship()", "Order (element)"),
+            Has("Other.Ship", "k.Ship()", "Other (element)"),
+            Not("Order.Ship", "k.Ship()", ""),
+            Has("Order.Ship", "w.Ship()", "Order"),
+            Not("Cart.Clear", "carts.Clear()", ""),
+            Has("Result.AddError", "res.AddError(\"x\")", "Result"),
+        ],
+    },
+    Case {
+        lang: "csharp-element-import-alias",
+        files: &[(
+            "App.cs",
+            r#"using System.Collections.Generic;
+using System.Linq;
+using O = Shop.Models.Order;
+namespace Shop.Models { class Order { public void Ship() {} } }
+class Other { public void Ship() {} }
+class App {
+    void Run(List<O> xs) {
+        foreach (var x in xs) x.Ship();
+        xs.ToList().ForEach(y => y.Ship());
+        var d = new Dictionary<string, O>();
+        foreach (var v in d.Values) v.Ship();
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Order.Ship", "x.Ship()", "Order"),
+            Has("Order.Ship", "y.Ship()", "Order"),
+            Has("Order.Ship", "v.Ship()", "Order"),
+            Not("Other.Ship", "v.Ship()", ""),
+        ],
+    },
+    Case {
+        lang: "csharp-indexer-element",
+        files: &[(
+            "App.cs",
+            r#"using System.Collections.Generic;
+class Order { public void Ship() {} }
+class Other { public void Ship() {} }
+class App {
+    Dictionary<string, Order> f = new();
+    void Run(Dictionary<string, Order> p, List<Order> xs) {
+        var m = new Dictionary<string, Order>();
+        m["a"].Ship();
+        p["b"].Ship();
+        f["c"].Ship();
+        xs[0].Ship();
+        var l = new List<Order>();
+        l[1].Ship();
+        var one = m["d"];
+        one.Ship();
+        var o = p["e"];
+        o.Ship();
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Order.Ship", "m[\"a\"].Ship()", "Order"),
+            Has("Order.Ship", "p[\"b\"].Ship()", "Order"),
+            Has("Order.Ship", "f[\"c\"].Ship()", "Order"),
+            Has("Order.Ship", "xs[0].Ship()", "Order"),
+            Has("Order.Ship", "l[1].Ship()", "Order"),
+            Has("Order.Ship", "one.Ship()", "Order"),
+            Has("Order.Ship", "o.Ship()", "Order"),
+            Not("Other.Ship", "m[\"a\"].Ship()", ""),
+        ],
+    },
+    Case {
+        lang: "csharp-indexer-nested",
+        files: &[(
+            "App.cs",
+            r#"using System.Collections.Generic;
+using System.Linq;
+class Foo { public void Ship() {} public Foo Child; }
+class Cell { public void Ship() {} }
+class Grid { public void Ship() {} public Cell this[int i] { get { return null; } } }
+class Bar { public void Ship() {} }
+class Holder { public Bar Child; }
+class BaseSvc { protected Foo Helper; }
+class SubSvc : BaseSvc { void Go() { base.Helper.Ship(); } }
+class App {
+    List<Grid> grids; Dictionary<string, Grid> byName;
+    void Run(List<List<Foo>> n, Dictionary<string, List<Foo>> b, Grid g, Holder[] arr, Grid[] ga) {
+        grids[0].Ship();
+        byName["k"].Ship();
+        ga[0].Ship();
+        n[0][1].Ship();
+        var u = n[0];
+        u[1].Ship();
+        b["k"].First().Ship();
+        g[0].Ship();
+        var z = g[1];
+        z.Ship();
+        arr[0].Child.Ship();
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Foo.Ship", "n[0][1].Ship()", "Foo"),
+            Has("Foo.Ship", "u[1].Ship()", "Foo"),
+            Has("Foo.Ship", "b[\"k\"].First().Ship()", "Foo"),
+            Has("Cell.Ship", "g[0].Ship()", "Cell"),
+            Has("Cell.Ship", "z.Ship()", "Cell"),
+            Not("Grid.Ship", "g[0].Ship()", ""),
+            Has("Grid.Ship", "grids[0].Ship()", "Grid"),
+            Has("Grid.Ship", "byName[\"k\"].Ship()", "Grid"),
+            Has("Grid.Ship", "ga[0].Ship()", "Grid"),
+            Not("Cell.Ship", "grids[0].Ship()", ""),
+            Has("Foo.Ship", "base.Helper.Ship()", "Foo"),
+            Has("Bar.Ship", "arr[0].Child.Ship()", "Bar"),
+            Not("Foo.Ship", "arr[0].Child.Ship()", ""),
+        ],
+    },
+    Case {
+        lang: "java-var-generic-new",
+        files: &[(
+            "App.java",
+            r#"import java.util.*;
+class Order { void ship() {} }
+class Other { void ship() {} }
+class App {
+    void run() {
+        var l = new ArrayList<Order>();
+        l.forEach(o -> o.ship());
+        for (var x : l) { x.ship(); }
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Order.ship", "o.ship()", "Order"),
+            Has("Order.ship", "x.ship()", "Order"),
+            Not("Other.ship", "o.ship()", ""),
         ],
     },
     Case {

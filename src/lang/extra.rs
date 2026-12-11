@@ -7,8 +7,8 @@ use crate::ir::{
     SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, normalize_type_name,
 };
 use crate::lang::{
-    LanguageLayer, compact_signature, find_enclosing_scope, named_child_count, node_span,
-    node_text, unwrap_parens,
+    LanguageLayer, compact_signature, find_enclosing_scope, named, named_child_count, node_span,
+    node_text, type_alias_import, unwrap_parens,
 };
 
 pub struct RubyLayer;
@@ -404,6 +404,15 @@ fn walk_swift(
     facts: &mut FileFacts,
 ) {
     match node.kind() {
+        // Only top-level aliases are file-wide; `typealias Element = Order` in a type is scoped.
+        "typealias_declaration" if cur_type.is_none() => {
+            if let (Some(n), Some(t)) = (
+                node.child_by_field_name("name"),
+                node.child_by_field_name("value"),
+            ) {
+                type_alias_import(facts, node_text(n, src), node_text(t, src));
+            }
+        }
         "class_declaration" | "protocol_declaration" => {
             let Some(n) = node.child_by_field_name("name") else {
                 return;
@@ -455,8 +464,12 @@ fn walk_swift(
             }
             return;
         }
-        "function_declaration" => {
-            let Some(n) = node.child_by_field_name("name") else {
+        "function_declaration" | "init_declaration" => {
+            let name = if node.kind() == "init_declaration" {
+                "init".to_string()
+            } else if let Some(n) = node.child_by_field_name("name") {
+                node_text(n, src).to_string()
+            } else {
                 return;
             };
             let mut params = Vec::new();
@@ -490,7 +503,7 @@ fn walk_swift(
             }
             let sym_idx = facts.symbols.len();
             facts.symbols.push(SymbolDef {
-                name: node_text(n, src).to_string(),
+                name,
                 owner_type: cur_type.map(str::to_string),
                 trait_name: None,
                 kind: if cur_type.is_some() {
@@ -554,6 +567,14 @@ fn walk_swift(
                 // Inside a type a bare `save()` is an implicit `self.save()`.
                 let mut call = plain_call(target, src, cur_type, cur_sym, node);
                 call.receiver = cur_type.map(|_| ReceiverExpr::This);
+                // `Order(n: 1)` also calls `Order.init`.
+                let name = node_text(target, src);
+                if name.starts_with(|c: char| c.is_ascii_uppercase()) {
+                    let mut init = call.clone();
+                    init.callee_name = "init".to_string();
+                    init.receiver = Some(ReceiverExpr::Cast(normalize_type_name(name)));
+                    facts.calls.push(init);
+                }
                 facts.calls.push(call);
             } else if let Some(target) = node.named_child(0)
                 && target.kind() == "prefix_expression"
@@ -641,7 +662,7 @@ fn walk_dart(
     facts: &mut FileFacts,
 ) {
     match node.kind() {
-        "class_declaration" => {
+        "class_declaration" | "mixin_declaration" | "enum_declaration" => {
             let Some(n) = node.child_by_field_name("name") else {
                 return;
             };
@@ -650,13 +671,22 @@ fn walk_dart(
             let mut c = node.walk();
             for ch in node.named_children(&mut c) {
                 if matches!(ch.kind(), "superclass" | "interfaces") {
-                    let norm = normalize_type_name(
-                        node_text(ch, src)
-                            .trim_start_matches("extends")
-                            .trim_start_matches("implements"),
-                    );
-                    if !norm.is_empty() {
-                        supertypes.push(norm);
+                    // `extends A with M, N` / `implements I`: every named type is a supertype.
+                    let mut types = Vec::new();
+                    for sub in named(ch) {
+                        match sub.kind() {
+                            "type" => types.push(sub),
+                            "mixins" => {
+                                types.extend(named(sub).into_iter().filter(|t| t.kind() == "type"))
+                            }
+                            _ => {}
+                        }
+                    }
+                    for t in types {
+                        let norm = normalize_type_name(node_text(t, src));
+                        if !norm.is_empty() && !supertypes.contains(&norm) {
+                            supertypes.push(norm);
+                        }
                     }
                 }
             }
@@ -665,6 +695,17 @@ fn walk_dart(
             if let Some(body) = node.child_by_field_name("body") {
                 let mut bc = body.walk();
                 for member in body.named_children(&mut bc) {
+                    // Enum constants are static fields of the enum (`Color.red.paint()`).
+                    if member.kind() == "enum_entry"
+                        && let Some(en) = member.child_by_field_name("name")
+                    {
+                        fields.push(FieldDef {
+                            name: node_text(en, src).to_string(),
+                            type_ref: Some(TypeRef::from_raw(&tname)),
+                            span: node_span(member),
+                        });
+                        continue;
+                    }
                     let Some(decl) = member.named_child(0).filter(|d| d.kind() == "declaration")
                     else {
                         continue;
@@ -693,7 +734,11 @@ fn walk_dart(
             }
             facts.types.push(TypeDef {
                 name: tname.clone(),
-                kind: TypeKind::Class,
+                kind: match node.kind() {
+                    "mixin_declaration" => TypeKind::Trait,
+                    "enum_declaration" => TypeKind::Enum,
+                    _ => TypeKind::Class,
+                },
                 supertypes,
                 fields,
                 span: node_span(node),
@@ -762,10 +807,16 @@ fn walk_dart(
             if let Some(sym_idx) = cur_sym {
                 let mut c = node.walk();
                 for ch in node.named_children(&mut c) {
+                    // `Order? f = Order();`: the written type wins over the initializer.
+                    let declared = named(ch).into_iter().find(|t| t.kind() == "type");
                     if ch.kind() == "initialized_variable_declaration"
                         && let Some(n) = ch.child_by_field_name("name")
-                        && let Some(val) = ch.child_by_field_name("value")
-                        && let Some(s) = dart_infer(val, src)
+                        && let Some(s) = declared
+                            .map(|t| TypeSource::Explicit(TypeRef::from_raw(node_text(t, src))))
+                            .or_else(|| {
+                                ch.child_by_field_name("value")
+                                    .and_then(|val| dart_infer(val, src))
+                            })
                     {
                         facts.symbols[sym_idx].locals.push(LocalBinding {
                             name: node_text(n, src).to_string(),
@@ -779,8 +830,10 @@ fn walk_dart(
         }
         "call_expression" => {
             if let Some(func) = dart_callee(node) {
-                if func.kind() == "member_expression"
-                    && let Some(prop) = func.child_by_field_name("property")
+                if matches!(
+                    func.kind(),
+                    "member_expression" | "null_aware_member_expression"
+                ) && let Some(prop) = func.child_by_field_name("property")
                 {
                     let line = prop.start_position().row + 1;
                     let recv = func
@@ -815,6 +868,14 @@ fn walk_dart(
 }
 
 fn dart_infer(val: Node<'_>, src: &[u8]) -> Option<TypeSource> {
+    // `new Order()`.
+    if val.kind() == "new_expression"
+        && let Some(t) = val.child_by_field_name("type")
+    {
+        return Some(TypeSource::Constructed(normalize_type_name(node_text(
+            t, src,
+        ))));
+    }
     // `Storage.create(5)`: the return type of a call on a receiver.
     if val.kind() == "call_expression"
         && let Some(f) = dart_callee(val)
@@ -1209,7 +1270,7 @@ fn walk_zig(
             for ch in node.named_children(&mut c) {
                 match ch.kind() {
                     "identifier" if ident.is_none() => ident = Some(node_text(ch, src).to_string()),
-                    "struct_declaration" => struct_node = Some(ch),
+                    "struct_declaration" | "enum_declaration" => struct_node = Some(ch),
                     _ if node.child_by_field_name("type").map(|t| t.id()) == Some(ch.id()) => {
                         ty_node = Some(ch);
                     }
@@ -1225,16 +1286,25 @@ fn walk_zig(
                     {
                         fields.push(FieldDef {
                             name: node_text(fn_node, src).to_string(),
+                            // An enum value `.red` is a `Color`.
                             type_ref: ch
                                 .child_by_field_name("type")
-                                .map(|t| TypeRef::from_raw(node_text(t, src))),
+                                .map(|t| TypeRef::from_raw(node_text(t, src)))
+                                .or_else(|| {
+                                    (snode.kind() == "enum_declaration")
+                                        .then(|| TypeRef::from_raw(tname))
+                                }),
                             span: node_span(ch),
                         });
                     }
                 }
                 facts.types.push(TypeDef {
                     name: tname.clone(),
-                    kind: TypeKind::Struct,
+                    kind: if snode.kind() == "enum_declaration" {
+                        TypeKind::Enum
+                    } else {
+                        TypeKind::Struct
+                    },
                     supertypes: Vec::new(),
                     fields,
                     span: node_span(node),
@@ -1244,7 +1314,15 @@ fn walk_zig(
             }
             if let (Some(sym_idx), Some(vname)) = (cur_sym, ident) {
                 let source = if let Some(t) = ty_node {
-                    Some(TypeSource::Explicit(TypeRef::from_raw(node_text(t, src))))
+                    Some(TypeSource::Explicit(zig_type(node_text(t, src))))
+                } else if let Some(val) = value_node
+                    && val.kind() == "struct_initializer"
+                    && let Some(t) = val.named_child(0)
+                {
+                    // `Order{ .x = 1 }`.
+                    Some(TypeSource::Constructed(normalize_type_name(node_text(
+                        t, src,
+                    ))))
                 } else if let Some(val) = value_node
                     && val.kind() == "call_expression"
                     && let Some(f) = val.child_by_field_name("function")
@@ -1316,7 +1394,7 @@ fn walk_zig(
                                     name: node_text(pn, src).to_string(),
                                     type_ref: p
                                         .child_by_field_name("type")
-                                        .map(|t| TypeRef::from_raw(node_text(t, src))),
+                                        .map(|t| zig_type(node_text(t, src))),
                                     is_variadic: false,
                                     is_optional: false,
                                 });
@@ -1389,8 +1467,19 @@ fn walk_zig(
 
 /// Receiver of `a.b.c.method()`: the `a.b.c` part, for grammars that nest an object field and
 /// a member field (`self.store` becomes a this-rooted field chain).
+/// `?*Order`, `!Order`: optional, pointer and error-union markers are not part of the type name.
+fn zig_type(raw: &str) -> TypeRef {
+    TypeRef::from_raw(raw.trim_start_matches(['?', '*', '!', '&']))
+}
+
 fn chain_receiver(node: Node<'_>, src: &[u8], obj: &str, member: &str) -> Option<ReceiverExpr> {
     fn parts(n: Node<'_>, src: &[u8], obj: &str, member: &str, out: &mut Vec<String>) -> bool {
+        // Zig `p.?` unwraps an optional: the same receiver.
+        let n = if n.kind() == "null_coercion_expression" {
+            n.named_child(0).unwrap_or(n)
+        } else {
+            n
+        };
         if let (Some(o), Some(m)) = (n.child_by_field_name(obj), n.child_by_field_name(member)) {
             let ok = parts(o, src, obj, member, out);
             out.push(node_text(m, src).trim_start_matches('.').to_string());

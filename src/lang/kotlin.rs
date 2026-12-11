@@ -9,8 +9,8 @@ use crate::ir::{
     normalize_type_name,
 };
 use crate::lang::{
-    LanguageLayer, compact_signature, find_enclosing_scope, named_child_count, node_span,
-    node_text, resolve_bounded_type_ref, unwrap_parens,
+    LanguageLayer, compact_signature, find_enclosing_scope, method_ref, named, named_child_count,
+    node_span, node_text, resolve_bounded_type_ref, type_alias_import, unwrap_parens,
 };
 
 pub struct KotlinLayer;
@@ -124,6 +124,13 @@ fn walk(
     facts: &mut FileFacts,
 ) {
     match node.kind() {
+        // The grammar names the alias through the `type` field; the target is the last child.
+        "type_alias" => {
+            let target = named(node).into_iter().next_back();
+            if let (Some(n), Some(t)) = (node.child_by_field_name("type"), target) {
+                type_alias_import(facts, node_text(n, src), node_text(t, src));
+            }
+        }
         "import" => {
             let mut qname = String::new();
             let mut alias = None;
@@ -281,6 +288,24 @@ fn walk(
         }
         "call_expression" => {
             extract_call(node, src, cur_type, cur_sym, facts);
+        }
+        // `Order::ship`: the grammar parses a callable reference as a navigation, `::` included.
+        "navigation_expression" => {
+            if let (Some(obj), Some(name)) = (node.named_child(0), node.named_child(1))
+                && src
+                    .get(obj.end_byte()..name.start_byte())
+                    .is_some_and(|gap| gap.windows(2).any(|w| w == b"::"))
+                && let Some(receiver) = parse_receiver(obj, src)
+            {
+                facts.method_refs.push(method_ref(
+                    node,
+                    name,
+                    Some(receiver),
+                    src,
+                    cur_type,
+                    cur_sym,
+                ));
+            }
         }
         _ => {}
     }

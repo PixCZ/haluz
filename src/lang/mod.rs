@@ -22,8 +22,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tree_sitter::{Language, Node, Tree};
 
 use crate::ir::{
-    ArgExpr, CallSite, FileFacts, LangId, LocalBinding, ReceiverExpr, Span, SymbolDef, SymbolKind,
-    TypeRef, TypeSource, normalize_type_name,
+    ArgExpr, CallSite, FileFacts, Import, LangId, LocalBinding, ReceiverExpr, Span, SymbolDef,
+    SymbolKind, TypeRef, TypeSource, normalize_type_name,
 };
 use crate::search::MAX_FILE_BYTES;
 
@@ -500,6 +500,9 @@ pub fn parse_files_parallel(
                     let Some(path) = paths.get(idx) else {
                         break;
                     };
+                    if crate::search::cancelled() {
+                        break;
+                    }
                     if let Some(item) = parse_one_reusing(path, &mut parser, &mut cur_lang) {
                         out.push(trim(item));
                     }
@@ -699,6 +702,20 @@ pub fn path_receiver(path: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
         return None;
     }
     Some(ReceiverExpr::Ident(normalize_type_name(text)))
+}
+
+/// `type A = Order`: an alias is recorded like an import (`A` for `Order`) so every receiver
+/// typing path that resolves import aliases follows it.
+pub fn type_alias_import(facts: &mut FileFacts, name: &str, target: &str) {
+    let name = name.trim();
+    let target = normalize_type_name(target);
+    if !name.is_empty() && !target.is_empty() && name != target {
+        facts.imports.push(Import {
+            local_name: name.to_string(),
+            original_name: target.clone(),
+            module_path: target,
+        });
+    }
 }
 
 /// `new Storage(a)` / `&Storage{}` as a call to `Storage`, so a type query lists bare

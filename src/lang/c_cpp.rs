@@ -9,7 +9,7 @@ use crate::ir::{
 };
 use crate::lang::{
     LanguageLayer, compact_signature, constructor_call, find_enclosing_scope, named_child_count,
-    node_span, node_text, path_receiver, unwrap_parens,
+    node_span, node_text, path_receiver, type_alias_import, unwrap_parens,
 };
 
 pub struct CLayer;
@@ -92,8 +92,34 @@ fn walk(
             }
             return;
         }
+        // `using Alias = Order;`
+        "alias_declaration" if !in_class_body(node) => {
+            if let (Some(n), Some(t)) = (
+                node.child_by_field_name("name"),
+                node.child_by_field_name("type"),
+            ) {
+                type_alias_import(facts, node_text(n, src), node_text(t, src));
+            }
+        }
+        // `typedef Order Alias;` (a typedef of a struct body names the struct instead).
+        "type_definition" if !in_class_body(node) => {
+            if let (Some(t), Some(d)) = (
+                node.child_by_field_name("type")
+                    .filter(|t| t.kind() == "type_identifier"),
+                node.child_by_field_name("declarator")
+                    .filter(|d| d.kind() == "type_identifier"),
+            ) {
+                type_alias_import(facts, node_text(d, src), node_text(t, src));
+            }
+        }
         "class_specifier" | "struct_specifier" | "enum_specifier" => {
-            let Some(name_node) = node.child_by_field_name("name") else {
+            // `typedef struct { .. } Point;`: the anonymous body takes the typedef's name.
+            let Some(name_node) = node.child_by_field_name("name").or_else(|| {
+                node.parent()
+                    .filter(|p| p.kind() == "type_definition")
+                    .and_then(|p| p.child_by_field_name("declarator"))
+                    .filter(|d| d.kind() == "type_identifier")
+            }) else {
                 return;
             };
             let body = node.child_by_field_name("body");
@@ -195,6 +221,22 @@ fn walk(
                 extract_local(node, src, sym_idx, facts);
             }
         }
+        // `catch (Err& e)`: `e` is a local of the clause.
+        "catch_clause" => {
+            if let (Some(sym_idx), Some(params)) = (cur_sym, node.child_by_field_name("parameters"))
+            {
+                for p in extract_params(params, src) {
+                    if let (false, Some(tr)) = (p.name.is_empty(), p.type_ref) {
+                        facts.symbols[sym_idx].locals.push(LocalBinding {
+                            name: p.name,
+                            decl_byte: params.start_byte(),
+                            scope_span: node_span(node),
+                            source: TypeSource::Explicit(tr),
+                        });
+                    }
+                }
+            }
+        }
         "call_expression" => {
             extract_call(node, src, cur_type, cur_sym, facts);
         }
@@ -293,12 +335,26 @@ fn unwrap_fn_declarator<'a>(
     }
 }
 
+/// Member aliases (`using value_type = T;` in a class) are scoped to the class, not the file.
+fn in_class_body(node: Node<'_>) -> bool {
+    let mut parent = node.parent();
+    // `template <class T> using Ptr = Item;` sits in a `template_declaration` first.
+    if parent.is_some_and(|p| p.kind() == "template_declaration") {
+        parent = parent.and_then(|p| p.parent());
+    }
+    parent.is_some_and(|p| p.kind() == "field_declaration_list")
+}
+
 fn extract_declarator_ident(mut node: Node<'_>, src: &[u8]) -> String {
     loop {
         match node.kind() {
             "identifier" | "field_identifier" => return node_text(node, src).to_string(),
             "pointer_declarator" | "reference_declarator" | "array_declarator" => {
-                if let Some(d) = node.child_by_field_name("declarator") {
+                // `reference_declarator` (`Foo& x`) has no `declarator` field.
+                if let Some(d) = node
+                    .child_by_field_name("declarator")
+                    .or_else(|| node.named_child(0))
+                {
                     node = d;
                 } else {
                     return String::new();

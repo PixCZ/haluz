@@ -3,12 +3,16 @@ use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::atomic::Ordering;
+use std::sync::{Mutex, mpsc};
+use std::thread;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use haluz::resolve::{ExploreRequest, explore_structured, explore_structured_with_ceiling};
 use haluz::sandbox::{enter_readonly_sandbox, run_sandbox_self_check, validate_path_within_root};
+use haluz::search::CANCELLED;
 
 #[derive(Deserialize)]
 struct JsonRpcRequest {
@@ -279,16 +283,58 @@ fn run_ndjson_stdio(locked_root: Option<&Path>) {
     }
 }
 
+/// Requests the client cancelled (`notifications/cancelled`), and the one being answered.
+struct CancelState {
+    current: Option<Value>,
+    cancelled: Vec<Value>,
+}
+
+static CANCEL_STATE: Mutex<CancelState> = Mutex::new(CancelState {
+    current: None,
+    cancelled: Vec::new(),
+});
+
+/// Reads stdin on its own thread so a cancellation arrives while a query still runs: it stops
+/// the scans (`CANCELLED`) and the request gets no response. Everything else is passed on in order.
+fn spawn_stdin_reader() -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        for line in io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            if let Ok(req) = serde_json::from_str::<JsonRpcRequest>(line.trim())
+                && req.id.is_none()
+                && req.method == "notifications/cancelled"
+            {
+                if let Some(id) = req.params.get("requestId")
+                    && let Ok(mut st) = CANCEL_STATE.lock()
+                {
+                    if st.current.as_ref() == Some(id) {
+                        CANCELLED.store(true, Ordering::Relaxed);
+                    }
+                    // Bounded: a client cannot grow it without limit.
+                    if st.cancelled.len() >= 64 {
+                        st.cancelled.remove(0);
+                    }
+                    st.cancelled.push(id.clone());
+                }
+                continue;
+            }
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
 fn run_mcp_stdio(locked_root: Option<&Path>) {
     fail_on_err(enter_readonly_sandbox(locked_root));
 
-    let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
     let mut mcp_default_root: Option<PathBuf> = None;
 
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
+    for line in spawn_stdin_reader() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -312,6 +358,16 @@ fn run_mcp_stdio(locked_root: Option<&Path>) {
             continue;
         };
 
+        // Cancelled before its turn: no work, no response.
+        if let Ok(mut st) = CANCEL_STATE.lock() {
+            if let Some(i) = st.cancelled.iter().position(|c| *c == id) {
+                st.cancelled.remove(i);
+                continue;
+            }
+            st.current = Some(id.clone());
+            CANCELLED.store(false, Ordering::Relaxed);
+        }
+
         let response = handle_request(
             id,
             &req.method,
@@ -319,6 +375,13 @@ fn run_mcp_stdio(locked_root: Option<&Path>) {
             locked_root,
             &mut mcp_default_root,
         );
+        if let Ok(mut st) = CANCEL_STATE.lock() {
+            st.current = None;
+        }
+        // Cancelled while running: the answer would be partial, so none is sent.
+        if CANCELLED.swap(false, Ordering::Relaxed) {
+            continue;
+        }
         if write_json_line(&mut out, &response).is_err() {
             break;
         }

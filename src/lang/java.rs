@@ -207,6 +207,10 @@ fn walk(
                 span: node_span(node),
             });
 
+            // Annotations of the type itself (`@Marker(value = "x") class A`).
+            for child in named(node).into_iter().filter(|c| c.kind() == "modifiers") {
+                walk(child, src, cur_type, cur_sym, &class_bounds, facts);
+            }
             if let Some(body) = node.child_by_field_name("body") {
                 let mut bcursor = body.walk();
                 for child in body.named_children(&mut bcursor) {
@@ -253,6 +257,13 @@ fn walk(
                 span: node_span(node),
                 locals: Vec::new(),
             });
+            // Annotations on the method and its parameters (`@GetMapping(value = "/x")`).
+            for child in named(node).into_iter().filter(|c| c.kind() == "modifiers") {
+                walk(child, src, cur_type, cur_sym, &sym_bounds, facts);
+            }
+            if let Some(params) = node.child_by_field_name("parameters") {
+                walk(params, src, cur_type, cur_sym, &sym_bounds, facts);
+            }
             if let Some(b) = body {
                 walk(b, src, cur_type, Some(sym_idx), &sym_bounds, facts);
             }
@@ -406,6 +417,43 @@ fn walk(
                         type_bounds,
                     )),
                 });
+            }
+        }
+        // `@Marker(value = "x")` sets the annotation element `Marker.value`.
+        "annotation" => {
+            if let (Some(owner), Some(args)) = (
+                node.child_by_field_name("name"),
+                node.child_by_field_name("arguments"),
+            ) {
+                let owner = ReceiverExpr::Cast(normalize_type_name(node_text(owner, src)));
+                let items = named(args);
+                // `@Marker(a = 1)` sets `a`; the shorthand `@Marker("x")` sets `value`.
+                let keys: Vec<(String, Node<'_>)> =
+                    if items.iter().any(|p| p.kind() == "element_value_pair") {
+                        items
+                            .iter()
+                            .filter(|p| p.kind() == "element_value_pair")
+                            .filter_map(|p| p.child_by_field_name("key"))
+                            .map(|k| (node_text(k, src).to_string(), k))
+                            .collect()
+                    } else {
+                        items
+                            .first()
+                            .map(|v| ("value".to_string(), *v))
+                            .into_iter()
+                            .collect()
+                    };
+                for (callee_name, at) in keys {
+                    facts.calls.push(CallSite {
+                        callee_name,
+                        receiver: Some(owner.clone()),
+                        args: Vec::new(),
+                        enclosing_symbol: cur_sym,
+                        enclosing_type: cur_type.map(str::to_string),
+                        line: at.start_position().row + 1,
+                        byte_offset: at.start_byte(),
+                    });
+                }
             }
         }
         "object_creation_expression" => {
@@ -606,7 +654,7 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
     match node.kind() {
         "object_creation_expression" => node
             .child_by_field_name("type")
-            .map(|t| TypeSource::Constructed(normalize_type_name(node_text(t, src)))),
+            .map(|t| TypeSource::Constructed(node_text(t, src).trim().to_string())),
         "method_invocation" => {
             match typed_factory(node, src) {
                 Some(Factory::Class(t)) => {

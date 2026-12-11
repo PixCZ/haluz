@@ -8,8 +8,8 @@ use crate::ir::{
     normalize_type_name,
 };
 use crate::lang::{
-    LanguageLayer, compact_signature, constructor_call, find_enclosing_scope, named_child_count,
-    node_span, node_text, unwrap_parens,
+    LanguageLayer, compact_signature, constructor_call, find_enclosing_scope, named,
+    named_child_count, node_span, node_text, unwrap_parens,
 };
 
 pub struct PhpLayer;
@@ -109,7 +109,18 @@ fn walk(
             if let Some(body) = node.child_by_field_name("body") {
                 let mut bcur = body.walk();
                 for member in body.named_children(&mut bcur) {
-                    if member.kind() == "property_declaration" {
+                    // `use T;` mixes the trait's methods in, like a supertype.
+                    if member.kind() == "use_declaration" {
+                        for t in named(member)
+                            .into_iter()
+                            .filter(|t| matches!(t.kind(), "name" | "qualified_name"))
+                        {
+                            let norm = normalize_type_name(node_text(t, src));
+                            if !norm.is_empty() && !supertypes.contains(&norm) {
+                                supertypes.push(norm);
+                            }
+                        }
+                    } else if member.kind() == "property_declaration" {
                         let tr = member
                             .child_by_field_name("type")
                             .map(|t| TypeRef::from_raw(node_text(t, src)));
@@ -217,6 +228,23 @@ fn walk(
                     decl_byte: node.start_byte(),
                     scope_span: find_enclosing_scope(node),
                     source,
+                });
+            }
+        }
+        // `catch (Err $e)`: `$e` is typed unless several classes are listed.
+        "catch_clause" => {
+            let ty = node
+                .child_by_field_name("type")
+                .filter(|t| t.named_child_count() == 1)
+                .and_then(|t| t.named_child(0));
+            if let (Some(sym_idx), Some(ty), Some(name)) =
+                (cur_sym, ty, node.child_by_field_name("name"))
+            {
+                facts.symbols[sym_idx].locals.push(LocalBinding {
+                    name: strip_dollar(node_text(name, src)),
+                    decl_byte: node.start_byte(),
+                    scope_span: node_span(node),
+                    source: TypeSource::Explicit(TypeRef::from_raw(node_text(ty, src))),
                 });
             }
         }

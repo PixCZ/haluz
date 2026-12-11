@@ -1330,6 +1330,50 @@ fn sandbox_enforces_readonly_no_network_no_exec() {
     }
 }
 
+/// `notifications/cancelled` for a request the server has not started yet drops it without a
+/// response, and the requests around it are still answered in order.
+#[test]
+fn mcp_cancelled_request_gets_no_response() {
+    let fx = TempFixture::new("cancel_mcp");
+    fx.write("App.java", "class UserService { void save(String u) {} }\n");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_haluz"))
+        .arg("mcp")
+        .arg(fx.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn haluz mcp <root>");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    let call = |id: u32| {
+        json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": { "name": "code_explore", "arguments": { "query": "UserService.save" } }
+        })
+    };
+    let requests = [
+        call(1),
+        json!({ "jsonrpc": "2.0", "method": "notifications/cancelled",
+                "params": { "requestId": 2, "reason": "test" } }),
+        call(2),
+        call(3),
+    ];
+    for req in &requests {
+        writeln!(stdin, "{req}").expect("write");
+    }
+    drop(stdin);
+
+    let ids: Vec<Value> = reader
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(&l.expect("line")).expect("json")["id"].clone())
+        .collect();
+    assert!(child.wait().expect("wait").success());
+    assert_eq!(ids, [json!(1), json!(3)]);
+}
+
 #[test]
 fn mcp_locked_root_blocks_path_traversal() {
     let fx = TempFixture::new("locked_mcp");

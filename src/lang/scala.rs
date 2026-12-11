@@ -8,8 +8,8 @@ use crate::ir::{
     normalize_type_name,
 };
 use crate::lang::{
-    LanguageLayer, compact_signature, constructor_call, find_enclosing_scope, named_child_count,
-    node_span, node_text, unwrap_parens,
+    LanguageLayer, compact_signature, constructor_call, find_enclosing_scope, named,
+    named_child_count, node_span, node_text, unwrap_parens,
 };
 
 pub struct ScalaLayer;
@@ -74,13 +74,27 @@ fn walk(
             }
             return;
         }
-        "class_definition" | "trait_definition" | "object_definition" => {
+        // `extension (o: Order) def ship2()`: the methods belong to the receiver's type.
+        "extension_definition" => {
+            let receiver = node
+                .child_by_field_name("parameters")
+                .and_then(|p| p.named_child(0))
+                .and_then(|p| p.child_by_field_name("type"))
+                .map(|t| normalize_type_name(node_text(t, src)))
+                .filter(|t| !t.is_empty());
+            if let (Some(owner), Some(body)) = (receiver, node.child_by_field_name("body")) {
+                walk(body, src, Some(&owner), None, facts);
+            }
+            return;
+        }
+        "class_definition" | "trait_definition" | "object_definition" | "enum_definition" => {
             let Some(name_node) = node.child_by_field_name("name") else {
                 return;
             };
             let type_name = node_text(name_node, src).to_string();
             let kind = match node.kind() {
                 "trait_definition" => TypeKind::Trait,
+                "enum_definition" => TypeKind::Enum,
                 _ => TypeKind::Class,
             };
             let mut supertypes = Vec::new();
@@ -106,6 +120,24 @@ fn walk(
                                 .child_by_field_name("type")
                                 .map(|t| TypeRef::from_raw(node_text(t, src))),
                             span: node_span(p),
+                        });
+                    }
+                }
+            }
+            // Enum cases are static fields of the enum (`Color.Red.paint()`).
+            if node.kind() == "enum_definition"
+                && let Some(body) = node.child_by_field_name("body")
+            {
+                for case in named(body)
+                    .into_iter()
+                    .filter(|c| c.kind() == "enum_case_definitions")
+                    .flat_map(named)
+                {
+                    if let Some(n) = case.child_by_field_name("name") {
+                        fields.push(FieldDef {
+                            name: node_text(n, src).to_string(),
+                            type_ref: Some(TypeRef::from_raw(&type_name)),
+                            span: node_span(case),
                         });
                     }
                 }

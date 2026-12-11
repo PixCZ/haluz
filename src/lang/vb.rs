@@ -757,6 +757,21 @@ fn extract_statements(
                     scope_span,
                     source: TypeSource::Explicit(tr),
                 });
+            } else if is_kw(&toks[idx], "For")
+                && toks.get(idx + 1).is_some_and(|t| is_kw(t, "Each"))
+                && let Some(var_tok) = toks.get(idx + 2)
+                && var_tok.kind == TokKind::Ident
+                && toks.get(idx + 3).is_some_and(|t| is_kw(t, "In"))
+                && let Some(recv) = parse_expr_receiver(&toks[idx + 4..], None)
+            {
+                // Untyped `For Each x In items`: `x` is an element of `items`.
+                let scope_span = facts.symbols[sym_idx].span;
+                facts.symbols[sym_idx].locals.push(LocalBinding {
+                    name: var_tok.text.clone(),
+                    decl_byte: var_tok.byte,
+                    scope_span,
+                    source: TypeSource::ElementOf(recv),
+                });
             } else if is_kw(&toks[idx], "Catch")
                 && let Some(var_tok) = toks.get(idx + 1)
                 && var_tok.kind == TokKind::Ident
@@ -769,6 +784,27 @@ fn extract_statements(
                     scope_span,
                     source: TypeSource::Explicit(tr),
                 });
+            }
+        }
+
+        // `Sub(z As Order) ...` / `Function(z As Order) ...` lambdas bind typed parameters.
+        if let Some(sym_idx) = cur_sym {
+            for (i, t) in toks.iter().enumerate() {
+                if (is_kw(t, "Function") || is_kw(t, "Sub"))
+                    && toks.get(i + 1).is_some_and(|n| is_punct(n, "("))
+                {
+                    let scope_span = facts.symbols[sym_idx].span;
+                    for p in parse_member_params(toks, i + 1).0 {
+                        if let Some(tr) = p.type_ref {
+                            facts.symbols[sym_idx].locals.push(LocalBinding {
+                                name: p.name,
+                                decl_byte: t.byte,
+                                scope_span,
+                                source: TypeSource::Explicit(tr),
+                            });
+                        }
+                    }
+                }
             }
         }
 
@@ -1276,6 +1312,31 @@ fn infer_rhs_source(rhs: &[Tok]) -> Option<TypeSource> {
             }
             _ => None,
         };
+    }
+    // `DirectCast(o, Order)` / `CType(o, Order)` / `TryCast(o, Order)`: the second argument.
+    if ["DirectCast", "CType", "TryCast"]
+        .iter()
+        .any(|k| is_kw(first, k))
+        && slice.get(1).is_some_and(|t| is_punct(t, "("))
+        && let Some(close) = find_matching_paren(slice, 1)
+        && close + 1 == slice.len()
+    {
+        let mut depth = 0i32;
+        let mut comma = None;
+        for (i, t) in slice.iter().enumerate().take(close).skip(2) {
+            if is_punct(t, "(") {
+                depth += 1;
+            } else if is_punct(t, ")") {
+                depth -= 1;
+            } else if depth == 0 && is_punct(t, ",") {
+                comma = Some(i);
+            }
+        }
+        if let Some(c) = comma
+            && let Some((tr, _)) = read_vb_type(slice, c + 1)
+        {
+            return Some(TypeSource::Explicit(tr));
+        }
     }
     // Check if `rhs` ends with a call `expr.Method(...)` or `Func(...)`
     if let Some(last_open) = find_trailing_call_open(slice)

@@ -9,7 +9,7 @@ use crate::ir::{
 };
 use crate::lang::{
     LanguageLayer, compact_signature, find_enclosing_scope, named_child_count, node_span,
-    node_text, path_receiver, unwrap_parens,
+    node_text, path_receiver, type_alias_import, unwrap_parens,
 };
 
 pub struct RustLayer;
@@ -42,6 +42,18 @@ impl LanguageLayer for RustLayer {
     }
 }
 
+/// Aliases in an `impl`/trait body or a function body are scoped; only file or `mod` level counts.
+fn rust_item_is_module_level(node: Node<'_>) -> bool {
+    match node.parent() {
+        None => true,
+        Some(p) if p.kind() == "source_file" => true,
+        Some(p) if p.kind() == "declaration_list" => {
+            p.parent().is_some_and(|m| m.kind() == "mod_item")
+        }
+        Some(_) => false,
+    }
+}
+
 fn walk(
     node: Node<'_>,
     src: &[u8],
@@ -56,6 +68,15 @@ fn walk(
                 extract_use(arg, src, &mut facts.imports);
             }
             return;
+        }
+        // Associated types in an `impl`/trait body (`type Item = Order;`) are not file-wide aliases.
+        "type_item" if rust_item_is_module_level(node) => {
+            if let (Some(n), Some(t)) = (
+                node.child_by_field_name("name"),
+                node.child_by_field_name("type"),
+            ) {
+                type_alias_import(facts, node_text(n, src), node_text(t, src));
+            }
         }
         "struct_item" | "enum_item" | "trait_item" => {
             let Some(name_node) = node.child_by_field_name("name") else {

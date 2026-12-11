@@ -1,11 +1,20 @@
 use std::fs::File;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::{BinaryDetection, SearcherBuilder, Sink, SinkMatch};
 use ignore::{WalkBuilder, WalkState};
+
+/// Set by the MCP reader thread when the client cancels the running request: walks and parses
+/// stop early, and the (partial) answer is dropped.
+pub static CANCELLED: AtomicBool = AtomicBool::new(false);
+
+pub fn cancelled() -> bool {
+    CANCELLED.load(Ordering::Relaxed)
+}
 
 pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 pub const MAX_WORKER_THREADS: usize = 8;
@@ -95,6 +104,9 @@ pub fn find_candidate_files(
             .build();
 
         Box::new(move |entry| {
+            if cancelled() {
+                return WalkState::Quit;
+            }
             let Ok(entry) = entry else {
                 return WalkState::Continue;
             };
@@ -176,6 +188,9 @@ pub fn scan_owner_and_symbol(
         let mut buf: Vec<u8> = Vec::new();
 
         Box::new(move |entry| {
+            if cancelled() {
+                return WalkState::Quit;
+            }
             let Ok(entry) = entry else {
                 return WalkState::Continue;
             };

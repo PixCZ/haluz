@@ -3187,6 +3187,49 @@ impl QuerySession {
                 Some((resolved, "new".to_string()))
             }
             ReceiverExpr::Cast(t) => Some((resolve_import_alias(facts, t), "cast".to_string())),
+            ReceiverExpr::Field(base, field) => {
+                let (ty, _) =
+                    self.resolve_receiver_type(file_path, facts, call, base, depth + 1)?;
+                let ty = self.resolve_field_type(&ty, field, file_path)?;
+                Some((ty, format!("field .{field}")))
+            }
+            ReceiverExpr::Element(inner) => {
+                let declared = |this: &Self, r: &ReceiverExpr| {
+                    this.receiver_declared_type(
+                        facts,
+                        call.enclosing_symbol,
+                        call.enclosing_type.as_deref(),
+                        call.byte_offset,
+                        r,
+                    )
+                };
+                // A dictionary yields its value type, a collection its element.
+                if let Some(raw) = declared(self, recv) {
+                    return Some((
+                        qualified_type(facts, &TypeRef::from_raw(&raw)),
+                        "element".to_string(),
+                    ));
+                }
+                // A declared non-collection type may have its own indexer (`Cell this[int]`);
+                // shortcut: the argument count is assumed to be 1. An undeclared receiver is
+                // skipped: its resolved type may be a collection's element, not the collection.
+                if declared(self, inner).is_some()
+                    && let Some(ret) = self.resolve_call_return_type(
+                        file_path,
+                        facts,
+                        call.enclosing_symbol,
+                        call.enclosing_type.as_deref(),
+                        call.byte_offset,
+                        Some(inner),
+                        "this",
+                        1,
+                        depth + 1,
+                    )
+                {
+                    return Some((ret, "indexer".to_string()));
+                }
+                self.resolve_receiver_type(file_path, facts, call, inner, depth + 1)
+            }
             ReceiverExpr::Implicit => None,
             ReceiverExpr::Ident(name) => self.resolve_ident_type(
                 file_path,
@@ -3198,6 +3241,19 @@ impl QuerySession {
                 depth,
             ),
             ReceiverExpr::FieldChain(parts) => {
+                // `dict.Values` / `dict.Keys`: only the declared type keeps the type arguments.
+                if matches!(parts.last().map(String::as_str), Some("Keys" | "Values"))
+                    && let Some(raw) = self.receiver_declared_type(
+                        facts,
+                        call.enclosing_symbol,
+                        call.enclosing_type.as_deref(),
+                        call.byte_offset,
+                        recv,
+                    )
+                {
+                    let ty = qualified_type(facts, &TypeRef::from_raw(&raw));
+                    return Some((ty, format!("field .{}", parts[parts.len() - 1])));
+                }
                 if parts.is_empty() {
                     return None;
                 }
@@ -3328,9 +3384,10 @@ impl QuerySession {
         }
         match source {
             TypeSource::Explicit(tr) => Some((qualified_type(facts, tr), "local".to_string())),
-            TypeSource::Constructed(t) => {
-                Some((resolve_import_alias(facts, t), "inferred new".to_string()))
-            }
+            TypeSource::Constructed(t) => Some((
+                resolve_import_alias(facts, &normalize_type_name(t)),
+                "inferred new".to_string(),
+            )),
             TypeSource::CallReturn {
                 receiver,
                 method,
@@ -3374,6 +3431,18 @@ impl QuerySession {
                 depth + 1,
             ),
             TypeSource::Literal(p) => Some((p.canonical_name().to_string(), "literal".to_string())),
+            TypeSource::Receiver(receiver) => {
+                let dummy_call = CallSite {
+                    callee_name: String::new(),
+                    receiver: Some(receiver.clone()),
+                    args: Vec::new(),
+                    enclosing_symbol: enclosing_sym,
+                    enclosing_type: enclosing_type.map(str::to_string),
+                    line: 0,
+                    byte_offset,
+                };
+                self.resolve_receiver_type(file_path, facts, &dummy_call, receiver, depth + 1)
+            }
             TypeSource::ElementOf(receiver) => {
                 let dummy_call = CallSite {
                     callee_name: String::new(),
@@ -3384,16 +3453,23 @@ impl QuerySession {
                     line: 0,
                     byte_offset,
                 };
-                // `foreach (var kv in dict)`: a pair whose `.Key`/`.Value` `resolve_field_type` reads.
                 if let Some(raw) = self.receiver_declared_type(
                     facts,
                     enclosing_sym,
                     enclosing_type,
                     byte_offset,
                     receiver,
-                ) && let Some((k, v)) = dictionary_args(&raw)
-                {
-                    return Some((format!("KeyValuePair<{k}, {v}>"), "element".to_string()));
+                ) {
+                    // `foreach (var kv in dict)`: a pair whose `.Key`/`.Value` `resolve_field_type`
+                    // reads.
+                    if let Some((k, v)) = dictionary_args(&raw) {
+                        return Some((format!("KeyValuePair<{k}, {v}>"), "element".to_string()));
+                    }
+                    // `var l = new List<Foo>()` resolves to `List`; its element is `Foo`.
+                    let tr = TypeRef::from_raw(&raw);
+                    if tr.unwrapped.is_some() {
+                        return Some((qualified_type(facts, &tr), "element".to_string()));
+                    }
                 }
                 // Collections unwrap to their element (`List<Storage>` -> `Storage`).
                 let (ty, _) =
@@ -3497,8 +3573,15 @@ impl QuerySession {
                     line: 0,
                     byte_offset,
                 };
-                self.resolve_receiver_type(file_path, facts, &dummy, recv, depth + 1)
-                    .map(|(t, _)| t)
+                // `var l = new List<Foo>(); l.ToList()`: the element comes from the declared type.
+                self.receiver_declared_type(facts, enclosing_sym, enclosing_type, byte_offset, recv)
+                    .map(|raw| TypeRef::from_raw(&raw))
+                    .filter(|tr| tr.unwrapped.is_some())
+                    .map(|tr| qualified_type(facts, &tr))
+                    .or_else(|| {
+                        self.resolve_receiver_type(file_path, facts, &dummy, recv, depth + 1)
+                            .map(|(t, _)| t)
+                    })
             }
             None => None,
         }
@@ -3587,9 +3670,25 @@ impl QuerySession {
                     )?
                 };
                 for part in rest {
-                    raw = field_raw(&normalize_type_name(&raw), part)?;
+                    raw = match (part.as_str(), dictionary_args(&raw)) {
+                        ("Keys", Some((k, _))) => format!("IEnumerable<{k}>"),
+                        ("Values", Some((_, v))) => format!("IEnumerable<{v}>"),
+                        _ => field_raw(&normalize_type_name(&raw), part)?,
+                    };
                 }
                 return Some(raw);
+            }
+            // `n[0]`, `d["k"]`: one level of the indexed receiver's declared type.
+            ReceiverExpr::Element(inner) => {
+                return self
+                    .receiver_declared_type(
+                        facts,
+                        enclosing_sym,
+                        enclosing_type,
+                        byte_offset,
+                        inner,
+                    )
+                    .and_then(|raw| element_raw(&raw));
             }
             _ => return None,
         };
@@ -3597,6 +3696,15 @@ impl QuerySession {
             if let Some(b) = find_visible_local(&sym.locals, name, byte_offset, ci) {
                 return match &b.source {
                     TypeSource::Explicit(tr) => Some(tr.raw.clone()),
+                    TypeSource::Constructed(t) => Some(t.clone()),
+                    // `var u = n[0]`; the declaration offset keeps the lookup finite.
+                    TypeSource::Receiver(r) => self.receiver_declared_type(
+                        facts,
+                        enclosing_sym,
+                        enclosing_type,
+                        b.decl_byte,
+                        r,
+                    ),
                     _ => None,
                 };
             }
@@ -4175,7 +4283,9 @@ impl QuerySession {
                     let match_kind = match &loc.source {
                         TypeSource::Explicit(tr) if mentions(tr, &local_names) => Some("local"),
                         TypeSource::Constructed(t)
-                            if local_names.iter().any(|n| eq_name(t, n, ci)) =>
+                            if local_names
+                                .iter()
+                                .any(|n| eq_name(&normalize_type_name(t), n, ci)) =>
                         {
                             Some("new")
                         }
@@ -4853,6 +4963,23 @@ fn is_type_param(t: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// One indexing step: a dictionary's value, a collection's first type argument or an array's
+/// element (`Dictionary<K, List<V>>` -> `List<V>`, `List<List<V>>` -> `List<V>`, `V[]` -> `V`).
+fn element_raw(raw: &str) -> Option<String> {
+    if let Some((_, v)) = dictionary_args(raw) {
+        return Some(v.to_string());
+    }
+    let raw = raw.trim();
+    if let Some(elem) = raw.strip_suffix("[]") {
+        return Some(elem.to_string());
+    }
+    TypeRef::from_raw(raw).unwrapped.as_ref()?;
+    let inner = raw.get(raw.find('<')? + 1..raw.rfind('>')?)?;
+    split_top_level(inner, ',')
+        .first()
+        .map(|a| a.trim().to_string())
 }
 
 /// The generic argument a type parameter stands for in `raw` (`Repo<Storage, Long>`): values

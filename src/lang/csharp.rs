@@ -793,7 +793,7 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
     match node.kind() {
         "object_creation_expression" => node
             .child_by_field_name("type")
-            .map(|t| TypeSource::Constructed(normalize_type_name(node_text(t, src)))),
+            .map(|t| TypeSource::Constructed(node_text(t, src).trim().to_string())),
         "invocation_expression" => {
             match typed_factory(node, src) {
                 Some(Factory::Class(t)) => {
@@ -832,7 +832,7 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
         "element_access_expression" => node
             .child_by_field_name("expression")
             .and_then(|e| parse_receiver(e, src))
-            .map(TypeSource::ElementOf),
+            .map(|r| TypeSource::Receiver(ReceiverExpr::Element(Box::new(r)))),
         _ => parse_literal(node).map(TypeSource::Literal),
     }
 }
@@ -846,12 +846,28 @@ fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
             .child_by_field_name("type")
             .map(|t| ReceiverExpr::Constructed(normalize_type_name(node_text(t, src)))),
         "member_access_expression" | "conditional_access_expression" => {
-            let mut chain = Vec::new();
-            collect_member_chain(node, src, &mut chain);
-            if chain.is_empty() {
-                None
-            } else {
-                Some(ReceiverExpr::FieldChain(chain))
+            let mut names = Vec::new();
+            let base = member_chain_base(node, src, &mut names);
+            match base.kind() {
+                "this" | "base" | "identifier" => {
+                    // `base.Helper` is a field of this instance, inherited.
+                    let first = if base.kind() == "base" {
+                        "this"
+                    } else {
+                        node_text(base, src)
+                    };
+                    let mut chain = vec![first.to_string()];
+                    chain.extend(names);
+                    Some(ReceiverExpr::FieldChain(chain))
+                }
+                // A member without a base (`?.Child` binding) would parse itself again.
+                "member_access_expression" | "conditional_access_expression" => None,
+                // `arr[0].Child`, `Get().Child`: the base resolves on its own, the fields follow.
+                _ => parse_receiver(base, src).map(|r| {
+                    names
+                        .into_iter()
+                        .fold(r, |r, n| ReceiverExpr::Field(Box::new(r), n))
+                }),
             }
         }
         "invocation_expression" => {
@@ -880,25 +896,25 @@ fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
             cast_type(node).map(|t| ReceiverExpr::Cast(normalize_type_name(node_text(t, src))))
         }
         // `arr[0].Save()`: the element type of the indexed collection.
-        "element_access_expression" => parse_receiver(node.child_by_field_name("expression")?, src),
+        "element_access_expression" => parse_receiver(node.child_by_field_name("expression")?, src)
+            .map(|r| ReceiverExpr::Element(Box::new(r))),
         _ => None,
     }
 }
 
-fn collect_member_chain(node: Node<'_>, src: &[u8], out: &mut Vec<String>) {
+/// The innermost non-member expression of `a.b.c`; the member names after it go to `names`.
+fn member_chain_base<'t>(node: Node<'t>, src: &[u8], names: &mut Vec<String>) -> Node<'t> {
     let node = unwrap_parens(node);
-    match node.kind() {
-        "this" => out.push("this".to_string()),
-        "identifier" => out.push(node_text(node, src).to_string()),
-        "member_access_expression" | "conditional_access_expression" => {
-            if let Some((name, expr)) = member_parts(node) {
-                if let Some(expr) = expr {
-                    collect_member_chain(expr, src, out);
-                }
-                out.push(node_text(name, src).to_string());
-            }
+    match (node.kind(), member_parts(node)) {
+        (
+            "member_access_expression" | "conditional_access_expression",
+            Some((name, Some(expr))),
+        ) => {
+            let base = member_chain_base(expr, src, names);
+            names.push(node_text(name, src).to_string());
+            base
         }
-        _ => {}
+        _ => node,
     }
 }
 

@@ -200,6 +200,46 @@ fn walk(
         "assignment" => {
             extract_assignment(node, src, cur_type, cur_sym, facts);
         }
+        // `except Err as e:` types `e` (the grammar nests it as an `as_pattern`); a tuple of
+        // classes stays untyped.
+        "except_clause" => {
+            let value = node.child_by_field_name("value");
+            let (ty, alias) = match value {
+                Some(v) if v.kind() == "as_pattern" => {
+                    (v.named_child(0), v.child_by_field_name("alias"))
+                }
+                v => (v, node.child_by_field_name("alias")),
+            };
+            if let (Some(sym_idx), Some(ty), Some(alias)) = (
+                cur_sym,
+                ty.filter(|t| matches!(t.kind(), "identifier" | "attribute")),
+                alias,
+            ) {
+                facts.symbols[sym_idx].locals.push(LocalBinding {
+                    name: node_text(alias, src).to_string(),
+                    decl_byte: node.start_byte(),
+                    scope_span: node_span(node),
+                    source: TypeSource::Explicit(TypeRef::from_raw(node_text(ty, src))),
+                });
+            }
+        }
+        // `for o in orders:` binds `o` to the elements of `orders`.
+        "for_statement" => {
+            if let (Some(sym_idx), Some(left), Some(right)) = (
+                cur_sym,
+                node.child_by_field_name("left")
+                    .filter(|l| l.kind() == "identifier"),
+                node.child_by_field_name("right")
+                    .and_then(|r| parse_receiver(r, src)),
+            ) {
+                facts.symbols[sym_idx].locals.push(LocalBinding {
+                    name: node_text(left, src).to_string(),
+                    decl_byte: node.start_byte(),
+                    scope_span: node_span(node),
+                    source: TypeSource::ElementOf(right),
+                });
+            }
+        }
         "call" => {
             extract_call(node, src, cur_type, cur_sym, facts);
         }

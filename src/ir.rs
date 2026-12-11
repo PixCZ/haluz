@@ -94,6 +94,9 @@ const WRAPPER_TYPES: &[&str] = &[
     "CompletableFuture",
     "Future",
     "List",
+    "list",
+    "set",
+    "frozenset",
     "Vec",
     "Set",
     "HashSet",
@@ -297,8 +300,12 @@ fn extract_unwrapped(raw: &str) -> Option<String> {
     if !WRAPPER_TYPES.contains(&base.as_str()) {
         return None;
     }
-    let start = trimmed.find('<')?;
-    let end = trimmed.rfind('>')?;
+    // `List<Foo>` or Python's `list[Foo]`: whichever bracket opens first.
+    let (start, end) = match (trimmed.find('<'), trimmed.find('[')) {
+        (Some(a), b) if b.is_none_or(|b| a < b) => (a, trimmed.rfind('>')?),
+        (_, Some(b)) => (b, trimmed.rfind(']')?),
+        _ => return None,
+    };
     if end <= start + 1 {
         return None;
     }
@@ -513,6 +520,10 @@ pub enum ReceiverExpr {
     },
     /// `((Storage) o).save()`, `(o as Storage).Save()`: the cast's target type.
     Cast(String),
+    /// C# `m["k"].Save()`, `arr[0].Save()`: a dictionary's value or a collection's element.
+    Element(Box<ReceiverExpr>),
+    /// C# `arr[0].Child`, `Get().Child`: a field of a receiver that is not a plain name.
+    Field(Box<ReceiverExpr>, String),
     /// Swift `.basicAuth()`: an implicit member; its type comes from the call context.
     Implicit,
 }
@@ -538,6 +549,8 @@ pub enum ArgExpr {
 #[derive(Debug, Clone)]
 pub enum TypeSource {
     Explicit(TypeRef),
+    /// The created type, possibly with type arguments (`List<Foo>`): resolution normalizes it,
+    /// element lookups (`foreach`, lambdas) read the arguments.
     Constructed(String),
     CallReturn {
         receiver: Option<ReceiverExpr>,
@@ -553,6 +566,8 @@ pub enum TypeSource {
     /// An element of a collection: a lambda parameter in `all.forEach(s -> ...)`, or the
     /// variable of `foreach (var s in all)` / `for (const s of all)`.
     ElementOf(ReceiverExpr),
+    /// The type of a receiver expression, for `var x = m["k"]`.
+    Receiver(ReceiverExpr),
     /// An untyped parameter of a callback: `streamSSE(c, s => ...)` with the callee declaring
     /// `cb: (s: SSEStreamingApi) => ...` (`arg_index` 1, `param_index` 0). With no `param_index`,
     /// the callee's parameter itself: C# `Make(out var f)`.

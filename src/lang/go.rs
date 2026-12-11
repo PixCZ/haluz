@@ -9,7 +9,7 @@ use crate::ir::{
 };
 use crate::lang::{
     LanguageLayer, compact_signature, constructor_call, find_enclosing_scope, method_ref, named,
-    named_child_count, node_span, node_text, unwrap_parens,
+    named_child_count, node_span, node_text, type_alias_import, unwrap_parens,
 };
 
 pub struct GoLayer;
@@ -68,6 +68,14 @@ fn walk(
                 }
             }
             return;
+        }
+        "type_alias" => {
+            if let (Some(n), Some(t)) = (
+                node.child_by_field_name("name"),
+                node.child_by_field_name("type"),
+            ) {
+                type_alias_import(facts, node_text(n, src), node_text(t, src));
+            }
         }
         "type_spec" => {
             let Some(name_node) = node.child_by_field_name("name") else {
