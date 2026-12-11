@@ -2106,6 +2106,159 @@ class App {
             Not("Count", "st.Count", ""),
         ],
     },
+    // C# `: base(..)` / `: this(..)` call the base / own constructor.
+    Case {
+        lang: "csharp-ctor-initializer",
+        files: &[(
+            "A.cs",
+            r#"class Base {
+    public Base(int n) {}
+}
+class Derived : Base {
+    public Derived(int n) : base(n) {}
+    public Derived() : this(1) {}
+}
+"#,
+        )],
+        checks: &[
+            Has("Base.Base", ": base(n)", "exact: new"),
+            Has("Derived.Derived", ": this(1)", "exact: new"),
+        ],
+    },
+    // C# target-typed `new(..)` in local, field, property and `return` contexts.
+    Case {
+        lang: "csharp-target-new",
+        files: &[(
+            "A.cs",
+            r#"using System.Threading.Tasks;
+class Storage {
+    public Storage() {}
+    public Storage(int n) {}
+}
+class App {
+    Storage _f = new(2);
+    Storage P { get; } = new(3);
+    Storage Make() { return new(4); }
+    async Task<Storage> MakeAsync() { return new(5); }
+    void Run() { Storage s = new(1); }
+}
+"#,
+        )],
+        checks: &[
+            Has("Storage.Storage", "new(1)", "exact: new"),
+            Has("Storage.Storage", "new(2)", "exact: new"),
+            Has("Storage.Storage", "new(3)", "exact: new"),
+            Has("Storage.Storage", "new(4)", "exact: new"),
+            Has("Storage.Storage", "new(5)", "exact: new"),
+        ],
+    },
+    // C# local functions: a def of their own that still sees the enclosing method's variables.
+    Case {
+        lang: "csharp-local-function",
+        files: &[(
+            "A.cs",
+            r#"class Storage {
+    public void Save(int n) {}
+}
+class App {
+    void Run(Storage p) {
+        var q = new Storage();
+        int Helper(int k) { p.Save(1); q.Save(2); return k; }
+        Helper(3);
+    }
+}
+"#,
+        )],
+        checks: &[
+            Def("App.Helper", "int Helper(int k)"),
+            Has("App.Helper", "Helper(3)", "exact: App"),
+            Has("Storage.Save", "p.Save(1)", "exact: Storage"),
+            Has("Storage.Save", "q.Save(2)", "exact: Storage"),
+        ],
+    },
+    // C# indexers: `this[int i]` is a def, `obj[i]` calls it.
+    Case {
+        lang: "csharp-indexer",
+        files: &[(
+            "A.cs",
+            r#"class Grid {
+    public int this[int i] { get { return i; } }
+}
+class App {
+    void Run(Grid g, int[] xs) {
+        var v = g[1];
+        var w = xs[2];
+    }
+}
+"#,
+        )],
+        checks: &[
+            Def("Grid.this", "public int this[int i]"),
+            Has("Grid.this", "g[1]", "exact: Grid"),
+            Not("Grid.this", "xs[2]", ""),
+        ],
+    },
+    // A receiver typed as an external base (`TextWriter`) is not a call of a repo override;
+    // a repo-known base still dispatches through the hierarchy.
+    Case {
+        lang: "csharp-external-base",
+        files: &[(
+            "A.cs",
+            r#"using System.IO;
+class MyWriter : TextWriter {
+    public override void Write(char c) {}
+}
+class RepoBase { public virtual void Save(int n) {} }
+class RepoChild : RepoBase { public override void Save(int n) {} }
+class App {
+    void Run(TextWriter w, MyWriter m, RepoBase b) {
+        w.Write('a');
+        m.Write('b');
+        b.Save(1);
+    }
+}
+"#,
+        )],
+        checks: &[
+            Not("MyWriter.Write", "w.Write('a')", ""),
+            Has("MyWriter.Write", "m.Write('b')", "exact: MyWriter"),
+            Has("RepoChild.Save", "b.Save(1)", "via hierarchy"),
+        ],
+    },
+    // C# events, delegates, operators, explicit interface members, and `using (..)` / `catch`
+    // variables.
+    Case {
+        lang: "csharp-members-locals",
+        files: &[(
+            "A.cs",
+            r#"using System;
+interface IFoo { void Bar(int n); }
+class Conn : IFoo {
+    public void Open(int n) {}
+    void IFoo.Bar(int n) {}
+    public delegate void Handler(int x);
+    public static Conn operator +(Conn a, Conn b) => a;
+}
+class Oops : Exception { public void Log(int n) {} }
+class App {
+    Conn Make() => null;
+    void Run() {
+        using (var c = Make()) { c.Open(1); }
+        using (Conn d = Make()) { d.Open(2); }
+        try { } catch (Oops e) { e.Log(3); }
+    }
+}
+"#,
+        )],
+        checks: &[
+            Def("IFoo.Bar", "void IFoo.Bar(int n)"),
+            Def("Handler", "type Handler"),
+            Def("Conn.operator", "operator +(Conn a, Conn b)"),
+            Has("Conn.Open", "c.Open(1)", "exact: Conn"),
+            Has("Conn.Open", "d.Open(2)", "exact: Conn"),
+            Has("Oops.Log", "e.Log(3)", "exact: Oops"),
+        ],
+    },
     // C# optional/`params` parameters, named arguments, and overload argument types.
     Case {
         lang: "csharp-overloads",

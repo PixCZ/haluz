@@ -106,7 +106,8 @@ fn walk(
         | "interface_declaration"
         | "struct_declaration"
         | "record_declaration"
-        | "enum_declaration" => {
+        | "enum_declaration"
+        | "delegate_declaration" => {
             let Some(name_node) = node.child_by_field_name("name") else {
                 return;
             };
@@ -115,6 +116,7 @@ fn walk(
                 "interface_declaration" => TypeKind::Interface,
                 "struct_declaration" => TypeKind::Struct,
                 "enum_declaration" => TypeKind::Enum,
+                "delegate_declaration" => TypeKind::TypeAlias,
                 _ => TypeKind::Class,
             };
 
@@ -126,7 +128,7 @@ fn walk(
                 match child.kind() {
                     "base_list" => collect_base_list(child, src, &mut supertypes),
                     // Primary constructor / positional record parameters are members.
-                    "parameter_list" => {
+                    "parameter_list" if kind != TypeKind::TypeAlias => {
                         for p in extract_params(child, src, &class_bounds) {
                             fields.push(FieldDef {
                                 name: p.name,
@@ -143,7 +145,7 @@ fn walk(
                 let mut bcursor = body.walk();
                 for member in body.named_children(&mut bcursor) {
                     match member.kind() {
-                        "field_declaration" => {
+                        "field_declaration" | "event_field_declaration" => {
                             extract_field_decl(member, src, &class_bounds, &mut fields)
                         }
                         "enum_member_declaration" => {
@@ -155,7 +157,7 @@ fn walk(
                                 });
                             }
                         }
-                        "property_declaration" => {
+                        "property_declaration" | "event_declaration" => {
                             if let Some(pname) = member.child_by_field_name("name") {
                                 let type_ref = member.child_by_field_name("type").map(|t| {
                                     resolve_bounded_type_ref(node_text(t, src), &class_bounds)
@@ -226,11 +228,22 @@ fn walk(
             }
             return;
         }
-        "method_declaration" | "constructor_declaration" => {
-            let Some(name_node) = node.child_by_field_name("name") else {
-                return;
+        "method_declaration"
+        | "constructor_declaration"
+        | "local_function_statement"
+        | "indexer_declaration"
+        | "operator_declaration"
+        | "conversion_operator_declaration" => {
+            let name = match node.child_by_field_name("name") {
+                Some(n) => node_text(n, src).to_string(),
+                // Nameless members are queried as `Owner.this` / `Owner.operator`.
+                None => match node.kind() {
+                    "indexer_declaration" => "this",
+                    "operator_declaration" | "conversion_operator_declaration" => "operator",
+                    _ => return,
+                }
+                .to_string(),
             };
-            let name = node_text(name_node, src).to_string();
             let sym_bounds = extract_csharp_type_bounds(node, src, type_bounds);
             let kind = if node.kind() == "constructor_declaration" {
                 SymbolKind::Constructor
@@ -260,8 +273,31 @@ fn walk(
                 })
                 .and_then(|p| p.child_by_field_name("type"))
                 .map(|t| normalize_type_name(node_text(t, src)));
-            let body = node.child_by_field_name("body");
+            let body = node
+                .child_by_field_name("body")
+                .or_else(|| node.child_by_field_name("accessors"))
+                .or_else(|| node.child_by_field_name("value"));
             let sig = compact_signature(src, node, body.map(|b| b.start_byte()));
+            // A local function sees the enclosing method's parameters and earlier locals.
+            let locals = cur_sym
+                .and_then(|i| facts.symbols.get(i))
+                .map(|outer| {
+                    let span = outer.span;
+                    outer
+                        .params
+                        .iter()
+                        .filter_map(|p| {
+                            Some(LocalBinding {
+                                name: p.name.clone(),
+                                decl_byte: span.start_byte,
+                                scope_span: span,
+                                source: TypeSource::Explicit(p.type_ref.clone()?),
+                            })
+                        })
+                        .chain(outer.locals.iter().cloned())
+                        .collect()
+                })
+                .unwrap_or_default();
             let sym_idx = facts.symbols.len();
             facts.symbols.push(SymbolDef {
                 name,
@@ -273,8 +309,38 @@ fn walk(
                 return_type,
                 signature: sig,
                 span: node_span(node),
-                locals: Vec::new(),
+                locals,
             });
+            // `: base(n)` / `: this(n)`: a call of the base or own constructor.
+            if let Some(init) = named(node)
+                .into_iter()
+                .find(|c| c.kind() == "constructor_initializer")
+                && let Some(class) = node.parent().and_then(|p| p.parent())
+            {
+                let mut c = init.walk();
+                let target = if init.children(&mut c).any(|k| k.kind() == "base") {
+                    named(class)
+                        .into_iter()
+                        .find(|c| c.kind() == "base_list")
+                        .and_then(|b| b.named_child(0))
+                } else {
+                    class.child_by_field_name("name")
+                };
+                let args = named(init)
+                    .into_iter()
+                    .find(|c| c.kind() == "argument_list")
+                    .map(|a| parse_args(a, src))
+                    .unwrap_or_default();
+                facts.calls.extend(constructor_call(
+                    init,
+                    target,
+                    args,
+                    src,
+                    cur_type,
+                    Some(sym_idx),
+                ));
+                walk(init, src, cur_type, Some(sym_idx), &sym_bounds, facts);
+            }
             if let Some(b) = body {
                 walk(b, src, cur_type, Some(sym_idx), &sym_bounds, facts);
             }
@@ -323,8 +389,8 @@ fn walk(
                 }
             }
         }
-        // `foreach (Storage s in xs)`, `foreach (var s in xs)`, `o is Storage m`.
-        "foreach_statement" | "declaration_pattern" => {
+        // `foreach (Storage s in xs)`, `foreach (var s in xs)`, `o is Storage m`, `catch (E e)`.
+        "foreach_statement" | "declaration_pattern" | "catch_declaration" => {
             let (name, ty) = if node.kind() == "foreach_statement" {
                 (
                     node.child_by_field_name("left"),
@@ -361,13 +427,35 @@ fn walk(
                 });
             }
         }
-        "local_declaration_statement" => {
+        "local_declaration_statement" | "using_statement" => {
             if let Some(sym_idx) = cur_sym {
                 extract_local(node, src, sym_idx, type_bounds, facts);
             }
         }
         "invocation_expression" => {
             extract_invocation(node, src, cur_type, cur_sym, facts);
+        }
+        // `obj[i]`: a call of the receiver type's indexer, queried as `Owner.this`.
+        // shortcut: receivers resolve through collections (`IList<Grid> gs; gs[0]` reads as
+        // `Grid.this`), upgrade if repo element types with indexers show up as false positives.
+        "element_access_expression" => {
+            if let Some(receiver) = node
+                .child_by_field_name("expression")
+                .and_then(|e| parse_receiver(e, src))
+            {
+                facts.calls.push(CallSite {
+                    callee_name: "this".to_string(),
+                    receiver: Some(receiver),
+                    args: node
+                        .child_by_field_name("subscript")
+                        .map(|a| parse_args(a, src))
+                        .unwrap_or_default(),
+                    enclosing_symbol: cur_sym,
+                    enclosing_type: cur_type.map(str::to_string),
+                    line: node.start_position().row + 1,
+                    byte_offset: node.start_byte(),
+                });
+            }
         }
         // Method groups: `list.ForEach(s.Save)`, `btn.Click += OnClick`, `Func<int> f = s.Get`.
         "argument" => {
@@ -388,12 +476,15 @@ fn walk(
                 value_ref(*v, src, cur_type, cur_sym, facts);
             }
         }
-        "object_creation_expression" => {
-            let args = node
-                .child_by_field_name("arguments")
+        "object_creation_expression" | "implicit_object_creation_expression" => {
+            let args = named(node)
+                .into_iter()
+                .find(|c| c.kind() == "argument_list")
                 .map(|a| parse_args(a, src))
                 .unwrap_or_default();
-            let ty = node.child_by_field_name("type");
+            let ty = node
+                .child_by_field_name("type")
+                .or_else(|| target_type(node, src));
             facts
                 .calls
                 .extend(constructor_call(node, ty, args, src, cur_type, cur_sym));
@@ -862,6 +953,47 @@ fn typed_factory<'a>(inv: Node<'a>, src: &[u8]) -> Option<Factory<'a>> {
         && lambda_param_names(lambda, src).first().map(String::as_str)
             == Some(node_text(body, src));
     identity.then_some(Factory::Same(recv))
+}
+
+/// The type a target-typed `new(...)` builds: `Foo x = new()`, `Foo P { get; } = new()`,
+/// `return new()` (unwrapping `Task<Foo>`).
+fn target_type<'a>(node: Node<'a>, src: &[u8]) -> Option<Node<'a>> {
+    let mut p = node.parent()?;
+    if p.kind() == "equals_value_clause" {
+        p = p.parent()?;
+    }
+    let ty = match p.kind() {
+        "variable_declarator" => p.parent()?.child_by_field_name("type")?,
+        "property_declaration" => p.child_by_field_name("type")?,
+        "return_statement" | "arrow_expression_clause" => {
+            let decl = std::iter::successors(p.parent(), |n| n.parent()).find(|n| {
+                matches!(
+                    n.kind(),
+                    "method_declaration"
+                        | "local_function_statement"
+                        | "property_declaration"
+                        | "lambda_expression"
+                        | "anonymous_method_expression"
+                )
+            })?;
+            let ty = decl
+                .child_by_field_name("returns")
+                .or_else(|| decl.child_by_field_name("type"))?;
+            match ty.named_child(1).and_then(|a| a.named_child(0)) {
+                Some(inner)
+                    if ty.kind() == "generic_name"
+                        && ty
+                            .named_child(0)
+                            .is_some_and(|n| matches!(node_text(n, src), "Task" | "ValueTask")) =>
+                {
+                    inner
+                }
+                _ => ty,
+            }
+        }
+        _ => return None,
+    };
+    (ty.kind() != "implicit_type").then_some(ty)
 }
 
 /// Target type of `(Storage)o` or `o as Storage`.

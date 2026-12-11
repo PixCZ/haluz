@@ -1973,6 +1973,12 @@ impl QuerySession {
                 {
                     confidence = Confidence::Unresolved;
                     "unresolved receiver (extension)".to_string()
+                // `new Storage(1)`, C# `: base(1)`: constructions call the queried constructor.
+                } else if call.receiver.is_none()
+                    && owner_type.is_some_and(|o| eq_name(o, &call.callee_name, ci))
+                    && defs.iter().any(|d| d.def.kind == SymbolKind::Constructor)
+                {
+                    "new".to_string()
                 } else if owner_type.is_some() {
                     let Some(recv) = &call.receiver else {
                         filtered_out += 1;
