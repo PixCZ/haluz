@@ -897,7 +897,7 @@ pub fn callback_param_locals(
                 method: method.to_string(),
                 arg_count,
                 arg_index,
-                param_index,
+                param_index: Some(param_index),
             },
         })
         .collect()
@@ -933,6 +933,7 @@ pub fn find_enclosing_scope(node: Node<'_>) -> Span {
             | "method_declaration"
             | "constructor_declaration"
             | "function_declaration"
+            | "generator_function_declaration"
             | "function_item"
             | "method_definition"
             | "arrow_function"

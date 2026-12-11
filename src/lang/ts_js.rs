@@ -249,6 +249,8 @@ fn walk(
         }
         "method_definition"
         | "function_declaration"
+        | "generator_function_declaration"
+        | "function_signature"
         | "method_signature"
         | "abstract_method_signature" => {
             let Some(name_node) = node.child_by_field_name("name") else {
@@ -261,7 +263,10 @@ fn walk(
             } else if node.child(0).is_some_and(|c| c.kind() == "get") {
                 // A getter is read like a field (see the type's `fields`).
                 SymbolKind::Variable
-            } else if node.kind() == "function_declaration" {
+            } else if matches!(
+                node.kind(),
+                "function_declaration" | "generator_function_declaration" | "function_signature"
+            ) {
                 SymbolKind::Function
             } else {
                 SymbolKind::Method

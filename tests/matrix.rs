@@ -2710,6 +2710,100 @@ public class Hooks {
             Has("Sub.Notify", "s2.Touch(1).Notify(7)", "exact: Sub"),
         ],
     },
+    // `out` arguments bind locals; initializers and `this` receivers parse with the real
+    // tree-sitter-c-sharp kinds.
+    Case {
+        lang: "csharp-out-var",
+        files: &[(
+            "Svc.cs",
+            r#"public class Foo { public void Bar(int n) {} }
+public class Svc {
+    Foo f;
+    Foo P { get; } = new();
+    void Make(out Foo f) { f = new Foo(); }
+    void Run() {
+        Make(out var a);
+        a.Bar(1);
+        Make(out Foo b);
+        b.Bar(2);
+        Foo c = new();
+        c.Bar(3);
+        this.f.Bar(4);
+        P.Bar(5);
+        this.Run2();
+    }
+    void Run2() {}
+    bool TryGet(string k, out Foo f) { f = null; return true; }
+    bool Pick(string k, out Foo f) { f = null; return true; }
+    bool Pick(int k, out Svc s) { s = null; return true; }
+    void Guard() {
+        if (!TryGet("k", out var g)) return;
+        g.Bar(6);
+        Pick(1, out var h);
+        h.Bar(7);
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Foo.Bar", "a.Bar(1)", "exact: Foo (out of Make())"),
+            Has("Foo.Bar", "g.Bar(6)", "exact: Foo (out of TryGet())"),
+            Not("Foo.Bar", "h.Bar(7)", "exact"),
+            Has("Foo.Bar", "b.Bar(2)", "exact: Foo"),
+            Has("Foo.Bar", "c.Bar(3)", "exact: Foo"),
+            Has("Foo.Bar", "this.f.Bar(4)", "exact: Foo"),
+            Has("Foo.Bar", "P.Bar(5)", "exact: Foo"),
+            Has("Svc.Run2", "this.Run2()", "exact: Svc"),
+        ],
+    },
+    // `catch` variables (a multi-catch stays untyped) and `this(..)` / `super(..)` constructions.
+    Case {
+        lang: "java-catch-ctor",
+        files: &[(
+            "App.java",
+            r#"class Err extends Exception { void boom(int n) {} }
+class Err2 extends Exception { void boom(int n) {} }
+class Base { Base(int n) {} }
+class Kid extends Base {
+    Kid() { this(1); }
+    Kid(int n) { super(n); }
+    void run() {
+        try { } catch (Err e) { e.boom(1); }
+        try { } catch (Err | Err2 m) { m.boom(2); }
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Err.boom", "e.boom(1)", "exact: Err"),
+            Not("Err.boom", "m.boom(2)", "exact"),
+            Has("Base.Base", "super(n)", "exact"),
+            Has("Kid.Kid", "this(1)", "exact"),
+        ],
+    },
+    // Generators and overload signatures are definitions.
+    Case {
+        lang: "typescript-generators",
+        files: &[(
+            "src/a.ts",
+            r#"export function* gen() { yield 1; }
+export async function* agen() { yield 2; }
+export class K { *items() { yield 3; } async *aitems() { yield 4; } }
+export function over(a: string): void;
+export function over(a: number): void;
+export function over(a: any) {}
+export class M { m(a: string): void; m(a: number): void; m(a: any) {} }
+"#,
+        )],
+        checks: &[
+            Def("gen", "function* gen()"),
+            Def("agen", "async function* agen()"),
+            Def("K.items", "*items()"),
+            Def("over", "over(a: string): void;"),
+            Def("over", "over(a: number): void;"),
+            Def("M.m", "m(a: number): void"),
+        ],
+    },
 ];
 
 const HIERARCHY: &[Case] = &[

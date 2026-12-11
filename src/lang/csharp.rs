@@ -5,7 +5,7 @@ use tree_sitter::{Language, Node, Tree};
 
 use crate::ir::{
     ArgExpr, CallSite, FieldDef, FileFacts, Import, LangId, LocalBinding, ParamDef, PrimitiveType,
-    ReceiverExpr, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
+    ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
     normalize_type_name,
 };
 use crate::lang::{
@@ -389,8 +389,12 @@ fn walk(
                 }
             }
         }
-        // `foreach (Storage s in xs)`, `foreach (var s in xs)`, `o is Storage m`, `catch (E e)`.
-        "foreach_statement" | "declaration_pattern" | "catch_declaration" => {
+        // `foreach (Storage s in xs)`, `foreach (var s in xs)`, `o is Storage m`, `catch (E e)`,
+        // `Make(out Storage s)` (`out var s` is typed in `extract_invocation`).
+        "foreach_statement"
+        | "declaration_pattern"
+        | "catch_declaration"
+        | "declaration_expression" => {
             let (name, ty) = if node.kind() == "foreach_statement" {
                 (
                     node.child_by_field_name("left"),
@@ -417,7 +421,7 @@ fn walk(
                 let scope_span = if node.kind() == "foreach_statement" {
                     node_span(node)
                 } else {
-                    find_enclosing_scope(node)
+                    expr_var_scope(node)
                 };
                 facts.symbols[sym_idx].locals.push(LocalBinding {
                     name: node_text(name, src).to_string(),
@@ -652,13 +656,15 @@ fn declarator_init(decl: Node<'_>) -> Option<Node<'_>> {
     let mut cursor = decl.walk();
     decl.named_children(&mut cursor)
         .find(|c| Some(c.id()) != name_id)
-        .map(|c| {
-            if c.kind() == "equals_value_clause" {
-                c.named_child(0).unwrap_or(c)
-            } else {
-                c
-            }
-        })
+}
+
+/// `out var x` / `o is Foo x` in an `if` condition outlive the `if`:
+/// `if (!TryGet(out var x)) return; x.Use();`.
+fn expr_var_scope(node: Node<'_>) -> Span {
+    let scope = find_enclosing_scope(node);
+    std::iter::successors(node.parent(), |p| p.parent())
+        .find(|p| p.kind() == "if_statement" && node_span(*p) == scope)
+        .map_or(scope, find_enclosing_scope)
 }
 
 fn value_ref(
@@ -739,6 +745,31 @@ fn extract_invocation(
             }
             facts.symbols[sym_idx].locals.extend(locals);
         }
+        // `Make(out var f)`: `f` has the type of the callee's `out` parameter.
+        for (arg_index, decl) in args.iter().enumerate().filter_map(|(i, a)| {
+            a.named_child(0)
+                .filter(|d| d.kind() == "declaration_expression")
+                .map(|d| (i, d))
+        }) {
+            if let (Some(ty), Some(name)) = (
+                decl.child_by_field_name("type"),
+                decl.child_by_field_name("name"),
+            ) && (ty.kind() == "implicit_type" || node_text(ty, src) == "var")
+            {
+                facts.symbols[sym_idx].locals.push(LocalBinding {
+                    name: node_text(name, src).to_string(),
+                    decl_byte: decl.start_byte(),
+                    scope_span: expr_var_scope(decl),
+                    source: TypeSource::CallbackParam {
+                        receiver: Some(r.clone()),
+                        method: callee_name.clone(),
+                        arg_count: args.len(),
+                        arg_index,
+                        param_index: None,
+                    },
+                });
+            }
+        }
     }
 
     let args = node
@@ -809,7 +840,7 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
 fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
     let node = unwrap_await_and_parens(node);
     match node.kind() {
-        "this_expression" | "this" => Some(ReceiverExpr::This),
+        "this" => Some(ReceiverExpr::This),
         "identifier" => Some(ReceiverExpr::Ident(node_text(node, src).to_string())),
         "object_creation_expression" => node
             .child_by_field_name("type")
@@ -857,7 +888,7 @@ fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
 fn collect_member_chain(node: Node<'_>, src: &[u8], out: &mut Vec<String>) {
     let node = unwrap_parens(node);
     match node.kind() {
-        "this_expression" | "this" => out.push("this".to_string()),
+        "this" => out.push("this".to_string()),
         "identifier" => out.push(node_text(node, src).to_string()),
         "member_access_expression" | "conditional_access_expression" => {
             if let Some((name, expr)) = member_parts(node) {
@@ -958,10 +989,7 @@ fn typed_factory<'a>(inv: Node<'a>, src: &[u8]) -> Option<Factory<'a>> {
 /// The type a target-typed `new(...)` builds: `Foo x = new()`, `Foo P { get; } = new()`,
 /// `return new()` (unwrapping `Task<Foo>`).
 fn target_type<'a>(node: Node<'a>, src: &[u8]) -> Option<Node<'a>> {
-    let mut p = node.parent()?;
-    if p.kind() == "equals_value_clause" {
-        p = p.parent()?;
-    }
+    let p = node.parent()?;
     let ty = match p.kind() {
         "variable_declarator" => p.parent()?.child_by_field_name("type")?,
         "property_declaration" => p.child_by_field_name("type")?,

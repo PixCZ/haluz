@@ -364,6 +364,50 @@ fn walk(
                 }
             }
         }
+        // `this(n)` / `super(n)`: a call of the own or base constructor.
+        "explicit_constructor_invocation" => {
+            let class = std::iter::successors(node.parent(), |n| n.parent()).find(|n| {
+                matches!(
+                    n.kind(),
+                    "class_declaration" | "enum_declaration" | "record_declaration"
+                )
+            });
+            let target = match node.child_by_field_name("constructor").map(|c| c.kind()) {
+                Some("super") => class
+                    .and_then(|c| c.child_by_field_name("superclass"))
+                    .and_then(|s| s.named_child(0)),
+                _ => class.and_then(|c| c.child_by_field_name("name")),
+            };
+            let args = node
+                .child_by_field_name("arguments")
+                .map(|a| parse_args(a, src))
+                .unwrap_or_default();
+            facts
+                .calls
+                .extend(constructor_call(node, target, args, src, cur_type, cur_sym));
+        }
+        // `catch (Err e)`; a multi-catch `catch (A | B e)` stays untyped: `e` is their common
+        // supertype, which neither alternative names.
+        "catch_formal_parameter" => {
+            let ty = named(node)
+                .into_iter()
+                .find(|c| c.kind() == "catch_type")
+                .filter(|t| t.named_child_count() == 1)
+                .and_then(|t| t.named_child(0));
+            if let (Some(sym_idx), Some(ty), Some(name)) =
+                (cur_sym, ty, node.child_by_field_name("name"))
+            {
+                facts.symbols[sym_idx].locals.push(LocalBinding {
+                    name: node_text(name, src).to_string(),
+                    decl_byte: node.start_byte(),
+                    scope_span: node.parent().map_or_else(|| node_span(node), node_span),
+                    source: TypeSource::Explicit(resolve_bounded_type_ref(
+                        node_text(ty, src),
+                        type_bounds,
+                    )),
+                });
+            }
+        }
         "object_creation_expression" => {
             let args = node
                 .child_by_field_name("arguments")

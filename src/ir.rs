@@ -554,13 +554,14 @@ pub enum TypeSource {
     /// variable of `foreach (var s in all)` / `for (const s of all)`.
     ElementOf(ReceiverExpr),
     /// An untyped parameter of a callback: `streamSSE(c, s => ...)` with the callee declaring
-    /// `cb: (s: SSEStreamingApi) => ...` (`arg_index` 1, `param_index` 0).
+    /// `cb: (s: SSEStreamingApi) => ...` (`arg_index` 1, `param_index` 0). With no `param_index`,
+    /// the callee's parameter itself: C# `Make(out var f)`.
     CallbackParam {
         receiver: Option<ReceiverExpr>,
         method: String,
         arg_count: usize,
         arg_index: usize,
-        param_index: usize,
+        param_index: Option<usize>,
     },
 }
 

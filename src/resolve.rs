@@ -3321,7 +3321,12 @@ impl QuerySession {
                     Some((*arg_index, *param_index)),
                     depth + 1,
                 )?;
-                Some((ty, format!("callback of {method}()")))
+                let via = if param_index.is_some() {
+                    "callback"
+                } else {
+                    "out"
+                };
+                Some((ty, format!("{via} of {method}()")))
             }
         }
     }
@@ -3520,8 +3525,9 @@ impl QuerySession {
         receiver: Option<&ReceiverExpr>,
         method: &str,
         arg_count: usize,
-        // `Some((arg, param))`: the type of a callback's parameter instead of the return type.
-        callback: Option<(usize, usize)>,
+        // `Some((arg, param))`: the type of a callback's parameter (`param` `None`: of the `out`
+        // argument itself) instead of the return type.
+        callback: Option<(usize, Option<usize>)>,
         depth: u8,
     ) -> Option<String> {
         if depth > MAX_RESOLVE_DEPTH {
@@ -3592,7 +3598,7 @@ impl QuerySession {
             owner_key,
             callback.map_or_else(
                 || method.to_string(),
-                |(a, p)| format!("{method} cb{a}.{p}"),
+                |(a, p)| format!("{method} cb{a}.{p:?}"),
             ),
             arg_count,
         );
@@ -5007,11 +5013,12 @@ fn find_return_type_in_facts(
     free_only: bool,
     method: &str,
     arg_count: usize,
-    callback: Option<(usize, usize)>,
+    callback: Option<(usize, Option<usize>)>,
 ) -> Option<String> {
     let ci = facts.lang.is_case_insensitive();
     // (rank, type): an owner match beats a loose extension match, then the exact arity wins.
     let mut fallback: Option<(u8, String)> = None;
+    let mut exact: Option<String> = None;
     for sym in &facts.symbols {
         if !eq_name(&sym.name, method, ci) || (free_only && sym.owner_type.is_some()) {
             continue;
@@ -5053,7 +5060,10 @@ fn find_return_type_in_facts(
                 .params
                 .get(a + shift)
                 .and_then(|prm| prm.type_ref.as_ref())
-                .and_then(|t| callback_param_type(&t.raw, p)),
+                .and_then(|t| match p {
+                    Some(p) => callback_param_type(&t.raw, p),
+                    None => Some(t.clone()),
+                }),
         };
         let Some(ret) = ty else {
             continue;
@@ -5073,13 +5083,21 @@ fn find_return_type_in_facts(
         }
         let rank = 2 * u8::from(loose) + u8::from(sym.params.len() != arg_count + shift);
         if rank == 0 {
-            return Some(resolved);
-        }
-        if fallback.as_ref().is_none_or(|(r, _)| rank < *r) {
+            // shortcut: no argument-type match, so same-arity overloads that disagree on a callback
+            // or `out` type (`Pick(int, out Baz)` / `Pick(string, out Foo)`) leave it untyped;
+            // return types keep the first match.
+            if callback.is_none() {
+                return Some(resolved);
+            }
+            if exact.as_ref().is_some_and(|e| *e != resolved) {
+                return None;
+            }
+            exact = Some(resolved);
+        } else if fallback.as_ref().is_none_or(|(r, _)| rank < *r) {
             fallback = Some((rank, resolved));
         }
     }
-    fallback.map(|(_, t)| t)
+    exact.or(fallback.map(|(_, t)| t))
 }
 
 fn def_matches_arg_types(sym: &SymbolDef, expected: &[String]) -> bool {
