@@ -152,23 +152,10 @@ fn is_line_continuation(trimmed_end: &str) -> bool {
 fn find_comment_start(line: &str) -> usize {
     let bytes = line.as_bytes();
     let mut i = 0usize;
-    let mut in_str = false;
     while i < bytes.len() {
         let b = bytes[i];
-        if in_str {
-            if b == b'"' {
-                if bytes.get(i + 1) == Some(&b'"') {
-                    i += 2;
-                    continue;
-                }
-                in_str = false;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'"' {
-            in_str = true;
-            i += 1;
+        if is_string_start(bytes, i) {
+            i = string_end(bytes, i, &mut Vec::new());
             continue;
         }
         if b == b'\'' {
@@ -199,24 +186,14 @@ fn push_colon_split_statements(
     let bytes = code.as_bytes();
     let mut i = 0usize;
     let mut start = 0usize;
-    let mut in_str = false;
     let mut paren_depth = 0i32;
 
     while i < bytes.len() {
-        let b = bytes[i];
-        if in_str {
-            if b == b'"' {
-                if bytes.get(i + 1) == Some(&b'"') {
-                    i += 2;
-                    continue;
-                }
-                in_str = false;
-            }
-            i += 1;
+        if is_string_start(bytes, i) {
+            i = string_end(bytes, i, &mut Vec::new());
             continue;
         }
-        match b {
-            b'"' => in_str = true,
+        match bytes[i] {
             b'(' => paren_depth += 1,
             b')' => paren_depth = (paren_depth - 1).max(0),
             b':' if paren_depth == 0 => {
@@ -255,6 +232,52 @@ fn push_colon_split_statements(
     }
 }
 
+fn is_string_start(bytes: &[u8], i: usize) -> bool {
+    match bytes.get(i) {
+        Some(b'"') => true,
+        Some(b'$') => bytes.get(i + 1) == Some(&b'"'),
+        _ => false,
+    }
+}
+
+/// Index just past the string literal at `i` (`"..."` or `$"..."`); pushes top-level
+/// interpolation hole spans into `holes`. `""` and `{{` are escapes; holes may nest strings.
+fn string_end(bytes: &[u8], i: usize, holes: &mut Vec<(usize, usize)>) -> usize {
+    let interp = bytes.get(i) == Some(&b'$');
+    let mut j = i + 1 + usize::from(interp);
+    let (mut depth, mut hole_start) = (0usize, 0usize);
+    while let Some(&b) = bytes.get(j) {
+        if depth > 0 {
+            if is_string_start(bytes, j) {
+                j = string_end(bytes, j, &mut Vec::new());
+                continue;
+            }
+            if b == b'{' {
+                depth += 1;
+            } else if b == b'}' {
+                depth -= 1;
+                if depth == 0 {
+                    holes.push((hole_start, j));
+                }
+            }
+        } else if b == b'"' {
+            if bytes.get(j + 1) != Some(&b'"') {
+                return j + 1;
+            }
+            j += 1;
+        } else if interp && b == b'{' {
+            if bytes.get(j + 1) == Some(&b'{') {
+                j += 1;
+            } else {
+                depth = 1;
+                hole_start = j + 1;
+            }
+        }
+        j += 1;
+    }
+    bytes.len()
+}
+
 fn tokenize_stmt(seg: &str, base_byte: usize) -> Vec<Tok> {
     let mut toks = Vec::new();
     let bytes = seg.as_bytes();
@@ -266,23 +289,9 @@ fn tokenize_stmt(seg: &str, base_byte: usize) -> Vec<Tok> {
             continue;
         }
         // String literal (or interpolated `$"..."`)
-        if b == b'"' || (b == b'$' && bytes.get(i + 1) == Some(&b'"')) {
+        if is_string_start(bytes, i) {
             let start = i;
-            if b == b'$' {
-                i += 1;
-            }
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'"' {
-                    if bytes.get(i + 1) == Some(&b'"') {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
+            i = string_end(bytes, i, &mut Vec::new());
             toks.push(Tok {
                 kind: TokKind::String,
                 text: seg[start..i].to_string(),
@@ -435,6 +444,8 @@ fn extract_statements(
     facts: &mut FileFacts,
 ) {
     let mut type_stack: Vec<TypeFrame> = Vec::new();
+    // `<Extension()>` on its own line applies to the next member.
+    let mut pending_extension = false;
     let mut sym_stack: Vec<SymFrame> = Vec::new();
     let mut with_stack: Vec<ReceiverExpr> = Vec::new();
 
@@ -484,9 +495,14 @@ fn extract_statements(
 
         // 2. Skip leading attributes `<Attr(...)>` and collect modifiers
         let mut idx = skip_leading_attributes(toks);
+        let has_ext = toks
+            .get(..idx)
+            .is_some_and(|a| a.iter().any(|t| t.text.eq_ignore_ascii_case("Extension")));
         if idx >= toks.len() {
+            pending_extension |= has_ext;
             continue;
         }
+        let is_extension = std::mem::take(&mut pending_extension) || has_ext;
 
         // `Imports ...`
         if is_kw(&toks[idx], "Imports") {
@@ -648,11 +664,19 @@ fn extract_statements(
                 SymbolKind::Function
             };
 
+            // A module `<Extension()>` method extends its first parameter's type, like C# `this`.
+            let (owner_type, trait_name) = match (
+                is_extension && type_stack.last().is_some_and(|t| t.kind_kw == "module"),
+                params.first().and_then(|p| p.type_ref.as_ref()),
+            ) {
+                (true, Some(t)) => (Some(t.base.clone()), cur_type),
+                _ => (cur_type, None),
+            };
             let sym_idx = facts.symbols.len();
             facts.symbols.push(SymbolDef {
                 name: name_tok.text.clone(),
-                owner_type: cur_type,
-                trait_name: None,
+                owner_type,
+                trait_name,
                 kind: sym_kind,
                 params,
                 return_type,
@@ -1459,6 +1483,27 @@ fn extract_calls_from_tokens(
 ) {
     let mut i = 0usize;
     while i < toks.len() {
+        // Interpolation holes in `$"..{expr}.."` are code.
+        if toks[i].kind == TokKind::String && toks[i].text.starts_with('$') {
+            let text = &toks[i].text;
+            let mut holes = Vec::new();
+            string_end(text.as_bytes(), 0, &mut holes);
+            for (s, e) in holes {
+                if let Some(hole) = text.get(s..e) {
+                    let sub = tokenize_stmt(hole, toks[i].byte + s);
+                    extract_calls_from_tokens(
+                        &sub,
+                        line_starts,
+                        cur_type,
+                        cur_sym,
+                        with_recv,
+                        facts,
+                    );
+                }
+            }
+            i += 1;
+            continue;
+        }
         // Handle `New TypeName(...)` for type-usage tracking (`ReceiverExpr::Constructed`)
         if is_kw(&toks[i], "New")
             && !(i > 0 && is_kw(&toks[i - 1], "As"))

@@ -119,6 +119,8 @@ pub fn parse_file(path: &Path, source: &[u8]) -> Option<FileFacts> {
         let mut parser = tree_sitter::Parser::new();
         parser.set_language(&lang).ok()?;
         let tree = c_header_fallback(layer.id(), ext, source, parser.parse(source, None)?);
+        let tree = ts_generic_line_fallback(layer.id(), ext, source, tree);
+        let tree = export_macro_fallback(layer.id(), source, tree);
         let mut facts = layer.extract(path, source, &tree);
         facts
             .symbols
@@ -134,7 +136,7 @@ pub fn parse_file(path: &Path, source: &[u8]) -> Option<FileFacts> {
 /// sites' symbol indices stay valid.
 // shortcut: Go, Rust, TS/JS, Python, C/C++, PHP and Kotlin only, top level only (no namespaces or
 // `mod` blocks); add other grammars' node kinds when needed.
-fn top_level_vars(lang: LangId, root: Node<'_>, src: &[u8]) -> Vec<SymbolDef> {
+pub(crate) fn top_level_vars(lang: LangId, root: Node<'_>, src: &[u8]) -> Vec<SymbolDef> {
     let mut out = Vec::new();
     let mut cursor = root.walk();
     for child in root.named_children(&mut cursor) {
@@ -277,6 +279,138 @@ fn collect_top_level_var(lang: LangId, node: Node<'_>, src: &[u8], out: &mut Vec
 pub fn named<'a>(n: Node<'a>) -> Vec<Node<'a>> {
     let mut c = n.walk();
     n.named_children(&mut c).collect()
+}
+
+/// tree-sitter-typescript inserts no automatic `;` before `<`, so members starting a line with
+/// generic params (`<T>(x: T): R` overloads) fail to parse and recovery drops every later
+/// declaration. Retry with `;` in the indentation before such lines (same length, so spans
+/// hold) and keep the result only if it parses cleanly. Not for `.tsx`, where `<` starts JSX.
+fn ts_generic_line_fallback(
+    id: LangId,
+    ext: &str,
+    source: &[u8],
+    tree: tree_sitter::Tree,
+) -> tree_sitter::Tree {
+    if id != LangId::TypeScript || ext.eq_ignore_ascii_case("tsx") || !tree.root_node().has_error()
+    {
+        return tree;
+    }
+    let mut patched = source.to_vec();
+    let mut changed = false;
+    let mut line_start = 0;
+    for (i, &b) in source.iter().enumerate() {
+        match b {
+            b'\n' => line_start = i + 1,
+            b'<' if i > line_start
+                && source[line_start..i]
+                    .iter()
+                    .all(|c| matches!(c, b' ' | b'\t')) =>
+            {
+                patched[i - 1] = b';';
+                changed = true;
+            }
+            _ => {}
+        }
+    }
+    if !changed {
+        return tree;
+    }
+    let mut parser = tree_sitter::Parser::new();
+    if parser
+        .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
+        .is_err()
+    {
+        return tree;
+    }
+    match parser.parse(&patched, None) {
+        Some(t) if !t.root_node().has_error() => t,
+        _ => tree,
+    }
+}
+
+/// `class TINYXML2_LIB XMLNode : public Base {`: tree-sitter has no rule for an export macro
+/// between the keyword and the name (`Q_CORE_EXPORT`, `FOO_API`) and loses the whole class body.
+/// Blanking the macro keeps every byte offset, so facts still slice the original source.
+// shortcut: one ALL_CAPS macro without arguments; `class ALIGN(8) Foo {` still misparses.
+fn export_macro_fallback(id: LangId, source: &[u8], tree: tree_sitter::Tree) -> tree_sitter::Tree {
+    if !matches!(id, LangId::C | LangId::Cpp) || !tree.root_node().has_error() {
+        return tree;
+    }
+    let word = |i: usize| skip(source, i, |b| b.is_ascii_alphanumeric() || *b == b'_');
+    let space = |i: usize| skip(source, i, u8::is_ascii_whitespace);
+    let mut patched: Option<Vec<u8>> = None;
+    let mut i = 0;
+    while i < source.len() {
+        let end = word(i);
+        if end == i {
+            i += 1;
+            continue;
+        }
+        let (m0, m1) = (space(end), word(space(end)));
+        let (n0, n1) = (space(m1), word(space(m1)));
+        let next = source.get(space(n1)..).unwrap_or_default();
+        let is_macro = source.get(m0..m1).is_some_and(|m| {
+            m.first().is_some_and(u8::is_ascii_uppercase)
+                && m.iter()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+        });
+        if source
+            .get(i..end)
+            .is_some_and(|w| w == b"class" || w == b"struct")
+            && m0 > end
+            && n0 > m1
+            && n1 > n0
+            // `struct POINT pt{0, 0}` / `struct RECT r : rects`: an ALL_CAPS type, not a macro.
+            && source.get(n0).is_some_and(u8::is_ascii_uppercase)
+            && is_macro
+            && (next.starts_with(b"{") || (next.starts_with(b":") && !next.starts_with(b"::")))
+        {
+            let buf = patched.get_or_insert_with(|| source.to_vec());
+            if let Some(m) = buf.get_mut(m0..m1) {
+                m.fill(b' ');
+            }
+        }
+        i = end;
+    }
+    let Some(patched) = patched else {
+        return tree;
+    };
+    let mut parser = tree_sitter::Parser::new();
+    if parser.set_language(&tree.language()).is_err() {
+        return tree;
+    }
+    match parser.parse(patched, None) {
+        // Blanking a real ALL_CAPS type (`struct POINT Origin{0, 0};`) makes the parse worse.
+        Some(t) if error_count(&t) < error_count(&tree) => t,
+        _ => tree,
+    }
+}
+
+fn error_count(tree: &tree_sitter::Tree) -> usize {
+    let mut n = 0;
+    let mut c = tree.walk();
+    loop {
+        let node = c.node();
+        if node.is_error() || node.is_missing() {
+            n += 1;
+        }
+        // Skip subtrees without errors; only error branches need a visit.
+        if node.has_error() && c.goto_first_child() {
+            continue;
+        }
+        while !c.goto_next_sibling() {
+            if !c.goto_parent() {
+                return n;
+            }
+        }
+    }
+}
+
+fn skip(src: &[u8], mut i: usize, f: impl Fn(&u8) -> bool) -> usize {
+    while src.get(i).is_some_and(&f) {
+        i += 1;
+    }
+    i
 }
 
 /// `.h` parses as C++ first; a pure C header that uses C++ keywords as names
@@ -454,6 +588,8 @@ fn parse_one_reusing(
         }
         let tree = parser.parse(content.as_bytes(), None)?;
         let tree = c_header_fallback(id, ext, content.as_bytes(), tree);
+        let tree = ts_generic_line_fallback(id, ext, content.as_bytes(), tree);
+        let tree = export_macro_fallback(id, content.as_bytes(), tree);
         let mut facts = layer.extract(path, content.as_bytes(), &tree);
         facts
             .symbols
@@ -738,6 +874,35 @@ pub fn element_lambda_locals(
         .collect()
 }
 
+/// Bindings for the untyped `params` of `lambda`, argument `arg_index` of `receiver.method(...)`:
+/// typed lazily from the callee's declared callback (`cb: (s: Sink) => void`).
+pub fn callback_param_locals(
+    receiver: Option<&ReceiverExpr>,
+    method: &str,
+    arg_count: usize,
+    arg_index: usize,
+    lambda: Node<'_>,
+    params: &[String],
+) -> Vec<LocalBinding> {
+    params
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| !p.is_empty() && *p != "_")
+        .map(|(param_index, p)| LocalBinding {
+            name: p.clone(),
+            decl_byte: lambda.start_byte(),
+            scope_span: node_span(lambda),
+            source: TypeSource::CallbackParam {
+                receiver: receiver.cloned(),
+                method: method.to_string(),
+                arg_count,
+                arg_index,
+                param_index,
+            },
+        })
+        .collect()
+}
+
 pub fn unwrap_parens<'a>(mut node: Node<'a>) -> Node<'a> {
     while matches!(
         node.kind(),
@@ -772,7 +937,9 @@ pub fn find_enclosing_scope(node: Node<'_>) -> Span {
             | "method_definition"
             | "arrow_function"
             | "for_statement"
-            | "if_statement" => return node_span(p),
+            | "if_statement"
+            // C# top-level statements.
+            | "compilation_unit" => return node_span(p),
             _ => cur = p.parent(),
         }
     }

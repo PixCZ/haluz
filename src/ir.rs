@@ -224,6 +224,12 @@ pub fn normalize_type_name(raw: &str) -> String {
         if let Some(rest) = s.strip_prefix("[]") {
             s = rest;
         }
+        // Go `map[K]V` -> `V`. shortcut: keys with brackets (`map[[2]int]V`) are not handled.
+        if let Some(rest) = s.strip_prefix("map[")
+            && let Some(end) = rest.find(']')
+        {
+            s = &rest[end + 1..];
+        }
         // Strip lifetime `'a ` in `&'a Foo`
         if s.starts_with('\'')
             && let Some(idx) = s.find(char::is_whitespace)
@@ -318,6 +324,46 @@ pub fn split_top_level(s: &str, sep: char) -> Vec<&str> {
     }
     parts.push(&s[start..]);
     parts
+}
+
+/// Type of parameter `idx` of a TS function type: `(s: Storage, i: number) => void` -> `Storage`.
+/// shortcut: TS arrow types only; C# `Action<T>`/`Func<T, R>` and Rust `impl Fn(&T)` each need
+/// one branch here once their extractors emit `TypeSource::CallbackParam`.
+pub fn callback_param_type(raw: &str, idx: usize) -> Option<TypeRef> {
+    let s = raw.trim();
+    if !s.starts_with('(') {
+        return None;
+    }
+    let mut depth = 0i32;
+    let close = s.char_indices().find_map(|(i, c)| {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        None
+    })?;
+    if !s.get(close + 1..)?.trim_start().starts_with("=>") {
+        return None;
+    }
+    let (name, ty) = split_top_level(s.get(1..close)?, ',')
+        .into_iter()
+        .nth(idx)?
+        .split_once(':')?;
+    let tr = TypeRef::from_raw(ty);
+    // `{ a, b }: Opts` splits badly on `,`; any non-identifier result is dropped.
+    let ok = !name.contains(['{', '['])
+        && !tr.base.is_empty()
+        && tr
+            .base
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '$');
+    ok.then_some(tr)
 }
 
 fn split_top_level_pair(s: &str, sep: char) -> Option<(&str, &str)> {
@@ -424,6 +470,8 @@ pub enum ReceiverExpr {
     },
     /// `((Storage) o).save()`, `(o as Storage).Save()`: the cast's target type.
     Cast(String),
+    /// Swift `.basicAuth()`: an implicit member; its type comes from the call context.
+    Implicit,
 }
 
 #[derive(Debug, Clone)]
@@ -457,6 +505,15 @@ pub enum TypeSource {
     /// An element of a collection: a lambda parameter in `all.forEach(s -> ...)`, or the
     /// variable of `foreach (var s in all)` / `for (const s of all)`.
     ElementOf(ReceiverExpr),
+    /// An untyped parameter of a callback: `streamSSE(c, s => ...)` with the callee declaring
+    /// `cb: (s: SSEStreamingApi) => ...` (`arg_index` 1, `param_index` 0).
+    CallbackParam {
+        receiver: Option<ReceiverExpr>,
+        method: String,
+        arg_count: usize,
+        arg_index: usize,
+        param_index: usize,
+    },
 }
 
 #[derive(Debug, Clone)]

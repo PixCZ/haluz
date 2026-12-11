@@ -393,6 +393,78 @@ fn extract_call(
     });
 }
 
+/// `rgtest!(name, |dir: Dir, mut cmd: TestCommand| {..})`: typed closure params inside macro
+/// tokens become locals. Outside any function the macro gets a symbol named after its first
+/// identifier (the function such macros generate), so the params have a scope.
+fn macro_closure_params(
+    tt: Node<'_>,
+    toks: &[Node<'_>],
+    src: &[u8],
+    cur_sym: Option<usize>,
+    facts: &mut FileFacts,
+) -> Option<usize> {
+    let text = |i: usize| toks.get(i).map_or("", |n| node_text(*n, src));
+    // A closure's `|` starts an argument; a bitwise `a | b` (`bitflags!`) follows an operand.
+    let Some(open) = (0..toks.len()).find(|&i| {
+        text(i) == "|" && (i == 0 || matches!(text(i - 1), "," | "(" | "{" | "=" | "move"))
+    }) else {
+        return cur_sym;
+    };
+    let Some(close) = (open + 1..toks.len()).find(|&i| text(i) == "|") else {
+        return cur_sym;
+    };
+    let params: Vec<(String, TypeRef)> = (open + 1..close)
+        .filter(|&i| text(i) == ":" && toks.get(i - 1).is_some_and(|n| n.kind() == "identifier"))
+        .filter_map(|i| {
+            let ty = toks.get(i + 1).filter(|n| n.kind() == "identifier")?;
+            Some((
+                text(i - 1).to_string(),
+                TypeRef::from_raw(node_text(*ty, src)),
+            ))
+        })
+        .collect();
+    if params.is_empty() {
+        return cur_sym;
+    }
+    let sym_idx = match cur_sym {
+        Some(i) => i,
+        None => {
+            let Some(name) = toks.iter().find(|n| n.kind() == "identifier") else {
+                return cur_sym;
+            };
+            let inv = tt.parent().unwrap_or(tt);
+            let end = toks.get(close).map(|n| n.end_byte());
+            facts.symbols.push(SymbolDef {
+                name: node_text(*name, src).to_string(),
+                owner_type: None,
+                trait_name: None,
+                kind: if in_test_code(tt, src) {
+                    SymbolKind::Test
+                } else {
+                    SymbolKind::Function
+                },
+                params: Vec::new(),
+                return_type: None,
+                signature: compact_signature(src, inv, end),
+                span: node_span(tt),
+                locals: Vec::new(),
+            });
+            facts.symbols.len() - 1
+        }
+    };
+    let decl_byte = toks.get(open).map_or(tt.start_byte(), |n| n.start_byte());
+    let scope_span = node_span(tt);
+    for (name, tr) in params {
+        facts.symbols[sym_idx].locals.push(LocalBinding {
+            name,
+            decl_byte,
+            scope_span,
+            source: TypeSource::Explicit(tr),
+        });
+    }
+    Some(sym_idx)
+}
+
 fn extract_macro_calls(
     tt: Node<'_>,
     src: &[u8],
@@ -402,6 +474,7 @@ fn extract_macro_calls(
 ) {
     let mut cursor = tt.walk();
     let children: Vec<Node<'_>> = tt.children(&mut cursor).collect();
+    let cur_sym = macro_closure_params(tt, &children, src, cur_sym, facts);
 
     for (j, child) in children.iter().enumerate() {
         if child.kind() == "token_tree" {
@@ -615,9 +688,7 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
                     let type_name = func
                         .child_by_field_name("path")
                         .map(|p| normalize_type_name(node_text(p, src)));
-                    if matches!(method.as_str(), "new" | "default")
-                        && let Some(t) = type_name
-                    {
+                    if let Some(t) = ctor_type(func, src) {
                         return Some(TypeSource::Constructed(t));
                     }
                     Some(TypeSource::CallReturn {
@@ -724,12 +795,8 @@ fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
                         .child_by_field_name("path")
                         .and_then(|p| path_receiver(p, src))
                         .map(Box::new);
-                    if matches!(method.as_str(), "new" | "default")
-                        && let Some(p) = func.child_by_field_name("path")
-                    {
-                        return Some(ReceiverExpr::Constructed(normalize_type_name(node_text(
-                            p, src,
-                        ))));
+                    if let Some(t) = ctor_type(func, src) {
+                        return Some(ReceiverExpr::Constructed(t));
                     }
                     Some(ReceiverExpr::CallChain {
                         receiver: path,
@@ -804,12 +871,8 @@ fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
                             .child_by_field_name("name")
                             .map(|n| {
                                 let method = node_text(n, src).to_string();
-                                if matches!(method.as_str(), "new" | "default")
-                                    && let Some(p) = func.child_by_field_name("path")
-                                {
-                                    return ArgExpr::Constructed(normalize_type_name(node_text(
-                                        p, src,
-                                    )));
+                                if let Some(t) = ctor_type(func, src) {
+                                    return ArgExpr::Constructed(t);
                                 }
                                 ArgExpr::Call {
                                     receiver: func
@@ -839,11 +902,30 @@ fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
     out
 }
 
+/// `Foo::new()`, `Foo::default()`, and `Error::Io(e)` / `crate::Wrapper(x)`: an uppercase last
+/// segment is a tuple variant or struct constructor, so the value has the named type.
+fn ctor_type(func: Node<'_>, src: &[u8]) -> Option<String> {
+    let name = node_text(func.child_by_field_name("name")?, src);
+    let path = func
+        .child_by_field_name("path")
+        .map(|p| normalize_type_name(node_text(p, src)));
+    if matches!(name, "new" | "default") {
+        return path;
+    }
+    if !name.starts_with(|c: char| c.is_ascii_uppercase()) {
+        return None;
+    }
+    // `crate::Wrapper(x)`: a lowercase path is a module, so the name is the type.
+    let upper = |p: &String| p.starts_with(|c: char| c.is_ascii_uppercase());
+    Some(path.filter(upper).unwrap_or_else(|| name.to_string()))
+}
+
 fn unwrap_rust_wrappers(mut node: Node<'_>) -> Node<'_> {
     loop {
         node = unwrap_parens(node);
         match node.kind() {
-            "try_expression" | "await_expression" | "reference_expression" => {
+            // `v[i]` is `v`: collection types already resolve to their element.
+            "try_expression" | "await_expression" | "reference_expression" | "index_expression" => {
                 if let Some(inner) = node
                     .child_by_field_name("value")
                     .or_else(|| node.named_child(0))

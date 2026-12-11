@@ -329,9 +329,29 @@ type Other struct{}
 func (o *Other) Save(n int) {}
 func writeAtomic(n int)     {}
 
-type Service struct{ store *Storage }
+type Service struct {
+	store  *Storage
+	all    []*Storage
+	byName map[string]*Storage
+}
 
-func (svc *Service) Go() { svc.store.Save(4) }
+func (svc *Service) All() []*Storage { return svc.all }
+
+func (svc *Service) Go() {
+	svc.store.Save(4)
+	for _, e := range svc.all {
+		e.Save(10)
+	}
+	for _, e := range svc.All() {
+		e.Save(11)
+	}
+	for _, e := range svc.byName {
+		e.Save(12)
+	}
+	for _, o := range []*Other{} {
+		o.Save(13)
+	}
+}
 
 func run(s *Storage, o *Other) {
 	s.Save(1)
@@ -357,6 +377,10 @@ func run(s *Storage, o *Other) {
             Has("Storage.Save", "x.Save(3)", "exact: Storage"),
             Has("Storage.Save", "y.Save(8)", "exact: Storage"),
             Has("Storage.Save", "store.Save(4)", "exact: Storage"),
+            Has("Storage.Save", "e.Save(10)", "exact: Storage (element)"),
+            Has("Storage.Save", "e.Save(11)", "exact: Storage (element)"),
+            Has("Storage.Save", "e.Save(12)", "exact: Storage (element)"),
+            Not("Storage.Save", "o.Save(13)", ""),
             Not("Storage.Save", "o.Save(2)", ""),
             Has("NewStorage", "NewStorage(5)", "exact: direct"),
             Has("writeAtomic", "writeAtomic(6)", "exact: direct"),
@@ -985,6 +1009,469 @@ test "saves" {
 /// Go interface methods and package-qualified types, module constants in outlines, and
 /// queries by an import alias.
 const GAPS: &[Case] = &[
+    Case {
+        lang: "rust-unwrap-import",
+        files: &[
+            (
+                "src/low.rs",
+                "pub struct Sep;\nimpl Sep {\n    pub fn into_bytes(self, n: i32) -> Vec<u8> { Vec::new() }\n}\npub struct LowArgs {\n    pub sep: Sep,\n}\n",
+            ),
+            (
+                "src/parse.rs",
+                "use crate::low::LowArgs;\npub fn parse_low(n: i32) -> anyhow::Result<LowArgs> {\n    unimplemented!()\n}\n",
+            ),
+            (
+                "src/main.rs",
+                "mod low;\nmod parse;\nuse crate::parse::parse_low;\nfn main() {\n    let args = parse_low(1).unwrap();\n    args.sep.into_bytes(1);\n    let a2 = parse_low(2).expect(\"args\");\n    assert_eq!(a2.sep.into_bytes(2), Vec::new());\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("Sep.into_bytes", "args.sep.into_bytes(1)", "exact: Sep"),
+            Has("Sep.into_bytes", "a2.sep.into_bytes(2)", "exact: Sep"),
+        ],
+    },
+    Case {
+        lang: "rust-macro-ctor-index",
+        files: &[(
+            "src/lib.rs",
+            r#"pub struct TestCommand;
+impl TestCommand {
+    pub fn run(&mut self, n: i32) {}
+}
+pub struct Other;
+impl Other {
+    pub fn run(&mut self, n: i32) {}
+    pub fn with_depth(self, n: i32) -> Other { self }
+    pub fn unwrap_end(&self, n: i32) {}
+}
+pub enum Error {
+    Io(i32),
+}
+impl Error {
+    pub fn with_depth(self, n: i32) -> Error { self }
+}
+pub struct Message;
+impl Message {
+    pub fn unwrap_end(&self, n: i32) {}
+}
+fn decode() -> Vec<Message> { Vec::new() }
+rgtest!(single_file, |o: Other, mut cmd: TestCommand| {
+    cmd.run(1);
+    o.run(2);
+    assert_eq!(cmd.run(3), ());
+});
+pub fn go(e: i32, p: Other) {
+    Error::Io(e).with_depth(4);
+    let w = Error::Io(e);
+    w.with_depth(5);
+    p.with_depth(6);
+    let msgs = decode();
+    msgs[0].unwrap_end(7);
+    let m = &msgs[1];
+    m.unwrap_end(8);
+    p.unwrap_end(9);
+}
+"#,
+        )],
+        checks: &[
+            Has("TestCommand.run", "cmd.run(1)", "exact: TestCommand"),
+            Has("TestCommand.run", "cmd.run(3)", "exact: TestCommand"),
+            Not("TestCommand.run", "o.run(2)", ""),
+            Has("Error.with_depth", "with_depth(4)", "exact: Error"),
+            Has("Error.with_depth", "w.with_depth(5)", "exact: Error"),
+            Not("Error.with_depth", "p.with_depth(6)", ""),
+            Has(
+                "Message.unwrap_end",
+                "msgs[0].unwrap_end(7)",
+                "exact: Message",
+            ),
+            Has("Message.unwrap_end", "m.unwrap_end(8)", "exact: Message"),
+            Not("Message.unwrap_end", "p.unwrap_end(9)", ""),
+        ],
+    },
+    Case {
+        lang: "ts-callback-params",
+        files: &[(
+            "app.ts",
+            "export class Sink { write(n: number) {} }\nexport class Other { write(n: number) {} }\nexport const withSink = (n: number, cb: (s: Sink) => Promise<void>) => {};\nexport function withOther(cb: (o: Other, i: number) => void) {}\nexport class Box { each(cb: (s: Sink) => void) {} }\nfunction run(b: Box, u) {\n  withSink(0, async (s) => { s.write(1) });\n  withOther((o) => o.write(2));\n  b.each(s => s.write(3));\n  u.each((s) => s.write(4));\n}\n",
+        )],
+        checks: &[
+            Has("Sink.write", "s.write(1)", "callback of withSink()"),
+            Has("Sink.write", "s.write(3)", "callback of each()"),
+            Not("Sink.write", "o.write(2)", ""),
+            Has("Other.write", "o.write(2)", "exact"),
+            // `u` is unknown: its `each` callback is not typed from `Box.each` by name.
+            Not("Sink.write", "s.write(4)", ""),
+        ],
+    },
+    Case {
+        lang: "ruby-rack",
+        files: &[
+            (
+                "lib/rack.rb",
+                "module Rack\n  class MockRequest\n    def get(n)\n    end\n  end\n\n  class Response\n    attr_reader :headers\n\n    module Helpers\n      def set_cookie(n)\n      end\n\n      def location\n        get_header(6)\n      end\n    end\n\n    include Helpers\n\n    class Raw\n      include Helpers\n\n      def get_header(k)\n      end\n    end\n  end\n\n  class Request\n    class << self\n      attr_accessor :forwarded_priority\n    end\n\n    module Helpers\n      def forwarded_priority\n        Request.forwarded_priority\n      end\n\n      def body\n        get_header(7)\n      end\n    end\n\n    include Helpers\n  end\n\n  class Other\n    def get(n)\n    end\n  end\nend\n",
+            ),
+            (
+                "spec/rack_spec.rb",
+                "describe Rack::MockRequest do\n  it \"gets\" do\n    Rack::MockRequest.new(1).get(1)\n    req = Rack::MockRequest.new(2)\n    req.get(2)\n    Rack::Other.new.get(3)\n    res = Rack::Response.new\n    res.set_cookie(4)\n    res.headers[\"x\"]\n  end\nend\n\napp = lambda { |env|\n  response = Rack::Response.new\n  response.set_cookie(5)\n}\n",
+            ),
+        ],
+        checks: &[
+            Has(
+                "MockRequest.get",
+                "MockRequest.new(1).get(1)",
+                "exact: MockRequest",
+            ),
+            Has("MockRequest.get", "req.get(2)", "exact: MockRequest"),
+            Not("MockRequest.get", "get(3)", ""),
+            Has(
+                "Helpers.set_cookie",
+                "res.set_cookie(4)",
+                "hierarchy: Response",
+            ),
+            Has(
+                "Helpers.set_cookie",
+                "response.set_cookie(5)",
+                "hierarchy: Response",
+            ),
+            Def("Response.headers", "attr_reader :headers"),
+            Has("Response.headers", "res.headers", "exact: Response"),
+            // `Raw` includes the `Helpers` nested beside it, not `Request::Helpers`.
+            Has("Raw.get_header", "get_header(6)", "hierarchy: Helpers"),
+            Not("Raw.get_header", "get_header(7)", ""),
+            // An included module adds instance methods; `Request.x` is a class method.
+            Not(
+                "Helpers.forwarded_priority",
+                "Request.forwarded_priority",
+                "",
+            ),
+        ],
+    },
+    Case {
+        lang: "vb-extension",
+        files: &[(
+            "Ext.vb",
+            "Imports System.Runtime.CompilerServices\nPublic Class Crate\nEnd Class\nPublic Module CrateExt\n    <Extension()>\n    Public Function IsOpen(c As Crate) As Boolean\n        Return True\n    End Function\n    <Extension> Public Sub Seal(c As Crate)\n    End Sub\n    Sub Run()\n        Dim c = New Crate()\n        If c.IsOpen() Then c.Seal()\n    End Sub\nEnd Module\n",
+        )],
+        checks: &[
+            Has("CrateExt.IsOpen", "c.IsOpen()", "extension on Crate"),
+            Has("CrateExt.Seal", "c.Seal()", "extension on Crate"),
+        ],
+    },
+    Case {
+        lang: "csharp-extension",
+        files: &[(
+            "Registrar.cs",
+            r#"using System.Collections.Generic;
+public class Bag { public void Fill(int v) {} }
+public class Crate {}
+public class BigCrate : Crate {}
+public static class Registrar {
+    private static void Fill<T>(this IList<T> list, T value) {}
+    private static bool IsOpen(this Crate c) => true;
+    static void Run(BigCrate big, Bag bag) {
+        var items = new List<int>();
+        items.Fill(1);
+        bag.Fill(2);
+        var c = new Crate();
+        if (c.IsOpen()) {}
+        if (big.IsOpen()) {}
+        if (Find().IsOpen()) {}
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Registrar.Fill", "items.Fill(1)", "extension"),
+            // `Bag` is a repo type that is not an `IList`: its own `Fill`.
+            Not("Registrar.Fill", "bag.Fill(2)", ""),
+            Has(
+                "Registrar.IsOpen",
+                "c.IsOpen()",
+                "exact: extension on Crate",
+            ),
+            Has("Registrar.IsOpen", "big.IsOpen()", "probable"),
+            Has("Registrar.IsOpen", "Find().IsOpen()", "unresolved"),
+        ],
+    },
+    Case {
+        lang: "vb-interpolated-holes",
+        files: &[(
+            "Fmt.vb",
+            "Class Fmt\n    Private Function Quote(s As String) As String\n        Return s\n    End Function\n    Sub Go(o As String)\n        Dim a = \"@{ \" & $\"v {Quote(o & 1)} = x;\" & \" }\"\n        Dim b = $\"{Quote($\"in {Quote(o & 2)}\")}\"\n        Dim c = $\"{Quote(\"a}\"\"b\")} {Quote(o & 3)}\"\n        Dim d = $\"{Quote(\"it's\")}\" & Quote(o & 6)\n        Dim e = $\"{{Quote(o & 4)}}\" & \"{Quote(o & 5)}\"\n    End Sub\nEnd Class\n",
+        )],
+        checks: &[
+            Has("Fmt.Quote", "Quote(o & 1)", "exact"),
+            Has("Fmt.Quote", "Quote(o & 2)", "exact"),
+            Has("Fmt.Quote", "Quote(o & 3)", "exact"),
+            Has("Fmt.Quote", "Quote(o & 6)", "exact"),
+            Not("Fmt.Quote", "Quote(o & 4)", ""),
+        ],
+    },
+    Case {
+        lang: "review-followups",
+        files: &[
+            (
+                "Fmt.swift",
+                r#"enum Encoding {
+    static func json() -> Encoding { .init() }
+}
+enum Format {
+    static func json() -> Format { .init() }
+}
+func send(_ f: Format) {}
+func go() {
+    send(.json())
+}
+"#,
+            ),
+            (
+                "pool.pas",
+                "unit Pool;\ninterface\ntype\n  TPool = class\n  public\n    function Pop: Integer;\n  end;\n  TStack = class(TObjectQueue)\n  end;\nimplementation\nfunction TPool.Pop: Integer;\nbegin\nend;\nprocedure Run(s: TStack);\nvar\n  n: Integer;\nbegin\n  n := s.Pop;\nend;\nend.\n",
+            ),
+        ],
+        checks: &[
+            // Two types define a static `json`: `.json()` is not attributed to either.
+            Not("Encoding.json", "send(.json())", ""),
+            // `s` is a repo class without `Pop`: its inherited RTL `Pop` is not `TPool.Pop`.
+            Not("Pop", "n := s.Pop;", ""),
+        ],
+    },
+    Case {
+        lang: "pascal-parenless",
+        files: &[(
+            "app.pas",
+            "unit App;\ninterface\ntype\n  TPool = class\n  public\n    function Pop: Integer;\n    function Size: Integer;\n    class procedure Shutdown;\n  end;\n  TOther = class\n  public\n    FSize: Integer;\n    property Size: Integer read FSize;\n  end;\nimplementation\nfunction TPool.Pop: Integer;\nbegin\n  Result := Size;\nend;\nfunction TPool.Size: Integer;\nbegin\nend;\nclass procedure TPool.Shutdown;\nbegin\nend;\nprocedure Run(p: TPool; o: TOther; q: TQueue);\nvar\n  n: Integer;\nbegin\n  n := p.Pop;\n  n := q.Pop;\n  n := o.Size;\n  p.Shutdown;\nend;\ninitialization\nfinalization\n  TPool.Shutdown;\nend.\n",
+        )],
+        checks: &[
+            Has("Shutdown", "TPool.Shutdown;", ""),
+            Has("TPool.Shutdown", "p.Shutdown;", "exact: TPool"),
+            Has("TPool.Pop", "p.Pop;", "method ref: TPool"),
+            Has("Pop", "q.Pop;", "unresolved"),
+            Not("TPool.Pop", "q.Pop;", ""),
+            Has("Size", "Result := Size;", "method ref: TPool"),
+            Not("Size", "o.Size;", ""),
+        ],
+    },
+    Case {
+        lang: "pascal-parenless-free",
+        files: &[(
+            "app.pas",
+            "unit App;\ninterface\ntype\n  TPool = class\n  public\n    function Pop: Integer;\n  end;\nimplementation\nfunction Helper: Integer;\nbegin\nend;\nfunction TPool.Pop: Integer;\nbegin\n  Result := Helper;\n  WriteLn(Helper);\nend;\nend.\n",
+        )],
+        checks: &[
+            // A free routine read without `()` inside a method is still its call.
+            Has("Helper", "Result := Helper;", "unresolved"),
+            Has("Helper", "WriteLn(Helper);", "unresolved"),
+        ],
+    },
+    Case {
+        lang: "suffix-query-retry",
+        files: &[(
+            "src/lib.rs",
+            "pub fn helper() {}\npub fn run() {\n    helper();\n}\n",
+        )],
+        checks: &[
+            // `helper!` / `helper?` are not Rust names: the query falls back to `helper`.
+            Def("helper!", "pub fn helper()"),
+            Def("helper?", "pub fn helper()"),
+        ],
+    },
+    Case {
+        lang: "ts-type-literal-and-generic-lines",
+        files: &[(
+            "app.ts",
+            r#"interface Router {
+  <P extends string>(path: P): void
+  <P extends string>(path: P, n: number): void
+}
+type Store<T> = {
+  getStore(n: number): T | undefined
+  run<R>(store: T, callback: () => R): R
+}
+export abstract class FetchLike {
+  abstract waitUntil(n: number): void
+}
+function go(s: Store<number>, f: FetchLike): void {
+  s.getStore(21);
+  f.waitUntil(22);
+}
+"#,
+        )],
+        checks: &[
+            Def("Store.getStore", "[Store] `getStore("),
+            Def("Store.run", "[Store]"),
+            Def("FetchLike.waitUntil", "[FetchLike] `abstract waitUntil("),
+            Has("Store.getStore", "s.getStore(21)", "exact: Store"),
+            Has("FetchLike.waitUntil", "f.waitUntil(22)", "exact: FetchLike"),
+        ],
+    },
+    Case {
+        lang: "swift-implicit-member",
+        files: &[(
+            "App.swift",
+            r#"struct Endpoint {
+    static func basicAuth() -> Endpoint { Endpoint() }
+}
+class Other {
+    func go() {}
+}
+class Session {
+    func request(_ e: Endpoint) {}
+}
+func run(s: Session) {
+    s.request(.basicAuth())
+}
+"#,
+        )],
+        checks: &[
+            Has("basicAuth", ".basicAuth()", "unresolved"),
+            Has(
+                "Endpoint.basicAuth",
+                ".basicAuth()",
+                "probable: implicit member",
+            ),
+            Not("Other.basicAuth", ".basicAuth()", ""),
+        ],
+    },
+    Case {
+        lang: "dart-type-args",
+        files: &[(
+            "app.dart",
+            r#"class Storage {
+  T read<T>() => throw 0;
+}
+T lookup<T>() => throw 0;
+class Box<T> {
+  Box(T v);
+}
+void run(Storage s) {
+  lookup<int>();
+  s.read<Storage>();
+  var b = Box<int>(1);
+}
+"#,
+        )],
+        checks: &[
+            Has("lookup", "lookup<int>()", "exact: direct"),
+            Has("Storage.read", "s.read<Storage>()", "exact: Storage"),
+            Has("Box", "Box<int>(1)", "exact: new"),
+        ],
+    },
+    Case {
+        lang: "java-annotation",
+        files: &[(
+            "SerializedName.java",
+            r#"public @interface SerializedName {
+    String value();
+    String[] alternate() default {};
+}
+class User {
+    @SerializedName(value = "n", alternate = {"x"})
+    String name;
+    String[] names(SerializedName a) { return a.alternate(); }
+}
+"#,
+        )],
+        checks: &[
+            Def("SerializedName", "type SerializedName"),
+            Def("SerializedName.alternate", "alternate() default"),
+            Has(
+                "SerializedName.alternate",
+                "a.alternate()",
+                "exact: SerializedName",
+            ),
+        ],
+    },
+    Case {
+        lang: "cpp-export-macro",
+        files: &[
+            (
+                "node.h",
+                r#"#define XML_LIB
+class XML_LIB Node {
+ public:
+  Node* FirstChild() const { return first_; }
+ private:
+  Node* first_;
+};
+class XML_LIB Element : public Node {
+ public:
+  int IntValue() const {
+    return 0;
+  }
+  void Walk();
+};
+"#,
+            ),
+            (
+                "node.cpp",
+                r#"#include "node.h"
+void Element::Walk() {
+  if ( FirstChild() ) {}
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Def("Element.IntValue", "IntValue"),
+            Def("Node.FirstChild", "FirstChild"),
+            Has("Node.FirstChild", "if ( FirstChild() )", "Element"),
+        ],
+    },
+    Case {
+        lang: "elixir-gaps",
+        files: &[(
+            "g.ex",
+            r#"defmodule Guards do
+  defguard is_pos(x) when is_integer(x) and x > 0
+  defmacro wrap(x), do: x
+
+  def escape(data) when is_binary(data) do
+    data
+  end
+
+  def escape(data) when is_pos(data), do: data
+
+  def token do
+    1
+  end
+
+  defp valid?(a), do: a
+
+  def run(d) do
+    escape(d)
+    valid?(16)
+    Guards.valid?(17)
+  end
+end
+"#,
+        )],
+        checks: &[
+            Def("escape", "escape"),
+            Not("escape", "def escape(data)", ""),
+            Def("token", "token"),
+            Def("wrap", "wrap"),
+            Def("is_pos", "is_pos"),
+            Has("is_pos", "when is_pos(data)", "exact: direct"),
+            Def("valid?", "valid?"),
+            Has("valid?", "valid?(16)", "exact: direct"),
+            Has("Guards.valid?", "Guards.valid?(17)", "exact: Guards"),
+        ],
+    },
+    Case {
+        lang: "lua-assigned-fns",
+        files: &[(
+            "m.lua",
+            "local M = {}\n\nlocal dirname = function(p)\nend\n\nM.pop = function(self)\n  dirname(1)\nend\n\nfunction M.new()\n  local cb = function() dirname(2) end\nend\n\nreturn M\n",
+        )],
+        checks: &[
+            Def("dirname", "local dirname = function(p)"),
+            Def("M.pop", "M.pop = function(self)"),
+            Has("dirname", "dirname(1)", "in `M.pop`"),
+            Has("dirname", "dirname(2)", "in `M.new`"),
+        ],
+    },
     Case {
         lang: "java-gaps",
         files: &[(
@@ -1791,6 +2278,127 @@ func run(r *Router, h *handlers.Handler, v Viewer) {
             Def("x.c", "int counter = 0"),
             Def("c.php", "const MAX = 3"),
             Def("g.kt", "const val LIMIT"),
+        ],
+    },
+    // Modern .NET: extension methods called from files that never name their static class,
+    // and top-level statements (`Program.cs`, with a UTF-8 BOM) whose locals need a scope.
+    Case {
+        lang: "csharp-modern",
+        files: &[
+            (
+                "Extensions.cs",
+                r#"public static class Extensions
+{
+    public static Svc MapDefaults(this Svc svc) => svc;
+}
+"#,
+            ),
+            ("Svc.cs", "public class Svc { public void Run() {} }\n"),
+            // Other languages never call a C# extension method.
+            (
+                "app.js",
+                "import { Extensions } from \"./ext\";\nfunction f(x) {\n  x.MapDefaults();\n}\n",
+            ),
+            (
+                "Program.cs",
+                "\u{feff}var svc = new Svc();\nsvc.MapDefaults();\nsvc.Run();\napp.MapGet(\"/\", (Svc s) => s.Run());\n",
+            ),
+        ],
+        checks: &[
+            Has(
+                "Extensions.MapDefaults",
+                "svc.MapDefaults()",
+                "extension on Svc",
+            ),
+            Not("Extensions.MapDefaults", "x.MapDefaults()", ""),
+            Has("Svc.Run", "svc.Run()", "exact: Svc"),
+            Has("Svc.Run", "s.Run()", "exact: Svc"),
+        ],
+    },
+    // Angular inline `template:`/`styles:`, selector and pipe names, plain member reads, class
+    // toggles, and SCSS `:nth-child(n + 3)` that used to swallow the rest of the file.
+    Case {
+        lang: "angular-inline-template",
+        files: &[
+            (
+                "src/app/list.component.ts",
+                r#"import { Component, Input } from '@angular/core';
+@Component({
+  selector: 'app-list',
+  template: `
+    @for (item of items; track item.id) {
+      <li [class.active]="item.id === picked" (click)="pick(item)">{{ item.name | shout }}</li>
+    }
+    @if (showAll) { <b>all</b> }
+  `,
+  styles: `
+    .active { color: red; }
+  `,
+})
+export class ListComponent {
+  @Input() items: any[] = [];
+  item: any = null;
+  picked = 0;
+  showAll = false;
+  pick(item: any) { this.picked = item.id; }
+}
+"#,
+            ),
+            (
+                "src/app/shout.pipe.ts",
+                "import { Pipe } from '@angular/core';\n@Pipe({ name: 'shout' })\nexport class ShoutPipe {\n  transform(v: string) { return v; }\n}\n",
+            ),
+            (
+                "src/app/page.component.html",
+                "<app-list [items]=\"rows\" [ngClass]=\"{ wide: showAll }\"></app-list>\n",
+            ),
+            (
+                "src/app/page.scss",
+                ".grid {\n  > .cell:nth-child(n + 2),\n  > .cell:nth-child(n + 3) { color: red; }\n}\n.after { color: blue; }\n",
+            ),
+        ],
+        checks: &[
+            Has("ListComponent.pick", "pick(item)", "exact: ListComponent"),
+            Has(
+                "ListComponent.showAll",
+                "@if (showAll)",
+                "exact: ListComponent",
+            ),
+            Has(
+                "ListComponent.items",
+                "item of items",
+                "exact: ListComponent",
+            ),
+            // The `@for` loop variable is a template local, not the `item` field.
+            Not("ListComponent.item", "item.name", ""),
+            Def("app-list", "ListComponent"),
+            Has("app-list", "<app-list", "direct call"),
+            Def("shout", "ShoutPipe"),
+            Has("shout", "item.name | shout", "direct call"),
+            Def(".active", "list.component.ts"),
+            Has(".active", "[class.active]", "direct call"),
+            Has(".wide", "wide: showAll", "direct call"),
+            Def(".after", "page.scss"),
+        ],
+    },
+    // Vue `<script setup>` consts read in the template; Svelte text blocks and 5.x handlers.
+    Case {
+        lang: "vue-svelte-template",
+        files: &[
+            (
+                "src/Total.vue",
+                "<template>\n  <p v-if=\"total\">{{ total }}</p>\n</template>\n<script setup lang=\"ts\">\nimport { computed } from 'vue'\nconst total = computed(() => 1)\n</script>\n",
+            ),
+            (
+                "src/Counter.svelte",
+                "<script>\n  let items = [];\n  function inc() {}\n</script>\n<button onclick={inc}>+</button>\n{#each items as item}<i>{item}</i>{/each}\n",
+            ),
+        ],
+        checks: &[
+            Def("total", "computed"),
+            Has("total", "v-if=\"total\"", "direct call"),
+            Has("inc", "onclick={inc}", "direct call"),
+            Has("items", "#each items as item", "direct call"),
         ],
     },
 ];

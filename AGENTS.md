@@ -67,6 +67,16 @@ Follow Ponytail minimalism:
   check as passing.
 - `unsafe` belongs strictly in OS sandbox FFI boundaries (`src/sandbox.rs`), and every `unsafe`
   block must carry an accurate `// SAFETY:` comment.
+- Navigate this repo with haluz itself before grep/sed/Read: `mcp__haluz__code_explore`, or
+  `target/release/haluz -q 'Type.method' --path . --no-source` (also in subagent briefs). It is
+  the cheapest lookup and dogfoods the tool.
+- Mechanical multi-site edits (add an argument to every caller, rename, swap a pattern): use
+  ast-grep, `sg run -l rust -p 'f($$$A)' -r 'f($$$A, None)'` (preview the diff, then `-U`), not
+  sed or pasted patches. Logic changes stay with normal edits; macro bodies are token trees and
+  do not match structurally.
+- Parse fallbacks: when a grammar misparses valid code, reparse a byte-for-byte patched copy
+  (same length, so spans still slice the original) and keep it only if it is no worse; see
+  `ts_generic_line_fallback`, `export_macro_fallback`, `c_header_fallback` in `src/lang/mod.rs`.
 
 ## Dev Loop & Checks
 
@@ -79,6 +89,12 @@ Follow Ponytail minimalism:
 - Never touch real user configs (`~/.claude.json`, `~/.codex`, etc.) in tests; use isolated temp
   directories.
 - Markdown tables: pad cells with spaces so columns align in plain text.
+- Extractor/resolver fixes: add a `Case` to `GAPS` in `tests/matrix.rs` (`Def`/`Has`/`Not`
+  checks on query output) and confirm it fails without the fix.
+- Quality measurement (optional, local, not committed): a SCIP-index and text-oracle harness
+  scores defs and call recall/precision per language on pinned public repos; scripts and the
+  devlog live in `.claude/local/` (git-excluded), clones and indexes in `.claude/tmp/scip-eval/`.
+  Treat indexer artifacts (macro-expanded refs, dynamic dispatch, generic calls) as noise, not bugs.
 
 ## Release & Distribution
 

@@ -204,6 +204,25 @@ fn walk(
                 extract_var_decl(node, src, cur_recv_var, sym_idx, facts);
             }
         }
+        // `for _, v := range xs`: `v` is an element of `xs` (the value for maps).
+        "range_clause" => {
+            if let (Some(sym_idx), Some(left), Some(right), Some(stmt)) = (
+                cur_sym,
+                node.child_by_field_name("left"),
+                node.child_by_field_name("right"),
+                node.parent(),
+            ) && let Some(value) = left.named_child(1).filter(|v| v.kind() == "identifier")
+                && node_text(value, src) != "_"
+                && let Some(recv) = parse_receiver(right, src, cur_recv_var)
+            {
+                facts.symbols[sym_idx].locals.push(LocalBinding {
+                    name: node_text(value, src).to_string(),
+                    decl_byte: node.start_byte(),
+                    scope_span: node_span(stmt),
+                    source: TypeSource::ElementOf(recv),
+                });
+            }
+        }
         "call_expression" => {
             extract_call(node, src, cur_type, cur_recv_var, cur_sym, facts);
             // Method values as callbacks: `r.Get(path, h.List)`, `http.HandleFunc(p, handle)`.

@@ -156,7 +156,12 @@ fn walk_ruby(
             }
             facts.types.push(TypeDef {
                 name: tname.clone(),
-                kind: TypeKind::Class,
+                // A module is a mixin: its methods reach includers' instances, never the class.
+                kind: if node.kind() == "module" {
+                    TypeKind::Trait
+                } else {
+                    TypeKind::Class
+                },
                 supertypes,
                 fields: Vec::new(),
                 span: node_span(node),
@@ -251,10 +256,11 @@ fn walk_ruby(
                 let line = m.start_position().row + 1;
                 facts.calls.push(CallSite {
                     callee_name: node_text(m, src).to_string(),
-                    receiver: node
-                        .child_by_field_name("receiver")
-                        .and_then(|r| ruby_recv(r, src))
-                        .or_else(|| cur_type.map(|_| ReceiverExpr::This)),
+                    // An unrecognised receiver (`list[0].save`) stays unknown instead of `self`.
+                    receiver: match node.child_by_field_name("receiver") {
+                        Some(r) => ruby_recv(r, src),
+                        None => cur_type.map(|_| ReceiverExpr::This),
+                    },
                     args: node
                         .child_by_field_name("arguments")
                         .map(|a| ident_args(a, src))
@@ -264,6 +270,90 @@ fn walk_ruby(
                     line,
                     byte_offset: node.start_byte(),
                 });
+                let name = node_text(m, src);
+                let bare = node.child_by_field_name("receiver").is_none();
+                // Spec blocks (`it "x" do`) and top-level lambdas become a test scope so their
+                // locals (`req = Rack::MockRequest.new(app)`) resolve, as TS does for `describe`.
+                if cur_sym.is_none()
+                    && bare
+                    && let Some(block) = node.child_by_field_name("block")
+                    && (matches!(
+                        name,
+                        "describe"
+                            | "context"
+                            | "it"
+                            | "specify"
+                            | "before"
+                            | "after"
+                            | "let"
+                            | "subject"
+                    ) || (cur_type.is_none() && matches!(name, "lambda" | "proc")))
+                {
+                    let idx = facts.symbols.len();
+                    let title = node
+                        .child_by_field_name("arguments")
+                        .and_then(|a| a.named_child(0))
+                        .filter(|t| t.kind() == "string")
+                        .map(|t| node_text(t, src).trim_matches(['\'', '"']).to_string())
+                        .filter(|t| !t.is_empty());
+                    facts.symbols.push(SymbolDef {
+                        name: title.unwrap_or_else(|| name.to_string()),
+                        owner_type: None,
+                        trait_name: None,
+                        kind: SymbolKind::Test,
+                        params: Vec::new(),
+                        return_type: None,
+                        signature: compact_signature(src, node, Some(block.start_byte())),
+                        span: node_span(node),
+                        locals: Vec::new(),
+                    });
+                    let mut c = node.walk();
+                    for child in node.named_children(&mut c) {
+                        walk_ruby(child, src, cur_type, Some(idx), facts);
+                    }
+                    return;
+                }
+                if cur_sym.is_none()
+                    && bare
+                    && let Some(owner) = cur_type
+                    && let Some(args) = node.child_by_field_name("arguments")
+                {
+                    // `include Helpers`: a mixin's methods are the class's own, as a supertype's.
+                    if matches!(name, "include" | "prepend" | "extend")
+                        && let Some(td) = facts.types.iter_mut().rev().find(|t| t.name == owner)
+                    {
+                        let mut c = args.walk();
+                        for a in args.named_children(&mut c) {
+                            let s = normalize_type_name(node_text(a, src));
+                            if matches!(a.kind(), "constant" | "scope_resolution")
+                                && !td.supertypes.contains(&s)
+                            {
+                                td.supertypes.push(s);
+                            }
+                        }
+                    }
+                    // `attr_reader :headers`: each name is a method of the class (`res.headers`).
+                    // The writer half keeps the plain name: `res.status = 1` calls `status`.
+                    if matches!(name, "attr_reader" | "attr_accessor" | "attr_writer") {
+                        let mut c = args.walk();
+                        for a in args
+                            .named_children(&mut c)
+                            .filter(|a| a.kind() == "simple_symbol")
+                        {
+                            facts.symbols.push(SymbolDef {
+                                name: node_text(a, src).trim_start_matches(':').to_string(),
+                                owner_type: Some(owner.to_string()),
+                                trait_name: None,
+                                kind: SymbolKind::Method,
+                                params: Vec::new(),
+                                return_type: None,
+                                signature: compact_signature(src, node, None),
+                                span: node_span(node),
+                                locals: Vec::new(),
+                            });
+                        }
+                    }
+                }
             }
         }
         _ => {}
@@ -282,6 +372,24 @@ fn ruby_recv(n: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
             "this".to_string(),
             node_text(n, src).to_string(),
         ])),
+        // `Rack::Utils.escape`: the constant's own name, as `normalize_type_name` keeps it.
+        "scope_resolution" => n
+            .child_by_field_name("name")
+            .map(|c| ReceiverExpr::Ident(node_text(c, src).to_string())),
+        "call" => {
+            let recv = n.child_by_field_name("receiver");
+            match n.child_by_field_name("method").map(|m| node_text(m, src)) {
+                // `Rack::MockRequest.new(app).get("/")`
+                Some("new") => recv
+                    .filter(|r| matches!(r.kind(), "constant" | "scope_resolution"))
+                    .map(|r| ReceiverExpr::Constructed(normalize_type_name(node_text(r, src)))),
+                // `self.class.helper`: kept on the enclosing class.
+                Some("class") if recv.is_some_and(|r| r.kind() == "self") => {
+                    Some(ReceiverExpr::This)
+                }
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -445,6 +553,15 @@ fn walk_swift(
                 // Inside a type a bare `save()` is an implicit `self.save()`.
                 let mut call = plain_call(target, src, cur_type, cur_sym, node);
                 call.receiver = cur_type.map(|_| ReceiverExpr::This);
+                facts.calls.push(call);
+            } else if let Some(target) = node.named_child(0)
+                && target.kind() == "prefix_expression"
+                && target.child_by_field_name("operation").map(|o| o.kind()) == Some(".")
+                && let Some(name) = target.child_by_field_name("target")
+                && name.kind() == "simple_identifier"
+            {
+                let mut call = plain_call(name, src, cur_type, cur_sym, node);
+                call.receiver = Some(ReceiverExpr::Implicit);
                 facts.calls.push(call);
             }
         }
@@ -659,8 +776,7 @@ fn walk_dart(
             }
         }
         "call_expression" => {
-            if let Some(func) = node.child_by_field_name("function") {
-                let func = unwrap_parens(func);
+            if let Some(func) = dart_callee(node) {
                 if func.kind() == "member_expression"
                     && let Some(prop) = func.child_by_field_name("property")
                 {
@@ -699,7 +815,7 @@ fn walk_dart(
 fn dart_infer(val: Node<'_>, src: &[u8]) -> Option<TypeSource> {
     // `Storage.create(5)`: the return type of a call on a receiver.
     if val.kind() == "call_expression"
-        && let Some(f) = val.child_by_field_name("function")
+        && let Some(f) = dart_callee(val)
         && f.kind() == "member_expression"
         && let (Some(obj), Some(prop)) = (
             f.child_by_field_name("object"),
@@ -713,7 +829,7 @@ fn dart_infer(val: Node<'_>, src: &[u8]) -> Option<TypeSource> {
         });
     }
     if val.kind() == "call_expression"
-        && let Some(f) = val.child_by_field_name("function")
+        && let Some(f) = dart_callee(val)
         && f.kind() == "identifier"
     {
         let name = node_text(f, src);
@@ -729,6 +845,15 @@ fn dart_infer(val: Node<'_>, src: &[u8]) -> Option<TypeSource> {
     None
 }
 
+/// Callee of a call, past `(f)` and explicit type arguments (`f<T>()`, `o.read<T>()`).
+fn dart_callee(call: Node<'_>) -> Option<Node<'_>> {
+    let f = unwrap_parens(call.child_by_field_name("function")?);
+    if f.kind() == "instantiation_expression" {
+        return f.child_by_field_name("function").map(unwrap_parens);
+    }
+    Some(f)
+}
+
 // --- Lua ---
 
 fn walk_lua(
@@ -739,8 +864,12 @@ fn walk_lua(
     facts: &mut FileFacts,
 ) {
     match node.kind() {
-        "function_declaration" => {
-            if let Some(n) = node.child_by_field_name("name") {
+        "function_declaration" | "assignment_statement" => {
+            // Assigned functions are defs only at module level: inside a body, `self.cb = function`
+            // and `local cb = function` are closures whose calls belong to the enclosing function.
+            if let Some((n, fn_node, stmt)) = lua_fn_def(node)
+                .filter(|_| node.kind() == "function_declaration" || cur_sym.is_none())
+            {
                 let (owner, name) = match n.kind() {
                     "method_index_expression" => (
                         n.child_by_field_name("table")
@@ -766,10 +895,10 @@ fn walk_lua(
                         kind: TypeKind::Class,
                         supertypes: Vec::new(),
                         fields: Vec::new(),
-                        span: node_span(node),
+                        span: node_span(stmt),
                     });
                 }
-                let body = node.child_by_field_name("body");
+                let body = fn_node.child_by_field_name("body");
                 let sym_idx = facts.symbols.len();
                 let owner_clone = owner.clone();
                 facts.symbols.push(SymbolDef {
@@ -783,8 +912,8 @@ fn walk_lua(
                     },
                     params: Vec::new(),
                     return_type: None,
-                    signature: compact_signature(src, node, body.map(|b| b.start_byte())),
-                    span: node_span(node),
+                    signature: compact_signature(src, stmt, body.map(|b| b.start_byte())),
+                    span: node_span(stmt),
                     locals: Vec::new(),
                 });
                 if let Some(b) = body {
@@ -792,9 +921,8 @@ fn walk_lua(
                 }
                 return;
             }
-        }
-        "assignment_statement" => {
             if let Some(sym_idx) = cur_sym
+                && node.kind() == "assignment_statement"
                 && let (Some(vl), Some(el)) = (node.named_child(0), node.named_child(1))
                 && let (Some(var), Some(val)) = (vl.named_child(0), el.named_child(0))
                 && var.kind() == "identifier"
@@ -865,6 +993,24 @@ fn walk_lua(
     }
 }
 
+/// Name, function and statement nodes of `function M.f()`, `local f = function()` or
+/// `M.f = function()`.
+fn lua_fn_def(node: Node<'_>) -> Option<(Node<'_>, Node<'_>, Node<'_>)> {
+    if node.kind() == "function_declaration" {
+        return node.child_by_field_name("name").map(|n| (n, node, node));
+    }
+    let var = node.named_child(0)?.named_child(0)?;
+    let val = node.named_child(1)?.named_child(0)?;
+    // Include `local` so the signature reads like `local function f`.
+    let stmt = node
+        .parent()
+        .filter(|p| p.kind() == "variable_declaration")
+        .unwrap_or(node);
+    (matches!(var.kind(), "identifier" | "dot_index_expression")
+        && val.kind() == "function_definition")
+        .then_some((var, val, stmt))
+}
+
 // --- Elixir ---
 
 fn walk_elixir(
@@ -906,9 +1052,28 @@ fn walk_elixir(
                     }
                     return;
                 }
-                if (kw == "def" || kw == "defp")
-                    && let Some(head) = args.and_then(|a| a.named_child(0))
-                    && let Some(fn_name_node) = head.child_by_field_name("target")
+                // `def f(x) when guard`: the head is the left side of the `when` operator.
+                let (head, guard) = match args.and_then(|a| a.named_child(0)) {
+                    Some(h)
+                        if h.kind() == "binary_operator"
+                            && h.child_by_field_name("operator")
+                                .is_some_and(|o| node_text(o, src) == "when") =>
+                    {
+                        (
+                            h.child_by_field_name("left"),
+                            h.child_by_field_name("right"),
+                        )
+                    }
+                    h => (h, None),
+                };
+                if matches!(
+                    kw,
+                    "def" | "defp" | "defmacro" | "defmacrop" | "defguard" | "defguardp"
+                ) && let Some(head) = head
+                    // `def f do`: a zero-arity head is a bare identifier.
+                    && let Some(fn_name_node) = head
+                        .child_by_field_name("target")
+                        .or_else(|| (head.kind() == "identifier").then_some(head))
                 {
                     let sym_idx = facts.symbols.len();
                     facts.symbols.push(SymbolDef {
@@ -922,6 +1087,9 @@ fn walk_elixir(
                         span: node_span(node),
                         locals: Vec::new(),
                     });
+                    if let Some(g) = guard {
+                        walk_elixir(g, src, cur_type, Some(sym_idx), facts);
+                    }
                     if let Some(b) = do_block {
                         walk_elixir(b, src, cur_type, Some(sym_idx), facts);
                     } else if let Some(a) = args {

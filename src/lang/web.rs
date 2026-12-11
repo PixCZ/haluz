@@ -1,11 +1,11 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use tree_sitter::{Language, Node, Parser, Tree};
+use tree_sitter::{Language, Node, Parser, Range, Tree};
 
 use crate::ir::{CallSite, FileFacts, LangId, ReceiverExpr, Span, SymbolDef, SymbolKind};
 use crate::lang::ts_js::TypeScriptLayer;
-use crate::lang::{LanguageLayer, compact_signature, node_span, node_text};
+use crate::lang::{LanguageLayer, compact_signature, node_span, node_text, top_level_vars};
 
 pub struct HtmlLayer;
 pub struct CssLayer;
@@ -26,18 +26,144 @@ impl LanguageLayer for HtmlLayer {
     fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
         let mut facts = FileFacts::empty(path, LangId::Html);
         let companion = derive_angular_component_type(path);
-        let mut ts_parser = Parser::new();
-        let ts_lang: Language = tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into();
-        let has_ts = ts_parser.set_language(&ts_lang).is_ok();
-        let mut ctx = HtmlCtx {
+        walk_template(
             path,
-            src: source,
-            companion: companion.as_deref(),
-            ts_parser: if has_ts { Some(&mut ts_parser) } else { None },
-        };
-        walk_html(tree.root_node(), &mut ctx, &mut facts);
+            source,
+            tree.root_node(),
+            companion.as_deref(),
+            &mut facts,
+        );
         facts
     }
+}
+
+fn walk_template(
+    path: &Path,
+    src: &[u8],
+    root: Node<'_>,
+    companion: Option<&str>,
+    facts: &mut FileFacts,
+) {
+    let mut ts_parser = Parser::new();
+    let ts_lang: Language = tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into();
+    let has_ts = ts_parser.set_language(&ts_lang).is_ok();
+    let mut ctx = HtmlCtx {
+        path,
+        src,
+        companion,
+        ts_parser: if has_ts { Some(&mut ts_parser) } else { None },
+        locals: HashSet::new(),
+    };
+    walk_html(root, &mut ctx, facts);
+}
+
+/// Angular `@Component({ selector, template, styles })`, `@Directive({ selector })` and
+/// `@Pipe({ name })` in a `.ts` file: the inline template and styles are indexed like a companion
+/// `.html`/`.css` file (spans stay absolute via included ranges), and the selector or pipe name
+/// becomes a def pointing at the class, so `app-article-list` / `markdown` find their class.
+pub fn extract_angular_decorator(deco: Node<'_>, src: &[u8], class: &str, facts: &mut FileFacts) {
+    let Some(call) = deco
+        .named_child(0)
+        .filter(|c| c.kind() == "call_expression")
+    else {
+        return;
+    };
+    let kind = call
+        .child_by_field_name("function")
+        .map(|f| node_text(f, src));
+    if !matches!(kind, Some("Component" | "Directive" | "Pipe")) {
+        return;
+    }
+    let Some(obj) = call
+        .child_by_field_name("arguments")
+        .and_then(|a| a.named_child(0))
+        .filter(|o| o.kind() == "object")
+    else {
+        return;
+    };
+    let path = facts.path.clone();
+    let mut cursor = obj.walk();
+    for pair in obj.named_children(&mut cursor) {
+        let (Some(key), Some(val)) = (
+            pair.child_by_field_name("key"),
+            pair.child_by_field_name("value"),
+        ) else {
+            continue;
+        };
+        match (kind, node_text(key, src).trim_matches(['\'', '"'])) {
+            (Some("Component"), "template") => {
+                let Some(range) = string_body(val) else {
+                    continue;
+                };
+                let mut html = Parser::new();
+                let lang: Language = tree_sitter_html::LANGUAGE.into();
+                if html.set_language(&lang).is_ok()
+                    && html.set_included_ranges(&[range]).is_ok()
+                    && let Some(tree) = html.parse(src, None)
+                {
+                    walk_template(&path, src, tree.root_node(), Some(class), facts);
+                }
+            }
+            (Some("Component"), "styles") => {
+                let lang: Language = tree_sitter_css::LANGUAGE.into();
+                let parts = if val.kind() == "array" {
+                    let mut c = val.walk();
+                    val.named_children(&mut c).collect()
+                } else {
+                    vec![val]
+                };
+                for range in parts.into_iter().filter_map(string_body) {
+                    let mut css = Parser::new();
+                    if css.set_language(&lang).is_ok()
+                        && css.set_included_ranges(&[range]).is_ok()
+                        && let Some(tree) = css.parse(src, None)
+                    {
+                        walk_css(tree.root_node(), src, &[], 0, 0, facts);
+                    }
+                }
+            }
+            (Some("Component" | "Directive"), "selector") | (Some("Pipe"), "name")
+                if string_body(val).is_some() =>
+            {
+                let raw = node_text(val, src);
+                for sel in raw[1..raw.len() - 1].split(',') {
+                    let name = sel.trim().trim_start_matches('[').trim_end_matches(']');
+                    if is_css_ident(name) {
+                        facts.symbols.push(SymbolDef {
+                            name: name.to_string(),
+                            owner_type: None,
+                            trait_name: None,
+                            kind: SymbolKind::Function,
+                            params: Vec::new(),
+                            return_type: None,
+                            signature: format!("{} -> class {class}", node_text(pair, src)),
+                            span: node_span(pair),
+                            locals: Vec::new(),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Inside of a string or template literal (quotes excluded).
+fn string_body(node: Node<'_>) -> Option<Range> {
+    if !matches!(node.kind(), "string" | "template_string")
+        || node.end_byte() < node.start_byte() + 2
+    {
+        return None;
+    }
+    let (mut start_point, mut end_point) = (node.start_position(), node.end_position());
+    start_point.column += 1;
+    end_point.column = end_point.column.saturating_sub(1);
+    Some(Range {
+        start_byte: node.start_byte() + 1,
+        end_byte: node.end_byte() - 1,
+        start_point,
+        end_point,
+    })
 }
 
 impl LanguageLayer for CssLayer {
@@ -59,7 +185,12 @@ impl LanguageLayer for CssLayer {
 
     fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
         let mut facts = FileFacts::empty(path, LangId::Css);
-        walk_css(tree.root_node(), source, &[], 0, 0, &mut facts);
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let fixed = self
+            .ts_language(ext)
+            .and_then(|lang| reparse_blank_nth_args(tree, source, &lang));
+        let root = fixed.as_ref().unwrap_or(tree).root_node();
+        walk_css(root, source, &[], 0, 0, &mut facts);
         facts
     }
 }
@@ -103,6 +234,9 @@ struct HtmlCtx<'a> {
     src: &'a [u8],
     companion: Option<&'a str>,
     ts_parser: Option<&'a mut Parser>,
+    /// Template-declared names (`@for (a of ..)`, `let a`, `as a`, `#ref`, `v-for="a in .."`),
+    /// file-wide: a read of one is not a component member read.
+    locals: HashSet<String>,
 }
 
 fn walk_html(node: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut FileFacts) {
@@ -150,6 +284,11 @@ fn extract_embedded_script(raw: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut Fil
     let base_line = raw.start_position().row;
     let base_byte = raw.start_byte();
     let mut sub = TypeScriptLayer.extract(ctx.path, script_bytes, &tree);
+    sub.symbols.extend(top_level_vars(
+        LangId::TypeScript,
+        tree.root_node(),
+        script_bytes,
+    ));
     let sym_offset = facts.symbols.len();
 
     facts.imports.extend(sub.imports);
@@ -197,6 +336,7 @@ fn extract_embedded_style(raw: Node<'_>, lang_attr: &str, src: &[u8], facts: &mu
     let Some(tree) = parser.parse(style_bytes, None) else {
         return;
     };
+    let tree = reparse_blank_nth_args(&tree, style_bytes, &css_lang).unwrap_or(tree);
     walk_css(
         tree.root_node(),
         style_bytes,
@@ -236,6 +376,39 @@ fn extract_tag(tag_node: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut FileFacts)
         let attr_line = name_node.start_position().row + 1;
         let attr_byte = name_node.start_byte();
         let val_node = extract_attr_value_node(attr);
+
+        // `#ref`, `let-item`, and slot props `#item="{ row }"` / `v-slot="{ row }"` are locals.
+        if let Some(name) = attr_name
+            .strip_prefix('#')
+            .or(attr_name.strip_prefix("let-"))
+        {
+            ctx.locals.insert(name.to_string());
+        }
+        if (attr_name.starts_with('#') || attr_name.starts_with("v-slot"))
+            && let Some(vn) = val_node
+        {
+            ctx.locals
+                .extend(idents(node_text(vn, ctx.src)).map(str::to_string));
+        }
+
+        // Class names toggled by bindings: `[class.active]`, Svelte `class:active`, object keys
+        // of `[ngClass]="{ active: x }"` / Vue `:class`; structural directives `*ifAuthenticated`.
+        let toggled = attr_name
+            .strip_prefix("[class.")
+            .and_then(|r| r.strip_suffix(']'))
+            .or_else(|| attr_name.strip_prefix("class:"))
+            .or_else(|| attr_name.strip_prefix('*'));
+        if let Some(name) = toggled.filter(|n| is_css_ident(n)) {
+            facts
+                .calls
+                .push(bare_call(name, ctx.companion, attr_line, attr_byte));
+        } else if matches!(
+            attr_name,
+            "[ngClass]" | "[class]" | ":class" | "v-bind:class"
+        ) && let Some(vn) = val_node
+        {
+            extract_class_object_keys(ctx, vn, facts);
+        }
 
         if attr_name.eq_ignore_ascii_case("id")
             && let Some(vn) = val_node
@@ -331,17 +504,19 @@ fn extract_tag(tag_node: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut FileFacts)
                     facts,
                 );
             }
-        } else if is_template_expr_attr(attr_name)
-            && let Some(vn) = val_node
+        } else if let Some(vn) = val_node
+            && (is_template_expr_attr(attr_name) || node_text(vn, ctx.src).starts_with('{'))
         {
             let raw = node_text(vn, ctx.src);
             let (expr, off) = strip_svelte_braces(raw);
+            // Svelte 5 handlers: `onclick={increment}`.
+            let handler = off == 1 && attr_name.starts_with("on");
             extract_ts_expr_calls(
                 ctx,
                 expr,
                 vn.start_position().row,
                 vn.start_byte() + off,
-                false,
+                handler,
                 facts,
             );
         }
@@ -352,6 +527,11 @@ fn extract_text_bindings(text_node: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut
     let text = node_text(text_node, ctx.src);
     let base_byte = text_node.start_byte();
     let base_line = text_node.start_position().row;
+
+    if ctx.path.extension().is_some_and(|e| e == "svelte") {
+        extract_svelte_blocks(text, base_line, base_byte, ctx, facts);
+        return;
+    }
 
     let mut search_from = 0usize;
     while let Some(rel_open) = text[search_from..].find("{{") {
@@ -407,6 +587,147 @@ fn extract_text_bindings(text_node: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut
     }
 }
 
+fn bare_call(name: &str, companion: Option<&str>, line: usize, byte_offset: usize) -> CallSite {
+    CallSite {
+        callee_name: name.to_string(),
+        receiver: None,
+        args: Vec::new(),
+        enclosing_symbol: None,
+        enclosing_type: companion.map(str::to_string),
+        line,
+        byte_offset,
+    }
+}
+
+/// Keys of a class-toggle object literal, `{ active: x, 'btn btn-lg': y }`, as class uses.
+fn extract_class_object_keys(ctx: &mut HtmlCtx<'_>, vn: Node<'_>, facts: &mut FileFacts) {
+    let Some(parser) = ctx.ts_parser.as_deref_mut() else {
+        return;
+    };
+    // Parenthesized so `{ active: x }` parses as an object, not a block with a label.
+    let wrapped = format!("({})", node_text(vn, ctx.src));
+    let Some(tree) = parser.parse(wrapped.as_bytes(), None) else {
+        return;
+    };
+    let mut stack = vec![tree.root_node()];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "pair"
+            && let Some(key) = n.child_by_field_name("key")
+        {
+            let line = vn.start_position().row + key.start_position().row + 1;
+            let byte = vn.start_byte() + key.start_byte() - 1;
+            for cls in node_text(key, wrapped.as_bytes())
+                .trim_matches(['\'', '"'])
+                .split_whitespace()
+                .filter(|c| is_css_ident(c))
+            {
+                facts.calls.push(bare_call(cls, ctx.companion, line, byte));
+            }
+        }
+        let mut cursor = n.walk();
+        stack.extend(n.named_children(&mut cursor));
+    }
+}
+
+/// Angular pipe names in `x | date: 'y'`: a single `|` outside quotes is a pipe, not bitwise or.
+fn extract_pipes(
+    ctx: &HtmlCtx<'_>,
+    expr: &str,
+    base_line: usize,
+    base_byte: usize,
+    facts: &mut FileFacts,
+) {
+    let b = expr.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if let Some(q) = quote {
+            if c == b'\\' {
+                i += 1;
+            } else if c == q {
+                quote = None;
+            }
+        } else if matches!(c, b'\'' | b'"' | b'`') {
+            quote = Some(c);
+        } else if c == b'|' {
+            if b.get(i + 1) == Some(&b'|') {
+                i += 2;
+                continue;
+            }
+            let start = i
+                + 1
+                + (b[i + 1..]
+                    .iter()
+                    .take_while(|x| x.is_ascii_whitespace())
+                    .count());
+            let len = b[start..]
+                .iter()
+                .take_while(|x| x.is_ascii_alphanumeric() || matches!(x, b'_' | b'$'))
+                .count();
+            if len > 0 && b[start].is_ascii_alphabetic() {
+                let line = base_line + expr[..start].matches('\n').count() + 1;
+                facts.calls.push(bare_call(
+                    &expr[start..start + len],
+                    ctx.companion,
+                    line,
+                    base_byte + start,
+                ));
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Svelte text expressions: `{count}`, `{#if x > 3}`, `{:else if y}`, `{@html s}`,
+/// `{#each items as item, i (item.id)}` (the names after `as` are locals).
+fn extract_svelte_blocks(
+    text: &str,
+    base_line: usize,
+    base_byte: usize,
+    ctx: &mut HtmlCtx<'_>,
+    facts: &mut FileFacts,
+) {
+    let mut from = 0usize;
+    while let Some(rel) = text[from..].find('{') {
+        let open = from + rel;
+        let mut depth = 0i32;
+        let Some(close) = text[open..].char_indices().find_map(|(i, c)| {
+            depth += i32::from(c == '{') - i32::from(c == '}');
+            (depth == 0).then_some(open + i)
+        }) else {
+            break;
+        };
+        from = close + 1;
+        let mut start = open + 1;
+        let inner = &text[start..close];
+        if inner.starts_with(['#', ':', '@', '/']) {
+            let kw_len = inner.find(char::is_whitespace).unwrap_or(inner.len());
+            let kw = &inner[..kw_len];
+            start += kw_len;
+            if kw == ":else" && text[start..close].trim_start().starts_with("if ") {
+                start += text[start..close].find("if ").map_or(0, |i| i + 3);
+            }
+        }
+        let mut end = close;
+        if let Some(as_at) = text[start..close].find(" as ") {
+            let names = &text[start + as_at + 4..close];
+            let names = names.split('(').next().unwrap_or(names);
+            ctx.locals.extend(idents(names).map(str::to_string));
+            end = start + as_at;
+        }
+        let line_delta = text[..start].matches('\n').count();
+        extract_ts_expr_calls(
+            ctx,
+            &text[start..end],
+            base_line + line_delta,
+            base_byte + start,
+            false,
+            facts,
+        );
+    }
+}
+
 /// Parses template binding expression with `tree-sitter-typescript` (no hand-rolled JS lexer).
 fn extract_ts_expr_calls(
     ctx: &mut HtmlCtx<'_>,
@@ -420,6 +741,10 @@ fn extract_ts_expr_calls(
     if trimmed.is_empty() {
         return;
     }
+    if !allow_bare_handler {
+        extract_pipes(ctx, expr, base_line, base_byte, facts);
+    }
+    note_template_locals(&mut ctx.locals, expr);
     let Some(parser) = ctx.ts_parser.as_deref_mut() else {
         return;
     };
@@ -440,10 +765,7 @@ fn extract_ts_expr_calls(
             }
             facts.calls.push(call);
         }
-        return;
-    }
-
-    if allow_bare_handler
+    } else if allow_bare_handler
         && let Some((name, recv)) =
             find_bare_handler_in_cst(tree.root_node(), expr.as_bytes(), ctx.companion)
     {
@@ -456,6 +778,61 @@ fn extract_ts_expr_calls(
             line: base_line + 1,
             byte_offset: base_byte,
         });
+        return;
+    }
+
+    // Plain reads of component members (`@if (isFollowingFeed)`, `[config]="listConfig"`) are
+    // implicit `this.` accesses; template locals, pipe names and call targets are skipped.
+    let mut stack = vec![tree.root_node()];
+    while let Some(n) = stack.pop() {
+        let mut cursor = n.walk();
+        stack.extend(n.named_children(&mut cursor));
+        if n.kind() != "identifier"
+            || n.parent().is_some_and(|p| {
+                p.kind() == "call_expression" && p.child_by_field_name("function") == Some(n)
+            })
+        {
+            continue;
+        }
+        let name = node_text(n, expr.as_bytes());
+        let before = expr[..n.start_byte()].trim_end();
+        if name.starts_with('$')
+            || ctx.locals.contains(name)
+            || matches!(name, "track" | "of" | "as" | "let" | "in" | "undefined")
+            || (before.ends_with('|') && !before.ends_with("||"))
+        {
+            continue;
+        }
+        facts.calls.push(CallSite {
+            callee_name: name.to_string(),
+            receiver: ctx.companion.map(|_| ReceiverExpr::This),
+            args: Vec::new(),
+            enclosing_symbol: None,
+            enclosing_type: ctx.companion.map(str::to_string),
+            line: base_line + n.start_position().row + 1,
+            byte_offset: base_byte + n.start_byte(),
+        });
+    }
+}
+
+fn idents(s: &str) -> impl Iterator<Item = &str> {
+    s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+        .filter(|w| w.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_'))
+}
+
+/// Names a template expression declares: `let a`, `as a`, `@let a`, and loop variables before
+/// ` of ` / ` in ` (`@for (a of xs; ..)`, `*ngFor="let a of xs"`, `v-for="(a, i) in xs"`).
+fn note_template_locals(locals: &mut HashSet<String>, expr: &str) {
+    let words: Vec<&str> = idents(expr).collect();
+    for w in words.windows(2) {
+        if matches!(w[0], "let" | "as") {
+            locals.insert(w[1].to_string());
+        }
+    }
+    if let Some(pos) = words.iter().position(|w| matches!(*w, "of" | "in"))
+        && pos <= 3
+    {
+        locals.extend(words[..pos].iter().map(|w| w.to_string()));
     }
 }
 
@@ -754,6 +1131,44 @@ fn walk_css(
     }
 }
 
+/// tree-sitter-scss cannot parse `an+b` arguments like `:nth-child(n + 3)` and its error recovery
+/// can swallow the rest of the file. On a parse error, reparse with those arguments blanked; byte
+/// offsets are unchanged, so the walk still reads names and signatures from the original source.
+fn reparse_blank_nth_args(tree: &Tree, src: &[u8], lang: &Language) -> Option<Tree> {
+    if !tree.root_node().has_error() {
+        return None;
+    }
+    let mut blanked = src.to_vec();
+    let mut changed = false;
+    let mut from = 0;
+    while let Some(rel) = src[from..].windows(5).position(|w| w == b":nth-") {
+        let at = from + rel + 5;
+        let open = at
+            + src[at..]
+                .iter()
+                .take_while(|&&b| is_css_ident_byte(b))
+                .count();
+        from = open;
+        if src.get(open) != Some(&b'(') {
+            continue;
+        }
+        let Some(len) = src[open..].iter().position(|&b| b == b')' || b == b'\n') else {
+            break;
+        };
+        if src[open + len] == b')' {
+            blanked[open + 1..open + len].fill(b' ');
+            changed = true;
+        }
+        from = open + len;
+    }
+    if !changed {
+        return None;
+    }
+    let mut parser = Parser::new();
+    parser.set_language(lang).ok()?;
+    parser.parse(&blanked, None)
+}
+
 fn collect_cst_selector_tokens(node: Node<'_>, src: &[u8], out: &mut Vec<String>) {
     match node.kind() {
         "class_selector" => {
@@ -778,7 +1193,16 @@ fn collect_cst_selector_tokens(node: Node<'_>, src: &[u8], out: &mut Vec<String>
                 out.push(tag.to_string());
             }
         }
-        "attribute_selector" => return,
+        // `div.row[class^=col-]`: the selector before `[` still names classes, the attribute does not.
+        "attribute_selector" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                if child.kind() == "tag_name" || child.kind().ends_with("_selector") {
+                    collect_cst_selector_tokens(child, src, out);
+                }
+            }
+            return;
+        }
         _ => {}
     }
     let mut cursor = node.walk();

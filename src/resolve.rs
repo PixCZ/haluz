@@ -6,8 +6,8 @@ use serde::Serialize;
 
 use crate::ir::{
     ArgExpr, CallSite, FileFacts, Import, LangId, LocalBinding, ReceiverExpr, Span, SymbolDef,
-    SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, canonical_primitive_name,
-    normalize_type_name, split_top_level,
+    SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, callback_param_type,
+    canonical_primitive_name, normalize_type_name, split_top_level,
 };
 use crate::lang::{
     all_extensions, for_path, line_from_byte, line_snippet_1based, line_snippet_at,
@@ -632,6 +632,45 @@ fn explore_at_root(
     root: &Path,
     orig_file: Option<&Path>,
 ) -> Result<ExploreResult, String> {
+    // `valid?` / `save!` are Ruby/Elixir names, but `User?` (nullable) and `my_macro!` (Rust)
+    // mean the bare name: types go straight to the bare name, members retry without the suffix
+    // when the literal name finds nothing.
+    // shortcut: a Rust `my_macro!` query still pays a second pass; skip it per language if slow.
+    let q = req.query.trim();
+    if let Some(stripped) = q.strip_suffix(['?', '!'])
+        && stripped.starts_with(|c: char| c.is_ascii_uppercase())
+        && is_identifier(stripped)
+    {
+        let bare = ExploreRequest {
+            query: stripped.to_string(),
+            path: req.path.clone(),
+            max_results: req.max_results,
+            include_source: req.include_source,
+        };
+        return explore_at_root_once(&bare, root, orig_file);
+    }
+    let res = explore_at_root_once(req, root, orig_file)?;
+    if res.total_defs == 0
+        && res.total_calls == 0
+        && let Some(stripped) = q.strip_suffix(['?', '!'])
+        && !stripped.is_empty()
+    {
+        let retry = ExploreRequest {
+            query: stripped.to_string(),
+            path: req.path.clone(),
+            max_results: req.max_results,
+            include_source: req.include_source,
+        };
+        return explore_at_root_once(&retry, root, orig_file);
+    }
+    Ok(res)
+}
+
+fn explore_at_root_once(
+    req: &ExploreRequest,
+    root: &Path,
+    orig_file: Option<&Path>,
+) -> Result<ExploreResult, String> {
     let orig_parent = orig_file.and_then(Path::parent);
     let trimmed_q = req.query.trim();
     if looks_like_file_path(trimmed_q) {
@@ -877,7 +916,8 @@ fn split_qualified_name(s: &str) -> Option<(String, String)> {
         if let Some((left, right)) = s.rsplit_once(sep) {
             let l = normalize_type_name(left);
             let r = right.trim();
-            if is_identifier(&l) && is_identifier(r) {
+            // Only the member may end in `?`/`!` (`Foo.valid?`); `user!.save` is not an owner.
+            if is_identifier(&l) && !l.ends_with(['?', '!']) && is_identifier(r) {
                 return Some((l, r.to_string()));
             }
         }
@@ -886,6 +926,8 @@ fn split_qualified_name(s: &str) -> Option<(String, String)> {
 }
 
 fn is_identifier(s: &str) -> bool {
+    // Ruby/Elixir names may end in one `?` or `!` (`valid?`, `save!`).
+    let s = s.strip_suffix(['?', '!']).unwrap_or(s);
     !s.is_empty()
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
@@ -1410,10 +1452,9 @@ impl QuerySession {
             self.extra_walks_remaining = 0;
             let exts = all_extensions();
             let owner_esc = regex_escape(owner);
-            let sym_esc = regex_escape(symbol);
             let owner_pat = format!(r"(?-u)\b{owner_esc}\b");
-            let sym_pat = format!(r"(?-u)\b{sym_esc}\b");
-            let combined_pat = format!(r"(?-u)\b({owner_esc}|{sym_esc})\b");
+            let sym_pat = ident_boundary_pattern(symbol);
+            let combined_pat = format!(r"(?-u)\b{owner_esc}\b|{sym_pat}");
 
             let scan = scan_owner_and_symbol(
                 &self.root,
@@ -1582,7 +1623,33 @@ impl QuerySession {
                 down = next_down;
             }
 
-            if !extra_tokens.is_empty() && !scan.symbol_only.is_empty() {
+            // C# extension methods (`app.MapDefaultEndpoints()`) are called without naming their
+            // static class, so every file naming the method is a candidate.
+            let extension_def = owner_parse_list.iter().any(|p| {
+                self.files.get(p).is_some_and(|f| {
+                    let ci = f.lang.is_case_insensitive();
+                    matches!(f.lang, LangId::CSharp | LangId::VisualBasic)
+                        && f.symbols.iter().any(|s| {
+                            eq_name(&s.name, symbol, ci)
+                                && s.trait_name
+                                    .as_deref()
+                                    .is_some_and(|t| eq_name(t, owner, ci))
+                        })
+                })
+            });
+            if extension_def {
+                let dotnet: Vec<PathBuf> = scan
+                    .symbol_only
+                    .iter()
+                    .filter(|p| {
+                        for_path(p)
+                            .is_some_and(|l| matches!(l.id(), LangId::CSharp | LangId::VisualBasic))
+                    })
+                    .cloned()
+                    .collect();
+                self.load_files_parallel(&dotnet);
+                symbol_candidates.extend(dotnet);
+            } else if !extra_tokens.is_empty() && !scan.symbol_only.is_empty() {
                 let alts: Vec<String> = extra_tokens.iter().map(|t| regex_escape(t)).collect();
                 let extra_pat = format!(r"(?-u)\b({})\b", alts.join("|"));
                 if let Ok(phase2) =
@@ -1800,6 +1867,33 @@ impl QuerySession {
 
         let mut calls: Vec<MatchedCall> = Vec::new();
         let mut filtered_out = 0usize;
+        // `.json()` could belong to any type with a static `json`: implicit members only count
+        // when no loaded type outside the owner's hierarchy also defines the name.
+        let implicit_ok = owner_type.is_some()
+            && !self.files.values().any(|f| {
+                let ci = f.lang.is_case_insensitive();
+                f.symbols.iter().any(|s| {
+                    eq_name(&s.name, symbol, ci)
+                        && s.owner_type.as_deref().is_some_and(|o| {
+                            !set_contains(&exact_types, o, ci)
+                                && !set_contains(&hierarchy_types, o, ci)
+                        })
+                })
+            });
+        // C# extension methods queried through their static class (`ServiceRegistrar.Fill`) are
+        // called on the extended type (`interfaces.Fill(t)`), which the def records as its owner.
+        let ext_types: Vec<&str> = defs
+            .iter()
+            .filter(|d| {
+                self.files.get(&d.path).is_some_and(|f| {
+                    matches!(f.lang, LangId::CSharp | LangId::VisualBasic)
+                        && owner_type
+                            .zip(d.def.trait_name.as_deref())
+                            .is_some_and(|(o, t)| eq_name(t, o, f.lang.is_case_insensitive()))
+                })
+            })
+            .filter_map(|d| d.def.owner_type.as_deref())
+            .collect();
 
         for path in &candidates {
             let has_match = self.files.get(path).is_some_and(|f| {
@@ -1813,13 +1907,37 @@ impl QuerySession {
                 continue;
             };
             let ci = facts.lang.is_case_insensitive();
+            // Only C#/VB calls can reach an extension method.
+            let ext_types: &[&str] = if matches!(facts.lang, LangId::CSharp | LangId::VisualBasic) {
+                &ext_types
+            } else {
+                &[]
+            };
             for call in &facts.calls {
                 if !wanted(&call.callee_name, ci) {
                     continue;
                 }
                 let mut confidence = Confidence::Exact;
 
-                let reason = if owner_type.is_some() {
+                // The contextual type of `.name()` is unknown: keep it only if the owner defines it.
+                let reason = if owner_type.is_some()
+                    && matches!(call.receiver, Some(ReceiverExpr::Implicit))
+                {
+                    if defs.is_empty() || !implicit_ok {
+                        filtered_out += 1;
+                        continue;
+                    }
+                    confidence = Confidence::Probable;
+                    "implicit member".to_string()
+                } else if !ext_types.is_empty()
+                    && let Some(recv) = &call.receiver
+                    && self
+                        .resolve_receiver_type(path, &facts, call, recv, 0)
+                        .is_none()
+                {
+                    confidence = Confidence::Unresolved;
+                    "unresolved receiver (extension)".to_string()
+                } else if owner_type.is_some() {
                     let Some(recv) = &call.receiver else {
                         filtered_out += 1;
                         continue;
@@ -1864,6 +1982,34 @@ impl QuerySession {
                         };
                         format!("{shown} ({how})")
                     } else if set_contains(&hierarchy_types, &resolved_base, ci) {
+                        // `Request.forwarded_priority` calls a class method; a module included
+                        // in `Request` adds only instance methods.
+                        // shortcut: `extend Mod` (class-level) is recorded like `include`, so its
+                        // `Klass.mod_method` calls drop too; mark extend edges if that matters.
+                        let module_owner = || {
+                            self.files.values().flat_map(|f| &f.types).any(|t| {
+                                owner_type == Some(t.name.as_str()) && t.kind == TypeKind::Trait
+                            })
+                        };
+                        if (facts.lang == LangId::Ruby && how == "static" && module_owner())
+                            || shadowed_supertype(
+                                &self.files,
+                                path,
+                                &Span {
+                                    start_line: call.line,
+                                    end_line: call.line,
+                                    start_byte: call.byte_offset,
+                                    end_byte: call.byte_offset,
+                                },
+                                &resolved_base,
+                                &exact_types,
+                                &hierarchy_types,
+                                ci,
+                            )
+                        {
+                            filtered_out += 1;
+                            continue;
+                        }
                         // A same-named supertype from elsewhere (`jakarta.validation.Validator`
                         // vs Spring's): in languages without default arguments, a call no
                         // listed def can take is not a call of the queried method.
@@ -1877,6 +2023,27 @@ impl QuerySession {
                         }
                         confidence = Confidence::Hierarchy;
                         format!("{resolved_base} via hierarchy ({how})")
+                    } else if ext_types.iter().any(|e| eq_name(e, &resolved_base, ci)) {
+                        format!("extension on {resolved_base} ({how})")
+                    // An external receiver (`List`, `Type`) may implement the extended type; a
+                    // repo type must name it as a direct supertype.
+                    // shortcut: indirect subtypes and generic `this T` on repo types are missed;
+                    // walk the hierarchy of the extended type if recall matters.
+                    } else if !ext_types.is_empty()
+                        && self
+                            .files
+                            .values()
+                            .flat_map(|f| &f.types)
+                            .find(|t| eq_name(&t.name, &resolved_base, ci))
+                            .is_none_or(|t| {
+                                t.supertypes.iter().any(|s| {
+                                    let s = normalize_type_name(s);
+                                    ext_types.iter().any(|e| eq_name(e, &s, ci))
+                                })
+                            })
+                    {
+                        confidence = Confidence::Probable;
+                        format!("extension? {resolved_base} ({how})")
                     } else {
                         filtered_out += 1;
                         continue;
@@ -1942,7 +2109,7 @@ impl QuerySession {
         }
 
         if owner_type.is_none() && selector_hint {
-            self.collect_string_selector_matches(&candidates, symbol, &mut calls);
+            self.collect_string_selector_matches(&candidates, symbol, &defs, &mut calls);
         }
 
         self.match_method_refs(
@@ -2009,6 +2176,13 @@ impl QuerySession {
         calls: &mut Vec<MatchedCall>,
     ) {
         let is_fn = |d: &&MatchedDef| d.def.kind != SymbolKind::Variable;
+        // Pascal reads fields/properties exactly like it calls parameterless routines.
+        let pascal_member = self.files.values().any(|f| {
+            f.lang == LangId::Pascal
+                && f.types
+                    .iter()
+                    .any(|t| t.fields.iter().any(|m| eq_name(&m.name, symbol, true)))
+        });
         for path in candidates {
             let Some(facts) = self.files.get(path) else {
                 continue;
@@ -2089,6 +2263,33 @@ impl QuerySession {
                                 None
                             }
                         }),
+                };
+                // Pascal `A := X.Foo` calls a known routine even when `X`'s type has no def
+                // (RTL `TQueue<T>`), so a bare-name query lists it like a `()` call.
+                let matched = match matched {
+                    None if facts.lang == LangId::Pascal
+                        && owner_type.is_none()
+                        && !shadowed
+                        && !pascal_member
+                        && defs.iter().any(|d| is_fn(&d))
+                        // A receiver typed by a repo class that lacks the routine is another
+                        // routine; an RTL type (`TQueue<T>`) has no def here and cannot tell.
+                        && r.receiver.as_ref().is_none_or(|recv| {
+                            // A bare `Helper` inside a method may read a free routine.
+                            (matches!(recv, ReceiverExpr::This)
+                                && defs.iter().filter(is_fn).any(|d| d.def.owner_type.is_none()))
+                                || self.resolve_receiver_type(path, &facts, r, recv, 0)
+                                .is_none_or(|(ty, _)| {
+                                    let base = normalize_type_name(&ty);
+                                    !self.files.values().any(|f| {
+                                        f.types.iter().any(|t| eq_name(&t.name, &base, true))
+                                    })
+                                })
+                        }) =>
+                    {
+                        Some((Confidence::Unresolved, "paren-less call".to_string()))
+                    }
+                    m => m,
                 };
                 let Some((confidence, reason)) = matched else {
                     continue;
@@ -2428,9 +2629,15 @@ impl QuerySession {
         &self,
         candidates: &[PathBuf],
         selector: &str,
+        defs: &[MatchedDef],
         calls: &mut Vec<MatchedCall>,
     ) {
-        let already: HashSet<(&PathBuf, usize)> = calls.iter().map(|c| (&c.path, c.line)).collect();
+        // A def line (an Angular `selector: 'app-x'`) is not also a use of itself.
+        let already: HashSet<(&PathBuf, usize)> = calls
+            .iter()
+            .map(|c| (&c.path, c.line))
+            .chain(defs.iter().map(|d| (&d.path, d.def.span.start_line)))
+            .collect();
         let mut additions: Vec<MatchedCall> = Vec::new();
         for path in candidates {
             let Some(facts) = self.files.get(path) else {
@@ -2829,6 +3036,7 @@ impl QuerySession {
                 Some((resolved, "new".to_string()))
             }
             ReceiverExpr::Cast(t) => Some((resolve_import_alias(facts, t), "cast".to_string())),
+            ReceiverExpr::Implicit => None,
             ReceiverExpr::Ident(name) => self.resolve_ident_type(
                 file_path,
                 facts,
@@ -3030,6 +3238,27 @@ impl QuerySession {
                     self.resolve_receiver_type(file_path, facts, &dummy_call, receiver, depth + 1)?;
                 Some((ty, "element".to_string()))
             }
+            TypeSource::CallbackParam {
+                receiver,
+                method,
+                arg_count,
+                arg_index,
+                param_index,
+            } => {
+                let ty = self.resolve_declared_return_type(
+                    file_path,
+                    facts,
+                    enclosing_sym,
+                    enclosing_type,
+                    byte_offset,
+                    receiver.as_ref(),
+                    method,
+                    *arg_count,
+                    Some((*arg_index, *param_index)),
+                    depth + 1,
+                )?;
+                Some((ty, format!("callback of {method}()")))
+            }
         }
     }
 
@@ -3059,6 +3288,7 @@ impl QuerySession {
             receiver,
             method,
             arg_count,
+            None,
             depth,
         );
         let Some(recv) = receiver else {
@@ -3222,6 +3452,8 @@ impl QuerySession {
         receiver: Option<&ReceiverExpr>,
         method: &str,
         arg_count: usize,
+        // `Some((arg, param))`: the type of a callback's parameter instead of the return type.
+        callback: Option<(usize, usize)>,
         depth: u8,
     ) -> Option<String> {
         if depth > MAX_RESOLVE_DEPTH {
@@ -3263,6 +3495,11 @@ impl QuerySession {
         } else {
             None
         };
+        // A callback type is never borrowed by name alone: `u.each(s => ...)` on an unknown `u`
+        // must not take the type of some repo `each(cb: (s: Storage) => void)`.
+        if callback.is_some() && receiver.is_some() && target_owner.is_none() && module.is_none() {
+            return None;
+        }
         let lookup = |f: &FileFacts| match module.as_deref() {
             Some(m) if !in_module(&f.path, m) => None,
             m => find_return_type_in_facts(
@@ -3271,6 +3508,7 @@ impl QuerySession {
                 m.is_some(),
                 method,
                 arg_count,
+                callback,
             ),
         };
 
@@ -3282,7 +3520,14 @@ impl QuerySession {
         let owner_key = target_owner
             .clone()
             .or_else(|| module.as_ref().map(|m| format!("mod {m}")));
-        let cache_key = (owner_key, method.to_string(), arg_count);
+        let cache_key = (
+            owner_key,
+            callback.map_or_else(
+                || method.to_string(),
+                |(a, p)| format!("{method} cb{a}.{p}"),
+            ),
+            arg_count,
+        );
         if let Some(cached) = self.return_type_cache.get(&cache_key) {
             return cached.clone();
         }
@@ -3297,6 +3542,13 @@ impl QuerySession {
 
         let candidates = match target_owner.as_deref() {
             Some(owner) if !self.files_by_name.is_empty() => self.files_for_type(owner, facts),
+            // `use crate::flags::parse::parse_low_raw`: an imported free function's module file.
+            None if receiver.is_none()
+                && !self.files_by_name.is_empty()
+                && facts.imports.iter().any(|i| i.local_name == method) =>
+            {
+                self.files_for_type(method, facts)
+            }
             _ if self.extra_walks_remaining > 0 => {
                 self.extra_walks_remaining -= 1;
                 self.search_ident(method, MAX_HELPER_FILES).ok()?.files
@@ -4297,6 +4549,12 @@ const ELEMENT_PRESERVING_METHODS: &[&str] = &[
     "pop",
     "element",
     "join",
+    // Rust Option / Result
+    "unwrap",
+    "expect",
+    "unwrap_or",
+    "unwrap_or_else",
+    "unwrap_or_default",
     // C# LINQ / EF Core / tasks
     "Where",
     "OrderBy",
@@ -4619,6 +4877,7 @@ fn find_return_type_in_facts(
     free_only: bool,
     method: &str,
     arg_count: usize,
+    callback: Option<(usize, usize)>,
 ) -> Option<String> {
     let ci = facts.lang.is_case_insensitive();
     let mut fallback = None;
@@ -4634,11 +4893,22 @@ fn find_return_type_in_facts(
         {
             continue;
         }
-        let Some(ret) = &sym.return_type else {
+        let ty = match callback {
+            None => sym.return_type.clone(),
+            Some((a, p)) => sym
+                .params
+                .get(a)
+                .and_then(|prm| prm.type_ref.as_ref())
+                .and_then(|t| callback_param_type(&t.raw, p)),
+        };
+        let Some(ret) = ty else {
             continue;
         };
-        let resolved = qualified_type(facts, ret);
-        if resolved.is_empty() || resolved == "void" {
+        let resolved = qualified_type(facts, &ret);
+        if resolved.is_empty()
+            || resolved == "void"
+            || (callback.is_some() && is_type_param(&resolved))
+        {
             continue;
         }
         if sym.params.len() == arg_count {
@@ -4690,7 +4960,8 @@ fn types_compatible(actual: &str, expected: &str) -> bool {
     false
 }
 
-/// Extracts exact type, supertypes/subtypes, producer functions/methods, and holder types
+/// Extracts exact type, supertypes/subtypes, producer functions/methods, holder types and their
+/// fields of the owner type
 /// from Phase 1 files mentioning `owner`.
 /// Returns `(exact_types, supertypes, subtypes, extra_tokens)`.
 fn collect_owner_context(
@@ -4765,6 +5036,11 @@ fn collect_owner_context(
                     let f_ty = resolve_import_alias(facts, tr.effective_type());
                     if set_contains(&exact, &f_ty, ci) || set_contains(&hierarchy, &f_ty, ci) {
                         extra_set.insert(td.name.clone());
+                        // `args.sep.into_bytes()` where `args` comes from a helper in another
+                        // file: the caller names neither the owner nor the holder type.
+                        if f.name.len() >= 3 {
+                            extra_set.insert(f.name.clone());
+                        }
                         break;
                     }
                 }
@@ -4776,6 +5052,79 @@ fn collect_owner_context(
     let mut extra_tokens: Vec<String> = extra_set.into_iter().collect();
     extra_tokens.sort();
     (exact, supers, subs, extra_tokens)
+}
+
+fn span_within(inner: &Span, outer: &Span) -> bool {
+    outer.start_byte <= inner.start_byte && inner.end_byte <= outer.end_byte && inner != outer
+}
+
+/// The type lexically enclosing `span` (`Response` around Ruby `Response::Helpers`).
+fn enclosing_type<'a>(facts: &'a FileFacts, span: &Span) -> Option<&'a TypeDef> {
+    facts
+        .types
+        .iter()
+        .filter(|t| span_within(span, &t.span))
+        .min_by_key(|t| t.span.end_byte - t.span.start_byte)
+}
+
+/// Enclosing type name of the `name` a bare reference at `at` in `facts` denotes: the one
+/// declared in the innermost scope around `at`. `None` when no enclosing scope declares it.
+fn denoted_parent(facts: &FileFacts, name: &str, at: &Span, ci: bool) -> Option<String> {
+    facts
+        .types
+        .iter()
+        .filter(|t| eq_name(&t.name, name, ci))
+        .filter_map(|t| enclosing_type(facts, &t.span))
+        .filter(|p| p.span == *at || span_within(at, &p.span))
+        .min_by_key(|p| p.span.end_byte - p.span.start_byte)
+        .map(|p| p.name.clone())
+}
+
+/// True when `name` as seen at `at` in `path` is in the hierarchy only by its name: every linked
+/// subtype naming it denotes another, differently nested `name` declared in its own file
+/// (`Response::Raw` includes the `Response::Helpers` beside it, so a call in `Request::Helpers`
+/// is not one of its calls). Without such evidence the name still counts.
+fn shadowed_supertype(
+    files: &BTreeMap<PathBuf, FileFacts>,
+    path: &Path,
+    at: &Span,
+    name: &str,
+    exact: &HashSet<String>,
+    hierarchy: &HashSet<String>,
+    ci: bool,
+) -> bool {
+    let Some(here) = files.get(path) else {
+        return false;
+    };
+    let linked = |n: &str| set_contains(exact, n, ci) || set_contains(hierarchy, n, ci);
+    // The `name` around the call; a descendant of a linked type is never shadowed.
+    let Some(ours) = here
+        .types
+        .iter()
+        .filter(|t| eq_name(&t.name, name, ci) && span_within(at, &t.span))
+        .min_by_key(|t| t.span.end_byte - t.span.start_byte)
+    else {
+        return false;
+    };
+    let Some(our_parent) = enclosing_type(here, &ours.span).map(|p| p.name.as_str()) else {
+        return false;
+    };
+    if ours.supertypes.iter().any(|s| linked(s)) {
+        return false;
+    }
+    let mut shadowed = false;
+    for f in files.values() {
+        for td in &f.types {
+            if !linked(&td.name) || !td.supertypes.iter().any(|s| eq_name(s, name, ci)) {
+                continue;
+            }
+            match denoted_parent(f, name, &td.span, ci) {
+                Some(p) if p != our_parent => shadowed = true,
+                _ => return false,
+            }
+        }
+    }
+    shadowed
 }
 
 /// True when `td` can never have subtypes, so walking the tree for its children is wasted.

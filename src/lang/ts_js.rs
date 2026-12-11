@@ -8,10 +8,11 @@ use crate::ir::{
     ReceiverExpr, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
     normalize_type_name,
 };
+use crate::lang::web::extract_angular_decorator;
 use crate::lang::{
-    LanguageLayer, compact_signature, constructor_call, element_lambda_locals,
-    find_enclosing_scope, method_ref, named, named_child_count, node_span, node_text,
-    resolve_bounded_type_ref, unwrap_parens,
+    LanguageLayer, callback_param_locals, compact_signature, constructor_call,
+    element_lambda_locals, find_enclosing_scope, method_ref, named, named_child_count, node_span,
+    node_text, resolve_bounded_type_ref, unwrap_parens,
 };
 
 pub struct TypeScriptLayer;
@@ -165,7 +166,12 @@ fn walk(
                 }
             }
 
-            if let Some(body) = node.child_by_field_name("body") {
+            // `type T = { m(): void }` keeps its members under `value`, not `body`.
+            let body = node.child_by_field_name("body").or_else(|| {
+                node.child_by_field_name("value")
+                    .filter(|v| v.kind() == "object_type")
+            });
+            if let Some(body) = body {
                 let mut bcursor = body.walk();
                 for member in body.named_children(&mut bcursor) {
                     match member.kind() {
@@ -233,7 +239,7 @@ fn walk(
                 span: node_span(node),
             });
 
-            if let Some(body) = node.child_by_field_name("body") {
+            if let Some(body) = body {
                 let mut bcursor = body.walk();
                 for child in body.named_children(&mut bcursor) {
                     walk(child, src, Some(&type_name), None, &class_bounds, facts);
@@ -346,6 +352,9 @@ fn walk(
                 .filter(|c| c.kind().contains("class"))
                 .and_then(|c| c.child_by_field_name("name"))
                 .map(|n| node_text(n, src).to_string());
+            if let Some(class) = name.as_deref() {
+                extract_angular_decorator(node, src, class, facts);
+            }
             for child in named(node) {
                 walk(child, src, name.as_deref(), cur_sym, type_bounds, facts);
             }
@@ -466,21 +475,30 @@ fn walk(
         }
         "call_expression" => {
             extract_call(node, src, cur_type, cur_sym, facts);
-            // `xs.forEach(s => s.save())`: `s` is an element of `xs`.
-            if let (Some(sym_idx), Some(func), Some(args)) = (
-                cur_sym,
-                node.child_by_field_name("function"),
-                node.child_by_field_name("arguments"),
-            ) && func.kind() == "member_expression"
-                && let (Some(prop), Some(recv)) = (
-                    func.child_by_field_name("property"),
-                    func.child_by_field_name("object")
-                        .and_then(|o| parse_receiver(o, src)),
-                )
+            // `xs.forEach(s => s.save())`: `s` is an element of `xs`. Other untyped callback
+            // params take the callee's declared type: `withSink(0, s => s.write())`.
+            let callee = node
+                .child_by_field_name("function")
+                .map(unwrap_parens)
+                .and_then(|f| match f.kind() {
+                    "identifier" => Some((node_text(f, src), None)),
+                    "member_expression" => f
+                        .child_by_field_name("property")
+                        .zip(
+                            f.child_by_field_name("object")
+                                .and_then(|o| parse_receiver(o, src)),
+                        )
+                        .map(|(p, r)| (node_text(p, src), Some(r))),
+                    _ => None,
+                });
+            if let (Some(sym_idx), Some((method, recv)), Some(args)) =
+                (cur_sym, callee, node.child_by_field_name("arguments"))
             {
-                for lambda in named(args)
-                    .into_iter()
-                    .filter(|a| matches!(a.kind(), "arrow_function" | "function_expression"))
+                let args = named(args);
+                for (arg_index, &lambda) in args
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, a)| matches!(a.kind(), "arrow_function" | "function_expression"))
                 {
                     let params: Vec<String> = match lambda.child_by_field_name("parameter") {
                         Some(p) => vec![node_text(p, src).to_string()],
@@ -498,8 +516,19 @@ fn walk(
                             })
                             .collect(),
                     };
-                    let locals =
-                        element_lambda_locals(node_text(prop, src), &recv, lambda, &params);
+                    let mut locals = recv.as_ref().map_or_else(Vec::new, |r| {
+                        element_lambda_locals(method, r, lambda, &params)
+                    });
+                    if locals.is_empty() {
+                        locals = callback_param_locals(
+                            recv.as_ref(),
+                            method,
+                            args.len(),
+                            arg_index,
+                            lambda,
+                            &params,
+                        );
+                    }
                     facts.symbols[sym_idx].locals.extend(locals);
                 }
             }

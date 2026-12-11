@@ -280,6 +280,29 @@ fn walk(
             }
             return;
         }
+        // Top-level statements (`Program.cs`) share one symbol so their locals and lambda
+        // parameters resolve like a method body's.
+        "global_statement" if cur_sym.is_none() => {
+            let sym_idx = match facts.symbols.iter().position(|s| s.name == "<top-level>") {
+                Some(i) => i,
+                None => {
+                    facts.symbols.push(SymbolDef {
+                        name: "<top-level>".to_string(),
+                        owner_type: None,
+                        trait_name: None,
+                        kind: SymbolKind::Function,
+                        params: Vec::new(),
+                        return_type: None,
+                        signature: "top-level statements".to_string(),
+                        span: node_span(node.parent().unwrap_or(node)),
+                        locals: Vec::new(),
+                    });
+                    facts.symbols.len() - 1
+                }
+            };
+            walk(node, src, cur_type, Some(sym_idx), type_bounds, facts);
+            return;
+        }
         "lambda_expression" | "anonymous_method_expression" => {
             if let Some(sym_idx) = cur_sym
                 && let Some(params_node) = node.child_by_field_name("parameters")

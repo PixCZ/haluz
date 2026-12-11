@@ -133,13 +133,15 @@ fn walk(
         "class_declaration"
         | "interface_declaration"
         | "enum_declaration"
-        | "record_declaration" => {
+        | "record_declaration"
+        | "annotation_type_declaration" => {
             let Some(name_node) = node.child_by_field_name("name") else {
                 return;
             };
             let type_name = node_text(name_node, src).to_string();
             let kind = match node.kind() {
-                "interface_declaration" => TypeKind::Interface,
+                // `@interface` is an interface in Java.
+                "interface_declaration" | "annotation_type_declaration" => TypeKind::Interface,
                 "enum_declaration" => TypeKind::Enum,
                 _ => TypeKind::Class,
             };
@@ -213,7 +215,10 @@ fn walk(
             }
             return;
         }
-        "method_declaration" | "constructor_declaration" => {
+        // Annotation elements (`String[] alternate() default {};`) are bodiless methods.
+        "method_declaration"
+        | "constructor_declaration"
+        | "annotation_type_element_declaration" => {
             let Some(name_node) = node.child_by_field_name("name") else {
                 return;
             };

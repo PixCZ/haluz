@@ -156,6 +156,22 @@ fn walk(
                     source: TypeSource::Constructed(normalize_type_name(node_text(obj, src))),
                 });
             }
+            // `A := X.Foo` is a field/property read or a parameterless call; resolver decides.
+            if let Some(site) = node
+                .child_by_field_name("rhs")
+                .and_then(|r| bare_call(r, src, cur_type, cur_sym))
+            {
+                facts.method_refs.push(site);
+            }
+        }
+        // Pascal has no expression statements: a bare `X.Foo;` / `Foo;` is a call.
+        "statement" => {
+            if let Some(site) = node
+                .named_child(0)
+                .and_then(|e| bare_call(e, src, cur_type, cur_sym))
+            {
+                facts.calls.push(site);
+            }
         }
         "exprCall" => {
             extract_call(node, src, cur_type, cur_sym, facts);
@@ -186,7 +202,7 @@ fn collect_pascal_class(
             }
         }
         match child.kind() {
-            "declField" => {
+            "declField" | "declProp" => {
                 if let Some(n) = child.child_by_field_name("name") {
                     fields.push(FieldDef {
                         name: node_text(n, src).to_string(),
@@ -280,27 +296,8 @@ fn extract_call(
     let Some(entity) = node.child_by_field_name("entity") else {
         return;
     };
-    let entity = unwrap_parens(entity);
-    let (callee_name, receiver, line) = match entity.kind() {
-        "exprDot" => {
-            let Some(rhs) = entity.child_by_field_name("rhs") else {
-                return;
-            };
-            let recv = entity
-                .child_by_field_name("lhs")
-                .and_then(|l| parse_receiver(l, src));
-            (
-                node_text(rhs, src).to_string(),
-                recv,
-                rhs.start_position().row + 1,
-            )
-        }
-        "identifier" => (
-            node_text(entity, src).to_string(),
-            cur_type.map(|_| ReceiverExpr::This),
-            entity.start_position().row + 1,
-        ),
-        _ => return,
+    let Some((callee_name, receiver, line)) = callee(unwrap_parens(entity), src, cur_type) else {
+        return;
     };
 
     let args = node
@@ -309,6 +306,9 @@ fn extract_call(
             let mut out = Vec::new();
             let mut c = a.walk();
             for sub in a.named_children(&mut c) {
+                facts
+                    .method_refs
+                    .extend(bare_call(sub, src, cur_type, cur_sym));
                 if sub.kind() == "identifier" {
                     out.push(ArgExpr::Ident(node_text(sub, src).to_string()));
                 } else if sub.kind() == "literalNumber" {
@@ -332,6 +332,52 @@ fn extract_call(
         line,
         byte_offset: node.start_byte(),
     });
+}
+
+/// Name, receiver and line of a routine named by `X.Foo` or `Foo`.
+fn callee(
+    entity: Node<'_>,
+    src: &[u8],
+    cur_type: Option<&str>,
+) -> Option<(String, Option<ReceiverExpr>, usize)> {
+    match entity.kind() {
+        "exprDot" => {
+            let rhs = entity.child_by_field_name("rhs")?;
+            let recv = entity
+                .child_by_field_name("lhs")
+                .and_then(|l| parse_receiver(l, src));
+            Some((
+                node_text(rhs, src).to_string(),
+                recv,
+                rhs.start_position().row + 1,
+            ))
+        }
+        "identifier" => Some((
+            node_text(entity, src).to_string(),
+            cur_type.map(|_| ReceiverExpr::This),
+            entity.start_position().row + 1,
+        )),
+        _ => None,
+    }
+}
+
+/// `X.Foo` / `Foo` without `()`, legal for parameterless routines.
+fn bare_call(
+    node: Node<'_>,
+    src: &[u8],
+    cur_type: Option<&str>,
+    cur_sym: Option<usize>,
+) -> Option<CallSite> {
+    let (callee_name, receiver, line) = callee(node, src, cur_type)?;
+    Some(CallSite {
+        callee_name,
+        receiver,
+        args: Vec::new(),
+        enclosing_symbol: cur_sym,
+        enclosing_type: cur_type.map(str::to_string),
+        line,
+        byte_offset: node.start_byte(),
+    })
 }
 
 fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
