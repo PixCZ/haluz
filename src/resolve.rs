@@ -7,7 +7,7 @@ use serde::Serialize;
 use crate::ir::{
     ArgExpr, CallSite, FileFacts, Import, LangId, LocalBinding, ReceiverExpr, Span, SymbolDef,
     SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, callback_param_type,
-    canonical_primitive_name, normalize_type_name, split_top_level,
+    canonical_primitive_name, dictionary_args, normalize_type_name, split_top_level,
 };
 use crate::lang::{
     all_extensions, for_path, line_from_byte, line_snippet_1based, line_snippet_at,
@@ -3233,6 +3233,17 @@ impl QuerySession {
                     line: 0,
                     byte_offset,
                 };
+                // `foreach (var kv in dict)`: a pair whose `.Key`/`.Value` `resolve_field_type` reads.
+                if let Some(raw) = self.receiver_declared_type(
+                    facts,
+                    enclosing_sym,
+                    enclosing_type,
+                    byte_offset,
+                    receiver,
+                ) && let Some((k, v)) = dictionary_args(&raw)
+                {
+                    return Some((format!("KeyValuePair<{k}, {v}>"), "element".to_string()));
+                }
                 // Collections unwrap to their element (`List<Storage>` -> `Storage`).
                 let (ty, _) =
                     self.resolve_receiver_type(file_path, facts, &dummy_call, receiver, depth + 1)?;
@@ -3307,15 +3318,19 @@ impl QuerySession {
                 .unwrap_or(t),
             ),
             Some(t) => Some(t),
-            None if ELEMENT_PRESERVING_METHODS.contains(&method)
-                && depth <= MAX_RESOLVE_DEPTH
-                && self.is_collection_receiver(
-                    facts,
-                    enclosing_sym,
-                    enclosing_type,
-                    byte_offset,
-                    recv,
-                ) =>
+            // NSubstitute `repo.Received(1).Save()` (`static T Received<T>(this T x, int n)`,
+            // often imported by a `global using`) is the same mock, unless the repo defines one.
+            None if (matches!(facts.lang, LangId::CSharp | LangId::VisualBasic)
+                && MOCK_IDENTITY_METHODS.contains(&method))
+                || (ELEMENT_PRESERVING_METHODS.contains(&method)
+                    && depth <= MAX_RESOLVE_DEPTH
+                    && self.is_collection_receiver(
+                        facts,
+                        enclosing_sym,
+                        enclosing_type,
+                        byte_offset,
+                        recv,
+                    )) =>
             {
                 let dummy = CallSite {
                     callee_name: method.to_string(),
@@ -3574,6 +3589,18 @@ impl QuerySession {
         field_name: &str,
         hint_file: &Path,
     ) -> Option<String> {
+        if let Some(inner) = owner_type
+            .strip_prefix("KeyValuePair<")
+            .and_then(|r| r.strip_suffix('>'))
+            && let [k, v] = split_top_level(inner, ',')[..]
+        {
+            let part = match field_name {
+                "Key" => k,
+                "Value" => v,
+                _ => return None,
+            };
+            return Some(TypeRef::from_raw(part).effective_type().to_string());
+        }
         let owner = normalize_type_name(owner_type);
         self.resolve_field_type_rec(&owner, field_name, hint_file, 0)
     }
@@ -4522,6 +4549,13 @@ fn lookup_field_in_facts(facts: &FileFacts, owner_type: &str, field_name: &str) 
 /// `all.stream().filter(..).forEach(s -> ..)` need about six levels.
 const MAX_RESOLVE_DEPTH: u8 = 8;
 
+const MOCK_IDENTITY_METHODS: &[&str] = &[
+    "Received",
+    "DidNotReceive",
+    "ReceivedWithAnyArgs",
+    "DidNotReceiveWithAnyArgs",
+];
+
 /// Library methods that keep a collection's element type (see `resolve_call_return_type`).
 const ELEMENT_PRESERVING_METHODS: &[&str] = &[
     // Java streams / collections / Optional
@@ -4880,45 +4914,76 @@ fn find_return_type_in_facts(
     callback: Option<(usize, usize)>,
 ) -> Option<String> {
     let ci = facts.lang.is_case_insensitive();
-    let mut fallback = None;
+    // (rank, type): an owner match beats a loose extension match, then the exact arity wins.
+    let mut fallback: Option<(u8, String)> = None;
     for sym in &facts.symbols {
         if !eq_name(&sym.name, method, ci) || (free_only && sym.owner_type.is_some()) {
             continue;
         }
+        // C# extension `M(this Ext x, ...)` called as `recv.M(...)` (not `Exts.M(recv, ...)`):
+        // the receiver fills `x`, so arguments shift by one.
+        let ext = facts.lang == LangId::CSharp
+            && sym
+                .trait_name
+                .as_deref()
+                .is_some_and(|t| owner_type.is_none_or(|o| !eq_name(t, o, ci)));
+        let this_t = ext && sym.owner_type.as_deref().is_some_and(is_type_param);
+        let mut loose = false;
         if let Some(owner) = owner_type
             && !sym
                 .owner_type
                 .as_deref()
                 .is_some_and(|o| eq_name(o, owner, ci))
         {
-            continue;
+            // `this T` extends every type; a delegate parameter's type may come from an
+            // extension of the receiver's interface (`ServiceCollection` -> `IServiceCollection`).
+            // Any other extended type must not lend its callback (Moq `mock.Setup(x => ..)`).
+            // shortcut: only the `I`-prefixed name is tried, not the receiver's real hierarchy;
+            // walk it if extensions of other supertypes matter.
+            let of_interface = sym
+                .owner_type
+                .as_deref()
+                .and_then(|o| o.strip_prefix('I'))
+                .is_some_and(|o| eq_name(o, owner, ci));
+            if !(this_t || (ext && callback.is_some() && of_interface)) {
+                continue;
+            }
+            loose = true;
         }
+        let shift = usize::from(ext);
         let ty = match callback {
             None => sym.return_type.clone(),
             Some((a, p)) => sym
                 .params
-                .get(a)
+                .get(a + shift)
                 .and_then(|prm| prm.type_ref.as_ref())
                 .and_then(|t| callback_param_type(&t.raw, p)),
         };
         let Some(ret) = ty else {
             continue;
         };
-        let resolved = qualified_type(facts, &ret);
+        // `static T Received<T>(this T x)` returns the receiver's own type.
+        let resolved = match owner_type {
+            Some(owner) if this_t && sym.owner_type.as_deref() == Some(ret.base.as_str()) => {
+                owner.to_string()
+            }
+            _ => qualified_type(facts, &ret),
+        };
         if resolved.is_empty()
             || resolved == "void"
-            || (callback.is_some() && is_type_param(&resolved))
+            || ((callback.is_some() || this_t) && is_type_param(&resolved))
         {
             continue;
         }
-        if sym.params.len() == arg_count {
+        let rank = 2 * u8::from(loose) + u8::from(sym.params.len() != arg_count + shift);
+        if rank == 0 {
             return Some(resolved);
         }
-        if fallback.is_none() {
-            fallback = Some(resolved);
+        if fallback.as_ref().is_none_or(|(r, _)| rank < *r) {
+            fallback = Some((rank, resolved));
         }
     }
-    fallback
+    fallback.map(|(_, t)| t)
 }
 
 fn def_matches_arg_types(sym: &SymbolDef, expected: &[String]) -> bool {
@@ -5020,11 +5085,21 @@ fn collect_owner_context(
             if GENERIC_PRODUCER_NAMES.contains(&sym.name.as_str()) || sym.name.len() < 3 {
                 continue;
             }
-            if let Some(ret) = &sym.return_type {
-                let ret_name = resolve_import_alias(facts, ret.effective_type());
-                if set_contains(&exact, &ret_name, ci) || set_contains(&hierarchy, &ret_name, ci) {
-                    extra_set.insert(sym.name.clone());
-                }
+            let is_owner = |tr: &TypeRef| {
+                let name = resolve_import_alias(facts, tr.effective_type());
+                set_contains(&exact, &name, ci) || set_contains(&hierarchy, &name, ci)
+            };
+            // Producers, and methods handing the owner to a callback (`AddLib(cfg => ...)`).
+            if sym.return_type.as_ref().is_some_and(is_owner)
+                || sym
+                    .params
+                    .iter()
+                    .filter_map(|p| p.type_ref.as_ref())
+                    .any(|t| {
+                        (0..4).any(|i| callback_param_type(&t.raw, i).is_some_and(|c| is_owner(&c)))
+                    })
+            {
+                extra_set.insert(sym.name.clone());
             }
         }
         for td in &facts.types {

@@ -2401,6 +2401,102 @@ export class ListComponent {
             Has("items", "#each items as item", "direct call"),
         ],
     },
+    Case {
+        lang: "csharp-lambda-callbacks",
+        files: &[
+            (
+                "src/Lib/Config.cs",
+                "namespace Lib;\npublic class Config { public Config Register(int n) { return this; } }\npublic class Other { public Other Register(int n) { return this; } }\n",
+            ),
+            (
+                "src/Lib/LibServiceCollectionExtensions.cs",
+                r#"using System;
+using System.Linq.Expressions;
+namespace Lib;
+public static class LibServiceCollectionExtensions {
+    public static IServiceCollection AddLib(this IServiceCollection services, Action<Config> configure) { return services; }
+    public static IServiceCollection AddLib(this IServiceCollection services, Config config) { return services; }
+    public static void Pick(this IServiceCollection services, Func<int, Other, bool> f) {}
+    public static void Filter(this IServiceCollection services, Expression<Func<Config, bool>> f) {}
+    public static void Setup(this IServiceCollection services, Action<Config> f) {}
+}
+"#,
+            ),
+            (
+                "tests/LibTests.cs",
+                r#"using System;
+using Lib;
+public class LibTests {
+    void Run(IServiceCollection services) {
+        var sc = new ServiceCollection();
+        sc.AddLib(cfg => cfg.Register(1));
+        services.AddLib(cfg => { cfg.Register(2); });
+        services.Pick((n, o) => o.Register(3) != null);
+        services.Filter(c => c.Register(4) != null);
+        unknown.AddLib(cfg => cfg.Register(5));
+        Use(c => c.Register(6));
+        new Mock<Other>().Setup(m => m.Register(7));
+    }
+    void Use(Action<Config> f) {}
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Config.Register", "cfg.Register(1)", "callback of AddLib()"),
+            Has("Config.Register", "cfg.Register(2)", "callback of AddLib()"),
+            Has("Other.Register", "o.Register(3)", "callback of Pick()"),
+            Not("Config.Register", "o.Register(3)", ""),
+            Has("Config.Register", "c.Register(4)", "callback of Filter()"),
+            Not("Config.Register", "cfg.Register(5)", "exact"),
+            Has("Config.Register", "c.Register(6)", "callback of Use()"),
+            Not("Config.Register", "m.Register(7)", "callback"),
+        ],
+    },
+    Case {
+        lang: "csharp-dictionaries-mocks",
+        files: &[
+            ("tests/GlobalUsings.cs", "global using NSubstitute;\n"),
+            (
+                "src/Hooks.cs",
+                r#"using System.Collections.Concurrent;
+using System.Collections.Generic;
+public class Sub { public void Notify(int n) {} }
+public class Handler { public void Handle(int n) {} }
+public interface IRepo { void Delete(int n); }
+public static class Fluent { public static T Touch<T>(this T x, int n) { return x; } }
+public class Hooks {
+    private readonly ConcurrentDictionary<Sub, object?> _subs = new();
+    void Run(Dictionary<string, Handler> handlers, IServiceProvider sp, Sub s2) {
+        foreach (var s in _subs) { s.Key.Notify(1); }
+        foreach (var kv in handlers) kv.Value.Handle(2);
+        handlers["a"].Handle(3);
+        foreach (var h in sp.GetKeyedServices<Handler>("k")) h.Handle(4);
+        foreach (var kv2 in handlers) kv2.Key.Handle(6);
+        s2.Touch(1).Notify(7);
+    }
+}
+"#,
+            ),
+            (
+                "tests/HooksTests.cs",
+                "public class HooksTests {\n    void Run() {\n        var repo = Substitute.For<IRepo>();\n        repo.Received(1).Delete(5);\n    }\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("Sub.Notify", "s.Key.Notify(1)", "exact: Sub"),
+            Has("Handler.Handle", "kv.Value.Handle(2)", "exact: Handler"),
+            Has(
+                "Handler.Handle",
+                "handlers[\"a\"].Handle(3)",
+                "exact: Handler",
+            ),
+            Has("Handler.Handle", "h.Handle(4)", "exact: Handler"),
+            Not("Handler.Handle", "kv2.Key.Handle(6)", ""),
+            Has("IRepo.Delete", "repo.Received(1).Delete(5)", "exact: IRepo"),
+            Has("Sub.Notify", "s2.Touch(1).Notify(7)", "exact: Sub"),
+        ],
+    },
 ];
 
 const HIERARCHY: &[Case] = &[

@@ -288,6 +288,11 @@ fn extract_unwrapped(raw: &str) -> Option<String> {
         }
     }
 
+    // `dict[key].Save()` reaches the value; `foreach` over one yields a `KeyValuePair` instead.
+    if let Some((_, v)) = dictionary_args(trimmed) {
+        let v = normalize_type_name(v);
+        return (!v.is_empty()).then_some(v);
+    }
     let base = normalize_type_name(trimmed);
     if !WRAPPER_TYPES.contains(&base.as_str()) {
         return None;
@@ -304,6 +309,31 @@ fn extract_unwrapped(raw: &str) -> Option<String> {
         None
     } else {
         Some(inner_norm)
+    }
+}
+
+const DICTIONARY_TYPES: &[&str] = &[
+    "Dictionary",
+    "IDictionary",
+    "IReadOnlyDictionary",
+    "ConcurrentDictionary",
+    "SortedDictionary",
+    "ImmutableDictionary",
+    "FrozenDictionary",
+];
+
+/// Key and value types of a .NET dictionary: `Dictionary<string, Storage>` -> `(string, Storage)`.
+pub fn dictionary_args(raw: &str) -> Option<(&str, &str)> {
+    let raw = raw.trim().trim_end_matches('?');
+    let start = raw.find('<')?;
+    if !raw.ends_with('>')
+        || !DICTIONARY_TYPES.contains(&normalize_type_name(raw.get(..start)?).as_str())
+    {
+        return None;
+    }
+    match split_top_level(raw.get(start + 1..raw.len() - 1)?, ',').as_slice() {
+        [k, v] => Some((k.trim(), v.trim())),
+        _ => None,
     }
 }
 
@@ -326,13 +356,24 @@ pub fn split_top_level(s: &str, sep: char) -> Vec<&str> {
     parts
 }
 
-/// Type of parameter `idx` of a TS function type: `(s: Storage, i: number) => void` -> `Storage`.
-/// shortcut: TS arrow types only; C# `Action<T>`/`Func<T, R>` and Rust `impl Fn(&T)` each need
-/// one branch here once their extractors emit `TypeSource::CallbackParam`.
+/// Type of parameter `idx` of a callback type: TS `(s: Storage, i: number) => void` or C#
+/// `Action<Storage, int>`, `Func<Storage, bool>`, `Expression<Func<Storage, bool>>` -> `Storage`.
+/// shortcut: Rust `impl Fn(&T)` needs one branch here once its extractor emits
+/// `TypeSource::CallbackParam`.
 pub fn callback_param_type(raw: &str, idx: usize) -> Option<TypeRef> {
     let s = raw.trim();
     if !s.starts_with('(') {
-        return None;
+        let s = s.trim_end_matches('?');
+        let start = s.find('<')?;
+        let args = split_top_level(s.strip_suffix('>')?.get(start + 1..)?, ',');
+        let inputs = match normalize_type_name(s.get(..start)?).as_str() {
+            "Expression" => return callback_param_type(args.first()?, idx),
+            "Action" => &args[..],
+            "Func" => args.split_last()?.1,
+            _ => return None,
+        };
+        let tr = TypeRef::from_raw(inputs.get(idx)?);
+        return (!tr.base.is_empty()).then_some(tr);
     }
     let mut depth = 0i32;
     let close = s.char_indices().find_map(|(i, c)| {

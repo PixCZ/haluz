@@ -9,9 +9,9 @@ use crate::ir::{
     normalize_type_name,
 };
 use crate::lang::{
-    LanguageLayer, compact_signature, constructor_call, element_lambda_locals,
-    find_enclosing_scope, method_ref, named, named_child_count, node_span, node_text,
-    resolve_bounded_type_ref, unwrap_parens,
+    LanguageLayer, callback_param_locals, compact_signature, constructor_call,
+    element_lambda_locals, find_enclosing_scope, method_ref, named, named_child_count, node_span,
+    node_text, resolve_bounded_type_ref, unwrap_parens,
 };
 
 pub struct CSharpLayer;
@@ -597,28 +597,11 @@ fn extract_invocation(
     };
     let func = unwrap_parens(func);
     let (callee_name, receiver, line) = match member_parts(func) {
-        Some((name_node, expr)) => {
-            let recv = expr.and_then(|o| parse_receiver(o, src));
-            if let (Some(sym_idx), Some(r), Some(args)) =
-                (cur_sym, &recv, node.child_by_field_name("arguments"))
-            {
-                let callee = node_text(name_node, src);
-                for lambda in named(args)
-                    .into_iter()
-                    .filter_map(|a| a.named_child(0))
-                    .filter(|a| a.kind() == "lambda_expression")
-                {
-                    let params = lambda_param_names(lambda, src);
-                    let locals = element_lambda_locals(callee, r, lambda, &params);
-                    facts.symbols[sym_idx].locals.extend(locals);
-                }
-            }
-            (
-                node_text(name_node, src).to_string(),
-                recv,
-                name_node.start_position().row + 1,
-            )
-        }
+        Some((name_node, expr)) => (
+            node_text(name_node, src).to_string(),
+            expr.and_then(|o| parse_receiver(o, src)),
+            name_node.start_position().row + 1,
+        ),
         None if matches!(func.kind(), "identifier" | "generic_name") => (
             node_text(plain_name(func), src).to_string(),
             cur_type.map(|_| ReceiverExpr::This),
@@ -626,6 +609,36 @@ fn extract_invocation(
         ),
         None => return,
     };
+    // Untyped lambda parameters: collection elements (`xs.Where(s => ...)`), else typed from the
+    // callee's delegate parameter (`services.AddLib(cfg => ...)`).
+    if let (Some(sym_idx), Some(r), Some(args)) =
+        (cur_sym, &receiver, node.child_by_field_name("arguments"))
+    {
+        let args = named(args);
+        for (arg_index, lambda) in args.iter().enumerate().filter_map(|(i, a)| {
+            a.named_child(0)
+                .filter(|l| l.kind() == "lambda_expression")
+                .map(|l| (i, l))
+        }) {
+            let params = lambda_param_names(lambda, src);
+            let mut locals = if member_parts(func).is_some() {
+                element_lambda_locals(&callee_name, r, lambda, &params)
+            } else {
+                Vec::new()
+            };
+            if locals.is_empty() {
+                locals = callback_param_locals(
+                    Some(r),
+                    &callee_name,
+                    args.len(),
+                    arg_index,
+                    lambda,
+                    &params,
+                );
+            }
+            facts.symbols[sym_idx].locals.extend(locals);
+        }
+    }
 
     let args = node
         .child_by_field_name("arguments")
@@ -814,6 +827,8 @@ fn typed_factory<'a>(inv: Node<'a>, src: &[u8]) -> Option<Factory<'a>> {
                     | "GetService"
                     | "GetRequiredKeyedService"
                     | "GetKeyedService"
+                    | "GetServices"
+                    | "GetKeyedServices"
                     | "Resolve"
                     | "CreateInstance"
                     | "OfType"
@@ -827,15 +842,6 @@ fn typed_factory<'a>(inv: Node<'a>, src: &[u8]) -> Option<Factory<'a>> {
         return None;
     }
     let recv = func.child_by_field_name("expression")?;
-    // NSubstitute `repo.Received(1).Save()`: the same mock; a file without NSubstitute has
-    // its own `Received`.
-    if matches!(
-        node_text(name, src),
-        "Received" | "DidNotReceive" | "ReceivedWithAnyArgs" | "DidNotReceiveWithAnyArgs"
-    ) && src.windows(11).any(|w| w == b"NSubstitute")
-    {
-        return Some(Factory::Same(recv));
-    }
     let lambda = named(inv.child_by_field_name("arguments")?)
         .into_iter()
         .next()?
