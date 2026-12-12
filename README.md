@@ -1,4 +1,9 @@
-# haluz
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <img src="assets/logo-light.svg" alt="haluz" width="280">
+  </picture>
+</h1>
 
 **Your SSD is faster than a graph database.**
 
