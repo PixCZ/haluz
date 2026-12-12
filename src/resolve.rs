@@ -4937,6 +4937,32 @@ fn find_visible_local<'a>(
         .max_by_key(|b| b.decl_byte)
 }
 
+/// `callback_param_type`, following aliases of aliases and unions of them:
+/// `type H = Handler<E> | Middleware<E>` where each is `(c: Context) => R`.
+// shortcut: aliases are looked up in the callee's own file only, to depth 4.
+fn callback_param_via_aliases(
+    facts: &FileFacts,
+    raw: &str,
+    idx: usize,
+    ci: bool,
+    depth: u8,
+) -> Option<TypeRef> {
+    if let Some(t) = callback_param_type(raw, idx) {
+        return Some(t);
+    }
+    if depth >= 4 {
+        return None;
+    }
+    split_top_level(raw, '|').into_iter().find_map(|part| {
+        let name = normalize_type_name(part.trim());
+        let (_, value) = facts
+            .fn_aliases
+            .iter()
+            .find(|(n, _)| eq_name(n, &name, ci))?;
+        callback_param_via_aliases(facts, value, idx, ci, depth + 1)
+    })
+}
+
 fn resolve_import_alias(facts: &FileFacts, name: &str) -> String {
     let norm = normalize_type_name(name);
     let ci = facts.lang.is_case_insensitive();
@@ -5572,7 +5598,7 @@ fn find_return_type_in_facts(
                             .iter()
                             .find(|(n, _)| eq_name(n, &t.base, ci))
                             .map_or(t.raw.as_str(), |(_, v)| v.as_str());
-                        callback_param_type(raw, p)
+                        callback_param_via_aliases(facts, raw, p, ci, 0)
                     }
                     None => Some(t.clone()),
                 }),

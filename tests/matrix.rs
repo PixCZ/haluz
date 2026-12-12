@@ -1010,6 +1010,23 @@ test "saves" {
 /// queries by an import alias.
 const GAPS: &[Case] = &[
     Case {
+        lang: "ts-callback-through-alias-chain",
+        files: &[
+            (
+                "a.ts",
+                "export class Req { text(): string { return ''; } }\nexport class Ctx { req: Req = new Req(); }\nexport type Handler<E = any> = (c: Ctx, next: () => void) => void;\nexport type Mw<E = any> = (c: Ctx) => Promise<void>;\nexport type H<E = any> = Handler<E> | Mw<E>;\nexport type Alias = Handler;\nexport class App {\n  use(h: H): void {}\n  on(h: Alias): void {}\n}\n",
+            ),
+            (
+                "b.test.ts",
+                "import { App } from './a';\nconst app = new App();\napp.use((c) => { c.req.text(); });\napp.on((c) => { c.req.text(); });\n",
+            ),
+        ],
+        checks: &[
+            Has("Req.text", "app.use((c)", "exact: Req"),
+            Has("Req.text", "app.on((c)", "exact: Req"),
+        ],
+    },
+    Case {
         lang: "csharp-nested-class-and-same-named-method",
         files: &[
             ("A.cs", "class Outer {\n    internal class Handler { }\n}\n"),

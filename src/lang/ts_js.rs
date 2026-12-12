@@ -174,10 +174,14 @@ fn walk(
                 return;
             };
             let type_name = node_text(name_node, src).to_string();
-            // `type Handler = (c: Context) => void`: remembered for callback parameter typing.
+            // `type Handler = (c: Context) => void`: remembered for callback parameter typing,
+            // as are aliases of aliases (`type H = Handler<E> | Middleware<E>`) that lead to one.
             if node.kind() == "type_alias_declaration"
                 && let Some(value) = node.child_by_field_name("value")
-                && value.kind() == "function_type"
+                && matches!(
+                    value.kind(),
+                    "function_type" | "generic_type" | "type_identifier" | "union_type"
+                )
             {
                 facts
                     .fn_aliases
