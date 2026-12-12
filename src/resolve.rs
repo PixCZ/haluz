@@ -249,8 +249,16 @@ impl ExploreResult {
         if self.filtered_out > 0 {
             let _ = writeln!(
                 out,
-                "# {} — {} def(s), {} {item_noun}(s) (filtered {} other '{}' call(s))",
-                self.query, self.total_defs, self.total_calls, self.filtered_out, self.symbol
+                "# {} — {} def(s), {} {item_noun}(s) (filtered {} other {} call(s))",
+                self.query,
+                self.total_defs,
+                self.total_calls,
+                self.filtered_out,
+                self.symbol
+                    .split(' ')
+                    .map(|t| format!("'{t}'"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
             );
         } else {
             let _ = writeln!(
@@ -673,7 +681,12 @@ fn explore_at_root_once(
 ) -> Result<ExploreResult, String> {
     let orig_parent = orig_file.and_then(Path::parent);
     let trimmed_q = req.query.trim();
-    if looks_like_file_path(trimmed_q) {
+    // A path with spaces counts only when that file exists, so prose like `read src/a.rs` stays a query.
+    let spaced_file = trimmed_q.contains(char::is_whitespace)
+        && for_path(Path::new(trimmed_q)).is_some()
+        && (root.join(trimmed_q).is_file()
+            || orig_parent.is_some_and(|p| p.join(trimmed_q).is_file()));
+    if spaced_file || looks_like_file_path(trimmed_q) {
         let q_path = Path::new(trimmed_q);
         let candidate = if q_path.is_absolute() {
             q_path.to_path_buf()
@@ -2764,13 +2777,16 @@ impl QuerySession {
 
         if !type_defs.is_empty()
             && sym_defs.iter().all(|d| {
-                d.def
-                    .owner_type
-                    .as_deref()
-                    .is_some_and(|o| eq_name(o, ident, ci_any))
+                // A `describe('UserService')` test block is titled by the type but owns nothing.
+                d.def.kind == SymbolKind::Test
+                    || d.def
+                        .owner_type
+                        .as_deref()
+                        .is_some_and(|o| eq_name(o, ident, ci_any))
             })
         {
             // Type-centric query: return type def + methods + semantic usages.
+            sym_defs.retain(|d| d.def.kind != SymbolKind::Test);
             let usages = self.collect_type_usages(&candidates, ident);
             let callees = self.collect_outgoing_callees(&sym_defs);
             return Ok(self.build_result(
@@ -2789,7 +2805,7 @@ impl QuerySession {
         }
 
         // Otherwise run full symbol search (finds defs + calls).
-        self.explore_symbol(
+        let mut res = self.explore_symbol(
             raw_query,
             None,
             ident,
@@ -2797,7 +2813,26 @@ impl QuerySession {
             selector_hint,
             max_results,
             include_source,
-        )
+        )?;
+        if !type_defs.is_empty() {
+            // A same-named method elsewhere (`Handler()`) must not hide `class Handler`.
+            let types = self.build_result(
+                raw_query,
+                ident,
+                &[],
+                &type_defs,
+                &[],
+                0,
+                &[],
+                &[],
+                max_results,
+                include_source,
+                ResultKind::TypeUsages,
+            );
+            res.total_defs += types.total_defs;
+            res.types = types.types;
+        }
+        Ok(res)
     }
 
     fn collect_string_selector_matches(

@@ -1010,6 +1010,68 @@ test "saves" {
 /// queries by an import alias.
 const GAPS: &[Case] = &[
     Case {
+        lang: "csharp-nested-class-and-same-named-method",
+        files: &[
+            ("A.cs", "class Outer {\n    internal class Handler { }\n}\n"),
+            (
+                "B.cs",
+                "class Wrapper {\n    public void Handler() { }\n}\n",
+            ),
+        ],
+        checks: &[Def("Handler", "type Handler")],
+    },
+    Case {
+        lang: "pascal-uses-if-else",
+        files: &[(
+            "u.pas",
+            "unit u;\ninterface\nuses\n{$IF DEFINED(FPC)}\n  RTTI;\n{$ELSE}\n  System.Rtti;\n{$ENDIF}\ntype\n  THelper = class helper for TRttiType\n  public\n    function F(const A: Pointer): TObject;\n  end;\nimplementation\nend.\n",
+        )],
+        checks: &[Def("THelper", "type THelper")],
+    },
+    Case {
+        lang: "pascal-else-type-survives-unrelated-error",
+        files: &[(
+            "b.pas",
+            "unit b;\ninterface\ntype\n{$IFDEF MSWINDOWS}\n  TWin = class\n    procedure W;\n  end;\n{$ELSE}\n  TPosix = class\n    procedure P;\n  end;\n{$ENDIF}\nimplementation\nprocedure Broken;\nbegin\n  {$IFDEF FPC} if A then begin {$ELSE} if B then begin {$ENDIF}\n    X;\n  end;\n  ) ) );\nend;\nend.\n",
+        )],
+        checks: &[Def("TPosix", "type TPosix"), Def("TWin", "type TWin")],
+    },
+    Case {
+        lang: "pascal-helper-parent-not-target",
+        files: &[(
+            "h.pas",
+            "unit h;\ninterface\ntype\n  TBase = class\n  end;\n  TH = class helper(TBaseHelper) for TBase\n  end;\nimplementation\nend.\n",
+        )],
+        checks: &[Def("TH", "type TH : TBaseHelper`")],
+    },
+    Case {
+        lang: "python-path-with-space",
+        files: &[("app/my mod.py", "def hello_spaced():\n    pass\n")],
+        checks: &[Def("app/my mod.py", "hello_spaced")],
+    },
+    Case {
+        lang: "ts-describe-shadows-class",
+        files: &[
+            (
+                "src/user.service.ts",
+                "@Injectable({ providedIn: 'root' })\nexport class UserService {\n  login(): void {}\n}\n",
+            ),
+            (
+                "src/user.service.spec.ts",
+                "describe('UserService', () => {\n  it('logs in', () => {});\n});\n",
+            ),
+        ],
+        checks: &[Def("UserService", "type UserService")],
+    },
+    Case {
+        lang: "pascal-class-helper",
+        files: &[(
+            "u.pas",
+            "unit u;\ninterface\ntype\n  TFoo = class(TObject)\n  end;\n  TFooHelper = class helper for TFoo\n    procedure Hello;\n  end;\nimplementation\nprocedure TFooHelper.Hello;\nbegin\nend;\nend.\n",
+        )],
+        checks: &[Def("TFooHelper", "type TFooHelper")],
+    },
+    Case {
         lang: "rust-unwrap-import",
         files: &[
             (

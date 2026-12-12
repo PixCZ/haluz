@@ -121,6 +121,7 @@ pub fn parse_file(path: &Path, source: &[u8]) -> Option<FileFacts> {
         let tree = c_header_fallback(layer.id(), ext, source, parser.parse(source, None)?);
         let tree = ts_generic_line_fallback(layer.id(), ext, source, tree);
         let tree = export_macro_fallback(layer.id(), source, tree);
+        let tree = pascal_conditional_fallback(layer.id(), source, tree);
         let mut facts = layer.extract(path, source, &tree);
         facts.prune_opaque_top_locals();
         facts
@@ -387,6 +388,79 @@ fn export_macro_fallback(id: LangId, source: &[u8], tree: tree_sitter::Tree) -> 
     }
 }
 
+/// `uses {$IF DEFINED(FPC)} RTTI; {$ELSE} System.Rtti; {$ENDIF}`: the grammar reads both
+/// branches as one clause and loses the whole unit. Blanking every `{$ELSE}` branch keeps the
+/// first one; newlines stay, so offsets and line numbers still slice the original source.
+// shortcut: no `(*$IF*)` directives and none inside strings or comments; the patched parse is
+// kept only when it has fewer errors.
+fn pascal_conditional_fallback(
+    id: LangId,
+    source: &[u8],
+    tree: tree_sitter::Tree,
+) -> tree_sitter::Tree {
+    if id != LangId::Pascal || !tree.root_node().has_error() {
+        return tree;
+    }
+    let mut patched = source.to_vec();
+    // Per open `{$IF`: whether it sits in a `uses` clause, and where its `{$ELSE}` began. Other
+    // branches (`{$IFDEF X} TWin = class .. {$ELSE} TPosix = class ..`) hold real definitions.
+    let mut open: Vec<(bool, Option<usize>)> = Vec::new();
+    let mut changed = false;
+    let mut i = 0;
+    while i < source.len() {
+        if !source[i..].starts_with(b"{$") {
+            i += 1;
+            continue;
+        }
+        let end = source[i..]
+            .iter()
+            .position(|&b| b == b'}')
+            .map_or(source.len(), |p| i + p + 1);
+        let word: String = source[i + 2..end]
+            .iter()
+            .take_while(|b| b.is_ascii_alphabetic())
+            .map(|b| b.to_ascii_lowercase() as char)
+            .collect();
+        match word.as_str() {
+            "if" | "ifdef" | "ifndef" | "ifopt" => {
+                let head = String::from_utf8_lossy(&source[..i]).to_ascii_lowercase();
+                let in_uses = head
+                    .rfind("uses")
+                    .is_some_and(|u| head.rfind(';').is_none_or(|s| u > s));
+                open.push((in_uses, None));
+            }
+            "else" | "elseif" => {
+                if let Some((true, top @ None)) = open.last_mut() {
+                    *top = Some(i);
+                }
+            }
+            "endif" | "ifend" => {
+                if let Some((_, Some(start))) = open.pop() {
+                    for b in &mut patched[start..end] {
+                        if !matches!(b, b'\n' | b'\r') {
+                            *b = b' ';
+                        }
+                    }
+                    changed = true;
+                }
+            }
+            _ => {}
+        }
+        i = end;
+    }
+    if !changed {
+        return tree;
+    }
+    let mut parser = tree_sitter::Parser::new();
+    if parser.set_language(&tree.language()).is_err() {
+        return tree;
+    }
+    match parser.parse(patched, None) {
+        Some(t) if error_count(&t) < error_count(&tree) => t,
+        _ => tree,
+    }
+}
+
 fn error_count(tree: &tree_sitter::Tree) -> usize {
     let mut n = 0;
     let mut c = tree.walk();
@@ -594,6 +668,7 @@ fn parse_one_reusing(
         let tree = c_header_fallback(id, ext, content.as_bytes(), tree);
         let tree = ts_generic_line_fallback(id, ext, content.as_bytes(), tree);
         let tree = export_macro_fallback(id, content.as_bytes(), tree);
+        let tree = pascal_conditional_fallback(id, content.as_bytes(), tree);
         let mut facts = layer.extract(path, content.as_bytes(), &tree);
         facts.prune_opaque_top_locals();
         facts

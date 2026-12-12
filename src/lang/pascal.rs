@@ -60,7 +60,8 @@ fn walk(
             let Some(ty_node) = node.child_by_field_name("type") else {
                 return;
             };
-            if matches!(ty_node.kind(), "declClass" | "declIntf") {
+            // `class helper for T` / `record helper for T` are separate grammar nodes.
+            if matches!(ty_node.kind(), "declClass" | "declIntf" | "declHelper") {
                 let kind = if ty_node.kind() == "declIntf" {
                     TypeKind::Interface
                 } else {
@@ -214,8 +215,13 @@ fn collect_pascal_class(
     facts: &mut FileFacts,
 ) {
     let mut cursor = node.walk();
+    // `class helper(TBase) for T`: only the parenthesised parent is a supertype, not `T`.
+    let parent_ids: Vec<usize> = node
+        .children_by_field_name("parent", &mut node.walk())
+        .map(|n| n.id())
+        .collect();
     for child in node.named_children(&mut cursor) {
-        if node.child_by_field_name("parent").is_some() && child.kind() == "typeref" {
+        if child.kind() == "typeref" && parent_ids.contains(&child.id()) {
             let norm = normalize_type_name(node_text(child, src));
             if !norm.is_empty() && !supertypes.contains(&norm) {
                 supertypes.push(norm);
