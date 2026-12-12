@@ -2973,11 +2973,11 @@ def application():
         "two-word phrase query failed:\n{two_word}"
     );
 
-    // Literal text inside non-code config/i18n files (e.g. `.json`).
+    // Literal text inside config/i18n files (e.g. `.json`), reported inside the key it sits in.
     let json_match = run_explore(fx.path(), "Session expired please sign in");
     assert!(
         json_match.contains("## Matches")
-            && json_match.contains("i18n/messages.json:2 in `<top-level>` [exact: literal match]"),
+            && json_match.contains("i18n/messages.json:2 in `auth_expired` [exact: literal match]"),
         "JSON literal text query failed:\n{json_match}"
     );
 

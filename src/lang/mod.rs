@@ -1,4 +1,5 @@
 pub mod c_cpp;
+pub mod config;
 pub mod csharp;
 pub mod extra;
 pub mod go;
@@ -64,8 +65,13 @@ static ZIG_LAYER: extra::ZigLayer = extra::ZigLayer;
 static HTML_LAYER: web::HtmlLayer = web::HtmlLayer;
 static CSS_LAYER: web::CssLayer = web::CssLayer;
 static SQL_LAYER: sql::SqlLayer = sql::SqlLayer;
+static YAML_LAYER: config::YamlLayer = config::YamlLayer;
+static JSON_LAYER: config::JsonLayer = config::JsonLayer;
+static XML_LAYER: config::XmlLayer = config::XmlLayer;
+static TOML_LAYER: config::TomlLayer = config::TomlLayer;
+static PROPERTIES_LAYER: config::PropertiesLayer = config::PropertiesLayer;
 
-static ALL_LANGUAGES: [&dyn LanguageLayer; 23] = [
+static ALL_LANGUAGES: [&dyn LanguageLayer; 28] = [
     &JAVA_LAYER,
     &TS_LAYER,
     &JS_LAYER,
@@ -89,6 +95,11 @@ static ALL_LANGUAGES: [&dyn LanguageLayer; 23] = [
     &HTML_LAYER,
     &CSS_LAYER,
     &SQL_LAYER,
+    &YAML_LAYER,
+    &JSON_LAYER,
+    &XML_LAYER,
+    &TOML_LAYER,
+    &PROPERTIES_LAYER,
 ];
 
 pub fn all_languages() -> &'static [&'static dyn LanguageLayer] {
@@ -105,9 +116,12 @@ pub fn for_path(path: &Path) -> Option<&'static dyn LanguageLayer> {
     })
 }
 
+/// Extensions scanned with the code. Configuration formats are left out: every `name` key in a
+/// `package.json` would otherwise turn up for each query.
 pub fn all_extensions() -> Vec<&'static str> {
     all_languages()
         .iter()
+        .filter(|layer| !layer.id().is_config())
         .flat_map(|layer| layer.extensions().iter().copied())
         .collect()
 }

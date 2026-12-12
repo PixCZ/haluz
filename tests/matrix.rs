@@ -1010,6 +1010,96 @@ test "saves" {
 /// queries by an import alias.
 const GAPS: &[Case] = &[
     Case {
+        lang: "config-flow-inline-quoted-and-placeholders",
+        files: &[
+            (
+                "flow.yml",
+                "flow: {alpha: 1, beta: {gamma: 2}}\nurl: http://${server.host}:${server.port:8080}/x\nserver:\n  port: 1\n  host: h\n",
+            ),
+            (
+                "inline.toml",
+                "inline = { k = 1, n = { z = 2 } }\n\"quoted.dot\" = 1\na.\"b.c\".d = 2\n",
+            ),
+        ],
+        checks: &[
+            Def("beta.gamma", "gamma: 2"),
+            Def("inline.n.z", "z = 2"),
+            Def("a.b.c.d", "d = 2"),
+            Def("server.port", "port: 1"),
+            Has("server.port", "${server.port:8080}", "config reference"),
+            Has("server.host", "${server.host}", "config reference"),
+        ],
+    },
+    Case {
+        lang: "config-formats-yaml-properties-json-toml-xml",
+        files: &[
+            (
+                "application.yml",
+                "server:\n  port: 8080\nbuild-app:\n  stage: build\ntest-app:\n  needs: [build-app]\n",
+            ),
+            (
+                "application.properties",
+                "server.port=8080\nspring.application.name=x\n",
+            ),
+            (
+                "package.json",
+                "{\"name\":\"x\",\"scripts\":{\"build\":\"ng build\"}}",
+            ),
+            (
+                "Cargo.toml",
+                "[package]\nname = \"x\"\n[dependencies.serde]\nversion = \"1\"\n",
+            ),
+            (
+                "UserMapper.xml",
+                "<mapper namespace=\"com.x.UserMapper\">\n  <select id=\"selectById\" resultType=\"com.x.User\">select 1</select>\n</mapper>\n",
+            ),
+            (
+                "src/UserMapper.java",
+                "public interface UserMapper { User selectById(long id); }\nclass User { }\n",
+            ),
+            (
+                "src/A.java",
+                "class A { @Value(\"${server.port}\") int p; }\n",
+            ),
+        ],
+        checks: &[
+            Def("application.yml", "port: 8080"),
+            Def("server.port", "[server] `port: 8080`"),
+            Def("server.port", "server.port=8080"),
+            Has("server.port", "@Value", "literal match"),
+            Def("build-app", "build-app:"),
+            Has("build-app", "needs: [build-app]", "config reference"),
+            Def("scripts.build", "ng build"),
+            Def("dependencies.serde.version", "version = \"1\""),
+            Def("UserMapper.selectById", "User selectById(long id)"),
+            Def("UserMapper.selectById", "<select id=\"selectById\""),
+        ],
+    },
+    Case {
+        lang: "java-varargs-subtype-and-unknown-argument",
+        files: &[(
+            "BaseTest.java",
+            "public class BaseTest {\n    protected User mockAuth(GrantedAuthority... authorities) { return null; }\n    void use(SimpleGrantedAuthority role, ExternalAuthority ext, String text) {\n        mockAuth(role);\n        mockAuth(ext);\n        mockAuth(text);\n    }\n}\nclass User { }\ninterface GrantedAuthority { }\nclass SimpleGrantedAuthority implements GrantedAuthority { }\n",
+        )],
+        checks: &[
+            Has(
+                "BaseTest.mockAuth(GrantedAuthority...)",
+                "mockAuth(role)",
+                "exact: BaseTest",
+            ),
+            Has(
+                "BaseTest.mockAuth(GrantedAuthority...)",
+                "mockAuth(ext)",
+                "probable: BaseTest",
+            ),
+            Not(
+                "BaseTest.mockAuth(GrantedAuthority...)",
+                "mockAuth(text)",
+                "BaseTest",
+            ),
+        ],
+    },
+    Case {
         lang: "multi-term-with-non-symbol-word-and-file-queries",
         files: &[
             ("src/MyEnum.java", "public enum MyEnum { A, B }\n"),

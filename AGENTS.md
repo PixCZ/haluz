@@ -8,7 +8,8 @@ Guide for coding agents working in this repository (`haluz`).
 
 **haluz** is a stateless, zero-dependency, CodeGraph-style **Model Context Protocol (MCP)** server
 in pure Rust powered internally by **ripgrep** (`ignore`, `grep-searcher`, `grep-regex`) and
-**Tree-sitter** ASTs (and a custom VB.NET extractor) across 23 languages.
+**Tree-sitter** ASTs (and a custom VB.NET extractor) across 23 languages, plus key lookup in
+YAML, JSON, XML, TOML and `.properties` files.
 
 What users see lives in `README.md`.
 
@@ -42,6 +43,7 @@ Core invariants:
 | `src/search.rs`                  | Parallel ripgrep walk (`ignore`) + short-circuit matcher (`grep-searcher`)   |
 | `src/ir.rs`                      | Normalized semantic IR (types, supertypes, fields, imports, symbols, calls)  |
 | `src/lang/`                      | `LanguageLayer` implementations across 23 languages (Tree-sitter + VB.NET)   |
+| `src/lang/config.rs`             | YAML, JSON, XML, TOML, `.properties`: keys as defs, queried on demand        |
 | `src/resolve.rs`                 | Ephemeral `QuerySession`, type/overload/hierarchy resolver, compact output   |
 | `src/sandbox.rs`                 | macOS Seatbelt & Linux Landlock sandboxes + `run_sandbox_self_check`         |
 | `src/bin/haluz-setup/`           | Separate `haluz-setup` installer (`install`, `setup`, `uninstall`)           |

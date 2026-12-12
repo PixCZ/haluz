@@ -2,19 +2,22 @@
 
 **Your SSD is faster than a graph database.**
 
-**haluz** (`/ˈha.luz/`, *"ha-looz"*) — Czech for *a tree branch* (Tree-sitter ASTs) and slang for *a wild stroke of luck* — gives AI coding agents CodeGraph-level code intelligence across 23 languages with **zero index, zero SQLite, and zero background daemon**.
+**haluz** (`/ˈha.luz/`, *"ha-looz"*) — Czech for *a tree branch* (Tree-sitter ASTs) and slang for *a wild stroke of luck* — is an **MCP server that answers AI coding agents' code questions across 23 languages in one call.** It works the moment it starts — point it at any repository, no index to build and no setup to run. Queries return in tens of milliseconds, and the agent gets at once what otherwise takes a dozen greps and whole-file reads — **fewer tokens, fewer round-trips, faster work.**
+
+Ask `code_explore` *"OrderService.save"* and it returns the definition with line-numbered source plus only the **real call sites** — filtered by receiver type, inheritance and overloads, so `other.save()` on an unrelated class is not listed.
 
 ## Why haluz?
 
-Persistent code indexers and graph databases sound faster on paper, yet in practice **parallel on-demand disk scanning with ripgrep + parsing only the narrowed candidate files with Tree-sitter is often much faster than any graph database**:
-
-- **Zero index, zero staleness**: no initial indexing wait, no `.codegraph/` clutter, no SQLite lock contention, and no background daemon — always 100% up to date immediately after edits or `git checkout`.
-- **Semantic precision without raw-grep noise**: resolves receiver types, local type inference (`var`, `:=`, `let`, `const`), return types across files, import aliases, interfaces/traits/inheritance, and method overloads instead of drowning agents in false-positive text matches.
-- **One compact MCP tool (`code_explore`)**: returns focused definitions and verified call sites in a single round-trip, keeping subagent prompts and token usage minimal — all running fail-closed inside an OS kernel sandbox.
+- **Fast without an index**: ripgrep scans the repo in parallel and Tree-sitter parses only the few candidate files, on every query. No indexing step, no database, no background daemon — and nothing to go stale after an edit or `git checkout`.
+- **Fewer tokens**: one compact tool returns focused definitions and verified call sites in a single round-trip, so agents and their subagents stop reading whole files to answer "who calls this?".
+- **Precise, not grep**: resolves receiver types, local type inference (`var`, `:=`, `let`, `const`), return types across files, import aliases, interfaces/traits/inheritance, overloads, lambdas and extension methods instead of drowning the agent in look-alike text matches.
+- **Safe by construction**: strictly read-only and no exec, enforced fail-closed by the OS kernel sandbox; network is blocked too on macOS and Linux.
 
 ## Supported Languages (23)
 
 C, C#, C++, CSS / SCSS / Sass / Less, Dart, Elixir, Go, HTML templates (Angular, Vue, Svelte), Java, JavaScript / JSX, Kotlin, Lua, Pascal / Delphi, PHP, Python, Ruby, Rust, SQL / T-SQL, Scala, Swift, TypeScript / TSX, Visual Basic .NET, and Zig.
+
+Configuration files (YAML, JSON, XML, TOML, `.properties`) are searched by key, so `server.port` finds its definition and `@Value("${server.port}")`, and `UserMapper.selectById` also finds its `<select id>` in the mapper XML.
 
 <details>
 <summary>File extensions</summary>
@@ -396,18 +399,6 @@ Verify kernel enforcement on your machine at any time:
 ```sh
 haluz sandbox-check
 ```
-
-## Architecture
-
-1. **Candidate Search (`src/search.rs`)**: Parallel ripgrep directory walk (`ignore::WalkBuilder`) + fast short-circuiting match (`grep_searcher::Searcher`) narrows a repository to candidate files in milliseconds.
-2. **Language Layer (`src/lang/`)**: Each language implements `LanguageLayer` using its `tree-sitter-*` grammar to extract a normalized semantic IR (`src/ir.rs`: types, supertypes, fields, imports, symbols, locals, and call sites).
-3. **Stateless Type & Overload Resolver (`src/resolve.rs`)**: Creates an ephemeral `QuerySession` per query (dropped immediately after), resolves receiver types, inferred locals, call chains, type hierarchies, and overload arguments, and formats compact plain text or structured JSON.
-
-### Adding a New Language
-
-1. Add the `tree-sitter-<lang>` crate to `Cargo.toml`.
-2. Create `src/lang/<lang>.rs` implementing `LanguageLayer`.
-3. Register the static layer in `ALL_LANGUAGES` inside `src/lang/mod.rs`.
 
 ## License
 

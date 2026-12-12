@@ -25,6 +25,11 @@ pub enum LangId {
     Html,
     Css,
     Sql,
+    Yaml,
+    Json,
+    Xml,
+    Toml,
+    Properties,
 }
 
 impl LangId {
@@ -53,7 +58,20 @@ impl LangId {
             LangId::Html => "html",
             LangId::Css => "css",
             LangId::Sql => "sql",
+            LangId::Yaml => "yaml",
+            LangId::Json => "json",
+            LangId::Xml => "xml",
+            LangId::Toml => "toml",
+            LangId::Properties => "properties",
         }
+    }
+
+    /// Configuration formats: their keys are looked up on demand, not scanned with the code.
+    pub fn is_config(self) -> bool {
+        matches!(
+            self,
+            LangId::Yaml | LangId::Json | LangId::Xml | LangId::Toml | LangId::Properties
+        )
     }
 
     pub fn is_case_insensitive(self) -> bool {

@@ -214,7 +214,9 @@ impl ExploreResult {
         let dup_tests = add(&mut self.test_calls, &self.calls, other.test_calls, |c| {
             (c.path.clone(), c.line)
         });
-        self.symbol = format!("{} {}", self.symbol, other.symbol);
+        if !self.symbol.split(' ').any(|t| t == other.symbol) {
+            self.symbol = format!("{} {}", self.symbol, other.symbol);
+        }
         self.total_defs += other.total_defs.saturating_sub(dup_defs);
         self.total_calls += other.total_calls.saturating_sub(dup_calls + dup_tests);
         self.filtered_out += other.filtered_out;
@@ -674,6 +676,27 @@ fn explore_at_root(
             include_source: req.include_source,
         };
         return explore_at_root_once(&retry, root, orig_file);
+    }
+    // `UserMapper.selectById`: the Java method, plus its `<select id>` in the mapper XML.
+    if res.total_defs > 0
+        && let Some((owner, member)) = q.split_once('.')
+        && !member.contains('.')
+        && ["Mapper", "Dao", "DAO"].iter().any(|s| owner.ends_with(s))
+    {
+        let mut session = QuerySession::new(root.to_path_buf());
+        if let Some(xml) = session.mapper_xml_defs(req, owner, member)? {
+            let mut res = res;
+            res.absorb(xml);
+            return Ok(res);
+        }
+    }
+    // Nothing in the code: a configuration key (`server.port`) or a job, bean or class named
+    // in YAML / XML / `.properties`.
+    if res.total_defs == 0 && res.total_calls == 0 {
+        let mut session = QuerySession::new(root.to_path_buf());
+        if let Some(cfg) = session.config_key_lookup(req)? {
+            return Ok(cfg);
+        }
     }
     Ok(res)
 }
@@ -3187,6 +3210,131 @@ impl QuerySession {
         )))
     }
 
+    /// The `<select id="member">` of the mapper whose `namespace` ends in `owner`.
+    fn mapper_xml_defs(
+        &mut self,
+        req: &ExploreRequest,
+        owner: &str,
+        member: &str,
+    ) -> Result<Option<ExploreResult>, String> {
+        let scan =
+            find_candidate_files(&self.root, &regex_escape(member), &["xml"], MAX_SCAN_FILES)?;
+        self.load_files_parallel(&scan.files);
+        let mut defs: Vec<MatchedDef> = Vec::new();
+        for path in &scan.files {
+            let Some(facts) = self.files.get(path) else {
+                continue;
+            };
+            for (idx, sym) in facts.symbols.iter().enumerate() {
+                if sym.name == member && sym.owner_type.as_deref() == Some(owner) {
+                    defs.push(MatchedDef {
+                        path: path.clone(),
+                        sym_idx: idx,
+                        def: sym.clone(),
+                    });
+                }
+            }
+        }
+        if defs.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(self.build_result(
+            &req.query,
+            member,
+            &defs,
+            &[],
+            &[],
+            0,
+            &[],
+            &[],
+            req.max_results,
+            req.include_source,
+            ResultKind::Calls,
+        )))
+    }
+
+    /// `server.port`, `build-app`, `UserMapper`: definitions in configuration files (the key, a
+    /// job, a mapper id) and uses of the name in them, plus its textual uses in the code
+    /// (`@Value("${server.port}")`). None when no configuration file has it.
+    fn config_key_lookup(&mut self, req: &ExploreRequest) -> Result<Option<ExploreResult>, String> {
+        let q = req.query.trim();
+        let key_like = q.len() >= 2
+            && q.chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '-'));
+        if !key_like {
+            return Ok(None);
+        }
+        let last = q.rsplit('.').next().unwrap_or(q);
+        let exts: Vec<&str> = crate::lang::all_languages()
+            .iter()
+            .filter(|l| l.id().is_config())
+            .flat_map(|l| l.extensions().iter().copied())
+            .collect();
+        let scan = find_candidate_files(&self.root, &regex_escape(last), &exts, MAX_SCAN_FILES)?;
+        self.load_files_parallel(&scan.files);
+        let mut defs: Vec<MatchedDef> = Vec::new();
+        let mut calls: Vec<MatchedCall> = Vec::new();
+        for path in &scan.files {
+            let Some(facts) = self.files.get(path) else {
+                continue;
+            };
+            for (idx, sym) in facts.symbols.iter().enumerate() {
+                let full = match &sym.owner_type {
+                    Some(o) => format!("{o}.{}", sym.name),
+                    None => sym.name.clone(),
+                };
+                if full == q
+                    || full.ends_with(&format!(".{q}"))
+                    || (!q.contains('.') && sym.name == q)
+                {
+                    defs.push(MatchedDef {
+                        path: path.clone(),
+                        sym_idx: idx,
+                        def: sym.clone(),
+                    });
+                }
+            }
+            for call in facts.calls.iter().filter(|c| c.callee_name == q) {
+                calls.push(MatchedCall {
+                    path: path.clone(),
+                    line: call.line,
+                    enclosing: "<config>".to_string(),
+                    confidence: Confidence::Exact,
+                    reason: "config reference".to_string(),
+                    snippet: self.call_snippet(path, call.byte_offset, call.line),
+                    sort_rank: 0,
+                });
+            }
+        }
+        if defs.is_empty() && calls.is_empty() {
+            return Ok(None);
+        }
+        let mut res = self.build_result(
+            &req.query,
+            q,
+            &defs,
+            &[],
+            &calls,
+            0,
+            &[],
+            &[],
+            req.max_results,
+            req.include_source,
+            ResultKind::Calls,
+        );
+        // `@Value("${server.port}")`: the key as text in the code.
+        if q.contains('.')
+            && let Some(lit) = self.try_literal_phrase_search(
+                &format!("\"{q}\""),
+                req.max_results,
+                req.include_source,
+            )?
+        {
+            res.absorb(lit);
+        }
+        Ok(Some(res))
+    }
+
     /// `load_json save_json`, `Limiter.process soft_limit`: each term gets the exact lookup it
     /// would get alone, and the results are joined. Sentences and terms that match nothing
     /// fall through to the scored search.
@@ -4385,6 +4533,64 @@ impl QuerySession {
         None
     }
 
+    /// Whether `actual` extends or implements `exp` through types the repo declares.
+    fn is_subtype_of(&self, actual: &str, exp: &str) -> bool {
+        let target = normalize_type_name(exp);
+        let mut stack = vec![normalize_type_name(actual)];
+        let mut seen: HashSet<String> = HashSet::new();
+        while let Some(t) = stack.pop() {
+            if t == target {
+                return true;
+            }
+            if !seen.insert(t.clone()) || seen.len() > 32 {
+                continue;
+            }
+            for td in self.files.values().flat_map(|f| f.types.iter()) {
+                if td.name == t {
+                    stack.extend(td.supertypes.iter().map(|s| normalize_type_name(s)));
+                }
+            }
+        }
+        false
+    }
+
+    /// A mismatch that cannot be judged: one of the types is declared nowhere in the repo and
+    /// neither is a plain value type (`String`, `int`), which overloads are told apart by.
+    fn is_unrelated_unknown(&self, actual: &str, exp: &str) -> bool {
+        let known = |t: &str| {
+            let n = normalize_type_name(t);
+            self.files
+                .values()
+                .any(|f| f.types.iter().any(|td| td.name == n))
+        };
+        let value = |t: &str| {
+            let n = normalize_type_name(t);
+            canonical_primitive_name(&n).is_some()
+                || matches!(
+                    n.as_str(),
+                    "String"
+                        | "Object"
+                        | "Boolean"
+                        | "Character"
+                        | "Number"
+                        | "BigDecimal"
+                        | "BigInteger"
+                        | "Date"
+                        | "LocalDate"
+                        | "LocalDateTime"
+                        | "Instant"
+                        | "UUID"
+                        | "Class"
+                        | "List"
+                        | "Map"
+                        | "Set"
+                        | "Collection"
+                        | "Optional"
+                )
+        };
+        !value(actual) && !value(exp) && (!known(actual) || !known(exp))
+    }
+
     fn match_call_args(
         &mut self,
         file_path: &Path,
@@ -4417,7 +4623,15 @@ impl QuerySession {
             match self.resolve_arg_type(file_path, facts, call, arg) {
                 Some(actual) => {
                     if !types_compatible(&actual, exp) {
-                        return None;
+                        if self.is_subtype_of(&actual, exp) {
+                            // A subtype is an `exp`: `mockAuth(SimpleGrantedAuthority)` for
+                            // `mockAuth(GrantedAuthority...)`.
+                        } else if self.is_unrelated_unknown(&actual, exp) {
+                            // A type outside the repo: its supertypes are not known.
+                            all_known = false;
+                        } else {
+                            return None;
+                        }
                     }
                 }
                 None => {
@@ -4566,6 +4780,22 @@ impl QuerySession {
                                     call.byte_offset,
                                     recv,
                                 )
+                                // `svc.ids().includes(x)`: the chained method's declared return.
+                                .or_else(|| match recv {
+                                    ReceiverExpr::CallChain { method, .. } => {
+                                        std::iter::once(&facts)
+                                            .chain(self.files.values())
+                                            .flat_map(|f| f.symbols.iter())
+                                            .filter(|s| s.name == *method)
+                                            .filter_map(|s| s.return_type.as_ref())
+                                            .map(|tr| tr.raw.clone())
+                                            .find(|raw| {
+                                                TypeRef::from_raw(raw).unwrapped.is_some()
+                                                    || raw.trim_end().ends_with("[]")
+                                            })
+                                    }
+                                    _ => None,
+                                })
                             })
                             .flatten();
                             format!("{}.{}()", collection.unwrap_or(ty), call.callee_name)
