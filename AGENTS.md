@@ -118,9 +118,9 @@ Follow Ponytail minimalism:
      highlights.
   4. Commit on `main`, create annotated tag `vX.Y.Z`, and push `main` + `vX.Y.Z` to `PixCZ/haluz`.
      The tag triggers `.github/workflows/release.yml`: it builds the CycloneDX SBOM, the verified
-     Apple Silicon Homebrew bottle, the signed Windows portable zip `haluz-X.Y.Z-x64.zip`, static
-     (musl) Linux x64/arm64 tarballs, and the gzipped per-platform binaries the npx launcher
-     downloads, with SLSA provenance. A final `publish` job then creates the GitHub Release with all
+     Apple Silicon Homebrew bottle, the signed Windows portable zips `haluz-X.Y.Z-x64.zip` and `-arm64.zip`, static
+     (musl) Linux x64/arm64 tarballs, and the gzipped per-platform binaries (macOS x64/arm64,
+     Windows x64/arm64, Linux x64/arm64) the npx launcher downloads, with SLSA provenance. A final `publish` job then creates the GitHub Release with all
      assets at once, moves the `stable` tag (followed by `npx github:PixCZ/haluz#stable`), and pushes
      the formula to `PixCZ/homebrew-tap` (requires `TAP_TOKEN` secret). Never move `stable` by hand.
      Code signing on macOS and Windows uses optional `SIGNING_CERT_P12` and

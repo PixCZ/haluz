@@ -22,8 +22,9 @@ const tool = ['setup', 'uninstall', 'print-config'].includes(argv[0]) ? 'haluz-s
 const toolArgs = ['setup', 'print-config'].includes(argv[0]) ? [argv[0], '--npx', ...argv.slice(1)] : argv;
 
 // Must match the `<tool>-<version>-<platform>-<arch>.gz` assets built by .github/workflows/release.yml.
-const SUPPORTED = ['darwin-arm64', 'win32-x64', 'linux-x64', 'linux-arm64'];
-const target = `${process.platform}-${process.arch}`;
+const SUPPORTED = ['macos-arm64', 'macos-x64', 'win32-x64', 'win32-arm64', 'linux-x64', 'linux-arm64'];
+const platform = process.platform === 'darwin' ? 'macos' : process.platform;
+const target = `${platform}-${process.arch}`;
 const asset = `${tool}-${version}-${target}.gz`;
 // Override for local testing or an internal mirror.
 const base =

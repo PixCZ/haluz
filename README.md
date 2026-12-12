@@ -288,7 +288,7 @@ Any MCP client that can start a local (stdio) server works: command `npx`, argum
 
 ### How the `npx` launcher works
 
-Nothing is published to the npm registry: `npx` runs the launcher ([`npx/haluz.js`](npx/haluz.js)) straight from this GitHub repository at the `stable` tag, which the release workflow moves only once every asset of a new release is online. On first start the launcher downloads the binary for your platform (macOS arm64, Windows x64, Linux x64/arm64) from GitHub Releases, verifies its SHA-256, and caches it in `~/.cache/haluz` (`%LOCALAPPDATA%\haluz` on Windows). Every client start asks GitHub where `stable` points, so new releases arrive automatically, and haluz does not start without internet access. Only the launcher downloads; the haluz binary itself has no network code and runs in its sandbox.
+Nothing is published to the npm registry: `npx` runs the launcher ([`npx/haluz.js`](npx/haluz.js)) straight from this GitHub repository at the `stable` tag, which the release workflow moves only once every asset of a new release is online. On first start the launcher downloads the binary for your platform (macOS x64/arm64, Windows x64/arm64, Linux x64/arm64) from GitHub Releases, verifies its SHA-256, and caches it in `~/.cache/haluz` (`%LOCALAPPDATA%\haluz` on Windows). Every client start asks GitHub where `stable` points, so new releases arrive automatically, and haluz does not start without internet access. Only the launcher downloads; the haluz binary itself has no network code and runs in its sandbox.
 
 ### Offline install (binary)
 
@@ -304,7 +304,7 @@ Upgrade with `brew upgrade haluz`.
 
 #### Windows (Portable ZIP)
 
-Download `haluz-<version>-x64.zip` from [GitHub Releases](https://github.com/PixCZ/haluz/releases), extract it anywhere, and double-click `haluz-setup.exe`. It copies `haluz.exe` to `%USERPROFILE%\.local\bin` and registers it in detected AI clients (same as `haluz-setup install`). `PATH` is not needed: clients get the absolute path.
+Download `haluz-<version>-x64.zip` (`-arm64.zip` on ARM PCs) from [GitHub Releases](https://github.com/PixCZ/haluz/releases), extract it anywhere, and double-click `haluz-setup.exe`. It copies `haluz.exe` to `%USERPROFILE%\.local\bin` and registers it in detected AI clients (same as `haluz-setup install`). `PATH` is not needed: clients get the absolute path.
 
 If Windows shows "Windows protected your PC", click **More info → Run anyway**. SmartScreen is reputation-based: it warns about downloaded binaries that few users have run yet. Without a trusted code-signing certificate that reputation is tied to each release's exact file, so every new version starts from zero.
 
