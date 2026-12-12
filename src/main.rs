@@ -476,7 +476,7 @@ fn handle_request(
                         "name": "haluz",
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": "haluz is a stateless, zero-index, type-aware code search tool (26 languages, including SQL/T-SQL, HTML/Angular/Vue/Svelte templates, and CSS/SCSS/Less). Call `code_explore` before reading files or grepping to locate symbol definitions (with line-numbered source), verified call sites, callees, type usages, and web selectors/hooks in one round-trip. Keep grep for plain-text/string searches."
+                    "instructions": "Call `code_explore({query, path})` before grep/read (path = workspace root): symbols, call sites, types, selectors, SQL (also in strings), config keys (YAML/JSON/XML/TOML), file/Markdown outlines. Grep only for plain text."
                 }
             })
         }
@@ -488,7 +488,7 @@ fn handle_request(
                 "tools": [
                     {
                         "name": "code_explore",
-                        "description": "Call FIRST to find where a symbol or web selector is defined and used without reading whole files. Zero-index (always live). Returns line-numbered definition source (treat shown lines as read), type/overload-filtered call sites and type usages with enclosing functions, callees, HTML/CSS selectors/custom elements/data-test hooks, or file outline when given a file path. Query with symbol names, selectors, or file path: `Symbol`, `Type.method`, `Type.method(ArgType)`, `.css-class`, `<gov-button>`, `path/to/file.ext`.",
+                        "description": "Call FIRST, before grep/read: definitions (line-numbered source, treat as read), call sites, type usages, selectors, SQL, config keys, file outline. Query (not sentences): `Symbol`, `Type.method(Arg)`, `.css-class`, `<my-tag>`, `a.b.key`, `path/file.ext`.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
