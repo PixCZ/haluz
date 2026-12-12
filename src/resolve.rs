@@ -15,8 +15,8 @@ use crate::lang::{
 };
 use crate::sandbox::validate_path_within_root;
 use crate::search::{
-    CandidateScan, filter_paths_matching, find_candidate_files, is_non_prod_path, regex_escape,
-    scan_owner_and_symbol,
+    CandidateScan, filter_paths_matching, find_candidate_files, find_candidate_files_in,
+    is_non_prod_path, regex_escape, scan_owner_and_symbol,
 };
 
 const MAX_OWNER_FILES: usize = 1_000;
@@ -724,7 +724,8 @@ fn explore_at_root_once(
                 max_results: req.max_results,
                 include_source: req.include_source,
             };
-            return explore_at_root_once(&rest_req, root, Some(&safe));
+            // Through `explore_at_root`, so a key in the named config file is found too.
+            return explore_at_root(&rest_req, root, Some(&safe));
         }
     }
     // `application.properties`, `pom.xml`: a file haluz does not parse. Say where it is, not `0`.
@@ -1550,6 +1551,18 @@ impl QuerySession {
             .collect();
         // Read top to bottom: module constants are appended after the extractor's symbols.
         defs.sort_by_key(|d| d.def.span.start_line);
+        // A configuration file lists its top two levels; the leaves are found by key.
+        let mut nested_keys = 0;
+        if facts.lang.is_config() {
+            let before = defs.len();
+            defs.retain(|d| {
+                d.def
+                    .owner_type
+                    .as_deref()
+                    .is_none_or(|o| o.split('.').count() <= 2)
+            });
+            nested_keys = before - defs.len();
+        }
 
         let mut outline_calls: Vec<MatchedCall> = Vec::new();
         if facts.lang == LangId::Html {
@@ -1593,7 +1606,7 @@ impl QuerySession {
         }
 
         let label = self.rel_path(file_path);
-        Ok(self.build_result(
+        let mut res = self.build_result(
             raw_query,
             &label,
             &defs,
@@ -1605,7 +1618,13 @@ impl QuerySession {
             max_results,
             false,
             ResultKind::Calls,
-        ))
+        );
+        if nested_keys > 0 {
+            res.scope_note = Some(format!(
+                "{nested_keys} deeper key(s) not listed; ask for one by its path (`a.b.c`)."
+            ));
+        }
+        Ok(res)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3260,7 +3279,7 @@ impl QuerySession {
         let q = req.query.trim();
         let key_like = q.len() >= 2
             && q.chars()
-                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '-'));
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '-' | '@' | '/'));
         if !key_like {
             return Ok(None);
         }
@@ -3270,7 +3289,8 @@ impl QuerySession {
             .filter(|l| l.id().is_config())
             .flat_map(|l| l.extensions().iter().copied())
             .collect();
-        let scan = find_candidate_files(&self.root, &regex_escape(last), &exts, MAX_SCAN_FILES)?;
+        let scan =
+            find_candidate_files_in(&self.root, &regex_escape(last), &exts, MAX_SCAN_FILES, true)?;
         self.load_files_parallel(&scan.files);
         let mut defs: Vec<MatchedDef> = Vec::new();
         let mut calls: Vec<MatchedCall> = Vec::new();

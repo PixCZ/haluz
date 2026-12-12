@@ -81,6 +81,18 @@ pub fn find_candidate_files(
     extensions: &[&str],
     max_files: usize,
 ) -> Result<CandidateScan, String> {
+    find_candidate_files_in(root, pattern, extensions, max_files, false)
+}
+
+/// Like [`find_candidate_files`], and with `hidden` also dotfiles and dot-directories
+/// (`.gitlab-ci.yml`, `.github/workflows/`) except `.git` itself.
+pub fn find_candidate_files_in(
+    root: &Path,
+    pattern: &str,
+    extensions: &[&str],
+    max_files: usize,
+    hidden: bool,
+) -> Result<CandidateScan, String> {
     let matcher = RegexMatcherBuilder::new()
         .build(pattern)
         .map_err(|e| format!("invalid search pattern `{pattern}`: {e}"))?;
@@ -89,10 +101,11 @@ pub fn find_candidate_files(
 
     let walker = WalkBuilder::new(root)
         .threads(worker_threads())
-        .hidden(true)
+        .hidden(!hidden)
         .git_ignore(true)
         .git_global(true)
         .git_exclude(true)
+        .filter_entry(|e| e.file_name() != ".git")
         .build_parallel();
 
     walker.run(|| {

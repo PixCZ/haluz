@@ -393,6 +393,9 @@ fn walk_xml_in(
     });
     if leaf && attrs.is_empty() {
         add_key(facts, path, &tag, node, src);
+    } else if !leaf {
+        // `<dependencies>`, `<properties>`: the structure an outline shows.
+        add_key(facts, path, &tag, start, src);
     }
     let own_namespace = attrs
         .iter()

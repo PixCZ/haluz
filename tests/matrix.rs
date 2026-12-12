@@ -1010,6 +1010,43 @@ test "saves" {
 /// queries by an import alias.
 const GAPS: &[Case] = &[
     Case {
+        lang: "config-dotfiles-outline-depth-and-scoped-keys",
+        files: &[
+            (
+                ".gitlab-ci.yml",
+                "run_e2e_test:\n  stage: build\n.clone_frontend:\n  script: [y]\nbuild_e2e_test:\n  extends: .clone_frontend\n",
+            ),
+            (
+                ".github/workflows/ci.yml",
+                "jobs:\n  deploy:\n    runs-on: ubuntu\n",
+            ),
+            (
+                "osp-ng/package.json",
+                "{\n  \"scripts\": {\n    \"test-ci\": \"ng test\"\n  },\n  \"dependencies\": { \"@angular/core\": \"^18\" }\n}\n",
+            ),
+            (
+                "pom.xml",
+                "<project>\n <properties><a.b>1</a.b></properties>\n <dependencies><dependency><groupId>g</groupId></dependency></dependencies>\n</project>\n",
+            ),
+        ],
+        checks: &[
+            Def("run_e2e_test", "run_e2e_test:"),
+            Def(".gitlab-ci.yml run_e2e_test", "run_e2e_test:"),
+            Def(".gitlab-ci.yml .clone_frontend", ".clone_frontend:"),
+            Def(".clone_frontend", ".clone_frontend:"),
+            Has(
+                ".clone_frontend",
+                "extends: .clone_frontend",
+                "config reference",
+            ),
+            Def("jobs.deploy", "deploy:"),
+            Def("scripts.test-ci", "\"test-ci\""),
+            Def("dependencies.@angular/core", "@angular/core"),
+            Def("pom.xml", "<dependencies>"),
+            Def("pom.xml", "<properties>"),
+        ],
+    },
+    Case {
         lang: "config-flow-inline-quoted-and-placeholders",
         files: &[
             (
