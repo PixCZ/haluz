@@ -1010,6 +1010,167 @@ test "saves" {
 /// queries by an import alias.
 const GAPS: &[Case] = &[
     Case {
+        lang: "multi-term-with-non-symbol-word-and-file-queries",
+        files: &[
+            ("src/MyEnum.java", "public enum MyEnum { A, B }\n"),
+            ("src/Use.java", "class Use { MyEnum m = MyEnum.B; }\n"),
+            ("application.properties", "server.port=8080\n"),
+            (
+                "cmd/app/entrypoint.go",
+                "package app\ntype ProcessManager struct{}\nfunc (p *ProcessManager) Run() { p.shutdown() }\nfunc (p *ProcessManager) shutdown() {}\nfunc main() { pm := &ProcessManager{}; pm.Run() }\n",
+            ),
+        ],
+        checks: &[
+            Def("MyEnum enum", "type MyEnum"),
+            Has("MyEnum enum", "MyEnum m = MyEnum.B", "field"),
+            Def(
+                "cmd/app/entrypoint.go ProcessManager.Run ProcessManager.shutdown",
+                "shutdown()",
+            ),
+            Has(
+                "cmd/app/entrypoint.go ProcessManager.Run ProcessManager.shutdown",
+                "pm.Run()",
+                "exact: ProcessManager",
+            ),
+        ],
+    },
+    Case {
+        lang: "js-helper-named-test-is-not-a-test-block",
+        files: &[(
+            "t.js",
+            "describe('suite', () => {\n    it('t0', () => { test(app); r.end(function (e) {}); });\n    it('t1', () => { test(app); r.end(function (e) {}); });\n    it('t2', () => { test(app); r.end(function (e) {}); });\n    it('t3', () => { test(app); r.end(function (e) {}); });\n    it('t4', () => { test(app); r.end(function (e) {}); });\n    it('t5', () => { test(app); r.end(function (e) {}); });\n    it('t6', () => { test(app); r.end(function (e) {}); });\n    it('t7', () => { test(app); r.end(function (e) {}); });\n    it('t8', () => { test(app); r.end(function (e) {}); });\n    it('t9', () => { test(app); r.end(function (e) {}); });\n    it('t10', () => { test(app); r.end(function (e) {}); });\n    it('t11', () => { test(app); r.end(function (e) {}); });\n    it('t12', () => { test(app); r.end(function (e) {}); });\n    it('t13', () => { test(app); r.end(function (e) {}); });\n    it('t14', () => { test(app); r.end(function (e) {}); });\n    it('t15', () => { test(app); r.end(function (e) {}); });\n    it('t16', () => { test(app); r.end(function (e) {}); });\n    it('t17', () => { test(app); r.end(function (e) {}); });\n    it('t18', () => { test(app); r.end(function (e) {}); });\n    it('t19', () => { test(app); r.end(function (e) {}); });\n    it('t20', () => { test(app); r.end(function (e) {}); });\n    it('t21', () => { test(app); r.end(function (e) {}); });\n    it('t22', () => { test(app); r.end(function (e) {}); });\n    it('t23', () => { test(app); r.end(function (e) {}); });\n    it('t24', () => { test(app); r.end(function (e) {}); });\n    it('t25', () => { test(app); r.end(function (e) {}); });\n    it('t26', () => { test(app); r.end(function (e) {}); });\n    it('t27', () => { test(app); r.end(function (e) {}); });\n    it('t28', () => { test(app); r.end(function (e) {}); });\n    it('t29', () => { test(app); r.end(function (e) {}); });\n    it('t30', () => { test(app); r.end(function (e) {}); });\n    it('t31', () => { test(app); r.end(function (e) {}); });\n    it('t32', () => { test(app); r.end(function (e) {}); });\n    it('t33', () => { test(app); r.end(function (e) {}); });\n    it('t34', () => { test(app); r.end(function (e) {}); });\n    it('t35', () => { test(app); r.end(function (e) {}); });\n    it('t36', () => { test(app); r.end(function (e) {}); });\n    it('t37', () => { test(app); r.end(function (e) {}); });\n    it('t38', () => { test(app); r.end(function (e) {}); });\n    it('t39', () => { test(app); r.end(function (e) {}); });\n    it('t40', () => { test(app); r.end(function (e) {}); });\n    it('t41', () => { test(app); r.end(function (e) {}); });\n    it('t42', () => { test(app); r.end(function (e) {}); });\n    it('t43', () => { test(app); r.end(function (e) {}); });\n    it('t44', () => { test(app); r.end(function (e) {}); });\n    it('t45', () => { test(app); r.end(function (e) {}); });\n    it('t46', () => { test(app); r.end(function (e) {}); });\n    it('t47', () => { test(app); r.end(function (e) {}); });\n    it('t48', () => { test(app); r.end(function (e) {}); });\n    it('t49', () => { test(app); r.end(function (e) {}); });\n    it('t50', () => { test(app); r.end(function (e) {}); });\n    it('t51', () => { test(app); r.end(function (e) {}); });\n    it('t52', () => { test(app); r.end(function (e) {}); });\n    it('t53', () => { test(app); r.end(function (e) {}); });\n    it('t54', () => { test(app); r.end(function (e) {}); });\n    it('t55', () => { test(app); r.end(function (e) {}); });\n    it('t56', () => { test(app); r.end(function (e) {}); });\n    it('t57', () => { test(app); r.end(function (e) {}); });\n    it('t58', () => { test(app); r.end(function (e) {}); });\n    it('t59', () => { test(app); r.end(function (e) {}); });\n});\nfunction test(app) {}\n",
+        )],
+        checks: &[Def("test", "function test(app)")],
+    },
+    Case {
+        lang: "prod-report-2-java-varargs-anon-constants-slf4j",
+        files: &[
+            (
+                "BaseTest.java",
+                "public class BaseTest {\n    protected User mockAuth(GrantedAuthority... authorities) { return null; }\n    protected User mockAuth(Integer id, GrantedAuthority... authorities) { return null; }\n    void use(GrantedAuthority roleA, GrantedAuthority roleB) {\n        mockAuth();\n        mockAuth(roleA, roleB);\n        mockAuth(roleA);\n    }\n}\nclass User { }\nclass GrantedAuthority { }\n",
+            ),
+            (
+                "Anon.java",
+                "interface SpanExporter { int flush(); }\nclass MyControllerTest {\n    void testA() {\n        var exporter = new SpanExporter() {\n            @Override public int flush() { return 2; }\n        };\n        exporter.flush();\n    }\n}\n",
+            ),
+            (
+                "Res.java",
+                "import lombok.extern.slf4j.Slf4j;\n@Slf4j\npublic class MyResolver { public void resolve() { log.warn(\"x\"); } }\n",
+            ),
+            (
+                "Attrs.java",
+                "public final class Attrs {\n    public static final String EFFECTIVE_TENANT_ATTR = \"t\";\n    public static final String TRACE_CONTEXT_ATTRIBUTE = \"c\";\n}\n",
+            ),
+            (
+                "UseAttrs.java",
+                "import static Attrs.EFFECTIVE_TENANT_ATTR;\npublic class UseAttrs {\n    void go(Req request) {\n        request.getAttribute(EFFECTIVE_TENANT_ATTR);\n        request.setAttribute(Attrs.TRACE_CONTEXT_ATTRIBUTE, \"x\");\n    }\n}\nclass Req { void setAttribute(String a, Object o) {} Object getAttribute(String a) { return null; } }\n",
+            ),
+        ],
+        checks: &[
+            Has(
+                "BaseTest.mockAuth(GrantedAuthority...)",
+                "mockAuth();",
+                "exact: BaseTest",
+            ),
+            Has(
+                "BaseTest.mockAuth(GrantedAuthority...)",
+                "mockAuth(roleA, roleB)",
+                "exact: BaseTest",
+            ),
+            Has(
+                "BaseTest.mockAuth(GrantedAuthority...)",
+                "mockAuth(roleA);",
+                "exact: BaseTest",
+            ),
+            Def("SpanExporter.flush", "int flush()"),
+            Def("SpanExporter.flush", "MyControllerTest$1"),
+            Has(
+                "SpanExporter.flush",
+                "exporter.flush()",
+                "exact: SpanExporter",
+            ),
+            Def("MyResolver.log", "Logger log"),
+            Def("EFFECTIVE_TENANT_ATTR", "EFFECTIVE_TENANT_ATTR = \"t\""),
+            Has(
+                "EFFECTIVE_TENANT_ATTR",
+                "request.getAttribute(EFFECTIVE_TENANT_ATTR)",
+                "access: Attrs",
+            ),
+            Has(
+                "TRACE_CONTEXT_ATTRIBUTE",
+                "Attrs.TRACE_CONTEXT_ATTRIBUTE",
+                "access: Attrs",
+            ),
+        ],
+    },
+    Case {
+        lang: "prod-report-2-sql-and-angular-template-variables",
+        files: &[
+            (
+                "m.sql",
+                "CREATE TABLE tenant (id INT PRIMARY KEY);\nCREATE TABLE domain (id INT PRIMARY KEY, tenant_id INT REFERENCES tenant(id));\n",
+            ),
+            (
+                "tpl.html",
+                "<div *ngIf=\"items$ | async as itemsList; else loading\">\n  <span>{{ itemsList.length }}</span>\n</div>\n",
+            ),
+        ],
+        checks: &[
+            Def("m.sql", "type domain -> tenant"),
+            Def("itemsList", "template variable `itemsList`"),
+            Has("itemsList", "itemsList.length", "direct call"),
+        ],
+    },
+    Case {
+        lang: "prod-report-annotations-fields-attributes-nested-it",
+        files: &[
+            ("Ann.java", "public @interface TransactionalWrite { }\n"),
+            (
+                "Ctl.java",
+                "import org.springframework.security.access.prepost.PreAuthorize;\npublic class Ctl {\n    @PreAuthorize(\"hasRole('A')\")\n    public String a() { return \"\"; }\n    @TransactionalWrite\n    public void b() { }\n}\n",
+            ),
+            (
+                "page.ts",
+                "export class FormPage {\n  vlastniNazevValue: string;\n  init() { this.vlastniNazevValue = 'x'; }\n}\nexport class Svc { run() {} }\n",
+            ),
+            (
+                "page.html",
+                "<button data-test=\"odeslat\">{{ vlastniNazevValue }}</button>\n<button data-test=\"login-button\">x</button>\n",
+            ),
+            (
+                "flow.cy.ts",
+                "import { Svc } from './page';\ndescribe('flow', () => {\n  let svc: Svc;\n  it('runs', () => { svc.run(); });\n  it('uses selector', () => { cy.get('[data-test=\"odeslat\"]'); });\n});\n",
+            ),
+        ],
+        checks: &[
+            Has("PreAuthorize", "@PreAuthorize", "exact: annotation"),
+            Has(
+                "TransactionalWrite",
+                "@TransactionalWrite",
+                "exact: annotation",
+            ),
+            Def("vlastniNazevValue", "vlastniNazevValue: string;"),
+            Has(
+                "vlastniNazevValue",
+                "this.vlastniNazevValue = 'x'",
+                "access: FormPage",
+            ),
+            Has(
+                "data-test=\"odeslat\"",
+                "data-test=\"odeslat\"",
+                "literal match",
+            ),
+            Has(
+                "[data-test=\"odeslat\"]",
+                "cy.get('[data-test=",
+                "literal match",
+            ),
+            Not("data-test=\"odeslat\"", "login-button", "literal match"),
+            Def("flow.cy.ts", "it('runs'"),
+            Has("Svc.run", "svc.run()", "exact: Svc"),
+        ],
+    },
+    Case {
         lang: "java-review-own-names-and-arity",
         files: &[
             (

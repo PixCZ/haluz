@@ -972,7 +972,34 @@ fn extract_ts_expr_calls(
     if !allow_bare_handler {
         extract_pipes(ctx, expr, base_line, base_byte, facts);
     }
-    note_template_locals(&mut ctx.locals, expr);
+    let declared = note_template_locals(&mut ctx.locals, expr);
+    // `*ngIf="x$ | async as items"`, `let row of rows`: a variable the template declares.
+    for name in &declared {
+        if facts.symbols.iter().any(|s| {
+            s.kind == SymbolKind::Variable && s.name == *name && s.span.start_line == base_line + 1
+        }) {
+            continue;
+        }
+        facts.symbols.push(SymbolDef {
+            name: name.clone(),
+            owner_type: None,
+            trait_name: None,
+            kind: SymbolKind::Variable,
+            params: Vec::new(),
+            return_type: None,
+            signature: format!(
+                "template variable `{name}` ({})",
+                trimmed.chars().take(80).collect::<String>()
+            ),
+            span: Span {
+                start_line: base_line + 1,
+                end_line: base_line + 1,
+                start_byte: base_byte,
+                end_byte: base_byte,
+            },
+            locals: Vec::new(),
+        });
+    }
     let Some(parser) = ctx.ts_parser.as_deref_mut() else {
         return;
     };
@@ -1024,6 +1051,23 @@ fn extract_ts_expr_calls(
         }
         let name = node_text(n, expr.as_bytes());
         let before = expr[..n.start_byte()].trim_end();
+        // A read of a template variable is a use of it, not of a component member.
+        if ctx.locals.contains(name)
+            && !declared.iter().any(|d| d == name)
+            && !name.starts_with('$')
+            && !(before.ends_with('|') && !before.ends_with("||"))
+        {
+            facts.calls.push(CallSite {
+                callee_name: name.to_string(),
+                receiver: None,
+                args: Vec::new(),
+                enclosing_symbol: None,
+                enclosing_type: None,
+                line: base_line + n.start_position().row + 1,
+                byte_offset: base_byte + n.start_byte(),
+            });
+            continue;
+        }
         if name.starts_with('$')
             || ctx.locals.contains(name)
             || matches!(name, "track" | "of" | "as" | "let" | "in" | "undefined")
@@ -1050,18 +1094,27 @@ fn idents(s: &str) -> impl Iterator<Item = &str> {
 
 /// Names a template expression declares: `let a`, `as a`, `@let a`, and loop variables before
 /// ` of ` / ` in ` (`@for (a of xs; ..)`, `*ngFor="let a of xs"`, `v-for="(a, i) in xs"`).
-fn note_template_locals(locals: &mut HashSet<String>, expr: &str) {
+fn note_template_locals(locals: &mut HashSet<String>, expr: &str) -> Vec<String> {
     let words: Vec<&str> = idents(expr).collect();
+    let mut declared: Vec<String> = Vec::new();
     for w in words.windows(2) {
         if matches!(w[0], "let" | "as") {
-            locals.insert(w[1].to_string());
+            declared.push(w[1].to_string());
         }
     }
     if let Some(pos) = words.iter().position(|w| matches!(*w, "of" | "in"))
         && pos <= 3
     {
-        locals.extend(words[..pos].iter().map(|w| w.to_string()));
+        declared.extend(
+            words[..pos]
+                .iter()
+                .filter(|w| !matches!(**w, "let" | "const"))
+                .map(|w| w.to_string()),
+        );
     }
+    declared.dedup();
+    locals.extend(declared.iter().cloned());
+    declared
 }
 
 fn find_bare_handler_in_cst(

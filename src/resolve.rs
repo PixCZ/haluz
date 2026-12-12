@@ -286,6 +286,9 @@ impl ExploreResult {
             for td in &self.types {
                 let sups = if td.supertypes.is_empty() {
                     String::new()
+                } else if td.path.ends_with(".sql") {
+                    // A foreign key is a relation, not inheritance.
+                    format!(" -> {}", td.supertypes.join(", "))
                 } else {
                     format!(" : {}", td.supertypes.join(", "))
                 };
@@ -682,6 +685,88 @@ fn explore_at_root_once(
 ) -> Result<ExploreResult, String> {
     let orig_parent = orig_file.and_then(Path::parent);
     let trimmed_q = req.query.trim();
+    // `src/app.go Type.run Type.stop`: an existing source file, then what to look up in it.
+    if let Some((first, rest)) = trimmed_q.split_once(char::is_whitespace)
+        && !rest.trim().is_empty()
+        && looks_like_file_path(first)
+        && for_path(Path::new(first)).is_some()
+    {
+        let file = root.join(first);
+        if file.is_file()
+            && let Ok(safe) = validate_path_within_root(&file, root)
+        {
+            let rest_req = ExploreRequest {
+                query: rest.trim().to_string(),
+                path: req.path.clone(),
+                max_results: req.max_results,
+                include_source: req.include_source,
+            };
+            return explore_at_root_once(&rest_req, root, Some(&safe));
+        }
+    }
+    // `application.properties`, `pom.xml`: a file haluz does not parse. Say where it is, not `0`.
+    if !trimmed_q.contains(['/', '\\', ' '])
+        && for_path(Path::new(trimmed_q)).is_none()
+        && let Some((stem, ext)) = trimmed_q.rsplit_once('.')
+        && !stem.is_empty()
+        && stem.starts_with(|c: char| c.is_ascii_lowercase())
+        && matches!(
+            ext,
+            "properties"
+                | "xml"
+                | "yml"
+                | "yaml"
+                | "json"
+                | "toml"
+                | "ini"
+                | "cfg"
+                | "conf"
+                | "gradle"
+                | "kts"
+                | "txt"
+                | "md"
+                | "env"
+                | "lock"
+                | "csv"
+                | "tf"
+        )
+    {
+        let found: Vec<String> = ignore::WalkBuilder::new(root)
+            .build()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+            .filter(|e| e.file_name() == trimmed_q)
+            .take(20)
+            .map(|e| {
+                e.path()
+                    .strip_prefix(root)
+                    .unwrap_or(e.path())
+                    .display()
+                    .to_string()
+            })
+            .collect();
+        if !found.is_empty() {
+            let session = QuerySession::new(root.to_path_buf());
+            let mut res = session.build_result(
+                trimmed_q,
+                trimmed_q,
+                &[],
+                &[],
+                &[],
+                0,
+                &[],
+                &[],
+                req.max_results,
+                req.include_source,
+                ResultKind::Calls,
+            );
+            res.scope_note = Some(format!(
+                "`{trimmed_q}` is not a language haluz parses (no outline). Found: {}. Read it directly.",
+                found.join(", ")
+            ));
+            return Ok(res);
+        }
+    }
     // A path with spaces counts only when that file exists, so prose like `read src/a.rs` stays a query.
     let spaced_file = trimmed_q.contains(char::is_whitespace)
         && for_path(Path::new(trimmed_q)).is_some()
@@ -720,6 +805,12 @@ fn explore_at_root_once(
     let parsed = parse_query(&req.query);
     let mut session = QuerySession::new(root.to_path_buf());
     session.prefer_path = orig_file.map(Path::to_path_buf);
+    if attribute_phrases(&req.query).is_some()
+        && let Some(lit) =
+            session.try_literal_phrase_search(&req.query, req.max_results, req.include_source)?
+    {
+        return Ok(lit);
+    }
 
     match parsed {
         ParsedQuery::Qualified {
@@ -769,6 +860,20 @@ fn explore_at_root_once(
                     return Ok(nested);
                 }
             }
+            // `MyEnum enum`: the second word is no member of the first; look each up on its own.
+            if res.total_defs == 0
+                && res.total_calls == 0
+                && req.query.trim().contains(char::is_whitespace)
+                && let Some(joined) = session.explore_terms(
+                    &req.query,
+                    &extract_query_tokens(&req.query),
+                    req.max_results,
+                    req.include_source,
+                    true,
+                )?
+            {
+                return Ok(joined);
+            }
             if res.total_defs == 0
                 && res.total_calls == 0
                 && req.query.trim().contains(char::is_whitespace)
@@ -793,9 +898,13 @@ fn explore_at_root_once(
             req.include_source,
         ),
         ParsedQuery::Natural(tokens) => {
-            if let Some(res) =
-                session.explore_terms(&req.query, &tokens, req.max_results, req.include_source)?
-            {
+            if let Some(res) = session.explore_terms(
+                &req.query,
+                &tokens,
+                req.max_results,
+                req.include_source,
+                false,
+            )? {
                 return Ok(res);
             }
             session.explore_natural(&req.query, &tokens, req.max_results, req.include_source)
@@ -813,7 +922,8 @@ fn parse_query(raw: &str) -> ParsedQuery {
         } else {
             args_part
                 .split(',')
-                .map(|s| normalize_type_name(s.trim()))
+                // `GrantedAuthority...`: the element type; each passed argument is one element.
+                .map(|s| normalize_type_name(s.trim().trim_end_matches("...")))
                 .filter(|s| !s.is_empty())
                 .collect()
         };
@@ -1446,7 +1556,12 @@ impl QuerySession {
                             .clone()
                             .unwrap_or_else(|| "<top-level>".to_string()),
                         confidence: Confidence::Exact,
-                        reason: reason.to_string(),
+                        // Several bindings share a line: name the one this entry is for.
+                        reason: if reason == "template binding" {
+                            format!("{reason} `{}`", c.callee_name)
+                        } else {
+                            reason.to_string()
+                        },
                         snippet: self.call_snippet(file_path, c.byte_offset, c.line),
                         sort_rank: 0,
                     });
@@ -1854,22 +1969,32 @@ impl QuerySession {
         }
         // `Storage.Name`, `Color.Red`: a field, property, constant or enum member.
         let only_members = defs.iter().all(|d| d.def.kind == SymbolKind::Variable);
-        if let (true, None, Some(owner)) = (only_members, arg_types, owner_type) {
+        // A bare `vlastniNazev` names a field when no method does. Only a compound name
+        // (camelCase, snake_case) and a few owners: `size` or `id` is in half the classes.
+        let compound = symbol.chars().skip(1).any(|c| c.is_uppercase() || c == '_');
+        let bare_fields = owner_type.is_none() && defs.is_empty() && compound;
+        let mut bare_exact: HashSet<String> = HashSet::new();
+        if only_members && arg_types.is_none() && (owner_type.is_some() || bare_fields) {
+            let mut found: Vec<MatchedDef> = Vec::new();
             for path in &candidates {
                 let Some(facts) = self.files.get(path) else {
                     continue;
                 };
                 let ci = facts.lang.is_case_insensitive();
-                let owners = facts.types.iter().filter(|td| {
-                    eq_name(&td.name, owner, ci)
-                        || set_contains(&exact_types, &td.name, ci)
-                        || set_contains(&hierarchy_types, &td.name, ci)
+                let owners = facts.types.iter().filter(|td| match owner_type {
+                    Some(owner) => {
+                        eq_name(&td.name, owner, ci)
+                            || set_contains(&exact_types, &td.name, ci)
+                            || set_contains(&hierarchy_types, &td.name, ci)
+                    }
+                    None => true,
                 });
                 for (td, f) in owners.flat_map(|td| td.fields.iter().map(move |f| (td, f))) {
                     // A property with accessor bodies is already listed as a symbol.
                     if !eq_name(&f.name, symbol, ci)
                         || defs
                             .iter()
+                            .chain(&found)
                             .any(|d| d.path == *path && d.def.span.start_line == f.span.start_line)
                     {
                         continue;
@@ -1879,7 +2004,7 @@ impl QuerySession {
                         .get(path)
                         .and_then(|s| s.lines().nth(f.span.start_line.saturating_sub(1)))
                         .map_or_else(|| f.name.clone(), |l| l.trim().to_string());
-                    defs.push(MatchedDef {
+                    found.push(MatchedDef {
                         path: path.clone(),
                         // No symbol: a field has no body to collect callees from.
                         sym_idx: usize::MAX,
@@ -1897,7 +2022,24 @@ impl QuerySession {
                     });
                 }
             }
+            if bare_fields {
+                let owners: HashSet<&str> = found
+                    .iter()
+                    .filter_map(|d| d.def.owner_type.as_deref())
+                    .collect();
+                if owners.len() <= 6 {
+                    bare_exact = owners.iter().map(|o| (*o).to_string()).collect();
+                    defs.extend(found);
+                }
+            } else {
+                defs.extend(found);
+            }
         }
+        let exact_types = if bare_exact.is_empty() {
+            exact_types
+        } else {
+            bare_exact
+        };
 
         // Java beans read and write fields through `getLastName()` / `setLastName(x)`; Lombok
         // generates them without a def, so their calls are searched either way.
@@ -2618,8 +2760,18 @@ impl QuerySession {
                         }) {
                             continue;
                         }
-                        implicit_sites.push(at);
-                        ReceiverExpr::This
+                        // `import static a.Attrs.EFFECTIVE_TENANT_ATTR;` then a bare use of it.
+                        if let Some(owner) = facts
+                            .imports
+                            .iter()
+                            .find(|i| i.local_name == symbol)
+                            .and_then(|i| i.module_path.rsplit('.').nth(1))
+                        {
+                            ReceiverExpr::Ident(owner.to_string())
+                        } else {
+                            implicit_sites.push(at);
+                            ReceiverExpr::This
+                        }
                     }
                 };
                 let line = before.matches('\n').count() + 1;
@@ -2943,13 +3095,25 @@ impl QuerySession {
         } else {
             trimmed
         };
-        if phrase.len() < 3 || (!quoted && !phrase.contains(char::is_whitespace)) {
+        // `data-test="x"` / `[data-test=x]`: the attribute in any of its common spellings.
+        let attribute = attribute_phrases(trimmed);
+        if phrase.len() < 3
+            || (attribute.is_none() && !quoted && !phrase.contains(char::is_whitespace))
+        {
             return Ok(None);
         }
+        let variants: Vec<String> = attribute.unwrap_or_else(|| vec![phrase.to_string()]);
 
         let mut exts = all_extensions();
         exts.extend_from_slice(EXTRA_TEXT_EXTENSIONS);
-        let pat = format!("(?i){}", regex_escape(phrase));
+        let pat = format!(
+            "(?i)(?:{})",
+            variants
+                .iter()
+                .map(|v| regex_escape(v))
+                .collect::<Vec<_>>()
+                .join("|")
+        );
         let scan = find_candidate_files(&self.root, &pat, &exts, MAX_SCAN_FILES)?;
         if scan.files.is_empty() {
             return Ok(None);
@@ -2968,7 +3132,7 @@ impl QuerySession {
         }
         self.load_files_parallel(&code_files);
 
-        let phrase_lower = phrase.to_lowercase();
+        let variants_lower: Vec<String> = variants.iter().map(|v| v.to_lowercase()).collect();
         let mut phrase_matches: Vec<MatchedCall> = Vec::new();
         for path in &scan.files {
             let Some(src) = self.sources.get(path) else {
@@ -2976,7 +3140,8 @@ impl QuerySession {
             };
             let facts = self.files.get(path);
             for (idx, line_txt) in src.lines().enumerate() {
-                if line_txt.to_lowercase().contains(&phrase_lower) {
+                let line_lower = line_txt.to_lowercase();
+                if variants_lower.iter().any(|v| line_lower.contains(v)) {
                     let line_num = idx + 1;
                     let enclosing = facts
                         .and_then(|f| {
@@ -3031,6 +3196,8 @@ impl QuerySession {
         tokens: &[String],
         max_results: usize,
         include_source: bool,
+        // Skip a term that matches nothing (`MyEnum enum`) instead of giving up the query.
+        lenient: bool,
     ) -> Result<Option<ExploreResult>, String> {
         // Many terms would mean one repo walk each.
         if looks_like_sentence(raw_query) || tokens.len() > MAX_EXACT_TERMS {
@@ -3086,6 +3253,9 @@ impl QuerySession {
             };
             // A term with no exact hit is likely a plain word (`request context`): score instead.
             if res.total_defs == 0 && res.total_calls == 0 {
+                if lenient {
+                    continue;
+                }
                 return Ok(None);
             }
             match &mut merged {
@@ -4373,7 +4543,32 @@ impl QuerySession {
                         if let Some((ty, _)) =
                             self.resolve_receiver_type(path, &facts, call, recv, 0)
                         {
-                            format!("{ty}.{}()", call.callee_name)
+                            // `items.push(x)` on an `Item[]` is the array's method, not `Item.push`.
+                            let on_element = self.files.values().any(|f| {
+                                f.symbols.iter().any(|s| {
+                                    s.name == call.callee_name
+                                        && s.owner_type.as_deref() == Some(ty.as_str())
+                                })
+                            });
+                            let collection = (!on_element
+                                && self.is_collection_receiver(
+                                    &facts,
+                                    call.enclosing_symbol,
+                                    call.enclosing_type.as_deref(),
+                                    call.byte_offset,
+                                    recv,
+                                ))
+                            .then(|| {
+                                self.receiver_declared_type(
+                                    &facts,
+                                    call.enclosing_symbol,
+                                    call.enclosing_type.as_deref(),
+                                    call.byte_offset,
+                                    recv,
+                                )
+                            })
+                            .flatten();
+                            format!("{}.{}()", collection.unwrap_or(ty), call.callee_name)
                         } else {
                             format!("?.{}()", call.callee_name)
                         }
@@ -4809,12 +5004,20 @@ impl QuerySession {
             });
         }
 
+        let at_symbol = format!("@{symbol_label}");
         let to_call_result = |c: &MatchedCall| CallResult {
             path: self.rel_path(&c.path),
             line: c.line,
             enclosing: c.enclosing.clone(),
             confidence: c.confidence.label(),
-            reason: c.reason.clone(),
+            // `@PreAuthorize(..)` is read as a construction (`new`) or a direct call.
+            reason: if matches!(c.reason.as_str(), "new" | "direct call")
+                && c.snippet.trim_start().starts_with(&at_symbol)
+            {
+                "annotation".to_string()
+            } else {
+                c.reason.clone()
+            },
             snippet: c.snippet.clone(),
         };
 
@@ -5262,6 +5465,32 @@ fn apply_subst(raw: &str, subst: &[(String, String)]) -> String {
     }
     flush(&mut word, &mut out);
     out
+}
+
+/// `data-test="odeslat"`, `[data-test=odeslat]`: the spellings an attribute selector appears in
+/// (HTML, a CSS selector in a string, an escaped string). None unless the query has that shape.
+fn attribute_phrases(q: &str) -> Option<Vec<String>> {
+    let q = q.trim();
+    let inner = q
+        .strip_prefix('[')
+        .map_or(q, |s| s.strip_suffix(']').unwrap_or(s));
+    let (name, value) = inner.split_once('=')?;
+    let (name, value) = (name.trim(), value.trim().trim_matches(['"', '\'', '\\']));
+    let name_ok = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'));
+    let value_ok = !value.is_empty()
+        && !value.starts_with('=')
+        && !value.contains(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '[' | ']'));
+    (name_ok && value_ok).then(|| {
+        vec![
+            format!("{name}=\"{value}\""),
+            format!("{name}='{value}'"),
+            format!("{name}=\\\"{value}\\\""),
+            format!("{name}={value}"),
+        ]
+    })
 }
 
 fn resolve_import_alias(facts: &FileFacts, name: &str) -> String {

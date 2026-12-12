@@ -437,7 +437,18 @@ fn walk(
             }
         }
         // `@Marker(value = "x")` sets the annotation element `Marker.value`.
-        "annotation" => {
+        "annotation" | "marker_annotation" => {
+            // `@PreAuthorize(..)`, `@TransactionalWrite`: the annotation is used, like `new X()`.
+            if let Some(name) = node.child_by_field_name("name") {
+                facts.calls.extend(constructor_call(
+                    node,
+                    Some(name),
+                    Vec::new(),
+                    src,
+                    cur_type,
+                    cur_sym,
+                ));
+            }
             if let (Some(owner), Some(args)) = (
                 node.child_by_field_name("name"),
                 node.child_by_field_name("arguments"),
@@ -482,6 +493,46 @@ fn walk(
             facts
                 .calls
                 .extend(constructor_call(node, ty, args, src, cur_type, cur_sym));
+            // `new SpanExporter() { ... }`: its methods belong to `Outer$1`, a subtype of
+            // `SpanExporter`, and not to the enclosing class.
+            if let Some(body) = named(node).into_iter().find(|c| c.kind() == "class_body") {
+                let outer = cur_type.unwrap_or_default();
+                let prefix = format!("{outer}$");
+                let anon = format!(
+                    "{prefix}{}",
+                    facts
+                        .types
+                        .iter()
+                        .filter(|t| t.name.starts_with(&prefix))
+                        .count()
+                        + 1
+                );
+                let base = ty.map(|t| normalize_type_name(node_text(t, src)));
+                let mut fields = Vec::new();
+                for member in named(body)
+                    .into_iter()
+                    .filter(|m| m.kind() == "field_declaration")
+                {
+                    extract_fields(member, src, type_bounds, &mut fields);
+                }
+                facts.types.push(TypeDef {
+                    name: anon.clone(),
+                    kind: TypeKind::Class,
+                    supertypes: base.iter().cloned().collect(),
+                    fields,
+                    span: node_span(body),
+                });
+                if let Some(base) = base {
+                    facts.generics.supers.push((anon.clone(), base, Vec::new()));
+                }
+                if let Some(a) = node.child_by_field_name("arguments") {
+                    walk(a, src, cur_type, cur_sym, type_bounds, facts);
+                }
+                for member in named(body) {
+                    walk(member, src, Some(&anon), None, type_bounds, facts);
+                }
+                return;
+            }
         }
         "method_invocation" => {
             if let Some(name_node) = node.child_by_field_name("name") {
@@ -589,6 +640,47 @@ fn lombok_members(
             .collect()
     };
     let class_ann = annots(node);
+    // `@Slf4j` and friends add `private static final Logger log`.
+    if let Some((name, log_ty)) = class_ann.iter().find_map(|(a, _)| {
+        let ty = match a.as_str() {
+            "Slf4j" | "XSlf4j" | "Log4j" | "Log4j2" | "Log" | "JBossLog" => "Logger",
+            "CommonsLog" => "Log",
+            "Flogger" => "FluentLogger",
+            _ => return None,
+        };
+        Some((a.clone(), ty))
+    }) {
+        let span = named(node)
+            .into_iter()
+            .filter(|c| c.kind() == "modifiers")
+            .flat_map(named)
+            .find(|a| {
+                a.child_by_field_name("name")
+                    .is_some_and(|n| node_text(n, src).ends_with(name.as_str()))
+            })
+            .map_or_else(|| node_span(node), node_span);
+        let ty = TypeRef::from_raw(log_ty);
+        if let Some(td) = facts.types.iter_mut().rev().find(|t| t.name == type_name)
+            && !td.fields.iter().any(|f| f.name == "log")
+        {
+            td.fields.push(FieldDef {
+                name: "log".to_string(),
+                type_ref: Some(ty.clone()),
+                span,
+            });
+            facts.symbols.push(SymbolDef {
+                name: "log".to_string(),
+                owner_type: Some(type_name.to_string()),
+                trait_name: None,
+                kind: SymbolKind::Variable,
+                params: Vec::new(),
+                return_type: Some(ty),
+                signature: format!("private static final {log_ty} log // lombok"),
+                span,
+                locals: Vec::new(),
+            });
+        }
+    }
     let has = |anns: &[(String, String)], n: &str| anns.iter().any(|(a, _)| a == n);
     // `@Getter(AccessLevel.NONE)` on a field switches the class-wide accessor off.
     let wanted = |class_wide: bool, field_ann: &[(String, String)], n: &str| {

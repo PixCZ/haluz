@@ -630,14 +630,26 @@ fn walk(
                     value_ref(a, true, src, cur_type, cur_sym, facts);
                 }
             }
-            // Top-level `describe(...)`/`test(...)` blocks become a test scope so their
-            // locals resolve and their calls count as tests.
-            if cur_sym.is_none()
+            // `describe(...)`/`test(...)` blocks, also the `it(...)` nested in one, become a test
+            // scope so their locals resolve and their calls count as tests.
+            let in_test_scope = cur_sym.is_none()
+                || cur_sym
+                    .and_then(|i| facts.symbols.get(i))
+                    .is_some_and(|s| s.kind == SymbolKind::Test);
+            if in_test_scope
                 && let Some(func) = node.child_by_field_name("function")
                 && let Some(base) = match func.kind() {
                     "identifier" => Some(func),
-                    // `it.only(...)`
-                    "member_expression" => func.child_by_field_name("object"),
+                    // `it.only(...)`, not `test.end(...)` on some object named `test`.
+                    "member_expression" => func
+                        .child_by_field_name("property")
+                        .filter(|p| {
+                            matches!(
+                                node_text(*p, src),
+                                "only" | "skip" | "each" | "todo" | "concurrent" | "fails" | "failing"
+                            )
+                        })
+                        .and_then(|_| func.child_by_field_name("object")),
                     // `describe.each(table)(...)`
                     "call_expression" => func
                         .child_by_field_name("function")
@@ -649,6 +661,14 @@ fn walk(
                     node_text(base, src),
                     "describe" | "suite" | "context" | "it" | "test" | "beforeEach" | "beforeAll"
                 )
+                // A real block has a callback; `test(app)` is a call of a helper named `test`.
+                && node
+                    .child_by_field_name("arguments")
+                    .is_some_and(|a| {
+                        named(a)
+                            .into_iter()
+                            .any(|n| matches!(n.kind(), "arrow_function" | "function_expression"))
+                    })
             {
                 let idx = facts.symbols.len();
                 let args = node.child_by_field_name("arguments");
@@ -676,7 +696,11 @@ fn walk(
                     return_type: None,
                     signature: compact_signature(src, node, body_start),
                     span: node_span(node),
-                    locals: Vec::new(),
+                    // A nested `it` sees what its `describe` declared above it.
+                    locals: cur_sym
+                        .and_then(|i| facts.symbols.get(i))
+                        .map(|s| s.locals.clone())
+                        .unwrap_or_default(),
                 });
                 if let Some(a) = args {
                     walk(a, src, cur_type, Some(idx), type_bounds, facts);
