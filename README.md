@@ -1,8 +1,6 @@
 <h1 align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
-    <img src="assets/logo-light.svg" alt="haluz" width="280">
-  </picture>
+  <img src="assets/logo-light.svg#gh-light-mode-only" alt="haluz" width="280">
+  <img src="assets/logo-dark.svg#gh-dark-mode-only" alt="haluz" width="280">
 </h1>
 
 **Your SSD is faster than a graph database.**
