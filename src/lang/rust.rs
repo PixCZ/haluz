@@ -40,6 +40,7 @@ impl LanguageLayer for RustLayer {
             method_refs: Vec::new(),
             top_locals: Vec::new(),
             fn_aliases: Vec::new(),
+            generics: crate::ir::Generics::default(),
         };
         walk(tree.root_node(), source, None, None, None, &mut facts);
         facts

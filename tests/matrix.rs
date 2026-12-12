@@ -1010,6 +1010,174 @@ test "saves" {
 /// queries by an import alias.
 const GAPS: &[Case] = &[
     Case {
+        lang: "java-review-own-names-and-arity",
+        files: &[
+            (
+                "Jwt.java",
+                "public class Jwt { public static Decoded verify(String t) { return null; } }\nclass Decoded { String getSubject() { return \"\"; } }\n",
+            ),
+            (
+                "Page.java",
+                "public class Page<T> { public int total() { return 1; } }\n",
+            ),
+            (
+                "Svc.java",
+                "interface IService<T> { Resp<T> getById(long id); }\nclass Resp<T> { int code() { return 1; } }\nclass Item { }\ninterface ItemService extends IService<Item> { }\n",
+            ),
+            (
+                "Chain.java",
+                "class MFoo { int foo() { return 1; } }\nclass MBar { int foo() { return 2; } }\nclass MBase { MFoo make() { return null; } }\nclass MMid extends MBase { MBar make(int x) { return null; } }\nclass MSub extends MMid { }\n",
+            ),
+            (
+                "Url.java",
+                "import lombok.Data;\n@Data\nclass Url { private String url; private int other; public String getURL() { return url; } public int getOther(int i) { return i; } }\n",
+            ),
+            (
+                "Use.java",
+                "import static Jwt.verify;\nclass Use {\n    Page<String> page; ItemService svc; MSub sub;\n    void go() {\n        verify(\"t\").getSubject();\n        page.total();\n        svc.getById(1).code();\n        sub.make().foo();\n    }\n}\n",
+            ),
+        ],
+        checks: &[
+            Has(
+                "Decoded.getSubject",
+                "verify(\"t\").getSubject()",
+                "exact: Decoded",
+            ),
+            Has("Page.total", "page.total()", "exact: Page"),
+            Has("Resp.code", "svc.getById(1).code()", "exact: Resp"),
+            Has("MFoo.foo", "sub.make().foo()", "exact: MFoo"),
+            Not("MBar.foo", "sub.make().foo()", "exact"),
+            Def("Url.getOther", "int getOther()"),
+        ],
+    },
+    Case {
+        lang: "java-inherited-generic-and-spring-data-returns",
+        files: &[
+            (
+                "User.java",
+                "public class User { public String name() { return \"\"; } public int age() { return 1; } public String zip() { return \"\"; } public String role() { return \"\"; } public String hat() { return \"\"; } public String mail() { return \"\"; } public String phone() { return \"\"; } }\n",
+            ),
+            (
+                "Repos.java",
+                "import org.springframework.data.jpa.repository.JpaRepository;\npublic interface Repos extends JpaRepository<User, Long> { }\n",
+            ),
+            (
+                "BaseService.java",
+                "public abstract class BaseService<T, ID> { public T find(ID id) { return null; } }\n",
+            ),
+            (
+                "UserService.java",
+                "public class UserService extends BaseService<User, Long> { }\n",
+            ),
+            (
+                "Plain.java",
+                "class Foo { int foo() { return 1; } }\nclass Base { Foo make() { return null; } }\nclass Sub extends Base { }\nclass Sub2 extends Sub { }\n",
+            ),
+            (
+                "Ctl.java",
+                "import org.springframework.http.ResponseEntity;\nimport org.springframework.web.client.RestTemplate;\npublic class Ctl {\n    Repos repos; UserService users; RestTemplate rest; Sub2 s2;\n    ResponseEntity<User> one() { return null; }\n    void go() {\n        repos.findById(1L).get().name();\n        repos.findAll().get(0).age();\n        repos.save(new User()).mail();\n        repos.findAll().stream().map(u -> u.hat()).toList();\n        users.find(1L).zip();\n        one().getBody().phone();\n        rest.getForObject(\"u\", User.class).role();\n        s2.make().foo();\n    }\n}\n",
+            ),
+        ],
+        checks: &[
+            Has(
+                "User.name",
+                "repos.findById(1L).get().name()",
+                "exact: User",
+            ),
+            Has("User.age", "repos.findAll().get(0).age()", "exact: User"),
+            Has("User.mail", "repos.save(new User()).mail()", "exact: User"),
+            Has("User.hat", "u.hat()", "exact: User"),
+            Has("User.zip", "users.find(1L).zip()", "exact: User"),
+            Has("User.phone", "one().getBody().phone()", "exact: User"),
+            Has("User.role", "rest.getForObject", "exact: User"),
+            Has("Foo.foo", "s2.make().foo()", "exact: Foo"),
+        ],
+    },
+    Case {
+        lang: "java-mockito-verify-and-outer-helper",
+        files: &[
+            (
+                "Svc.java",
+                "public class Svc { public int stopAll() { return 1; } public void establish(String a, int b) {} }\n",
+            ),
+            (
+                "SvcTest.java",
+                "import org.mockito.Mock;\nimport static org.mockito.Mockito.*;\nclass SvcTest {\n    @Mock Svc svc;\n    void a() {\n        verify(svc).stopAll();\n        verify(svc, never()).establish(\"a\", 1);\n        doNothing().when(svc).establish(\"a\", 2);\n        var spy1 = spy(new Svc());\n        spy1.stopAll();\n    }\n    private Svc helper() { return svc; }\n    class Inner {\n        void b() { helper().stopAll(); }\n        void c() { svc.establish(\"x\", 9); }\n    }\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("Svc.stopAll", "verify(svc).stopAll()", "exact: Svc"),
+            Has(
+                "Svc.establish",
+                "verify(svc, never()).establish",
+                "exact: Svc",
+            ),
+            Has(
+                "Svc.establish",
+                "doNothing().when(svc).establish",
+                "exact: Svc",
+            ),
+            Has("Svc.stopAll", "spy1.stopAll()", "exact: Svc"),
+            Has("SvcTest.helper", "helper().stopAll()", "exact: SvcTest"),
+            Has("Svc.establish", "svc.establish(\"x\", 9)", "exact: Svc"),
+        ],
+    },
+    Case {
+        lang: "java-accessors-chain-and-qualified-method-ref",
+        files: &[
+            (
+                "Cfg.java",
+                "import lombok.Data;\nimport lombok.experimental.Accessors;\n@Data\n@Accessors(chain = true)\npublic class Cfg { private String host; private Item item; private Other other; }\nclass Item { int count() { return 1; } }\nclass Other { int count() { return 2; } Item getItem() { return null; } }\n",
+            ),
+            (
+                "Use.java",
+                "import java.util.List;\npublic class Use {\n    int go(Cfg c) { return c.setHost(\"h\").setItem(new Item()).getItem().count(); }\n    static class Inner { String label() { return \"\"; } }\n    void refs(List<Inner> ps) {\n        ps.stream().map(Use.Inner::label);\n        ps.stream().map(Inner::label);\n    }\n}\n",
+            ),
+        ],
+        checks: &[
+            Has(
+                "Item.count",
+                "setItem(new Item()).getItem().count()",
+                "exact: Item",
+            ),
+            Has(
+                "Inner.label",
+                "Use.Inner::label",
+                "exact: method ref: Inner",
+            ),
+            Has(
+                "Inner.label",
+                "map(Inner::label)",
+                "exact: method ref: Inner",
+            ),
+        ],
+    },
+    Case {
+        lang: "java-lombok-accessors-and-builder",
+        files: &[
+            (
+                "User.java",
+                "import lombok.*;\n@Data\n@Builder\npublic class User {\n    private String name;\n    @Getter(AccessLevel.NONE) private String secret;\n}\n",
+            ),
+            (
+                "Account.java",
+                "import lombok.*;\n@Getter @Setter\npublic class Account {\n    private User owner;\n    private boolean active;\n}\n",
+            ),
+            (
+                "Service.java",
+                "import java.util.List;\npublic class Service {\n    String run(Account acc) {\n        var built = User.builder().name(\"n\").build();\n        built.getName();\n        acc.setActive(true);\n        return acc.getOwner().getName();\n    }\n    List<String> names(List<User> us) { return us.stream().map(User::getName).toList(); }\n}\n",
+            ),
+        ],
+        checks: &[
+            Def("User.getName", "String getName()"),
+            Def("Account.isActive", "boolean isActive()"),
+            Not("User.getSecret", "getSecret", "exact"),
+            Has("User.getName", "built.getName()", "exact: User"),
+            Has("User.getName", "acc.getOwner().getName()", "exact: User"),
+            Has("User.getName", "User::getName", "exact: method ref: User"),
+        ],
+    },
+    Case {
         lang: "ts-callback-through-alias-chain",
         files: &[
             (

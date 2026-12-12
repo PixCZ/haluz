@@ -40,6 +40,7 @@ impl LanguageLayer for JavaLayer {
             method_refs: Vec::new(),
             top_locals: Vec::new(),
             fn_aliases: Vec::new(),
+            generics: crate::ir::Generics::default(),
         };
         let empty_bounds = HashMap::new();
         walk(
@@ -165,6 +166,7 @@ fn walk(
             }
 
             let class_bounds = extract_java_type_bounds(node, src, type_bounds);
+            record_generics(node, src, &type_name, facts);
 
             let mut fields = Vec::new();
             if let Some(body) = node.child_by_field_name("body") {
@@ -218,6 +220,9 @@ fn walk(
                 for child in body.named_children(&mut bcursor) {
                     walk(child, src, Some(&type_name), None, &class_bounds, facts);
                 }
+            }
+            if node.kind() == "class_declaration" {
+                lombok_members(node, src, &type_name, &class_bounds, facts);
             }
             return;
         }
@@ -362,8 +367,18 @@ fn walk(
                         cur_sym,
                     ));
                 } else if parts.len() >= 2 && last.kind() == "identifier" {
+                    // `Outer.Inner::get`: a capitalised last segment is a nested type, not a field.
+                    // shortcut: naming convention only; a field named like a type misreads.
+                    let qualified_type = (first.kind() == "field_access")
+                        .then(|| first.child_by_field_name("field"))
+                        .flatten()
+                        .map(|f| node_text(f, src))
+                        .filter(|f| f.starts_with(|c: char| c.is_ascii_uppercase()));
                     let receiver = match first.kind() {
                         "this" => Some(ReceiverExpr::This),
+                        _ if qualified_type.is_some() => {
+                            qualified_type.map(|t| ReceiverExpr::Ident(t.to_string()))
+                        }
                         "identifier" | "field_access" | "method_invocation" => {
                             parse_receiver(first, src)
                         }
@@ -534,6 +549,265 @@ fn collect_type_names(node: Node<'_>, src: &[u8], out: &mut Vec<String>) {
             for child in node.named_children(&mut cursor) {
                 collect_type_names(child, src, out);
             }
+        }
+    }
+}
+
+/// Lombok writes accessors and builders at compile time, so without these symbols a call chain
+/// like `acc.getOwner().getName()` loses its type at `getOwner()` and `User::getName` finds
+/// nothing. Covers `@Data/@Value/@Getter/@Setter` (class or field) and class-level `@Builder`.
+// shortcut: `@Accessors(chain = true)` only, no `fluent`, `@Singular`, `@With`, `@Builder` on a constructor or
+// method, or `@Builder.Default`; accessor `lombok.config` renames are not read.
+fn lombok_members(
+    node: Node<'_>,
+    src: &[u8],
+    type_name: &str,
+    bounds: &HashMap<String, String>,
+    facts: &mut FileFacts,
+) {
+    // `import lombok.*;` is not kept in `facts.imports`, so look at the text.
+    if !src.windows(6).any(|w| w == b"lombok") {
+        return;
+    }
+    let Some(body) = node.child_by_field_name("body") else {
+        return;
+    };
+    // (annotation name, full text) of a class or field.
+    let annots = |n: Node<'_>| -> Vec<(String, String)> {
+        named(n)
+            .into_iter()
+            .filter(|c| c.kind() == "modifiers")
+            .flat_map(named)
+            .filter(|a| matches!(a.kind(), "annotation" | "marker_annotation"))
+            .map(|a| {
+                let name = a
+                    .child_by_field_name("name")
+                    .map_or("", |x| node_text(x, src));
+                let short = name.rsplit('.').next().unwrap_or(name).to_string();
+                (short, node_text(a, src).to_string())
+            })
+            .collect()
+    };
+    let class_ann = annots(node);
+    let has = |anns: &[(String, String)], n: &str| anns.iter().any(|(a, _)| a == n);
+    // `@Getter(AccessLevel.NONE)` on a field switches the class-wide accessor off.
+    let wanted = |class_wide: bool, field_ann: &[(String, String)], n: &str| {
+        field_ann
+            .iter()
+            .find(|(a, _)| a == n)
+            .map_or(class_wide, |(_, t)| !t.contains("NONE"))
+    };
+    // `@Accessors(chain = true)`: setters return the object so `a.setX(1).setY(2)` keeps its type.
+    let chain = class_ann
+        .iter()
+        .any(|(a, t)| a == "Accessors" && t.replace(' ', "").contains("chain=true"));
+    // `@Accessors(fluent = true)` names accessors `x()` / `x(v)`: not modelled, so none are made.
+    let fluent = class_ann
+        .iter()
+        .any(|(a, t)| a == "Accessors" && t.replace(' ', "").contains("fluent=true"));
+    let class_get = ["Data", "Value", "Getter"]
+        .iter()
+        .any(|n| has(&class_ann, n));
+    let class_set = ["Data", "Setter"].iter().any(|n| has(&class_ann, n));
+    let members = named(body);
+    // Lombok skips a member the class already has: same name (any case) and parameter count.
+    let declared = |kind: &str, name: &str, params: usize| {
+        members.iter().any(|m| {
+            m.kind() == kind
+                && m.child_by_field_name("name")
+                    .is_some_and(|n| node_text(n, src).eq_ignore_ascii_case(name))
+                && (kind != "method_declaration"
+                    || m.child_by_field_name("parameters")
+                        .is_some_and(|p| named(p).len() == params))
+        })
+    };
+    let cap = |s: &str| {
+        let mut c = s.chars();
+        c.next()
+            .map(|f| f.to_uppercase().chain(c).collect::<String>())
+            .unwrap_or_default()
+    };
+    let mut push =
+        |name: String, params: Vec<ParamDef>, ret: &TypeRef, sig: String, span, owner: &str| {
+            facts.symbols.push(SymbolDef {
+                name,
+                owner_type: Some(owner.to_string()),
+                trait_name: None,
+                kind: SymbolKind::Method,
+                params,
+                return_type: Some(ret.clone()),
+                signature: format!("{sig} // lombok"),
+                span,
+                locals: Vec::new(),
+            });
+        };
+    let mut builder_fields: Vec<(String, TypeRef, crate::ir::Span)> = Vec::new();
+    for member in members.iter().filter(|m| m.kind() == "field_declaration") {
+        let mods = named(*member)
+            .into_iter()
+            .find(|c| c.kind() == "modifiers")
+            .map_or("", |m| node_text(m, src));
+        let is_static = mods.split_whitespace().any(|w| w == "static");
+        let is_final = mods.split_whitespace().any(|w| w == "final");
+        if is_static {
+            continue;
+        }
+        let field_ann = annots(*member);
+        let mut fields = Vec::new();
+        extract_fields(*member, src, bounds, &mut fields);
+        for f in fields {
+            let Some(ty) = f.type_ref.clone() else {
+                continue;
+            };
+            let is_bool = ty.raw == "boolean";
+            let bean = if is_bool
+                && f.name
+                    .strip_prefix("is")
+                    .is_some_and(|r| r.starts_with(char::is_uppercase))
+            {
+                f.name[2..].to_string()
+            } else {
+                f.name.clone()
+            };
+            let getter = if is_bool && bean != f.name {
+                f.name.clone()
+            } else if is_bool {
+                format!("is{}", cap(&f.name))
+            } else {
+                format!("get{}", cap(&f.name))
+            };
+            if wanted(class_get, &field_ann, "Getter")
+                && !fluent
+                && !declared("method_declaration", &getter, 0)
+            {
+                let sig = format!("{} {getter}()", ty.raw);
+                push(getter, Vec::new(), &ty, sig, f.span, type_name);
+            }
+            let setter = format!("set{}", cap(&bean));
+            if !is_final
+                && wanted(class_set, &field_ann, "Setter")
+                && !fluent
+                && !declared("method_declaration", &setter, 1)
+            {
+                let p = ParamDef {
+                    name: f.name.clone(),
+                    type_ref: Some(ty.clone()),
+                    is_variadic: false,
+                    is_optional: false,
+                };
+                let sig = format!("void {setter}({} {})", ty.raw, f.name);
+                push(
+                    setter,
+                    vec![p],
+                    &TypeRef::from_raw(if chain { type_name } else { "void" }),
+                    sig,
+                    f.span,
+                    type_name,
+                );
+            }
+            builder_fields.push((f.name, ty, f.span));
+        }
+    }
+    let builder = format!("{type_name}Builder");
+    if has(&class_ann, "Builder")
+        && !declared("class_declaration", &builder, 0)
+        && !declared("method_declaration", "builder", 0)
+    {
+        // The `@Builder` line, not the class: a class-sized span would claim every line in it.
+        let span = named(node)
+            .into_iter()
+            .filter(|c| c.kind() == "modifiers")
+            .flat_map(named)
+            .find(|a| {
+                matches!(a.kind(), "annotation" | "marker_annotation")
+                    && a.child_by_field_name("name")
+                        .is_some_and(|n| node_text(n, src).ends_with("Builder"))
+            })
+            .map_or_else(|| node_span(node), node_span);
+        let b_ty = TypeRef::from_raw(&builder);
+        push(
+            "builder".into(),
+            Vec::new(),
+            &b_ty,
+            format!("static {builder} builder()"),
+            span,
+            type_name,
+        );
+        for (name, ty, fspan) in builder_fields {
+            let p = ParamDef {
+                name: name.clone(),
+                type_ref: Some(ty.clone()),
+                is_variadic: false,
+                is_optional: false,
+            };
+            let sig = format!("{builder} {name}({} {name})", ty.raw);
+            push(name, vec![p], &b_ty, sig, fspan, &builder);
+        }
+        let ret = TypeRef::from_raw(type_name);
+        push(
+            "build".into(),
+            Vec::new(),
+            &ret,
+            format!("{type_name} build()"),
+            span,
+            &builder,
+        );
+    }
+}
+
+/// `class BaseService<T, ID>` and `extends BaseService<User, Long>`, so an inherited method's
+/// `T` can be read as `User` (see `FileFacts::generics`).
+fn record_generics(node: Node<'_>, src: &[u8], type_name: &str, facts: &mut FileFacts) {
+    if let Some(tp) = node.child_by_field_name("type_parameters") {
+        let names: Vec<String> = named(tp)
+            .into_iter()
+            .filter(|c| c.kind() == "type_parameter")
+            .filter_map(|c| named(c).into_iter().next())
+            .map(|n| node_text(n, src).to_string())
+            .collect();
+        if !names.is_empty() {
+            facts.generics.params.push((type_name.to_string(), names));
+        }
+    }
+    fn supers(n: Node<'_>, src: &[u8], out: &mut Vec<(String, Vec<String>)>) {
+        match n.kind() {
+            "generic_type" => {
+                let base = named(n)
+                    .into_iter()
+                    .find(|c| matches!(c.kind(), "type_identifier" | "scoped_type_identifier"));
+                let args = named(n)
+                    .into_iter()
+                    .find(|c| c.kind() == "type_arguments")
+                    .map(|a| {
+                        named(a)
+                            .into_iter()
+                            .map(|t| node_text(t, src).to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some(b) = base {
+                    out.push((normalize_type_name(node_text(b, src)), args));
+                }
+            }
+            "type_identifier" | "scoped_type_identifier" => {
+                out.push((normalize_type_name(node_text(n, src)), Vec::new()));
+            }
+            _ => named(n).into_iter().for_each(|c| supers(c, src, out)),
+        }
+    }
+    let mut found = Vec::new();
+    for c in named(node) {
+        if matches!(
+            c.kind(),
+            "superclass" | "super_interfaces" | "extends_interfaces"
+        ) {
+            supers(c, src, &mut found);
+        }
+    }
+    for (sup, args) in found {
+        let entry = (type_name.to_string(), sup, args);
+        if !facts.generics.supers.contains(&entry) {
+            facts.generics.supers.push(entry);
         }
     }
 }
@@ -749,16 +1023,55 @@ fn typed_factory<'a>(node: Node<'a>, src: &[u8]) -> Option<Factory<'a>> {
     let first = named(node.child_by_field_name("arguments")?)
         .into_iter()
         .next()?;
-    if first.kind() == "class_literal"
-        && matches!(
-            method,
-            "mock" | "spy" | "getBean" | "getInstance" | "readValue" | "cast"
-        )
+    // `Class<T>` argument that fixes the result type: `mapper.readValue(json, User.class)`,
+    // `rest.getForObject(url, User.class)`, `client.fetch(User.class, name)`.
+    let args = named(node.child_by_field_name("arguments")?);
+    let literal = if matches!(
+        method,
+        "readValue"
+            | "convertValue"
+            | "treeToValue"
+            | "getForObject"
+            | "postForObject"
+            | "patchForObject"
+            | "jsonToObject"
+    ) {
+        args.iter().find(|a| a.kind() == "class_literal")
+    } else if matches!(
+        method,
+        "mock" | "spy" | "getBean" | "getInstance" | "cast" | "getRequiredBean" | "getBeansOfType"
+    ) || (matches!(method, "fetch" | "get" | "list" | "listAll") && args.len() >= 2)
     {
-        let ty = first.named_child(0)?;
+        args.first().filter(|a| a.kind() == "class_literal")
+    } else {
+        None
+    };
+    if let Some(lit) = literal {
+        let ty = lit.named_child(0)?;
         return Some(Factory::Class(normalize_type_name(node_text(ty, src))));
     }
-    let object = node_text(node.child_by_field_name("object")?, src);
+    let object_node = node.child_by_field_name("object");
+    // Mockito: `verify(m).run()`, `verify(m, times(2)).run()`, `spy(real).run()`; a user-defined
+    // `Jwt.verify(token)` is not one, hence the qualifier check.
+    let mockito = match object_node {
+        Some(o) => matches!(node_text(o, src), "Mockito" | "BDDMockito"),
+        // A bare `verify(x)` is Mockito's only when the file mentions it.
+        None => src.windows(7).any(|w| w == b"mockito"),
+    };
+    if mockito && matches!(method, "verify" | "spy") && first.kind() != "class_literal" {
+        return Some(Factory::Wrap(first));
+    }
+    // `doReturn(v).when(m).run()`, `doNothing().when(m).run()`: the stubbing call hands back `m`.
+    if method == "when"
+        && object_node.is_some_and(|o| {
+            o.kind() == "method_invocation"
+                && o.child_by_field_name("name")
+                    .is_some_and(|n| node_text(n, src).starts_with("do"))
+        })
+    {
+        return Some(Factory::Wrap(first));
+    }
+    let object = node_text(object_node?, src);
     let wraps = matches!(
         object,
         "Optional"

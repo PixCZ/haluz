@@ -40,6 +40,7 @@ impl LanguageLayer for CSharpLayer {
             method_refs: Vec::new(),
             top_locals: Vec::new(),
             fn_aliases: Vec::new(),
+            generics: crate::ir::Generics::default(),
         };
         let empty_bounds = HashMap::new();
         walk(

@@ -23,6 +23,7 @@ const MAX_OWNER_FILES: usize = 1_000;
 const MAX_OWNER_ONLY_PARSE: usize = 100;
 const MAX_OWNER_ONLY_TEST_PARSE: usize = 25;
 const MAX_SYMBOL_ONLY_FILES: usize = 2_000;
+const MAX_SYMBOL_ONLY_PARSE: usize = 300;
 const MAX_SCAN_FILES: usize = 2_000;
 const MAX_HELPER_FILES: usize = 40;
 const MAX_SOURCE_LINES_PER_DEF: usize = 80;
@@ -1576,6 +1577,22 @@ impl QuerySession {
             };
 
             let mut symbol_candidates = scan.owner_and_symbol;
+            // Generated members (Lombok `getName()`) are not in the file text, so the owner's own
+            // file qualifies through its parsed symbols.
+            for p in &owner_parse_list {
+                let generated = self.files.get(p).is_some_and(|f| {
+                    let ci = f.lang.is_case_insensitive();
+                    f.symbols.iter().any(|s| {
+                        eq_name(&s.name, symbol, ci)
+                            && s.owner_type
+                                .as_deref()
+                                .is_some_and(|o| eq_name(o, owner, ci))
+                    })
+                });
+                if generated && !symbol_candidates.contains(p) {
+                    symbol_candidates.push(p.clone());
+                }
+            }
             for round in 0..4 {
                 let up_tokens = usable(&up);
                 let down_tokens = usable(&down);
@@ -1740,6 +1757,12 @@ impl QuerySession {
                 .collect();
             self.load_files_parallel(&module_files);
             symbol_candidates.extend(module_files);
+            // A file can call `owner.symbol` without ever naming `owner`: the type comes from a
+            // return value (`users.find(id).getName()`). For a symbol this rare, parse them all.
+            if scan.symbol_only.len() <= MAX_SYMBOL_ONLY_PARSE {
+                self.load_files_parallel(&scan.symbol_only);
+                symbol_candidates.extend(scan.symbol_only.iter().cloned());
+            }
             symbol_candidates.sort();
             symbol_candidates.dedup();
             (symbol_candidates, exact, hierarchy)
@@ -3253,10 +3276,12 @@ impl QuerySession {
             return None;
         }
         match recv {
-            ReceiverExpr::This => call
-                .enclosing_type
-                .as_ref()
-                .map(|t| (t.clone(), "this/self".to_string())),
+            ReceiverExpr::This => {
+                let inner = call.enclosing_type.as_ref()?;
+                let owner = outer_declaring(facts, inner, &call.callee_name)
+                    .unwrap_or_else(|| inner.clone());
+                Some((owner, "this/self".to_string()))
+            }
             // `<app-child [item]>`: the class whose selector def (loaded as a producer of the
             // queried owner) names the tag.
             // `<UserCard :title>`: the `.vue`/`.svelte` file def, loaded with the prop it declares.
@@ -3435,6 +3460,14 @@ impl QuerySession {
             && let Some(field_ty) = self.resolve_field_type(owner, name, file_path)
         {
             return Some((field_ty, "field".to_string()));
+        }
+        // A field of an enclosing class is in scope in a nested one (a JUnit `@Nested` class).
+        if let Some(inner) = enclosing_type {
+            for outer in lexical_outers(facts, inner) {
+                if let Some(field_ty) = self.resolve_field_type(&outer, name, file_path) {
+                    return Some((field_ty, "field".to_string()));
+                }
+            }
         }
 
         // Module-level variables are visible inside functions after their own locals, params
@@ -3740,6 +3773,12 @@ impl QuerySession {
                     .filter(|s| eq_name(&s.name, method, ci))
                     .filter_map(|s| s.return_type.as_ref())
                     .any(|tr| is_collection(&tr.raw))
+                    // `repo.findById(1).get()` on a library repository: not declared in the repo.
+                    || (facts.lang == LangId::Java
+                        && LIBRARY_GENERICS
+                        .iter()
+                        .flat_map(|(_, _, ms)| ms.iter())
+                        .any(|(m, ret)| m == method && is_collection(ret)))
             }
             _ => self
                 .receiver_declared_type(facts, enclosing_sym, enclosing_type, byte_offset, recv)
@@ -3828,6 +3867,12 @@ impl QuerySession {
         if let Some(raw) = field_raw(enclosing_type.unwrap_or_default(), name) {
             return Some(raw);
         }
+        if let Some(raw) = lexical_outers(facts, enclosing_type.unwrap_or_default())
+            .iter()
+            .find_map(|o| field_raw(o, name))
+        {
+            return Some(raw);
+        }
         if let Some(b) = facts.top_local(name, byte_offset, ci) {
             return declared(self, b);
         }
@@ -3903,6 +3948,8 @@ impl QuerySession {
                 method,
                 arg_count,
                 callback,
+                &[],
+                false,
             ),
         };
 
@@ -3958,7 +4005,104 @@ impl QuerySession {
                 return Some(ret);
             }
         }
-        self.return_type_cache.insert(cache_key, None);
+        // Not declared on the type itself: an inherited method (`users.find(1)` declared by
+        // `BaseService<T, ID>`), its `T` read through the `extends` clause.
+        let inherited = match target_owner.as_deref() {
+            Some(owner) if callback.is_none() && module.is_none() => {
+                self.inherited_return_type(owner, method, arg_count, facts)
+            }
+            _ => None,
+        };
+        self.return_type_cache.insert(cache_key, inherited.clone());
+        inherited
+    }
+
+    /// Return type of `method` declared by an ancestor of `owner`, with the ancestor's type
+    /// parameters replaced by the arguments given along the `extends` / `implements` chain.
+    /// An ancestor with the right parameter count wins over a nearer one with another count.
+    fn inherited_return_type(
+        &mut self,
+        owner: &str,
+        method: &str,
+        arg_count: usize,
+        hint: &FileFacts,
+    ) -> Option<String> {
+        self.inherited_walk(owner, method, arg_count, hint, true)
+            .or_else(|| self.inherited_walk(owner, method, arg_count, hint, false))
+    }
+
+    fn inherited_walk(
+        &mut self,
+        owner: &str,
+        method: &str,
+        arg_count: usize,
+        hint: &FileFacts,
+        strict: bool,
+    ) -> Option<String> {
+        let mut queue: Vec<(String, Vec<(String, String)>)> = vec![(owner.to_string(), Vec::new())];
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut steps = 0;
+        while !queue.is_empty() && steps < 24 {
+            steps += 1;
+            let (ty, subst) = queue.remove(0);
+            if !seen.insert(ty.clone()) {
+                continue;
+            }
+            let supers = |this: &Self| -> Vec<(String, Vec<String>)> {
+                this.files
+                    .values()
+                    .chain(std::iter::once(hint))
+                    .flat_map(|f| f.generics.supers.iter())
+                    .filter(|(t, _, _)| *t == ty)
+                    .map(|(_, s, a)| (s.clone(), a.clone()))
+                    .collect()
+            };
+            let mut sups = supers(self);
+            if sups.is_empty() {
+                // The type's own file may not be loaded yet.
+                let files = self.files_for_type(&ty, hint);
+                self.load_files_parallel(&files);
+                sups = supers(self);
+            }
+            sups.sort();
+            sups.dedup();
+            for (sup, args) in sups {
+                let files = self.files_for_type(&sup, hint);
+                self.load_files_parallel(&files);
+                let defines = |f: &FileFacts| f.types.iter().any(|t| t.name == sup);
+                let in_project = self.files.values().any(defines) || defines(hint);
+                // The library's own generic only when the project has no type of that name.
+                if !in_project && let Some(ret) = library_return_type(&sup, &args, method, &subst) {
+                    return Some(qualified_type(hint, &TypeRef::from_raw(&ret)));
+                }
+                let params: Vec<String> = self
+                    .files
+                    .values()
+                    .flat_map(|f| f.generics.params.iter())
+                    .find(|(t, _)| *t == sup)
+                    .map(|(_, ps)| ps.clone())
+                    .unwrap_or_default();
+                let sub: Vec<(String, String)> = params
+                    .into_iter()
+                    .zip(args.iter().map(|a| apply_subst(a, &subst)))
+                    .collect();
+                for f in self.files.values() {
+                    if let Some(ret) = find_return_type_in_facts(
+                        f,
+                        Some(&sup),
+                        false,
+                        method,
+                        arg_count,
+                        None,
+                        &sub,
+                        strict,
+                    ) {
+                        return Some(ret);
+                    }
+                }
+                queue.push((sup, sub));
+            }
+        }
         None
     }
 
@@ -4963,6 +5107,163 @@ fn callback_param_via_aliases(
     })
 }
 
+/// Java: a bare `helper()` inside a nested or inner class (`@Nested class XTest`) that does not
+/// declare `helper` calls the one the enclosing class declares.
+// shortcut: a supertype of the inner class that also declares it would win in Java, and an
+// explicit `this.helper()` is read like the bare call; neither is checked.
+fn outer_declaring(facts: &FileFacts, inner: &str, method: &str) -> Option<String> {
+    let owns = |t: &str| {
+        facts.symbols.iter().any(|s| {
+            eq_name(&s.name, method, false) && s.owner_type.as_deref().is_some_and(|o| o == t)
+        })
+    };
+    if owns(inner) {
+        return None;
+    }
+    lexical_outers(facts, inner).into_iter().find(|t| owns(t))
+}
+
+/// Java: the classes lexically enclosing `inner` in this file, innermost first.
+fn lexical_outers(facts: &FileFacts, inner: &str) -> Vec<String> {
+    if facts.lang != LangId::Java {
+        return Vec::new();
+    }
+    let Some(span) = facts.types.iter().find(|t| t.name == inner).map(|t| t.span) else {
+        return Vec::new();
+    };
+    let mut outers: Vec<&TypeDef> = facts
+        .types
+        .iter()
+        .filter(|t| {
+            t.name != inner
+                && t.span.start_byte <= span.start_byte
+                && span.end_byte <= t.span.end_byte
+        })
+        .collect();
+    outers.sort_by_key(|t| std::cmp::Reverse(t.span.start_byte));
+    outers.into_iter().map(|t| t.name.clone()).collect()
+}
+
+/// Spring Data / MyBatis-Plus repositories: the library's own methods are not in the repo, so
+/// `interface Users extends JpaRepository<User, Long>` would leave `users.findById(1).get()`
+/// untyped. (type names, type parameters, (method, return type) over those parameters.)
+type LibGeneric = (
+    &'static [&'static str],
+    &'static [&'static str],
+    &'static [(&'static str, &'static str)],
+);
+const LIBRARY_GENERICS: &[LibGeneric] = &[
+    (
+        &[
+            "CrudRepository",
+            "ListCrudRepository",
+            "PagingAndSortingRepository",
+            "ListPagingAndSortingRepository",
+            "JpaRepository",
+            "MongoRepository",
+            "ReactiveCrudRepository",
+            "ReactiveSortingRepository",
+            "ReactiveMongoRepository",
+            "R2dbcRepository",
+            "ElasticsearchRepository",
+            "CassandraRepository",
+            "KeyValueRepository",
+        ],
+        &["T", "ID"],
+        &[
+            ("findById", "Optional<T>"),
+            ("findAll", "List<T>"),
+            ("findAllById", "List<T>"),
+            ("save", "T"),
+            ("saveAndFlush", "T"),
+            ("saveAll", "List<T>"),
+            ("getReferenceById", "T"),
+            ("getById", "T"),
+            ("getOne", "T"),
+            ("findOne", "Optional<T>"),
+        ],
+    ),
+    (
+        &["BaseMapper"],
+        &["T"],
+        &[
+            ("selectById", "T"),
+            ("selectOne", "T"),
+            ("selectList", "List<T>"),
+            ("selectBatchIds", "List<T>"),
+            ("selectPage", "Page<T>"),
+        ],
+    ),
+    (
+        &["IService"],
+        &["T"],
+        &[
+            ("getById", "T"),
+            ("getOne", "T"),
+            ("list", "List<T>"),
+            ("listByIds", "List<T>"),
+            ("page", "Page<T>"),
+        ],
+    ),
+    (
+        &["ServiceImpl"],
+        &["M", "T"],
+        &[
+            ("getById", "T"),
+            ("getOne", "T"),
+            ("list", "List<T>"),
+            ("listByIds", "List<T>"),
+            ("page", "Page<T>"),
+        ],
+    ),
+];
+
+/// Return type of a library generic's method with its parameters read as `args`.
+fn library_return_type(
+    sup: &str,
+    args: &[String],
+    method: &str,
+    outer: &[(String, String)],
+) -> Option<String> {
+    let (_, params, methods) = LIBRARY_GENERICS
+        .iter()
+        .find(|(names, _, _)| names.contains(&sup))?;
+    let ret = methods.iter().find(|(m, _)| *m == method)?.1;
+    let sub: Vec<(String, String)> = params
+        .iter()
+        .zip(args)
+        .map(|(p, a)| ((*p).to_string(), apply_subst(a, outer)))
+        .collect();
+    Some(apply_subst(ret, &sub))
+}
+
+/// `List<T>` with `T` -> `User` gives `List<User>`: whole identifiers only.
+fn apply_subst(raw: &str, subst: &[(String, String)]) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut word = String::new();
+    let flush = |word: &mut String, out: &mut String| {
+        if !word.is_empty() {
+            out.push_str(
+                subst
+                    .iter()
+                    .find(|(p, _)| p == word)
+                    .map_or(word.as_str(), |(_, a)| a.as_str()),
+            );
+            word.clear();
+        }
+    };
+    for c in raw.chars() {
+        if c.is_alphanumeric() || c == '_' {
+            word.push(c);
+        } else {
+            flush(&mut word, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut word, &mut out);
+    out
+}
+
 fn resolve_import_alias(facts: &FileFacts, name: &str) -> String {
     let norm = normalize_type_name(name);
     let ci = facts.lang.is_case_insensitive();
@@ -5171,6 +5472,12 @@ const ELEMENT_PRESERVING_METHODS: &[&str] = &[
     "orElseGet",
     "iterator",
     "next",
+    // Spring / Reactor: `ResponseEntity<T>.getBody()`, `Page<T>.getContent()`, `Mono<T>.block()`.
+    "getBody",
+    "getContent",
+    "block",
+    "blockFirst",
+    "blockLast",
     "poll",
     "pop",
     "element",
@@ -5296,8 +5603,15 @@ fn qualified_type(facts: &FileFacts, tr: &TypeRef) -> String {
     // A type this file defines under a wrapper's name (`class Result<T>`) is that type itself,
     // not its type argument. shortcut: same file only, a definition elsewhere still unwraps.
     let ci = facts.lang.is_case_insensitive();
-    let defined_here =
-        tr.unwrapped.is_some() && facts.types.iter().any(|t| eq_name(&t.name, &tr.base, ci));
+    // `Page` / `ResponseEntity` wrap their argument only as Spring's: the project may have its
+    // own `Page<T>`, and Spring's is always imported by name.
+    let own_wrapper = ["Page", "Slice", "ResponseEntity", "HttpEntity"].contains(&tr.base.as_str())
+        && !facts
+            .imports
+            .iter()
+            .any(|i| i.local_name == tr.base && i.module_path.starts_with("org.springframework"));
+    let defined_here = tr.unwrapped.is_some()
+        && (own_wrapper || facts.types.iter().any(|t| eq_name(&t.name, &tr.base, ci)));
     let effective = if defined_here {
         tr.base.as_str()
     } else {
@@ -5537,6 +5851,10 @@ fn in_module(path: &Path, module: &str) -> bool {
         .any(|seg| seg.eq_ignore_ascii_case(module))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one lookup shared by the callers, each flag a distinct mode"
+)]
 fn find_return_type_in_facts(
     facts: &FileFacts,
     owner_type: Option<&str>,
@@ -5544,6 +5862,10 @@ fn find_return_type_in_facts(
     method: &str,
     arg_count: usize,
     callback: Option<(usize, Option<usize>)>,
+    // Type parameters of the owner read as the arguments of an inheriting type (`T` -> `User`).
+    subst: &[(String, String)],
+    // Only a method taking exactly `arg_count` arguments counts (no other-arity fallback).
+    strict: bool,
 ) -> Option<String> {
     let ci = facts.lang.is_case_insensitive();
     // (rank, type): an owner match beats a loose extension match, then the exact arity wins.
@@ -5606,6 +5928,11 @@ fn find_return_type_in_facts(
         let Some(ret) = ty else {
             continue;
         };
+        let ret = if subst.is_empty() {
+            ret
+        } else {
+            TypeRef::from_raw(&apply_subst(&ret.raw, subst))
+        };
         // `static T Received<T>(this T x)` returns the receiver's own type.
         let resolved = match owner_type {
             Some(owner) if this_t && sym.owner_type.as_deref() == Some(ret.base.as_str()) => {
@@ -5635,7 +5962,7 @@ fn find_return_type_in_facts(
             fallback = Some((rank, resolved));
         }
     }
-    exact.or(fallback.map(|(_, t)| t))
+    exact.or(fallback.filter(|_| !strict).map(|(_, t)| t))
 }
 
 fn def_matches_arg_types(sym: &SymbolDef, expected: &[String]) -> bool {

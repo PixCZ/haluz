@@ -141,6 +141,11 @@ const WRAPPER_TYPES: &[&str] = &[
     "WritableSignal",
     "Mono",
     "Flux",
+    // Spring: `ResponseEntity<User>.getBody()`, `Page<User>.getContent()`.
+    "ResponseEntity",
+    "HttpEntity",
+    "Page",
+    "Slice",
 ];
 
 impl TypeRef {
@@ -637,6 +642,16 @@ pub struct CallSite {
     pub byte_offset: usize,
 }
 
+/// See `FileFacts::generics`.
+#[derive(Debug, Clone, Default)]
+pub struct Generics {
+    /// `class BaseService<T, ID>`: type name and its type parameters.
+    pub params: Vec<(String, Vec<String>)>,
+    /// `class UserService extends BaseService<User, Long>`: type, supertype, type arguments
+    /// (empty for a non-generic supertype, so plain inheritance is recorded too).
+    pub supers: Vec<(String, String, Vec<String>)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct FileFacts {
     pub path: PathBuf,
@@ -655,6 +670,9 @@ pub struct FileFacts {
     /// `type Handler = (c: Context) => void`: alias name and function-type text, so a callback
     /// parameter typed by the alias still gives its closure parameters a type.
     pub fn_aliases: Vec<(String, String)>,
+    /// Type parameters and generic supertypes of this file's types (Java only so far); lets a
+    /// return type `T` of an inherited method become `User` for `extends BaseService<User, Long>`.
+    pub generics: Generics,
 }
 
 impl FileFacts {
@@ -706,6 +724,7 @@ impl FileFacts {
             method_refs: Vec::new(),
             top_locals: Vec::new(),
             fn_aliases: Vec::new(),
+            generics: Generics::default(),
         }
     }
 }
