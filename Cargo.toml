@@ -1,6 +1,6 @@
 [package]
 name = "haluz"
-version = "0.2.14"
+version = "0.2.15"
 edition = "2024"
 description = "Stateless, sandboxed ripgrep + Tree-sitter type-aware MCP server"
 license = "GPL-3.0-or-later"
@@ -41,6 +41,9 @@ tree-sitter-json = "0.24"
 tree-sitter-xml = "0.7"
 tree-sitter-toml-ng = "0.7"
 tree-sitter-properties = "0.3"
+tree-sitter-bash = "0.25"
+tree-sitter-md = "0.5"
+tree-sitter-proto = "0.6"
 
 [profile.release]
 opt-level = 3

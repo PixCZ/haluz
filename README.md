@@ -2,7 +2,7 @@
 
 **Your SSD is faster than a graph database.**
 
-**haluz** (`/ˈha.luz/`, *"ha-looz"*) — Czech for *a tree branch* (Tree-sitter ASTs) and slang for *a wild stroke of luck* — is an **MCP server that answers AI coding agents' code questions across 23 languages in one call.** It works the moment it starts — point it at any repository, no index to build and no setup to run. Queries return in tens of milliseconds, and the agent gets at once what otherwise takes a dozen greps and whole-file reads — **fewer tokens, fewer round-trips, faster work.**
+**haluz** (`/ˈha.luz/`, *"ha-looz"*) — Czech for *a tree branch* (Tree-sitter ASTs) and slang for *a wild stroke of luck* — is an **MCP server that answers AI coding agents' code questions across 26 languages in one call.** It works the moment it starts — point it at any repository, no index to build and no setup to run. Queries return in tens of milliseconds, and the agent gets at once what otherwise takes a dozen greps and whole-file reads — **fewer tokens, fewer round-trips, faster work.**
 
 Ask `code_explore` *"OrderService.save"* and it returns the definition with line-numbered source plus only the **real call sites** — filtered by receiver type, inheritance and overloads, so `other.save()` on an unrelated class is not listed.
 
@@ -13,9 +13,11 @@ Ask `code_explore` *"OrderService.save"* and it returns the definition with line
 - **Precise, not grep**: resolves receiver types, local type inference (`var`, `:=`, `let`, `const`), return types across files, import aliases, interfaces/traits/inheritance, overloads, lambdas and extension methods instead of drowning the agent in look-alike text matches.
 - **Safe by construction**: strictly read-only and no exec, enforced fail-closed by the OS kernel sandbox; network is blocked too on macOS and Linux.
 
-## Supported Languages (23)
+## Supported Languages (26)
 
-C, C#, C++, CSS / SCSS / Sass / Less, Dart, Elixir, Go, HTML templates (Angular, Vue, Svelte), Java, JavaScript / JSX, Kotlin, Lua, Pascal / Delphi, PHP, Python, Ruby, Rust, SQL / T-SQL, Scala, Swift, TypeScript / TSX, Visual Basic .NET, and Zig.
+Bash, C, C#, C++, CSS / SCSS / Sass / Less, Dart, Elixir, Go, HTML templates (Angular, Vue, Svelte), Java, JavaScript / JSX, Kotlin, Lua, Markdown (headings), Pascal / Delphi, PHP, Protobuf, Python, Ruby, Rust, SQL / T-SQL, Scala, Swift, TypeScript / TSX, Visual Basic .NET, and Zig.
+
+SQL inside string literals (JDBC, `@Query`, Python, Go, TypeScript and more) counts as a reference: querying a table or view name also lists the code that selects from, inserts into, updates or deletes from it.
 
 Configuration files (YAML, JSON, XML, TOML, `.properties`) are searched by key, so `server.port` finds its definition and `@Value("${server.port}")`, and `UserMapper.selectById` also finds its `<select id>` in the mapper XML.
 
@@ -47,6 +49,9 @@ Configuration files (YAML, JSON, XML, TOML, `.properties`) are searched by key, 
 | **TypeScript / TSX**              | `.ts`, `.tsx`, `.mts`, `.cts`                |
 | **Visual Basic .NET**             | `.vb`                                        |
 | **Zig**                           | `.zig`                                       |
+| **Bash**                          | `.sh`, `.bash`, `.zsh`                       |
+| **Markdown**                      | `.md`, `.markdown`                           |
+| **Protobuf**                      | `.proto`                                     |
 
 </details>
 

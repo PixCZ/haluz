@@ -1,0 +1,264 @@
+//! SQL inside host-language strings (`jdbc.query("SELECT .. FROM orders")`, `@Query("select ..")`):
+//! the tables and routines it names become calls of the enclosing method, so a table query finds
+//! its code users next to the DDL.
+
+use tree_sitter::Node;
+
+use crate::ir::{CallSite, FileFacts, LangId, ReceiverExpr};
+use crate::lang::sql::embedded_calls;
+
+fn is_string(lang: LangId, kind: &str) -> bool {
+    match lang {
+        LangId::Java | LangId::Rust => matches!(kind, "string_literal" | "raw_string_literal"),
+        LangId::Kotlin => matches!(kind, "string_literal" | "multiline_string_literal"),
+        LangId::CSharp => matches!(
+            kind,
+            "string_literal" | "verbatim_string_literal" | "raw_string_literal"
+        ),
+        LangId::Go => matches!(kind, "interpreted_string_literal" | "raw_string_literal"),
+        LangId::Python | LangId::Scala => kind == "string",
+        LangId::TypeScript | LangId::JavaScript => matches!(kind, "string" | "template_string"),
+        LangId::Php => matches!(kind, "string" | "encapsed_string"),
+        _ => false,
+    }
+}
+
+fn supported(lang: LangId) -> bool {
+    is_string(lang, "string")
+        || is_string(lang, "string_literal")
+        || is_string(lang, "interpreted_string_literal")
+}
+
+/// `"a" + b + "c"`, `"a" . $b` and Python's `"a" "b"`.
+fn is_concat(n: Node<'_>, src: &[u8]) -> bool {
+    n.kind() == "concatenated_string"
+        || (matches!(
+            n.kind(),
+            "binary_expression" | "additive_expression" | "binary_operator"
+        ) && n
+            .child_by_field_name("operator")
+            .is_some_and(|o| matches!(&src[o.byte_range()], b"+" | b".")))
+}
+
+/// Joined SQL text plus where each piece came from, so a call maps back to the source line.
+struct Joined {
+    text: Vec<u8>,
+    /// (offset in `text`, source byte, source line), one per string piece.
+    pieces: Vec<(usize, usize, usize)>,
+}
+
+impl Joined {
+    fn push_string(&mut self, n: Node<'_>, src: &[u8]) {
+        let raw = &src[n.byte_range()];
+        let lead = raw
+            .iter()
+            .take_while(|b| !matches!(b, b'"' | b'\'' | b'`'))
+            .count();
+        let quote = raw.get(lead).copied().unwrap_or(b'"');
+        let open = raw[lead..].iter().take_while(|&&b| b == quote).count();
+        let open = open.min(3);
+        let body_start = (lead + open).min(raw.len());
+        // `r#"..."#` closes with the same number of `#` it opened with.
+        let hashes = raw[..lead].iter().filter(|&&b| b == b'#').count();
+        let body_end = raw.len().saturating_sub(open + hashes).max(body_start);
+        // Raw strings (Go backticks, Rust `r".."`, C# `@".."`) have no escapes.
+        let raw_kind = matches!(n.kind(), "raw_string_literal" | "verbatim_string_literal")
+            || raw[..lead].iter().any(|b| matches!(b, b'r' | b'R' | b'@'));
+        let body = &raw[body_start..body_end];
+        self.pieces.push((
+            self.text.len(),
+            n.start_byte() + body_start,
+            n.start_position().row + 1,
+        ));
+        let mut i = 0;
+        while i < body.len() {
+            let b = body[i];
+            let next = body.get(i + 1).copied();
+            // Same-length rewrites keep offsets: escapes become blanks, `${..}`/`#{..}` a blank
+            // placeholder SQL accepts as a parameter.
+            if b == b'\\' && next.is_some() && !raw_kind {
+                self.text
+                    .extend_from_slice(if next == Some(b'"') { b" \"" } else { b"  " });
+                i += 2;
+            } else if b == b':'
+                && next.is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+                && !self
+                    .text
+                    .last()
+                    .is_some_and(|&p| p == b':' || p.is_ascii_alphanumeric())
+            {
+                // Named parameter (`:id`): SQL has no such token, so blank it to `?`.
+                let len = body[i + 1..]
+                    .iter()
+                    .take_while(|c| c.is_ascii_alphanumeric() || **c == b'_')
+                    .count();
+                self.text.push(b'?');
+                self.text.extend(std::iter::repeat_n(b' ', len));
+                i += len + 1;
+            } else if b == b'%' && matches!(next, Some(b's' | b'd')) {
+                self.text.extend_from_slice(b"? ");
+                i += 2;
+            } else if matches!(b, b'$' | b'#')
+                && next == Some(b'{')
+                && let Some(end) = body[i..].iter().position(|&c| c == b'}')
+            {
+                self.text.push(b'?');
+                self.text.extend(std::iter::repeat_n(b' ', end));
+                i += end + 1;
+            } else {
+                self.text.push(b);
+                i += 1;
+            }
+        }
+        self.text.push(b' ');
+    }
+
+    fn push_other(&mut self) {
+        self.text.extend_from_slice(b" ? ");
+    }
+}
+
+fn flatten<'a>(
+    lang: LangId,
+    n: Node<'a>,
+    src: &[u8],
+    joined: &mut Joined,
+    others: &mut Vec<Node<'a>>,
+) {
+    if is_concat(n, src) {
+        let mut c = n.walk();
+        for ch in n.named_children(&mut c) {
+            flatten(lang, ch, src, joined, others);
+        }
+    } else if n.kind() == "parenthesized_expression" && n.named_child_count() == 1 {
+        if let Some(inner) = n.named_child(0) {
+            flatten(lang, inner, src, joined, others);
+        }
+    } else if is_string(lang, n.kind()) {
+        joined.push_string(n, src);
+    } else {
+        joined.push_other();
+        others.push(n);
+    }
+}
+
+/// Statement shapes that prose does not produce: "Select an option from the list" also parses.
+fn looks_like_sql(text: &[u8]) -> bool {
+    // Tabs and line breaks separate keywords just like spaces do.
+    let lower: String = String::from_utf8_lossy(text)
+        .chars()
+        .map(|c| {
+            if c.is_whitespace() {
+                ' '
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect();
+    let t = lower.trim_start();
+    let after = |w: &str| t.split_once(w).map(|(_, rest)| rest.trim());
+    let single_name = |r: &str| {
+        r.split(|c: char| c.is_whitespace() || c == ';')
+            .filter(|w| !w.is_empty())
+            .count()
+            <= 1
+    };
+    if let Some(rest) = t.strip_prefix("select") {
+        let list = rest.split(" from ").next().unwrap_or("").trim();
+        // A lone column needs a SQL-only clause: "Select one from the list" is prose.
+        let clause = [" where ", " join ", " order by ", " group by "]
+            .iter()
+            .any(|c| t.contains(c));
+        t.contains(" from ")
+            && (list.contains([',', '*', '(', '.'])
+                || list.contains(" as ")
+                || (single_name(list) && clause))
+    } else if t.starts_with("insert") {
+        t.contains(" into ") && (t.contains(" values") || t.contains(" select ") || t.contains('('))
+    } else if t.starts_with("update") {
+        after(" set ").is_some_and(|r| r.contains('='))
+    } else if t.starts_with("delete") {
+        after(" from ").is_some_and(|r| r.contains(" where "))
+    } else {
+        (t.starts_with("merge") && t.contains(" into ") && t.contains(" using "))
+            || (t.starts_with("with ") && t.contains(" as (") && t.contains(" select "))
+    }
+}
+
+fn emit(joined: &Joined, src: &[u8], facts: &mut FileFacts) {
+    if !looks_like_sql(&joined.text) {
+        return;
+    }
+    for call in embedded_calls(&joined.text) {
+        let Some(&(from, src_start, src_row)) = joined
+            .pieces
+            .iter()
+            .rev()
+            .find(|(off, _, _)| *off <= call.byte_offset)
+        else {
+            continue;
+        };
+        let byte = src_start + (call.byte_offset - from);
+        // Innermost real symbol or type around the string.
+        let sym = facts
+            .symbols
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                s.kind != crate::ir::SymbolKind::Variable
+                    && s.span.start_byte <= byte
+                    && byte <= s.span.end_byte
+            })
+            .min_by_key(|(_, s)| s.span.end_byte - s.span.start_byte)
+            .map(|(i, _)| i);
+        let enclosing_type = sym
+            .and_then(|i| facts.symbols[i].owner_type.clone())
+            .or_else(|| {
+                facts
+                    .types
+                    .iter()
+                    .filter(|t| t.span.start_byte <= byte && byte <= t.span.end_byte)
+                    .min_by_key(|t| t.span.end_byte - t.span.start_byte)
+                    .map(|t| t.name.clone())
+            });
+        facts.calls.push(CallSite {
+            // Names a table or routine, never a host function that happens to share the name.
+            receiver: Some(ReceiverExpr::Sql),
+            enclosing_symbol: sym,
+            enclosing_type,
+            line: src_row + src[src_start..byte].iter().filter(|&&b| b == b'\n').count(),
+            byte_offset: byte,
+            ..call
+        });
+    }
+}
+
+fn visit(lang: LangId, n: Node<'_>, src: &[u8], facts: &mut FileFacts) {
+    if is_concat(n, src) || is_string(lang, n.kind()) {
+        let mut joined = Joined {
+            text: Vec::new(),
+            pieces: Vec::new(),
+        };
+        let mut others = Vec::new();
+        flatten(lang, n, src, &mut joined, &mut others);
+        emit(&joined, src, facts);
+        for o in others {
+            visit(lang, o, src, facts);
+        }
+        return;
+    }
+    let mut c = n.walk();
+    for ch in n.named_children(&mut c) {
+        visit(lang, ch, src, facts);
+    }
+}
+
+/// Adds the calls of SQL strings found anywhere in `root`.
+// shortcut: no interpolation (`$name`, `{x}`) or escape handling beyond blanking, strings split
+// across statements are not joined, and only SELECT/INSERT/UPDATE/DELETE/MERGE/WITH shapes are
+// recognized; extend `looks_like_sql` when real code needs more.
+pub(crate) fn add_embedded_sql(lang: LangId, root: Node<'_>, src: &[u8], facts: &mut FileFacts) {
+    if supported(lang) {
+        visit(lang, root, src, facts);
+    }
+}

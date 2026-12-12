@@ -22,6 +22,9 @@ pub enum LangId {
     Lua,
     Elixir,
     Zig,
+    Bash,
+    Markdown,
+    Proto,
     Html,
     Css,
     Sql,
@@ -55,6 +58,9 @@ impl LangId {
             LangId::Lua => "lua",
             LangId::Elixir => "elixir",
             LangId::Zig => "zig",
+            LangId::Bash => "bash",
+            LangId::Markdown => "markdown",
+            LangId::Proto => "proto",
             LangId::Html => "html",
             LangId::Css => "css",
             LangId::Sql => "sql",
@@ -571,6 +577,8 @@ pub enum ReceiverExpr {
     Field(Box<ReceiverExpr>, String),
     /// Swift `.basicAuth()`: an implicit member; its type comes from the call context.
     Implicit,
+    /// A table, view or routine named by SQL inside a host-language string.
+    Sql,
 }
 
 #[derive(Debug, Clone)]

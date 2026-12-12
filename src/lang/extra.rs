@@ -17,6 +17,9 @@ pub struct DartLayer;
 pub struct LuaLayer;
 pub struct ElixirLayer;
 pub struct ZigLayer;
+pub struct BashLayer;
+pub struct MarkdownLayer;
+pub struct ProtoLayer;
 
 impl LanguageLayer for RubyLayer {
     fn id(&self) -> LangId {
@@ -116,6 +119,57 @@ impl LanguageLayer for ZigLayer {
     fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
         let mut facts = empty_facts(path, LangId::Zig);
         walk_zig(tree.root_node(), source, None, None, &mut facts);
+        facts
+    }
+}
+
+impl LanguageLayer for BashLayer {
+    fn id(&self) -> LangId {
+        LangId::Bash
+    }
+    fn extensions(&self) -> &'static [&'static str] {
+        &["sh", "bash", "zsh"]
+    }
+    fn ts_language(&self, _ext: &str) -> Option<Language> {
+        Some(tree_sitter_bash::LANGUAGE.into())
+    }
+    fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
+        let mut facts = empty_facts(path, LangId::Bash);
+        walk_bash(tree.root_node(), source, None, &mut facts);
+        facts
+    }
+}
+
+impl LanguageLayer for MarkdownLayer {
+    fn id(&self) -> LangId {
+        LangId::Markdown
+    }
+    fn extensions(&self) -> &'static [&'static str] {
+        &["md", "markdown"]
+    }
+    fn ts_language(&self, _ext: &str) -> Option<Language> {
+        Some(tree_sitter_md::LANGUAGE.into())
+    }
+    fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
+        let mut facts = empty_facts(path, LangId::Markdown);
+        walk_markdown(tree.root_node(), source, &mut facts);
+        facts
+    }
+}
+
+impl LanguageLayer for ProtoLayer {
+    fn id(&self) -> LangId {
+        LangId::Proto
+    }
+    fn extensions(&self) -> &'static [&'static str] {
+        &["proto"]
+    }
+    fn ts_language(&self, _ext: &str) -> Option<Language> {
+        Some(tree_sitter_proto::LANGUAGE.into())
+    }
+    fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
+        let mut facts = empty_facts(path, LangId::Proto);
+        walk_proto(tree.root_node(), source, &mut facts);
         facts
     }
 }
@@ -1614,4 +1668,200 @@ fn ident_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
         }
     }
     out
+}
+
+// --- Bash ---
+
+/// Shell builtins and ubiquitous utilities: calling them says nothing about the project's own
+/// functions, and they would bury those in call lists.
+const BASH_NOISE: &[&str] = &[
+    "echo", "printf", "cd", "pwd", "test", "[", "[[", "exit", "return", "export", "local", "set",
+    "unset", "read", "shift", "eval", "exec", "source", ".", "true", "false", ":", "trap", "wait",
+    "declare", "readonly", "type", "command", "alias", "cat", "ls", "rm", "cp", "mv", "mkdir",
+    "grep", "sed", "awk", "find", "sort", "head", "tail", "cut", "tr", "wc", "xargs", "tee",
+    "touch", "chmod", "sleep", "date", "env", "basename", "dirname", "curl", "git",
+];
+
+/// Functions are defs; a command is a call, so `deploy` finds `deploy staging` call sites.
+// shortcut: no `source file` imports and no argument typing; add when scripts need it.
+fn walk_bash(node: Node<'_>, src: &[u8], cur_sym: Option<usize>, facts: &mut FileFacts) {
+    let mut cur_sym = cur_sym;
+    match node.kind() {
+        "function_definition" => {
+            if let Some(n) = node.child_by_field_name("name") {
+                let body = node.child_by_field_name("body");
+                cur_sym = Some(facts.symbols.len());
+                facts.symbols.push(SymbolDef {
+                    name: node_text(n, src).to_string(),
+                    owner_type: None,
+                    trait_name: None,
+                    kind: SymbolKind::Function,
+                    params: Vec::new(),
+                    return_type: None,
+                    signature: compact_signature(src, node, body.map(|b| b.start_byte())),
+                    span: node_span(node),
+                    locals: Vec::new(),
+                });
+            }
+        }
+        "command" => {
+            if let Some(n) = node
+                .child_by_field_name("name")
+                .and_then(|n| n.named_child(0))
+                .filter(|n| n.kind() == "word" && !BASH_NOISE.contains(&node_text(*n, src)))
+            {
+                facts.calls.push(plain_call(n, src, None, cur_sym, node));
+            }
+        }
+        _ => {}
+    }
+    let mut c = node.walk();
+    for ch in node.named_children(&mut c) {
+        walk_bash(ch, src, cur_sym, facts);
+    }
+}
+
+// --- Markdown ---
+
+/// Each heading is a def named by its text, so an outline of a README is its table of contents.
+// shortcut: flat list (no section nesting), no links or code-block languages; add when docs
+// queries need them.
+fn walk_markdown(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
+    if matches!(node.kind(), "atx_heading" | "setext_heading") {
+        let name = node
+            .child_by_field_name("heading_content")
+            .map_or("", |c| node_text(c, src).trim());
+        if !name.is_empty() {
+            let mut span = node_span(node);
+            // An ATX heading owns its newline, which would end it on the next line.
+            if node_text(node, src).ends_with('\n') && span.end_line > span.start_line {
+                span.end_line -= 1;
+            }
+            facts.symbols.push(SymbolDef {
+                name: name.to_string(),
+                owner_type: None,
+                trait_name: None,
+                kind: SymbolKind::Variable,
+                params: Vec::new(),
+                return_type: None,
+                signature: node_text(node, src)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                span,
+                locals: Vec::new(),
+            });
+        }
+        return;
+    }
+    let mut c = node.walk();
+    for ch in node.named_children(&mut c) {
+        walk_markdown(ch, src, facts);
+    }
+}
+
+// --- Protobuf ---
+
+/// Messages are classes, enums enums and a service an interface whose `rpc`s are methods, so a
+/// message name finds its definition next to the code that generated stubs use.
+// shortcut: no `import` resolution and no `extend` or `group` fields.
+fn walk_proto(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
+    let name_of = |n: Node<'_>, kind: &str| {
+        named(n)
+            .into_iter()
+            .find(|c| c.kind() == kind)
+            .map(|c| node_text(c, src).to_string())
+    };
+    match node.kind() {
+        "message" | "enum" | "service" => {
+            let (name_kind, kind) = match node.kind() {
+                "message" => ("message_name", TypeKind::Class),
+                "enum" => ("enum_name", TypeKind::Enum),
+                _ => ("service_name", TypeKind::Interface),
+            };
+            let Some(name) = name_of(node, name_kind) else {
+                return;
+            };
+            let mut fields = Vec::new();
+            let mut nested = Vec::new();
+            // A service lists its `rpc`s directly; messages and enums use a `*_body` node, and a
+            // `oneof` holds fields of the message around it.
+            let members = named(node)
+                .into_iter()
+                .flat_map(|c| {
+                    if matches!(c.kind(), "message_body" | "enum_body") {
+                        named(c)
+                    } else {
+                        vec![c]
+                    }
+                })
+                .flat_map(|m| {
+                    if m.kind() == "oneof" {
+                        named(m)
+                    } else {
+                        vec![m]
+                    }
+                });
+            {
+                for member in members {
+                    match member.kind() {
+                        "field" | "oneof_field" | "map_field" | "enum_field" => {
+                            if let Some(id) =
+                                named(member).into_iter().find(|c| c.kind() == "identifier")
+                            {
+                                fields.push(FieldDef {
+                                    name: node_text(id, src).to_string(),
+                                    type_ref: named(member)
+                                        .into_iter()
+                                        .find(|c| c.kind() == "type")
+                                        .map(|t| TypeRef::from_raw(node_text(t, src))),
+                                    span: node_span(member),
+                                });
+                            }
+                        }
+                        "message" | "enum" => nested.push(member),
+                        "rpc" => {
+                            if let Some(rpc_name) = name_of(member, "rpc_name") {
+                                let mut io = named(member)
+                                    .into_iter()
+                                    .filter(|c| c.kind() == "message_or_enum_type");
+                                let _request = io.next();
+                                facts.symbols.push(SymbolDef {
+                                    name: rpc_name,
+                                    owner_type: Some(name.clone()),
+                                    trait_name: None,
+                                    kind: SymbolKind::Method,
+                                    params: Vec::new(),
+                                    return_type: io
+                                        .next()
+                                        .map(|t| TypeRef::from_raw(node_text(t, src))),
+                                    signature: compact_signature(src, member, None),
+                                    span: node_span(member),
+                                    locals: Vec::new(),
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            facts.types.push(TypeDef {
+                name,
+                kind,
+                supertypes: Vec::new(),
+                fields,
+                span: node_span(node),
+            });
+            for n in nested {
+                walk_proto(n, src, facts);
+            }
+        }
+        _ => {
+            for ch in named(node) {
+                walk_proto(ch, src, facts);
+            }
+        }
+    }
 }

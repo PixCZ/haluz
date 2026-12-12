@@ -83,7 +83,7 @@ fn walk(
                 type_alias_import(facts, node_text(n, src), node_text(t, src));
             }
         }
-        "struct_item" | "enum_item" | "trait_item" => {
+        "struct_item" | "union_item" | "enum_item" | "trait_item" => {
             let Some(name_node) = node.child_by_field_name("name") else {
                 return;
             };
@@ -111,9 +111,36 @@ fn walk(
                             });
                         }
                     }
+                } else if kind == TypeKind::Enum {
+                    // shortcut: variants are defs only; `Type::Variant` uses are not tracked as
+                    // member accesses, so a unit variant reads as "0 calls"; add when needed.
+                    let mut bcur = body.walk();
+                    for v in body.named_children(&mut bcur) {
+                        if v.kind() == "enum_variant"
+                            && let Some(vn) = v.child_by_field_name("name")
+                        {
+                            fields.push(FieldDef {
+                                name: node_text(vn, src).to_string(),
+                                type_ref: None,
+                                span: node_span(v),
+                            });
+                        }
+                    }
                 } else if kind == TypeKind::Trait {
                     let mut bcur = body.walk();
                     for member in body.named_children(&mut bcur) {
+                        // `type Item;` and `const N: usize;` are members of the trait too.
+                        if matches!(member.kind(), "associated_type" | "const_item")
+                            && let Some(mn) = member.child_by_field_name("name")
+                        {
+                            fields.push(FieldDef {
+                                name: node_text(mn, src).to_string(),
+                                type_ref: member
+                                    .child_by_field_name("type")
+                                    .map(|t| TypeRef::from_raw(node_text(t, src))),
+                                span: node_span(member),
+                            });
+                        }
                         walk(member, src, Some(&name), Some(&name), None, facts);
                     }
                 }

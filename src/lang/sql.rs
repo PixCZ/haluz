@@ -37,6 +37,26 @@ impl LanguageLayer for SqlLayer {
     }
 }
 
+/// Calls (tables, views, routines referenced) of SQL embedded in a host-language string, with
+/// lines and bytes relative to `sql`. Text that does not parse cleanly is not SQL (prose such as
+/// "Select an option from the list") and yields nothing.
+pub(crate) fn embedded_calls(sql: &[u8]) -> Vec<CallSite> {
+    let mut parser = Parser::new();
+    let lang: Language = tree_sitter_sequel_tsql::LANGUAGE.into();
+    if parser.set_language(&lang).is_err() {
+        return Vec::new();
+    }
+    let Some(tree) = parser.parse(sql, None) else {
+        return Vec::new();
+    };
+    if tree.root_node().has_error() {
+        return Vec::new();
+    }
+    let mut sub = FileFacts::empty(Path::new(""), LangId::Sql);
+    walk(tree.root_node(), sql, None, None, &mut sub);
+    sub.calls
+}
+
 fn has_go_batch_separator(text: &str) -> bool {
     text.lines().any(|l| l.trim().eq_ignore_ascii_case("GO"))
 }
@@ -177,6 +197,10 @@ fn walk(
             extract_create_view(node, src, facts);
             return;
         }
+        "alter_table" => {
+            extract_alter_table(node, src, facts);
+            return;
+        }
         "create_type" => {
             if let Some(obj) = find_first_kind(node, "object_reference") {
                 let (_, name) = sql_obj_parts(obj, src);
@@ -247,6 +271,26 @@ fn walk(
                 }
             }
             return;
+        }
+        // `DELETE FROM t`: unlike `SELECT .. FROM t`, the table is not wrapped in a `relation`.
+        "from" => {
+            let mut cursor = node.walk();
+            for ch in node.named_children(&mut cursor) {
+                if ch.kind() == "object_reference" {
+                    let (schema, name) = sql_obj_parts(ch, src);
+                    if !name.is_empty() {
+                        facts.calls.push(CallSite {
+                            callee_name: name,
+                            receiver: schema.map(ReceiverExpr::Ident),
+                            args: Vec::new(),
+                            enclosing_symbol: cur_sym,
+                            enclosing_type: cur_type.map(str::to_string),
+                            line: ch.start_position().row + 1,
+                            byte_offset: ch.start_byte(),
+                        });
+                    }
+                }
+            }
         }
         "insert" => {
             if let Some(target) = node
@@ -385,6 +429,73 @@ fn extract_columns(
             "constraints" | "constraint" => {
                 collect_fk_references(ch, src, supertypes, facts);
             }
+            _ => {}
+        }
+    }
+}
+
+/// `ALTER TABLE t ADD c int, ADD CONSTRAINT .. REFERENCES p(id)`: the statement, the columns it
+/// adds (owned by the table) and the tables its constraints reference.
+fn extract_alter_table(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
+    let mut cursor = node.walk();
+    let children: Vec<Node<'_>> = node.named_children(&mut cursor).collect();
+    let Some(table) = children.iter().find(|c| c.kind() == "object_reference") else {
+        return;
+    };
+    let (schema, name) = sql_obj_parts(*table, src);
+    if name.is_empty() {
+        return;
+    }
+    let first_line = |n: Node<'_>| {
+        node_text(n, src)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(100)
+            .collect::<String>()
+    };
+    facts.symbols.push(SymbolDef {
+        name: name.clone(),
+        owner_type: None,
+        trait_name: None,
+        kind: SymbolKind::Variable,
+        params: Vec::new(),
+        return_type: None,
+        signature: first_line(node),
+        span: node_span(node),
+        locals: Vec::new(),
+    });
+    facts.calls.push(CallSite {
+        callee_name: name.clone(),
+        receiver: schema.map(ReceiverExpr::Ident),
+        args: Vec::new(),
+        enclosing_symbol: None,
+        enclosing_type: None,
+        line: table.start_position().row + 1,
+        byte_offset: table.start_byte(),
+    });
+    for child in &children {
+        match child.kind() {
+            "add_column" => {
+                if let Some(def) = find_first_kind(*child, "column_definition")
+                    && let Some(col) = def.child_by_field_name("name")
+                {
+                    facts.symbols.push(SymbolDef {
+                        name: unquote_ident(node_text(col, src)),
+                        owner_type: Some(name.clone()),
+                        trait_name: None,
+                        kind: SymbolKind::Variable,
+                        params: Vec::new(),
+                        return_type: None,
+                        signature: format!("ADD {}", first_line(def)),
+                        span: node_span(def),
+                        locals: Vec::new(),
+                    });
+                }
+            }
+            "add_constraint" => collect_fk_references(*child, src, &mut Vec::new(), facts),
             _ => {}
         }
     }

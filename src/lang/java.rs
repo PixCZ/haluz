@@ -298,6 +298,20 @@ fn walk(
         }
         // `for (Storage s : all)`, `try (Storage t = ...)`, `o instanceof Storage m`.
         "enhanced_for_statement" | "resource" | "instanceof_expression" => {
+            // `try (Scope s = ...) { }` closes `s` at its end: an implicit `s.close()`.
+            if node.kind() == "resource"
+                && let Some(name) = node.child_by_field_name("name")
+            {
+                facts.calls.push(CallSite {
+                    callee_name: "close".to_string(),
+                    receiver: Some(ReceiverExpr::Ident(node_text(name, src).to_string())),
+                    args: Vec::new(),
+                    enclosing_symbol: cur_sym,
+                    enclosing_type: cur_type.map(str::to_string),
+                    line: name.start_position().row + 1,
+                    byte_offset: name.end_byte(),
+                });
+            }
             let ty = node
                 .child_by_field_name(if node.kind() == "instanceof_expression" {
                     "right"

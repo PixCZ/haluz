@@ -690,6 +690,13 @@ fn explore_at_root(
             return Ok(res);
         }
     }
+    // `Domain.DomainBuilder`: the builder Lombok writes for `@Builder class Domain`.
+    if res.total_defs == 0 && res.total_calls == 0 {
+        let mut session = QuerySession::new(root.to_path_buf());
+        if let Some(builder) = session.lombok_builder_lookup(req)? {
+            return Ok(builder);
+        }
+    }
     // Nothing in the code: a configuration key (`server.port`) or a job, bean or class named
     // in YAML / XML / `.properties`.
     if res.total_defs == 0 && res.total_calls == 0 {
@@ -726,6 +733,65 @@ fn explore_at_root_once(
             };
             // Through `explore_at_root`, so a key in the named config file is found too.
             return explore_at_root(&rest_req, root, Some(&safe));
+        }
+    }
+    // `client.py` for `pkg/client.py`: a bare file name finds the file.
+    if !trimmed_q.contains(['/', '\\', ' '])
+        && looks_like_file_path(trimmed_q)
+        && !root.join(trimmed_q).exists()
+        && orig_parent.is_none_or(|p| !p.join(trimmed_q).exists())
+    {
+        let found: Vec<PathBuf> = ignore::WalkBuilder::new(root)
+            .hidden(false)
+            .filter_entry(|e| e.file_name() != ".git")
+            .build()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+            .filter(|e| e.file_name() == trimmed_q)
+            .take(20)
+            .map(|e| {
+                e.path()
+                    .strip_prefix(root)
+                    .unwrap_or(e.path())
+                    .to_path_buf()
+            })
+            .collect();
+        match found.as_slice() {
+            [one] => {
+                let rel = ExploreRequest {
+                    query: one.display().to_string(),
+                    path: req.path.clone(),
+                    max_results: req.max_results,
+                    include_source: req.include_source,
+                };
+                return explore_at_root_once(&rel, root, orig_file);
+            }
+            [] => {}
+            many => {
+                let session = QuerySession::new(root.to_path_buf());
+                let mut res = session.build_result(
+                    trimmed_q,
+                    trimmed_q,
+                    &[],
+                    &[],
+                    &[],
+                    0,
+                    &[],
+                    &[],
+                    req.max_results,
+                    req.include_source,
+                    ResultKind::Calls,
+                );
+                res.scope_note = Some(format!(
+                    "`{trimmed_q}` is {} files; ask for one by its path: {}.",
+                    many.len(),
+                    many.iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+                return Ok(res);
+            }
         }
     }
     // `application.properties`, `pom.xml`: a file haluz does not parse. Say where it is, not `0`.
@@ -880,6 +946,39 @@ fn explore_at_root_once(
                     req.max_results,
                     req.include_source,
                 )?;
+                let mut nested = nested;
+                // `StatusA.Converter`: only the `Converter` that sits inside `StatusA`.
+                if let Some(owner) = owner_type.as_deref() {
+                    let mut owner_spans: Vec<(String, usize, usize)> = Vec::new();
+                    for (path, facts) in &session.files {
+                        for t in facts.types.iter().filter(|t| t.name == owner) {
+                            owner_spans.push((
+                                session.rel_path(path),
+                                t.span.start_line,
+                                t.span.end_line,
+                            ));
+                        }
+                    }
+                    if !owner_spans.is_empty() {
+                        nested.types.retain(|t| {
+                            owner_spans.iter().any(|(p, from, to)| {
+                                *p == t.path && *from <= t.start_line && t.end_line <= *to
+                            })
+                        });
+                        // The members and usages listed belong to the kept types only.
+                        let kept: Vec<(String, usize, usize)> = nested
+                            .types
+                            .iter()
+                            .map(|t| (t.path.clone(), t.start_line, t.end_line))
+                            .collect();
+                        nested.defs.retain(|d| {
+                            kept.iter().any(|(p, from, to)| {
+                                *p == d.path && *from <= d.start_line && d.end_line <= *to
+                            })
+                        });
+                        nested.total_defs = nested.types.len() + nested.defs.len();
+                    }
+                }
                 if !nested.types.is_empty() {
                     return Ok(nested);
                 }
@@ -2756,7 +2855,29 @@ impl QuerySession {
                     .strip_suffix("?.")
                     .or_else(|| before.strip_suffix('.'))
                     .or_else(|| before.strip_suffix("->"));
+                // `case LUCENE ->`: a constant named without its enum, whose owner the defs give.
+                let case_owner = (head.is_none() && facts.lang == LangId::Java)
+                    .then(|| {
+                        let line_head = &before[before.rfind('\n').map_or(0, |i| i + 1)..];
+                        (line_head.trim_start().starts_with("case ") && !before.ends_with(is_ident))
+                            .then(|| fields.first().and_then(|d| d.def.owner_type.clone()))
+                            .flatten()
+                    })
+                    .flatten();
                 let receiver = match head {
+                    _ if let Some(owner) = case_owner => ReceiverExpr::Ident(owner),
+                    // `ErrorResponse.ErrorCode.TOO_MANY`: a nested enum named by its last segment.
+                    Some(head)
+                        if head.contains('.')
+                            && head.rsplit('.').next().is_some_and(|last| {
+                                last.starts_with(char::is_uppercase)
+                                    && fields.iter().any(|d| {
+                                        d.def.owner_type.as_deref().is_some_and(|o| o == last)
+                                    })
+                            }) =>
+                    {
+                        ReceiverExpr::Ident(head.rsplit('.').next().unwrap_or(head).to_string())
+                    }
                     Some(head) => match text_receiver(head) {
                         Some(r) => r,
                         None => continue,
@@ -3229,6 +3350,58 @@ impl QuerySession {
         )))
     }
 
+    /// `Domain.DomainBuilder` / `DomainBuilder`: the builder methods and `Domain.builder()` that
+    /// the Lombok extractor synthesises (the builder type itself is not declared anywhere).
+    fn lombok_builder_lookup(
+        &mut self,
+        req: &ExploreRequest,
+    ) -> Result<Option<ExploreResult>, String> {
+        let q = req.query.trim();
+        let name = q.rsplit('.').next().unwrap_or(q);
+        let Some(base) = name.strip_suffix("Builder").filter(|b| !b.is_empty()) else {
+            return Ok(None);
+        };
+        if !is_identifier(name) {
+            return Ok(None);
+        }
+        let pat = format!(r"(?-u)\b{}\b", regex_escape(base));
+        let scan = find_candidate_files(&self.root, &pat, &["java"], MAX_SCAN_FILES)?;
+        self.load_files_parallel(&scan.files);
+        let mut defs: Vec<MatchedDef> = Vec::new();
+        for path in &scan.files {
+            let Some(facts) = self.files.get(path) else {
+                continue;
+            };
+            for (idx, sym) in facts.symbols.iter().enumerate() {
+                let own = sym.owner_type.as_deref() == Some(name);
+                let factory = sym.owner_type.as_deref() == Some(base) && sym.name == "builder";
+                if (own || factory) && sym.signature.ends_with("// lombok") {
+                    defs.push(MatchedDef {
+                        path: path.clone(),
+                        sym_idx: idx,
+                        def: sym.clone(),
+                    });
+                }
+            }
+        }
+        if defs.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(self.build_result(
+            &req.query,
+            name,
+            &defs,
+            &[],
+            &[],
+            0,
+            &[],
+            &[],
+            req.max_results,
+            req.include_source,
+            ResultKind::Calls,
+        )))
+    }
+
     /// The `<select id="member">` of the mapper whose `namespace` ends in `owner`.
     fn mapper_xml_defs(
         &mut self,
@@ -3279,7 +3452,7 @@ impl QuerySession {
         let q = req.query.trim();
         let key_like = q.len() >= 2
             && q.chars()
-                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '-' | '@' | '/'));
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '-' | '@' | '/' | '*'));
         if !key_like {
             return Ok(None);
         }
@@ -3329,6 +3502,10 @@ impl QuerySession {
         if defs.is_empty() && calls.is_empty() {
             return Ok(None);
         }
+        // `.base: &base` is a key and an anchor on one line: list it once, as the name asked for.
+        defs.sort_by_key(|d| d.def.name != q);
+        let mut seen: HashSet<(PathBuf, usize)> = HashSet::new();
+        defs.retain(|d| seen.insert((d.path.clone(), d.def.span.start_line)));
         let mut res = self.build_result(
             &req.query,
             q,
@@ -3680,7 +3857,7 @@ impl QuerySession {
                 }
                 self.resolve_receiver_type(file_path, facts, call, inner, depth + 1)
             }
-            ReceiverExpr::Implicit => None,
+            ReceiverExpr::Implicit | ReceiverExpr::Sql => None,
             ReceiverExpr::Ident(name) => self.resolve_ident_type(
                 file_path,
                 facts,
@@ -5090,6 +5267,9 @@ impl QuerySession {
             let Some(facts) = self.files.get(p) else {
                 continue;
             };
+            if facts.lang == LangId::Markdown {
+                continue; // headings are prose, not names worth suggesting
+            }
             let names = facts
                 .types
                 .iter()
@@ -5129,6 +5309,9 @@ impl QuerySession {
                         let Some(facts) = self.files.get(p) else {
                             continue;
                         };
+                        if facts.lang == LangId::Markdown {
+                            continue; // headings are prose, not names worth suggesting
+                        }
                         let names = facts
                             .types
                             .iter()
@@ -5394,7 +5577,12 @@ fn ident_boundary_pattern(ident: &str) -> String {
     } else {
         r"(?:$|[^A-Za-z0-9_])"
     };
-    format!(r"(?-u){left}{}{right}", regex_escape(ident))
+    let base = format!(r"(?-u){left}{}{right}", regex_escape(ident));
+    // `try (Scope s = ..) { }` closes `s` without writing `close`, so such a file is a candidate.
+    if ident == "close" {
+        return format!(r"{base}|(?-u)\btry\s*\(");
+    }
+    base
 }
 
 fn line_contains_selector_in_string(line: &str, selector: &str) -> bool {

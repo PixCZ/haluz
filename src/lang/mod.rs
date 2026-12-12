@@ -1,6 +1,7 @@
 pub mod c_cpp;
 pub mod config;
 pub mod csharp;
+mod embedded_sql;
 pub mod extra;
 pub mod go;
 pub mod java;
@@ -62,6 +63,9 @@ static DART_LAYER: extra::DartLayer = extra::DartLayer;
 static LUA_LAYER: extra::LuaLayer = extra::LuaLayer;
 static ELIXIR_LAYER: extra::ElixirLayer = extra::ElixirLayer;
 static ZIG_LAYER: extra::ZigLayer = extra::ZigLayer;
+static BASH_LAYER: extra::BashLayer = extra::BashLayer;
+static MARKDOWN_LAYER: extra::MarkdownLayer = extra::MarkdownLayer;
+static PROTO_LAYER: extra::ProtoLayer = extra::ProtoLayer;
 static HTML_LAYER: web::HtmlLayer = web::HtmlLayer;
 static CSS_LAYER: web::CssLayer = web::CssLayer;
 static SQL_LAYER: sql::SqlLayer = sql::SqlLayer;
@@ -71,7 +75,7 @@ static XML_LAYER: config::XmlLayer = config::XmlLayer;
 static TOML_LAYER: config::TomlLayer = config::TomlLayer;
 static PROPERTIES_LAYER: config::PropertiesLayer = config::PropertiesLayer;
 
-static ALL_LANGUAGES: [&dyn LanguageLayer; 28] = [
+static ALL_LANGUAGES: [&dyn LanguageLayer; 31] = [
     &JAVA_LAYER,
     &TS_LAYER,
     &JS_LAYER,
@@ -92,6 +96,9 @@ static ALL_LANGUAGES: [&dyn LanguageLayer; 28] = [
     &LUA_LAYER,
     &ELIXIR_LAYER,
     &ZIG_LAYER,
+    &BASH_LAYER,
+    &MARKDOWN_LAYER,
+    &PROTO_LAYER,
     &HTML_LAYER,
     &CSS_LAYER,
     &SQL_LAYER,
@@ -116,12 +123,14 @@ pub fn for_path(path: &Path) -> Option<&'static dyn LanguageLayer> {
     })
 }
 
-/// Extensions scanned with the code. Configuration formats are left out: every `name` key in a
-/// `package.json` would otherwise turn up for each query.
+/// Extensions scanned with the code. Configuration formats and Markdown are left out: every
+/// `name` key in a `package.json` or heading in a README would otherwise turn up for each query
+/// (a heading also counts as a def, which switches off bare-field and phrase lookups).
+/// A Markdown file still outlines when named explicitly.
 pub fn all_extensions() -> Vec<&'static str> {
     all_languages()
         .iter()
-        .filter(|layer| !layer.id().is_config())
+        .filter(|layer| !layer.id().is_config() && layer.id() != LangId::Markdown)
         .flat_map(|layer| layer.extensions().iter().copied())
         .collect()
 }
@@ -141,6 +150,7 @@ pub fn parse_file(path: &Path, source: &[u8]) -> Option<FileFacts> {
         facts
             .symbols
             .extend(top_level_vars(layer.id(), tree.root_node(), source));
+        embedded_sql::add_embedded_sql(layer.id(), tree.root_node(), source, &mut facts);
         Some(facts)
     } else {
         Some(layer.extract_source(path, source))
@@ -150,8 +160,9 @@ pub fn parse_file(path: &Path, source: &[u8]) -> Option<FileFacts> {
 /// Module-level constants and variables (`const MaxItems = 10`, `static NAME`, `MAX = 3`), so a
 /// file outline and a name query list them. Appended after the extractor's symbols, so call
 /// sites' symbol indices stay valid.
-// shortcut: Go, Rust, TS/JS, Python, C/C++, PHP and Kotlin only, top level only (no namespaces or
-// `mod` blocks); add other grammars' node kinds when needed.
+// shortcut: Go, Rust, TS/JS, Python, C/C++, PHP, Kotlin and Bash only, top level plus Rust `mod`,
+// C++ `namespace` and TS `namespace`/`declare module` bodies; add other grammars' node kinds
+// when needed.
 pub(crate) fn top_level_vars(lang: LangId, root: Node<'_>, src: &[u8]) -> Vec<SymbolDef> {
     let mut out = Vec::new();
     let mut cursor = root.walk();
@@ -201,9 +212,46 @@ fn collect_top_level_var(lang: LangId, node: Node<'_>, src: &[u8], out: &mut Vec
                 }
             }
         }
-        (LangId::Rust, "const_item" | "static_item") => {
+        (LangId::Rust, "const_item" | "static_item" | "macro_definition") => {
             if let Some(name) = node.child_by_field_name("name") {
                 push(name, node, "");
+            }
+        }
+        // `mod` blocks are named scopes: list the module, then what it declares.
+        (LangId::Rust, "mod_item") => {
+            if let Some(name) = node.child_by_field_name("name") {
+                push(name, node, "");
+            }
+            if let Some(body) = node.child_by_field_name("body") {
+                // The signature is the `mod name` header, not the whole inlined body.
+                if let Some(last) = out.last_mut() {
+                    last.signature = compact_signature(src, node, Some(body.start_byte()));
+                }
+                for child in named(body) {
+                    collect_top_level_var(lang, child, src, out);
+                }
+            }
+        }
+        // `namespace NS { .. }` and `declare module "x" { .. }`: list a named namespace, then
+        // what it declares.
+        (LangId::TypeScript, "ambient_declaration" | "expression_statement") => {
+            for child in named(node) {
+                collect_top_level_var(lang, child, src, out);
+            }
+        }
+        (LangId::TypeScript, "internal_module" | "module") => {
+            let body = node.child_by_field_name("body");
+            if let Some(name) = node
+                .child_by_field_name("name")
+                .filter(|n| n.kind() == "identifier")
+            {
+                push(name, node, "");
+                if let (Some(last), Some(b)) = (out.last_mut(), body) {
+                    last.signature = compact_signature(src, node, Some(b.start_byte()));
+                }
+            }
+            for child in body.map(named).unwrap_or_default() {
+                collect_top_level_var(lang, child, src, out);
             }
         }
         (LangId::TypeScript | LangId::JavaScript, "export_statement") => {
@@ -245,6 +293,49 @@ fn collect_top_level_var(lang: LangId, node: Node<'_>, src: &[u8], out: &mut Vec
                 push(name, node, "");
             }
         }
+        (LangId::C | LangId::Cpp, "preproc_function_def") => {
+            if let Some(name) = node.child_by_field_name("name") {
+                push(name, node, "");
+            }
+        }
+        (LangId::Cpp, "template_declaration") => {
+            for child in named(node) {
+                collect_top_level_var(lang, child, src, out);
+            }
+        }
+        (LangId::Cpp, "alias_declaration" | "concept_definition") => {
+            if let Some(name) = node.child_by_field_name("name") {
+                push(name, node, "");
+            }
+        }
+        // `typedef struct S S_t;`, `typedef int myint;`: a typedef of an anonymous struct body or of a
+        // bare type name is already a type or an import alias.
+        (LangId::C | LangId::Cpp, "type_definition") => {
+            let plain = node.child_by_field_name("type").is_some_and(|t| {
+                t.kind() != "type_identifier"
+                    && (t.child_by_field_name("body").is_none()
+                        || t.child_by_field_name("name").is_some())
+            });
+            if plain
+                && let Some(name) = node
+                    .child_by_field_name("declarator")
+                    .filter(|d| d.kind() == "type_identifier")
+            {
+                push(name, node, "");
+            }
+        }
+        (LangId::Cpp, "namespace_definition") => {
+            let body = node.child_by_field_name("body");
+            if let Some(name) = node.child_by_field_name("name") {
+                push(name, node, "");
+                if let (Some(last), Some(b)) = (out.last_mut(), body) {
+                    last.signature = compact_signature(src, node, Some(b.start_byte()));
+                }
+            }
+            for child in body.map(named).unwrap_or_default() {
+                collect_top_level_var(lang, child, src, out);
+            }
+        }
         (LangId::C | LangId::Cpp, "preproc_def") => {
             if let Some(name) = node.child_by_field_name("name") {
                 push(name, node, "");
@@ -277,6 +368,17 @@ fn collect_top_level_var(lang: LangId, node: Node<'_>, src: &[u8], out: &mut Vec
                 if let Some(name) = named(el).into_iter().find(|n| n.kind() == "name") {
                     push(name, node, "");
                 }
+            }
+        }
+        // `export API_URL=..`, `readonly MAX=3`, `A=1 B=2`: assignments nested in a wrapper node.
+        (LangId::Bash, "declaration_command" | "variable_assignments") => {
+            for child in named(node) {
+                collect_top_level_var(lang, child, src, out);
+            }
+        }
+        (LangId::Bash, "variable_assignment") => {
+            if let Some(name) = node.child_by_field_name("name") {
+                push(name, node, "");
             }
         }
         (LangId::Kotlin, "property_declaration") => {
@@ -688,6 +790,7 @@ fn parse_one_reusing(
         facts
             .symbols
             .extend(top_level_vars(id, tree.root_node(), content.as_bytes()));
+        embedded_sql::add_embedded_sql(id, tree.root_node(), content.as_bytes(), &mut facts);
         facts
     } else {
         layer.extract_source(path, content.as_bytes())

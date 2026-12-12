@@ -476,7 +476,7 @@ fn handle_request(
                         "name": "haluz",
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": "haluz is a stateless, zero-index, type-aware code search tool (23 languages, including SQL/T-SQL, HTML/Angular/Vue/Svelte templates, and CSS/SCSS/Less). Call `code_explore` before reading files or grepping to locate symbol definitions (with line-numbered source), verified call sites, callees, type usages, and web selectors/hooks in one round-trip. Keep grep for plain-text/string searches."
+                    "instructions": "haluz is a stateless, zero-index, type-aware code search tool (26 languages, including SQL/T-SQL, HTML/Angular/Vue/Svelte templates, and CSS/SCSS/Less). Call `code_explore` before reading files or grepping to locate symbol definitions (with line-numbered source), verified call sites, callees, type usages, and web selectors/hooks in one round-trip. Keep grep for plain-text/string searches."
                 }
             })
         }

@@ -143,7 +143,7 @@ fn walk(
                 for child in body.named_children(&mut bcur) {
                     walk(child, src, Some(&type_name), None, facts);
                 }
-                // Class-level annotations (`repo: Repo`) -> fields.
+                // Class-level attributes (`repo: Repo`, `MAX = 3`) -> fields.
                 let mut fcur = body.walk();
                 for child in body.named_children(&mut fcur) {
                     if child.kind() == "expression_statement"
@@ -151,11 +151,13 @@ fn walk(
                         && assign.kind() == "assignment"
                         && let Some(left) = assign.child_by_field_name("left")
                         && left.kind() == "identifier"
-                        && let Some(ty) = assign.child_by_field_name("type")
                     {
+                        // `MAX = 3` is a class attribute too, just untyped.
                         facts.types[type_idx].fields.push(FieldDef {
                             name: node_text(left, src).to_string(),
-                            type_ref: Some(TypeRef::from_raw(node_text(ty, src))),
+                            type_ref: assign
+                                .child_by_field_name("type")
+                                .map(|ty| TypeRef::from_raw(node_text(ty, src))),
                             span: node_span(assign),
                         });
                     }

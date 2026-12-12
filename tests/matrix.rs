@@ -1010,6 +1010,263 @@ test "saves" {
 /// queries by an import alias.
 const GAPS: &[Case] = &[
     Case {
+        lang: "protobuf-messages-enums-services",
+        files: &[(
+            "s.proto",
+            "syntax = \"proto3\";\nmessage Order { int64 id = 1; repeated Item items = 2; }\nmessage Item { string sku = 1; }\nenum Status { UNKNOWN = 0; PAID = 1; }\nservice OrderService { rpc GetOrder (Item) returns (Order); }\n",
+        )],
+        checks: &[
+            Def("Order.items", "message Order"),
+            Def("Status.PAID", "enum Status"),
+            Def("OrderService.GetOrder", "rpc GetOrder"),
+        ],
+    },
+    Case {
+        lang: "sql-embedded-multiline-raw-and-kotlin-strings",
+        files: &[
+            ("schema.sql", "CREATE TABLE accounts (id int);\n"),
+            (
+                "a.go",
+                "package main\nfunc load(db *DB) {\n    db.Query(`\nSELECT id\nFROM accounts\nWHERE id = $1`, 5)\n    log(\"Delete from cache\")\n}\n",
+            ),
+            (
+                "k.kt",
+                "class R { fun f() = jdbc.query(\"\"\"SELECT id FROM accounts WHERE x = 1\"\"\") }\n",
+            ),
+            (
+                "r.rs",
+                "fn f() { sqlx::query(r#\"SELECT id FROM accounts WHERE x = 1\"#); }\n",
+            ),
+            (
+                "p.py",
+                "def f(c):\n    c.execute(\"SELECT id \" + \"FROM accounts WHERE x = 1\")\n",
+            ),
+            (
+                "o.proto",
+                "message Outer { oneof choice { string name = 2; } }\n",
+            ),
+        ],
+        checks: &[
+            Has("accounts", "FROM accounts", "exact"),
+            Has("accounts", "jdbc.query", "exact"),
+            Has("accounts", "sqlx::query", "exact"),
+            Has("accounts", "FROM accounts WHERE x = 1\")", "exact"),
+            Not("cache", "from cache", "exact"),
+            Def("Outer.name", "message Outer"),
+        ],
+    },
+    Case {
+        lang: "sql-embedded-in-host-language-strings",
+        files: &[
+            (
+                "schema.sql",
+                "CREATE TABLE orders (id int, total int);\nCREATE TABLE customers (id int);\n",
+            ),
+            ("Order.java", "public class Order {}\n"),
+            (
+                "Repo.java",
+                "public class Repo {\n    void load(JdbcTemplate jdbc, long id) {\n        jdbc.query(\"SELECT c.id FROM customers c \" +\n            \"JOIN orders o ON o.cid = c.id WHERE c.id = \" + id, m);\n        jdbc.update(\"UPDATE orders SET total = :total WHERE id = :id\");\n        jdbc.update(\"DELETE FROM orders WHERE id = ${id}\");\n        String s = \"Select an option from the list\";\n    }\n    @Query(\"select o from Order o where o.id = :id\")\n    Order find(long id);\n}\n",
+            ),
+            (
+                "a.py",
+                "def load(cur):\n    cur.execute(\"INSERT INTO orders (id) \"\n                \"VALUES (%s)\", (1,))\n",
+            ),
+            (
+                "a.go",
+                "package main\nfunc load(db *DB) {\n    db.Query(`SELECT id FROM customers WHERE total > $1`, 5)\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("customers", "FROM customers c", "exact"),
+            Has("orders", "JOIN orders o", "exact"),
+            Has("orders", "UPDATE orders SET", "exact"),
+            Has("orders", "DELETE FROM orders", "exact"),
+            Has("orders", "INSERT INTO orders", "exact"),
+            Has("customers", "SELECT id FROM customers", "exact"),
+            Has("Order", "select o from Order o", "exact"),
+            Not("list", "from the list", "exact"),
+            Not("cache", "from cache", "exact"),
+        ],
+    },
+    Case {
+        lang: "markdown-headings-do-not-hide-code-fields",
+        files: &[
+            (
+                "Config.java",
+                "class Config {\n    private int maxRetries;\n    int get() { return this.maxRetries; }\n}\n",
+            ),
+            ("README.md", "# C#\n\n## maxRetries\n"),
+        ],
+        checks: &[Def("maxRetries", "private int maxRetries")],
+    },
+    Case {
+        lang: "cpp-outline-macros-namespaces-unions-enumerators-aliases",
+        files: &[(
+            "a.cpp",
+            "#define SQUARE(x) ((x)*(x))\nnamespace ns { int nsv = 1; }\nenum class E { A, B };\nunion U { int a; float b; };\nusing Alias = int;\ntemplate <typename T> concept Num = true;\ntypedef struct Pt { int x; } Pt_t;\n",
+        )],
+        checks: &[
+            Def("SQUARE", "#define SQUARE"),
+            Def("ns", "namespace ns"),
+            Def("nsv", "int nsv"),
+            Def("E.A", "enum class E"),
+            Def("U", "type U"),
+            Def("Alias", "using Alias"),
+            Def("Num", "concept Num"),
+            Def("Pt_t", "Pt_t"),
+        ],
+    },
+    Case {
+        lang: "c-outline-enumerators-and-typedef-names",
+        files: &[(
+            "a.c",
+            "enum Mode { M1, M2 };\nstruct S { int a; };\ntypedef struct S S_t;\n#define MAX(a,b) ((a)>(b)?(a):(b))\n",
+        )],
+        checks: &[
+            Def("Mode.M1", "enum Mode"),
+            Def("S_t", "typedef struct S S_t"),
+            Def("MAX", "#define MAX"),
+        ],
+    },
+    Case {
+        lang: "typescript-outline-namespaces",
+        files: &[(
+            "a.ts",
+            "namespace NS { export function nf() {} }\ndeclare module \"ext\" { export function dm(): void; }\n",
+        )],
+        checks: &[Def("NS", "namespace NS"), Def("dm", "function dm")],
+    },
+    Case {
+        lang: "python-untyped-class-attribute",
+        files: &[("a.py", "class K:\n    CONST = 2\n    attr: int = 1\n")],
+        checks: &[Def("K.CONST", "CONST = 2"), Def("K.attr", "attr: int = 1")],
+    },
+    Case {
+        lang: "bash-functions-calls-and-variables",
+        files: &[(
+            "r.sh",
+            "#!/bin/bash\nVERSION=1\nexport API_URL=http://x\ndeploy() {\n  build \"$1\"\n}\nbuild() { echo hi; }\ndeploy staging\n",
+        )],
+        checks: &[
+            Def("deploy", "deploy()"),
+            Def("VERSION", "VERSION=1"),
+            Def("API_URL", "API_URL=http://x"),
+            Has("build", "build \"$1\"", "exact: direct call"),
+            Not("echo", "echo hi", "direct call"),
+        ],
+    },
+    Case {
+        lang: "markdown-headings-are-defs",
+        files: &[(
+            "README.md",
+            "# C#\n\n## Installation\n\ntext\n\nUsage\n-----\n",
+        )],
+        checks: &[
+            Def("README.md", "## Installation"),
+            Def("README.md", "# C#"),
+            Def("README.md", "Usage"),
+        ],
+    },
+    Case {
+        lang: "rust-outline-macros-variants-mods-assoc-items",
+        files: &[(
+            "lib.rs",
+            "macro_rules! my_mac { () => {}; }\npub enum Color { Red, Green(u8) }\nunion Uni { a: u8 }\npub mod inner {\n    pub const NESTED: u32 = 1;\n}\npub trait Tr { type Assoc; const CC: u8; }\n",
+        )],
+        checks: &[
+            Def("my_mac", "macro_rules! my_mac"),
+            Def("Color.Red", "pub enum Color"),
+            Def("Uni", "type Uni"),
+            Def("inner", "pub mod inner"),
+            Def("NESTED", "pub const NESTED"),
+            Def("Tr.Assoc", "pub trait Tr"),
+            Def("CC", "const CC"),
+        ],
+    },
+    Case {
+        lang: "go-test-functions-listed-as-tests",
+        files: &[
+            (
+                "a.go",
+                "package main\nfunc helper(n int) {}\nfunc run() { helper(2) }\n",
+            ),
+            (
+                "a_test.go",
+                "package main\nimport \"testing\"\nfunc TestX(t *testing.T) { helper(1) }\n",
+            ),
+        ],
+        checks: &[InTests("helper", "helper(1)")],
+    },
+    Case {
+        lang: "python-test-functions-listed-as-tests",
+        files: &[
+            (
+                "a.py",
+                "def helper(n):\n    pass\ndef run():\n    helper(2)\n",
+            ),
+            (
+                "test_a.py",
+                "from a import helper\ndef test_x():\n    helper(1)\n",
+            ),
+        ],
+        checks: &[InTests("helper", "helper(1)")],
+    },
+    Case {
+        lang: "java-try-with-resources-without-the-word-close",
+        files: &[(
+            "ErrorController.java",
+            "import io.opentelemetry.context.Scope;\npublic class ErrorController {\n    private void logError() {\n        try (Scope parentScope = parentContext.makeCurrent()) {\n            try (Scope errorScope = span.makeCurrent()) { work(); }\n        }\n    }\n}\n",
+        )],
+        checks: &[
+            Has("Scope.close", "try (Scope parentScope", "exact: Scope"),
+            Has("Scope.close", "try (Scope errorScope", "exact: Scope"),
+        ],
+    },
+    Case {
+        lang: "prod-report-3-enums-nested-builder-close-alter-bare-file",
+        files: &[
+            (
+                "ErrorResponse.java",
+                "public class ErrorResponse {\n    public enum ErrorCode { BAD_REQUEST_DATA, TOO_MANY_ATTEMPTS }\n}\n",
+            ),
+            (
+                "Use.java",
+                "class Use {\n    void go(SearchProvider provider) {\n        builder.code(ErrorResponse.ErrorCode.TOO_MANY_ATTEMPTS);\n        boolean on = switch (provider) {\n            case NONE -> false;\n            case LUCENE -> true;\n        };\n        try (Scope parentScope = ctx.makeCurrent()) { work(); }\n    }\n}\nenum SearchProvider { NONE, LUCENE }\nclass Scope implements AutoCloseable { public void close() {} }\n",
+            ),
+            (
+                "Status.java",
+                "import lombok.Builder;\nenum StatusA { OK; public static class Converter extends BaseConverter<StatusA> {} }\nenum StatusB { ERR; public static class Converter extends BaseConverter<StatusB> {} }\nclass BaseConverter<T> { }\n@Builder\nclass Domain { private String name; }\n",
+            ),
+            (
+                "db/m.sql",
+                "ALTER TABLE my_table\n    ADD custom_name nvarchar(255) NULL;\n",
+            ),
+            (
+                "tsconfig.json",
+                "{\"compilerOptions\": {\"paths\": {\"@dto/*\": [\"src/dto/*\"]}}}",
+            ),
+            (
+                ".gitlab-ci.yml",
+                ".clone_frontend: &clone_frontend\n  - git clone x\n",
+            ),
+            ("pkg/client.py", "def connect():\n    pass\n"),
+        ],
+        checks: &[
+            Has(
+                "ErrorResponse.ErrorCode.TOO_MANY_ATTEMPTS",
+                "ErrorResponse.ErrorCode.TOO_MANY_ATTEMPTS",
+                "access: ErrorCode",
+            ),
+            Has("LUCENE", "case LUCENE", "access: SearchProvider"),
+            Def("StatusA.Converter", "type Converter"),
+            Def("Domain.DomainBuilder", "Domain build()"),
+            Has("Scope.close", "try (Scope parentScope", "exact: Scope"),
+            Def("db/m.sql", "ADD custom_name"),
+            Def("@dto/*", "\"@dto/*\""),
+            Def("client.py", "def connect()"),
+        ],
+    },
+    Case {
         lang: "config-dotfiles-outline-depth-and-scoped-keys",
         files: &[
             (

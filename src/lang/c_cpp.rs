@@ -115,7 +115,7 @@ fn walk(
                 type_alias_import(facts, node_text(d, src), node_text(t, src));
             }
         }
-        "class_specifier" | "struct_specifier" | "enum_specifier" => {
+        "class_specifier" | "struct_specifier" | "union_specifier" | "enum_specifier" => {
             // `typedef struct { .. } Point;`: the anonymous body takes the typedef's name.
             let Some(name_node) = node.child_by_field_name("name").or_else(|| {
                 node.parent()
@@ -131,7 +131,7 @@ fn walk(
             }
             let type_name = normalize_type_name(node_text(name_node, src));
             let kind = match node.kind() {
-                "struct_specifier" => TypeKind::Struct,
+                "struct_specifier" | "union_specifier" => TypeKind::Struct,
                 "enum_specifier" => TypeKind::Enum,
                 _ => TypeKind::Class,
             };
@@ -159,6 +159,14 @@ fn walk(
                 for member in b.named_children(&mut bcur) {
                     if member.kind() == "field_declaration" {
                         extract_field_or_proto(member, src, Some(&type_name), &mut fields, facts);
+                    } else if member.kind() == "enumerator"
+                        && let Some(n) = member.child_by_field_name("name")
+                    {
+                        fields.push(FieldDef {
+                            name: node_text(n, src).to_string(),
+                            type_ref: None,
+                            span: node_span(member),
+                        });
                     }
                 }
             }
