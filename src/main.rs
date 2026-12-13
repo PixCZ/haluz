@@ -476,7 +476,7 @@ fn handle_request(
                         "name": "haluz",
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": "Call `code_explore({query, path})` before grep/read (path = workspace root): symbols, call sites, types, selectors, SQL (also in strings), config keys (YAML/JSON/XML/TOML), file/Markdown outlines. Grep only for plain text."
+                    "instructions": "Use `code_explore` before grep/read for code: symbols, call sites, types, selectors, SQL, config keys, file outlines. Grep only for plain text."
                 }
             })
         }
@@ -488,26 +488,16 @@ fn handle_request(
                 "tools": [
                     {
                         "name": "code_explore",
-                        "description": "Call FIRST, before grep/read: definitions (line-numbered source, treat as read), call sites, type usages, selectors, SQL, config keys, file outline. Query (not sentences): `Symbol`, `Type.method(Arg)`, `.css-class`, `<my-tag>`, `a.b.key`, `path/file.ext`.",
+                        "description": "Code lookup before grep/read. Returns defs with line-numbered source (counts as read), call sites, usages, members. Query, never a sentence: `Name`, `Type.method`, `Type.method(Arg)`, `A B Type.c` (up to 6 per call), `src/f.ext` (outline), `src/f.ext A B`, `.cls`, `<tag>`, `a.b.key` (config), `dbo.Table` (SQL), `\"exact text\"`.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
-                                "query": {
-                                    "type": "string",
-                                    "description": "Symbol name(s), CSS/HTML selector, or relative file path, not sentences: 'Symbol', 'Type.method', 'Type::method', 'Type.method(Arg1, Arg2)', '.class', '<custom-tag>', 'data-test', 'src/foo.rs', or space-separated terms."
-                                },
-                                "path": {
-                                    "type": "string",
-                                    "description": "Absolute path to the project root directory (always pass the workspace root unless server is locked to a root)."
-                                },
-                                "max_results": {
-                                    "type": "integer",
-                                    "description": "Max defs/calls to return (1-200, default 20).",
-                                    "default": 20
-                                },
+                                "query": { "type": "string" },
+                                "path": { "type": "string", "description": "Absolute workspace root." },
+                                "max_results": { "type": "integer", "default": 20 },
                                 "include_source": {
                                     "type": "boolean",
-                                    "description": "Include line-numbered definition source (default true; set false for call-site-only sweeps).",
+                                    "description": "false: locations only.",
                                     "default": true
                                 }
                             },
@@ -516,8 +506,6 @@ fn handle_request(
                         "annotations": {
                             "title": "Explore Codebase",
                             "readOnlyHint": true,
-                            "destructiveHint": false,
-                            "idempotentHint": true,
                             "openWorldHint": false
                         }
                     }

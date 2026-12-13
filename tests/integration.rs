@@ -673,16 +673,18 @@ fn top_level_test(l: &mut PeakLimiter) {
         "overlapping terms repeated a call:\n{out}"
     );
 
-    // An outline cut by max_results says so.
+    // An outline lists the whole file whatever max_results asks, up to 200, and says when cut.
+    let fns: String = (0..205).map(|i| format!("fn f{i}() {{}}\n")).collect();
+    fx.write("src/many.rs", &fns);
     let out = explore(&ExploreRequest {
-        query: "src/storage.rs".to_string(),
+        query: "src/many.rs".to_string(),
         path: fx.path().to_path_buf(),
         max_results: 2,
         include_source: false,
     })
     .expect("explore succeeds");
     assert!(
-        out.contains("(1 more defs truncated by max_results=2)"),
+        out.contains("f199()") && out.contains("(5 more defs truncated by max_results=200)"),
         "outline truncation not reported:\n{out}"
     );
 
@@ -2410,8 +2412,9 @@ End Namespace
 
     let db_ci = run_explore(fx.path(), "dobar");
     assert!(
-        db_ci.contains("## Did you mean") && db_ci.contains("DoBar"),
-        "case-insensitive suggestion for DoBar missing:\n{db_ci}"
+        db_ci.contains("showing `DoBar`")
+            && db_ci.contains("UserDataBase.vb:25 in `TwitterUser.DownloadContent`"),
+        "case-insensitive match for DoBar not followed:\n{db_ci}"
     );
 }
 
@@ -2465,11 +2468,30 @@ public class UserService {
         "outline should stay compact without Source block:\n{outline}"
     );
 
-    // 2. Similar-name suggestion on miss
-    let typo = run_explore(fx.path(), "saveUse");
+    // 2. The only name a partial query starts: answered directly, not just suggested
+    let partial = run_explore(fx.path(), "saveUse");
     assert!(
-        typo.contains("## Did you mean") && typo.contains("saveUser"),
-        "suggestions missing:\n{typo}"
+        partial.contains("showing `saveUser`, the only similar name found")
+            && partial.contains("UserService.java:3-3")
+            && !partial.contains("## Did you mean"),
+        "single prefix match not followed:\n{partial}"
+    );
+    // Several names start with it: still only suggested
+    let ambiguous = run_explore(fx.path(), "User");
+    assert!(
+        ambiguous.contains("## Did you mean") && !ambiguous.contains("showing `"),
+        "ambiguous prefix must not be followed:\n{ambiguous}"
+    );
+
+    // 2b. A long file's outline is not cut at the default max_results (20)
+    let methods: String = (0..30)
+        .map(|i| format!("    void m{i:02}() {{}}\n"))
+        .collect();
+    fx.write("src/Big.java", &format!("class Big {{\n{methods}}}\n"));
+    let big = run_explore(fx.path(), "src/Big.java");
+    assert!(
+        big.contains("m29") && !big.contains("truncated by max_results"),
+        "outline truncated:\n{big}"
     );
 
     // 3. Path traversal rejection

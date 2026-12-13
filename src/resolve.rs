@@ -31,6 +31,8 @@ const MAX_TOTAL_SOURCE_LINES: usize = 200;
 const MAX_TYPE_SOURCE_PREVIEW_LINES: usize = 15;
 const MAX_TYPE_COMPACT_MEMBERS: usize = 30;
 const MAX_TEST_RESULTS: usize = 8;
+/// A file outline is asked for whole: one line per def, so list up to the `max_results` ceiling.
+const MIN_OUTLINE_RESULTS: usize = 200;
 /// Most terms a multi-term query looks up one by one before falling back to scoring.
 const MAX_EXACT_TERMS: usize = 6;
 
@@ -511,6 +513,41 @@ pub fn explore_structured_with_ceiling(
     req: &ExploreRequest,
     ceiling: Option<&Path>,
 ) -> Result<ExploreResult, String> {
+    let res = explore_scoped(req, ceiling)?;
+    // `ClickUp` with only `ClickUpClient` to suggest: answer for it instead of costing a
+    // second round. Only a name the query starts (case aside), never a typo or a shared word.
+    // shortcut: suggestions scan 30 files, so a same-prefix name further on can be missed.
+    let q = req.query.trim();
+    if res.total_defs == 0
+        && res.total_calls == 0
+        && let [only] = res.suggestions.as_slice()
+        && is_identifier(q)
+        && is_identifier(only)
+        && only
+            .to_ascii_lowercase()
+            .starts_with(&q.to_ascii_lowercase())
+    {
+        let retry_req = ExploreRequest {
+            query: only.clone(),
+            path: req.path.clone(),
+            max_results: req.max_results,
+            include_source: req.include_source,
+        };
+        if let Ok(mut retry) = explore_scoped(&retry_req, ceiling)
+            && (retry.total_defs > 0 || retry.total_calls > 0)
+        {
+            let note = format!("no `{q}`; showing `{only}`, the only similar name found");
+            retry.scope_note = Some(match retry.scope_note {
+                Some(prev) => format!("{note}; {prev}"),
+                None => note,
+            });
+            return Ok(retry);
+        }
+    }
+    Ok(res)
+}
+
+fn explore_scoped(req: &ExploreRequest, ceiling: Option<&Path>) -> Result<ExploreResult, String> {
     if req.query.trim().is_empty() {
         return Err("query must not be empty".to_string());
     }
@@ -1714,7 +1751,12 @@ impl QuerySession {
             0,
             &[],
             &[],
-            max_results,
+            // Config outlines can be huge (`package-lock.json`): they keep `max_results`.
+            if facts.lang.is_config() {
+                max_results
+            } else {
+                max_results.max(MIN_OUTLINE_RESULTS)
+            },
             false,
             ResultKind::Calls,
         );

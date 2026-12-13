@@ -76,6 +76,11 @@ Follow Ponytail minimalism:
   ast-grep, `sg run -l rust -p 'f($$$A)' -r 'f($$$A, None)'` (preview the diff, then `-U`), not
   sed or pasted patches. Logic changes stay with normal edits; macro bodies are token trees and
   do not match structurally.
+- MCP-facing text (`instructions`, tool and parameter descriptions in `src/main.rs`) is paid in
+  context by every agent and subagent that loads haluz, whether it calls the tool or not. Keep it
+  as short as it can be while still naming every query form an agent needs; say each thing once
+  (not in both `instructions` and the description, nor restating schema `default`s), and compare
+  its size before and after a change.
 - Parse fallbacks: when a grammar misparses valid code, reparse a byte-for-byte patched copy
   (same length, so spans still slice the original) and keep it only if it is no worse; see
   `ts_generic_line_fallback`, `export_macro_fallback`, `c_header_fallback` in `src/lang/mod.rs`.

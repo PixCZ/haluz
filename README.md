@@ -343,13 +343,15 @@ Query examples:
 - `src/app/app.component.ts` or `schema.sql` — file outline (definitions, types, or component/event bindings in templates).
 - `.btn-primary`, `#login-btn`, `<gov-button>`, `--surface-bg`, `sp_Blitz`, or `dbo.Orders` — CSS/SCSS selectors & tokens, HTML/Angular/Vue/Svelte components & hooks, and SQL/T-SQL tables, views, procedures, and `EXEC`/join references.
 - `"Working outside of application context"` or `Connection refused` — exact literal fulltext search across source files and config/text files (`.json`, `.yaml`, `.toml`, `.xml`, `.md`, …), reporting enclosing functions where available.
-- `UserController UserService save` — multi-term / natural query.
+- `UserController UserService save` — up to six names in one call, each answered.
+- `src/app.go App.run App.stop` — only those names, looked up in that file.
+- `UserServ` — no exact match: `Did you mean` names, or the results for the only name starting with it.
 
 | Parameter        | Required | Default | Description                                                               |
 | ---------------- | -------- | ------- | ------------------------------------------------------------------------- |
 | `query`          | Yes      | —       | Symbol (`Type.method`), type, selector/tag, file path (outline), or text  |
 | `path`           | No       | CWD     | Project root directory                                                    |
-| `max_results`    | No       | `20`    | Maximum definitions and call sites returned (`1`–`200`)                   |
+| `max_results`    | No       | `20`    | Maximum definitions and call sites (`1`–`200`); outlines list up to 200   |
 | `include_source` | No       | `true`  | Include line-numbered source code for matched definitions                 |
 
 **Tip for lazy-loading MCP clients** (e.g. OpenCode Code Mode, Claude Code tool search): when a client hides MCP tool descriptions until searched, add a single pointer line to your global `AGENTS.md` / `CLAUDE.md` — no need to duplicate parameters, `haluz` provides its full schema on demand:
