@@ -13,7 +13,9 @@ const { test } = require('node:test');
 const { gzipSync } = require('node:zlib');
 
 const { version } = require('../package.json');
-const asset = `haluz-${version}-${process.platform}-${process.arch}.gz`;
+// Same platform naming as the release assets (macOS is `macos`, not `darwin`).
+const platform = process.platform === 'darwin' ? 'macos' : process.platform;
+const asset = `haluz-${version}-${platform}-${process.arch}.gz`;
 const launcher = path.join(__dirname, 'haluz.js');
 // Stand-in for the haluz binary.
 const gz = gzipSync('#!/bin/sh\necho "fake haluz $*"\n');
@@ -88,7 +90,7 @@ test('setup runs haluz-setup with --npx', { skip: process.platform === 'win32' }
   const old = path.join(cache, 'haluz', '0.0.1', 'haluz');
   fs.mkdirSync(path.dirname(old), { recursive: true });
   fs.writeFileSync(old, '');
-  const setupAsset = `haluz-setup-${version}-${process.platform}-${process.arch}.gz`;
+  const setupAsset = `haluz-setup-${version}-${platform}-${process.arch}.gz`;
   const setupGz = gzipSync('#!/bin/sh\necho "fake haluz-setup $*"\n');
   const files = {
     [setupAsset]: setupGz,

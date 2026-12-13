@@ -3385,6 +3385,40 @@ fn compact_type_query_members_and_source_preview() {
 }
 
 #[test]
+fn concept_word_suggests_names_sharing_a_token() {
+    let fx = TempFixture::new("concept_token");
+    fx.write(
+        "svc/AntivirServices.java",
+        "class AntivirServices { void scan() {} }\n",
+    );
+    fx.write("svc/AuthController.java", "class AuthController {}\n");
+    // Noise: more files mentioning the word than the candidate cap, sorted before the real one.
+    for i in 0..80 {
+        fx.write(
+            &format!("a/N{i:02}.java"),
+            "// antivirus authentication\nclass N {}\n",
+        );
+    }
+    for q in ["antivirus", "authentication"] {
+        let out = run_explore(fx.path(), q);
+        let want = if q == "antivirus" {
+            "AntivirServices"
+        } else {
+            "AuthController"
+        };
+        assert!(
+            out.contains("## Did you mean") && out.contains(want),
+            "`{q}` should suggest {want}:\n{out}"
+        );
+    }
+    let exact = run_explore(fx.path(), "AuthController");
+    assert!(
+        !exact.contains("## Did you mean"),
+        "exact hit must not suggest:\n{exact}"
+    );
+}
+
+#[test]
 fn typo_suggestion_levenshtein_and_unresolved_receiver_label() {
     let fx = TempFixture::new("typo_unres");
     fx.write(

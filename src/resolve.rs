@@ -5284,7 +5284,9 @@ impl QuerySession {
                     0
                 } else if lower_n.starts_with(&lower_q) {
                     1
-                } else if lower_n.contains(&lower_q) || lower_q.contains(&lower_n) {
+                } else if lower_n.contains(&lower_q)
+                    || (lower_n.len() >= 4 && lower_q.contains(&lower_n))
+                {
                     2
                 } else {
                     continue;
@@ -5301,7 +5303,16 @@ impl QuerySession {
             let prefix = ident.chars().take(prefix_len).collect::<String>();
             if prefix.is_ascii() {
                 let prefix_pat = format!(r"(?i-u){}", regex_escape(&prefix));
-                if let Ok(p_scan) = find_candidate_files(&self.root, &prefix_pat, &exts, 60) {
+                if let Ok(mut p_scan) = find_candidate_files(&self.root, &prefix_pat, &exts, 400) {
+                    // Common words (`Flyway`, `auth`) hit hundreds of files; the defining one is
+                    // usually named after the word, so parse those first.
+                    p_scan.files.sort_by_key(|f| {
+                        let stem = f.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                        !stem
+                            .to_ascii_lowercase()
+                            .contains(&prefix.to_ascii_lowercase())
+                    });
+                    p_scan.files.truncate(60);
                     self.load_files_parallel(&p_scan.files);
                     let max_dist = if ident.len() <= 8 { 2 } else { 3 };
                     let mut fuzzy: Vec<(usize, String)> = Vec::new();
@@ -5321,7 +5332,13 @@ impl QuerySession {
                             if name.len() < 3 || !seen.insert(name.to_string()) {
                                 continue;
                             }
-                            let dist = levenshtein(&lower_q, &name.to_ascii_lowercase());
+                            // Distance 0 is otherwise impossible here: exact and substring
+                            // matches were handled above.
+                            let dist = if shares_name_token(&lower_q, name) {
+                                0
+                            } else {
+                                levenshtein(&lower_q, &name.to_ascii_lowercase())
+                            };
                             if dist <= max_dist {
                                 fuzzy.push((dist, name.to_string()));
                             }
@@ -5513,6 +5530,27 @@ impl QuerySession {
             total_test_calls,
         }
     }
+}
+
+/// True when a camelCase/snake_case word of `name` (4+ chars) is a prefix of the lowercase query
+/// or vice versa: `antivirus` ~ `AntivirServices`, `authentication` ~ `AuthController`.
+fn shares_name_token(lower_q: &str, name: &str) -> bool {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower = false;
+    for c in name.chars() {
+        if (!c.is_alphanumeric() || (c.is_uppercase() && prev_lower)) && !cur.is_empty() {
+            tokens.push(std::mem::take(&mut cur));
+        }
+        if c.is_alphanumeric() {
+            cur.extend(c.to_lowercase());
+        }
+        prev_lower = c.is_lowercase();
+    }
+    tokens.push(cur);
+    tokens
+        .iter()
+        .any(|t| t.len() >= 4 && (lower_q.starts_with(t.as_str()) || t.starts_with(lower_q)))
 }
 
 fn levenshtein(a: &str, b: &str) -> usize {
