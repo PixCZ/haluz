@@ -97,6 +97,18 @@ pub fn find_candidate_files_in(
         .build(pattern)
         .map_err(|e| format!("invalid search pattern `{pattern}`: {e}"))?;
 
+    if crate::vfs::is_broker_active() {
+        let candidates = crate::vfs::walk_files(root, hidden, extensions);
+        let mut files = filter_paths_matching_matcher(&candidates, &matcher);
+        sort_paths_prod_first(&mut files);
+        let total_matched = files.len();
+        files.truncate(max_files);
+        return Ok(CandidateScan {
+            files,
+            total_matched,
+        });
+    }
+
     let results: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
 
     let walker = WalkBuilder::new(root)
@@ -172,6 +184,18 @@ pub fn scan_owner_and_symbol(
     let m_symbol = RegexMatcherBuilder::new()
         .build(symbol_pat)
         .map_err(|e| format!("invalid search pattern `{symbol_pat}`: {e}"))?;
+
+    if crate::vfs::is_broker_active() {
+        return scan_owner_and_symbol_broker(
+            root,
+            &m_combined,
+            &m_owner,
+            &m_symbol,
+            extensions,
+            max_owner,
+            max_symbol_only,
+        );
+    }
 
     let owner_and_symbol = Arc::new(Mutex::new(Vec::new()));
     let owner_only = Arc::new(Mutex::new(Vec::new()));
@@ -308,40 +332,134 @@ pub fn filter_paths_matching(
         .build(pattern)
         .map_err(|e| format!("invalid search pattern `{pattern}`: {e}"))?;
 
-    let n_threads = worker_threads().min(paths.len());
-    let chunk_size = paths.len().div_ceil(n_threads);
+    let mut out = if crate::vfs::is_broker_active() {
+        filter_paths_matching_matcher(paths, &matcher)
+    } else {
+        let n_threads = worker_threads().min(paths.len());
+        let chunk_size = paths.len().div_ceil(n_threads);
 
-    let mut out = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(n_threads);
-        for chunk in paths.chunks(chunk_size) {
-            let matcher = matcher.clone();
-            handles.push(scope.spawn(move || {
-                let mut searcher = SearcherBuilder::new()
-                    .binary_detection(BinaryDetection::quit(b'\x00'))
-                    .heap_limit(Some(MAX_FILE_BYTES as usize))
-                    .build();
-                let mut matched = Vec::new();
-                for path in chunk {
-                    let mut sink = FirstMatchSink { found: false };
-                    if searcher.search_path(&matcher, path, &mut sink).is_ok() && sink.found {
-                        matched.push(path.clone());
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(n_threads);
+            for chunk in paths.chunks(chunk_size) {
+                let matcher = matcher.clone();
+                handles.push(scope.spawn(move || {
+                    let mut searcher = SearcherBuilder::new()
+                        .binary_detection(BinaryDetection::quit(b'\x00'))
+                        .heap_limit(Some(MAX_FILE_BYTES as usize))
+                        .build();
+                    let mut matched = Vec::new();
+                    for path in chunk {
+                        let mut sink = FirstMatchSink { found: false };
+                        if searcher.search_path(&matcher, path, &mut sink).is_ok() && sink.found {
+                            matched.push(path.clone());
+                        }
                     }
-                }
-                matched
-            }));
-        }
-        let mut all = Vec::new();
-        for h in handles {
-            if let Ok(part) = h.join() {
-                all.extend(part);
+                    matched
+                }));
             }
-        }
-        all
-    });
+            let mut all = Vec::new();
+            for h in handles {
+                if let Ok(part) = h.join() {
+                    all.extend(part);
+                }
+            }
+            all
+        })
+    };
 
     sort_paths_prod_first(&mut out);
     out.truncate(max_files);
     Ok(out)
+}
+
+fn filter_paths_matching_matcher(
+    paths: &[PathBuf],
+    matcher: &grep_regex::RegexMatcher,
+) -> Vec<PathBuf> {
+    const BATCH: usize = 64;
+    let mut matched = Vec::new();
+    let mut searcher = SearcherBuilder::new()
+        .binary_detection(BinaryDetection::quit(b'\x00'))
+        .heap_limit(Some(MAX_FILE_BYTES as usize))
+        .build();
+    for chunk in paths.chunks(BATCH) {
+        if cancelled() {
+            break;
+        }
+        let contents = crate::vfs::read_files_batch(chunk, MAX_FILE_BYTES);
+        for (path, bytes_opt) in chunk.iter().zip(contents) {
+            let Some(bytes) = bytes_opt else { continue };
+            let mut sink = FirstMatchSink { found: false };
+            if searcher.search_slice(matcher, &bytes, &mut sink).is_ok() && sink.found {
+                matched.push(path.clone());
+            }
+        }
+    }
+    matched
+}
+
+fn scan_owner_and_symbol_broker(
+    root: &Path,
+    m_combined: &grep_regex::RegexMatcher,
+    m_owner: &grep_regex::RegexMatcher,
+    m_symbol: &grep_regex::RegexMatcher,
+    extensions: &[&str],
+    max_owner: usize,
+    max_symbol_only: usize,
+) -> Result<TwoPhaseScan, String> {
+    const BATCH: usize = 64;
+    let source_files = crate::vfs::walk_files(root, false, extensions);
+    let mut oas = Vec::new();
+    let mut oo = Vec::new();
+    let mut so = Vec::new();
+
+    let mut searcher = SearcherBuilder::new()
+        .binary_detection(BinaryDetection::quit(b'\x00'))
+        .heap_limit(Some(MAX_FILE_BYTES as usize))
+        .build();
+
+    for chunk in source_files.chunks(BATCH) {
+        if cancelled() {
+            break;
+        }
+        let contents = crate::vfs::read_files_batch(chunk, MAX_FILE_BYTES);
+        for (path, bytes_opt) in chunk.iter().zip(contents) {
+            let Some(buf) = bytes_opt else { continue };
+            let mut sink = FirstMatchSink { found: false };
+            if searcher.search_slice(m_combined, &buf, &mut sink).is_err() || !sink.found {
+                continue;
+            }
+            let mut s_owner = FirstMatchSink { found: false };
+            let has_owner =
+                searcher.search_slice(m_owner, &buf, &mut s_owner).is_ok() && s_owner.found;
+            let mut s_sym = FirstMatchSink { found: false };
+            let has_sym = searcher.search_slice(m_symbol, &buf, &mut s_sym).is_ok() && s_sym.found;
+
+            match (has_owner, has_sym) {
+                (true, true) => oas.push(path.clone()),
+                (true, false) => oo.push(path.clone()),
+                (false, true) => so.push(path.clone()),
+                (false, false) => {}
+            }
+        }
+    }
+
+    sort_paths_prod_first(&mut oas);
+    sort_paths_prod_first(&mut oo);
+    sort_paths_prod_first(&mut so);
+    let truncated_files =
+        oas.len().saturating_sub(max_owner) + so.len().saturating_sub(max_symbol_only);
+    oas.truncate(max_owner);
+    oo.truncate(max_owner);
+    so.truncate(max_symbol_only);
+
+    Ok(TwoPhaseScan {
+        owner_and_symbol: oas,
+        owner_only: oo,
+        symbol_only: so,
+        source_files,
+        truncated_files,
+    })
 }
 
 fn is_supported_source_file(entry: &ignore::DirEntry, extensions: &[&str]) -> bool {

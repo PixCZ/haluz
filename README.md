@@ -14,7 +14,7 @@ Ask `code_explore` *"OrderService.save"* and it returns the definition with line
 - **Fast without an index**: ripgrep scans the repo in parallel and Tree-sitter parses only the few candidate files, on every query. No indexing step, no database, no background daemon — and nothing to go stale after an edit or `git checkout`.
 - **Fewer tokens**: one compact tool returns focused definitions and verified call sites in a single round-trip, so agents and their subagents stop reading whole files to answer "who calls this?".
 - **Precise, not grep**: resolves receiver types, local type inference (`var`, `:=`, `let`, `const`), return types across files, import aliases, interfaces/traits/inheritance, overloads, lambdas and extension methods instead of drowning the agent in look-alike text matches.
-- **Safe by construction**: strictly read-only and no exec, enforced fail-closed by the OS kernel sandbox; network is blocked too on macOS and Linux.
+- **Safe by construction**: strictly read-only, no network, and no exec, enforced fail-closed by the OS kernel sandbox across macOS, Linux, and Windows.
 
 ## Supported Languages (26)
 
@@ -394,15 +394,15 @@ Response (single-line JSON on `stdout`):
 
 ### Architecture guarantees (all platforms)
 
-- **Zero network dependencies**: no network or async-runtime crates in `Cargo.lock`, enforced in CI by [`scripts/check-supply-chain.py`](scripts/check-supply-chain.py) (allowlisted `proc-macro` and `build.rs` crates, dependency source scan, strict Windows DLL allowlist, PE hardening flags, ASCII/UTF-16LE binary string scan including static Linux builds, PE/Mach-O/ELF import verification with `std::net` compiled out on Windows, and runtime `strace` / Windows WFP event-log checks).
+- **Supply-chain protection for your source code**: protecting company code even against a compromised dependency or build update is a top priority. `Cargo.lock` contains zero network or async-runtime crates, enforced in CI by [`scripts/check-supply-chain.py`](scripts/check-supply-chain.py): allowlisted `proc-macro` and `build.rs` crates, pre-`main` static-constructor and dependency source scans, strict Windows PE DLL allowlist, PE hardening flags (`CFG`, `ASLR`, `DEP`, `CET`), ASCII/UTF-16LE binary string scan (including static Linux builds), Mach-O/ELF symbol verification, and runtime `strace` / Windows WFP event-log tracing.
 - **Two separate binaries**: `haluz` (MCP server, CLI, and NDJSON worker) never needs to write to disk and ships with no installer or config-editing code compiled in. `haluz-setup` is a separate binary so only the installer holds write logic for `~/.local/bin` and AI client config files when you explicitly run it.
 
 ### OS kernel sandbox
 
-| Binary        | macOS (`sandbox_init` / Seatbelt)                                                    | Linux (`prctl` + Landlock)                                            | Windows                                                                                                                     |
-| ------------- | ------------------------------------------------------------------------------------ | --------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `haluz`       | No writes, no network, no `exec` (+ read-lock to `<ROOT>` in `mcp`/`json`)           | No writes, no `exec` (+ TCP bind/connect blocked on Landlock ABI v4+) | Low Integrity (blocks user/system writes), no `exec` (Job + mitigation), CFG/CET + best-effort DLL/dynamic-code mitigations |
-| `haluz-setup` | No network, no `exec`; writes whitelisted to `~/.local/bin` & AI client config paths | Not implemented yet                                                   | Not implemented yet                                                                                                         |
+| Binary        | macOS (`sandbox_init` / Seatbelt)                                                    | Linux (`prctl` + Landlock)                                            | Windows (AppContainer + Broker)                                                                                           |
+| ------------- | ------------------------------------------------------------------------------------ | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `haluz`       | No writes, no network, no `exec` (+ read-lock to `<ROOT>` in `mcp`/`json`)           | No writes, no `exec` (+ TCP bind/connect blocked on Landlock ABI v4+) | 0-capability AppContainer worker (no writes anywhere, no network via WFP/BFE, no direct disk, no `exec`) + Low-IL broker |
+| `haluz-setup` | No network, no `exec`; writes whitelisted to `~/.local/bin` & AI client config paths | Not implemented yet                                                   | Not implemented yet                                                                                                       |
 
 Verify kernel enforcement on your machine at any time:
 
@@ -410,7 +410,7 @@ Verify kernel enforcement on your machine at any time:
 haluz sandbox-check
 ```
 
-On Windows, the in-process sandbox cannot block raw socket creation (`\Device\Afd`) without an administrator rule or AppContainer broker. To enforce an OS-level outbound network block on `haluz.exe`, add a one-time Windows Firewall rule from an elevated PowerShell prompt:
+On Windows, `haluz.exe` automatically re-execs itself inside a 0-capability AppContainer (requiring `ALL APPLICATION PACKAGES` read+execute permission on `haluz.exe`, which `haluz-setup` and `npx` set automatically; for a portable ZIP, run `icacls haluz.exe /grant *S-1-15-2-1:RX` if prompted). For extra defense in depth, you can also block outbound connections on `haluz.exe` in Windows Firewall from an elevated PowerShell prompt:
 
 ```powershell
 New-NetFirewallRule -DisplayName "haluz no-net" -Direction Outbound -Program "$env:LOCALAPPDATA\haluz\haluz.exe" -Action Block

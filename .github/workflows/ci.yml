@@ -82,4 +82,7 @@ jobs:
         run: cargo build --release --locked
 
       - name: Verify release binaries (imports, strings, hardening, WFP)
-        run: python scripts/check-supply-chain.py --require-pe-hardening --no-net-binary target/release/haluz.exe --no-net-binary target/release/haluz-setup.exe --trace-windows target/release/haluz.exe
+        run: |
+          icacls target\release\haluz.exe /grant "*S-1-15-2-1:RX"
+          target\release\haluz.exe sandbox-check
+          python scripts/check-supply-chain.py --require-pe-hardening --probe-binary target/release/haluz.exe --no-net-binary target/release/haluz-setup.exe --trace-windows target/release/haluz.exe

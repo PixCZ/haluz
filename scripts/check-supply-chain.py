@@ -111,6 +111,15 @@ DEP_SOURCE_FORBIDDEN_RE = re.compile(
     r"NSURLSession|CFNetwork)\b|Device\\\\Afd|Device\\Afd"
 )
 
+PRE_MAIN_CONSTRUCTOR_RE = re.compile(
+    r"\.CRT\$|__attribute__\s*\(\s*\(\s*constructor|\.init_array|__mod_init_func|\blink_section\b"
+)
+
+PRE_MAIN_EXEMPTIONS: dict[str, frozenset[str]] = {
+    "libc": frozenset({"link_section"}),
+    "tree-sitter-zig": frozenset({"link_section"}),
+}
+
 DEP_TOKEN_EXEMPTIONS: dict[str, frozenset[str]] = {
     "libc": frozenset({"AF_INET", "SOCK_STREAM", "getaddrinfo"}),
     "windows-sys": frozenset(
@@ -164,6 +173,42 @@ PE_ALLOWED_DLL_PREFIXES = (
     "api-ms-win-core-namedpipe-",
     "api-ms-win-core-io-",
     "api-ms-win-core-kernel32-",
+)
+
+PE_WS2_NO_NET_ALLOWED = frozenset({"WSACleanup"})
+
+PE_WS2_PROBE_ALLOWED = frozenset(
+    {
+        "WSAStartup",
+        "WSACleanup",
+        "WSAGetLastError",
+        "WSASocketW",
+        "socket",
+        "bind",
+        "listen",
+        "connect",
+        "closesocket",
+        "setsockopt",
+        "getsockopt",
+        "getaddrinfo",
+        "GetAddrInfoW",
+        "freeaddrinfo",
+        "FreeAddrInfoW",
+        "ioctlsocket",
+        "htons",
+        "ntohs",
+        "htonl",
+        "ntohl",
+        "WSADuplicateSocketW",
+        "WSAIoctl",
+    }
+)
+
+PE_USERENV_ALLOWED = frozenset(
+    {
+        "GetUserProfileDirectoryW",
+        "DeriveAppContainerSidFromAppContainerName",
+    }
 )
 
 PE_MACHINE_AMD64 = 0x8664
@@ -326,21 +371,32 @@ def check_deps() -> list[str]:
         scanned_dirs.add(pkg_dir)
 
         allowed_tokens = DEP_TOKEN_EXEMPTIONS.get(name, frozenset())
+        allowed_pre_main = PRE_MAIN_EXEMPTIONS.get(name, frozenset())
         unexpected: dict[str, set[str]] = {}
+        unexpected_pre_main: dict[str, set[str]] = {}
         for fpath in pkg_dir.rglob("*"):
             if fpath.suffix not in DEP_SOURCE_SCAN_EXTS or not fpath.is_file():
                 continue
             txt = fpath.read_text(encoding="utf-8", errors="ignore")
+            rel = fpath.relative_to(pkg_dir).as_posix()
             for m in DEP_SOURCE_FORBIDDEN_RE.finditer(txt):
                 tok = m.group(0)
                 if tok not in allowed_tokens:
-                    rel = fpath.relative_to(pkg_dir).as_posix()
                     unexpected.setdefault(tok, set()).add(rel)
+            for m in PRE_MAIN_CONSTRUCTOR_RE.finditer(txt):
+                tok = m.group(0)
+                if tok not in allowed_pre_main:
+                    unexpected_pre_main.setdefault(tok, set()).add(rel)
 
         for tok, files in sorted(unexpected.items()):
             sample = ", ".join(sorted(files)[:3])
             errors.append(
                 f"unexpected network token `{tok}` in dependency `{name}` ({sample})"
+            )
+        for tok, files in sorted(unexpected_pre_main.items()):
+            sample = ", ".join(sorted(files)[:3])
+            errors.append(
+                f"unexpected pre-main constructor `{tok}` in dependency `{name}` ({sample})"
             )
 
     return errors
@@ -521,28 +577,33 @@ def _is_allowed_pe_dll(dll: str) -> bool:
     return low in PE_ALLOWED_DLLS or low.startswith(PE_ALLOWED_DLL_PREFIXES)
 
 
-def _ws2_is_benign_only(imports: dict[str, list[str]]) -> bool:
+def _ws2_is_benign_only(imports: dict[str, list[str]], allow_probe: bool = False) -> bool:
+    allowed = PE_WS2_PROBE_ALLOWED if allow_probe else PE_WS2_NO_NET_ALLOWED
     ws2_syms = [s for dll, syms in imports.items() if dll.lower() == "ws2_32.dll" for s in syms]
-    return bool(ws2_syms) and all(s == "WSACleanup" for s in ws2_syms)
+    return bool(ws2_syms) and all(s in allowed for s in ws2_syms)
 
 
-def check_pe_imports(imports: dict[str, list[str]], label: str) -> list[str]:
+def check_pe_imports(
+    imports: dict[str, list[str]], label: str, allow_probe: bool = False
+) -> list[str]:
     errors: list[str] = []
+    ws2_allowed = PE_WS2_PROBE_ALLOWED if allow_probe else PE_WS2_NO_NET_ALLOWED
     for dll, syms in sorted(imports.items()):
         if not _is_allowed_pe_dll(dll):
             errors.append(f"{label}: unapproved DLL `{dll}` imported ({syms})")
         low = dll.lower()
         if low == "ws2_32.dll":
-            bad = [s for s in syms if s != "WSACleanup"]
+            bad = [s for s in syms if s not in ws2_allowed]
             if bad:
+                mode = "probe-binary" if allow_probe else "no-net-binary"
                 errors.append(
-                    f"{label}: forbidden ws2_32.dll imports beyond WSACleanup: {bad}"
+                    f"{label} ({mode}): forbidden ws2_32.dll imports: {bad}"
                 )
         elif low == "userenv.dll":
-            bad = [s for s in syms if s != "GetUserProfileDirectoryW"]
+            bad = [s for s in syms if s not in PE_USERENV_ALLOWED]
             if bad:
                 errors.append(
-                    f"{label}: forbidden userenv.dll imports beyond GetUserProfileDirectoryW: {bad}"
+                    f"{label}: forbidden userenv.dll imports: {bad}"
                 )
     return errors
 
@@ -591,22 +652,25 @@ def check_binary_strings(
     return []
 
 
-def check_pe_binary(path: Path, data: bytes, require_pe_hardening: bool) -> list[str]:
+def check_pe_binary(
+    path: Path, data: bytes, allow_probe: bool, require_pe_hardening: bool
+) -> list[str]:
     try:
         pe = parse_pe_info(data)
     except PeHeaderError as e:
         return [f"{path}: failed to parse PE imports: {e}"]
 
     dlls = sorted(pe.imports.keys(), key=str.lower)
-    print(f"[pe] {path}: DLLs = {', '.join(dlls) if dlls else '(none)'}")
+    mode = "probe-binary" if allow_probe else "no-net-binary"
+    print(f"[pe:{mode}] {path}: DLLs = {', '.join(dlls) if dlls else '(none)'}")
     for dll, syms in pe.imports.items():
         if dll.lower() == "ws2_32.dll":
-            print(f"[pe] {path}: ws2_32.dll symbols = {', '.join(syms)}")
+            print(f"[pe:{mode}] {path}: ws2_32.dll symbols = {', '.join(syms)}")
 
-    errors = check_pe_imports(pe.imports, str(path))
+    errors = check_pe_imports(pe.imports, str(path), allow_probe=allow_probe)
     if require_pe_hardening:
         errors.extend(check_pe_hardening(pe, str(path)))
-    mask_spans = pe.ws2_name_spans if _ws2_is_benign_only(pe.imports) else []
+    mask_spans = pe.ws2_name_spans if _ws2_is_benign_only(pe.imports, allow_probe=allow_probe) else []
     errors.extend(check_binary_strings(data, str(path), mask_spans=mask_spans))
     return errors
 
@@ -680,7 +744,12 @@ def check_binary(path: Path, allow_probe: bool, require_pe_hardening: bool) -> l
         return [f"binary not found: {path}"]
     data = path.read_bytes()
     if data[:2] == b"MZ":
-        return check_pe_binary(path, data, require_pe_hardening=require_pe_hardening)
+        return check_pe_binary(
+            path,
+            data,
+            allow_probe=allow_probe,
+            require_pe_hardening=require_pe_hardening,
+        )
     if data[:4] == b"\x7fELF":
         errors: list[str] = []
         if elf_has_pt_dynamic(data):
@@ -1007,15 +1076,18 @@ def _build_synthetic_pe64(
 
 
 def run_self_test() -> list[str]:
-    cases: list[tuple[str, bytes, bool]] = [
+    # (description, PE bytes, allow_probe, expect_pass)
+    cases: list[tuple[str, bytes, bool, bool]] = [
         (
             "clean x64 PE (KERNEL32.dll!ExitProcess) + hardening",
             _build_synthetic_pe64(regular_imports=[("KERNEL32.dll", ["ExitProcess"])]),
+            False,
             True,
         ),
         (
             "forbidden winhttp.dll!WinHttpOpen (allowlist)",
             _build_synthetic_pe64(regular_imports=[("winhttp.dll", ["WinHttpOpen"])]),
+            False,
             False,
         ),
         (
@@ -1024,25 +1096,42 @@ def run_self_test() -> list[str]:
                 regular_imports=[("rpcrt4.dll", ["RpcBindingFromStringBindingW"])]
             ),
             False,
+            False,
         ),
         (
-            "forbidden ws2_32.dll!connect",
+            "forbidden ws2_32.dll!connect (no-net-binary)",
             _build_synthetic_pe64(regular_imports=[("ws2_32.dll", ["connect"])]),
+            False,
+            False,
+        ),
+        (
+            "allowed ws2_32.dll!connect (probe-binary)",
+            _build_synthetic_pe64(regular_imports=[("ws2_32.dll", ["connect"])]),
+            True,
+            True,
+        ),
+        (
+            "forbidden ws2_32.dll!WSASend (probe-binary)",
+            _build_synthetic_pe64(regular_imports=[("ws2_32.dll", ["connect", "WSASend"])]),
+            True,
             False,
         ),
         (
             "benign ws2_32.dll!WSACleanup only (import + masked string scan)",
             _build_synthetic_pe64(regular_imports=[("ws2_32.dll", ["WSACleanup"])]),
+            False,
             True,
         ),
         (
             "forbidden ws2_32.dll ordinal import",
             _build_synthetic_pe64(regular_imports=[("ws2_32.dll", [4])]),
+            True,
             False,
         ),
         (
             "forbidden delay-loaded wininet.dll!InternetOpenW",
             _build_synthetic_pe64(delay_imports=[("wininet.dll", ["InternetOpenW"])]),
+            False,
             False,
         ),
         (
@@ -1052,6 +1141,7 @@ def run_self_test() -> list[str]:
                 extra_rdata=b"winhttp.dll\x00",
             ),
             False,
+            False,
         ),
         (
             "hidden UTF-16LE \\Device\\Afd string in .rdata",
@@ -1059,6 +1149,7 @@ def run_self_test() -> list[str]:
                 regular_imports=[("KERNEL32.dll", ["ExitProcess"])],
                 extra_rdata="\\Device\\Afd\x00".encode("utf-16le"),
             ),
+            False,
             False,
         ),
         (
@@ -1068,6 +1159,7 @@ def run_self_test() -> list[str]:
                 extra_rdata=b"ws2_32.dll\x00",
             ),
             False,
+            False,
         ),
         (
             "x64 PE missing GUARD_CF hardening",
@@ -1075,6 +1167,7 @@ def run_self_test() -> list[str]:
                 regular_imports=[("KERNEL32.dll", ["ExitProcess"])],
                 dll_characteristics=0x0160,
             ),
+            False,
             False,
         ),
         (
@@ -1084,6 +1177,7 @@ def run_self_test() -> list[str]:
                 cet_compat=False,
             ),
             False,
+            False,
         ),
         (
             "ARM64 PE with GUARD_CF and no CET_COMPAT",
@@ -1092,16 +1186,17 @@ def run_self_test() -> list[str]:
                 machine=0xAA64,
                 cet_compat=False,
             ),
+            False,
             True,
         ),
     ]
 
     errors: list[str] = []
-    for desc, blob, expect_pass in cases:
+    for desc, blob, allow_probe, expect_pass in cases:
         pe = parse_pe_info(blob)
-        errs = check_pe_imports(pe.imports, desc)
+        errs = check_pe_imports(pe.imports, desc, allow_probe=allow_probe)
         errs.extend(check_pe_hardening(pe, desc))
-        mask_spans = pe.ws2_name_spans if _ws2_is_benign_only(pe.imports) else []
+        mask_spans = pe.ws2_name_spans if _ws2_is_benign_only(pe.imports, allow_probe=allow_probe) else []
         errs.extend(check_binary_strings(blob, desc, mask_spans=mask_spans))
         passed = len(errs) == 0
         if passed != expect_pass:

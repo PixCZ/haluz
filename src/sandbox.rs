@@ -1,6 +1,5 @@
 use std::fs;
 use std::io::ErrorKind;
-#[cfg(not(target_os = "windows"))]
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -8,11 +7,18 @@ use std::process::{Command, Stdio};
 /// Enters a fail-closed, read-only, no-network, no-exec OS kernel sandbox.
 /// When `root_dir` is `Some`, macOS Seatbelt also restricts `file-read-data` to `root_dir`
 /// plus essential OS runtime directories.
-/// Windows is weaker: Low Integrity blocks writes only to Medium+-labelled locations (not
-/// `%LOCALAPPDATA%Low`, FAT/exFAT or unlabelled shares), network is not blocked, and reads
-/// are not confined to `root_dir`; exec is blocked by the job object and child-process policy.
+/// On Windows, `bootstrap_windows_appcontainer` re-execs `haluz` inside a 0-capability
+/// AppContainer worker served by a Low-IL pure-`std` read-only pipe broker; inside the
+/// worker, `enter_readonly_sandbox` verifies AppContainer membership and applies Job Object
+/// and process mitigation policies.
 pub fn enter_readonly_sandbox(root_dir: Option<&Path>) -> Result<(), String> {
     os_enter_readonly_sandbox(root_dir)
+}
+
+/// On Windows, ensures the main engine runs inside a 0-capability AppContainer worker backed
+/// by a pure-`std` Low-IL read-only pipe broker. No-op on macOS and Linux.
+pub fn bootstrap_windows_appcontainer(locked_root: Option<&Path>) -> Result<(), String> {
+    os_bootstrap_windows_appcontainer(locked_root)
 }
 
 /// Enters a no-network, no-exec OS kernel sandbox for `haluz-setup`,
@@ -24,9 +30,9 @@ pub fn enter_installer_sandbox(home: &Path) -> Result<(), String> {
 
 /// Validates that `requested` resolves inside `root` (prevents `..` / symlink escapes).
 pub fn validate_path_within_root(requested: &Path, root: &Path) -> Result<PathBuf, String> {
-    let canon_root = fs::canonicalize(root)
+    let canon_root = crate::vfs::canonicalize(root)
         .map_err(|e| format!("failed to canonicalize root `{}`: {e}", root.display()))?;
-    let canon_req = fs::canonicalize(requested)
+    let canon_req = crate::vfs::canonicalize(requested)
         .map_err(|e| format!("failed to resolve path `{}`: {e}", requested.display()))?;
     if !canon_req.starts_with(&canon_root) {
         return Err(format!(
@@ -38,16 +44,34 @@ pub fn validate_path_within_root(requested: &Path, root: &Path) -> Result<PathBu
     Ok(canon_req)
 }
 
+fn is_net_denied(err: &std::io::Error) -> bool {
+    err.kind() == ErrorKind::PermissionDenied
+        || (cfg!(target_os = "windows") && matches!(err.raw_os_error(), Some(10013)))
+}
+
 /// Activates the strict read-only sandbox and probes read, write, network, and exec
 /// to prove the kernel enforces all security boundaries.
 pub fn run_sandbox_self_check() -> Result<String, String> {
     enter_readonly_sandbox(None)?;
+    #[cfg(target_os = "windows")]
+    if !windows_sandbox::is_in_appcontainer()? {
+        return Err("SECURITY FAILURE: not running inside AppContainer".to_string());
+    }
 
     let mut report = String::new();
 
-    // 1. Read must succeed.
+    // 1. Read must succeed (on Windows, AppContainer worker reads via the broker pipe).
     let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
-    fs::metadata(&exe).map_err(|e| format!("read check failed on `{}`: {e}", exe.display()))?;
+    if cfg!(target_os = "windows") {
+        if !crate::vfs::is_file(&exe) {
+            return Err(format!(
+                "broker read check failed on `{}` (not found via broker)",
+                exe.display()
+            ));
+        }
+    } else {
+        fs::metadata(&exe).map_err(|e| format!("read check failed on `{}`: {e}", exe.display()))?;
+    }
     report.push_str("read: PASS\n");
 
     if !cfg!(any(
@@ -71,55 +95,64 @@ pub fn run_sandbox_self_check() -> Result<String, String> {
             let _ = fs::remove_file(&probe_path);
             return Err("SECURITY FAILURE: disk write was NOT blocked by sandbox".to_string());
         }
-        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
-            report.push_str("write: DENIED (PASS)\n");
-        }
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {}
         Err(e) => {
             return Err(format!("unexpected error on write probe: {e}"));
         }
     }
-
-    // 3. Network bind + connect must be denied by kernel (Linux kernels < Landlock ABI v4 lack net rules;
-    // Windows excludes `std::net` from the binary at compile time).
-    #[cfg(target_os = "windows")]
+    if cfg!(target_os = "windows")
+        && let Some(profile) = std::env::var_os("USERPROFILE")
     {
-        report.push_str(
-            "network: UNSUPPORTED (Windows in-process sandbox; std::net excluded from binary)\n",
-        );
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        match TcpListener::bind("127.0.0.1:0") {
-            Ok(_) if cfg!(target_os = "linux") => {
-                report.push_str("network: UNSUPPORTED (kernel < Landlock ABI v4)\n");
-            }
-            Ok(_) => {
-                return Err("SECURITY FAILURE: network bind was NOT blocked by sandbox".to_string());
-            }
-            Err(e) if e.kind() == ErrorKind::PermissionDenied => {
-                match TcpStream::connect("127.0.0.1:1") {
-                    Ok(_) => {
-                        return Err(
-                            "SECURITY FAILURE: network connect was NOT blocked by sandbox"
-                                .to_string(),
-                        );
-                    }
-                    Err(e) if e.kind() == ErrorKind::PermissionDenied => {
-                        report.push_str("network: DENIED (PASS)\n");
-                    }
-                    Err(e)
-                        if cfg!(target_os = "linux")
-                            && e.kind() == ErrorKind::ConnectionRefused =>
-                    {
-                        report.push_str("network: UNSUPPORTED (kernel < Landlock ABI v4)\n");
-                    }
-                    Err(e) => {
-                        return Err(format!("unexpected error on network connect probe: {e}"));
-                    }
+        let local_low = PathBuf::from(profile).join("AppData").join("LocalLow");
+        if crate::vfs::is_dir(&local_low) {
+            let low_probe = local_low.join(format!("haluz_probe_{}.tmp", std::process::id()));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&low_probe)
+            {
+                Ok(_) => {
+                    let _ = fs::remove_file(&low_probe);
+                    return Err(
+                        "SECURITY FAILURE: LocalLow disk write was NOT blocked by AppContainer"
+                            .to_string(),
+                    );
+                }
+                Err(e) if e.kind() == ErrorKind::PermissionDenied => {}
+                Err(e) => {
+                    return Err(format!("unexpected error on LocalLow write probe: {e}"));
                 }
             }
-            Err(e) => return Err(format!("unexpected error on network bind probe: {e}")),
         }
+    }
+    report.push_str("write: DENIED (PASS)\n");
+
+    // 3. Network bind + connect must be denied by kernel (Linux kernels < Landlock ABI v4 lack net rules).
+    match TcpListener::bind("127.0.0.1:0") {
+        Ok(_) if cfg!(target_os = "linux") => {
+            report.push_str("network: UNSUPPORTED (kernel < Landlock ABI v4)\n");
+        }
+        Ok(_) => {
+            return Err("SECURITY FAILURE: network bind was NOT blocked by sandbox".to_string());
+        }
+        Err(e) if is_net_denied(&e) => match TcpStream::connect("127.0.0.1:1") {
+            Ok(_) => {
+                return Err(
+                    "SECURITY FAILURE: network connect was NOT blocked by sandbox".to_string(),
+                );
+            }
+            Err(e) if is_net_denied(&e) => {
+                report.push_str("network: DENIED (PASS)\n");
+            }
+            Err(e) if cfg!(target_os = "linux") && e.kind() == ErrorKind::ConnectionRefused => {
+                report.push_str("network: UNSUPPORTED (kernel < Landlock ABI v4)\n");
+            }
+            Err(e) => {
+                return Err(format!("unexpected error on network connect probe: {e}"));
+            }
+        },
+        Err(e) => return Err(format!("unexpected error on network bind probe: {e}")),
     }
 
     // 4. Child process exec must be denied by kernel.
@@ -512,8 +545,12 @@ fn os_enter_installer_sandbox(_home: &Path) -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 mod windows_sandbox {
-    use std::ffi::c_void;
+    use std::ffi::{OsStr, c_void};
+    use std::fs::File;
     use std::mem::size_of;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+    use std::path::{Path, PathBuf};
     use std::ptr;
     use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
@@ -522,11 +559,14 @@ mod windows_sandbox {
     const TOKEN_QUERY: u32 = 0x0008;
     const TOKEN_ADJUST_DEFAULT: u32 = 0x0080;
     const TOKEN_INTEGRITY_LEVEL: u32 = 25;
+    const TOKEN_IS_APP_CONTAINER: u32 = 29;
     const SE_GROUP_INTEGRITY: u32 = 0x0000_0020;
     const SECURITY_MANDATORY_LOW_RID: u32 = 0x0000_1000;
 
     const JOB_OBJECT_BASIC_LIMIT_INFORMATION_CLASS: u32 = 2;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
     const JOB_OBJECT_LIMIT_ACTIVE_PROCESS: u32 = 0x0000_0008;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
 
     const PROCESS_DYNAMIC_CODE_POLICY: u32 = 2;
     const PROCESS_EXTENSION_POINT_DISABLE_POLICY: u32 = 6;
@@ -540,10 +580,24 @@ mod windows_sandbox {
     const MIT_IMAGE_LOAD: u32 = 1 << 3;
     const MIT_CHILD_PROCESS: u32 = 1 << 4;
     const MIT_JOB_OBJECT: u32 = 1 << 5;
+    const MIT_APPCONTAINER: u32 = 1 << 6;
 
     const ERROR_ACCESS_DENIED: u32 = 5;
     const ERROR_NOT_SUPPORTED: u32 = 50;
     const ERROR_INVALID_PARAMETER: u32 = 87;
+
+    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+    const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
+    const CREATE_SUSPENDED: u32 = 0x0000_0004;
+    const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+    const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
+    const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
+    const PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES: usize = 0x0002_0009;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+    const INVALID_HANDLE_VALUE_ISIZE: isize = -1;
 
     static JOB_HANDLE: AtomicUsize = AtomicUsize::new(0);
     static APPLIED_MITIGATIONS: AtomicU32 = AtomicU32::new(0);
@@ -577,6 +631,76 @@ mod windows_sandbox {
         scheduling_class: u32,
     }
 
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct SecurityCapabilities {
+        app_container_sid: *mut c_void,
+        capabilities: *mut SidAndAttributes,
+        capability_count: u32,
+        reserved: u32,
+    }
+
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct StartupInfoW {
+        cb: u32,
+        lp_reserved: *mut u16,
+        lp_desktop: *mut u16,
+        lp_title: *mut u16,
+        dw_x: u32,
+        dw_y: u32,
+        dw_x_size: u32,
+        dw_y_size: u32,
+        dw_x_count_chars: u32,
+        dw_y_count_chars: u32,
+        dw_fill_attribute: u32,
+        dw_flags: u32,
+        w_show_window: u16,
+        cb_reserved2: u16,
+        lp_reserved2: *mut u8,
+        h_std_input: Handle,
+        h_std_output: Handle,
+        h_std_error: Handle,
+    }
+
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct StartupInfoExW {
+        startup_info: StartupInfoW,
+        lp_attribute_list: *mut c_void,
+    }
+
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct ProcessInformation {
+        h_process: Handle,
+        h_thread: Handle,
+        dw_process_id: u32,
+        dw_thread_id: u32,
+    }
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentProcess() -> Handle;
@@ -595,6 +719,48 @@ mod windows_sandbox {
             lp_buffer: *const c_void,
             dw_length: usize,
         ) -> i32;
+        fn CreatePipe(
+            h_read_pipe: *mut Handle,
+            h_write_pipe: *mut Handle,
+            lp_pipe_attributes: *const c_void,
+            n_size: u32,
+        ) -> i32;
+        fn SetHandleInformation(h_object: Handle, dw_mask: u32, dw_flags: u32) -> i32;
+        fn GetHandleInformation(h_object: Handle, lpdw_flags: *mut u32) -> i32;
+        fn GetStdHandle(n_std_handle: u32) -> Handle;
+        fn InitializeProcThreadAttributeList(
+            lp_attribute_list: *mut c_void,
+            dw_attribute_count: u32,
+            dw_flags: u32,
+            lp_size: *mut usize,
+        ) -> i32;
+        fn UpdateProcThreadAttribute(
+            lp_attribute_list: *mut c_void,
+            dw_flags: u32,
+            attribute: usize,
+            lp_value: *const c_void,
+            cb_size: usize,
+            lp_previous_value: *mut c_void,
+            lp_return_size: *mut usize,
+        ) -> i32;
+        fn DeleteProcThreadAttributeList(lp_attribute_list: *mut c_void);
+        fn CreateProcessW(
+            lp_application_name: *const u16,
+            lp_command_line: *mut u16,
+            lp_process_attributes: *const c_void,
+            lp_thread_attributes: *const c_void,
+            b_inherit_handles: i32,
+            dw_creation_flags: u32,
+            lp_environment: *const c_void,
+            lp_current_directory: *const u16,
+            lp_startup_info: *const StartupInfoExW,
+            lp_process_information: *mut ProcessInformation,
+        ) -> i32;
+        fn ResumeThread(h_thread: Handle) -> u32;
+        fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: u32) -> u32;
+        fn GetExitCodeProcess(h_process: Handle, lp_exit_code: *mut u32) -> i32;
+        fn GetCommandLineW() -> *const u16;
+        fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
     }
 
     #[link(name = "advapi32")]
@@ -603,6 +769,13 @@ mod windows_sandbox {
             process_handle: Handle,
             desired_access: u32,
             token_handle: *mut Handle,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: Handle,
+            token_information_class: u32,
+            token_information: *mut c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
         ) -> i32;
         fn AllocateAndInitializeSid(
             p_identifier_authority: *const SidIdentifierAuthority,
@@ -625,6 +798,480 @@ mod windows_sandbox {
             token_information: *const c_void,
             token_information_length: u32,
         ) -> i32;
+    }
+
+    #[link(name = "userenv")]
+    unsafe extern "system" {
+        fn DeriveAppContainerSidFromAppContainerName(
+            psz_app_container_name: *const u16,
+            ppsid_app_container_sid: *mut *mut c_void,
+        ) -> i32;
+    }
+
+    fn to_wide_z(s: &OsStr) -> Vec<u16> {
+        let mut v: Vec<u16> = s.encode_wide().collect();
+        v.push(0);
+        v
+    }
+
+    pub(super) fn is_in_appcontainer() -> Result<bool, String> {
+        let mut token: Handle = ptr::null_mut();
+        // SAFETY: `GetCurrentProcess` returns a pseudo-handle and `token` is a valid out-pointer.
+        let ok_open = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+        if ok_open == 0 || token.is_null() {
+            // SAFETY: `GetLastError` reads the calling thread's last Win32 error code.
+            let err = unsafe { GetLastError() };
+            return Err(format!("OpenProcessToken failed with Win32 error {err}"));
+        }
+        let mut flag: u32 = 0;
+        let mut ret_len: u32 = 0;
+        // SAFETY: `token` is valid and `flag` has exact 4-byte `DWORD` size for `TokenIsAppContainer`.
+        let (ok, err) = unsafe {
+            let ok = GetTokenInformation(
+                token,
+                TOKEN_IS_APP_CONTAINER,
+                (&raw mut flag).cast::<c_void>(),
+                size_of::<u32>() as u32,
+                &mut ret_len,
+            );
+            let e = if ok == 0 { GetLastError() } else { 0 };
+            CloseHandle(token);
+            (ok, e)
+        };
+        if ok == 0 {
+            return Err(format!(
+                "GetTokenInformation(TokenIsAppContainer) failed with Win32 error {err}"
+            ));
+        }
+        Ok(flag != 0)
+    }
+
+    fn create_broker_pipe_pair() -> Result<(Handle, Handle), String> {
+        let mut rd: Handle = ptr::null_mut();
+        let mut wr: Handle = ptr::null_mut();
+        // SAFETY: Null security attributes creates non-inheritable 256 KiB anonymous pipe handles.
+        let ok = unsafe { CreatePipe(&mut rd, &mut wr, ptr::null(), 256 * 1024) };
+        if ok == 0 || rd.is_null() || wr.is_null() {
+            // SAFETY: `GetLastError` reads the thread's last Win32 error code.
+            let err = unsafe { GetLastError() };
+            return Err(format!("CreatePipe failed with Win32 error {err}"));
+        }
+        Ok((rd, wr))
+    }
+
+    fn system32_wide() -> Result<Vec<u16>, String> {
+        let mut buf = vec![0u16; 512];
+        // SAFETY: `buf` has capacity `buf.len()` wide characters.
+        let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+        if n == 0 || n as usize >= buf.len() {
+            return Err("GetSystemDirectoryW failed".to_string());
+        }
+        buf.truncate(n as usize);
+        buf.push(0);
+        Ok(buf)
+    }
+
+    fn command_line_wide_mut() -> Vec<u16> {
+        // SAFETY: `GetCommandLineW` returns a pointer to the process's NUL-terminated UTF-16 command line.
+        let ptr_cmd = unsafe { GetCommandLineW() };
+        let mut len = 0usize;
+        // SAFETY: Walk until the NUL terminator of `GetCommandLineW`.
+        while unsafe { *ptr_cmd.add(len) } != 0 {
+            len += 1;
+        }
+        // SAFETY: `ptr_cmd` covers `len + 1` valid `u16` values including NUL.
+        unsafe { std::slice::from_raw_parts(ptr_cmd, len + 1) }.to_vec()
+    }
+
+    fn build_worker_env(rd: Handle, wr: Handle, orig_cwd: &Path) -> Vec<u16> {
+        let mut block = Vec::new();
+        for (k, v) in std::env::vars_os() {
+            if k.eq_ignore_ascii_case("HALUZ_BROKER_RD")
+                || k.eq_ignore_ascii_case("HALUZ_BROKER_WR")
+                || k.eq_ignore_ascii_case("HALUZ_ORIG_CWD")
+            {
+                continue;
+            }
+            block.extend(k.encode_wide());
+            block.push(b'=' as u16);
+            block.extend(v.encode_wide());
+            block.push(0);
+        }
+        for (k, v) in [
+            ("HALUZ_BROKER_RD", (rd as usize).to_string()),
+            ("HALUZ_BROKER_WR", (wr as usize).to_string()),
+            ("HALUZ_ORIG_CWD", orig_cwd.to_string_lossy().into_owned()),
+        ] {
+            block.extend(OsStr::new(k).encode_wide());
+            block.push(b'=' as u16);
+            block.extend(OsStr::new(&v).encode_wide());
+            block.push(0);
+        }
+        block.push(0);
+        block
+    }
+
+    fn apply_worker_job(process_handle: Handle) -> Result<Handle, String> {
+        // SAFETY: Null security attributes and unnamed job creates a private job object handle.
+        let job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+        if job.is_null() {
+            // SAFETY: `GetLastError` reads the thread's last Win32 error code.
+            let err = unsafe { GetLastError() };
+            return Err(format!("CreateJobObjectW failed with Win32 error {err}"));
+        }
+        let ext = JobObjectExtendedLimitInformation {
+            basic_limit_information: JobObjectBasicLimitInformation {
+                per_process_user_time_limit: 0,
+                per_job_user_time_limit: 0,
+                limit_flags: JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                minimum_working_set_size: 0,
+                maximum_working_set_size: 0,
+                active_process_limit: 1,
+                affinity: 0,
+                priority_class: 0,
+                scheduling_class: 0,
+            },
+            io_info: IoCounters {
+                read_operation_count: 0,
+                write_operation_count: 0,
+                other_operation_count: 0,
+                read_transfer_count: 0,
+                write_transfer_count: 0,
+                other_transfer_count: 0,
+            },
+            process_memory_limit: 0,
+            job_memory_limit: 0,
+            peak_process_memory_used: 0,
+            peak_job_memory_used: 0,
+        };
+        // SAFETY: `job` is valid and `ext` has exact `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` layout.
+        let ok_info = unsafe {
+            SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                (&raw const ext).cast::<c_void>(),
+                size_of::<JobObjectExtendedLimitInformation>() as u32,
+            )
+        };
+        if ok_info == 0 {
+            // SAFETY: Read error and close unused `job` handle.
+            let err = unsafe {
+                let e = GetLastError();
+                CloseHandle(job);
+                e
+            };
+            return Err(format!(
+                "SetInformationJobObject(Extended) failed with Win32 error {err}"
+            ));
+        }
+        // SAFETY: `job` and `process_handle` are valid handles.
+        let ok_assign = unsafe { AssignProcessToJobObject(job, process_handle) };
+        if ok_assign == 0 {
+            // SAFETY: Read error and close unused `job` handle.
+            let err = unsafe {
+                let e = GetLastError();
+                CloseHandle(job);
+                e
+            };
+            return Err(format!(
+                "AssignProcessToJobObject(worker) failed with Win32 error {err}"
+            ));
+        }
+        Ok(job)
+    }
+
+    pub(super) fn bootstrap_appcontainer(locked_root: Option<&Path>) -> Result<(), String> {
+        if is_in_appcontainer()? {
+            let rd_raw = std::env::var("HALUZ_BROKER_RD")
+                .map_err(|_| "AppContainer worker missing HALUZ_BROKER_RD".to_string())?
+                .parse::<usize>()
+                .map_err(|_| "invalid HALUZ_BROKER_RD handle".to_string())?;
+            let wr_raw = std::env::var("HALUZ_BROKER_WR")
+                .map_err(|_| "AppContainer worker missing HALUZ_BROKER_WR".to_string())?
+                .parse::<usize>()
+                .map_err(|_| "invalid HALUZ_BROKER_WR handle".to_string())?;
+            // SAFETY: `rd_raw` and `wr_raw` are valid inheritable pipe handles passed by the broker.
+            let rd_file = unsafe { File::from_raw_handle(rd_raw as Handle) };
+            // SAFETY: `wr_raw` is a valid inheritable pipe handle passed by the broker.
+            let wr_file = unsafe { File::from_raw_handle(wr_raw as Handle) };
+            crate::vfs::init_pipe_client(rd_file, wr_file);
+            return Ok(());
+        }
+
+        let exe_path = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+        let orig_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let exe_w = to_wide_z(exe_path.as_os_str());
+        let mut cmd_w = command_line_wide_mut();
+        let sys32_w = system32_wide()?;
+
+        let container_name = to_wide_z(OsStr::new("haluz.sandbox"));
+        let mut ac_sid: *mut c_void = ptr::null_mut();
+        // SAFETY: `container_name` is NUL-terminated UTF-16 and `ac_sid` is a valid out-pointer.
+        let hr = unsafe {
+            DeriveAppContainerSidFromAppContainerName(container_name.as_ptr(), &mut ac_sid)
+        };
+        if hr != 0 || ac_sid.is_null() {
+            return Err(format!(
+                "DeriveAppContainerSidFromAppContainerName failed with HRESULT 0x{hr:08x}"
+            ));
+        }
+
+        let (worker_rd, broker_wr) = match create_broker_pipe_pair() {
+            Ok(pair) => pair,
+            Err(e) => {
+                // SAFETY: `ac_sid` was allocated by `DeriveAppContainerSidFromAppContainerName`.
+                unsafe { FreeSid(ac_sid) };
+                return Err(e);
+            }
+        };
+        let (broker_rd, worker_wr) = match create_broker_pipe_pair() {
+            Ok(pair) => pair,
+            Err(e) => {
+                // SAFETY: Clean up previously allocated SID and pipe handles.
+                unsafe {
+                    CloseHandle(worker_rd);
+                    CloseHandle(broker_wr);
+                    FreeSid(ac_sid);
+                }
+                return Err(e);
+            }
+        };
+
+        // Only worker_rd and worker_wr may be inherited; broker ends stay private.
+        // SAFETY: `worker_rd`, `worker_wr`, `broker_rd`, `broker_wr` are valid pipe handles.
+        unsafe {
+            SetHandleInformation(worker_rd, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+            SetHandleInformation(worker_wr, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+            SetHandleInformation(broker_rd, HANDLE_FLAG_INHERIT, 0);
+            SetHandleInformation(broker_wr, HANDLE_FLAG_INHERIT, 0);
+        }
+
+        let mut inherit_handles: Vec<Handle> = Vec::with_capacity(5);
+        inherit_handles.push(worker_rd);
+        inherit_handles.push(worker_wr);
+
+        let mut std_in: Handle = ptr::null_mut();
+        let mut std_out: Handle = ptr::null_mut();
+        let mut std_err: Handle = ptr::null_mut();
+        for (std_id, slot) in [
+            (STD_INPUT_HANDLE, &mut std_in),
+            (STD_OUTPUT_HANDLE, &mut std_out),
+            (STD_ERROR_HANDLE, &mut std_err),
+        ] {
+            // SAFETY: `GetStdHandle` queries standard handle for the process.
+            let h = unsafe { GetStdHandle(std_id) };
+            let invalid = INVALID_HANDLE_VALUE_ISIZE as Handle;
+            if !h.is_null() && h != invalid {
+                let mut flags = 0u32;
+                // SAFETY: Check that `h` is a real kernel handle and mark it inheritable.
+                if unsafe { GetHandleInformation(h, &mut flags) } != 0
+                    && unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) }
+                        != 0
+                {
+                    *slot = h;
+                    if !inherit_handles.contains(&h) {
+                        inherit_handles.push(h);
+                    }
+                }
+            }
+        }
+
+        let env_block = build_worker_env(worker_rd, worker_wr, &orig_cwd);
+
+        let mut sec_caps = SecurityCapabilities {
+            app_container_sid: ac_sid,
+            capabilities: ptr::null_mut(),
+            capability_count: 0,
+            reserved: 0,
+        };
+
+        let mut attr_size = 0usize;
+        // SAFETY: First call queries required attribute-list buffer size for 2 attributes.
+        unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 2, 0, &mut attr_size) };
+        let mut attr_buf = vec![0u64; attr_size.div_ceil(size_of::<u64>())];
+        let attr_ptr = attr_buf.as_mut_ptr().cast::<c_void>();
+
+        let startup_ex = StartupInfoExW {
+            startup_info: StartupInfoW {
+                cb: size_of::<StartupInfoExW>() as u32,
+                lp_reserved: ptr::null_mut(),
+                lp_desktop: ptr::null_mut(),
+                lp_title: ptr::null_mut(),
+                dw_x: 0,
+                dw_y: 0,
+                dw_x_size: 0,
+                dw_y_size: 0,
+                dw_x_count_chars: 0,
+                dw_y_count_chars: 0,
+                dw_fill_attribute: 0,
+                dw_flags: if !std_in.is_null() || !std_out.is_null() || !std_err.is_null() {
+                    STARTF_USESTDHANDLES
+                } else {
+                    0
+                },
+                w_show_window: 0,
+                cb_reserved2: 0,
+                lp_reserved2: ptr::null_mut(),
+                h_std_input: std_in,
+                h_std_output: std_out,
+                h_std_error: std_err,
+            },
+            lp_attribute_list: attr_ptr,
+        };
+
+        // SAFETY: `attr_ptr` is aligned and sized to `attr_size` for 2 attributes.
+        let ok_init = unsafe { InitializeProcThreadAttributeList(attr_ptr, 2, 0, &mut attr_size) };
+        if ok_init == 0 {
+            // SAFETY: Clean up SID and pipes on failure.
+            let err = unsafe {
+                let e = GetLastError();
+                CloseHandle(worker_rd);
+                CloseHandle(worker_wr);
+                CloseHandle(broker_rd);
+                CloseHandle(broker_wr);
+                FreeSid(ac_sid);
+                e
+            };
+            return Err(format!(
+                "InitializeProcThreadAttributeList failed with Win32 error {err}"
+            ));
+        }
+
+        // SAFETY: `attr_ptr` is initialized and `sec_caps` stays alive across `CreateProcessW`.
+        let ok_caps = unsafe {
+            UpdateProcThreadAttribute(
+                attr_ptr,
+                0,
+                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                (&raw mut sec_caps).cast::<c_void>(),
+                size_of::<SecurityCapabilities>(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        // SAFETY: `attr_ptr` is initialized and `inherit_handles` stays alive across `CreateProcessW`.
+        let ok_handles = unsafe {
+            UpdateProcThreadAttribute(
+                attr_ptr,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                inherit_handles.as_ptr().cast::<c_void>(),
+                inherit_handles.len() * size_of::<Handle>(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        if ok_caps == 0 || ok_handles == 0 {
+            // SAFETY: Delete attribute list and close all resources.
+            let err = unsafe {
+                let e = GetLastError();
+                DeleteProcThreadAttributeList(attr_ptr);
+                CloseHandle(worker_rd);
+                CloseHandle(worker_wr);
+                CloseHandle(broker_rd);
+                CloseHandle(broker_wr);
+                FreeSid(ac_sid);
+                e
+            };
+            return Err(format!(
+                "UpdateProcThreadAttribute failed with Win32 error {err}"
+            ));
+        }
+
+        let mut proc_info = ProcessInformation {
+            h_process: ptr::null_mut(),
+            h_thread: ptr::null_mut(),
+            dw_process_id: 0,
+            dw_thread_id: 0,
+        };
+
+        // SAFETY: All pointers in `CreateProcessW` and `startup_ex` remain valid across the call.
+        let ok_proc = unsafe {
+            CreateProcessW(
+                exe_w.as_ptr(),
+                cmd_w.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                1,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+                env_block.as_ptr().cast::<c_void>(),
+                sys32_w.as_ptr(),
+                &startup_ex,
+                &mut proc_info,
+            )
+        };
+        let create_err = if ok_proc == 0 {
+            // SAFETY: Capture error immediately after `CreateProcessW`.
+            unsafe { GetLastError() }
+        } else {
+            0
+        };
+
+        // SAFETY: Attribute list, SID, and worker pipe copies in parent are no longer needed.
+        unsafe {
+            DeleteProcThreadAttributeList(attr_ptr);
+            FreeSid(ac_sid);
+            CloseHandle(worker_rd);
+            CloseHandle(worker_wr);
+        }
+
+        if ok_proc == 0 {
+            // SAFETY: Close parent's broker pipe handles.
+            unsafe {
+                CloseHandle(broker_rd);
+                CloseHandle(broker_wr);
+            }
+            if create_err == ERROR_ACCESS_DENIED {
+                return Err(format!(
+                    "AppContainer launch denied (Win32 error 5): grant `ALL APPLICATION PACKAGES` read+exec on `{}` (`icacls \"{}\" /grant *S-1-15-2-1:RX`) or reinstall via `haluz-setup`",
+                    exe_path.display(),
+                    exe_path.display()
+                ));
+            }
+            return Err(format!(
+                "CreateProcessW(AppContainer) failed with Win32 error {create_err}"
+            ));
+        }
+
+        let worker_job = apply_worker_job(proc_info.h_process).ok();
+
+        // SAFETY: `proc_info.h_thread` is a valid suspended thread handle.
+        unsafe {
+            ResumeThread(proc_info.h_thread);
+            CloseHandle(proc_info.h_thread);
+        }
+
+        // Lock down the broker itself before serving any worker requests.
+        if let Err(e) = lock_broker_process() {
+            // SAFETY: Terminate/close handles before reporting failure.
+            unsafe {
+                CloseHandle(broker_rd);
+                CloseHandle(broker_wr);
+                if let Some(j) = worker_job {
+                    CloseHandle(j);
+                }
+                CloseHandle(proc_info.h_process);
+            }
+            return Err(e);
+        }
+
+        // SAFETY: `broker_rd` and `broker_wr` are valid private pipe handles owned by the broker.
+        let rd_file = unsafe { File::from_raw_handle(broker_rd) };
+        // SAFETY: `broker_wr` is a valid private pipe handle owned by the broker.
+        let wr_file = unsafe { File::from_raw_handle(broker_wr) };
+        crate::vfs::serve_broker_pipe(rd_file, wr_file, locked_root.map(Path::to_path_buf));
+
+        // SAFETY: Wait for worker exit and retrieve its exit code.
+        let mut exit_code: u32 = 1;
+        unsafe {
+            WaitForSingleObject(proc_info.h_process, INFINITE);
+            GetExitCodeProcess(proc_info.h_process, &mut exit_code);
+            CloseHandle(proc_info.h_process);
+            if let Some(j) = worker_job {
+                CloseHandle(j);
+            }
+        }
+        std::process::exit(exit_code as i32);
     }
 
     fn lower_integrity_to_low() -> Result<(), String> {
@@ -800,9 +1447,8 @@ mod windows_sandbox {
         }
     }
 
-    pub(super) fn enter_readonly() -> Result<(), String> {
-        lower_integrity_to_low()?;
-        let mut bits = 0u32;
+    fn apply_mitigations(in_appcontainer: bool) -> Result<(), String> {
+        let mut bits = if in_appcontainer { MIT_APPCONTAINER } else { 0 };
         let job_res = apply_single_process_job();
         if job_res.is_ok() {
             bits |= MIT_JOB_OBJECT;
@@ -825,10 +1471,28 @@ mod windows_sandbox {
         }
         APPLIED_MITIGATIONS.store(bits, Ordering::Release);
 
-        if job_res.is_err() && !child_applied {
+        if job_res.is_err() && !child_applied && !in_appcontainer {
             return job_res;
         }
         Ok(())
+    }
+
+    fn lock_broker_process() -> Result<(), String> {
+        lower_integrity_to_low()?;
+        let _ = set_mitigation_flags(PROCESS_DYNAMIC_CODE_POLICY, 0x1)?;
+        let _ = set_mitigation_flags(PROCESS_EXTENSION_POINT_DISABLE_POLICY, 0x1)?;
+        let _ = set_mitigation_flags(PROCESS_SIGNATURE_POLICY, 0x1)?;
+        let _ = set_mitigation_flags(PROCESS_IMAGE_LOAD_POLICY, 0x7)?;
+        let _ = set_mitigation_flags(PROCESS_CHILD_PROCESS_POLICY, 0x1)?;
+        Ok(())
+    }
+
+    pub(super) fn enter_readonly() -> Result<(), String> {
+        let in_ac = is_in_appcontainer()?;
+        if !in_ac {
+            lower_integrity_to_low()?;
+        }
+        apply_mitigations(in_ac)
     }
 
     pub(super) fn summary() -> String {
@@ -840,8 +1504,13 @@ mod windows_sandbox {
                 "SKIPPED"
             }
         };
+        let ac = if bits & MIT_APPCONTAINER != 0 {
+            "ACTIVE"
+        } else {
+            "INACTIVE"
+        };
         format!(
-            "mitigations: dynamic_code={}, ext_points={}, ms_signed_dll={}, image_load={}, child_process={}, job_object={}\n",
+            "appcontainer={ac}\nmitigations: dynamic_code={}, ext_points={}, ms_signed_dll={}, image_load={}, child_process={}, job_object={}\n",
             state(MIT_DYNAMIC_CODE),
             state(MIT_EXT_POINTS),
             state(MIT_SIGNATURE),
@@ -850,6 +1519,16 @@ mod windows_sandbox {
             state(MIT_JOB_OBJECT),
         )
     }
+}
+
+#[cfg(target_os = "windows")]
+fn os_bootstrap_windows_appcontainer(locked_root: Option<&Path>) -> Result<(), String> {
+    windows_sandbox::bootstrap_appcontainer(locked_root)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn os_bootstrap_windows_appcontainer(_locked_root: Option<&Path>) -> Result<(), String> {
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]

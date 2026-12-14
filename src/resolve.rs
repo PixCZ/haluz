@@ -551,19 +551,19 @@ fn explore_scoped(req: &ExploreRequest, ceiling: Option<&Path>) -> Result<Explor
     if req.query.trim().is_empty() {
         return Err("query must not be empty".to_string());
     }
-    if !req.path.exists() {
+    if !crate::vfs::exists(&req.path) {
         return Err(format!("path does not exist: {}", req.path.display()));
     }
 
-    let canon = std::fs::canonicalize(&req.path).unwrap_or_else(|_| req.path.clone());
-    if canon.is_dir() && is_broad_directory(&canon) {
+    let canon = crate::vfs::canonicalize(&req.path).unwrap_or_else(|_| req.path.clone());
+    if crate::vfs::is_dir(&canon) && is_broad_directory(&canon) {
         return Err(format!(
             "refusing to scan broad directory `{}` (home directory or filesystem root); pass a project directory in `path`",
             canon.display()
         ));
     }
 
-    if canon.is_file() {
+    if crate::vfs::is_file(&canon) {
         let Some(parent) = canon.parent() else {
             return Err(format!("invalid file path `{}`", req.path.display()));
         };
@@ -621,7 +621,7 @@ fn explore_scoped(req: &ExploreRequest, ceiling: Option<&Path>) -> Result<Explor
             } else {
                 canon.join(qp)
             };
-            c.is_file() && for_path(&c).is_some()
+            crate::vfs::is_file(&c) && for_path(&c).is_some()
         };
         if res.total_defs == 0 && res.total_calls == 0 && !is_outline {
             let mut retry = explore_at_root(req, &repo_root, None)?;
@@ -650,7 +650,7 @@ fn is_broad_directory(canon: &Path) -> bool {
     for var in ["HOME", "USERPROFILE"] {
         if let Ok(home) = std::env::var(var)
             && !home.trim().is_empty()
-            && let Ok(canon_home) = std::fs::canonicalize(home)
+            && let Ok(canon_home) = crate::vfs::canonicalize(Path::new(&home))
             && canon == canon_home
         {
             return true;
@@ -660,13 +660,16 @@ fn is_broad_directory(canon: &Path) -> bool {
 }
 
 fn find_repo_root(start_dir: &Path, ceiling: Option<&Path>) -> Option<PathBuf> {
-    let canon_ceiling = ceiling.and_then(|c| std::fs::canonicalize(c).ok());
+    let canon_ceiling = ceiling.and_then(|c| crate::vfs::canonicalize(c).ok());
     let mut cur = start_dir.to_path_buf();
     loop {
         if is_broad_directory(&cur) {
             return None;
         }
-        if cur.join(".git").exists() || cur.join(".hg").exists() || cur.join(".svn").exists() {
+        if crate::vfs::exists(&cur.join(".git"))
+            || crate::vfs::exists(&cur.join(".hg"))
+            || crate::vfs::exists(&cur.join(".svn"))
+        {
             return Some(cur);
         }
         if let Some(ref ceil) = canon_ceiling
@@ -759,7 +762,7 @@ fn explore_at_root_once(
         && for_path(Path::new(first)).is_some()
     {
         let file = root.join(first);
-        if file.is_file()
+        if crate::vfs::is_file(&file)
             && let Ok(safe) = validate_path_within_root(&file, root)
         {
             let rest_req = ExploreRequest {
@@ -775,24 +778,33 @@ fn explore_at_root_once(
     // `client.py` for `pkg/client.py`: a bare file name finds the file.
     if !trimmed_q.contains(['/', '\\', ' '])
         && looks_like_file_path(trimmed_q)
-        && !root.join(trimmed_q).exists()
-        && orig_parent.is_none_or(|p| !p.join(trimmed_q).exists())
+        && !crate::vfs::exists(&root.join(trimmed_q))
+        && orig_parent.is_none_or(|p| !crate::vfs::exists(&p.join(trimmed_q)))
     {
-        let found: Vec<PathBuf> = ignore::WalkBuilder::new(root)
-            .hidden(false)
-            .filter_entry(|e| e.file_name() != ".git")
-            .build()
-            .filter_map(Result::ok)
-            .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
-            .filter(|e| e.file_name() == trimmed_q)
-            .take(20)
-            .map(|e| {
-                e.path()
-                    .strip_prefix(root)
-                    .unwrap_or(e.path())
-                    .to_path_buf()
-            })
-            .collect();
+        let found: Vec<PathBuf> = if crate::vfs::is_broker_active() {
+            crate::vfs::walk_files(root, true, &[])
+                .into_iter()
+                .filter(|p| p.file_name() == Some(std::ffi::OsStr::new(trimmed_q)))
+                .take(20)
+                .map(|p| p.strip_prefix(root).unwrap_or(&p).to_path_buf())
+                .collect()
+        } else {
+            ignore::WalkBuilder::new(root)
+                .hidden(false)
+                .filter_entry(|e| e.file_name() != ".git")
+                .build()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+                .filter(|e| e.file_name() == trimmed_q)
+                .take(20)
+                .map(|e| {
+                    e.path()
+                        .strip_prefix(root)
+                        .unwrap_or(e.path())
+                        .to_path_buf()
+                })
+                .collect()
+        };
         match found.as_slice() {
             [one] => {
                 let rel = ExploreRequest {
@@ -858,20 +870,29 @@ fn explore_at_root_once(
                 | "tf"
         )
     {
-        let found: Vec<String> = ignore::WalkBuilder::new(root)
-            .build()
-            .filter_map(Result::ok)
-            .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
-            .filter(|e| e.file_name() == trimmed_q)
-            .take(20)
-            .map(|e| {
-                e.path()
-                    .strip_prefix(root)
-                    .unwrap_or(e.path())
-                    .display()
-                    .to_string()
-            })
-            .collect();
+        let found: Vec<String> = if crate::vfs::is_broker_active() {
+            crate::vfs::walk_files(root, false, &[])
+                .into_iter()
+                .filter(|p| p.file_name() == Some(std::ffi::OsStr::new(trimmed_q)))
+                .take(20)
+                .map(|p| p.strip_prefix(root).unwrap_or(&p).display().to_string())
+                .collect()
+        } else {
+            ignore::WalkBuilder::new(root)
+                .build()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+                .filter(|e| e.file_name() == trimmed_q)
+                .take(20)
+                .map(|e| {
+                    e.path()
+                        .strip_prefix(root)
+                        .unwrap_or(e.path())
+                        .display()
+                        .to_string()
+                })
+                .collect()
+        };
         if !found.is_empty() {
             let session = QuerySession::new(root.to_path_buf());
             let mut res = session.build_result(
@@ -897,15 +918,15 @@ fn explore_at_root_once(
     // A path with spaces counts only when that file exists, so prose like `read src/a.rs` stays a query.
     let spaced_file = trimmed_q.contains(char::is_whitespace)
         && for_path(Path::new(trimmed_q)).is_some()
-        && (root.join(trimmed_q).is_file()
-            || orig_parent.is_some_and(|p| p.join(trimmed_q).is_file()));
+        && (crate::vfs::is_file(&root.join(trimmed_q))
+            || orig_parent.is_some_and(|p| crate::vfs::is_file(&p.join(trimmed_q))));
     if spaced_file || looks_like_file_path(trimmed_q) {
         let q_path = Path::new(trimmed_q);
         let candidate = if q_path.is_absolute() {
             q_path.to_path_buf()
         } else {
             let direct = root.join(q_path);
-            if direct.exists() {
+            if crate::vfs::exists(&direct) {
                 direct
             } else if let Some(p) = orig_parent {
                 p.join(q_path)
@@ -913,9 +934,9 @@ fn explore_at_root_once(
                 direct
             }
         };
-        if candidate.exists() {
+        if crate::vfs::exists(&candidate) {
             let safe_path = validate_path_within_root(&candidate, root)?;
-            if safe_path.is_file() && for_path(&safe_path).is_some() {
+            if crate::vfs::is_file(&safe_path) && for_path(&safe_path).is_some() {
                 let mut session = QuerySession::new(root.to_path_buf());
                 return session.explore_file_outline(&req.query, &safe_path, req.max_results);
             }
@@ -1631,7 +1652,7 @@ impl QuerySession {
             }
             return rel.to_string_lossy().into_owned();
         }
-        if let Ok(canon_root) = std::fs::canonicalize(&self.root)
+        if let Ok(canon_root) = crate::vfs::canonicalize(&self.root)
             && let Ok(rel) = path.strip_prefix(&canon_root)
         {
             return rel.to_string_lossy().into_owned();
@@ -2096,7 +2117,7 @@ impl QuerySession {
                         target
                     })
                 })
-                .filter(|p| p.is_file() && !candidates.contains(p))
+                .filter(|p| crate::vfs::is_file(p) && !candidates.contains(p))
                 .collect();
             self.load_files_parallel(&sfc);
             candidates.extend(sfc);

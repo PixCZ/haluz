@@ -9,7 +9,7 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -63,6 +63,12 @@ async function install() {
   fs.mkdirSync(path.dirname(bin), { recursive: true });
   const tmp = `${bin}.tmp.${process.pid}`;
   fs.writeFileSync(tmp, gunzipSync(gz), { mode: 0o755 });
+  if (process.platform === 'win32' && tool === 'haluz') {
+    spawnSync('icacls', [tmp, '/grant', '*S-1-15-2-1:RX'], {
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+  }
   try {
     fs.renameSync(tmp, bin);
   } catch (e) {

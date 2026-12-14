@@ -947,6 +947,21 @@ fn copy_binary_atomic(src: &Path, dst: &Path) -> Result<(), String> {
         fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))
             .map_err(|e| format!("failed to chmod binary: {e}"))?;
     }
+    #[cfg(windows)]
+    if dst
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("haluz.exe"))
+    {
+        let out = std::process::Command::new("icacls")
+            .arg(&tmp)
+            .args(["/grant", "*S-1-15-2-1:RX"])
+            .output()
+            .map_err(|e| format!("failed to run icacls on `{}`: {e}", tmp.display()))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("icacls failed for `{}`: {stderr}", tmp.display()));
+        }
+    }
     // The parked copy keeps serving a running client until it restarts.
     let parked = if cfg!(windows) && dst.exists() {
         Some(park_binary(dst)?)

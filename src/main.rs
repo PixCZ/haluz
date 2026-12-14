@@ -1,5 +1,4 @@
 use std::env;
-use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process;
@@ -11,8 +10,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use haluz::resolve::{ExploreRequest, explore_structured, explore_structured_with_ceiling};
-use haluz::sandbox::{enter_readonly_sandbox, run_sandbox_self_check, validate_path_within_root};
+use haluz::sandbox::{
+    bootstrap_windows_appcontainer, enter_readonly_sandbox, run_sandbox_self_check,
+    validate_path_within_root,
+};
 use haluz::search::CANCELLED;
+use haluz::vfs;
 
 #[derive(Deserialize)]
 struct JsonRpcRequest {
@@ -51,25 +54,41 @@ fn main() {
             print_help();
             return;
         }
-        Some("sandbox-check" | "--check-sandbox") => {
-            let out = fail_on_err(run_sandbox_self_check());
-            print!("{out}");
-            return;
-        }
-        Some("json") => {
-            let locked_root = parse_root_arg(&args);
-            run_ndjson_stdio(locked_root.as_deref());
-            return;
-        }
         _ => {}
     }
 
-    if args.iter().any(|a| a == "--query" || a == "-q") {
-        run_cli(&args);
+    let is_sandbox_check = matches!(
+        args.first().map(String::as_str),
+        Some("sandbox-check" | "--check-sandbox")
+    );
+    let is_cli_query = !is_sandbox_check
+        && !matches!(args.first().map(String::as_str), Some("json"))
+        && args.iter().any(|a| a == "--query" || a == "-q");
+
+    if !is_sandbox_check && !is_cli_query && args.iter().any(|a| a == "--help" || a == "-h") {
+        print_help();
         return;
     }
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        print_help();
+
+    let raw_locked_root = if is_sandbox_check || is_cli_query {
+        None
+    } else {
+        extract_raw_root_arg(&args)
+    };
+    fail_on_err(bootstrap_windows_appcontainer(raw_locked_root.as_deref()));
+
+    if is_sandbox_check {
+        let out = fail_on_err(run_sandbox_self_check());
+        print!("{out}");
+        return;
+    }
+    if matches!(args.first().map(String::as_str), Some("json")) {
+        let locked_root = parse_root_arg(&args);
+        run_ndjson_stdio(locked_root.as_deref());
+        return;
+    }
+    if is_cli_query {
+        run_cli(&args);
         return;
     }
 
@@ -87,7 +106,7 @@ fn fail_on_err<T>(res: Result<T, String>) -> T {
     }
 }
 
-fn parse_root_arg(args: &[String]) -> Option<PathBuf> {
+fn extract_raw_root_arg(args: &[String]) -> Option<PathBuf> {
     let mut i = 0;
     let mut raw: Option<PathBuf> = None;
     while i < args.len() {
@@ -106,9 +125,13 @@ fn parse_root_arg(args: &[String]) -> Option<PathBuf> {
         }
         i += 1;
     }
-    raw.map(|p| {
+    raw
+}
+
+fn parse_root_arg(args: &[String]) -> Option<PathBuf> {
+    extract_raw_root_arg(args).map(|p| {
         fail_on_err(
-            fs::canonicalize(&p).map_err(|e| format!("invalid root `{}`: {e}", p.display())),
+            vfs::canonicalize(&p).map_err(|e| format!("invalid root `{}`: {e}", p.display())),
         )
     })
 }
@@ -130,7 +153,7 @@ fn run_cli(args: &[String]) {
     fail_on_err(enter_readonly_sandbox(None));
 
     let mut query: Option<String> = None;
-    let mut path = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut path = vfs::current_dir();
     let mut max_results = 20usize;
     let mut include_source = true;
     let mut json_mode = false;
@@ -216,7 +239,7 @@ fn build_explore_request(
             .map(PathBuf::from)
             .unwrap_or_else(|| match locked_root.or(default_root) {
                 Some(r) => r.to_path_buf(),
-                None => env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+                None => vfs::current_dir(),
             });
     let root = match locked_root {
         Some(locked) => validate_path_within_root(&target, locked)?,
@@ -412,7 +435,7 @@ fn parse_file_uri(raw: &str) -> Option<PathBuf> {
         None => return None,
     };
     let p = PathBuf::from(path);
-    p.exists().then_some(p)
+    vfs::exists(&p).then_some(p)
 }
 
 /// Decodes `%XX` escapes (`file:///c%3A/...`, UTF-8 folder names); `None` on invalid UTF-8.

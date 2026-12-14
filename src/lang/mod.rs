@@ -17,7 +17,6 @@ pub mod vb;
 pub mod web;
 
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -731,11 +730,7 @@ const CP1250_HIGH: [char; 128] = [
 ];
 
 pub fn read_source_utf8_or_cp1250(path: &Path) -> Option<String> {
-    let meta = fs::metadata(path).ok()?;
-    if meta.len() > MAX_FILE_BYTES {
-        return None;
-    }
-    let mut bytes = fs::read(path).ok()?;
+    let mut bytes = crate::vfs::read_file_capped(path, MAX_FILE_BYTES)?;
     if bytes.contains(&0) {
         return None;
     }

@@ -195,10 +195,11 @@ jobs:
       - name: Smoke test binaries
         shell: pwsh
         run: |
+          icacls target\release\haluz.exe /grant "*S-1-15-2-1:RX"
           .\target\release\haluz.exe --version
           .\target\release\haluz-setup.exe --version
           .\target\release\haluz.exe sandbox-check
-          python scripts/check-supply-chain.py --require-pe-hardening --no-net-binary target/release/haluz.exe --no-net-binary target/release/haluz-setup.exe --trace-windows target/release/haluz.exe
+          python scripts/check-supply-chain.py --require-pe-hardening --probe-binary target/release/haluz.exe --no-net-binary target/release/haluz-setup.exe --trace-windows target/release/haluz.exe
 
       - name: Stage binaries
         shell: pwsh

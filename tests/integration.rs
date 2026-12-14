@@ -11,6 +11,27 @@ use serde_json::{Value, json};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+fn haluz_bin() -> &'static str {
+    let bin = env!("CARGO_BIN_EXE_haluz");
+    #[cfg(target_os = "windows")]
+    {
+        static ACL_INIT: std::sync::Once = std::sync::Once::new();
+        ACL_INIT.call_once(|| {
+            let out = Command::new("icacls")
+                .arg(bin)
+                .args(["/grant", "*S-1-15-2-1:RX"])
+                .output()
+                .expect("run icacls for AppContainer RX");
+            assert!(
+                out.status.success(),
+                "icacls failed on {bin}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        });
+    }
+    bin
+}
+
 struct TempFixture {
     dir: PathBuf,
 }
@@ -725,7 +746,7 @@ public class UserService {
     );
 
     // Spawn compiled `haluz` binary and speak MCP JSON-RPC over stdio.
-    let bin = env!("CARGO_BIN_EXE_haluz");
+    let bin = haluz_bin();
     let mut child = Command::new(bin)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1271,7 +1292,7 @@ pub fn run(s: *UserService, o: *OrderService) void {
 
 #[test]
 fn sandbox_enforces_readonly_no_network_no_exec() {
-    let bin = env!("CARGO_BIN_EXE_haluz");
+    let bin = haluz_bin();
     let out = Command::new(bin)
         .arg("sandbox-check")
         .output()
@@ -1318,8 +1339,16 @@ fn sandbox_enforces_readonly_no_network_no_exec() {
             "missing write deny:\n{stdout}"
         );
         assert!(
+            stdout.contains("network: DENIED (PASS)"),
+            "missing network deny:\n{stdout}"
+        );
+        assert!(
             stdout.contains("exec: DENIED (PASS)"),
             "missing exec deny:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("appcontainer=ACTIVE"),
+            "appcontainer not active:\n{stdout}"
         );
         // Policies available on every supported Windows must report APPLIED, so a silent
         // SKIPPED (e.g. a wrong struct size read as ERROR_INVALID_PARAMETER) fails CI.
@@ -1339,7 +1368,7 @@ fn mcp_cancelled_request_gets_no_response() {
     let fx = TempFixture::new("cancel_mcp");
     fx.write("App.java", "class UserService { void save(String u) {} }\n");
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_haluz"))
+    let mut child = Command::new(haluz_bin())
         .arg("mcp")
         .arg(fx.path())
         .stdin(Stdio::piped())
@@ -1392,7 +1421,7 @@ class App {
 "#,
     );
 
-    let bin = env!("CARGO_BIN_EXE_haluz");
+    let bin = haluz_bin();
     let mut child = Command::new(bin)
         .arg("mcp")
         .arg(fx.path())
@@ -2075,7 +2104,7 @@ class Caller {
 "#,
     );
 
-    let bin = env!("CARGO_BIN_EXE_haluz");
+    let bin = haluz_bin();
 
     // 1. One-shot `--query ... --json` with source
     let out1 = Command::new(bin)
