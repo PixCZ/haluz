@@ -1632,12 +1632,21 @@ fn unc_paths_blocked_and_no_existence_oracle_outside_root() {
         .collect();
     assert_eq!(unlocked_resps.len(), 2);
     assert_eq!(unlocked_resps[1]["result"]["isError"], true);
-    assert!(
-        unlocked_resps[1]["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap_or("")
-            .contains("access denied")
-    );
+    let unlocked_err = unlocked_resps[1]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    if cfg!(target_os = "windows") {
+        assert!(
+            unlocked_err.contains("access denied"),
+            "expected UNC access denied on Windows, got: {unlocked_err}"
+        );
+    } else {
+        // POSIX has no UNC: `\\127.0.0.1\...` is an ordinary non-existent relative path.
+        assert!(
+            unlocked_err.contains("path does not exist"),
+            "expected missing path error on POSIX, got: {unlocked_err}"
+        );
+    }
 }
 
 #[test]
