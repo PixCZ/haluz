@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::ErrorKind;
+#[cfg(not(target_os = "windows"))]
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -79,12 +80,15 @@ pub fn run_sandbox_self_check() -> Result<String, String> {
     }
 
     // 3. Network bind + connect must be denied by kernel (Linux kernels < Landlock ABI v4 lack net rules;
-    // Windows relies on zero network crates in the binary).
-    if cfg!(target_os = "windows") {
+    // Windows excludes `std::net` from the binary at compile time).
+    #[cfg(target_os = "windows")]
+    {
         report.push_str(
-            "network: UNSUPPORTED (Windows in-process sandbox; zero network crates in binary)\n",
+            "network: UNSUPPORTED (Windows in-process sandbox; std::net excluded from binary)\n",
         );
-    } else {
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
         match TcpListener::bind("127.0.0.1:0") {
             Ok(_) if cfg!(target_os = "linux") => {
                 report.push_str("network: UNSUPPORTED (kernel < Landlock ABI v4)\n");

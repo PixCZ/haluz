@@ -150,6 +150,7 @@ jobs:
           target/release/haluz --version
           target/release/haluz-setup --version
           target/release/haluz sandbox-check
+          python3 scripts/check-supply-chain.py --probe-binary target/release/haluz --no-net-binary target/release/haluz-setup
 
       - name: Stage binaries
         run: |
@@ -197,6 +198,7 @@ jobs:
           .\target\release\haluz.exe --version
           .\target\release\haluz-setup.exe --version
           .\target\release\haluz.exe sandbox-check
+          python scripts/check-supply-chain.py --require-pe-hardening --no-net-binary target/release/haluz.exe --no-net-binary target/release/haluz-setup.exe --trace-windows target/release/haluz.exe
 
       - name: Stage binaries
         shell: pwsh
@@ -231,7 +233,7 @@ jobs:
       - name: Toolchain
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq musl-tools
+          sudo apt-get install -y -qq musl-tools strace
           rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
           rustup default stable
           rustc --version
@@ -253,6 +255,7 @@ jobs:
           "$dir/haluz" --version
           "$dir/haluz-setup" --version
           "$dir/haluz" sandbox-check
+          python3 scripts/check-supply-chain.py --probe-binary "$dir/haluz" --no-net-binary "$dir/haluz-setup" --trace-linux "$dir/haluz"
 
       - name: Stage assets
         run: |

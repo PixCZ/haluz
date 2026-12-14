@@ -42,6 +42,12 @@ jobs:
       - name: Release build
         run: cargo build --release --locked
 
+      - name: Verify release binaries (imports, strings, strace)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq strace
+          python3 scripts/check-supply-chain.py --probe-binary target/release/haluz --no-net-binary target/release/haluz-setup --trace-linux target/release/haluz
+
   check-windows:
     runs-on: windows-latest
     timeout-minutes: 45
@@ -60,6 +66,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      - name: Supply-chain check
+        run: python scripts/check-supply-chain.py --self-test --deps
+
       - name: Format
         run: cargo fmt -- --check
 
@@ -71,3 +80,6 @@ jobs:
 
       - name: Release build
         run: cargo build --release --locked
+
+      - name: Verify release binaries (imports, strings, hardening, WFP)
+        run: python scripts/check-supply-chain.py --require-pe-hardening --no-net-binary target/release/haluz.exe --no-net-binary target/release/haluz-setup.exe --trace-windows target/release/haluz.exe

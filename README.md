@@ -394,7 +394,7 @@ Response (single-line JSON on `stdout`):
 
 ### Architecture guarantees (all platforms)
 
-- **Zero network dependencies**: no network or async-runtime crates in `Cargo.lock` (enforced in CI by `scripts/check.sh`).
+- **Zero network dependencies**: no network or async-runtime crates in `Cargo.lock`, enforced in CI by [`scripts/check-supply-chain.py`](scripts/check-supply-chain.py) (allowlisted `proc-macro` and `build.rs` crates, dependency source scan, strict Windows DLL allowlist, PE hardening flags, ASCII/UTF-16LE binary string scan including static Linux builds, PE/Mach-O/ELF import verification with `std::net` compiled out on Windows, and runtime `strace` / Windows WFP event-log checks).
 - **Two separate binaries**: `haluz` (MCP server, CLI, and NDJSON worker) never needs to write to disk and ships with no installer or config-editing code compiled in. `haluz-setup` is a separate binary so only the installer holds write logic for `~/.local/bin` and AI client config files when you explicitly run it.
 
 ### OS kernel sandbox
@@ -408,6 +408,12 @@ Verify kernel enforcement on your machine at any time:
 
 ```sh
 haluz sandbox-check
+```
+
+On Windows, the in-process sandbox cannot block raw socket creation (`\Device\Afd`) without an administrator rule or AppContainer broker. To enforce an OS-level outbound network block on `haluz.exe`, add a one-time Windows Firewall rule from an elevated PowerShell prompt:
+
+```powershell
+New-NetFirewallRule -DisplayName "haluz no-net" -Direction Outbound -Program "$env:LOCALAPPDATA\haluz\haluz.exe" -Action Block
 ```
 
 ## License
