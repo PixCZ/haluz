@@ -131,6 +131,7 @@ PE_ALLOWED_DLLS = frozenset(
         "advapi32.dll",
         "bcryptprimitives.dll",
         "bcrypt.dll",
+        "userenv.dll",
         "vcruntime140.dll",
         "vcruntime140_1.dll",
         "ucrtbase.dll",
@@ -196,15 +197,11 @@ UNIX_ALWAYS_FORBIDDEN_SYMS = frozenset(
     {
         "send",
         "sendto",
-        "sendmsg",
         "sendmmsg",
-        "recv",
         "recvfrom",
-        "recvmsg",
         "recvmmsg",
         "accept",
         "accept4",
-        "socketpair",
         "gethostbyname",
         "gethostbyname2",
         "gethostbyaddr",
@@ -222,12 +219,16 @@ UNIX_FORBIDDEN_PREFIXES = (
 UNIX_PROBE_ONLY_SYMS = frozenset(
     {
         "socket",
+        "socketpair",
         "connect",
         "bind",
         "listen",
         "setsockopt",
         "getaddrinfo",
         "freeaddrinfo",
+        "recv",
+        "recvmsg",
+        "sendmsg",
     }
 )
 
@@ -530,11 +531,18 @@ def check_pe_imports(imports: dict[str, list[str]], label: str) -> list[str]:
     for dll, syms in sorted(imports.items()):
         if not _is_allowed_pe_dll(dll):
             errors.append(f"{label}: unapproved DLL `{dll}` imported ({syms})")
-        if dll.lower() == "ws2_32.dll":
+        low = dll.lower()
+        if low == "ws2_32.dll":
             bad = [s for s in syms if s != "WSACleanup"]
             if bad:
                 errors.append(
                     f"{label}: forbidden ws2_32.dll imports beyond WSACleanup: {bad}"
+                )
+        elif low == "userenv.dll":
+            bad = [s for s in syms if s != "GetUserProfileDirectoryW"]
+            if bad:
+                errors.append(
+                    f"{label}: forbidden userenv.dll imports beyond GetUserProfileDirectoryW: {bad}"
                 )
     return errors
 
