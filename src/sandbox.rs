@@ -930,14 +930,12 @@ mod windows_sandbox {
 
         // SAFETY: `mutex_name` is NUL-terminated UTF-16; `mtx` is checked for null before waiting.
         let mtx = unsafe { CreateMutexW(ptr::null(), 0, mutex_name.as_ptr()) };
-        let owns_mutex = if !mtx.is_null() {
-            // SAFETY: `mtx` is a valid mutex handle.
-            matches!(
-                unsafe { WaitForSingleObject(mtx, 10_000) },
-                WAIT_OBJECT_0 | WAIT_ABANDONED
-            )
-        } else {
+        let owns_mutex = if mtx.is_null() {
             false
+        } else {
+            // SAFETY: `mtx` is a valid mutex handle.
+            let wait_rc = unsafe { WaitForSingleObject(mtx, 10_000) };
+            matches!(wait_rc, WAIT_OBJECT_0 | WAIT_ABANDONED)
         };
 
         let mut ac_sid: *mut c_void = ptr::null_mut();
