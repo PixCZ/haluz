@@ -844,13 +844,15 @@ pub fn walk_files_to_read(root: &Path, include_hidden: bool, extensions: &[&str]
     local_walk_files(root, include_hidden, extensions)
 }
 
-/// What one query reuses over the broker: each walk is a full directory traversal and each
-/// file open a broker round trip, and a query walks the same tree and reads the same files
-/// more than once. Dropped when the query ends, so the next one sees file changes and no
-/// handle stays open to block deleting or renaming files.
+/// What queries reuse over the broker: each walk is a full directory traversal and each
+/// file open a broker round trip (and an antivirus scan), and a query walks the same tree and
+/// reads the same files more than once. Queries that overlap (a client's burst) share it; it is
+/// dropped when the last one ends, because an open handle makes a save by rename over the file
+/// (`MoveFileEx`, as git and many editors do) fail with access denied.
 #[cfg(target_os = "windows")]
 #[derive(Default)]
 struct QueryCache {
+    active: usize,
     walks: std::collections::HashMap<(PathBuf, bool, Vec<String>), Vec<PathBuf>>,
     files: std::collections::HashMap<PathBuf, std::sync::Arc<std::fs::File>>,
 }
@@ -861,11 +863,15 @@ static QUERY_CACHE: std::sync::Mutex<Option<QueryCache>> = std::sync::Mutex::new
 pub fn with_query_cache<R>(query: impl FnOnce() -> R) -> R {
     #[cfg(target_os = "windows")]
     if let Ok(mut c) = QUERY_CACHE.lock() {
-        *c = Some(QueryCache::default());
+        c.get_or_insert_default().active += 1;
     }
     let res = query();
     #[cfg(target_os = "windows")]
-    if let Some(cache) = QUERY_CACHE.lock().ok().and_then(|mut c| c.take()) {
+    if let Some(cache) = QUERY_CACHE.lock().ok().and_then(|mut c| {
+        let q = c.as_mut()?;
+        q.active = q.active.saturating_sub(1);
+        if q.active == 0 { c.take() } else { None }
+    }) {
         // Closing tens of thousands of handles takes hundreds of ms: do it after the answer.
         let close = std::thread::Builder::new().spawn(move || drop(cache));
         drop(close);
@@ -875,8 +881,19 @@ pub fn with_query_cache<R>(query: impl FnOnce() -> R) -> R {
 
 #[cfg(target_os = "windows")]
 fn cached_file(path: &Path) -> Option<std::sync::Arc<std::fs::File>> {
-    let c = QUERY_CACHE.lock().ok()?;
-    c.as_ref()?.files.get(path).cloned()
+    let file = {
+        let c = QUERY_CACHE.lock().ok()?;
+        c.as_ref()?.files.get(path).cloned()?
+    };
+    if crate::sandbox::file_unlinked(&file) {
+        if let Ok(mut c) = QUERY_CACHE.lock()
+            && let Some(q) = c.as_mut()
+        {
+            q.files.remove(path);
+        }
+        return None;
+    }
+    Some(file)
 }
 
 #[cfg(target_os = "windows")]
@@ -907,8 +924,13 @@ fn walk_files_cached(
     extensions: &[&str],
     open: bool,
 ) -> Vec<PathBuf> {
-    // Open only inside a query: outside one the handles would have nowhere to be kept.
-    let open = open && QUERY_CACHE.lock().is_ok_and(|c| c.is_some());
+    // Open only inside a query (outside one the handles would have nowhere to be kept), and
+    // only a tree not opened yet: a warm one reuses its handles and opens just new files.
+    let open = open
+        && QUERY_CACHE.lock().is_ok_and(|c| {
+            c.as_ref()
+                .is_some_and(|q| !q.files.keys().any(|k| k.starts_with(root)))
+        });
     let key = (
         root.to_path_buf(),
         include_hidden,
@@ -1306,6 +1328,33 @@ mod tests {
         assert_eq!(log_rels, vec!["keep.log"]);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A kept handle must notice a save by rename (or a delete), not an in-place write.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn kept_handle_notices_replaced_file() {
+        use crate::sandbox::file_unlinked;
+        let dir = std::env::temp_dir().join(format!("haluz-unlinked-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.rs");
+        std::fs::write(&path, "fn a() {}").unwrap();
+
+        let kept = std::fs::File::open(&path).unwrap();
+        std::fs::write(&path, "fn b() {}").unwrap();
+        assert!(!file_unlinked(&kept), "in-place write");
+
+        let tmp = dir.join("a.rs.tmp");
+        std::fs::write(&tmp, "fn c() {}").unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+        assert!(file_unlinked(&kept), "replaced by rename");
+
+        let kept = std::fs::File::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(file_unlinked(&kept), "deleted");
+        // The kept handle does not stop removing its directory either.
+        std::fs::remove_dir_all(&dir).unwrap();
+        drop(kept);
     }
 
     #[test]

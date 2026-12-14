@@ -639,7 +639,7 @@ fn os_enter_installer_sandbox(home: &Path) -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 pub(crate) use windows_sandbox::{
-    close_in_worker, duplicate_file_into, file_from_broker, final_path,
+    close_in_worker, duplicate_file_into, file_from_broker, file_unlinked, final_path,
 };
 
 #[cfg(target_os = "windows")]
@@ -814,6 +814,12 @@ mod windows_sandbox {
             dw_options: u32,
         ) -> i32;
         fn GetFinalPathNameByHandleW(h_file: Handle, buf: *mut u16, len: u32, flags: u32) -> u32;
+        fn GetFileInformationByHandleEx(
+            h_file: Handle,
+            class: u32,
+            info: *mut c_void,
+            size: u32,
+        ) -> i32;
         fn GetLastError() -> u32;
         fn CloseHandle(h_object: Handle) -> i32;
         fn CreateJobObjectW(lp_job_attributes: *const c_void, lp_name: *const u16) -> Handle;
@@ -1199,6 +1205,33 @@ mod windows_sandbox {
         // SAFETY: the broker duplicated exactly one fresh handle per non-zero value into this
         // process and never reuses it, so this `File` is its sole owner.
         unsafe { File::from_raw_handle(raw as Handle) }
+    }
+
+    /// Whether an open file is no longer the one at its path: deleted, or replaced by a rename
+    /// over it (how editors save). Writes in place stay visible through the handle.
+    pub(crate) fn file_unlinked(file: &File) -> bool {
+        const FILE_STANDARD_INFO_CLASS: u32 = 1;
+        #[repr(C)]
+        #[derive(Default)]
+        struct FileStandardInfo {
+            allocation_size: i64,
+            end_of_file: i64,
+            number_of_links: u32,
+            delete_pending: u8,
+            directory: u8,
+        }
+        let mut info = FileStandardInfo::default();
+        // SAFETY: `file` is an open handle and `info` a writable `FILE_STANDARD_INFO` of the
+        // size passed.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FILE_STANDARD_INFO_CLASS,
+                (&raw mut info).cast(),
+                size_of::<FileStandardInfo>() as u32,
+            )
+        };
+        ok == 0 || info.delete_pending != 0 || info.number_of_links == 0
     }
 
     /// The final path of an open file (`\\?\C:\...` or `\\?\UNC\...`), as `canonicalize` gives it.
