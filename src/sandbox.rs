@@ -638,12 +638,17 @@ fn os_enter_installer_sandbox(home: &Path) -> Result<(), String> {
 }
 
 #[cfg(target_os = "windows")]
+pub(crate) use windows_sandbox::{
+    close_in_worker, duplicate_file_into, file_from_broker, final_path,
+};
+
+#[cfg(target_os = "windows")]
 mod windows_sandbox {
     use std::ffi::{OsStr, OsString, c_void};
     use std::fs::File;
     use std::mem::size_of;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    use std::os::windows::io::FromRawHandle;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use std::path::{Path, PathBuf};
     use std::ptr;
     use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -799,6 +804,16 @@ mod windows_sandbox {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentProcess() -> Handle;
+        fn DuplicateHandle(
+            h_source_process: Handle,
+            h_source: Handle,
+            h_target_process: Handle,
+            lp_target: *mut Handle,
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_options: u32,
+        ) -> i32;
+        fn GetFinalPathNameByHandleW(h_file: Handle, buf: *mut u16, len: u32, flags: u32) -> u32;
         fn GetLastError() -> u32;
         fn CloseHandle(h_object: Handle) -> i32;
         fn CreateJobObjectW(lp_job_attributes: *const c_void, lp_name: *const u16) -> Handle;
@@ -854,12 +869,6 @@ mod windows_sandbox {
         fn ResumeThread(h_thread: Handle) -> u32;
         fn TerminateProcess(h_process: Handle, u_exit_code: u32) -> i32;
         fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: u32) -> u32;
-        fn CreateMutexW(
-            lp_mutex_attributes: *const c_void,
-            b_initial_owner: i32,
-            lp_name: *const u16,
-        ) -> Handle;
-        fn ReleaseMutex(h_mutex: Handle) -> i32;
         fn GetExitCodeProcess(h_process: Handle, lp_exit_code: *mut u32) -> i32;
         fn GetCommandLineW() -> *const u16;
         fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
@@ -918,66 +927,51 @@ mod windows_sandbox {
         ) -> i32;
     }
 
+    /// Attempts and pause for the lock-free profile setup: concurrent first starts may see
+    /// transient errors while another process is still creating the same profile.
+    const PROFILE_RETRIES: u32 = 40;
+    const PROFILE_RETRY_MS: u64 = 25;
+
     fn ensure_appcontainer_sid() -> Result<*mut c_void, String> {
         const HRESULT_ALREADY_EXISTS: i32 = 0x8007_00B7u32 as i32;
-        const WAIT_OBJECT_0: u32 = 0x0000_0000;
-        const WAIT_ABANDONED: u32 = 0x0000_0080;
-
         let container_name = to_wide_z(OsStr::new("haluz.sandbox"));
         let display_name = to_wide_z(OsStr::new("haluz sandbox"));
         let description = to_wide_z(OsStr::new("Read-only no-network AppContainer for haluz"));
-        let mutex_name = to_wide_z(OsStr::new("Local\\haluz_ac_profile_init"));
-
-        // SAFETY: `mutex_name` is NUL-terminated UTF-16; `mtx` is checked for null before waiting.
-        let mtx = unsafe { CreateMutexW(ptr::null(), 0, mutex_name.as_ptr()) };
-        let owns_mutex = if mtx.is_null() {
-            false
-        } else {
-            // SAFETY: `mtx` is a valid mutex handle.
-            let wait_rc = unsafe { WaitForSingleObject(mtx, 10_000) };
-            matches!(wait_rc, WAIT_OBJECT_0 | WAIT_ABANDONED)
-        };
-
-        let mut ac_sid: *mut c_void = ptr::null_mut();
-        // SAFETY: All wide strings are NUL-terminated UTF-16 and `ac_sid` is a valid out-pointer.
-        let hr = unsafe {
-            CreateAppContainerProfile(
-                container_name.as_ptr(),
-                display_name.as_ptr(),
-                description.as_ptr(),
-                ptr::null(),
-                0,
-                &mut ac_sid,
-            )
-        };
-
-        if !mtx.is_null() {
-            // SAFETY: Release ownership (if acquired) and close the mutex handle.
-            unsafe {
-                if owns_mutex {
-                    ReleaseMutex(mtx);
-                }
-                CloseHandle(mtx);
-            }
-        }
-        if hr == HRESULT_ALREADY_EXISTS {
-            // SAFETY: `container_name` is NUL-terminated UTF-16 and `ac_sid` is a valid out-pointer.
-            let derive_hr = unsafe {
-                DeriveAppContainerSidFromAppContainerName(container_name.as_ptr(), &mut ac_sid)
+        let mut last_hr = 0;
+        for _ in 0..PROFILE_RETRIES {
+            let mut ac_sid: *mut c_void = ptr::null_mut();
+            // SAFETY: All wide strings are NUL-terminated UTF-16 and `ac_sid` is a valid out-pointer.
+            let hr = unsafe {
+                CreateAppContainerProfile(
+                    container_name.as_ptr(),
+                    display_name.as_ptr(),
+                    description.as_ptr(),
+                    ptr::null(),
+                    0,
+                    &mut ac_sid,
+                )
             };
-            if derive_hr != 0 || ac_sid.is_null() {
-                return Err(format!(
-                    "DeriveAppContainerSidFromAppContainerName failed with HRESULT 0x{derive_hr:08x}"
-                ));
+            if hr == 0 && !ac_sid.is_null() {
+                return Ok(ac_sid);
             }
-            return Ok(ac_sid);
+            if hr == HRESULT_ALREADY_EXISTS {
+                // SAFETY: `container_name` is NUL-terminated UTF-16 and `ac_sid` is a valid out-pointer.
+                let derive_hr = unsafe {
+                    DeriveAppContainerSidFromAppContainerName(container_name.as_ptr(), &mut ac_sid)
+                };
+                if derive_hr != 0 || ac_sid.is_null() {
+                    return Err(format!(
+                        "DeriveAppContainerSidFromAppContainerName failed with HRESULT 0x{derive_hr:08x}"
+                    ));
+                }
+                return Ok(ac_sid);
+            }
+            last_hr = hr;
+            std::thread::sleep(std::time::Duration::from_millis(PROFILE_RETRY_MS));
         }
-        if hr != 0 || ac_sid.is_null() {
-            return Err(format!(
-                "CreateAppContainerProfile failed with HRESULT 0x{hr:08x}"
-            ));
-        }
-        Ok(ac_sid)
+        Err(format!(
+            "CreateAppContainerProfile failed with HRESULT 0x{last_hr:08x}"
+        ))
     }
 
     fn to_wide_z(s: &OsStr) -> Vec<u16> {
@@ -1158,6 +1152,73 @@ mod windows_sandbox {
             ));
         }
         Ok(job)
+    }
+
+    /// The broker opens files and hands the worker read-only handles instead of their bytes:
+    /// the worker can read only what the broker opened for it, and nothing crosses the pipe
+    /// but handle values. `file` was opened read-only, so `DUPLICATE_SAME_ACCESS` stays read-only.
+    pub(crate) fn duplicate_file_into(file: &File, worker: usize) -> Option<usize> {
+        const DUPLICATE_SAME_ACCESS: u32 = 0x2;
+        let mut out: Handle = ptr::null_mut();
+        // SAFETY: `file` is an open handle owned by this process, `worker` is the worker process
+        // handle from `CreateProcessW` (full access, incl. `PROCESS_DUP_HANDLE`), `out` is valid.
+        let ok = unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                file.as_raw_handle(),
+                worker as Handle,
+                &mut out,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            )
+        };
+        (ok != 0 && !out.is_null()).then_some(out as usize)
+    }
+
+    /// Closes a handle `duplicate_file_into` put in the worker but the broker will not report.
+    pub(crate) fn close_in_worker(worker: usize, raw: usize) {
+        const DUPLICATE_CLOSE_SOURCE: u32 = 0x1;
+        // SAFETY: `raw` is a handle this broker duplicated into `worker` and never sent, so the
+        // worker does not know or use it; no target handle is requested.
+        unsafe {
+            DuplicateHandle(
+                worker as Handle,
+                raw as Handle,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0,
+                0,
+                DUPLICATE_CLOSE_SOURCE,
+            );
+        }
+    }
+
+    /// Takes ownership of a handle the broker duplicated into this (worker) process.
+    pub(crate) fn file_from_broker(raw: usize) -> File {
+        // SAFETY: the broker duplicated exactly one fresh handle per non-zero value into this
+        // process and never reuses it, so this `File` is its sole owner.
+        unsafe { File::from_raw_handle(raw as Handle) }
+    }
+
+    /// The final path of an open file (`\\?\C:\...` or `\\?\UNC\...`), as `canonicalize` gives it.
+    pub(crate) fn final_path(file: &File) -> Option<PathBuf> {
+        let mut buf = vec![0u16; 512];
+        loop {
+            let cap = u32::try_from(buf.len()).ok()?;
+            // SAFETY: `file` is an open handle and `buf` has `cap` writable u16 slots.
+            let n = unsafe {
+                GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), cap, 0)
+            };
+            let n = n as usize;
+            if n == 0 {
+                return None;
+            }
+            if n < buf.len() {
+                return Some(PathBuf::from(OsString::from_wide(&buf[..n])));
+            }
+            buf.resize(n + 1, 0);
+        }
     }
 
     pub(super) fn bootstrap_appcontainer(locked_root: Option<&Path>) -> Result<(), String> {
@@ -1359,27 +1420,36 @@ mod windows_sandbox {
             dw_thread_id: 0,
         };
 
-        // SAFETY: All pointers in `CreateProcessW` and `startup_ex` remain valid across the call.
-        let ok_proc = unsafe {
-            CreateProcessW(
-                exe_w.as_ptr(),
-                cmd_w.as_mut_ptr(),
-                ptr::null(),
-                ptr::null(),
-                1,
-                EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
-                env_block.as_ptr().cast::<c_void>(),
-                sys32_w.as_ptr(),
-                &startup_ex,
-                &mut proc_info,
-            )
-        };
-        let create_err = if ok_proc == 0 {
+        // A concurrent first start may still be creating the profile (errors 2, 3, 31...);
+        // retry briefly instead of failing. Access denied is permanent.
+        let mut ok_proc = 0;
+        let mut create_err = 0;
+        for _ in 0..PROFILE_RETRIES {
+            // SAFETY: All pointers in `CreateProcessW` and `startup_ex` remain valid across the call.
+            ok_proc = unsafe {
+                CreateProcessW(
+                    exe_w.as_ptr(),
+                    cmd_w.as_mut_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    1,
+                    EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+                    env_block.as_ptr().cast::<c_void>(),
+                    sys32_w.as_ptr(),
+                    &startup_ex,
+                    &mut proc_info,
+                )
+            };
+            if ok_proc != 0 {
+                break;
+            }
             // SAFETY: Capture error immediately after `CreateProcessW`.
-            unsafe { GetLastError() }
-        } else {
-            0
-        };
+            create_err = unsafe { GetLastError() };
+            if create_err == ERROR_ACCESS_DENIED {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(PROFILE_RETRY_MS));
+        }
 
         // SAFETY: Attribute list, SID, and worker pipe copies in parent are no longer needed.
         unsafe {
@@ -1445,7 +1515,12 @@ mod windows_sandbox {
         let rd_file = unsafe { File::from_raw_handle(broker_rd) };
         // SAFETY: `broker_wr` is a valid private pipe handle owned by the broker.
         let wr_file = unsafe { File::from_raw_handle(broker_wr) };
-        crate::vfs::serve_broker_pipe(rd_file, wr_file, locked_root.map(Path::to_path_buf));
+        crate::vfs::serve_broker_pipe(
+            rd_file,
+            wr_file,
+            locked_root.map(Path::to_path_buf),
+            proc_info.h_process as usize,
+        );
 
         let mut exit_code: u32 = 1;
         // SAFETY: Wait for worker exit, retrieve its exit code, and close process/job handles.

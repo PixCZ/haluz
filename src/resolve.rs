@@ -513,6 +513,13 @@ pub fn explore_structured_with_ceiling(
     req: &ExploreRequest,
     ceiling: Option<&Path>,
 ) -> Result<ExploreResult, String> {
+    crate::vfs::with_query_cache(|| explore_with_retry(req, ceiling))
+}
+
+fn explore_with_retry(
+    req: &ExploreRequest,
+    ceiling: Option<&Path>,
+) -> Result<ExploreResult, String> {
     let res = explore_scoped(req, ceiling)?;
     // `ClickUp` with only `ClickUpClient` to suggest: answer for it instead of costing a
     // second round. Only a name the query starts (case aside), never a typo or a shared word.

@@ -1,11 +1,11 @@
 use std::fs::File;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use grep_regex::RegexMatcherBuilder;
-use grep_searcher::{BinaryDetection, SearcherBuilder, Sink, SinkMatch};
+use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkMatch};
 use ignore::{WalkBuilder, WalkState};
 
 /// Set by the MCP reader thread when the client cancels the running request: walks and parses
@@ -98,7 +98,7 @@ pub fn find_candidate_files_in(
         .map_err(|e| format!("invalid search pattern `{pattern}`: {e}"))?;
 
     if crate::vfs::is_broker_active() {
-        let candidates = crate::vfs::walk_files(root, hidden, extensions);
+        let candidates = crate::vfs::walk_files_to_read(root, hidden, extensions);
         let mut files = filter_paths_matching_matcher(&candidates, &matcher);
         sort_paths_prod_first(&mut files);
         let total_matched = files.len();
@@ -372,30 +372,68 @@ pub fn filter_paths_matching(
     Ok(out)
 }
 
+/// Broker mode: reads `paths` in batches on all worker threads and keeps what `classify` returns
+/// for each file's bytes, in the order of `paths`.
+fn broker_scan<T: Send>(
+    paths: &[PathBuf],
+    classify: impl Fn(&mut Searcher, &[u8]) -> Option<T> + Sync,
+) -> Vec<(usize, T)> {
+    const BATCH: usize = 256;
+    let n_batches = paths.len().div_ceil(BATCH);
+    let next = AtomicUsize::new(0);
+    let threads = worker_threads().min(n_batches).max(1);
+    let mut out: Vec<(usize, T)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut searcher = SearcherBuilder::new()
+                        .binary_detection(BinaryDetection::quit(b'\x00'))
+                        .heap_limit(Some(MAX_FILE_BYTES as usize))
+                        .build();
+                    let mut found = Vec::new();
+                    loop {
+                        let b = next.fetch_add(1, Ordering::Relaxed);
+                        if b >= n_batches || cancelled() {
+                            break;
+                        }
+                        let start = b * BATCH;
+                        let chunk = &paths[start..(start + BATCH).min(paths.len())];
+                        let contents = crate::vfs::read_files_batch(chunk, MAX_FILE_BYTES);
+                        for (i, bytes) in contents.into_iter().enumerate() {
+                            if let Some(bytes) = bytes
+                                && let Some(t) = classify(&mut searcher, &bytes)
+                            {
+                                found.push((start + i, t));
+                            }
+                        }
+                    }
+                    found
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .flatten()
+            .collect()
+    });
+    out.sort_unstable_by_key(|(i, _)| *i);
+    out
+}
+
+fn has_match(searcher: &mut Searcher, matcher: &grep_regex::RegexMatcher, buf: &[u8]) -> bool {
+    let mut sink = FirstMatchSink { found: false };
+    searcher.search_slice(matcher, buf, &mut sink).is_ok() && sink.found
+}
+
 fn filter_paths_matching_matcher(
     paths: &[PathBuf],
     matcher: &grep_regex::RegexMatcher,
 ) -> Vec<PathBuf> {
-    const BATCH: usize = 64;
-    let mut matched = Vec::new();
-    let mut searcher = SearcherBuilder::new()
-        .binary_detection(BinaryDetection::quit(b'\x00'))
-        .heap_limit(Some(MAX_FILE_BYTES as usize))
-        .build();
-    for chunk in paths.chunks(BATCH) {
-        if cancelled() {
-            break;
-        }
-        let contents = crate::vfs::read_files_batch(chunk, MAX_FILE_BYTES);
-        for (path, bytes_opt) in chunk.iter().zip(contents) {
-            let Some(bytes) = bytes_opt else { continue };
-            let mut sink = FirstMatchSink { found: false };
-            if searcher.search_slice(matcher, &bytes, &mut sink).is_ok() && sink.found {
-                matched.push(path.clone());
-            }
-        }
-    }
-    matched
+    broker_scan(paths, |s, buf| has_match(s, matcher, buf).then_some(()))
+        .into_iter()
+        .map(|(i, ())| paths[i].clone())
+        .collect()
 }
 
 fn scan_owner_and_symbol_broker(
@@ -407,40 +445,22 @@ fn scan_owner_and_symbol_broker(
     max_owner: usize,
     max_symbol_only: usize,
 ) -> Result<TwoPhaseScan, String> {
-    const BATCH: usize = 64;
-    let source_files = crate::vfs::walk_files(root, false, extensions);
+    let source_files = crate::vfs::walk_files_to_read(root, false, extensions);
     let mut oas = Vec::new();
     let mut oo = Vec::new();
     let mut so = Vec::new();
 
-    let mut searcher = SearcherBuilder::new()
-        .binary_detection(BinaryDetection::quit(b'\x00'))
-        .heap_limit(Some(MAX_FILE_BYTES as usize))
-        .build();
-
-    for chunk in source_files.chunks(BATCH) {
-        if cancelled() {
-            break;
-        }
-        let contents = crate::vfs::read_files_batch(chunk, MAX_FILE_BYTES);
-        for (path, bytes_opt) in chunk.iter().zip(contents) {
-            let Some(buf) = bytes_opt else { continue };
-            let mut sink = FirstMatchSink { found: false };
-            if searcher.search_slice(m_combined, &buf, &mut sink).is_err() || !sink.found {
-                continue;
-            }
-            let mut s_owner = FirstMatchSink { found: false };
-            let has_owner =
-                searcher.search_slice(m_owner, &buf, &mut s_owner).is_ok() && s_owner.found;
-            let mut s_sym = FirstMatchSink { found: false };
-            let has_sym = searcher.search_slice(m_symbol, &buf, &mut s_sym).is_ok() && s_sym.found;
-
-            match (has_owner, has_sym) {
-                (true, true) => oas.push(path.clone()),
-                (true, false) => oo.push(path.clone()),
-                (false, true) => so.push(path.clone()),
-                (false, false) => {}
-            }
+    let hits = broker_scan(&source_files, |s, buf| {
+        has_match(s, m_combined, buf)
+            .then(|| (has_match(s, m_owner, buf), has_match(s, m_symbol, buf)))
+    });
+    for (i, kind) in hits {
+        let path = source_files[i].clone();
+        match kind {
+            (true, true) => oas.push(path),
+            (true, false) => oo.push(path),
+            (false, true) => so.push(path),
+            (false, false) => {}
         }
     }
 

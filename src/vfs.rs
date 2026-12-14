@@ -3,23 +3,24 @@ use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "windows")]
 mod win {
-    use std::collections::BTreeSet;
     use std::fs::{self, File};
     use std::io::{self, BufReader, BufWriter, Read, Write};
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::{Path, PathBuf};
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock};
 
-    use super::{MAX_WALK_EXTS, walk_files_pure_std};
+    use super::{MAX_WALK_EXTS, OpenFn, walk_files_pure_std};
 
     const OP_STAT: u8 = 1;
-    const OP_READ_FILE: u8 = 2;
     const OP_WALK_FILES: u8 = 3;
-    const OP_READ_BATCH: u8 = 4;
+    const WALK_HIDDEN: u8 = 1;
+    /// The walk also opens each file found and replies with a handle after its path.
+    const WALK_OPEN: u8 = 2;
+    /// Replies with read-only file handles duplicated into the worker (op 2 and 4 retired).
+    const OP_OPEN_BATCH: u8 = 5;
 
     const MAX_WIRE_PATH_UNITS: usize = 65_536;
     const MAX_WIRE_BATCH: usize = 100_000;
-    const MAX_WIRE_PAYLOAD: usize = 8 * 1024 * 1024;
 
     struct PipeClient {
         rd: BufReader<File>,
@@ -191,26 +192,12 @@ mod win {
         if super::is_unc_or_device_path(path) {
             return None;
         }
-        let Some(lock) = CLIENT.get() else {
+        if CLIENT.get().is_none() {
             return super::local_read_file_capped(path, max_bytes);
-        };
-        let mut client = lock.lock().ok()?;
-        let PipeClient { rd, wr } = &mut *client;
-        wr.write_all(&[OP_READ_FILE]).ok()?;
-        wr.write_all(&max_bytes.to_le_bytes()).ok()?;
-        write_wide_path(wr, path).ok()?;
-        wr.flush().ok()?;
-        let ok = read_u8(rd).ok()?;
-        if ok == 0 {
-            return None;
         }
-        let len = read_u32(rd).ok()? as usize;
-        if len > MAX_WIRE_PAYLOAD || (len as u64) > max_bytes {
-            return None;
-        }
-        let mut data = vec![0u8; len];
-        rd.read_exact(&mut data).ok()?;
-        Some(data)
+        read_files_batch(std::slice::from_ref(&path.to_path_buf()), max_bytes)
+            .pop()
+            .flatten()
     }
 
     pub(super) fn read_files_batch(paths: &[PathBuf], max_bytes: u64) -> Vec<Option<Vec<u8>>> {
@@ -223,54 +210,78 @@ mod win {
         if paths.is_empty() {
             return Vec::new();
         }
-        let mut out = vec![None; paths.len()];
-        let Ok(mut client) = lock.lock() else {
-            return out;
-        };
-        let PipeClient { rd, wr } = &mut *client;
-        if wr.write_all(&[OP_READ_BATCH]).is_err()
-            || wr.write_all(&max_bytes.to_le_bytes()).is_err()
-            || wr
-                .write_all(&(u32::try_from(paths.len()).unwrap_or(u32::MAX)).to_le_bytes())
-                .is_err()
+        let mut files: Vec<Option<Arc<File>>> =
+            paths.iter().map(|p| super::cached_file(p)).collect();
+        let missing: Vec<usize> = (0..paths.len()).filter(|&i| files[i].is_none()).collect();
+        // Only handle values cross the pipe; the lock is released before any file is read.
+        if !missing.is_empty()
+            && let Ok(mut client) = lock.lock()
         {
-            return out;
-        }
-        for p in paths {
-            if write_wide_path(wr, p).is_err() {
-                return out;
+            let PipeClient { rd, wr } = &mut *client;
+            let sent = wr.write_all(&[OP_OPEN_BATCH]).is_ok()
+                && wr.write_all(&max_bytes.to_le_bytes()).is_ok()
+                && wr
+                    .write_all(&(u32::try_from(missing.len()).unwrap_or(u32::MAX)).to_le_bytes())
+                    .is_ok()
+                && missing
+                    .iter()
+                    .all(|&i| write_wide_path(wr, &paths[i]).is_ok())
+                && wr.flush().is_ok();
+            if sent && let Ok(count) = read_u32(rd) {
+                // Take every value the broker sent, even past `missing.len()`, so none leaks.
+                for k in 0..count as usize {
+                    let Ok(raw) = read_u64(rd) else { break };
+                    if raw == 0 {
+                        continue;
+                    }
+                    let file = Arc::new(crate::sandbox::file_from_broker(raw as usize));
+                    if let Some(&i) = missing.get(k) {
+                        super::cache_file(&paths[i], &file);
+                        files[i] = Some(file);
+                    }
+                }
             }
         }
-        if wr.flush().is_err() {
-            return out;
-        }
-        let Ok(count) = read_u32(rd) else {
-            return out;
-        };
-        let n = (count as usize).min(paths.len());
-        for slot in out.iter_mut().take(n) {
-            let Ok(ok) = read_u8(rd) else { break };
-            if ok == 0 {
-                continue;
-            }
-            let Ok(len) = read_u32(rd) else { break };
-            let len = len as usize;
-            if len > MAX_WIRE_PAYLOAD || (len as u64) > max_bytes {
-                break;
-            }
-            let mut data = vec![0u8; len];
-            if rd.read_exact(&mut data).is_err() {
-                break;
-            }
-            *slot = Some(data);
-        }
-        out
+        files
+            .into_iter()
+            .map(|f| read_whole(f.as_deref()?, max_bytes))
+            .collect()
     }
 
+    /// Reads from offset 0, so a handle kept for the query can be read again (and by any thread).
+    fn read_whole(file: &File, max_bytes: u64) -> Option<Vec<u8>> {
+        use std::os::windows::fs::FileExt;
+        let len = file.metadata().ok()?.len();
+        if len > max_bytes {
+            return None;
+        }
+        // One spare byte notices a file that grew since; it then grows the buffer.
+        let mut buf = vec![0u8; len as usize + 1];
+        let mut off = 0;
+        loop {
+            let n = file.seek_read(&mut buf[off..], off as u64).ok()?;
+            if n == 0 {
+                break;
+            }
+            off += n;
+            if off as u64 > max_bytes {
+                return None;
+            }
+            if off == buf.len() {
+                buf.resize(off * 2, 0);
+            }
+        }
+        buf.truncate(off);
+        Some(buf)
+    }
+
+    /// With `open`, the broker also opens every file it finds and the handles go into the
+    /// query cache, so a scan of the walked files needs no further round trips.
     pub(super) fn walk_files(
         root: &Path,
         include_hidden: bool,
         extensions: &[&str],
+        open: bool,
     ) -> Vec<PathBuf> {
         if super::is_unc_or_device_path(root) {
             return Vec::new();
@@ -282,9 +293,12 @@ mod win {
             return Vec::new();
         };
         let PipeClient { rd, wr } = &mut *client;
-        if wr
-            .write_all(&[OP_WALK_FILES, u8::from(include_hidden)])
-            .is_err()
+        let flags = if include_hidden { WALK_HIDDEN } else { 0 } | if open { WALK_OPEN } else { 0 };
+        if wr.write_all(&[OP_WALK_FILES, flags]).is_err()
+            || (open
+                && wr
+                    .write_all(&crate::search::MAX_FILE_BYTES.to_le_bytes())
+                    .is_err())
             || wr
                 .write_all(&(u32::try_from(extensions.len()).unwrap_or(0)).to_le_bytes())
                 .is_err()
@@ -306,6 +320,15 @@ mod win {
         let mut out = Vec::with_capacity(n);
         for _ in 0..n {
             let Ok(p) = read_wide_path(rd) else { break };
+            if open {
+                let Ok(raw) = read_u64(rd) else { break };
+                if raw != 0 {
+                    super::cache_file(
+                        &p,
+                        &Arc::new(crate::sandbox::file_from_broker(raw as usize)),
+                    );
+                }
+            }
             out.push(p);
         }
         out
@@ -321,6 +344,11 @@ mod win {
         if super::is_unc_or_device_path(path) || super::has_unc_reparse_target(path) {
             return None;
         }
+        resolve_prechecked(path, ceiling)
+    }
+
+    /// Caller has already rejected UNC/device paths and UNC reparse targets for `path`.
+    fn resolve_prechecked(path: &Path, ceiling: &BrokerCeiling) -> Option<PathBuf> {
         let canon = fs::canonicalize(path).ok()?;
         if super::is_unc_or_device_path(&canon) {
             return None;
@@ -332,12 +360,82 @@ mod win {
         }
     }
 
-    fn broker_read_one(path: &Path, max_bytes: u64, ceiling: &BrokerCeiling) -> Option<Vec<u8>> {
-        let canon = resolve_within_ceiling(path, ceiling)?;
-        super::local_read_file_capped(&canon, max_bytes)
+    /// Opens `path` (ancestors already checked) read-only and duplicates the handle into the
+    /// worker; 0 = refused. The leaf is opened without following links, so a plain file costs a
+    /// single open; a link is followed only after `has_unc_reparse_target` clears it. With
+    /// `check_final`, the ceiling and UNC are checked on the opened file's final path; a walk
+    /// under an already resolved, unlocked root follows no links and skips that lookup.
+    fn broker_open_prechecked(
+        path: &Path,
+        max_bytes: u64,
+        ceiling: &BrokerCeiling,
+        worker: usize,
+        check_final: bool,
+    ) -> u64 {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        let open = || {
+            let mut file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)
+                .ok()?;
+            let mut meta = file.metadata().ok()?;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                if super::has_unc_reparse_target(path) {
+                    return None;
+                }
+                file = File::open(path).ok()?;
+                meta = file.metadata().ok()?;
+            }
+            if !meta.is_file() || meta.len() > max_bytes {
+                return None;
+            }
+            if check_final {
+                let canon = crate::sandbox::final_path(&file)?;
+                let inside = match ceiling {
+                    BrokerCeiling::Unlocked => true,
+                    BrokerCeiling::Locked(ceil) => canon.starts_with(ceil),
+                    BrokerCeiling::DenyAll => false,
+                };
+                if !inside || super::is_unc_or_device_path(&canon) {
+                    return None;
+                }
+            }
+            crate::sandbox::duplicate_file_into(&file, worker)
+        };
+        open().map_or(0, |h| h as u64)
     }
 
-    pub(crate) fn serve_broker_pipe(rd: File, wr: File, locked_root: Option<PathBuf>) {
+    /// Runs `open` over `paths` on all threads; each thread gets its own ancestor cache.
+    fn open_parallel(
+        paths: &[PathBuf],
+        open: impl Fn(&Path, &mut std::collections::HashSet<PathBuf>) -> u64 + Sync,
+    ) -> Vec<u64> {
+        let threads = crate::search::worker_threads().min(paths.len()).max(1);
+        let chunk_size = paths.len().div_ceil(threads).max(1);
+        let mut out = vec![0u64; paths.len()];
+        let open = &open;
+        std::thread::scope(|scope| {
+            for (chunk, out_chunk) in paths.chunks(chunk_size).zip(out.chunks_mut(chunk_size)) {
+                scope.spawn(move || {
+                    let mut safe = std::collections::HashSet::new();
+                    for (p, slot) in chunk.iter().zip(out_chunk.iter_mut()) {
+                        *slot = open(p, &mut safe);
+                    }
+                });
+            }
+        });
+        out
+    }
+
+    pub(crate) fn serve_broker_pipe(
+        rd: File,
+        wr: File,
+        locked_root: Option<PathBuf>,
+        worker: usize,
+    ) {
         let ceiling = match locked_root {
             None => BrokerCeiling::Unlocked,
             Some(r) => match super::local_canonicalize(&r) {
@@ -373,31 +471,15 @@ mod win {
                         break;
                     }
                 }
-                OP_READ_FILE => {
-                    let Ok(max_bytes) = read_u64(&mut rd) else {
-                        break;
-                    };
-                    let Ok(path) = read_wide_path(&mut rd) else {
-                        break;
-                    };
-                    let limit = max_bytes.min(crate::search::MAX_FILE_BYTES);
-                    let res = broker_read_one(&path, limit, &ceiling);
-                    let write_ok = match res {
-                        Some(bytes) => {
-                            let len = u32::try_from(bytes.len()).unwrap_or(0);
-                            wr.write_all(&[1u8]).is_ok()
-                                && wr.write_all(&len.to_le_bytes()).is_ok()
-                                && wr.write_all(&bytes).is_ok()
-                        }
-                        None => wr.write_all(&[0u8]).is_ok(),
-                    };
-                    if !write_ok || wr.flush().is_err() {
-                        break;
-                    }
-                }
                 OP_WALK_FILES => {
-                    let Ok(hidden_byte) = read_u8(&mut rd) else {
+                    let Ok(flags) = read_u8(&mut rd) else {
                         break;
+                    };
+                    let open_max = if flags & WALK_OPEN != 0 {
+                        let Ok(m) = read_u64(&mut rd) else { break };
+                        Some(m.min(crate::search::MAX_FILE_BYTES))
+                    } else {
+                        None
                     };
                     let Ok(ext_count) = read_u32(&mut rd) else {
                         break;
@@ -419,29 +501,42 @@ mod win {
                     let Ok(root) = read_wide_path(&mut rd) else {
                         break;
                     };
-                    let files = match resolve_within_ceiling(&root, &ceiling) {
+                    // The walk follows no links under the resolved root (so each file comes
+                    // once), and only a locked ceiling needs the final-path check.
+                    let check_final = !matches!(ceiling, BrokerCeiling::Unlocked);
+                    let ceiling_ref = &ceiling;
+                    let opener = open_max.map(|max| {
+                        move |p: &Path| {
+                            broker_open_prechecked(p, max, ceiling_ref, worker, check_final)
+                        }
+                    });
+                    let mut files = match resolve_within_ceiling(&root, &ceiling) {
                         Some(canon_root) => {
                             let ext_refs: Vec<&str> = exts.iter().map(String::as_str).collect();
-                            let raw = walk_files_pure_std(&canon_root, hidden_byte != 0, &ext_refs);
-                            // Deduplicate deterministically while preserving ceiling guarantee.
-                            let mut seen = BTreeSet::new();
-                            let mut filtered = Vec::with_capacity(raw.len());
-                            for p in raw {
-                                if seen.insert(p.clone()) {
-                                    filtered.push(p);
-                                }
-                            }
-                            filtered
+                            walk_files_pure_std(
+                                &canon_root,
+                                flags & WALK_HIDDEN != 0,
+                                &ext_refs,
+                                opener.as_ref().map(|o| o as &OpenFn<'_>),
+                            )
                         }
                         None => Vec::new(),
                     };
-                    let count = u32::try_from(files.len().min(MAX_WIRE_BATCH)).unwrap_or(u32::MAX);
+                    // Past the batch limit nothing is sent: close what the walk opened there.
+                    for (_, h) in files.drain(files.len().min(MAX_WIRE_BATCH)..) {
+                        if h != 0 {
+                            crate::sandbox::close_in_worker(worker, h as usize);
+                        }
+                    }
+                    let count = u32::try_from(files.len()).unwrap_or(u32::MAX);
                     if wr.write_all(&count.to_le_bytes()).is_err() {
                         break;
                     }
                     let mut err = false;
-                    for p in files.into_iter().take(count as usize) {
-                        if write_wide_path(&mut wr, &p).is_err() {
+                    for (p, h) in &files {
+                        if write_wide_path(&mut wr, p).is_err()
+                            || (opener.is_some() && wr.write_all(&h.to_le_bytes()).is_err())
+                        {
                             err = true;
                             break;
                         }
@@ -450,7 +545,7 @@ mod win {
                         break;
                     }
                 }
-                OP_READ_BATCH => {
+                OP_OPEN_BATCH => {
                     let Ok(max_bytes) = read_u64(&mut rd) else {
                         break;
                     };
@@ -473,59 +568,24 @@ mod win {
                     }
                     let limit = max_bytes.min(crate::search::MAX_FILE_BYTES);
                     let ceiling_ref = &ceiling;
-                    let results: Vec<Option<Vec<u8>>> = if paths.len() <= 2 {
-                        paths
-                            .iter()
-                            .map(|p| broker_read_one(p, limit, ceiling_ref))
-                            .collect()
-                    } else {
-                        let threads = crate::search::worker_threads().min(paths.len());
-                        let chunk_size = paths.len().div_ceil(threads);
-                        let mut out = vec![None; paths.len()];
-                        std::thread::scope(|scope| {
-                            let mut handles = Vec::with_capacity(threads);
-                            for (chunk, out_chunk) in
-                                paths.chunks(chunk_size).zip(out.chunks_mut(chunk_size))
-                            {
-                                handles.push(scope.spawn(move || {
-                                    for (p, slot) in chunk.iter().zip(out_chunk.iter_mut()) {
-                                        *slot = broker_read_one(p, limit, ceiling_ref);
-                                    }
-                                }));
-                            }
-                            for h in handles {
-                                let _ = h.join();
-                            }
-                        });
-                        out
-                    };
-
-                    let resp_count = u32::try_from(results.len()).unwrap_or(u32::MAX);
-                    if wr.write_all(&resp_count.to_le_bytes()).is_err() {
-                        break;
-                    }
-                    let mut err = false;
-                    for item in results {
-                        match item {
-                            Some(bytes) => {
-                                let len = u32::try_from(bytes.len()).unwrap_or(0);
-                                if wr.write_all(&[1u8]).is_err()
-                                    || wr.write_all(&len.to_le_bytes()).is_err()
-                                    || wr.write_all(&bytes).is_err()
-                                {
-                                    err = true;
-                                    break;
-                                }
-                            }
-                            None => {
-                                if wr.write_all(&[0u8]).is_err() {
-                                    err = true;
-                                    break;
-                                }
-                            }
+                    // Files in one chunk share most ancestors: each dir is checked once.
+                    let handles_out = open_parallel(&paths, |p, safe| {
+                        let parent_ok = p
+                            .parent()
+                            .is_none_or(|d| !super::has_unc_reparse_target_cached(d, safe));
+                        if parent_ok && !super::is_unc_or_device_path(p) {
+                            broker_open_prechecked(p, limit, ceiling_ref, worker, true)
+                        } else {
+                            0
                         }
-                    }
-                    if err || wr.flush().is_err() {
+                    });
+                    let resp_count = u32::try_from(handles_out.len()).unwrap_or(u32::MAX);
+                    if wr.write_all(&resp_count.to_le_bytes()).is_err()
+                        || handles_out
+                            .iter()
+                            .any(|h| wr.write_all(&h.to_le_bytes()).is_err())
+                        || wr.flush().is_err()
+                    {
                         break;
                     }
                 }
@@ -541,16 +601,20 @@ pub(crate) use win::{init_pipe_client, serve_broker_pipe};
 #[cfg(target_os = "windows")]
 const MAX_WALK_EXTS: usize = 256;
 
+/// POSIX has no UNC: `//usr/src` is an ordinary local path.
+#[cfg(not(target_os = "windows"))]
+pub fn is_unc_or_device_path(_path: &Path) -> bool {
+    false
+}
+
 /// Returns `true` if `path` uses a Windows UNC, network share, or non-disk device namespace.
+#[cfg(target_os = "windows")]
 pub fn is_unc_or_device_path(path: &Path) -> bool {
-    #[cfg(target_os = "windows")]
+    use std::path::{Component, Prefix};
+    if let Some(Component::Prefix(prefix)) = path.components().next()
+        && !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
     {
-        use std::path::{Component, Prefix};
-        if let Some(Component::Prefix(prefix)) = path.components().next()
-            && !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
-        {
-            return true;
-        }
+        return true;
     }
     let s = path.to_string_lossy();
     let b = s.as_bytes();
@@ -574,16 +638,32 @@ pub fn is_unc_or_device_path(path: &Path) -> bool {
 
 #[cfg(target_os = "windows")]
 fn has_unc_reparse_target(path: &Path) -> bool {
+    has_unc_reparse_target_cached(path, &mut std::collections::HashSet::new())
+}
+
+/// `safe` holds ancestors already checked in this request: each `read_link` is a file open, and
+/// files in one batch share most of their ancestors.
+#[cfg(target_os = "windows")]
+fn has_unc_reparse_target_cached(
+    path: &Path,
+    safe: &mut std::collections::HashSet<PathBuf>,
+) -> bool {
+    let mut checked = Vec::new();
     for anc in path.ancestors() {
         if anc.as_os_str().is_empty() {
             continue;
+        }
+        if safe.contains(anc) {
+            break;
         }
         if let Ok(target) = std::fs::read_link(anc)
             && is_unc_or_device_path(&target)
         {
             return true;
         }
+        checked.push(anc.to_path_buf());
     }
+    safe.extend(checked);
     false
 }
 
@@ -622,15 +702,21 @@ fn local_is_dir(path: &Path) -> bool {
 }
 
 fn local_read_file_capped(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
-    use std::io::Read as _;
     if is_unc_or_device_path(path) || has_unc_reparse_target(path) {
         return None;
     }
-    let meta = std::fs::metadata(path).ok()?;
+    read_file_capped_resolved(path, max_bytes)
+}
+
+/// `path` must already be checked or canonical (no reparse points left to follow).
+/// One open: metadata comes from the handle.
+fn read_file_capped_resolved(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > max_bytes {
         return None;
     }
-    let file = std::fs::File::open(path).ok()?;
     let mut buf = Vec::with_capacity(meta.len() as usize);
     file.take(max_bytes + 1).read_to_end(&mut buf).ok()?;
     if buf.len() as u64 > max_bytes {
@@ -751,9 +837,98 @@ pub fn walk_files(root: &Path, include_hidden: bool, extensions: &[&str]) -> Vec
     local_walk_files(root, include_hidden, extensions)
 }
 
+/// `walk_files` for callers that read every file found: on Windows the broker opens them
+/// during the walk.
+#[cfg(not(target_os = "windows"))]
+pub fn walk_files_to_read(root: &Path, include_hidden: bool, extensions: &[&str]) -> Vec<PathBuf> {
+    local_walk_files(root, include_hidden, extensions)
+}
+
+/// What one query reuses over the broker: each walk is a full directory traversal and each
+/// file open a broker round trip, and a query walks the same tree and reads the same files
+/// more than once. Dropped when the query ends, so the next one sees file changes and no
+/// handle stays open to block deleting or renaming files.
+#[cfg(target_os = "windows")]
+#[derive(Default)]
+struct QueryCache {
+    walks: std::collections::HashMap<(PathBuf, bool, Vec<String>), Vec<PathBuf>>,
+    files: std::collections::HashMap<PathBuf, std::sync::Arc<std::fs::File>>,
+}
+
+#[cfg(target_os = "windows")]
+static QUERY_CACHE: std::sync::Mutex<Option<QueryCache>> = std::sync::Mutex::new(None);
+
+pub fn with_query_cache<R>(query: impl FnOnce() -> R) -> R {
+    #[cfg(target_os = "windows")]
+    if let Ok(mut c) = QUERY_CACHE.lock() {
+        *c = Some(QueryCache::default());
+    }
+    let res = query();
+    #[cfg(target_os = "windows")]
+    if let Some(cache) = QUERY_CACHE.lock().ok().and_then(|mut c| c.take()) {
+        // Closing tens of thousands of handles takes hundreds of ms: do it after the answer.
+        let close = std::thread::Builder::new().spawn(move || drop(cache));
+        drop(close);
+    }
+    res
+}
+
+#[cfg(target_os = "windows")]
+fn cached_file(path: &Path) -> Option<std::sync::Arc<std::fs::File>> {
+    let c = QUERY_CACHE.lock().ok()?;
+    c.as_ref()?.files.get(path).cloned()
+}
+
+#[cfg(target_os = "windows")]
+fn cache_file(path: &Path, file: &std::sync::Arc<std::fs::File>) {
+    if let Ok(mut c) = QUERY_CACHE.lock()
+        && let Some(q) = c.as_mut()
+    {
+        q.files
+            .insert(path.to_path_buf(), std::sync::Arc::clone(file));
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub fn walk_files(root: &Path, include_hidden: bool, extensions: &[&str]) -> Vec<PathBuf> {
-    win::walk_files(root, include_hidden, extensions)
+    walk_files_cached(root, include_hidden, extensions, false)
+}
+
+/// `walk_files` for callers that read every file found: the broker opens them during the walk.
+#[cfg(target_os = "windows")]
+pub fn walk_files_to_read(root: &Path, include_hidden: bool, extensions: &[&str]) -> Vec<PathBuf> {
+    walk_files_cached(root, include_hidden, extensions, true)
+}
+
+#[cfg(target_os = "windows")]
+fn walk_files_cached(
+    root: &Path,
+    include_hidden: bool,
+    extensions: &[&str],
+    open: bool,
+) -> Vec<PathBuf> {
+    // Open only inside a query: outside one the handles would have nowhere to be kept.
+    let open = open && QUERY_CACHE.lock().is_ok_and(|c| c.is_some());
+    let key = (
+        root.to_path_buf(),
+        include_hidden,
+        extensions
+            .iter()
+            .map(|e| (*e).to_string())
+            .collect::<Vec<_>>(),
+    );
+    if let Ok(c) = QUERY_CACHE.lock()
+        && let Some(hit) = c.as_ref().and_then(|q| q.walks.get(&key))
+    {
+        return hit.clone();
+    }
+    let files = win::walk_files(root, include_hidden, extensions, open);
+    if let Ok(mut c) = QUERY_CACHE.lock()
+        && let Some(q) = c.as_mut()
+    {
+        q.walks.insert(key, files.clone());
+    }
+    files
 }
 
 fn ends_with_ci(s: &str, suffix: &str) -> bool {
@@ -901,10 +1076,15 @@ fn is_ignored_by_scopes(
 }
 
 #[cfg(any(target_os = "windows", test))]
-fn walk_files_pure_std(root: &Path, include_hidden: bool, extensions: &[&str]) -> Vec<PathBuf> {
+fn walk_files_pure_std(
+    root: &Path,
+    include_hidden: bool,
+    extensions: &[&str],
+    open: Option<&OpenFn<'_>>,
+) -> Vec<(PathBuf, u64)> {
     if std::fs::metadata(root).is_ok_and(|m| m.is_file()) {
         return if is_supported_walk_file(root, extensions) {
-            vec![root.to_path_buf()]
+            vec![(root.to_path_buf(), open.map_or(0, |f| f(root)))]
         } else {
             Vec::new()
         };
@@ -920,28 +1100,48 @@ fn walk_files_pure_std(root: &Path, include_hidden: bool, extensions: &[&str]) -
     }
 
     let mut out = Vec::new();
-    walk_dir_rec(
-        root,
-        Path::new(""),
+    let opts = WalkOpts {
         include_hidden,
         extensions,
-        &mut scopes,
-        &mut out,
-    );
+        open,
+    };
+    walk_dir_rec(root, Path::new(""), &opts, &mut scopes, &mut out, true);
     out
 }
+
+#[cfg(any(target_os = "windows", test))]
+struct WalkOpts<'a> {
+    include_hidden: bool,
+    extensions: &'a [&'a str],
+    open: Option<&'a OpenFn<'a>>,
+}
+
+/// Opens a walked file for the worker (returns its handle there, 0 if refused); run inside
+/// the walk so opening overlaps directory listing.
+#[cfg(any(target_os = "windows", test))]
+type OpenFn<'a> = dyn Fn(&Path) -> u64 + Sync + 'a;
 
 #[cfg(any(target_os = "windows", test))]
 fn walk_dir_rec(
     dir: &Path,
     rel_dir: &Path,
-    include_hidden: bool,
-    extensions: &[&str],
+    opts: &WalkOpts<'_>,
     scopes: &mut Vec<(PathBuf, Vec<GitignoreRule>)>,
-    out: &mut Vec<PathBuf>,
+    out: &mut Vec<(PathBuf, u64)>,
+    par: bool,
 ) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut items: Vec<_> = entries.flatten().collect();
+    items.sort_by_key(|e| e.file_name());
+
+    // Read `.gitignore` only when the listing has one: a failed open per directory is costly.
     let mut pushed_scope = false;
-    if let Ok(txt) = std::fs::read_to_string(dir.join(".gitignore")) {
+    let gitignore = items
+        .iter()
+        .find(|e| e.file_name().eq_ignore_ascii_case(".gitignore"));
+    if let Some(txt) = gitignore.and_then(|e| std::fs::read_to_string(e.path()).ok()) {
         let rules = parse_gitignore_rules(&txt);
         if !rules.is_empty() {
             scopes.push((rel_dir.to_path_buf(), rules));
@@ -949,23 +1149,15 @@ fn walk_dir_rec(
         }
     }
 
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        if pushed_scope {
-            scopes.pop();
-        }
-        return;
-    };
-
-    let mut items: Vec<_> = entries.flatten().collect();
-    items.sort_by_key(|e| e.file_name());
-
+    // `None` = a subdirectory, filled in below in its sorted place.
+    let mut kept: Vec<(Option<PathBuf>, PathBuf, PathBuf)> = Vec::new();
     for entry in items {
         let name_os = entry.file_name();
         let name = name_os.to_string_lossy();
         if name == ".git" {
             continue;
         }
-        if !include_hidden && name.starts_with('.') {
+        if !opts.include_hidden && name.starts_with('.') {
             continue;
         }
         let Ok(ft) = entry.file_type() else {
@@ -982,9 +1174,58 @@ fn walk_dir_rec(
         }
         let full = entry.path();
         if is_dir {
-            walk_dir_rec(&full, &rel_child, include_hidden, extensions, scopes, out);
-        } else if is_supported_walk_file(&full, extensions) {
-            out.push(full);
+            kept.push((None, full, rel_child));
+        } else if is_supported_walk_file(&full, opts.extensions) {
+            kept.push((Some(full.clone()), full, rel_child));
+        }
+    }
+
+    let dirs: Vec<(&PathBuf, &PathBuf)> = kept
+        .iter()
+        .filter(|(file, ..)| file.is_none())
+        .map(|(_, full, rel)| (full, rel))
+        .collect();
+    // Walk the first level with several subdirectories in parallel: one thread per subtree,
+    // each with its own copy of the ignore scopes; results keep the sequential order.
+    let mut parts: Vec<Vec<(PathBuf, u64)>> = vec![Vec::new(); dirs.len()];
+    let parallel = par && dirs.len() >= 2;
+    if parallel {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let base: &Vec<(PathBuf, Vec<GitignoreRule>)> = scopes;
+        let threads = crate::search::worker_threads().min(dirs.len());
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..threads)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut done = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(full, rel)) = dirs.get(i) else {
+                                break;
+                            };
+                            let mut sc = base.clone();
+                            let mut o = Vec::new();
+                            walk_dir_rec(full, rel, opts, &mut sc, &mut o, false);
+                            done.push((i, o));
+                        }
+                        done
+                    })
+                })
+                .collect();
+            for h in handles {
+                for (i, o) in h.join().unwrap_or_default() {
+                    parts[i] = o;
+                }
+            }
+        });
+    }
+    let mut parts = parts.into_iter();
+    let single = dirs.len() == 1;
+    for (file, full, rel) in &kept {
+        match file {
+            Some(f) => out.push((f.clone(), opts.open.map_or(0, |o| o(f)))),
+            None if parallel => out.extend(parts.next().unwrap_or_default()),
+            None => walk_dir_rec(full, rel, opts, scopes, out, par && single),
         }
     }
 
@@ -1025,11 +1266,11 @@ mod tests {
         std::fs::write(root.join(".hidden/ci.rs"), "fn hidden() {}\n").unwrap();
         std::fs::write(root.join(".git/config.rs"), "fn git_internal() {}\n").unwrap();
 
-        let rs_no_hidden = walk_files_pure_std(&root, false, &["rs"]);
+        let rs_no_hidden = walk_files_pure_std(&root, false, &["rs"], None);
         let rels: Vec<String> = rs_no_hidden
             .iter()
             .map(|p| {
-                p.strip_prefix(&root)
+                p.0.strip_prefix(&root)
                     .unwrap()
                     .to_string_lossy()
                     .replace('\\', "/")
@@ -1037,11 +1278,11 @@ mod tests {
             .collect();
         assert_eq!(rels, vec!["src/main.rs", "src/root_only.rs"]);
 
-        let rs_with_hidden = walk_files_pure_std(&root, true, &["rs"]);
+        let rs_with_hidden = walk_files_pure_std(&root, true, &["rs"], None);
         let rels_hidden: Vec<String> = rs_with_hidden
             .iter()
             .map(|p| {
-                p.strip_prefix(&root)
+                p.0.strip_prefix(&root)
                     .unwrap()
                     .to_string_lossy()
                     .replace('\\', "/")
@@ -1052,11 +1293,11 @@ mod tests {
             vec![".hidden/ci.rs", "src/main.rs", "src/root_only.rs"]
         );
 
-        let logs = walk_files_pure_std(&root, false, &["log"]);
+        let logs = walk_files_pure_std(&root, false, &["log"], None);
         let log_rels: Vec<String> = logs
             .iter()
             .map(|p| {
-                p.strip_prefix(&root)
+                p.0.strip_prefix(&root)
                     .unwrap()
                     .to_string_lossy()
                     .replace('\\', "/")
@@ -1069,6 +1310,8 @@ mod tests {
 
     #[test]
     fn unc_and_device_paths_are_rejected() {
+        // POSIX has no UNC: a leading `//` is an ordinary local path there.
+        let blocked_here = cfg!(target_os = "windows");
         for bad in [
             r"\\127.0.0.1\C$\Windows\win.ini",
             "//127.0.0.1/C$/Windows/win.ini",
@@ -1081,7 +1324,10 @@ mod tests {
             r"\\?\C:",
         ] {
             let p = Path::new(bad);
-            assert!(is_unc_or_device_path(p), "expected blocked: {bad}");
+            assert_eq!(is_unc_or_device_path(p), blocked_here, "{bad}");
+            if !blocked_here {
+                continue;
+            }
             assert!(!local_exists(p));
             assert!(!local_is_file(p));
             assert!(!local_is_dir(p));
