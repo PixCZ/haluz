@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::ErrorKind;
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -135,31 +135,57 @@ pub fn run_sandbox_self_check() -> Result<String, String> {
     }
     report.push_str("write: DENIED (PASS)\n");
 
-    // 3. Network bind + connect must be denied by kernel (Linux kernels < Landlock ABI v4 lack net rules).
-    match TcpListener::bind("127.0.0.1:0") {
-        Ok(_) if cfg!(target_os = "linux") => {
-            report.push_str("network: UNSUPPORTED (kernel < Landlock ABI v4)\n");
-        }
-        Ok(_) => {
-            return Err("SECURITY FAILURE: network bind was NOT blocked by sandbox".to_string());
-        }
-        Err(e) if is_net_denied(&e) => match TcpStream::connect("127.0.0.1:1") {
-            Ok(_) => {
-                return Err(
-                    "SECURITY FAILURE: network connect was NOT blocked by sandbox".to_string(),
-                );
+    // 3. Network access must be denied by kernel (Linux kernels < Landlock ABI v4 lack net rules).
+    if cfg!(target_os = "windows") {
+        // Windows AppContainer enforces network isolation via WFP at ALE_AUTH_CONNECT /
+        // ALE_AUTH_RECV_ACCEPT; ephemeral local bind is allowed, while outbound connect
+        // to both loopback and external IPs is denied synchronously with WSAEACCES (10013).
+        for target in [
+            SocketAddr::from(([127, 0, 0, 1], 1)),
+            SocketAddr::from(([192, 0, 2, 1], 80)),
+        ] {
+            match TcpStream::connect(target) {
+                Ok(_) => {
+                    return Err(format!(
+                        "SECURITY FAILURE: network connect to {target} was NOT blocked by sandbox"
+                    ));
+                }
+                Err(e) if is_net_denied(&e) => {}
+                Err(e) => {
+                    return Err(format!(
+                        "unexpected error on network connect probe to {target}: {e} (os error {:?})",
+                        e.raw_os_error()
+                    ));
+                }
             }
-            Err(e) if is_net_denied(&e) => {
-                report.push_str("network: DENIED (PASS)\n");
-            }
-            Err(e) if cfg!(target_os = "linux") && e.kind() == ErrorKind::ConnectionRefused => {
+        }
+        report.push_str("network: DENIED (PASS)\n");
+    } else {
+        match TcpListener::bind("127.0.0.1:0") {
+            Ok(_) if cfg!(target_os = "linux") => {
                 report.push_str("network: UNSUPPORTED (kernel < Landlock ABI v4)\n");
             }
-            Err(e) => {
-                return Err(format!("unexpected error on network connect probe: {e}"));
+            Ok(_) => {
+                return Err("SECURITY FAILURE: network bind was NOT blocked by sandbox".to_string());
             }
-        },
-        Err(e) => return Err(format!("unexpected error on network bind probe: {e}")),
+            Err(e) if is_net_denied(&e) => match TcpStream::connect("127.0.0.1:1") {
+                Ok(_) => {
+                    return Err(
+                        "SECURITY FAILURE: network connect was NOT blocked by sandbox".to_string(),
+                    );
+                }
+                Err(e) if is_net_denied(&e) => {
+                    report.push_str("network: DENIED (PASS)\n");
+                }
+                Err(e) if cfg!(target_os = "linux") && e.kind() == ErrorKind::ConnectionRefused => {
+                    report.push_str("network: UNSUPPORTED (kernel < Landlock ABI v4)\n");
+                }
+                Err(e) => {
+                    return Err(format!("unexpected error on network connect probe: {e}"));
+                }
+            },
+            Err(e) => return Err(format!("unexpected error on network bind probe: {e}")),
+        }
     }
 
     // 4. Child process exec must be denied by kernel.
