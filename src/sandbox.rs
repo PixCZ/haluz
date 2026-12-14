@@ -137,37 +137,24 @@ pub fn run_sandbox_self_check() -> Result<String, String> {
 
     // 3. Network access must be denied by kernel (Linux kernels < Landlock ABI v4 lack net rules).
     if cfg!(target_os = "windows") {
-        let ext_target = SocketAddr::from(([192, 0, 2, 1], 80));
-        match TcpStream::connect(ext_target) {
-            Ok(_) => {
-                return Err(format!(
-                    "SECURITY FAILURE: network connect to {ext_target} was NOT blocked by sandbox"
-                ));
-            }
-            Err(e) if is_net_denied(&e) => {}
-            Err(e) => {
-                return Err(format!(
-                    "unexpected error on network connect probe to {ext_target}: {e} (os error {:?})",
-                    e.raw_os_error()
-                ));
-            }
-        }
-        // Windows AppContainer allows ephemeral loopback bind (`127.0.0.1:0`), but WFP
-        // `AppContainerLoopback` blocks connecting even to an open loopback listener
-        // (`WSAEACCES` 10013 or `WSAECONNREFUSED` 10061).
-        if let Ok(listener) = TcpListener::bind("127.0.0.1:0")
-            && let Ok(loopback_addr) = listener.local_addr()
-        {
-            match TcpStream::connect(loopback_addr) {
+        // Windows AppContainer enforces network isolation via WFP at ALE_AUTH_CONNECT:
+        // both external internet (no `internetClient`) and private LAN (no
+        // `privateNetworkClientServer`) outbound connects fail synchronously with
+        // WSAEACCES (10013).
+        for target in [
+            SocketAddr::from(([192, 0, 2, 1], 80)),
+            SocketAddr::from(([10, 255, 255, 1], 443)),
+        ] {
+            match TcpStream::connect(target) {
                 Ok(_) => {
                     return Err(format!(
-                        "SECURITY FAILURE: loopback connect to open listener {loopback_addr} was NOT blocked by sandbox"
+                        "SECURITY FAILURE: network connect to {target} was NOT blocked by sandbox"
                     ));
                 }
-                Err(e) if is_net_denied(&e) || matches!(e.raw_os_error(), Some(10061)) => {}
+                Err(e) if is_net_denied(&e) => {}
                 Err(e) => {
                     return Err(format!(
-                        "unexpected error on loopback connect probe to {loopback_addr}: {e} (os error {:?})",
+                        "unexpected error on network connect probe to {target}: {e} (os error {:?})",
                         e.raw_os_error()
                     ));
                 }

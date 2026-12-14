@@ -188,7 +188,6 @@ PE_WS2_PROBE_ALLOWED = frozenset(
         "listen",
         "connect",
         "closesocket",
-        "getsockname",
         "setsockopt",
         "getsockopt",
         "getaddrinfo",
