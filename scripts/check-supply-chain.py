@@ -207,6 +207,7 @@ PE_WS2_PROBE_ALLOWED = frozenset(
 PE_USERENV_ALLOWED = frozenset(
     {
         "GetUserProfileDirectoryW",
+        "CreateAppContainerProfile",
         "DeriveAppContainerSidFromAppContainerName",
     }
 )

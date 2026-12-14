@@ -802,10 +802,55 @@ mod windows_sandbox {
 
     #[link(name = "userenv")]
     unsafe extern "system" {
+        fn CreateAppContainerProfile(
+            psz_app_container_name: *const u16,
+            psz_display_name: *const u16,
+            psz_description: *const u16,
+            p_capabilities: *const SidAndAttributes,
+            dw_capability_count: u32,
+            ppsid_app_container_sid: *mut *mut c_void,
+        ) -> i32;
         fn DeriveAppContainerSidFromAppContainerName(
             psz_app_container_name: *const u16,
             ppsid_app_container_sid: *mut *mut c_void,
         ) -> i32;
+    }
+
+    fn ensure_appcontainer_sid() -> Result<*mut c_void, String> {
+        const HRESULT_ALREADY_EXISTS: i32 = 0x8007_00B7u32 as i32;
+        let container_name = to_wide_z(OsStr::new("haluz.sandbox"));
+        let display_name = to_wide_z(OsStr::new("haluz sandbox"));
+        let description = to_wide_z(OsStr::new("Read-only no-network AppContainer for haluz"));
+        let mut ac_sid: *mut c_void = ptr::null_mut();
+        // SAFETY: All wide strings are NUL-terminated UTF-16 and `ac_sid` is a valid out-pointer.
+        let hr = unsafe {
+            CreateAppContainerProfile(
+                container_name.as_ptr(),
+                display_name.as_ptr(),
+                description.as_ptr(),
+                ptr::null(),
+                0,
+                &mut ac_sid,
+            )
+        };
+        if hr == HRESULT_ALREADY_EXISTS {
+            // SAFETY: `container_name` is NUL-terminated UTF-16 and `ac_sid` is a valid out-pointer.
+            let derive_hr = unsafe {
+                DeriveAppContainerSidFromAppContainerName(container_name.as_ptr(), &mut ac_sid)
+            };
+            if derive_hr != 0 || ac_sid.is_null() {
+                return Err(format!(
+                    "DeriveAppContainerSidFromAppContainerName failed with HRESULT 0x{derive_hr:08x}"
+                ));
+            }
+            return Ok(ac_sid);
+        }
+        if hr != 0 || ac_sid.is_null() {
+            return Err(format!(
+                "CreateAppContainerProfile failed with HRESULT 0x{hr:08x}"
+            ));
+        }
+        Ok(ac_sid)
     }
 
     fn to_wide_z(s: &OsStr) -> Vec<u16> {
@@ -1004,17 +1049,7 @@ mod windows_sandbox {
         let mut cmd_w = command_line_wide_mut();
         let sys32_w = system32_wide()?;
 
-        let container_name = to_wide_z(OsStr::new("haluz.sandbox"));
-        let mut ac_sid: *mut c_void = ptr::null_mut();
-        // SAFETY: `container_name` is NUL-terminated UTF-16 and `ac_sid` is a valid out-pointer.
-        let hr = unsafe {
-            DeriveAppContainerSidFromAppContainerName(container_name.as_ptr(), &mut ac_sid)
-        };
-        if hr != 0 || ac_sid.is_null() {
-            return Err(format!(
-                "DeriveAppContainerSidFromAppContainerName failed with HRESULT 0x{hr:08x}"
-            ));
-        }
+        let ac_sid = ensure_appcontainer_sid()?;
 
         let (worker_rd, broker_wr) = match create_broker_pipe_pair() {
             Ok(pair) => pair,
