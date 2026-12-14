@@ -201,6 +201,12 @@ PE_WS2_PROBE_ALLOWED = frozenset(
         "ntohl",
         "WSADuplicateSocketW",
         "WSAIoctl",
+        # Fixed Windows ws2_32.lib ABI ordinals for the same probe-only symbols:
+        "#3",    # closesocket
+        "#4",    # connect
+        "#111",  # WSAGetLastError
+        "#115",  # WSAStartup
+        "#116",  # WSACleanup
     }
 )
 
@@ -477,7 +483,7 @@ def parse_pe_info(data: bytes) -> PeInfo:
             return (0, 0)
         return struct.unpack_from("<II", data, entry_off)
 
-    def read_thunks(thunk_rva: int) -> list[str]:
+    def read_thunks(thunk_rva: int, record_spans: bool = False) -> list[str]:
         syms: list[str] = []
         off = rva_to_off(thunk_rva)
         if off is None:
@@ -494,7 +500,9 @@ def parse_pe_info(data: bytes) -> PeInfo:
                 hint_rva = val & (ord_mask - 1)
                 hint_off = rva_to_off(hint_rva)
                 if hint_off is not None and hint_off + 2 < len(data):
-                    sym, _, _ = _read_cstr_span(data, hint_off + 2)
+                    sym, sym_start, sym_end = _read_cstr_span(data, hint_off + 2)
+                    if record_spans:
+                        ws2_name_spans.append((sym_start, sym_end))
                     syms.append(sym)
             off += step
         return syms
@@ -516,10 +524,11 @@ def parse_pe_info(data: bytes) -> PeInfo:
             name_off = rva_to_off(name_rva)
             if name_off is not None:
                 dll, span_start, span_end = _read_cstr_span(data, name_off)
-                if dll.lower() == "ws2_32.dll":
+                is_ws2 = dll.lower() == "ws2_32.dll"
+                if is_ws2:
                     ws2_name_spans.append((span_start, span_end))
                 thunk_rva = orig_first if orig_first != 0 else first_thunk
-                imports.setdefault(dll, []).extend(read_thunks(thunk_rva))
+                imports.setdefault(dll, []).extend(read_thunks(thunk_rva, record_spans=is_ws2))
             imp_off += 20
 
     # IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT (index 13)
@@ -539,10 +548,13 @@ def parse_pe_info(data: bytes) -> PeInfo:
             name_off = rva_to_off(to_rva(name_val))
             if name_off is not None:
                 dll, span_start, span_end = _read_cstr_span(data, name_off)
-                if dll.lower() == "ws2_32.dll":
+                is_ws2 = dll.lower() == "ws2_32.dll"
+                if is_ws2:
                     ws2_name_spans.append((span_start, span_end))
                 thunk_val = int_val if int_val != 0 else iat_val
-                imports.setdefault(dll, []).extend(read_thunks(to_rva(thunk_val)))
+                imports.setdefault(dll, []).extend(
+                    read_thunks(to_rva(thunk_val), record_spans=is_ws2)
+                )
             dimp_off += 32
 
     # IMAGE_DIRECTORY_ENTRY_DEBUG (index 6) for extended DLL characteristics (/CETCOMPAT)
@@ -1124,9 +1136,21 @@ def run_self_test() -> list[str]:
             True,
         ),
         (
-            "forbidden ws2_32.dll ordinal import",
-            _build_synthetic_pe64(regular_imports=[("ws2_32.dll", [4])]),
+            "forbidden ws2_32.dll data-transfer ordinal #19 (send)",
+            _build_synthetic_pe64(regular_imports=[("ws2_32.dll", [19])]),
             True,
+            False,
+        ),
+        (
+            "allowed ws2_32.dll probe ordinals + WSASocketW IAT (probe-binary)",
+            _build_synthetic_pe64(regular_imports=[("ws2_32.dll", [3, 4, 111, 115, "WSASocketW"])]),
+            True,
+            True,
+        ),
+        (
+            "forbidden ws2_32.dll ordinal #4 (no-net-binary)",
+            _build_synthetic_pe64(regular_imports=[("ws2_32.dll", [4])]),
+            False,
             False,
         ),
         (
