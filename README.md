@@ -24,40 +24,6 @@ SQL inside string literals (JDBC, `@Query`, Python, Go, TypeScript and more) cou
 
 Configuration files (YAML, JSON, XML, TOML, `.properties`) are searched by key, so `server.port` finds its definition and `@Value("${server.port}")`, and `UserMapper.selectById` also finds its `<select id>` in the mapper XML.
 
-<details>
-<summary>File extensions</summary>
-
-| Language                          | Extensions                                   |
-| --------------------------------- | -------------------------------------------- |
-| **C**                             | `.c`, `.h`                                   |
-| **C#**                            | `.cs`                                        |
-| **C++**                           | `.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh`, `.hxx` |
-| **CSS / SCSS / Sass / Less**      | `.css`, `.scss`, `.sass`, `.less`            |
-| **Dart**                          | `.dart`                                      |
-| **Elixir**                        | `.ex`, `.exs`                                |
-| **Go**                            | `.go`                                        |
-| **HTML / Angular / Vue / Svelte** | `.html`, `.htm`, `.vue`, `.svelte`           |
-| **Java**                          | `.java`                                      |
-| **JavaScript / JSX**              | `.js`, `.jsx`, `.mjs`, `.cjs`                |
-| **Kotlin**                        | `.kt`, `.kts`                                |
-| **Lua**                           | `.lua`                                       |
-| **Pascal / Delphi**               | `.pas`, `.pp`, `.dpr`, `.lpr`                |
-| **PHP**                           | `.php`                                       |
-| **Python**                        | `.py`, `.pyi`                                |
-| **Ruby**                          | `.rb`                                        |
-| **Rust**                          | `.rs`                                        |
-| **SQL / T-SQL**                   | `.sql`, `.tsql`, `.psql`, `.ddl`, `.dml`     |
-| **Scala**                         | `.scala`, `.sc`                              |
-| **Swift**                         | `.swift`                                     |
-| **TypeScript / TSX**              | `.ts`, `.tsx`, `.mts`, `.cts`                |
-| **Visual Basic .NET**             | `.vb`                                        |
-| **Zig**                           | `.zig`                                       |
-| **Bash**                          | `.sh`, `.bash`, `.zsh`                       |
-| **Markdown**                      | `.md`, `.markdown`                           |
-| **Protobuf**                      | `.proto`                                     |
-
-</details>
-
 ## Install
 
 Two ways, both register haluz in your AI clients for you:
@@ -71,224 +37,9 @@ Two ways, both register haluz in your AI clients for you:
 npx -y github:PixCZ/haluz#stable setup
 ```
 
-This finds your AI clients and adds the [standard `npx` entry](#configure-a-client-by-hand) to each of them, then you restart the clients. Add `--target cursor,zed` to pick clients or `--dry-run` to preview. `npx -y github:PixCZ/haluz#stable print-config <client>` prints the snippet for one client.
+This detects installed AI clients and registers the standard `npx` entry (use `--target <clients>` to pick clients, `--dry-run` to preview, or `print-config <client>` for one snippet). Supported: **GitHub Copilot** (**VS Code**, **VS Code Insiders**, **Copilot CLI**, **JetBrains IDEs**, **Visual Studio**), **OpenCode**, **Claude Code** (with `code_explore` auto-allow), **Claude Desktop**, **Cursor**, **Windsurf**, **Gemini CLI**, **Antigravity**, **Codex CLI**, **Zed**, **JetBrains Junie / Air**, and **Kiro**.
 
-Supported clients (auto-detected, or picked with `--target`): **GitHub Copilot** (**VS Code**, **VS Code Insiders**, **Copilot CLI**, **JetBrains IDEs**, **Visual Studio**), **OpenCode** (`opencode.jsonc` / `opencode.json`), **Claude Code** (with `code_explore` auto-allow), **Claude Desktop**, **Cursor**, **Windsurf**, **Gemini CLI**, **Antigravity**, **Codex CLI**, **Zed**, **JetBrains Junie / Air**, and **Kiro**.
-
-### Configure a client by hand
-
-Most clients accept this entry in their MCP config file:
-
-```json
-{
-  "mcpServers": {
-    "haluz": {
-      "command": "npx",
-      "args": ["-y", "github:PixCZ/haluz#stable", "mcp"]
-    }
-  }
-}
-```
-
-On Windows, if a client fails to start `npx`, use `"command": "cmd", "args": ["/c", "npx", "-y", "github:PixCZ/haluz#stable", "mcp"]`. For an installed binary, set `"command"` to the absolute path of `haluz` (for example `~/.local/bin/haluz`) and `"args": ["mcp"]`.
-
-<details>
-<summary>Claude Code</summary>
-
-```sh
-claude mcp add --scope user haluz -- npx -y "github:PixCZ/haluz#stable" mcp
-```
-
-Without `--scope user`, Claude Code registers haluz only for the directory you ran the command in. The command only writes the config; haluz downloads itself when Claude Code next starts. Check with `claude mcp list`.
-
-</details>
-
-<details>
-<summary>Claude Desktop</summary>
-
-Add the standard config to `claude_desktop_config.json` (Settings → Developer → Edit Config):
-
-- macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`
-- Windows: `%APPDATA%\Claude\claude_desktop_config.json`
-
-Restart Claude Desktop. On macOS, apps started from the Dock do not see your shell's `PATH`, so an `npx` from Homebrew or nvm may not be found (`spawn npx ENOENT`). Then use the [Homebrew binary](#macos-homebrew) with `haluz-setup setup` instead.
-
-</details>
-
-<details>
-<summary>Codex CLI</summary>
-
-```sh
-codex mcp add haluz -- npx -y "github:PixCZ/haluz#stable" mcp
-```
-
-Or add to `~/.codex/config.toml`:
-
-```toml
-[mcp_servers.haluz]
-command = "npx"
-args = ["-y", "github:PixCZ/haluz#stable", "mcp"]
-```
-
-</details>
-
-<details>
-<summary>OpenCode</summary>
-
-```sh
-opencode mcp add --global haluz -- npx -y "github:PixCZ/haluz#stable" mcp
-```
-
-This writes to `~/.config/opencode/opencode.json`:
-
-```json
-{
-  "mcp": {
-    "servers": {
-      "haluz": {
-        "type": "local",
-        "command": ["npx", "-y", "github:PixCZ/haluz#stable", "mcp"]
-      }
-    }
-  }
-}
-```
-
-Check with `opencode mcp list`.
-
-</details>
-
-<details>
-<summary>VS Code (GitHub Copilot)</summary>
-
-```sh
-code --add-mcp '{"name":"haluz","command":"npx","args":["-y","github:PixCZ/haluz#stable","mcp"]}'
-```
-
-Or run **MCP: Open User Configuration** and add to `mcp.json` (note `servers`, not `mcpServers`):
-
-```json
-{
-  "servers": {
-    "haluz": {
-      "type": "stdio",
-      "command": "npx",
-      "args": ["-y", "github:PixCZ/haluz#stable", "mcp"]
-    }
-  }
-}
-```
-
-VS Code Insiders: same, with `code-insiders`.
-
-</details>
-
-<details>
-<summary>GitHub Copilot CLI</summary>
-
-Add to `~/.copilot/mcp-config.json`:
-
-```json
-{
-  "mcpServers": {
-    "haluz": {
-      "type": "stdio",
-      "command": "npx",
-      "args": ["-y", "github:PixCZ/haluz#stable", "mcp"],
-      "tools": ["*"]
-    }
-  }
-}
-```
-
-</details>
-
-<details>
-<summary>JetBrains IDEs (IntelliJ IDEA, PyCharm, Rider, …)</summary>
-
-**GitHub Copilot plugin**: add the `servers` block from the VS Code section to `mcp.json` (Copilot Chat → Agent mode → tools icon → **Add more tools…** opens it):
-
-- macOS/Linux: `~/.config/github-copilot/intellij/mcp.json`
-- Windows: `%LOCALAPPDATA%\github-copilot\intellij\mcp.json`
-
-**Junie**: add the standard config to `~/.junie/mcp/mcp.json`.
-
-**JetBrains AI Assistant**: Settings → Tools → AI Assistant → Model Context Protocol (MCP) → **Add**, choose JSON, and paste the standard config.
-
-</details>
-
-<details>
-<summary>Visual Studio (Windows)</summary>
-
-Add the `servers` block from the VS Code section to `%USERPROFILE%\.mcp.json`.
-
-</details>
-
-<details>
-<summary>Cursor</summary>
-
-Add the standard config to `~/.cursor/mcp.json` (Settings → MCP → **Add new global MCP server**).
-
-</details>
-
-<details>
-<summary>Windsurf</summary>
-
-Add the standard config to `~/.codeium/windsurf/mcp_config.json`.
-
-</details>
-
-<details>
-<summary>Gemini CLI</summary>
-
-Add the standard config to `~/.gemini/settings.json`.
-
-</details>
-
-<details>
-<summary>Antigravity</summary>
-
-Add the standard config to `~/.gemini/config/mcp_config.json`. Check it in the Agent panel under **…** (Additional Options) → **MCP Servers**, which lists active servers and their tools.
-
-</details>
-
-<details>
-<summary>Zed</summary>
-
-Add to `~/.config/zed/settings.json`:
-
-```json
-{
-  "context_servers": {
-    "haluz": {
-      "command": {
-        "path": "npx",
-        "args": ["-y", "github:PixCZ/haluz#stable", "mcp"]
-      }
-    }
-  }
-}
-```
-
-</details>
-
-<details>
-<summary>Kiro</summary>
-
-Add the standard config to `~/.kiro/settings/mcp.json`.
-
-</details>
-
-<details>
-<summary>Other clients</summary>
-
-Any MCP client that can start a local (stdio) server works: command `npx`, arguments `-y github:PixCZ/haluz#stable mcp`. `npx -y github:PixCZ/haluz#stable print-config <client>` prints a ready-to-paste snippet for the clients above.
-
-</details>
-
-### How the `npx` launcher works
-
-Nothing is published to the npm registry: `npx` runs the launcher ([`npx/haluz.js`](npx/haluz.js)) straight from this GitHub repository at the `stable` tag, which the release workflow moves only once every asset of a new release is online. On first start the launcher downloads the binary for your platform (macOS x64/arm64, Windows x64/arm64, Linux x64/arm64) from GitHub Releases, verifies its SHA-256, and caches it in `~/.cache/haluz` (`%LOCALAPPDATA%\haluz` on Windows). Every client start asks GitHub where `stable` points, so new releases arrive automatically, and haluz does not start without internet access. Only the launcher downloads; the haluz binary itself has no network code and runs in its sandbox.
+Nothing is published to the npm registry: `npx` runs [`npx/haluz.js`](npx/haluz.js) directly from GitHub's `stable` tag (moved only after every release asset is online), downloads and SHA-256-verifies the binary into `~/.cache/haluz` (`%LOCALAPPDATA%\haluz` on Windows), and checks `stable` on each start. Only the launcher uses the network; the `haluz` binary itself has no network code and runs sandboxed.
 
 ### Offline install (binary)
 
@@ -304,67 +55,92 @@ Upgrade with `brew upgrade haluz`.
 
 #### Windows (Portable ZIP)
 
-Download `haluz-<version>-x64.zip` (`-arm64.zip` on ARM PCs) from [GitHub Releases](https://github.com/PixCZ/haluz/releases), extract it anywhere, and double-click `haluz-setup.exe`. It copies `haluz.exe` to `%USERPROFILE%\.local\bin` and registers it in detected AI clients (same as `haluz-setup install`). `PATH` is not needed: clients get the absolute path.
-
-If Windows shows "Windows protected your PC", click **More info → Run anyway**. SmartScreen is reputation-based: it warns about downloaded binaries that few users have run yet. Without a trusted code-signing certificate that reputation is tied to each release's exact file, so every new version starts from zero.
+Download `haluz-<version>-x64.zip` (`-arm64.zip` on ARM PCs) from [GitHub Releases](https://github.com/PixCZ/haluz/releases), extract it, and double-click `haluz-setup.exe` (copies `haluz.exe` to `%USERPROFILE%\.local\bin` and registers detected clients; `PATH` is not needed). If SmartScreen warns on a new unsigned release, click **More info → Run anyway**.
 
 #### Linux (static binaries, x64 & arm64)
 
-Download `haluz-<version>-linux-x64.tar.gz` or `haluz-<version>-linux-arm64.tar.gz` from [GitHub Releases](https://github.com/PixCZ/haluz/releases), extract it, and run `./haluz-setup install`. The binaries are statically linked (musl), so they run on any distribution.
+Download `haluz-<version>-linux-x64.tar.gz` or `haluz-<version>-linux-arm64.tar.gz` from [GitHub Releases](https://github.com/PixCZ/haluz/releases), extract it, and run `./haluz-setup install` (static musl binaries, works on any distro).
 
 #### From Source
 
 ```sh
 cargo build --release --locked
-./target/release/haluz-setup install                     # Copy haluz to ~/.local/bin & register AI clients
-./target/release/haluz-setup setup                       # Register current haluz path without copying
-./target/release/haluz-setup setup --target copilot      # Force-configure specific client(s) or group
-./target/release/haluz-setup setup --npx                 # Register the self-updating npx launcher instead
-./target/release/haluz-setup print-config opencode       # Print ready-to-paste config snippet
-./target/release/haluz-setup uninstall                   # Remove haluz from AI clients & ~/.local/bin
+./target/release/haluz-setup install
 ```
 
-Add `--dry-run` to `install`, `setup`, or `uninstall` to preview changes without touching disk.
+Run `./target/release/haluz-setup --help` for `setup`, `--target`, `--npx`, `print-config`, `--dry-run`, and `uninstall`.
+
+### Manual client config
+
+Most MCP clients accept:
+
+```json
+{
+  "mcpServers": {
+    "haluz": {
+      "command": "npx",
+      "args": ["-y", "github:PixCZ/haluz#stable", "mcp"]
+    }
+  }
+}
+```
+
+For an installed binary, set `"command"` to the absolute path of `haluz` (e.g. `~/.local/bin/haluz`) and `"args": ["mcp"]`; on Windows if a client fails to start `npx`, use `"command": "cmd", "args": ["/c", "npx", "-y", "github:PixCZ/haluz#stable", "mcp"]`. Run `npx -y github:PixCZ/haluz#stable print-config <client>` (or `haluz-setup print-config <client>`) to print a client's exact snippet.
+
+<details>
+<summary>Client config paths & CLI commands</summary>
+
+| Client             | Config path or CLI command                                                                                                                     |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| Claude Code        | `claude mcp add --scope user haluz -- npx -y "github:PixCZ/haluz#stable" mcp`                                                                  |
+| Claude Desktop     | `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS) / `%APPDATA%\Claude\claude_desktop_config.json` (Windows)            |
+| Codex CLI          | `codex mcp add haluz -- npx -y "github:PixCZ/haluz#stable" mcp` (or `~/.codex/config.toml`)                                                    |
+| OpenCode           | `opencode mcp add --global haluz -- npx -y "github:PixCZ/haluz#stable" mcp` (`~/.config/opencode/opencode.json`)                               |
+| VS Code / Insiders | `code --add-mcp '{"name":"haluz","command":"npx","args":["-y","github:PixCZ/haluz#stable","mcp"]}'` (`mcp.json` uses `"servers"`)              |
+| GitHub Copilot CLI | `~/.copilot/mcp-config.json` (add `"tools": ["*"]`)                                                                                            |
+| JetBrains IDEs     | `~/.config/github-copilot/intellij/mcp.json` / `%LOCALAPPDATA%\github-copilot\intellij\mcp.json` (`"servers"`); Junie: `~/.junie/mcp/mcp.json` |
+| Visual Studio      | `%USERPROFILE%\.mcp.json` (`"servers"` block)                                                                                                  |
+| Cursor             | `~/.cursor/mcp.json`                                                                                                                           |
+| Windsurf           | `~/.codeium/windsurf/mcp_config.json`                                                                                                          |
+| Gemini CLI         | `~/.gemini/settings.json`                                                                                                                      |
+| Antigravity        | `~/.gemini/config/mcp_config.json`                                                                                                             |
+| Zed                | `~/.config/zed/settings.json` (`"context_servers"` block)                                                                                      |
+| Kiro               | `~/.kiro/settings/mcp.json`                                                                                                                    |
+
+> **macOS Claude Desktop note:** Dock-launched apps do not inherit shell `PATH`, so `npx` from Homebrew or nvm may fail (`spawn npx ENOENT`); use [macOS (Homebrew)](#macos-homebrew) with `haluz-setup setup` instead.
+
+</details>
 
 ### Uninstall
 
-- `npx` setup: `npx -y github:PixCZ/haluz#stable uninstall` (or remove the entry by hand), then delete the cache directory (`~/.cache/haluz`, `%LOCALAPPDATA%\haluz` on Windows).
-- Binary: `haluz-setup uninstall` removes haluz from AI clients and `~/.local/bin`; with Homebrew, then `brew uninstall haluz`.
+- `npx` setup: `npx -y github:PixCZ/haluz#stable uninstall`, then delete `~/.cache/haluz` (`%LOCALAPPDATA%\haluz` on Windows).
+- Binary: `haluz-setup uninstall` (plus `brew uninstall haluz` if installed via Homebrew).
 
 ## Usage
 
 ### MCP Tool: `code_explore`
 
 Query examples:
-- `UserService.save` — only calls to `UserService.save` (and its interface/supertype/subtype hierarchy), filtering out `OrderService.save`, etc.
+- `UserService.save` — calls to `UserService.save` (and its interface/supertype/subtype hierarchy), filtering out unrelated `save()` calls.
 - `UserService.save(User)` — filters both definitions and call sites to the `(User)` overload.
-- `UserRepository` — finds type definition, members, implementations, and usages (fields, params, locals) plus `Did you mean` suggestions if nothing matches.
-- `UserService::save` or `UserService#save` — alternative qualifiers.
-- `src/app/app.component.ts` or `schema.sql` — file outline (definitions, types, or component/event bindings in templates).
-- `.btn-primary`, `#login-btn`, `<gov-button>`, `--surface-bg`, `sp_Blitz`, or `dbo.Orders` — CSS/SCSS selectors & tokens, HTML/Angular/Vue/Svelte components & hooks, and SQL/T-SQL tables, views, procedures, and `EXEC`/join references.
-- `"Working outside of application context"` or `Connection refused` — exact literal fulltext search across source files and config/text files (`.json`, `.yaml`, `.toml`, `.xml`, `.md`, …), reporting enclosing functions where available.
-- `UserController UserService save` — up to six names in one call, each answered.
-- `src/app.go App.run App.stop` — only those names, looked up in that file.
-- `UserServ` — no exact match: `Did you mean` names, or the results for the only name starting with it.
+- `UserRepository` — type definition, members, implementations, and usages (plus `Did you mean` when nothing matches).
+- `src/app/app.component.ts` or `schema.sql` — file outline (definitions, types, or component bindings).
+- `.btn-primary`, `<gov-button>`, `dbo.Orders` — CSS selectors/tokens, HTML/Angular/Vue/Svelte components, and SQL/T-SQL tables/views/procedures.
+- `"Connection refused"` — exact literal fulltext search across source and config/text files with enclosing functions.
+- `UserController UserService save` or `src/app.go App.run App.stop` — multiple names in one call, or scoped to one file.
 
-| Parameter        | Required | Default | Description                                                               |
-| ---------------- | -------- | ------- | ------------------------------------------------------------------------- |
-| `query`          | Yes      | —       | Symbol (`Type.method`), type, selector/tag, file path (outline), or text  |
-| `path`           | No       | CWD     | Project root directory                                                    |
-| `max_results`    | No       | `20`    | Maximum definitions and call sites (`1`–`200`); outlines list up to 200   |
-| `include_source` | No       | `true`  | Include line-numbered source code for matched definitions                 |
+| Parameter        | Required | Default | Description                                                              |
+| ---------------- | -------- | ------- | ------------------------------------------------------------------------ |
+| `query`          | Yes      | —       | Symbol (`Type.method`), type, selector/tag, file path (outline), or text |
+| `path`           | No       | CWD     | Project root directory                                                   |
+| `max_results`    | No       | `20`    | Maximum definitions and call sites (`1`–`200`); outlines list up to 200  |
+| `include_source` | No       | `true`  | Include line-numbered source code for matched definitions                |
 
-**Tip for lazy-loading MCP clients** (e.g. OpenCode Code Mode, Claude Code tool search): when a client hides MCP tool descriptions until searched, add a single pointer line to your global `AGENTS.md` / `CLAUDE.md` — no need to duplicate parameters, `haluz` provides its full schema on demand:
+**Tip for lazy-loading MCP clients** (e.g. OpenCode Code Mode, Claude Code tool search): add one pointer line to your global `AGENTS.md` / `CLAUDE.md` (`haluz` provides its schema on demand):
 
 > For symbol definitions, references, call sites, and type hierarchies, use the `haluz` MCP server (`code_explore`) first before grep or reading files.
 
-### Locking haluz to one workspace
-
-Append a workspace root after `mcp` (`"args": ["-y", "github:PixCZ/haluz#stable", "mcp", "/path/to/repo"]`, or `["mcp", "/path/to/repo"]` for an installed binary) to lock reads to that directory and reject any `path` outside it.
-
 ### CLI & JSON API
-
-One-shot queries (compact plain text by default, or `--json` for structured output):
 
 ```sh
 haluz --query "UserService.save(User)" --path /path/to/repo
@@ -372,36 +148,22 @@ haluz --query "UserService.save" --path . --no-source
 haluz --query "UserService.save(User)" --path /path/to/repo --json
 ```
 
-For scripts and apps running multiple queries, use the sandboxed NDJSON stdin/stdout worker (zero process-spawn overhead across queries, optionally locked to `<ROOT>`):
-
-```sh
-haluz json /path/to/repo
-```
-
-Send one JSON object per line on `stdin` (an optional `id` is echoed back):
-
-```json
-{"id": 1, "query": "UserService.save(User)", "max_results": 20, "include_source": false}
-```
-
-Response (single-line JSON on `stdout`):
-
-```json
-{"id": 1, "query": "UserService.save(User)", "symbol": "save", "total_defs": 1, "total_calls": 1, "filtered_out": 2, "types": [], "defs": [...], "calls": [...], "callees": [...]}
-```
+For scripts running many queries without per-query spawn overhead, start the sandboxed NDJSON stdin/stdout worker (`haluz json /path/to/repo`, optionally locked to `<ROOT>`) and send one `{"id":1,"query":"...","max_results":20,"include_source":false}` line per query.
 
 ## Security Model
 
-I come from a corporate environment myself, so protecting proprietary source code is my top priority — even against a compromised dependency or update. `haluz` defends your code at both build time and runtime:
+I come from a corporate environment myself, so protecting proprietary source code is my top priority — even against a compromised dependency or update.
 
-- **Zero network by design**: no networking or async crates in `Cargo.lock`, and no telemetry.
-- **Separate read-only binary**: `haluz` never writes to disk and contains no installer code; `haluz-setup` is a separate binary used only when you explicitly install or configure clients.
-- **OS kernel sandboxes on every platform**:
-  - **macOS (Seatbelt)** — `haluz`: read-only (locked to workspace), no network, no subprocesses. `haluz-setup`: no network, no subprocesses, writes limited to install/config paths.
-  - **Linux (Landlock)** — `haluz`: read-only, no subprocesses, TCP blocked (kernel ABI v4+). `haluz-setup`: no subprocesses, TCP blocked (ABI v4+), writes limited to user config dirs.
-  - **Windows (AppContainer)** — `haluz`: parser & search run inside a 0-capability AppContainer (no network, no host writes, no subprocesses); a minimal std-only Untrusted-IL broker reads local files with UNC/SMB paths blocked. `haluz-setup`: zero network imports + Windows process hardening.
-- **Locking reads to a workspace**: by default `haluz mcp` serves any local repository your agent works in; pass `haluz mcp <ROOT>` to confine all reads strictly inside one directory.
-- **Automated supply-chain & binary audits in CI**: every build scans dependencies and compiled binaries for hidden network APIs/strings, verifies binary hardening, and runs live network-silence traces ([`scripts/check-supply-chain.py`](scripts/check-supply-chain.py)).
+| Binary        | Platform                 | Read files                | Write files             | Network | Subprocesses |
+| ------------- | ------------------------ | ------------------------- | ----------------------- | ------- | ------------ |
+| `haluz`       | macOS (Seatbelt)         | Filesystem (or `<ROOT>`)  | Blocked                 | Blocked | Blocked      |
+| `haluz`       | Linux (Landlock)         | Filesystem (or `<ROOT>`)  | Blocked                 | Blocked | Blocked      |
+| `haluz`       | Windows (AppContainer)   | Local disks (or `<ROOT>`) | Blocked                 | Blocked | Blocked      |
+| `haluz-setup` | Installer (run manually) | Filesystem                | Install & client config | None    | Setup only   |
+
+- **No network code or telemetry**: zero networking or async crates in `Cargo.lock`.
+- **Workspace lock**: append a root directory (`"args": ["mcp", "/path/to/repo"]` or `["-y", "github:PixCZ/haluz#stable", "mcp", "/path/to/repo"]`) to confine all reads to one directory; UNC/SMB network paths are always blocked on Windows.
+- **Automated CI audits**: every build scans dependencies and compiled binaries for network APIs, checks binary hardening, and verifies zero network traffic at runtime ([`scripts/check-supply-chain.py`](scripts/check-supply-chain.py)).
 
 Verify sandbox enforcement on your machine at any time:
 
