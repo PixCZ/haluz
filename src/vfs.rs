@@ -572,6 +572,7 @@ pub fn is_unc_or_device_path(path: &Path) -> bool {
     false
 }
 
+#[cfg(target_os = "windows")]
 fn has_unc_reparse_target(path: &Path) -> bool {
     for anc in path.ancestors() {
         if anc.as_os_str().is_empty() {
@@ -583,6 +584,11 @@ fn has_unc_reparse_target(path: &Path) -> bool {
             return true;
         }
     }
+    false
+}
+
+#[cfg(not(target_os = "windows"))]
+fn has_unc_reparse_target(_path: &Path) -> bool {
     false
 }
 
