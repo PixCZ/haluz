@@ -854,6 +854,12 @@ mod windows_sandbox {
         fn ResumeThread(h_thread: Handle) -> u32;
         fn TerminateProcess(h_process: Handle, u_exit_code: u32) -> i32;
         fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: u32) -> u32;
+        fn CreateMutexW(
+            lp_mutex_attributes: *const c_void,
+            b_initial_owner: i32,
+            lp_name: *const u16,
+        ) -> Handle;
+        fn ReleaseMutex(h_mutex: Handle) -> i32;
         fn GetExitCodeProcess(h_process: Handle, lp_exit_code: *mut u32) -> i32;
         fn GetCommandLineW() -> *const u16;
         fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
@@ -914,9 +920,26 @@ mod windows_sandbox {
 
     fn ensure_appcontainer_sid() -> Result<*mut c_void, String> {
         const HRESULT_ALREADY_EXISTS: i32 = 0x8007_00B7u32 as i32;
+        const WAIT_OBJECT_0: u32 = 0x0000_0000;
+        const WAIT_ABANDONED: u32 = 0x0000_0080;
+
         let container_name = to_wide_z(OsStr::new("haluz.sandbox"));
         let display_name = to_wide_z(OsStr::new("haluz sandbox"));
         let description = to_wide_z(OsStr::new("Read-only no-network AppContainer for haluz"));
+        let mutex_name = to_wide_z(OsStr::new("Local\\haluz_ac_profile_init"));
+
+        // SAFETY: `mutex_name` is NUL-terminated UTF-16; `mtx` is checked for null before waiting.
+        let mtx = unsafe { CreateMutexW(ptr::null(), 0, mutex_name.as_ptr()) };
+        let owns_mutex = if !mtx.is_null() {
+            // SAFETY: `mtx` is a valid mutex handle.
+            matches!(
+                unsafe { WaitForSingleObject(mtx, 10_000) },
+                WAIT_OBJECT_0 | WAIT_ABANDONED
+            )
+        } else {
+            false
+        };
+
         let mut ac_sid: *mut c_void = ptr::null_mut();
         // SAFETY: All wide strings are NUL-terminated UTF-16 and `ac_sid` is a valid out-pointer.
         let hr = unsafe {
@@ -929,6 +952,16 @@ mod windows_sandbox {
                 &mut ac_sid,
             )
         };
+
+        if !mtx.is_null() {
+            // SAFETY: Release ownership (if acquired) and close the mutex handle.
+            unsafe {
+                if owns_mutex {
+                    ReleaseMutex(mtx);
+                }
+                CloseHandle(mtx);
+            }
+        }
         if hr == HRESULT_ALREADY_EXISTS {
             // SAFETY: `container_name` is NUL-terminated UTF-16 and `ac_sid` is a valid out-pointer.
             let derive_hr = unsafe {
