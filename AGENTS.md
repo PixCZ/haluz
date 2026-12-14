@@ -23,12 +23,14 @@ Core invariants:
   not part of the crate; it downloads release binaries and must stay the only networked piece.
 - **Fail-closed OS kernel sandbox**:
   - `haluz`: strictly read-only, no-network, no-exec (`sandbox_init` / Seatbelt on macOS,
-    `prctl` + Landlock on Linux) with zero file-writing or installer code compiled in. Windows
-    uses Low Integrity + Job Object + `SetProcessMitigationPolicy`: no exec and no writes to
-    Medium+-labelled paths, but no network block (reported `UNSUPPORTED`).
-  - `haluz-setup`: separate binary. On macOS it enters a no-network, no-exec, write-whitelisted
-    Seatbelt sandbox (`~/.local/bin` and AI client config paths) before touching disk; on Linux
-    and Windows `enter_installer_sandbox` is still a no-op.
+    `prctl` + Landlock on Linux) with zero file-writing or installer code compiled in. On Windows
+    it re-execs into a 0-capability AppContainer worker (no host writes, no network via WFP/BFE, no
+    direct disk, no `exec`, Job + `SetProcessMitigationPolicy`) served by a Low-IL pure-`std`
+    read-only pipe broker.
+  - `haluz-setup`: separate binary with zero network imports verified in CI (`--no-net-binary`).
+    Enters a write-whitelisted sandbox on macOS (Seatbelt no-network, no-exec) and Linux (`prctl`
+    + Landlock no-exec, no TCP on ABI v4+, writes confined to `$HOME` / `$XDG_CONFIG_HOME` /
+    `$COPILOT_HOME`), and applies `SetProcessMitigationPolicy` hardening on Windows.
 - **Single compact MCP tool (`code_explore`)**: keeps subagent prompts and token usage minimal.
 - **No panics in production paths**: `[lints.clippy]` in `Cargo.toml` denies `unwrap_used`,
   `expect_used`, `panic`, `todo`, `unimplemented`, `undocumented_unsafe_blocks`, and

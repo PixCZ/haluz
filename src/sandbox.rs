@@ -21,9 +21,10 @@ pub fn bootstrap_windows_appcontainer(locked_root: Option<&Path>) -> Result<(), 
     os_bootstrap_windows_appcontainer(locked_root)
 }
 
-/// Enters a no-network, no-exec OS kernel sandbox for `haluz-setup`,
-/// restricting disk writes strictly to `~/.local/bin` and AI client config paths.
-/// Only macOS implements it; on Linux and Windows it is a no-op for now.
+/// Applies OS-level sandbox/hardening for `haluz-setup`:
+/// - macOS: Seatbelt no-network, no-exec, writes whitelisted to `~/.local/bin` and AI client config paths.
+/// - Linux: `prctl(PR_SET_NO_NEW_PRIVS)` + Landlock no-exec, no TCP (ABI v4+), writes confined to `$HOME` / `$XDG_CONFIG_HOME` / `$COPILOT_HOME`.
+/// - Windows: `SetProcessMitigationPolicy` (`DynamicCode`, `ExtensionPointDisable`, `BinarySignature` MS-signed-only, `ImageLoad` no-remote/no-low-IL), paired with zero network imports verified by CI (`--no-net-binary`).
 pub fn enter_installer_sandbox(home: &Path) -> Result<(), String> {
     os_enter_installer_sandbox(home)
 }
@@ -483,26 +484,26 @@ mod linux_landlock {
         fn close(fd: c_int) -> c_int;
     }
 
-    pub fn enter_readonly(root_dir: Option<&Path>) -> Result<(), String> {
+    const HANDLED_FS_ALL: u64 = LANDLOCK_ACCESS_FS_EXECUTE
+        | LANDLOCK_ACCESS_FS_WRITE_FILE
+        | LANDLOCK_ACCESS_FS_READ_FILE
+        | LANDLOCK_ACCESS_FS_READ_DIR
+        | LANDLOCK_ACCESS_FS_REMOVE_DIR
+        | LANDLOCK_ACCESS_FS_REMOVE_FILE
+        | LANDLOCK_ACCESS_FS_MAKE_CHAR
+        | LANDLOCK_ACCESS_FS_MAKE_DIR
+        | LANDLOCK_ACCESS_FS_MAKE_REG
+        | LANDLOCK_ACCESS_FS_MAKE_SOCK
+        | LANDLOCK_ACCESS_FS_MAKE_FIFO
+        | LANDLOCK_ACCESS_FS_MAKE_BLOCK
+        | LANDLOCK_ACCESS_FS_MAKE_SYM;
+
+    fn create_ruleset(handled_fs: u64) -> Result<Option<c_int>, String> {
         // SAFETY: `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` takes scalar flags with no pointers.
         let rc = unsafe { prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
         if rc != 0 {
             return Err("prctl(PR_SET_NO_NEW_PRIVS) failed".to_string());
         }
-
-        let handled_fs = LANDLOCK_ACCESS_FS_EXECUTE
-            | LANDLOCK_ACCESS_FS_WRITE_FILE
-            | LANDLOCK_ACCESS_FS_READ_FILE
-            | LANDLOCK_ACCESS_FS_READ_DIR
-            | LANDLOCK_ACCESS_FS_REMOVE_DIR
-            | LANDLOCK_ACCESS_FS_REMOVE_FILE
-            | LANDLOCK_ACCESS_FS_MAKE_CHAR
-            | LANDLOCK_ACCESS_FS_MAKE_DIR
-            | LANDLOCK_ACCESS_FS_MAKE_REG
-            | LANDLOCK_ACCESS_FS_MAKE_SOCK
-            | LANDLOCK_ACCESS_FS_MAKE_FIFO
-            | LANDLOCK_ACCESS_FS_MAKE_BLOCK
-            | LANDLOCK_ACCESS_FS_MAKE_SYM;
 
         // Try ABI v4 (FS + TCP net restriction) first, fall back to ABI v1 (FS only).
         let mut attr = RulesetAttr {
@@ -531,17 +532,19 @@ mod linux_landlock {
             } as c_int;
         }
         if ruleset_fd < 0 {
-            return Ok(());
+            return Ok(None);
         }
+        Ok(Some(ruleset_fd))
+    }
 
-        let target = root_dir.unwrap_or_else(|| Path::new("/"));
-        let c_path = CString::new(target.to_string_lossy().as_bytes())
+    fn add_path_rule(ruleset_fd: c_int, path: &Path, allowed_access: u64) -> Result<(), String> {
+        let c_path = CString::new(path.to_string_lossy().as_bytes())
             .map_err(|e| format!("invalid path: {e}"))?;
         // SAFETY: `c_path` is valid NUL-terminated UTF-8 bytes.
         let path_fd = unsafe { open(c_path.as_ptr(), O_PATH | O_CLOEXEC) };
         if path_fd >= 0 {
             let rule = PathBeneathAttr {
-                allowed_access: LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR,
+                allowed_access,
                 parent_fd: path_fd,
             };
             // SAFETY: `ruleset_fd` and `path_fd` are open FDs and `&rule` is a valid `PathBeneathAttr`.
@@ -556,7 +559,11 @@ mod linux_landlock {
                 close(path_fd);
             }
         }
-        // SAFETY: `ruleset_fd` is a valid Landlock ruleset FD created above.
+        Ok(())
+    }
+
+    fn restrict_self(ruleset_fd: c_int) -> Result<(), String> {
+        // SAFETY: `ruleset_fd` is a valid Landlock ruleset FD created by `create_ruleset`.
         let res = unsafe { syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd, 0usize) };
         // SAFETY: `ruleset_fd` is closed once after restricting self.
         unsafe { close(ruleset_fd) };
@@ -564,6 +571,53 @@ mod linux_landlock {
             return Err("landlock_restrict_self failed".to_string());
         }
         Ok(())
+    }
+
+    pub fn enter_readonly(root_dir: Option<&Path>) -> Result<(), String> {
+        let Some(ruleset_fd) = create_ruleset(HANDLED_FS_ALL)? else {
+            return Ok(());
+        };
+        let target = root_dir.unwrap_or_else(|| Path::new("/"));
+        if let Err(e) = add_path_rule(
+            ruleset_fd,
+            target,
+            LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR,
+        ) {
+            // SAFETY: Close `ruleset_fd` on rule error before propagating.
+            unsafe { close(ruleset_fd) };
+            return Err(e);
+        }
+        restrict_self(ruleset_fd)
+    }
+
+    pub fn enter_installer(home: &Path) -> Result<(), String> {
+        let Some(ruleset_fd) = create_ruleset(HANDLED_FS_ALL)? else {
+            return Ok(());
+        };
+        let rw = LANDLOCK_ACCESS_FS_READ_FILE
+            | LANDLOCK_ACCESS_FS_READ_DIR
+            | LANDLOCK_ACCESS_FS_WRITE_FILE
+            | LANDLOCK_ACCESS_FS_REMOVE_DIR
+            | LANDLOCK_ACCESS_FS_REMOVE_FILE
+            | LANDLOCK_ACCESS_FS_MAKE_DIR
+            | LANDLOCK_ACCESS_FS_MAKE_REG;
+        let mut res = add_path_rule(
+            ruleset_fd,
+            Path::new("/"),
+            LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR,
+        )
+        .and_then(|()| add_path_rule(ruleset_fd, home, rw));
+        for var in ["XDG_CONFIG_HOME", "COPILOT_HOME"] {
+            if let Some(val) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+                res = res.and_then(|()| add_path_rule(ruleset_fd, Path::new(&val), rw));
+            }
+        }
+        if let Err(e) = res {
+            // SAFETY: Close `ruleset_fd` on rule error before propagating.
+            unsafe { close(ruleset_fd) };
+            return Err(e);
+        }
+        restrict_self(ruleset_fd)
     }
 }
 
@@ -573,8 +627,8 @@ fn os_enter_readonly_sandbox(root_dir: Option<&Path>) -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
-fn os_enter_installer_sandbox(_home: &Path) -> Result<(), String> {
-    Ok(())
+fn os_enter_installer_sandbox(home: &Path) -> Result<(), String> {
+    linux_landlock::enter_installer(home)
 }
 
 #[cfg(target_os = "windows")]
@@ -1568,6 +1622,14 @@ mod windows_sandbox {
         apply_mitigations(in_ac)
     }
 
+    pub(super) fn enter_installer() -> Result<(), String> {
+        let _ = set_mitigation_flags(PROCESS_DYNAMIC_CODE_POLICY, 0x1)?;
+        let _ = set_mitigation_flags(PROCESS_EXTENSION_POINT_DISABLE_POLICY, 0x1)?;
+        let _ = set_mitigation_flags(PROCESS_SIGNATURE_POLICY, 0x1)?;
+        let _ = set_mitigation_flags(PROCESS_IMAGE_LOAD_POLICY, 0x7)?;
+        Ok(())
+    }
+
     pub(super) fn summary() -> String {
         let bits = APPLIED_MITIGATIONS.load(Ordering::Acquire);
         let state = |flag: u32| {
@@ -1611,7 +1673,7 @@ fn os_enter_readonly_sandbox(_root_dir: Option<&Path>) -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 fn os_enter_installer_sandbox(_home: &Path) -> Result<(), String> {
-    Ok(())
+    windows_sandbox::enter_installer()
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
