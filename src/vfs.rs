@@ -1,9 +1,6 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-#[cfg(not(target_os = "windows"))]
-use std::fs;
-
 #[cfg(target_os = "windows")]
 mod win {
     use std::collections::BTreeSet;
@@ -122,6 +119,9 @@ mod win {
     }
 
     fn rpc_stat(path: &Path) -> Option<(u8, Option<PathBuf>)> {
+        if super::is_unc_or_device_path(path) {
+            return None;
+        }
         let lock = CLIENT.get()?;
         let mut client = lock.lock().ok()?;
         let PipeClient { rd, wr } = &mut *client;
@@ -135,8 +135,14 @@ mod win {
     }
 
     pub(super) fn canonicalize(path: &Path) -> io::Result<PathBuf> {
+        if super::is_unc_or_device_path(path) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "network/UNC paths are not allowed",
+            ));
+        }
         if CLIENT.get().is_none() {
-            return fs::canonicalize(path);
+            return super::local_canonicalize(path);
         }
         match rpc_stat(path) {
             Some((_, Some(canon))) => Ok(canon),
@@ -152,27 +158,39 @@ mod win {
     }
 
     pub(super) fn exists(path: &Path) -> bool {
+        if super::is_unc_or_device_path(path) {
+            return false;
+        }
         if CLIENT.get().is_none() {
-            return path.exists();
+            return super::local_exists(path);
         }
         matches!(rpc_stat(path), Some((1..=3, _)))
     }
 
     pub(super) fn is_file(path: &Path) -> bool {
+        if super::is_unc_or_device_path(path) {
+            return false;
+        }
         if CLIENT.get().is_none() {
-            return path.is_file();
+            return super::local_is_file(path);
         }
         matches!(rpc_stat(path), Some((1, _)))
     }
 
     pub(super) fn is_dir(path: &Path) -> bool {
+        if super::is_unc_or_device_path(path) {
+            return false;
+        }
         if CLIENT.get().is_none() {
-            return path.is_dir();
+            return super::local_is_dir(path);
         }
         matches!(rpc_stat(path), Some((2, _)))
     }
 
     pub(super) fn read_file_capped(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+        if super::is_unc_or_device_path(path) {
+            return None;
+        }
         let Some(lock) = CLIENT.get() else {
             return super::local_read_file_capped(path, max_bytes);
         };
@@ -254,6 +272,9 @@ mod win {
         include_hidden: bool,
         extensions: &[&str],
     ) -> Vec<PathBuf> {
+        if super::is_unc_or_device_path(root) {
+            return Vec::new();
+        }
         let Some(lock) = CLIENT.get() else {
             return super::local_walk_files(root, include_hidden, extensions);
         };
@@ -290,23 +311,40 @@ mod win {
         out
     }
 
-    fn resolve_within_ceiling(path: &Path, ceiling: Option<&Path>) -> Option<PathBuf> {
-        let canon = fs::canonicalize(path).ok()?;
-        if let Some(ceil) = ceiling
-            && !canon.starts_with(ceil)
-        {
-            return None;
-        }
-        Some(canon)
+    enum BrokerCeiling {
+        Unlocked,
+        Locked(PathBuf),
+        DenyAll,
     }
 
-    fn broker_read_one(path: &Path, max_bytes: u64, ceiling: Option<&Path>) -> Option<Vec<u8>> {
+    fn resolve_within_ceiling(path: &Path, ceiling: &BrokerCeiling) -> Option<PathBuf> {
+        if super::is_unc_or_device_path(path) || super::has_unc_reparse_target(path) {
+            return None;
+        }
+        let canon = fs::canonicalize(path).ok()?;
+        if super::is_unc_or_device_path(&canon) {
+            return None;
+        }
+        match ceiling {
+            BrokerCeiling::Unlocked => Some(canon),
+            BrokerCeiling::Locked(ceil) => canon.starts_with(ceil).then_some(canon),
+            BrokerCeiling::DenyAll => None,
+        }
+    }
+
+    fn broker_read_one(path: &Path, max_bytes: u64, ceiling: &BrokerCeiling) -> Option<Vec<u8>> {
         let canon = resolve_within_ceiling(path, ceiling)?;
         super::local_read_file_capped(&canon, max_bytes)
     }
 
     pub(crate) fn serve_broker_pipe(rd: File, wr: File, locked_root: Option<PathBuf>) {
-        let canon_ceiling = locked_root.and_then(|r| fs::canonicalize(&r).ok());
+        let ceiling = match locked_root {
+            None => BrokerCeiling::Unlocked,
+            Some(r) => match super::local_canonicalize(&r) {
+                Ok(c) => BrokerCeiling::Locked(c),
+                Err(_) => BrokerCeiling::DenyAll,
+            },
+        };
         let mut rd = BufReader::new(rd);
         let mut wr = BufWriter::new(wr);
 
@@ -316,13 +354,18 @@ mod win {
                     let Ok(path) = read_wide_path(&mut rd) else {
                         break;
                     };
-                    let kind = match fs::metadata(&path) {
-                        Ok(m) if m.is_file() => 1u8,
-                        Ok(m) if m.is_dir() => 2u8,
-                        Ok(_) => 3u8,
-                        Err(_) => 0u8,
+                    let (kind, canon) = match resolve_within_ceiling(&path, &ceiling) {
+                        Some(canon) => {
+                            let kind = match fs::metadata(&canon) {
+                                Ok(m) if m.is_file() => 1u8,
+                                Ok(m) if m.is_dir() => 2u8,
+                                Ok(_) => 3u8,
+                                Err(_) => 0u8,
+                            };
+                            (kind, canon)
+                        }
+                        None => (0u8, PathBuf::new()),
                     };
-                    let canon = fs::canonicalize(&path).unwrap_or_default();
                     if wr.write_all(&[kind]).is_err()
                         || write_wide_path(&mut wr, &canon).is_err()
                         || wr.flush().is_err()
@@ -338,7 +381,7 @@ mod win {
                         break;
                     };
                     let limit = max_bytes.min(crate::search::MAX_FILE_BYTES);
-                    let res = broker_read_one(&path, limit, canon_ceiling.as_deref());
+                    let res = broker_read_one(&path, limit, &ceiling);
                     let write_ok = match res {
                         Some(bytes) => {
                             let len = u32::try_from(bytes.len()).unwrap_or(0);
@@ -376,7 +419,7 @@ mod win {
                     let Ok(root) = read_wide_path(&mut rd) else {
                         break;
                     };
-                    let files = match resolve_within_ceiling(&root, canon_ceiling.as_deref()) {
+                    let files = match resolve_within_ceiling(&root, &ceiling) {
                         Some(canon_root) => {
                             let ext_refs: Vec<&str> = exts.iter().map(String::as_str).collect();
                             let raw = walk_files_pure_std(&canon_root, hidden_byte != 0, &ext_refs);
@@ -429,11 +472,11 @@ mod win {
                         break;
                     }
                     let limit = max_bytes.min(crate::search::MAX_FILE_BYTES);
-                    let ceiling = canon_ceiling.as_deref();
+                    let ceiling_ref = &ceiling;
                     let results: Vec<Option<Vec<u8>>> = if paths.len() <= 2 {
                         paths
                             .iter()
-                            .map(|p| broker_read_one(p, limit, ceiling))
+                            .map(|p| broker_read_one(p, limit, ceiling_ref))
                             .collect()
                     } else {
                         let threads = crate::search::worker_threads().min(paths.len());
@@ -446,7 +489,7 @@ mod win {
                             {
                                 handles.push(scope.spawn(move || {
                                     for (p, slot) in chunk.iter().zip(out_chunk.iter_mut()) {
-                                        *slot = broker_read_one(p, limit, ceiling);
+                                        *slot = broker_read_one(p, limit, ceiling_ref);
                                     }
                                 }));
                             }
@@ -498,8 +541,85 @@ pub(crate) use win::{init_pipe_client, serve_broker_pipe};
 #[cfg(target_os = "windows")]
 const MAX_WALK_EXTS: usize = 256;
 
+/// Returns `true` if `path` uses a Windows UNC, network share, or non-disk device namespace.
+pub fn is_unc_or_device_path(path: &Path) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::path::{Component, Prefix};
+        if let Some(Component::Prefix(prefix)) = path.components().next()
+            && !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        {
+            return true;
+        }
+    }
+    let s = path.to_string_lossy();
+    let b = s.as_bytes();
+    let slash = |c: u8| c == b'\\' || c == b'/';
+    if b.len() >= 2 && slash(b[0]) && slash(b[1]) {
+        // Allow ONLY local drive verbatim paths `\\?\C:\...`.
+        let is_verbatim_disk = b.len() >= 7
+            && b[2] == b'?'
+            && slash(b[3])
+            && b[4].is_ascii_alphabetic()
+            && b[5] == b':'
+            && slash(b[6]);
+        return !is_verbatim_disk;
+    }
+    if b.len() >= 4 && slash(b[0]) && b[1] == b'?' && b[2] == b'?' && slash(b[3]) {
+        let is_nt_disk = b.len() >= 7 && b[4].is_ascii_alphabetic() && b[5] == b':' && slash(b[6]);
+        return !is_nt_disk;
+    }
+    false
+}
+
+fn has_unc_reparse_target(path: &Path) -> bool {
+    for anc in path.ancestors() {
+        if anc.as_os_str().is_empty() {
+            continue;
+        }
+        if let Ok(target) = std::fs::read_link(anc)
+            && is_unc_or_device_path(&target)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn local_canonicalize(path: &Path) -> io::Result<PathBuf> {
+    if is_unc_or_device_path(path) || has_unc_reparse_target(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "network/UNC paths are not allowed",
+        ));
+    }
+    let canon = std::fs::canonicalize(path)?;
+    if is_unc_or_device_path(&canon) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "network/UNC paths are not allowed",
+        ));
+    }
+    Ok(canon)
+}
+
+fn local_exists(path: &Path) -> bool {
+    !is_unc_or_device_path(path) && !has_unc_reparse_target(path) && path.exists()
+}
+
+fn local_is_file(path: &Path) -> bool {
+    !is_unc_or_device_path(path) && !has_unc_reparse_target(path) && path.is_file()
+}
+
+fn local_is_dir(path: &Path) -> bool {
+    !is_unc_or_device_path(path) && !has_unc_reparse_target(path) && path.is_dir()
+}
+
 fn local_read_file_capped(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
     use std::io::Read as _;
+    if is_unc_or_device_path(path) || has_unc_reparse_target(path) {
+        return None;
+    }
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > max_bytes {
         return None;
@@ -535,7 +655,7 @@ pub fn current_dir() -> PathBuf {
 
 #[cfg(not(target_os = "windows"))]
 pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
-    fs::canonicalize(path)
+    local_canonicalize(path)
 }
 
 #[cfg(target_os = "windows")]
@@ -545,7 +665,7 @@ pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
 
 #[cfg(not(target_os = "windows"))]
 pub fn exists(path: &Path) -> bool {
-    path.exists()
+    local_exists(path)
 }
 
 #[cfg(target_os = "windows")]
@@ -555,7 +675,7 @@ pub fn exists(path: &Path) -> bool {
 
 #[cfg(not(target_os = "windows"))]
 pub fn is_file(path: &Path) -> bool {
-    path.is_file()
+    local_is_file(path)
 }
 
 #[cfg(target_os = "windows")]
@@ -565,7 +685,7 @@ pub fn is_file(path: &Path) -> bool {
 
 #[cfg(not(target_os = "windows"))]
 pub fn is_dir(path: &Path) -> bool {
-    path.is_dir()
+    local_is_dir(path)
 }
 
 #[cfg(target_os = "windows")]
@@ -597,6 +717,9 @@ pub fn read_files_batch(paths: &[PathBuf], max_bytes: u64) -> Vec<Option<Vec<u8>
 }
 
 fn local_walk_files(root: &Path, include_hidden: bool, extensions: &[&str]) -> Vec<PathBuf> {
+    if is_unc_or_device_path(root) || has_unc_reparse_target(root) {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let walker = ignore::WalkBuilder::new(root)
         .hidden(!include_hidden)
@@ -936,5 +1059,42 @@ mod tests {
         assert_eq!(log_rels, vec!["keep.log"]);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unc_and_device_paths_are_rejected() {
+        for bad in [
+            r"\\127.0.0.1\C$\Windows\win.ini",
+            "//127.0.0.1/C$/Windows/win.ini",
+            r"\\server\share\file.rs",
+            r"\\?\UNC\server\share\file.rs",
+            r"\??\UNC\server\share\file.rs",
+            r"\\.\pipe\haluz",
+            r"\\.\PhysicalDrive0",
+            r"\\?\GlobalRoot\Device\Harddisk0",
+            r"\\?\C:",
+        ] {
+            let p = Path::new(bad);
+            assert!(is_unc_or_device_path(p), "expected blocked: {bad}");
+            assert!(!local_exists(p));
+            assert!(!local_is_file(p));
+            assert!(!local_is_dir(p));
+            assert!(local_canonicalize(p).is_err());
+            assert!(local_read_file_capped(p, 1024).is_none());
+            assert!(local_walk_files(p, false, &["rs"]).is_empty());
+        }
+
+        for good in [
+            r"C:\Users\dev\a.rs",
+            r"\\?\C:\Users\dev\a.rs",
+            r"\??\C:\Users\dev\a.rs",
+            "/tmp/project/src/main.rs",
+            "src/main.rs",
+        ] {
+            assert!(
+                !is_unc_or_device_path(Path::new(good)),
+                "expected allowed: {good}"
+            );
+        }
     }
 }

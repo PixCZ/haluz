@@ -25,8 +25,8 @@ Core invariants:
   - `haluz`: strictly read-only, no-network, no-exec (`sandbox_init` / Seatbelt on macOS,
     `prctl` + Landlock on Linux) with zero file-writing or installer code compiled in. On Windows
     it re-execs into a 0-capability AppContainer worker (no host writes, no network via WFP/BFE, no
-    direct disk, no `exec`, Job + `SetProcessMitigationPolicy`) served by a Low-IL pure-`std`
-    read-only pipe broker.
+    direct disk, no `exec`, Job + `SetProcessMitigationPolicy`) served by an Untrusted-IL pure-`std`
+    read-only pipe broker that blocks UNC/SMB and device paths.
   - `haluz-setup`: separate binary with zero network imports verified in CI (`--no-net-binary`).
     Enters a write-whitelisted sandbox on macOS (Seatbelt no-network, no-exec) and Linux (`prctl`
     + Landlock no-exec, no TCP on ABI v4+, writes confined to `$HOME` / `$XDG_CONFIG_HOME` /

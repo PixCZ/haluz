@@ -17,7 +17,10 @@ fn haluz_bin() -> &'static str {
     {
         static ACL_INIT: std::sync::Once = std::sync::Once::new();
         ACL_INIT.call_once(|| {
-            let out = Command::new("icacls")
+            let icacls = haluz::sandbox::windows_system32_dir()
+                .expect("resolve system32")
+                .join("icacls.exe");
+            let out = Command::new(&icacls)
                 .arg(bin)
                 .args(["/grant", "*S-1-15-2-1:RX"])
                 .output()
@@ -1495,6 +1498,145 @@ class App {
     assert!(
         ok_txt.contains("App.java:6"),
         "expected App.java:6 in:\n{ok_txt}"
+    );
+}
+
+#[test]
+fn unc_paths_blocked_and_no_existence_oracle_outside_root() {
+    let fx = TempFixture::new("unc_oracle");
+    fx.write("App.java", "class UserService { void save(String u) {} }\n");
+    let outside = TempFixture::new("unc_outside");
+    outside.write("secret.java", "class Secret { void leak() {} }\n");
+    let existing_outside = outside.path().join("secret.java");
+    let missing_outside = outside.path().join("does_not_exist.java");
+    let unc_path = r"\\127.0.0.1\C$\Windows\win.ini";
+
+    let bin = haluz_bin();
+
+    // 1. Locked MCP: UNC path blocked + existing vs missing outside paths return identical error.
+    let mut locked = Command::new(bin)
+        .arg("mcp")
+        .arg(fx.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn haluz mcp <root>");
+    {
+        let mut stdin = locked.stdin.take().expect("stdin");
+        for req in [
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2024-11-05" }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "code_explore",
+                    "arguments": { "query": "save", "path": unc_path }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "code_explore",
+                    "arguments": { "query": "leak", "path": existing_outside.to_string_lossy() }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "code_explore",
+                    "arguments": { "query": "leak", "path": missing_outside.to_string_lossy() }
+                }
+            }),
+        ] {
+            writeln!(stdin, "{req}").expect("write");
+        }
+    }
+    let locked_out = locked.wait_with_output().expect("wait locked");
+    assert!(locked_out.status.success());
+    let locked_resps: Vec<Value> = String::from_utf8_lossy(&locked_out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("json"))
+        .collect();
+    assert_eq!(locked_resps.len(), 4);
+    assert_eq!(locked_resps[1]["result"]["isError"], true);
+    assert!(
+        locked_resps[1]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("access denied")
+    );
+    assert_eq!(locked_resps[2]["result"]["isError"], true);
+    assert_eq!(locked_resps[3]["result"]["isError"], true);
+    let err_existing = locked_resps[2]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    let err_missing = locked_resps[3]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert_eq!(
+        err_existing, err_missing,
+        "existence oracle leak: existing={err_existing:?} missing={err_missing:?}"
+    );
+    assert!(err_existing.contains("access denied"));
+    assert!(
+        !err_existing.contains(existing_outside.to_string_lossy().as_ref()),
+        "leaked path in error: {err_existing}"
+    );
+
+    // 2. Unlocked MCP (`haluz mcp` without root): UNC path is STILL blocked before OS I/O.
+    let mut unlocked = Command::new(bin)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn haluz mcp");
+    {
+        let mut stdin = unlocked.stdin.take().expect("stdin");
+        for req in [
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2024-11-05" }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "code_explore",
+                    "arguments": { "query": "save", "path": unc_path }
+                }
+            }),
+        ] {
+            writeln!(stdin, "{req}").expect("write");
+        }
+    }
+    let unlocked_out = unlocked.wait_with_output().expect("wait unlocked");
+    assert!(unlocked_out.status.success());
+    let unlocked_resps: Vec<Value> = String::from_utf8_lossy(&unlocked_out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("json"))
+        .collect();
+    assert_eq!(unlocked_resps.len(), 2);
+    assert_eq!(unlocked_resps[1]["result"]["isError"], true);
+    assert!(
+        unlocked_resps[1]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("access denied")
     );
 }
 

@@ -392,31 +392,24 @@ Response (single-line JSON on `stdout`):
 
 ## Security Model
 
-I come from a corporate environment myself and know how critical protecting proprietary source code is — even against a compromised dependency or build update. That is why `haluz` goes out of its way to defend both build time and runtime: zero network crates, supply-chain and compiled-binary scans in CI, OS kernel sandboxes on macOS, Linux, and Windows, binary hardening flags, and runtime syscall/firewall audits.
+I come from a corporate environment myself, so protecting proprietary source code is my top priority — even against a compromised dependency or update. `haluz` defends your code at both build time and runtime:
 
-### Architecture guarantees (all platforms)
+- **Zero network by design**: no networking or async crates in `Cargo.lock`, and no telemetry.
+- **Separate read-only binary**: `haluz` never writes to disk and contains no installer code; `haluz-setup` is a separate binary used only when you explicitly install or configure clients.
+- **OS kernel sandboxes on every platform**:
+  - **macOS (Seatbelt)** — `haluz`: read-only (locked to workspace), no network, no subprocesses. `haluz-setup`: no network, no subprocesses, writes limited to install/config paths.
+  - **Linux (Landlock)** — `haluz`: read-only, no subprocesses, TCP blocked (kernel ABI v4+). `haluz-setup`: no subprocesses, TCP blocked (ABI v4+), writes limited to user config dirs.
+  - **Windows (AppContainer)** — `haluz`: parser & search run inside a 0-capability AppContainer (no network, no host writes, no subprocesses); a minimal std-only Untrusted-IL broker reads local files with UNC/SMB paths blocked. `haluz-setup`: zero network imports + Windows process hardening.
+- **Locking reads to a workspace**: by default `haluz mcp` serves any local repository your agent works in; pass `haluz mcp <ROOT>` to confine all reads strictly inside one directory.
+- **Automated supply-chain & binary audits in CI**: every build scans dependencies and compiled binaries for hidden network APIs/strings, verifies binary hardening, and runs live network-silence traces ([`scripts/check-supply-chain.py`](scripts/check-supply-chain.py)).
 
-- **Supply-chain protection for your source code**: protecting company code even against a compromised dependency or build update is a top priority. `Cargo.lock` contains zero network or async-runtime crates, enforced in CI by [`scripts/check-supply-chain.py`](scripts/check-supply-chain.py): allowlisted `proc-macro` and `build.rs` crates, pre-`main` static-constructor and dependency source scans, strict Windows PE DLL allowlist, PE hardening flags (`CFG`, `ASLR`, `DEP`, `CET`), ASCII/UTF-16LE binary string scan (including static Linux builds), Mach-O/ELF symbol verification, and runtime `strace` / Windows WFP event-log tracing.
-- **Two separate binaries**: `haluz` (MCP server, CLI, and NDJSON worker) never needs to write to disk and ships with no installer or config-editing code compiled in. `haluz-setup` is a separate binary so only the installer holds write logic for `~/.local/bin` and AI client config files when you explicitly run it.
-
-### OS kernel sandbox
-
-| Binary        | macOS (`sandbox_init` / Seatbelt)                                                    | Linux (`prctl` + Landlock)                                                                     | Windows (AppContainer + Mitigations)                                                                                          |
-| ------------- | ------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `haluz`       | No writes, no network, no `exec` (+ read-lock to `<ROOT>` in `mcp`/`json`)           | No writes, no `exec` (+ TCP bind/connect blocked on Landlock ABI v4+)                          | 0-capability AppContainer worker (no host writes, no network via WFP/BFE, no direct disk, no `exec`) + Low-IL broker          |
-| `haluz-setup` | No network, no `exec`; writes whitelisted to `~/.local/bin` & AI client config paths | No `exec`, no TCP (ABI v4+); writes confined to `$HOME` / `$XDG_CONFIG_HOME` / `$COPILOT_HOME` | Zero network imports (`--no-net-binary`), PE hardening (`CFG`/`CET`), dynamic-code / extension-point / signed-DLL mitigations |
-
-Verify kernel enforcement on your machine at any time:
+Verify sandbox enforcement on your machine at any time:
 
 ```sh
 haluz sandbox-check
 ```
 
-On Windows, `haluz.exe` automatically re-execs itself inside a 0-capability AppContainer (requiring `ALL APPLICATION PACKAGES` read+execute permission on `haluz.exe`, which `haluz-setup` and `npx` set automatically; for a portable ZIP, run `icacls haluz.exe /grant *S-1-15-2-1:RX` if prompted). For extra defense in depth, you can also block outbound connections on `haluz.exe` in Windows Firewall from an elevated PowerShell prompt:
-
-```powershell
-New-NetFirewallRule -DisplayName "haluz no-net" -Direction Outbound -Program "$env:LOCALAPPDATA\haluz\haluz.exe" -Action Block
-```
+> **Windows portable ZIP note:** `haluz-setup` and `npx` configure AppContainer permissions automatically. If you extract the portable ZIP manually and Windows prompts for permissions, run `icacls haluz.exe /grant *S-1-15-2-1:RX`.
 
 ## License
 

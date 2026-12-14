@@ -952,11 +952,18 @@ fn copy_binary_atomic(src: &Path, dst: &Path) -> Result<(), String> {
         .file_name()
         .is_some_and(|n| n.eq_ignore_ascii_case("haluz.exe"))
     {
-        let out = std::process::Command::new("icacls")
+        let icacls = haluz::sandbox::windows_system32_dir()?.join("icacls.exe");
+        let out = std::process::Command::new(&icacls)
             .arg(&tmp)
             .args(["/grant", "*S-1-15-2-1:RX"])
             .output()
-            .map_err(|e| format!("failed to run icacls on `{}`: {e}", tmp.display()))?;
+            .map_err(|e| {
+                format!(
+                    "failed to run `{}` on `{}`: {e}",
+                    icacls.display(),
+                    tmp.display()
+                )
+            })?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
             return Err(format!("icacls failed for `{}`: {stderr}", tmp.display()));

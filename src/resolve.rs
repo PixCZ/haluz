@@ -551,6 +551,9 @@ fn explore_scoped(req: &ExploreRequest, ceiling: Option<&Path>) -> Result<Explor
     if req.query.trim().is_empty() {
         return Err("query must not be empty".to_string());
     }
+    if crate::vfs::is_unc_or_device_path(&req.path) {
+        return Err("access denied: network/UNC paths are not allowed".to_string());
+    }
     if !crate::vfs::exists(&req.path) {
         return Err(format!("path does not exist: {}", req.path.display()));
     }

@@ -29,20 +29,26 @@ pub fn enter_installer_sandbox(home: &Path) -> Result<(), String> {
     os_enter_installer_sandbox(home)
 }
 
-/// Validates that `requested` resolves inside `root` (prevents `..` / symlink escapes).
+/// Validates that `requested` resolves inside `root` (prevents `..` / symlink escapes
+/// and reveals neither existence nor junction targets outside `root`).
 pub fn validate_path_within_root(requested: &Path, root: &Path) -> Result<PathBuf, String> {
+    if crate::vfs::is_unc_or_device_path(root) || crate::vfs::is_unc_or_device_path(requested) {
+        return Err("access denied: network/UNC paths are not allowed".to_string());
+    }
     let canon_root = crate::vfs::canonicalize(root)
         .map_err(|e| format!("failed to canonicalize root `{}`: {e}", root.display()))?;
-    let canon_req = crate::vfs::canonicalize(requested)
-        .map_err(|e| format!("failed to resolve path `{}`: {e}", requested.display()))?;
+    let Ok(canon_req) = crate::vfs::canonicalize(requested) else {
+        return Err("access denied: path is outside locked workspace".to_string());
+    };
     if !canon_req.starts_with(&canon_root) {
-        return Err(format!(
-            "access denied: `{}` is outside locked workspace `{}`",
-            canon_req.display(),
-            canon_root.display()
-        ));
+        return Err("access denied: path is outside locked workspace".to_string());
     }
     Ok(canon_req)
+}
+
+#[cfg(target_os = "windows")]
+pub fn windows_system32_dir() -> Result<PathBuf, String> {
+    windows_sandbox::system32_dir()
 }
 
 fn is_net_denied(err: &std::io::Error) -> bool {
@@ -633,10 +639,10 @@ fn os_enter_installer_sandbox(home: &Path) -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 mod windows_sandbox {
-    use std::ffi::{OsStr, c_void};
+    use std::ffi::{OsStr, OsString, c_void};
     use std::fs::File;
     use std::mem::size_of;
-    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::io::FromRawHandle;
     use std::path::{Path, PathBuf};
     use std::ptr;
@@ -649,6 +655,7 @@ mod windows_sandbox {
     const TOKEN_INTEGRITY_LEVEL: u32 = 25;
     const TOKEN_IS_APP_CONTAINER: u32 = 29;
     const SE_GROUP_INTEGRITY: u32 = 0x0000_0020;
+    const SECURITY_MANDATORY_UNTRUSTED_RID: u32 = 0x0000_0000;
     const SECURITY_MANDATORY_LOW_RID: u32 = 0x0000_1000;
 
     const JOB_OBJECT_BASIC_LIMIT_INFORMATION_CLASS: u32 = 2;
@@ -845,6 +852,7 @@ mod windows_sandbox {
             lp_process_information: *mut ProcessInformation,
         ) -> i32;
         fn ResumeThread(h_thread: Handle) -> u32;
+        fn TerminateProcess(h_process: Handle, u_exit_code: u32) -> i32;
         fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: u32) -> u32;
         fn GetExitCodeProcess(h_process: Handle, lp_exit_code: *mut u32) -> i32;
         fn GetCommandLineW() -> *const u16;
@@ -1002,6 +1010,14 @@ mod windows_sandbox {
         buf.truncate(n as usize);
         buf.push(0);
         Ok(buf)
+    }
+
+    pub(super) fn system32_dir() -> Result<PathBuf, String> {
+        let mut wide = system32_wide()?;
+        if wide.last() == Some(&0) {
+            wide.pop();
+        }
+        Ok(PathBuf::from(OsString::from_wide(&wide)))
     }
 
     fn command_line_wide_mut() -> Vec<u16> {
@@ -1360,7 +1376,20 @@ mod windows_sandbox {
             ));
         }
 
-        let worker_job = apply_worker_job(proc_info.h_process).ok();
+        let worker_job = match apply_worker_job(proc_info.h_process) {
+            Ok(job) => job,
+            Err(e) => {
+                // SAFETY: Terminate the still-suspended worker and clean up handles before failing closed.
+                unsafe {
+                    TerminateProcess(proc_info.h_process, 1);
+                    CloseHandle(proc_info.h_thread);
+                    CloseHandle(proc_info.h_process);
+                    CloseHandle(broker_rd);
+                    CloseHandle(broker_wr);
+                }
+                return Err(e);
+            }
+        };
 
         // SAFETY: `proc_info.h_thread` is a valid suspended thread handle.
         unsafe {
@@ -1370,13 +1399,12 @@ mod windows_sandbox {
 
         // Lock down the broker itself before serving any worker requests.
         if let Err(e) = lock_broker_process() {
-            // SAFETY: Terminate/close handles before reporting failure.
+            // SAFETY: Terminate worker and close handles before reporting failure.
             unsafe {
+                TerminateProcess(proc_info.h_process, 1);
                 CloseHandle(broker_rd);
                 CloseHandle(broker_wr);
-                if let Some(j) = worker_job {
-                    CloseHandle(j);
-                }
+                CloseHandle(worker_job);
                 CloseHandle(proc_info.h_process);
             }
             return Err(e);
@@ -1394,14 +1422,12 @@ mod windows_sandbox {
             WaitForSingleObject(proc_info.h_process, INFINITE);
             GetExitCodeProcess(proc_info.h_process, &mut exit_code);
             CloseHandle(proc_info.h_process);
-            if let Some(j) = worker_job {
-                CloseHandle(j);
-            }
+            CloseHandle(worker_job);
         }
         std::process::exit(exit_code as i32);
     }
 
-    fn lower_integrity_to_low() -> Result<(), String> {
+    fn lower_integrity(rid: u32) -> Result<(), String> {
         let mut token: Handle = ptr::null_mut();
         // SAFETY: `GetCurrentProcess` returns a pseudo-handle and `token` is a valid out-pointer.
         let ok_open = unsafe {
@@ -1420,24 +1446,12 @@ mod windows_sandbox {
         let authority = SidIdentifierAuthority {
             value: [0, 0, 0, 0, 0, 16],
         };
-        let mut low_sid: *mut c_void = ptr::null_mut();
-        // SAFETY: Valid authority struct and out-pointer; allocates the mandatory Low IL SID.
+        let mut il_sid: *mut c_void = ptr::null_mut();
+        // SAFETY: Valid authority struct and out-pointer; allocates the mandatory IL SID.
         let ok_sid = unsafe {
-            AllocateAndInitializeSid(
-                &authority,
-                1,
-                SECURITY_MANDATORY_LOW_RID,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                &mut low_sid,
-            )
+            AllocateAndInitializeSid(&authority, 1, rid, 0, 0, 0, 0, 0, 0, 0, &mut il_sid)
         };
-        if ok_sid == 0 || low_sid.is_null() {
+        if ok_sid == 0 || il_sid.is_null() {
             // SAFETY: `GetLastError` and `CloseHandle` use valid handles obtained above.
             let err = unsafe {
                 let e = GetLastError();
@@ -1449,13 +1463,13 @@ mod windows_sandbox {
             ));
         }
 
-        // SAFETY: `low_sid` is valid; `tml` references it only across `SetTokenInformation`
-        // before freeing `low_sid` and closing `token` in all outcomes.
+        // SAFETY: `il_sid` is valid; `tml` references it only across `SetTokenInformation`
+        // before freeing `il_sid` and closing `token` in all outcomes.
         let (ok_set, err) = unsafe {
-            let sid_len = GetLengthSid(low_sid) as usize;
+            let sid_len = GetLengthSid(il_sid) as usize;
             let tml = TokenMandatoryLabel {
                 label: SidAndAttributes {
-                    sid: low_sid,
+                    sid: il_sid,
                     attributes: SE_GROUP_INTEGRITY,
                 },
             };
@@ -1466,7 +1480,7 @@ mod windows_sandbox {
                 (size_of::<TokenMandatoryLabel>() + sid_len) as u32,
             );
             let e = if ok == 0 { GetLastError() } else { 0 };
-            FreeSid(low_sid);
+            FreeSid(il_sid);
             CloseHandle(token);
             (ok, e)
         };
@@ -1605,7 +1619,7 @@ mod windows_sandbox {
     }
 
     fn lock_broker_process() -> Result<(), String> {
-        lower_integrity_to_low()?;
+        lower_integrity(SECURITY_MANDATORY_UNTRUSTED_RID)?;
         let _ = set_mitigation_flags(PROCESS_DYNAMIC_CODE_POLICY, 0x1)?;
         let _ = set_mitigation_flags(PROCESS_EXTENSION_POINT_DISABLE_POLICY, 0x1)?;
         let _ = set_mitigation_flags(PROCESS_SIGNATURE_POLICY, 0x1)?;
@@ -1617,7 +1631,7 @@ mod windows_sandbox {
     pub(super) fn enter_readonly() -> Result<(), String> {
         let in_ac = is_in_appcontainer()?;
         if !in_ac {
-            lower_integrity_to_low()?;
+            lower_integrity(SECURITY_MANDATORY_LOW_RID)?;
         }
         apply_mitigations(in_ac)
     }
