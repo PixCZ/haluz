@@ -1816,7 +1816,9 @@ fn install_setup_uninstall_in_isolated_home() {
         .expect("run installed sandbox-check");
     assert!(
         check_installed.status.success(),
-        "installed haluz failed sandbox-check"
+        "installed haluz failed sandbox-check: stdout={} stderr={}",
+        String::from_utf8_lossy(&check_installed.stdout),
+        String::from_utf8_lossy(&check_installed.stderr),
     );
 
     // Idempotent 2nd install must not duplicate Codex TOML sections or Claude allow rules.

@@ -49,6 +49,29 @@ fn is_net_denied(err: &std::io::Error) -> bool {
         || (cfg!(target_os = "windows") && matches!(err.raw_os_error(), Some(10013)))
 }
 
+fn probe_write_denied(dir: &Path, label: &str) -> Result<(), String> {
+    let probe_path = dir.join(format!("haluz_probe_{}.tmp", std::process::id()));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&probe_path)
+    {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe_path);
+            Err(format!(
+                "SECURITY FAILURE: {label} disk write to `{}` was NOT blocked by sandbox",
+                probe_path.display()
+            ))
+        }
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => Ok(()),
+        Err(e) => Err(format!(
+            "unexpected error on {label} write probe `{}`: {e}",
+            probe_path.display()
+        )),
+    }
+}
+
 /// Activates the strict read-only sandbox and probes read, write, network, and exec
 /// to prove the kernel enforces all security boundaries.
 pub fn run_sandbox_self_check() -> Result<String, String> {
@@ -83,48 +106,32 @@ pub fn run_sandbox_self_check() -> Result<String, String> {
         return Ok(report);
     }
 
-    // 2. Write must be denied by kernel.
-    let probe_path = std::env::temp_dir().join(format!("haluz_probe_{}.tmp", std::process::id()));
-    match fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&probe_path)
-    {
-        Ok(_) => {
-            let _ = fs::remove_file(&probe_path);
-            return Err("SECURITY FAILURE: disk write was NOT blocked by sandbox".to_string());
+    // 2. Write to host filesystem must be denied by kernel.
+    if cfg!(target_os = "windows") {
+        if let Some(exe_dir) = exe.parent() {
+            probe_write_denied(exe_dir, "binary-dir")?;
         }
-        Err(e) if e.kind() == ErrorKind::PermissionDenied => {}
-        Err(e) => {
-            return Err(format!("unexpected error on write probe: {e}"));
-        }
-    }
-    if cfg!(target_os = "windows")
-        && let Some(profile) = std::env::var_os("USERPROFILE")
-    {
-        let local_low = PathBuf::from(profile).join("AppData").join("LocalLow");
-        if crate::vfs::is_dir(&local_low) {
-            let low_probe = local_low.join(format!("haluz_probe_{}.tmp", std::process::id()));
-            match fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&low_probe)
-            {
-                Ok(_) => {
-                    let _ = fs::remove_file(&low_probe);
-                    return Err(
-                        "SECURITY FAILURE: LocalLow disk write was NOT blocked by AppContainer"
-                            .to_string(),
-                    );
-                }
-                Err(e) if e.kind() == ErrorKind::PermissionDenied => {}
-                Err(e) => {
-                    return Err(format!("unexpected error on LocalLow write probe: {e}"));
-                }
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            let profile = PathBuf::from(profile);
+            if crate::vfs::is_dir(&profile) {
+                probe_write_denied(&profile, "userprofile")?;
+            }
+            let local_temp = profile.join("AppData").join("Local").join("Temp");
+            if crate::vfs::is_dir(&local_temp) {
+                probe_write_denied(&local_temp, "host-temp")?;
+            }
+            let local_low = profile.join("AppData").join("LocalLow");
+            if crate::vfs::is_dir(&local_low) {
+                probe_write_denied(&local_low, "LocalLow")?;
             }
         }
+        let temp_dir = std::env::temp_dir();
+        let temp_lower = temp_dir.to_string_lossy().to_ascii_lowercase();
+        if !temp_lower.contains("\\appdata\\local\\packages\\") {
+            probe_write_denied(&temp_dir, "temp")?;
+        }
+    } else {
+        probe_write_denied(&std::env::temp_dir(), "temp")?;
     }
     report.push_str("write: DENIED (PASS)\n");
 

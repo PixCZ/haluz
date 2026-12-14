@@ -399,10 +399,10 @@ Response (single-line JSON on `stdout`):
 
 ### OS kernel sandbox
 
-| Binary        | macOS (`sandbox_init` / Seatbelt)                                                    | Linux (`prctl` + Landlock)                                            | Windows (AppContainer + Broker)                                                                                           |
-| ------------- | ------------------------------------------------------------------------------------ | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `haluz`       | No writes, no network, no `exec` (+ read-lock to `<ROOT>` in `mcp`/`json`)           | No writes, no `exec` (+ TCP bind/connect blocked on Landlock ABI v4+) | 0-capability AppContainer worker (no writes anywhere, no network via WFP/BFE, no direct disk, no `exec`) + Low-IL broker |
-| `haluz-setup` | No network, no `exec`; writes whitelisted to `~/.local/bin` & AI client config paths | Not implemented yet                                                   | Not implemented yet                                                                                                       |
+| Binary        | macOS (`sandbox_init` / Seatbelt)                                                    | Linux (`prctl` + Landlock)                                            | Windows (AppContainer + Broker)                                                                                       |
+| ------------- | ------------------------------------------------------------------------------------ | --------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `haluz`       | No writes, no network, no `exec` (+ read-lock to `<ROOT>` in `mcp`/`json`)           | No writes, no `exec` (+ TCP bind/connect blocked on Landlock ABI v4+) | 0-capability AppContainer worker (no host writes, no network via WFP/BFE, no direct disk, no `exec`) + Low-IL broker |
+| `haluz-setup` | No network, no `exec`; writes whitelisted to `~/.local/bin` & AI client config paths | Not implemented yet                                                   | Not implemented yet                                                                                                   |
 
 Verify kernel enforcement on your machine at any time:
 
