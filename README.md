@@ -392,6 +392,8 @@ Response (single-line JSON on `stdout`):
 
 ## Security Model
 
+I come from a corporate environment myself and know how critical protecting proprietary source code is — even against a compromised dependency or build update. That is why `haluz` goes out of its way to defend both build time and runtime: zero network crates, supply-chain and compiled-binary scans in CI, OS kernel sandboxes on macOS, Linux, and Windows, binary hardening flags, and runtime syscall/firewall audits.
+
 ### Architecture guarantees (all platforms)
 
 - **Supply-chain protection for your source code**: protecting company code even against a compromised dependency or build update is a top priority. `Cargo.lock` contains zero network or async-runtime crates, enforced in CI by [`scripts/check-supply-chain.py`](scripts/check-supply-chain.py): allowlisted `proc-macro` and `build.rs` crates, pre-`main` static-constructor and dependency source scans, strict Windows PE DLL allowlist, PE hardening flags (`CFG`, `ASLR`, `DEP`, `CET`), ASCII/UTF-16LE binary string scan (including static Linux builds), Mach-O/ELF symbol verification, and runtime `strace` / Windows WFP event-log tracing.
