@@ -1063,14 +1063,18 @@ mod windows_sandbox {
             let invalid = INVALID_HANDLE_VALUE_ISIZE as Handle;
             if !h.is_null() && h != invalid {
                 let mut flags = 0u32;
-                // SAFETY: Check that `h` is a real kernel handle and mark it inheritable.
-                if unsafe { GetHandleInformation(h, &mut flags) } != 0
-                    && unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) }
-                        != 0
-                {
-                    *slot = h;
-                    if !inherit_handles.contains(&h) {
-                        inherit_handles.push(h);
+                // SAFETY: Check that `h` is a real kernel handle.
+                let ok_info = unsafe { GetHandleInformation(h, &mut flags) } != 0;
+                if ok_info {
+                    // SAFETY: Mark standard handle `h` as inheritable for `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`.
+                    let ok_inh = unsafe {
+                        SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)
+                    } != 0;
+                    if ok_inh {
+                        *slot = h;
+                        if !inherit_handles.contains(&h) {
+                            inherit_handles.push(h);
+                        }
                     }
                 }
             }
@@ -1261,8 +1265,8 @@ mod windows_sandbox {
         let wr_file = unsafe { File::from_raw_handle(broker_wr) };
         crate::vfs::serve_broker_pipe(rd_file, wr_file, locked_root.map(Path::to_path_buf));
 
-        // SAFETY: Wait for worker exit and retrieve its exit code.
         let mut exit_code: u32 = 1;
+        // SAFETY: Wait for worker exit, retrieve its exit code, and close process/job handles.
         unsafe {
             WaitForSingleObject(proc_info.h_process, INFINITE);
             GetExitCodeProcess(proc_info.h_process, &mut exit_code);

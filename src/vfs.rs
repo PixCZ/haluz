@@ -75,8 +75,8 @@ mod win {
         let mut raw = vec![0u8; len * 2];
         r.read_exact(&mut raw)?;
         let mut units = Vec::with_capacity(len);
-        for pair in raw.chunks_exact(2) {
-            units.push(u16::from_le_bytes([pair[0], pair[1]]));
+        for &[lo, hi] in raw.as_chunks::<2>().0 {
+            units.push(u16::from_le_bytes([lo, hi]));
         }
         Ok(PathBuf::from(std::ffi::OsString::from_wide(&units)))
     }
@@ -310,12 +310,7 @@ mod win {
         let mut rd = BufReader::new(rd);
         let mut wr = BufWriter::new(wr);
 
-        loop {
-            let op = match read_u8(&mut rd) {
-                Ok(op) => op,
-                Err(_) => break,
-            };
-
+        while let Ok(op) = read_u8(&mut rd) {
             match op {
                 OP_STAT => {
                     let Ok(path) = read_wide_path(&mut rd) else {
