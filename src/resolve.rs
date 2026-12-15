@@ -30,6 +30,7 @@ const MAX_SOURCE_LINES_PER_DEF: usize = 80;
 const MAX_TOTAL_SOURCE_LINES: usize = 200;
 const MAX_TYPE_SOURCE_PREVIEW_LINES: usize = 15;
 const MAX_TYPE_COMPACT_MEMBERS: usize = 30;
+const MAX_SHOWN_CALLEES: usize = 20;
 const MAX_TEST_RESULTS: usize = 8;
 /// A file outline is asked for whole: one line per def, so list up to the `max_results` ceiling.
 const MIN_OUTLINE_RESULTS: usize = 200;
@@ -95,6 +96,24 @@ const GENERIC_PRODUCER_NAMES: &[&str] = &[
     "get", "set", "new", "build", "run", "init", "clone", "from", "into", "default", "unwrap",
     "ok", "next", "read", "write", "call", "create", "make", "of", "parse", "value", "apply",
     "handle",
+];
+
+const TRIVIAL_CALLEE_NAMES: &[&str] = &[
+    "Ok",
+    "Err",
+    "Some",
+    "None",
+    "to_string",
+    "to_owned",
+    "into",
+    "from",
+    "clone",
+    "default",
+    "unwrap",
+    "expect",
+    "as_str",
+    "as_ref",
+    "as_deref",
 ];
 
 pub struct ExploreRequest {
@@ -171,6 +190,8 @@ pub struct ExploreResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub suggestions: Vec<String>,
     #[serde(skip)]
+    total_types: usize,
+    #[serde(skip)]
     max_results: usize,
     #[serde(skip)]
     include_source: bool,
@@ -205,9 +226,10 @@ impl ExploreResult {
             }
             dropped
         }
-        let dup_defs = add(&mut self.types, &[], other.types, |t| {
+        let dup_types = add(&mut self.types, &[], other.types, |t| {
             (t.path.clone(), t.start_line)
-        }) + add(&mut self.defs, &[], other.defs, |d| {
+        });
+        let dup_syms = add(&mut self.defs, &[], other.defs, |d| {
             (d.path.clone(), d.start_line)
         });
         let dup_calls = add(&mut self.calls, &self.test_calls, other.calls, |c| {
@@ -219,7 +241,8 @@ impl ExploreResult {
         if !self.symbol.split(' ').any(|t| t == other.symbol) {
             self.symbol = format!("{} {}", self.symbol, other.symbol);
         }
-        self.total_defs += other.total_defs.saturating_sub(dup_defs);
+        self.total_defs += other.total_defs.saturating_sub(dup_types + dup_syms);
+        self.total_types += other.total_types.saturating_sub(dup_types);
         self.total_calls += other.total_calls.saturating_sub(dup_calls + dup_tests);
         self.filtered_out += other.filtered_out;
         self.truncated_files = self.truncated_files.max(other.truncated_files);
@@ -230,9 +253,34 @@ impl ExploreResult {
                 self.callees.push(c);
             }
         }
+        self.callees.sort_by_key(|c| c.starts_with("?."));
         self.suggestions.extend(other.suggestions);
         if self.result_kind != other.result_kind {
             self.result_kind = ResultKind::Calls;
+        }
+    }
+
+    fn prefix_paths(&mut self, prefix: &str) {
+        let prefix = prefix.trim_end_matches('/');
+        if prefix.is_empty() {
+            return;
+        }
+        let add = |p: &mut String| {
+            if !p.is_empty() && !Path::new(p.as_str()).is_absolute() {
+                *p = format!("{prefix}/{p}");
+            }
+        };
+        for t in &mut self.types {
+            add(&mut t.path);
+        }
+        for d in &mut self.defs {
+            add(&mut d.path);
+        }
+        for c in &mut self.calls {
+            add(&mut c.path);
+        }
+        for c in &mut self.test_calls {
+            add(&mut c.path);
         }
     }
 
@@ -324,6 +372,13 @@ impl ExploreResult {
                         self.max_results
                     );
                 }
+            } else if self.total_types > self.types.len() {
+                let _ = writeln!(
+                    out,
+                    "- ... ({} more defs truncated by max_results={})",
+                    self.total_types - self.types.len(),
+                    self.max_results
+                );
             }
         }
         if self.result_kind == ResultKind::TypeUsages && !self.defs.is_empty() {
@@ -337,7 +392,7 @@ impl ExploreResult {
             for chunk in shown.chunks(8) {
                 let _ = writeln!(out, "- {}", chunk.join(", "));
             }
-            let total_members = self.total_defs.saturating_sub(self.types.len());
+            let total_members = self.total_defs.saturating_sub(self.total_types);
             if total_members > shown.len() {
                 let _ = writeln!(out, "- ... (+{} more members)", total_members - shown.len());
             }
@@ -392,8 +447,20 @@ impl ExploreResult {
 
         if !self.callees.is_empty() {
             out.push_str("\n## Callees\n");
-            let shown: Vec<&str> = self.callees.iter().take(20).map(String::as_str).collect();
+            let shown: Vec<&str> = self
+                .callees
+                .iter()
+                .take(MAX_SHOWN_CALLEES)
+                .map(String::as_str)
+                .collect();
             let _ = writeln!(out, "- {}", shown.join(", "));
+            if self.callees.len() > MAX_SHOWN_CALLEES {
+                let _ = writeln!(
+                    out,
+                    "- ... (+{} more callees)",
+                    self.callees.len() - MAX_SHOWN_CALLEES
+                );
+            }
         }
 
         if !self.suggestions.is_empty() {
@@ -617,7 +684,14 @@ fn explore_scoped(req: &ExploreRequest, ceiling: Option<&Path>) -> Result<Explor
     {
         let sub_rel = canon
             .strip_prefix(&repo_root)
-            .map(|p| p.display().to_string())
+            .map(|p| {
+                let s = p.display().to_string();
+                if cfg!(windows) {
+                    s.replace('\\', "/")
+                } else {
+                    s
+                }
+            })
             .unwrap_or_else(|_| req.path.display().to_string());
         let mut res = match explore_at_root(req, &canon, None) {
             // A file path may be relative to the repository root rather than the subdirectory.
@@ -643,6 +717,7 @@ fn explore_scoped(req: &ExploreRequest, ceiling: Option<&Path>) -> Result<Explor
                 return Ok(retry);
             }
         }
+        res.prefix_paths(&sub_rel);
         res.scope_note = Some(format!(
             "searched subdirectory `{sub_rel}` (repository root: `{}`)",
             repo_root.display()
@@ -1044,6 +1119,7 @@ fn explore_at_root_once(
                                 *p == d.path && *from <= d.start_line && d.end_line <= *to
                             })
                         });
+                        nested.total_types = nested.types.len();
                         nested.total_defs = nested.types.len() + nested.defs.len();
                     }
                 }
@@ -3241,6 +3317,7 @@ impl QuerySession {
                 ResultKind::TypeUsages,
             );
             res.total_defs += types.total_defs;
+            res.total_types += types.total_types;
             res.types = types.types;
         }
         Ok(res)
@@ -4991,9 +5068,13 @@ impl QuerySession {
     }
 
     fn collect_outgoing_callees(&mut self, defs: &[MatchedDef]) -> Vec<String> {
-        let mut out = Vec::new();
+        let mut repo_known = Vec::new();
+        let mut domain_other = Vec::new();
+        let mut builtin_noise = Vec::new();
+        let mut unknown = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         if defs.is_empty() {
-            return out;
+            return repo_known;
         }
         let saved_walks = self.extra_walks_remaining;
         self.extra_walks_remaining = 0;
@@ -5008,7 +5089,7 @@ impl QuerySession {
             entry.push(d.sym_idx);
         }
 
-        'outer: for path in ordered_paths {
+        for path in ordered_paths {
             let Some(facts) = self.files.get(path).cloned() else {
                 continue;
             };
@@ -5022,7 +5103,7 @@ impl QuerySession {
                 if !sym_indices.contains(&encl) {
                     continue;
                 }
-                let label = match &call.receiver {
+                let (tier, label) = match &call.receiver {
                     Some(recv) => {
                         if let Some((ty, _)) =
                             self.resolve_receiver_type(path, &facts, call, recv, 0)
@@ -5068,24 +5149,73 @@ impl QuerySession {
                                 })
                             })
                             .flatten();
-                            format!("{}.{}()", collection.unwrap_or(ty), call.callee_name)
+                            let display_ty = collection.as_deref().unwrap_or(ty.as_str());
+                            let locally_imported_type = collection.is_none()
+                                && facts.imports.iter().any(|i| {
+                                    (i.local_name == ty || i.original_name == ty)
+                                        && is_local_import(&i.module_path)
+                                });
+                            let in_repo = on_element
+                                || locally_imported_type
+                                || (collection.is_none()
+                                    && self
+                                        .files
+                                        .values()
+                                        .any(|f| f.types.iter().any(|t| t.name == ty)));
+                            let is_builtin = collection.is_some()
+                                || IGNORED_UNIVERSAL_TYPES.contains(&display_ty)
+                                || TypeRef::from_raw(display_ty).unwrapped.is_some()
+                                || TRIVIAL_CALLEE_NAMES.contains(&call.callee_name.as_str());
+                            let tier = if in_repo {
+                                0
+                            } else if is_builtin {
+                                2
+                            } else {
+                                1
+                            };
+                            (tier, format!("{display_ty}.{}()", call.callee_name))
                         } else {
-                            format!("?.{}()", call.callee_name)
+                            (3, format!("?.{}()", call.callee_name))
                         }
                     }
-                    None => format!("{}()", call.callee_name),
+                    None => {
+                        let locally_imported = facts.imports.iter().any(|i| {
+                            (i.local_name == call.callee_name
+                                || i.original_name == call.callee_name)
+                                && is_local_import(&i.module_path)
+                        });
+                        let in_repo = locally_imported
+                            || self.files.values().any(|f| {
+                                f.symbols.iter().any(|s| s.name == call.callee_name)
+                                    || f.types.iter().any(|t| t.name == call.callee_name)
+                            });
+                        let is_builtin = TRIVIAL_CALLEE_NAMES.contains(&call.callee_name.as_str());
+                        let tier = if in_repo {
+                            0
+                        } else if is_builtin {
+                            2
+                        } else {
+                            1
+                        };
+                        (tier, format!("{}()", call.callee_name))
+                    }
                 };
-                if !out.contains(&label) {
-                    out.push(label);
-                    if out.len() >= 20 {
-                        break 'outer;
+                if seen.insert(label.clone()) {
+                    match tier {
+                        0 => repo_known.push(label),
+                        1 => domain_other.push(label),
+                        2 => builtin_noise.push(label),
+                        _ => unknown.push(label),
                     }
                 }
             }
         }
 
         self.extra_walks_remaining = saved_walks;
-        out
+        repo_known.extend(domain_other);
+        repo_known.extend(builtin_noise);
+        repo_known.extend(unknown);
+        repo_known
     }
 
     fn collect_type_usages(&self, candidates: &[PathBuf], ident: &str) -> Vec<MatchedCall> {
@@ -5586,6 +5716,7 @@ impl QuerySession {
             query: raw_query.to_string(),
             symbol: symbol_label.to_string(),
             total_defs: defs.len() + type_defs.len(),
+            total_types: type_defs.len(),
             total_calls: calls.len(),
             filtered_out,
             truncated_files: self.truncated_files,
@@ -5603,6 +5734,16 @@ impl QuerySession {
             total_test_calls,
         }
     }
+}
+
+fn is_local_import(module_path: &str) -> bool {
+    let m = module_path.trim_matches(['"', '\'', '`']);
+    m.starts_with("crate::")
+        || m.starts_with("super::")
+        || m.starts_with("self::")
+        || m.starts_with("./")
+        || m.starts_with("../")
+        || m.starts_with('.')
 }
 
 /// True when a camelCase/snake_case word of `name` (4+ chars) is a prefix of the lowercase query

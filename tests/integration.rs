@@ -815,8 +815,12 @@ public class UserService {
         .as_str()
         .expect("initialize instructions");
     assert!(
-        instructions.contains("code_explore"),
-        "instructions should reference code_explore: {instructions}"
+        instructions.contains("code_explore")
+            && instructions.contains("exact text")
+            && instructions.contains("regex")
+            && instructions.contains("arbitrary files")
+            && !instructions.contains("only for plain text"),
+        "unexpected initialize instructions: {instructions}"
     );
 
     // Verify single dense tool
@@ -827,6 +831,29 @@ public class UserService {
     assert_eq!(tools[0]["name"], "code_explore");
     assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
     assert_eq!(tools[0]["annotations"]["openWorldHint"], false);
+    let desc = tools[0]["description"].as_str().expect("tool description");
+    assert!(
+        desc.contains("(prefer file)")
+            && desc.contains("\"exact text\"")
+            && desc.contains("(counts as read)")
+            && !desc.contains("before grep/read"),
+        "unexpected tool description: {desc}"
+    );
+    let path_desc = tools[0]["inputSchema"]["properties"]["path"]["description"]
+        .as_str()
+        .expect("path description");
+    assert!(
+        path_desc.contains("subdir") && path_desc.contains("optional"),
+        "unexpected path description: {path_desc}"
+    );
+    assert_eq!(
+        tools[0]["inputSchema"]["properties"]["max_results"]["minimum"],
+        1
+    );
+    assert_eq!(
+        tools[0]["inputSchema"]["properties"]["max_results"]["maximum"],
+        200
+    );
 
     // Verify tools/call output
     assert_eq!(responses[2]["id"], 3);
@@ -3242,7 +3269,18 @@ func fromB() {
         "expected passed file `b.go` to be boosted first:\n{file_out}"
     );
 
-    // 2. Passing an empty/unrelated subdir auto-expands to repo root when nothing matches there.
+    // 2. Passing a non-empty subdir keeps repo-root-relative paths in results.
+    let src_sub_out = run_explore(&fx.path().join("src"), "Command.Execute");
+    assert!(
+        src_sub_out.contains("> Scope: searched subdirectory `src`")
+            && src_sub_out.contains("src/a.go:10")
+            && src_sub_out.contains("src/b.go:6")
+            && !src_sub_out.contains("- a.go:")
+            && !src_sub_out.contains("- b.go:"),
+        "subdir query must return repo-root-relative paths:\n{src_sub_out}"
+    );
+
+    // 3. Passing an empty/unrelated subdir auto-expands to repo root when nothing matches there.
     let sub_out = run_explore(&fx.path().join("doc"), "Command.Execute");
     assert!(
         sub_out.contains("> Scope: no matches in subdirectory `doc`, expanded to repository root")
@@ -3646,5 +3684,114 @@ def run():
     assert!(
         unres.contains("[unresolved receiver]") && !unres.contains("[exact: unresolved receiver]"),
         "unresolved receiver label wrong:\n{unres}"
+    );
+}
+
+#[test]
+fn callees_prioritize_known_over_unresolved_and_report_truncation() {
+    let fx = TempFixture::new("callees_prio");
+    let mut chain = String::from("a");
+    for i in 1..=22 {
+        chain.push_str(&format!(".m{i:02}()"));
+    }
+    fx.write(
+        "src/lib.rs",
+        &format!(
+            r#"
+use crate::ext::imported_helper;
+pub struct Service;
+impl Service {{
+    pub fn commit(&self) {{}}
+}}
+pub fn important_helper() {{}}
+pub fn orchestrate(svc: Service, s: String, a: i32) {{
+    let _ = {chain};
+    let _: Result<(), ()> = Err(());
+    let _ = Some(1);
+    let _ = s.trim();
+    let _ = a.to_string();
+    imported_helper();
+    important_helper();
+    svc.commit();
+}}
+"#
+        ),
+    );
+    fx.write(
+        "app.py",
+        r#"
+def run(repo):
+    repo.save()
+    repo.flush()
+"#,
+    );
+
+    let out = run_explore(fx.path(), "orchestrate");
+    let callees_section = out.split("## Callees").nth(1).unwrap_or("");
+    let callees_line = callees_section
+        .lines()
+        .find(|l| l.starts_with("- ") && !l.starts_with("- ..."))
+        .unwrap_or("");
+    let helper_pos = callees_line.find("important_helper()");
+    let commit_pos = callees_line.find("Service.commit()");
+    let imported_pos = callees_line.find("imported_helper()");
+    let err_pos = callees_line.find("Err()");
+    let some_pos = callees_line.find("Some()");
+    let trim_pos = callees_line.find("String.trim()");
+    let first_unknown = callees_line.find("?.");
+    assert!(
+        helper_pos.is_some()
+            && commit_pos.is_some()
+            && imported_pos.is_some()
+            && err_pos.is_some()
+            && some_pos.is_some()
+            && trim_pos.is_some()
+            && first_unknown.is_some()
+            && helper_pos < err_pos
+            && commit_pos < err_pos
+            && imported_pos < err_pos
+            && helper_pos < some_pos
+            && helper_pos < trim_pos
+            && err_pos < first_unknown,
+        "repo/imported callees should precede stdlib noise and `?.` entries:\n{out}"
+    );
+    assert!(
+        out.contains("- ... (+") && out.contains("more callees)"),
+        "callees truncation note missing:\n{out}"
+    );
+
+    let py_out = run_explore(fx.path(), "run");
+    assert!(
+        py_out.contains("?.save()") && py_out.contains("?.flush()"),
+        "dynamic language unresolved callees should still be kept:\n{py_out}"
+    );
+}
+
+#[test]
+fn type_usages_reports_truncated_type_defs() {
+    let fx = TempFixture::new("type_trunc");
+    fx.write(
+        "src/a.rs",
+        "pub struct Config;\nimpl Config { pub fn a(&self) {} pub fn b(&self) {} }\n",
+    );
+    fx.write("src/b.rs", "pub struct Config;\n");
+    fx.write("src/c.rs", "pub struct Config;\n");
+    fx.write("src/d.rs", "pub struct Config;\n");
+
+    let out = explore(&ExploreRequest {
+        query: "Config".to_string(),
+        path: fx.path().to_path_buf(),
+        max_results: 2,
+        include_source: false,
+    })
+    .expect("explore succeeds");
+
+    assert!(
+        out.contains("## Defs") && out.contains("(2 more defs truncated by max_results=2)"),
+        "truncated type defs note missing:\n{out}"
+    );
+    assert!(
+        !out.contains("more members)"),
+        "truncated types must not inflate member count:\n{out}"
     );
 }

@@ -499,7 +499,7 @@ fn handle_request(
                         "name": "haluz",
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": "Use `code_explore` before grep/read for code: symbols, call sites, types, selectors, SQL, config keys, file outlines. Grep only for plain text."
+                    "instructions": "Use `code_explore` before grep/read for code, SQL, config, or exact text; use grep for regex or arbitrary files."
                 }
             })
         }
@@ -511,13 +511,13 @@ fn handle_request(
                 "tools": [
                     {
                         "name": "code_explore",
-                        "description": "Code lookup before grep/read. Returns defs with line-numbered source (counts as read), call sites, usages, members. Query, never a sentence: `Name`, `Type.method`, `Type.method(Arg)`, `A B Type.c` (up to 6 per call), `src/f.ext` (outline), `src/f.ext A B`, `.cls`, `<tag>`, `a.b.key` (config), `dbo.Table` (SQL), `\"exact text\"`.",
+                        "description": "Returns defs with line-numbered source (counts as read), call sites, usages, members. Query, never a sentence: `Name`, `Type.method`, `Type.method(Arg)`, `A B Type.c` (up to 6 per call), `src/f.ext` (outline), `src/f.ext A B` (prefer file), `.cls`, `<tag>`, `a.b.key` (config), `dbo.Table` (SQL), `\"exact text\"`.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
                                 "query": { "type": "string" },
-                                "path": { "type": "string", "description": "Absolute workspace root." },
-                                "max_results": { "type": "integer", "default": 20 },
+                                "path": { "type": "string", "description": "Absolute repo root or subdir (optional)." },
+                                "max_results": { "type": "integer", "default": 20, "minimum": 1, "maximum": 200 },
                                 "include_source": {
                                     "type": "boolean",
                                     "description": "false: locations only.",
