@@ -1501,7 +1501,7 @@ mod windows_sandbox {
             }
             if create_err == ERROR_ACCESS_DENIED {
                 return Err(format!(
-                    "AppContainer launch denied (Win32 error 5): `{}` lacks read+exec for `ALL APPLICATION PACKAGES`; run `haluz-setup install`, which sets it",
+                    "AppContainer launch denied (Win32 error 5): `{}` lacks read+exec for `ALL APPLICATION PACKAGES`; run `haluz-setup install` to install a configured copy in `~/.local/bin` and update your clients",
                     exe_path.display()
                 ));
             }

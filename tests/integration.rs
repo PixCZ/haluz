@@ -3795,3 +3795,133 @@ fn type_usages_reports_truncated_type_defs() {
         "truncated types must not inflate member count:\n{out}"
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn sandbox_best_effort_fallback_when_nested_in_seatbelt() {
+    let sandbox_exec = Path::new("/usr/bin/sandbox-exec");
+    if !sandbox_exec.exists() {
+        return;
+    }
+    let haluz_bin = env!("CARGO_BIN_EXE_haluz");
+    let fx = TempFixture::new("nested_sb");
+    fx.write("src/lib.rs", "pub fn ping_nested() {}\n");
+
+    // 1. `sandbox-check` must remain strict and fail when nested Seatbelt refuses `sandbox_init`.
+    let chk = Command::new(sandbox_exec)
+        .args([
+            "-p",
+            "(version 1)(allow default)",
+            haluz_bin,
+            "sandbox-check",
+        ])
+        .output()
+        .expect("run nested sandbox-check");
+    assert!(
+        !chk.status.success(),
+        "nested sandbox-check unexpectedly succeeded:\n{}",
+        String::from_utf8_lossy(&chk.stdout)
+    );
+
+    // 2. CLI `-q` warns on stderr and still serves results.
+    let cli = Command::new(sandbox_exec)
+        .args([
+            "-p",
+            "(version 1)(allow default)",
+            haluz_bin,
+            "-q",
+            "ping_nested",
+            "--path",
+        ])
+        .arg(fx.path())
+        .arg("--no-source")
+        .output()
+        .expect("run nested cli");
+    assert!(
+        cli.status.success(),
+        "nested CLI failed: {}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    let cli_stderr = String::from_utf8_lossy(&cli.stderr);
+    let cli_stdout = String::from_utf8_lossy(&cli.stdout);
+    assert!(
+        cli_stderr.contains("warning: running WITHOUT the OS sandbox:"),
+        "expected sandbox warning on CLI stderr:\n{cli_stderr}"
+    );
+    assert!(
+        cli_stdout.contains("src/lib.rs:1"),
+        "expected query result on CLI stdout:\n{cli_stdout}"
+    );
+
+    // 3. MCP `--root` warns on stderr, answers inside root, and still enforces workspace lock.
+    let mut mcp = Command::new(sandbox_exec)
+        .args(["-p", "(version 1)(allow default)", haluz_bin, "--root"])
+        .arg(fx.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn nested mcp");
+    {
+        let mut stdin = mcp.stdin.take().expect("stdin");
+        for req in [
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": { "name": "test", "version": "1.0" } }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "code_explore",
+                    "arguments": { "query": "ping_nested", "include_source": false }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "code_explore",
+                    "arguments": { "query": "ping_nested", "path": "/etc", "include_source": false }
+                }
+            }),
+        ] {
+            writeln!(stdin, "{req}").expect("write json line");
+        }
+    }
+    let out = mcp.wait_with_output().expect("wait nested mcp");
+    assert!(
+        out.status.success(),
+        "nested MCP failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mcp_stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        mcp_stderr.contains("warning: running WITHOUT the OS sandbox:"),
+        "expected sandbox warning on MCP stderr:\n{mcp_stderr}"
+    );
+    let resps: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid json-rpc response"))
+        .collect();
+    assert_eq!(resps.len(), 3, "expected 3 MCP responses: {resps:?}");
+    assert_eq!(resps[1]["result"]["isError"], false);
+    assert!(
+        resps[1]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("src/lib.rs:1")
+    );
+    assert_eq!(resps[2]["result"]["isError"], true);
+    assert!(
+        resps[2]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("outside locked workspace")
+    );
+}

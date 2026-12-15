@@ -171,7 +171,7 @@ Verify sandbox enforcement on your machine at any time:
 haluz sandbox-check
 ```
 
-> **Windows portable ZIP note:** `haluz-setup install` and `npx` set up the AppContainer permissions of `haluz.exe` automatically. If you extract the ZIP and register `haluz.exe` in a client by hand and it warns "running WITHOUT the OS sandbox: AppContainer launch denied", run `haluz-setup install` once.
+> **Windows portable ZIP note:** `haluz-setup install` (into `~/.local/bin`) and `npx` set up the AppContainer permissions of `haluz.exe` automatically. If you extract the ZIP manually and run that copy directly, it will warn "running WITHOUT the OS sandbox: AppContainer launch denied" — run `haluz-setup install` and use the installed copy instead.
 
 ## License
 
