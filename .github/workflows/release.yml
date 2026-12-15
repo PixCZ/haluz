@@ -356,13 +356,17 @@ jobs:
       - name: Stage release assets
         run: |
           ver=${TAG#v}
-          mkdir -p release "$RUNNER_TEMP/launcher"
+          mkdir -p release unpacked "$RUNNER_TEMP/launcher"
           cp out/*.bottle*.tar.gz release/
           tar -xzf out/*.bottle*.tar.gz -C "$RUNNER_TEMP/launcher"
+          for b in haluz haluz-setup; do
+            cp "$RUNNER_TEMP"/launcher/haluz/*/bin/$b "unpacked/$b-macos-arm64"
+            cp "$GITHUB_WORKSPACE/x64/$b" "unpacked/$b-macos-x64"
+          done
           cd release
           for b in haluz haluz-setup; do
-            gzip -9 -c "$RUNNER_TEMP"/launcher/haluz/*/bin/$b > "$b-$ver-macos-arm64.gz"
-            gzip -9 -c "$GITHUB_WORKSPACE/x64/$b" > "$b-$ver-macos-x64.gz"
+            gzip -9 -c "$GITHUB_WORKSPACE/unpacked/$b-macos-arm64" > "$b-$ver-macos-arm64.gz"
+            gzip -9 -c "$GITHUB_WORKSPACE/unpacked/$b-macos-x64" > "$b-$ver-macos-x64.gz"
             shasum -a 256 "$b-$ver-macos-arm64.gz" > "$b-$ver-macos-arm64.gz.sha256"
             shasum -a 256 "$b-$ver-macos-x64.gz" > "$b-$ver-macos-x64.gz.sha256"
           done
@@ -385,6 +389,7 @@ jobs:
           subject-path: |
             release/*.bottle*.tar.gz
             release/haluz-*-macos-*.gz
+            unpacked/*
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -520,12 +525,25 @@ jobs:
           name: formula
           path: formula
 
+      - name: Unpack Linux binaries for provenance
+        run: |
+          mkdir -p unpacked
+          for arch in x64 arm64; do
+            tmp="$RUNNER_TEMP/linux-$arch"
+            mkdir -p "$tmp"
+            tar -xzf dist/haluz-*-linux-"$arch".tar.gz -C "$tmp"
+            for b in haluz haluz-setup; do
+              cp "$tmp/$b" "unpacked/$b-linux-$arch"
+            done
+          done
+
       - name: Build provenance (Linux, SBOM)
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             dist/haluz-*-linux-*.gz
             dist/*.sbom.json
+            unpacked/*
 
       # `gh release create` uploads every asset to a draft and only then publishes it.
       - name: Publish release with all assets
