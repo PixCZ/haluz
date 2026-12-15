@@ -975,15 +975,33 @@ fn copy_binary_atomic(src: &Path, dst: &Path) -> Result<(), String> {
     } else {
         None
     };
-    if let Err(e) = fs::rename(&tmp, dst) {
+    if let Err(e) = rename_with_retry(&tmp, dst) {
         if let Some(old) = &parked {
-            let _ = fs::rename(old, dst);
+            let _ = rename_with_retry(old, dst);
         }
         let _ = fs::remove_file(&tmp);
         return Err(format!("failed to place `{}`: {e}", dst.display()));
     }
     remove_parked_binaries(dst);
     Ok(())
+}
+
+/// Retries `fs::rename` briefly on Windows `ERROR_SHARING_VIOLATION` (32), which Defender or a
+/// just-spawned AppContainer launch can trigger on a freshly written executable.
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    const RETRIES: usize = 20;
+    const DELAY_MS: u64 = 50;
+    let mut attempt = 0;
+    loop {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) if cfg!(windows) && e.raw_os_error() == Some(32) && attempt < RETRIES => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(DELAY_MS));
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Renames `bin` to a unique `<name>.old.<pid>.<nanos>` beside it. Windows cannot overwrite or
@@ -999,7 +1017,8 @@ fn park_binary(bin: &Path) -> Result<PathBuf, String> {
         bin.display(),
         std::process::id()
     ));
-    fs::rename(bin, &old).map_err(|e| format!("failed to move aside `{}`: {e}", bin.display()))?;
+    rename_with_retry(bin, &old)
+        .map_err(|e| format!("failed to move aside `{}`: {e}", bin.display()))?;
     Ok(old)
 }
 
@@ -1027,7 +1046,8 @@ fn write_file_atomic(path: &Path, content: &str) -> Result<(), String> {
         std::process::id()
     ));
     fs::write(&tmp, content).map_err(|e| format!("failed to write `{}`: {e}", tmp.display()))?;
-    fs::rename(&tmp, path).map_err(|e| format!("failed to update `{}`: {e}", path.display()))?;
+    rename_with_retry(&tmp, path)
+        .map_err(|e| format!("failed to update `{}`: {e}", path.display()))?;
     Ok(())
 }
 
