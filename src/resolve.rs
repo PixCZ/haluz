@@ -201,6 +201,27 @@ pub struct ExploreResult {
     total_prod_calls: usize,
     #[serde(skip)]
     total_test_calls: usize,
+    #[serde(skip)]
+    filtered_terms: Vec<(String, usize)>,
+    #[serde(skip)]
+    truncated_defs: Vec<(String, usize)>,
+    #[serde(skip)]
+    truncated_prod_calls: Vec<(String, usize)>,
+    #[serde(skip)]
+    truncated_test_calls: Vec<(String, usize)>,
+}
+
+fn merge_term_counts(into: &mut Vec<(String, usize)>, from: Vec<(String, usize)>) {
+    for (sym, count) in from {
+        if count == 0 {
+            continue;
+        }
+        if let Some((_, existing)) = into.iter_mut().find(|(s, _)| *s == sym) {
+            *existing += count;
+        } else {
+            into.push((sym, count));
+        }
+    }
 }
 
 impl ExploreResult {
@@ -248,6 +269,10 @@ impl ExploreResult {
         self.truncated_files = self.truncated_files.max(other.truncated_files);
         self.total_prod_calls += other.total_prod_calls.saturating_sub(dup_calls);
         self.total_test_calls += other.total_test_calls.saturating_sub(dup_tests);
+        merge_term_counts(&mut self.filtered_terms, other.filtered_terms);
+        merge_term_counts(&mut self.truncated_defs, other.truncated_defs);
+        merge_term_counts(&mut self.truncated_prod_calls, other.truncated_prod_calls);
+        merge_term_counts(&mut self.truncated_test_calls, other.truncated_test_calls);
         for c in other.callees {
             if !self.callees.contains(&c) {
                 self.callees.push(c);
@@ -300,18 +325,27 @@ impl ExploreResult {
             ResultKind::TextMatches => ("match", "matches", "\n## Matches\n"),
         };
         if self.filtered_out > 0 {
+            let filter_desc = match self.filtered_terms.as_slice() {
+                [(sym, _)] => format!("other '{sym}' call(s)"),
+                terms if terms.len() > 1 => {
+                    let parts: Vec<String> =
+                        terms.iter().map(|(s, n)| format!("{n} '{s}'")).collect();
+                    format!("other call(s): {}", parts.join(", "))
+                }
+                _ => {
+                    let syms = self
+                        .symbol
+                        .split(' ')
+                        .map(|t| format!("'{t}'"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    format!("other {syms} call(s)")
+                }
+            };
             let _ = writeln!(
                 out,
-                "# {} — {} def(s), {} {item_noun}(s) (filtered {} other {} call(s))",
-                self.query,
-                self.total_defs,
-                self.total_calls,
-                self.filtered_out,
-                self.symbol
-                    .split(' ')
-                    .map(|t| format!("'{t}'"))
-                    .collect::<Vec<_>>()
-                    .join(" ")
+                "# {} — {} def(s), {} {item_noun}(s) (filtered {} {filter_desc})",
+                self.query, self.total_defs, self.total_calls, self.filtered_out
             );
         } else {
             let _ = writeln!(
@@ -320,6 +354,20 @@ impl ExploreResult {
                 self.query, self.total_defs, self.total_calls
             );
         }
+        let is_multi_term = self.symbol.contains(' ');
+        let trunc_suffix = |terms: &[(String, usize)]| -> String {
+            if !is_multi_term || terms.is_empty() {
+                return String::new();
+            }
+            match terms {
+                [(sym, _)] => format!(": '{sym}'"),
+                _ => {
+                    let parts: Vec<String> =
+                        terms.iter().map(|(s, n)| format!("{n} '{s}'")).collect();
+                    format!(": {}", parts.join(", "))
+                }
+            }
+        };
         if let Some(note) = &self.scope_note {
             let _ = writeln!(out, "> Scope: {note}");
         }
@@ -367,17 +415,19 @@ impl ExploreResult {
                 if self.total_defs > shown {
                     let _ = writeln!(
                         out,
-                        "- ... ({} more defs truncated by max_results={})",
+                        "- ... ({} more defs truncated by max_results={}{})",
                         self.total_defs - shown,
-                        self.max_results
+                        self.max_results,
+                        trunc_suffix(&self.truncated_defs)
                     );
                 }
             } else if self.total_types > self.types.len() {
                 let _ = writeln!(
                     out,
-                    "- ... ({} more defs truncated by max_results={})",
+                    "- ... ({} more defs truncated by max_results={}{})",
                     self.total_types - self.types.len(),
-                    self.max_results
+                    self.max_results,
+                    trunc_suffix(&self.truncated_defs)
                 );
             }
         }
@@ -415,9 +465,10 @@ impl ExploreResult {
             if self.total_prod_calls > self.calls.len() {
                 let _ = writeln!(
                     out,
-                    "- ... ({} more {item_plural} truncated by max_results={})",
+                    "- ... ({} more {item_plural} truncated by max_results={}{})",
                     self.total_prod_calls - self.calls.len(),
-                    self.max_results
+                    self.max_results,
+                    trunc_suffix(&self.truncated_prod_calls)
                 );
             }
         }
@@ -439,8 +490,9 @@ impl ExploreResult {
             if self.total_test_calls > self.test_calls.len() {
                 let _ = writeln!(
                     out,
-                    "- ... ({} more test {item_plural})",
-                    self.total_test_calls - self.test_calls.len()
+                    "- ... ({} more test {item_plural}{})",
+                    self.total_test_calls - self.test_calls.len(),
+                    trunc_suffix(&self.truncated_test_calls)
                 );
             }
         }
@@ -469,20 +521,46 @@ impl ExploreResult {
         }
 
         if self.include_source && (!self.defs.is_empty() || !self.types.is_empty()) {
-            let has_any_src = self.defs.iter().any(|d| d.source.is_some())
-                || self.types.iter().any(|t| t.source.is_some());
-            if has_any_src {
+            let block_count = self.types.iter().filter(|t| t.source.is_some()).count()
+                + self.defs.iter().filter(|d| d.source.is_some()).count();
+            if block_count > 0 {
+                let total_available_lines: usize = self
+                    .types
+                    .iter()
+                    .filter_map(|t| t.source.as_deref())
+                    .chain(self.defs.iter().filter_map(|d| d.source.as_deref()))
+                    .map(|s| s.lines().count())
+                    .sum();
+                let fair_share = block_count > 1 && total_available_lines > MAX_TOTAL_SOURCE_LINES;
+                let mut budget_left = MAX_TOTAL_SOURCE_LINES;
+                let mut rem_blocks = block_count;
+                let mut omitted: Vec<String> = Vec::new();
+
                 out.push_str("\n## Source\n");
-                let mut total_lines = 0usize;
                 for t in &self.types {
                     let Some(src) = &t.source else { continue };
-                    let _ = writeln!(out, "### {}", t.path);
-                    for (offset, line_txt) in src.lines().enumerate() {
-                        let _ = writeln!(out, "{:>4}: {line_txt}", t.start_line + offset);
-                        total_lines += 1;
+                    if budget_left == 0 {
+                        omitted.push(format!("{}:{}-{}", t.path, t.start_line, t.end_line));
+                        continue;
                     }
-                    if t.source_truncated_lines > 0 {
-                        let shown_end = t.end_line.saturating_sub(t.source_truncated_lines);
+                    let src_lines: Vec<&str> = src.lines().collect();
+                    let take_n = if fair_share {
+                        src_lines
+                            .len()
+                            .min((budget_left / rem_blocks.max(1)).max(20).min(budget_left))
+                    } else {
+                        src_lines.len()
+                    };
+                    let _ = writeln!(out, "### {}", t.path);
+                    for (offset, line_txt) in src_lines.iter().take(take_n).enumerate() {
+                        let _ = writeln!(out, "{:>4}: {line_txt}", t.start_line + offset);
+                    }
+                    budget_left = budget_left.saturating_sub(take_n);
+                    rem_blocks = rem_blocks.saturating_sub(1);
+                    let total_trunc =
+                        t.source_truncated_lines + src_lines.len().saturating_sub(take_n);
+                    if total_trunc > 0 {
+                        let shown_end = t.end_line.saturating_sub(total_trunc);
                         let _ = writeln!(
                             out,
                             "... (lines {}-{} omitted; read this range if full body is needed)",
@@ -490,25 +568,39 @@ impl ExploreResult {
                             t.end_line
                         );
                     }
-                    if total_lines >= MAX_TOTAL_SOURCE_LINES {
-                        out.push_str("... (source truncated)\n");
-                        return out;
-                    }
                 }
                 for d in &self.defs {
                     let Some(src) = &d.source else { continue };
+                    if budget_left == 0 {
+                        omitted.push(format!("{}:{}-{}", d.path, d.start_line, d.end_line));
+                        continue;
+                    }
+                    let src_lines: Vec<&str> = src.lines().collect();
+                    let take_n = if fair_share {
+                        src_lines
+                            .len()
+                            .min((budget_left / rem_blocks.max(1)).max(20).min(budget_left))
+                    } else {
+                        src_lines.len()
+                    };
                     let _ = writeln!(out, "### {}", d.path);
-                    for (offset, line_txt) in src.lines().enumerate() {
+                    for (offset, line_txt) in src_lines.iter().take(take_n).enumerate() {
                         let _ = writeln!(out, "{:>4}: {line_txt}", d.start_line + offset);
-                        total_lines += 1;
                     }
-                    if d.source_truncated_lines > 0 {
-                        let _ = writeln!(out, "... ({} more lines)", d.source_truncated_lines);
+                    budget_left = budget_left.saturating_sub(take_n);
+                    rem_blocks = rem_blocks.saturating_sub(1);
+                    let total_trunc =
+                        d.source_truncated_lines + src_lines.len().saturating_sub(take_n);
+                    if total_trunc > 0 {
+                        let _ = writeln!(out, "... ({total_trunc} more lines)");
                     }
-                    if total_lines >= MAX_TOTAL_SOURCE_LINES {
-                        out.push_str("... (source truncated)\n");
-                        break;
-                    }
+                }
+                if !omitted.is_empty() {
+                    let _ = writeln!(
+                        out,
+                        "... (source truncated; omitted: {})",
+                        omitted.join(", ")
+                    );
                 }
             }
         }
@@ -826,7 +918,13 @@ fn explore_at_root(
     // in YAML / XML / `.properties`.
     if res.total_defs == 0 && res.total_calls == 0 {
         let mut session = QuerySession::new(root.to_path_buf());
-        if let Some(cfg) = session.config_key_lookup(req)? {
+        session.prefer_path = orig_file.map(Path::to_path_buf);
+        if let Some(cfg) = session.config_key_lookup(
+            &req.query,
+            &req.query,
+            req.max_results,
+            req.include_source,
+        )? {
             return Ok(cfg);
         }
     }
@@ -1121,6 +1219,7 @@ fn explore_at_root_once(
                         });
                         nested.total_types = nested.types.len();
                         nested.total_defs = nested.types.len() + nested.defs.len();
+                        nested.truncated_defs.clear();
                     }
                 }
                 if !nested.types.is_empty() {
@@ -1208,6 +1307,10 @@ fn parse_query(raw: &str) -> ParsedQuery {
                 arg_types: Some(arg_types),
             };
         }
+    }
+
+    if extract_quoted_phrases(trimmed).is_some() {
+        return ParsedQuery::Natural(Vec::new());
     }
 
     if trimmed.len() >= 3
@@ -3319,6 +3422,7 @@ impl QuerySession {
             res.total_defs += types.total_defs;
             res.total_types += types.total_types;
             res.types = types.types;
+            merge_term_counts(&mut res.truncated_defs, types.truncated_defs);
         }
         Ok(res)
     }
@@ -3401,6 +3505,7 @@ impl QuerySession {
         include_source: bool,
     ) -> Result<Option<ExploreResult>, String> {
         let trimmed = raw_query.trim();
+        let multi_phrases = extract_quoted_phrases(trimmed);
         let quoted = (trimmed.starts_with('"') && trimmed.ends_with('"'))
             || (trimmed.starts_with('\'') && trimmed.ends_with('\''));
         let phrase = if quoted && trimmed.len() >= 2 {
@@ -3409,13 +3514,20 @@ impl QuerySession {
             trimmed
         };
         // `data-test="x"` / `[data-test=x]`: the attribute in any of its common spellings.
-        let attribute = attribute_phrases(trimmed);
-        if phrase.len() < 3
-            || (attribute.is_none() && !quoted && !phrase.contains(char::is_whitespace))
+        let attribute = if multi_phrases.is_none() {
+            attribute_phrases(trimmed)
+        } else {
+            None
+        };
+        if multi_phrases.is_none()
+            && (phrase.len() < 3
+                || (attribute.is_none() && !quoted && !phrase.contains(char::is_whitespace)))
         {
             return Ok(None);
         }
-        let variants: Vec<String> = attribute.unwrap_or_else(|| vec![phrase.to_string()]);
+        let variants: Vec<String> = multi_phrases
+            .or(attribute)
+            .unwrap_or_else(|| vec![phrase.to_string()]);
 
         let mut exts = all_extensions();
         exts.extend_from_slice(EXTRA_TEXT_EXTENSIONS);
@@ -3598,8 +3710,14 @@ impl QuerySession {
     /// `server.port`, `build-app`, `UserMapper`: definitions in configuration files (the key, a
     /// job, a mapper id) and uses of the name in them, plus its textual uses in the code
     /// (`@Value("${server.port}")`). None when no configuration file has it.
-    fn config_key_lookup(&mut self, req: &ExploreRequest) -> Result<Option<ExploreResult>, String> {
-        let q = req.query.trim();
+    fn config_key_lookup(
+        &mut self,
+        raw_query: &str,
+        key: &str,
+        max_results: usize,
+        include_source: bool,
+    ) -> Result<Option<ExploreResult>, String> {
+        let q = key.trim();
         let key_like = q.len() >= 2
             && q.chars()
                 .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '-' | '@' | '/' | '*'));
@@ -3657,7 +3775,7 @@ impl QuerySession {
         let mut seen: HashSet<(PathBuf, usize)> = HashSet::new();
         defs.retain(|d| seen.insert((d.path.clone(), d.def.span.start_line)));
         let mut res = self.build_result(
-            &req.query,
+            raw_query,
             q,
             &defs,
             &[],
@@ -3665,17 +3783,14 @@ impl QuerySession {
             0,
             &[],
             &[],
-            req.max_results,
-            req.include_source,
+            max_results,
+            include_source,
             ResultKind::Calls,
         );
         // `@Value("${server.port}")`: the key as text in the code.
         if q.contains('.')
-            && let Some(lit) = self.try_literal_phrase_search(
-                &format!("\"{q}\""),
-                req.max_results,
-                req.include_source,
-            )?
+            && let Some(lit) =
+                self.try_literal_phrase_search(&format!("\"{q}\""), max_results, include_source)?
         {
             res.absorb(lit);
         }
@@ -3720,7 +3835,7 @@ impl QuerySession {
         }
         let mut merged: Option<ExploreResult> = None;
         for tok in tokens {
-            let res = match parse_query(tok) {
+            let mut res = match parse_query(tok) {
                 ParsedQuery::Qualified {
                     owner_type,
                     symbol,
@@ -3744,8 +3859,23 @@ impl QuerySession {
                     max_results,
                     include_source,
                 )?,
-                ParsedQuery::Natural(_) => return Ok(None),
+                ParsedQuery::Natural(_) => {
+                    if let Some(cfg) =
+                        self.config_key_lookup(raw_query, tok, max_results, include_source)?
+                    {
+                        cfg
+                    } else {
+                        return Ok(None);
+                    }
+                }
             };
+            if res.total_defs == 0
+                && res.total_calls == 0
+                && let Some(cfg) =
+                    self.config_key_lookup(raw_query, tok, max_results, include_source)?
+            {
+                res = cfg;
+            }
             // A term with no exact hit is likely a plain word (`request context`): score instead.
             if res.total_defs == 0 && res.total_calls == 0 {
                 if lenient {
@@ -5693,24 +5823,43 @@ impl QuerySession {
             }
         }
 
-        let (call_results, test_call_results, total_prod_calls, total_test_calls) =
-            if !prod_calls.is_empty() && !test_only_calls.is_empty() {
-                let prod_res = prod_calls
-                    .iter()
-                    .take(max_results)
-                    .map(|c| to_call_result(c))
-                    .collect();
-                let test_cap = max_results.min(MAX_TEST_RESULTS);
-                let test_res = test_only_calls
-                    .iter()
-                    .take(test_cap)
-                    .map(|c| to_call_result(c))
-                    .collect();
-                (prod_res, test_res, prod_calls.len(), test_only_calls.len())
+        let (call_results, test_call_results, total_prod_calls, total_test_calls): (
+            Vec<CallResult>,
+            Vec<CallResult>,
+            usize,
+            usize,
+        ) = if !prod_calls.is_empty() && !test_only_calls.is_empty() {
+            let prod_res = prod_calls
+                .iter()
+                .take(max_results)
+                .map(|c| to_call_result(c))
+                .collect();
+            let test_cap = max_results.min(MAX_TEST_RESULTS);
+            let test_res = test_only_calls
+                .iter()
+                .take(test_cap)
+                .map(|c| to_call_result(c))
+                .collect();
+            (prod_res, test_res, prod_calls.len(), test_only_calls.len())
+        } else {
+            let main_res = calls.iter().take(max_results).map(to_call_result).collect();
+            (main_res, Vec::new(), calls.len(), 0)
+        };
+
+        let trunc_defs = if is_type_query {
+            type_defs.len().saturating_sub(type_results.len())
+        } else {
+            (defs.len() + type_defs.len()).saturating_sub(type_results.len() + def_results.len())
+        };
+        let trunc_prod = total_prod_calls.saturating_sub(call_results.len());
+        let trunc_test = total_test_calls.saturating_sub(test_call_results.len());
+        let term_count = |n: usize| {
+            if n > 0 {
+                vec![(symbol_label.to_string(), n)]
             } else {
-                let main_res = calls.iter().take(max_results).map(to_call_result).collect();
-                (main_res, Vec::new(), calls.len(), 0)
-            };
+                Vec::new()
+            }
+        };
 
         ExploreResult {
             query: raw_query.to_string(),
@@ -5732,6 +5881,10 @@ impl QuerySession {
             result_kind,
             total_prod_calls,
             total_test_calls,
+            filtered_terms: term_count(filtered_out),
+            truncated_defs: term_count(trunc_defs),
+            truncated_prod_calls: term_count(trunc_prod),
+            truncated_test_calls: term_count(trunc_test),
         }
     }
 }
@@ -5785,10 +5938,40 @@ fn levenshtein(a: &str, b: &str) -> usize {
     prev[n]
 }
 
+fn extract_quoted_phrases(trimmed: &str) -> Option<Vec<String>> {
+    let mut s = trimmed;
+    let mut out = Vec::new();
+    while !s.is_empty() {
+        let quote = s.as_bytes().first().copied()?;
+        if !matches!(quote, b'"' | b'\'') {
+            return None;
+        }
+        let rest = &s[1..];
+        let close = rest.find(quote as char)?;
+        let inner = rest[..close].trim();
+        if inner.len() < 3 {
+            return None;
+        }
+        out.push(inner.to_string());
+        s = &rest[close + 1..];
+        if s.is_empty() {
+            break;
+        }
+        if !s.starts_with(char::is_whitespace) {
+            return None;
+        }
+        s = s.trim_start();
+    }
+    (2..=MAX_EXACT_TERMS).contains(&out.len()).then_some(out)
+}
+
 /// Quoted text, or 3+ words whose words after the first are plain lowercase, reads as a
 /// message (`Working outside of application context`) rather than a list of identifiers.
 fn looks_like_sentence(raw: &str) -> bool {
     let t = raw.trim();
+    if extract_quoted_phrases(t).is_some() {
+        return true;
+    }
     if t.len() >= 2
         && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
     {

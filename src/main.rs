@@ -512,7 +512,7 @@ fn handle_request(
                         "name": "haluz",
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": "Use `code_explore` before grep/read for code, SQL, config, or exact text; use grep for regex or arbitrary files."
+                    "instructions": "Use `code_explore` first; grep for regex or arbitrary files."
                 }
             })
         }
@@ -524,7 +524,7 @@ fn handle_request(
                 "tools": [
                     {
                         "name": "code_explore",
-                        "description": "Returns defs with line-numbered source (counts as read), call sites, usages, members. Query, never a sentence: `Name`, `Type.method`, `Type.method(Arg)`, `A B Type.c` (up to 6 per call), `src/f.ext` (outline), `src/f.ext A B` (prefer file), `.cls`, `<tag>`, `a.b.key` (config), `dbo.Table` (SQL), `\"exact text\"`.",
+                        "description": "Code/config/SQL/exact-text before grep/read. Defs+numbered source (counts as read), calls, usages, members. Query, not prose: `Name`, `Type.method`, `Type.m(Arg)`, `A B Type.c` (<=6), `src/f.ext` (outline), `src/f.ext A B` (prefer file), `.cls`, `<tag>`, `key`/`a.b.key` (config), `dbo.Table`, `\"exact text\"` (`\"a\" \"b\"`).",
                         "inputSchema": {
                             "type": "object",
                             "properties": {

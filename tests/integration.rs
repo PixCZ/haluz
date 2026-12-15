@@ -816,9 +816,9 @@ public class UserService {
         .expect("initialize instructions");
     assert!(
         instructions.contains("code_explore")
-            && instructions.contains("exact text")
             && instructions.contains("regex")
             && instructions.contains("arbitrary files")
+            && !instructions.contains("before grep/read")
             && !instructions.contains("only for plain text"),
         "unexpected initialize instructions: {instructions}"
     );
@@ -833,10 +833,14 @@ public class UserService {
     assert_eq!(tools[0]["annotations"]["openWorldHint"], false);
     let desc = tools[0]["description"].as_str().expect("tool description");
     assert!(
-        desc.contains("(prefer file)")
+        desc.contains("before grep/read")
+            && desc.contains("config")
+            && desc.contains("exact-text")
+            && desc.contains("`key`/`a.b.key`")
             && desc.contains("\"exact text\"")
-            && desc.contains("(counts as read)")
-            && !desc.contains("before grep/read"),
+            && desc.contains("\"a\" \"b\"")
+            && desc.contains("(prefer file)")
+            && desc.contains("(counts as read)"),
         "unexpected tool description: {desc}"
     );
     let path_desc = tools[0]["inputSchema"]["properties"]["path"]["description"]
@@ -3923,5 +3927,197 @@ fn sandbox_best_effort_fallback_when_nested_in_seatbelt() {
             .as_str()
             .unwrap_or("")
             .contains("outside locked workspace")
+    );
+}
+
+#[test]
+fn batch_query_attributes_filtered_out_and_truncation_per_term() {
+    let fx = TempFixture::new("batch_attr");
+    fx.write(
+        "app.py",
+        r#"
+def verify_output_tokens():
+    return 1
+
+def _verify_output_tokens():
+    return 2
+
+class Owner:
+    def owns(self):
+        return True
+    def save(self):
+        return True
+
+class Other:
+    def owns(self):
+        return False
+    def save(self):
+        return False
+
+class Client:
+    def _lombok_hits(self):
+        return []
+
+def run():
+    verify_output_tokens()
+    verify_output_tokens()
+    verify_output_tokens()
+    verify_output_tokens()
+    verify_output_tokens()
+    _verify_output_tokens()
+    Owner().owns()
+    Other().owns()
+    Other().owns()
+    Owner().save()
+    Owner().save()
+    Other().save()
+    Client()._lombok_hits()
+"#,
+    );
+
+    let out = explore(&ExploreRequest {
+        query: "verify_output_tokens _verify_output_tokens Owner.owns Client._lombok_hits"
+            .to_string(),
+        path: fx.path().to_path_buf(),
+        max_results: 2,
+        include_source: false,
+    })
+    .expect("batch explore succeeds");
+
+    let header = out.lines().next().unwrap_or("");
+    assert!(
+        header.contains("filtered 2 other 'owns' call(s)")
+            && !header.contains("'verify_output_tokens'"),
+        "header should attribute filtered_out only to 'owns':\n{out}"
+    );
+    assert!(
+        out.contains("3 more calls truncated by max_results=2: 'verify_output_tokens'"),
+        "truncation footer should name only 'verify_output_tokens':\n{out}"
+    );
+
+    let two_filtered = run_explore(fx.path(), "Owner.owns Other.save");
+    let two_header = two_filtered.lines().next().unwrap_or("");
+    assert!(
+        two_header.contains("filtered 4 other call(s): 2 'owns', 2 'save'"),
+        "two filtering terms should each report their count:\n{two_filtered}"
+    );
+}
+
+#[test]
+fn batch_query_shares_source_budget_fairly_and_lists_omitted() {
+    let fx = TempFixture::new("batch_source");
+    let make_fn = |name: &str, body_lines: usize| {
+        let mut s = format!("def {name}():\n");
+        for i in 0..body_lines {
+            s.push_str(&format!("    v{i} = {i}\n"));
+        }
+        s.push_str("    return 0\n\n");
+        s
+    };
+    let mut four = String::new();
+    for name in ["fn_a", "fn_b", "fn_c", "fn_d"] {
+        four.push_str(&make_fn(name, 68));
+    }
+    fx.write("four.py", &four);
+
+    let out = run_explore(fx.path(), "fn_a fn_b fn_c fn_d");
+    let src_section = out.split("## Source").nth(1).unwrap_or("");
+    for name in ["def fn_a():", "def fn_b():", "def fn_c():", "def fn_d():"] {
+        assert!(
+            src_section.contains(name),
+            "fair-share source starved `{name}`:\n{out}"
+        );
+    }
+    assert!(
+        src_section.contains("more lines)") && !src_section.contains("omitted:"),
+        "expected per-def truncation without omitted blocks:\n{out}"
+    );
+
+    let mut many = String::new();
+    for i in 0..5 {
+        many.push_str(&format!("class A{i}:\n"));
+        many.push_str(&make_fn("alpha_fn", 23).replace('\n', "\n    "));
+        many.push('\n');
+        many.push_str(&format!("class B{i}:\n"));
+        many.push_str(&make_fn("beta_fn", 23).replace('\n', "\n    "));
+        many.push('\n');
+        many.push_str(&format!("class C{i}:\n"));
+        many.push_str(&make_fn("gamma_fn", 23).replace('\n', "\n    "));
+        many.push('\n');
+    }
+    fx.write("many.py", &many);
+
+    let many_out = run_explore(fx.path(), "alpha_fn beta_fn gamma_fn");
+    assert!(
+        many_out.contains("... (source truncated; omitted: ") && many_out.contains("many.py:"),
+        "expected omitted source ranges when >200 lines budget exhausted:\n{many_out}"
+    );
+}
+
+#[test]
+fn config_key_batch_prefer_file_and_multi_quoted_phrases() {
+    let fx = TempFixture::new("cfg_phrases");
+    fx.write(
+        "pyrightconfig.json",
+        "{\n  \"pythonVersion\": \"3.11\",\n  \"typeCheckingMode\": \"strict\"\n}\n",
+    );
+    fx.write(
+        "other/settings.json",
+        "{\n  \"pythonVersion\": \"3.10\",\n  \"typeCheckingMode\": \"basic\"\n}\n",
+    );
+    fx.write(
+        "client.py",
+        r#"
+def check():
+    msg1 = "ClickUp API"
+    msg2 = "Team not authorized"
+    return msg1, msg2
+"#,
+    );
+
+    let file_batch = run_explore(
+        fx.path(),
+        "pyrightconfig.json pythonVersion typeCheckingMode",
+    );
+    assert!(
+        file_batch.contains("pythonVersion") && file_batch.contains("typeCheckingMode"),
+        "config key batch with file prefix missing keys:\n{file_batch}"
+    );
+    let defs_sec = file_batch.split("## Defs").nth(1).unwrap_or("");
+    let py_pos = defs_sec.find("pyrightconfig.json:").unwrap_or(usize::MAX);
+    let other_pos = defs_sec.find("other/settings.json:").unwrap_or(usize::MAX);
+    assert!(
+        py_pos < other_pos,
+        "expected pyrightconfig.json boosted first:\n{file_batch}"
+    );
+
+    let bare_batch = run_explore(fx.path(), "pythonVersion typeCheckingMode");
+    assert!(
+        bare_batch.contains("pythonVersion") && bare_batch.contains("typeCheckingMode"),
+        "bare config key batch failed:\n{bare_batch}"
+    );
+
+    let single_prefer = run_explore(fx.path(), "pyrightconfig.json pythonVersion");
+    let single_defs = single_prefer.split("## Defs").nth(1).unwrap_or("");
+    assert!(
+        single_defs
+            .find("pyrightconfig.json:")
+            .unwrap_or(usize::MAX)
+            < single_defs
+                .find("other/settings.json:")
+                .unwrap_or(usize::MAX),
+        "single config key with file prefix should prefer pyrightconfig.json:\n{single_prefer}"
+    );
+
+    let phrases = run_explore(fx.path(), "\"ClickUp API\" \"Team not authorized\"");
+    assert!(
+        phrases.contains("ClickUp API") && phrases.contains("Team not authorized"),
+        "multi-quoted literal search missed phrase:\n{phrases}"
+    );
+
+    let mixed_quotes = run_explore(fx.path(), "'ClickUp API' \"Team not authorized\"");
+    assert!(
+        mixed_quotes.contains("ClickUp API") && mixed_quotes.contains("Team not authorized"),
+        "mixed-quote multi-literal search missed phrase:\n{mixed_quotes}"
     );
 }
