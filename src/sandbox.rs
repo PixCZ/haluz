@@ -4,7 +4,8 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// Enters a fail-closed, read-only, no-network, no-exec OS kernel sandbox.
+/// Enters a read-only, no-network, no-exec OS kernel sandbox; `Err` when it cannot be entered
+/// (the serving binary then warns and runs without it, `sandbox-check` fails).
 /// When `root_dir` is `Some`, macOS Seatbelt also restricts `file-read-data` to `root_dir`
 /// plus essential OS runtime directories.
 /// On Windows, `bootstrap_windows_appcontainer` re-execs `haluz` inside a 0-capability
@@ -581,7 +582,7 @@ mod linux_landlock {
 
     pub fn enter_readonly(root_dir: Option<&Path>) -> Result<(), String> {
         let Some(ruleset_fd) = create_ruleset(HANDLED_FS_ALL)? else {
-            return Ok(());
+            return Err("Landlock is not available on this kernel".to_string());
         };
         let target = root_dir.unwrap_or_else(|| Path::new("/"));
         if let Err(e) = add_path_rule(
@@ -1500,8 +1501,7 @@ mod windows_sandbox {
             }
             if create_err == ERROR_ACCESS_DENIED {
                 return Err(format!(
-                    "AppContainer launch denied (Win32 error 5): grant `ALL APPLICATION PACKAGES` read+exec on `{}` (`icacls \"{}\" /grant *S-1-15-2-1:RX`) or reinstall via `haluz-setup`",
-                    exe_path.display(),
+                    "AppContainer launch denied (Win32 error 5): `{}` lacks read+exec for `ALL APPLICATION PACKAGES`; run `haluz-setup install`, which sets it",
                     exe_path.display()
                 ));
             }

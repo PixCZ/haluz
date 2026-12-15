@@ -14,7 +14,7 @@ Ask `code_explore` *"OrderService.save"* and it returns the definition with line
 - **Fast without an index**: ripgrep scans the repo in parallel and Tree-sitter parses only the few candidate files, on every query. No indexing step, no database, no background daemon — and nothing to go stale after an edit or `git checkout`.
 - **Fewer tokens**: one compact tool returns focused definitions and verified call sites in a single round-trip, so agents and their subagents stop reading whole files to answer "who calls this?".
 - **Precise, not grep**: resolves receiver types, local type inference (`var`, `:=`, `let`, `const`), return types across files, import aliases, interfaces/traits/inheritance, overloads, lambdas and extension methods instead of drowning the agent in look-alike text matches.
-- **Safe by construction**: strictly read-only, no network, and no exec, enforced fail-closed by the OS kernel sandbox across macOS, Linux, and Windows.
+- **Safe by construction**: strictly read-only, no network, and no exec, enforced by the OS kernel sandbox on macOS (Seatbelt), Linux (Landlock), and Windows (AppContainer). If the sandbox cannot be entered (for example on a kernel without Landlock), haluz warns on stderr and keeps running without it; `haluz sandbox-check` reports the real state.
 
 ## Supported Languages (26)
 
@@ -171,7 +171,7 @@ Verify sandbox enforcement on your machine at any time:
 haluz sandbox-check
 ```
 
-> **Windows portable ZIP note:** `haluz-setup` and `npx` configure AppContainer permissions automatically. If you extract the portable ZIP manually and Windows prompts for permissions, run `icacls haluz.exe /grant *S-1-15-2-1:RX`.
+> **Windows portable ZIP note:** `haluz-setup install` and `npx` set up the AppContainer permissions of `haluz.exe` automatically. If you extract the ZIP and register `haluz.exe` in a client by hand and it warns "running WITHOUT the OS sandbox: AppContainer launch denied", run `haluz-setup install` once.
 
 ## License
 

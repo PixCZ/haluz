@@ -75,7 +75,12 @@ fn main() {
     } else {
         extract_raw_root_arg(&args)
     };
-    fail_on_err(bootstrap_windows_appcontainer(raw_locked_root.as_deref()));
+    let bootstrap = bootstrap_windows_appcontainer(raw_locked_root.as_deref());
+    if is_sandbox_check {
+        fail_on_err(bootstrap);
+    } else {
+        warn_on_err(bootstrap);
+    }
 
     if is_sandbox_check {
         let out = fail_on_err(run_sandbox_self_check());
@@ -94,6 +99,14 @@ fn main() {
 
     let locked_root = parse_root_arg(&args);
     run_mcp_stdio(locked_root.as_deref());
+}
+
+/// The OS sandbox is best effort when serving: an old kernel or a missing permission must not
+/// take the tool down. `sandbox-check` stays strict (`fail_on_err`).
+fn warn_on_err(res: Result<(), String>) {
+    if let Err(e) = res {
+        eprintln!("warning: running WITHOUT the OS sandbox: {e}");
+    }
 }
 
 fn fail_on_err<T>(res: Result<T, String>) -> T {
@@ -150,7 +163,7 @@ fn print_help() {
 }
 
 fn run_cli(args: &[String]) {
-    fail_on_err(enter_readonly_sandbox(None));
+    warn_on_err(enter_readonly_sandbox(None));
 
     let mut query: Option<String> = None;
     let mut path = vfs::current_dir();
@@ -254,7 +267,7 @@ fn build_explore_request(
 }
 
 fn run_ndjson_stdio(locked_root: Option<&Path>) {
-    fail_on_err(enter_readonly_sandbox(locked_root));
+    warn_on_err(enter_readonly_sandbox(locked_root));
 
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -351,7 +364,7 @@ fn spawn_stdin_reader() -> mpsc::Receiver<String> {
 }
 
 fn run_mcp_stdio(locked_root: Option<&Path>) {
-    fail_on_err(enter_readonly_sandbox(locked_root));
+    warn_on_err(enter_readonly_sandbox(locked_root));
 
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
