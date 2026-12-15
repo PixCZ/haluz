@@ -21,7 +21,8 @@ Core invariants:
   `src/sandbox.rs` is the sole place referencing `std::net` (strictly for `run_sandbox_self_check`
   probing that the kernel denies sockets). The distribution-only npx launcher (`npx/haluz.js`) is
   not part of the crate; it downloads release binaries and must stay the only networked piece.
-- **Fail-closed OS kernel sandbox**:
+- **OS kernel sandbox, best effort when serving**: if it cannot be entered (kernel without Landlock,
+  AppContainer refused), `haluz` warns on stderr and keeps running; `sandbox-check` stays strict.
   - `haluz`: strictly read-only, no-network, no-exec (`sandbox_init` / Seatbelt on macOS,
     `prctl` + Landlock on Linux) with zero file-writing or installer code compiled in. On Windows
     it re-execs into a 0-capability AppContainer worker (no host writes, no network via WFP/BFE, no
