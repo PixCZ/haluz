@@ -5544,3 +5544,32 @@ fn impact_missing_explicit_target_is_listed_once_without_a_diff_hint() {
     assert!(all.contains("1 file(s) not found under"), "{all}");
     assert!(!all.contains("diff made in another directory"), "{all}");
 }
+
+#[test]
+fn impact_diff_token_accepts_a_diff_that_only_deletes_files() {
+    let fx = TempFixture::new("impact_delete_only");
+    fx.write("src/lib.rs", "pub fn keep() {}\n");
+    fx.write(
+        "d.diff",
+        "diff --git a/src/old.txt b/src/old.txt\ndeleted file mode 100644\n--- a/src/old.txt\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-some text\n-more text\n",
+    );
+    let run = |query: &str| {
+        Command::new(haluz_bin())
+            .args(["impact", query, "--path"])
+            .arg(fx.path())
+            .output()
+            .expect("run impact")
+    };
+    let out = run("diff:d.diff");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("deleted file skipped: src/old.txt"), "{text}");
+
+    let empty = run("diff:");
+    assert!(!empty.status.success());
+    assert!(String::from_utf8_lossy(&empty.stderr).contains("`diff:` needs a file path"));
+}

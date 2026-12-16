@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 
 use haluz::impact::{
     DEFAULT_DEPTH, ImpactRequest, MAX_DEPTH, MAX_DIFF_BYTES, analyze_impact_with_ceiling,
-    diff_inputs, is_impact_query, parse_impact_query, read_diff_file, run_impact_query,
+    decode_diff_bytes, diff_inputs, is_impact_query, parse_impact_query, read_diff_file,
+    run_impact_query,
 };
 use haluz::resolve::{
     CODE_EXPLORE_USAGE_HINT, ExploreRequest, explore_structured, explore_structured_with_ceiling,
@@ -380,16 +381,13 @@ fn run_impact_cli(args: &[String]) {
     } else if diff_file.is_some() {
         // Only `--diff -` reads stdin: an implicit read blocks forever on a harness that
         // leaves stdin open.
-        let mut buf = String::new();
-        if let Err(e) = io::stdin()
-            .take(MAX_DIFF_BYTES + 1)
-            .read_to_string(&mut buf)
-        {
+        let mut buf = Vec::new();
+        if let Err(e) = io::stdin().take(MAX_DIFF_BYTES + 1).read_to_end(&mut buf) {
             Err(format!("failed reading diff from stdin: {e}"))
         } else if buf.len() as u64 > MAX_DIFF_BYTES {
             Err("diff on stdin is too large (max 64 MB)".to_string())
         } else {
-            diff_inputs(&buf, "stdin").and_then(|(inputs, mut notes)| {
+            diff_inputs(&decode_diff_bytes(&buf), "stdin").and_then(|(inputs, mut notes)| {
                 notes.extend(depth_note);
                 analyze_impact_with_ceiling(
                     &ImpactRequest {

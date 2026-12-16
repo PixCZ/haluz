@@ -226,6 +226,9 @@ pub fn parse_impact_query(
     for tok in rest.split_whitespace() {
         // Before the flag and range checks: `diff:C:\x.diff` would read as a range.
         if let Some(raw) = tok.strip_prefix("diff:") {
+            if raw.is_empty() {
+                return Err(format!("`diff:` needs a file path\n{IMPACT_USAGE_HINT}"));
+            }
             // An absolute `raw` replaces the root in `join`; the ceiling still bounds it.
             let text = read_diff_file(&root.join(raw), raw, ceiling)?;
             let (i, n) = diff_inputs(&text, raw)?;
@@ -271,7 +274,8 @@ pub fn parse_impact_query(
         }
     }
 
-    if inputs.is_empty() {
+    // A diff that only deletes files has no inputs, just notes: that is still a valid answer.
+    if inputs.is_empty() && !from_diff {
         return Err(format!(
             "impact query requires at least one symbol or file target\n{IMPACT_USAGE_HINT}"
         ));
@@ -312,7 +316,7 @@ pub fn read_diff_file(path: &Path, label: &str, ceiling: Option<&Path>) -> Resul
 
 /// Text of a diff file. Windows PowerShell 5.1 writes `>` redirects as UTF-16 with a BOM, so
 /// that and a UTF-8 BOM are accepted too.
-fn decode_diff_bytes(bytes: &[u8]) -> String {
+pub fn decode_diff_bytes(bytes: &[u8]) -> String {
     let utf16 = |rest: &[u8], le: bool| {
         let units: Vec<u16> = rest
             .as_chunks::<2>()
