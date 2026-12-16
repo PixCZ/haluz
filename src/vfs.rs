@@ -360,6 +360,10 @@ mod win {
         }
     }
 
+    /// Largest file the worker may ask the broker to open. Only a handle crosses the pipe, and each
+    /// caller still reads with its own cap (sources 2 MB, an `impact --diff` file 64 MB).
+    const MAX_BROKER_OPEN_BYTES: u64 = 64 * 1024 * 1024;
+
     /// Opens `path` (ancestors already checked) read-only and duplicates the handle into the
     /// worker; 0 = refused. The leaf is opened without following links, so a plain file costs a
     /// single open; a link is followed only after `has_unc_reparse_target` clears it. With
@@ -566,7 +570,7 @@ mod win {
                     if bad {
                         break;
                     }
-                    let limit = max_bytes.min(crate::search::MAX_FILE_BYTES);
+                    let limit = max_bytes.min(MAX_BROKER_OPEN_BYTES);
                     let ceiling_ref = &ceiling;
                     // Files in one chunk share most ancestors: each dir is checked once.
                     let handles_out = open_parallel(&paths, |p, safe| {
