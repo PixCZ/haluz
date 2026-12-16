@@ -356,6 +356,16 @@ pub fn diff_inputs(text: &str, label: &str) -> Result<(Vec<ImpactInput>, Vec<Str
     Ok((inputs, notes))
 }
 
+/// Path for messages: Windows canonical paths carry a `\\?\` prefix that means nothing to a user.
+fn plain_path(path: &Path) -> String {
+    let s = path.display().to_string();
+    match s.strip_prefix(r"\\?\") {
+        // `\\?\UNC\server\share` is a network path: it needs more than the prefix removed.
+        Some(rest) if !rest.starts_with("UNC\\") => rest.to_string(),
+        _ => s,
+    }
+}
+
 fn looks_like_unified_diff(text: &str) -> bool {
     let t = text.trim_start();
     t.starts_with("diff --git ")
@@ -752,7 +762,7 @@ fn resolve_impact_root(path: &Path, ceiling: Option<&Path>) -> Result<PathBuf, S
     if is_broad_directory(&dir) {
         return Err(format!(
             "refusing to scan broad directory `{}` (home directory or filesystem root); pass a project directory in `path`",
-            dir.display()
+            plain_path(&dir)
         ));
     }
     Ok(dir)
@@ -838,7 +848,7 @@ fn analyze_at_root(
         notes.push(format!(
             "{} file(s) not found under {}: {}{}{}",
             missing_paths.len(),
-            root.display(),
+            plain_path(root),
             missing_paths
                 .iter()
                 .take(SHOWN)
@@ -2015,6 +2025,15 @@ deleted file mode 100644
                 },
             ]
         );
+    }
+
+    #[test]
+    fn plain_path_drops_the_windows_verbatim_prefix_only() {
+        let p = |s: &str| plain_path(Path::new(s));
+        assert_eq!(p(r"\\?\C:\work\proj"), r"C:\work\proj");
+        assert_eq!(p(r"\\?\UNC\srv\share"), r"\\?\UNC\srv\share");
+        assert_eq!(p("/home/me/proj"), "/home/me/proj");
+        assert_eq!(p(r"C:\work"), r"C:\work");
     }
 
     #[test]
