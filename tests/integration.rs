@@ -5330,3 +5330,173 @@ fn impact_targets_resolve_against_the_directory_of_a_file_path() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.starts_with("# Impact: target_fn (file"), "{text}");
 }
+
+#[test]
+fn impact_mcp_diff_file_token_stays_inside_the_locked_root() {
+    let fx = TempFixture::new("impact_diff_token");
+    let src = "pub fn target_fn(x: i32) -> i32 {\n    x + 1\n}\n\npub fn caller_fn(x: i32) -> i32 {\n    target_fn(x)\n}\n";
+    fx.write("proj/src/lib.rs", src);
+    // Hidden and git-ignored on purpose: an explicit path must not depend on the walker rules.
+    fx.write("proj/.gitignore", ".claude/\n");
+    fx.write(
+        "proj/.claude/tmp/d.diff",
+        "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,3 +1,3 @@\n pub fn target_fn(x: i32) -> i32 {\n-    x\n+    x + 1\n }\n",
+    );
+    fx.write("outside.diff", "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n");
+    fx.write("proj/notes.txt", "SECRET123 api key\n");
+    fx.write("proj/empty.diff", "  \n");
+    let proj = fx.path().join("proj");
+
+    let queries = [
+        "impact depth=1 diff:.claude/tmp/d.diff",
+        "impact diff:../outside.diff",
+        "impact diff:missing.diff",
+        "impact diff:notes.txt",
+        "impact diff:empty.diff",
+        "impact diff:src",
+        "impact target_fn diff:.claude/tmp/d.diff",
+    ];
+    let mut child = Command::new(haluz_bin())
+        .arg("mcp")
+        .arg(&proj)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn haluz mcp <root>");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let reader = BufReader::new(child.stdout.take().expect("stdout"));
+    let init = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": { "name": "test", "version": "1.0" } }
+    });
+    writeln!(stdin, "{init}").expect("write init");
+    for (i, q) in queries.iter().enumerate() {
+        let req = json!({
+            "jsonrpc": "2.0", "id": i + 2, "method": "tools/call",
+            "params": { "name": "code_explore", "arguments": { "query": q, "path": proj.to_string_lossy() } }
+        });
+        writeln!(stdin, "{req}").expect("write req");
+    }
+    drop(stdin);
+    let responses: Vec<Value> = reader
+        .lines()
+        .map(|l| serde_json::from_str(&l.expect("line")).expect("json"))
+        .collect();
+    assert!(child.wait().expect("wait").success());
+    assert_eq!(responses.len(), queries.len() + 1);
+    let text = |i: usize| {
+        responses[i + 1]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .to_string()
+    };
+    let is_err = |i: usize| responses[i + 1]["result"]["isError"].as_bool() == Some(true);
+
+    let ok = text(0);
+    assert!(!is_err(0), "{ok}");
+    assert!(ok.contains("depth=1") && ok.contains("caller_fn"), "{ok}");
+
+    // Missing and outside the root read the same, so the answer is no existence oracle.
+    assert!(is_err(1) && is_err(2));
+    assert_eq!(
+        text(1).replace("../outside.diff", "P"),
+        text(2).replace("missing.diff", "P")
+    );
+    assert!(text(1).contains("not found, or outside locked workspace"));
+
+    assert!(is_err(3) && text(3).contains("not a unified diff"));
+    assert!(
+        !responses
+            .iter()
+            .any(|r| r.to_string().contains("SECRET123")),
+        "file content must never be echoed"
+    );
+    assert!(is_err(4) && text(4).contains("is empty"));
+    assert!(is_err(5) && text(5).contains("not a regular file"));
+    assert!(!is_err(6), "{}", text(6));
+}
+
+#[test]
+fn impact_handles_svn_diffs_and_groups_files_missing_under_the_root() {
+    let fx = TempFixture::new("impact_svn_missing");
+    fx.write(
+        "src/lib.rs",
+        "pub fn t1() -> i32 {\n    1\n}\n\npub fn u1() -> i32 {\n    t1()\n}\n",
+    );
+    let svn = "Index: src/lib.rs\n===================================================================\n--- src/lib.rs\t(revision 12)\n+++ src/lib.rs\t(working copy)\n@@ -1,3 +1,3 @@\n pub fn t1() -> i32 {\n-    0\n+    1\n }\n\nProperty changes on: src/lib.rs\n___________________________________________________________________\nAdded: svn:eol-style\n## -0,0 +1 ##\n+native\nIndex: src/old.rs\n===================================================================\n--- src/old.rs\t(revision 12)\n+++ src/old.rs\t(nonexistent)\n@@ -1,1 +0,0 @@\n-gone\n";
+    fx.write("svn.diff", svn);
+    let out = Command::new(haluz_bin())
+        .args(["impact", "--path"])
+        .arg(fx.path())
+        .arg("--diff")
+        .arg(fx.path().join("svn.diff"))
+        .output()
+        .expect("run impact");
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("## Target: `t1`") && text.contains("u1"),
+        "{text}"
+    );
+    assert!(text.contains("deleted file skipped: src/old.rs"), "{text}");
+    assert!(!text.contains("access denied"), "{text}");
+
+    let mut missing = String::new();
+    for i in 1..=7 {
+        missing.push_str(&format!(
+            "diff --git a/src/m{i}.rs b/src/m{i}.rs\n--- a/src/m{i}.rs\n+++ b/src/m{i}.rs\n@@ -1,1 +1,1 @@\n-a\n+b\n"
+        ));
+    }
+    missing.push_str(
+        "diff --git a/x.rs b/../x.rs\n--- a/x.rs\n+++ b/../x.rs\n@@ -1,1 +1,1 @@\n-a\n+b\n",
+    );
+    fx.write("missing.diff", &missing);
+    let out = Command::new(haluz_bin())
+        .args(["impact", "--path"])
+        .arg(fx.path())
+        .arg("--diff")
+        .arg(fx.path().join("missing.diff"))
+        .output()
+        .expect("run impact");
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(text.matches("not found under").count(), 1, "{text}");
+    assert!(
+        text.contains("7 file(s) not found under") && text.contains("+2 more"),
+        "{text}"
+    );
+    assert!(text.contains("skipped `../x.rs`: access denied"), "{text}");
+}
+
+#[test]
+fn impact_caps_the_changed_tests_list() {
+    let fx = TempFixture::new("impact_changed_tests_cap");
+    let mut src = String::new();
+    for i in 0..30 {
+        src.push_str(&format!(
+            "#[test]\nfn check_{i}() {{\n    assert!(true);\n}}\n\n"
+        ));
+    }
+    fx.write("tests/many.rs", &src);
+    let lines = src.lines().count();
+    fx.write(
+        "all.diff",
+        &format!(
+            "diff --git a/tests/many.rs b/tests/many.rs\n--- a/tests/many.rs\n+++ b/tests/many.rs\n@@ -1,1 +1,{lines} @@\n{}",
+            src.lines().map(|l| format!("+{l}\n")).collect::<String>()
+        ),
+    );
+    let out = Command::new(haluz_bin())
+        .args(["impact", "--path"])
+        .arg(fx.path())
+        .arg("--diff")
+        .arg(fx.path().join("all.diff"))
+        .output()
+        .expect("run impact");
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("## Changed Tests"), "{text}");
+    assert!(text.contains("5 more changed test(s) omitted"), "{text}");
+    assert_eq!(text.matches("`check_").count(), 25, "{text}");
+}

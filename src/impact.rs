@@ -10,7 +10,7 @@ use crate::resolve::{
     ExploreRequest, ExploreResult, explore_structured_exact_with_ceiling, ident_boundary_pattern,
     is_broad_directory,
 };
-use crate::sandbox::validate_path_within_root;
+use crate::sandbox::{missing_within_root, validate_path_within_root};
 use crate::search::{cancelled, is_non_prod_path, prescan_patterns, regex_escape, with_scan_cache};
 use crate::vfs;
 
@@ -20,6 +20,7 @@ const MAX_IMPACT_TARGETS: usize = 20;
 const MAX_EXPAND_PER_HOP: usize = 15;
 const MAX_TOTAL_EXPANSIONS: usize = 40;
 const PER_LOOKUP_MAX_RESULTS: usize = 50;
+const MAX_CHANGED_TESTS_SHOWN: usize = 25;
 
 const GENERIC_BARE_NAMES: &[&str] = &[
     "main",
@@ -177,10 +178,14 @@ pub struct ParsedImpactQuery {
 }
 
 const IMPACT_USAGE_HINT: &str = "\
-Usage: `impact [depth=1..3] <Type.method|Symbol|file:a-b|file>...` or `impact <unified diff>`\n\
+Usage: `impact [depth=1..3] <Type.method|Symbol|file:a-b|file|diff:FILE>...` or `impact <unified diff>`\n\
 Returns direct + transitive callers and nearby tests (`include_source=false` omits snippets; `max_results` trims).";
 
-pub fn parse_impact_query(query: &str, root: &Path) -> Result<ParsedImpactQuery, String> {
+pub fn parse_impact_query(
+    query: &str,
+    root: &Path,
+    ceiling: Option<&Path>,
+) -> Result<ParsedImpactQuery, String> {
     // `--path` may name a file: its directory is the root that targets are relative to.
     let root = if vfs::is_file(root) {
         root.parent().unwrap_or(root)
@@ -202,12 +207,8 @@ pub fn parse_impact_query(query: &str, root: &Path) -> Result<ParsedImpactQuery,
     }
 
     if looks_like_unified_diff(rest) {
-        let (inputs, notes) = parse_unified_diff(rest);
-        if inputs.is_empty() && notes.is_empty() {
-            return Err(format!(
-                "no changed files or hunks found in unified diff\n{IMPACT_USAGE_HINT}"
-            ));
-        }
+        let (inputs, notes) =
+            diff_inputs(rest, "unified diff").map_err(|e| format!("{e}\n{IMPACT_USAGE_HINT}"))?;
         return Ok(ParsedImpactQuery {
             inputs,
             depth: DEFAULT_DEPTH,
@@ -221,7 +222,18 @@ pub fn parse_impact_query(query: &str, root: &Path) -> Result<ParsedImpactQuery,
     let mut requested_depth = None;
     let mut notes = Vec::new();
     let mut inputs: Vec<ImpactInput> = Vec::new();
+    let mut from_diff = false;
     for tok in rest.split_whitespace() {
+        // Before the flag and range checks: `diff:C:\x.diff` would read as a range.
+        if let Some(raw) = tok.strip_prefix("diff:") {
+            // An absolute `raw` replaces the root in `join`; the ceiling still bounds it.
+            let text = read_diff_file(&root.join(raw), raw, ceiling)?;
+            let (i, n) = diff_inputs(&text, raw)?;
+            inputs.extend(i);
+            notes.extend(n);
+            from_diff = true;
+            continue;
+        }
         if let Some(d_str) = tok.strip_prefix("depth=") {
             let parsed: usize = d_str.parse().map_err(|_| {
                 format!("invalid depth `{d_str}` (expected 1..={MAX_DEPTH})\n{IMPACT_USAGE_HINT}")
@@ -268,14 +280,57 @@ pub fn parse_impact_query(query: &str, root: &Path) -> Result<ParsedImpactQuery,
         inputs,
         depth,
         requested_depth,
-        from_diff: false,
+        from_diff,
         notes,
     })
 }
 
+pub const MAX_DIFF_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Reads a diff file for `diff:FILE` and `--diff FILE`. Errors name the path the caller gave and
+/// never quote file content.
+pub fn read_diff_file(path: &Path, label: &str, ceiling: Option<&Path>) -> Result<String, String> {
+    let safe = match ceiling {
+        // One message for missing and outside, so a path outside the root is no existence oracle.
+        Some(ceil) => validate_path_within_root(path, ceil)
+            .map_err(|_| format!("diff file `{label}`: not found, or outside locked workspace"))?,
+        None => path.to_path_buf(),
+    };
+    match vfs::read_file_capped(&safe, MAX_DIFF_BYTES) {
+        Some(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+        None => Err(if !vfs::exists(&safe) {
+            format!("diff file `{label}` does not exist")
+        } else if !vfs::is_file(&safe) {
+            format!("diff path `{label}` is not a regular file")
+        } else if std::fs::metadata(&safe).is_ok_and(|m| m.len() > MAX_DIFF_BYTES) {
+            format!("diff file `{label}` is too large (max 64 MB)")
+        } else {
+            format!("could not read diff file `{label}`")
+        }),
+    }
+}
+
+/// Parses diff text, refusing text that is not a diff so nothing else is analyzed or echoed.
+pub fn diff_inputs(text: &str, label: &str) -> Result<(Vec<ImpactInput>, Vec<String>), String> {
+    if text.trim().is_empty() {
+        return Err(format!("diff `{label}` is empty (no changes)"));
+    }
+    if !looks_like_unified_diff(text) {
+        return Err(format!("diff `{label}` is not a unified diff"));
+    }
+    let (inputs, notes) = parse_unified_diff(text);
+    if inputs.is_empty() && notes.is_empty() {
+        return Err(format!("no changed files or hunks found in `{label}`"));
+    }
+    Ok((inputs, notes))
+}
+
 fn looks_like_unified_diff(text: &str) -> bool {
     let t = text.trim_start();
-    t.starts_with("diff --git ") || t.starts_with("--- ") || t.contains("\n@@ ")
+    t.starts_with("diff --git ")
+        || t.starts_with("Index: ")
+        || t.starts_with("--- ")
+        || t.contains("\n@@ ")
 }
 
 fn parse_file_or_range_token(tok: &str, root: &Path) -> Option<ImpactInput> {
@@ -565,7 +620,11 @@ fn parse_git_diff_old_path(rest: &str) -> Option<String> {
 
 fn normalize_diff_header_path(raw: &str, prefix: &str) -> Option<String> {
     let mut s = raw.trim();
-    if let Some((path, _ts)) = s.split_once('\t') {
+    if let Some((path, label)) = s.split_once('\t') {
+        // Subversion marks a path that is absent on this side `(nonexistent)`.
+        if label.trim() == "(nonexistent)" {
+            return None;
+        }
         s = path.trim();
     }
     if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
@@ -617,7 +676,7 @@ pub fn run_impact_query(
     max_results: usize,
     ceiling: Option<&Path>,
 ) -> Result<ImpactResult, String> {
-    let parsed = parse_impact_query(query, root)?;
+    let parsed = parse_impact_query(query, root, ceiling)?;
     let req = ImpactRequest {
         raw_query: query.to_string(),
         inputs: parsed.inputs,
@@ -699,6 +758,7 @@ fn analyze_at_root(
     let mut changed_files: Vec<String> = Vec::new();
     let mut changed_file_set: HashSet<String> = HashSet::new();
 
+    let mut missing_paths: Vec<&str> = Vec::new();
     for inp in &req.inputs {
         match inp {
             ImpactInput::Symbol(s) => symbol_inputs.push(s.clone()),
@@ -707,6 +767,10 @@ fn analyze_at_root(
                 let candidate = root.join(path);
                 let safe = match validate_path_within_root(&candidate, root) {
                     Ok(p) => p,
+                    Err(_) if missing_within_root(Path::new(path), root) => {
+                        missing_paths.push(path);
+                        continue;
+                    }
                     Err(e) => {
                         notes.push(format!("skipped `{path}`: {e}"));
                         continue;
@@ -733,6 +797,23 @@ fn analyze_at_root(
                 });
             }
         }
+    }
+
+    if !missing_paths.is_empty() {
+        const SHOWN: usize = 5;
+        let more = missing_paths.len().saturating_sub(SHOWN);
+        notes.push(format!(
+            "{} file(s) not found under {}: {}{} (deleted, or diff made in another directory: set `path` there)",
+            missing_paths.len(),
+            root.display(),
+            missing_paths
+                .iter()
+                .take(SHOWN)
+                .copied()
+                .collect::<Vec<_>>()
+                .join(", "),
+            if more > 0 { format!(" +{more} more") } else { String::new() }
+        ));
     }
 
     let has_file_inputs = !file_inputs.is_empty();
@@ -1751,11 +1832,19 @@ impl ImpactResult {
 
         if !self.changed_tests.is_empty() {
             let _ = writeln!(out, "\n## Changed Tests");
-            for ct in &self.changed_tests {
+            // A diff touching many test files would otherwise dominate the whole report.
+            for ct in self.changed_tests.iter().take(MAX_CHANGED_TESTS_SHOWN) {
                 let _ = writeln!(
                     out,
                     "- `{}`:{}-{} `{}`",
                     ct.path, ct.start_line, ct.end_line, ct.name
+                );
+            }
+            if self.changed_tests.len() > MAX_CHANGED_TESTS_SHOWN {
+                let _ = writeln!(
+                    out,
+                    "- ... ({} more changed test(s) omitted)",
+                    self.changed_tests.len() - MAX_CHANGED_TESTS_SHOWN
                 );
             }
         }
@@ -1869,7 +1958,7 @@ deleted file mode 100644
 
         let tmp = std::env::temp_dir();
         let parsed =
-            parse_impact_query("impact depth=9 Foo.bar src/main.rs:10-20,30", &tmp).unwrap();
+            parse_impact_query("impact depth=9 Foo.bar src/main.rs:10-20,30", &tmp, None).unwrap();
         assert_eq!(parsed.depth, 3);
         assert_eq!(parsed.requested_depth, Some(9));
         assert!(!parsed.from_diff);
@@ -1887,6 +1976,21 @@ deleted file mode 100644
     }
 
     #[test]
+    fn diff_token_is_not_a_range_and_svn_nonexistent_means_deleted() {
+        let tmp = std::env::temp_dir();
+        let err = parse_impact_query("impact diff:C:\\nope.diff", &tmp, None).unwrap_err();
+        assert!(err.contains("does not exist"), "{err}");
+        assert_eq!(
+            normalize_diff_header_path("src/x.rs\t(nonexistent)", "b/"),
+            None
+        );
+        assert_eq!(
+            normalize_diff_header_path("src/x.rs\t(working copy)", "b/").as_deref(),
+            Some("src/x.rs")
+        );
+    }
+
+    #[test]
     fn parse_impact_query_returns_usage_hint_on_help_and_invalid_queries() {
         let tmp = std::env::temp_dir();
         for q in [
@@ -1896,7 +2000,7 @@ deleted file mode 100644
             "impact depth=0 Foo",
             "impact depth=2",
         ] {
-            let err = parse_impact_query(q, &tmp).expect_err(q);
+            let err = parse_impact_query(q, &tmp, None).expect_err(q);
             assert!(
                 err.contains("Usage: `impact [depth=1..3]"),
                 "expected usage hint for `{q}`, got: {err}"

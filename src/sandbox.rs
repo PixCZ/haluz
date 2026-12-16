@@ -32,6 +32,33 @@ pub fn enter_installer_sandbox(home: &Path) -> Result<(), String> {
 
 /// Validates that `requested` resolves inside `root` (prevents `..` / symlink escapes
 /// and reveals neither existence nor junction targets outside `root`).
+/// True when `rel` names a path that does not exist but would sit inside `root`. Meant for
+/// choosing a message after `validate_path_within_root` failed: it is judged by the nearest
+/// existing ancestor, so nothing about paths outside `root` is revealed.
+pub fn missing_within_root(rel: &Path, root: &Path) -> bool {
+    use std::path::Component;
+    // Lexical check first: with `..` the walk could end at an ancestor outside `root`.
+    if !rel
+        .components()
+        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        return false;
+    }
+    let Ok(canon_root) = crate::vfs::canonicalize(root) else {
+        return false;
+    };
+    let full = root.join(rel);
+    for ancestor in full.ancestors() {
+        match crate::vfs::canonicalize(ancestor) {
+            Ok(c) => return ancestor != full.as_path() && c.starts_with(&canon_root),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            // A sandbox or broker refusal must not fall through to `root` and look "missing".
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
 pub fn validate_path_within_root(requested: &Path, root: &Path) -> Result<PathBuf, String> {
     if crate::vfs::is_unc_or_device_path(root) || crate::vfs::is_unc_or_device_path(requested) {
         return Err("access denied: network/UNC paths are not allowed".to_string());

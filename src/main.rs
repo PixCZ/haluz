@@ -10,8 +10,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use haluz::impact::{
-    DEFAULT_DEPTH, ImpactRequest, MAX_DEPTH, analyze_impact_with_ceiling, is_impact_query,
-    parse_impact_query, parse_unified_diff, run_impact_query,
+    DEFAULT_DEPTH, ImpactRequest, MAX_DEPTH, MAX_DIFF_BYTES, analyze_impact_with_ceiling,
+    diff_inputs, is_impact_query, parse_impact_query, read_diff_file, run_impact_query,
 };
 use haluz::resolve::{
     CODE_EXPLORE_USAGE_HINT, ExploreRequest, explore_structured, explore_structured_with_ceiling,
@@ -356,50 +356,27 @@ fn run_impact_cli(args: &[String]) {
         i += 1;
     }
 
-    const MAX_DIFF_BYTES: u64 = 64 * 1024 * 1024;
     let max_results = max_results.clamp(1, 200);
     let res = if let Some(df) = diff_file.as_ref().filter(|d| d.as_os_str() != "-") {
-        match vfs::read_file_capped(df, MAX_DIFF_BYTES) {
-            Some(bytes) => {
-                let text = String::from_utf8_lossy(&bytes).into_owned();
-                let (inputs, mut notes) = parse_unified_diff(&text);
-                if let Some(n) = depth_note {
-                    notes.push(n);
-                }
-                if inputs.is_empty() && notes.is_empty() {
-                    Err("no changed files or hunks found in diff file".to_string())
-                } else {
-                    analyze_impact_with_ceiling(
-                        &ImpactRequest {
-                            raw_query: format!("impact --diff {}", df.display()),
-                            inputs,
-                            path,
-                            depth: depth.unwrap_or(DEFAULT_DEPTH),
-                            requested_depth,
-                            max_results,
-                            from_diff: true,
-                            notes,
-                        },
-                        None,
-                    )
-                }
-            }
-            None => Err(if !vfs::exists(df) {
-                format!("diff file `{}` does not exist", df.display())
-            } else if !vfs::is_file(df) {
-                format!("diff path `{}` is not a regular file", df.display())
-            } else if let Ok(meta) = std::fs::metadata(df)
-                && meta.len() > MAX_DIFF_BYTES
-            {
-                let mb = meta.len() as f64 / (1024.0 * 1024.0);
-                format!(
-                    "diff file `{}` is too large ({mb:.1} MB; max 64 MB)",
-                    df.display()
+        let label = df.display().to_string();
+        read_diff_file(df, &label, None)
+            .and_then(|text| diff_inputs(&text, &label))
+            .and_then(|(inputs, mut notes)| {
+                notes.extend(depth_note);
+                analyze_impact_with_ceiling(
+                    &ImpactRequest {
+                        raw_query: format!("impact --diff {label}"),
+                        inputs,
+                        path,
+                        depth: depth.unwrap_or(DEFAULT_DEPTH),
+                        requested_depth,
+                        max_results,
+                        from_diff: true,
+                        notes,
+                    },
+                    None,
                 )
-            } else {
-                format!("could not read diff file `{}`", df.display())
-            }),
-        }
+            })
     } else if diff_file.is_some() {
         // Only `--diff -` reads stdin: an implicit read blocks forever on a harness that
         // leaves stdin open.
@@ -412,13 +389,8 @@ fn run_impact_cli(args: &[String]) {
         } else if buf.len() as u64 > MAX_DIFF_BYTES {
             Err("diff on stdin is too large (max 64 MB)".to_string())
         } else {
-            let (inputs, mut notes) = parse_unified_diff(&buf);
-            if let Some(n) = depth_note {
-                notes.push(n);
-            }
-            if inputs.is_empty() && notes.is_empty() {
-                Err("no changed files or hunks found in stdin diff".to_string())
-            } else {
+            diff_inputs(&buf, "stdin").and_then(|(inputs, mut notes)| {
+                notes.extend(depth_note);
                 analyze_impact_with_ceiling(
                     &ImpactRequest {
                         raw_query: "impact <stdin diff>".to_string(),
@@ -432,14 +404,14 @@ fn run_impact_cli(args: &[String]) {
                     },
                     None,
                 )
-            }
+            })
         }
     } else if targets.is_empty() {
         Err("impact requires a target symbol, file:lines, --diff <FILE>, or `--diff -` for a diff on stdin"
             .to_string())
     } else {
         let raw_query = format!("impact {}", targets.join(" "));
-        parse_impact_query(&raw_query, &path).and_then(|mut parsed| {
+        parse_impact_query(&raw_query, &path, None).and_then(|mut parsed| {
             let eff_req_depth = if depth.is_some() {
                 requested_depth
             } else {
@@ -797,7 +769,7 @@ fn handle_request(
                 "tools": [
                     {
                         "name": "code_explore",
-                        "description": "Code/config/SQL/exact-text before grep/read. Defs+numbered source (counts as read), calls, usages, members. Query, not prose: `Name`, `Type.method`, `Type.m(Arg)`, `A B Type.c` (<=6), `src/f.ext` (outline), `src/f.ext A B` (prefer file), `.cls`, `<tag>`, `key`/`a.b.key` (config), `dbo.Table`, `\"exact text\"` (`\"a\" \"b\"`), `impact T|f:a-b` (blast radius).",
+                        "description": "Code/config/SQL/exact-text before grep/read. Defs+numbered source (counts as read), calls, usages, members. Query, not prose: `Name`, `Type.method`, `Type.m(Arg)`, `A B Type.c` (<=6), `src/f.ext` (outline), `src/f.ext A B` (prefer file), `.cls`, `<tag>`, `key`/`a.b.key` (config), `dbo.Table`, `\"exact text\"` (`\"a\" \"b\"`), `impact T|f:a-b|diff:x.diff` (blast radius).",
                         "inputSchema": {
                             "type": "object",
                             "properties": {

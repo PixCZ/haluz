@@ -128,7 +128,7 @@ Query examples:
 - `.btn-primary`, `<gov-button>`, `dbo.Orders` — CSS selectors/tokens, HTML/Angular/Vue/Svelte components, and SQL/T-SQL tables/views/procedures.
 - `"Connection refused"` — exact literal fulltext search across source and config/text files with enclosing functions.
 - `UserController UserService save` or `src/app.go App.run App.stop` — multiple names in one call, or scoped to one file.
-- `impact UserService.save` or `impact src/order.rs:40-65` — optional blast-radius summary: direct and transitive callers (up to `depth=3`) plus nearby tests.
+- `impact UserService.save`, `impact src/order.rs:40-65` or `impact diff:changes.diff` (a unified diff from `git diff`, `svn diff`, ..., kept inside the workspace) — optional blast-radius summary: direct and transitive callers (up to `depth=3`) plus nearby tests.
 
 | Parameter        | Required | Default | Description                                                              |
 | ---------------- | -------- | ------- | ------------------------------------------------------------------------ |
