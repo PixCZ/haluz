@@ -4121,3 +4121,1212 @@ def check():
         "mixed-quote multi-literal search missed phrase:\n{mixed_quotes}"
     );
 }
+
+#[test]
+fn impact_transitive_callers_and_indirect_tests() {
+    let fx = TempFixture::new("impact_bfs");
+    fx.write(
+        "src/core.rs",
+        r#"pub fn leaf_compute(x: i32) -> i32 {
+    x + 1
+}
+
+pub fn cycle_a(n: i32) -> i32 {
+    if n <= 0 { 0 } else { cycle_b(n - 1) }
+}
+
+pub fn cycle_b(n: i32) -> i32 {
+    cycle_a(n)
+}
+"#,
+    );
+    fx.write(
+        "src/mid.rs",
+        r#"use crate::core::leaf_compute;
+
+pub fn mid_step(v: i32) -> i32 {
+    leaf_compute(v) * 2
+}
+"#,
+    );
+    fx.write(
+        "src/api.rs",
+        r#"use crate::mid::mid_step;
+
+pub fn handle_request(v: i32) -> i32 {
+    mid_step(v)
+}
+
+#[test]
+fn test_handle_request() {
+    assert_eq!(handle_request(2), 6);
+}
+"#,
+    );
+
+    let res = haluz::impact::run_impact_query("impact depth=3 leaf_compute", fx.path(), 50, None)
+        .expect("impact query succeeds");
+    let text = res.format_text();
+
+    assert_eq!(res.mode, "symbol");
+    assert_eq!(
+        res.total_direct_callers, 1,
+        "expected 1 direct caller:\n{text}"
+    );
+    assert_eq!(
+        res.total_transitive_callers, 1,
+        "expected 1 transitive caller:\n{text}"
+    );
+    assert_eq!(res.total_tests, 1, "expected 1 indirect test:\n{text}");
+    assert!(
+        res.targets_without_nearby_tests.is_empty(),
+        "expected leaf_compute covered via test:\n{text}"
+    );
+    assert!(
+        text.contains("`src/mid.rs`:4 in `mid_step`"),
+        "missing direct caller mid_step:\n{text}"
+    );
+    assert!(
+        text.contains("`src/api.rs`:4 in `handle_request` (depth 2 via `mid_step`)"),
+        "missing transitive caller handle_request:\n{text}"
+    );
+    assert!(
+        text.contains("`src/api.rs`:9 in `test_handle_request` (depth 3 via `handle_request`"),
+        "missing indirect test at depth 3:\n{text}"
+    );
+
+    // Cycles must terminate cleanly without duplicates or errors.
+    let cycle_res = haluz::impact::run_impact_query("impact depth=3 cycle_a", fx.path(), 50, None)
+        .expect("cyclic impact query succeeds");
+    assert_eq!(cycle_res.total_direct_callers, 1);
+}
+
+#[test]
+fn impact_diff_maps_changed_lines_outside_diff_and_untested() {
+    let fx = TempFixture::new("impact_diff");
+    fx.write(
+        "src/svc.rs",
+        r#"pub const MAGIC: i32 = 42;
+
+pub fn untouched_before(x: i32) -> i32 {
+    x + 10
+}
+
+pub fn tested_helper(x: i32) -> i32 {
+    let y = x + 1;
+    y * 2
+}
+
+pub fn untested_helper(x: i32) -> i32 {
+    x - 1
+}
+
+pub fn untouched_after(x: i32) -> i32 {
+    x + 20
+}
+
+mod inner_ns {
+    pub fn nested_fn(x: i32) -> i32 {
+        x + super::MAGIC
+    }
+}
+"#,
+    );
+    fx.write(
+        "src/caller.rs",
+        r#"use crate::svc::{tested_helper, untested_helper};
+
+pub fn run_flow(v: i32) -> i32 {
+    tested_helper(v) + untested_helper(v)
+}
+"#,
+    );
+    fx.write(
+        "tests/svc_test.rs",
+        r#"use crate::svc::tested_helper;
+
+#[test]
+fn test_tested_helper() {
+    assert_eq!(tested_helper(3), 8);
+}
+"#,
+    );
+
+    // -U3 context touches untouched_before and untouched_after,
+    // actual + / - lines touch MAGIC (const), tested_helper, untested_helper,
+    // inner_ns::nested_fn (without targeting enclosing `mod inner_ns`), and test_tested_helper.
+    let diff = "\
+diff --git a/src/svc.rs b/src/svc.rs
+--- a/src/svc.rs
++++ b/src/svc.rs
+@@ -1,24 +1,24 @@
+-pub const MAGIC: i32 = 41;
++pub const MAGIC: i32 = 42;
++
+ pub fn untouched_before(x: i32) -> i32 {
+     x + 10
+ }
+ 
+ pub fn tested_helper(x: i32) -> i32 {
+-    let y = x;
++    let y = x + 1;
+     y * 2
+ }
+ 
+ pub fn untested_helper(x: i32) -> i32 {
++    // edited
+     x - 1
+ }
+ 
+ pub fn untouched_after(x: i32) -> i32 {
+     x + 20
+ }
++
++mod inner_ns {
++    pub fn nested_fn(x: i32) -> i32 {
++        x + super::MAGIC
++    }
++}
+diff --git a/tests/svc_test.rs b/tests/svc_test.rs
+--- a/tests/svc_test.rs
++++ b/tests/svc_test.rs
+@@ -3,5 +3,5 @@
+ #[test]
+ fn test_tested_helper() {
+-    assert_eq!(tested_helper(2), 6);
++    assert_eq!(tested_helper(3), 8);
+ }
+";
+
+    let bin = haluz_bin();
+    let mut child = Command::new(bin)
+        .args(["impact", "--diff", "-", "--path"])
+        .arg(fx.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn haluz impact");
+
+    {
+        let mut stdin = child.stdin.take().expect("stdin");
+        stdin.write_all(diff.as_bytes()).expect("write diff");
+    }
+    let out = child.wait_with_output().expect("wait haluz impact");
+    assert!(
+        out.status.success(),
+        "haluz impact failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+
+    assert!(
+        text.contains("tested_helper"),
+        "missing tested_helper:\n{text}"
+    );
+    assert!(
+        text.contains("untested_helper"),
+        "missing untested_helper:\n{text}"
+    );
+    assert!(
+        !text.contains("untouched_before") && !text.contains("untouched_after"),
+        "-U3 context leaked untouched functions:\n{text}"
+    );
+    assert!(
+        text.contains("[outside diff]"),
+        "expected outside diff marker for src/caller.rs:\n{text}"
+    );
+    assert!(
+        text.contains("## No Nearby Tests (depth <= 2)\n- `untested_helper`"),
+        "expected untested_helper in No Nearby Tests:\n{text}"
+    );
+    assert!(
+        !text.contains("- `MAGIC` (no static test callers"),
+        "const MAGIC should not be flagged under No Nearby Tests:\n{text}"
+    );
+    // Editing only inside `nested_fn` (line 23) must not target enclosing `inner_ns` container.
+    let nested_only = haluz::impact::run_impact_query("impact src/svc.rs:23", fx.path(), 50, None)
+        .expect("nested_fn range query");
+    let nested_targets: Vec<&str> = nested_only
+        .targets
+        .iter()
+        .map(|t| t.target.as_str())
+        .collect();
+    assert_eq!(nested_targets, vec!["nested_fn"]);
+    assert!(
+        text.contains("## Changed Tests") && text.contains("test_tested_helper"),
+        "expected test_tested_helper in Changed Tests:\n{text}"
+    );
+
+    // Verify JSON mode on the same fixture via CLI --diff.
+    fx.write("change.diff", diff);
+    let json_out = Command::new(bin)
+        .args(["impact", "--path"])
+        .arg(fx.path())
+        .arg("--diff")
+        .arg(fx.path().join("change.diff"))
+        .arg("--json")
+        .output()
+        .expect("run haluz impact --json");
+    assert!(json_out.status.success());
+    let parsed: Value =
+        serde_json::from_slice(&json_out.stdout).expect("valid JSON from haluz impact --json");
+    assert_eq!(parsed["mode"], "diff");
+    assert_eq!(
+        parsed["targets_without_nearby_tests"],
+        json!(["untested_helper", "nested_fn"])
+    );
+    assert!(parsed["outside_diff_callers"].as_u64().unwrap_or(0) >= 2);
+}
+
+#[test]
+fn impact_mcp_code_explore_and_bare_impact_symbol() {
+    let fx = TempFixture::new("impact_mcp");
+    fx.write(
+        "src/lib.rs",
+        r#"pub fn impact(x: i32) -> i32 {
+    x + 1
+}
+
+pub fn caller(x: i32) -> i32 {
+    impact(x)
+}
+"#,
+    );
+    fx.write(
+        "src/widget.ts",
+        r#"export class Widget {
+  render(): number {
+    return 1;
+  }
+}
+
+export function boot(): number {
+  const w = new Widget();
+  return w.render();
+}
+"#,
+    );
+
+    let bin = haluz_bin();
+    let mut child = Command::new(bin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn haluz mcp");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let stdout = child.stdout.take().expect("stdout");
+    let reader = BufReader::new(stdout);
+
+    let reqs = [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": { "name": "test", "version": "1.0" } }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "code_explore",
+                "arguments": {
+                    "query": "impact",
+                    "path": fx.path().to_string_lossy(),
+                    "include_source": false
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "code_explore",
+                "arguments": {
+                    "query": "impact src/lib.rs:1-3",
+                    "path": fx.path().to_string_lossy()
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "code_explore",
+                "arguments": {
+                    "query": "impact src/lib.rs:1-3",
+                    "path": fx.path().to_string_lossy(),
+                    "include_source": false
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "code_explore",
+                "arguments": {
+                    "query": "impact Widget",
+                    "path": fx.path().to_string_lossy(),
+                    "include_source": false
+                }
+            }
+        }),
+    ];
+    for r in &reqs {
+        writeln!(stdin, "{r}").expect("write mcp req");
+    }
+    stdin.flush().expect("flush");
+    drop(stdin);
+
+    let responses: Vec<Value> = reader
+        .lines()
+        .map(|l| serde_json::from_str(&l.expect("line")).expect("json"))
+        .collect();
+    let status = child.wait().expect("wait");
+    assert!(status.success());
+    assert_eq!(responses.len(), 5);
+
+    let bare_text = responses[1]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        bare_text.contains("## Defs") && bare_text.contains("fn impact"),
+        "bare `impact` should stay a normal symbol lookup:\n{bare_text}"
+    );
+
+    let impact_text = responses[2]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        impact_text.starts_with("# Impact:")
+            && impact_text.contains("`src/lib.rs`:6 in `caller`")
+            && impact_text.contains("\n  impact(x)"),
+        "expected impact report with snippet via code_explore:\n{impact_text}"
+    );
+
+    let no_src_text = responses[3]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        no_src_text.contains("`src/lib.rs`:6 in `caller`")
+            && !no_src_text.contains("\n  impact(x)")
+            && no_src_text.len() < impact_text.len(),
+        "include_source=false should omit caller snippet and shrink output:\n{no_src_text}"
+    );
+
+    let class_text = responses[4]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        class_text.contains("## Target: `Widget` [class]")
+            && !class_text.contains("## Target: `Widget` [method]"),
+        "bare class target should report [class], not [method]:\n{class_text}"
+    );
+}
+
+#[test]
+fn impact_missing_symbol_errors_and_exits_nonzero() {
+    let fx = TempFixture::new("impact_missing");
+    fx.write("src/lib.rs", "pub fn present() -> i32 { 1 }\n");
+
+    let bin = haluz_bin();
+    let out = Command::new(bin)
+        .args(["impact", "NoSuchThing", "--path"])
+        .arg(fx.path())
+        .output()
+        .expect("run haluz impact NoSuchThing");
+    assert!(
+        !out.status.success(),
+        "missing symbol should exit non-zero, stdout:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("symbol not found") && stderr.contains("NoSuchThing"),
+        "expected missing symbol error on stderr:\n{stderr}"
+    );
+
+    let json_out = Command::new(bin)
+        .args(["impact", "NoSuchThing", "--json", "--path"])
+        .arg(fx.path())
+        .output()
+        .expect("run haluz impact NoSuchThing --json");
+    assert!(!json_out.status.success());
+    let parsed: Value = serde_json::from_slice(&json_out.stdout).expect("json error object");
+    assert!(
+        parsed["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("symbol not found")),
+        "expected JSON error for missing symbol: {parsed:?}"
+    );
+
+    // Also verify MCP code_explore returns isError: true for missing impact symbol.
+    let mut child = Command::new(bin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn haluz mcp");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let stdout = child.stdout.take().expect("stdout");
+    let reader = BufReader::new(stdout);
+    let reqs = [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": { "name": "test", "version": "1.0" } }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "code_explore",
+                "arguments": {
+                    "query": "impact NoSuchThing",
+                    "path": fx.path().to_string_lossy()
+                }
+            }
+        }),
+    ];
+    for r in &reqs {
+        writeln!(stdin, "{r}").expect("write");
+    }
+    stdin.flush().expect("flush");
+    drop(stdin);
+
+    let responses: Vec<Value> = reader
+        .lines()
+        .map(|l| serde_json::from_str(&l.expect("line")).expect("json"))
+        .collect();
+    assert!(child.wait().expect("wait").success());
+    assert_eq!(responses[1]["result"]["isError"], json!(true));
+    assert!(
+        responses[1]["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("symbol not found"))
+    );
+}
+
+#[test]
+fn impact_filters_cross_language_callers_and_allows_same_family() {
+    let fx = TempFixture::new("impact_lang_filter");
+    fx.write(
+        "src/app.rs",
+        r#"pub fn print_help() {}
+
+pub fn run_app() {
+    print_help();
+}
+"#,
+    );
+    fx.write(
+        "scripts/tool.py",
+        r#"def main(parser):
+    parser.print_help()
+"#,
+    );
+    fx.write(
+        "scripts/cli.js",
+        r#"function main() {
+    print_help();
+}
+"#,
+    );
+    fx.write(
+        "web/a.ts",
+        r#"export function renderView(x: number): number {
+    return x + 1;
+}
+"#,
+    );
+    fx.write(
+        "web/b.js",
+        r#"import { renderView } from "./a";
+
+export function boot() {
+    return renderView(1);
+}
+"#,
+    );
+
+    let rs_file = haluz::impact::run_impact_query("impact src/app.rs:1-1", fx.path(), 50, None)
+        .expect("rust file impact");
+    let rs_text = rs_file.format_text();
+    assert!(
+        rs_text.contains("`src/app.rs`:4 in `run_app`"),
+        "expected Rust caller:\n{rs_text}"
+    );
+    assert!(
+        !rs_text.contains("scripts/tool.py") && !rs_text.contains("scripts/cli.js"),
+        "cross-language callers leaked into Rust impact:\n{rs_text}"
+    );
+
+    let rs_sym = haluz::impact::run_impact_query("impact print_help", fx.path(), 50, None)
+        .expect("rust symbol impact");
+    let sym_text = rs_sym.format_text();
+    assert!(
+        sym_text.contains("`src/app.rs`:4 in `run_app`")
+            && !sym_text.contains("scripts/tool.py")
+            && !sym_text.contains("scripts/cli.js"),
+        "cross-language callers leaked into symbol impact:\n{sym_text}"
+    );
+
+    let ts_file = haluz::impact::run_impact_query("impact web/a.ts:1-3", fx.path(), 50, None)
+        .expect("ts file impact");
+    let ts_text = ts_file.format_text();
+    assert!(
+        ts_text.contains("`web/b.js`:4 in `boot`"),
+        "expected JS caller of TS export to be kept:\n{ts_text}"
+    );
+}
+
+#[test]
+fn impact_file_mode_depth_clamp_mod_skip_and_generic_name() {
+    let fx = TempFixture::new("impact_polish");
+    fx.write(
+        "src/lib.rs",
+        r#"pub mod helper;
+
+pub struct Foo;
+impl Foo {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+pub struct Bar;
+impl Bar {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+pub fn use_vec() -> Vec<i32> {
+    Vec::new()
+}
+"#,
+    );
+    fx.write(
+        "src/helper.rs",
+        r#"pub fn assist() -> i32 {
+    1
+}
+"#,
+    );
+
+    // 1. `file:lines` reports mode="file", and depth=9 clamps to 3 with a note.
+    let file_res =
+        haluz::impact::run_impact_query("impact depth=9 src/helper.rs:1-3", fx.path(), 50, None)
+            .expect("file impact");
+    assert_eq!(file_res.mode, "file");
+    assert_eq!(file_res.depth, 3);
+    assert!(
+        file_res
+            .notes
+            .iter()
+            .any(|n| n.contains("depth clamped from 9 to max 3")),
+        "expected depth clamp note: {:?}",
+        file_res.notes
+    );
+    let file_text = file_res.format_text();
+    assert!(
+        file_text.starts_with("# Impact: assist (file, depth=3, clamped from 9)"),
+        "expected `(file, depth=3, clamped from 9)` header:\n{file_text}"
+    );
+
+    let bin = haluz_bin();
+    for depth_flag in ["--depth=9", "--depth"] {
+        let mut cmd = Command::new(bin);
+        cmd.arg("impact");
+        if depth_flag == "--depth" {
+            cmd.args(["--depth", "9"]);
+        } else {
+            cmd.arg(depth_flag);
+        }
+        let cli_out = cmd
+            .arg("src/helper.rs:1-3")
+            .arg("--path")
+            .arg(fx.path())
+            .output()
+            .expect("run haluz impact --depth=9");
+        assert!(cli_out.status.success());
+        let cli_text = String::from_utf8_lossy(&cli_out.stdout);
+        assert!(
+            cli_text.starts_with("# Impact: assist (file, depth=3, clamped from 9)")
+                && cli_text.contains("depth clamped from 9 to max 3"),
+            "expected visible depth clamp in CLI ({depth_flag}):\n{cli_text}"
+        );
+    }
+
+    // 2. Unified diff adding `pub mod helper;` does not emit `helper [variable]`.
+    let mod_diff = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,3 +1,4 @@
++pub mod helper;
++
+ pub struct Foo;
+";
+    let (inputs, notes) = haluz::impact::parse_unified_diff(mod_diff);
+    let diff_res = haluz::impact::analyze_impact_with_ceiling(
+        &haluz::impact::ImpactRequest {
+            raw_query: "impact <diff>".to_string(),
+            inputs,
+            path: fx.path().to_path_buf(),
+            depth: 2,
+            requested_depth: None,
+            max_results: 50,
+            from_diff: true,
+            notes,
+        },
+        None,
+    )
+    .expect("diff impact");
+    assert!(
+        !diff_res.targets.iter().any(|t| t.target == "helper"),
+        "pub mod helper; should be skipped as module decl: {:?}",
+        diff_res.targets
+    );
+
+    // 3. Bare generic name `new` is rejected with qualification hint rather than dumping `Vec::new()`,
+    //    while `Foo.new` succeeds cleanly.
+    let new_err = haluz::impact::run_impact_query("impact new", fx.path(), 50, None).unwrap_err();
+    assert!(
+        new_err.contains("ambiguous bare generic name `new`")
+            && new_err.contains("Type.new")
+            && new_err.contains("Foo.new")
+            && new_err.contains("Bar.new"),
+        "unexpected error for bare `new`: {new_err}"
+    );
+    let new_cli = Command::new(bin)
+        .args(["impact", "new", "--path"])
+        .arg(fx.path())
+        .output()
+        .expect("run haluz impact new");
+    assert!(!new_cli.status.success());
+
+    let qualified_new = haluz::impact::run_impact_query("impact Foo.new", fx.path(), 50, None)
+        .expect("impact Foo.new");
+    assert_eq!(qualified_new.targets.len(), 1);
+    assert_eq!(qualified_new.total_direct_callers, 0);
+}
+
+#[test]
+fn impact_mixed_diff_prioritizes_code_over_config_and_vars() {
+    let fx = TempFixture::new("impact_mixed_diff");
+    fx.write(
+        "build-deploy.sh",
+        "JAVA_HOME=/opt/jdk\nPATH=$JAVA_HOME/bin:$PATH\n",
+    );
+    let mut xml = String::from("<configReference>\n");
+    for i in 0..25 {
+        xml.push_str(&format!(
+            "  <configProperty name=\"prop.{i}\"><description>text <code>x</code><br/>line</description></configProperty>\n"
+        ));
+    }
+    xml.push_str("</configReference>\n");
+    fx.write("core/config.reference.xml", &xml);
+    fx.write("README.md", "# Project\n\n## Overview\n");
+    fx.write(
+        "src/Service.java",
+        r#"public class Service {
+    public int run(int x) {
+        return x + 1;
+    }
+}
+"#,
+    );
+    fx.write(
+        "src/Controller.java",
+        r#"public class Controller {
+    private final Service svc = new Service();
+    public int handle() {
+        return svc.run(5);
+    }
+}
+"#,
+    );
+
+    let mixed_diff = "\
+diff --git a/build-deploy.sh b/build-deploy.sh
+--- a/build-deploy.sh
++++ b/build-deploy.sh
+@@ -1,2 +1,2 @@
+-JAVA_HOME=/old
++JAVA_HOME=/opt/jdk
+ PATH=$JAVA_HOME/bin:$PATH
+diff --git a/core/config.reference.xml b/core/config.reference.xml
+--- a/core/config.reference.xml
++++ b/core/config.reference.xml
+@@ -1,6 +1,6 @@
+ <configReference>
+-  <configProperty name=\"prop.0\"><description>old</description></configProperty>
++  <configProperty name=\"prop.0\"><description>text <code>x</code><br/>line</description></configProperty>
+   <configProperty name=\"prop.1\"><description>text <code>x</code><br/>line</description></configProperty>
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -1,3 +1,3 @@
+ # Project
+ 
+-## Old
++## Overview
+diff --git a/src/Service.java b/src/Service.java
+--- a/src/Service.java
++++ b/src/Service.java
+@@ -1,5 +1,5 @@
+ public class Service {
+     public int run(int x) {
+-        return x;
++        return x + 1;
+     }
+ }
+";
+
+    let (inputs, notes) = haluz::impact::parse_unified_diff(mixed_diff);
+    let res = haluz::impact::analyze_impact_with_ceiling(
+        &haluz::impact::ImpactRequest {
+            raw_query: "impact <mixed diff>".to_string(),
+            inputs,
+            path: fx.path().to_path_buf(),
+            depth: 2,
+            requested_depth: None,
+            max_results: 50,
+            from_diff: true,
+            notes,
+        },
+        None,
+    )
+    .expect("mixed diff impact");
+    let text = res.format_text();
+
+    assert!(
+        res.targets.iter().any(|t| t.target == "Service.run"),
+        "Java method Service.run should not be starved by XML/shell vars:\n{text}"
+    );
+    assert!(
+        text.contains("`src/Controller.java`:4 in `Controller.handle`")
+            && text.contains("[outside diff]"),
+        "expected outside-diff Java caller:\n{text}"
+    );
+    assert!(
+        res.notes
+            .iter()
+            .any(|n| n.contains("skipped 2 config/doc file(s) in diff")),
+        "expected skipped config/doc note: {:?}",
+        res.notes
+    );
+
+    // Config-only diff still inspects XML keys.
+    let cfg_only = "\
+diff --git a/core/config.reference.xml b/core/config.reference.xml
+--- a/core/config.reference.xml
++++ b/core/config.reference.xml
+@@ -1,3 +1,3 @@
+ <configReference>
+-  <configProperty name=\"prop.0\"><description>old</description></configProperty>
++  <configProperty name=\"prop.0\"><description>text <code>x</code><br/>line</description></configProperty>
+";
+    let (cfg_inputs, cfg_notes) = haluz::impact::parse_unified_diff(cfg_only);
+    let cfg_res = haluz::impact::analyze_impact_with_ceiling(
+        &haluz::impact::ImpactRequest {
+            raw_query: "impact <cfg diff>".to_string(),
+            inputs: cfg_inputs,
+            path: fx.path().to_path_buf(),
+            depth: 2,
+            requested_depth: None,
+            max_results: 50,
+            from_diff: true,
+            notes: cfg_notes,
+        },
+        None,
+    )
+    .expect("config-only diff impact");
+    assert!(
+        !cfg_res.targets.is_empty(),
+        "config-only diff should still extract config keys"
+    );
+}
+
+#[test]
+fn impact_large_diff_file_and_missing_diff_errors() {
+    let fx = TempFixture::new("impact_big_diff");
+    fx.write(
+        "src/lib.rs",
+        "pub fn target_fn(x: i32) -> i32 {\n    x + 1\n}\n\npub fn caller_fn(x: i32) -> i32 {\n    target_fn(x)\n}\n",
+    );
+
+    let bin = haluz_bin();
+    let missing_out = Command::new(bin)
+        .args(["impact", "--path"])
+        .arg(fx.path())
+        .arg("--diff")
+        .arg(fx.path().join("no_such.diff"))
+        .output()
+        .expect("run missing diff");
+    assert!(!missing_out.status.success());
+    let missing_err = String::from_utf8_lossy(&missing_out.stderr);
+    assert!(
+        missing_err.contains("does not exist"),
+        "expected missing diff message: {missing_err}"
+    );
+
+    // Build a > 5 MB diff file (exceeds old 4 MB cap, well within 64 MB cap).
+    let mut big_diff = String::from(
+        "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,3 +1,3 @@\n pub fn target_fn(x: i32) -> i32 {\n-    x\n+    x + 1\n }\n",
+    );
+    let pad = format!(
+        "diff --git a/notes.txt b/notes.txt\n--- a/notes.txt\n+++ b/notes.txt\n@@ -1,1 +1,1 @@\n+{}\n",
+        "a".repeat(8000)
+    );
+    while big_diff.len() < 5 * 1024 * 1024 {
+        big_diff.push_str(&pad);
+    }
+    fx.write("large.diff", &big_diff);
+
+    let ok_out = Command::new(bin)
+        .args(["impact", "--path"])
+        .arg(fx.path())
+        .arg("--diff")
+        .arg(fx.path().join("large.diff"))
+        .output()
+        .expect("run >4MB diff");
+    assert!(
+        ok_out.status.success(),
+        "expected >4MB diff to succeed: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let ok_text = String::from_utf8_lossy(&ok_out.stdout);
+    assert!(
+        ok_text.contains("target_fn") && ok_text.contains("`src/lib.rs`:6 in `caller_fn`"),
+        "expected target_fn and caller_fn in large diff output:\n{ok_text}"
+    );
+}
+
+#[test]
+fn mcp_code_explore_returns_usage_hint_on_invalid_and_help_calls() {
+    let fx = TempFixture::new("mcp_usage_hint");
+    fx.write(
+        "src/lib.rs",
+        "pub fn help() -> i32 {\n    42\n}\n\npub fn run() -> i32 {\n    help()\n}\n",
+    );
+
+    let bin = haluz_bin();
+    let mut child = Command::new(bin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn haluz mcp");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let stdout = child.stdout.take().expect("stdout");
+    let reader = BufReader::new(stdout);
+
+    let p = fx.path().to_string_lossy().into_owned();
+    let reqs = [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": { "name": "test", "version": "1.0" } }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "code_explore", "arguments": {} }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "code_explore", "arguments": { "query": "", "path": p } }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "code_explore", "arguments": { "query": "?", "path": fx.path().to_string_lossy() } }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": { "name": "code_explore", "arguments": { "query": "--help", "path": fx.path().to_string_lossy() } }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": { "name": "code_explore", "arguments": { "query": "help", "path": fx.path().to_string_lossy(), "include_source": false } }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": { "name": "code_explore", "arguments": { "query": "!!!", "path": fx.path().to_string_lossy() } }
+        }),
+    ];
+    for r in &reqs {
+        writeln!(stdin, "{r}").expect("write mcp req");
+    }
+    stdin.flush().expect("flush");
+    drop(stdin);
+
+    let responses: Vec<Value> = reader
+        .lines()
+        .map(|l| serde_json::from_str(&l.expect("line")).expect("json"))
+        .collect();
+    let status = child.wait().expect("wait");
+    assert!(status.success());
+    assert_eq!(responses.len(), 7);
+
+    // 1. Missing `query`
+    assert_eq!(responses[1]["result"]["isError"], true);
+    let missing_txt = responses[1]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        missing_txt.contains("Invalid arguments:") && missing_txt.contains("`code_explore` usage"),
+        "expected usage hint on missing query:\n{missing_txt}"
+    );
+
+    // 2. Empty `query: ""`
+    assert_eq!(responses[2]["result"]["isError"], true);
+    let empty_txt = responses[2]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        empty_txt.contains("query must not be empty") && empty_txt.contains("`code_explore` usage"),
+        "expected usage hint on empty query:\n{empty_txt}"
+    );
+
+    // 3. `?` and `--help`
+    for idx in [3usize, 4usize] {
+        assert_eq!(responses[idx]["result"]["isError"], true);
+        let help_txt = responses[idx]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            help_txt.contains("`code_explore` usage"),
+            "expected usage hint on help query:\n{help_txt}"
+        );
+    }
+
+    // 4. Bare `help` must resolve normally as a symbol lookup
+    assert_eq!(responses[5]["result"]["isError"], false);
+    let bare_help_txt = responses[5]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        bare_help_txt.contains("## Defs") && bare_help_txt.contains("fn help"),
+        "bare `help` should resolve symbol:\n{bare_help_txt}"
+    );
+
+    // 5. No searchable terms (`!!!`)
+    let sym_empty_txt = responses[6]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        sym_empty_txt.contains("(no searchable terms)")
+            && sym_empty_txt.contains("`code_explore` usage"),
+        "expected usage hint on no searchable terms:\n{sym_empty_txt}"
+    );
+}
+
+#[test]
+fn impact_never_answers_for_a_similar_name() {
+    let fx = TempFixture::new("impact_similar_name");
+    fx.write(
+        "src/lib.rs",
+        "pub struct ClickUpClient;\n\npub fn use_it() -> ClickUpClient {\n    ClickUpClient\n}\n",
+    );
+    let out = Command::new(haluz_bin())
+        .args(["impact", "ClickUp", "--path"])
+        .arg(fx.path())
+        .output()
+        .expect("run impact");
+    assert!(
+        !out.status.success(),
+        "similar name must not be substituted"
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("symbol not found"), "stderr: {err}");
+}
+
+#[test]
+fn impact_reports_when_lookup_and_frontier_caps_trim_the_result() {
+    let fx = TempFixture::new("impact_caps");
+    let mut src = String::from("pub fn target_fn(x: i32) -> i32 {\n    x + 1\n}\n");
+    for i in 0..60 {
+        src.push_str(&format!(
+            "pub fn caller_{i}() -> i32 {{\n    target_fn({i})\n}}\n"
+        ));
+    }
+    fx.write("src/lib.rs", &src);
+    let out = Command::new(haluz_bin())
+        .args(["impact", "target_fn", "--path"])
+        .arg(fx.path())
+        .output()
+        .expect("run impact");
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("call sites found"),
+        "lookup cap note missing: {text}"
+    );
+    assert!(
+        text.contains("callers per hop were followed"),
+        "frontier cap note missing: {text}"
+    );
+    assert!(text.contains("blast radius: high"), "{text}");
+}
+
+#[test]
+fn impact_rejects_inverted_range_and_reads_stdin_only_on_request() {
+    let fx = TempFixture::new("impact_stdin_range");
+    fx.write(
+        "src/lib.rs",
+        "pub fn target_fn(x: i32) -> i32 {\n    x + 1\n}\n\npub fn caller_fn(x: i32) -> i32 {\n    target_fn(x)\n}\n",
+    );
+    let bin = haluz_bin();
+
+    let bad = Command::new(bin)
+        .args(["impact", "src/lib.rs:6-2", "--path"])
+        .arg(fx.path())
+        .output()
+        .expect("run inverted range");
+    assert!(!bad.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("invalid line range"),
+        "stderr: {}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+
+    // An open stdin without `--diff -` must fail fast instead of blocking.
+    let mut child = Command::new(bin)
+        .args(["impact", "--path"])
+        .arg(fx.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn impact with open stdin");
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().expect("poll child") {
+            break Some(s);
+        }
+        if start.elapsed() > std::time::Duration::from_secs(10) {
+            let _ = child.kill();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let _ = child.wait();
+    let status = status.expect("impact blocked on an open stdin");
+    assert!(!status.success());
+
+    // `--diff -` reads the diff from stdin.
+    let diff = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,3 +1,3 @@\n pub fn target_fn(x: i32) -> i32 {\n-    x\n+    x + 1\n }\n";
+    let mut child = Command::new(bin)
+        .args(["impact", "--diff", "-", "--path"])
+        .arg(fx.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn impact --diff -");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(diff.as_bytes())
+        .expect("write diff");
+    let out = child.wait_with_output().expect("impact output");
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("caller_fn"));
+}
+
+#[test]
+fn impact_diff_traces_removed_definitions_and_overrun_hunks() {
+    let fx = TempFixture::new("impact_removed_defs");
+    // Post-image: `x_gone` is already deleted, its callers remain.
+    fx.write("src/lib.rs", "pub fn b_kept() -> i32 {\n    2\n}\n");
+    fx.write(
+        "src/users.rs",
+        "pub fn uses_x() -> i32 {\n    x_gone()\n}\n\npub fn caller2() -> i32 {\n    x_gone()\n}\n",
+    );
+    let deleting = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,4 +1,3 @@\n-pub fn x_gone() -> i32 {\n-    1\n-}\n pub fn b_kept() -> i32 {\n     2\n }\n";
+    fx.write("delete.diff", deleting);
+    let out = Command::new(haluz_bin())
+        .args(["impact", "--path"])
+        .arg(fx.path())
+        .arg("--diff")
+        .arg(fx.path().join("delete.diff"))
+        .output()
+        .expect("run impact");
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("x_gone` [removed]"), "{text}");
+    assert!(
+        text.contains("uses_x") && text.contains("caller2"),
+        "{text}"
+    );
+
+    // A deleted definition nothing references is a note, not an error.
+    let unused = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,4 +1,3 @@\n-pub fn never_called() -> i32 {\n-    0\n-}\n pub fn b_kept() -> i32 {\n     2\n }\n";
+    fx.write("unused.diff", unused);
+    let out = Command::new(haluz_bin())
+        .args(["impact", "--path"])
+        .arg(fx.path())
+        .arg("--diff")
+        .arg(fx.path().join("unused.diff"))
+        .output()
+        .expect("run impact");
+    assert!(out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("removed `never_called`"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    // Hunk counts promise more lines than there are: the next file header must still count.
+    fx.write("src/a.rs", "pub fn t1() -> i32 {\n    1\n}\n");
+    fx.write("src/b.rs", "pub fn t2() -> i32 {\n    2\n}\n");
+    let overrun = "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,9 +1,9 @@\n-pub fn t1() -> i32 { 0 }\n+pub fn t1() -> i32 {\n--- a/src/b.rs\n+++ b/src/b.rs\n@@ -1,9 +1,9 @@\n-pub fn t2() -> i32 { 0 }\n+pub fn t2() -> i32 {\n";
+    fx.write("overrun.diff", overrun);
+    let out = Command::new(haluz_bin())
+        .args(["impact", "--path"])
+        .arg(fx.path())
+        .arg("--diff")
+        .arg(fx.path().join("overrun.diff"))
+        .output()
+        .expect("run impact");
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("`t1`") && text.contains("`t2`"), "{text}");
+}
+
+#[test]
+fn impact_targets_resolve_against_the_directory_of_a_file_path() {
+    let fx = TempFixture::new("impact_file_path");
+    fx.write("src/a.rs", "pub fn target_fn() -> i32 {\n    1\n}\n");
+    let out = Command::new(haluz_bin())
+        .args(["impact", "a.rs", "--path"])
+        .arg(fx.path().join("src/a.rs"))
+        .output()
+        .expect("run impact");
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.starts_with("# Impact: target_fn (file"), "{text}");
+}

@@ -83,6 +83,36 @@ impl LangId {
     pub fn is_case_insensitive(self) -> bool {
         matches!(self, LangId::VisualBasic | LangId::Pascal | LangId::Sql)
     }
+
+    /// Whether code in `self` (caller) can directly call or reference a symbol defined in `target`.
+    pub fn can_call(self, target: LangId) -> bool {
+        if self == target {
+            return true;
+        }
+        if matches!(target, LangId::Sql | LangId::Proto) || target.is_config() {
+            return true;
+        }
+        matches!(
+            (self, target),
+            (
+                LangId::TypeScript | LangId::JavaScript | LangId::Html,
+                LangId::TypeScript | LangId::JavaScript
+            ) | (LangId::C | LangId::Cpp, LangId::C | LangId::Cpp)
+                | (
+                    LangId::Java | LangId::Kotlin | LangId::Scala,
+                    LangId::Java | LangId::Kotlin | LangId::Scala
+                )
+                | (
+                    LangId::CSharp | LangId::VisualBasic,
+                    LangId::CSharp | LangId::VisualBasic
+                )
+                | (
+                    LangId::Html | LangId::TypeScript | LangId::JavaScript,
+                    LangId::Css
+                )
+                | (LangId::Xml, LangId::Java | LangId::Kotlin)
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

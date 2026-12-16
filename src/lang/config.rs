@@ -11,7 +11,7 @@ use crate::ir::{CallSite, FileFacts, LangId, Span, SymbolDef, SymbolKind};
 use crate::lang::{LanguageLayer, node_text};
 
 /// Lockfiles and generated dumps are not worth parsing: a key lookup never needs them.
-const MAX_CONFIG_BYTES: usize = 400_000;
+pub const MAX_CONFIG_BYTES: usize = 400_000;
 
 pub struct YamlLayer;
 pub struct JsonLayer;

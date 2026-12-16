@@ -1,5 +1,5 @@
 use std::env;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::Ordering;
@@ -9,7 +9,13 @@ use std::thread;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use haluz::resolve::{ExploreRequest, explore_structured, explore_structured_with_ceiling};
+use haluz::impact::{
+    DEFAULT_DEPTH, ImpactRequest, MAX_DEPTH, analyze_impact_with_ceiling, is_impact_query,
+    parse_impact_query, parse_unified_diff, run_impact_query,
+};
+use haluz::resolve::{
+    CODE_EXPLORE_USAGE_HINT, ExploreRequest, explore_structured, explore_structured_with_ceiling,
+};
 use haluz::sandbox::{
     bootstrap_windows_appcontainer, enter_readonly_sandbox, run_sandbox_self_check,
     validate_path_within_root,
@@ -61,16 +67,22 @@ fn main() {
         args.first().map(String::as_str),
         Some("sandbox-check" | "--check-sandbox")
     );
+    let is_impact_cli = matches!(args.first().map(String::as_str), Some("impact"));
     let is_cli_query = !is_sandbox_check
+        && !is_impact_cli
         && !matches!(args.first().map(String::as_str), Some("json"))
         && args.iter().any(|a| a == "--query" || a == "-q");
 
-    if !is_sandbox_check && !is_cli_query && args.iter().any(|a| a == "--help" || a == "-h") {
+    if !is_sandbox_check
+        && !is_cli_query
+        && !is_impact_cli
+        && args.iter().any(|a| a == "--help" || a == "-h")
+    {
         print_help();
         return;
     }
 
-    let raw_locked_root = if is_sandbox_check || is_cli_query {
+    let raw_locked_root = if is_sandbox_check || is_cli_query || is_impact_cli {
         None
     } else {
         extract_raw_root_arg(&args)
@@ -85,6 +97,10 @@ fn main() {
     if is_sandbox_check {
         let out = fail_on_err(run_sandbox_self_check());
         print!("{out}");
+        return;
+    }
+    if is_impact_cli {
+        run_impact_cli(&args[1..]);
         return;
     }
     if matches!(args.first().map(String::as_str), Some("json")) {
@@ -156,6 +172,7 @@ fn print_help() {
            haluz [mcp [<ROOT>] | --mcp]                       Start sandboxed read-only MCP server\n  \
            haluz json [<ROOT>]                                 Start sandboxed NDJSON stdin/stdout API\n  \
            haluz --query <QUERY> [--path <DIR>] [--max-results N] [--no-source] [--json]\n  \
+           haluz impact [<TARGET>...] [--path <DIR>] [--depth N] [--diff <FILE|->] [--json]\n  \
            haluz sandbox-check                                 Verify kernel read-only / no-net / no-exec sandbox\n\
          To install or configure AI clients, use the separate `haluz-setup` binary.",
         env!("CARGO_PKG_VERSION")
@@ -214,6 +231,11 @@ fn run_cli(args: &[String]) {
         max_results: max_results.clamp(1, 200),
         include_source,
     };
+    if is_impact_query(&req.query) {
+        let res = run_impact_query(&req.query, &req.path, req.max_results, None);
+        print_impact_cli_result(res, json_mode, req.include_source);
+        return;
+    }
     if json_mode {
         match explore_structured(&req) {
             Ok(res) => match serde_json::to_string_pretty(&res) {
@@ -234,6 +256,242 @@ fn run_cli(args: &[String]) {
     } else {
         match explore_structured(&req) {
             Ok(res) => print!("{}", res.format_text()),
+            Err(err) => {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
+        }
+    }
+}
+
+fn run_impact_cli(args: &[String]) {
+    warn_on_err(enter_readonly_sandbox(None));
+
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print_help();
+        return;
+    }
+
+    let mut path = vfs::current_dir();
+    let mut depth: Option<usize> = None;
+    let mut requested_depth: Option<usize> = None;
+    let mut depth_note: Option<String> = None;
+    let mut max_results = 20usize;
+    let mut diff_file: Option<PathBuf> = None;
+    let mut include_source = true;
+    let mut json_mode = false;
+    let mut targets: Vec<String> = Vec::new();
+
+    let mut parse_depth_val = |raw: &str| {
+        if let Ok(d) = raw.parse::<usize>() {
+            if d == 0 {
+                eprintln!("error: --depth must be at least 1 (max {MAX_DEPTH})");
+                process::exit(2);
+            }
+            if d > MAX_DEPTH {
+                requested_depth = Some(d);
+                depth_note = Some(format!("depth clamped from {d} to max {MAX_DEPTH}"));
+            } else {
+                requested_depth = None;
+                depth_note = None;
+            }
+            depth = Some(d.min(MAX_DEPTH));
+        } else {
+            eprintln!("error: --depth requires an integer 1..={MAX_DEPTH}");
+            process::exit(2);
+        }
+    };
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--path" || arg == "-p" {
+            i += 1;
+            if let Some(p) = args.get(i) {
+                path = PathBuf::from(p);
+            }
+        } else if let Some(val) = arg.strip_prefix("--path=") {
+            path = PathBuf::from(val);
+        } else if arg == "--depth" || arg == "-d" {
+            i += 1;
+            let raw = args.get(i).map(String::as_str).unwrap_or("");
+            parse_depth_val(raw);
+        } else if let Some(val) = arg.strip_prefix("--depth=") {
+            parse_depth_val(val);
+        } else if arg == "--max-results" || arg == "-n" {
+            i += 1;
+            if let Some(n) = args.get(i).and_then(|s| s.parse().ok()) {
+                max_results = n;
+            }
+        } else if let Some(val) = arg.strip_prefix("--max-results=") {
+            if let Ok(n) = val.parse() {
+                max_results = n;
+            }
+        } else if arg == "--diff" {
+            i += 1;
+            if let Some(p) = args.get(i) {
+                diff_file = Some(PathBuf::from(p));
+            } else {
+                eprintln!("error: --diff requires a file path");
+                process::exit(2);
+            }
+        } else if let Some(val) = arg.strip_prefix("--diff=") {
+            diff_file = Some(PathBuf::from(val));
+        } else if arg == "--no-source" {
+            include_source = false;
+        } else if arg == "--json" {
+            json_mode = true;
+        } else if arg == "--format" {
+            i += 1;
+            if args.get(i).is_some_and(|v| v == "json") {
+                json_mode = true;
+            }
+        } else if let Some(val) = arg.strip_prefix("--format=") {
+            if val == "json" {
+                json_mode = true;
+            }
+        } else {
+            targets.push(arg.to_string());
+        }
+        i += 1;
+    }
+
+    const MAX_DIFF_BYTES: u64 = 64 * 1024 * 1024;
+    let max_results = max_results.clamp(1, 200);
+    let res = if let Some(df) = diff_file.as_ref().filter(|d| d.as_os_str() != "-") {
+        match vfs::read_file_capped(df, MAX_DIFF_BYTES) {
+            Some(bytes) => {
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                let (inputs, mut notes) = parse_unified_diff(&text);
+                if let Some(n) = depth_note {
+                    notes.push(n);
+                }
+                if inputs.is_empty() && notes.is_empty() {
+                    Err("no changed files or hunks found in diff file".to_string())
+                } else {
+                    analyze_impact_with_ceiling(
+                        &ImpactRequest {
+                            raw_query: format!("impact --diff {}", df.display()),
+                            inputs,
+                            path,
+                            depth: depth.unwrap_or(DEFAULT_DEPTH),
+                            requested_depth,
+                            max_results,
+                            from_diff: true,
+                            notes,
+                        },
+                        None,
+                    )
+                }
+            }
+            None => Err(if !vfs::exists(df) {
+                format!("diff file `{}` does not exist", df.display())
+            } else if !vfs::is_file(df) {
+                format!("diff path `{}` is not a regular file", df.display())
+            } else if let Ok(meta) = std::fs::metadata(df)
+                && meta.len() > MAX_DIFF_BYTES
+            {
+                let mb = meta.len() as f64 / (1024.0 * 1024.0);
+                format!(
+                    "diff file `{}` is too large ({mb:.1} MB; max 64 MB)",
+                    df.display()
+                )
+            } else {
+                format!("could not read diff file `{}`", df.display())
+            }),
+        }
+    } else if diff_file.is_some() {
+        // Only `--diff -` reads stdin: an implicit read blocks forever on a harness that
+        // leaves stdin open.
+        let mut buf = String::new();
+        if let Err(e) = io::stdin()
+            .take(MAX_DIFF_BYTES + 1)
+            .read_to_string(&mut buf)
+        {
+            Err(format!("failed reading diff from stdin: {e}"))
+        } else if buf.len() as u64 > MAX_DIFF_BYTES {
+            Err("diff on stdin is too large (max 64 MB)".to_string())
+        } else {
+            let (inputs, mut notes) = parse_unified_diff(&buf);
+            if let Some(n) = depth_note {
+                notes.push(n);
+            }
+            if inputs.is_empty() && notes.is_empty() {
+                Err("no changed files or hunks found in stdin diff".to_string())
+            } else {
+                analyze_impact_with_ceiling(
+                    &ImpactRequest {
+                        raw_query: "impact <stdin diff>".to_string(),
+                        inputs,
+                        path,
+                        depth: depth.unwrap_or(DEFAULT_DEPTH),
+                        requested_depth,
+                        max_results,
+                        from_diff: true,
+                        notes,
+                    },
+                    None,
+                )
+            }
+        }
+    } else if targets.is_empty() {
+        Err("impact requires a target symbol, file:lines, --diff <FILE>, or `--diff -` for a diff on stdin"
+            .to_string())
+    } else {
+        let raw_query = format!("impact {}", targets.join(" "));
+        parse_impact_query(&raw_query, &path).and_then(|mut parsed| {
+            let eff_req_depth = if depth.is_some() {
+                requested_depth
+            } else {
+                parsed.requested_depth
+            };
+            if let Some(n) = depth_note {
+                parsed.notes.push(n);
+            }
+            analyze_impact_with_ceiling(
+                &ImpactRequest {
+                    raw_query,
+                    inputs: parsed.inputs,
+                    path,
+                    depth: depth.unwrap_or(parsed.depth),
+                    requested_depth: eff_req_depth,
+                    max_results,
+                    from_diff: parsed.from_diff,
+                    notes: parsed.notes,
+                },
+                None,
+            )
+        })
+    };
+
+    print_impact_cli_result(res, json_mode, include_source);
+}
+
+fn print_impact_cli_result(
+    res: Result<haluz::impact::ImpactResult, String>,
+    json_mode: bool,
+    include_source: bool,
+) {
+    if json_mode {
+        match res {
+            Ok(r) => match serde_json::to_string_pretty(&r) {
+                Ok(s) => println!("{s}"),
+                Err(e) => {
+                    println!(
+                        "{}",
+                        json!({ "error": format!("JSON serialization failed: {e}") })
+                    );
+                    process::exit(1);
+                }
+            },
+            Err(err) => {
+                println!("{}", json!({ "error": err }));
+                process::exit(1);
+            }
+        }
+    } else {
+        match res {
+            Ok(r) => print!("{}", r.format_text_with_options(include_source)),
             Err(err) => {
                 eprintln!("error: {err}");
                 process::exit(1);
@@ -292,26 +550,41 @@ fn run_ndjson_stdio(locked_root: Option<&Path>) {
         };
 
         let id = req.id;
-        let resp = match build_explore_request(req.explore, locked_root, None)
-            .and_then(|explore_req| explore_structured_with_ceiling(&explore_req, locked_root))
-            .and_then(|res| {
-                serde_json::to_value(res).map_err(|e| format!("JSON serialization failed: {e}"))
+        let resp =
+            match build_explore_request(req.explore, locked_root, None).and_then(|explore_req| {
+                if is_impact_query(&explore_req.query) {
+                    run_impact_query(
+                        &explore_req.query,
+                        &explore_req.path,
+                        explore_req.max_results,
+                        locked_root,
+                    )
+                    .and_then(|res| {
+                        serde_json::to_value(res)
+                            .map_err(|e| format!("JSON serialization failed: {e}"))
+                    })
+                } else {
+                    explore_structured_with_ceiling(&explore_req, locked_root).and_then(|res| {
+                        serde_json::to_value(res)
+                            .map_err(|e| format!("JSON serialization failed: {e}"))
+                    })
+                }
             }) {
-            Ok(mut val) => {
-                if let (Some(req_id), Some(obj)) = (id, val.as_object_mut()) {
-                    obj.insert("id".to_string(), req_id);
+                Ok(mut val) => {
+                    if let (Some(req_id), Some(obj)) = (id, val.as_object_mut()) {
+                        obj.insert("id".to_string(), req_id);
+                    }
+                    val
                 }
-                val
-            }
-            Err(err) => {
-                let mut err_obj = serde_json::Map::new();
-                if let Some(req_id) = id {
-                    err_obj.insert("id".to_string(), req_id);
+                Err(err) => {
+                    let mut err_obj = serde_json::Map::new();
+                    if let Some(req_id) = id {
+                        err_obj.insert("id".to_string(), req_id);
+                    }
+                    err_obj.insert("error".to_string(), Value::String(err));
+                    Value::Object(err_obj)
                 }
-                err_obj.insert("error".to_string(), Value::String(err));
-                Value::Object(err_obj)
-            }
-        };
+            };
 
         if write_json_line(&mut out, &resp).is_err() {
             break;
@@ -524,7 +797,7 @@ fn handle_request(
                 "tools": [
                     {
                         "name": "code_explore",
-                        "description": "Code/config/SQL/exact-text before grep/read. Defs+numbered source (counts as read), calls, usages, members. Query, not prose: `Name`, `Type.method`, `Type.m(Arg)`, `A B Type.c` (<=6), `src/f.ext` (outline), `src/f.ext A B` (prefer file), `.cls`, `<tag>`, `key`/`a.b.key` (config), `dbo.Table`, `\"exact text\"` (`\"a\" \"b\"`).",
+                        "description": "Code/config/SQL/exact-text before grep/read. Defs+numbered source (counts as read), calls, usages, members. Query, not prose: `Name`, `Type.method`, `Type.m(Arg)`, `A B Type.c` (<=6), `src/f.ext` (outline), `src/f.ext A B` (prefer file), `.cls`, `<tag>`, `key`/`a.b.key` (config), `dbo.Table`, `\"exact text\"` (`\"a\" \"b\"`), `impact T|f:a-b` (blast radius).",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -585,13 +858,32 @@ fn handle_tool_call(
         .unwrap_or_else(|| json!({}));
     let parsed: CodeExploreArgs = match serde_json::from_value(raw_args) {
         Ok(a) => a,
-        Err(e) => return tool_err(id, format!("Invalid arguments: {e}")),
+        Err(e) => {
+            return tool_err(
+                id,
+                format!("Invalid arguments: {e}\n\n{CODE_EXPLORE_USAGE_HINT}"),
+            );
+        }
     };
 
     let req = match build_explore_request(parsed, locked_root, default_root) {
         Ok(r) => r,
         Err(e) => return tool_err(id, e),
     };
+
+    if is_impact_query(&req.query) {
+        return match run_impact_query(&req.query, &req.path, req.max_results, locked_root) {
+            Ok(res) => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": [{ "type": "text", "text": res.format_text_with_options(req.include_source) }],
+                    "isError": false
+                }
+            }),
+            Err(err) => tool_err(id, err),
+        };
+    }
 
     match explore_structured_with_ceiling(&req, locked_root) {
         Ok(res) => json!({

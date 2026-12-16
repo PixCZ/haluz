@@ -39,27 +39,29 @@ Core invariants:
 
 ## Structure
 
-| Path                             | Purpose                                                                      |
-| -------------------------------- | ---------------------------------------------------------------------------- |
-| `src/main.rs`                    | `haluz` CLI & MCP stdio entrypoint (`mcp`, `--query`, `sandbox-check`)       |
-| `src/lib.rs`                     | Crate module exports                                                         |
-| `src/search.rs`                  | Parallel ripgrep walk (`ignore`) + short-circuit matcher (`grep-searcher`)   |
-| `src/ir.rs`                      | Normalized semantic IR (types, supertypes, fields, imports, symbols, calls)  |
-| `src/lang/`                      | `LanguageLayer` implementations across 26 languages (Tree-sitter + VB.NET)   |
-| `src/lang/config.rs`             | YAML, JSON, XML, TOML, `.properties`: keys as defs, queried on demand        |
-| `src/resolve.rs`                 | Ephemeral `QuerySession`, type/overload/hierarchy resolver, compact output   |
-| `src/sandbox.rs`                 | macOS Seatbelt & Linux Landlock sandboxes + `run_sandbox_self_check`         |
-| `src/bin/haluz-setup/`           | Separate `haluz-setup` installer (`install`, `setup`, `uninstall`)           |
-| `tests/integration.rs`           | End-to-end language, MCP stdio, sandbox, and installer integration tests     |
-| `scripts/check.sh`               | Verification gate (`cargo fmt --check`, `clippy -D warnings`, `cargo test`)  |
-| `package.json`, `npx/haluz.js`   | Distribution-only npx launcher from GitHub (never published to npm)          |
-| `scripts/create-dev-cert.sh`     | One-time self-signed `"haluz Dev"` `.p12` generator for release signing      |
-| `packaging/homebrew/haluz.rb`    | Source-build Homebrew formula (`PixCZ/homebrew-tap`)                         |
-| `packaging/winget/PixCZ.Haluz/`  | Portable winget manifest drafts (`PixCZ.Haluz`)                              |
-| `packaging/release-notes/`       | User-facing notes per tag (`vX.Y.Z.md`), placed on the GitHub Release        |
-| `.github/workflows/`             | CI (`check.sh` + release build), Audit (`cargo audit`), and Release          |
-| `.claude/rules/`                 | Style and testing rules                                                      |
-| `.claude/agents/cmd-runner.md`   | Subagent instructions for long build/test/audit command runs                 |
+| Path                             | Purpose                                                                           |
+| -------------------------------- | --------------------------------------------------------------------------------- |
+| `src/main.rs`                    | `haluz` CLI & MCP stdio entrypoint (`mcp`, `--query`, `impact`, `sandbox-check`)  |
+| `src/lib.rs`                     | Crate module exports                                                              |
+| `src/search.rs`                  | Parallel ripgrep walk (`ignore`) + short-circuit matcher (`grep-searcher`)        |
+| `src/ir.rs`                      | Normalized semantic IR (types, supertypes, fields, imports, symbols, calls)       |
+| `src/lang/`                      | `LanguageLayer` implementations across 26 languages (Tree-sitter + VB.NET)        |
+| `src/lang/config.rs`             | YAML, JSON, XML, TOML, `.properties`: keys as defs, queried on demand             |
+| `src/resolve.rs`                 | Ephemeral `QuerySession`, type/overload/hierarchy resolver, compact output        |
+| `src/impact.rs`                  | Optional blast-radius analysis (transitive callers, diff/line mapping, tests)     |
+| `src/sandbox.rs`                 | macOS Seatbelt & Linux Landlock sandboxes + `run_sandbox_self_check`              |
+| `src/bin/haluz-setup/`           | Separate `haluz-setup` installer (`install`, `setup`, `uninstall`)                |
+| `tests/integration.rs`           | End-to-end language, MCP stdio, sandbox, and installer integration tests          |
+| `scripts/check.sh`               | Verification gate (`cargo fmt --check`, `clippy -D warnings`, `cargo test`)       |
+| `scripts/prune-target.sh`        | Prunes superseded `target/` artifacts while keeping active caches warm            |
+| `package.json`, `npx/haluz.js`   | Distribution-only npx launcher from GitHub (never published to npm)               |
+| `scripts/create-dev-cert.sh`     | One-time self-signed `"haluz Dev"` `.p12` generator for release signing           |
+| `packaging/homebrew/haluz.rb`    | Source-build Homebrew formula (`PixCZ/homebrew-tap`)                              |
+| `packaging/winget/PixCZ.Haluz/`  | Portable winget manifest drafts (`PixCZ.Haluz`)                                   |
+| `packaging/release-notes/`       | User-facing notes per tag (`vX.Y.Z.md`), placed on the GitHub Release             |
+| `.github/workflows/`             | CI (`check.sh` + release build), Audit (`cargo audit`), and Release               |
+| `.claude/rules/`                 | Style and testing rules                                                           |
+| `.claude/agents/cmd-runner.md`   | Subagent instructions for long build/test/audit command runs                      |
 
 ## Working Mode: Write Less Code
 
@@ -96,6 +98,7 @@ Follow Ponytail minimalism:
 - Release binaries: `cargo build --release --locked` (`target/release/haluz`,
   `target/release/haluz-setup`)
 - Sandbox self-check: `./target/release/haluz sandbox-check`
+- Prune stale build cache: `./scripts/prune-target.sh` (`--dry-run` to preview; keeps active debug/release caches warm)
 - Never touch real user configs (`~/.claude.json`, `~/.codex`, etc.) in tests; use isolated temp
   directories.
 - Markdown tables: pad cells with spaces so columns align in plain text.
@@ -133,3 +136,5 @@ Follow Ponytail minimalism:
      the formula to `PixCZ/homebrew-tap` (requires `TAP_TOKEN` secret). Never move `stable` by hand.
      Code signing on macOS and Windows uses optional `SIGNING_CERT_P12` and
      `SIGNING_CERT_PASSWORD` secrets (created once via `scripts/create-dev-cert.sh`).
+  5. Run `./scripts/prune-target.sh` after pushing the release to remove superseded build
+     artifacts while keeping the active debug and release caches warm.

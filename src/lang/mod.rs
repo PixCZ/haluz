@@ -754,6 +754,26 @@ pub fn read_source_utf8_or_cp1250(path: &Path) -> Option<String> {
     }
 }
 
+// No wall-clock limit: it would make results depend on machine load. Only cancellation aborts.
+fn parse_bytes_bounded(parser: &mut tree_sitter::Parser, bytes: &[u8]) -> Option<Tree> {
+    let mut progress = |_: &tree_sitter::ParseState| {
+        if crate::search::cancelled() {
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    };
+    let opts = tree_sitter::ParseOptions::new().progress_callback(&mut progress);
+    let mut read = |byte_offset: usize, _position: tree_sitter::Point| -> &[u8] {
+        bytes.get(byte_offset..).unwrap_or(&[])
+    };
+    let tree = parser.parse_with_options(&mut read, None, Some(opts));
+    if tree.is_none() {
+        parser.reset();
+    }
+    tree
+}
+
 fn parse_one_reusing(
     path: &Path,
     parser: &mut tree_sitter::Parser,
@@ -763,8 +783,13 @@ fn parse_one_reusing(
     let content = read_source_utf8_or_cp1250(path)?;
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     let id = layer.id();
+    if id.is_config() && content.len() > config::MAX_CONFIG_BYTES {
+        return Some((path.to_path_buf(), content, FileFacts::empty(path, id)));
+    }
     let facts = if let Some(ts_lang) = layer.ts_language(ext) {
-        let needs_set = !matches!(cur_lang, Some((prev_ext, prev_id)) if *prev_id == id && prev_ext.eq_ignore_ascii_case(ext));
+        // Reusing tree-sitter-xml across files triggers scanner state corruption/OOMs.
+        let needs_set = id == LangId::Xml
+            || !matches!(cur_lang, Some((prev_ext, prev_id)) if *prev_id == id && prev_ext.eq_ignore_ascii_case(ext));
         if needs_set {
             parser.set_language(&ts_lang).ok()?;
             let static_ext = layer
@@ -775,7 +800,13 @@ fn parse_one_reusing(
                 .unwrap_or("");
             *cur_lang = Some((static_ext, id));
         }
-        let tree = parser.parse(content.as_bytes(), None)?;
+        let Some(tree) = parse_bytes_bounded(parser, content.as_bytes()) else {
+            *cur_lang = None;
+            if crate::search::cancelled() {
+                return None;
+            }
+            return Some((path.to_path_buf(), content, FileFacts::empty(path, id)));
+        };
         let tree = c_header_fallback(id, ext, content.as_bytes(), tree);
         let tree = ts_generic_line_fallback(id, ext, content.as_bytes(), tree);
         let tree = export_macro_fallback(id, content.as_bytes(), tree);
@@ -1185,4 +1216,30 @@ pub fn named_child_count(node: Option<Node<'_>>) -> usize {
     let Some(n) = node else { return 0 };
     let mut cursor = n.walk();
     n.named_children(&mut cursor).count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_xml_config_skips_parsing() {
+        let dir = std::env::temp_dir().join(format!("haluz_big_xml_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let xml_path = dir.join("big.xml");
+        let mut big = String::from("<root>");
+        while big.len() <= config::MAX_CONFIG_BYTES + 1024 {
+            big.push_str("<item>value</item>\n");
+        }
+        big.push_str("</root>");
+        std::fs::write(&xml_path, &big).expect("write big xml");
+
+        let parsed = parse_files_parallel(&[xml_path], None);
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed[0].2.symbols.is_empty());
+        assert!(parsed[0].2.calls.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

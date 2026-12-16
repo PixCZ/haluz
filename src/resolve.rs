@@ -161,6 +161,8 @@ pub struct CallResult {
     pub confidence: &'static str,
     pub reason: String,
     pub snippet: String,
+    #[serde(skip)]
+    pub is_test: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -314,8 +316,8 @@ impl ExploreResult {
         if self.symbol.is_empty() && self.total_defs == 0 && self.total_calls == 0 {
             let _ = writeln!(
                 out,
-                "# {} — 0 defs, 0 calls (no searchable terms)",
-                self.query
+                "# {} — 0 defs, 0 calls (no searchable terms)\n\n{}",
+                self.query, CODE_EXPLORE_USAGE_HINT
             );
             return out;
         }
@@ -675,6 +677,15 @@ pub fn explore_structured_with_ceiling(
     crate::vfs::with_query_cache(|| explore_with_retry(req, ceiling))
 }
 
+/// Like `explore_structured_with_ceiling`, but never answers for a similar name: callers that
+/// report on exactly the requested symbol (impact) must see "not found" as such.
+pub fn explore_structured_exact_with_ceiling(
+    req: &ExploreRequest,
+    ceiling: Option<&Path>,
+) -> Result<ExploreResult, String> {
+    crate::vfs::with_query_cache(|| explore_scoped(req, ceiling))
+}
+
 fn explore_with_retry(
     req: &ExploreRequest,
     ceiling: Option<&Path>,
@@ -713,9 +724,24 @@ fn explore_with_retry(
     Ok(res)
 }
 
+pub const CODE_EXPLORE_USAGE_HINT: &str = "\
+`code_explore` usage — pass a code/config/text query (not prose):\n\
+- Symbol / method / overload: `Name`, `Type.method`, `Type.method(ArgType)`\n\
+- Multi-term (up to 6): `TypeA TypeB Type.method`\n\
+- File outline / prefer file: `src/path/file.ext`, `src/path/file.ext SymA SymB`\n\
+- Web / config / SQL / literal text: `.class-name`, `<tag-name>`, `a.b.key`, `dbo.Table`, `\"exact text\"` (`\"a\" \"b\"`)\n\
+- Impact (blast radius — callers + tests): `impact [depth=1..3] <Type.method|Symbol|file:a-b|file>...` or `impact <unified diff>`\n\
+- Params: `query` (required), `path` (optional repo root/subdir), `max_results` (1..200, default 20), `include_source` (bool, default true; false = locations only)";
+
 fn explore_scoped(req: &ExploreRequest, ceiling: Option<&Path>) -> Result<ExploreResult, String> {
-    if req.query.trim().is_empty() {
-        return Err("query must not be empty".to_string());
+    let trimmed = req.query.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "query must not be empty\n\n{CODE_EXPLORE_USAGE_HINT}"
+        ));
+    }
+    if matches!(trimmed, "?" | "--help" | "-h") {
+        return Err(CODE_EXPLORE_USAGE_HINT.to_string());
     }
     if crate::vfs::is_unc_or_device_path(&req.path) {
         return Err("access denied: network/UNC paths are not allowed".to_string());
@@ -820,7 +846,7 @@ fn explore_scoped(req: &ExploreRequest, ceiling: Option<&Path>) -> Result<Explor
     explore_at_root(req, &canon, None)
 }
 
-fn is_broad_directory(canon: &Path) -> bool {
+pub(crate) fn is_broad_directory(canon: &Path) -> bool {
     if canon.parent().is_none() {
         return true;
     }
@@ -5788,7 +5814,7 @@ impl QuerySession {
         }
 
         let at_symbol = format!("@{symbol_label}");
-        let to_call_result = |c: &MatchedCall| CallResult {
+        let to_call_result = |c: &MatchedCall, is_test: bool| CallResult {
             path: self.rel_path(&c.path),
             line: c.line,
             enclosing: c.enclosing.clone(),
@@ -5802,6 +5828,7 @@ impl QuerySession {
                 c.reason.clone()
             },
             snippet: c.snippet.clone(),
+            is_test,
         };
 
         let mut prod_calls: Vec<&MatchedCall> = Vec::new();
@@ -5832,17 +5859,22 @@ impl QuerySession {
             let prod_res = prod_calls
                 .iter()
                 .take(max_results)
-                .map(|c| to_call_result(c))
+                .map(|c| to_call_result(c, false))
                 .collect();
             let test_cap = max_results.min(MAX_TEST_RESULTS);
             let test_res = test_only_calls
                 .iter()
                 .take(test_cap)
-                .map(|c| to_call_result(c))
+                .map(|c| to_call_result(c, true))
                 .collect();
             (prod_res, test_res, prod_calls.len(), test_only_calls.len())
         } else {
-            let main_res = calls.iter().take(max_results).map(to_call_result).collect();
+            let all_tests = prod_calls.is_empty() && !test_only_calls.is_empty();
+            let main_res = calls
+                .iter()
+                .take(max_results)
+                .map(|c| to_call_result(c, all_tests))
+                .collect();
             (main_res, Vec::new(), calls.len(), 0)
         };
 
@@ -5994,7 +6026,7 @@ fn looks_like_file_path(q: &str) -> bool {
         && (q.contains('/') || q.contains('\\') || for_path(Path::new(q)).is_some())
 }
 
-fn ident_boundary_pattern(ident: &str) -> String {
+pub(crate) fn ident_boundary_pattern(ident: &str) -> String {
     let bytes = ident.as_bytes();
     let left = if bytes
         .first()

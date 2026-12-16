@@ -128,6 +128,7 @@ Query examples:
 - `.btn-primary`, `<gov-button>`, `dbo.Orders` — CSS selectors/tokens, HTML/Angular/Vue/Svelte components, and SQL/T-SQL tables/views/procedures.
 - `"Connection refused"` — exact literal fulltext search across source and config/text files with enclosing functions.
 - `UserController UserService save` or `src/app.go App.run App.stop` — multiple names in one call, or scoped to one file.
+- `impact UserService.save` or `impact src/order.rs:40-65` — optional blast-radius summary: direct and transitive callers (up to `depth=3`) plus nearby tests.
 
 | Parameter        | Required | Default | Description                                                              |
 | ---------------- | -------- | ------- | ------------------------------------------------------------------------ |
@@ -146,6 +147,8 @@ Query examples:
 haluz --query "UserService.save(User)" --path /path/to/repo
 haluz --query "UserService.save" --path . --no-source
 haluz --query "UserService.save(User)" --path /path/to/repo --json
+haluz impact UserService.save --path /path/to/repo --depth 3
+git diff | haluz impact --diff - --path /path/to/repo
 ```
 
 For scripts running many queries without per-query spawn overhead, start the sandboxed NDJSON stdin/stdout worker (`haluz json /path/to/repo`, optionally locked to `<ROOT>`) and send one `{"id":1,"query":"...","max_results":20,"include_source":false}` line per query.
