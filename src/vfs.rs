@@ -412,12 +412,12 @@ mod win {
         open().map_or(0, |h| h as u64)
     }
 
-    /// Runs `open` over `paths` on all threads; each thread gets its own ancestor cache.
+    /// Runs `open` over `paths` in parallel; each thread gets its own ancestor cache.
     fn open_parallel(
         paths: &[PathBuf],
         open: impl Fn(&Path, &mut std::collections::HashSet<PathBuf>) -> u64 + Sync,
     ) -> Vec<u64> {
-        let threads = crate::search::worker_threads().min(paths.len()).max(1);
+        let threads = super::OPEN_THREADS.min(paths.len()).max(1);
         let chunk_size = paths.len().div_ceil(threads).max(1);
         let mut out = vec![0u64; paths.len()];
         let open = &open;
@@ -1126,14 +1126,60 @@ fn walk_files_pure_std(
     }
 
     let mut out = Vec::new();
-    let opts = WalkOpts {
-        include_hidden,
-        extensions,
-        open,
+    let mut walk = |open: Option<&OpenFn<'_>>| {
+        let opts = WalkOpts {
+            include_hidden,
+            extensions,
+            open,
+        };
+        walk_dir_rec(root, Path::new(""), &opts, &mut scopes, &mut out, true);
     };
-    walk_dir_rec(root, Path::new(""), &opts, &mut scopes, &mut out, true);
+    let Some(open) = open else {
+        walk(None);
+        return out;
+    };
+
+    // The walk only queues files (its "handle" is the queue index); `OPEN_THREADS` open them
+    // while it goes on, so a large directory is not opened one file at a time.
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, PathBuf)>();
+    let rx = std::sync::Mutex::new(rx);
+    let queued = std::sync::atomic::AtomicUsize::new(0);
+    let mut handles = std::thread::scope(|scope| {
+        let openers: Vec<_> = (0..OPEN_THREADS)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    // The lock is dropped at the end of this statement, before the open.
+                    while let Some((i, path)) = rx.lock().ok().and_then(|rx| rx.recv().ok()) {
+                        done.push((i, open(&path)));
+                    }
+                    done
+                })
+            })
+            .collect();
+        walk(Some(&|path: &Path| {
+            let i = queued.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let _ = tx.send((i, path.to_path_buf()));
+            i as u64
+        }));
+        drop(tx);
+        let mut handles = vec![0u64; queued.into_inner()];
+        for opener in openers {
+            for (i, handle) in opener.join().unwrap_or_default() {
+                handles[i] = handle;
+            }
+        }
+        handles
+    });
+    for (_, slot) in &mut out {
+        *slot = handles.get_mut(*slot as usize).map_or(0, std::mem::take);
+    }
     out
 }
+
+/// Opening a file the first time waits on the antivirus scan (ms each), not on a core.
+#[cfg(any(target_os = "windows", test))]
+const OPEN_THREADS: usize = 32;
 
 #[cfg(any(target_os = "windows", test))]
 struct WalkOpts<'a> {
@@ -1142,8 +1188,7 @@ struct WalkOpts<'a> {
     open: Option<&'a OpenFn<'a>>,
 }
 
-/// Opens a walked file for the worker (returns its handle there, 0 if refused); run inside
-/// the walk so opening overlaps directory listing.
+/// Opens a walked file for the worker (returns its handle there, 0 if refused).
 #[cfg(any(target_os = "windows", test))]
 type OpenFn<'a> = dyn Fn(&Path) -> u64 + Sync + 'a;
 
@@ -1267,6 +1312,28 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_ID: AtomicU64 = AtomicU64::new(1);
+
+    #[test]
+    fn pure_std_walker_pairs_each_file_with_its_own_handle() {
+        let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("haluz_vfs_{}_{}", std::process::id(), id));
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in ["a", "b"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            for n in 0..100 {
+                std::fs::write(root.join(dir).join(format!("f{n}.rs")), "").unwrap();
+            }
+        }
+        let name_id = |p: &Path| {
+            let rel = p.strip_prefix(&root).unwrap().to_string_lossy();
+            rel.bytes()
+                .fold(1u64, |h, b| h.wrapping_mul(31) + u64::from(b))
+        };
+        let files = walk_files_pure_std(&root, false, &["rs"], Some(&name_id));
+        assert_eq!(files.len(), 200);
+        assert!(files.iter().all(|(p, h)| *h == name_id(p)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn pure_std_walker_respects_gitignore_and_hidden_rules() {
