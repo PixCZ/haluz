@@ -754,7 +754,7 @@ fn explore_scoped(req: &ExploreRequest, ceiling: Option<&Path>) -> Result<Explor
     if crate::vfs::is_dir(&canon) && is_broad_directory(&canon) {
         return Err(format!(
             "refusing to scan broad directory `{}` (home directory or filesystem root); pass a project directory in `path`",
-            canon.display()
+            plain_path(&canon)
         ));
     }
 
@@ -792,7 +792,7 @@ fn explore_scoped(req: &ExploreRequest, ceiling: Option<&Path>) -> Result<Explor
         let mut res = explore_at_root(req, &expanded_root, Some(&canon))?;
         res.scope_note = Some(format!(
             "expanded from file `{file_label}` to `{}`",
-            expanded_root.display()
+            plain_path(&expanded_root)
         ));
         return Ok(res);
     }
@@ -830,7 +830,7 @@ fn explore_scoped(req: &ExploreRequest, ceiling: Option<&Path>) -> Result<Explor
             if retry.total_defs > 0 || retry.total_calls > 0 {
                 retry.scope_note = Some(format!(
                     "no matches in subdirectory `{sub_rel}`, expanded to repository root `{}`",
-                    repo_root.display()
+                    plain_path(&repo_root)
                 ));
                 return Ok(retry);
             }
@@ -838,12 +838,22 @@ fn explore_scoped(req: &ExploreRequest, ceiling: Option<&Path>) -> Result<Explor
         res.prefix_paths(&sub_rel);
         res.scope_note = Some(format!(
             "searched subdirectory `{sub_rel}` (repository root: `{}`)",
-            repo_root.display()
+            plain_path(&repo_root)
         ));
         return Ok(res);
     }
 
     explore_at_root(req, &canon, None)
+}
+
+/// Path for messages: Windows canonical paths carry a `\\?\` prefix that means nothing to a user.
+pub(crate) fn plain_path(path: &Path) -> String {
+    let s = path.display().to_string();
+    match s.strip_prefix(r"\\?\") {
+        // `\\?\UNC\server\share` is a network path: it needs more than the prefix removed.
+        Some(rest) if !rest.starts_with("UNC\\") => rest.to_string(),
+        _ => s,
+    }
 }
 
 pub(crate) fn is_broad_directory(canon: &Path) -> bool {
@@ -1895,7 +1905,7 @@ impl QuerySession {
         let paths = vec![file_path.to_path_buf()];
         self.load_files_parallel(&paths);
         let Some(facts) = self.files.get(file_path) else {
-            return Err(format!("could not parse file `{}`", file_path.display()));
+            return Err(format!("could not parse file `{}`", plain_path(file_path)));
         };
         let type_defs: Vec<(PathBuf, TypeDef)> = facts
             .types

@@ -8,7 +8,7 @@ use crate::ir::{LangId, SymbolDef, SymbolKind, TypeKind};
 use crate::lang::{all_extensions, for_path, parse_files_parallel};
 use crate::resolve::{
     ExploreRequest, ExploreResult, explore_structured_exact_with_ceiling, ident_boundary_pattern,
-    is_broad_directory,
+    is_broad_directory, plain_path,
 };
 use crate::sandbox::{missing_within_root, validate_path_within_root};
 use crate::search::{cancelled, is_non_prod_path, prescan_patterns, regex_escape, with_scan_cache};
@@ -354,16 +354,6 @@ pub fn diff_inputs(text: &str, label: &str) -> Result<(Vec<ImpactInput>, Vec<Str
         return Err(format!("no changed files or hunks found in `{label}`"));
     }
     Ok((inputs, notes))
-}
-
-/// Path for messages: Windows canonical paths carry a `\\?\` prefix that means nothing to a user.
-fn plain_path(path: &Path) -> String {
-    let s = path.display().to_string();
-    match s.strip_prefix(r"\\?\") {
-        // `\\?\UNC\server\share` is a network path: it needs more than the prefix removed.
-        Some(rest) if !rest.starts_with("UNC\\") => rest.to_string(),
-        _ => s,
-    }
 }
 
 fn looks_like_unified_diff(text: &str) -> bool {
