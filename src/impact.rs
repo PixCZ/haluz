@@ -297,7 +297,7 @@ pub fn read_diff_file(path: &Path, label: &str, ceiling: Option<&Path>) -> Resul
         None => path.to_path_buf(),
     };
     match vfs::read_file_capped(&safe, MAX_DIFF_BYTES) {
-        Some(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+        Some(bytes) => Ok(decode_diff_bytes(&bytes)),
         None => Err(if !vfs::exists(&safe) {
             format!("diff file `{label}` does not exist")
         } else if !vfs::is_file(&safe) {
@@ -310,8 +310,35 @@ pub fn read_diff_file(path: &Path, label: &str, ceiling: Option<&Path>) -> Resul
     }
 }
 
+/// Text of a diff file. Windows PowerShell 5.1 writes `>` redirects as UTF-16 with a BOM, so
+/// that and a UTF-8 BOM are accepted too.
+fn decode_diff_bytes(bytes: &[u8]) -> String {
+    let utf16 = |rest: &[u8], le: bool| {
+        let units: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| {
+                if le {
+                    u16::from_le_bytes(*p)
+                } else {
+                    u16::from_be_bytes(*p)
+                }
+            })
+            .collect();
+        String::from_utf16_lossy(&units)
+    };
+    match bytes {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, true),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, false),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
 /// Parses diff text, refusing text that is not a diff so nothing else is analyzed or echoed.
 pub fn diff_inputs(text: &str, label: &str) -> Result<(Vec<ImpactInput>, Vec<String>), String> {
+    let text = text.trim_start_matches('\u{feff}');
     if text.trim().is_empty() {
         return Err(format!("diff `{label}` is empty (no changes)"));
     }
@@ -768,7 +795,9 @@ fn analyze_at_root(
                 let safe = match validate_path_within_root(&candidate, root) {
                     Ok(p) => p,
                     Err(_) if missing_within_root(Path::new(path), root) => {
-                        missing_paths.push(path);
+                        if !missing_paths.contains(&path.as_str()) {
+                            missing_paths.push(path);
+                        }
                         continue;
                     }
                     Err(e) => {
@@ -803,7 +832,7 @@ fn analyze_at_root(
         const SHOWN: usize = 5;
         let more = missing_paths.len().saturating_sub(SHOWN);
         notes.push(format!(
-            "{} file(s) not found under {}: {}{} (deleted, or diff made in another directory: set `path` there)",
+            "{} file(s) not found under {}: {}{}{}",
             missing_paths.len(),
             root.display(),
             missing_paths
@@ -812,7 +841,16 @@ fn analyze_at_root(
                 .copied()
                 .collect::<Vec<_>>()
                 .join(", "),
-            if more > 0 { format!(" +{more} more") } else { String::new() }
+            if more > 0 {
+                format!(" +{more} more")
+            } else {
+                String::new()
+            },
+            if req.from_diff {
+                " (deleted, or diff made in another directory: set `path` there)"
+            } else {
+                ""
+            }
         ));
     }
 
@@ -1973,6 +2011,25 @@ deleted file mode 100644
                 },
             ]
         );
+    }
+
+    #[test]
+    fn diff_files_in_utf16_or_with_a_bom_are_read() {
+        let diff = "diff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n@@ -1 +1 @@\n-a\n+b\n";
+        let mut le = vec![0xFF, 0xFE];
+        le.extend(diff.encode_utf16().flat_map(u16::to_le_bytes));
+        let mut be = vec![0xFE, 0xFF];
+        be.extend(diff.encode_utf16().flat_map(u16::to_be_bytes));
+        let mut u8bom = vec![0xEF, 0xBB, 0xBF];
+        u8bom.extend(diff.bytes());
+        for bytes in [le, be, u8bom, diff.as_bytes().to_vec()] {
+            let text = decode_diff_bytes(&bytes);
+            assert_eq!(text, diff);
+            let (inputs, _) = diff_inputs(&text, "t").expect("a diff");
+            assert_eq!(inputs.len(), 1);
+        }
+        // A BOM that reached the text some other way (stdin) is dropped as well.
+        assert!(diff_inputs(&format!("\u{feff}{diff}"), "t").is_ok());
     }
 
     #[test]

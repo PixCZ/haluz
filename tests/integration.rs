@@ -5500,3 +5500,47 @@ fn impact_caps_the_changed_tests_list() {
     assert!(text.contains("5 more changed test(s) omitted"), "{text}");
     assert_eq!(text.matches("`check_").count(), 25, "{text}");
 }
+
+#[cfg(unix)]
+#[test]
+fn impact_does_not_tell_a_dangling_symlink_from_a_missing_file() {
+    let fx = TempFixture::new("impact_dangling_link");
+    fx.write("src/lib.rs", "pub fn f() {}\n");
+    std::os::unix::fs::symlink("/nonexistent_outside_haluz_xyz", fx.path().join("dangling"))
+        .expect("symlink");
+    let diff = "diff --git a/dangling b/dangling\n--- a/dangling\n+++ b/dangling\n@@ -1,1 +1,1 @@\n-a\n+b\ndiff --git a/src/gone.rs b/src/gone.rs\n--- a/src/gone.rs\n+++ b/src/gone.rs\n@@ -1,1 +1,1 @@\n-a\n+b\n";
+    fx.write("d.diff", diff);
+    let out = Command::new(haluz_bin())
+        .args(["impact", "--path"])
+        .arg(fx.path())
+        .arg("--diff")
+        .arg(fx.path().join("d.diff"))
+        .output()
+        .expect("run impact");
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    // A plain missing file is grouped as missing, a dangling link is not revealed as such.
+    assert!(
+        text.contains("1 file(s) not found under") && text.contains("src/gone.rs"),
+        "{text}"
+    );
+    assert!(text.contains("skipped `dangling`: access denied"), "{text}");
+}
+
+#[test]
+fn impact_missing_explicit_target_is_listed_once_without_a_diff_hint() {
+    let fx = TempFixture::new("impact_missing_target");
+    fx.write("src/lib.rs", "pub fn f() {}\n");
+    let out = Command::new(haluz_bin())
+        .args(["impact", "src/gone.rs:1-5", "src/gone.rs:2-3", "--path"])
+        .arg(fx.path())
+        .output()
+        .expect("run impact");
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(all.contains("1 file(s) not found under"), "{all}");
+    assert!(!all.contains("diff made in another directory"), "{all}");
+}
