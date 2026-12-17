@@ -6174,6 +6174,241 @@ fn main() {
             Has("ENC", "super::ENC", "exact: read (module super)"),
         ],
     },
+    // TS dependency lookup by class (`inject(X)`, `injector.get(X)`, `inject<X>(TOKEN)`) is an `X`;
+    // an unknown class or a repo-defined `inject`/`get` keeps the declared return type.
+    Case {
+        lang: "typescript-inject-lookup",
+        files: &[
+            (
+                "user.ts",
+                r#"export class UserService { load(): void {} }
+export class Other { load(): void {} }
+"#,
+            ),
+            (
+                "page.ts",
+                r#"import { inject, Injector } from '@angular/core';
+import { UserService, Other } from './user';
+class Registry { get(c: unknown): Other { return new Other(); } }
+export class Page {
+  private users = inject(UserService);
+  private unknown = inject(MissingService);
+  run(injector: Injector, reg: Registry): void {
+    this.users.load();
+    this.unknown.load();
+    injector.get(UserService).load();
+    const s = inject<UserService>(TOKEN);
+    s.load();
+    reg.get(UserService).load();
+  }
+}
+"#,
+            ),
+            (
+                "own.ts",
+                r#"import { UserService, Other } from './user';
+function inject(c: unknown): Other { return new Other(); }
+export function own(): void {
+  const o = inject(UserService);
+  o.load();
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("UserService.load", "this.users.load()", "UserService"),
+            Has(
+                "UserService.load",
+                "injector.get(UserService).load()",
+                "UserService",
+            ),
+            Has("UserService.load", "s.load()", "UserService"),
+            Not("UserService.load", "this.unknown.load()", ""),
+            Not("UserService.load", "reg.get(UserService).load()", ""),
+            Has("Other.load", "reg.get(UserService).load()", "Other"),
+            Not("UserService.load", "o.load()", ""),
+            Has("Other.load", "o.load()", "Other"),
+        ],
+    },
+    // TS untyped fields take their initializer's type, also from `this.x = new X()` in the
+    // constructor; a local of the same name shadows the field.
+    Case {
+        lang: "typescript-field-initializers",
+        files: &[(
+            "svc.ts",
+            r#"class Repo { save(): void {} }
+class Cache { save(): void {} }
+function makeRepo(): Repo { return new Repo(); }
+export class Svc {
+  repo = new Repo();
+  made = makeRepo();
+  cache;
+  constructor() { this.cache = new Cache(); }
+  go(): void {
+    this.repo.save();
+    this.made.save();
+    this.cache.save();
+  }
+  shadow(): void { const made = new Cache(); made.save(); }
+}
+"#,
+        )],
+        checks: &[
+            Has("Repo.save", "this.repo.save()", "Repo"),
+            Has("Repo.save", "this.made.save()", "Repo"),
+            Not("Repo.save", "this.cache.save()", ""),
+            Not("Repo.save", "Cache(); made.save()", ""),
+            Has("Cache.save", "this.cache.save()", "Cache"),
+        ],
+    },
+    // TS `await db.find<Box>(k)` parses as a call of an await expression; the call still resolves.
+    Case {
+        lang: "typescript-await-type-args",
+        files: &[(
+            "db.ts",
+            r#"class Item { open(): void {} }
+class Box { open(): void {} }
+class Db { async find<T>(k: string): Promise<Item> { return new Item(); } }
+async function run(db: Db): Promise<void> {
+  const it = await db.find<Box>('a');
+  it.open();
+}
+"#,
+        )],
+        checks: &[
+            Has("Item.open", "it.open()", "Item"),
+            Not("Box.open", "it.open()", ""),
+        ],
+    },
+    // TS `App["scene"]` and inline object types give member types; `window` is the builtin `Window`.
+    Case {
+        lang: "typescript-indexed-inline-window",
+        files: &[(
+            "view.ts",
+            r#"class Scene { draw(): void {} }
+class Layer { draw(): void {} }
+class Emitter { addEventListener(n: string): void {} }
+class App { scene: Scene = new Scene(); }
+class View {
+  scene: App["scene"];
+  opts: { layer: Layer; size: number };
+  go(): void {
+    this.scene.draw();
+    this.opts.layer.draw();
+    window.addEventListener('resize');
+  }
+}
+"#,
+        )],
+        checks: &[
+            Has("Scene.draw", "this.scene.draw()", "Scene"),
+            Not("Scene.draw", "this.opts.layer.draw()", ""),
+            Has("Layer.draw", "this.opts.layer.draw()", "Layer"),
+            Not("Emitter.addEventListener", "window.addEventListener", ""),
+        ],
+    },
+    // TS `super.m()` calls the supertype's method, not the overriding one.
+    Case {
+        lang: "typescript-super",
+        files: &[(
+            "comp.ts",
+            r#"class Base { helper(): void {} }
+class Comp extends Base {
+  helper(): void { super.helper(); }
+  run(): void { this.helper(); }
+}
+"#,
+        )],
+        checks: &[
+            Has("Base.helper", "super.helper()", "Base"),
+            Not("Comp.helper", "super.helper()", ""),
+            Has("Comp.helper", "this.helper()", "Comp"),
+        ],
+    },
+    // TS a field typed by an interface with call signatures types callback parameters,
+    // also through generic aliases and rest tuples (`...hs: [Mw<E>, Handler<E>]`).
+    Case {
+        lang: "typescript-callable-field",
+        files: &[(
+            "app.ts",
+            r#"class Context<E> { json(): void {} }
+class Other { json(): void {} }
+type Handler<E> = (c: Context<E>, next: () => void) => void;
+type Mw<E> = (c: Context<E>, next: () => void) => Promise<void>;
+interface HandlerInterface<E> {
+  (path: string, h: Handler<E>): void;
+  (path: string, ...hs: [Mw<E>, Handler<E> & Mw<E>]): void;
+}
+class AppBase<E> {
+  post!: HandlerInterface<E>;
+}
+function main(mw: Mw<string>): void {
+  const app = new AppBase<string>();
+  app.post('/x', async (c) => c.json());
+  app.post('/y', mw, async (d) => d.json());
+}
+"#,
+        )],
+        checks: &[
+            Has("Context.json", "(c) => c.json()", "Context"),
+            Has("Context.json", "(d) => d.json()", "Context"),
+            Not("Other.json", "(c) => c.json()", ""),
+            Not("Other.json", "(d) => d.json()", ""),
+        ],
+    },
+    // TS `export { Core as AppBase }`: a class extending `AppBase` inherits `Core`'s methods.
+    Case {
+        lang: "typescript-export-alias",
+        files: &[
+            (
+                "app-base.ts",
+                r#"class Core { route(p: string): void {} }
+export { Core as AppBase };
+"#,
+            ),
+            (
+                "app.ts",
+                r#"import { AppBase } from './app-base';
+class Router { route(p: string): void {} }
+export class App extends AppBase {}
+function main(): void {
+  const app = new App();
+  app.route('/x');
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Core.route", "app.route('/x')", "App"),
+            Not("Router.route", "app.route('/x')", ""),
+        ],
+    },
+    // TS destructured parameters and `const { a, b: c } = call()` take the member types.
+    Case {
+        lang: "typescript-destructured-locals",
+        files: &[(
+            "pt.ts",
+            r#"class Pt { move(): void {} }
+class Other { move(): void {} }
+interface Bag { pt: Pt; other: Other }
+function mk(): Bag { return { pt: new Pt(), other: new Other() }; }
+function run({ pt }: Bag): void {
+  pt.move();
+  const { other, pt: p2 } = mk();
+  p2.move();
+  other.move();
+}
+function inline({ q }: { q: Pt }): void { q.move(); }
+"#,
+        )],
+        checks: &[
+            Has("Pt.move", "pt.move()", "Pt"),
+            Has("Pt.move", "p2.move()", "Pt"),
+            Has("Pt.move", "q.move()", "Pt"),
+            Not("Pt.move", "other.move()", ""),
+            Has("Other.move", "other.move()", "Other"),
+        ],
+    },
 ];
 
 const HIERARCHY: &[Case] = &[

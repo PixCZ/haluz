@@ -326,6 +326,7 @@ fn extract_struct_fields(
         } else {
             for name in names {
                 fields.push(FieldDef {
+                    init: None,
                     name,
                     type_ref: type_ref.clone(),
                     span: node_span(child),

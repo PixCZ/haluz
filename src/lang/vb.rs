@@ -645,6 +645,7 @@ fn extract_statements(
                 && let Some(rt) = &return_type
             {
                 facts.types[tf.type_idx].fields.push(FieldDef {
+                    init: None,
                     name: name_tok.text.clone(),
                     type_ref: Some(rt.clone()),
                     span: Span {
@@ -1232,6 +1233,7 @@ fn extract_field_decls(
         None
     };
     td.fields.push(FieldDef {
+        init: None,
         name: name_tok.text.clone(),
         type_ref,
         span: Span {

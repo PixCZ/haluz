@@ -160,6 +160,7 @@ fn walk(
                     {
                         // `MAX = 3` is a class attribute too, just untyped.
                         facts.types[type_idx].fields.push(FieldDef {
+                            init: None,
                             name: node_text(left, src).to_string(),
                             type_ref: assign
                                 .child_by_field_name("type")
@@ -520,6 +521,7 @@ fn extract_assignment(
             && !td.fields.iter().any(|f| f.name == fname)
         {
             td.fields.push(FieldDef {
+                init: None,
                 name: fname,
                 type_ref: field_ty,
                 span: node_span(node),

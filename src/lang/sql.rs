@@ -419,6 +419,7 @@ fn extract_columns(
                         .child_by_field_name("type")
                         .map(|t| TypeRef::from_raw(node_text(t, src)));
                     fields.push(FieldDef {
+                        init: None,
                         name: col_name,
                         type_ref,
                         span: node_span(ch),

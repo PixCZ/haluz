@@ -184,6 +184,7 @@ fn walk(
                     {
                         if let Some(n) = c.child_by_field_name("name") {
                             fields.push(FieldDef {
+                                init: None,
                                 name: node_text(n, src).to_string(),
                                 type_ref: Some(TypeRef::from_raw(&type_name)),
                                 span: node_span(c),
@@ -195,6 +196,7 @@ fn walk(
                 if let Some(params) = node.child_by_field_name("parameters") {
                     for p in extract_params(params, src, &class_bounds) {
                         fields.push(FieldDef {
+                            init: None,
                             name: p.name,
                             type_ref: p.type_ref,
                             span: node_span(params),
@@ -678,6 +680,7 @@ fn lombok_members(
             && !td.fields.iter().any(|f| f.name == "log")
         {
             td.fields.push(FieldDef {
+                init: None,
                 name: "log".to_string(),
                 type_ref: Some(ty.clone()),
                 span,
@@ -933,6 +936,7 @@ fn extract_fields(
             && let Some(name_node) = child.child_by_field_name("name")
         {
             fields.push(FieldDef {
+                init: None,
                 name: node_text(name_node, src).to_string(),
                 type_ref: type_ref.clone(),
                 span: node_span(child),

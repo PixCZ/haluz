@@ -2359,6 +2359,13 @@ impl QuerySession {
                         };
                         format!("{shown} ({how})")
                     } else if set_contains(hierarchy_types, &resolved_base, ci) {
+                        // `super.m()` in the queried type calls its base's `m`, not its own.
+                        if how == "super"
+                            && owner_type.is_some_and(|o| self.is_subtype_of(o, &resolved_base))
+                        {
+                            filtered_out += 1;
+                            continue;
+                        }
                         // A receiver typed as an external base (`TextWriter`) can dispatch to any
                         // override; attributing it to this derived override is speculative and
                         // shows up as hierarchy FP noise. Keep only repo-known hierarchy receivers.
@@ -3819,6 +3826,36 @@ impl QuerySession {
                 self.resolve_receiver_type(file_path, facts, call, inner, depth + 1)
             }
             ReceiverExpr::Implicit | ReceiverExpr::Sql => None,
+            ReceiverExpr::Lookup {
+                receiver,
+                method,
+                arg_count,
+                class,
+            } => {
+                if self.is_outside_callee(
+                    file_path,
+                    facts,
+                    call,
+                    receiver.as_deref(),
+                    method,
+                    depth,
+                ) && let Some(class) = self.repo_class(class, facts)
+                {
+                    return Some((class, format!("lookup {method}()")));
+                }
+                let ret = self.resolve_call_return_type(
+                    file_path,
+                    facts,
+                    call.enclosing_symbol,
+                    call.enclosing_type.as_deref(),
+                    call.byte_offset,
+                    receiver.as_deref(),
+                    method,
+                    *arg_count,
+                    depth + 1,
+                )?;
+                Some((ret, format!("inferred via {method}()")))
+            }
             ReceiverExpr::Ident(name) => self.resolve_ident_type(
                 file_path,
                 facts,
@@ -3886,6 +3923,97 @@ impl QuerySession {
         }
     }
 
+    /// Whether `receiver.method` (or a bare `method`) is a library's, not the repo's: a bare name
+    /// imported from a package, or a method of a receiver whose type the repo does not declare
+    /// (`TestBed`, `ModuleRef`, an unresolved `app`), except built-ins and collections
+    /// (`Map.get(Key)` yields a value, not the key).
+    // shortcut: a bare callee imported through a path alias counts as a package's; resolve the
+    // alias if a repo defines its own `inject` that way without a declared return type.
+    fn is_outside_callee(
+        &mut self,
+        file_path: &Path,
+        facts: &FileFacts,
+        call: &CallSite,
+        receiver: Option<&ReceiverExpr>,
+        method: &str,
+        depth: u8,
+    ) -> bool {
+        let Some(recv) = receiver else {
+            return !facts
+                .symbols
+                .iter()
+                .any(|s| s.name == method && s.owner_type.is_none())
+                && facts
+                    .imports
+                    .iter()
+                    .any(|i| i.local_name == method && !is_local_import(&i.module_path));
+        };
+        if self.is_collection_receiver(
+            facts,
+            call.enclosing_symbol,
+            call.enclosing_type.as_deref(),
+            call.byte_offset,
+            recv,
+        ) {
+            return false;
+        }
+        let Some((ty, _)) = self.resolve_receiver_type(file_path, facts, call, recv, depth + 1)
+        else {
+            return true;
+        };
+        let ty = normalize_type_name(&ty);
+        if BUILTIN_RECEIVER_TYPES.contains(&ty.as_str()) {
+            return false;
+        }
+        let declares = |f: &FileFacts| f.types.iter().any(|t| t.name == ty);
+        if declares(facts) || self.files.values().any(declares) {
+            return false;
+        }
+        let files = self.files_for_type(&ty, facts);
+        self.load_files_parallel(&files);
+        !files
+            .iter()
+            .any(|p| self.files.get(p).is_some_and(declares))
+    }
+
+    /// The repo type `name` denotes in `from`: declared there, or imported from the file that
+    /// declares it (relative, or through a path alias ending in that file or its directory).
+    /// `None` for a package's type, even when the repo has a same-named one elsewhere.
+    fn repo_class(&mut self, name: &str, from: &FileFacts) -> Option<String> {
+        if from.types.iter().any(|t| t.name == name) {
+            return Some(name.to_string());
+        }
+        let imp = from.imports.iter().find(|i| i.local_name == name)?;
+        let module = imp.module_path.trim_matches(['"', '\'', '`']);
+        let orig = imp.original_name.clone();
+        let mut files = if module.starts_with('.') {
+            self.import_files(&from.path, from.lang, imp)
+        } else {
+            let tail: Vec<&str> = module.rsplit('/').take(2).collect();
+            let tail = format!("/{}", tail.into_iter().rev().collect::<Vec<_>>().join("/"));
+            let mut named = self.files_named(&orig);
+            named.extend(self.files.keys().cloned());
+            named
+                .into_iter()
+                .filter(|p| {
+                    let bare = p.with_extension("");
+                    let bare = bare.to_string_lossy().replace('\\', "/");
+                    bare.ends_with(&tail) || bare.contains(&format!("{tail}/"))
+                })
+                .collect()
+        };
+        files.truncate(MAX_HELPER_FILES);
+        self.load_files_parallel(&files);
+        files
+            .iter()
+            .any(|p| {
+                self.files
+                    .get(p)
+                    .is_some_and(|f| f.types.iter().any(|t| t.name == orig))
+            })
+            .then_some(orig)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn resolve_ident_type(
         &mut self,
@@ -3903,6 +4031,16 @@ impl QuerySession {
         let ci = facts.lang.is_case_insensitive();
         if name.eq_ignore_ascii_case("this") || name.eq_ignore_ascii_case("self") {
             return enclosing_type.map(|t| (t.to_string(), "this/self".to_string()));
+        }
+        // `super.m()`: the base class, the first supertype the class names.
+        if name == "super" {
+            let sup = facts
+                .types
+                .iter()
+                .find(|t| Some(t.name.as_str()) == enclosing_type)?
+                .supertypes
+                .first()?;
+            return Some((resolve_import_alias(facts, sup), "super".to_string()));
         }
 
         if let Some(sym_idx) = enclosing_sym
@@ -3986,6 +4124,10 @@ impl QuerySession {
             || starts_uppercase(&unaliased)
         {
             return Some((unaliased, "static".to_string()));
+        }
+        // The browser's global `window` (its `interface Window` may be extended by the repo).
+        if name == "window" && matches!(facts.lang, LangId::TypeScript | LangId::JavaScript) {
+            return Some(("Window".to_string(), "global".to_string()));
         }
 
         None
@@ -4483,14 +4625,35 @@ impl QuerySession {
         }
         // Not declared on the type itself: an inherited method (`users.find(1)` declared by
         // `BaseService<T, ID>`), its `T` read through the `extends` clause.
-        let inherited = match target_owner.as_deref() {
+        let mut found = match target_owner.as_deref() {
             Some(owner) if callback.is_none() && module.is_none() => {
                 self.inherited_return_type(owner, method, arg_count, facts)
             }
             _ => None,
         };
-        self.return_type_cache.insert(cache_key, inherited.clone());
-        inherited
+        // A field holding a callable: TS `get!: HandlerInterface<E>`, whose call signatures are
+        // the interface's own-named members.
+        if found.is_none()
+            && let Some(owner) = target_owner.as_deref()
+            && let Some(ty) = self.resolve_field_type(owner, method, file_path)
+            && let ty = normalize_type_name(&ty)
+            && ty != method
+        {
+            found = self.resolve_declared_return_type(
+                file_path,
+                facts,
+                enclosing_sym,
+                enclosing_type,
+                byte_offset,
+                Some(&ReceiverExpr::Cast(ty.clone())),
+                &ty,
+                arg_count,
+                callback,
+                depth + 1,
+            );
+        }
+        self.return_type_cache.insert(cache_key, found.clone());
+        found
     }
 
     /// Return type of `method` declared by an ancestor of `owner`, with the ancestor's type
@@ -4588,6 +4751,9 @@ impl QuerySession {
         field_name: &str,
         hint_file: &Path,
     ) -> Option<String> {
+        if owner_type.starts_with('{') {
+            return inline_member_type(owner_type, field_name);
+        }
         if let Some(inner) = owner_type
             .strip_prefix("KeyValuePair<")
             .and_then(|r| r.strip_suffix('>'))
@@ -4614,24 +4780,28 @@ impl QuerySession {
         if depth > 3 {
             return None;
         }
+        let cache_key = (owner_type.to_string(), field_name.to_string());
         if let Some(facts) = self.files.get(hint_file)
-            && let Some(found) = lookup_field_in_facts(facts, owner_type, field_name)
+            && let Some(hit) = lookup_field_in_facts(facts, owner_type, field_name)
         {
-            return Some(found);
+            return match hit {
+                FieldHit::Typed(t) => Some(t),
+                init => self.field_hit(init, hint_file.to_path_buf(), owner_type, cache_key),
+            };
         }
 
-        let cache_key = (owner_type.to_string(), field_name.to_string());
         if let Some(cached) = self.field_type_cache.get(&cache_key) {
             return cached.clone();
         }
 
         // Search already-loaded files in memory first.
         let mut supertypes = Vec::new();
+        let mut hit = None;
         for facts in self.files.values() {
             let ci = facts.lang.is_case_insensitive();
             if let Some(found) = lookup_field_in_facts(facts, owner_type, field_name) {
-                self.field_type_cache.insert(cache_key, Some(found.clone()));
-                return Some(found);
+                hit = Some((found, facts.path.clone()));
+                break;
             }
             for td in &facts.types {
                 if eq_name(&td.name, owner_type, ci) {
@@ -4642,6 +4812,9 @@ impl QuerySession {
                     }
                 }
             }
+        }
+        if let Some((found, path)) = hit {
+            return self.field_hit(found, path, owner_type, cache_key);
         }
 
         let candidates = if !supertypes.is_empty() {
@@ -4666,8 +4839,7 @@ impl QuerySession {
             };
             let ci = facts.lang.is_case_insensitive();
             if let Some(found) = lookup_field_in_facts(facts, owner_type, field_name) {
-                self.field_type_cache.insert(cache_key, Some(found.clone()));
-                return Some(found);
+                return self.field_hit(found, p.clone(), owner_type, cache_key);
             }
             for td in &facts.types {
                 if eq_name(&td.name, owner_type, ci) {
@@ -4689,6 +4861,34 @@ impl QuerySession {
         }
         self.field_type_cache.insert(cache_key, None);
         None
+    }
+
+    /// The type of a found field: declared, or read from its initializer in the declaring class
+    /// (once per field; a field initialized from itself, directly or not, stays unknown).
+    fn field_hit(
+        &mut self,
+        hit: FieldHit,
+        path: PathBuf,
+        owner_type: &str,
+        cache_key: (String, String),
+    ) -> Option<String> {
+        let (source, at) = match hit {
+            FieldHit::Typed(t) => {
+                self.field_type_cache.insert(cache_key, Some(t.clone()));
+                return Some(t);
+            }
+            FieldHit::Init(source, at) => (source, at),
+        };
+        if let Some(cached) = self.field_type_cache.get(&cache_key) {
+            return cached.clone();
+        }
+        self.field_type_cache.insert(cache_key.clone(), None);
+        let facts = self.files.get(&path)?.clone();
+        let found = self
+            .resolve_type_source(&path, &facts, None, Some(owner_type), at, &source, 1)
+            .map(|(t, _)| t);
+        self.field_type_cache.insert(cache_key, found.clone());
+        found
     }
 
     /// Whether `actual` extends or implements `exp` through types the repo declares.
@@ -6009,17 +6209,73 @@ fn resolve_import_alias(facts: &FileFacts, name: &str) -> String {
     norm
 }
 
-fn lookup_field_in_facts(facts: &FileFacts, owner_type: &str, field_name: &str) -> Option<String> {
+/// The type of member `name` of an inline object type (`{ app: App; scene?: Scene }`): an inline
+/// type again as is, any other one normalized. Methods and index signatures are skipped.
+fn inline_member_type(object: &str, name: &str) -> Option<String> {
+    let body = object.trim().strip_prefix('{')?.strip_suffix('}')?;
+    let mut depth = 0i32;
+    let mut start = 0;
+    let mut members = Vec::new();
+    for (i, c) in body.char_indices() {
+        match c {
+            '{' | '(' | '[' | '<' => depth += 1,
+            '}' | ')' | ']' => depth -= 1,
+            // `=>` closes nothing.
+            '>' if !body[..i].ends_with('=') => depth -= 1,
+            ';' | ',' | '\n' if depth == 0 => {
+                members.push(&body[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    members.push(&body[start..]);
+    members.into_iter().find_map(|m| {
+        let (key, ty) = m.split_once(':')?;
+        let key = key
+            .trim()
+            .trim_start_matches("readonly ")
+            .trim_end_matches('?');
+        (key == name).then(|| {
+            let ty = ty.trim();
+            if ty.starts_with('{') {
+                ty.to_string()
+            } else {
+                TypeRef::from_raw(ty).effective_type().to_string()
+            }
+        })
+    })
+}
+
+/// A field found by name: its declared type, or its initializer and where that is read.
+enum FieldHit {
+    Typed(String),
+    Init(TypeSource, usize),
+}
+
+fn lookup_field_in_facts(
+    facts: &FileFacts,
+    owner_type: &str,
+    field_name: &str,
+) -> Option<FieldHit> {
     let ci = facts.lang.is_case_insensitive();
     for td in &facts.types {
         if !eq_name(&td.name, owner_type, ci) {
             continue;
         }
         for f in &td.fields {
-            if eq_name(&f.name, field_name, ci)
-                && let Some(tr) = &f.type_ref
-            {
-                return Some(qualified_type(facts, tr));
+            if !eq_name(&f.name, field_name, ci) {
+                continue;
+            }
+            // TS `h: { app: App }`: the inline type itself, its members read by name.
+            if let Some(tr) = f.type_ref.as_ref().filter(|t| t.raw.starts_with('{')) {
+                return Some(FieldHit::Typed(tr.raw.clone()));
+            }
+            if let Some(tr) = &f.type_ref {
+                return Some(FieldHit::Typed(qualified_type(facts, tr)));
+            }
+            if let Some(init) = &f.init {
+                return Some(FieldHit::Init(init.clone(), f.span.start_byte));
             }
         }
     }
@@ -6415,10 +6671,8 @@ fn find_return_type_in_facts(
         let shift = usize::from(ext);
         let ty = match callback {
             None => sym.return_type.clone(),
-            Some((a, p)) => sym
-                .params
-                .get(a + shift)
-                .and_then(|prm| prm.type_ref.as_ref())
+            Some((a, p)) => arg_param_type(&sym.params, a + shift)
+                .as_ref()
                 .and_then(|t| match p {
                     Some(p) => {
                         // `h: Handler` with `type Handler = (c: Context) => void` in this file.
@@ -6470,6 +6724,22 @@ fn find_return_type_in_facts(
         }
     }
     exact.or(fallback.filter(|_| !strict).map(|(_, t)| t))
+}
+
+/// The declared type of argument `i`: its parameter's, or an element of a trailing rest
+/// parameter (TS `...hs: [H<A>, H<B> & M]` by position, `...hs: H[]` any).
+fn arg_param_type(params: &[ParamDef], i: usize) -> Option<TypeRef> {
+    let last = params.len().checked_sub(1)?;
+    let p = params.get(i.min(last))?;
+    let raw = p.type_ref.as_ref()?.raw.trim();
+    if !p.is_variadic {
+        return (i <= last).then(|| p.type_ref.clone())?;
+    }
+    if let Some(tuple) = raw.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+        let elem = *split_top_level(tuple, ',').get(i.checked_sub(last)?)?;
+        return Some(TypeRef::from_raw(split_top_level(elem, '&').first()?));
+    }
+    Some(TypeRef::from_raw(raw.strip_suffix("[]").unwrap_or(raw)))
 }
 
 fn def_matches_arg_types(sym: &SymbolDef, expected: &[String]) -> bool {

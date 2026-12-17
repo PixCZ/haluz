@@ -105,6 +105,7 @@ fn walk(
                                 .child_by_field_name("type")
                                 .map(|t| TypeRef::from_raw(node_text(t, src)));
                             fields.push(FieldDef {
+                                init: None,
                                 name: node_text(fn_node, src).to_string(),
                                 type_ref,
                                 span: node_span(f),
@@ -120,6 +121,7 @@ fn walk(
                             && let Some(vn) = v.child_by_field_name("name")
                         {
                             fields.push(FieldDef {
+                                init: None,
                                 name: node_text(vn, src).to_string(),
                                 type_ref: None,
                                 span: node_span(v),
@@ -134,6 +136,7 @@ fn walk(
                             && let Some(mn) = member.child_by_field_name("name")
                         {
                             fields.push(FieldDef {
+                                init: None,
                                 name: node_text(mn, src).to_string(),
                                 type_ref: member
                                     .child_by_field_name("type")

@@ -133,6 +133,7 @@ fn walk(
                                 && let Some(vn) = sub.child_by_field_name("name")
                             {
                                 fields.push(FieldDef {
+                                    init: None,
                                     name: strip_dollar(node_text(vn, src)),
                                     type_ref: tr.clone(),
                                     span: node_span(sub),
@@ -151,6 +152,7 @@ fn walk(
                                 && let Some(vn) = param.child_by_field_name("name")
                             {
                                 fields.push(FieldDef {
+                                    init: None,
                                     name: strip_dollar(node_text(vn, src)),
                                     type_ref: param
                                         .child_by_field_name("type")

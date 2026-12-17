@@ -134,6 +134,7 @@ fn walk(
                     "parameter_list" if kind != TypeKind::TypeAlias => {
                         for p in extract_params(child, src, &class_bounds) {
                             fields.push(FieldDef {
+                                init: None,
                                 name: p.name,
                                 type_ref: p.type_ref,
                                 span: node_span(child),
@@ -154,6 +155,7 @@ fn walk(
                         "enum_member_declaration" => {
                             if let Some(n) = member.child_by_field_name("name") {
                                 fields.push(FieldDef {
+                                    init: None,
                                     name: node_text(n, src).to_string(),
                                     type_ref: Some(TypeRef::from_raw(&type_name)),
                                     span: node_span(member),
@@ -166,6 +168,7 @@ fn walk(
                                     resolve_bounded_type_ref(node_text(t, src), &class_bounds)
                                 });
                                 fields.push(FieldDef {
+                                    init: None,
                                     name: node_text(pname, src).to_string(),
                                     type_ref,
                                     span: node_span(member),
@@ -558,6 +561,7 @@ fn extract_field_decl(
                 && let Some(name_node) = sub.child_by_field_name("name")
             {
                 fields.push(FieldDef {
+                    init: None,
                     name: node_text(name_node, src).to_string(),
                     type_ref: type_ref.clone(),
                     span: node_span(sub),

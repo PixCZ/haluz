@@ -159,6 +159,8 @@ const WRAPPER_TYPES: &[&str] = &[
     "Nullable",
     "Readonly",
     "Partial",
+    // TS `InstanceType<typeof App>` is an `App`.
+    "InstanceType",
     // Collections and streams: their effective type is the element, so `all.forEach(s -> ...)`
     // and `items[0]` reach `Storage` through `List<Storage>` / `IEnumerable<Storage>`.
     "Collection",
@@ -294,6 +296,8 @@ pub fn normalize_type_name(raw: &str) -> String {
             "class ",
             "enum ",
             "union ",
+            // TS `typeof App`: the class itself, whose members are its static ones.
+            "typeof ",
         ] {
             if let Some(rest) = s.strip_prefix(prefix) {
                 s = rest;
@@ -540,6 +544,9 @@ pub struct FieldDef {
     pub name: String,
     pub type_ref: Option<TypeRef>,
     pub span: Span,
+    /// An untyped field's initializer (`svc = inject(UserService)`, `x = makeX()`), resolved in
+    /// the declaring class when the field's type is asked for.
+    pub init: Option<TypeSource>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -623,6 +630,14 @@ pub enum ReceiverExpr {
     Field(Box<ReceiverExpr>, String),
     /// Swift `.basicAuth()`: an implicit member; its type comes from the call context.
     Implicit,
+    /// `inject(UserService)`, `moduleRef.get(UserService)`, `inject<Store>(TOKEN)`: a dependency
+    /// looked up by class. That class, unless the repo defines the callee itself.
+    Lookup {
+        receiver: Option<Box<ReceiverExpr>>,
+        method: String,
+        arg_count: usize,
+        class: String,
+    },
     /// A table, view or routine named by SQL inside a host-language string.
     Sql,
 }

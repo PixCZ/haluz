@@ -200,6 +200,7 @@ fn walk(
                         && let Some((name, tr, _)) = parse_property_decl(member, src, &class_bounds)
                     {
                         fields.push(FieldDef {
+                            init: None,
                             name,
                             type_ref: tr,
                             span: node_span(member),
@@ -347,6 +348,7 @@ fn extract_ctor_fields(
                 }
                 if let Some(n) = name {
                     fields.push(FieldDef {
+                        init: None,
                         name: n,
                         type_ref: tr,
                         span: node_span(param),

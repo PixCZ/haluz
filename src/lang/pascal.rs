@@ -232,6 +232,7 @@ fn collect_pascal_class(
             "declField" | "declProp" => {
                 if let Some(n) = child.child_by_field_name("name") {
                     fields.push(FieldDef {
+                        init: None,
                         name: node_text(n, src).to_string(),
                         type_ref: child
                             .child_by_field_name("type")

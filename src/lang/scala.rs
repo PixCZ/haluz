@@ -137,6 +137,7 @@ fn walk(
                         && let Some(n) = p.child_by_field_name("name")
                     {
                         fields.push(FieldDef {
+                            init: None,
                             name: node_text(n, src).to_string(),
                             type_ref: p
                                 .child_by_field_name("type")
@@ -157,6 +158,7 @@ fn walk(
                 {
                     if let Some(n) = case.child_by_field_name("name") {
                         fields.push(FieldDef {
+                            init: None,
                             name: node_text(n, src).to_string(),
                             type_ref: Some(TypeRef::from_raw(&type_name)),
                             span: node_span(case),

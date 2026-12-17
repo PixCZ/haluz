@@ -314,6 +314,7 @@ fn walk_ruby(
                 let name = node_text(l, src).to_string();
                 if !td.fields.iter().any(|f| f.name == name) {
                     td.fields.push(FieldDef {
+                        init: None,
                         name,
                         type_ref: Some(TypeRef::from_raw(node_text(rc, src))),
                         span: node_span(node),
@@ -575,6 +576,7 @@ fn walk_swift(
                         && let Some((fn_name, tr, _)) = swift_prop(m, src)
                     {
                         fields.push(FieldDef {
+                            init: None,
                             name: fn_name,
                             type_ref: tr,
                             span: node_span(m),
@@ -834,6 +836,7 @@ fn walk_dart(
                         && let Some(en) = member.child_by_field_name("name")
                     {
                         fields.push(FieldDef {
+                            init: None,
                             name: node_text(en, src).to_string(),
                             type_ref: Some(TypeRef::from_raw(&tname)),
                             span: node_span(member),
@@ -857,6 +860,7 @@ fn walk_dart(
                         for id in list.named_children(&mut lc) {
                             if let Some(name) = id.child_by_field_name("name") {
                                 fields.push(FieldDef {
+                                    init: None,
                                     name: node_text(name, src).to_string(),
                                     type_ref: Some(TypeRef::from_raw(node_text(*ty, src))),
                                     span: node_span(id),
@@ -1419,6 +1423,7 @@ fn walk_zig(
                         && let Some(fn_node) = ch.child_by_field_name("name")
                     {
                         fields.push(FieldDef {
+                            init: None,
                             name: node_text(fn_node, src).to_string(),
                             // An enum value `.red` is a `Color`.
                             type_ref: ch
@@ -1812,6 +1817,7 @@ fn walk_proto(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
                                 named(member).into_iter().find(|c| c.kind() == "identifier")
                             {
                                 fields.push(FieldDef {
+                                    init: None,
                                     name: node_text(id, src).to_string(),
                                     type_ref: named(member)
                                         .into_iter()

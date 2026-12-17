@@ -227,6 +227,7 @@ pub(super) const BUILTIN_RECEIVER_TYPES: &[&str] = &[
     "TextDecoder",
     "AbortController",
     "TemplateStringsArray",
+    "Window",
     "bytes",
     "list",
     "dict",

@@ -163,6 +163,7 @@ fn walk(
                         && let Some(n) = member.child_by_field_name("name")
                     {
                         fields.push(FieldDef {
+                            init: None,
                             name: node_text(n, src).to_string(),
                             type_ref: None,
                             span: node_span(member),
@@ -311,6 +312,7 @@ fn extract_field_or_proto(
         let name = extract_declarator_ident(decl, src);
         if !name.is_empty() {
             fields.push(FieldDef {
+                init: None,
                 name,
                 type_ref: Some(TypeRef::from_raw(type_str)),
                 span: node_span(member),
