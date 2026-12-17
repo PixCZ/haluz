@@ -49,7 +49,23 @@ struct NdjsonRequest {
     explore: CodeExploreArgs,
 }
 
+/// Windows gives the main thread 1 MiB of stack, which deeply nested expressions can use up; a
+/// thread gets as much as the other systems' main thread has.
+#[cfg(windows)]
 fn main() {
+    const STACK_BYTES: usize = 8 << 20;
+    let run = thread::Builder::new().stack_size(STACK_BYTES).spawn(run);
+    if run.map_or(true, |t| t.join().is_err()) {
+        process::exit(101);
+    }
+}
+
+#[cfg(not(windows))]
+fn main() {
+    run();
+}
+
+fn run() {
     let args = take_excludes(env::args().skip(1).collect());
 
     match args.first().map(String::as_str) {
@@ -395,7 +411,10 @@ fn run_impact_cli(args: &[String]) {
     let cli_flags = format!(
         "{}{}",
         match path_given {
-            true => format!(" --path {}", shell_quote(&path.display().to_string())),
+            true => format!(
+                " --path {}",
+                shell_quote(&path.display().to_string(), cfg!(windows))
+            ),
             false => String::new(),
         },
         depth.map_or(String::new(), |d| format!(" --depth {d}"))
@@ -424,7 +443,10 @@ fn run_impact_cli(args: &[String]) {
                     None,
                 )
                 .map(|mut r| {
-                    r.focus = Some(format!("haluz impact --diff {}", shell_quote(&label)));
+                    r.focus = Some(format!(
+                        "haluz impact --diff {}",
+                        shell_quote(&label, cfg!(windows))
+                    ));
                     r
                 })
             })
@@ -498,11 +520,15 @@ fn run_impact_cli(args: &[String]) {
 }
 
 /// `s` as one shell word: quoted unless it holds only characters no shell treats specially.
-fn shell_quote(s: &str) -> String {
-    let plain = |c: char| c.is_ascii_alphanumeric() || "_-./:@%+=,".contains(c);
-    match !s.is_empty() && s.chars().all(plain) {
-        true => s.to_string(),
-        false => format!("'{}'", s.replace('\'', "'\\''")),
+/// cmd.exe takes no single quotes, so Windows gets double ones (a path cannot hold `"`).
+fn shell_quote(s: &str, windows: bool) -> String {
+    let plain = |c: char| {
+        c.is_ascii_alphanumeric() || "_-./:@%+=,".contains(c) || (windows && "\\~".contains(c))
+    };
+    match (!s.is_empty() && s.chars().all(plain), windows) {
+        (true, _) => s.to_string(),
+        (false, true) => format!("\"{}\"", s.replace('"', "\"\"")),
+        (false, false) => format!("'{}'", s.replace('\'', "'\\''")),
     }
 }
 
@@ -950,7 +976,16 @@ fn handle_tool_call(
 
 #[cfg(test)]
 mod tests {
-    use super::percent_decode;
+    use super::{percent_decode, shell_quote};
+
+    #[test]
+    fn shell_quote_double_quotes_on_windows() {
+        assert_eq!(shell_quote(r"C:\repo\a.diff", true), r"C:\repo\a.diff");
+        assert_eq!(shell_quote(r"C:\RUNNER~1\x", true), r"C:\RUNNER~1\x");
+        assert_eq!(shell_quote(r"C:\My Repo", true), r#""C:\My Repo""#);
+        assert_eq!(shell_quote("/my repo/it's", false), r"'/my repo/it'\''s'");
+        assert_eq!(shell_quote("/repo", false), "/repo");
+    }
 
     #[test]
     fn percent_decode_handles_drive_letters_utf8_and_stray_percent() {

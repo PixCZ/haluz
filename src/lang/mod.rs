@@ -19,6 +19,7 @@ pub mod web;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tree_sitter::{Language, Node, Tree};
@@ -146,7 +147,7 @@ pub fn parse_file(path: &Path, source: &[u8]) -> Option<FileFacts> {
         let tree = ts_generic_line_fallback(layer.id(), ext, &parsed, tree);
         let tree = export_macro_fallback(layer.id(), &parsed, tree);
         let tree = pascal_conditional_fallback(layer.id(), &parsed, tree);
-        Some(extract_tree(layer, path, source, &tree))
+        extract_tree(layer, path, source, &tree)
     } else {
         Some(layer.extract_source(path, source))
     }
@@ -869,7 +870,7 @@ fn parse_one_reusing(
         let tree = ts_generic_line_fallback(id, ext, &parsed, tree);
         let tree = export_macro_fallback(id, &parsed, tree);
         let tree = pascal_conditional_fallback(id, &parsed, tree);
-        extract_tree(layer, path, content.as_bytes(), &tree)
+        extract_tree(layer, path, content.as_bytes(), &tree)?
     } else {
         layer.extract_source(path, content.as_bytes())
     };
@@ -886,10 +887,25 @@ const STACK_PER_LEVEL: usize = if cfg!(debug_assertions) {
     16 << 10
 };
 
+/// Tree levels past which a file is skipped like an unreadable one: extraction touches about
+/// 4 KiB of stack per level (50k levels took 220 MB, a 2 MB file of one million nested
+/// parentheses 4 GB), and no hand-written code nests anywhere near this deep.
+const MAX_TREE_DEPTH: usize = 50_000;
+
+/// Held by the thread extracting a deep tree: parse workers meeting deep files at once would add
+/// up their stacks.
+static DEEP_STACK: Mutex<()> = Mutex::new(());
+
 /// A layer's facts of a parsed tree. The extractors recurse on the tree, so a deep one (a fluent
 /// chain of thousands of links, deeply nested arguments) is extracted on a thread whose stack
 /// grows with its depth; if that thread cannot run, the file yields no facts rather than abort.
-fn extract_tree(layer: &dyn LanguageLayer, path: &Path, src: &[u8], tree: &Tree) -> FileFacts {
+/// `None` past `MAX_TREE_DEPTH`.
+fn extract_tree(
+    layer: &dyn LanguageLayer,
+    path: &Path,
+    src: &[u8],
+    tree: &Tree,
+) -> Option<FileFacts> {
     let run = || {
         let mut facts = layer.extract(path, src, tree);
         facts.prune_opaque_top_locals();
@@ -901,17 +917,22 @@ fn extract_tree(layer: &dyn LanguageLayer, path: &Path, src: &[u8], tree: &Tree)
     };
     let depth = tree_depth(tree);
     if depth <= SHALLOW_TREE_DEPTH {
-        return run();
+        return Some(run());
     }
-    std::thread::scope(|scope| {
+    if depth > MAX_TREE_DEPTH {
+        crate::vfs::note_too_deep(path);
+        return None;
+    }
+    let _one_at_a_time = DEEP_STACK.lock();
+    let facts = std::thread::scope(|scope| {
         std::thread::Builder::new()
             .stack_size((depth * STACK_PER_LEVEL).saturating_add(8 << 20))
             .spawn_scoped(scope, run)
             .ok()?
             .join()
             .ok()
-    })
-    .unwrap_or_else(|| FileFacts::empty(path, layer.id()))
+    });
+    Some(facts.unwrap_or_else(|| FileFacts::empty(path, layer.id())))
 }
 
 /// The deepest level of `tree`, walked without recursion.

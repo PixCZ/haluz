@@ -1,5 +1,5 @@
 use ignore::gitignore::Gitignore;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -832,10 +832,7 @@ pub fn set_excludes(globs: &[String]) -> Result<(), String> {
                 "--exclude `{g}` matches nothing: give a glob such as `gen/`"
             ));
         }
-        // An existing absolute path cannot match, as globs are relative to the base. `/bin` stays
-        // an anchored pattern although `/bin` exists; deeper ones need no leading `/` to anchor.
-        let path = Path::new(&glob);
-        if path.is_absolute() && path.parent().and_then(Path::parent).is_some() && path.exists() {
+        if is_absolute_exclude(&glob, cfg!(target_os = "windows")) {
             return Err(format!(
                 "--exclude `{g}` is an absolute path: give it relative to the repository root (or the locked root)"
             ));
@@ -865,6 +862,17 @@ fn exclude_glob(raw: &str, windows: bool) -> String {
         rest = r;
     }
     rest.to_string()
+}
+
+/// Whether `glob` is an absolute path, which cannot match as globs are relative to the base.
+/// `/bin` stays an anchored pattern although `/bin` exists; deeper ones need no leading `/` to
+/// anchor. A Windows drive (`C:/x`, `C:x`) never starts a pattern.
+fn is_absolute_exclude(glob: &str, windows: bool) -> bool {
+    if windows && matches!(glob.as_bytes(), [d, b':', ..] if d.is_ascii_alphabetic()) {
+        return true;
+    }
+    let path = Path::new(glob);
+    path.is_absolute() && path.parent().and_then(Path::parent).is_some() && path.exists()
 }
 
 pub fn set_exclude_base(root: &Path) {
@@ -924,10 +932,13 @@ pub fn walk_builder(root: &Path, include_hidden: bool) -> ignore::WalkBuilder {
             return true;
         };
         let is_dir = e.file_type().is_some_and(|t| t.is_dir());
-        !is_excluded(&prefix, rel, is_dir)
-            && !plain
-                .as_ref()
-                .is_some_and(|p| !rel.as_os_str().is_empty() && p.ignored(&abs.join(rel), is_dir))
+        if is_excluded(&prefix, rel, is_dir) {
+            note_excluded(e.path());
+            return false;
+        }
+        !plain
+            .as_ref()
+            .is_some_and(|p| !rel.as_os_str().is_empty() && p.ignored(&abs.join(rel), is_dir))
     });
     builder
 }
@@ -973,13 +984,11 @@ impl PlainIgnores {
         node
     }
 
-    /// Whether `.gitignore` drops `path`, nearest file first; a repository's own directory
-    /// belongs to it. `.ignore` outranks `.gitignore` as in the crate, which has already dropped
-    /// `.ignore` matches, so only its whitelists (`!keep`) are left to honour here.
+    /// Whether `.gitignore` drops `path`, nearest file first; a nested repository's directory
+    /// entry is its parent's to drop, what lies below it the repository's. `.ignore` outranks
+    /// `.gitignore` as in the crate, which has already dropped `.ignore` matches, so only its
+    /// whitelists (`!keep`) are left to honour here.
     fn ignored(&self, path: &Path, is_dir: bool) -> bool {
-        if is_dir && self.dir(path).is_none() {
-            return false;
-        }
         let Some(dir) = path.parent().and_then(|p| self.dir(p)) else {
             return false;
         };
@@ -1044,12 +1053,69 @@ struct QueryCache {
 #[cfg(target_os = "windows")]
 static QUERY_CACHE: std::sync::Mutex<Option<QueryCache>> = std::sync::Mutex::new(None);
 
+/// What the running queries left out without a word otherwise: paths `--exclude` dropped from
+/// their walks (a pruned directory once; an agent cannot see globs its client's config passes)
+/// and files nested too deep to extract. Kept as long as `QUERY_CACHE`, so a cached walk counts.
+struct QuerySkips {
+    active: usize,
+    excluded: BTreeSet<PathBuf>,
+    too_deep: BTreeSet<PathBuf>,
+}
+
+static QUERY_SKIPS: Mutex<QuerySkips> = Mutex::new(QuerySkips {
+    active: 0,
+    excluded: BTreeSet::new(),
+    too_deep: BTreeSet::new(),
+});
+
+fn note_skip(path: &Path, too_deep: bool) {
+    if let Ok(mut s) = QUERY_SKIPS.lock()
+        && s.active > 0
+    {
+        let set = if too_deep {
+            &mut s.too_deep
+        } else {
+            &mut s.excluded
+        };
+        set.insert(path.to_path_buf());
+    }
+}
+
+fn note_excluded(path: &Path) {
+    note_skip(path, false);
+}
+
+/// Records a file whose tree is too deep to extract, for `was_too_deep`.
+pub fn note_too_deep(path: &Path) {
+    note_skip(path, true);
+}
+
+pub fn was_too_deep(path: &Path) -> bool {
+    QUERY_SKIPS.lock().is_ok_and(|s| s.too_deep.contains(path))
+}
+
+/// The answer's note that `--exclude` hid something from this query's walks.
+pub fn exclude_note() -> Option<String> {
+    let n = QUERY_SKIPS.lock().ok()?.excluded.len();
+    (n > 0).then(|| format!("`--exclude` hid {n} path(s)"))
+}
+
 pub fn with_query_cache<R>(query: impl FnOnce() -> R) -> R {
+    if let Ok(mut s) = QUERY_SKIPS.lock() {
+        s.active += 1;
+    }
     #[cfg(target_os = "windows")]
     if let Ok(mut c) = QUERY_CACHE.lock() {
         c.get_or_insert_default().active += 1;
     }
     let res = query();
+    if let Ok(mut s) = QUERY_SKIPS.lock() {
+        s.active = s.active.saturating_sub(1);
+        if s.active == 0 {
+            s.excluded.clear();
+            s.too_deep.clear();
+        }
+    }
     #[cfg(target_os = "windows")]
     if let Some(cache) = QUERY_CACHE.lock().ok().and_then(|mut c| {
         let q = c.as_mut()?;
@@ -1130,17 +1196,34 @@ fn walk_files_cached(
     }
     let mut files = win::walk_files(root, include_hidden, extensions, open);
     // The broker walks without `--exclude` (only this worker applies it): drop what falls under it.
+    // shortcut: it still walks excluded subtrees and opens their files, if it ever costs, send
+    // the globs to the broker.
     let prefix = exclude_prefix(&canonicalize(root).unwrap_or_else(|_| root.to_path_buf()));
+    let mut dropped = Vec::new();
     files.retain(|p| {
-        !p.strip_prefix(root).is_ok_and(|rel| {
-            rel.ancestors()
-                .enumerate()
-                .any(|(i, a)| is_excluded(&prefix, a, i > 0))
-        })
+        let Ok(rel) = p.strip_prefix(root) else {
+            return true;
+        };
+        // The topmost excluded directory counts once, as the local walk prunes it there.
+        let Some((_, top)) = rel
+            .ancestors()
+            .enumerate()
+            .filter(|(i, a)| is_excluded(&prefix, a, *i > 0))
+            .last()
+        else {
+            return true;
+        };
+        note_excluded(&root.join(top));
+        dropped.push(p.clone());
+        false
     });
     if let Ok(mut c) = QUERY_CACHE.lock()
         && let Some(q) = c.as_mut()
     {
+        // Their handles would stay open until the query ends, blocking saves over them.
+        for p in &dropped {
+            q.files.remove(p);
+        }
         q.walks.insert(key, files.clone());
     }
     files
@@ -1617,7 +1700,9 @@ mod tests {
             ("plain/A.java", ""),
             ("plain/Skip.java", ""),
             ("plain/sub/S.java", ""),
-            ("multi/.gitignore", "out/\n"),
+            ("multi/.gitignore", "out/\noldrepo/\n"),
+            ("multi/oldrepo/.git/HEAD", ""),
+            ("multi/oldrepo/A.java", ""),
             ("multi/out/O.java", ""),
             ("multi/r1/.git/HEAD", ""),
             ("multi/r1/.git/info/exclude", "excl/\n"),
@@ -1671,6 +1756,16 @@ mod tests {
             assert!(!pure.iter().any(|(p, _)| p.ends_with("r1/excl/E.java")));
         }
         let _ = std::fs::remove_dir_all(&x);
+    }
+
+    /// A drive path matches nothing on Windows (gitignore globs are relative): rejected there.
+    #[test]
+    fn windows_drive_excludes_are_absolute() {
+        assert!(is_absolute_exclude("C:/x", true));
+        assert!(is_absolute_exclude("c:x", true));
+        assert!(!is_absolute_exclude("C:/x", false));
+        assert!(!is_absolute_exclude("gen/", true));
+        assert!(!is_absolute_exclude("/bin", true));
     }
 
     /// On Windows `src\gen` and `.\gen` are paths, not gitignore escapes.

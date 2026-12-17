@@ -673,7 +673,11 @@ pub fn analyze_impact_with_ceiling(
 ) -> Result<ImpactResult, String> {
     let root = resolve_impact_root(&req.path, ceiling)?;
     let exts = all_extensions();
-    vfs::with_query_cache(|| with_scan_cache(&root, &exts, || analyze_at_root(req, &root, ceiling)))
+    vfs::with_query_cache(|| {
+        let mut res = with_scan_cache(&root, &exts, || analyze_at_root(req, &root, ceiling))?;
+        res.notes.extend(vfs::exclude_note());
+        Ok(res)
+    })
 }
 
 fn resolve_impact_root(path: &Path, ceiling: Option<&Path>) -> Result<PathBuf, String> {

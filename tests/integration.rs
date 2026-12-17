@@ -5818,6 +5818,10 @@ fn exclude_flag_skips_matches_in_query_and_impact() {
         ok && all.contains("Generated/g.rs") && all.contains("b.gen.rs"),
         "{all}"
     );
+    // Said in the answer, as an agent cannot see globs its client's config passes.
+    let hid = "`--exclude` hid 2 path(s)";
+    let (ok, text) = run(&["-q", "target_fn", "--exclude", "nothing/", "--no-source"]);
+    assert!(ok && !text.contains("--exclude"), "{text}");
 
     let (ok, text) = run(&[
         "--exclude",
@@ -5827,7 +5831,10 @@ fn exclude_flag_skips_matches_in_query_and_impact() {
         "--exclude=*.gen.rs",
         "--no-source",
     ]);
-    assert!(ok && text.contains("src/a.rs"), "{text}");
+    assert!(
+        ok && text.contains("src/a.rs") && text.contains(hid),
+        "{text}"
+    );
     assert!(
         !text.contains("Generated/") && !text.contains("b.gen.rs"),
         "{text}"
@@ -5854,7 +5861,10 @@ fn exclude_flag_skips_matches_in_query_and_impact() {
         ][..],
     ] {
         let (ok, text) = run(args);
-        assert!(ok && text.contains("src/a.rs"), "{text}");
+        assert!(
+            ok && text.contains("src/a.rs") && text.contains(hid),
+            "{text}"
+        );
         assert!(
             !text.contains("Generated/") && !text.contains("b.gen.rs"),
             "{text}"
@@ -5933,8 +5943,8 @@ fn named_file_is_searched_although_excluded_ignored_or_hidden() {
     }
 }
 
-/// A file a query names but the reader skips (over 2 MB, unreadable) is reported, not passed
-/// over as if empty.
+/// A file a query names but the reader skips (over 2 MB, unreadable, binary, nested too deep)
+/// is reported, not passed over as if empty.
 #[test]
 fn named_file_too_large_to_read_is_reported() {
     let fx = TempFixture::new("named_big");
@@ -5944,17 +5954,39 @@ fn named_file_too_large_to_read_is_reported() {
         &format!("pub fn big_target() {{}}\n{}", filler.repeat(40_000)),
     );
     fx.write("a.rs", "fn a() {\n    big_target();\n}\n");
-    for (query, path) in [("big.rs big_target", ""), ("big_target", "big.rs")] {
+    fx.write("bin.rs", "pub fn bin_target() {}\n\0\0\n");
+    // Deeper than the extractor's cap of 50k tree levels.
+    let nest = 100_000;
+    fx.write(
+        "deep.js",
+        &format!(
+            "function deep_target() {{ return g({}1{}); }}\n",
+            "(".repeat(nest),
+            ")".repeat(nest)
+        ),
+    );
+    let big = "`big.rs` not read: unreadable or over 2 MB";
+    for (query, path, note) in [
+        ("big.rs big_target", "", big),
+        ("big_target", "big.rs", big),
+        (
+            "bin.rs bin_target",
+            "",
+            "`bin.rs` not read: binary or UTF-16",
+        ),
+        (
+            "deep_target",
+            "deep.js",
+            "`deep.js` not read: nested too deep",
+        ),
+    ] {
         let out = Command::new(haluz_bin())
             .args(["-q", query, "--no-source", "--path"])
             .arg(fx.path().join(path))
             .output()
             .expect("run haluz");
         let text = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            text.contains("`big.rs` not read: unreadable or over 2 MB"),
-            "{text}"
-        );
+        assert!(text.contains(note), "{text}");
     }
 }
 

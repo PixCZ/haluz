@@ -389,7 +389,16 @@ pub fn explore_structured_with_ceiling(
     req: &ExploreRequest,
     ceiling: Option<&Path>,
 ) -> Result<ExploreResult, String> {
-    crate::vfs::with_query_cache(|| explore_with_retry(req, ceiling))
+    crate::vfs::with_query_cache(|| {
+        let mut res = explore_with_retry(req, ceiling)?;
+        if let Some(note) = crate::vfs::exclude_note() {
+            res.scope_note = Some(match res.scope_note.take() {
+                Some(prev) => format!("{prev}; {note}"),
+                None => note,
+            });
+        }
+        Ok(res)
+    })
 }
 
 fn explore_with_retry(
