@@ -4067,6 +4067,7 @@ fn batch_query_shares_source_budget_fairly_and_lists_omitted() {
     assert!(
         out.contains("- caller.py:5 in `use`")
             && !out.contains("\n  fn_a()")
+            && out.contains("- (call snippets left out for the source below)")
             && src_section.contains("or ask for `fn_a` alone)"),
         "{out}"
     );
@@ -4092,6 +4093,39 @@ fn batch_query_shares_source_budget_fairly_and_lists_omitted() {
     assert!(
         many_out.contains("... (source truncated; omitted: ") && many_out.contains("many.py:"),
         "expected omitted source ranges when >200 lines budget exhausted:\n{many_out}"
+    );
+}
+
+/// A cut definition with homonyms is asked for by `Owner.name`, a free function by `path name`;
+/// definitions the source budget leaves without any source are counted.
+#[test]
+fn source_cuts_name_homonyms_and_count_unsourced_defs() {
+    let fx = TempFixture::new("homonym_cut");
+    let body = |indent: &str| -> String {
+        (0..100)
+            .map(|j| format!("{indent}int x{j} = {j};\n"))
+            .collect()
+    };
+    for i in 1..=6 {
+        let code = format!(
+            "class C{i} {{\n    void m1() {{\n{}    }}\n}}\n",
+            body("        ")
+        );
+        fx.write(&format!("C{i}.java"), &code);
+    }
+    for f in ["g", "h"] {
+        let code = format!("def m2():\n{}", body("    ").replace("int ", ""));
+        fx.write(&format!("{f}.py"), &code);
+    }
+    let out = run_explore(fx.path(), "C1.m1 C2.m1 C3.m1 m2");
+    assert!(
+        out.contains("or ask for `C1.m1` alone)") && out.contains("or ask for `g.py m2` alone)"),
+        "{out}"
+    );
+    let out = run_explore(fx.path(), "m1");
+    assert!(
+        out.contains("... (no source for 3 more def(s) above: past the source budget)"),
+        "{out}"
     );
 }
 
@@ -5698,23 +5732,60 @@ fn gitignore_applies_without_a_git_directory() {
     assert!(!text.contains("gen/out.rs"), "{text}");
 }
 
+/// Outside a repository the `.gitignore` files above the searched directory apply from the
+/// locked root down, none above it: a `*` in a dotfiles `~/.gitignore` must not hide a project.
+/// (The Windows broker walk reads ignore files from the searched directory down only.)
+#[cfg(not(target_os = "windows"))]
+#[test]
+fn gitignore_without_git_applies_from_the_locked_root() {
+    let fx = TempFixture::new("gitignore_locked_root");
+    fx.write(".gitignore", "*\n");
+    fx.write("p2/.gitignore", "gen/\n");
+    fx.write("p2/src/lib.rs", "pub fn target_fn() {}\n");
+    fx.write("p2/src/a.rs", "fn a() {\n    target_fn();\n}\n");
+    fx.write("p2/src/gen/out.rs", "fn g() {\n    target_fn();\n}\n");
+    let (p2, src) = (fx.path().join("p2"), fx.path().join("p2/src"));
+    let mut child = Command::new(haluz_bin())
+        .arg("json")
+        .arg(&p2)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn haluz json");
+    let req = json!({ "id": 1, "query": "target_fn", "path": src.to_string_lossy(), "include_source": false });
+    writeln!(child.stdin.take().expect("stdin"), "{req}").expect("write");
+    let out = child.wait_with_output().expect("haluz json");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("a.rs"), "{text}");
+    assert!(!text.contains("gen/out.rs"), "{text}");
+}
+
 /// Outside a repository (an SVN checkout, an exported tree) the user's global git excludes
-/// would hide project files: they belong to the user's repositories.
+/// would hide project files: they belong to the user's repositories, also to those nested in a
+/// plain folder (a multi-repository workspace).
 #[test]
 fn global_git_excludes_do_not_apply_without_a_git_directory() {
     let fx = TempFixture::new("global_excludes_no_git");
     fx.write("home/.config/git/ignore", "a.rs\n");
     fx.write("proj/src/lib.rs", "pub fn target_fn() {}\n");
     fx.write("proj/src/a.rs", "fn a() {\n    target_fn();\n}\n");
-    let out = Command::new(haluz_bin())
-        .env("HOME", fx.path().join("home"))
-        .env("XDG_CONFIG_HOME", fx.path().join("home/.config"))
-        .args(["-q", "target_fn", "--no-source", "--path"])
-        .arg(fx.path().join("proj"))
-        .output()
-        .expect("run haluz");
-    let text = String::from_utf8_lossy(&out.stdout);
+    fx.write("repo/.git/HEAD", "");
+    fx.write("repo/src/a.rs", "fn a() {\n    target_fn();\n}\n");
+    let run = |dir: &str| {
+        let out = Command::new(haluz_bin())
+            .env("HOME", fx.path().join("home"))
+            .env("XDG_CONFIG_HOME", fx.path().join("home/.config"))
+            .args(["-q", "target_fn", "--no-source", "--path"])
+            .arg(fx.path().join(dir))
+            .output()
+            .expect("run haluz");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let text = run("proj");
     assert!(text.contains("src/a.rs"), "{text}");
+    let text = run("");
+    assert!(text.contains("proj/src/a.rs"), "{text}");
+    assert!(!text.contains("repo/src/a.rs"), "{text}");
 }
 
 fn exclude_fixture() -> TempFixture {
@@ -5859,6 +5930,52 @@ fn named_file_is_searched_although_excluded_ignored_or_hidden() {
     }
 }
 
+/// A file a query names but the reader skips (over 2 MB, unreadable) is reported, not passed
+/// over as if empty.
+#[test]
+fn named_file_too_large_to_read_is_reported() {
+    let fx = TempFixture::new("named_big");
+    let filler = "// filler xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n";
+    fx.write(
+        "big.rs",
+        &format!("pub fn big_target() {{}}\n{}", filler.repeat(40_000)),
+    );
+    fx.write("a.rs", "fn a() {\n    big_target();\n}\n");
+    for (query, path) in [("big.rs big_target", ""), ("big_target", "big.rs")] {
+        let out = Command::new(haluz_bin())
+            .args(["-q", query, "--no-source", "--path"])
+            .arg(fx.path().join(path))
+            .output()
+            .expect("run haluz");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("`big.rs` not read: unreadable or over 2 MB"),
+            "{text}"
+        );
+    }
+}
+
+/// A `path` naming a file pins it as a query naming it does: an excluded or ignored file keeps
+/// its own definitions.
+#[test]
+fn path_naming_an_excluded_or_ignored_file_pins_it() {
+    let fx = TempFixture::new("path_file_pinned");
+    fx.write(".git/HEAD", "");
+    fx.write(".gitignore", "ign/\n");
+    fx.write("gen/g.rs", "pub fn helper() {}\n");
+    fx.write("ign/i.rs", "pub fn ihelper() {}\n");
+    fx.write("main.rs", "fn main() {\n    helper();\n    ihelper();\n}\n");
+    for (file, query) in [("gen/g.rs", "helper"), ("ign/i.rs", "ihelper")] {
+        let out = Command::new(haluz_bin())
+            .args(["-q", query, "--no-source", "--exclude", "gen/", "--path"])
+            .arg(fx.path().join(file))
+            .output()
+            .expect("run haluz");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains(&format!("{file}:1")), "{text}");
+    }
+}
+
 /// A constructor callee without a constructor shows its type's declaration line, also in a
 /// CRLF file with multibyte text above it.
 #[test]
@@ -5913,13 +6030,15 @@ fn callees_locate_each_overload_a_body_calls() {
 }
 
 /// `--exclude` paths are relative to one base: the locked root, else the repository root, else
-/// the searched directory; `./` is dropped, and an empty glob or an absolute path is an error.
+/// the searched directory; `./` is dropped, and an empty glob or an existing absolute path
+/// below the top level is an error (`/bin` anchors at the base).
 #[test]
 fn exclude_paths_are_normalised_and_anchored_at_a_fixed_base() {
     let fx = TempFixture::new("exclude_base");
     fx.write("app/src/lib.rs", "pub fn target_fn() {}\n");
     fx.write("app/src/a.rs", "pub fn a() {\n    target_fn();\n}\n");
     fx.write("app/gen/g.rs", "pub fn g() {\n    target_fn();\n}\n");
+    fx.write("app/bin/x.rs", "pub fn x() {\n    target_fn();\n}\n");
     let app = fx.path().join("app");
     let run = |path: &Path, args: &[&str]| {
         let out = Command::new(haluz_bin())
@@ -5959,6 +6078,13 @@ fn exclude_paths_are_normalised_and_anchored_at_a_fixed_base() {
     assert!(
         code == Some(0) && text.contains("a.rs") && !text.contains("g.rs"),
         "{text}"
+    );
+
+    // `/bin` anchors at the base although `/bin` exists on the machine.
+    let (code, text, err) = run(&app, &["--exclude", "/bin"]);
+    assert!(
+        code == Some(0) && text.contains("a.rs") && !text.contains("bin/x.rs"),
+        "{text}{err}"
     );
 
     // In a repository, its root is the base, also when searching a subdirectory.

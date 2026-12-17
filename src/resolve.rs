@@ -474,7 +474,6 @@ fn explore_scoped(req: &ExploreRequest, ceiling: Option<&Path>) -> Result<Explor
             find_repo_root(parent, ceiling).unwrap_or_else(|| parent.to_path_buf());
         // The walk skips hidden entries below its root, so a file under `.config/` etc. would
         // vanish from its own results; root the walk at its directory instead.
-        // shortcut: gitignored files can still drop out; check ignore rules if that matters.
         let hidden_below_root = canon.strip_prefix(&expanded_root).is_ok_and(|rel| {
             rel.parent().is_some_and(|dirs| {
                 dirs.components()
@@ -484,11 +483,15 @@ fn explore_scoped(req: &ExploreRequest, ceiling: Option<&Path>) -> Result<Explor
         if is_broad_directory(&expanded_root) || hidden_below_root {
             expanded_root = parent.to_path_buf();
         }
-        let mut res = explore_at_root(req, &expanded_root, Some(&canon))?;
+        // Pinned: the named file counts even when `--exclude` or an ignore rule hides it.
+        let mut res = crate::search::with_pinned_file(&canon, || {
+            explore_at_root(req, &expanded_root, Some(&canon))
+        })?;
         res.scope_note = Some(format!(
             "expanded from file `{file_label}` to `{}`",
             plain_path(&expanded_root)
         ));
+        note_unread_file(&mut res, &canon);
         return Ok(res);
     }
 
@@ -680,6 +683,16 @@ fn explore_at_root(
     Ok(res)
 }
 
+/// Says so in the answer when the file a query or `path` names could not be read.
+fn note_unread_file(res: &mut ExploreResult, file: &Path) {
+    if let Some(note) = crate::search::unread_file_note(file) {
+        res.scope_note = Some(match res.scope_note.take() {
+            Some(prev) => format!("{note}; {prev}"),
+            None => note,
+        });
+    }
+}
+
 fn explore_at_root_once(
     req: &ExploreRequest,
     root: &Path,
@@ -705,9 +718,11 @@ fn explore_at_root_once(
             };
             // Through `explore_at_root`, so a key in the named config file is found too. Pinned:
             // a named file counts even when `--exclude` or an ignore rule hides it.
-            return crate::search::with_pinned_file(&safe, || {
+            let mut res = crate::search::with_pinned_file(&safe, || {
                 explore_at_root(&rest_req, root, Some(&safe))
-            });
+            })?;
+            note_unread_file(&mut res, &safe);
+            return Ok(res);
         }
     }
     // `client.py` for `pkg/client.py`: a bare file name finds the file.
@@ -1469,7 +1484,8 @@ impl QuerySession {
         let paths = vec![file_path.to_path_buf()];
         self.load_files_parallel(&paths);
         let Some(facts) = self.files.get(file_path) else {
-            return Err(format!("could not parse file `{}`", plain_path(file_path)));
+            return Err(crate::search::unread_file_note(file_path)
+                .unwrap_or_else(|| format!("could not parse file `{}`", plain_path(file_path))));
         };
         let type_defs: Vec<(PathBuf, TypeDef)> = facts
             .types

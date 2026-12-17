@@ -1,5 +1,8 @@
+use ignore::gitignore::Gitignore;
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 #[cfg(target_os = "windows")]
 mod win {
@@ -823,23 +826,22 @@ pub fn set_excludes(globs: &[String]) -> Result<(), String> {
     }
     let mut builder = ignore::gitignore::GitignoreBuilder::new("");
     for g in globs {
-        let mut glob = g.trim();
-        while let Some(rest) = glob.strip_prefix("./") {
-            glob = rest;
-        }
+        let glob = exclude_glob(g, cfg!(target_os = "windows"));
         if glob.is_empty() {
             return Err(format!(
                 "--exclude `{g}` matches nothing: give a glob such as `gen/`"
             ));
         }
-        // `/gen` stays an anchored pattern unless such an absolute path exists.
-        if Path::new(glob).is_absolute() && Path::new(glob).exists() {
+        // An existing absolute path cannot match, as globs are relative to the base. `/bin` stays
+        // an anchored pattern although `/bin` exists; deeper ones need no leading `/` to anchor.
+        let path = Path::new(&glob);
+        if path.is_absolute() && path.parent().and_then(Path::parent).is_some() && path.exists() {
             return Err(format!(
                 "--exclude `{g}` is an absolute path: give it relative to the repository root (or the locked root)"
             ));
         }
         builder
-            .add_line(None, glob)
+            .add_line(None, &glob)
             .map_err(|e| format!("invalid --exclude `{g}`: {e}"))?;
     }
     let excludes = builder
@@ -847,6 +849,22 @@ pub fn set_excludes(globs: &[String]) -> Result<(), String> {
         .map_err(|e| format!("invalid --exclude: {e}"))?;
     let _ = EXCLUDES.set(excludes);
     Ok(())
+}
+
+/// An `--exclude` glob as gitignore syntax needs it: on Windows `\` separates the path (gitignore
+/// reads it as an escape), and a leading `./` only restates the base.
+fn exclude_glob(raw: &str, windows: bool) -> String {
+    let glob = raw.trim();
+    let glob = if windows {
+        glob.replace('\\', "/")
+    } else {
+        glob.to_string()
+    };
+    let mut rest = glob.as_str();
+    while let Some(r) = rest.strip_prefix("./") {
+        rest = r;
+    }
+    rest.to_string()
 }
 
 pub fn set_exclude_base(root: &Path) {
@@ -881,40 +899,103 @@ fn is_excluded(prefix: &Path, rel: &Path, is_dir: bool) -> bool {
 pub fn walk_builder(root: &Path, include_hidden: bool) -> ignore::WalkBuilder {
     let mut builder = ignore::WalkBuilder::new(root);
     let base = root.to_path_buf();
-    // Inside a repository (a `.git` dir, or a file in worktrees and submodules) keep git's
-    // scoping: `.gitignore` files above the repository root and outside a nested one do not
-    // apply. `require_git(false)` drops that scoping, so it is used only when no repository
-    // holds the root, and then without reading parents: a `*` in a dotfiles `~/.gitignore`
-    // would hide the whole project. Parent `.ignore` files still apply, added explicitly.
-    // The user's global git excludes belong to their repositories, not to this tree.
-    // An unreadable parent (sandbox) just counts as no repository / no `.ignore`.
+    // The `ignore` crate's defaults already do what git does inside repositories, nested ones
+    // and worktrees included (`.gitignore` up to the repository root, `info/exclude`, global
+    // excludes), and `.ignore` files at every level. `PlainIgnores` adds `.gitignore` outside
+    // any repository; the crate's `require_git(false)` would also read parent `.gitignore` files
+    // up to `/` (a `*` in a dotfiles `~/.gitignore` hides the project), carry global excludes
+    // out of repositories and let an outer `.gitignore` into a nested one.
+    // An unreadable parent (sandbox) just counts as no repository.
     let abs = std::fs::canonicalize(root).unwrap_or_else(|_| base.clone());
-    if !abs.ancestors().any(|a| a.join(".git").exists()) {
-        builder
-            .require_git(false)
-            .parents(false)
-            .git_global(false)
-            .git_exclude(false);
-        let mut parent_ignores: Vec<PathBuf> = abs
-            .ancestors()
-            .skip(1)
-            .map(|a| a.join(".ignore"))
-            .filter(|f| f.is_file())
-            .collect();
-        // Later explicit ignore files win: the nearest parent goes last.
-        parent_ignores.reverse();
-        for f in parent_ignores {
-            let _ = builder.add_ignore(f);
-        }
-    }
+    let plain = (!abs.ancestors().any(|a| a.join(".git").exists())).then(|| PlainIgnores {
+        top: EXCLUDE_BASE
+            .get()
+            .filter(|b| abs.starts_with(b))
+            .unwrap_or(&abs)
+            .to_path_buf(),
+        dirs: Mutex::default(),
+    });
     let prefix = exclude_prefix(&abs);
     builder.hidden(!include_hidden).filter_entry(move |e| {
-        e.file_name() != ".git"
-            && !e.path().strip_prefix(&base).is_ok_and(|rel| {
-                is_excluded(&prefix, rel, e.file_type().is_some_and(|t| t.is_dir()))
-            })
+        if e.file_name() == ".git" {
+            return false;
+        }
+        let Ok(rel) = e.path().strip_prefix(&base) else {
+            return true;
+        };
+        let is_dir = e.file_type().is_some_and(|t| t.is_dir());
+        !is_excluded(&prefix, rel, is_dir)
+            && !plain
+                .as_ref()
+                .is_some_and(|p| !rel.as_os_str().is_empty() && p.ignored(&abs.join(rel), is_dir))
     });
     builder
+}
+
+/// `.gitignore` and `.ignore` rules of one directory outside any repository, then its parent's.
+struct PlainDir {
+    parent: Option<Arc<PlainDir>>,
+    gitignore: Gitignore,
+    ignore: Gitignore,
+}
+
+/// `.gitignore` files outside any repository, read from `top` (the locked root, else the walk
+/// root) down: above it they may belong to the user's home rather than to the project.
+struct PlainIgnores {
+    top: PathBuf,
+    /// Per absolute directory; `None` inside a repository, where the `ignore` crate decides.
+    dirs: Mutex<HashMap<PathBuf, Option<Arc<PlainDir>>>>,
+}
+
+impl PlainIgnores {
+    fn dir(&self, dir: &Path) -> Option<Arc<PlainDir>> {
+        if let Some(known) = self.dirs.lock().ok().and_then(|d| d.get(dir).cloned()) {
+            return known;
+        }
+        let read = |name: &str| Gitignore::new(dir.join(name)).0;
+        let node = match dir.parent().map(|p| self.dir(p)) {
+            Some(None) => None,
+            parent => (!dir.join(".git").exists()).then(|| {
+                Arc::new(PlainDir {
+                    parent: parent.flatten(),
+                    gitignore: if dir.starts_with(&self.top) {
+                        read(".gitignore")
+                    } else {
+                        Gitignore::empty()
+                    },
+                    ignore: read(".ignore"),
+                })
+            }),
+        };
+        if let Ok(mut d) = self.dirs.lock() {
+            d.insert(dir.to_path_buf(), node.clone());
+        }
+        node
+    }
+
+    /// Whether `.gitignore` drops `path`, nearest file first; a repository's own directory
+    /// belongs to it. `.ignore` outranks `.gitignore` as in the crate, which has already dropped
+    /// `.ignore` matches, so only its whitelists (`!keep`) are left to honour here.
+    fn ignored(&self, path: &Path, is_dir: bool) -> bool {
+        if is_dir && self.dir(path).is_none() {
+            return false;
+        }
+        let Some(dir) = path.parent().and_then(|p| self.dir(p)) else {
+            return false;
+        };
+        let nearest = |pick: fn(&PlainDir) -> &Gitignore| {
+            let mut node = Some(&*dir);
+            while let Some(n) = node {
+                let m = pick(n).matched(path, is_dir);
+                if !m.is_none() {
+                    return Some(m.is_ignore());
+                }
+                node = n.parent.as_deref();
+            }
+            None
+        };
+        nearest(|n| &n.ignore).is_none() && nearest(|n| &n.gitignore) == Some(true)
+    }
 }
 
 fn local_walk_files(root: &Path, include_hidden: bool, extensions: &[&str]) -> Vec<PathBuf> {
@@ -1209,6 +1290,10 @@ fn is_ignored_by_scopes(
     ignored
 }
 
+/// The Windows broker's walk. Unlike `walk_builder` it reads ignore files from `root` down only
+/// (no parent `.gitignore` or `.ignore`, no global git excludes, no `info/exclude` of worktrees
+/// and submodules), an outer `.gitignore` also applies inside a nested repository, and the last
+/// matching rule wins rather than `.ignore` before `.gitignore`.
 #[cfg(any(target_os = "windows", test))]
 fn walk_files_pure_std(
     root: &Path,
@@ -1225,13 +1310,6 @@ fn walk_files_pure_std(
     }
 
     let mut scopes: Vec<(PathBuf, Vec<GitignoreRule>)> = Vec::new();
-    let exclude_path = root.join(".git").join("info").join("exclude");
-    if let Ok(exclude_txt) = std::fs::read_to_string(&exclude_path) {
-        let rules = parse_gitignore_rules(&exclude_txt);
-        if !rules.is_empty() {
-            scopes.push((PathBuf::new(), rules));
-        }
-    }
 
     let mut out = Vec::new();
     let mut walk = |open: Option<&OpenFn<'_>>| {
@@ -1316,13 +1394,18 @@ fn walk_dir_rec(
     items.sort_by_key(|e| e.file_name());
 
     // Read ignore files only when the listing has one: a failed open per directory is costly.
-    // `.ignore` goes last so it wins over `.gitignore`, as in the `ignore` crate's walker.
+    // A repository's `info/exclude` ranks below its `.gitignore`, and `.ignore` goes last so it
+    // wins over both, as in the `ignore` crate's walker.
     let mut pushed_scopes = 0;
-    for name in [".gitignore", ".ignore"] {
+    for name in [".git", ".gitignore", ".ignore"] {
         let file = items
             .iter()
             .find(|e| e.file_name().eq_ignore_ascii_case(name));
-        if let Some(txt) = file.and_then(|e| std::fs::read_to_string(e.path()).ok()) {
+        let path = file.map(|e| match name {
+            ".git" => e.path().join("info").join("exclude"),
+            _ => e.path(),
+        });
+        if let Some(txt) = path.and_then(|p| std::fs::read_to_string(p).ok()) {
             let rules = parse_gitignore_rules(&txt);
             if !rules.is_empty() {
                 scopes.push((rel_dir.to_path_buf(), rules));
@@ -1511,8 +1594,9 @@ mod tests {
     }
 
     /// Ignore files above the walked root follow git: a parent `.gitignore` applies only within
-    /// the same repository (`.git` dir or worktree file), a parent `.ignore` always; repositories
-    /// nested in a plain directory keep their own `.gitignore`.
+    /// the same repository (`.git` dir or worktree file), a parent `.ignore` always, anchored at
+    /// its own directory; repositories nested in a plain directory keep their own `.gitignore`
+    /// and `info/exclude`, and an outer plain `.gitignore` stays out of them.
     #[test]
     fn walk_scopes_parent_ignore_files_like_git() {
         let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
@@ -1520,7 +1604,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&x);
         for (path, text) in [
             (".gitignore", "*\n"),
-            (".ignore", "Skip.java\n"),
+            (".ignore", "Skip.java\n/plain/sub/\n"),
             ("repo/.git/HEAD", ""),
             ("repo/.gitignore", "gen/\n"),
             ("repo/A.java", ""),
@@ -1532,7 +1616,17 @@ mod tests {
             ("wt/A.java", ""),
             ("plain/A.java", ""),
             ("plain/Skip.java", ""),
+            ("plain/sub/S.java", ""),
+            ("multi/.gitignore", "out/\n"),
+            ("multi/out/O.java", ""),
             ("multi/r1/.git/HEAD", ""),
+            ("multi/r1/.git/info/exclude", "excl/\n"),
+            ("multi/r1/excl/E.java", ""),
+            ("multi/r1/out/O.java", ""),
+            ("multi/wtgit/worktrees/w/commondir", "../..\n"),
+            ("multi/wtgit/info/exclude", "wex/\n"),
+            ("multi/w/A.java", ""),
+            ("multi/w/wex/W.java", ""),
             ("multi/r1/.gitignore", "gen/\n"),
             ("multi/r1/A.java", ""),
             ("multi/r1/gen/G.java", ""),
@@ -1543,6 +1637,12 @@ mod tests {
             std::fs::create_dir_all(f.parent().unwrap()).unwrap();
             std::fs::write(f, text).unwrap();
         }
+        let wt_gitdir = x.join("multi/wtgit/worktrees/w");
+        std::fs::write(
+            x.join("multi/w/.git"),
+            format!("gitdir: {}\n", wt_gitdir.display()),
+        )
+        .unwrap();
         let walk = |sub: &str| -> Vec<String> {
             let root = x.join(sub);
             let mut v: Vec<String> = local_walk_files(&root, false, &["java"])
@@ -1563,9 +1663,22 @@ mod tests {
         // A temp dir inside a repository (TMPDIR in a checkout) would make `x` part of it.
         if !x.ancestors().any(|a| a.join(".git").exists()) {
             assert_eq!(walk("plain"), vec!["A.java"]);
-            assert_eq!(walk("multi"), vec!["r1/A.java", "r2/A.java"]);
+            assert_eq!(
+                walk("multi"),
+                vec!["r1/A.java", "r1/out/O.java", "r2/A.java", "w/A.java"]
+            );
+            let pure = walk_files_pure_std(&x.join("multi"), false, &["java"], None);
+            assert!(!pure.iter().any(|(p, _)| p.ends_with("r1/excl/E.java")));
         }
         let _ = std::fs::remove_dir_all(&x);
+    }
+
+    /// On Windows `src\gen` and `.\gen` are paths, not gitignore escapes.
+    #[test]
+    fn exclude_globs_take_windows_separators() {
+        assert_eq!(exclude_glob(r"src\gen", true), "src/gen");
+        assert_eq!(exclude_glob(r" .\.\gen\ ", true), "gen/");
+        assert_eq!(exclude_glob(r"./a\#b", false), r"a\#b");
     }
 
     /// Without `.git` both walkers apply `.gitignore`, and `.ignore` overrides it.

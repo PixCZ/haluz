@@ -796,6 +796,22 @@ pub fn with_pinned_file<R>(file: &Path, f: impl FnOnce() -> R) -> R {
     res
 }
 
+/// Why a file a query names is missing from the answer, if it is: the reader skips files over
+/// `MAX_FILE_BYTES` and unreadable ones without a word, which would pass for an empty file.
+pub fn unread_file_note(file: &Path) -> Option<String> {
+    if crate::vfs::read_file_capped(file, MAX_FILE_BYTES).is_some() {
+        return None;
+    }
+    let name = file
+        .file_name()
+        .unwrap_or(file.as_os_str())
+        .to_string_lossy();
+    Some(format!(
+        "`{name}` not read: unreadable or over {} MB",
+        MAX_FILE_BYTES >> 20
+    ))
+}
+
 /// The pinned file and its bytes when it sits below `root`, has one of `extensions` and is not
 /// `walked` already.
 fn pinned_unwalked(

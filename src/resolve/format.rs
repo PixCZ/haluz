@@ -151,16 +151,17 @@ impl ExploreResult {
                 .filter_map(|t| {
                     let src = t.source.as_deref()?;
                     let at = (t.path.as_str(), t.name.as_str(), t.start_line, t.end_line);
-                    Some((at, src, t.source_truncated_lines))
+                    Some((at, None, src, t.source_truncated_lines))
                 })
                 .chain(self.defs.iter().filter_map(|d| {
                     let src = d.source.as_deref()?;
                     let at = (d.path.as_str(), d.name.as_str(), d.start_line, d.end_line);
-                    Some((at, src, d.source_truncated_lines))
+                    Some((at, d.owner_type.as_deref(), src, d.source_truncated_lines))
                 }))
-                .map(|((path, name, start, end), src, cut)| SourceBlock {
+                .map(|((path, name, start, end), owner, src, cut)| SourceBlock {
                     path,
                     name,
+                    owner,
                     start,
                     end,
                     lines: src.lines().collect(),
@@ -203,6 +204,9 @@ impl ExploreResult {
                     trunc_suffix(&self.truncated_test_calls)
                 );
             }
+        }
+        if snippet_lines > 0 {
+            out.push_str("- (call snippets left out for the source below)\n");
         }
 
         if !self.callees.is_empty() {
@@ -285,9 +289,17 @@ impl ExploreResult {
                 let cut = b.cut + b.lines.len() - take;
                 if cut > 0 {
                     let from = b.end.saturating_sub(cut) + 1;
-                    // Asked alone, a definition the budget cut shows more.
+                    // Asked alone, a definition the budget cut shows more; a homonym by its owner,
+                    // else by its file.
+                    let homonyms = self.types.iter().filter(|t| t.name == b.name).count()
+                        + self.defs.iter().filter(|d| d.name == b.name).count();
+                    let ask = match (homonyms > 1, b.owner) {
+                        (false, _) => b.name.to_string(),
+                        (true, Some(owner)) => format!("{owner}.{}", b.name),
+                        (true, None) => format!("{} {}", b.path, b.name),
+                    };
                     let alone = match take < b.lines.len() {
-                        true => format!(" or ask for `{}` alone", b.name),
+                        true => format!(" or ask for `{ask}` alone"),
                         false => String::new(),
                     };
                     let _ = writeln!(
@@ -304,6 +316,18 @@ impl ExploreResult {
                     omitted.join(", ")
                 );
             }
+            // Past the line budget the result carries no source at all; with a type's source
+            // shown, its members go without on purpose.
+            let unsourced = self.defs.iter().filter(|d| d.source.is_none()).count();
+            if unsourced > 0
+                && self.result_kind != ResultKind::TypeUsages
+                && self.types.iter().all(|t| t.source.is_none())
+            {
+                let _ = writeln!(
+                    out,
+                    "... (no source for {unsourced} more def(s) above: past the source budget)"
+                );
+            }
         }
 
         out
@@ -314,6 +338,7 @@ impl ExploreResult {
 struct SourceBlock<'a> {
     path: &'a str,
     name: &'a str,
+    owner: Option<&'a str>,
     start: usize,
     end: usize,
     lines: Vec<&'a str>,
