@@ -1,7 +1,10 @@
-//! Overloads in impact. Callers are found by name, so a change to one overload would count the
-//! callers of its untouched siblings too: a call whose argument count fits only an untouched
-//! overload calls that one. Read from declaration text, the same way for the new source, the
-//! diff's removed lines and a lookup's signatures; whatever cannot be read keeps every caller.
+//! Overloads and changed declarations in impact. Callers are found by name, so a change to one
+//! overload would count the callers of its untouched siblings too: a call whose argument count
+//! fits only an untouched overload calls that one. Read from declaration text, the same way for
+//! the new source, the diff's removed lines and a lookup's signatures; whatever cannot be read
+//! keeps every caller. A changed declaration is compared with its old text the same way: a call
+//! its change cannot break (a new optional parameter it does not pass, a renamed one it passes
+//! by position) is no breaking caller.
 
 use crate::ir::{LangId, SymbolDef, eq_ignore_case};
 
@@ -202,6 +205,635 @@ fn parse_params(params: &str) -> Option<Arity> {
     }
     let max = (!parts.iter().any(|p| variadic(p))).then_some(parts.len());
     Some(Arity { required, max })
+}
+
+/// A parameter as a call sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Param {
+    /// The name a named argument binds to.
+    name: Option<String>,
+    /// Its type and the modifiers that matter to a caller: what an argument must still fit.
+    shape: String,
+    optional: bool,
+    variadic: bool,
+}
+
+/// How an old and a new declaration of one name differ.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum DeclChange {
+    /// Only layout, comments or a trailing comma.
+    Same,
+    /// Only what each call decides by its arguments (`Contract::breaks`).
+    Calls(Box<Contract>),
+    /// Anything else, or anything not understood.
+    Breaks,
+}
+
+/// A changed declaration's old and new parameters (`None` for one without a list, whose other
+/// change was harmless): a call breaks unless its arguments fit both alike.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Contract {
+    name: String,
+    lang: LangId,
+    old: Option<Vec<Param>>,
+    new: Option<Vec<Param>>,
+}
+
+/// Compares the old and new text of the declaration of `name` (from its line start up to its
+/// body), in `lang`.
+pub(super) fn compare_decls(old: &str, new: &str, name: &str, lang: LangId) -> DeclChange {
+    let (old, new) = (squeeze(old, lang), squeeze(new, lang));
+    if old == new {
+        return DeclChange::Same;
+    }
+    let name = if lang.is_case_insensitive() {
+        name.to_lowercase()
+    } else {
+        name.to_string()
+    };
+    let (Some((o_rest, o_params)), Some((n_rest, n_params))) =
+        (split_decl(&old, &name), split_decl(&new, &name))
+    else {
+        return DeclChange::Breaks;
+    };
+    if o_params.is_some() != n_params.is_some() || !harmless_rest(&o_rest, &n_rest, lang) {
+        return DeclChange::Breaks;
+    }
+    let params = |p: Option<&str>| p.map(|p| parse_param_list(p, lang));
+    match (params(o_params), params(n_params)) {
+        (Some(None), _) | (_, Some(None)) => DeclChange::Breaks,
+        (old, new) => DeclChange::Calls(Box::new(Contract {
+            name,
+            lang,
+            old: old.flatten(),
+            new: new.flatten(),
+        })),
+    }
+}
+
+/// A constructor named apart from its type, called as the type (`new Cart(..)`, `Cart(..)`).
+pub(super) fn ctor_named_apart(name: &str, lang: LangId) -> bool {
+    match lang {
+        LangId::Python => name == "__init__",
+        LangId::TypeScript | LangId::JavaScript => name == "constructor",
+        LangId::Php => name.eq_ignore_ascii_case("__construct"),
+        LangId::Ruby => name == "initialize",
+        LangId::VisualBasic => name.eq_ignore_ascii_case("new"),
+        _ => false,
+    }
+}
+
+impl Contract {
+    /// Whether the use of the target on `line` (a caller's source line) may break: some call of
+    /// it there whose arguments do not fit the new declaration as they fit the old one, or a use
+    /// not read as a call. `owner`: the target's type, the name a constructor is called by;
+    /// `is_type`: a type's other mentions do not call it.
+    pub(super) fn breaks(&self, line: &str, owner: Option<&str>, is_type: bool) -> bool {
+        let ctor = ctor_named_apart(&self.name, self.lang) || owner.is_some_and(|o| o == self.name);
+        let name = match owner {
+            Some(o) if ctor => o,
+            _ => &self.name,
+        };
+        let uses = call_args(line, name, self.lang);
+        if uses.is_empty() {
+            return !is_type;
+        }
+        uses.iter().any(|u| match u {
+            Some(args) => !self.fits(args),
+            // A type's or constructor's name not called: `Cart x`, `c: Cart`.
+            None => !is_type && !ctor,
+        })
+    }
+
+    fn fits(&self, args: &[String]) -> bool {
+        let (Some(old), Some(new)) = (&self.old, &self.new) else {
+            return true;
+        };
+        let mut positional = 0usize;
+        let mut named: Vec<String> = Vec::new();
+        for a in args {
+            if a.starts_with('*')
+                || a.starts_with("...")
+                || a.starts_with('&') && self.lang == LangId::Ruby
+            {
+                return false;
+            }
+            match named_arg(a, self.lang) {
+                Some(n) => named.push(n),
+                None if named.is_empty() => positional += 1,
+                None => return false,
+            }
+        }
+        let at = |ps: &[Param], i: usize| match ps.get(i) {
+            Some(p) => Some(p.clone()),
+            None => ps.last().filter(|p| p.variadic).cloned(),
+        };
+        for i in 0..positional {
+            match (at(old, i), at(new, i)) {
+                (Some(o), Some(n))
+                    if same_shape(&o.shape, &n.shape, self.lang) && o.variadic == n.variadic => {}
+                _ => return false,
+            }
+        }
+        let ci = self.lang.is_case_insensitive();
+        let by_name = |ps: &[Param], n: &str| {
+            ps.iter().position(|p| {
+                p.name
+                    .as_deref()
+                    .is_some_and(|m| m == n || ci && eq_ignore_case(m, n))
+            })
+        };
+        for n in &named {
+            match (by_name(old, n), by_name(new, n)) {
+                (Some(o), Some(i))
+                    if i >= positional && same_shape(&old[o].shape, &new[i].shape, self.lang) => {}
+                _ => return false,
+            }
+        }
+        new.iter().enumerate().skip(positional).all(|(i, p)| {
+            p.optional || p.variadic || named.iter().any(|n| by_name(new, n) == Some(i))
+        })
+    }
+}
+
+/// `a` as a named argument in a language that has them: `b = 1` (Python, Kotlin, Scala),
+/// `b: 1` (C#, Swift, PHP, Ruby), `b := 1` (Visual Basic).
+fn named_arg(a: &str, lang: LangId) -> Option<String> {
+    let seps: &[&str] = match lang {
+        LangId::Python | LangId::Kotlin | LangId::Scala => &["="],
+        LangId::CSharp | LangId::Swift | LangId::Php | LangId::Ruby => &[":"],
+        LangId::VisualBasic => &[":="],
+        _ => return None,
+    };
+    let end = a.find(|c: char| !(c.is_alphanumeric() || c == '_'))?;
+    let rest = a[end..].trim_start();
+    let sep = seps.iter().find(|s| rest.starts_with(**s))?;
+    let after = &rest[sep.len()..];
+    (end > 0 && !after.starts_with(['=', ':'])).then(|| a[..end].to_string())
+}
+
+/// Parameter types equal, or differing only by a `const` the new one added (C, C++: it still
+/// takes every argument the old one took).
+fn same_shape(old: &str, new: &str, lang: LangId) -> bool {
+    if old == new {
+        return true;
+    }
+    if !matches!(lang, LangId::C | LangId::Cpp) {
+        return false;
+    }
+    let count = |s: &str| words(s).filter(|w| *w == "const").count();
+    let strip = |s: &str| s.replace("const ", "").replace("const", "");
+    strip(old) == strip(new) && count(new) >= count(old)
+}
+
+fn words(s: &str) -> impl Iterator<Item = &str> {
+    s.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+        .filter(|w| !w.is_empty())
+}
+
+/// Every use of `name` on `line`: its arguments when called (`f(a, b)`, `new F<T>(a)`, Kotlin's
+/// trailing lambda one more), `None` when not called or the arguments do not close there.
+fn call_args(line: &str, name: &str, lang: LangId) -> Vec<Option<Vec<String>>> {
+    let ci = lang.is_case_insensitive();
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let mut out = Vec::new();
+    for (at, _) in line.char_indices() {
+        let Some(cand) = line.get(at..at + name.len()) else {
+            continue;
+        };
+        if !(cand == name || ci && eq_ignore_case(cand, name))
+            || line[..at].ends_with(word)
+            || line[at + name.len()..].starts_with(word)
+        {
+            continue;
+        }
+        let mut after = line[at + name.len()..].trim_start();
+        if let Some(rest) = after.strip_prefix('<')
+            && let Some(close) = rest.find('>')
+            && rest[close + 1..].trim_start().starts_with('(')
+        {
+            after = rest[close + 1..].trim_start();
+        }
+        let args = after.strip_prefix('(').and_then(|inner| {
+            let (parts, end) = split_top(inner, &[','])?;
+            let mut args: Vec<String> = parts.into_iter().map(|p| p.trim().to_string()).collect();
+            if args.len() == 1 && args[0].is_empty() {
+                args.clear();
+            }
+            if matches!(lang, LangId::Kotlin | LangId::Swift)
+                && inner[end + 1..].trim_start().starts_with('{')
+            {
+                args.push("{}".to_string());
+            }
+            Some(args)
+        });
+        out.push(args);
+    }
+    out
+}
+
+/// `text` (after an opening bracket) split at top-level `seps` up to its closing `)`, and the
+/// offset of that `)`; `None` when it does not close.
+fn split_top<'a>(text: &'a str, seps: &[char]) -> Option<(Vec<&'a str>, usize)> {
+    let b = text.as_bytes();
+    let (mut depth, mut start, mut i) = (0usize, 0usize, 0usize);
+    let mut parts = Vec::new();
+    while let Some(&c) = b.get(i) {
+        match c {
+            // A string, or a char literal (`'x'`, `'\n'`; a lone `'` is a Rust lifetime).
+            b'"' | b'`' | b'\''
+                if c != b'\'' || b.get(i + 1) == Some(&b'\\') || b.get(i + 2) == Some(&b'\'') =>
+            {
+                let mut j = i + 1;
+                while let Some(&q) = b.get(j)
+                    && q != c
+                {
+                    j += if q == b'\\' { 2 } else { 1 };
+                }
+                i = j;
+            }
+            b'(' | b'[' | b'{' => depth += 1,
+            b'<' if b.get(i + 1) != Some(&b'=')
+                && b.get(i + 1) != Some(&b'<')
+                && i > 0
+                && b[i - 1] != b' ' =>
+            {
+                depth += 1
+            }
+            b'>' if depth > 0 && i > 0 && !matches!(b[i - 1], b'-' | b'=') => depth -= 1,
+            b')' if depth == 0 => {
+                parts.push(text.get(start..i)?);
+                return Some((parts, i));
+            }
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            _ if depth == 0 && seps.contains(&char::from(c)) => {
+                parts.push(text.get(start..i)?);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `text` without comments, a trailing comma or whitespace a token boundary does not need
+/// (one space stays between two words); lower case where `lang` ignores case.
+fn squeeze(text: &str, lang: LangId) -> String {
+    let hash = matches!(
+        lang,
+        LangId::Python | LangId::Ruby | LangId::Elixir | LangId::Bash
+    );
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let mut out = String::new();
+    let mut gap = false;
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        let rest = &text[i..];
+        let skip_to = |end: &str| rest.find(end).map_or(text.len(), |e| i + e + end.len());
+        let comment_end = if rest.starts_with("//")
+            || hash && c == '#' && !rest.starts_with("#[")
+            || lang == LangId::VisualBasic && c == '\''
+            || lang == LangId::Sql && rest.starts_with("--")
+        {
+            Some(skip_to("\n"))
+        } else if rest.starts_with("/*") {
+            Some(skip_to("*/"))
+        } else if lang == LangId::Pascal && c == '{' {
+            Some(skip_to("}"))
+        } else if lang == LangId::Pascal && rest.starts_with("(*") {
+            Some(skip_to("*)"))
+        } else {
+            None
+        };
+        if let Some(end) = comment_end {
+            while chars.peek().is_some_and(|&(j, _)| j < end) {
+                chars.next();
+            }
+            gap = true;
+            continue;
+        }
+        if c.is_whitespace() {
+            gap = true;
+            continue;
+        }
+        if gap && out.ends_with(word) && word(c) {
+            out.push(' ');
+        }
+        gap = false;
+        // `a, b,)`: a trailing comma.
+        if c == ')' && out.ends_with(',') {
+            out.pop();
+        }
+        out.push(c);
+    }
+    if lang.is_case_insensitive() {
+        out.to_lowercase()
+    } else {
+        out
+    }
+}
+
+/// A squeezed declaration as the text around `name` and its parameter list (`None`: it has no
+/// list, a field or a type without one).
+fn split_decl<'a>(text: &'a str, name: &str) -> Option<(String, Option<&'a str>)> {
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    for (at, _) in text.match_indices(name) {
+        if text[..at].ends_with(word) || text[at + name.len()..].starts_with(word) {
+            continue;
+        }
+        let mut after = &text[at + name.len()..];
+        if let Some(rest) = after.strip_prefix('<') {
+            let close = rest.find('>')?;
+            after = &rest[close + 1..];
+        } else if let Some(rest) = after.strip_prefix("(of ") {
+            after = &rest[rest.find(')')? + 1..];
+        }
+        let Some(inner) = after.strip_prefix('(') else {
+            return Some((text.replacen(name, "\0", 1), None));
+        };
+        let (_, end) = split_top(inner, &[','])?;
+        let params = &inner[..end];
+        let rest = format!("{}\0{}", &text[..at], &inner[end + 1..]);
+        return Some((rest, Some(params)));
+    }
+    None
+}
+
+/// Whether the text around the name changed only in ways no caller notices: wider visibility,
+/// Java annotations, deprecation, a `const` a C++ method added.
+fn harmless_rest(old: &str, new: &str, lang: LangId) -> bool {
+    let (Some(old), Some(new)) = (unmarked(old, lang, false), unmarked(new, lang, true)) else {
+        return false;
+    };
+    let (old, new) = (squeeze(&old, lang), squeeze(&new, lang));
+    let (old_rank, old) = visibility(&old, lang);
+    let (new_rank, new) = visibility(&new, lang);
+    if new_rank < old_rank {
+        return false;
+    }
+    if old == new {
+        return true;
+    }
+    // `int total() const`: a const method still serves every caller.
+    matches!(lang, LangId::Cpp | LangId::C)
+        && new.split_once('\0').is_some_and(|(pre, post)| {
+            post.strip_prefix("const").is_some_and(|p| {
+                !p.starts_with(char::is_alphanumeric) && format!("{pre}\0{p}") == old
+            })
+        })
+}
+
+/// `text` without the marks no caller compiles against: Java's annotations (calls bind to the
+/// name and parameters alone) and deprecation elsewhere. `None` when one does not close, or
+/// when a `new` `[Obsolete(.., true)]` makes its calls errors.
+fn unmarked(text: &str, lang: LangId, new: bool) -> Option<String> {
+    let mut out = text.to_string();
+    let marks: &[&str] = match lang {
+        LangId::Java => &["@"],
+        _ => &[
+            "@Deprecated",
+            "@deprecated",
+            "[Obsolete",
+            "<obsolete",
+            "#[deprecated",
+        ],
+    };
+    for mark in marks {
+        let mut from = 0;
+        while let Some(at) = out[from..].find(mark).map(|i| from + i) {
+            let mut end = at + mark.len();
+            // A Java annotation's name, but not `@interface`.
+            end += out[end..]
+                .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+                .unwrap_or(out.len() - end);
+            if out[at..end].starts_with("@interface") {
+                from = end;
+                continue;
+            }
+            if let Some(inner) = out[end..].strip_prefix('(') {
+                let (_, close) = split_top(inner, &[])?;
+                if new && mark.contains("bsolete") && inner[..close].contains("true") {
+                    return None;
+                }
+                end += close + 2;
+            }
+            if mark.starts_with(['[', '<']) || mark.starts_with("#[") {
+                let close = if mark.starts_with('<') { '>' } else { ']' };
+                if !out[end..].starts_with(close) {
+                    return None;
+                }
+                end += 1;
+            }
+            out.replace_range(at..end, " ");
+            from = at;
+        }
+    }
+    Some(out)
+}
+
+/// How widely a declaration is visible (0 private .. 3 public) and its text without the words
+/// saying so.
+fn visibility(text: &str, lang: LangId) -> (u8, String) {
+    let mut rank: Option<u8> = None;
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let start = rest
+            .find(|c: char| c.is_alphanumeric() || c == '_')
+            .unwrap_or(rest.len());
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let end = rest
+            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        let w = &rest[..end];
+        let lead_ok = !out.ends_with(['.', '$']);
+        let r = match w.to_ascii_lowercase().as_str() {
+            "private" if lead_ok => Some(0),
+            "internal" | "friend" if lead_ok => Some(1),
+            "protected" if lead_ok => Some(2),
+            "public" if lead_ok => Some(3),
+            "pub" if lead_ok && lang == LangId::Rust => {
+                // `pub(crate)`, `pub(super)`: inside the crate.
+                match rest[end..].strip_prefix('(').and_then(|r| r.find(')')) {
+                    Some(close) => {
+                        rest = &rest[end + 1 + close + 1..];
+                        rank = Some(rank.map_or(1, |k| k.max(1)));
+                        continue;
+                    }
+                    None => Some(3),
+                }
+            }
+            _ => None,
+        };
+        match r {
+            Some(r) => {
+                // `private protected` is narrower than either word.
+                rank = Some(match rank {
+                    Some(0) => 0,
+                    Some(k) if r != 0 => k.max(r),
+                    _ => r,
+                });
+                rest = rest[end..].strip_prefix(' ').unwrap_or(&rest[end..]);
+            }
+            None => {
+                out.push_str(w);
+                rest = &rest[end..];
+            }
+        }
+    }
+    let default = match lang {
+        LangId::Java | LangId::Swift => 1,
+        LangId::CSharp | LangId::Rust => 0,
+        _ => 3,
+    };
+    (rank.unwrap_or(default), out)
+}
+
+/// A squeezed parameter list read per language; `None` when a parameter cannot be read.
+fn parse_param_list(list: &str, lang: LangId) -> Option<Vec<Param>> {
+    let seps: &[char] = if lang == LangId::Pascal {
+        &[',', ';']
+    } else {
+        &[',']
+    };
+    let closed = format!("{list})");
+    let (parts, _) = split_top(&closed, seps)?;
+    let parts: Vec<String> = parts
+        .iter()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty() && p != "void")
+        .collect();
+    let mut params: Vec<Param> = Vec::new();
+    for (i, p) in parts.iter().enumerate() {
+        let receiver = match lang {
+            LangId::Python => i == 0 && matches!(p.split([':', '=']).next(), Some("self" | "cls")),
+            LangId::Rust => {
+                i == 0
+                    && p.trim_start_matches(['&', ' '])
+                        .trim_start_matches("mut ")
+                        .trim_start_matches('\'')
+                        .split(':')
+                        .next()
+                        .is_some_and(|w| w.ends_with("self"))
+            }
+            _ => false,
+        };
+        // Python's `/` ends the positional-only ones and says nothing to a caller.
+        if receiver || lang == LangId::Python && p == "/" {
+            continue;
+        }
+        params.push(parse_param(p, lang)?);
+    }
+    // `a, b int` (Go), `a, b: Integer` (Pascal): a bare name has the type after it.
+    if matches!(lang, LangId::Go | LangId::Pascal) && params.iter().any(|p| !p.shape.is_empty()) {
+        let mut next = String::new();
+        for p in params.iter_mut().rev() {
+            if p.shape.is_empty() {
+                p.shape.clone_from(&next);
+            } else {
+                next.clone_from(&p.shape);
+            }
+        }
+    }
+    Some(params)
+}
+
+fn parse_param(p: &str, lang: LangId) -> Option<Param> {
+    let ci = lang.is_case_insensitive();
+    // Its default value: whatever follows a lone top-level `=`.
+    let mut decl = p;
+    let mut optional = false;
+    let b = p.as_bytes();
+    let mut depth = 0i32;
+    for (i, &c) in b.iter().enumerate() {
+        match c {
+            b'(' | b'[' | b'{' | b'<' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'>' if i > 0 && !matches!(b[i - 1], b'-' | b'=') => depth -= 1,
+            b'=' if depth == 0
+                && !matches!(b.get(i + 1), Some(b'=' | b'>'))
+                && !(i > 0 && matches!(b[i - 1], b'=' | b'!' | b'<' | b'>' | b':')) =>
+            {
+                decl = &p[..i];
+                optional = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let mut toks: Vec<&str> = words(decl).collect();
+    let first = toks.first().copied().unwrap_or("");
+    let variadic = decl.contains("...")
+        || decl.starts_with('*')
+        || matches!(first, "params" | "vararg" | "paramarray");
+    optional |=
+        first == "optional" || decl.contains("?:") || lang == LangId::Ruby && decl.starts_with('&');
+    // Modifiers no caller sees: Java's `final`, Rust's `mut` binding, TypeScript's `readonly`,
+    // Pascal's `const`, Visual Basic's `Optional` (a flag above).
+    let local = |w: &str| match lang {
+        LangId::Java | LangId::Kotlin | LangId::Dart => w == "final",
+        LangId::Rust => w == "mut",
+        LangId::TypeScript => w == "readonly",
+        LangId::Pascal => w == "const",
+        LangId::VisualBasic => w == "optional" || w == "byval",
+        _ => false,
+    };
+    let name: Option<String>;
+    let typed = decl.contains(':') && !matches!(lang, LangId::Cpp | LangId::C | LangId::Php);
+    if lang == LangId::VisualBasic {
+        let as_at = toks.iter().position(|w| *w == "as");
+        let at = as_at.unwrap_or(toks.len()).checked_sub(1)?;
+        name = Some(toks.remove(at).to_string());
+    } else if lang == LangId::Php {
+        let at = toks.iter().position(|w| w.starts_with('$'))?;
+        name = Some(toks.remove(at).to_string());
+    } else if typed {
+        // `name: Type`, `vararg xs: Int`, `a?: T`: the last word before the first `:`.
+        let head = decl.split(':').next().unwrap_or("");
+        let n = words(head).last()?;
+        let at = toks.iter().position(|w| *w == n)?;
+        name = Some(toks.remove(at).to_string());
+        if words(head).count() > 1 && lang == LangId::Swift {
+            // `label name: T`: callers name the label.
+            return None;
+        }
+    } else if lang == LangId::Go {
+        name = (toks.len() > 1).then(|| toks.remove(0).to_string());
+    } else if matches!(
+        lang,
+        LangId::Python
+            | LangId::JavaScript
+            | LangId::Ruby
+            | LangId::TypeScript
+            | LangId::Lua
+            | LangId::Elixir
+    ) {
+        if toks.len() != 1 {
+            return None;
+        }
+        name = Some(toks.remove(0).to_string());
+    } else {
+        // `final int a`, `const T& b`, `ref int c`, `int d[]`: the last word.
+        name = toks.pop().map(str::to_string);
+    }
+    toks.retain(|w| !local(w));
+    let mut shape = toks.join(" ");
+    // Pointers, references, arrays, nullability and the like are part of the type.
+    let marks: String = decl
+        .chars()
+        .filter(|c| matches!(c, '*' | '&' | '[' | ']' | '?' | '<' | '>' | '.' | ':'))
+        .collect();
+    shape.push('|');
+    shape.push_str(&marks);
+    let name = name.map(|n| if ci { n.to_lowercase() } else { n });
+    Some(Param {
+        name,
+        shape,
+        optional,
+        variadic,
+    })
 }
 
 #[cfg(test)]

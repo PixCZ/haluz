@@ -59,13 +59,14 @@ const MIN_OUTLINE_RESULTS: usize = 200;
 const MAX_EXACT_TERMS: usize = 6;
 
 thread_local! {
-    /// Set by `impact` around the lookup of a removed overload: see `with_overload_misses`.
+    /// Set by `impact` around the lookup of a removed overload or a changed signature: see
+    /// `with_overload_misses`.
     static KEEP_OVERLOAD_MISSES: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Runs `f` with C# calls that no queried overload accepts kept aside in
-/// `ExploreResult::overload_misses` instead of dropped: for a removed overload they are the
-/// calls the removal breaks. A flag, not a request field: only `impact` asks for it.
+/// `ExploreResult::overload_misses` instead of dropped: for a removed overload or a changed
+/// signature they are the calls the change breaks. A flag, not a request field: only `impact` asks for it.
 pub(crate) fn with_overload_misses<T>(f: impl FnOnce() -> T) -> T {
     KEEP_OVERLOAD_MISSES.with(|k| k.set(true));
     let out = f();
@@ -1749,7 +1750,9 @@ impl QuerySession {
             &hierarchy_types,
             &mut calls,
         );
-        if field_query {
+        // A member no def declares any more (a field a diff removed): its accesses on the owner.
+        let gone_member = defs.is_empty() && owner_type.is_some() && !exact_types.is_empty();
+        if field_query || gone_member {
             self.match_field_accesses(
                 &candidates,
                 symbol,
@@ -3047,6 +3050,39 @@ impl QuerySession {
             max_results,
             include_source,
         )?;
+        // A type no file defines any more (deleted with its file) is still named by the
+        // declarations using it; its calls (`new X()`, `X()`) the search above judged.
+        if type_defs.is_empty() && sym_defs.is_empty() {
+            let usages: Vec<MatchedCall> = self
+                .collect_type_usages(&candidates, ident)
+                .into_iter()
+                .filter(|u| u.reason != "new")
+                .collect();
+            let uses = self.build_result(
+                raw_query,
+                ident,
+                &[],
+                &[],
+                &usages,
+                0,
+                &[],
+                &[],
+                max_results,
+                include_source,
+                ResultKind::TypeUsages,
+            );
+            for (all, extra) in [
+                (&mut res.calls, uses.calls),
+                (&mut res.test_calls, uses.test_calls),
+            ] {
+                for u in extra {
+                    if !all.iter().any(|c| c.path == u.path && c.line == u.line) {
+                        all.push(u);
+                        res.total_calls += 1;
+                    }
+                }
+            }
+        }
         if !type_defs.is_empty() {
             // A same-named method elsewhere (`Handler()`) must not hide `class Handler`.
             let types = self.build_result(

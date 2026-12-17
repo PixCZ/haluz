@@ -117,10 +117,11 @@ pub fn word_pattern(ident: &str) -> String {
     )
 }
 
-/// `\b` before and after `ident` where `(?-u)\b` can hold: next to an ASCII word character.
+/// `\b` before and after `ident` where `(?-u)\b` can hold: next to an ASCII word character
+/// (`$x` has none before its `$`).
 pub fn word_edges(ident: &str) -> (&'static str, &'static str) {
     let b = |c: Option<char>| match c {
-        Some(c) if c.is_ascii() => r"\b",
+        Some(c) if c.is_ascii_alphanumeric() || c == '_' => r"\b",
         _ => "",
     };
     (b(ident.chars().next()), b(ident.chars().last()))
@@ -1510,6 +1511,14 @@ pub fn is_non_prod_path(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn word_edges_need_a_word_character_at_the_edge() {
+        // `\b$fetch` would need a word character before the `$`.
+        assert_eq!(word_edges("$fetch"), ("", r"\b"));
+        assert_eq!(word_edges("fetch"), (r"\b", r"\b"));
+        assert_eq!(word_edges("x->"), (r"\b", ""));
+    }
 
     #[test]
     fn scan_cache_serves_subset_extensions_and_filter_paths() -> Result<(), String> {

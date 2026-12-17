@@ -21,8 +21,8 @@ mod format;
 mod overloads;
 
 pub use diff::{ChangeLine, DiffDetail, parse_unified_diff};
-use diff::{body_opener, change_kind, code_ranges, is_code_path};
-use overloads::{Overloads, declared_arities, overloaded, split};
+use diff::{body_opener, change_kind, code_ranges, is_code_path, removed_field};
+use overloads::{Contract, Overloads, ctor_named_apart, declared_arities, overloaded, split};
 
 pub const DEFAULT_DEPTH: usize = 2;
 pub const MAX_DEPTH: usize = 3;
@@ -31,6 +31,8 @@ const MAX_EXPAND_PER_HOP: usize = 15;
 const MAX_TOTAL_EXPANSIONS: usize = 40;
 const PER_LOOKUP_MAX_RESULTS: usize = 50;
 const MAX_CHANGED_TESTS_SHOWN: usize = 25;
+/// Omitted target names the JSON answer lists.
+const MAX_OMITTED_LISTED: usize = 200;
 /// Changed lines a target shows, by risk: a removed or re-declared definition's old declaration
 /// is what its callers are judged by, a body change needs less, and an added definition is its
 /// source, one query away.
@@ -216,7 +218,8 @@ pub struct ImpactResult {
     pub total_targets: usize,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub truncated_targets: usize,
-    /// Targets past the cap, riskiest first, to ask for in a second query.
+    /// Targets past the cap, riskiest first, to ask for in a second query (the first
+    /// `MAX_OMITTED_LISTED`; `truncated_targets` counts them all).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omitted_targets: Vec<String>,
     /// `omitted_targets` with their files, for the text answer.
@@ -681,6 +684,7 @@ impl TargetSeed {
             change: None,
             fallback: None,
             overloads: None,
+            contract: None,
         }
     }
 }
@@ -699,6 +703,8 @@ struct TargetSeed {
     /// A method whose owner has overloads the change left alone (a removed one's siblings are
     /// filled in from its lookup).
     overloads: Option<Overloads>,
+    /// A changed signature's old and new parameters: which calls it breaks.
+    contract: Option<Box<Contract>>,
 }
 
 fn analyze_at_root(
@@ -741,7 +747,12 @@ fn analyze_at_root(
     let omitted = cap_targets(&mut set.seeds, &mut notes);
     removed_overloads(&mut set.seeds, &details);
     let truncated_targets = omitted.len();
-    let omitted_targets = omitted.iter().map(|o| o.name.clone()).collect();
+    // `truncated_targets` keeps the total: tens of thousands of names cost an agent too much.
+    let omitted_targets = omitted
+        .iter()
+        .take(MAX_OMITTED_LISTED)
+        .map(|o| o.name.clone())
+        .collect();
     let mut run = init_targets(
         std::mem::take(&mut set.seeds),
         unreferenced,
@@ -916,7 +927,9 @@ fn resolve_inputs(
         match inp {
             ImpactInput::Symbol(s) => symbol_inputs.push(s.clone()),
             ImpactInput::Removed(s) => removed_inputs.push(s.clone()),
-            ImpactInput::Diff(_) | ImpactInput::Focus { .. } => {}
+            // A deleted file is part of the diff: callers elsewhere are outside it.
+            ImpactInput::Diff(d) => changed_file_set.extend(d.deleted.iter().cloned()),
+            ImpactInput::Focus { .. } => {}
             ImpactInput::File { path, ranges } => {
                 let input = match resolve_file(path, ranges, root, ceiling) {
                     Ok(input) => input,
@@ -1105,8 +1118,11 @@ fn build_seeds(
         );
     }
 
+    // A name the changed lines still define (a declaration re-wrapped over lines the diff
+    // does not read as one) is no removal.
+    let defined: HashSet<String> = set.seeds.iter().map(|s| s.query_name.clone()).collect();
     for name in removed {
-        if set.seen_seeds.insert((name.clone(), None)) {
+        if !defined.contains(&name) && set.seen_seeds.insert((name.clone(), None)) {
             set.seeds.push(TargetSeed {
                 kind: "removed",
                 rel_path: None,
@@ -1115,6 +1131,7 @@ fn build_seeds(
                 change: Some("removed"),
                 fallback: None,
                 overloads: None,
+                contract: None,
                 query_name: name,
             });
         }
@@ -1273,6 +1290,29 @@ fn focus_seeds(
     }
 }
 
+fn indent_len(line: &str) -> usize {
+    line.len() - line.trim_start().len()
+}
+
+/// `span` widened over the decorator lines right above it (`@property`), which a parser may
+/// leave out (Python's): they change how the symbol is called.
+fn decorated(mut span: Span, src: &str) -> Span {
+    let mut at = src
+        .get(..span.start_byte)
+        .map_or(0, |b| b.rfind('\n').map_or(0, |i| i + 1));
+    while at > 0 && span.start_line > 1 {
+        let prev = src[..at - 1].rfind('\n').map_or(0, |i| i + 1);
+        let line = src[prev..at - 1].trim_start();
+        if !line.starts_with('@') || line.trim_end().ends_with(';') {
+            break;
+        }
+        span.start_line -= 1;
+        span.start_byte = prev;
+        at = prev;
+    }
+    span
+}
+
 /// Seeds the targets a changed file defines on its changed lines and records its changed tests.
 fn seed_file(
     set: &mut SeedSet,
@@ -1304,14 +1344,18 @@ fn seed_file(
         .iter()
         .find_map(|d| d.files.get(key).map(|f| (f, *d)))
         .filter(|_| is_code_path(safe));
-    let raw_change = |name: &str, span: &Span, member: bool, whole: bool| {
-        diff.map(|(file, d)| change_kind(name, span, src, facts.lang, member, whole, file, d))
+    let raw_change = |name: &str, span: &Span, member: bool, whole: bool| match diff {
+        Some((file, d)) => {
+            let (kind, contract) = change_kind(name, span, src, facts.lang, member, whole, file, d);
+            (Some(kind), contract)
+        }
+        None => (None, None),
     };
     let whole = |td: &TypeDef| matches!(td.kind, TypeKind::TypeAlias | TypeKind::Enum);
     let added_types: Vec<(usize, usize)> = facts
         .types
         .iter()
-        .filter(|td| raw_change(&td.name, &td.span, false, whole(td)) == Some("added"))
+        .filter(|td| raw_change(&td.name, &td.span, false, whole(td)).0 == Some("added"))
         .map(|td| (td.span.start_line, td.span.end_line))
         .collect();
     // A member of an added type is new, even when its name was used before elsewhere.
@@ -1320,7 +1364,7 @@ fn seed_file(
             .iter()
             .any(|&(a, b)| a <= span.start_line && span.end_line <= b)
         {
-            return Some("added");
+            return (Some("added"), None);
         }
         raw_change(name, span, member, whole)
     };
@@ -1330,7 +1374,8 @@ fn seed_file(
     };
 
     for sym in &facts.symbols {
-        if !span_matches_ranges(sym.span.start_line, sym.span.end_line, ranges.as_deref()) {
+        let span = decorated(sym.span, src);
+        if !span_matches_ranges(span.start_line, span.end_line, ranges.as_deref()) {
             continue;
         }
         // Lombok's generated accessors sit on their field, whose target finds their calls.
@@ -1387,7 +1432,7 @@ fn seed_file(
                 touched.push(sym);
             }
             let member = sym.kind == SymbolKind::Variable;
-            let kind = change(&sym.name, &sym.span, member, false);
+            let (kind, contract) = change(&sym.name, &span, member, false);
             if kind == Some("added")
                 && let Some(owner) = abstract_owner(sym, facts, src)
             {
@@ -1406,16 +1451,22 @@ fn seed_file(
                     change: kind,
                     fallback: None,
                     overloads: None,
+                    contract,
                 });
             } else if let Some(s) = seeds
                 .iter_mut()
                 .rev()
                 .find(|s| s.query_name == qname && s.rel_path.as_deref() == Some(rel.as_str()))
-                && change_rank(kind) < change_rank(s.change)
             {
                 // Overloads share one target (callers are found by name): the riskiest
-                // change speaks for them.
-                s.change = kind;
+                // change speaks for them, and one contract cannot judge their calls unless
+                // they changed alike (Pascal's declaration and its implementation).
+                if change_rank(kind) < change_rank(s.change) {
+                    s.change = kind;
+                }
+                if kind != Some("added") && s.contract != contract {
+                    s.contract = None;
+                }
             }
         }
     }
@@ -1469,17 +1520,20 @@ fn seed_file(
                         && s.span.start_line >= td.span.start_line
                         && s.span.end_line <= td.span.end_line
                 })
-                .map(|s| (s.span.start_line, s.span.end_line))
+                .map(|s| decorated(s.span, src))
+                .map(|s| (s.start_line, s.end_line))
                 .collect();
+            let type_change = change(&td.name, &td.span, false, whole(td));
             let type_seed = TargetSeed {
                 query_name: td.name.clone(),
                 kind: type_kind_str(td.kind),
                 rel_path: Some(rel.clone()),
                 start_line: Some(td.span.start_line),
                 end_line: Some(td.span.end_line),
-                change: change(&td.name, &td.span, false, whole(td)),
+                change: type_change.0,
                 fallback: None,
                 overloads: None,
+                contract: type_change.1,
             };
             // A changed field, property or enum member is a target of its own: its
             // accesses resolve, while its type reports every mention of the type. A
@@ -1522,7 +1576,7 @@ fn seed_file(
                 if !seen_seeds.insert((qname.clone(), Some(rel.clone()))) {
                     continue;
                 }
-                let change = change(&f.name, &f.span, true, false);
+                let (change, contract) = change(&f.name, &f.span, true, false);
                 seeds.push(TargetSeed {
                     query_name: qname,
                     kind: "field",
@@ -1533,7 +1587,64 @@ fn seed_file(
                     // Nothing calls an added field yet: zero callers is the answer.
                     fallback: (change != Some("added")).then(|| Box::new(type_seed.clone())),
                     overloads: None,
+                    contract,
                 });
+            }
+            // A field the diff removed from the type's body (not from a member's): its
+            // accesses break.
+            if let Some((file, _)) = diff
+                && field_targets(facts.lang, td.kind)
+                && ranges.is_some()
+            {
+                // The indent of the type's members, and the names it still declares, its
+                // lines too (a field the parser does not list); in lower case where case is
+                // ignored.
+                let ci = facts.lang.is_case_insensitive();
+                let fold = |n: &str| if ci { n.to_lowercase() } else { n.to_string() };
+                let mut body: Option<(usize, Option<&str>, HashSet<String>)> = None;
+                for (at, text) in file.removed_runs() {
+                    // Inside a member (a removed method's statements are no fields).
+                    let i = by_start.partition_point(|&(a, _)| a < at);
+                    let held = i > 0 && reach[i - 1] >= at;
+                    if at <= td.span.start_line || at > td.span.end_line || held {
+                        continue;
+                    }
+                    let (head, indent, kept) = body.get_or_insert_with(|| {
+                        let lines = src.lines().skip(td.span.start_line.saturating_sub(1));
+                        let lines: Vec<&str> = lines
+                            .take(td.span.end_line + 1 - td.span.start_line)
+                            .collect();
+                        let head = lines.first().map_or(0, |l| indent_len(l));
+                        let indent = (lines.iter().skip(1))
+                            .find(|l| !matches!(l.trim(), "" | "{") && indent_len(l) > head)
+                            .map(|l| &l[..indent_len(l)]);
+                        let kept = (lines.iter())
+                            .filter_map(|l| removed_field(l, facts.lang))
+                            .chain(td.fields.iter().map(|f| f.name.clone()))
+                            .chain(facts.symbols.iter().map(|s| s.name.clone()))
+                            .map(|n| fold(&n))
+                            .collect();
+                        (head, indent, kept)
+                    });
+                    // A member's own line: not a statement of a removed method, not a string.
+                    let own = |l: &&str| match indent {
+                        Some(i) => l.get(..i.len()) == Some(*i) && indent_len(l) == i.len(),
+                        None => indent_len(l) > *head,
+                    };
+                    let names = (text.lines().filter(own))
+                        .filter_map(|l| removed_field(l, facts.lang))
+                        .filter(|n| !kept.contains(&fold(n)));
+                    for name in names {
+                        let qname = format!("{}.{name}", td.name);
+                        if seen_seeds.insert((qname.clone(), None)) {
+                            seeds.push(TargetSeed {
+                                kind: "removed",
+                                change: Some("removed"),
+                                ..TargetSeed::symbol(qname)
+                            });
+                        }
+                    }
+                }
             }
             let mut covered = inner;
             covered.extend(fields.iter().map(|f| (f.span.start_line, f.span.end_line)));
@@ -1558,7 +1669,9 @@ fn seed_file(
             .as_ref()
             .is_none_or(|r| r.iter().any(|&(start, end)| start <= end))
     {
-        notes.push(format!("no parsed symbols in changed lines of {rel}"));
+        let changed = details.iter().any(|d| d.files.contains_key(key));
+        let lines = if changed { "changed" } else { "the given" };
+        notes.push(format!("no parsed symbols in {lines} lines of {rel}"));
     }
 }
 
@@ -1693,12 +1806,14 @@ struct BfsRun {
 /// Looks each seed up (its first hop), falling back from an unresolved field to its type.
 fn init_targets(
     seeds: Vec<TargetSeed>,
-    mut unreferenced: Vec<String>,
+    unreferenced: Vec<String>,
     root: &Path,
     changed_file_set: &HashSet<String>,
     notes: &mut Vec<String>,
 ) -> Result<BfsRun, String> {
     let mut run = BfsRun::default();
+    // Removed names still written somewhere (a comment, a string, a use not parsed).
+    let mut unfound: Vec<String> = Vec::new();
     let mut seed_keys: HashSet<(String, Option<String>)> = seeds
         .iter()
         .map(|s| (s.query_name.clone(), s.rel_path.clone()))
@@ -1720,6 +1835,7 @@ fn init_targets(
         let target_name = seed.query_name.clone();
         let removed = seed.kind == "removed";
         let change = seed.change;
+        let contract = seed.contract.clone();
         let fallback = seed.fallback.clone();
         let mut outcome = init_target_bfs(seed, root, changed_file_set);
         // No access of the field resolved (an untyped receiver, `Mode::Fast`): its type stands
@@ -1735,6 +1851,7 @@ fn init_targets(
                 continue;
             }
             ty.change = change;
+            ty.contract = contract;
             outcome = init_target_bfs(*ty, root, changed_file_set);
         }
         let outcome = match outcome {
@@ -1770,7 +1887,7 @@ fn init_targets(
                 }
                 run.states.push(*state);
             }
-            TargetInitOutcome::Missing if removed => unreferenced.push(target_name),
+            TargetInitOutcome::Missing if removed => unfound.push(target_name),
             TargetInitOutcome::Missing => run.missing_symbols.push(target_name),
             TargetInitOutcome::AmbiguousGeneric(_) if removed => {
                 notes.push(format!(
@@ -1781,17 +1898,19 @@ fn init_targets(
         }
     }
 
-    if !unreferenced.is_empty() {
+    for (names, what) in [
+        (unreferenced, "nothing references it any more"),
+        (unfound, "no call or use of it found"),
+    ] {
+        if names.is_empty() {
+            continue;
+        }
         const SHOWN: usize = 8;
-        let names: Vec<String> = unreferenced
-            .iter()
-            .take(SHOWN)
-            .map(|n| format!("`{n}`"))
-            .collect();
-        let more = unreferenced.len().saturating_sub(SHOWN);
+        let shown: Vec<String> = names.iter().take(SHOWN).map(|n| format!("`{n}`")).collect();
+        let more = names.len().saturating_sub(SHOWN);
         notes.push(format!(
-            "removed, nothing references it any more: {}{}",
-            names.join(", "),
+            "removed, {what}: {}{}",
+            shown.join(", "),
             if more > 0 {
                 format!(" +{more} more")
             } else {
@@ -1926,9 +2045,19 @@ fn summarize_targets(
                 && change_rank(Some(c)) < change_rank(state.seed.change)
             {
                 state.seed.change = Some(c);
+                state.seed.contract = None;
             }
         }
         let change = state.seed.change;
+        let contract = state.seed.contract.as_deref();
+        let is_type = matches!(
+            state.seed.kind,
+            "class" | "interface" | "struct" | "trait" | "enum" | "type_alias"
+        );
+        let owner = match is_type {
+            true => Some(state.seed.query_name.as_str()),
+            false => state.seed.query_name.rsplit_once('.').map(|(o, _)| o),
+        };
         let reach = match change {
             Some("added") => 0,
             Some("body") => 1,
@@ -1948,7 +2077,8 @@ fn summarize_targets(
             }
             c.breaking = c.depth == 1
                 && matches!(change, Some("signature" | "removed"))
-                && (c.outside_diff || on_unchanged_line(c));
+                && (c.outside_diff || on_unchanged_line(c))
+                && contract.is_none_or(|k| k.breaks(&c.snippet, owner, is_type));
             breaking_callers += usize::from(c.breaking);
         }
         let owner = state.seed.rel_path.as_ref().and_then(|rel| {
@@ -2014,7 +2144,7 @@ fn attach_change_lines(
             _ => 0,
         })
         .collect();
-    let mut found: Vec<(Vec<ChangeLine>, usize)> = vec![(Vec::new(), 0); targets.len()];
+    let mut found: Vec<Vec<&ChangeLine>> = vec![Vec::new(); targets.len()];
     let last = |q: &str| q.rsplit('.').next().unwrap_or(q).to_string();
     let by_key: HashMap<&str, &ResolvedFileInput> =
         files.iter().map(|f| (f.key.as_str(), f)).collect();
@@ -2127,11 +2257,7 @@ fn attach_change_lines(
                         .flatten(),
                 };
                 if let Some(i) = owner {
-                    let (shown, n) = &mut found[i];
-                    *n += 1;
-                    if shown.len() < caps[i] {
-                        shown.push(dl.change.clone());
-                    }
+                    found[i].push(&dl.change);
                 }
             }
         }
@@ -2141,12 +2267,36 @@ fn attach_change_lines(
     } else {
         CHANGE_LINES_TOTAL
     };
-    for (t, (mut shown, n)) in targets.iter_mut().zip(found) {
-        shown.truncate(left);
+    for ((t, all), cap) in targets.iter_mut().zip(found).zip(caps) {
+        let shown = share_sides(&all, cap.min(left));
         left -= shown.len();
-        t.change_lines_omitted = n - shown.len();
+        t.change_lines_omitted = all.len() - shown.len();
         t.change_lines = shown;
     }
+}
+
+/// At most `cap` of `lines`, in order. A diff lists a block's `-` run before its `+` run, so a
+/// cut shares the room between the sides: the first removed lines with the first added ones
+/// that replaced them, not removed lines alone.
+fn share_sides(lines: &[&ChangeLine], cap: usize) -> Vec<ChangeLine> {
+    let removed = lines.iter().filter(|l| l.op == "-").count();
+    let added = lines.len() - removed;
+    let mut take_removed = removed.min(cap / 2).max(cap.saturating_sub(added));
+    let mut take_added = cap - take_removed.min(cap);
+    lines
+        .iter()
+        .filter(|l| {
+            let left = if l.op == "-" {
+                &mut take_removed
+            } else {
+                &mut take_added
+            };
+            let keep = *left > 0;
+            *left = left.saturating_sub(1);
+            keep
+        })
+        .map(|l| (*l).clone())
+        .collect()
 }
 
 /// Lists under each target the definitions its changed lines call.
@@ -2249,13 +2399,22 @@ fn init_target_bfs(
     changed_file_set: &HashSet<String>,
 ) -> Result<TargetInitOutcome, String> {
     let known_rel = seed.rel_path.clone();
+    // A constructor named apart from its type is called as the type: `new Cart(..)`, `Cart(..)`.
+    let lang = known_rel.as_deref().and_then(path_lang);
+    let ctor_owner = (seed.query_name.rsplit_once('.'))
+        .filter(|(_, name)| lang.is_some_and(|l| ctor_named_apart(name, l)))
+        .map(|(owner, _)| owner);
+    let name = ctor_owner.unwrap_or(&seed.query_name);
     let hop1_query = match known_rel.as_deref() {
-        Some(rel) if !rel.contains(char::is_whitespace) => format!("{rel} {}", seed.query_name),
-        _ => seed.query_name.clone(),
+        Some(rel) if !rel.contains(char::is_whitespace) => format!("{rel} {name}"),
+        _ => name.to_string(),
     };
-    // A removed overload's broken calls are those no surviving sibling accepts.
+    let ctor = ctor_owner.is_some();
+    // A removed overload's broken calls are those no surviving sibling accepts; a changed
+    // signature's, those the new one no longer accepts.
     let removed_overload = seed.kind == "removed" && seed.overloads.is_some();
-    let hop1 = match removed_overload {
+    let signature = seed.change == Some("signature");
+    let hop1 = match removed_overload || signature {
         true => with_overload_misses(|| run_lookup(&hop1_query, root))?,
         false => run_lookup(&hop1_query, root)?,
     };
@@ -2407,14 +2566,16 @@ fn init_target_bfs(
             _ => seed.overloads = None,
         }
     }
-    let misses = hop1.overload_misses.into_iter().filter(|c| {
-        let ov = seed.overloads.as_ref();
-        c.arity
-            .is_some_and(|n| ov.is_some_and(|ov| ov.touched_fits(n)))
-    });
+    let misses = hop1
+        .overload_misses
+        .into_iter()
+        .filter(|c| match seed.overloads.as_ref() {
+            Some(ov) => c.arity.is_some_and(|n| ov.touched_fits(n)),
+            None => signature,
+        });
     let mut overload_calls = 0usize;
     for c in hop1.calls.into_iter().chain(hop1.test_calls).chain(misses) {
-        if is_inside_seed(&seed, &c.path, c.line) {
+        if is_inside_seed(&seed, &c.path, c.line) || (ctor && c.reason != "new") {
             continue;
         }
         if let (Some(ov), Some(n)) = (&seed.overloads, c.arity)

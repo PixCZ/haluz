@@ -249,10 +249,17 @@ impl ImpactResult {
         }
 
         if !self.omitted.is_empty() {
+            // An inline diff cannot be repeated with names after it: only a saved one can.
+            let ask = match (&self.focus, self.mode) {
+                (Some(q), _) => format!("ask `{q} <name> ...`"),
+                (None, "diff") => {
+                    "save the diff to a file and ask `impact diff:FILE <name> ...`".to_string()
+                }
+                (None, _) => "ask `impact <name> ...`".to_string(),
+            };
             let _ = writeln!(
                 out,
-                "\n## Omitted Targets (ask `{} <name> ...`, up to {MAX_IMPACT_TARGETS} per query)",
-                self.focus.as_deref().unwrap_or("impact")
+                "\n## Omitted Targets ({ask}, up to {MAX_IMPACT_TARGETS} per query)"
             );
             let named = &self.omitted[..self.omitted.len().min(MAX_OMITTED_NAMES)];
             for (path, ts) in by_file(named, |o| o.path.as_deref().unwrap_or("(no file)")) {
@@ -462,7 +469,13 @@ impl ImpactResult {
         }
 
         if !t.callees.is_empty() {
-            let _ = writeln!(out, "### Calls from changed lines");
+            // A target named without a diff: its lines are what was asked about.
+            let lines = if t.change.is_some() {
+                "changed"
+            } else {
+                "these"
+            };
+            let _ = writeln!(out, "### Calls from {lines} lines");
             let callees: Vec<_> = t.callees.iter().collect();
             // The diff shows what it changed; a contract kept elsewhere it does not.
             write_located(out, &callees, t.path.as_deref(), |c| {
