@@ -12,8 +12,8 @@ use crate::ir::{
     split_top_level,
 };
 use crate::lang::{
-    all_extensions, for_path, line_from_byte, line_snippet_1based, line_snippet_at,
-    parse_files_parallel, read_source_utf8_or_cp1250, web::pascal_case,
+    all_extensions, csharp::STATIC_USING, for_path, line_from_byte, line_snippet_1based,
+    line_snippet_at, parse_files_parallel, read_source_utf8_or_cp1250, web::pascal_case,
 };
 use crate::sandbox::validate_path_within_root;
 use crate::search::{
@@ -36,8 +36,8 @@ use query::{
 };
 use tables::{
     BUILTIN_RECEIVER_TYPES, COLLECTION_OWN_METHODS, ELEMENT_PRESERVING_METHODS,
-    EXTRA_TEXT_EXTENSIONS, GENERIC_PRODUCER_NAMES, IGNORED_UNIVERSAL_TYPES, LIBRARY_GENERICS,
-    MOCK_IDENTITY_METHODS, TRIVIAL_CALLEE_NAMES,
+    EXTRA_TEXT_EXTENSIONS, GENERIC_FACTORY_METHODS, GENERIC_PRODUCER_NAMES,
+    IGNORED_UNIVERSAL_TYPES, LIBRARY_GENERICS, MOCK_IDENTITY_METHODS, TRIVIAL_CALLEE_NAMES,
 };
 
 const MAX_OWNER_FILES: usize = 1_000;
@@ -2418,7 +2418,12 @@ impl QuerySession {
                         }
                         confidence = Confidence::Hierarchy;
                         format!("{resolved_base} via hierarchy ({how})")
-                    } else if ext_types.iter().any(|e| eq_name(e, &resolved_base, ci)) {
+                    } else if ext_types.iter().any(|e| eq_name(e, &resolved_base, ci))
+                        // `this object o` / `this T x` extend every type that has no own method
+                        // of the name (instance methods win).
+                        || (ext_types.iter().any(|e| extends_any(e))
+                            && !self.declares_method(&facts, &resolved_base, &call.callee_name))
+                    {
                         format!("extension on {resolved_base} ({how})")
                     // An external receiver (`List`, `Type`) may implement the extended type; a
                     // repo type must name it as a direct supertype.
@@ -3761,8 +3766,27 @@ impl QuerySession {
         match recv {
             ReceiverExpr::This => {
                 let inner = call.enclosing_type.as_ref()?;
-                let owner = outer_declaring(facts, inner, &call.callee_name)
+                let mut owner = outer_declaring(facts, inner, &call.callee_name)
                     .unwrap_or_else(|| inner.clone());
+                // C#: an inherited method, or a `using static` class's (`Helpers.Make()` as
+                // `Make()`), when the class itself declares none of that name.
+                if facts.lang == LangId::CSharp && !call.callee_name.is_empty() {
+                    owner = self.nearest_declaring(&owner, &call.callee_name, facts);
+                    if !self.declares_method(facts, &owner, &call.callee_name)
+                        && let Some(class) = facts
+                            .imports
+                            .iter()
+                            .filter(|i| i.module_path.starts_with(STATIC_USING))
+                            .map(|i| i.original_name.clone())
+                            .find(|c| {
+                                let files = self.files_for_type(c, facts);
+                                self.load_files_parallel(&files);
+                                self.declares_method(facts, c, &call.callee_name)
+                            })
+                    {
+                        owner = class;
+                    }
+                }
                 Some((owner, "this/self".to_string()))
             }
             // `<app-child [item]>`: the class whose selector def (loaded as a producer of the
@@ -3832,6 +3856,16 @@ impl QuerySession {
                 arg_count,
                 class,
             } => {
+                let dotnet = matches!(facts.lang, LangId::CSharp | LangId::VisualBasic);
+                // C#/VB `Get<IRepo, int>`: the explicit type arguments.
+                let type_arg = |i: usize| {
+                    let arg = split_top_level(class, ',')
+                        .get(i)
+                        .map(|a| a.trim().to_string())?;
+                    let ty = qualified_type(facts, &TypeRef::from_raw(&arg));
+                    (!ty.is_empty()).then(|| (ty, format!("lookup {method}<>()")))
+                };
+                let factory = dotnet && GENERIC_FACTORY_METHODS.contains(&method.as_str());
                 if self.is_outside_callee(
                     file_path,
                     facts,
@@ -3839,9 +3873,35 @@ impl QuerySession {
                     receiver.as_deref(),
                     method,
                     depth,
-                ) && let Some(class) = self.repo_class(class, facts)
-                {
-                    return Some((class, format!("lookup {method}()")));
+                ) {
+                    if factory {
+                        return type_arg(0);
+                    }
+                    if !dotnet && let Some(class) = self.repo_class(class, facts) {
+                        return Some((class, format!("lookup {method}()")));
+                    }
+                }
+                // A repo method returning its own type parameter: `T GetDependency<T>()`.
+                let declared = self.resolve_declared_return_type(
+                    file_path,
+                    facts,
+                    call.enclosing_symbol,
+                    call.enclosing_type.as_deref(),
+                    call.byte_offset,
+                    receiver.as_deref(),
+                    method,
+                    *arg_count,
+                    None,
+                    depth + 1,
+                );
+                match &declared {
+                    Some(t) if is_type_param(t) => {
+                        if let Some(i) = self.method_type_param(facts, method, t) {
+                            return type_arg(i);
+                        }
+                    }
+                    None if factory => return type_arg(0),
+                    _ => {}
                 }
                 let ret = self.resolve_call_return_type(
                     file_path,
@@ -3856,15 +3916,35 @@ impl QuerySession {
                 )?;
                 Some((ret, format!("inferred via {method}()")))
             }
-            ReceiverExpr::Ident(name) => self.resolve_ident_type(
-                file_path,
-                facts,
-                call.enclosing_symbol,
-                call.enclosing_type.as_deref(),
-                call.byte_offset,
-                name,
-                depth,
-            ),
+            ReceiverExpr::Ident(name) => {
+                let (ty, how) = self.resolve_ident_type(
+                    file_path,
+                    facts,
+                    call.enclosing_symbol,
+                    call.enclosing_type.as_deref(),
+                    call.byte_offset,
+                    name,
+                    depth,
+                )?;
+                if how == "super" && !call.callee_name.is_empty() {
+                    return Some((self.nearest_declaring(&ty, &call.callee_name, facts), how));
+                }
+                // A field typed by a type parameter of a generic base (`T Sut` of `TestBase<T>`).
+                if is_type_param(&ty)
+                    && let Some(raw) = self.receiver_declared_type(
+                        facts,
+                        call.enclosing_symbol,
+                        call.enclosing_type.as_deref(),
+                        call.byte_offset,
+                        recv,
+                    )
+                    && let found = qualified_type(facts, &TypeRef::from_raw(&raw))
+                    && !is_type_param(&found)
+                {
+                    return Some((found, how));
+                }
+                Some((ty, how))
+            }
             ReceiverExpr::FieldChain(parts) => {
                 // `dict.Values` / `dict.Keys`: only the declared type keeps the type arguments.
                 if matches!(parts.last().map(String::as_str), Some("Keys" | "Values"))
@@ -3896,8 +3976,20 @@ impl QuerySession {
                         depth,
                     )?
                 };
-                for field in &parts[1..] {
+                for (i, field) in parts.iter().enumerate().skip(1) {
                     cur_type = self.resolve_field_type(&cur_type, field, file_path)?;
+                    // `sutProvider.Sut` of a `SutProvider<CipherService>`: the type argument.
+                    if is_type_param(&cur_type)
+                        && let Some(raw) = self.receiver_declared_type(
+                            facts,
+                            call.enclosing_symbol,
+                            call.enclosing_type.as_deref(),
+                            call.byte_offset,
+                            &ReceiverExpr::FieldChain(parts[..=i].to_vec()),
+                        )
+                    {
+                        cur_type = qualified_type(facts, &TypeRef::from_raw(&raw));
+                    }
                     how = format!("field .{field}");
                 }
                 Some((cur_type, how))
@@ -4032,8 +4124,12 @@ impl QuerySession {
         if name.eq_ignore_ascii_case("this") || name.eq_ignore_ascii_case("self") {
             return enclosing_type.map(|t| (t.to_string(), "this/self".to_string()));
         }
-        // `super.m()`: the base class, the first supertype the class names.
-        if name == "super" {
+        // `super.m()`, C# `base.M()`, VB `MyBase.M()`: the base class, the first supertype the
+        // class names.
+        if name == "super"
+            || (facts.lang == LangId::CSharp && name == "base")
+            || (facts.lang == LangId::VisualBasic && name.eq_ignore_ascii_case("MyBase"))
+        {
             let sup = facts
                 .types
                 .iter()
@@ -4183,7 +4279,20 @@ impl QuerySession {
                 };
                 let (base_ty, _) =
                     self.resolve_receiver_type(file_path, facts, &dummy_call, receiver, depth + 1)?;
-                let field_ty = self.resolve_field_type(&base_ty, field, file_path)?;
+                let mut field_ty = self.resolve_field_type(&base_ty, field, file_path)?;
+                if is_type_param(&field_ty)
+                    && let Some(raw) = self
+                        .receiver_declared_type(
+                            facts,
+                            enclosing_sym,
+                            enclosing_type,
+                            byte_offset,
+                            receiver,
+                        )
+                        .and_then(|raw| self.member_raw(facts, &raw, field))
+                {
+                    field_ty = qualified_type(facts, &TypeRef::from_raw(&raw));
+                }
                 Some((field_ty, format!("inferred field .{field}")))
             }
             TypeSource::Alias(other) => self.resolve_ident_type(
@@ -4304,17 +4413,20 @@ impl QuerySession {
             return ret;
         };
         match ret {
-            Some(t) if is_type_param(&t) => Some(
-                self.receiver_declared_type(
-                    facts,
-                    enclosing_sym,
-                    enclosing_type,
-                    byte_offset,
-                    recv,
+            // A method's own `T` (`T Get<T>(..)`) is not the receiver's type argument.
+            Some(t) if is_type_param(&t) && self.method_type_param(facts, method, &t).is_none() => {
+                Some(
+                    self.receiver_declared_type(
+                        facts,
+                        enclosing_sym,
+                        enclosing_type,
+                        byte_offset,
+                        recv,
+                    )
+                    .and_then(|raw| self.type_arg_of(facts, &raw, &t))
+                    .unwrap_or(t),
                 )
-                .and_then(|raw| pick_generic_arg(&raw, &t))
-                .unwrap_or(t),
-            ),
+            }
             Some(t) => Some(t),
             // NSubstitute `repo.Received(1).Save()` (`static T Received<T>(this T x, int n)`,
             // often imported by a `global using`) is the same mock, unless the repo defines one.
@@ -4445,7 +4557,7 @@ impl QuerySession {
                     raw = match (part.as_str(), dictionary_args(&raw)) {
                         ("Keys", Some((k, _))) => format!("IEnumerable<{k}>"),
                         ("Values", Some((_, v))) => format!("IEnumerable<{v}>"),
-                        _ => field_raw(&normalize_type_name(&raw), part)?,
+                        _ => self.member_raw(facts, &raw, part)?,
                     };
                 }
                 return Some(raw);
@@ -4472,6 +4584,25 @@ impl QuerySession {
             TypeSource::Receiver(r) => {
                 this.receiver_declared_type(facts, enclosing_sym, enclosing_type, b.decl_byte, r)
             }
+            // `var p = GetSutProvider()`: an own method's declared return type.
+            TypeSource::CallReturn {
+                receiver: None | Some(ReceiverExpr::This),
+                method,
+                ..
+            } => facts
+                .symbols
+                .iter()
+                .find(|s| {
+                    eq_name(&s.name, method, ci)
+                        && s.owner_type.is_some()
+                        && s.owner_type.as_deref() == enclosing_type
+                })
+                .and_then(|s| s.return_type.as_ref())
+                .map(|tr| tr.raw.clone()),
+            // `var s = provider.Sut`: the member's type, the receiver's type arguments filled in.
+            TypeSource::FieldAccess { receiver, field } => this
+                .receiver_declared_type(facts, enclosing_sym, enclosing_type, b.decl_byte, receiver)
+                .and_then(|raw| this.member_raw(facts, &raw, field)),
             _ => None,
         };
         if let Some(b) = sym.and_then(|s| find_visible_local(&s.locals, name, byte_offset, ci)) {
@@ -4482,7 +4613,9 @@ impl QuerySession {
         {
             return p.type_ref.as_ref().map(|tr| tr.raw.clone());
         }
-        if let Some(raw) = field_raw(enclosing_type.unwrap_or_default(), name) {
+        if let Some(raw) = field_raw(enclosing_type.unwrap_or_default(), name)
+            .or_else(|| self.member_raw(facts, enclosing_type?, name))
+        {
             return Some(raw);
         }
         if let Some(raw) = lexical_outers(facts, enclosing_type.unwrap_or_default())
@@ -4741,6 +4874,139 @@ impl QuerySession {
                 }
                 queue.push((sup, sub));
             }
+        }
+        None
+    }
+
+    /// Whether a loaded file declares `method` on `ty`.
+    fn declares_method(&self, hint: &FileFacts, ty: &str, method: &str) -> bool {
+        let ci = hint.lang.is_case_insensitive();
+        std::iter::once(hint)
+            .chain(self.files.values())
+            .flat_map(|f| &f.symbols)
+            .any(|s| {
+                eq_name(&s.name, method, ci)
+                    && s.owner_type.as_deref().is_some_and(|o| eq_name(o, ty, ci))
+            })
+    }
+
+    /// `base.M()`: the nearest class from `sup` up that declares `method` (an override keeps the
+    /// call exact), else `sup` itself.
+    fn nearest_declaring(&mut self, sup: &str, method: &str, hint: &FileFacts) -> String {
+        let ci = hint.lang.is_case_insensitive();
+        let mut ty = sup.to_string();
+        for _ in 0..8 {
+            if self.declares_method(hint, &ty, method) {
+                return ty;
+            }
+            let files = self.files_for_type(&ty, hint);
+            self.load_files_parallel(&files);
+            if self.declares_method(hint, &ty, method) {
+                return ty;
+            }
+            // A class's first supertype is its base class unless it is an interface.
+            let base = std::iter::once(hint)
+                .chain(self.files.values())
+                .flat_map(|f| &f.types)
+                .find(|t| eq_name(&t.name, &ty, ci) && t.kind == TypeKind::Class)
+                .and_then(|t| t.supertypes.first())
+                .filter(|b| {
+                    !std::iter::once(hint)
+                        .chain(self.files.values())
+                        .flat_map(|f| &f.types)
+                        .any(|t| eq_name(&t.name, b, ci) && t.kind == TypeKind::Interface)
+                })
+                .cloned();
+            match base {
+                Some(b) => ty = b,
+                None => break,
+            }
+        }
+        sup.to_string()
+    }
+
+    /// Position of `t` among the type parameters a method named `method` declares itself
+    /// (`T Get<T>()`), in any loaded definition of it.
+    fn method_type_param(&self, facts: &FileFacts, method: &str, t: &str) -> Option<usize> {
+        let ci = facts.lang.is_case_insensitive();
+        std::iter::once(facts)
+            .chain(self.files.values())
+            .flat_map(|f| &f.symbols)
+            .filter(|s| eq_name(&s.name, method, ci))
+            .find_map(|s| own_type_params(s).iter().position(|p| *p == t))
+    }
+
+    /// Type parameters of the generic type `raw` names paired with its arguments
+    /// (`SutProvider<Cipher>` -> `[(TSut, Cipher)]`); empty when the type is not loaded.
+    fn generic_subst(&self, facts: &FileFacts, raw: &str) -> Vec<(String, String)> {
+        let args = generic_args(raw);
+        if args.is_empty() {
+            return Vec::new();
+        }
+        let name = normalize_type_name(raw);
+        std::iter::once(facts)
+            .chain(self.files.values())
+            .flat_map(|f| &f.generics.params)
+            .find(|(t, ps)| *t == name && ps.len() == args.len())
+            .map(|(_, ps)| {
+                ps.iter()
+                    .cloned()
+                    .zip(args.iter().map(|a| a.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The argument `raw` (`Repo<Storage, Long>`) gives type parameter `t`: by position when the
+    /// generic type is loaded, else guessed from the parameter's name.
+    fn type_arg_of(&self, facts: &FileFacts, raw: &str, t: &str) -> Option<String> {
+        let subst = self.generic_subst(facts, raw);
+        match subst.iter().find(|(p, _)| p == t) {
+            Some((_, a)) => Some(qualified_type(facts, &TypeRef::from_raw(a)))
+                .filter(|ty| !ty.is_empty() && !is_type_param(ty)),
+            None if subst.is_empty() => pick_generic_arg(raw, t),
+            None => None,
+        }
+    }
+
+    /// Declared type of member `member` of the type `owner_raw` (`SutProvider<Cipher>`), inherited
+    /// ones too, with the type parameters along the way replaced by their arguments.
+    fn member_raw(&self, facts: &FileFacts, owner_raw: &str, member: &str) -> Option<String> {
+        let ci = facts.lang.is_case_insensitive();
+        let mut queue = vec![owner_raw.to_string()];
+        let mut seen = HashSet::new();
+        let mut steps = 0;
+        while let Some(raw) = queue.pop() {
+            steps += 1;
+            let name = normalize_type_name(&raw);
+            if steps > 12 || !seen.insert(name.clone()) {
+                continue;
+            }
+            let subst = self.generic_subst(facts, &raw);
+            let files = || std::iter::once(facts).chain(self.files.values());
+            if let Some(tr) = files()
+                .flat_map(|f| &f.types)
+                .filter(|t| eq_name(&t.name, &name, ci))
+                .flat_map(|t| &t.fields)
+                .find(|f| eq_name(&f.name, member, ci))
+                .and_then(|f| f.type_ref.as_ref())
+            {
+                return Some(apply_subst(&tr.raw, &subst));
+            }
+            queue.extend(
+                files()
+                    .flat_map(|f| &f.generics.supers)
+                    .filter(|(t, _, _)| *t == name)
+                    .map(|(_, sup, args)| {
+                        if args.is_empty() {
+                            sup.clone()
+                        } else {
+                            let args: Vec<String> =
+                                args.iter().map(|a| apply_subst(a, &subst)).collect();
+                            format!("{sup}<{}>", args.join(", "))
+                        }
+                    }),
+            );
         }
         None
     }
@@ -6170,6 +6436,77 @@ fn library_return_type(
     Some(apply_subst(ret, &sub))
 }
 
+/// Top-level type arguments of `raw` (`Map<K, List<V>>` -> `[K, List<V>]`).
+fn generic_args(raw: &str) -> Vec<&str> {
+    let raw = raw.trim().trim_end_matches('?');
+    match (raw.find('<'), raw.rfind('>')) {
+        (Some(a), Some(b)) if a < b => split_top_level(&raw[a + 1..b], ',')
+            .into_iter()
+            .map(str::trim)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Type parameters a method declares itself, read from its signature: `T Get<T>(..)` (C#, TS),
+/// `<T> T get(..)` (Java), `fun <T> get(..)` (Kotlin), `Get(Of T)(..)` (VB).
+fn own_type_params(sym: &SymbolDef) -> Vec<String> {
+    let sig = sym.signature.as_str();
+    let name = sym.name.as_str();
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    let Some(at) = sig
+        .match_indices(name)
+        .map(|(i, _)| i)
+        .find(|&i| !sig[..i].ends_with(ident) && sig[i + name.len()..].starts_with(['<', '(']))
+    else {
+        return Vec::new();
+    };
+    // The text after an opening bracket up to its match.
+    let inside = |s: &str, open: char, close: char| -> Option<String> {
+        let mut depth = 1;
+        for (i, c) in s.char_indices() {
+            if c == open {
+                depth += 1;
+            } else if c == close {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(s[..i].to_string());
+                }
+            }
+        }
+        None
+    };
+    let after = &sig[at + name.len()..];
+    let head = &sig[..at];
+    let list = if let Some(rest) = after.strip_prefix('<') {
+        inside(rest, '<', '>')
+    } else if let Some(rest) = after
+        .get(..4)
+        .filter(|p| p.eq_ignore_ascii_case("(Of "))
+        .and_then(|_| after.get(4..))
+    {
+        inside(rest, '(', ')')
+    } else {
+        head.char_indices()
+            .find(|&(i, c)| c == '<' && (i == 0 || head[..i].ends_with(char::is_whitespace)))
+            .and_then(|(i, _)| inside(&head[i + 1..], '<', '>'))
+    };
+    let Some(list) = list else {
+        return Vec::new();
+    };
+    split_top_level(&list, ',')
+        .into_iter()
+        .filter_map(|p| {
+            let p = p.trim();
+            let p = ["in ", "out ", "reified ", "const "]
+                .iter()
+                .fold(p, |p, k| p.strip_prefix(k).unwrap_or(p));
+            let end = p.find(|c: char| !ident(c)).unwrap_or(p.len());
+            (end > 0).then(|| p[..end].to_string())
+        })
+        .collect()
+}
+
 /// `List<T>` with `T` -> `User` gives `List<User>`: whole identifiers only.
 fn apply_subst(raw: &str, subst: &[(String, String)]) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -6314,6 +6651,11 @@ fn is_plain_collection(raw: &str) -> bool {
                 | "IReadOnlyList"
                 | "IReadOnlyCollection"
         )
+}
+
+/// The extended type of a C# extension method that every type has: `this object o`, `this T x`.
+fn extends_any(t: &str) -> bool {
+    is_type_param(t) || matches!(t, "object" | "Object")
 }
 
 /// `T`, `E`, `TEntity`: a generic parameter rather than a concrete type.
@@ -6645,7 +6987,7 @@ fn find_return_type_in_facts(
                 .trait_name
                 .as_deref()
                 .is_some_and(|t| owner_type.is_none_or(|o| !eq_name(t, o, ci)));
-        let this_t = ext && sym.owner_type.as_deref().is_some_and(is_type_param);
+        let this_t = ext && sym.owner_type.as_deref().is_some_and(extends_any);
         let mut loose = false;
         if let Some(owner) = owner_type
             && !sym

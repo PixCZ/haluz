@@ -6949,6 +6949,225 @@ void ADCSensor::setup() {
             Has("Sensor.publish_state", "publish_state(4.0f)", "Sensor"),
         ],
     },
+    Case {
+        lang: "csharp-generic-members",
+        files: &[(
+            "App.cs",
+            r#"class Cipher { public void Save(int n) {} }
+class Other { public void Save(int n) {} }
+class Provider<TSut> {
+    public TSut Sut { get; }
+    public T GetDependency<T>() => default;
+    public Other Make<T>() => null;
+}
+class TestBase<T> { protected T Target; }
+class CipherTests : TestBase<Cipher> {
+    Provider<Cipher> Get() => null;
+    void A(Provider<Cipher> sp, Provider<Other> po) {
+        sp.Sut.Save(1);
+        po.Sut.Save(2);
+        var s = sp.Sut;
+        s.Save(3);
+        Target.Save(4);
+        var p = Get();
+        p.Sut.Save(5);
+        sp.GetDependency<Other>().Save(6);
+        sp.Make<Cipher>().Save(7);
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Cipher.Save", "sp.Sut.Save(1)", "exact"),
+            Has("Cipher.Save", "s.Save(3)", "exact"),
+            Has("Cipher.Save", "Target.Save(4)", "exact"),
+            Has("Cipher.Save", "p.Sut.Save(5)", "exact"),
+            Not("Cipher.Save", "po.Sut.Save(2)", ""),
+            Has("Other.Save", "po.Sut.Save(2)", "exact"),
+            Has("Other.Save", "Save(6)", "exact"),
+            Not("Cipher.Save", "Save(6)", ""),
+            Has("Other.Save", "Save(7)", "exact"),
+            Not("Cipher.Save", "Save(7)", ""),
+        ],
+    },
+    Case {
+        lang: "csharp-generic-factory",
+        files: &[(
+            "App.cs",
+            r#"using System;
+using Microsoft.Extensions.DependencyInjection;
+class Repo { public void Load(int n) {} }
+class Other { public void Load(int n) {} }
+class Container { public Other GetService<T>() => null; }
+class App {
+    void Run(IServiceProvider sp, Container c) {
+        sp.GetRequiredService<Repo>().Load(1);
+        c.GetService<Repo>().Load(2);
+        var r = sp.GetService<Repo>();
+        r.Load(3);
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Repo.Load", "Load(1)", "exact"),
+            Has("Repo.Load", "r.Load(3)", "exact"),
+            Has("Other.Load", "Load(2)", "exact"),
+            Not("Repo.Load", "Load(2)", ""),
+        ],
+    },
+    Case {
+        lang: "csharp-base-nearest",
+        files: &[(
+            "App.cs",
+            r#"class BaseItem { public virtual bool IsSaved(int n) => true; }
+class Folder : BaseItem { }
+class Video : BaseItem { public override bool IsSaved(int n) => base.IsSaved(1); }
+class Artist : Folder { public override bool IsSaved(int n) => base.IsSaved(2); }
+class Movie : Video { public override bool IsSaved(int n) => base.IsSaved(3); }
+class Other { public bool IsSaved(int n) => true; }
+"#,
+        )],
+        checks: &[
+            Has("BaseItem.IsSaved", "base.IsSaved(1)", "exact"),
+            Has("BaseItem.IsSaved", "base.IsSaved(2)", "exact"),
+            Has("Video.IsSaved", "base.IsSaved(3)", "exact"),
+            Not("BaseItem.IsSaved", "base.IsSaved(3)", "exact"),
+            Not("Artist.IsSaved", "base.IsSaved", ""),
+            Not("Other.IsSaved", "base.IsSaved", ""),
+        ],
+    },
+    Case {
+        lang: "vb-mybase",
+        files: &[(
+            "App.vb",
+            r#"Public Class BaseItem
+    Public Overridable Function IsSaved(n As Integer) As Boolean
+        Return True
+    End Function
+End Class
+
+Public Class Video
+    Inherits BaseItem
+    Public Overrides Function IsSaved(n As Integer) As Boolean
+        Return MyBase.IsSaved(1)
+    End Function
+End Class
+"#,
+        )],
+        checks: &[
+            Has("BaseItem.IsSaved", "MyBase.IsSaved(1)", "exact"),
+            Not("Video.IsSaved", "MyBase.IsSaved(1)", ""),
+        ],
+    },
+    Case {
+        lang: "csharp-using-static-inherited",
+        files: &[(
+            "App.cs",
+            r#"using static Helpers.Json;
+namespace Helpers { static class Json { public static string Make(int n) => ""; } }
+class Other { public static string Make(int n) => ""; }
+class BaseTest { protected void Arrange(int n) {} }
+class Mid : BaseTest { }
+class OtherBase { protected void Arrange(int n) {} }
+class T1 : Mid {
+    void Run() {
+        Make(1);
+        Arrange(2);
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Json.Make", "Make(1)", "exact"),
+            Not("Other.Make", "Make(1)", ""),
+            Has("BaseTest.Arrange", "Arrange(2)", "exact"),
+            Not("OtherBase.Arrange", "Arrange(2)", ""),
+        ],
+    },
+    Case {
+        lang: "csharp-local-shapes",
+        files: &[(
+            "App.cs",
+            r#"using System.Collections.Generic;
+using System.Linq;
+class Group { public bool Has(int n) => true; }
+class Other { public bool Has(int n) => true; }
+class Mgr {
+    private readonly Dictionary<string, Group> _groups = new();
+    private Group? _g;
+    async System.Collections.Generic.IAsyncEnumerable<Group> Run(IQueryable<Group> q, int size) {
+        foreach (var (_, group) in _groups) group.Has(1);
+        _g!.Has(2);
+        var i = 0;
+        await foreach (var x in q.Skip(size * i).AsAsyncEnumerable()) { x.Has(i); yield return x; }
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Group.Has", "group.Has(1)", "exact"),
+            Has("Group.Has", "_g!.Has(2)", "exact"),
+            Has("Group.Has", "x.Has(i)", "exact"),
+            Not("Other.Has", "Has(", ""),
+        ],
+    },
+    Case {
+        lang: "csharp-extension-unbounded",
+        files: &[(
+            "App.cs",
+            r#"static class Ext {
+    public static string Name(this object o) => "";
+    public static void Touch<T>(this T x, int n) where T : IEntity {}
+}
+interface IEntity {}
+class Order : IEntity {}
+class Request {}
+class Named { public string Name() => ""; }
+class App {
+    void Run(Request r, Order o, Named n) {
+        r.Name();
+        n.Name();
+        o.Touch(1);
+        r.Touch(2);
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Ext.Name", "r.Name()", "exact"),
+            Not("Ext.Name", "n.Name()", ""),
+            Not("Named.Name", "r.Name()", ""),
+            Has("Ext.Touch", "o.Touch(1)", ""),
+            Not("Ext.Touch", "r.Touch(2)", ""),
+        ],
+    },
+    Case {
+        lang: "csharp-element-preserving-more",
+        files: &[(
+            "App.cs",
+            r#"using System.Collections.Concurrent;
+using System.Threading.Tasks;
+class Item { public void Use(int n) {} }
+class Other { public void Use(int n) {} }
+class Repo { public Task<Item> GetAsync() => null; }
+class App {
+    ConcurrentDictionary<string, Item> _c = new();
+    async Task Run(Repo r) {
+        var i = await r.GetAsync().ConfigureAwait(false);
+        i.Use(1);
+        var j = _c.GetOrAdd("k", k => null);
+        j.Use(2);
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Item.Use", "i.Use(1)", "exact"),
+            Has("Item.Use", "j.Use(2)", "exact"),
+            Not("Other.Use", "Use(", ""),
+        ],
+    },
 ];
 
 /// Listed calls as (`- path:line in `fn` [tag]`, snippet) pairs.

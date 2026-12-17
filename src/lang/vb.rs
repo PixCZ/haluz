@@ -1409,9 +1409,10 @@ fn parse_expr_receiver(toks: &[Tok], with_recv: Option<&ReceiverExpr>) -> Option
     // Single ident
     if toks.len() == 1 && toks[0].kind == TokKind::Ident {
         let name = &toks[0].text;
-        if name.eq_ignore_ascii_case("Me") || name.eq_ignore_ascii_case("MyBase") {
+        if name.eq_ignore_ascii_case("Me") {
             return Some(ReceiverExpr::This);
         }
+        // `MyBase.M()`: resolved to the base class declaring `M`.
         return Some(ReceiverExpr::Ident(name.clone()));
     }
     // `New Type(...)`

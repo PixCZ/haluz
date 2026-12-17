@@ -757,7 +757,7 @@ pub struct FileFacts {
     /// `type Handler = (c: Context) => void`: alias name and function-type text, so a callback
     /// parameter typed by the alias still gives its closure parameters a type.
     pub fn_aliases: Vec<(String, String)>,
-    /// Type parameters and generic supertypes of this file's types (Java only so far); lets a
+    /// Type parameters and generic supertypes of this file's types (Java and C# so far); lets a
     /// return type `T` of an inherited method become `User` for `extends BaseService<User, Long>`.
     pub generics: Generics,
 }
