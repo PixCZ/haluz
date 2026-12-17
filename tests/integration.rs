@@ -4454,7 +4454,8 @@ diff --git a/tests/svc_test.rs b/tests/svc_test.rs
         parsed["targets_without_nearby_tests"],
         json!(["untested_helper", "nested_fn"])
     );
-    assert!(parsed["outside_diff_callers"].as_u64().unwrap_or(0) >= 2);
+    // caller.rs:4 calls both helpers: one call site.
+    assert_eq!(parsed["outside_diff_callers"], 1);
 }
 
 #[test]
@@ -5785,6 +5786,8 @@ fn global_git_excludes_do_not_apply_without_a_git_directory() {
     assert!(text.contains("src/a.rs"), "{text}");
     let text = run("");
     assert!(text.contains("proj/src/a.rs"), "{text}");
+    // The Windows broker walks without reading the user's global excludes.
+    #[cfg(not(windows))]
     assert!(!text.contains("repo/src/a.rs"), "{text}");
 }
 
@@ -6293,8 +6296,9 @@ fn impact_diff_labels_added_signature_body_and_removed_targets() {
         "Svc.bod@8:method:body",
         "Svc.multi@11:method:signature",
         "Svc.one@16:method:body",
-        // Overloads share one target; the riskier change names it.
-        "Svc.over@17:method:signature",
+        // Each changed overload is a target of its own.
+        "Svc.over@17:method:body",
+        "Svc.over@20:method:signature",
         "Svc.gone@null:removed:removed",
         "gone@null:removed:removed",
     ] {
@@ -6312,9 +6316,10 @@ fn impact_diff_labels_added_signature_body_and_removed_targets() {
         got.windows(2).all(|w| rank(&w[0]) <= rank(&w[1])),
         "{got:?}"
     );
-    // sig, multi and Svc.gone have one caller outside the diff, the bare `gone` two (the Java
-    // call bears its name too); bod, one and fresh do not count.
-    assert_eq!(v["breaking_callers"], 5, "{v}");
+    // sig, multi and Svc.gone have one caller outside the diff, the bare `gone` one more (the
+    // Java call bearing its name does not reach the Python module); bod, one and fresh do not
+    // count, and a call site counts once.
+    assert_eq!(v["breaking_callers"], 4, "{v}");
 
     let out = Command::new(haluz_bin())
         .args(["impact", "--path"])
@@ -6328,7 +6333,7 @@ fn impact_diff_labels_added_signature_body_and_removed_targets() {
     assert!(text.contains("[method, body changed]"), "{text}");
     assert!(text.contains("[method, added]"), "{text}");
     assert!(
-        text.contains("Breaking risk: 5 caller(s) on unchanged lines"),
+        text.contains("Breaking risk: 4 caller(s) on unchanged lines"),
         "{text}"
     );
 }
@@ -7539,9 +7544,7 @@ fn impact_drops_callers_whose_argument_count_fits_only_an_untouched_overload() {
             "{lang}:\n{text}"
         );
         assert!(
-            text.contains(
-                "1 call(s) left out whose argument count fits only an unchanged overload"
-            ),
+            text.contains("1 call(s) left out whose argument count fits another overload"),
             "{lang}:\n{text}"
         );
         // A varargs overload takes any count from its fixed params up: both callers stay.
@@ -7678,12 +7681,14 @@ fn czech_names_in_cp1250_sources_queries_exact_text_and_removal_diffs() {
             && out.contains("- pas/SkladW.pas:31 `TKlientW.Beh` [breaking]"),
         "cp1250 Pascal removal:\n{out}"
     );
-    // The same for C#, as a UTF-8 diff of the cp1250 file.
+    // The same for C#, as a UTF-8 diff of the cp1250 file it made.
+    let cs_now = "namespace Demo {\n  public class SkladW {\n    public void Uložit(int číslo) { }\n  }\n  public class KlientW {\n    public void Běh(SkladW s) {\n      s.Uložit(1);\n      var x = s.Načíst();\n    }\n  }\n}\n";
+    fs::write(fx.path().join("cs/SkladW.cs"), cp1250(cs_now)).expect("write cp1250 fixture");
     let removal = "diff --git a/cs/SkladW.cs b/cs/SkladW.cs\n--- a/cs/SkladW.cs\n+++ b/cs/SkladW.cs\n@@ -2,5 +2,4 @@\n   public class SkladW {\n     public void Uložit(int číslo) { }\n-    public int Načíst() { return 1; }\n   }\n   public class KlientW {\n";
     let out = impact_stdin(fx.path(), removal.as_bytes());
     assert!(
         out.contains("## Target: `SkladW.Načíst` [removed]")
-            && out.contains("- cs/SkladW.cs:9 `KlientW.Běh` [breaking]"),
+            && out.contains("- cs/SkladW.cs:8 `KlientW.Běh` [breaking]"),
         "UTF-8 C# removal:\n{out}"
     );
 }
@@ -7913,11 +7918,20 @@ fn impact_diff_shows_each_targets_changed_lines() {
         "{text}"
     );
     let label = fx.path().join("change.diff").display().to_string();
+    let root = fx.path().display();
     assert!(
         section(&text, "Svc.bod").contains(&format!(
-            "+12 x += 6;\n... 5 more changed line(s); `haluz impact --diff {label} Svc.bod` shows them\n"
+            "+12 x += 6;\n... 5 more changed line(s); `haluz impact --diff {label} Svc.bod --path {root}` shows them\n"
         )),
         "{text}"
+    );
+    // The hint repeats the options that shaped the answer.
+    let deeper = run(&["--depth", "3"]);
+    assert!(
+        deeper.contains(&format!(
+            "`haluz impact --diff {label} Svc.bod --path {root} --depth 3`"
+        )),
+        "{deeper}"
     );
     // An added method's lines are its source, which its location leads to.
     assert!(

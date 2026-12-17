@@ -1642,7 +1642,10 @@ fn a_method_moved_to_another_class_is_removed_there() {
         );
         let removed = target(&res, "Cart.add", "removed").expect(&text);
         assert_eq!(breaks_at(removed, "Shop.java", 3), Some(true), "{text}");
-        assert!(target(&res, "Basket.add", label).is_some(), "{text}");
+        // A moved definition nothing calls is named in the notes, not analyzed.
+        let unused = format!("{label}, no call or use of it found: `Basket.add`");
+        let shown = target(&res, "Basket.add", label).is_some();
+        assert!(shown || res.notes.contains(&unused), "{text}");
         let note = res
             .notes
             .iter()
@@ -1799,4 +1802,762 @@ fn csharp_inherited_generic_calls_type_their_results() {
         .map(|&l| breaks_at(t, "Repo.cs", l))
         .collect();
     assert_eq!(got, [Some(true), Some(true)], "{text}");
+}
+
+/// A project whose tree is `tree` and whose diff is `diff` (which need not match it), the
+/// impact of `query` on it as a result, as JSON, and as text.
+fn impact_raw(
+    tag: &str,
+    tree: &[(&str, &str)],
+    diff: &str,
+    query: &str,
+) -> (ImpactResult, serde_json::Value, String) {
+    let dir = std::env::temp_dir().join(format!("haluz_raw_{tag}_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    for &(path, text) in tree {
+        let full = dir.join(path);
+        fs::create_dir_all(full.parent().expect("parent")).expect("mkdir");
+        fs::write(&full, text).expect("write");
+    }
+    fs::create_dir_all(&dir).expect("mkdir");
+    fs::write(dir.join("change.diff"), diff).expect("write diff");
+    let res = haluz::impact::run_impact_query(query, &dir, 50, None);
+    let _ = fs::remove_dir_all(&dir);
+    let res = res.expect("impact");
+    let json = serde_json::to_value(&res).expect("json");
+    let text = res.format_text();
+    (res, json, text)
+}
+
+/// `files` (path, old, new; `None`: absent on that side) as a tree at their new side and the
+/// diff between the sides, then `impact_raw`.
+fn impact_sides(
+    tag: &str,
+    files: &[(&str, Option<&str>, Option<&str>)],
+    query: &str,
+) -> (ImpactResult, serde_json::Value, String) {
+    let tree: Vec<(&str, &str)> = (files.iter())
+        .filter_map(|&(p, _, n)| Some((p, n?)))
+        .collect();
+    let diff: String = (files.iter())
+        .filter(|(_, o, n)| o != n)
+        .map(|&(p, o, n)| unified(p, o, n))
+        .collect();
+    impact_raw(tag, &tree, &diff, query)
+}
+
+/// Every listing of a call at `path:line` (callers and tests of every target): whether any
+/// marks it breaking, `None` when none lists it.
+fn marked(v: &serde_json::Value, path: &str, line: u64) -> Option<bool> {
+    let empty = Vec::new();
+    let refs = (v["targets"].as_array().unwrap_or(&empty).iter())
+        .flat_map(|t| ["direct_callers", "tests"].map(|k| t[k].as_array().unwrap_or(&empty)))
+        .flatten()
+        .filter(|c| c["path"] == path && c["line"] == line);
+    refs.fold(None, |acc, c| {
+        Some(acc.unwrap_or(false) || c["breaking"] == true)
+    })
+}
+
+// B1: each changed overload is a target of its own, so a body change of one does not mark the
+// calls of another whose signature changed; a call fitting both goes to the riskier one.
+#[test]
+fn each_changed_overload_is_judged_on_its_own() {
+    let mail = |second: &str, first_body: &str| {
+        format!(
+            "public class Mail {{\n    public void send(String to) {{\n        System.out.println({first_body});\n    }}\n    public void send({second}) {{\n        System.out.println(to);\n    }}\n}}\n"
+        )
+    };
+    let old = mail("String to, String body", "to");
+    let new = mail("String to, String body, int prio", "to + \"!\"");
+    let using = "public class Use {\n    void a(Mail m) {\n        m.send(\"x\");\n    }\n    void b(Mail m) {\n        m.send(\"x\", \"y\");\n    }\n}\n";
+    let (res, v, text) = impact_sides(
+        "b1",
+        &[
+            ("Mail.java", Some(&old), Some(&new)),
+            ("Use.java", Some(using), Some(using)),
+        ],
+        "impact diff:change.diff",
+    );
+    assert!(target(&res, "Mail.send", "body").is_some(), "{text}");
+    assert!(target(&res, "Mail.send", "signature").is_some(), "{text}");
+    assert_eq!(marked(&v, "Use.java", 3), Some(false), "{text}");
+    assert_eq!(marked(&v, "Use.java", 6), Some(true), "{text}");
+
+    // `send(n)` fits the body-changed `send(String)` and the re-typed `send(int)`: the
+    // signature change claims it, and says another overload fits too.
+    let mail = |p: &str, v: &str| {
+        format!(
+            "public class Mail {{\n    public void send(String to) {{\n        System.out.println({v});\n    }}\n    public void send({p}) {{\n    }}\n}}\n"
+        )
+    };
+    let using =
+        "public class Use {\n    void a(Mail m, Object n) {\n        m.send(n);\n    }\n}\n";
+    let (res, _, text) = impact_sides(
+        "b1_both",
+        &[
+            (
+                "Mail.java",
+                Some(&mail("int n", "to")),
+                Some(&mail("long n", "to + 1")),
+            ),
+            ("Use.java", Some(using), Some(using)),
+        ],
+        "impact diff:change.diff",
+    );
+    let sig = target(&res, "Mail.send", "signature").expect(&text);
+    let call = (sig.direct_callers.iter())
+        .find(|c| c.line == 3)
+        .expect(&text);
+    assert_eq!(call.confidence, "probable", "{text}");
+    let body = target(&res, "Mail.send", "body").expect(&text);
+    assert!(body.direct_callers.is_empty(), "{text}");
+}
+
+// B2: a removed free function breaks the callers that reach it through its old module, not
+// those that import a surviving namesake; a re-export at the old place keeps them all.
+#[test]
+fn a_removed_function_breaks_only_callers_of_its_old_module() {
+    type Files = Vec<(&'static str, Option<&'static str>, Option<&'static str>)>;
+    let py: Files = vec![
+        ("pkg/__init__.py", Some(""), Some("")),
+        (
+            "pkg/a.py",
+            Some("def helper(x):\n    return x\n\n\ndef other():\n    return 1\n"),
+            Some("def other():\n    return 1\n"),
+        ),
+        ("pkg/b.py", Some("def helper(x):\n    return x + 1\n"), None),
+        (
+            "c.py",
+            Some("from pkg.b import helper\n\n\ndef run():\n    return helper(1)\n"),
+            None,
+        ),
+        (
+            "d.py",
+            Some("from pkg.a import helper\n\n\ndef run2():\n    return helper(2)\n"),
+            None,
+        ),
+        (
+            "e.py",
+            Some("from pkg import a\n\n\ndef run3():\n    return a.helper(3)\n"),
+            None,
+        ),
+    ];
+    let ts: Files = vec![
+        (
+            "src/a.ts",
+            Some(
+                "export function helper(x: number) { return x; }\nexport function other() { return 1; }\n",
+            ),
+            Some("export function other() { return 1; }\n"),
+        ),
+        (
+            "src/b.ts",
+            Some("export function helper(x: number) { return x + 1; }\n"),
+            None,
+        ),
+        (
+            "src/c.ts",
+            Some("import { helper } from \"./b\";\nexport function run() { return helper(1); }\n"),
+            None,
+        ),
+        (
+            "src/d.ts",
+            Some("import { helper } from \"./a\";\nexport function run2() { return helper(2); }\n"),
+            None,
+        ),
+        (
+            "src/e.ts",
+            Some("import * as a from \"./a\";\nexport function run3() { return a.helper(3); }\n"),
+            None,
+        ),
+    ];
+    let rs: Files = vec![
+        (
+            "src/lib.rs",
+            Some("mod a;\nmod b;\nmod c;\nmod d;\nmod e;\n"),
+            None,
+        ),
+        (
+            "src/a.rs",
+            Some("pub fn helper(x: i32) -> i32 { x }\npub fn other() -> i32 { 1 }\n"),
+            Some("pub fn other() -> i32 { 1 }\n"),
+        ),
+        (
+            "src/b.rs",
+            Some("pub fn helper(x: i32) -> i32 { x + 1 }\n"),
+            None,
+        ),
+        (
+            "src/c.rs",
+            Some("use crate::b::helper;\npub fn run() -> i32 { helper(1) }\n"),
+            None,
+        ),
+        (
+            "src/d.rs",
+            Some("use crate::a::helper;\npub fn run2() -> i32 { helper(2) }\n"),
+            None,
+        ),
+        (
+            "src/e.rs",
+            Some("pub fn run3() -> i32 { crate::a::helper(3) }\n"),
+            None,
+        ),
+    ];
+    let reexport = [
+        (
+            "py",
+            "from pkg.b import helper\n\n\ndef other():\n    return 1\n",
+        ),
+        (
+            "ts",
+            "export { helper } from \"./b\";\nexport function other() { return 1; }\n",
+        ),
+        (
+            "rs",
+            "pub use crate::b::helper;\npub fn other() -> i32 { 1 }\n",
+        ),
+    ];
+    for (tag, files, at, re) in [
+        (
+            "py",
+            py,
+            [("c.py", 5), ("d.py", 5), ("e.py", 5)],
+            reexport[0].1,
+        ),
+        (
+            "ts",
+            ts,
+            [("src/c.ts", 2), ("src/d.ts", 2), ("src/e.ts", 2)],
+            reexport[1].1,
+        ),
+        (
+            "rs",
+            rs,
+            [("src/c.rs", 2), ("src/d.rs", 2), ("src/e.rs", 1)],
+            reexport[2].1,
+        ),
+    ] {
+        // A file left alone stays as it was.
+        let mut files: Files = (files.into_iter())
+            .map(|(p, o, n)| (p, o, if n.is_none() && o != Some("") { o } else { n }))
+            .collect();
+        let (_, v, text) = impact_sides(&format!("b2_{tag}"), &files, "impact diff:change.diff");
+        let got: Vec<_> = at.iter().map(|&(p, l)| marked(&v, p, l)).collect();
+        assert_eq!(got, [Some(false), Some(true), Some(true)], "{tag}:\n{text}");
+        let at_a = (files.iter()).position(|f| f.0.ends_with(&format!("a.{tag}")));
+        files[at_a.expect("a")].2 = Some(re);
+        let (_, v, text) = impact_sides(&format!("b2r_{tag}"), &files, "impact diff:change.diff");
+        assert_eq!(v["breaking_callers"], 0, "{tag} re-export:\n{text}");
+    }
+}
+
+// B3 and B11: a test calling a changed signature breaks too, is counted apart, and one breaking
+// caller is no low blast radius.
+#[test]
+fn a_test_caller_of_a_changed_signature_is_breaking() {
+    let cart = |ps: &str| {
+        format!(
+            "public class Cart {{\n    public int add({ps}) {{\n        return a;\n    }}\n}}\n"
+        )
+    };
+    let shop = "public class Shop {\n    void run(Cart c) {\n        c.add(1);\n    }\n}\n";
+    let test = "public class CartTest {\n    @Test\n    void adds() {\n        new Cart().add(1);\n    }\n}\n";
+    let (_, v, text) = impact_sides(
+        "b3",
+        &[
+            (
+                "src/main/java/Cart.java",
+                Some(&cart("int a")),
+                Some(&cart("int a, int b")),
+            ),
+            ("src/main/java/Shop.java", Some(shop), Some(shop)),
+            ("src/test/java/CartTest.java", Some(test), Some(test)),
+        ],
+        "impact diff:change.diff",
+    );
+    assert_eq!(
+        marked(&v, "src/test/java/CartTest.java", 4),
+        Some(true),
+        "{text}"
+    );
+    assert_eq!(
+        (&v["breaking_callers"], &v["breaking_tests"]),
+        (&2.into(), &1.into()),
+        "{text}"
+    );
+    assert!(text.contains("`adds` [breaking]"), "{text}");
+    assert!(text.contains("(1 of them in tests)"), "{text}");
+    assert_eq!(v["blast_radius"], "medium", "{text}");
+}
+
+/// `n` Java classes `S{i}` whose `m{i}` changes as `change` gives, each with a caller when
+/// `called`.
+fn many(n: std::ops::Range<usize>, change: &str, called: bool) -> Vec<(String, String, String)> {
+    let class = |i: usize, ps: &str, v: &str, gone: bool| {
+        let extra = match gone {
+            true => String::new(),
+            false => format!("    public int x{i}() {{\n        return 0;\n    }}\n"),
+        };
+        format!(
+            "public class S{i} {{\n    public int m{i}({ps}) {{\n        return {v};\n    }}\n{extra}}}\n"
+        )
+    };
+    n.map(|i| match change {
+        "body" => (
+            format!("S{i}.java"),
+            class(i, "", "1", true),
+            class(i, "", "2", true),
+        ),
+        "signature" => (
+            format!("S{i}.java"),
+            class(i, "", "1", true),
+            class(i, "int a", "1", true),
+        ),
+        // `x{i}` is removed, and nothing calls it.
+        _ => (
+            format!("S{i}.java"),
+            class(i, "", "1", false),
+            class(i, "", "1", true),
+        ),
+    })
+    .flat_map(|f| {
+        let i: usize = f.0[1..f.0.len() - 5].parse().unwrap_or(0);
+        let user = format!(
+            "public class U{i} {{\n    int u(S{i} s) {{\n        return s.m{i}();\n    }}\n}}\n"
+        );
+        let caller = (format!("U{i}.java"), user.clone(), user);
+        std::iter::once(f).chain(called.then_some(caller))
+    })
+    .collect()
+}
+
+fn sides(files: &[(String, String, String)]) -> Vec<(&str, Option<&str>, Option<&str>)> {
+    (files.iter())
+        .map(|(p, o, n)| (p.as_str(), Some(o.as_str()), Some(n.as_str())))
+        .collect()
+}
+
+// B4: a removed definition nothing uses takes no slot of the cap; the slot goes to the next
+// target, and the counts add up.
+#[test]
+fn unused_removed_definitions_free_their_slots() {
+    let mut files = many(0..10, "removed", false);
+    files.extend(many(10..50, "body", false));
+    let (res, v, text) = impact_sides("b4", &sides(&files), "impact diff:change.diff");
+    assert_eq!(res.targets.len(), 20, "{text}");
+    assert_eq!(v["unused_targets"], 10, "{text}");
+    assert!(
+        text.contains("(20 analyzed + 20 past the cap + 10 noted = 50 target(s))"),
+        "{text}"
+    );
+}
+
+// B11: the risky targets past the cap are named first; many breaking callers are a high
+// blast radius.
+#[test]
+fn risky_targets_past_the_cap_are_named_first() {
+    let mut files = many(0..5, "body", true);
+    files.extend(many(5..27, "signature", true));
+    let (_, v, text) = impact_sides("b11", &sides(&files), "impact diff:change.diff");
+    let risky = v["risky_omitted_targets"].as_array().map_or(0, Vec::len);
+    assert_eq!(risky, 2, "{text}");
+    assert!(text.contains("named first"), "{text}");
+    let omitted = text.split("## Omitted Targets").nth(1).unwrap_or("");
+    let first = omitted.lines().find(|l| l.starts_with("- ")).unwrap_or("");
+    assert!(first.contains("(removed or re-declared)"), "{text}");
+    assert_eq!(v["blast_radius"], "high", "{text}");
+}
+
+// B5: a diff older than its file removes nothing the file still defines.
+#[test]
+fn a_stale_diff_removes_nothing_the_file_still_has() {
+    let a = "public class A {\n    public int foo(int a) {\n        return a;\n    }\n\n    public int bar(int a) {\n        return a;\n    }\n}\n";
+    let a_new = "public class A {\n    public int foo(int a) {\n        return a;\n    }\n}\n";
+    let b = "public class B {\n    public int bar(int a) {\n        return a;\n    }\n    void u(B b, A x) {\n        b.bar(1);\n        x.bar(2);\n    }\n}\n";
+    // The tree is still the old one.
+    let (_, v, text) = impact_raw(
+        "b5",
+        &[("A.java", a), ("B.java", b)],
+        &unified("A.java", Some(a), Some(a_new)),
+        "impact diff:change.diff",
+    );
+    assert!(text.contains("the diff does not match A.java"), "{text}");
+    assert_eq!(v["breaking_callers"], 0, "{text}");
+    assert!(!text.contains("[removed]"), "{text}");
+}
+
+// B6: a C++ header's overloads are told apart by their argument count.
+#[test]
+fn header_overloads_are_told_apart() {
+    let h = |ps: &str| {
+        format!(
+            "struct Vec {{\n    double x, y;\n    Vec scale(double k) const;\n    Vec scale({ps}) const;\n}};\n"
+        )
+    };
+    let main = "#include \"geo.h\"\n\ndouble area(const Vec& a) {\n    Vec b = a.scale(2.0);\n    Vec c = a.scale(1.0, 3.0);\n    return b.x + c.y;\n}\n";
+    let (_, v, text) = impact_sides(
+        "b6",
+        &[
+            (
+                "src/geo.h",
+                Some(&h("double kx, double ky")),
+                Some(&h("double kx, double ky, double kz")),
+            ),
+            ("src/main.cpp", Some(main), Some(main)),
+        ],
+        "impact diff:change.diff",
+    );
+    assert_eq!(marked(&v, "src/main.cpp", 4), None, "{text}");
+    assert_eq!(marked(&v, "src/main.cpp", 5), Some(true), "{text}");
+}
+
+// B7: a call site counts once however many changed targets it calls.
+#[test]
+fn a_call_site_counts_once() {
+    let cart = |p: &str| {
+        format!(
+            "public class Cart {{\n    public int add(int a{p}) {{\n        return a;\n    }}\n    public int sub(int a{p}) {{\n        return a;\n    }}\n}}\n"
+        )
+    };
+    let shop =
+        "public class Shop {\n    int run(Cart c) {\n        return c.add(c.sub(1));\n    }\n}\n";
+    let (_, v, text) = impact_sides(
+        "b7",
+        &[
+            ("Cart.java", Some(&cart("")), Some(&cart(", int b"))),
+            ("Shop.java", Some(shop), Some(shop)),
+        ],
+        "impact diff:change.diff",
+    );
+    assert_eq!(v["breaking_callers"], 1, "{text}");
+    assert_eq!(v["total_direct_callers"], 1, "{text}");
+    assert!(text.contains("Breaking risk: 1 caller(s)"), "{text}");
+}
+
+// B9: TypeScript lets an implementor take fewer parameters than its interface; Java does not.
+#[test]
+fn an_implementor_with_fewer_parameters_breaks_by_its_language() {
+    let ts = |ps: &str| format!("export interface Repo {{\n    save({ps}): void;\n}}\n");
+    let mem = "import { Repo } from \"./repo\";\nexport class Mem implements Repo {\n    save(user: string): void {\n    }\n}\n";
+    let (res, _, text) = impact_sides(
+        "b9_ts",
+        &[
+            (
+                "repo.ts",
+                Some(&ts("user: string")),
+                Some(&ts("user: string, audit: string")),
+            ),
+            ("mem.ts", Some(mem), Some(mem)),
+        ],
+        "impact diff:change.diff",
+    );
+    let t = target(&res, "Repo.save", "signature").expect(&text);
+    assert!(t.implementors.is_empty(), "{text}");
+    let java = |ps: &str| format!("public interface Repo {{\n    void save({ps});\n}}\n");
+    let mem = "public class Mem implements Repo {\n    public void save(String user) {\n    }\n}\n";
+    let (res, _, text) = impact_sides(
+        "b9_java",
+        &[
+            (
+                "Repo.java",
+                Some(&java("String user")),
+                Some(&java("String user, String audit")),
+            ),
+            ("Mem.java", Some(mem), Some(mem)),
+        ],
+        "impact diff:change.diff",
+    );
+    let t = target(&res, "Repo.save", "signature").expect(&text);
+    assert_eq!(t.implementors.len(), 1, "{text}");
+}
+
+// B10: `Main.go` names a method when no such file exists.
+#[test]
+fn a_focus_that_is_no_file_is_a_name() {
+    let main = |v: &str| {
+        format!(
+            "public class Main {{\n    public int go(int a) {{\n        return a;\n    }}\n    public int stop(int a) {{\n        return {v};\n    }}\n}}\n"
+        )
+    };
+    let u =
+        "public class U {\n    void u(Main m) {\n        m.go(1);\n        m.stop(1);\n    }\n}\n";
+    let (res, _, text) = impact_sides(
+        "b10",
+        &[
+            ("Main.java", Some(&main("a")), Some(&main("a + 2"))),
+            ("U.java", Some(u), Some(u)),
+        ],
+        "impact diff:change.diff Main.go",
+    );
+    let names: Vec<&str> = res.targets.iter().map(|t| t.target.as_str()).collect();
+    assert_eq!(names, ["Main.go"], "{text}");
+}
+
+/// The breaking decision as each language decides it: (change, context) -> breaks.
+const CHANGES: &[&str] = &[
+    "removed", "more", "fewer", "typed", "optional", "renamed", "moved",
+];
+const CONTEXTS: &[&str] = &[
+    "unchanged",
+    "edited",
+    "test",
+    "homonym",
+    "new-place",
+    "other-overload",
+    "multiline",
+];
+
+/// Whether the call breaks by `lang`'s rules; `None`: the cell does not apply.
+fn semantics(lang: &str, change: &str, ctx: &str) -> Option<bool> {
+    let applies = match ctx {
+        "new-place" => change == "moved",
+        "other-overload" => matches!(lang, "java" | "csharp"),
+        _ => true,
+    };
+    if !applies || (change == "optional" && lang == "java") {
+        return None;
+    }
+    let takes_away = match change {
+        "removed" | "more" | "fewer" | "moved" => true,
+        // Python does not check annotations when it runs.
+        "typed" => lang != "python",
+        // An optional parameter, or a renamed one passed by position.
+        _ => false,
+    };
+    // An edited call may already fit; a namesake, the new place or another overload is
+    // another function.
+    Some(takes_away && matches!(ctx, "unchanged" | "test" | "multiline"))
+}
+
+/// The cells where this tool knowingly differs from the language: (language, change,
+/// context, what it gives, why).
+const MATRIX_LIMITS: &[(&str, &str, &str, bool, &str)] = &[
+    ("python", "typed", "unchanged", true, PY_TYPED),
+    ("python", "typed", "test", true, PY_TYPED),
+    ("python", "typed", "multiline", true, PY_TYPED),
+];
+
+const PY_TYPED: &str = "a changed annotation is a changed contract: a type checker rejects the \
+    call, though the interpreter runs it";
+
+/// A file's path, old and new text.
+type Sides = (String, Option<String>, Option<String>);
+
+/// One cell's project: (path, old, new) files, the call's path and line.
+fn matrix_files(lang: &str, change: &str, ctx: &str) -> (Vec<Sides>, String, u64) {
+    // (name, type, optional) of the old and new parameters, and the call's arguments.
+    let p = |n: &'static str, t: &'static str| (n, t, false);
+    let (old, new, args): (Vec<_>, Vec<_>, &str) = match change {
+        "more" => (vec![p("a", "int")], vec![p("a", "int"), p("b", "int")], "1"),
+        "fewer" => (
+            vec![p("a", "int"), p("b", "int")],
+            vec![p("a", "int")],
+            "1, 2",
+        ),
+        "typed" => (vec![p("a", "int")], vec![p("a", "str")], "1"),
+        "optional" => (
+            vec![p("a", "int")],
+            vec![p("a", "int"), ("b", "int", true)],
+            "1",
+        ),
+        "renamed" => (vec![p("a", "int")], vec![p("b", "int")], "1"),
+        _ => (vec![p("a", "int")], vec![p("a", "int")], "1"),
+    };
+    let args = if ctx == "other-overload" {
+        "1, 2, 3"
+    } else {
+        args
+    };
+    let ty = |t: &str| match (lang, t) {
+        ("java", "str") => "String",
+        ("csharp", "str") => "string",
+        ("typescript", "int") => "number",
+        ("typescript", "str") => "string",
+        (_, t) => {
+            if t == "int" {
+                "int"
+            } else {
+                "str"
+            }
+        }
+    };
+    let params = |ps: &[(&str, &str, bool)]| {
+        let one = |&(n, t, opt): &(&str, &str, bool)| match (lang, opt) {
+            ("java" | "csharp", false) => format!("{} {n}", ty(t)),
+            ("csharp", true) => format!("{} {n} = 0", ty(t)),
+            ("typescript", false) => format!("{n}: {}", ty(t)),
+            ("typescript", true) => format!("{n}?: {}", ty(t)),
+            (_, false) => format!("{n}: {}", ty(t)),
+            (_, true) => format!("{n}: {} = 0", ty(t)),
+        };
+        ps.iter().map(one).collect::<Vec<_>>().join(", ")
+    };
+    let three = [p("a", "int"), p("b", "int"), p("c", "int")];
+    // A definition of `add`, and a file (a class, a module) holding `defs`.
+    let def = |ps: &str| match lang {
+        "java" => format!("    public int add({ps}) {{\n        return 0;\n    }}\n"),
+        "csharp" => format!("    public int add({ps})\n    {{\n        return 0;\n    }}\n"),
+        "typescript" => format!("export function add({ps}): number {{\n    return 0;\n}}\n"),
+        _ => format!("def add({ps}):\n    return 0\n"),
+    };
+    let holder = |name: &str, defs: &str| match lang {
+        "java" => format!("public class {name} {{\n{defs}}}\n"),
+        "csharp" => format!("public class {name}\n{{\n{defs}}}\n"),
+        "typescript" => format!("{defs}export const keep{name} = 1;\n"),
+        _ => format!("{defs}KEEP_{} = 1\n", name.to_uppercase()),
+    };
+    let path = |name: &str| match lang {
+        "java" => format!("{name}.java"),
+        "csharp" => format!("{name}.cs"),
+        "typescript" => format!("src/{}.ts", name.to_lowercase()),
+        _ => format!("pkg/{}.py", name.to_lowercase()),
+    };
+    let sibling = match ctx {
+        "other-overload" => def(&params(&three)),
+        _ => String::new(),
+    };
+    let gone = matches!(change, "removed" | "moved");
+    let new_def = if gone {
+        String::new()
+    } else {
+        def(&params(&new))
+    };
+    let mut files = vec![(
+        path("Cart"),
+        Some(holder("Cart", &(def(&params(&old)) + &sibling))),
+        Some(holder("Cart", &(new_def + &sibling))),
+    )];
+    if change == "moved" {
+        files.push((
+            path("Basket"),
+            None,
+            Some(holder("Basket", &def(&params(&old)))),
+        ));
+    }
+    if ctx == "homonym" {
+        let other = holder("Other", &def(&params(&old)));
+        files.push((path("Other"), Some(other.clone()), Some(other)));
+    }
+    if lang == "python" {
+        files.push((
+            "pkg/__init__.py".into(),
+            Some(String::new()),
+            Some(String::new()),
+        ));
+    }
+    // The caller: what it calls `add` on (a class, a module), in a test or not.
+    let via = match ctx {
+        "homonym" => "Other",
+        "new-place" => "Basket",
+        _ => "Cart",
+    };
+    let call = |tail: &str| match (lang, ctx) {
+        ("java" | "csharp", "multiline") => format!("c.add(\n            {args}){tail}"),
+        ("java" | "csharp", _) => format!("c.add({args}){tail}"),
+        (_, "multiline") => format!("add(\n        {args},\n    ){tail}"),
+        _ => format!("add({args}){tail}"),
+    };
+    let test = ctx == "test";
+    let module = via.to_lowercase();
+    let caller = |tail: &str| match lang {
+        "java" => format!(
+            "public class Shop {{\n    int run({via} c) {{\n        return {};\n    }}\n}}\n",
+            call(&format!("{tail};"))
+        ),
+        "csharp" => format!(
+            "public class Shop\n{{\n    public int run({via} c)\n    {{\n        return {};\n    }}\n}}\n",
+            call(&format!("{tail};"))
+        ),
+        "typescript" => {
+            let from = if test {
+                format!("../src/{module}")
+            } else {
+                format!("./{module}")
+            };
+            format!(
+                "import {{ add }} from \"{from}\";\n\nexport function run(): number {{\n    return {};\n}}\n",
+                call(&format!("{tail};"))
+            )
+        }
+        _ => format!(
+            "from pkg.{module} import add\n\n\ndef run():\n    return {}\n",
+            call(tail)
+        ),
+    };
+    let (at, line) = match (lang, test) {
+        ("java", false) => ("Shop.java", 3),
+        ("java", true) => ("tests/ShopTest.java", 3),
+        ("csharp", false) => ("Shop.cs", 5),
+        ("csharp", true) => ("tests/ShopTests.cs", 5),
+        ("typescript", false) => ("src/shop.ts", 4),
+        ("typescript", true) => ("tests/shop.test.ts", 4),
+        (_, false) => ("shop.py", 5),
+        (_, true) => ("tests/test_shop.py", 5),
+    };
+    let new_caller = if ctx == "edited" {
+        caller(" + 0")
+    } else {
+        caller("")
+    };
+    files.push((at.into(), Some(caller("")), Some(new_caller)));
+    (files, at.into(), line)
+}
+
+#[test]
+fn breaking_decision_matrix() {
+    let cells: Vec<(&str, &str, &str, bool)> = ["java", "csharp", "typescript", "python"]
+        .iter()
+        .flat_map(|&l| {
+            CHANGES
+                .iter()
+                .flat_map(move |&c| CONTEXTS.iter().map(move |&x| (l, c, x)))
+        })
+        .filter_map(|(l, c, x)| Some((l, c, x, semantics(l, c, x)?)))
+        .collect();
+    let threads = 8;
+    let failures: Vec<String> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..threads)
+            .map(|k| {
+                let cells = &cells;
+                s.spawn(move || {
+                    let mut bad = Vec::new();
+                    for (n, &(l, c, x, want)) in cells.iter().enumerate() {
+                        if n % threads != k {
+                            continue;
+                        }
+                        let (files, at, line) = matrix_files(l, c, x);
+                        let files: Vec<_> = (files.iter())
+                            .map(|(p, o, n)| (p.as_str(), o.as_deref(), n.as_deref()))
+                            .collect();
+                        let tag = format!("m_{l}_{c}_{x}");
+                        let (_, v, text) = impact_sides(&tag, &files, "impact diff:change.diff");
+                        let got = marked(&v, &at, line) == Some(true);
+                        let want = (MATRIX_LIMITS.iter())
+                            .find(|&&(ll, cc, xx, ..)| (ll, cc, xx) == (l, c, x))
+                            .map_or(want, |&(.., g, _)| g);
+                        if got != want {
+                            bad.push(format!("{l}/{c}/{x}: want {want}, got {got}\n{text}"));
+                        }
+                    }
+                    bad
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().expect("matrix thread"))
+            .collect()
+    });
+    let summary: Vec<&str> = failures
+        .iter()
+        .map(|f| f.split(':').next().unwrap_or(""))
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "{} of {} cells differ: {summary:?}\n\n{}",
+        failures.len(),
+        cells.len(),
+        failures.join("\n=====\n")
+    );
 }

@@ -304,6 +304,7 @@ fn run_impact_cli(args: &[String]) {
     }
 
     let mut path = vfs::current_dir();
+    let mut path_given = false;
     let mut depth: Option<usize> = None;
     let mut requested_depth: Option<usize> = None;
     let mut depth_note: Option<String> = None;
@@ -340,9 +341,11 @@ fn run_impact_cli(args: &[String]) {
             i += 1;
             if let Some(p) = args.get(i) {
                 path = PathBuf::from(p);
+                path_given = true;
             }
         } else if let Some(val) = arg.strip_prefix("--path=") {
             path = PathBuf::from(val);
+            path_given = true;
         } else if arg == "--depth" || arg == "-d" {
             i += 1;
             let raw = args.get(i).map(String::as_str).unwrap_or("");
@@ -388,6 +391,15 @@ fn run_impact_cli(args: &[String]) {
     }
 
     let max_results = max_results.clamp(1, 200);
+    // The flags a hint repeats, so a pasted hint analyzes the same directory as deep.
+    let cli_flags = format!(
+        "{}{}",
+        match path_given {
+            true => format!(" --path {}", shell_quote(&path.display().to_string())),
+            false => String::new(),
+        },
+        depth.map_or(String::new(), |d| format!(" --depth {d}"))
+    );
     // Targets given with `--diff` single out its targets.
     let focus = || focus_inputs(&targets, &path);
     let res = if let Some(df) = diff_file.as_ref().filter(|d| d.as_os_str() != "-") {
@@ -412,7 +424,7 @@ fn run_impact_cli(args: &[String]) {
                     None,
                 )
                 .map(|mut r| {
-                    r.focus = Some(format!("haluz impact --diff {label}"));
+                    r.focus = Some(format!("haluz impact --diff {}", shell_quote(&label)));
                     r
                 })
             })
@@ -478,7 +490,20 @@ fn run_impact_cli(args: &[String]) {
         })
     };
 
+    let res = res.map(|mut r| {
+        r.cli = Some(cli_flags);
+        r
+    });
     print_impact_cli_result(res, json_mode, include_source);
+}
+
+/// `s` as one shell word: quoted unless it holds only characters no shell treats specially.
+fn shell_quote(s: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_-./:@%+=,".contains(c);
+    match !s.is_empty() && s.chars().all(plain) {
+        true => s.to_string(),
+        false => format!("'{}'", s.replace('\'', "'\\''")),
+    }
 }
 
 fn print_impact_cli_result(

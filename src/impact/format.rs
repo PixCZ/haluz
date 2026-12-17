@@ -127,12 +127,19 @@ impl ImpactResult {
             "# Impact: {target_label} ({}, {depth_desc}) — blast radius: {}",
             self.mode, self.blast_radius
         );
-        let missing: usize = self.targets.iter().map(|t| t.implementors.len()).sum();
-        let callers = self.breaking_callers.saturating_sub(missing);
+        let missing: HashSet<(&str, usize)> = (self.targets.iter())
+            .flat_map(|t| t.implementors.iter().map(|i| (i.path.as_str(), i.line)))
+            .collect();
+        let callers = self.breaking_callers.saturating_sub(missing.len());
+        let missing = missing.len();
         if callers > 0 {
+            let tests = match self.breaking_tests {
+                0 => String::new(),
+                n => format!(" ({n} of them in tests)"),
+            };
             let _ = writeln!(
                 out,
-                "- Breaking risk: {callers} caller(s) on unchanged lines still use changed signatures/removed definitions"
+                "- Breaking risk: {callers} caller(s) on unchanged lines still use changed signatures/removed definitions{tests}"
             );
         }
         if missing > 0 {
@@ -178,8 +185,19 @@ impl ImpactResult {
                 self.omitted.len(),
                 match risky {
                     0 => "every removed or re-declared one is analyzed here".to_string(),
-                    n => format!("{n} removed or re-declared one(s) among them"),
+                    n => format!("{n} removed or re-declared one(s) among them, named first"),
                 }
+            );
+        }
+        if self.unused_targets > 0 {
+            let _ = writeln!(
+                out,
+                "- {} removed or moved definition(s) without any use left are named in the notes ({} analyzed + {} past the cap + {} noted = {} target(s))",
+                self.unused_targets,
+                self.total_targets,
+                self.omitted.len(),
+                self.unused_targets,
+                self.total_targets + self.omitted.len() + self.unused_targets
             );
         }
 
@@ -251,20 +269,27 @@ impl ImpactResult {
         if !self.omitted.is_empty() {
             // An inline diff cannot be repeated with names after it: only a saved one can.
             let ask = match (&self.focus, self.mode) {
-                (Some(q), _) => format!("ask `{q} <name> ...`"),
+                (Some(q), _) => format!("ask `{}`", self.ask(q, "<name> ...")),
                 (None, "diff") => {
                     "save the diff to a file and ask `impact diff:FILE <name> ...`".to_string()
                 }
-                (None, _) => "ask `impact <name> ...`".to_string(),
+                (None, _) => match self.cli {
+                    Some(_) => format!("ask `{}`", self.ask("haluz impact", "<name> ...")),
+                    None => "ask `impact <name> ...`".to_string(),
+                },
             };
             let _ = writeln!(
                 out,
                 "\n## Omitted Targets ({ask}, up to {MAX_IMPACT_TARGETS} per query)"
             );
             let named = &self.omitted[..self.omitted.len().min(MAX_OMITTED_NAMES)];
-            for (path, ts) in by_file(named, |o| o.path.as_deref().unwrap_or("(no file)")) {
-                let names: Vec<&str> = ts.iter().map(|o| o.name.as_str()).collect();
-                let _ = writeln!(out, "- {path}: {}", names.join(" "));
+            // The removed and re-declared ones first: their callers may break.
+            let (risky, rest): (Vec<_>, Vec<_>) = named.iter().partition(|o| o.risky);
+            for (group, ts) in [(" (removed or re-declared)", risky), ("", rest)] {
+                for (path, ts) in by_file(ts, |o| o.path.as_deref().unwrap_or("(no file)")) {
+                    let names: Vec<&str> = ts.iter().map(|o| o.name.as_str()).collect();
+                    let _ = writeln!(out, "- {path}{group}: {}", names.join(" "));
+                }
             }
             more(
                 &mut out,
@@ -286,6 +311,12 @@ impl ImpactResult {
             }
         }
         out
+    }
+
+    /// `base` asking for `names` the way this answer was asked: a command line keeps its
+    /// `--path` and `--depth`.
+    fn ask(&self, base: &str, names: &str) -> String {
+        format!("{base} {names}{}", self.cli.as_deref().unwrap_or(""))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -355,7 +386,7 @@ impl ImpactResult {
                     (_, true) => {
                         format!(" past the cap ({FOCUS_LINES} per target, {FOCUS_TOTAL} in all)")
                     }
-                    (Some(q), false) => format!("; `{q} {}` shows them", t.target),
+                    (Some(q), false) => format!("; `{}` shows them", self.ask(q, &t.target)),
                     (None, false) => " (see the diff)".to_string(),
                 };
                 let _ = writeln!(out, "... {n} more changed line(s){how}");
@@ -408,10 +439,16 @@ impl ImpactResult {
         if detail == Detail::Added {
             let unlisted = t.total_transitive + t.total_tests;
             if unlisted > 0 {
+                let base = match self.cli {
+                    Some(_) => "haluz impact",
+                    None => "impact",
+                };
                 let _ = writeln!(
                     out,
-                    "- {} transitive caller(s), {} test(s) of a new definition not listed; ask `impact {}`",
-                    t.total_transitive, t.total_tests, t.target
+                    "- {} transitive caller(s), {} test(s) of a new definition not listed; ask `{}`",
+                    t.total_transitive,
+                    t.total_tests,
+                    self.ask(base, &t.target)
                 );
             }
         } else {
@@ -508,6 +545,9 @@ fn write_tests(out: &mut String, path: &str, ts: &[&TestRef]) {
         let mut name = format!("`{}`", short_name(&tc.enclosing, path));
         if tc.confidence != "exact" {
             let _ = write!(name, " [{}]", tc.confidence);
+        }
+        if tc.breaking {
+            name.push_str(" [breaking]");
         }
         match runs.iter_mut().find(|(s, _)| *s == suffix) {
             Some((_, names)) if names.contains(&name) => {}

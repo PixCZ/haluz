@@ -22,17 +22,36 @@ impl Arity {
     }
 }
 
-/// The changed (or removed) overloads of a target and its untouched siblings in the same owner.
+/// The changed (or removed) overloads of a target and its siblings in the same owner, each
+/// sibling with how risky its own change is (`change_rank`, 4 for none).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Overloads {
     pub(super) touched: Vec<Arity>,
-    pub(super) untouched: Vec<Arity>,
+    pub(super) untouched: Vec<(Arity, u8)>,
+    /// The target's own `change_rank`.
+    pub(super) rank: u8,
 }
 
 impl Overloads {
-    /// A call with `n` arguments can only mean an untouched overload.
-    pub(super) fn other_overload(&self, n: usize) -> bool {
-        self.untouched.iter().any(|a| a.fits(n)) && !self.touched_fits(n)
+    /// Whether a call with `n` arguments is this target's: `None` when it means a sibling (one
+    /// that alone fits it, or a riskier change that fits it too, or that takes a call no
+    /// overload fits), else whether a sibling fits it as well.
+    pub(super) fn claims(&self, n: usize) -> Option<bool> {
+        let mine = self.touched_fits(n);
+        let fitting = || self.untouched.iter().filter(|(a, _)| a.fits(n));
+        let riskier = |r: u8| r < self.rank;
+        if fitting().any(|&(_, r)| riskier(r)) {
+            return None;
+        }
+        match (mine, fitting().next().is_some()) {
+            (true, other) => Some(other),
+            (false, true) => None,
+            // No overload fits it: the riskiest change answers for it.
+            (false, false) => match self.untouched.iter().any(|&(_, r)| riskier(r)) {
+                true => None,
+                false => Some(false),
+            },
+        }
     }
 
     /// A call with `n` arguments fits a changed or removed overload.
@@ -42,41 +61,25 @@ impl Overloads {
 }
 
 /// Languages whose overloads are separate methods told apart by their arguments (TypeScript's
-/// overload signatures share one body; Scala's implicit parameter lists hide arguments).
+/// overload signatures share one body; Scala's implicit parameter lists hide arguments). C is
+/// in: a `.h` header parses as C and may hold C++ classes, and a C file's one definition per
+/// name has no sibling to tell apart.
 pub(super) fn overloaded(lang: LangId) -> bool {
     matches!(
         lang,
-        LangId::Java | LangId::CSharp | LangId::Kotlin | LangId::Cpp | LangId::VisualBasic
+        LangId::Java
+            | LangId::CSharp
+            | LangId::Kotlin
+            | LangId::Cpp
+            | LangId::C
+            | LangId::VisualBasic
     )
 }
 
-/// Arities of `touched` and `others` (same-owner overloads in `src`), widened by the old ones a
-/// signature change removed (`old`: the diff's removed lines). `None` when one cannot be read.
-pub(super) fn split(
-    src: &str,
-    touched: &[&SymbolDef],
-    others: &[&SymbolDef],
-    signature_changed: bool,
-    old: Option<&str>,
-    vb: bool,
-) -> Option<Overloads> {
-    if touched.is_empty() || others.is_empty() {
-        return None;
-    }
-    let arity = |d: &&SymbolDef| {
-        let text = src.get(d.span.start_byte..d.span.end_byte)?;
-        declared_arities(text, &d.name, vb)?.first().copied()
-    };
-    let mut touched: Vec<Arity> = touched.iter().map(arity).collect::<Option<_>>()?;
-    if signature_changed {
-        let before = declared_arities(old?, &others.first()?.name, vb)?;
-        if before.is_empty() {
-            return None;
-        }
-        touched.extend(before);
-    }
-    let untouched = others.iter().map(arity).collect::<Option<_>>()?;
-    Some(Overloads { touched, untouched })
+/// The arity of the declaration `d` in `src`; `None` when it cannot be read.
+pub(super) fn arity_of(src: &str, d: &SymbolDef, vb: bool) -> Option<Arity> {
+    let text = src.get(d.span.start_byte..d.span.end_byte)?;
+    declared_arities(text, &d.name, vb)?.first().copied()
 }
 
 /// Parameter counts of the declarations of `name` in `text` (`\0` ends a run of lines), in
@@ -308,18 +311,37 @@ impl Contract {
         })
     }
 
-    /// Whether `decl`, an implementor's declaration of the method, still takes the old
-    /// parameters and not the new ones.
-    pub(super) fn stale(&self, decl: &str) -> bool {
-        let (Some(old), Some(new)) = (&self.old, &self.new) else {
+    /// Whether an implementor whose own declarations of the method are `decls` no longer
+    /// implements the changed one. TypeScript's structural typing accepts a method taking fewer
+    /// parameters, each of the same type where both say one: only a conflict breaks. Java, C#,
+    /// Kotlin, Rust and Swift need the new parameters exactly. One that declares none inherits
+    /// it, and one not read is no conflict.
+    pub(super) fn implementor_breaks(&self, decls: &[String]) -> bool {
+        let Some(new) = &self.new else {
             return false;
         };
-        let shapes = |ps: &[Param]| ps.iter().map(|p| p.shape.clone()).collect::<Vec<_>>();
-        let decl = squeeze(decl, self.lang);
-        let params = split_decl(&decl, &self.name).and_then(|(_, p)| p);
-        params
-            .and_then(|p| parse_param_list(p, self.lang))
-            .is_some_and(|ps| shapes(&ps) == shapes(old) && shapes(&ps) != shapes(new))
+        let read: Option<Vec<Vec<Param>>> = (decls.iter())
+            .map(|d| {
+                let d = squeeze(d, self.lang);
+                let params = split_decl(&d, &self.name)?.1?;
+                parse_param_list(params, self.lang)
+            })
+            .collect();
+        let ty = |p: &Param| p.shape.split('|').next().unwrap_or("").to_string();
+        let fits = |own: &[Param]| match self.lang {
+            LangId::TypeScript | LangId::JavaScript => {
+                own.iter().skip(new.len()).all(|p| p.optional || p.variadic)
+                    && own.iter().zip(new).all(|(o, n)| {
+                        let (o, n) = (ty(o), ty(n));
+                        o.is_empty() || n.is_empty() || o == n
+                    })
+            }
+            _ => own
+                .iter()
+                .map(|p| &p.shape)
+                .eq(new.iter().map(|p| &p.shape)),
+        };
+        read.is_some_and(|ps| !ps.is_empty() && !ps.iter().any(|p| fits(p)))
     }
 
     fn fits(&self, args: &[String]) -> bool {
