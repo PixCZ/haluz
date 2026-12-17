@@ -1,0 +1,821 @@
+//! Reads and writes of module-level constants and variables (`RATE`, `conf.MAX_RETRY`,
+//! `limits::CAP`, `limits.MaxN`), scoped the way the language scopes them: the defining file,
+//! its Go or Kotlin package, and files that import the name or its module. One pass over the
+//! syntax tree's identifier leaves serves every covered language.
+
+use tree_sitter::Node;
+
+use super::*;
+
+/// Languages whose module-level names are matched here.
+fn covered(lang: LangId) -> bool {
+    matches!(
+        lang,
+        LangId::TypeScript
+            | LangId::JavaScript
+            | LangId::Python
+            | LangId::Go
+            | LangId::Rust
+            | LangId::C
+            | LangId::Cpp
+            | LangId::Php
+            | LangId::Kotlin
+            | LangId::Bash
+    )
+}
+
+/// The language of a file's code: a Vue or Svelte component's scripts are TypeScript.
+fn code_lang(path: &Path, lang: LangId) -> LangId {
+    if lang == LangId::Html && crate::lang::web::is_component(path) {
+        LangId::TypeScript
+    } else {
+        lang
+    }
+}
+
+/// Leaves that name a value (`variable_name` is Bash's `$MAX`, `name` PHP's).
+const VALUE_KINDS: &[&str] = &[
+    "identifier",
+    "shorthand_property_identifier",
+    "shorthand_field_identifier",
+    "simple_identifier",
+    "name",
+    "variable_name",
+];
+/// Leaves that name a member: a use only after a module (`calc.RATE`, `limits.MaxN`); else an
+/// object key, struct field or class property of that name.
+const MEMBER_KINDS: &[&str] = &["property_identifier", "field_identifier"];
+
+/// A module-level constant or variable, not a `mod`, namespace, type alias or macro function.
+fn is_value_def(d: &SymbolDef) -> bool {
+    let Some((head, tail)) = d.signature.split_once(d.name.as_str()) else {
+        return false;
+    };
+    d.kind == SymbolKind::Variable
+        && d.owner_type.is_none()
+        && !tail.starts_with('(')
+        && !head
+            .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '!'))
+            .any(|w| {
+                matches!(
+                    w,
+                    "mod"
+                        | "namespace"
+                        | "module"
+                        | "typedef"
+                        | "using"
+                        | "concept"
+                        | "template"
+                        | "type"
+                        | "macro_rules!"
+                )
+            })
+}
+
+/// How a use relates to the name.
+#[derive(Clone, Copy, PartialEq)]
+enum Role {
+    Read,
+    Write,
+    /// Declares a local or parameter of that name.
+    Decl,
+    /// Python `X = ..`: a local inside a function (without `global X`), a write outside.
+    Assign,
+}
+
+struct Use<'a> {
+    at: usize,
+    line: usize,
+    name: &'a str,
+    role: Role,
+    /// How the name reaches a definition; `None`: nothing in this file ties it to one.
+    how: Option<(Confidence, String)>,
+}
+
+impl QuerySession {
+    /// Uses of the module-level constants and variables among `defs`. Returns how many uses of
+    /// the name nothing ties to them (left out), and a language whose uses are not searched.
+    pub(super) fn match_module_name_uses(
+        &mut self,
+        candidates: &[PathBuf],
+        symbol: &str,
+        defs: &[MatchedDef],
+        calls: &mut Vec<MatchedCall>,
+    ) -> (usize, Option<LangId>) {
+        let lang_of = |p: &PathBuf| self.files.get(p).map(|f| code_lang(p, f.lang));
+        let mut targets: Vec<&MatchedDef> = defs.iter().filter(|d| is_value_def(&d.def)).collect();
+        // `src/calc.ts RATE` and impact's lookups mean that file's definition, not its namesakes.
+        if let Some(home) = &self.prefer_path
+            && targets.iter().any(|d| d.path == *home)
+        {
+            targets.retain(|d| d.path == *home);
+        }
+        let unsearched = targets.iter().filter_map(|d| lang_of(&d.path)).find(|l| {
+            !covered(*l)
+                && !l.is_config()
+                && !matches!(
+                    l,
+                    LangId::Markdown | LangId::Html | LangId::Css | LangId::Sql
+                )
+        });
+        targets.retain(|d| lang_of(&d.path).is_some_and(covered));
+        if targets.is_empty() {
+            return (0, unsearched);
+        }
+        let def_files: HashSet<PathBuf> = targets.iter().map(|d| d.path.clone()).collect();
+        let spans: Vec<(PathBuf, Span)> = targets
+            .iter()
+            .map(|d| (d.path.clone(), d.def.span))
+            .collect();
+        // Imports map to files through the index, filled from the candidates when empty.
+        let temp_index = self.files_by_name.is_empty();
+        if temp_index {
+            self.index_source_files(candidates.to_vec());
+        }
+        let via = self.name_sources(candidates, symbol, &def_files);
+        let mut unexplained = 0;
+        for path in candidates {
+            unexplained += self.module_name_uses_in(path, symbol, &def_files, &via, &spans, calls);
+        }
+        if temp_index {
+            self.files_by_name.clear();
+            self.files_by_dir.clear();
+        }
+        (unexplained, unsearched)
+    }
+
+    fn module_name_uses_in(
+        &self,
+        path: &PathBuf,
+        symbol: &str,
+        def_files: &HashSet<PathBuf>,
+        via: &HashSet<PathBuf>,
+        def_spans: &[(PathBuf, Span)],
+        calls: &mut Vec<MatchedCall>,
+    ) -> usize {
+        let (Some(facts), Some(src)) = (self.files.get(path), self.sources.get(path)) else {
+            return 0;
+        };
+        let lang = code_lang(path, facts.lang);
+        if !covered(lang) {
+            return 0;
+        }
+        // How the bare name and import aliases reach a definition in this file.
+        let mut names: Vec<(&str, Confidence, String)> = Vec::new();
+        // The bare name means another thing here: an own definition or another module's import.
+        let mut other = false;
+        if def_files.contains(path) {
+            names.push((symbol, Confidence::Exact, "same file".to_string()));
+        } else if facts
+            .symbols
+            .iter()
+            .any(|s| s.name == symbol && s.owner_type.is_none())
+        {
+            other = true;
+        } else if matches!(lang, LangId::Go | LangId::Kotlin)
+            && def_files.iter().any(|d| d.parent() == path.parent())
+        {
+            names.push((symbol, Confidence::Exact, "same package".to_string()));
+        }
+        let mut glob = None;
+        for imp in facts
+            .imports
+            .iter()
+            .filter(|i| i.original_name == symbol || i.local_name == "*")
+        {
+            let reaches = self.import_reaches(facts, path, lang, imp, symbol, via);
+            if imp.local_name == "*" {
+                // `use super::*` and `from conf import *` bind the name; `export *` passes it on.
+                if reaches && matches!(lang, LangId::Rust | LangId::Python) {
+                    glob.get_or_insert_with(|| format!("import {} *", imp.module_path));
+                }
+            } else if reaches {
+                let how = format!("import {}", imp.module_path);
+                names.push((imp.local_name.as_str(), Confidence::Exact, how));
+            } else if self.import_files(path, lang, imp).is_empty()
+                && module_tail_matches(&imp.module_path, def_files)
+            {
+                // `@/config/calc`: an alias path the resolver does not follow.
+                let how = format!("import {}, path not resolved", imp.module_path);
+                names.push((imp.local_name.as_str(), Confidence::Probable, how));
+            } else {
+                other |= imp.local_name == symbol;
+            }
+        }
+        // An explicit import or definition hides a glob's name.
+        if let Some(how) = glob
+            && !other
+            && !names.iter().any(|n| n.0 == symbol)
+        {
+            names.push((symbol, Confidence::Exact, how));
+        }
+        let qualified = [".", "::", "->"]
+            .iter()
+            .any(|sep| src.contains(&format!("{sep}{symbol}")));
+        if names.is_empty() && other && !qualified {
+            return 0;
+        }
+        let Some(tree) = crate::lang::parse_tree(path, src) else {
+            return 0;
+        };
+        let root = tree.root_node();
+        // `$x` is another name than `x` in PHP and JS, while Bash's `$MAX` reads `MAX`.
+        let word = |c: char| c.is_alphanumeric() || c == '_' || (c == '$' && lang != LangId::Bash);
+        let mut scan: Vec<&str> = vec![symbol];
+        scan.extend(names.iter().map(|n| n.0).filter(|n| *n != symbol));
+        let mut heads: HashMap<String, Option<(Confidence, String)>> = HashMap::new();
+        let mut uses: Vec<Use> = Vec::new();
+        for name in scan {
+            for (at, _) in src.match_indices(name) {
+                let end = at + name.len();
+                if src[..at].ends_with(word) || src[end..].starts_with(word) {
+                    continue;
+                }
+                let Some(node) = root.descendant_for_byte_range(at, end) else {
+                    continue;
+                };
+                let kind = node.kind();
+                let member = MEMBER_KINDS.contains(&kind);
+                let pattern = kind.ends_with("_pattern");
+                if node.start_byte() != at
+                    || node.end_byte() != end
+                    || !(member || pattern || VALUE_KINDS.contains(&kind))
+                    || skipped_context(node, src, end)
+                    || def_spans.iter().any(|(p, sp)| {
+                        p == path && sp.start_byte <= at && at < sp.end_byte.max(sp.start_byte + 1)
+                    })
+                {
+                    continue;
+                }
+                let role = if pattern { Role::Decl } else { role(node) };
+                let how = match head_before(&src[..at]) {
+                    _ if role == Role::Decl => None,
+                    Some(head) => {
+                        if name != symbol {
+                            continue;
+                        }
+                        let bound = heads
+                            .entry(head.to_string())
+                            .or_insert_with(|| self.head_binding(facts, path, head, symbol, via));
+                        match bound {
+                            Some(b) => Some(b.clone()),
+                            None => continue,
+                        }
+                    }
+                    None if member => continue,
+                    None => names
+                        .iter()
+                        .find(|n| n.0 == name)
+                        .map(|n| (n.1, n.2.clone())),
+                };
+                uses.push(Use {
+                    at,
+                    line: node.start_position().row + 1,
+                    name,
+                    role,
+                    how,
+                });
+            }
+        }
+
+        let contains = |s: &SymbolDef, at: usize| s.span.start_byte <= at && at < s.span.end_byte;
+        // Per use, the symbols holding it, found symbol by symbol over the sorted uses: a file of
+        // thousands of uses and definitions costs the uses times their nesting depth. The
+        // functions in symbol order (outer first) and the innermost symbol of any kind.
+        let mut ats: Vec<usize> = uses.iter().map(|u| u.at).collect();
+        ats.sort_unstable();
+        ats.dedup();
+        let mut held: Vec<(Vec<usize>, Option<usize>)> = vec![(Vec::new(), None); ats.len()];
+        for (i, s) in facts.symbols.iter().enumerate() {
+            let from = ats.partition_point(|&at| at < s.span.start_byte);
+            for (at, (chain, inner)) in ats[from..].iter().zip(&mut held[from..]) {
+                if !contains(s, *at) {
+                    break;
+                }
+                if s.kind != SymbolKind::Variable {
+                    chain.push(i);
+                }
+                let len = |j: usize| {
+                    facts
+                        .symbols
+                        .get(j)
+                        .map(|d| d.span.end_byte - d.span.start_byte)
+                };
+                if inner
+                    .is_none_or(|j| len(j).is_some_and(|l| s.span.end_byte - s.span.start_byte < l))
+                {
+                    *inner = Some(i);
+                }
+            }
+        }
+        let held_at = |at: usize| ats.binary_search(&at).ok().and_then(|k| held.get(k));
+        let functions = |at: usize| {
+            held_at(at)
+                .map_or(&[][..], |(chain, _)| chain.as_slice())
+                .iter()
+                .filter_map(|&i| Some((i, facts.symbols.get(i)?)))
+        };
+        // Python binds a name assigned in a function for its whole body, unless `global`; one
+        // assigned in a class body is a class attribute.
+        let python_local = |u: &Use| match functions(u.at).next_back() {
+            Some((_, s)) => {
+                let body = src.get(s.span.start_byte..s.span.end_byte).unwrap_or("");
+                !body.lines().any(|l| {
+                    l.trim_start()
+                        .strip_prefix("global ")
+                        .is_some_and(|g| g.split([',', ' ']).any(|n| n == u.name))
+                })
+            }
+            None => facts
+                .types
+                .iter()
+                .any(|t| t.span.start_byte <= u.at && u.at < t.span.end_byte),
+        };
+        let decls: Vec<(usize, Option<usize>)> = uses
+            .iter()
+            .filter(|u| u.role == Role::Decl || (u.role == Role::Assign && python_local(u)))
+            .map(|u| (u.at, functions(u.at).next_back().map(|(i, _)| i)))
+            .collect();
+        // Another same-named definition nested here (`mod other { const CAP }`) hides the name
+        // inside its module.
+        let hidden: Vec<(usize, usize)> = facts
+            .symbols
+            .iter()
+            .filter(|s| s.name == symbol && s.owner_type.is_none())
+            .filter(|s| !def_spans.iter().any(|(p, sp)| p == path && *sp == s.span))
+            .filter_map(|s| {
+                facts
+                    .symbols
+                    .iter()
+                    .filter(|c| c.span != s.span && contains(c, s.span.start_byte))
+                    .min_by_key(|c| c.span.end_byte - c.span.start_byte)
+                    .map(|c| (c.span.start_byte, c.span.end_byte))
+            })
+            .collect();
+        let decl_ats: HashSet<usize> = decls.iter().map(|(at, _)| *at).collect();
+        // Lines with a call of the name already: a second use there is the same site.
+        let mut call_lines: HashSet<usize> = calls
+            .iter()
+            .filter(|c| c.path == *path)
+            .map(|c| c.line)
+            .collect();
+        let mut unexplained = 0;
+        for u in &uses {
+            if decl_ats.contains(&u.at) {
+                continue;
+            }
+            let qualified = u
+                .how
+                .as_ref()
+                .is_some_and(|_| head_before(&src[..u.at]).is_some());
+            let shadowed = !qualified
+                && (hidden.iter().any(|(a, b)| *a <= u.at && u.at < *b)
+                    || functions(u.at).any(|(i, s)| {
+                        decls.iter().any(|(at, scope)| {
+                            *scope == Some(i) && (lang == LangId::Python || *at < u.at)
+                        }) || s.params.iter().any(|p| {
+                            p.name
+                                .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+                                .any(|t| t == u.name)
+                        }) || find_visible_local(&s.locals, u.name, u.at, false).is_some()
+                    }));
+            if shadowed {
+                continue;
+            }
+            let Some((confidence, how)) = &u.how else {
+                unexplained += usize::from(u.name == symbol && !other);
+                continue;
+            };
+            if !call_lines.insert(u.line) {
+                continue;
+            }
+            let innermost = held_at(u.at).and_then(|(_, inner)| *inner);
+            let site = CallSite {
+                callee_name: symbol.to_string(),
+                receiver: None,
+                args: Vec::new(),
+                enclosing_symbol: innermost,
+                enclosing_type: None,
+                line: u.line,
+                byte_offset: u.at,
+            };
+            let verb = if matches!(u.role, Role::Write | Role::Assign) {
+                "write"
+            } else {
+                "read"
+            };
+            calls.push(MatchedCall {
+                path: path.clone(),
+                line: u.line,
+                enclosing: enclosing_label(facts, &site),
+                confidence: *confidence,
+                reason: format!("{verb} ({how})"),
+                snippet: self.call_snippet(path, u.at, u.line),
+                sort_rank: 0,
+                arity: None,
+            });
+        }
+        unexplained
+    }
+
+    /// `def_files` plus the files that pass the name on (`export * from './calc'`, `pub use
+    /// limits::CAP`, a package `__init__.py` import). A module that builds only re-imports what
+    /// its source exports, so any import of the name there counts. Barrels that never spell the
+    /// name (`export *`) are loaded on the way; four hops at most, so a cycle of barrels ends.
+    fn name_sources(
+        &mut self,
+        candidates: &[PathBuf],
+        symbol: &str,
+        def_files: &HashSet<PathBuf>,
+    ) -> HashSet<PathBuf> {
+        let mut seen: HashSet<PathBuf> = candidates.iter().cloned().collect();
+        let mut frontier = candidates.to_vec();
+        for _ in 0..4 {
+            let mut next = Vec::new();
+            let mut unindexed = Vec::new();
+            for p in &frontier {
+                let (Some(facts), Some(src)) = (self.files.get(p), self.sources.get(p)) else {
+                    continue;
+                };
+                let lang = code_lang(p, facts.lang);
+                // Rust re-exports spell the name, or sit in files the candidates already hold.
+                if !covered(lang) || lang == LangId::Rust {
+                    continue;
+                }
+                let heads: HashSet<&str> = src
+                    .match_indices(symbol)
+                    .filter_map(|(at, _)| head_before(&src[..at]))
+                    .collect();
+                for imp in facts.imports.iter().filter(|i| {
+                    i.original_name == symbol
+                        || i.local_name == "*"
+                        || heads.contains(i.local_name.as_str())
+                }) {
+                    let mut files = self.import_files(p, lang, imp);
+                    if files.is_empty() {
+                        // The file index may hold only the candidates.
+                        files = probe_module(p, lang, &imp.module_path, &self.root);
+                        unindexed.extend(files.iter().cloned());
+                    }
+                    for f in files {
+                        if seen.insert(f.clone()) {
+                            next.push(f);
+                        }
+                    }
+                }
+            }
+            self.index_source_files(std::mem::take(&mut unindexed));
+            if next.is_empty() {
+                break;
+            }
+            self.load_files_parallel(&next);
+            frontier = next;
+        }
+        let mut via = def_files.clone();
+        for _ in 0..4 {
+            let found: Vec<PathBuf> = self
+                .files
+                .iter()
+                .filter(|(p, facts)| {
+                    let lang = code_lang(p, facts.lang);
+                    !via.contains(*p)
+                        && covered(lang)
+                        && !facts
+                            .symbols
+                            .iter()
+                            .any(|s| s.name == symbol && s.owner_type.is_none())
+                        && facts.imports.iter().any(|i| {
+                            (i.local_name == "*"
+                                || (i.local_name == symbol && i.original_name == symbol))
+                                && self.import_reaches(facts, p, lang, i, symbol, &via)
+                        })
+                })
+                .map(|(p, _)| p.clone())
+                .collect();
+            if found.is_empty() {
+                break;
+            }
+            via.extend(found);
+        }
+        via
+    }
+
+    /// Whether `imp` brings the name from a file in `via`. A Rust import's module part is
+    /// resolved as a path head (`crate`, `super`, `limits`); a glob's whole path is one.
+    fn import_reaches(
+        &self,
+        facts: &FileFacts,
+        path: &Path,
+        lang: LangId,
+        imp: &Import,
+        symbol: &str,
+        via: &HashSet<PathBuf>,
+    ) -> bool {
+        if lang != LangId::Rust {
+            return self
+                .import_files(path, lang, imp)
+                .iter()
+                .any(|f| via.contains(f));
+        }
+        let module = if imp.local_name == "*" {
+            Some(imp.module_path.as_str())
+        } else {
+            imp.module_path
+                .strip_suffix(symbol)
+                .and_then(|h| h.strip_suffix("::"))
+        };
+        module.is_some_and(|m| self.head_binding(facts, path, m, symbol, via).is_some())
+    }
+
+    /// Whether `head` in `head.NAME` / `head::NAME` is a module defining the name.
+    fn head_binding(
+        &self,
+        facts: &FileFacts,
+        path: &Path,
+        head: &str,
+        symbol: &str,
+        def_files: &HashSet<PathBuf>,
+    ) -> Option<(Confidence, String)> {
+        let lang = code_lang(path, facts.lang);
+        let hits = |imp: &Import| {
+            self.import_files(path, lang, imp)
+                .iter()
+                .any(|f| def_files.contains(f))
+        };
+        let found = match lang {
+            LangId::Rust => {
+                let first = head.split("::").next().unwrap_or(head);
+                let last = head.rsplit("::").next().unwrap_or(head);
+                if last.starts_with(char::is_uppercase) {
+                    // `Config::MAX`: an associated constant of a type.
+                    false
+                } else if head == "self" {
+                    def_files.contains(path)
+                } else if head == "super" {
+                    // An inline `mod tests` reaches its file; `a/b.rs` reaches `a/mod.rs` or
+                    // `a.rs`, and `a/mod.rs` the module above `a`.
+                    let root = |p: &Path| {
+                        p.file_stem()
+                            .is_some_and(|s| s == "mod" || s == "lib" || s == "main")
+                    };
+                    let dir = path.parent().unwrap_or(path);
+                    let up = if root(path) {
+                        dir.parent().unwrap_or(dir)
+                    } else {
+                        dir
+                    };
+                    def_files.contains(path)
+                        || def_files.iter().any(|d| {
+                            *d == up.with_extension("rs") || (d.parent() == Some(up) && root(d))
+                        })
+                } else if head == "crate" {
+                    def_files.iter().any(|d| {
+                        d.file_stem().is_some_and(|s| s == "lib" || s == "main")
+                            && d.parent().is_some_and(|dir| path.starts_with(dir))
+                    })
+                } else {
+                    // `lim::CAP` after `use crate::limits as lim`.
+                    let full = match facts.imports.iter().find(|i| i.local_name == first) {
+                        Some(i) => format!("{}{}", i.module_path, &head[first.len()..]),
+                        None => head.to_string(),
+                    };
+                    hits(&Import {
+                        local_name: symbol.to_string(),
+                        original_name: symbol.to_string(),
+                        module_path: format!("{full}::{symbol}"),
+                    })
+                }
+            }
+            lang => facts
+                .imports
+                .iter()
+                .filter(|i| {
+                    i.local_name == head || (lang == LangId::Python && i.module_path == head)
+                })
+                .any(|i| {
+                    hits(i)
+                        // Go: the import path ends in the package directory; the module prefix
+                        // need not match the checkout's directories.
+                        || (lang == LangId::Go
+                            && def_files.iter().any(|d| {
+                                d.parent()
+                                    .and_then(Path::file_name)
+                                    .is_some_and(|n| n.to_str() == Some(i.original_name.as_str()))
+                            }))
+                }),
+        };
+        found.then(|| (Confidence::Exact, format!("module {head}")))
+    }
+}
+
+/// The file a TS/JS or Python module path names, looked up on disk: `./calc` is `calc.ts` or
+/// `calc/index.ts`, `.conf` is `conf.py` or `conf/__init__.py`, and `pkg.conf` is searched from
+/// each directory between the importer and `root`.
+fn probe_module(from: &Path, lang: LangId, module: &str, root: &Path) -> Vec<PathBuf> {
+    const SCRIPT: [&str; 8] = ["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"];
+    let module = module.trim_matches(['"', '\'', '`']);
+    let dir = from.parent().unwrap_or(from);
+    let (bases, exts): (Vec<PathBuf>, &[&str]) = match lang {
+        LangId::TypeScript | LangId::JavaScript if module.starts_with('.') => {
+            let mut base = dir.to_path_buf();
+            for seg in module.split('/') {
+                match seg {
+                    "." | "" => {}
+                    ".." => {
+                        base.pop();
+                    }
+                    s => base.push(s),
+                }
+            }
+            if base
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| SCRIPT.contains(&e))
+            {
+                base.set_extension("");
+            }
+            (vec![base], &SCRIPT)
+        }
+        LangId::Python => {
+            let rest = module.trim_start_matches('.');
+            let segs: PathBuf = rest.split('.').filter(|s| !s.is_empty()).collect();
+            let starts: Vec<PathBuf> = match module.len() - rest.len() {
+                0 => dir
+                    .ancestors()
+                    .take_while(|a| a.starts_with(root))
+                    .map(Path::to_path_buf)
+                    .collect(),
+                // `from ..conf import X`: one directory up per dot after the first.
+                dots => dir
+                    .ancestors()
+                    .nth(dots - 1)
+                    .map(Path::to_path_buf)
+                    .into_iter()
+                    .collect(),
+            };
+            (starts.into_iter().map(|s| s.join(&segs)).collect(), &["py"])
+        }
+        _ => return Vec::new(),
+    };
+    // `calc.service` + `.ts`: appended, since `with_extension` would replace `.service`.
+    let with_ext = |base: &Path, e: &str| {
+        let mut s = base.as_os_str().to_owned();
+        s.push(".");
+        s.push(e);
+        PathBuf::from(s)
+    };
+    let init = if lang == LangId::Python {
+        "__init__"
+    } else {
+        "index"
+    };
+    bases
+        .iter()
+        .find_map(|base| {
+            exts.iter()
+                .map(|e| with_ext(base, e))
+                .chain(exts.iter().map(|e| with_ext(&base.join(init), e)))
+                .find(|f| crate::vfs::is_file(f))
+        })
+        .into_iter()
+        .collect()
+}
+
+/// `head` in `head.NAME`, `head?.NAME`, `head::NAME`, `head->NAME`: the dotted or path chain
+/// right before, empty after an expression (`f().NAME`); `None` for a bare name.
+fn head_before(before: &str) -> Option<&str> {
+    if before.ends_with("...") {
+        return None;
+    }
+    let rest = before
+        .strip_suffix("?.")
+        .or_else(|| before.strip_suffix("::"))
+        .or_else(|| before.strip_suffix('.'))
+        .or_else(|| before.strip_suffix("->"))?;
+    let start = rest
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '.' | ':')))
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    Some(&rest[start..])
+}
+
+/// `@/config/calc` names `calc.ts` (or `calc/index.ts`) by its last segment.
+fn module_tail_matches(module: &str, def_files: &HashSet<PathBuf>) -> bool {
+    let tail = module
+        .trim_matches(['"', '\'', '`'])
+        .rsplit(['/', '.', ':'])
+        .find(|s| !s.is_empty());
+    def_files.iter().any(|d| {
+        let stem = d.file_stem().and_then(|s| s.to_str());
+        let named = if stem == Some("index") || stem == Some("__init__") || stem == Some("mod") {
+            d.parent()
+                .and_then(Path::file_name)
+                .and_then(|s| s.to_str())
+        } else {
+            stem
+        };
+        named.is_some() && named == tail
+    })
+}
+
+/// Imports, exports, `global X`, keyword arguments (`f(MAX=1)`): mentions, not uses.
+fn skipped_context(node: Node<'_>, src: &str, end: usize) -> bool {
+    if let Some(p) = node.parent()
+        && p.kind().contains("argument")
+        && (field_of(p, node) == Some("name") || {
+            let next = src[end..].trim_start();
+            next.starts_with('=') && !next.starts_with("==") && !next.starts_with("=>")
+        })
+    {
+        return true;
+    }
+    // `const { RATE: r } = obj`: the key names a property, the value declares a binding.
+    if node.parent().is_some_and(|p| p.kind() == "pair_pattern") {
+        return true;
+    }
+    // Go `T{MaxN: 1}`: the key names a field. shortcut: also drops a constant used as a map
+    // key, `map[int]T{MaxN: x}`; tell them apart by the literal's type if that matters.
+    if let Some(el) = node.parent().filter(|p| p.kind() == "literal_element")
+        && let Some(kv) = el.parent().filter(|p| p.kind() == "keyed_element")
+        && kv.named_child(0).is_some_and(|k| k.id() == el.id())
+    {
+        return true;
+    }
+    let mut n = node.parent();
+    while let Some(p) = n {
+        let k = p.kind();
+        if k.contains("import")
+            || k.contains("namespace_use")
+            || matches!(
+                k,
+                "use_declaration" | "export_specifier" | "global_statement" | "nonlocal_statement"
+            )
+        {
+            return true;
+        }
+        n = p.parent();
+    }
+    false
+}
+
+/// The field `child` fills in `parent` (`name`, `left`, `value`, ...).
+fn field_of<'t>(parent: Node<'t>, child: Node<'t>) -> Option<&'t str> {
+    let mut c = parent.walk();
+    if !c.goto_first_child() {
+        return None;
+    }
+    loop {
+        if c.node() == child {
+            return c.field_name();
+        }
+        if !c.goto_next_sibling() {
+            return None;
+        }
+    }
+}
+
+/// Whether the leaf reads the name, writes it, or declares a local or parameter of that name.
+fn role(node: Node<'_>) -> Role {
+    let (mut parent, mut child) = match node.parent() {
+        Some(p) => (p, node),
+        None => return Role::Read,
+    };
+    // `a, b = ..`, `x, y := ..`, `let (a, b) = ..`: the name sits in a list.
+    while matches!(
+        parent.kind(),
+        "expression_list" | "pattern_list" | "tuple_pattern" | "list_pattern" | "identifier_list"
+    ) {
+        match parent.parent() {
+            Some(p) => (parent, child) = (p, parent),
+            None => return Role::Read,
+        }
+    }
+    let kind = parent.kind();
+    let field = field_of(parent, child);
+    if kind.contains("parameter") {
+        return if matches!(field, Some("value" | "default_value" | "default" | "type")) {
+            Role::Read
+        } else {
+            Role::Decl
+        };
+    }
+    let assignment = kind.contains("assignment");
+    let declares = [
+        "declarat", "_spec", "let_", "for_", "binding", "catch", "with_", "_item", "lambda",
+        "arrow",
+    ]
+    .iter()
+    .any(|k| kind.contains(k));
+    match field {
+        Some("left") if kind == "assignment" || kind == "augmented_assignment" => Role::Assign,
+        Some("left" | "name") if assignment => Role::Write,
+        Some("name" | "pattern" | "left" | "parameter" | "alias" | "declarator") if declares => {
+            Role::Decl
+        }
+        // Kotlin `val MAX = ..` names it in an unlabeled child.
+        None if kind == "variable_declaration" => Role::Decl,
+        _ if kind.contains("update") => Role::Write,
+        _ => Role::Read,
+    }
+}

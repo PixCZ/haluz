@@ -227,6 +227,21 @@ impl TypeRef {
     }
 }
 
+/// Names equal ignoring case, as VB, Pascal and SQL compare them: `Uložit` and `ULOŽIT` too.
+/// A key equal for exactly the names `eq_ignore_case` calls equal: sets of names compare in any
+/// case without comparing each pair.
+pub fn fold_case(s: &str) -> String {
+    s.chars().flat_map(char::to_lowercase).collect()
+}
+
+pub fn eq_ignore_case(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+        || (!(a.is_ascii() && b.is_ascii())
+            && a.chars()
+                .flat_map(char::to_lowercase)
+                .eq(b.chars().flat_map(char::to_lowercase)))
+}
+
 pub fn canonical_primitive_name(name: &str) -> Option<&'static str> {
     match name.to_ascii_lowercase().as_str() {
         "int" | "integer" | "long" | "short" | "byte" | "sbyte" | "ushort" | "ulong" | "i8"
@@ -524,7 +539,6 @@ pub struct Import {
 pub struct FieldDef {
     pub name: String,
     pub type_ref: Option<TypeRef>,
-    #[allow(dead_code)]
     pub span: Span,
 }
 
@@ -758,7 +772,7 @@ impl FileFacts {
             return self
                 .top_locals
                 .iter()
-                .filter(|b| b.name.eq_ignore_ascii_case(name))
+                .filter(|b| eq_ignore_case(&b.name, name))
                 .filter(visible)
                 .max_by_key(|b| b.decl_byte);
         }

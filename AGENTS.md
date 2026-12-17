@@ -46,7 +46,7 @@ Core invariants:
 | `src/ir.rs`            | Normalized semantic IR (types, supertypes, fields, imports, symbols, calls)      |
 | `src/lang/`            | `LanguageLayer` per language (Tree-sitter + VB.NET); `config.rs` = config keys   |
 | `src/resolve.rs`       | Ephemeral `QuerySession`, type/overload/hierarchy resolver, compact output       |
-| `src/impact.rs`        | Blast-radius analysis (transitive callers, diff/line mapping, tests)             |
+| `src/impact.rs`        | Blast-radius analysis (transitive callers, tests); `impact/diff.rs` = diff parse |
 | `src/sandbox.rs`       | macOS Seatbelt & Linux Landlock sandboxes + `run_sandbox_self_check`             |
 | `src/bin/haluz-setup/` | Separate installer binary (`install`, `setup`, `uninstall`)                      |
 | `tests/`               | `integration.rs` (end-to-end), `matrix.rs` (per-language `GAPS` cases)           |

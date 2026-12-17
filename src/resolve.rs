@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -7,7 +8,8 @@ use serde::Serialize;
 use crate::ir::{
     ArgExpr, CallSite, FileFacts, Import, LangId, LocalBinding, ParamDef, ReceiverExpr, Span,
     SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, callback_param_type,
-    canonical_primitive_name, dictionary_args, normalize_type_name, split_top_level,
+    canonical_primitive_name, dictionary_args, eq_ignore_case, normalize_type_name,
+    split_top_level,
 };
 use crate::lang::{
     all_extensions, for_path, line_from_byte, line_snippet_1based, line_snippet_at,
@@ -16,12 +18,17 @@ use crate::lang::{
 use crate::sandbox::validate_path_within_root;
 use crate::search::{
     CandidateScan, filter_paths_matching, find_candidate_files, find_candidate_files_in,
-    is_non_prod_path, regex_escape, scan_owner_and_symbol,
+    is_non_prod_path, regex_escape, scan_owner_and_symbol, word_pattern,
 };
 
+mod callees;
 mod format;
+mod names;
 mod query;
 mod tables;
+
+pub use callees::{CalleeDef, ChangedFile, MAX_CALLEE_LOOKUPS, resolve_callees};
+pub(crate) use callees::{short_name, write_located};
 
 use query::{
     ParsedQuery, attribute_phrases, extract_query_tokens, extract_quoted_phrases, is_identifier,
@@ -50,6 +57,21 @@ const MAX_TEST_RESULTS: usize = 8;
 const MIN_OUTLINE_RESULTS: usize = 200;
 /// Most terms a multi-term query looks up one by one before falling back to scoring.
 const MAX_EXACT_TERMS: usize = 6;
+
+thread_local! {
+    /// Set by `impact` around the lookup of a removed overload: see `with_overload_misses`.
+    static KEEP_OVERLOAD_MISSES: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `f` with C# calls that no queried overload accepts kept aside in
+/// `ExploreResult::overload_misses` instead of dropped: for a removed overload they are the
+/// calls the removal breaks. A flag, not a request field: only `impact` asks for it.
+pub(crate) fn with_overload_misses<T>(f: impl FnOnce() -> T) -> T {
+    KEEP_OVERLOAD_MISSES.with(|k| k.set(true));
+    let out = f();
+    KEEP_OVERLOAD_MISSES.with(|k| k.set(false));
+    out
+}
 
 pub struct ExploreRequest {
     pub query: String,
@@ -98,6 +120,9 @@ pub struct CallResult {
     pub snippet: String,
     #[serde(skip)]
     pub is_test: bool,
+    /// See `MatchedCall::arity`.
+    #[serde(skip)]
+    pub arity: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,18 +139,34 @@ pub struct ExploreResult {
     pub total_defs: usize,
     pub total_calls: usize,
     pub filtered_out: usize,
+    /// Of `filtered_out`, the calls whose receiver's type was not resolved: maybe calls after all.
+    #[serde(skip)]
+    pub unresolved_out: usize,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub truncated_files: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope_note: Option<String>,
+    /// Uses of the queried name were not searched (a language the name lookup does not cover).
+    #[serde(skip)]
+    pub uses_note: Option<String>,
     pub types: Vec<TypeResult>,
     pub defs: Vec<DefResult>,
     pub calls: Vec<CallResult>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub test_calls: Vec<CallResult>,
     pub callees: Vec<String>,
+    /// Where repository `callees` are defined, for those outside this answer's own source.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub callee_defs: Vec<CalleeDef>,
+    /// Of `callees`, those on repository or other domain types: the text answer leaves out
+    /// calls on builtin types (often a wrongly typed guess) and on receivers of unknown type.
+    #[serde(skip)]
+    domain_callees: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub suggestions: Vec<String>,
+    /// Under `with_overload_misses`: C# calls of the name that no queried overload accepts.
+    #[serde(skip)]
+    pub overload_misses: Vec<CallResult>,
     #[serde(skip)]
     total_types: usize,
     #[serde(skip)]
@@ -146,6 +187,18 @@ pub struct ExploreResult {
     truncated_prod_calls: Vec<(String, usize)>,
     #[serde(skip)]
     truncated_test_calls: Vec<(String, usize)>,
+}
+
+impl ExploreResult {
+    /// Locations only (`include_source=false`) carry no signature.
+    fn with_callee_defs(mut self, mut defs: Vec<CalleeDef>, domain: Vec<String>) -> Self {
+        if !self.include_source {
+            defs.iter_mut().for_each(|d| d.signature.clear());
+        }
+        self.callee_defs = defs;
+        self.domain_callees = domain;
+        self
+    }
 }
 
 fn merge_term_counts(into: &mut Vec<(String, usize)>, from: Vec<(String, usize)>) {
@@ -203,7 +256,9 @@ impl ExploreResult {
         self.total_types += other.total_types.saturating_sub(dup_types);
         self.total_calls += other.total_calls.saturating_sub(dup_calls + dup_tests);
         self.filtered_out += other.filtered_out;
+        self.unresolved_out += other.unresolved_out;
         self.truncated_files = self.truncated_files.max(other.truncated_files);
+        self.uses_note = self.uses_note.take().or(other.uses_note);
         self.total_prod_calls += other.total_prod_calls.saturating_sub(dup_calls);
         self.total_test_calls += other.total_test_calls.saturating_sub(dup_tests);
         merge_term_counts(&mut self.filtered_terms, other.filtered_terms);
@@ -215,8 +270,31 @@ impl ExploreResult {
                 self.callees.push(c);
             }
         }
+        for c in other.domain_callees {
+            if !self.domain_callees.contains(&c) {
+                self.domain_callees.push(c);
+            }
+        }
+        for d in other.callee_defs {
+            if !self
+                .callee_defs
+                .iter()
+                .any(|e| e.path == d.path && e.start_line == d.start_line)
+            {
+                self.callee_defs.push(d);
+            }
+        }
         self.callees.sort_by_key(|c| c.starts_with("?."));
         self.suggestions.extend(other.suggestions);
+        for c in other.overload_misses {
+            if !self
+                .overload_misses
+                .iter()
+                .any(|e| e.path == c.path && e.line == c.line)
+            {
+                self.overload_misses.push(c);
+            }
+        }
         if self.result_kind != other.result_kind {
             self.result_kind = ResultKind::Calls;
         }
@@ -242,6 +320,9 @@ impl ExploreResult {
             add(&mut c.path);
         }
         for c in &mut self.test_calls {
+            add(&mut c.path);
+        }
+        for c in &mut self.callee_defs {
             add(&mut c.path);
         }
     }
@@ -282,6 +363,8 @@ struct MatchedCall {
     reason: String,
     snippet: String,
     sort_rank: u8,
+    /// Arguments of the call, when counted (no named arguments): tells overloads apart.
+    arity: Option<usize>,
 }
 
 pub fn explore(req: &ExploreRequest) -> Result<String, String> {
@@ -313,9 +396,7 @@ fn explore_with_retry(
         && let [only] = res.suggestions.as_slice()
         && is_identifier(q)
         && is_identifier(only)
-        && only
-            .to_ascii_lowercase()
-            .starts_with(&q.to_ascii_lowercase())
+        && only.to_lowercase().starts_with(&q.to_lowercase())
     {
         let retry_req = ExploreRequest {
             query: only.clone(),
@@ -524,7 +605,7 @@ fn explore_at_root(
     // shortcut: a Rust `my_macro!` query still pays a second pass; skip it per language if slow.
     let q = req.query.trim();
     if let Some(stripped) = q.strip_suffix(['?', '!'])
-        && stripped.starts_with(|c: char| c.is_ascii_uppercase())
+        && stripped.starts_with(|c: char| c.is_uppercase())
         && is_identifier(stripped)
     {
         let bare = ExploreRequest {
@@ -609,8 +690,11 @@ fn explore_at_root_once(
                 max_results: req.max_results,
                 include_source: req.include_source,
             };
-            // Through `explore_at_root`, so a key in the named config file is found too.
-            return explore_at_root(&rest_req, root, Some(&safe));
+            // Through `explore_at_root`, so a key in the named config file is found too. Pinned:
+            // a named file counts even when `--exclude` or an ignore rule hides it.
+            return crate::search::with_pinned_file(&safe, || {
+                explore_at_root(&rest_req, root, Some(&safe))
+            });
         }
     }
     // `client.py` for `pkg/client.py`: a bare file name finds the file.
@@ -627,9 +711,7 @@ fn explore_at_root_once(
                 .map(|p| p.strip_prefix(root).unwrap_or(&p).to_path_buf())
                 .collect()
         } else {
-            ignore::WalkBuilder::new(root)
-                .hidden(false)
-                .filter_entry(|e| e.file_name() != ".git")
+            crate::vfs::walk_builder(root, true)
                 .build()
                 .filter_map(Result::ok)
                 .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
@@ -686,7 +768,7 @@ fn explore_at_root_once(
         && for_path(Path::new(trimmed_q)).is_none()
         && let Some((stem, ext)) = trimmed_q.rsplit_once('.')
         && !stem.is_empty()
-        && stem.starts_with(|c: char| c.is_ascii_lowercase())
+        && stem.starts_with(|c: char| c.is_lowercase())
         && matches!(
             ext,
             "properties"
@@ -716,7 +798,7 @@ fn explore_at_root_once(
                 .map(|p| p.strip_prefix(root).unwrap_or(&p).display().to_string())
                 .collect()
         } else {
-            ignore::WalkBuilder::new(root)
+            crate::vfs::walk_builder(root, false)
                 .build()
                 .filter_map(Result::ok)
                 .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
@@ -955,6 +1037,10 @@ struct QuerySession {
     truncated_files: usize,
     /// File passed as `path`; its matches sort first, before results are truncated.
     prefer_path: Option<PathBuf>,
+    /// Declaration patterns callee lookups already scanned for: one scan per type or name.
+    declaring_scanned: HashSet<String>,
+    /// `Some` under `with_overload_misses`: the calls kept aside.
+    overload_misses: Option<Vec<MatchedCall>>,
 }
 
 impl QuerySession {
@@ -972,11 +1058,31 @@ impl QuerySession {
             files_by_dir: HashMap::new(),
             truncated_files: 0,
             prefer_path: None,
+            declaring_scanned: HashSet::new(),
+            overload_misses: KEEP_OVERLOAD_MISSES.with(Cell::get).then(Vec::new),
         }
     }
 
     fn note_truncated(&mut self, skipped: usize) {
         self.truncated_files = self.truncated_files.max(skipped);
+    }
+
+    /// Fills `files_by_name` / `files_by_dir` from a walk's source files.
+    fn index_source_files(&mut self, files: Vec<PathBuf>) {
+        for p in files {
+            if let Some(dir) = p.parent() {
+                self.files_by_dir
+                    .entry(dir.to_path_buf())
+                    .or_default()
+                    .push(p.clone());
+            }
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                self.files_by_name
+                    .entry(flat_name(stem))
+                    .or_default()
+                    .push(p);
+            }
+        }
     }
 
     fn load_files_parallel(&mut self, paths: &[PathBuf]) {
@@ -1000,7 +1106,7 @@ impl QuerySession {
         let stale = self
             .focus
             .as_deref()
-            .is_some_and(|old| name.is_none_or(|new| !old.eq_ignore_ascii_case(new)));
+            .is_some_and(|old| name.is_none_or(|new| !eq_ignore_case(old, new)));
         if stale {
             self.files.clear();
             self.sources.clear();
@@ -1075,6 +1181,24 @@ impl QuerySession {
         out.dedup();
         out.truncate(MAX_HELPER_FILES);
         out
+    }
+
+    /// Whether a receiver-less call of `name` in `facts`' file means another function than the
+    /// one in `home`: one the file defines itself, or one it imports from a file mapped elsewhere.
+    fn calls_own_free_function(&self, facts: &FileFacts, name: &str, home: &Path) -> bool {
+        if !own_function_shadows(facts.lang) {
+            return false;
+        }
+        facts
+            .symbols
+            .iter()
+            .any(|s| s.name == name && s.owner_type.is_none() && s.kind == SymbolKind::Function)
+            || facts.imports.iter().any(|imp| {
+                imp.local_name == name && {
+                    let files = self.import_files(&facts.path, facts.lang, imp);
+                    !files.is_empty() && !files.iter().any(|f| f == home)
+                }
+            })
     }
 
     /// Source files an import refers to; empty when its module does not map to a path.
@@ -1356,6 +1480,7 @@ impl QuerySession {
                         },
                         snippet: self.call_snippet(file_path, c.byte_offset, c.line),
                         sort_rank: 0,
+                        arity: None,
                     });
                 }
             }
@@ -1588,7 +1713,7 @@ impl QuerySession {
                 }
             }
         }
-        let (mut calls, filtered_out) = self.match_symbol_calls(
+        let (mut calls, mut filtered_out, mut unresolved_out) = self.match_symbol_calls(
             &candidates,
             symbol,
             owner_type,
@@ -1634,6 +1759,16 @@ impl QuerySession {
                 &mut calls,
             );
         }
+        // A module-level constant or variable (`RATE`, `conf.MAX_RETRY`): only then, so function,
+        // type and member queries pay nothing.
+        let mut unsearched_lang = None;
+        if field_query && owner_type.is_none() {
+            let (unexplained, lang) =
+                self.match_module_name_uses(&candidates, symbol, &field_defs, &mut calls);
+            filtered_out += unexplained;
+            unresolved_out += unexplained;
+            unsearched_lang = lang;
+        }
 
         calls.sort_by(|a, b| {
             a.confidence
@@ -1642,26 +1777,36 @@ impl QuerySession {
                 .then_with(|| a.line.cmp(&b.line))
         });
 
-        let callees = self.collect_outgoing_callees(&defs);
+        let (callees, callee_defs, domain_callees) = self.collect_outgoing_callees(&defs);
         let suggestions = if defs.is_empty() && calls.is_empty() && filtered_out == 0 {
             self.suggest_similar_names(symbol)
         } else {
             Vec::new()
         };
 
-        Ok(self.build_result(
-            raw_query,
-            symbol,
-            &defs,
-            &[],
-            &calls,
-            filtered_out,
-            &callees,
-            &suggestions,
-            max_results,
-            include_source,
-            ResultKind::Calls,
-        ))
+        let mut res = self
+            .build_result(
+                raw_query,
+                symbol,
+                &defs,
+                &[],
+                &calls,
+                filtered_out,
+                &callees,
+                &suggestions,
+                max_results,
+                include_source,
+                ResultKind::Calls,
+            )
+            .with_callee_defs(callee_defs, domain_callees);
+        res.unresolved_out = unresolved_out;
+        res.uses_note = unsearched_lang.map(|l| {
+            format!(
+                "uses of module-level names are not resolved for {}; search `\"{symbol}\"` for the exact text",
+                l.as_str()
+            )
+        });
+        Ok(res)
     }
 
     /// Qualified queries mostly resolve from the files that mention the owner or member;
@@ -1670,10 +1815,9 @@ impl QuerySession {
     fn owner_candidates(&mut self, owner: &str, symbol: &str) -> Result<OwnerScope, String> {
         self.extra_walks_remaining = 0;
         let exts = all_extensions();
-        let owner_esc = regex_escape(owner);
-        let owner_pat = format!(r"(?-u)\b{owner_esc}\b");
+        let owner_pat = word_pattern(owner);
         let sym_pat = ident_boundary_pattern(symbol);
-        let combined_pat = format!(r"(?-u)\b{owner_esc}\b|{sym_pat}");
+        let combined_pat = format!("{owner_pat}|{sym_pat}");
 
         let scan = scan_owner_and_symbol(
             &self.root,
@@ -1685,20 +1829,7 @@ impl QuerySession {
             MAX_SYMBOL_ONLY_FILES,
         )?;
         self.note_truncated(scan.truncated_files);
-        for p in scan.source_files {
-            if let Some(dir) = p.parent() {
-                self.files_by_dir
-                    .entry(dir.to_path_buf())
-                    .or_default()
-                    .push(p.clone());
-            }
-            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                self.files_by_name
-                    .entry(flat_name(stem))
-                    .or_default()
-                    .push(p);
-            }
-        }
+        self.index_source_files(scan.source_files);
 
         let mut owner_parse_list = scan.owner_and_symbol.clone();
         let prod_owner_only: Vec<&PathBuf> = scan
@@ -1752,8 +1883,8 @@ impl QuerySession {
                 .collect()
         };
         let alt_pat = |ts: &[String]| {
-            let alts: Vec<String> = ts.iter().map(|t| regex_escape(t)).collect();
-            format!(r"(?-u)\b({})\b", alts.join("|"))
+            let alts: Vec<String> = ts.iter().map(|t| word_pattern(t)).collect();
+            alts.join("|")
         };
 
         let mut symbol_candidates = scan.owner_and_symbol;
@@ -1882,8 +2013,8 @@ impl QuerySession {
             self.load_files_parallel(&dotnet);
             symbol_candidates.extend(dotnet);
         } else if !extra_tokens.is_empty() && !scan.symbol_only.is_empty() {
-            let alts: Vec<String> = extra_tokens.iter().map(|t| regex_escape(t)).collect();
-            let extra_pat = format!(r"(?-u)\b({})\b", alts.join("|"));
+            let alts: Vec<String> = extra_tokens.iter().map(|t| word_pattern(t)).collect();
+            let extra_pat = alts.join("|");
             if let Ok(phase2) = filter_paths_matching(&scan.symbol_only, &extra_pat, MAX_SCAN_FILES)
             {
                 self.load_files_parallel(&phase2);
@@ -2001,13 +2132,14 @@ impl QuerySession {
         exact_types: &HashSet<String>,
         hierarchy_types: &HashSet<String>,
         accessors: &[String],
-    ) -> (Vec<MatchedCall>, usize) {
+    ) -> (Vec<MatchedCall>, usize, usize) {
         let wanted = |name: &str, ci: bool| {
             eq_name(name, symbol, ci) || accessors.iter().any(|a| eq_name(name, a, ci))
         };
 
         let mut calls: Vec<MatchedCall> = Vec::new();
         let mut filtered_out = 0usize;
+        let mut unresolved_out = 0usize;
         // `.json()` could belong to any type with a static `json`: implicit members only count
         // when no loaded type outside the owner's hierarchy also defines the name.
         let implicit_ok = owner_type.is_some()
@@ -2035,6 +2167,39 @@ impl QuerySession {
             })
             .filter_map(|d| d.def.owner_type.as_deref())
             .collect();
+        // A free function named with its file (`src/main.rs print_help`, impact's lookups).
+        let home = self.prefer_path.clone().filter(|p| {
+            owner_type.is_none()
+                && defs
+                    .iter()
+                    .any(|d| d.path == *p && d.def.owner_type.is_none())
+        });
+        // Files whose receiver-less calls of the name mean their own function, not `home`'s.
+        // Imports map through the file index, filled from the candidates for this check only
+        // when the query left it empty (receiver resolution reads it too).
+        let mut elsewhere: HashSet<PathBuf> = HashSet::new();
+        if let Some(h) = &home {
+            let temp_index = self.files_by_name.is_empty();
+            if temp_index {
+                self.index_source_files(candidates.to_vec());
+            }
+            elsewhere.extend(
+                candidates
+                    .iter()
+                    .filter(|p| {
+                        *p != h
+                            && self
+                                .files
+                                .get(*p)
+                                .is_some_and(|f| self.calls_own_free_function(f, symbol, h))
+                    })
+                    .cloned(),
+            );
+            if temp_index {
+                self.files_by_name.clear();
+                self.files_by_dir.clear();
+            }
+        }
 
         for path in candidates {
             let has_match = self.files.get(path).is_some_and(|f| {
@@ -2058,6 +2223,7 @@ impl QuerySession {
                 if !wanted(&call.callee_name, ci) {
                     continue;
                 }
+                let mut overload_miss = false;
                 // C# overloads: a call no queried method can take binds to another overload
                 // (`writer.WriteLineAsync()` on a `TextWriter` subclass overriding only the
                 // one-argument form), whatever its receiver. Overrides share the owner's
@@ -2090,8 +2256,12 @@ impl QuerySession {
                         .iter()
                         .any(|d| Self::cs_def_accepts(call, &d.def, &arg_types))
                     {
-                        filtered_out += 1;
-                        continue;
+                        if self.overload_misses.is_none() {
+                            filtered_out += 1;
+                            continue;
+                        }
+                        // Judged like a call to keep, and counted out once, wherever it ends.
+                        overload_miss = true;
                     }
                 }
                 let mut confidence = Confidence::Exact;
@@ -2149,6 +2319,7 @@ impl QuerySession {
                         self.resolve_receiver_type(path, &facts, call, recv, 0)
                     else {
                         filtered_out += 1;
+                        unresolved_out += usize::from(!overload_miss);
                         continue;
                     };
                     let resolved_base = normalize_type_name(&resolved_ty);
@@ -2316,6 +2487,10 @@ impl QuerySession {
                         {
                             "new".to_string()
                         }
+                        None if elsewhere.contains(path) => {
+                            filtered_out += 1;
+                            continue;
+                        }
                         None => "direct call".to_string(),
                     }
                 };
@@ -2339,7 +2514,7 @@ impl QuerySession {
 
                 let enclosing = enclosing_label(&facts, call);
 
-                calls.push(MatchedCall {
+                let matched = MatchedCall {
                     path: path.clone(),
                     line: call.line,
                     enclosing,
@@ -2347,10 +2522,19 @@ impl QuerySession {
                     reason,
                     snippet: self.call_snippet(path, call.byte_offset, call.line),
                     sort_rank: 0,
-                });
+                    arity: (!call.args.iter().any(|a| matches!(a, ArgExpr::Named { .. })))
+                        .then_some(call.args.len()),
+                };
+                match (&mut self.overload_misses, overload_miss) {
+                    (Some(misses), true) => {
+                        filtered_out += 1;
+                        misses.push(matched);
+                    }
+                    _ => calls.push(matched),
+                }
             }
         }
-        (calls, filtered_out)
+        (calls, filtered_out, unresolved_out)
     }
 
     /// Methods used as values (`r.Get(path, h.List)`, `this::save`): listed only where the
@@ -2435,7 +2619,7 @@ impl QuerySession {
                                 .iter()
                                 .find(|i| {
                                     i.local_name == base
-                                        && base.starts_with(|c: char| c.is_ascii_lowercase())
+                                        && base.starts_with(|c: char| c.is_lowercase())
                                 })
                                 .map(module_dir_name);
                             if let Some(m) = module {
@@ -2496,6 +2680,7 @@ impl QuerySession {
                     reason,
                     snippet: self.call_snippet(path, r.byte_offset, r.line),
                     sort_rank: 0,
+                    arity: None,
                 });
             }
         }
@@ -2558,7 +2743,15 @@ impl QuerySession {
                 let case_owner = (head.is_none() && facts.lang == LangId::Java)
                     .then(|| {
                         let line_head = &before[before.rfind('\n').map_or(0, |i| i + 1)..];
-                        (line_head.trim_start().starts_with("case ") && !before.ends_with(is_ident))
+                        // A label (`case A, B ->`), not a name later on the line.
+                        let label = line_head
+                            .trim_start()
+                            .strip_prefix("case ")
+                            .is_some_and(|l| {
+                                l.chars()
+                                    .all(|c| is_ident(c) || c == ',' || c.is_whitespace())
+                            });
+                        (label && !before.ends_with(is_ident))
                             .then(|| fields.first().and_then(|d| d.def.owner_type.clone()))
                             .flatten()
                     })
@@ -2713,6 +2906,7 @@ impl QuerySession {
                     reason: format!("access: {ty} ({how})"),
                     snippet: self.call_snippet(path, site.byte_offset, site.line),
                     sort_rank: 0,
+                    arity: None,
                 });
             }
         }
@@ -2825,20 +3019,22 @@ impl QuerySession {
             // Type-centric query: return type def + methods + semantic usages.
             sym_defs.retain(|d| d.def.kind != SymbolKind::Test);
             let usages = self.collect_type_usages(&candidates, ident);
-            let callees = self.collect_outgoing_callees(&sym_defs);
-            return Ok(self.build_result(
-                raw_query,
-                ident,
-                &sym_defs,
-                &type_defs,
-                &usages,
-                0,
-                &callees,
-                &[],
-                max_results,
-                include_source,
-                ResultKind::TypeUsages,
-            ));
+            let (callees, callee_defs, domain_callees) = self.collect_outgoing_callees(&sym_defs);
+            return Ok(self
+                .build_result(
+                    raw_query,
+                    ident,
+                    &sym_defs,
+                    &type_defs,
+                    &usages,
+                    0,
+                    &callees,
+                    &[],
+                    max_results,
+                    include_source,
+                    ResultKind::TypeUsages,
+                )
+                .with_callee_defs(callee_defs, domain_callees));
         }
 
         // Otherwise run full symbol search (finds defs + calls).
@@ -2938,6 +3134,7 @@ impl QuerySession {
                         reason: "selector/string".to_string(),
                         snippet: line_txt.trim().chars().take(160).collect(),
                         sort_rank: 0,
+                        arity: None,
                     });
                 }
             }
@@ -3037,6 +3234,7 @@ impl QuerySession {
                         reason: "literal match".to_string(),
                         snippet: line_txt.trim().chars().take(160).collect(),
                         sort_rank: 0,
+                        arity: None,
                     });
                 }
             }
@@ -3073,7 +3271,7 @@ impl QuerySession {
         if !is_identifier(name) {
             return Ok(None);
         }
-        let pat = format!(r"(?-u)\b{}\b", regex_escape(base));
+        let pat = word_pattern(base);
         let scan = find_candidate_files(&self.root, &pat, &["java"], MAX_SCAN_FILES)?;
         self.load_files_parallel(&scan.files);
         let mut defs: Vec<MatchedDef> = Vec::new();
@@ -3211,6 +3409,7 @@ impl QuerySession {
                     reason: "config reference".to_string(),
                     snippet: self.call_snippet(path, call.byte_offset, call.line),
                     sort_rank: 0,
+                    arity: None,
                 });
             }
         }
@@ -3404,26 +3603,22 @@ impl QuerySession {
                 continue;
             };
             for td in &facts.types {
-                if tokens.iter().any(|t| td.name.eq_ignore_ascii_case(t)) {
+                if tokens.iter().any(|t| eq_ignore_case(&td.name, t)) {
                     type_defs.push((path.clone(), td.clone()));
                 }
             }
             for (idx, sym) in facts.symbols.iter().enumerate() {
                 let mut score = 0usize;
                 for tok in tokens {
-                    if sym.name.eq_ignore_ascii_case(tok) {
+                    if eq_ignore_case(&sym.name, tok) {
                         score += 3;
                     } else if sym
                         .owner_type
                         .as_deref()
-                        .is_some_and(|o| o.eq_ignore_ascii_case(tok))
+                        .is_some_and(|o| eq_ignore_case(o, tok))
                     {
                         score += 2;
-                    } else if sym
-                        .signature
-                        .to_ascii_lowercase()
-                        .contains(&tok.to_ascii_lowercase())
-                    {
+                    } else if sym.signature.to_lowercase().contains(&tok.to_lowercase()) {
                         score += 1;
                     }
                 }
@@ -3486,24 +3681,27 @@ impl QuerySession {
                     reason,
                     snippet: self.call_snippet(path, call.byte_offset, call.line),
                     sort_rank: 0,
+                    arity: None,
                 });
             }
         }
 
-        let callees = self.collect_outgoing_callees(&defs);
-        Ok(self.build_result(
-            raw_query,
-            &tokens.join(" "),
-            &defs,
-            &type_defs,
-            &calls,
-            0,
-            &callees,
-            &[],
-            max_results,
-            include_source,
-            ResultKind::Calls,
-        ))
+        let (callees, callee_defs, domain_callees) = self.collect_outgoing_callees(&defs);
+        Ok(self
+            .build_result(
+                raw_query,
+                &tokens.join(" "),
+                &defs,
+                &type_defs,
+                &calls,
+                0,
+                &callees,
+                &[],
+                max_results,
+                include_source,
+                ResultKind::Calls,
+            )
+            .with_callee_defs(callee_defs, domain_callees))
     }
 
     fn resolve_receiver_type(
@@ -4154,7 +4352,7 @@ impl QuerySession {
             let ty = self
                 .resolve_receiver_type(file_path, facts, &dummy, recv, depth + 1)
                 .map(|(ty, _)| normalize_type_name(&ty));
-            let lowercase = |n: &str| n.starts_with(|c: char| c.is_ascii_lowercase());
+            let lowercase = |n: &str| n.starts_with(|c: char| c.is_lowercase());
             // A lowercase import (`storage.New()`) or Rust/C/C++ path (`storage::open()`) names
             // a module: only that module's free functions qualify, never a same-named one
             // elsewhere.
@@ -4644,14 +4842,24 @@ impl QuerySession {
         }
     }
 
-    fn collect_outgoing_callees(&mut self, defs: &[MatchedDef]) -> Vec<String> {
+    /// Callee labels, repository ones first, and where the repository ones are defined when a
+    /// loaded file declares them (no extra walk; see `callee_lookup`).
+    /// Outgoing calls of `defs`: all labels (repository ones first), the definitions found for
+    /// them, and the labels on repository or other domain types (the rest are calls on builtin
+    /// types, trivial names and receivers of unknown type).
+    fn collect_outgoing_callees(
+        &mut self,
+        defs: &[MatchedDef],
+    ) -> (Vec<String>, Vec<CalleeDef>, Vec<String>) {
         let mut repo_known = Vec::new();
         let mut domain_other = Vec::new();
         let mut builtin_noise = Vec::new();
         let mut unknown = Vec::new();
+        let mut located: Vec<CalleeDef> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
+        let mut located_calls: HashSet<(String, usize)> = HashSet::new();
         if defs.is_empty() {
-            return repo_known;
+            return (repo_known, located, Vec::new());
         }
         let saved_walks = self.extra_walks_remaining;
         self.extra_walks_remaining = 0;
@@ -4680,6 +4888,8 @@ impl QuerySession {
                 if !sym_indices.contains(&encl) {
                     continue;
                 }
+                // The type whose method a repository call runs; `None` without receiver.
+                let mut owner: Option<String> = None;
                 let (tier, label) = match &call.receiver {
                     Some(recv) => {
                         if let Some((ty, _)) =
@@ -4750,6 +4960,9 @@ impl QuerySession {
                             } else {
                                 1
                             };
+                            if collection.is_none() {
+                                owner = Some(normalize_type_name(&ty));
+                            }
                             (tier, format!("{display_ty}.{}()", call.callee_name))
                         } else {
                             (3, format!("?.{}()", call.callee_name))
@@ -4777,7 +4990,55 @@ impl QuerySession {
                         (tier, format!("{}()", call.callee_name))
                     }
                 };
-                if seen.insert(label.clone()) {
+                let first = seen.insert(label.clone());
+                // Per argument count: `save("a", 1)` and `save("b")` run different overloads.
+                if tier <= 1
+                    && located.len() < MAX_SHOWN_CALLEES
+                    && located_calls.insert((label.clone(), call.args.len()))
+                {
+                    // The receiver's or constructed type's file by its name: a parse, no scan.
+                    let ty = owner
+                        .clone()
+                        .or_else(|| call.receiver.is_none().then(|| call.callee_name.clone()));
+                    if let Some(ty) = ty {
+                        let files = self.files_for_type(&ty, &facts);
+                        self.load_files_parallel(&files);
+                    }
+                    let (hits, candidate) = callees::pick_callee(self.callee_lookup(
+                        &facts,
+                        call,
+                        owner.as_deref(),
+                        false,
+                    ));
+                    // A definition this answer prints (recursion included) needs no pointer.
+                    let shown = |p: &PathBuf, line: usize| {
+                        defs.iter().any(|d| {
+                            d.path == *p
+                                && d.def.span.start_line <= line
+                                && line <= d.def.span.end_line
+                        })
+                    };
+                    for h in hits {
+                        let path = self.rel_path(&h.path);
+                        let listed = located
+                            .iter()
+                            .any(|c| c.path == path && c.start_line == h.span.start_line);
+                        if !shown(&h.path, h.span.start_line) && !listed {
+                            located.push(CalleeDef {
+                                name: h.name,
+                                path,
+                                start_line: h.span.start_line,
+                                end_line: h.span.end_line,
+                                signature: h.signature,
+                                line: call.line,
+                                candidate,
+                                outside_diff: None,
+                                callee: label.clone(),
+                            });
+                        }
+                    }
+                }
+                if first {
                     match tier {
                         0 => repo_known.push(label),
                         1 => domain_other.push(label),
@@ -4789,10 +5050,11 @@ impl QuerySession {
         }
 
         self.extra_walks_remaining = saved_walks;
+        let domain = repo_known.iter().chain(&domain_other).cloned().collect();
         repo_known.extend(domain_other);
         repo_known.extend(builtin_noise);
         repo_known.extend(unknown);
-        repo_known
+        (repo_known, located, domain)
     }
 
     fn collect_type_usages(&self, candidates: &[PathBuf], ident: &str) -> Vec<MatchedCall> {
@@ -4857,6 +5119,7 @@ impl QuerySession {
                             reason: "implements".to_string(),
                             snippet: line_snippet_1based(src, line),
                             sort_rank: 0,
+                            arity: None,
                         });
                     }
                 }
@@ -4883,6 +5146,7 @@ impl QuerySession {
                                 reason: "field".to_string(),
                                 snippet: line_snippet_1based(src, line),
                                 sort_rank: 1,
+                                arity: None,
                             });
                         }
                     }
@@ -4933,6 +5197,7 @@ impl QuerySession {
                                 reason: reason.to_string(),
                                 snippet: line_snippet_1based(src, line),
                                 sort_rank: 2,
+                                arity: None,
                             });
                         }
                     }
@@ -4962,6 +5227,7 @@ impl QuerySession {
                                 reason: kind.to_string(),
                                 snippet: line_snippet_1based(src, line),
                                 sort_rank: 3,
+                                arity: None,
                             });
                         }
                     }
@@ -5009,6 +5275,7 @@ impl QuerySession {
                         reason: kind.to_string(),
                         snippet: self.call_snippet(path, call.byte_offset, call.line),
                         sort_rank: 3,
+                        arity: None,
                     });
                 }
             }
@@ -5039,7 +5306,7 @@ impl QuerySession {
         let paths = scan.files;
         self.load_files_parallel(&paths);
 
-        let lower_q = ident.to_ascii_lowercase();
+        let lower_q = ident.to_lowercase();
         let mut ranked: Vec<(u8, String)> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
 
@@ -5059,7 +5326,7 @@ impl QuerySession {
                 if name.len() < 2 {
                     continue;
                 }
-                let lower_n = name.to_ascii_lowercase();
+                let lower_n = name.to_lowercase();
                 let rank = if lower_n == lower_q {
                     0
                 } else if lower_n.starts_with(&lower_q) {
@@ -5088,9 +5355,7 @@ impl QuerySession {
                     // usually named after the word, so parse those first.
                     p_scan.files.sort_by_key(|f| {
                         let stem = f.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-                        !stem
-                            .to_ascii_lowercase()
-                            .contains(&prefix.to_ascii_lowercase())
+                        !stem.to_lowercase().contains(&prefix.to_lowercase())
                     });
                     p_scan.files.truncate(60);
                     self.load_files_parallel(&p_scan.files);
@@ -5117,7 +5382,7 @@ impl QuerySession {
                             let dist = if shares_name_token(&lower_q, name) {
                                 0
                             } else {
-                                levenshtein(&lower_q, &name.to_ascii_lowercase())
+                                levenshtein(&lower_q, &name.to_lowercase())
                             };
                             if dist <= max_dist {
                                 fuzzy.push((dist, name.to_string()));
@@ -5154,7 +5419,23 @@ impl QuerySession {
         if let Some(pref) = &self.prefer_path {
             defs.sort_by_key(|d| d.path != *pref);
             type_defs.sort_by_key(|(p, _)| p != pref);
-            calls.sort_by_key(|c| c.path != *pref);
+            // Past the same file, nearer directories go first (stable within a rank), so the
+            // `max_results` cut and impact's per-hop expansion keep the callers nearest the hint.
+            // Confidence and usage rank still come first: a near weak match must not push out
+            // a far exact one.
+            calls.sort_by_cached_key(|c| {
+                let shared = pref
+                    .components()
+                    .zip(c.path.components())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                (
+                    c.path != *pref,
+                    c.confidence,
+                    c.sort_rank,
+                    std::cmp::Reverse(shared),
+                )
+            });
         }
 
         let mut type_results = Vec::new();
@@ -5250,18 +5531,29 @@ impl QuerySession {
             },
             snippet: c.snippet.clone(),
             is_test,
+            arity: c.arity,
         };
 
         let mut prod_calls: Vec<&MatchedCall> = Vec::new();
         let mut test_only_calls: Vec<&MatchedCall> = Vec::new();
-        let in_test_fn = |c: &MatchedCall| {
-            self.files.get(&c.path).is_some_and(|f| {
-                f.symbols.iter().any(|s| {
-                    s.kind == SymbolKind::Test
-                        && s.span.start_line <= c.line
-                        && c.line <= s.span.end_line
+        // Each file's test functions, gathered once: thousands of calls in a file of thousands of
+        // symbols cost no square.
+        let mut tests: HashMap<&Path, Vec<(usize, usize)>> = HashMap::new();
+        for c in &calls {
+            tests.entry(c.path.as_path()).or_insert_with(|| {
+                self.files.get(&c.path).map_or(Vec::new(), |f| {
+                    f.symbols
+                        .iter()
+                        .filter(|s| s.kind == SymbolKind::Test)
+                        .map(|s| (s.span.start_line, s.span.end_line))
+                        .collect()
                 })
-            })
+            });
+        }
+        let in_test_fn = |c: &MatchedCall| {
+            tests
+                .get(c.path.as_path())
+                .is_some_and(|t| t.iter().any(|&(a, b)| a <= c.line && c.line <= b))
         };
         for c in &calls {
             if is_non_prod_path(Path::new(&self.rel_path(&c.path))) || in_test_fn(c) {
@@ -5321,14 +5613,28 @@ impl QuerySession {
             total_types: type_defs.len(),
             total_calls: calls.len(),
             filtered_out,
+            unresolved_out: 0,
             truncated_files: self.truncated_files,
             scope_note: None,
+            uses_note: None,
             types: type_results,
             defs: def_results,
             calls: call_results,
             test_calls: test_call_results,
             callees: callees.to_vec(),
+            callee_defs: Vec::new(),
+            domain_callees: Vec::new(),
             suggestions: suggestions.to_vec(),
+            overload_misses: self
+                .overload_misses
+                .iter()
+                .flatten()
+                .map(|c| {
+                    let is_test =
+                        is_non_prod_path(Path::new(&self.rel_path(&c.path))) || in_test_fn(c);
+                    to_call_result(c, is_test)
+                })
+                .collect(),
             max_results,
             include_source,
             result_kind,
@@ -5340,6 +5646,15 @@ impl QuerySession {
             truncated_test_calls: term_count(trunc_test),
         }
     }
+}
+
+/// Languages where a file's own free function shadows same-named ones elsewhere. Not C/C++
+/// (headers declare what sources define), nor Kotlin, C#, Swift... (overloads across files).
+pub(crate) fn own_function_shadows(lang: LangId) -> bool {
+    matches!(
+        lang,
+        LangId::Rust | LangId::Python | LangId::JavaScript | LangId::TypeScript | LangId::Go
+    )
 }
 
 fn is_local_import(module_path: &str) -> bool {
@@ -5396,24 +5711,7 @@ fn is_zero(v: &usize) -> bool {
 }
 
 pub(crate) fn ident_boundary_pattern(ident: &str) -> String {
-    let bytes = ident.as_bytes();
-    let left = if bytes
-        .first()
-        .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_')
-    {
-        r"\b"
-    } else {
-        r"(?:^|[^A-Za-z0-9_])"
-    };
-    let right = if bytes
-        .last()
-        .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_')
-    {
-        r"\b"
-    } else {
-        r"(?:$|[^A-Za-z0-9_])"
-    };
-    let base = format!(r"(?-u){left}{}{right}", regex_escape(ident));
+    let base = word_pattern(ident);
     // `try (Scope s = ..) { }` closes `s` without writing `close`, so such a file is a candidate.
     if ident == "close" {
         return format!(r"{base}|(?-u)\btry\s*\(");
@@ -5470,16 +5768,12 @@ fn is_selector_ident_byte(b: u8) -> bool {
 }
 
 fn eq_name(a: &str, b: &str, ci: bool) -> bool {
-    if ci {
-        a.eq_ignore_ascii_case(b)
-    } else {
-        a == b
-    }
+    if ci { eq_ignore_case(a, b) } else { a == b }
 }
 
 fn set_contains(set: &HashSet<String>, name: &str, ci: bool) -> bool {
     if ci {
-        set.iter().any(|s| s.eq_ignore_ascii_case(name))
+        set.iter().any(|s| eq_ignore_case(s, name))
     } else {
         set.contains(name)
     }
@@ -5492,7 +5786,7 @@ fn type_ref_mentions(tr: &TypeRef, names: &[&str], ci: bool) -> bool {
         return true;
     }
     tr.raw
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$')
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '$')
         .any(|tok| !tok.is_empty() && names.iter().any(|n| eq_name(tok, n, ci)))
 }
 
@@ -5512,7 +5806,7 @@ fn find_token_line_in_span(
         .take(end - start + 1)
     {
         if line_txt
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$')
+            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '$')
             .any(|tok| !tok.is_empty() && names.iter().any(|n| eq_name(tok, n, ci)))
         {
             return Some(offset + 1);

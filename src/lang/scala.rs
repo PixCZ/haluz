@@ -346,7 +346,7 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
                 }),
                 "identifier" => {
                     let name = node_text(func, src);
-                    if name.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                    if name.chars().next().is_some_and(|c| c.is_uppercase()) {
                         Some(TypeSource::Constructed(name.to_string()))
                     } else {
                         Some(TypeSource::CallReturn {

@@ -1009,6 +1009,204 @@ test "saves" {
 /// Go interface methods and package-qualified types, module constants in outlines, and
 /// queries by an import alias.
 const GAPS: &[Case] = &[
+    // Czech names: the scan, the word edges and case folding must not stop at `ž` or `Č`.
+    Case {
+        lang: "csharp-czech-names",
+        files: &[(
+            "Sklad.cs",
+            "namespace Demo {\n  public class Sklad {\n    public void Uložit(int číslo) { }\n    public int Číslo() { return 2; }\n  }\n  public class Klient {\n    public void Běh(Sklad s) {\n      s.Uložit(1);\n      var y = s.Číslo();\n    }\n  }\n}\n",
+        )],
+        checks: &[
+            Def("Sklad.Uložit", "Uložit(int číslo)"),
+            Has("Sklad.Uložit", "s.Uložit(1)", "Klient.Běh"),
+            Has("Sklad.Číslo", "s.Číslo()", "Klient.Běh"),
+        ],
+    },
+    Case {
+        lang: "vb-czech-names-any-case",
+        files: &[(
+            "Sklad.vb",
+            "Public Class SkladVb\n    Public Sub Uložit(ByVal číslo As Integer)\n    End Sub\n    Public Function Číslo() As Integer\n        Return 2\n    End Function\nEnd Class\n\nPublic Class KlientVb\n    Public Sub Běh(ByVal s As SkladVb)\n        s.ULOŽIT(1)\n        Dim y = s.číslo()\n    End Sub\nEnd Class\n",
+        )],
+        checks: &[
+            Def("SkladVb.Uložit", "Sub Uložit(ByVal číslo As Integer)"),
+            Has("SkladVb.Uložit", "s.ULOŽIT(1)", "KlientVb.Běh"),
+            Has("SkladVb.ULOŽIT", "s.ULOŽIT(1)", "KlientVb.Běh"),
+            Has("SkladVb.Číslo", "s.číslo()", "KlientVb.Běh"),
+        ],
+    },
+    Case {
+        lang: "pascal-czech-names-any-case",
+        files: &[(
+            "Sklad.pas",
+            "unit Sklad;\n\ninterface\n\ntype\n  TSklad = class\n  public\n    procedure Uložit(číslo: Integer);\n    function Číslo: Integer;\n  end;\n\n  TKlient = class\n    procedure Beh(s: TSklad);\n  end;\n\nimplementation\n\nprocedure TSklad.Uložit(číslo: Integer);\nbegin\nend;\n\nfunction TSklad.Číslo: Integer;\nbegin\n  Result := 2;\nend;\n\nprocedure TKlient.Beh(s: TSklad);\nvar x: Integer;\nbegin\n  s.ULOŽIT(1);\n  x := s.číslo();\nend;\n\nend.\n",
+        )],
+        checks: &[
+            Def("TSklad.Uložit", "procedure TSklad.Uložit(číslo: Integer)"),
+            Has("TSklad.Uložit", "s.ULOŽIT(1)", "TKlient.Beh"),
+            Has("TSklad.Číslo", "s.číslo()", "TKlient.Beh"),
+        ],
+    },
+    Case {
+        lang: "sql-czech-names-any-case",
+        files: &[(
+            "sklad.sql",
+            "CREATE PROCEDURE dbo.Uložit @číslo INT AS\nBEGIN\n  SELECT 1;\nEND\nGO\nCREATE PROCEDURE dbo.Běh AS\nBEGIN\n  EXEC dbo.ULOŽIT 1;\nEND\nGO\n",
+        )],
+        checks: &[
+            Def("dbo.Uložit", "CREATE PROCEDURE dbo.Uložit"),
+            Has("dbo.Uložit", "EXEC dbo.ULOŽIT 1", "dbo.Běh"),
+        ],
+    },
+    Case {
+        lang: "java-python-ts-czech-names",
+        files: &[
+            (
+                "java/Sklad.java",
+                "package demo;\npublic class Sklad {\n  public void uložit(int číslo) { }\n  public int čtiČíslo() { return 2; }\n}\n",
+            ),
+            (
+                "java/Klient.java",
+                "package demo;\npublic class Klient {\n  void běh(Sklad s) {\n    s.uložit(1);\n    int y = s.čtiČíslo();\n  }\n}\n",
+            ),
+            (
+                "py/sklad.py",
+                "class SkladPy:\n    def uložit(self, číslo):\n        pass\n\n\ndef běh():\n    s = SkladPy()\n    s.uložit(1)\n",
+            ),
+            (
+                "ts/sklad.ts",
+                "export class SkladTs {\n  uložit(číslo: number): void {}\n}\n\nexport function běh(s: SkladTs) {\n  s.uložit(1);\n}\n",
+            ),
+        ],
+        checks: &[
+            Def("Sklad.uložit", "void uložit(int číslo)"),
+            Has("Sklad.uložit", "s.uložit(1);", "Klient.běh"),
+            Has("Sklad.čtiČíslo", "s.čtiČíslo()", "Klient.běh"),
+            Def("SkladPy.uložit", "def uložit(self, číslo)"),
+            Has("SkladPy.uložit", "s.uložit(1)", "běh"),
+            Def("SkladTs.uložit", "uložit(číslo: number)"),
+            Has("SkladTs.uložit", "s.uložit(1);", "běh"),
+        ],
+    },
+    // Module-level constants reached through re-exports and globs.
+    Case {
+        lang: "ts-barrel-chain-constant",
+        files: &[
+            ("src/core/calc.ts", "export const RATE = 0.2;\n"),
+            ("src/core/index.ts", "export * from './calc';\n"),
+            ("src/lib/index.ts", "export * from '../core';\n"),
+            ("src/barrel.ts", "export { RATE } from './lib';\n"),
+            (
+                "src/app/a.ts",
+                "import { RATE } from '../lib';\nexport function price(x: number) { return x * RATE; }\n",
+            ),
+            (
+                "src/app/b.ts",
+                "import { RATE } from '../barrel';\nexport function bump(x: number) { return x + RATE; }\n",
+            ),
+            (
+                "src/app/c.ts",
+                "import * as lib from '../lib';\nexport function scale(x: number) { return lib.RATE * x; }\n",
+            ),
+            ("src/x.ts", "export * from './y';\n"),
+            ("src/y.ts", "export * from './x';\n"),
+            (
+                "src/e.ts",
+                "import { RATE } from './x';\nexport function looped() { return RATE - 1; }\n",
+            ),
+        ],
+        checks: &[
+            Has("src/core/calc.ts RATE", "x * RATE", "price"),
+            Has("src/core/calc.ts RATE", "x + RATE", "bump"),
+            Has("src/core/calc.ts RATE", "lib.RATE * x", "scale"),
+            Not("src/core/calc.ts RATE", "RATE - 1", ""),
+        ],
+    },
+    Case {
+        lang: "commonjs-require-constant",
+        files: &[
+            (
+                "calc.js",
+                "const RATE = 0.2;\nexports.LIMIT = 5;\nmodule.exports = { RATE };\n",
+            ),
+            (
+                "f.js",
+                "const { RATE } = require('./calc');\nfunction f(x) { return x * RATE; }\nmodule.exports = { f };\n",
+            ),
+            (
+                "g.js",
+                "const c = require('./calc');\nfunction g(x) { return x * c.RATE; }\nmodule.exports = { g };\n",
+            ),
+            (
+                "h.js",
+                "const { RATE: R } = require('./calc');\nfunction h(x) { return x - R; }\nmodule.exports = { h };\n",
+            ),
+        ],
+        checks: &[
+            Has("calc.js RATE", "x * RATE", "`f`"),
+            Has("calc.js RATE", "x * c.RATE", "`g`"),
+            Has("calc.js RATE", "x - R", "`h`"),
+            Not("calc.js RATE", "require(", ""),
+            Def("LIMIT", "exports.LIMIT = 5"),
+        ],
+    },
+    Case {
+        lang: "rust-pub-use-and-glob-constant",
+        files: &[
+            (
+                "src/lib.rs",
+                "mod limits;\nmod user;\nmod glob;\nmod own;\npub use limits::CAP;\n",
+            ),
+            ("src/limits.rs", "pub const CAP: usize = 8;\n"),
+            (
+                "src/user.rs",
+                "use crate::CAP;\npub fn u() -> usize { CAP + 1 }\n",
+            ),
+            (
+                "src/glob.rs",
+                "use crate::limits::*;\npub fn g() -> usize { CAP * 2 }\n",
+            ),
+            (
+                "src/own.rs",
+                "use crate::limits::*;\nconst CAP: usize = 1;\npub fn o() -> usize { CAP - 1 }\n",
+            ),
+        ],
+        checks: &[
+            Has("src/limits.rs CAP", "CAP + 1", "`u`"),
+            Has("src/limits.rs CAP", "CAP * 2", "`g`"),
+            Not("src/limits.rs CAP", "CAP - 1", ""),
+        ],
+    },
+    Case {
+        lang: "python-package-reexport-glob-and-guarded-constants",
+        files: &[
+            (
+                "pkg/conf.py",
+                "from typing import TYPE_CHECKING\nMAX_RETRY = 3\nif TYPE_CHECKING:\n    TIMEOUT = 5\ntry:\n    import fastjson\n    FAST = True\nexcept ImportError:\n    FAST = False\n",
+            ),
+            ("pkg/__init__.py", "from .conf import MAX_RETRY\n"),
+            (
+                "app/a.py",
+                "from pkg import MAX_RETRY\n\n\ndef a():\n    return MAX_RETRY + 1\n",
+            ),
+            (
+                "app/b.py",
+                "from pkg.conf import *\n\n\ndef b():\n    return MAX_RETRY * 2\n",
+            ),
+            (
+                "app/c.py",
+                "from pkg.conf import FAST, TIMEOUT\n\n\ndef c():\n    return FAST or TIMEOUT\n",
+            ),
+        ],
+        checks: &[
+            Has("pkg/conf.py MAX_RETRY", "MAX_RETRY + 1", "`a`"),
+            Has("pkg/conf.py MAX_RETRY", "MAX_RETRY * 2", "`b`"),
+            Def("TIMEOUT", "TIMEOUT = 5"),
+            Has("TIMEOUT", "FAST or TIMEOUT", "`c`"),
+            Def("FAST", "FAST = True"),
+            Has("FAST", "FAST = False", "write"),
+        ],
+    },
     Case {
         lang: "protobuf-messages-enums-services",
         files: &[(
@@ -5681,6 +5879,299 @@ func genMan(cmd *cobra.Command, o *cobra.Other) {
                 "Command",
             ),
             Def("Command.InitDefaultHelpFlag", "InitDefaultHelpFlag"),
+        ],
+    },
+    Case {
+        lang: "rust-if-let-some-binding",
+        files: &[(
+            "src/lib.rs",
+            r#"pub struct Hunk;
+impl Hunk {
+    pub fn close(&mut self, n: i32) {}
+}
+pub struct Other;
+impl Other {
+    pub fn close(&mut self, n: i32) {}
+}
+fn flush(h_opt: &mut Option<Hunk>, o_opt: Option<Other>) {
+    if let Some(mut h) = h_opt.take() {
+        h.close(1);
+    }
+    let mut hunk: Option<Hunk> = None;
+    if let Some(ref mut h) = hunk {
+        h.close(2);
+    }
+    while let Some(h) = hunk.as_mut() {
+        h.close(3);
+    }
+    if let Some(o) = o_opt {
+        o.close(4);
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Hunk.close", "h.close(1)", "exact: Hunk"),
+            Has("Hunk.close", "h.close(2)", "exact: Hunk"),
+            Has("Hunk.close", "h.close(3)", "exact: Hunk"),
+            Not("Hunk.close", "o.close(4)", "Hunk"),
+            Has("Other.close", "o.close(4)", "exact: Other"),
+        ],
+    },
+    Case {
+        lang: "module-constant-uses-ts",
+        files: &[
+            (
+                "calc.ts",
+                r#"export const RATE = 2;
+export function apply(x: number) { return x * RATE; }
+export function shadow(RATE: number) { return RATE + 41; }
+"#,
+            ),
+            (
+                "other.ts",
+                r#"const RATE = 5;
+export function other() { return RATE * 42; }
+"#,
+            ),
+            (
+                "use.ts",
+                r#"import { RATE } from './calc';
+import { RATE as R2 } from './calc';
+import * as calc from './calc';
+export function use(other: any) {
+  const a = RATE * 43;
+  const b = R2 * 44;
+  const c = calc.RATE * 45;
+  const o = { RATE: 46 };
+  const s = "RATE 47";
+  return other.RATE * 48;
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("RATE", "x * RATE", "exact: read (same file)"),
+            Not("RATE", "RATE + 41", ""),
+            Has("RATE", "RATE * 43", "exact: read (import ./calc)"),
+            Has("RATE", "R2 * 44", "exact: read (import ./calc)"),
+            Has("RATE", "calc.RATE * 45", "exact: read (module calc)"),
+            Not("RATE", "RATE: 46", ""),
+            Not("RATE", "RATE 47", ""),
+            Not("RATE", "other.RATE * 48", ""),
+            Has("RATE", "RATE * 42", "same file"),
+            Not("calc.ts RATE", "RATE * 42", ""),
+        ],
+    },
+    Case {
+        lang: "module-constant-uses-python",
+        files: &[
+            (
+                "conf.py",
+                r#"MAX_RETRY = 3
+
+def retries():
+    return MAX_RETRY + 41
+
+def shadow(MAX_RETRY):
+    return MAX_RETRY + 42
+
+def local():
+    MAX_RETRY = 7
+    return MAX_RETRY + 49
+"#,
+            ),
+            (
+                "other.py",
+                r#"MAX_RETRY = 9
+
+def d():
+    return MAX_RETRY + 43
+"#,
+            ),
+            (
+                "use.py",
+                r#"from conf import MAX_RETRY
+import conf
+from conf import MAX_RETRY as MR
+
+def a():
+    return MAX_RETRY + 44
+
+def b():
+    x = conf.MAX_RETRY + 45
+    return MR + 46
+
+def c():
+    return dict(MAX_RETRY=47), "MAX_RETRY 48"
+"#,
+            ),
+        ],
+        checks: &[
+            Has("MAX_RETRY", "MAX_RETRY + 41", "exact: read (same file)"),
+            Not("MAX_RETRY", "MAX_RETRY + 42", ""),
+            Not("MAX_RETRY", "MAX_RETRY + 49", ""),
+            Has("MAX_RETRY", "MAX_RETRY + 44", "exact: read (import conf)"),
+            Has(
+                "MAX_RETRY",
+                "conf.MAX_RETRY + 45",
+                "exact: read (module conf)",
+            ),
+            Has("MAX_RETRY", "MR + 46", "exact: read (import conf)"),
+            Not("MAX_RETRY", "MAX_RETRY=47", ""),
+            Not("conf.py MAX_RETRY", "MAX_RETRY + 43", ""),
+        ],
+    },
+    Case {
+        lang: "module-constant-uses-go",
+        files: &[
+            (
+                "go.mod",
+                r#"module example.com/m
+go 1.21
+"#,
+            ),
+            (
+                "limits/limits.go",
+                r#"package limits
+
+const MaxN = 10
+
+func Clamp(n int) int { return n + MaxN + 41 }
+
+func Shadow(MaxN int) int { return MaxN + 42 }
+
+type T struct{ MaxN int }
+
+func Key() T { return T{MaxN: 46} }
+"#,
+            ),
+            (
+                "limits/more.go",
+                r#"package limits
+
+func Twice() int { return MaxN * 44 }
+"#,
+            ),
+            (
+                "other/other.go",
+                r#"package other
+
+const MaxN = 3
+
+func F() int { return MaxN + 43 }
+"#,
+            ),
+            (
+                "app/app.go",
+                r#"package app
+
+import (
+	"example.com/m/limits"
+	lim "example.com/m/limits"
+)
+
+func Run(t limits.T) int {
+	a := limits.MaxN + 45
+	b := lim.MaxN + 47
+	return a + b + t.MaxN + 48
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("MaxN", "n + MaxN + 41", "exact: read (same file)"),
+            Not("MaxN", "MaxN + 42", ""),
+            Has("MaxN", "MaxN * 44", "exact: read (same package)"),
+            Has("MaxN", "limits.MaxN + 45", "exact: read (module limits)"),
+            Has("MaxN", "lim.MaxN + 47", "exact: read (module lim)"),
+            Not("MaxN", "MaxN: 46", ""),
+            Not("MaxN", "t.MaxN + 48", ""),
+            Not("limits/limits.go MaxN", "MaxN + 43", ""),
+        ],
+    },
+    Case {
+        lang: "module-constant-uses-rust",
+        files: &[
+            (
+                "src/limits.rs",
+                r#"pub const CAP: usize = 4;
+
+pub fn cap() -> usize {
+    CAP + 41
+}
+"#,
+            ),
+            (
+                "src/main.rs",
+                r#"mod limits;
+use limits::CAP;
+use limits::CAP as C2;
+
+mod other {
+    pub const CAP: usize = 9;
+    pub fn o() -> usize { CAP + 43 }
+}
+
+fn a() -> usize {
+    CAP + C2 + 44
+}
+
+fn b() -> usize {
+    limits::CAP + crate::limits::CAP + 45
+}
+
+fn main() {
+    let CAP = 3;
+    println!("{}", CAP + a() + b() + 42);
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("CAP", "CAP + 41", "exact: read (same file)"),
+            Has(
+                "src/limits.rs CAP",
+                "CAP + C2 + 44",
+                "exact: read (import limits::CAP)",
+            ),
+            Has(
+                "src/limits.rs CAP",
+                "limits::CAP + crate::limits::CAP + 45",
+                "exact: read (module limits)",
+            ),
+            Not("CAP", "a() + b() + 42", ""),
+            Not("src/limits.rs CAP", "CAP + 43", ""),
+        ],
+    },
+    Case {
+        lang: "module-constant-uses-rust-crate-and-super",
+        files: &[
+            (
+                "src/lib.rs",
+                "mod util;\nmod flags;\npub const MAX_LA: usize = 128;\n",
+            ),
+            (
+                "src/util.rs",
+                "use crate::MAX_LA;\n\nfn f() -> usize {\n    MAX_LA + 51\n}\n\nfn g() -> usize {\n    super::MAX_LA + 52\n}\n",
+            ),
+            (
+                "src/flags/mod.rs",
+                "mod fish;\npub static ENC: &str = \"e\";\n",
+            ),
+            (
+                "src/flags/fish.rs",
+                "fn f() -> &'static str {\n    super::ENC\n}\n",
+            ),
+        ],
+        checks: &[
+            Has(
+                "MAX_LA",
+                "MAX_LA + 51",
+                "exact: read (import crate::MAX_LA)",
+            ),
+            Has("MAX_LA", "super::MAX_LA + 52", "exact: read (module super)"),
+            Has("ENC", "super::ENC", "exact: read (module super)"),
         ],
     },
 ];

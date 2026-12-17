@@ -387,7 +387,7 @@ fn walk(
                         .then(|| first.child_by_field_name("field"))
                         .flatten()
                         .map(|f| node_text(f, src))
-                        .filter(|f| f.starts_with(|c: char| c.is_ascii_uppercase()));
+                        .filter(|f| f.starts_with(|c: char| c.is_uppercase()));
                     let receiver = match first.kind() {
                         "this" => Some(ReceiverExpr::This),
                         _ if qualified_type.is_some() => {
@@ -1208,7 +1208,7 @@ fn static_import_owner(callee: &str, facts: &FileFacts) -> Option<String> {
     let mut segs = import.module_path.rsplit('.');
     segs.next();
     segs.next()
-        .filter(|owner| owner.starts_with(|c: char| c.is_ascii_uppercase()))
+        .filter(|owner| owner.starts_with(|c: char| c.is_uppercase()))
         .map(str::to_string)
 }
 

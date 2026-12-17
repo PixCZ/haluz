@@ -140,10 +140,11 @@ pub fn parse_file(path: &Path, source: &[u8]) -> Option<FileFacts> {
     if let Some(lang) = layer.ts_language(ext) {
         let mut parser = tree_sitter::Parser::new();
         parser.set_language(&lang).ok()?;
-        let tree = c_header_fallback(layer.id(), ext, source, parser.parse(source, None)?);
-        let tree = ts_generic_line_fallback(layer.id(), ext, source, tree);
-        let tree = export_macro_fallback(layer.id(), source, tree);
-        let tree = pascal_conditional_fallback(layer.id(), source, tree);
+        let parsed = grammar_bytes(layer.id(), source);
+        let tree = c_header_fallback(layer.id(), ext, &parsed, parser.parse(&*parsed, None)?);
+        let tree = ts_generic_line_fallback(layer.id(), ext, &parsed, tree);
+        let tree = export_macro_fallback(layer.id(), &parsed, tree);
+        let tree = pascal_conditional_fallback(layer.id(), &parsed, tree);
         let mut facts = layer.extract(path, source, &tree);
         facts.prune_opaque_top_locals();
         facts
@@ -233,7 +234,8 @@ fn collect_top_level_var(lang: LangId, node: Node<'_>, src: &[u8], out: &mut Vec
         }
         // `namespace NS { .. }` and `declare module "x" { .. }`: list a named namespace, then
         // what it declares.
-        (LangId::TypeScript, "ambient_declaration" | "expression_statement") => {
+        (LangId::TypeScript, "ambient_declaration")
+        | (LangId::TypeScript | LangId::JavaScript, "expression_statement") => {
             for child in named(node) {
                 collect_top_level_var(lang, child, src, out);
             }
@@ -251,6 +253,20 @@ fn collect_top_level_var(lang: LangId, node: Node<'_>, src: &[u8], out: &mut Vec
             }
             for child in body.map(named).unwrap_or_default() {
                 collect_top_level_var(lang, child, src, out);
+            }
+        }
+        // CommonJS `exports.LIMIT = 5`, `module.exports.LIMIT = 5`.
+        (LangId::TypeScript | LangId::JavaScript, "assignment_expression") => {
+            if let Some(name) = node
+                .child_by_field_name("left")
+                .filter(|l| l.kind() == "member_expression")
+                .filter(|l| {
+                    l.child_by_field_name("object")
+                        .is_some_and(|o| matches!(node_text(o, src), "exports" | "module.exports"))
+                })
+                .and_then(|l| l.child_by_field_name("property"))
+            {
+                push(name, node, "");
             }
         }
         (LangId::TypeScript | LangId::JavaScript, "export_statement") => {
@@ -290,6 +306,20 @@ fn collect_top_level_var(lang: LangId, node: Node<'_>, src: &[u8], out: &mut Vec
                 .filter(|l| l.kind() == "identifier")
             {
                 push(name, node, "");
+            }
+        }
+        // `if TYPE_CHECKING:`, `try: .. except ImportError:` still bind module-level names; the
+        // first binding is the definition, a later one (`has_json = True`) a write.
+        (
+            LangId::Python,
+            "if_statement" | "elif_clause" | "else_clause" | "try_statement" | "except_clause"
+            | "finally_clause" | "block",
+        ) => {
+            for child in named(node) {
+                let mut nested = Vec::new();
+                collect_top_level_var(lang, child, src, &mut nested);
+                nested.retain(|d| !out.iter().any(|o| o.name == d.name));
+                out.extend(nested);
             }
         }
         (LangId::C | LangId::Cpp, "preproc_function_def") => {
@@ -643,7 +673,7 @@ pub fn parse_files_parallel(
     let trim = |mut item: (PathBuf, String, FileFacts)| {
         if let Some(name) = focus {
             let f = &mut item.2;
-            let is = |s: &str| s.eq_ignore_ascii_case(name);
+            let is = |s: &str| crate::ir::eq_ignore_case(s, name);
             // `getLastName()` / `setLastName(x)` for a `lastName` field query.
             let accessor = |s: &str| {
                 ["get", "is", "set"]
@@ -737,21 +767,26 @@ pub fn read_source_utf8_or_cp1250(path: &Path) -> Option<String> {
     if bytes.starts_with(b"\xEF\xBB\xBF") {
         bytes.drain(..3);
     }
-    match String::from_utf8(bytes) {
-        Ok(s) => Some(s),
-        Err(err) => {
-            let raw = err.into_bytes();
-            let mut out = String::with_capacity(raw.len());
-            for b in raw {
-                if b < 0x80 {
-                    out.push(b as char);
-                } else {
-                    out.push(CP1250_HIGH[(b - 0x80) as usize]);
-                }
-            }
-            Some(out)
-        }
-    }
+    Some(String::from_utf8(bytes).unwrap_or_else(|err| decode_cp1250(err.as_bytes())))
+}
+
+/// The Windows-1250 byte of a non-ASCII `c`, if that encoding has one.
+pub fn encode_cp1250(c: char) -> Option<u8> {
+    let i = CP1250_HIGH
+        .iter()
+        .position(|&h| h == c && c != '\u{FFFD}')?;
+    u8::try_from(i + 0x80).ok()
+}
+
+/// `bytes` read as Windows-1250, the legacy encoding of Czech sources.
+pub fn decode_cp1250(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|&b| match b.checked_sub(0x80) {
+            Some(i) => CP1250_HIGH[i as usize],
+            None => b as char,
+        })
+        .collect()
 }
 
 // No wall-clock limit: it would make results depend on machine load. Only cancellation aborts.
@@ -772,6 +807,33 @@ fn parse_bytes_bounded(parser: &mut tree_sitter::Parser, bytes: &[u8]) -> Option
         parser.reset();
     }
     tree
+}
+
+/// A syntax tree of `source` for a resolver pass that needs more than the extracted facts.
+/// A Vue or Svelte component's tree is its scripts' (`web::script_only`).
+pub(crate) fn parse_tree(path: &Path, source: &str) -> Option<Tree> {
+    let layer = for_path(path)?;
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let mut parser = tree_sitter::Parser::new();
+    if web::is_component(path) {
+        parser.set_language(&TS_LAYER.ts_language("ts")?).ok()?;
+        return parse_bytes_bounded(&mut parser, &web::script_only(source.as_bytes()));
+    }
+    parser.set_language(&layer.ts_language(ext)?).ok()?;
+    parse_bytes_bounded(&mut parser, &grammar_bytes(layer.id(), source.as_bytes()))
+}
+
+/// What the grammar parses: tree-sitter-pascal takes ASCII names only, so each byte of a
+/// non-ASCII letter (`Uložit`) becomes `_`. Same length, so spans still slice the real names.
+fn grammar_bytes(id: LangId, source: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if id != LangId::Pascal || source.is_ascii() {
+        return source.into();
+    }
+    source
+        .iter()
+        .map(|&b| if b >= 0x80 { b'_' } else { b })
+        .collect::<Vec<u8>>()
+        .into()
 }
 
 fn parse_one_reusing(
@@ -800,17 +862,18 @@ fn parse_one_reusing(
                 .unwrap_or("");
             *cur_lang = Some((static_ext, id));
         }
-        let Some(tree) = parse_bytes_bounded(parser, content.as_bytes()) else {
+        let parsed = grammar_bytes(id, content.as_bytes());
+        let Some(tree) = parse_bytes_bounded(parser, &parsed) else {
             *cur_lang = None;
             if crate::search::cancelled() {
                 return None;
             }
             return Some((path.to_path_buf(), content, FileFacts::empty(path, id)));
         };
-        let tree = c_header_fallback(id, ext, content.as_bytes(), tree);
-        let tree = ts_generic_line_fallback(id, ext, content.as_bytes(), tree);
-        let tree = export_macro_fallback(id, content.as_bytes(), tree);
-        let tree = pascal_conditional_fallback(id, content.as_bytes(), tree);
+        let tree = c_header_fallback(id, ext, &parsed, tree);
+        let tree = ts_generic_line_fallback(id, ext, &parsed, tree);
+        let tree = export_macro_fallback(id, &parsed, tree);
+        let tree = pascal_conditional_fallback(id, &parsed, tree);
         let mut facts = layer.extract(path, content.as_bytes(), &tree);
         facts.prune_opaque_top_locals();
         facts

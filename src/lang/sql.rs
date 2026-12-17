@@ -698,12 +698,16 @@ fn read_sql_ident_segment(src: &[u8], pos: usize) -> Option<(String, usize)> {
         }
         return None;
     }
-    if !(b.is_ascii_alphabetic() || b == b'_' || b == b'#') {
+    // Bytes past ASCII are letters of a UTF-8 name (`dbo.Uložit`).
+    if !(b.is_ascii_alphabetic() || b == b'_' || b == b'#' || b >= 0x80) {
         return None;
     }
     let mut end = pos + 1;
     while end < src.len()
-        && (src[end].is_ascii_alphanumeric() || src[end] == b'_' || src[end] == b'#')
+        && (src[end].is_ascii_alphanumeric()
+            || src[end] == b'_'
+            || src[end] == b'#'
+            || src[end] >= 0x80)
     {
         end += 1;
     }

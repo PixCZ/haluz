@@ -128,7 +128,7 @@ Query examples:
 - `.btn-primary`, `<gov-button>`, `dbo.Orders` — CSS selectors/tokens, HTML/Angular/Vue/Svelte components, and SQL/T-SQL tables/views/procedures.
 - `"Connection refused"` — exact literal fulltext search across source and config/text files with enclosing functions.
 - `UserController UserService save` or `src/app.go App.run App.stop` — multiple names in one call, or scoped to one file.
-- `impact UserService.save`, `impact src/order.rs:40-65` or `impact diff:changes.diff` (a unified diff from `git diff`, `svn diff`, ..., kept inside the workspace) — optional blast-radius summary: direct and transitive callers (up to `depth=3`) plus nearby tests.
+- `impact UserService.save`, `impact src/order.rs:40-65` or `impact diff:changes.diff` (a unified diff from `git diff`, `svn diff`, ..., kept inside the workspace) — optional blast-radius summary: direct and transitive callers (up to `depth=3`) plus nearby tests; for a diff, each target's changed lines and where the repository functions they call are defined. `impact diff:changes.diff UserService.save src/order.rs` shows only those targets of the diff, with their whole change.
 
 | Parameter        | Required | Default | Description                                                              |
 | ---------------- | -------- | ------- | ------------------------------------------------------------------------ |
@@ -149,9 +149,12 @@ haluz --query "UserService.save" --path . --no-source
 haluz --query "UserService.save(User)" --path /path/to/repo --json
 haluz impact UserService.save --path /path/to/repo --depth 3
 git diff | haluz impact --diff - --path /path/to/repo
+git diff | haluz impact --diff - --path /path/to/repo UserService.save
 ```
 
 For scripts running many queries without per-query spawn overhead, start the sandboxed NDJSON stdin/stdout worker (`haluz json /path/to/repo`, optionally locked to `<ROOT>`) and send one `{"id":1,"query":"...","max_results":20,"include_source":false}` line per query.
+
+Searches skip what `.gitignore` and `.ignore` files exclude, also in a checkout without `.git` (SVN, exported trees). `--exclude <GLOB>` (repeatable, gitignore syntax relative to the locked root, else the repository root, else the searched directory, e.g. `--exclude Generated/ --exclude '*.Designer.cs'`) skips more for `--query`, `impact`, `json` and `mcp`; files named in a query or a diff are still analysed.
 
 ## Security Model
 

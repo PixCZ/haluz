@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 
 use haluz::impact::{
     DEFAULT_DEPTH, ImpactRequest, MAX_DEPTH, MAX_DIFF_BYTES, analyze_impact_with_ceiling,
-    decode_diff_bytes, diff_inputs, is_impact_query, parse_impact_query, read_diff_file,
-    run_impact_query,
+    decode_diff_bytes, diff_inputs, focus_inputs, is_impact_query, parse_impact_query,
+    read_diff_file, run_impact_query,
 };
 use haluz::resolve::{
     CODE_EXPLORE_USAGE_HINT, ExploreRequest, explore_structured, explore_structured_with_ceiling,
@@ -50,7 +50,7 @@ struct NdjsonRequest {
 }
 
 fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let args = take_excludes(env::args().skip(1).collect());
 
     match args.first().map(String::as_str) {
         Some("--version" | "-V") => {
@@ -104,17 +104,18 @@ fn main() {
         run_impact_cli(&args[1..]);
         return;
     }
-    if matches!(args.first().map(String::as_str), Some("json")) {
-        let locked_root = parse_root_arg(&args);
-        run_ndjson_stdio(locked_root.as_deref());
-        return;
-    }
     if is_cli_query {
         run_cli(&args);
         return;
     }
-
     let locked_root = parse_root_arg(&args);
+    if let Some(root) = &locked_root {
+        vfs::set_exclude_base(root);
+    }
+    if matches!(args.first().map(String::as_str), Some("json")) {
+        run_ndjson_stdio(locked_root.as_deref());
+        return;
+    }
     run_mcp_stdio(locked_root.as_deref());
 }
 
@@ -134,6 +135,32 @@ fn fail_on_err<T>(res: Result<T, String>) -> T {
             process::exit(1);
         }
     }
+}
+
+/// Removes every `--exclude <GLOB>` / `--exclude=<GLOB>` and installs the globs process-wide,
+/// so no subcommand parser mistakes a glob for its root or an impact target.
+fn take_excludes(args: Vec<String>) -> Vec<String> {
+    let mut rest = Vec::with_capacity(args.len());
+    let mut globs = Vec::new();
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        if arg == "--exclude" {
+            let Some(glob) = it.next() else {
+                eprintln!("error: --exclude requires a glob");
+                process::exit(2);
+            };
+            globs.push(glob);
+        } else if let Some(glob) = arg.strip_prefix("--exclude=") {
+            globs.push(glob.to_string());
+        } else {
+            rest.push(arg);
+        }
+    }
+    if let Err(e) = vfs::set_excludes(&globs) {
+        eprintln!("error: {e}");
+        process::exit(2);
+    }
+    rest
 }
 
 fn extract_raw_root_arg(args: &[String]) -> Option<PathBuf> {
@@ -175,6 +202,9 @@ fn print_help() {
            haluz --query <QUERY> [--path <DIR>] [--max-results N] [--no-source] [--json]\n  \
            haluz impact [<TARGET>...] [--path <DIR>] [--depth N] [--diff <FILE|->] [--json]\n  \
            haluz sandbox-check                                 Verify kernel read-only / no-net / no-exec sandbox\n\
+         Any mode but sandbox-check: --exclude <GLOB> (repeatable) skips gitignore-style matches\n\
+         relative to the locked <ROOT>, else the repository root, else the searched directory,\n\
+         e.g. `Generated/`, `*.Designer.cs`.\n\
          To install or configure AI clients, use the separate `haluz-setup` binary.",
         env!("CARGO_PKG_VERSION")
     );
@@ -358,22 +388,21 @@ fn run_impact_cli(args: &[String]) {
     }
 
     let max_results = max_results.clamp(1, 200);
-    let res = if diff_file.is_some() && !targets.is_empty() {
-        Err(format!(
-            "`--diff` cannot be combined with targets: {}",
-            targets.join(" ")
-        ))
-    } else if let Some(df) = diff_file.as_ref().filter(|d| d.as_os_str() != "-") {
+    // Targets given with `--diff` single out its targets.
+    let focus = || focus_inputs(&targets, &path);
+    let res = if let Some(df) = diff_file.as_ref().filter(|d| d.as_os_str() != "-") {
         let label = df.display().to_string();
+        let focus = focus();
         read_diff_file(df, &label, None)
             .and_then(|text| diff_inputs(&text, &label))
-            .and_then(|(inputs, mut notes)| {
+            .and_then(|(mut inputs, mut notes)| {
+                inputs.extend(focus?);
                 notes.extend(depth_note);
                 analyze_impact_with_ceiling(
                     &ImpactRequest {
                         raw_query: format!("impact --diff {label}"),
                         inputs,
-                        path,
+                        path: path.clone(),
                         depth: depth.unwrap_or(DEFAULT_DEPTH),
                         requested_depth,
                         max_results,
@@ -382,6 +411,10 @@ fn run_impact_cli(args: &[String]) {
                     },
                     None,
                 )
+                .map(|mut r| {
+                    r.focus = Some(format!("haluz impact --diff {label}"));
+                    r
+                })
             })
     } else if diff_file.is_some() {
         // Only `--diff -` reads stdin: an implicit read blocks forever on a harness that
@@ -392,13 +425,15 @@ fn run_impact_cli(args: &[String]) {
         } else if buf.len() as u64 > MAX_DIFF_BYTES {
             Err("diff on stdin is too large (max 64 MB)".to_string())
         } else {
-            diff_inputs(&decode_diff_bytes(buf), "stdin").and_then(|(inputs, mut notes)| {
+            let focus = focus();
+            diff_inputs(&decode_diff_bytes(buf), "stdin").and_then(|(mut inputs, mut notes)| {
+                inputs.extend(focus?);
                 notes.extend(depth_note);
                 analyze_impact_with_ceiling(
                     &ImpactRequest {
                         raw_query: "impact <stdin diff>".to_string(),
                         inputs,
-                        path,
+                        path: path.clone(),
                         depth: depth.unwrap_or(DEFAULT_DEPTH),
                         requested_depth,
                         max_results,
@@ -407,6 +442,10 @@ fn run_impact_cli(args: &[String]) {
                     },
                     None,
                 )
+                .map(|mut r| {
+                    r.focus = Some("haluz impact --diff -".to_string());
+                    r
+                })
             })
         }
     } else if targets.is_empty() {
@@ -448,6 +487,13 @@ fn print_impact_cli_result(
     include_source: bool,
 ) {
     if json_mode {
+        let res = res.map(|r| {
+            if include_source {
+                r
+            } else {
+                r.without_source()
+            }
+        });
         match res {
             Ok(r) => match serde_json::to_string_pretty(&r) {
                 Ok(s) => println!("{s}"),
@@ -535,6 +581,10 @@ fn run_ndjson_stdio(locked_root: Option<&Path>) {
                         locked_root,
                     )
                     .and_then(|res| {
+                        let res = match explore_req.include_source {
+                            true => res,
+                            false => res.without_source(),
+                        };
                         serde_json::to_value(res)
                             .map_err(|e| format!("JSON serialization failed: {e}"))
                     })

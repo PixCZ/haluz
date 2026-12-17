@@ -292,6 +292,67 @@ fn walk(
                 }
             }
         }
+        // `if let Some(h) = hunk` / `while let Some(mut h) = h_opt.take()`: `h` is what the
+        // option holds, which resolving `hunk` (an `Option<HunkState>`) already unwraps to.
+        "let_condition" => {
+            if let (Some(sym_idx), Some(pat), Some(value)) = (
+                cur_sym,
+                node.child_by_field_name("pattern"),
+                node.child_by_field_name("value"),
+            ) && pat.kind() == "tuple_struct_pattern"
+                && pat
+                    .child_by_field_name("type")
+                    .is_some_and(|t| matches!(node_text(t, src), "Some" | "Ok"))
+                && pat.named_child_count() == 2
+                && let Some(mut bound) = pat.named_child(1)
+            {
+                while matches!(bound.kind(), "ref_pattern" | "mut_pattern") {
+                    let mut cursor = bound.walk();
+                    let Some(inner) = bound.named_children(&mut cursor).last() else {
+                        break;
+                    };
+                    bound = inner;
+                }
+                // Adapters that keep the option: `take()`, `as_mut()`, `as_deref()`, ...
+                let mut value = unwrap_rust_wrappers(value);
+                while value.kind() == "call_expression"
+                    && let Some(func) = value.child_by_field_name("function")
+                    && func.kind() == "field_expression"
+                    && func.child_by_field_name("field").is_some_and(|f| {
+                        matches!(
+                            node_text(f, src),
+                            "take"
+                                | "as_ref"
+                                | "as_mut"
+                                | "as_deref"
+                                | "as_deref_mut"
+                                | "cloned"
+                                | "copied"
+                                | "clone"
+                        )
+                    })
+                    && let Some(inner) = func.child_by_field_name("value")
+                {
+                    value = unwrap_rust_wrappers(inner);
+                }
+                if bound.kind() == "identifier"
+                    && let Some(recv) = parse_receiver(value, src)
+                {
+                    let scope = node
+                        .parent()
+                        .filter(|p| p.kind() == "let_chain")
+                        .and_then(|p| p.parent())
+                        .or_else(|| node.parent())
+                        .unwrap_or(node);
+                    facts.symbols[sym_idx].locals.push(LocalBinding {
+                        name: node_text(bound, src).to_string(),
+                        decl_byte: node.start_byte(),
+                        scope_span: node_span(scope),
+                        source: TypeSource::Receiver(recv),
+                    });
+                }
+            }
+        }
         "call_expression" => {
             extract_call(node, src, cur_type, cur_sym, facts);
         }
@@ -341,6 +402,16 @@ fn extract_use(node: Node<'_>, src: &[u8], out: &mut Vec<Import>) {
                     local_name: name.clone(),
                     original_name: name,
                     module_path: path,
+                });
+            }
+        }
+        // `use super::*`: every public name of the module.
+        "use_wildcard" => {
+            if let Some(module) = node_text(node, src).strip_suffix("::*") {
+                out.push(Import {
+                    local_name: "*".to_string(),
+                    original_name: "*".to_string(),
+                    module_path: module.to_string(),
                 });
             }
         }
@@ -1103,11 +1174,11 @@ fn ctor_type(func: Node<'_>, src: &[u8]) -> Option<String> {
     if matches!(name, "new" | "default") {
         return path;
     }
-    if !name.starts_with(|c: char| c.is_ascii_uppercase()) {
+    if !name.starts_with(|c: char| c.is_uppercase()) {
         return None;
     }
     // `crate::Wrapper(x)`: a lowercase path is a module, so the name is the type.
-    let upper = |p: &String| p.starts_with(|c: char| c.is_ascii_uppercase());
+    let upper = |p: &String| p.starts_with(|c: char| c.is_uppercase());
     Some(path.filter(upper).unwrap_or_else(|| name.to_string()))
 }
 

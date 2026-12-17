@@ -336,13 +336,13 @@ fn tokenize_stmt(seg: &str, base_byte: usize) -> Vec<Tok> {
             });
             continue;
         }
-        // Identifier
-        if b.is_ascii_alphabetic() || b == b'_' {
+        // Identifier; VB names may hold any letter (`Uložit`, `Číslo`).
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        if let Some(rest) = seg.get(i..)
+            && rest.starts_with(|c: char| c.is_alphabetic() || c == '_')
+        {
             let start = i;
-            i += 1;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
+            i += rest.find(|c: char| !word(c)).unwrap_or(rest.len());
             let mut end = i;
             // Optional VB type suffix (`$`, `%`, `&`, `@`, `#`, `!`)
             if i < bytes.len() && matches!(bytes[i], b'$' | b'%' | b'&' | b'@' | b'#' | b'!') {
@@ -356,7 +356,7 @@ fn tokenize_stmt(seg: &str, base_byte: usize) -> Vec<Tok> {
             });
             continue;
         }
-        // Non-ASCII identifier char (UTF-8 multi-byte letter)
+        // Any other non-ASCII char (`“`, NBSP): one token, never a split byte.
         if !b.is_ascii() {
             let start = i;
             if let Some(ch) = seg[start..].chars().next() {

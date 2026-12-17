@@ -703,7 +703,7 @@ fn walk_swift(
                 call.receiver = cur_type.map(|_| ReceiverExpr::This);
                 // `Order(n: 1)` also calls `Order.init`.
                 let name = node_text(target, src);
-                if name.starts_with(|c: char| c.is_ascii_uppercase()) {
+                if name.starts_with(|c: char| c.is_uppercase()) {
                     let mut init = call.clone();
                     init.callee_name = "init".to_string();
                     init.receiver = Some(ReceiverExpr::Cast(normalize_type_name(name)));
@@ -774,7 +774,7 @@ fn swift_infer(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
         && first.kind() == "simple_identifier"
     {
         let name = node_text(first, src);
-        if name.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+        if name.chars().next().is_some_and(|c| c.is_uppercase()) {
             return Some(TypeSource::Constructed(name.to_string()));
         }
         return Some(TypeSource::CallReturn {
@@ -1030,7 +1030,7 @@ fn dart_infer(val: Node<'_>, src: &[u8]) -> Option<TypeSource> {
         && f.kind() == "identifier"
     {
         let name = node_text(f, src);
-        if name.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+        if name.chars().next().is_some_and(|c| c.is_uppercase()) {
             return Some(TypeSource::Constructed(name.to_string()));
         }
         return Some(TypeSource::CallReturn {

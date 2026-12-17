@@ -486,7 +486,7 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
                 }),
                 "identifier" => {
                     let name = node_text(callee, src);
-                    if name.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                    if name.chars().next().is_some_and(|c| c.is_uppercase()) {
                         Some(TypeSource::Constructed(name.to_string()))
                     } else {
                         Some(TypeSource::CallReturn {
@@ -536,7 +536,7 @@ fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
                 }),
                 "identifier" => {
                     let name = node_text(callee, src);
-                    if name.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                    if name.chars().next().is_some_and(|c| c.is_uppercase()) {
                         Some(ReceiverExpr::Constructed(name.to_string()))
                     } else {
                         Some(ReceiverExpr::CallChain {
@@ -587,11 +587,7 @@ fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
                 .and_then(|c| {
                     if c.kind() == "identifier" {
                         let name = node_text(c, src);
-                        if name
-                            .chars()
-                            .next()
-                            .is_some_and(|ch| ch.is_ascii_uppercase())
-                        {
+                        if name.chars().next().is_some_and(|ch| ch.is_uppercase()) {
                             return Some(ArgExpr::Constructed(name.to_string()));
                         }
                     }

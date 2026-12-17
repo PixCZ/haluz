@@ -164,10 +164,10 @@ pub(super) fn is_identifier(s: &str) -> bool {
     let s = s.strip_suffix(['?', '!']).unwrap_or(s);
     !s.is_empty()
         && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
         && s.chars()
             .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+            .is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$')
 }
 
 fn is_web_identifier(s: &str) -> bool {
@@ -179,7 +179,7 @@ fn is_web_identifier(s: &str) -> bool {
 }
 
 pub(super) fn starts_uppercase(s: &str) -> bool {
-    s.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+    s.chars().next().is_some_and(char::is_uppercase)
 }
 
 pub(super) fn extract_query_tokens(raw: &str) -> Vec<String> {
@@ -248,8 +248,7 @@ pub(super) fn extract_query_tokens(raw: &str) -> Vec<String> {
         "ukaz",
     ];
     let mut out = Vec::new();
-    for raw_tok in
-        raw.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | ':' | '-'))
+    for raw_tok in raw.split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '.' | ':' | '-'))
     {
         let tok = raw_tok.trim_matches(|c: char| c == '.' || c == ':');
         if tok.len() < 2 {

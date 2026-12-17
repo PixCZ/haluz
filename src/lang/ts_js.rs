@@ -166,6 +166,11 @@ fn walk(
             extract_imports(node, src, &mut facts.imports);
             return;
         }
+        // `export { RATE } from './calc'`, `export * from './calc'`: the module passes them on.
+        "export_statement" if node.child_by_field_name("source").is_some() => {
+            extract_imports(node, src, &mut facts.imports);
+            return;
+        }
         "class_declaration"
         | "abstract_class_declaration"
         | "interface_declaration"
@@ -466,6 +471,7 @@ fn walk(
         "lexical_declaration" | "variable_declaration" => {
             extract_var_decls(node, src, cur_type, cur_sym, type_bounds, facts);
             if cur_sym.is_none() {
+                extract_requires(node, src, &mut facts.imports);
                 // Arrow-function bodies were walked as their own symbols above; walking them
                 // again here would list each call twice, once as `<top-level>`.
                 for d in named(node) {
@@ -803,8 +809,72 @@ fn extract_imports(node: Node<'_>, src: &[u8], out: &mut Vec<Import>) {
         .unwrap_or_default();
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        if child.kind() == "import_clause" {
-            collect_import_clause(child, src, &module_path, out);
+        match child.kind() {
+            "import_clause" | "export_clause" | "namespace_export" => {
+                collect_import_clause(child, src, &module_path, out)
+            }
+            _ => {}
+        }
+    }
+    // `export * from './calc'`: every name of the module, none bound here.
+    let glob = node.kind() == "export_statement"
+        && (0..node.child_count()).any(|i| node.child(i).is_some_and(|c| c.kind() == "*"))
+        && !named(node).iter().any(|c| c.kind() == "namespace_export");
+    if glob {
+        out.push(Import {
+            local_name: "*".to_string(),
+            original_name: "*".to_string(),
+            module_path,
+        });
+    }
+}
+
+/// `const { RATE, b: c } = require('./calc')`, `const calc = require('./calc')`.
+fn extract_requires(node: Node<'_>, src: &[u8], out: &mut Vec<Import>) {
+    for d in named(node) {
+        let (Some(name), Some(value)) = (
+            d.child_by_field_name("name"),
+            d.child_by_field_name("value"),
+        ) else {
+            continue;
+        };
+        let module = (value.kind() == "call_expression"
+            && value
+                .child_by_field_name("function")
+                .is_some_and(|f| node_text(f, src) == "require"))
+        .then(|| value.child_by_field_name("arguments")?.named_child(0))
+        .flatten()
+        .filter(|a| a.kind() == "string");
+        let Some(module) = module else {
+            continue;
+        };
+        let module_path = node_text(module, src).trim_matches(['"', '\'', '`']);
+        let mut push = |local: Node<'_>, orig: Node<'_>| {
+            out.push(Import {
+                local_name: node_text(local, src).to_string(),
+                original_name: node_text(orig, src).to_string(),
+                module_path: module_path.to_string(),
+            });
+        };
+        match name.kind() {
+            "identifier" => push(name, name),
+            "object_pattern" => {
+                for p in named(name) {
+                    match p.kind() {
+                        "shorthand_property_identifier_pattern" => push(p, p),
+                        "pair_pattern" => {
+                            if let (Some(k), Some(v)) =
+                                (p.child_by_field_name("key"), p.child_by_field_name("value"))
+                                && v.kind() == "identifier"
+                            {
+                                push(v, k);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -819,7 +889,7 @@ fn collect_import_clause(node: Node<'_>, src: &[u8], module_path: &str, out: &mu
                 module_path: module_path.to_string(),
             });
         }
-        "import_specifier" => {
+        "import_specifier" | "export_specifier" => {
             let orig = node
                 .child_by_field_name("name")
                 .map(|n| node_text(n, src).to_string())

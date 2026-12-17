@@ -2608,8 +2608,7 @@ End Namespace
         "DownloadContent bare call missing:\n{dc}"
     );
     assert!(
-        dc.contains("UserDataBase.DownloadContentDefault()")
-            || dc.contains("TwitterUser.DownloadContentDefault()"),
+        dc.contains("- this file: DownloadContentDefault():17"),
         "DownloadContentDefault mangled:\n{dc}"
     );
     assert!(
@@ -2624,8 +2623,9 @@ End Namespace
     );
 
     let db_ci = run_explore(fx.path(), "dobar");
+    // VB names match in any case: `dobar` finds `DoBar` and its call directly.
     assert!(
-        db_ci.contains("showing `DoBar`")
+        db_ci.contains("[TwitterUser] `Private Sub DoBar()`")
             && db_ci.contains("UserDataBase.vb:25 in `TwitterUser.DownloadContent`"),
         "case-insensitive match for DoBar not followed:\n{db_ci}"
     );
@@ -3625,7 +3625,7 @@ fn compact_type_query_members_and_source_preview() {
         out.contains("## Members")
             && out.contains("m00:2, m01:3")
             && out.contains("more members)")
-            && out.contains("omitted; read this range if full body is needed"),
+            && out.contains("more lines: read BigService.kt:16-37"),
         "compact type output missing expected summary/truncation:\n{out}"
     );
 }
@@ -3730,19 +3730,25 @@ def run(repo):
 "#,
     );
 
-    let out = run_explore(fx.path(), "orchestrate");
-    let callees_section = out.split("## Callees").nth(1).unwrap_or("");
-    let callees_line = callees_section
-        .lines()
-        .find(|l| l.starts_with("- ") && !l.starts_with("- ..."))
-        .unwrap_or("");
-    let helper_pos = callees_line.find("important_helper()");
-    let commit_pos = callees_line.find("Service.commit()");
-    let imported_pos = callees_line.find("imported_helper()");
-    let err_pos = callees_line.find("Err()");
-    let some_pos = callees_line.find("Some()");
-    let trim_pos = callees_line.find("String.trim()");
-    let first_unknown = callees_line.find("?.");
+    let structured = |q: &str| {
+        haluz::resolve::explore_structured(&ExploreRequest {
+            query: q.to_string(),
+            path: fx.path().to_path_buf(),
+            max_results: 50,
+            include_source: true,
+        })
+        .expect("explore succeeds")
+    };
+    // The full list keeps every callee, repository and imported ones first.
+    let res = structured("orchestrate");
+    let pos = |label: &str| res.callees.iter().position(|c| c == label);
+    let helper_pos = pos("important_helper()");
+    let commit_pos = pos("Service.commit()");
+    let imported_pos = pos("imported_helper()");
+    let err_pos = pos("Err()");
+    let some_pos = pos("Some()");
+    let trim_pos = pos("String.trim()");
+    let first_unknown = res.callees.iter().position(|c| c.starts_with("?."));
     assert!(
         helper_pos.is_some()
             && commit_pos.is_some()
@@ -3757,17 +3763,37 @@ def run(repo):
             && helper_pos < some_pos
             && helper_pos < trim_pos
             && err_pos < first_unknown,
-        "repo/imported callees should precede stdlib noise and `?.` entries:\n{out}"
+        "repo/imported callees should precede stdlib noise and `?.` entries: {:?}",
+        res.callees
+    );
+    // The text lists the repository's callees and only counts builtin and unknown-receiver ones.
+    let out = res.format_text();
+    let callees_section = out.split("## Callees").nth(1).unwrap_or("");
+    let callees_section = callees_section.split("\n## ").next().unwrap_or("");
+    assert!(
+        callees_section.contains("important_helper()")
+            && callees_section.contains("commit()")
+            && callees_section.contains("imported_helper()")
+            && !callees_section.contains("String.trim()")
+            && !callees_section.contains("?."),
+        "text callees should drop builtin and unknown-receiver calls:\n{out}"
     );
     assert!(
         out.contains("- ... (+") && out.contains("more callees)"),
         "callees truncation note missing:\n{out}"
     );
 
-    let py_out = run_explore(fx.path(), "run");
+    let py = structured("run");
     assert!(
-        py_out.contains("?.save()") && py_out.contains("?.flush()"),
-        "dynamic language unresolved callees should still be kept:\n{py_out}"
+        py.callees.contains(&"?.save()".to_string())
+            && py.callees.contains(&"?.flush()".to_string()),
+        "dynamic language unresolved callees should still be kept: {:?}",
+        py.callees
+    );
+    let py_out = py.format_text();
+    assert!(
+        py_out.contains("## Callees\n- 2 call(s) on builtin types or receivers of unknown type"),
+        "unknown-receiver callees should be counted in text:\n{py_out}"
     );
 }
 
@@ -4014,27 +4040,42 @@ fn batch_query_shares_source_budget_fairly_and_lists_omitted() {
         s.push_str("    return 0\n\n");
         s
     };
-    let mut four = String::new();
-    for name in ["fn_a", "fn_b", "fn_c", "fn_d"] {
-        four.push_str(&make_fn(name, 68));
+    let names = ["fn_a", "fn_b", "fn_c", "fn_d", "fn_e", "fn_f"];
+    let mut six = String::new();
+    for name in names {
+        six.push_str(&make_fn(name, 68));
     }
-    fx.write("four.py", &four);
+    fx.write("six.py", &six);
+    fx.write(
+        "caller.py",
+        "from six import fn_a\n\n\ndef use():\n    fn_a()\n",
+    );
 
-    let out = run_explore(fx.path(), "fn_a fn_b fn_c fn_d");
+    let out = run_explore(fx.path(), &names.join(" "));
     let src_section = out.split("## Source").nth(1).unwrap_or("");
-    for name in ["def fn_a():", "def fn_b():", "def fn_c():", "def fn_d():"] {
+    for name in names.map(|n| format!("def {n}():")) {
         assert!(
-            src_section.contains(name),
+            src_section.contains(&name),
             "fair-share source starved `{name}`:\n{out}"
         );
     }
     assert!(
-        src_section.contains("more lines)") && !src_section.contains("omitted:"),
+        src_section.contains("more lines: read six.py:") && !src_section.contains("omitted:"),
         "expected per-def truncation without omitted blocks:\n{out}"
+    );
+    // Definitions asked for by name come before call snippets, and each cut says how to see more.
+    assert!(
+        out.contains("- caller.py:5 in `use`")
+            && !out.contains("\n  fn_a()")
+            && src_section.contains("or ask for `fn_a` alone)"),
+        "{out}"
     );
 
     let mut many = String::new();
     for i in 0..5 {
+        many.push_str(&format!("class D{i}:\n"));
+        many.push_str(&make_fn("delta_fn", 23).replace('\n', "\n    "));
+        many.push('\n');
         many.push_str(&format!("class A{i}:\n"));
         many.push_str(&make_fn("alpha_fn", 23).replace('\n', "\n    "));
         many.push('\n');
@@ -4047,7 +4088,7 @@ fn batch_query_shares_source_budget_fairly_and_lists_omitted() {
     }
     fx.write("many.py", &many);
 
-    let many_out = run_explore(fx.path(), "alpha_fn beta_fn gamma_fn");
+    let many_out = run_explore(fx.path(), "alpha_fn beta_fn gamma_fn delta_fn");
     assert!(
         many_out.contains("... (source truncated; omitted: ") && many_out.contains("many.py:"),
         "expected omitted source ranges when >200 lines budget exhausted:\n{many_out}"
@@ -4183,15 +4224,15 @@ fn test_handle_request() {
         "expected leaf_compute covered via test:\n{text}"
     );
     assert!(
-        text.contains("`src/mid.rs`:4 in `mid_step`"),
+        text.contains("- src/mid.rs:4 `mid_step`"),
         "missing direct caller mid_step:\n{text}"
     );
     assert!(
-        text.contains("`src/api.rs`:4 in `handle_request` (depth 2 via `mid_step`)"),
+        text.contains("- src/api.rs:4 `handle_request` via `mid_step`\n"),
         "missing transitive caller handle_request:\n{text}"
     );
     assert!(
-        text.contains("`src/api.rs`:9 in `test_handle_request` (depth 3 via `handle_request`"),
+        text.contains("- src/api.rs:9 `test_handle_request` via `handle_request` (depth 3)"),
         "missing indirect test at depth 3:\n{text}"
     );
 
@@ -4332,17 +4373,19 @@ diff --git a/tests/svc_test.rs b/tests/svc_test.rs
         !text.contains("untouched_before") && !text.contains("untouched_after"),
         "-U3 context leaked untouched functions:\n{text}"
     );
+    // Callers in the diff's files are marked; `src/caller.rs` is outside the diff.
     assert!(
-        text.contains("[outside diff]"),
-        "expected outside diff marker for src/caller.rs:\n{text}"
+        text.contains("- src/caller.rs:4 `run_flow`\n")
+            && text.contains("- src/svc.rs:22 `nested_fn` (in diff)"),
+        "expected caller.rs unmarked and svc.rs marked in diff:\n{text}"
     );
     assert!(
-        text.contains("## No Nearby Tests (depth <= 2)\n- `untested_helper`"),
-        "expected untested_helper in No Nearby Tests:\n{text}"
+        text.contains("## Target: `untested_helper` [function, body changed] (src/svc.rs:12-14) — 1 direct, 0 transitive, no nearby tests (depth <= 2)"),
+        "expected untested_helper marked with no nearby tests:\n{text}"
     );
     assert!(
-        !text.contains("- `MAGIC` (no static test callers"),
-        "const MAGIC should not be flagged under No Nearby Tests:\n{text}"
+        text.contains("## Target: `MAGIC` [variable, body changed] (src/svc.rs:1-1) — 1 direct, 0 transitive, 0 test(s)"),
+        "const MAGIC should not be flagged with no nearby tests:\n{text}"
     );
     // Editing only inside `nested_fn` (line 23) must not target enclosing `inner_ns` container.
     let nested_only = haluz::impact::run_impact_query("impact src/svc.rs:23", fx.path(), 50, None)
@@ -4505,7 +4548,7 @@ export function boot(): number {
         .unwrap_or("");
     assert!(
         impact_text.starts_with("# Impact:")
-            && impact_text.contains("`src/lib.rs`:6 in `caller`")
+            && impact_text.contains("- src/lib.rs:6 `caller`")
             && impact_text.contains("\n  impact(x)"),
         "expected impact report with snippet via code_explore:\n{impact_text}"
     );
@@ -4514,7 +4557,7 @@ export function boot(): number {
         .as_str()
         .unwrap_or("");
     assert!(
-        no_src_text.contains("`src/lib.rs`:6 in `caller`")
+        no_src_text.contains("- src/lib.rs:6 `caller`")
             && !no_src_text.contains("\n  impact(x)")
             && no_src_text.len() < impact_text.len(),
         "include_source=false should omit caller snippet and shrink output:\n{no_src_text}"
@@ -4661,7 +4704,7 @@ export function boot() {
         .expect("rust file impact");
     let rs_text = rs_file.format_text();
     assert!(
-        rs_text.contains("`src/app.rs`:4 in `run_app`"),
+        rs_text.contains("- src/app.rs:4 `run_app`"),
         "expected Rust caller:\n{rs_text}"
     );
     assert!(
@@ -4673,7 +4716,7 @@ export function boot() {
         .expect("rust symbol impact");
     let sym_text = rs_sym.format_text();
     assert!(
-        sym_text.contains("`src/app.rs`:4 in `run_app`")
+        sym_text.contains("- src/app.rs:4 `run_app`")
             && !sym_text.contains("scripts/tool.py")
             && !sym_text.contains("scripts/cli.js"),
         "cross-language callers leaked into symbol impact:\n{sym_text}"
@@ -4683,7 +4726,7 @@ export function boot() {
         .expect("ts file impact");
     let ts_text = ts_file.format_text();
     assert!(
-        ts_text.contains("`web/b.js`:4 in `boot`"),
+        ts_text.contains("- web/b.js:4 `boot`"),
         "expected JS caller of TS export to be kept:\n{ts_text}"
     );
 }
@@ -4914,8 +4957,8 @@ diff --git a/src/Service.java b/src/Service.java
         "Java method Service.run should not be starved by XML/shell vars:\n{text}"
     );
     assert!(
-        text.contains("`src/Controller.java`:4 in `Controller.handle`")
-            && text.contains("[outside diff]"),
+        text.contains("- src/Controller.java:4 `handle`\n")
+            && text.contains("- build-deploy.sh:2 `PATH` (in diff)"),
         "expected outside-diff Java caller:\n{text}"
     );
     assert!(
@@ -5007,7 +5050,7 @@ fn impact_large_diff_file_and_missing_diff_errors() {
     );
     let ok_text = String::from_utf8_lossy(&ok_out.stdout);
     assert!(
-        ok_text.contains("target_fn") && ok_text.contains("`src/lib.rs`:6 in `caller_fn`"),
+        ok_text.contains("target_fn") && ok_text.contains("- src/lib.rs:6 `caller_fn`"),
         "expected target_fn and caller_fn in large diff output:\n{ok_text}"
     );
 }
@@ -5295,7 +5338,8 @@ fn impact_diff_traces_removed_definitions_and_overrun_hunks() {
         .expect("run impact");
     assert!(out.status.success());
     assert!(
-        String::from_utf8_lossy(&out.stdout).contains("removed `never_called`"),
+        String::from_utf8_lossy(&out.stdout)
+            .contains("removed, nothing references it any more: `never_called`"),
         "{}",
         String::from_utf8_lossy(&out.stdout)
     );
@@ -5497,7 +5541,7 @@ fn impact_caps_the_changed_tests_list() {
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("## Changed Tests"), "{text}");
-    assert!(text.contains("5 more changed test(s) omitted"), "{text}");
+    assert!(text.contains("\n- ... 5 more changed test(s)\n"), "{text}");
     assert_eq!(text.matches("`check_").count(), 25, "{text}");
 }
 
@@ -5613,8 +5657,13 @@ fn impact_in_a_repository_subdirectory_keeps_paths_and_removed_homonyms_apart() 
     assert!(text.contains("gamma` [removed]"), "{text}");
     assert!(text.contains("with this name remain"), "{text}");
 
-    let (ok, _) = run(&["alpha", "--diff", diff.to_str().expect("utf-8 path")]);
-    assert!(!ok, "targets next to --diff must be refused");
+    // Names next to `--diff` single out its targets; one the diff leaves alone is a plain target.
+    let (ok, text) = run(&["alpha", "--diff", diff.to_str().expect("utf-8 path")]);
+    assert!(ok, "{text}");
+    assert!(
+        text.contains("`alpha`: the diff does not change it") && !text.contains("gamma` [removed]"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -5634,4 +5683,2513 @@ fn impact_reports_capped_transitive_lookups_and_counts_before_truncating() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("transitive lookup found more than"), "{text}");
     assert!(text.contains("blast radius: high"), "{text}");
+}
+
+#[test]
+fn gitignore_applies_without_a_git_directory() {
+    let fx = TempFixture::new("gitignore_no_git");
+    fx.write(".gitignore", "gen/\n");
+    fx.write("src/lib.rs", "pub fn target_fn() {}\n");
+    fx.write("src/a.rs", "fn a() {\n    target_fn();\n}\n");
+    fx.write("gen/out.rs", "fn g() {\n    target_fn();\n}\n");
+    let text = run_explore(fx.path(), "target_fn");
+    assert!(text.contains("src/a.rs"), "{text}");
+    assert!(!text.contains("gen/out.rs"), "{text}");
+}
+
+/// Outside a repository (an SVN checkout, an exported tree) the user's global git excludes
+/// would hide project files: they belong to the user's repositories.
+#[test]
+fn global_git_excludes_do_not_apply_without_a_git_directory() {
+    let fx = TempFixture::new("global_excludes_no_git");
+    fx.write("home/.config/git/ignore", "a.rs\n");
+    fx.write("proj/src/lib.rs", "pub fn target_fn() {}\n");
+    fx.write("proj/src/a.rs", "fn a() {\n    target_fn();\n}\n");
+    let out = Command::new(haluz_bin())
+        .env("HOME", fx.path().join("home"))
+        .env("XDG_CONFIG_HOME", fx.path().join("home/.config"))
+        .args(["-q", "target_fn", "--no-source", "--path"])
+        .arg(fx.path().join("proj"))
+        .output()
+        .expect("run haluz");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("src/a.rs"), "{text}");
+}
+
+fn exclude_fixture() -> TempFixture {
+    let fx = TempFixture::new("exclude");
+    fx.write("src/lib.rs", "pub fn target_fn() {}\n");
+    fx.write("src/a.rs", "pub fn a() {\n    target_fn();\n}\n");
+    fx.write("src/Generated/g.rs", "pub fn g() {\n    target_fn();\n}\n");
+    fx.write("src/b.gen.rs", "pub fn b() {\n    target_fn();\n}\n");
+    fx
+}
+
+#[test]
+fn exclude_flag_skips_matches_in_query_and_impact() {
+    let fx = exclude_fixture();
+    let run = |args: &[&str]| {
+        let out = Command::new(haluz_bin())
+            .args(args)
+            .arg("--path")
+            .arg(fx.path())
+            .output()
+            .expect("run haluz");
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        (out.status.success(), text)
+    };
+    let (ok, all) = run(&["-q", "target_fn", "--no-source"]);
+    assert!(
+        ok && all.contains("Generated/g.rs") && all.contains("b.gen.rs"),
+        "{all}"
+    );
+
+    let (ok, text) = run(&[
+        "--exclude",
+        "Generated/",
+        "-q",
+        "target_fn",
+        "--exclude=*.gen.rs",
+        "--no-source",
+    ]);
+    assert!(ok && text.contains("src/a.rs"), "{text}");
+    assert!(
+        !text.contains("Generated/") && !text.contains("b.gen.rs"),
+        "{text}"
+    );
+
+    // A file named in the query is still analysed.
+    let (ok, text) = run(&["--exclude", "Generated/", "-q", "src/Generated/g.rs"]);
+    assert!(ok && text.contains("fn g()"), "{text}");
+
+    for args in [
+        &[
+            "impact",
+            "target_fn",
+            "--exclude",
+            "Generated/",
+            "--exclude=*.gen.rs",
+        ][..],
+        &[
+            "--exclude",
+            "Generated/",
+            "impact",
+            "--exclude=*.gen.rs",
+            "target_fn",
+        ][..],
+    ] {
+        let (ok, text) = run(args);
+        assert!(ok && text.contains("src/a.rs"), "{text}");
+        assert!(
+            !text.contains("Generated/") && !text.contains("b.gen.rs"),
+            "{text}"
+        );
+    }
+
+    let out = Command::new(haluz_bin())
+        .args(["-q", "target_fn", "--exclude", "{a,b", "--path"])
+        .arg(fx.path())
+        .output()
+        .expect("run haluz");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--exclude"));
+}
+
+/// A file a query or diff names is searched although `--exclude`, `.gitignore` or the
+/// hidden-file rule hides it, so its own definition wins over a same-named one elsewhere;
+/// the files next to it stay hidden.
+#[test]
+fn named_file_is_searched_although_excluded_ignored_or_hidden() {
+    let fx = TempFixture::new("named_excluded");
+    fx.write(".gitignore", "src/ign/\n");
+    fx.write("src/gen/g.rs", "pub fn helper() {}\n");
+    fx.write("src/gen/n.rs", "pub fn nb() {\n    helper();\n}\n");
+    fx.write(
+        "src/main.rs",
+        "fn helper() {}\nfn main() {\n    helper();\n}\n",
+    );
+    fx.write("src/ign/i.rs", "pub fn ihelper() {}\n");
+    fx.write("src/other.rs", "pub fn ihelper() {}\n");
+    fx.write(".hid/h.rs", "pub fn hhelper() {}\n");
+    fx.write(
+        "src/hh.rs",
+        "fn hhelper() {}\nfn x() {\n    hhelper();\n}\n",
+    );
+    let diff: String = ["src/gen/g.rs", "src/ign/i.rs", ".hid/h.rs"]
+        .iter()
+        .zip(["helper", "ihelper", "hhelper"])
+        .map(|(f, name)| {
+            format!(
+                "diff --git a/{f} b/{f}\n--- a/{f}\n+++ b/{f}\n@@ -1 +1 @@\n-pub fn {name}() {{}}\n+pub fn {name}() {{ }}\n"
+            )
+        })
+        .collect();
+    fx.write("change.diff", &diff);
+    let run = |args: &[&str]| {
+        let out = Command::new(haluz_bin())
+            .args(args)
+            .args(["--exclude", "src/gen/", "--path"])
+            .arg(fx.path())
+            .output()
+            .expect("run haluz");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    for (query, def) in [
+        ("src/gen/g.rs helper", "src/gen/g.rs:1"),
+        ("src/ign/i.rs ihelper", "src/ign/i.rs:1"),
+        (".hid/h.rs hhelper", ".hid/h.rs:1"),
+    ] {
+        let text = run(&["-q", query, "--no-source"]);
+        assert!(text.contains(def), "{query}: {text}");
+        assert!(!text.contains("gen/n.rs"), "{query}: {text}");
+    }
+    // Each named file is the home of its own lookup: `main` and `x` call their own copies.
+    let diff_path = fx.path().join("change.diff").display().to_string();
+    for args in [
+        &["impact", "src/gen/g.rs"][..],
+        &["impact", "--diff", &diff_path][..],
+    ] {
+        let text = run(args);
+        assert!(text.contains("Direct callers: 0"), "{text}");
+        assert!(
+            !text.contains("src/main.rs") && !text.contains("src/hh.rs"),
+            "{text}"
+        );
+    }
+}
+
+/// A constructor callee without a constructor shows its type's declaration line, also in a
+/// CRLF file with multibyte text above it.
+#[test]
+fn crlf_type_callee_signature_is_its_declaration_line() {
+    let fx = TempFixture::new("crlf_callee");
+    fx.write(
+        "Item.cs",
+        "// žluťoučký kůň úpěl\r\n// řeřicha\r\nnamespace App\r\n{\r\n    public class Other { }\r\n    public record Item(int Id, string Name);\r\n}\r\n",
+    );
+    fx.write(
+        "Service.cs",
+        "namespace App\r\n{\r\n    public class Service\r\n    {\r\n        public void Run()\r\n        {\r\n            var i = new Item(1, \"a\");\r\n        }\r\n    }\r\n}\r\n",
+    );
+    let out = Command::new(haluz_bin())
+        .args(["-q", "Service.Run", "--json", "--path"])
+        .arg(fx.path())
+        .output()
+        .expect("run haluz");
+    let v: Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(
+        v["callee_defs"][0]["signature"], "public record Item(int Id, string Name);",
+        "{v}"
+    );
+}
+
+/// Calls of two overloads from one body locate both, under one callee label.
+#[test]
+fn callees_locate_each_overload_a_body_calls() {
+    let fx = TempFixture::new("callee_overloads");
+    fx.write(
+        "Repo.java",
+        "public class Repo {\n    public void save(String x) {}\n    public void save(String x, int n) {}\n}\n",
+    );
+    fx.write(
+        "Other.java",
+        "public class Other {\n    void go(Repo r) {\n        r.save(\"a\", 1);\n        r.save(\"b\");\n        r.save(\"c\");\n    }\n}\n",
+    );
+    let out = Command::new(haluz_bin())
+        .args(["-q", "Other.go", "--json", "--path"])
+        .arg(fx.path())
+        .output()
+        .expect("run haluz");
+    let v: Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(v["callees"], json!(["Repo.save()"]), "{v}");
+    let lines: Vec<&Value> = v["callee_defs"]
+        .as_array()
+        .expect("callee_defs")
+        .iter()
+        .map(|c| &c["start_line"])
+        .collect();
+    assert_eq!(lines, [&json!(3), &json!(2)], "{v}");
+}
+
+/// `--exclude` paths are relative to one base: the locked root, else the repository root, else
+/// the searched directory; `./` is dropped, and an empty glob or an absolute path is an error.
+#[test]
+fn exclude_paths_are_normalised_and_anchored_at_a_fixed_base() {
+    let fx = TempFixture::new("exclude_base");
+    fx.write("app/src/lib.rs", "pub fn target_fn() {}\n");
+    fx.write("app/src/a.rs", "pub fn a() {\n    target_fn();\n}\n");
+    fx.write("app/gen/g.rs", "pub fn g() {\n    target_fn();\n}\n");
+    let app = fx.path().join("app");
+    let run = |path: &Path, args: &[&str]| {
+        let out = Command::new(haluz_bin())
+            .args(["-q", "target_fn", "--no-source", "--path"])
+            .arg(path)
+            .args(args)
+            .output()
+            .expect("run haluz");
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.code(), text, err)
+    };
+
+    // A locked root is the base even for a request searching a subdirectory.
+    let mut child = Command::new(haluz_bin())
+        .args(["json", "--exclude", "app/gen/"])
+        .arg(fx.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn haluz json");
+    let mut stdin = child.stdin.take().expect("stdin");
+    writeln!(
+        stdin,
+        "{}",
+        json!({ "id": 1, "query": "target_fn", "path": app.to_string_lossy() })
+    )
+    .expect("write");
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("a.rs") && !text.contains("g.rs"), "{text}");
+
+    // No repository: the searched directory is the base.
+    let (code, text, _) = run(&app, &["--exclude", "./gen"]);
+    assert!(
+        code == Some(0) && text.contains("a.rs") && !text.contains("g.rs"),
+        "{text}"
+    );
+
+    // In a repository, its root is the base, also when searching a subdirectory.
+    fx.write(".git/HEAD", "ref: refs/heads/main\n");
+    for glob in ["app/gen", "./app/gen/", "/app/gen"] {
+        let (code, text, _) = run(&app, &["--exclude", glob]);
+        assert!(
+            code == Some(0) && text.contains("a.rs") && !text.contains("g.rs"),
+            "{glob}: {text}"
+        );
+    }
+
+    let (code, _, err) = run(&app, &["--exclude", ""]);
+    assert!(code == Some(2) && err.contains("--exclude"), "{err}");
+    let abs = app.join("gen").to_string_lossy().into_owned();
+    let (code, _, err) = run(&app, &["--exclude", &abs]);
+    assert!(code == Some(2) && err.contains("absolute path"), "{err}");
+}
+
+#[test]
+fn exclude_flag_applies_to_json_worker_with_locked_root() {
+    let fx = exclude_fixture();
+    let root = fx.path().to_string_lossy().into_owned();
+    for args in [
+        vec!["json", "--exclude", "Generated/", &root],
+        vec!["json", &root, "--exclude=Generated/"],
+    ] {
+        let mut child = Command::new(haluz_bin())
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn haluz json");
+        let mut stdin = child.stdin.take().expect("stdin");
+        writeln!(stdin, "{}", json!({ "id": 1, "query": "target_fn" })).expect("write");
+        drop(stdin);
+        let out = child.wait_with_output().expect("wait");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("src/a.rs"), "{args:?}: {text}");
+        assert!(!text.contains("Generated/"), "{args:?}: {text}");
+    }
+}
+
+#[test]
+fn calls_with_a_file_hint_keep_the_nearest_callers_when_truncated() {
+    let fx = TempFixture::new("proximity");
+    fx.write("src/core/lib.rs", "pub fn hit_me() {}\n");
+    let caller = |name: &str| format!("pub fn {name}() {{\n    hit_me();\n}}\n");
+    for (i, rel) in [
+        "a/x1.rs",
+        "a/x2.rs",
+        "a/x3.rs",
+        "src/core/sub/near2.rs",
+        "src/core/near.rs",
+    ]
+    .iter()
+    .enumerate()
+    {
+        fx.write(rel, &caller(&format!("c{i}")));
+    }
+    let text = explore(&ExploreRequest {
+        query: "src/core/lib.rs hit_me".to_string(),
+        path: fx.path().to_path_buf(),
+        max_results: 2,
+        include_source: false,
+    })
+    .expect("explore succeeds");
+    assert!(
+        text.contains("src/core/near.rs") && text.contains("near2.rs"),
+        "{text}"
+    );
+    assert!(!text.contains("a/x1.rs"), "{text}");
+}
+
+/// A one-hunk diff of `path` from lines prefixed with ' ', '-' or '+'; writes the post-image.
+fn write_diff(fx: &TempFixture, path: &str, lines: &[&str]) -> String {
+    let count = |skip: char| lines.iter().filter(|l| !l.starts_with(skip)).count();
+    let mut diff = format!(
+        "--- a/{path}\n+++ b/{path}\n@@ -1,{} +1,{} @@\n",
+        count('+'),
+        count('-')
+    );
+    let mut post = String::new();
+    for l in lines {
+        diff.push_str(l);
+        diff.push('\n');
+        if !l.starts_with('-') {
+            post.push_str(&l[1..]);
+            post.push('\n');
+        }
+    }
+    fx.write(path, &post);
+    diff
+}
+
+fn impact_json(fx: &TempFixture, diff: &str) -> Value {
+    fx.write("change.diff", diff);
+    let out = Command::new(haluz_bin())
+        .args(["impact", "--json", "--path"])
+        .arg(fx.path())
+        .arg("--diff")
+        .arg(fx.path().join("change.diff"))
+        .output()
+        .expect("run impact");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).expect("impact json")
+}
+
+/// `name@line:kind:change` per target, `change` "-" when absent.
+fn target_changes(v: &Value) -> Vec<String> {
+    v["targets"]
+        .as_array()
+        .expect("targets")
+        .iter()
+        .map(|t| {
+            format!(
+                "{}@{}:{}:{}",
+                t["target"].as_str().unwrap_or("?"),
+                t["start_line"],
+                t["kind"].as_str().unwrap_or("?"),
+                t["change"].as_str().unwrap_or("-")
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn impact_diff_labels_added_signature_body_and_removed_targets() {
+    let fx = TempFixture::new("impact_change_kinds");
+    let diff = write_diff(
+        &fx,
+        "src/Svc.java",
+        &[
+            " public class Svc {",
+            "+    public int fresh(int a) {",
+            "+        return a;",
+            "+    }",
+            "-    public int sig(int a) {",
+            "+    public int sig(int a, int b) {",
+            "         return a;",
+            "     }",
+            "     public int bod(int a) {",
+            "-        return a * 2;",
+            "+        return a * 3;",
+            "     }",
+            "     public int multi(",
+            "         int a,",
+            "-        int b) {",
+            "+        long b) {",
+            "         return a;",
+            "     }",
+            "-    public int one(int a) { return a + 1; }",
+            "+    public int one(int a) { return a + 2; }",
+            "-    public int over(int a) {",
+            "+    public int over(int a)  {",
+            "-        return a;",
+            "+        return a + 0;",
+            "     }",
+            "-    public int over(long s) {",
+            "+    public int over(String s) {",
+            "         return 1;",
+            "     }",
+            "-    public int gone() {",
+            "-        return 0;",
+            "-    }",
+            "     void stay() {}",
+            " }",
+        ],
+    );
+    fx.write(
+        "src/Use.java",
+        "public class Use {\n    int a(Svc s) { return s.sig(1, 2); }\n    int b(Svc s) { return s.bod(1); }\n    int c(Svc s) { return s.multi(1, 2L); }\n    int d(Svc s) { return s.gone(); }\n    int e(Svc s) { return s.one(1); }\n    int f(Svc s) { return s.fresh(1); }\n}\n",
+    );
+    // Deleted definitions are traced: Java's by owner, Python's by name.
+    let py = write_diff(
+        &fx,
+        "util.py",
+        &[
+            "-def gone():",
+            "-    return 0",
+            "-",
+            " def kept():",
+            "     return 1",
+        ],
+    );
+    fx.write(
+        "use.py",
+        "from util import gone\n\ndef user():\n    return gone()\n",
+    );
+    let diff = diff + &py;
+    let v = impact_json(&fx, &diff);
+    let got = target_changes(&v);
+    for want in [
+        "Svc.fresh@2:method:added",
+        "Svc.sig@5:method:signature",
+        "Svc.bod@8:method:body",
+        "Svc.multi@11:method:signature",
+        "Svc.one@16:method:body",
+        // Overloads share one target; the riskier change names it.
+        "Svc.over@17:method:signature",
+        "Svc.gone@null:removed:removed",
+        "gone@null:removed:removed",
+    ] {
+        assert!(got.iter().any(|g| g == want), "{want} missing in {got:?}");
+    }
+    // The deleted `gone()` above it is no change of `stay`.
+    assert!(!got.iter().any(|g| g.starts_with("Svc.stay@")), "{got:?}");
+    // Riskiest first: removed, then signatures, then bodies, then additions.
+    let rank = |g: &String| {
+        ["removed", "signature", "body", "added"]
+            .iter()
+            .position(|k| g.ends_with(k))
+    };
+    assert!(
+        got.windows(2).all(|w| rank(&w[0]) <= rank(&w[1])),
+        "{got:?}"
+    );
+    // sig, multi and Svc.gone have one caller outside the diff, the bare `gone` two (the Java
+    // call bears its name too); bod, one and fresh do not count.
+    assert_eq!(v["breaking_callers"], 5, "{v}");
+
+    let out = Command::new(haluz_bin())
+        .args(["impact", "--path"])
+        .arg(fx.path())
+        .arg("--diff")
+        .arg(fx.path().join("change.diff"))
+        .output()
+        .expect("run impact");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("[method, signature changed]"), "{text}");
+    assert!(text.contains("[method, body changed]"), "{text}");
+    assert!(text.contains("[method, added]"), "{text}");
+    assert!(
+        text.contains("Breaking risk: 5 caller(s) on unchanged lines"),
+        "{text}"
+    );
+}
+
+/// A changed file's own unchanged lines still call what the diff removed; a call the diff
+/// edited, or one whose argument line it edited, may already fit.
+#[test]
+fn impact_diff_counts_breaking_callers_on_unchanged_lines_of_changed_files() {
+    let fx = TempFixture::new("impact_breaking_same_file");
+    let diff = write_diff(
+        &fx,
+        "B.java",
+        &[
+            " class B {",
+            "-    int gone(int a) {",
+            "-        return a;",
+            "-    }",
+            "     int keep() { return 1; }",
+            " }",
+            " class C {",
+            "     int x(B b) {",
+            "         return b.gone(3);",
+            "     }",
+            "     int y(B b) {",
+            "         return b.gone(",
+            "-            5);",
+            "+            4);",
+            "     }",
+            "     int z(B b) {",
+            "-        return b.keep();",
+            "+        return b.gone(1);",
+            "     }",
+            " }",
+        ],
+    );
+    let v = impact_json(&fx, &diff);
+    assert_eq!(v["breaking_callers"], 1, "{v}");
+    let gone = v["targets"]
+        .as_array()
+        .expect("targets")
+        .iter()
+        .find(|t| t["target"] == "B.gone")
+        .expect("B.gone target");
+    let flagged: Vec<(u64, bool)> = gone["direct_callers"]
+        .as_array()
+        .expect("callers")
+        .iter()
+        .map(|c| (c["line"].as_u64().unwrap_or(0), c["breaking"] == true))
+        .collect();
+    assert!(flagged.contains(&(6, true)), "{flagged:?}");
+    assert!(flagged.contains(&(9, false)), "{flagged:?}");
+    assert!(flagged.contains(&(13, false)), "{flagged:?}");
+    let out = Command::new(haluz_bin())
+        .args(["impact", "--path"])
+        .arg(fx.path())
+        .arg("--diff")
+        .arg(fx.path().join("change.diff"))
+        .output()
+        .expect("run impact");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("  - 6 `C.x` [breaking]\n") && text.contains("  - 9 `C.y`\n"),
+        "{text}"
+    );
+}
+
+/// A free function named with its file: a receiver-less call in another file that defines the
+/// name itself, or imports it from elsewhere, calls that one. Not in C (a header declares what a
+/// source defines) nor across a Go package's files; a bare query still lists every call.
+#[test]
+fn same_named_free_functions_in_other_files_keep_their_own_calls() {
+    let fx = TempFixture::new("own_free_functions");
+    fx.write(
+        "src/main.rs",
+        "fn main() {\n    print_help();\n}\n\nfn print_help() {}\n",
+    );
+    fx.write(
+        "src/bin/setup/main.rs",
+        "fn main() {\n    print_help();\n}\n\nfn print_help() {}\n",
+    );
+    fx.write(
+        "a.py",
+        "def helper():\n    return 1\n\ndef ua():\n    return helper()\n",
+    );
+    fx.write(
+        "b.py",
+        "def helper():\n    return 2\n\ndef ub():\n    return helper()\n",
+    );
+    fx.write(
+        "c.py",
+        "from a import helper\n\ndef uc():\n    return helper()\n",
+    );
+    fx.write("inc/a.h", "int cfun(int x);\n");
+    fx.write(
+        "inc/a.c",
+        "#include \"a.h\"\nint cfun(int x) { return x; }\nint use_a(void) { return cfun(1); }\n",
+    );
+    fx.write(
+        "pkg/a.go",
+        "package pkg\n\nfunc Helper() int { return 1 }\n",
+    );
+    fx.write(
+        "pkg/b.go",
+        "package pkg\n\nfunc UseB() int { return Helper() }\n",
+    );
+    fx.write(
+        "other/c.go",
+        "package other\n\nfunc Helper() int { return 2 }\n\nfunc UseC() int { return Helper() }\n",
+    );
+
+    let main_rs = run_explore(fx.path(), "src/main.rs print_help");
+    assert!(main_rs.contains("src/main.rs:2"), "{main_rs}");
+    assert!(!main_rs.contains("src/bin/setup/main.rs:2"), "{main_rs}");
+    let bare = run_explore(fx.path(), "print_help");
+    assert!(
+        bare.contains("src/main.rs:2") && bare.contains("src/bin/setup/main.rs:2"),
+        "{bare}"
+    );
+    let res = haluz::impact::run_impact_query("impact src/main.rs:5", fx.path(), 50, None)
+        .expect("impact query succeeds");
+    let callers: Vec<&str> = res.targets[0]
+        .direct_callers
+        .iter()
+        .map(|c| c.path.as_str())
+        .collect();
+    assert_eq!(callers, vec!["src/main.rs"], "{res:?}");
+
+    let a = run_explore(fx.path(), "a.py helper");
+    assert!(
+        a.contains("a.py:5") && a.contains("c.py:4") && !a.contains("b.py:5"),
+        "{a}"
+    );
+    let b = run_explore(fx.path(), "b.py helper");
+    assert!(
+        b.contains("b.py:5") && !b.contains("a.py:5") && !b.contains("c.py:4"),
+        "{b}"
+    );
+
+    let c = run_explore(fx.path(), "inc/a.h cfun");
+    assert!(c.contains("inc/a.c:3"), "{c}");
+    let go = run_explore(fx.path(), "pkg/a.go Helper");
+    assert!(
+        go.contains("pkg/b.go:3") && !go.contains("other/c.go:5"),
+        "{go}"
+    );
+}
+
+/// A removed function whose name survives as another file's own function: that file's calls are
+/// to its own one, so they are no breakage.
+#[test]
+fn impact_removed_function_ignores_calls_of_a_surviving_homonym() {
+    let fx = TempFixture::new("impact_removed_homonym");
+    let diff = write_diff(
+        &fx,
+        "util.py",
+        &[
+            "-def gone():",
+            "-    return 0",
+            "-",
+            " def kept():",
+            "     return 1",
+        ],
+    );
+    fx.write(
+        "other.py",
+        "def gone():\n    return 2\n\ndef uo():\n    return gone()\n",
+    );
+    fx.write(
+        "use.py",
+        "from util import gone\n\ndef user():\n    return gone()\n",
+    );
+    let v = impact_json(&fx, &diff);
+    let gone = v["targets"]
+        .as_array()
+        .expect("targets")
+        .iter()
+        .find(|t| t["target"] == "gone")
+        .expect("gone target");
+    let paths: Vec<&str> = gone["direct_callers"]
+        .as_array()
+        .expect("callers")
+        .iter()
+        .filter_map(|c| c["path"].as_str())
+        .collect();
+    assert_eq!(paths, vec!["use.py"], "{v}");
+    assert_eq!(v["breaking_callers"], 1, "{v}");
+}
+
+/// A method without a body added to an interface, trait or abstract class breaks every concrete
+/// implementor not defining it; a default method, an optional one or an abstract implementor not.
+#[test]
+fn impact_added_abstract_method_lists_implementors_missing_it() {
+    let fx = TempFixture::new("impact_implementors");
+    let mut diff = String::new();
+    for (path, lines) in [
+        (
+            "j/JShape.java",
+            &[
+                " interface JShape {",
+                "     int area();",
+                "+    int perim();",
+                "+    default int twice() { return 2; }",
+                " }",
+            ][..],
+        ),
+        (
+            "j/JBase.java",
+            &[" abstract class JBase {", "+    abstract int size();", " }"][..],
+        ),
+        (
+            "c/CsShape.cs",
+            &[
+                " interface ICsShape {",
+                "     int Area();",
+                "+    int Perim();",
+                " }",
+            ][..],
+        ),
+        (
+            "t/shape.ts",
+            &[
+                " export interface TsShape {",
+                "   area(): number;",
+                "+  perim(): number;",
+                "+  opt?(): number;",
+                " }",
+            ][..],
+        ),
+        (
+            "r/shape.rs",
+            &[
+                " pub trait RShape {",
+                "     fn area(&self) -> i32;",
+                "+    fn perim(&self) -> i32;",
+                "+    fn twice(&self) -> i32 { 2 }",
+                " }",
+            ][..],
+        ),
+        (
+            "k/KShape.kt",
+            &[
+                " interface KShape {",
+                "     fun area(): Int",
+                "+    fun perim(): Int",
+                " }",
+            ][..],
+        ),
+    ] {
+        diff += &write_diff(&fx, path, lines);
+    }
+    fx.write(
+        "j/Impl.java",
+        "class JSq implements JShape {\n    public int area() { return 1; }\n}\nclass JFull implements JShape {\n    public int area() { return 1; }\n    public int perim() { return 4; }\n}\nabstract class JAbs implements JShape {}\nclass JSub extends JBase {}\n",
+    );
+    fx.write(
+        "c/Impl.cs",
+        "class CsSq : ICsShape {\n    public int Area() { return 1; }\n}\nclass CsFull : ICsShape {\n    public int Area() { return 1; }\n    public int Perim() { return 4; }\n}\n",
+    );
+    fx.write(
+        "t/impl.ts",
+        "import { TsShape } from './shape';\nexport class TsSq implements TsShape {\n  area() { return 1; }\n}\n",
+    );
+    fx.write("r/sq.rs", "pub struct RSq;\n");
+    fx.write(
+        "r/imp.rs",
+        "use crate::shape::RShape;\nuse crate::sq::RSq;\nimpl RShape for RSq {\n    fn area(&self) -> i32 { 1 }\n}\npub struct RFull;\nimpl RShape for RFull {\n    fn area(&self) -> i32 { 1 }\n    fn perim(&self) -> i32 { 4 }\n}\n",
+    );
+    fx.write(
+        "k/Impl.kt",
+        "class KSq : KShape {\n    override fun area() = 1\n}\n",
+    );
+    let v = impact_json(&fx, &diff);
+    let missing = |target: &str| -> Vec<String> {
+        v["targets"]
+            .as_array()
+            .expect("targets")
+            .iter()
+            .filter(|t| t["target"] == target)
+            .flat_map(|t| t["implementors"].as_array().cloned().unwrap_or_default())
+            .filter_map(|i| i["name"].as_str().map(str::to_string))
+            .collect()
+    };
+    assert_eq!(missing("JShape.perim"), vec!["JSq"], "{v}");
+    assert_eq!(missing("JBase.size"), vec!["JSub"], "{v}");
+    assert_eq!(missing("ICsShape.Perim"), vec!["CsSq"], "{v}");
+    assert_eq!(missing("TsShape.perim"), vec!["TsSq"], "{v}");
+    assert_eq!(missing("RShape.perim"), vec!["RSq"], "{v}");
+    assert_eq!(missing("KShape.perim"), vec!["KSq"], "{v}");
+    for none in ["JShape.twice", "TsShape.opt", "RShape.twice"] {
+        assert!(missing(none).is_empty(), "{none}: {v}");
+    }
+    assert_eq!(v["breaking_callers"], 6, "{v}");
+}
+
+/// Definitions deleted from a test file are not traced, and the unreferenced removals share one
+/// note.
+#[test]
+fn impact_removed_test_definitions_are_skipped_and_unreferenced_notes_merged() {
+    let fx = TempFixture::new("impact_removed_tests");
+    let mut diff = write_diff(
+        &fx,
+        "tests/test_util.py",
+        &[
+            "-def test_one():",
+            "-    assert True",
+            "-",
+            "-def helper_two():",
+            "-    return 2",
+        ],
+    );
+    diff += &write_diff(
+        &fx,
+        "util.py",
+        &[
+            "-def gone_a():",
+            "-    return 1",
+            "-",
+            "-def gone_b():",
+            "-    return 2",
+            " def kept():",
+            "     return 3",
+        ],
+    );
+    let v = impact_json(&fx, &diff);
+    let targets: Vec<&str> = v["targets"]
+        .as_array()
+        .expect("targets")
+        .iter()
+        .filter_map(|t| t["target"].as_str())
+        .collect();
+    assert!(
+        !targets
+            .iter()
+            .any(|t| t.contains("test_one") || t.contains("helper_two")),
+        "{v}"
+    );
+    let notes: Vec<&str> = v["notes"]
+        .as_array()
+        .expect("notes")
+        .iter()
+        .filter_map(|n| n.as_str())
+        .collect();
+    let merged: Vec<&&str> = notes
+        .iter()
+        .filter(|n| n.contains("nothing references"))
+        .collect();
+    assert_eq!(merged.len(), 1, "{notes:?}");
+    assert!(
+        merged[0].contains("`gone_a`") && merged[0].contains("`gone_b`"),
+        "{notes:?}"
+    );
+    assert!(
+        !notes
+            .iter()
+            .any(|n| n.contains("test_one") || n.contains("helper_two")),
+        "{notes:?}"
+    );
+}
+
+/// A call of the target's name on a receiver of unknown type is no caller, but no silent zero
+/// either; one on a receiver known to be another type is simply not the target's.
+#[test]
+fn impact_counts_calls_whose_receiver_type_is_unknown() {
+    let fx = TempFixture::new("impact_unresolved_calls");
+    fx.write(
+        "A.java",
+        "class A {\n    void gone(int x) {}\n}\nclass B {\n    void gone(int x) {}\n}\nclass U {\n    void u(B b) {\n        Lib.make().gone(1);\n        b.gone(2);\n    }\n}\n",
+    );
+    let res = haluz::impact::run_impact_query("impact A.gone", fx.path(), 50, None)
+        .expect("impact query succeeds");
+    let t = &res.targets[0];
+    assert_eq!((t.total_direct, t.unresolved_calls), (0, 1), "{res:?}");
+    let text = res.format_text();
+    assert!(
+        text.contains("1 more call(s) of that name on a receiver of unknown type not counted"),
+        "{text}"
+    );
+}
+
+#[test]
+fn impact_diff_keeps_the_riskiest_targets_under_the_cap() {
+    let fx = TempFixture::new("impact_risk_cap");
+    let mut lines: Vec<String> = Vec::new();
+    for i in 0..25 {
+        lines.push(format!("+pub fn new_{i}() {{}}"));
+    }
+    for l in ["", "pub fn core_fn() -> i32 {"] {
+        lines.push(format!(" {l}"));
+    }
+    lines.push("-    1".into());
+    lines.push("+    2".into());
+    lines.push(" }".into());
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let diff = write_diff(&fx, "src/lib.rs", &refs);
+    fx.write("src/user.rs", "pub fn user() -> i32 {\n    core_fn()\n}\n");
+    let v = impact_json(&fx, &diff);
+    let got = target_changes(&v);
+    assert_eq!(got.len(), 20, "{got:?}");
+    assert!(got[0].starts_with("core_fn@"), "{got:?}");
+    assert_eq!(
+        v["omitted_targets"].as_array().map(Vec::len),
+        Some(6),
+        "{v}"
+    );
+    let notes = v["notes"].to_string();
+    assert!(notes.contains("6 additional target(s) omitted"), "{notes}");
+}
+
+/// Targets past the cap are all named, by file, in a form that pastes back as a query.
+#[test]
+fn impact_text_lists_omitted_targets_as_a_query() {
+    let fx = TempFixture::new("impact_omitted_list");
+    let lines: Vec<String> = (0..25).map(|i| format!("+pub fn new_{i}() {{}}")).collect();
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let diff = write_diff(&fx, "src/lib.rs", &refs);
+    let v = impact_json(&fx, &diff);
+    let out = Command::new(haluz_bin())
+        .args(["impact", "--path"])
+        .arg(fx.path())
+        .arg("--diff")
+        .arg(fx.path().join("change.diff"))
+        .output()
+        .expect("run impact");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("- 5 more target(s) past the cap of 20 are named at the end; every removed or re-declared one is analyzed here\n")
+            && !text.contains("target list capped at"),
+        "{text}"
+    );
+    let listed = text
+        .split("## Omitted Targets")
+        .nth(1)
+        .and_then(|s| s.lines().find_map(|l| l.strip_prefix("- src/lib.rs: ")))
+        .unwrap_or_default();
+    let names: Vec<&str> = listed.split(' ').collect();
+    let want: Vec<&str> = v["omitted_targets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(names, want, "{text}");
+
+    let query = format!("impact {listed}");
+    let again =
+        haluz::impact::run_impact_query(&query, fx.path(), 50, None).expect("pasted names resolve");
+    let mut got: Vec<&str> = again.targets.iter().map(|t| t.target.as_str()).collect();
+    let mut want = want;
+    got.sort_unstable();
+    want.sort_unstable();
+    assert_eq!(got, want, "{}", again.format_text());
+}
+
+/// Callers of a file are grouped under it; a weak match keeps its confidence, and a cut says
+/// how many it left out.
+#[test]
+fn impact_text_groups_callers_by_file_and_counts_cuts() {
+    let fx = TempFixture::new("impact_grouped");
+    fx.write("src/Shape.java", "interface Shape {\n    int area();\n}\n");
+    fx.write(
+        "src/Sq.java",
+        "class Sq implements Shape {\n    public int area() { return 4; }\n}\n",
+    );
+    fx.write(
+        "src/Use.java",
+        "class Use {\n    int viaIface(Shape s) { return s.area(); }\n    int direct(Sq q) { return q.area(); }\n    int twice(Sq q) { return q.area() + q.area(); }\n}\n",
+    );
+    let res = haluz::impact::run_impact_query("impact Sq.area", fx.path(), 50, None)
+        .expect("impact query succeeds");
+    let text = res.format_text();
+    assert!(
+        text.contains("### Direct callers\n- src/Use.java\n  - 2 `viaIface` [hierarchy: ")
+            && text.contains("\n  - 3 `direct`\n    int direct(Sq q)")
+            && text.contains("\n  - 4 `twice`\n")
+            && text.matches("src/Use.java").count() == 1,
+        "{text}"
+    );
+
+    let res = haluz::impact::run_impact_query("impact Sq.area", fx.path(), 1, None)
+        .expect("impact query succeeds");
+    let text = res.format_text();
+    assert!(
+        text.contains("- src/Use.java:2 `viaIface` [hierarchy: ")
+            && text.contains("\n- ... 2 more direct caller(s) past max_results\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn impact_body_change_counts_direct_callers_for_the_blast_radius() {
+    // `leaf` has one direct caller and 30 transitive ones over 10 files.
+    let fx = TempFixture::new("impact_body_radius");
+    let mut hub = String::from("pub fn hub() -> i32 {\n    leaf()\n}\n");
+    for i in 0..30 {
+        hub.push_str(&format!("pub fn c_{i}() -> i32 {{\n    hub()\n}}\n"));
+    }
+    fx.write("src/hub.rs", &hub);
+    for f in 0..10 {
+        fx.write(
+            &format!("src/f{f}.rs"),
+            &format!("pub fn g_{f}() -> i32 {{\n    hub()\n}}\n"),
+        );
+    }
+    let body = write_diff(
+        &fx,
+        "src/lib.rs",
+        &[" pub fn leaf() -> i32 {", "-    1", "+    2", " }"],
+    );
+    let v = impact_json(&fx, &body);
+    assert_eq!(target_changes(&v), ["leaf@1:function:body"], "{v}");
+    assert_eq!(v["blast_radius"], "low", "{v}");
+
+    let sig = write_diff(
+        &fx,
+        "src/lib.rs",
+        &[
+            "-pub fn leaf() -> i32 {",
+            "+pub fn leaf() -> i64 {",
+            "     2",
+            " }",
+        ],
+    );
+    let v = impact_json(&fx, &sig);
+    assert_eq!(v["blast_radius"], "high", "{v}");
+}
+
+#[test]
+fn impact_diff_targets_a_changed_field_instead_of_its_type() {
+    // (file, diff lines, caller file, caller, expected target)
+    let cases: &[(&str, &[&str], &str, &str, &str)] = &[
+        (
+            "Cfg.cs",
+            &[
+                " public class Cfg {",
+                "-    public int Timeout { get; set; }",
+                "+    public long Timeout { get; set; }",
+                "     public int Other { get; set; }",
+                " }",
+            ],
+            "Use.cs",
+            "public class Use {\n    public long F(Cfg c) {\n        return c.Timeout;\n    }\n}\n",
+            "Cfg.Timeout@2:field:signature",
+        ),
+        (
+            "Cfg.java",
+            &[
+                " public class Cfg {",
+                "-    public int timeout = 5;",
+                "+    public long timeout = 5;",
+                "     public int other = 1;",
+                " }",
+            ],
+            "Use.java",
+            "public class Use {\n    long f(Cfg c) {\n        return c.timeout;\n    }\n}\n",
+            "Cfg.timeout@2:field:signature",
+        ),
+        (
+            "Conf.java",
+            &[
+                " import lombok.Getter;",
+                " @Getter",
+                " public class Conf {",
+                "-    private int retries = 3;",
+                "+    private int retries = 4;",
+                "     private int other;",
+                " }",
+            ],
+            "Use.java",
+            "public class Use {\n    int f(Conf c) {\n        return c.getRetries();\n    }\n}\n",
+            "Conf.retries@4:field:body",
+        ),
+        (
+            "opts.ts",
+            &[
+                " export interface Opts {",
+                "-  timeout: number;",
+                "+  timeout: string;",
+                "   verbose: boolean;",
+                " }",
+            ],
+            "use.ts",
+            "import { Opts } from './opts';\nexport function f(o: Opts) {\n  return o.timeout;\n}\n",
+            "Opts.timeout@2:field:signature",
+        ),
+        (
+            "cfg.py",
+            &[
+                " class Cfg:",
+                "-    timeout = 5",
+                "+    timeout = 6",
+                "     retries = 1",
+            ],
+            "use.py",
+            "from cfg import Cfg\n\ndef f(c: Cfg):\n    return c.timeout\n",
+            "Cfg.timeout@2:field:body",
+        ),
+        (
+            "src/cfg.rs",
+            &[
+                " pub struct Cfg {",
+                "-    pub timeout: u32,",
+                "+    pub timeout: u64,",
+                "     pub other: u32,",
+                " }",
+            ],
+            "src/use.rs",
+            "pub fn f(c: &Cfg) -> u64 {\n    c.timeout\n}\n",
+            "Cfg.timeout@2:field:signature",
+        ),
+        (
+            "cfg.go",
+            &[
+                " package main",
+                " type Cfg struct {",
+                "-\tTimeout int",
+                "+\tTimeout int64",
+                " \tOther int",
+                " }",
+            ],
+            "use.go",
+            "package main\nfunc f(c *Cfg) int64 {\n\treturn c.Timeout\n}\n",
+            "Cfg.Timeout@3:field:signature",
+        ),
+    ];
+    for (file, lines, user, user_src, want) in cases {
+        let fx = TempFixture::new("impact_field");
+        let diff = write_diff(&fx, file, lines);
+        fx.write(user, user_src);
+        let v = impact_json(&fx, &diff);
+        assert_eq!(target_changes(&v), [*want], "{file}: {v}");
+        assert_eq!(v["total_direct_callers"], 1, "{file}: {v}");
+    }
+}
+
+#[test]
+fn impact_diff_falls_back_to_the_type_when_members_are_not_resolved() {
+    // No access of `Cfg.timeout` resolves through an untyped receiver: the class stands for it.
+    let fx = TempFixture::new("impact_field_fallback");
+    let diff = write_diff(
+        &fx,
+        "cfg.py",
+        &[
+            " class Cfg:",
+            "-    timeout = 5",
+            "+    timeout = 6",
+            "     retries = 1",
+        ],
+    );
+    fx.write(
+        "use.py",
+        "def f(c):\n    return c.timeout\n\ndef g() -> Cfg:\n    return Cfg()\n",
+    );
+    let v = impact_json(&fx, &diff);
+    assert_eq!(target_changes(&v), ["Cfg@1:class:body"], "{v}");
+
+    // Rust enum variants are not resolved as `Mode.Fast`, so the enum stays the target.
+    let fx = TempFixture::new("impact_enum_fallback");
+    let diff = write_diff(
+        &fx,
+        "src/mode.rs",
+        &[
+            " pub enum Mode {",
+            "-    Fast,",
+            "+    Fast(u8),",
+            "     Slow,",
+            " }",
+        ],
+    );
+    fx.write(
+        "src/use.rs",
+        "pub fn f(m: Mode) -> bool {\n    matches!(m, Mode::Slow)\n}\n",
+    );
+    let v = impact_json(&fx, &diff);
+    assert_eq!(target_changes(&v), ["Mode@1:enum:signature"], "{v}");
+}
+
+#[test]
+fn java_field_accesses_skip_names_after_a_case_label() {
+    let fx = TempFixture::new("java_case_label");
+    fx.write("Kind.java", "public enum Kind { BASE, OTHER }\n");
+    fx.write(
+        "Holder.java",
+        "public class Holder {\n    Object outputMessage;\n}\n",
+    );
+    fx.write(
+        "W.java",
+        "public class W {\n    void w(Kind k, Object outputMessage) {\n        switch (k) {\n            case BASE -> System.out.println(outputMessage);\n            default -> {}\n        }\n    }\n}\n",
+    );
+    let text = run_explore(fx.path(), "Holder.outputMessage");
+    assert!(!text.contains("W.java"), "{text}");
+    let text = run_explore(fx.path(), "Kind.BASE");
+    assert!(text.contains("W.java"), "{text}");
+}
+
+/// A C# repository: `Repo.Run` calls a constructor, an overload, an inherited and an interface
+/// method, a helper of its own, itself and the standard library. `Pricing` has a copy in
+/// another directory, and `Repo` a property named like the type it constructs.
+fn callee_fixture(prefix: &str) -> TempFixture {
+    let fx = TempFixture::new(prefix);
+    fx.write(
+        "lib/Pricing.cs",
+        "public class Pricing {\n    public decimal Compute(int q) { return q; }\n}\n",
+    );
+    fx.write(
+        "src/BaseRepo.cs",
+        "public class BaseRepo {\n    public void Save(int x) {}\n}\n",
+    );
+    fx.write(
+        "src/IRepo.cs",
+        "public interface IRepo {\n    int Load(int id);\n}\n",
+    );
+    fx.write(
+        "src/Pricing.cs",
+        "public class Pricing {\n    public Pricing() {}\n    public decimal Compute(int q) { return q; }\n    public decimal Compute(int q, int r) { return q + r; }\n}\n",
+    );
+    fx
+}
+
+const REPO_CS: &[&str] = &[
+    " public class Repo : BaseRepo {",
+    "     private IRepo store;",
+    "     public void Run(Pricing p) {",
+    "+        var a = new Pricing();",
+    "+        p.Compute(1);",
+    "+        Save(2);",
+    "+        store.Load(3);",
+    "+        System.Console.WriteLine(\"x\");",
+    "+        Helper();",
+    "+        Run(p);",
+    "         Audit();",
+    "     }",
+    "     public Pricing Pricing { get; set; }",
+    "     void Helper() {}",
+    "     void Audit() {}",
+    " }",
+];
+
+#[test]
+fn impact_lists_repository_callees_of_changed_lines() {
+    let fx = callee_fixture("impact_callees");
+    let diff = write_diff(&fx, "src/Repo.cs", REPO_CS);
+    let v = impact_json(&fx, &diff);
+    let run = v["targets"]
+        .as_array()
+        .expect("targets")
+        .iter()
+        .find(|t| t["target"] == "Repo.Run")
+        .expect("Repo.Run target");
+    let callees: Vec<String> = run["callees"]
+        .as_array()
+        .expect("callees")
+        .iter()
+        .map(|c| {
+            format!(
+                "{} {}:{} {}{}",
+                c["name"].as_str().unwrap_or("?"),
+                c["path"].as_str().unwrap_or("?"),
+                c["start_line"],
+                c["outside_diff"],
+                if c["candidate"] == true {
+                    " candidate"
+                } else {
+                    ""
+                }
+            )
+        })
+        .collect();
+    // The one-argument overload, the inherited and the interface method; no library call, no
+    // recursion, nothing from the unchanged `Audit()` line.
+    assert_eq!(
+        callees,
+        [
+            "Pricing src/Pricing.cs:2 true",
+            "Pricing.Compute src/Pricing.cs:3 true",
+            "BaseRepo.Save src/BaseRepo.cs:2 true",
+            "IRepo.Load src/IRepo.cs:2 true",
+            "Repo.Helper src/Repo.cs:14 false",
+        ],
+        "{run}"
+    );
+
+    fx.write("change.diff", &diff);
+    let out = Command::new(haluz_bin())
+        .args(["impact", "--path"])
+        .arg(fx.path())
+        .arg("--diff")
+        .arg(fx.path().join("change.diff"))
+        .output()
+        .expect("run impact");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains(
+            "### Calls from changed lines\n- src/Pricing.cs: Pricing():2 `public Pricing()`, Compute():3 `public decimal Compute(int q)`\n"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn impact_callees_in_java_ts_python_go_and_rust() {
+    let fx = TempFixture::new("impact_callees_langs");
+    let files: &[(&str, &str)] = &[
+        (
+            "java/src/app/Store.java",
+            "package app;\npublic class Store {\n    public Store(int n) {}\n    public int put(String k) { return 1; }\n}\n",
+        ),
+        (
+            "java/src/app/Nullable.java",
+            "package app;\npublic @interface Nullable {\n}\n",
+        ),
+        (
+            "java/src/app/Base.java",
+            "package app;\npublic class Base {\n    protected void log(String m) {}\n}\n",
+        ),
+        (
+            "java/src/app/Svc.java",
+            "package app;\npublic class Svc extends Base {\n    public void run(@Nullable String n) {\n        Store s = new Store(1);\n        s.put(\"a\");\n        log(\"x\");\n        System.out.println(\"y\");\n    }\n}\n",
+        ),
+        (
+            "ts/src/util.ts",
+            "export function fmt(x: number): string {\n    return String(x);\n}\n",
+        ),
+        (
+            "ts/src/a/twin.ts",
+            "export function twin(x: number) {\n    return x;\n}\n",
+        ),
+        (
+            "ts/src/b/twin.ts",
+            "export function twin(x: number) {\n    return x;\n}\n",
+        ),
+        (
+            "ts/src/main.ts",
+            "import { fmt as f } from \"./util\";\nexport function main() {\n    f(1);\n    twin(2);\n    console.log(\"x\");\n}\n",
+        ),
+        (
+            "py/app/models.py",
+            "class Repo:\n    def __init__(self, n):\n        self.n = n\n\n    def save(self):\n        return 1\n",
+        ),
+        (
+            "py/app/service.py",
+            "import os\nfrom app.models import Repo\n\n\ndef run():\n    r = Repo(1)\n    r.save()\n    os.path.join(\"a\")\n",
+        ),
+        (
+            "go/store.go",
+            "package app\n\ntype Store struct{}\n\nfunc (s *Store) Put(k string) int { return 1 }\n\nfunc NewStore() *Store { return &Store{} }\n",
+        ),
+        (
+            "go/svc.go",
+            "package app\n\nimport \"fmt\"\n\nfunc Run() {\n\ts := NewStore()\n\ts.Put(\"a\")\n\tfmt.Println(\"x\")\n}\n",
+        ),
+        (
+            "rs/src/store.rs",
+            "pub struct Store;\n\nimpl Store {\n    pub fn new() -> Self {\n        Store\n    }\n\n    pub fn put(&self, k: &str) -> usize {\n        k.len()\n    }\n}\n",
+        ),
+        (
+            "rs/src/lib.rs",
+            "mod store;\nuse store::Store;\n\npub fn run() {\n    let s = Store::new();\n    s.put(\"a\");\n    let v: Vec<i32> = Vec::new();\n}\n",
+        ),
+    ];
+    for (path, body) in files {
+        fx.write(path, body);
+    }
+    let cases: &[(&str, &str, &[&str])] = &[
+        (
+            "java",
+            // An annotation runs nothing.
+            "src/app/Svc.java:3-7",
+            &[
+                "Store src/app/Store.java:3",
+                "Store.put src/app/Store.java:4",
+                "Base.log src/app/Base.java:3",
+            ],
+        ),
+        (
+            "ts",
+            "src/main.ts:3-5",
+            // `twin` is declared twice and imported from neither: candidates, not a fact.
+            &[
+                "fmt src/util.ts:1",
+                "twin src/a/twin.ts:1 candidate",
+                "twin src/b/twin.ts:1 candidate",
+            ],
+        ),
+        (
+            "py",
+            "app/service.py:6-8",
+            &["Repo app/models.py:2", "Repo.save app/models.py:5"],
+        ),
+        (
+            "go",
+            "svc.go:6-8",
+            &["NewStore store.go:7", "Store.Put store.go:5"],
+        ),
+        (
+            "rs",
+            "src/lib.rs:5-7",
+            &["Store.new src/store.rs:4", "Store.put src/store.rs:8"],
+        ),
+    ];
+    for (dir, target, want) in cases {
+        let out = Command::new(haluz_bin())
+            .args(["impact", target, "--json", "--path"])
+            .arg(fx.path().join(dir))
+            .output()
+            .expect("run impact");
+        let v: Value = serde_json::from_slice(&out.stdout).expect("impact json");
+        let got: Vec<String> = v["targets"][0]["callees"]
+            .as_array()
+            .map(|cs| {
+                cs.iter()
+                    .map(|c| {
+                        format!(
+                            "{} {}:{}{}",
+                            c["name"].as_str().unwrap_or("?"),
+                            c["path"].as_str().unwrap_or("?"),
+                            c["start_line"],
+                            if c["candidate"] == true {
+                                " candidate"
+                            } else {
+                                ""
+                            }
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(&got, want, "{dir}: {v}");
+    }
+}
+
+#[test]
+fn explore_locates_callees_in_text_and_json() {
+    let fx = callee_fixture("explore_callees");
+    let body: String = REPO_CS.iter().map(|l| format!("{}\n", &l[1..])).collect();
+    fx.write("src/Repo.cs", &body);
+
+    let text = run_explore(fx.path(), "Repo.Run");
+    assert!(
+        text.contains("- src/Pricing.cs: Pricing():2, Compute():3\n")
+            && text.contains("- src/IRepo.cs: Load():2")
+            && text.contains("- this file: Helper():14"),
+        "{text}"
+    );
+
+    for (flags, signature) in [(&[][..], true), (&["--no-source"][..], false)] {
+        let out = Command::new(haluz_bin())
+            .args(["--query", "Repo.Run", "--json", "--path"])
+            .arg(fx.path())
+            .args(flags)
+            .output()
+            .expect("run query");
+        let v: Value = serde_json::from_slice(&out.stdout).expect("query json");
+        // The old string list stays as it was; locations come beside it.
+        let callees = v["callees"].as_array().expect("callees");
+        assert!(
+            callees.iter().all(Value::is_string) && callees.contains(&json!("Pricing.Compute()")),
+            "{v}"
+        );
+        let compute = v["callee_defs"]
+            .as_array()
+            .expect("callee_defs")
+            .iter()
+            .find(|d| d["name"] == "Pricing.Compute")
+            .expect("located Compute");
+        assert_eq!(compute["path"], "src/Pricing.cs", "{v}");
+        assert_eq!(compute["start_line"], 3, "{v}");
+        assert_eq!(compute.get("signature").is_some(), signature, "{v}");
+    }
+}
+
+#[test]
+fn impact_diff_traces_removed_c_style_methods_only() {
+    let fx = TempFixture::new("impact_c_removed");
+    // C#: a deleted method whose caller survives.
+    fx.write(
+        "cs/Shop.cs",
+        "public class Shop {\n    public int Buy(Cart c) {\n        return c.Discount(2) + c.Total(1);\n    }\n}\n",
+    );
+    let cs = write_diff(
+        &fx,
+        "cs/Cart.cs",
+        &[
+            " public class Cart {",
+            "-    public int Discount(int pct) {",
+            "-        return pct;",
+            "-    }",
+            "     public int Total(int a) {",
+            "         return a;",
+            "     }",
+            " }",
+        ],
+    );
+    let v = impact_json(&fx, &cs);
+    let gone = v["targets"]
+        .as_array()
+        .expect("targets")
+        .iter()
+        .find(|t| t["target"] == "Cart.Discount")
+        .expect("removed Cart.Discount");
+    assert_eq!(gone["change"], "removed", "{v}");
+    assert_eq!(gone["total_direct"], 1, "{v}");
+
+    // Java: a method moved to another file, a changed signature, and deleted statements that
+    // look like headers (calls, `else if`, constructor-syntax locals, initialisers, casts).
+    fx.write(
+        "j/C.java",
+        "public class C {\n    void use(B b, D d) {\n        b.moveMe(1);\n        d.sum(1, 2);\n        check(1); other(1); helper(1); compute(1, 2); cast(1);\n    }\n}\n",
+    );
+    let mut diff = write_diff(
+        &fx,
+        "j/A.java",
+        &[
+            " public class A {",
+            "-    void moveMe(int x) {",
+            "-        x++;",
+            "-    }",
+            "     void keep() {",
+            "     }",
+            " }",
+        ],
+    );
+    diff += &write_diff(
+        &fx,
+        "j/B.java",
+        &[
+            " public class B {",
+            "+    void moveMe(int x) {",
+            "+        x++;",
+            "+    }",
+            " }",
+        ],
+    );
+    diff += &write_diff(
+        &fx,
+        "j/D.java",
+        &[
+            " public class D {",
+            "-    int sum(int a) {",
+            "+    int sum(int a, int b) {",
+            "-        if (check(a)) {",
+            "+        if (a > b) {",
+            "             return a;",
+            "-        } else if (other(a)) {",
+            "-            return helper(a);",
+            "         }",
+            "-        Foo f(a, 2);",
+            "-        int total = compute(a, 3);",
+            "-        new Widget(a, 4);",
+            "-        return (int) cast(a);",
+            "+        return b;",
+            "     }",
+            " }",
+        ],
+    );
+    let v = impact_json(&fx, &diff);
+    let changes = target_changes(&v);
+    assert!(
+        changes
+            .iter()
+            .any(|c| c.starts_with("D.sum@") && c.ends_with(":signature")),
+        "{changes:?}"
+    );
+    assert!(
+        !changes
+            .iter()
+            .any(|c| c.ends_with(":removed") || c.ends_with(":added")),
+        "{changes:?}"
+    );
+    let notes = v["notes"].to_string();
+    assert!(!notes.contains("removed `"), "{notes}");
+}
+
+#[test]
+fn impact_on_a_module_constant_lists_its_readers_and_their_callers() {
+    // (language, files, constant, direct caller, transitive caller)
+    type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str, &'a str, &'a str);
+    let cases: [Case; 4] = [
+        (
+            "ts",
+            &[
+                ("src/calc.ts", "export const RATE = 2;\n"),
+                (
+                    "src/price.ts",
+                    "import { RATE as R } from './calc';\nexport function price(x: number) {\n  return x * R;\n}\n",
+                ),
+                (
+                    "src/cart.ts",
+                    "import { price } from './price';\nexport function total() {\n  return price(3);\n}\n",
+                ),
+            ],
+            "RATE",
+            "- src/price.ts:3 `price`",
+            "- src/cart.ts:3 `total` via `price`",
+        ),
+        (
+            "py",
+            &[
+                ("conf.py", "MAX = 3\n"),
+                (
+                    "price.py",
+                    "import conf\n\ndef price(x):\n    return x * conf.MAX\n",
+                ),
+                (
+                    "cart.py",
+                    "from price import price\n\ndef total():\n    return price(3)\n",
+                ),
+            ],
+            "MAX",
+            "- price.py:4 `price`",
+            "- cart.py:4 `total` via `price`",
+        ),
+        (
+            "go",
+            &[
+                ("go.mod", "module example.com/m\n\ngo 1.21\n"),
+                ("limits/limits.go", "package limits\n\nconst MaxN = 10\n"),
+                (
+                    "app/price.go",
+                    "package app\n\nimport \"example.com/m/limits\"\n\nfunc Price(x int) int {\n\treturn x * limits.MaxN\n}\n",
+                ),
+                (
+                    "app/cart.go",
+                    "package app\n\nfunc Total() int {\n\treturn Price(3)\n}\n",
+                ),
+            ],
+            "MaxN",
+            "- app/price.go:6 `Price`",
+            "- app/cart.go:4 `Total` via `Price`",
+        ),
+        (
+            "rs",
+            &[
+                ("src/limits.rs", "pub const CAP: usize = 4;\n"),
+                (
+                    "src/main.rs",
+                    "mod limits;\nuse limits::CAP;\n\nfn price(x: usize) -> usize {\n    x * CAP\n}\n\nfn main() {\n    price(3);\n}\n",
+                ),
+            ],
+            "CAP",
+            "- src/main.rs:5 `price`",
+            "- src/main.rs:9 `main` via `price`",
+        ),
+    ];
+    for (lang, files, name, direct, transitive) in cases {
+        let fx = TempFixture::new(&format!("impact_const_{lang}"));
+        for (rel, content) in files {
+            fx.write(rel, content);
+        }
+        let res = haluz::impact::run_impact_query(&format!("impact {name}"), fx.path(), 50, None)
+            .expect("impact query succeeds");
+        let text = res.format_text();
+        assert!(
+            text.contains(&format!("`{name}` [variable]")),
+            "{lang}:\n{text}"
+        );
+        assert_eq!(res.total_direct_callers, 1, "{lang}:\n{text}");
+        assert!(text.contains(direct), "{lang}: missing {direct}\n{text}");
+        assert!(
+            text.contains(transitive),
+            "{lang}: missing {transitive}\n{text}"
+        );
+    }
+}
+
+#[test]
+fn impact_drops_callers_whose_argument_count_fits_only_an_untouched_overload() {
+    let run = |fx: &TempFixture, diff: &str| {
+        let out = Command::new(haluz_bin())
+            .args(["impact", "--path"])
+            .arg(fx.path())
+            .arg("--diff")
+            .arg(fx.path().join(diff))
+            .output()
+            .expect("run impact");
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    // (language, post-image of Repo, App, diff of Repo); App calls on lines 2-5.
+    let java = (
+        "java",
+        "Repo.java",
+        "class Repo {\n    void save(int a) {}\n    void save(int a, long b) {}\n    void put(int a) {}\n    void put(int a, long... rest) {}\n}\n",
+        "App.java",
+        "class App {\n    void one(Repo r) { r.save(1); }\n    void two(Repo r) { r.save(1, 2); }\n    void p1(Repo r) { r.put(1); }\n    void p3(Repo r) { r.put(1, 2, 3); }\n}\n",
+        "--- a/Repo.java\n+++ b/Repo.java\n@@ -1,6 +1,6 @@\n class Repo {\n     void save(int a) {}\n-    void save(int a, int b) {}\n+    void save(int a, long b) {}\n     void put(int a) {}\n-    void put(int a, int... rest) {}\n+    void put(int a, long... rest) {}\n }\n",
+    );
+    let csharp = (
+        "cs",
+        "Repo.cs",
+        "class Repo {\n    public void Save(int a) {}\n    public void Save(int a, long b) {}\n    public void Put(int a) {}\n    public void Put(int a, params long[] rest) {}\n}\n",
+        "App.cs",
+        "class App {\n    void One(Repo r) { r.Save(1); }\n    void Two(Repo r) { r.Save(1, 2); }\n    void P1(Repo r) { r.Put(1); }\n    void P3(Repo r) { r.Put(1, 2, 3); }\n}\n",
+        "--- a/Repo.cs\n+++ b/Repo.cs\n@@ -1,6 +1,6 @@\n class Repo {\n     public void Save(int a) {}\n-    public void Save(int a, int b) {}\n+    public void Save(int a, long b) {}\n     public void Put(int a) {}\n-    public void Put(int a, params int[] rest) {}\n+    public void Put(int a, params long[] rest) {}\n }\n",
+    );
+    for (lang, repo, repo_src, app, app_src, diff) in [java, csharp] {
+        let [one, two, p1, p3] = ["One", "Two", "P1", "P3"].map(|n| match lang {
+            "java" => format!("`{}`", n.to_lowercase()),
+            _ => format!("`{n}`"),
+        });
+        let fx = TempFixture::new(&format!("impact_overloads_{lang}"));
+        fx.write(repo, repo_src);
+        fx.write(app, app_src);
+        fx.write("sig.diff", diff);
+        let text = run(&fx, "sig.diff");
+        // The 1-arg overload is untouched: its callers cannot reach the changed 2-arg one.
+        assert!(
+            !text.contains(&one) && text.contains(&two),
+            "{lang}:\n{text}"
+        );
+        assert!(
+            text.contains(
+                "1 call(s) left out whose argument count fits only an unchanged overload"
+            ),
+            "{lang}:\n{text}"
+        );
+        // A varargs overload takes any count from its fixed params up: both callers stay.
+        assert!(text.contains(&p1) && text.contains(&p3), "{lang}:\n{text}");
+
+        // The 2-arg overload is deleted: a 2-arg caller is broken, a 1-arg one is not.
+        let kept = repo_src
+            .lines()
+            .filter(|l| !l.contains(", long b)"))
+            .map(|l| format!("{l}\n"))
+            .collect::<String>();
+        fx.write(repo, &kept);
+        let body: String = repo_src
+            .lines()
+            .map(|l| match l.contains(", long b)") {
+                true => format!("-{}\n", l.replace("long", "int")),
+                false => format!(" {l}\n"),
+            })
+            .collect();
+        fx.write(
+            "rm.diff",
+            &format!("--- a/{repo}\n+++ b/{repo}\n@@ -1,6 +1,5 @@\n{body}"),
+        );
+        let text = run(&fx, "rm.diff");
+        assert!(text.contains("[removed]"), "{lang}:\n{text}");
+        let removed_target = &text[text.find("[removed]").unwrap_or(0)..];
+        let section = removed_target.split("## Target").next().unwrap_or_default();
+        assert!(!section.contains(&one), "{lang}:\n{text}");
+        // C# resolution rejects a call no remaining overload accepts; it must still show as broken.
+        assert!(
+            section.contains(&format!("{two} [breaking]")),
+            "{lang}:\n{text}"
+        );
+    }
+}
+
+/// `haluz impact --diff -` over `diff` (raw bytes, as a cp1250 diff is not UTF-8).
+fn impact_stdin(dir: &Path, diff: &[u8]) -> String {
+    let mut child = Command::new(haluz_bin())
+        .args(["impact", "--diff", "-", "--path"])
+        .arg(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn haluz impact");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(diff)
+        .expect("write diff");
+    let out = child.wait_with_output().expect("wait haluz impact");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn cp1250(text: &str) -> Vec<u8> {
+    text.chars()
+        .map(|c| {
+            u8::try_from(c)
+                .ok()
+                .filter(u8::is_ascii)
+                .or_else(|| haluz::lang::encode_cp1250(c))
+                .expect("char in cp1250")
+        })
+        .collect()
+}
+
+#[test]
+fn czech_names_in_cp1250_sources_queries_exact_text_and_removal_diffs() {
+    let fx = TempFixture::new("cz1250");
+    let pas = "unit SkladW;\n\ninterface\n\ntype\n  TSkladW = class\n  public\n    procedure Uložit(číslo: Integer);\n    function Číslo: Integer;\n  end;\n\n  TKlientW = class\n    procedure Beh(s: TSkladW);\n  end;\n\nimplementation\n\nprocedure TSkladW.Uložit(číslo: Integer);\nbegin\nend;\n\nfunction TSkladW.Číslo: Integer;\nbegin\n  Result := 2;\nend;\n\nprocedure TKlientW.Beh(s: TSkladW);\nvar x: Integer;\nbegin\n  s.ULOŽIT(1);\n  x := s.Načíst();\nend;\n\nend.\n";
+    let files = [
+        (
+            "cs/SkladW.cs",
+            "namespace Demo {\n  public class SkladW {\n    public void Uložit(int číslo) { }\n    public int Načíst() { return 1; }\n  }\n  public class KlientW {\n    public void Běh(SkladW s) {\n      s.Uložit(1);\n      var x = s.Načíst();\n    }\n  }\n}\n",
+        ),
+        (
+            "vb/SkladW.vb",
+            "Public Class SkladVbW\n    Public Sub Uložit(ByVal číslo As Integer)\n    End Sub\nEnd Class\n\nPublic Class KlientVbW\n    Public Sub Běh(ByVal s As SkladVbW)\n        s.ULOŽIT(1)\n        Dim x = s.Načíst()\n    End Sub\nEnd Class\n",
+        ),
+        ("pas/SkladW.pas", pas),
+        (
+            "sql/skladw.sql",
+            "CREATE PROCEDURE dbw.Uložit @číslo INT AS\nBEGIN\n  SELECT 1;\nEND\nGO\nCREATE PROCEDURE dbw.Běh AS\nBEGIN\n  EXEC dbw.ULOŽIT 1;\nEND\nGO\n",
+        ),
+    ];
+    for (rel, text) in files {
+        let full = fx.path().join(rel);
+        fs::create_dir_all(full.parent().expect("parent")).expect("mkdir");
+        fs::write(full, cp1250(text)).expect("write cp1250 fixture");
+    }
+    for (query, def, call) in [
+        (
+            "SkladW.Uložit",
+            "cs/SkladW.cs:3-3 [SkladW]",
+            "cs/SkladW.cs:8 in `KlientW.Běh`",
+        ),
+        (
+            "SkladVbW.ULOŽIT",
+            "vb/SkladW.vb:2-3 [SkladVbW]",
+            "vb/SkladW.vb:8 in `KlientVbW.Běh`",
+        ),
+        (
+            "TSkladW.ULOŽIT",
+            "pas/SkladW.pas:18-20 [TSkladW]",
+            "pas/SkladW.pas:30 in `TKlientW.Beh`",
+        ),
+        (
+            "dbw.ULOŽIT",
+            "sql/skladw.sql:1-4 [dbw]",
+            "sql/skladw.sql:8 in `dbw.Běh`",
+        ),
+    ] {
+        let out = run_explore(fx.path(), query);
+        assert!(out.contains(def) && out.contains(call), "`{query}`:\n{out}");
+    }
+    let out = run_explore(fx.path(), "\"Načíst\"");
+    assert!(
+        out.contains("cs/SkladW.cs:9") && out.contains("vb/SkladW.vb:9"),
+        "exact text in cp1250 files:\n{out}"
+    );
+
+    // The removed Pascal method, as a cp1250 diff of the cp1250 file.
+    let removal = "diff --git a/pas/SkladW.pas b/pas/SkladW.pas\n--- a/pas/SkladW.pas\n+++ b/pas/SkladW.pas\n@@ -8,6 +8,5 @@ type\n     procedure Uložit(číslo: Integer);\n-    function Načíst: Integer;\n     function Číslo: Integer;\n   end;\n \n@@ -21,10 +20,5 @@ begin\n end;\n \n-function TSkladW.Načíst: Integer;\n-begin\n-  Result := 1;\n-end;\n-\n function TSkladW.Číslo: Integer;\n begin\n   Result := 2;\n";
+    let out = impact_stdin(fx.path(), &cp1250(removal));
+    assert!(
+        out.contains("## Target: `TSkladW.Načíst` [removed]")
+            && out.contains("- pas/SkladW.pas:31 `TKlientW.Beh` [breaking]"),
+        "cp1250 Pascal removal:\n{out}"
+    );
+    // The same for C#, as a UTF-8 diff of the cp1250 file.
+    let removal = "diff --git a/cs/SkladW.cs b/cs/SkladW.cs\n--- a/cs/SkladW.cs\n+++ b/cs/SkladW.cs\n@@ -2,5 +2,4 @@\n   public class SkladW {\n     public void Uložit(int číslo) { }\n-    public int Načíst() { return 1; }\n   }\n   public class KlientW {\n";
+    let out = impact_stdin(fx.path(), removal.as_bytes());
+    assert!(
+        out.contains("## Target: `SkladW.Načíst` [removed]")
+            && out.contains("- cs/SkladW.cs:9 `KlientW.Běh` [breaking]"),
+        "UTF-8 C# removal:\n{out}"
+    );
+}
+
+#[test]
+fn vb_and_pascal_diffs_label_removed_case_only_and_signature_changes() {
+    let fx = TempFixture::new("vbpas_diff");
+    let calc = "Public Class Calc\n    Public Function Add(ByVal a As Integer, ByVal b As Integer) As Integer\n        Return a + b\n    End Function\n\n    Private Sub Helper(ByVal x As String, _\n                       ByVal y As String)\n    End Sub\nEnd Class\n";
+    fx.write(
+        "vb/User.vb",
+        "Public Class User\n    Public Sub Run(ByVal c As Calc)\n        Dim x = c.Add(1, 2)\n    End Sub\nEnd Class\n",
+    );
+    let foo = "unit Foo;\n\ninterface\n\ntype\n  TFoo = class\n  public\n    procedure Bar(a: Integer);\n  end;\n\nimplementation\n\nprocedure TFoo.Bar(a: Integer);\nbegin\n  WriteLn(a);\nend;\n\nend.\n";
+    fx.write(
+        "pas/User.pas",
+        "unit User;\n\ninterface\n\nuses Foo;\n\nprocedure Run(f: TFoo);\n\nimplementation\n\nprocedure Run(f: TFoo);\nbegin\n  f.Bar(1);\nend;\n\nend.\n",
+    );
+    let vb_diff = |old: &str, new: &str, at: usize| {
+        format!(
+            "diff --git a/vb/Calc.vb b/vb/Calc.vb\n--- a/vb/Calc.vb\n+++ b/vb/Calc.vb\n@@ -{at},1 +{at},1 @@\n-{old}\n+{new}\n"
+        )
+    };
+    let cases = [
+        // Only the case of the name changed: the same VB method.
+        (
+            "    Public Function Add(",
+            "    Public Function ADD(",
+            "## Target: `Calc.ADD` [method, body changed]",
+        ),
+        // A parameter on a ` _` continuation line belongs to the signature.
+        (
+            "                       ByVal y As String)",
+            "                       ByVal y As Integer)",
+            "## Target: `Calc.Helper` [method, signature changed]",
+        ),
+    ];
+    for (old, new, want) in cases {
+        fx.write("vb/Calc.vb", &calc.replace(old, new));
+        let line = calc.lines().position(|l| l.starts_with(old)).expect("line") + 1;
+        let full_old = calc.lines().nth(line - 1).expect("old line");
+        let full_new = full_old.replace(old, new);
+        let out = impact_stdin(fx.path(), vb_diff(full_old, &full_new, line).as_bytes());
+        assert!(out.contains(want), "VB `{new}`:\n{out}");
+    }
+    fx.write("vb/Calc.vb", &calc.replace("    Public Function Add(ByVal a As Integer, ByVal b As Integer) As Integer\n        Return a + b\n    End Function\n\n", ""));
+    let removal = "diff --git a/vb/Calc.vb b/vb/Calc.vb\n--- a/vb/Calc.vb\n+++ b/vb/Calc.vb\n@@ -1,8 +1,4 @@\n Public Class Calc\n-    Public Function Add(ByVal a As Integer, ByVal b As Integer) As Integer\n-        Return a + b\n-    End Function\n-\n     Private Sub Helper(ByVal x As String, _\n                        ByVal y As String)\n     End Sub\n";
+    let out = impact_stdin(fx.path(), removal.as_bytes());
+    assert!(
+        out.contains("## Target: `Calc.Add` [removed]")
+            && out.contains("- vb/User.vb:3 `Run` [breaking]"),
+        "VB removal:\n{out}"
+    );
+
+    let pas_diff = |old: &str, new: &str| {
+        format!(
+            "diff --git a/pas/Foo.pas b/pas/Foo.pas\n--- a/pas/Foo.pas\n+++ b/pas/Foo.pas\n@@ -13,1 +13,1 @@\n-{old}\n+{new}\n"
+        )
+    };
+    let header = "procedure TFoo.Bar(a: Integer);";
+    for (new, want) in [
+        (
+            "procedure TFoo.BAR(a: Integer);",
+            "## Target: `TFoo.BAR` [method, body changed]",
+        ),
+        (
+            "procedure TFoo.Bar(a: Int64);",
+            "## Target: `TFoo.Bar` [method, signature changed]",
+        ),
+    ] {
+        fx.write("pas/Foo.pas", &foo.replace(header, new));
+        let out = impact_stdin(fx.path(), pas_diff(header, new).as_bytes());
+        assert!(out.contains(want), "Pascal `{new}`:\n{out}");
+        assert!(
+            !out.contains("[removed]") && !out.contains("added"),
+            "Pascal `{new}`:\n{out}"
+        );
+    }
+    fx.write(
+        "pas/Foo.pas",
+        &foo.replace("    procedure Bar(a: Integer);\n", "").replace(
+            "procedure TFoo.Bar(a: Integer);\nbegin\n  WriteLn(a);\nend;\n\n",
+            "",
+        ),
+    );
+    let removal = "diff --git a/pas/Foo.pas b/pas/Foo.pas\n--- a/pas/Foo.pas\n+++ b/pas/Foo.pas\n@@ -6,4 +6,3 @@ type\n   TFoo = class\n   public\n-    procedure Bar(a: Integer);\n   end;\n@@ -12,7 +11,2 @@\n implementation\n \n-procedure TFoo.Bar(a: Integer);\n-begin\n-  WriteLn(a);\n-end;\n-\n end.\n";
+    let out = impact_stdin(fx.path(), removal.as_bytes());
+    assert!(
+        out.contains("## Target: `TFoo.Bar` [removed]")
+            && out.contains("- pas/User.pas:13 `Run` [breaking]"),
+        "Pascal removal:\n{out}"
+    );
+}
+
+/// The Java fixture of the changed-lines tests: a signature, a long body, an added method, two
+/// changed overloads and a removed method, called from `Use.java`.
+fn changed_lines_fixture(fx: &TempFixture) -> String {
+    let mut lines: Vec<String> = [
+        " public class Svc {",
+        "-    public int sig(int a) {",
+        "+    public int sig(int a, int b) {",
+        "         return a;",
+        "     }",
+        "     public int bod(int a) {",
+        "-        int x = 0;",
+    ]
+    .iter()
+    .map(|l| l.to_string())
+    .collect();
+    lines.extend((0..12).map(|i| format!("+        x += {i};")));
+    lines.extend(
+        [
+            "         return a;",
+            "     }",
+            "+    public int fresh(int a) {",
+            "+        return a;",
+            "+    }",
+            "     public int over(int a) {",
+            "-        return a;",
+            "+        return a + 1;",
+            "     }",
+            "     public int over(String s) {",
+            "-        return 1;",
+            "+        return 2;",
+            "     }",
+            "-    public int gone(int a) {",
+            "-        return 0;",
+            "-    }",
+            "     void stay() {}",
+            " }",
+        ]
+        .map(String::from),
+    );
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let diff = write_diff(fx, "src/Svc.java", &refs);
+    fx.write(
+        "src/Use.java",
+        "public class Use {\n    int a(Svc s) { return s.sig(1, 2) + s.bod(1) + s.gone(1); }\n    int b(Svc s) { return s.over(1) + s.fresh(1); }\n    void c(Svc s) { s.stay(); }\n}\n",
+    );
+    diff
+}
+
+fn target<'a>(v: &'a Value, name: &str) -> &'a Value {
+    v["targets"]
+        .as_array()
+        .and_then(|ts| ts.iter().find(|t| t["target"] == name))
+        .unwrap_or_else(|| panic!("{name} missing in {v}"))
+}
+
+fn ops(t: &Value) -> Vec<String> {
+    t["change_lines"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|l| {
+            format!(
+                "{}{} {}",
+                l["op"].as_str().unwrap_or("?"),
+                l["line"],
+                l["text"].as_str().unwrap_or("?")
+            )
+        })
+        .collect()
+}
+
+/// The text of the `## Target: `name`` section.
+fn section<'a>(text: &'a str, name: &str) -> &'a str {
+    let start = text
+        .find(&format!("## Target: `{name}`"))
+        .unwrap_or_else(|| panic!("{name} missing in {text}"));
+    let rest = &text[start + 3..];
+    &rest[..rest.find("\n## ").unwrap_or(rest.len())]
+}
+
+/// Each target shows the diff lines in it, `-` old and `+` new with its line, capped by risk.
+#[test]
+fn impact_diff_shows_each_targets_changed_lines() {
+    let fx = TempFixture::new("impact_change_lines");
+    let diff = changed_lines_fixture(&fx);
+    let v = impact_json(&fx, &diff);
+    assert_eq!(
+        ops(target(&v, "Svc.sig")),
+        [
+            "-2 public int sig(int a) {",
+            "+2 public int sig(int a, int b) {"
+        ]
+    );
+    // A body change shows 8 lines and counts the rest.
+    let bod = target(&v, "Svc.bod");
+    assert_eq!(ops(bod).len(), 8, "{bod}");
+    assert_eq!(ops(bod)[0], "-6 int x = 0;");
+    assert_eq!(bod["change_lines_omitted"], 5, "{bod}");
+    // Both changed overloads share one target, each line with its own.
+    assert_eq!(
+        ops(target(&v, "Svc.over")),
+        [
+            "-10 return a;",
+            "+24 return a + 1;",
+            "-13 return 1;",
+            "+27 return 2;"
+        ]
+    );
+    // The removed method's old declaration is what its callers are judged by.
+    assert_eq!(
+        ops(target(&v, "Svc.gone")),
+        ["-15 public int gone(int a) {", "-16 return 0;", "-17 }"]
+    );
+    let fresh = target(&v, "Svc.fresh");
+    assert!(fresh.get("change_lines").is_none(), "{fresh}");
+    assert_eq!(fresh["change_lines_omitted"], 3, "{fresh}");
+
+    let run = |extra: &[&str]| {
+        let out = Command::new(haluz_bin())
+            .args(["impact", "--path"])
+            .arg(fx.path())
+            .arg("--diff")
+            .arg(fx.path().join("change.diff"))
+            .args(extra)
+            .output()
+            .expect("run impact");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let text = run(&[]);
+    assert!(
+        section(&text, "Svc.sig").contains(
+            "### Change\n- public int sig(int a) {\n+2 public int sig(int a, int b) {\n### Direct callers"
+        ),
+        "{text}"
+    );
+    let label = fx.path().join("change.diff").display().to_string();
+    assert!(
+        section(&text, "Svc.bod").contains(&format!(
+            "+12 x += 6;\n... 5 more changed line(s); `haluz impact --diff {label} Svc.bod` shows them\n"
+        )),
+        "{text}"
+    );
+    // An added method's lines are its source, which its location leads to.
+    assert!(
+        !section(&text, "Svc.fresh").contains("### Change"),
+        "{text}"
+    );
+    // `include_source=false` leaves them out, from the text and the JSON.
+    assert!(!run(&["--no-source"]).contains("### Change"));
+    let json = run(&["--no-source", "--json"]);
+    assert!(!json.contains("\"change_lines"), "{json}");
+}
+
+/// A line belongs to the innermost target holding it; past the answer's total, a target only
+/// counts its lines.
+#[test]
+fn impact_diff_changed_lines_follow_the_innermost_target_within_a_total() {
+    let fx = TempFixture::new("impact_change_inner");
+    let diff = write_diff(
+        &fx,
+        "src/lib.rs",
+        &[
+            " pub fn outer() -> i32 {",
+            "-    let a = 1;",
+            "+    let a = 2;",
+            "     fn inner() -> i32 {",
+            "-        3",
+            "+        4",
+            "     }",
+            "     a + inner()",
+            " }",
+            " pub fn second() -> i32 {",
+            "-    5",
+            "+    6",
+            " }",
+        ],
+    );
+    fx.write(
+        "src/user.rs",
+        "pub fn user() -> i32 {\n    outer() + second()\n}\n",
+    );
+    let v = impact_json(&fx, &diff);
+    assert_eq!(ops(target(&v, "outer")), ["-2 let a = 1;", "+2 let a = 2;"]);
+    assert_eq!(ops(target(&v, "inner")), ["-4 3", "+4 4"]);
+    assert_eq!(ops(target(&v, "second")), ["-9 5", "+9 6"]);
+
+    // 12 bodies of 8 changed lines each: the first 10 fill the total of 80.
+    let mut lines: Vec<String> = Vec::new();
+    for f in 0..12 {
+        lines.push(format!(" pub fn f{f}() -> i32 {{"));
+        for i in 0..4 {
+            lines.push(format!("-    let v{i} = {i};"));
+            lines.push(format!("+    let v{i} = {};", i + 1));
+        }
+        lines.push("     0".into());
+        lines.push(" }".into());
+    }
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let diff = write_diff(&fx, "src/many.rs", &refs);
+    let v = impact_json(&fx, &diff);
+    let targets = v["targets"].as_array().expect("targets");
+    let shown: usize = targets.iter().map(|t| ops(t).len()).sum();
+    assert_eq!(shown, 80, "{v}");
+    let cut = targets
+        .iter()
+        .filter(|t| ops(t).is_empty() && t["change_lines_omitted"] == 8)
+        .count();
+    assert_eq!(cut, 2, "{v}");
+}
+
+/// Names given with a diff single out its targets, shown with their whole change; a name the diff
+/// does not touch is a plain target, and a file path names every target in it.
+#[test]
+fn impact_diff_with_names_shows_only_those_targets_whole() {
+    let fx = TempFixture::new("impact_change_focus");
+    let mut diff = changed_lines_fixture(&fx);
+    diff += &write_diff(
+        &fx,
+        "util.py",
+        &[" def helper():", "-    return 1", "+    return 2"],
+    );
+    fx.write("change.diff", &diff);
+    let res = haluz::impact::run_impact_query(
+        "impact diff:change.diff Svc.bod Svc.stay",
+        fx.path(),
+        50,
+        None,
+    )
+    .expect("focused impact");
+    let names: Vec<&str> = res.targets.iter().map(|t| t.target.as_str()).collect();
+    assert_eq!(names, ["Svc.bod", "Svc.stay"], "{}", res.format_text());
+    assert_eq!(
+        res.targets[0].change_lines.len(),
+        13,
+        "{:?}",
+        res.targets[0].change_lines
+    );
+    assert!(
+        res.notes
+            .iter()
+            .any(|n| n == "`Svc.stay`: the diff does not change it; analyzed as a plain target"),
+        "{:?}",
+        res.notes
+    );
+    let text = res.format_text();
+    assert!(text.contains("+17 x += 11;\n### Direct callers"), "{text}");
+
+    let res = haluz::impact::run_impact_query(
+        "impact diff:change.diff src/Svc.java",
+        fx.path(),
+        50,
+        None,
+    )
+    .expect("file focus");
+    let mut names: Vec<&str> = res.targets.iter().map(|t| t.target.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        ["Svc.bod", "Svc.fresh", "Svc.gone", "Svc.over", "Svc.sig"],
+        "{}",
+        res.format_text()
+    );
+
+    // The same from the command line, the diff on stdin.
+    let mut child = Command::new(haluz_bin())
+        .args(["impact", "--diff", "-", "--json", "--path"])
+        .arg(fx.path())
+        .arg("helper")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn impact");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(diff.as_bytes())
+        .expect("write diff");
+    let out = child.wait_with_output().expect("impact output");
+    let v: Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(target_changes(&v), ["helper@1:function:body"], "{v}");
+}
+
+/// A `file:a-b` given with a diff focuses the diff's targets on those lines, from the query and
+/// the command line alike; lines the diff does not touch are a plain target, not a changed file.
+#[test]
+fn impact_diff_with_a_line_range_focuses_the_targets_there() {
+    let fx = TempFixture::new("impact_range_focus");
+    fx.write("change.diff", &changed_lines_fixture(&fx));
+    let res = haluz::impact::run_impact_query(
+        "impact diff:change.diff src/Svc.java:2-3",
+        fx.path(),
+        50,
+        None,
+    )
+    .expect("range focus");
+    let names: Vec<&str> = res.targets.iter().map(|t| t.target.as_str()).collect();
+    assert_eq!(names, ["Svc.sig"], "{}", res.format_text());
+    assert_eq!(res.changed_files, ["src/Svc.java"]);
+
+    let out = Command::new(haluz_bin())
+        .args(["impact", "--diff", "change.diff", "--json", "--path"])
+        .arg(fx.path())
+        .arg("src/Svc.java:2-3")
+        .current_dir(fx.path())
+        .output()
+        .expect("run impact");
+    let v: Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
+    assert_eq!(target_changes(&v), ["Svc.sig@2:method:signature"], "{v}");
+
+    let res = haluz::impact::run_impact_query(
+        "impact diff:change.diff src/Use.java:2-2",
+        fx.path(),
+        50,
+        None,
+    )
+    .expect("unchanged range");
+    assert_eq!(res.changed_files, ["src/Svc.java"], "{}", res.format_text());
+    assert!(
+        res.notes
+            .iter()
+            .any(|n| n
+                == "`src/Use.java:2`: the diff does not change it; analyzed as a plain target"),
+        "{:?}",
+        res.notes
+    );
+    let names: Vec<&str> = res.targets.iter().map(|t| t.target.as_str()).collect();
+    assert_eq!(names, ["Use.a"], "{}", res.format_text());
+    assert!(res.targets[0].change.is_none() && res.targets[0].change_lines.is_empty());
+}
+
+/// VB names are case-insensitive, so `m.run` given with a diff is the changed `M.Run`; a name the
+/// diff leaves alone gets no change lines.
+#[test]
+fn impact_diff_focus_ignores_case_in_case_insensitive_languages() {
+    let fx = TempFixture::new("impact_vb_focus");
+    let diff = write_diff(
+        &fx,
+        "M.vb",
+        &[
+            " Public Class M",
+            "-    Public Sub Run(a As Integer)",
+            "+    Public Sub Run(a As Integer, b As Integer)",
+            "     End Sub",
+            "     Public Sub Other()",
+            "     End Sub",
+            " End Class",
+        ],
+    );
+    fx.write("change.diff", &diff);
+    fx.write(
+        "U.vb",
+        "Public Class U\n    Sub X(m As M)\n        m.Run(1)\n        m.Other()\n    End Sub\nEnd Class\n",
+    );
+    let res = haluz::impact::run_impact_query(
+        "impact diff:change.diff m.run m.other",
+        fx.path(),
+        50,
+        None,
+    )
+    .expect("vb focus");
+    let text = res.format_text();
+    let run = res.targets.iter().find(|t| t.target == "M.Run");
+    let run = run.unwrap_or_else(|| panic!("{text}"));
+    assert_eq!(run.change, Some("signature"), "{text}");
+    assert_eq!(run.change_lines.len(), 2, "{text}");
+    assert_eq!(res.breaking_callers, 1, "{text}");
+    for t in res.targets.iter().filter(|t| t.change.is_none()) {
+        assert!(t.change_lines.is_empty(), "{text}");
+    }
+    assert!(!text.contains("past the cap"), "{text}");
+}
+
+/// Removed names nothing references take no slot under the cap, and removed names that are
+/// referenced still leave room for the changed signatures.
+#[test]
+fn impact_diff_cap_keeps_changed_signatures_past_many_removed_names() {
+    let fx = TempFixture::new("impact_removed_cap");
+    let mut lines = vec![
+        "-pub fn used(a: i32) -> i32 { a }".to_string(),
+        "+pub fn used(a: i32, b: i32) -> i32 { a + b }".to_string(),
+    ];
+    lines.extend((1..=21).map(|i| format!("-pub fn dead{i}() -> i32 {{ {i} }}")));
+    lines.extend((1..=21).map(|i| format!("-pub fn kept{i}() -> i32 {{ {i} }}")));
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    fx.write("change.diff", &write_diff(&fx, "src/lib.rs", &refs));
+    let calls: String = (1..=21).map(|i| format!(" + kept{i}()")).collect();
+    fx.write(
+        "src/c.rs",
+        &format!("use crate::*;\npub fn caller() -> i32 {{ used(1){calls} }}\n"),
+    );
+    let res = haluz::impact::run_impact_query("impact diff:change.diff", fx.path(), 50, None)
+        .expect("impact");
+    let text = res.format_text();
+    let used = res.targets.iter().find(|t| t.target == "used");
+    assert_eq!(used.map(|t| t.change), Some(Some("signature")), "{text}");
+    assert_eq!(res.targets.len(), 20, "{text}");
+    assert!(
+        res.omitted_targets.iter().all(|n| n.starts_with("kept")),
+        "{text}"
+    );
+    assert_eq!(res.omitted_targets.len(), 2, "{text}");
+    assert!(
+        res.notes.iter().any(
+            |n| n.starts_with("removed, nothing references it any more: `dead1`")
+                && n.ends_with("+13 more")
+        ),
+        "{:?}",
+        res.notes
+    );
+}
+
+/// Thousands of removed definitions cost time in proportion to their number, not its square.
+#[test]
+fn impact_diff_with_many_removed_definitions_scales_linearly() {
+    let run = |n: usize| {
+        let fx = TempFixture::new("impact_removed_scale");
+        let lines: Vec<String> = (0..n)
+            .flat_map(|i| {
+                [
+                    format!("-    Public Sub Run{i}()"),
+                    "-    End Sub".to_string(),
+                ]
+            })
+            .chain((0..n).map(|i| format!("-int gone{i}(int a) {{ return a; }}")))
+            .collect();
+        let (vb, c) = lines.split_at(2 * n);
+        let mut diff = write_diff(
+            &fx,
+            "M.vb",
+            &vb.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        diff += &write_diff(
+            &fx,
+            "a.c",
+            &c.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        fx.write("change.diff", &diff);
+        fx.write(
+            "U.vb",
+            "Public Class U\n    Sub X(m As M)\n        m.RUN1()\n    End Sub\nEnd Class\n",
+        );
+        (0..2)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                let res =
+                    haluz::impact::run_impact_query("impact diff:change.diff", fx.path(), 50, None)
+                        .expect("impact");
+                assert_eq!(res.total_targets, 1, "{}", res.format_text());
+                t.elapsed()
+            })
+            .min()
+            .unwrap_or_default()
+    };
+    let (small, large) = (run(1000), run(5000));
+    // Linear is 5x, quadratic 25x; the margin absorbs the fixed cost and timer noise.
+    assert!(large < small * 12, "1000: {small:?}, 5000: {large:?}");
+}
+
+/// `--no-source` drops the caller and test snippets from the JSON; the default keeps them.
+#[test]
+fn impact_json_without_source_has_no_snippets() {
+    let fx = TempFixture::new("impact_json_no_source");
+    fx.write("change.diff", &changed_lines_fixture(&fx));
+    let json = |extra: &[&str]| {
+        let out = Command::new(haluz_bin())
+            .args(["impact", "--diff", "change.diff", "--json"])
+            .args(extra)
+            .arg("--path")
+            .arg(fx.path())
+            .current_dir(fx.path())
+            .output()
+            .expect("run impact");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let full = json(&[]);
+    assert!(full.contains("\"snippet\""), "{full}");
+    let bare = json(&["--no-source"]);
+    assert!(bare.contains("\"direct_callers\""), "{bare}");
+    assert!(!bare.contains("\"snippet\""), "{bare}");
+}
+
+/// Past the cap of 20, the omitted targets are listed as a query on the same diff that shows them.
+#[test]
+fn impact_diff_omitted_targets_are_reached_by_name_with_their_diff() {
+    let fx = TempFixture::new("impact_change_omitted");
+    let lines: Vec<String> = (0..25)
+        .map(|i| format!("+pub fn new_{i}() -> i32 {{ {i} }}"))
+        .collect();
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    fx.write("change.diff", &write_diff(&fx, "src/lib.rs", &refs));
+    let text = haluz::impact::run_impact_query("impact diff:change.diff", fx.path(), 50, None)
+        .expect("impact")
+        .format_text();
+    let listed = text
+        .split("## Omitted Targets (ask `impact diff:change.diff <name> ...`")
+        .nth(1)
+        .and_then(|s| s.lines().find_map(|l| l.strip_prefix("- src/lib.rs: ")))
+        .unwrap_or_else(|| panic!("{text}"));
+    let again = haluz::impact::run_impact_query(
+        &format!("impact diff:change.diff {listed}"),
+        fx.path(),
+        50,
+        None,
+    )
+    .expect("pasted query");
+    assert_eq!(again.targets.len(), 5, "{}", again.format_text());
+    for t in &again.targets {
+        assert_eq!(t.change, Some("added"));
+        assert_eq!(t.change_lines.len(), 1, "{}", again.format_text());
+        assert!(listed.split(' ').any(|n| n == t.target));
+    }
+}
+
+/// A CRLF diff in Windows-1250 shows its lines decoded, without the carriage return.
+#[test]
+fn impact_diff_changed_lines_of_a_crlf_cp1250_diff() {
+    let fx = TempFixture::new("impact_change_cp1250");
+    let src = "public class Tea {\r\n    public String name() {\r\n        return \"\u{10d}aj\";\r\n    }\r\n}\r\n";
+    let cp1250 = |s: &str| -> Vec<u8> {
+        s.chars()
+            .map(|c| if c == '\u{10d}' { 0xE8 } else { c as u8 })
+            .collect()
+    };
+    fs::create_dir_all(fx.path().join("src")).expect("dir");
+    fs::write(fx.path().join("src/Tea.java"), cp1250(src)).expect("source");
+    let diff = "--- a/src/Tea.java\r\n+++ b/src/Tea.java\r\n@@ -1,5 +1,5 @@\r\n public class Tea {\r\n     public String name() {\r\n-        return \"\u{10d}aj!\";\r\n+        return \"\u{10d}aj\";\r\n     }\r\n }\r\n";
+    fs::write(fx.path().join("change.diff"), cp1250(diff)).expect("diff");
+    let out = Command::new(haluz_bin())
+        .args(["impact", "--json", "--path"])
+        .arg(fx.path())
+        .arg("--diff")
+        .arg(fx.path().join("change.diff"))
+        .output()
+        .expect("run impact");
+    let v: Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(
+        ops(target(&v, "Tea.name")),
+        ["-3 return \"\u{10d}aj!\";", "+3 return \"\u{10d}aj\";"]
+    );
 }

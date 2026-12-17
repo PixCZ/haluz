@@ -83,11 +83,47 @@ impl LanguageLayer for HtmlLayer {
 
 /// The component a `.vue` / `.svelte` file defines, named after the file in PascalCase.
 fn sfc_component(path: &Path) -> Option<String> {
-    let ext = path.extension()?.to_str()?;
-    if !(ext.eq_ignore_ascii_case("vue") || ext.eq_ignore_ascii_case("svelte")) {
+    if !is_component(path) {
         return None;
     }
     Some(pascal_case(path.file_stem()?.to_str()?)).filter(|n| !n.is_empty())
+}
+
+/// A Vue or Svelte single-file component.
+pub(crate) fn is_component(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("vue") || e.eq_ignore_ascii_case("svelte"))
+}
+
+/// A same-length copy of a component with all but its `<script>` bodies blanked (newlines
+/// kept), so a script grammar parses it and offsets and lines stay the file's.
+pub(crate) fn script_only(src: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = src
+        .iter()
+        .map(|&b| if b == b'\n' { b } else { b' ' })
+        .collect();
+    let lower = src.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(open) = find(&lower, b"<script", from) {
+        let Some(body) = lower[open..]
+            .iter()
+            .position(|&b| b == b'>')
+            .map(|i| open + i + 1)
+        else {
+            break;
+        };
+        let end = find(&lower, b"</script", body).unwrap_or(src.len());
+        out[body..end].copy_from_slice(&src[body..end]);
+        from = end;
+    }
+    out
+}
+
+fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    hay.get(from..)?
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|i| from + i)
 }
 
 /// `UserCard` -> `user-card`.

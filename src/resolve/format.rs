@@ -63,6 +63,9 @@ impl ExploreResult {
         if let Some(note) = &self.scope_note {
             let _ = writeln!(out, "> Scope: {note}");
         }
+        if let Some(note) = &self.uses_note {
+            let _ = writeln!(out, "> Note: {note}");
+        }
         if self.truncated_files > 0 {
             let _ = writeln!(
                 out,
@@ -140,20 +143,44 @@ impl ExploreResult {
             }
         }
 
+        // Source blocks and their line budget: definitions asked for by name come before call
+        // snippets, so when the budget cuts them, the snippets' lines go to the source instead.
+        let blocks: Vec<SourceBlock> = if self.include_source {
+            self.types
+                .iter()
+                .filter_map(|t| {
+                    let src = t.source.as_deref()?;
+                    let at = (t.path.as_str(), t.name.as_str(), t.start_line, t.end_line);
+                    Some((at, src, t.source_truncated_lines))
+                })
+                .chain(self.defs.iter().filter_map(|d| {
+                    let src = d.source.as_deref()?;
+                    let at = (d.path.as_str(), d.name.as_str(), d.start_line, d.end_line);
+                    Some((at, src, d.source_truncated_lines))
+                }))
+                .map(|((path, name, start, end), src, cut)| SourceBlock {
+                    path,
+                    name,
+                    start,
+                    end,
+                    lines: src.lines().collect(),
+                    cut,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let available: usize = blocks.iter().map(|b| b.lines.len()).sum();
+        let source_first = blocks.len() > 1 && available > MAX_TOTAL_SOURCE_LINES;
+        let snippet_lines = if source_first {
+            self.calls.len() + self.test_calls.len()
+        } else {
+            0
+        };
+
         if !self.calls.is_empty() {
             out.push_str(section_hdr);
-            for c in &self.calls {
-                let tag = if c.confidence == "unresolved" {
-                    "[unresolved receiver]".to_string()
-                } else {
-                    format!("[{}: {}]", c.confidence, c.reason)
-                };
-                let _ = writeln!(
-                    out,
-                    "- {}:{} in `{}` {tag}\n  {}",
-                    c.path, c.line, c.enclosing, c.snippet
-                );
-            }
+            write_calls(&mut out, &self.calls, !source_first);
             if self.total_prod_calls > self.calls.len() {
                 let _ = writeln!(
                     out,
@@ -167,18 +194,7 @@ impl ExploreResult {
 
         if !self.test_calls.is_empty() {
             out.push_str("\n## Tests & examples\n");
-            for c in &self.test_calls {
-                let tag = if c.confidence == "unresolved" {
-                    "[unresolved receiver]".to_string()
-                } else {
-                    format!("[{}: {}]", c.confidence, c.reason)
-                };
-                let _ = writeln!(
-                    out,
-                    "- {}:{} in `{}` {tag}\n  {}",
-                    c.path, c.line, c.enclosing, c.snippet
-                );
-            }
+            write_calls(&mut out, &self.test_calls, !source_first);
             if self.total_test_calls > self.test_calls.len() {
                 let _ = writeln!(
                     out,
@@ -190,19 +206,49 @@ impl ExploreResult {
         }
 
         if !self.callees.is_empty() {
-            out.push_str("\n## Callees\n");
-            let shown: Vec<&str> = self
-                .callees
+            // Located callees by file, then the other domain calls; calls on builtin types and
+            // on receivers of unknown type only count.
+            let mut located: Vec<&str> = Vec::new();
+            let mut defs: Vec<&CalleeDef> = Vec::new();
+            for d in &self.callee_defs {
+                if !located.contains(&d.callee.as_str()) {
+                    if located.len() == MAX_SHOWN_CALLEES {
+                        continue;
+                    }
+                    located.push(&d.callee);
+                }
+                defs.push(d);
+            }
+            let rest: Vec<&str> = self
+                .domain_callees
                 .iter()
-                .take(MAX_SHOWN_CALLEES)
                 .map(String::as_str)
+                .filter(|c| !located.contains(c))
+                .take(MAX_SHOWN_CALLEES - located.len())
                 .collect();
-            let _ = writeln!(out, "- {}", shown.join(", "));
-            if self.callees.len() > MAX_SHOWN_CALLEES {
+            let left = self
+                .callees
+                .len()
+                .saturating_sub(located.len() + rest.len());
+            if !defs.is_empty() || !rest.is_empty() {
+                out.push_str("\n## Callees\n");
+                // The file every def above is in reads `this file`.
+                let home = self
+                    .defs
+                    .first()
+                    .map(|d| d.path.as_str())
+                    .filter(|p| self.defs.iter().all(|x| x.path == *p));
+                write_located(&mut out, &defs, home, |_| false);
+                if !rest.is_empty() {
+                    let _ = writeln!(out, "- {}", rest.join(", "));
+                }
+                if left > 0 {
+                    let _ = writeln!(out, "- ... (+{left} more callees)");
+                }
+            } else {
                 let _ = writeln!(
                     out,
-                    "- ... (+{} more callees)",
-                    self.callees.len() - MAX_SHOWN_CALLEES
+                    "\n## Callees\n- {left} call(s) on builtin types or receivers of unknown type"
                 );
             }
         }
@@ -212,91 +258,97 @@ impl ExploreResult {
             let _ = writeln!(out, "- {}", self.suggestions.join(", "));
         }
 
-        if self.include_source && (!self.defs.is_empty() || !self.types.is_empty()) {
-            let block_count = self.types.iter().filter(|t| t.source.is_some()).count()
-                + self.defs.iter().filter(|d| d.source.is_some()).count();
-            if block_count > 0 {
-                let total_available_lines: usize = self
-                    .types
-                    .iter()
-                    .filter_map(|t| t.source.as_deref())
-                    .chain(self.defs.iter().filter_map(|d| d.source.as_deref()))
-                    .map(|s| s.lines().count())
-                    .sum();
-                let fair_share = block_count > 1 && total_available_lines > MAX_TOTAL_SOURCE_LINES;
-                let mut budget_left = MAX_TOTAL_SOURCE_LINES;
-                let mut rem_blocks = block_count;
-                let mut omitted: Vec<String> = Vec::new();
-
-                out.push_str("\n## Source\n");
-                for t in &self.types {
-                    let Some(src) = &t.source else { continue };
-                    if budget_left == 0 {
-                        omitted.push(format!("{}:{}-{}", t.path, t.start_line, t.end_line));
-                        continue;
-                    }
-                    let src_lines: Vec<&str> = src.lines().collect();
-                    let take_n = if fair_share {
-                        src_lines
-                            .len()
-                            .min((budget_left / rem_blocks.max(1)).max(20).min(budget_left))
-                    } else {
-                        src_lines.len()
-                    };
-                    let _ = writeln!(out, "### {}", t.path);
-                    for (offset, line_txt) in src_lines.iter().take(take_n).enumerate() {
-                        let _ = writeln!(out, "{:>4}: {line_txt}", t.start_line + offset);
-                    }
-                    budget_left = budget_left.saturating_sub(take_n);
-                    rem_blocks = rem_blocks.saturating_sub(1);
-                    let total_trunc =
-                        t.source_truncated_lines + src_lines.len().saturating_sub(take_n);
-                    if total_trunc > 0 {
-                        let shown_end = t.end_line.saturating_sub(total_trunc);
-                        let _ = writeln!(
-                            out,
-                            "... (lines {}-{} omitted; read this range if full body is needed)",
-                            shown_end + 1,
-                            t.end_line
-                        );
-                    }
+        if !blocks.is_empty() {
+            // Several definitions cut by the budget were asked for by name: they get half as
+            // much again, paid for by the call snippets and callee signatures left out.
+            let budget = match source_first {
+                true => MAX_TOTAL_SOURCE_LINES * 3 / 2 + snippet_lines,
+                false => MAX_TOTAL_SOURCE_LINES,
+            };
+            let shown = share_lines(&blocks, budget);
+            let mut omitted: Vec<String> = Vec::new();
+            let mut last_path = "";
+            out.push_str("\n## Source\n");
+            for (b, take) in blocks.iter().zip(shown) {
+                if take == 0 {
+                    omitted.push(format!("{}:{}-{}", b.path, b.start, b.end));
+                    continue;
                 }
-                for d in &self.defs {
-                    let Some(src) = &d.source else { continue };
-                    if budget_left == 0 {
-                        omitted.push(format!("{}:{}-{}", d.path, d.start_line, d.end_line));
-                        continue;
-                    }
-                    let src_lines: Vec<&str> = src.lines().collect();
-                    let take_n = if fair_share {
-                        src_lines
-                            .len()
-                            .min((budget_left / rem_blocks.max(1)).max(20).min(budget_left))
-                    } else {
-                        src_lines.len()
-                    };
-                    let _ = writeln!(out, "### {}", d.path);
-                    for (offset, line_txt) in src_lines.iter().take(take_n).enumerate() {
-                        let _ = writeln!(out, "{:>4}: {line_txt}", d.start_line + offset);
-                    }
-                    budget_left = budget_left.saturating_sub(take_n);
-                    rem_blocks = rem_blocks.saturating_sub(1);
-                    let total_trunc =
-                        d.source_truncated_lines + src_lines.len().saturating_sub(take_n);
-                    if total_trunc > 0 {
-                        let _ = writeln!(out, "... ({total_trunc} more lines)");
-                    }
+                // One header for consecutive definitions of a file: line numbers tell them apart.
+                if b.path != last_path {
+                    let _ = writeln!(out, "### {}", b.path);
+                    last_path = b.path;
                 }
-                if !omitted.is_empty() {
+                for (offset, line_txt) in b.lines.iter().take(take).enumerate() {
+                    let _ = writeln!(out, "{:>4}: {line_txt}", b.start + offset);
+                }
+                let cut = b.cut + b.lines.len() - take;
+                if cut > 0 {
+                    let from = b.end.saturating_sub(cut) + 1;
+                    // Asked alone, a definition the budget cut shows more.
+                    let alone = match take < b.lines.len() {
+                        true => format!(" or ask for `{}` alone", b.name),
+                        false => String::new(),
+                    };
                     let _ = writeln!(
                         out,
-                        "... (source truncated; omitted: {})",
-                        omitted.join(", ")
+                        "... ({cut} more lines: read {}:{from}-{}{alone})",
+                        b.path, b.end
                     );
                 }
+            }
+            if !omitted.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "... (source truncated; omitted: {})",
+                    omitted.join(", ")
+                );
             }
         }
 
         out
+    }
+}
+
+/// A definition's source as the text answer prints it.
+struct SourceBlock<'a> {
+    path: &'a str,
+    name: &'a str,
+    start: usize,
+    end: usize,
+    lines: Vec<&'a str>,
+    /// Lines past `lines` the result already left out.
+    cut: usize,
+}
+
+/// Lines of each block within `budget`: a block shorter than an even share keeps all of it and
+/// leaves the rest to longer ones, so the longest is cut least; at least `MIN_BLOCK_LINES` each
+/// while the budget lasts, later blocks then get none.
+fn share_lines(blocks: &[SourceBlock], budget: usize) -> Vec<usize> {
+    const MIN_BLOCK_LINES: usize = 20;
+    let mut order: Vec<usize> = (0..blocks.len()).collect();
+    order.sort_by_key(|&i| blocks[i].lines.len());
+    let mut shown = vec![0; blocks.len()];
+    let mut left = budget;
+    for (k, &i) in order.iter().enumerate() {
+        let share = (left / (blocks.len() - k)).max(MIN_BLOCK_LINES).min(left);
+        shown[i] = blocks[i].lines.len().min(share);
+        left -= shown[i];
+    }
+    shown
+}
+
+/// `- path:line in `f` [confidence: reason]`, then the snippet unless `snippets` is off.
+fn write_calls(out: &mut String, calls: &[CallResult], snippets: bool) {
+    for c in calls {
+        let tag = if c.confidence == "unresolved" {
+            "[unresolved receiver]".to_string()
+        } else {
+            format!("[{}: {}]", c.confidence, c.reason)
+        };
+        let _ = writeln!(out, "- {}:{} in `{}` {tag}", c.path, c.line, c.enclosing);
+        if snippets {
+            let _ = writeln!(out, "  {}", c.snippet);
+        }
     }
 }
