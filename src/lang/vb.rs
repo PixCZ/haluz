@@ -1,11 +1,12 @@
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::ir::{
     ArgExpr, CallSite, FieldDef, FileFacts, Import, LangId, LocalBinding, ParamDef, PrimitiveType,
     ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
     normalize_type_name,
 };
-use crate::lang::{LanguageLayer, receiver_link};
+use crate::lang::{ELEMENT_LAMBDA_METHODS, LanguageLayer, receiver_link};
 
 pub struct VisualBasicLayer;
 
@@ -795,7 +796,41 @@ fn extract_statements(
                     && toks.get(i + 1).is_some_and(|n| is_punct(n, "("))
                 {
                     let scope_span = facts.symbols[sym_idx].span;
+                    // `items.Select(Function(x) x.Touch())`: an untyped parameter is an element
+                    // of the receiver; only a plain dotted receiver (`items`, `Me.items`).
+                    let element_of = i
+                        .checked_sub(4)
+                        .filter(|_| {
+                            is_punct(&toks[i - 1], "(")
+                                && toks[i - 2].kind == TokKind::Ident
+                                && is_punct(&toks[i - 3], ".")
+                        })
+                        .and_then(|end| {
+                            let mut start = end;
+                            while start >= 2
+                                && is_punct(&toks[start - 1], ".")
+                                && toks[start - 2].kind == TokKind::Ident
+                            {
+                                start -= 2;
+                            }
+                            let method = toks[i - 2].text.as_str();
+                            ELEMENT_LAMBDA_METHODS
+                                .iter()
+                                .any(|m| m.eq_ignore_ascii_case(method))
+                                .then(|| parse_expr_receiver(&toks[start..=end], None))?
+                        });
                     for p in parse_member_params(toks, i + 1).0 {
+                        if p.type_ref.is_none()
+                            && let Some(recv) = &element_of
+                        {
+                            facts.symbols[sym_idx].locals.push(LocalBinding {
+                                name: p.name,
+                                decl_byte: t.byte,
+                                scope_span,
+                                source: TypeSource::ElementOf(recv.clone()),
+                            });
+                            continue;
+                        }
                         if let Some(tr) = p.type_ref {
                             facts.symbols[sym_idx].locals.push(LocalBinding {
                                 name: p.name,
@@ -1403,9 +1438,11 @@ fn count_call_args(toks: &[Tok], open_idx: usize) -> usize {
 }
 
 fn parse_expr_receiver(toks: &[Tok], with_recv: Option<&ReceiverExpr>) -> Option<ReceiverExpr> {
-    let Some(_link) = receiver_link() else {
+    let Some(link) = receiver_link() else {
         return Some(ReceiverExpr::Unknown);
     };
+    // Held until the receiver is built, so each peeled link counts toward the cap.
+    let mut held = vec![link];
     if toks.is_empty() {
         return with_recv.cloned();
     }
@@ -1424,23 +1461,33 @@ fn parse_expr_receiver(toks: &[Tok], with_recv: Option<&ReceiverExpr>) -> Option
     {
         return Some(ReceiverExpr::Constructed(tr.effective_type().to_string()));
     }
-    // Chained call ending with `)`
-    if let Some(open) = find_trailing_call_open(toks)
+    // Chained call ending with `)`: its links peeled off the end in a loop, not by recursion, as
+    // a fluent chain may run to thousands of links.
+    let mut links = Vec::new();
+    let mut rest = Some(toks);
+    while let Some(part) = rest
+        && let Some(open) = find_trailing_call_open(part)
         && open >= 1
-        && toks[open - 1].kind == TokKind::Ident
+        && part[open - 1].kind == TokKind::Ident
     {
-        let method = toks[open - 1].text.clone();
-        let arg_count = count_call_args(toks, open);
-        let recv = if open >= 2 && is_punct(&toks[open - 2], ".") {
-            parse_expr_receiver(&toks[..open - 2], with_recv).map(Box::new)
-        } else {
-            None
-        };
-        return Some(ReceiverExpr::CallChain {
-            receiver: recv,
-            method,
-            arg_count,
-        });
+        if !links.is_empty() && receiver_link().map(|l| held.push(l)).is_none() {
+            return Some(ReceiverExpr::Unknown);
+        }
+        links.push((part[open - 1].text.clone(), count_call_args(part, open)));
+        rest = (open >= 2 && is_punct(&part[open - 2], ".")).then(|| &part[..open - 2]);
+    }
+    if !links.is_empty() {
+        let base = rest.and_then(|r| parse_expr_receiver(r, with_recv));
+        return links
+            .into_iter()
+            .rev()
+            .fold(base, |receiver, (method, arg_count)| {
+                Some(ReceiverExpr::CallChain {
+                    receiver: receiver.map(Arc::new),
+                    method,
+                    arg_count,
+                })
+            });
     }
     // Dotted chain `a.b.c` or `.field` inside With
     let mut parts = Vec::new();

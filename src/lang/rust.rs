@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use tree_sitter::{Language, Node, Tree};
 
@@ -10,8 +11,8 @@ use crate::ir::{
 };
 use crate::lang::{
     LanguageLayer, callback_param_locals, compact_signature, element_lambda_locals_in,
-    find_enclosing_scope, named, named_child_count, node_span, node_text, path_receiver,
-    receiver_link, type_alias_import, unwrap_parens,
+    find_enclosing_scope, memo_receiver, named, named_child_count, node_span, node_text,
+    path_receiver, reassign, receiver_link, type_alias_import, unwrap_parens,
 };
 
 pub struct RustLayer;
@@ -70,7 +71,7 @@ fn walk(
     match node.kind() {
         "use_declaration" => {
             if let Some(arg) = node.child_by_field_name("argument") {
-                extract_use(arg, src, &mut facts.imports);
+                extract_use(arg, src, "", &mut facts.imports);
             }
             return;
         }
@@ -271,6 +272,18 @@ fn walk(
                 extract_let(node, src, sym_idx, facts);
             }
         }
+        // `found = Some(it)`: what the variable holds from here, or may hold past a branch.
+        "assignment_expression" => {
+            if let (Some(sym_idx), Some(left), Some(right)) = (
+                cur_sym,
+                node.child_by_field_name("left"),
+                node.child_by_field_name("right"),
+            ) && left.kind() == "identifier"
+            {
+                let source = infer_expr_source(right, src).unwrap_or(TypeSource::Opaque);
+                reassign(facts, sym_idx, node, node_text(left, src), source);
+            }
+        }
         // `for o in &orders` / `for o in orders.iter()`: `o` is an element of the collection.
         "for_expression" => {
             if let (Some(sym_idx), Some(pat), Some(value)) = (
@@ -377,13 +390,22 @@ fn walk(
     }
 }
 
-fn extract_use(node: Node<'_>, src: &[u8], out: &mut Vec<Import>) {
+/// `prefix`: the path of the enclosing `use` groups, so `use crate::{a::{B}}` records `crate::a::B`.
+fn extract_use(node: Node<'_>, src: &[u8], prefix: &str, out: &mut Vec<Import>) {
+    let join = |p: &str| {
+        if prefix.is_empty() {
+            p.to_string()
+        } else {
+            format!("{prefix}::{p}")
+        }
+    };
     match node.kind() {
         "use_as_clause" => {
-            let path = node
-                .child_by_field_name("path")
-                .map(|p| node_text(p, src).to_string())
-                .unwrap_or_default();
+            let path = join(
+                node.child_by_field_name("path")
+                    .map(|p| node_text(p, src))
+                    .unwrap_or_default(),
+            );
             let orig = path.rsplit("::").next().unwrap_or(&path).to_string();
             let alias = node
                 .child_by_field_name("alias")
@@ -398,7 +420,7 @@ fn extract_use(node: Node<'_>, src: &[u8], out: &mut Vec<Import>) {
             }
         }
         "scoped_identifier" | "identifier" => {
-            let path = node_text(node, src).to_string();
+            let path = join(node_text(node, src));
             let name = path.rsplit("::").next().unwrap_or(&path).to_string();
             if !name.is_empty() && name != "self" && name != "*" {
                 out.push(Import {
@@ -414,29 +436,18 @@ fn extract_use(node: Node<'_>, src: &[u8], out: &mut Vec<Import>) {
                 out.push(Import {
                     local_name: "*".to_string(),
                     original_name: "*".to_string(),
-                    module_path: module.to_string(),
+                    module_path: join(module),
                 });
             }
         }
         "use_list" | "scoped_use_list" => {
             let prefix = node
                 .child_by_field_name("path")
-                .map(|p| node_text(p, src).to_string());
+                .map_or_else(|| prefix.to_string(), |p| join(node_text(p, src)));
             let target = node.child_by_field_name("list").unwrap_or(node);
             let mut cursor = target.walk();
             for child in target.named_children(&mut cursor) {
-                if child.kind() == "identifier"
-                    && let Some(pfx) = &prefix
-                {
-                    let name = node_text(child, src).to_string();
-                    out.push(Import {
-                        local_name: name.clone(),
-                        original_name: name.clone(),
-                        module_path: format!("{pfx}::{name}"),
-                    });
-                } else {
-                    extract_use(child, src, out);
-                }
+                extract_use(child, src, &prefix, out);
             }
         }
         _ => {}
@@ -821,7 +832,7 @@ fn parse_macro_receiver(
     {
         let m_idx = before_dot - 1;
         let method = node_text(children[m_idx], src).to_string();
-        let recv = parse_macro_receiver(children, m_idx, src).map(Box::new);
+        let recv = parse_macro_receiver(children, m_idx, src).map(Arc::new);
         let arg_count = parse_macro_args(children[before_dot], src).len();
         return Some(ReceiverExpr::CallChain {
             receiver: recv,
@@ -956,6 +967,9 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
                     if let Some(t) = ctor_type(func, src) {
                         return Some(TypeSource::Constructed(t));
                     }
+                    if method == "default" && type_name.as_deref() == Some("Default") {
+                        return Some(TypeSource::Literal(PrimitiveType::Null));
+                    }
                     Some(TypeSource::CallReturn {
                         // Keep lowercase module paths (`storage::open()`) so the resolver can
                         // restrict the lookup to that module.
@@ -963,6 +977,10 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
                         method,
                         arg_count,
                     })
+                }
+                // `Some(it)`, `Ok(it)`: an option or result resolves to what it holds.
+                "identifier" if matches!(node_text(func, src), "Some" | "Ok") => {
+                    infer_expr_source(node.child_by_field_name("arguments")?.named_child(0)?, src)
                 }
                 "identifier" => Some(TypeSource::CallReturn {
                     receiver: None,
@@ -979,6 +997,10 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
                 receiver: parse_receiver(val, src)?,
                 field: node_text(field, src).to_string(),
             })
+        }
+        // `let mut found = None;`: no value yet, what is assigned later decides.
+        "identifier" if node_text(node, src) == "None" => {
+            Some(TypeSource::Literal(PrimitiveType::Null))
         }
         "identifier" => Some(TypeSource::Alias(node_text(node, src).to_string())),
         _ => parse_literal(node).map(TypeSource::Literal),
@@ -1015,6 +1037,10 @@ fn in_test_code(node: Node<'_>, src: &[u8]) -> bool {
 }
 
 fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
+    memo_receiver(node, src, 0, || parse_receiver_uncached(node, src))
+}
+
+fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
     let Some(_link) = receiver_link() else {
         return Some(ReceiverExpr::Unknown);
     };
@@ -1050,7 +1076,7 @@ fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
                     let receiver = func
                         .child_by_field_name("value")
                         .and_then(|v| parse_receiver(v, src))
-                        .map(Box::new);
+                        .map(Arc::new);
                     Some(ReceiverExpr::CallChain {
                         receiver,
                         method,
@@ -1062,7 +1088,7 @@ fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
                     let path = func
                         .child_by_field_name("path")
                         .and_then(|p| path_receiver(p, src))
-                        .map(Box::new);
+                        .map(Arc::new);
                     if let Some(t) = ctor_type(func, src) {
                         return Some(ReceiverExpr::Constructed(t));
                     }
@@ -1130,7 +1156,7 @@ fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
                                 receiver: func
                                     .child_by_field_name("value")
                                     .and_then(|v| parse_receiver(v, src))
-                                    .map(Box::new),
+                                    .map(Arc::new),
                                 method: node_text(f, src).to_string(),
                                 arg_count,
                             })
@@ -1146,7 +1172,7 @@ fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
                                     receiver: func
                                         .child_by_field_name("path")
                                         .and_then(|p| path_receiver(p, src))
-                                        .map(Box::new),
+                                        .map(Arc::new),
                                     method,
                                     arg_count,
                                 }

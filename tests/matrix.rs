@@ -6619,6 +6619,470 @@ function inline({ q }: { q: Pt }): void { q.move(); }
             Has("Other.move", "other.move()", "Other"),
         ],
     },
+    Case {
+        lang: "ts-branches-agree",
+        files: &[(
+            "m.ts",
+            r#"export class NullLogger { log() {} }
+export class ConsoleLogger { log() {} }
+function make(env: string) {
+  if (env === 'test') return new NullLogger();
+  return new ConsoleLogger();
+}
+export function use1() { make('x').log(); }
+export function use3(c: boolean) { const t = c ? new NullLogger() : new ConsoleLogger(); t.log(); }
+export function use5(c: boolean) { let x = new NullLogger(); if (c) x = new ConsoleLogger(); x.log(); }
+export function use7() { let y = new NullLogger(); y.log(); y = new ConsoleLogger(); y.log(); }
+export function use9(c: boolean) { const s = c ? new NullLogger() : new NullLogger(); s.log(); }
+"#,
+        )],
+        checks: &[
+            Not("NullLogger.log", "make('x').log()", "exact"),
+            Not("NullLogger.log", "t.log()", "exact"),
+            Not("NullLogger.log", "x.log()", "exact"),
+            Has("NullLogger.log", "s.log()", "exact"),
+            Has(
+                "ConsoleLogger.log",
+                "y = new ConsoleLogger(); y.log()",
+                "exact",
+            ),
+        ],
+    },
+    Case {
+        lang: "python-branches-and-none",
+        files: &[(
+            "m.py",
+            r#"class A:
+    def m(self): pass
+
+class B:
+    def m(self): pass
+
+def f1(c):
+    x = A()
+    if c:
+        x = B()
+    x.m()
+
+def f2(c):
+    w = A() if c else B()
+    w.m()
+
+def f3(c):
+    v = None
+    for i in range(3):
+        v = A()
+    v.m()
+"#,
+        )],
+        checks: &[
+            Not("A.m", "x.m()", "exact"),
+            Not("A.m", "w.m()", "exact"),
+            Has("A.m", "v.m()", "exact"),
+        ],
+    },
+    Case {
+        lang: "java-library-logger-beside-repo-logger",
+        files: &[
+            (
+                "src/main/java/com/acme/log/Logger.java",
+                r#"package com.acme.log;
+public class Logger { public void info(String m) {} }
+"#,
+            ),
+            (
+                "src/main/java/com/acme/svc/Svc.java",
+                r#"package com.acme.svc;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+public class Svc {
+  private static final Logger log = LoggerFactory.getLogger(Svc.class);
+  private final Logger log2;
+  public Svc(Logger l) { this.log2 = l; }
+  public void run() { log.info("x"); log2.info("y"); }
+}
+"#,
+            ),
+            (
+                "src/main/java/com/acme/svc/Svc2.java",
+                r#"package com.acme.svc;
+import com.acme.log.Logger;
+public class Svc2 {
+  private final Logger log = new Logger();
+  public void run() { log.info("ok"); }
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Logger.info", r#"log.info("ok")"#, "exact"),
+            Not("Logger.info", r#"log.info("x")"#, ""),
+            Not("Logger.info", r#"log2.info("y")"#, ""),
+        ],
+    },
+    Case {
+        lang: "ts-library-logger-beside-repo-logger",
+        files: &[
+            (
+                "src/common/logger.ts",
+                r#"export class Logger { log(m: string) {} }
+"#,
+            ),
+            (
+                "src/app.service.ts",
+                r#"import { Logger } from '@nestjs/common';
+export class AppService {
+  private readonly logger = new Logger(AppService.name);
+  run() { this.logger.log('lib'); }
+}
+"#,
+            ),
+            (
+                "src/other.service.ts",
+                r#"import { Logger } from './common/logger';
+export class OtherService {
+  private readonly logger = new Logger();
+  run() { this.logger.log('repo'); }
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Logger.log", "this.logger.log('repo')", "exact"),
+            Not("Logger.log", "this.logger.log('lib')", ""),
+        ],
+    },
+    Case {
+        lang: "callees-load-supertype-files",
+        files: &[
+            (
+                "core/base.ts",
+                r#"export class Base { helper() { return 1; } }
+"#,
+            ),
+            (
+                "core/index.ts",
+                r#"export * from './base';
+"#,
+            ),
+            (
+                "mid.ts",
+                r#"import { Base } from './core';
+export class Mid extends Base { mid() { return 2; } }
+"#,
+            ),
+            (
+                "leaf.ts",
+                r#"import { Mid } from './mid';
+export class Leaf extends Mid {
+  run() { this.helper(); this.mid(); }
+}
+"#,
+            ),
+        ],
+        checks: &[Out("Leaf.run", "base.ts: Base.helper()")],
+    },
+    Case {
+        lang: "ts-ordinary-code",
+        files: &[
+            (
+                "user.api.ts",
+                r#"export class UserApi { load() { return 1; } }
+export default new UserApi();
+"#,
+            ),
+            (
+                "user.ts",
+                r#"export class User { display() { return ''; } }
+"#,
+            ),
+            (
+                "use.ts",
+                r#"import userApi from './user.api';
+import axios from 'axios';
+import { User } from './user';
+class W { foo() { return 1; } }
+class B { w = new W(); }
+export async function go() {
+  userApi.load();
+  const res = await axios.get<User>('/u');
+  res.display();
+  new B().w.foo();
+  const m = new Map<string, User>();
+  m.get('k')?.display();
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("UserApi.load", "userApi.load()", "exact"),
+            Not("User.display", "res.display()", "exact"),
+            Has("W.foo", "new B().w.foo()", "exact"),
+            Has("User.display", "m.get('k')?.display()", "exact"),
+        ],
+    },
+    Case {
+        lang: "ts-path-narrows-same-named-classes",
+        files: &[
+            (
+                "a/UserService.ts",
+                r#"export class UserService { load() { return 1; } }
+"#,
+            ),
+            (
+                "b/UserService.ts",
+                r#"export class UserService { load() { return 2; } }
+"#,
+            ),
+            (
+                "a/use.ts",
+                r#"import { UserService } from './UserService';
+export function ua(s: UserService) { s.load(); }
+"#,
+            ),
+            (
+                "b/use.ts",
+                r#"import { UserService } from './UserService';
+export function ub(s: UserService) { s.load(); }
+"#,
+            ),
+        ],
+        checks: &[
+            Has("a/UserService.ts UserService.load", "s.load()", "exact"),
+            Not("a/UserService.ts UserService.load", "s.load()", "b/use.ts"),
+            Def("a/UserService.ts UserService.load", "a/UserService.ts"),
+        ],
+    },
+    Case {
+        lang: "csharp-configure-options-lambda",
+        files: &[(
+            "A.cs",
+            r#"using Microsoft.Extensions.DependencyInjection;
+namespace App
+{
+    public class MailOptions { public void Validate() {} }
+    public static class Setup
+    {
+        public static void Add(IServiceCollection services)
+        {
+            services.Configure<MailOptions>(o => o.Validate());
+        }
+    }
+}
+"#,
+        )],
+        checks: &[Has("MailOptions.Validate", "o.Validate()", "exact")],
+    },
+    Case {
+        lang: "csharp-one-line-namespace",
+        files: &[
+            (
+                "B.cs",
+                r#"namespace App { public interface IS {} public class S : IS { public void Run() {} } }
+"#,
+            ),
+            (
+                "R.cs",
+                r#"using Microsoft.Extensions.DependencyInjection;
+namespace App { public static class R { public static void Add(IServiceCollection services) { services.AddScoped<IS, S>().BuildServiceProvider().GetService<S>().Run(); } } }
+"#,
+            ),
+        ],
+        checks: &[Has("S.Run", "GetService<S>()", "exact")],
+    },
+    Case {
+        lang: "java-outer-this-consumer-entity-manager",
+        files: &[(
+            "src/app/A.java",
+            r#"package app;
+import java.util.function.Consumer;
+import javax.persistence.EntityManager;
+public class A {
+  private Repo repo = new Repo();
+  class Inner {
+    void go() { A.this.repo.save(); }
+  }
+  void run(EntityManager em, long id) {
+    Consumer<Repo> c = e -> e.save();
+    em.find(User.class, id).greet();
+  }
+}
+class Repo { void save() {} }
+class User { void greet() {} }
+"#,
+        )],
+        checks: &[
+            Has("Repo.save", "A.this.repo.save()", "exact"),
+            Has("Repo.save", "e -> e.save()", "exact"),
+            Has("User.greet", "em.find(User.class, id).greet()", ""),
+        ],
+    },
+    Case {
+        lang: "vb-select-function-lambda",
+        files: &[(
+            "M.vb",
+            r#"Imports System.Linq
+Public Class Item
+    Public Function Touch() As Integer
+        Return 1
+    End Function
+End Class
+Public Class Svc
+    Public Sub Run(items As List(Of Item))
+        Dim r = items.Select(Function(x) x.Touch()).ToList()
+    End Sub
+End Class
+"#,
+        )],
+        checks: &[Has("Item.Touch", "x.Touch()", "")],
+    },
+    Case {
+        lang: "callees-keep-same-named-classes-apart",
+        files: &[
+            (
+                "src/com/app/Svc.java",
+                r#"package com.app;
+import com.a.Repo;
+public class Svc {
+  private final Repo a = new Repo();
+  private final com.b.Repo b = new com.b.Repo();
+  void run() {
+    a.save();
+    b.save();
+  }
+}
+"#,
+            ),
+            (
+                "src/com/a/Repo.java",
+                r#"package com.a;
+public class Repo { public void save() {} }
+"#,
+            ),
+            (
+                "src/com/b/Repo.java",
+                r#"package com.b;
+public class Repo { public void save() {} }
+"#,
+            ),
+        ],
+        checks: &[
+            Out("Svc.run", "src/com/a/Repo.java"),
+            Out("Svc.run", "src/com/b/Repo.java"),
+        ],
+    },
+    Case {
+        lang: "rust-use-groups-crate-names-and-library-logger",
+        files: &[
+            (
+                "Cargo.toml",
+                r#"[workspace]
+members = ["crates/*"]
+"#,
+            ),
+            (
+                "crates/searcher/Cargo.toml",
+                r#"[package]
+name = "grep-searcher"
+"#,
+            ),
+            (
+                "crates/searcher/src/lib.rs",
+                r#"pub mod e;
+pub mod d;
+pub mod logger;
+pub mod svc;
+"#,
+            ),
+            (
+                "crates/searcher/src/e.rs",
+                r#"#[derive(Default)]
+pub struct Errs;
+impl Errs { pub fn maybe_push(&mut self) {} }
+"#,
+            ),
+            (
+                "crates/searcher/src/d.rs",
+                r#"use crate::{
+    {e::Errs},
+};
+pub fn a() { let mut errs = Errs::default(); errs.maybe_push(); }
+"#,
+            ),
+            (
+                "crates/searcher/src/logger.rs",
+                r#"pub struct Logger;
+impl Logger { pub fn info(&self) {} }
+"#,
+            ),
+            (
+                "crates/searcher/src/svc.rs",
+                r#"use log::Logger;
+pub struct Svc { log: Logger }
+impl Svc { pub fn run(&self) { self.log.info(); } }
+"#,
+            ),
+            (
+                "crates/printer/Cargo.toml",
+                r#"[package]
+name = "grep-printer"
+"#,
+            ),
+            (
+                "crates/printer/src/lib.rs",
+                r#"use grep_searcher::e::Errs;
+pub fn p(mut x: Errs) { x.maybe_push(); }
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Errs.maybe_push", "errs.maybe_push()", "exact"),
+            Has("Errs.maybe_push", "x.maybe_push()", "exact"),
+            Not("Logger.info", "self.log.info()", ""),
+        ],
+    },
+    Case {
+        lang: "csharp-namespace-relative-using",
+        files: &[
+            (
+                "src/Internal/Orderer.cs",
+                r#"namespace MediatR.Internal;
+public static class Orderer { public static void Prioritize() {} }
+"#,
+            ),
+            (
+                "src/Pipeline/Behavior.cs",
+                r#"namespace MediatR.Pipeline;
+using Internal;
+using System;
+public class Behavior { void Go() { Orderer.Prioritize(); } }
+"#,
+            ),
+        ],
+        checks: &[Has("Orderer.Prioritize", "Orderer.Prioritize()", "exact")],
+    },
+    Case {
+        lang: "swift-array-extension",
+        files: &[(
+            "Sources/E.swift",
+            r#"extension [String] {
+    func joinedWithAmpersands() -> String { joined(separator: "&") }
+}
+struct S {
+    func go() -> String {
+        var output: [String] = []
+        output.append("a")
+        return output.joinedWithAmpersands()
+    }
+}
+"#,
+        )],
+        checks: &[Has(
+            "joinedWithAmpersands",
+            "output.joinedWithAmpersands()",
+            "",
+        )],
+    },
 ];
 
 const HIERARCHY: &[Case] = &[

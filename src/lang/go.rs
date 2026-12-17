@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::Arc;
 
 use tree_sitter::{Language, Node, Tree};
 
@@ -8,8 +9,9 @@ use crate::ir::{
     normalize_type_name,
 };
 use crate::lang::{
-    LanguageLayer, compact_signature, constructor_call, find_enclosing_scope, method_ref, named,
-    named_child_count, node_span, node_text, receiver_link, type_alias_import, unwrap_parens,
+    LanguageLayer, compact_signature, constructor_call, find_enclosing_scope, memo_receiver,
+    method_ref, named, named_child_count, node_span, node_text, receiver_link, type_alias_import,
+    unwrap_parens,
 };
 
 pub struct GoLayer;
@@ -640,6 +642,22 @@ fn infer_expr_source(node: Node<'_>, src: &[u8], recv_var: Option<&str>) -> Opti
 }
 
 fn parse_receiver(node: Node<'_>, src: &[u8], recv_var: Option<&str>) -> Option<ReceiverExpr> {
+    // The method receiver's name changes the result: it is part of the memo key.
+    let variant = recv_var.map_or(0, |v| {
+        let mut h = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(v, &mut h);
+        std::hash::Hasher::finish(&h) as usize | 1
+    });
+    memo_receiver(node, src, variant, || {
+        parse_receiver_uncached(node, src, recv_var)
+    })
+}
+
+fn parse_receiver_uncached(
+    node: Node<'_>,
+    src: &[u8],
+    recv_var: Option<&str>,
+) -> Option<ReceiverExpr> {
     let Some(_link) = receiver_link() else {
         return Some(ReceiverExpr::Unknown);
     };
@@ -674,7 +692,7 @@ fn parse_receiver(node: Node<'_>, src: &[u8], recv_var: Option<&str>) -> Option<
                     let receiver = func
                         .child_by_field_name("operand")
                         .and_then(|o| parse_receiver(o, src, recv_var))
-                        .map(Box::new);
+                        .map(Arc::new);
                     Some(ReceiverExpr::CallChain {
                         receiver,
                         method,
@@ -743,7 +761,7 @@ fn parse_args(args_node: Node<'_>, src: &[u8], recv_var: Option<&str>) -> Vec<Ar
                                 receiver: func
                                     .child_by_field_name("operand")
                                     .and_then(|o| parse_receiver(o, src, recv_var))
-                                    .map(Box::new),
+                                    .map(Arc::new),
                                 method: node_text(f, src).to_string(),
                                 arg_count,
                             })

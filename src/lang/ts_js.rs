@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use tree_sitter::{Language, Node, Tree};
 
@@ -10,10 +11,10 @@ use crate::ir::{
 };
 use crate::lang::web::{extract_angular_decorator, is_test_hook_attr};
 use crate::lang::{
-    LanguageLayer, callback_param_locals, compact_signature, constructor_call,
-    element_lambda_locals, find_enclosing_scope, method_ref, named, named_child_count, node_span,
-    node_text, project_element, receiver_link, resolve_bounded_type_ref, top_level_scope,
-    unwrap_parens,
+    LanguageLayer, body_returns, callback_param_locals, compact_signature, constructor_call,
+    element_lambda_locals, find_enclosing_scope, memo_receiver, method_ref, named,
+    named_child_count, node_span, node_text, project_element, reassign, receiver_link,
+    resolve_bounded_type_ref, top_level_scope, unwrap_parens,
 };
 
 pub struct TypeScriptLayer;
@@ -162,6 +163,20 @@ fn walk(
             }
         }
     }
+    // `export default new UserApi()`: what a default import (`import api from './userApi'`)
+    // reads, under the name `default`.
+    if node.kind() == "export_statement"
+        && cur_sym.is_none()
+        && let Some(val) = node.child_by_field_name("value")
+        && let Some(source) = infer_expr_source(val, src)
+    {
+        facts.top_locals.push(LocalBinding {
+            name: "default".to_string(),
+            decl_byte: node.start_byte(),
+            scope_span: node_span(node.parent().unwrap_or(node)),
+            source,
+        });
+    }
     match node.kind() {
         "import_statement" => {
             extract_imports(node, src, &mut facts.imports);
@@ -281,8 +296,10 @@ fn walk(
                                     })
                                     .or_else(|| value.and_then(|v| constructed_type(v, src)));
                                 fields.push(FieldDef {
+                                    // Kept with an inferred `type_ref` too: a later assignment of
+                                    // another value makes the field's type unknown.
                                     init: value
-                                        .filter(|_| type_ref.is_none())
+                                        .filter(|_| ann.is_none())
                                         .and_then(|v| infer_expr_source(v, src)),
                                     name: node_text(fname, src).to_string(),
                                     type_ref,
@@ -497,6 +514,15 @@ fn walk(
             if let Some(v) = node.child_by_field_name("right") {
                 value_ref(v, false, src, cur_type, cur_sym, facts);
             }
+            if let (Some(sym_idx), Some(left), Some(right)) = (
+                cur_sym,
+                node.child_by_field_name("left"),
+                node.child_by_field_name("right"),
+            ) && left.kind() == "identifier"
+            {
+                let source = infer_expr_source(right, src).unwrap_or(TypeSource::Opaque);
+                reassign(facts, sym_idx, node, node_text(left, src), source);
+            }
             // `this.store = new Storage()`, `this.svc = svc` (a typed parameter), `this.svc =
             // inject(Svc)`: an untyped field gets the assigned type. Other initializers are read
             // in the class, so only those that do not name a local of this method count.
@@ -513,21 +539,40 @@ fn walk(
                     .flatten()
                     .and_then(|s| s.params.iter().find(|p| p.name == node_text(right, src)))
                     .and_then(|p| p.type_ref.clone());
-                let type_ref = constructed_type(right, src).or(param);
-                let init =
-                    infer_expr_source(right, src).filter(|s| type_ref.is_none() && class_scoped(s));
+                let constructed = constructed_type(right, src);
+                let source = match (&constructed, &param) {
+                    (Some(tr), _) => TypeSource::Constructed(tr.raw.clone()),
+                    (None, Some(tr)) => TypeSource::Explicit(tr.clone()),
+                    _ => infer_expr_source(right, src)
+                        .filter(class_scoped)
+                        .unwrap_or(TypeSource::Opaque),
+                };
+                let type_ref = constructed.or(param);
                 let name = node_text(prop, src);
-                if (type_ref.is_some() || init.is_some())
+                // Every value an unannotated field is given counts (`init` keeps them, besides
+                // the `type_ref` of a single created one); an annotated field keeps its type.
+                if !source.is_null()
                     && let Some(td) = facts.types.iter_mut().rev().find(|t| t.name == owner)
                 {
                     match td.fields.iter_mut().find(|f| f.name == name) {
-                        Some(f) if f.type_ref.is_none() && f.init.is_none() => {
-                            f.type_ref = type_ref;
-                            f.init = init;
+                        Some(f) if f.type_ref.is_some() && f.init.is_none() => {}
+                        Some(f) => {
+                            let first = f.init.as_ref().is_none_or(TypeSource::is_null);
+                            let all = TypeSource::either(
+                                f.init
+                                    .take()
+                                    .unwrap_or(TypeSource::Literal(PrimitiveType::Null)),
+                                source,
+                            );
+                            if first {
+                                f.type_ref = type_ref;
+                            } else if matches!(all, TypeSource::OneOf(_)) {
+                                f.type_ref = None;
+                            }
+                            f.init = Some(all);
                         }
-                        Some(_) => {}
                         None => td.fields.push(FieldDef {
-                            init,
+                            init: Some(source),
                             name: name.to_string(),
                             type_ref,
                             span: node_span(node),
@@ -1278,6 +1323,9 @@ fn extract_var_decls(
                     Some(s) => s,
                     None => continue,
                 }
+            } else if cur_sym.is_some() {
+                // `let x;`: no value yet; what is assigned later decides.
+                TypeSource::Literal(PrimitiveType::Null)
             } else {
                 continue;
             };
@@ -1348,9 +1396,13 @@ fn extract_call(
 fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
     let node = unwrap_await_and_parens(node);
     match node.kind() {
-        "new_expression" => node
-            .child_by_field_name("constructor")
-            .map(|c| TypeSource::Constructed(normalize_type_name(node_text(c, src)))),
+        // `new Map<string, Foo>()`: the type arguments stay for element and value lookups.
+        "new_expression" => node.child_by_field_name("constructor").map(|c| {
+            let targs = node
+                .child_by_field_name("type_arguments")
+                .map_or("", |t| node_text(t, src));
+            TypeSource::Constructed(format!("{}{targs}", normalize_type_name(node_text(c, src))))
+        }),
         "call_expression" => {
             if let Some(lookup) = lookup_call(node, src) {
                 return Some(TypeSource::Receiver(lookup));
@@ -1393,8 +1445,33 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
             .child_by_field_name("object")
             .and_then(|o| parse_receiver(o, src))
             .map(TypeSource::ElementOf),
+        // `c ? new A() : b`, `a ?? new B()`, `a || b`: either value.
+        "ternary_expression" => Some(either_of(
+            node.child_by_field_name("consequence"),
+            node.child_by_field_name("alternative"),
+            src,
+        )),
+        "binary_expression"
+            if node
+                .child_by_field_name("operator")
+                .is_some_and(|o| matches!(o.kind(), "??" | "||")) =>
+        {
+            Some(either_of(
+                node.child_by_field_name("left"),
+                node.child_by_field_name("right"),
+                src,
+            ))
+        }
         _ => parse_literal(node).map(TypeSource::Literal),
     }
+}
+
+fn either_of(a: Option<Node<'_>>, b: Option<Node<'_>>, src: &[u8]) -> TypeSource {
+    let infer = |n: Option<Node<'_>>| {
+        n.and_then(|n| infer_expr_source(n, src))
+            .unwrap_or(TypeSource::Opaque)
+    };
+    TypeSource::either(infer(a), infer(b))
 }
 
 /// `map(x => x.child)`: the arrow's single parameter and expression body.
@@ -1419,6 +1496,10 @@ fn arrow_projection(call: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
 }
 
 fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
+    memo_receiver(node, src, 0, || parse_receiver_uncached(node, src))
+}
+
+fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
     let Some(_link) = receiver_link() else {
         return Some(ReceiverExpr::Unknown);
     };
@@ -1446,6 +1527,29 @@ fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
             .child_by_field_name("constructor")
             .map(|c| ReceiverExpr::Constructed(normalize_type_name(node_text(c, src)))),
         "member_expression" => {
+            let mut root = node;
+            while root.kind() == "member_expression"
+                && let Some(obj) = root.child_by_field_name("object")
+            {
+                root = unwrap_parens(obj);
+            }
+            // `new B().w.foo()`, `make().w.foo()`, `(x as B).w`: a field of a computed value.
+            if matches!(
+                root.kind(),
+                "new_expression"
+                    | "call_expression"
+                    | "as_expression"
+                    | "non_null_expression"
+                    | "subscript_expression"
+                    | "await_expression"
+            ) {
+                let obj = node.child_by_field_name("object")?;
+                let prop = node_text(node.child_by_field_name("property")?, src);
+                return Some(ReceiverExpr::Field(
+                    Arc::new(parse_receiver(obj, src)?),
+                    prop.to_string(),
+                ));
+            }
             let mut chain = Vec::new();
             collect_member_chain(node, src, &mut chain);
             if chain.is_empty() {
@@ -1475,7 +1579,7 @@ fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
                     {
                         return Some(p);
                     }
-                    let receiver = receiver.map(Box::new);
+                    let receiver = receiver.map(Arc::new);
                     Some(ReceiverExpr::CallChain {
                         receiver,
                         method,
@@ -1533,7 +1637,7 @@ fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
                                 receiver: func
                                     .child_by_field_name("object")
                                     .and_then(|o| parse_receiver(o, src))
-                                    .map(Box::new),
+                                    .map(Arc::new),
                                 method: node_text(p, src).to_string(),
                                 arg_count,
                             })
@@ -1586,8 +1690,16 @@ fn lookup_call(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
     }
     let args = node.child_by_field_name("arguments")?;
     let type_args = node.child_by_field_name("type_arguments").map(named);
+    // `axios.get<User>('/u')`, `http.get<User>(url)`: a value argument other than a class or
+    // token (`UserService`, `TOKENS.User`) is a request, its type argument the response body.
+    // `createContext<CartStore>(null)`: the argument is the default value.
+    let token_arg = method == "createContext"
+        || args.named_child(0).is_none_or(|a| {
+            a.kind() == "member_expression"
+                || (a.kind() == "identifier" && node_text(a, src).starts_with(char::is_uppercase))
+        });
     let class = match type_args.as_deref() {
-        Some([t]) if t.kind() == "type_identifier" => *t,
+        Some([t]) if t.kind() == "type_identifier" && token_arg => *t,
         Some(_) => return None,
         None => args.named_child(0).filter(|a| a.kind() == "identifier")?,
     };
@@ -1595,7 +1707,7 @@ fn lookup_call(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
     class
         .starts_with(char::is_uppercase)
         .then(|| ReceiverExpr::Lookup {
-            receiver: object.and_then(|o| parse_receiver(o, src)).map(Box::new),
+            receiver: object.and_then(|o| parse_receiver(o, src)).map(Arc::new),
             method: method.to_string(),
             arg_count: named_child_count(Some(args)),
             class: class.to_string(),
@@ -1751,18 +1863,25 @@ fn typed_arrow_params(
         .collect()
 }
 
-/// What an unannotated function returns: an arrow's expression body, or the first `return` among
-/// the body's own statements (one nested in a block or a callback is not read).
+/// What an unannotated function returns: an arrow's expression body, or every `return` of the
+/// body (not of a nested function), a type only where all agree. Read at the last one: a value
+/// named in a block an earlier `return` closes is not seen there, which leaves it unknown.
 fn body_return<'a>(body: Node<'a>, src: &[u8]) -> Option<(Node<'a>, TypeSource)> {
-    let expr = if body.kind() == "statement_block" {
-        named(body)
-            .into_iter()
-            .find(|c| c.kind() == "return_statement")?
-            .named_child(0)?
-    } else {
-        body
-    };
-    Some((expr, infer_expr_source(expr, src)?))
+    if body.kind() != "statement_block" {
+        return Some((body, infer_expr_source(body, src)?));
+    }
+    let mut last = None;
+    let mut all = TypeSource::Literal(PrimitiveType::Null);
+    for ret in body_returns(body, "return_statement") {
+        let Some(expr) = ret.named_child(0) else {
+            continue;
+        };
+        let source = infer_expr_source(expr, src).unwrap_or(TypeSource::Opaque);
+        all = TypeSource::either(all, source);
+        last = Some(expr);
+    }
+    let last = last?;
+    (!all.is_null() && !matches!(all, TypeSource::Opaque)).then_some((last, all))
 }
 
 /// The binding `RETURN_LOCAL` an unannotated function's return type is read from (see
@@ -1814,7 +1933,8 @@ fn class_scoped(source: &TypeSource) -> bool {
         TypeSource::FieldAccess { receiver, .. } | TypeSource::Receiver(receiver) => {
             rooted(Some(receiver))
         }
-        TypeSource::Literal(_) => true,
+        TypeSource::Literal(_) | TypeSource::Explicit(_) => true,
+        TypeSource::OneOf(all) => all.iter().all(class_scoped),
         _ => false,
     }
 }

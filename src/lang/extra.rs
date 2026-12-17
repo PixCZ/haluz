@@ -3,12 +3,13 @@ use std::path::Path;
 use tree_sitter::{Language, Node, Tree};
 
 use crate::ir::{
-    ArgExpr, CallSite, FieldDef, FileFacts, Import, LangId, LocalBinding, ParamDef, ReceiverExpr,
-    SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, normalize_type_name,
+    ArgExpr, CallSite, FieldDef, FileFacts, Import, LangId, LocalBinding, ParamDef, PrimitiveType,
+    ReceiverExpr, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
+    normalize_type_name,
 };
 use crate::lang::{
     LanguageLayer, compact_signature, element_lambda_locals_in, find_enclosing_scope, named,
-    named_child_count, node_span, node_text, type_alias_import, unwrap_parens,
+    named_child_count, node_span, node_text, reassign, type_alias_import, unwrap_parens,
 };
 
 pub struct RubyLayer;
@@ -275,6 +276,7 @@ fn walk_ruby(
             }
         }
         "assignment" => {
+            let mut typed_array = false;
             // `orders = [Order.new]`: a literal array of constructed objects is a collection.
             if let (Some(sym_idx), Some(l), Some(r)) = (
                 cur_sym,
@@ -299,6 +301,7 @@ fn walk_ruby(
                         node_text(class, src)
                     ))),
                 });
+                typed_array = true;
             }
             // `@store = Storage.new`: the instance variable becomes a typed field of the class.
             if let (Some(owner), Some(l), Some(r)) = (
@@ -322,16 +325,20 @@ fn walk_ruby(
                 }
             }
             if let Some(sym_idx) = cur_sym
+                && !typed_array
                 && let (Some(l), Some(r)) = (
                     node.child_by_field_name("left"),
                     node.child_by_field_name("right"),
                 )
                 && l.kind() == "identifier"
-                && r.kind() == "call"
             {
                 let meth = r.child_by_field_name("method").map(|m| node_text(m, src));
                 let recv = r.child_by_field_name("receiver");
-                let source = if meth == Some("new")
+                let source = if r.kind() == "nil" {
+                    Some(TypeSource::Literal(PrimitiveType::Null))
+                } else if r.kind() != "call" {
+                    None
+                } else if meth == Some("new")
                     && let Some(rc) = recv
                 {
                     Some(TypeSource::Constructed(normalize_type_name(node_text(
@@ -344,13 +351,12 @@ fn walk_ruby(
                         arg_count: named_child_count(r.child_by_field_name("arguments")),
                     })
                 };
-                if let Some(s) = source {
-                    facts.symbols[sym_idx].locals.push(LocalBinding {
-                        name: node_text(l, src).to_string(),
-                        decl_byte: node.start_byte(),
-                        scope_span: find_enclosing_scope(node),
-                        source: s,
-                    });
+                // Each assignment (re)binds the one local; one under an `if` may not have run.
+                // An unread value (`[Order.new]`) only ends what an earlier one said.
+                let name = node_text(l, src);
+                let bound = || facts.symbols[sym_idx].locals.iter().any(|b| b.name == name);
+                if let Some(source) = source.or_else(|| bound().then_some(TypeSource::Opaque)) {
+                    reassign(facts, sym_idx, node, name, source);
                 }
             }
         }

@@ -269,6 +269,8 @@ impl QuerySession {
         load: bool,
     ) -> Vec<CalleeHit> {
         let ci = facts.lang.is_case_insensitive();
+        // `com.b.Repo`: of same-named types, the one in that package.
+        let pkg = start.rsplit_once('.').map(|(p, _)| p.to_string());
         let mut queue = vec![start.to_string()];
         let mut seen: HashSet<String> = HashSet::new();
         while !queue.is_empty() && seen.len() < MAX_ANCESTORS {
@@ -301,12 +303,24 @@ impl QuerySession {
                 self.load_declaring(facts, &ty, &type_pattern(&ty, facts.lang));
                 hits = owned(self);
             }
+            let in_pkg = |this: &Self, h: &CalleeHit| {
+                pkg.as_deref().is_some_and(|p| {
+                    this.sources
+                        .get(&h.path)
+                        .and_then(|s| super::source_package(s))
+                        == Some(p)
+                })
+            };
+            // A qualifier that names no package (`Outer.Inner`) keeps them all.
+            if seen.len() == 1 && hits.iter().any(|h| in_pkg(self, h)) {
+                hits.retain(|h| in_pkg(self, h));
+            }
             if !hits.is_empty() {
                 // Two types of one name (a copy in test fixtures): the caller's own comes first.
                 self.keep_nearest(facts, &ty, &mut hits);
                 return hits;
             }
-            let supers: Vec<String> = self
+            let supers: Vec<(String, PathBuf)> = self
                 .visible_files(facts)
                 .flat_map(|f| {
                     f.types
@@ -320,10 +334,28 @@ impl QuerySession {
                                 .filter(|(t, _, _)| eq_name(t, &ty, ci))
                                 .map(|(_, s, _)| s),
                         )
+                        .map(move |s| (normalize_type_name(s), f))
                 })
-                .map(|s| normalize_type_name(s))
+                .map(|(s, f)| (s, f.path.clone()))
                 .collect();
-            queue.extend(supers);
+            // A base in another file (`class Main extends Base`, `import { Base } from './base'`
+            // or a barrel): opened by its name or the subtype file's import, no content walk.
+            for (s, from) in &supers {
+                if !self
+                    .visible_files(facts)
+                    .any(|f| f.types.iter().any(|t| eq_name(&t.name, s, ci)))
+                {
+                    let from = if *from == facts.path {
+                        Some(facts)
+                    } else {
+                        self.files.get(from)
+                    };
+                    let files = from.map_or_else(Vec::new, |f| self.files_for_type(s, f));
+                    self.load_files_parallel(&files);
+                    self.load_reexports(&files, s);
+                }
+            }
+            queue.extend(supers.into_iter().map(|(s, _)| s));
         }
         Vec::new()
     }

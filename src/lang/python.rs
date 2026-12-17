@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::Arc;
 
 use tree_sitter::{Language, Node, Tree};
 
@@ -8,8 +9,9 @@ use crate::ir::{
     normalize_type_name,
 };
 use crate::lang::{
-    LanguageLayer, compact_signature, find_enclosing_scope, named, named_child_count, node_span,
-    node_text, receiver_link, top_level_scope, unwrap_parens,
+    LanguageLayer, compact_signature, find_enclosing_scope, memo_receiver, named,
+    named_child_count, node_span, node_text, reassign, receiver_link, top_level_scope,
+    unwrap_parens,
 };
 
 pub struct PythonLayer;
@@ -557,6 +559,13 @@ fn extract_assignment(
         return;
     }
     let name = node_text(left, src).to_string();
+    // In a function every assignment (re)binds the one local: `x = B()` under an `if` may or may
+    // not have replaced what `x` held.
+    if let (Some(sym_idx), None, Some(val)) = (cur_sym, ty_ann, right) {
+        let source = infer_expr_source(val, src).unwrap_or(TypeSource::Opaque);
+        reassign(facts, sym_idx, node, &name, source);
+        return;
+    }
     let source = if let Some(t) = ty_ann {
         TypeSource::Explicit(TypeRef::from_raw(node_text(t, src)))
     } else if let Some(val) = right {
@@ -699,11 +708,24 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
             field: node_text(node.child_by_field_name("attribute")?, src).to_string(),
         }),
         "identifier" => Some(TypeSource::Alias(node_text(node, src).to_string())),
+        // `A() if c else B()`: either value.
+        "conditional_expression" => {
+            let branch = |i: u32| {
+                node.named_child(i)
+                    .and_then(|n| infer_expr_source(n, src))
+                    .unwrap_or(TypeSource::Opaque)
+            };
+            Some(TypeSource::either(branch(0), branch(2)))
+        }
         _ => parse_literal(node).map(TypeSource::Literal),
     }
 }
 
 fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
+    memo_receiver(node, src, 0, || parse_receiver_uncached(node, src))
+}
+
+fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
     let Some(_link) = receiver_link() else {
         return Some(ReceiverExpr::Unknown);
     };
@@ -732,7 +754,7 @@ fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
                     receiver: func
                         .child_by_field_name("object")
                         .and_then(|o| parse_receiver(o, src))
-                        .map(Box::new),
+                        .map(Arc::new),
                     method: node_text(func.child_by_field_name("attribute")?, src).to_string(),
                     arg_count,
                 }),

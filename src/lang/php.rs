@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::Arc;
 
 use tree_sitter::{Language, Node, Tree};
 
@@ -8,8 +9,8 @@ use crate::ir::{
     normalize_type_name,
 };
 use crate::lang::{
-    LanguageLayer, compact_signature, constructor_call, find_enclosing_scope, named,
-    named_child_count, node_span, node_text, receiver_link, unwrap_parens,
+    LanguageLayer, body_returns, compact_signature, constructor_call, memo_receiver, named,
+    named_child_count, node_span, node_text, reassign, receiver_link, unwrap_parens,
 };
 
 pub struct PhpLayer;
@@ -226,14 +227,16 @@ fn walk(
                 && let Some(left) = node.child_by_field_name("left")
                 && left.kind() == "variable_name"
                 && let Some(right) = node.child_by_field_name("right")
-                && let Some(source) = infer_expr_source(right, src)
             {
-                facts.symbols[sym_idx].locals.push(LocalBinding {
-                    name: strip_dollar(node_text(left, src)),
-                    decl_byte: node.start_byte(),
-                    scope_span: find_enclosing_scope(node),
+                // Each assignment (re)binds the one local; one under an `if` may not have run.
+                let source = infer_expr_source(right, src).unwrap_or(TypeSource::Opaque);
+                reassign(
+                    facts,
+                    sym_idx,
+                    node,
+                    &strip_dollar(node_text(left, src)),
                     source,
-                });
+                );
             }
         }
         // `catch (Err $e)`: `$e` is typed unless several classes are listed.
@@ -369,21 +372,29 @@ fn extract_call(
     });
 }
 
-/// Untyped factory `function make() { return new Storage(); }` returns `Storage`.
-/// shortcut: only top-level `return new X` statements of the body; nested branches are not
-/// inspected, extend if real code needs it.
+/// Untyped factory `function make() { return new Storage(); }` returns `Storage`: when every
+/// `return` of the body (none of a nested closure) creates that one class.
 fn returned_new_type(body: Node<'_>, src: &[u8], cur_type: Option<&str>) -> Option<TypeRef> {
-    let mut cursor = body.walk();
-    body.named_children(&mut cursor)
-        .filter(|s| s.kind() == "return_statement")
-        .find_map(|s| match infer_expr_source(s.named_child(0)?, src)? {
+    let mut found: Option<String> = None;
+    for s in body_returns(body, "return_statement") {
+        let Some(expr) = s.named_child(0) else {
+            continue;
+        };
+        let t = match infer_expr_source(expr, src) {
+            Some(TypeSource::Literal(PrimitiveType::Null)) => continue,
             // `return new static()` / `new self()` builds the enclosing class.
-            TypeSource::Constructed(t) if t == "static" || t == "self" => {
-                cur_type.map(TypeRef::from_raw)
+            Some(TypeSource::Constructed(t)) if t == "static" || t == "self" => {
+                cur_type?.to_string()
             }
-            TypeSource::Constructed(t) => Some(TypeRef::from_raw(&t)),
-            _ => None,
-        })
+            Some(TypeSource::Constructed(t)) => t,
+            _ => return None,
+        };
+        if found.as_ref().is_some_and(|f| *f != t) {
+            return None;
+        }
+        found = Some(t);
+    }
+    found.map(|t| TypeRef::from_raw(&t))
 }
 
 fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
@@ -423,6 +434,10 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
 }
 
 fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
+    memo_receiver(node, src, 0, || parse_receiver_uncached(node, src))
+}
+
+fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
     let Some(_link) = receiver_link() else {
         return Some(ReceiverExpr::Unknown);
     };
@@ -449,7 +464,7 @@ fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
                 receiver: node
                     .child_by_field_name("object")
                     .and_then(|o| parse_receiver(o, src))
-                    .map(Box::new),
+                    .map(Arc::new),
                 method: node_text(node.child_by_field_name("name")?, src).to_string(),
                 arg_count: named_child_count(node.child_by_field_name("arguments")),
             })

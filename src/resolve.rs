@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::Serialize;
 
@@ -25,6 +26,7 @@ use crate::search::{
 mod callees;
 mod format;
 mod names;
+mod origin;
 mod query;
 mod tables;
 
@@ -1106,6 +1108,10 @@ struct QuerySession {
     resolve_budget: usize,
     /// A chain's links are being resolved innermost first (`receiver_spine`).
     warming: bool,
+    /// `names_repo_type` by (file, type name).
+    origins: HashMap<(PathBuf, String), Option<bool>>,
+    /// Aliases and dependencies the npm config files of a directory declare.
+    npm_dirs: HashMap<PathBuf, origin::NpmDir>,
 }
 
 impl QuerySession {
@@ -1131,6 +1137,8 @@ impl QuerySession {
             depth_cutoffs: 0,
             resolve_budget: MAX_RESOLVE_STEPS,
             warming: false,
+            origins: HashMap::new(),
+            npm_dirs: HashMap::new(),
         }
     }
 
@@ -1419,19 +1427,7 @@ impl QuerySession {
     /// The query picks one of several same-named `owner` types: `com.acme.svc.UserService.find`
     /// by its package qualifier, `svc/UserService.java UserService.find` by the file it names.
     fn twins(&self, raw_query: &str, owner: &str, symbol: &str) -> Option<Twins> {
-        let mut all: Vec<String> = self
-            .files
-            .iter()
-            .filter(|(_, f)| {
-                matches!(
-                    f.lang,
-                    LangId::Java | LangId::Kotlin | LangId::Scala | LangId::CSharp
-                ) && f.types.iter().any(|t| t.name == owner)
-            })
-            .filter_map(|(p, _)| source_package(self.sources.get(p)?).map(str::to_string))
-            .collect();
-        all.sort();
-        all.dedup();
+        let all = self.twin_keys(owner);
         if all.len() < 2 {
             return None;
         }
@@ -1448,22 +1444,67 @@ impl QuerySession {
                 .iter()
                 .find(|p| *p == q || p.ends_with(&format!(".{q}")))
                 .cloned(),
-            None => self
-                .prefer_path
-                .as_ref()
-                .filter(|p| {
-                    self.files
-                        .get(*p)
-                        .is_some_and(|f| f.types.iter().any(|t| t.name == owner))
-                })
-                .and_then(|p| source_package(self.sources.get(p)?))
-                .map(str::to_string),
+            None => self.prefer_path.as_ref().and_then(|p| {
+                let f = self.files.get(p)?;
+                f.types
+                    .iter()
+                    .any(|t| t.name == owner)
+                    .then(|| self.twin_key(p, f.lang))?
+            }),
         }?;
         Some(Twins {
             owner: owner.to_string(),
             meant,
             all,
         })
+    }
+
+    /// The packages (TS/JS: files) of the loaded types named `owner`, sorted.
+    fn twin_keys(&self, owner: &str) -> Vec<String> {
+        let mut all: Vec<String> = self
+            .files
+            .iter()
+            .filter(|(_, f)| f.types.iter().any(|t| t.name == owner))
+            .filter_map(|(p, f)| self.twin_key(p, f.lang))
+            .collect();
+        all.sort();
+        all.dedup();
+        all
+    }
+
+    /// The package of the `owner` a callee's receiver means when several packages declare one
+    /// (`com.a.Repo` and `com.b.Repo`), so their methods stay apart. TS/JS files need none: the
+    /// lookup prefers the imported file.
+    fn callee_package(
+        &self,
+        path: &Path,
+        facts: &FileFacts,
+        call: &CallSite,
+        owner: &str,
+    ) -> Option<String> {
+        let recv = call.receiver.as_ref()?;
+        let all = self.twin_keys(owner);
+        if all.len() < 2 || all.iter().any(|k| k.contains(['/', '\\'])) {
+            return None;
+        }
+        let tw = Twins {
+            owner: owner.to_string(),
+            meant: String::new(),
+            all,
+        };
+        self.meant_twin(path, facts, call, recv, &tw)
+    }
+
+    /// What tells same-named types apart: their package (Java, Kotlin, Scala, C#) or, in
+    /// TS/JS, which have none, the declaring file.
+    fn twin_key(&self, path: &Path, lang: LangId) -> Option<String> {
+        match names::code_lang(path, lang) {
+            LangId::Java | LangId::Kotlin | LangId::Scala | LangId::CSharp => {
+                source_package(self.sources.get(path)?).map(str::to_string)
+            }
+            LangId::TypeScript | LangId::JavaScript => Some(path.to_string_lossy().into_owned()),
+            _ => None,
+        }
     }
 
     /// Which of the same-named `tw.owner` types a call's file means: a qualified declaration
@@ -1981,9 +2022,9 @@ impl QuerySession {
             defs.retain(|d| {
                 d.def.owner_type.as_deref() != Some(tw.owner.as_str())
                     || self
-                        .sources
+                        .files
                         .get(&d.path)
-                        .and_then(|s| source_package(s))
+                        .and_then(|f| self.twin_key(&d.path, f.lang))
                         .is_none_or(|p| p == tw.meant)
             });
         }
@@ -2650,13 +2691,35 @@ impl QuerySession {
                     // Another package's same-named type is not the queried one; an undecided
                     // one may be either.
                     if let Some(tw) = twins.filter(|tw| eq_name(&tw.owner, &resolved_base, ci)) {
-                        match self.meant_twin(path, &facts, call, recv, tw) {
+                        let meant = if tw.all.iter().any(|k| k.contains(['/', '\\'])) {
+                            // TS/JS: the file the call's own import or declaration reaches.
+                            match self.repo_class_files(&tw.owner, &facts).as_slice() {
+                                [one] => Some(one.to_string_lossy().into_owned()),
+                                _ => None,
+                            }
+                        } else {
+                            self.meant_twin(path, &facts, call, recv, tw)
+                        };
+                        match meant {
                             Some(p) if p != tw.meant => {
                                 filtered_out += 1;
                                 continue;
                             }
                             Some(_) => {}
                             None => confidence = Confidence::Probable,
+                        }
+                    }
+                    // `import { Logger } from '@nestjs/common'`: a library's same-named type.
+                    if set_contains(exact_types, &resolved_base, ci)
+                        || set_contains(hierarchy_types, &resolved_base, ci)
+                    {
+                        match self.names_repo_type(path, &facts, &resolved_base) {
+                            Some(false) => {
+                                filtered_out += 1;
+                                continue;
+                            }
+                            None => confidence = Confidence::Probable,
+                            Some(true) => {}
                         }
                     }
                     if set_contains(exact_types, &resolved_base, ci) {
@@ -4333,10 +4396,14 @@ impl QuerySession {
                         }
                     }
                     None if factory => return type_arg(0),
-                    // A library data client's `client.fetch(User.class, name)`.
+                    // A library data client's `client.fetch(User.class, name)`, JPA's
+                    // `em.find(User.class, id)`.
                     None if java
                         && *arg_count >= 2
-                        && matches!(method.as_str(), "fetch" | "get" | "list" | "listAll") =>
+                        && matches!(
+                            method.as_str(),
+                            "fetch" | "get" | "list" | "listAll" | "find" | "getReference"
+                        ) =>
                     {
                         return Some((class.clone(), format!("lookup {method}()")));
                     }
@@ -4537,6 +4604,18 @@ impl QuerySession {
             return Some(name.to_string());
         }
         let imp = from.imports.iter().find(|i| i.local_name == name)?;
+        let orig = imp.original_name.clone();
+        (!self.repo_class_files(name, from).is_empty()).then_some(orig)
+    }
+
+    /// The repo files declaring the type `name` denotes in `from` (see [`Self::repo_class`]).
+    fn repo_class_files(&mut self, name: &str, from: &FileFacts) -> Vec<PathBuf> {
+        if from.types.iter().any(|t| t.name == name) {
+            return vec![from.path.clone()];
+        }
+        let Some(imp) = from.imports.iter().find(|i| i.local_name == name) else {
+            return Vec::new();
+        };
         let module = imp.module_path.trim_matches(['"', '\'', '`']);
         let orig = imp.original_name.clone();
         let mut files = if module.starts_with('.') {
@@ -4572,13 +4651,13 @@ impl QuerySession {
         self.load_files_parallel(&files);
         let reached = self.load_reexports(&files, &orig);
         reached
-            .iter()
-            .any(|p| {
+            .into_iter()
+            .filter(|p| {
                 self.files
                     .get(p)
                     .is_some_and(|f| f.types.iter().any(|t| t.name == orig))
             })
-            .then_some(orig)
+            .collect()
     }
 
     /// The type of the module-level binding `imp` brings in, in the file that declares it
@@ -4604,7 +4683,15 @@ impl QuerySession {
             let ci = other.lang.is_case_insensitive();
             // Visible at the end of its file: a module-level binding.
             let end = self.sources.get(&p).map_or(0, String::len);
-            let Some(b) = other.top_local(&imp.original_name, end, ci) else {
+            // A default import (its local name is all the IR keeps) of `export default new X()`;
+            // a named import of a file without that binding would not compile.
+            let declared = |n: &str| {
+                other.symbols.iter().any(|s| s.name == n) || other.types.iter().any(|t| t.name == n)
+            };
+            let Some(b) = other.top_local(&imp.original_name, end, ci).or_else(|| {
+                (imp.original_name == imp.local_name && !declared(&imp.original_name))
+                    .then(|| other.top_local("default", end, ci))?
+            }) else {
                 continue;
             };
             let (source, decl) = (b.source.clone(), b.decl_byte);
@@ -4654,15 +4741,17 @@ impl QuerySession {
             && let Some(sym) = facts.symbols.get(sym_idx)
         {
             // 1. Local bindings (prefer latest visible binding before `byte_offset`).
-            if let Some(binding) = find_visible_local(&sym.locals, name, byte_offset, ci) {
-                return self.resolve_type_source(
+            if let Some((chosen, branches)) =
+                local_with_branches(&sym.locals, name, byte_offset, ci)
+            {
+                return self.resolve_local(
                     file_path,
                     facts,
                     enclosing_sym,
                     enclosing_type,
-                    binding.decl_byte,
-                    &binding.source,
-                    depth + 1,
+                    chosen,
+                    &branches,
+                    depth,
                 );
             }
 
@@ -4689,17 +4778,17 @@ impl QuerySession {
         let mut outer = enclosing_sym.and_then(|i| enclosing_function(facts, i));
         while let Some(o) = outer {
             let sym = &facts.symbols[o];
-            if let Some(binding) = find_visible_local(&sym.locals, name, byte_offset, ci) {
-                let source = binding.source.clone();
-                let owner = sym.owner_type.clone();
-                return self.resolve_type_source(
+            if let Some((chosen, branches)) =
+                local_with_branches(&sym.locals, name, byte_offset, ci)
+            {
+                return self.resolve_local(
                     file_path,
                     facts,
                     Some(o),
-                    owner.as_deref(),
-                    binding.decl_byte,
-                    &source,
-                    depth + 1,
+                    sym.owner_type.as_deref(),
+                    chosen,
+                    &branches,
+                    depth,
                 );
             }
             if let Some(tr) = sym
@@ -4782,6 +4871,49 @@ impl QuerySession {
         None
     }
 
+    /// A local's type from its visible binding and the branch reassignments that may follow it
+    /// (see [`local_with_branches`]): a type only when all of them agree. A `null` binding says
+    /// nothing when values come after it (`let found = None; .. found = Some(it)`).
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_local(
+        &mut self,
+        file_path: &Path,
+        facts: &FileFacts,
+        enclosing_sym: Option<usize>,
+        enclosing_type: Option<&str>,
+        chosen: Option<&LocalBinding>,
+        branches: &[&LocalBinding],
+        depth: u8,
+    ) -> Option<(String, String)> {
+        let null = |b: &&LocalBinding| match &b.source {
+            TypeSource::Branch(s) => s.is_null(),
+            s => s.is_null(),
+        };
+        let mut values: Vec<&LocalBinding> =
+            chosen.into_iter().chain(branches.iter().copied()).collect();
+        if values.iter().any(|b| !null(b)) {
+            values.retain(|b| !null(b));
+        }
+        let mut found: Option<(String, String)> = None;
+        for b in values {
+            let (ty, how) = self.resolve_type_source(
+                file_path,
+                facts,
+                enclosing_sym,
+                enclosing_type,
+                b.decl_byte,
+                &b.source,
+                depth + 1,
+            )?;
+            match &found {
+                Some((t, _)) if normalize_type_name(t) != normalize_type_name(&ty) => return None,
+                Some(_) => {}
+                None => found = Some((ty, how)),
+            }
+        }
+        found
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn resolve_type_source(
         &mut self,
@@ -4859,6 +4991,37 @@ impl QuerySession {
             ),
             TypeSource::Literal(p) => Some((p.canonical_name().to_string(), "literal".to_string())),
             TypeSource::Opaque => None,
+            TypeSource::Branch(inner) => self.resolve_type_source(
+                file_path,
+                facts,
+                enclosing_sym,
+                enclosing_type,
+                byte_offset,
+                inner,
+                depth,
+            ),
+            TypeSource::OneOf(all) => {
+                let mut found: Option<(String, String)> = None;
+                for s in all.iter().filter(|s| !s.is_null()) {
+                    let (ty, how) = self.resolve_type_source(
+                        file_path,
+                        facts,
+                        enclosing_sym,
+                        enclosing_type,
+                        byte_offset,
+                        s,
+                        depth + 1,
+                    )?;
+                    match &found {
+                        Some((t, _)) if normalize_type_name(t) != normalize_type_name(&ty) => {
+                            return None;
+                        }
+                        Some(_) => {}
+                        None => found = Some((ty, how)),
+                    }
+                }
+                found
+            }
             TypeSource::FnParam { fn_type, index } => {
                 // shortcut: only aliases the file itself declares are followed.
                 let ci = facts.lang.is_case_insensitive();
@@ -5079,7 +5242,11 @@ impl QuerySession {
                 };
                 // `var l = new List<Foo>(); l.ToList()`: the element comes from the declared type.
                 self.receiver_declared_type(facts, enclosing_sym, enclosing_type, byte_offset, recv)
-                    .map(|raw| TypeRef::from_raw(&raw))
+                    .map(|raw| match map_value(&raw).filter(|_| method == "get") {
+                        // `handlers.get(key)` on a `Map<K, V>`: the value.
+                        Some(v) => TypeRef::from_raw(&format!("List<{v}>")),
+                        None => TypeRef::from_raw(&raw),
+                    })
                     .filter(|tr| tr.unwrapped.is_some())
                     .map(|tr| qualified_type(facts, &tr))
                     .or_else(|| {
@@ -5209,26 +5376,26 @@ impl QuerySession {
     ) -> bool {
         let is_collection = |raw: &str| {
             let tr = TypeRef::from_raw(raw);
-            tr.unwrapped.is_some() || raw.trim_end().ends_with("[]")
+            tr.unwrapped.is_some() || raw.trim_end().ends_with("[]") || map_value(raw).is_some()
         };
+        // Element-keeping links pass the question to their receiver; walked in a loop, as a
+        // fluent chain may run to thousands of links.
+        let mut recv = recv;
+        while let ReceiverExpr::CallChain {
+            receiver, method, ..
+        }
+        | ReceiverExpr::Lookup {
+            receiver, method, ..
+        } = recv
+            && ELEMENT_PRESERVING_METHODS.contains(&method.as_str())
+        {
+            let Some(r) = receiver.as_deref() else {
+                return false;
+            };
+            recv = r;
+        }
         match recv {
-            ReceiverExpr::CallChain {
-                receiver, method, ..
-            }
-            | ReceiverExpr::Lookup {
-                receiver, method, ..
-            } => {
-                if ELEMENT_PRESERVING_METHODS.contains(&method.as_str()) {
-                    return receiver.as_deref().is_some_and(|r| {
-                        self.is_collection_receiver(
-                            facts,
-                            enclosing_sym,
-                            enclosing_type,
-                            byte_offset,
-                            r,
-                        )
-                    });
-                }
+            ReceiverExpr::CallChain { method, .. } | ReceiverExpr::Lookup { method, .. } => {
                 let ci = facts.lang.is_case_insensitive();
                 std::iter::once(facts)
                     .chain(self.files.values())
@@ -5365,8 +5532,12 @@ impl QuerySession {
                 .and_then(|raw| this.member_raw(facts, &raw, field)),
             _ => None,
         };
-        if let Some(b) = sym.and_then(|s| find_visible_local(&s.locals, name, byte_offset, ci)) {
-            return declared(self, b);
+        if let Some((b, branches)) =
+            sym.and_then(|s| local_with_branches(&s.locals, name, byte_offset, ci))
+        {
+            return b
+                .filter(|_| branches.is_empty())
+                .and_then(|b| declared(self, b));
         }
         if let Some(sym) = sym
             && let Some(p) = sym.params.iter().find(|p| eq_name(&p.name, name, ci))
@@ -5928,8 +6099,8 @@ impl QuerySession {
         let candidates = if !supertypes.is_empty() {
             Vec::new()
         } else if !self.files_by_name.is_empty() {
-            match self.files.get(hint_file).cloned() {
-                Some(from) => self.files_for_type(owner_type, &from),
+            match self.files.get(hint_file) {
+                Some(from) => self.files_for_type(owner_type, from),
                 None => self.files_named(owner_type),
             }
         } else if self.extra_walks_remaining > 0 {
@@ -6201,7 +6372,7 @@ impl QuerySession {
         let mut unknown = Vec::new();
         let mut located: Vec<CalleeDef> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
-        let mut located_calls: HashSet<(String, usize)> = HashSet::new();
+        let mut located_calls: HashSet<(String, usize, Option<String>)> = HashSet::new();
         if defs.is_empty() {
             return (repo_known, located, Vec::new());
         }
@@ -6336,22 +6507,34 @@ impl QuerySession {
                 };
                 let first = seen.insert(label.clone());
                 // Per argument count: `save("a", 1)` and `save("b")` run different overloads.
+                // The receiver's or constructed type's file by its name: a parse, no scan.
+                let ty = owner
+                    .clone()
+                    .or_else(|| call.receiver.is_none().then(|| call.callee_name.clone()));
                 if tier <= 1
                     && located.len() < MAX_SHOWN_CALLEES
-                    && located_calls.insert((label.clone(), call.args.len()))
+                    && let Some(ty) = &ty
                 {
-                    // The receiver's or constructed type's file by its name: a parse, no scan.
-                    let ty = owner
-                        .clone()
-                        .or_else(|| call.receiver.is_none().then(|| call.callee_name.clone()));
-                    if let Some(ty) = ty {
-                        let files = self.files_for_type(&ty, &facts);
-                        self.load_files_parallel(&files);
-                    }
+                    let files = self.files_for_type(ty, &facts);
+                    self.load_files_parallel(&files);
+                }
+                // `com.a.Repo` and `com.b.Repo`: one callee each.
+                let pkg = owner
+                    .as_deref()
+                    .filter(|_| tier <= 1)
+                    .and_then(|o| self.callee_package(path, &facts, call, o));
+                if tier <= 1
+                    && located.len() < MAX_SHOWN_CALLEES
+                    && located_calls.insert((label.clone(), call.args.len(), pkg.clone()))
+                {
+                    let owner_in = match (&pkg, &owner) {
+                        (Some(p), Some(o)) => Some(format!("{p}.{o}")),
+                        _ => owner.clone(),
+                    };
                     let (hits, candidate) = callees::pick_callee(self.callee_lookup(
                         &facts,
                         call,
-                        owner.as_deref(),
+                        owner_in.as_deref(),
                         false,
                     ));
                     // A definition this answer prints (recursion included) needs no pointer.
@@ -7197,6 +7380,38 @@ fn find_visible_local<'a>(
         .max_by_key(|b| b.decl_byte)
 }
 
+/// The binding of `name` visible at `byte_offset` and the conditional reassignments after it
+/// (`if (c) x = new B()`, their block closed before the use) that may have replaced its value.
+/// `None` when neither exists.
+// shortcut: a reassignment later in an enclosing loop also reaches an earlier use; it is not
+// collected.
+fn local_with_branches<'a>(
+    locals: &'a [LocalBinding],
+    name: &str,
+    byte_offset: usize,
+    ci: bool,
+) -> Option<(Option<&'a LocalBinding>, Vec<&'a LocalBinding>)> {
+    let chosen = find_visible_local(locals, name, byte_offset, ci);
+    let after = chosen.map_or(0, |c| c.decl_byte + 1);
+    let closed = |b: &LocalBinding| {
+        eq_name(&b.name, name, ci) && b.decl_byte >= after && b.scope_span.end_byte < byte_offset
+    };
+    let branches: Vec<&LocalBinding> = locals
+        .iter()
+        .filter(|b| matches!(b.source, TypeSource::Branch(_)) && closed(b))
+        // One of a variable declared in a block that closed since is another variable's.
+        .filter(|b| {
+            !locals.iter().any(|d| {
+                !matches!(d.source, TypeSource::Branch(_))
+                    && closed(d)
+                    && d.decl_byte < b.decl_byte
+                    && b.decl_byte <= d.scope_span.end_byte
+            })
+        })
+        .collect();
+    (chosen.is_some() || !branches.is_empty()).then_some((chosen, branches))
+}
+
 /// `callback_param_type`, following aliases of aliases and unions of them:
 /// `type H = Handler<E> | Middleware<E>` where each is `(c: Context) => R`.
 // shortcut: aliases are looked up in the callee's own file only, to depth 4.
@@ -7585,6 +7800,29 @@ fn is_type_param(t: &str) -> bool {
     }
 }
 
+/// The value type of a map that is no .NET dictionary: TS `Map<K, V>`, Java `HashMap<K, V>`.
+fn map_value(raw: &str) -> Option<&str> {
+    let raw = raw.trim().trim_end_matches('?');
+    let (base, args) = raw.split_once('<')?;
+    let map = matches!(
+        normalize_type_name(base).as_str(),
+        "Map"
+            | "ReadonlyMap"
+            | "WeakMap"
+            | "HashMap"
+            | "LinkedHashMap"
+            | "TreeMap"
+            | "SortedMap"
+            | "ConcurrentHashMap"
+            | "ConcurrentMap"
+            | "MutableMap"
+    );
+    match split_top_level(args.strip_suffix('>')?, ',').as_slice() {
+        [_, v] if map => Some(v.trim()),
+        _ => None,
+    }
+}
+
 /// One indexing step: a dictionary's value, a collection's first type argument or an array's
 /// element (`Dictionary<K, List<V>>` -> `List<V>`, `List<List<V>>` -> `List<V>`, `V[]` -> `V`).
 fn element_raw(raw: &str) -> Option<String> {
@@ -7655,7 +7893,14 @@ fn source_package(src: &str) -> Option<&str> {
         let l = l.trim_start();
         l.strip_prefix("package ")
             .or_else(|| l.strip_prefix("namespace "))
-            .map(|n| n.trim().trim_end_matches([';', '{']).trim())
+            // Only the name: `namespace App { public class B ... }` may share its line.
+            .map(|n| {
+                let n = n.trim_start();
+                let end = n
+                    .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | '\\')))
+                    .unwrap_or(n.len());
+                &n[..end]
+            })
             .filter(|n| !n.is_empty())
     })
 }
@@ -7732,7 +7977,7 @@ fn text_receiver(head: &str) -> Option<ReceiverExpr> {
             .or_else(|| rest.strip_suffix('.'))
             .or_else(|| rest.strip_suffix("->"))
         {
-            Some(r) => Some(Box::new(text_receiver(r)?)),
+            Some(r) => Some(Arc::new(text_receiver(r)?)),
             None if rest.ends_with(is_ident) => return None,
             None => None,
         };

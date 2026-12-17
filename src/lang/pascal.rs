@@ -8,8 +8,8 @@ use crate::ir::{
     normalize_type_name,
 };
 use crate::lang::{
-    LanguageLayer, compact_signature, find_enclosing_scope, named, node_span, node_text,
-    receiver_link, top_level_scope, unwrap_parens,
+    LanguageLayer, compact_signature, find_enclosing_scope, memo_receiver, named, node_span,
+    node_text, receiver_link, top_level_scope, unwrap_parens,
 };
 
 pub struct PascalLayer;
@@ -410,6 +410,10 @@ fn bare_call(
 }
 
 fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
+    memo_receiver(node, src, 0, || parse_receiver_uncached(node, src))
+}
+
+fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
     let Some(_link) = receiver_link() else {
         return Some(ReceiverExpr::Unknown);
     };

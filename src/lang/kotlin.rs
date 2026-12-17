@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use tree_sitter::{Language, Node, Tree};
 
@@ -9,9 +10,9 @@ use crate::ir::{
     normalize_type_name,
 };
 use crate::lang::{
-    LanguageLayer, compact_signature, find_enclosing_scope, method_ref, named, named_child_count,
-    node_span, node_text, receiver_link, resolve_bounded_type_ref, type_alias_import,
-    unwrap_parens,
+    LanguageLayer, compact_signature, find_enclosing_scope, memo_receiver, method_ref, named,
+    named_child_count, node_span, node_text, receiver_link, resolve_bounded_type_ref,
+    type_alias_import, unwrap_parens,
 };
 
 pub struct KotlinLayer;
@@ -514,6 +515,10 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
 }
 
 fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
+    memo_receiver(node, src, 0, || parse_receiver_uncached(node, src))
+}
+
+fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
     let Some(_link) = receiver_link() else {
         return Some(ReceiverExpr::Unknown);
     };
@@ -534,7 +539,7 @@ fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
                     receiver: callee
                         .named_child(0)
                         .and_then(|o| parse_receiver(o, src))
-                        .map(Box::new),
+                        .map(Arc::new),
                     method: node_text(callee.named_child(1)?, src)
                         .trim_start_matches('.')
                         .to_string(),

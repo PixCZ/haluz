@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use tree_sitter::{Language, Node, Tree};
 
@@ -10,8 +11,9 @@ use crate::ir::{
 };
 use crate::lang::{
     LanguageLayer, callback_param_locals, compact_signature, constructor_call,
-    element_lambda_locals, find_enclosing_scope, method_ref, named, named_child_count, node_span,
-    node_text, project_element, receiver_link, resolve_bounded_type_ref, unwrap_parens,
+    element_lambda_locals, find_enclosing_scope, memo_receiver, method_ref, named,
+    named_child_count, node_span, node_text, project_element, receiver_link,
+    resolve_bounded_type_ref, unwrap_parens,
 };
 
 pub struct CSharpLayer;
@@ -853,6 +855,33 @@ fn extract_invocation(
             } else {
                 Vec::new()
             };
+            // `services.Configure<MailOptions>(o => ..)`: the options type the lambda fills in.
+            let options = func
+                .child_by_field_name("name")
+                .filter(|n| n.kind() == "generic_name")
+                .and_then(|n| {
+                    named(n)
+                        .into_iter()
+                        .find(|c| c.kind() == "type_argument_list")
+                })
+                .map(named)
+                .filter(|_| {
+                    matches!(
+                        callee_name.as_str(),
+                        "Configure" | "PostConfigure" | "ConfigureAll"
+                    )
+                });
+            if locals.is_empty()
+                && let Some([ty]) = options.as_deref()
+                && let [p] = params.as_slice()
+            {
+                locals.push(LocalBinding {
+                    name: p.clone(),
+                    decl_byte: lambda.start_byte(),
+                    scope_span: node_span(lambda),
+                    source: TypeSource::Explicit(TypeRef::from_raw(node_text(*ty, src))),
+                });
+            }
             if locals.is_empty() {
                 locals = callback_param_locals(
                     Some(r),
@@ -951,12 +980,16 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
         "element_access_expression" => node
             .child_by_field_name("expression")
             .and_then(|e| parse_receiver(e, src))
-            .map(|r| TypeSource::Receiver(ReceiverExpr::Element(Box::new(r)))),
+            .map(|r| TypeSource::Receiver(ReceiverExpr::Element(Arc::new(r)))),
         _ => parse_literal(node).map(TypeSource::Literal),
     }
 }
 
 fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
+    memo_receiver(node, src, 0, || parse_receiver_uncached(node, src))
+}
+
+fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
     let Some(_link) = receiver_link() else {
         return Some(ReceiverExpr::Unknown);
     };
@@ -989,7 +1022,7 @@ fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
                 _ => parse_receiver(base, src).map(|r| {
                     names
                         .into_iter()
-                        .fold(r, |r, n| ReceiverExpr::Field(Box::new(r), n))
+                        .fold(r, |r, n| ReceiverExpr::Field(Arc::new(r), n))
                 }),
             }
         }
@@ -1010,11 +1043,11 @@ fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
                     {
                         return Some(p);
                     }
-                    (name, base.map(Box::new))
+                    (name, base.map(Arc::new))
                 }
                 Some((name, expr)) => (
                     name,
-                    expr.and_then(|e| parse_receiver(e, src)).map(Box::new),
+                    expr.and_then(|e| parse_receiver(e, src)).map(Arc::new),
                 ),
                 None if matches!(func.kind(), "identifier" | "generic_name") => {
                     (plain_name(func), None)
@@ -1042,7 +1075,7 @@ fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
         }
         // `arr[0].Save()`: the element type of the indexed collection.
         "element_access_expression" => parse_receiver(node.child_by_field_name("expression")?, src)
-            .map(|r| ReceiverExpr::Element(Box::new(r))),
+            .map(|r| ReceiverExpr::Element(Arc::new(r))),
         _ => None,
     }
 }
@@ -1251,7 +1284,7 @@ fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
                     let arg_count = named_child_count(arg.child_by_field_name("arguments"));
                     match member_parts(func) {
                         Some((n, expr)) => ArgExpr::Call {
-                            receiver: expr.and_then(|e| parse_receiver(e, src)).map(Box::new),
+                            receiver: expr.and_then(|e| parse_receiver(e, src)).map(Arc::new),
                             method: node_text(n, src).to_string(),
                             arg_count,
                         },

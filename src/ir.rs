@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LangId {
@@ -397,6 +398,17 @@ fn extract_unwrapped(raw: &str) -> Option<String> {
         }
     }
 
+    // Rust `&[Item]`, `&mut [Item]`, `[Item; 4]`: a slice or array of its element. A bare
+    // `[Item]` is left alone: Swift extends `[String]` as a type of its own.
+    let unref = trimmed.trim_start_matches('&').trim_start();
+    let unref = unref.strip_prefix("mut ").unwrap_or(unref).trim_start();
+    if let Some(inner) = unref.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+        && !inner.contains(':')
+        && (trimmed.starts_with('&') || inner.contains(';'))
+    {
+        let elem = normalize_type_name(inner.split(';').next().unwrap_or(inner));
+        return (!elem.is_empty()).then_some(elem);
+    }
     // `dict[key].Save()` reaches the value; `foreach` over one yields a `KeyValuePair` instead.
     if let Some((_, v)) = dictionary_args(trimmed) {
         let v = normalize_type_name(v);
@@ -654,22 +666,22 @@ pub enum ReceiverExpr {
     FieldChain(Vec<String>),
     Constructed(String),
     CallChain {
-        receiver: Option<Box<ReceiverExpr>>,
+        receiver: Option<Arc<ReceiverExpr>>,
         method: String,
         arg_count: usize,
     },
     /// `((Storage) o).save()`, `(o as Storage).Save()`: the cast's target type.
     Cast(String),
     /// C# `m["k"].Save()`, `arr[0].Save()`: a dictionary's value or a collection's element.
-    Element(Box<ReceiverExpr>),
+    Element(Arc<ReceiverExpr>),
     /// C# `arr[0].Child`, `Get().Child`: a field of a receiver that is not a plain name.
-    Field(Box<ReceiverExpr>, String),
+    Field(Arc<ReceiverExpr>, String),
     /// Swift `.basicAuth()`: an implicit member; its type comes from the call context.
     Implicit,
     /// `inject(UserService)`, `moduleRef.get(UserService)`, `inject<Store>(TOKEN)`: a dependency
     /// looked up by class. That class, unless the repo defines the callee itself.
     Lookup {
-        receiver: Option<Box<ReceiverExpr>>,
+        receiver: Option<Arc<ReceiverExpr>>,
         method: String,
         arg_count: usize,
         class: String,
@@ -686,7 +698,7 @@ pub enum ArgExpr {
     Constructed(String),
     Ident(String),
     Call {
-        receiver: Option<Box<ReceiverExpr>>,
+        receiver: Option<Arc<ReceiverExpr>>,
         method: String,
         arg_count: usize,
     },
@@ -739,6 +751,43 @@ pub enum TypeSource {
         fn_type: String,
         index: usize,
     },
+    /// Values that may each be the one (`c ? new A() : b`, every `return` of a function, a
+    /// field assigned in several methods): a type only when all of them agree. `Opaque` among
+    /// them is a value of unknown type; a `null` one is no value and is skipped.
+    OneOf(Vec<TypeSource>),
+    /// An assignment that may not run (`if (c) x = new B()`), with the binding's scope the
+    /// block it surely ran in: past that block it is one more value the variable may hold.
+    Branch(Box<TypeSource>),
+}
+
+impl TypeSource {
+    /// `null`, `None`, `nil`, `undefined`: says nothing about the variable's type.
+    pub fn is_null(&self) -> bool {
+        matches!(self, TypeSource::Literal(PrimitiveType::Null))
+    }
+
+    /// `a` and `b` as one value of either: `OneOf` flattened, duplicates and nulls dropped.
+    pub fn either(a: TypeSource, b: TypeSource) -> TypeSource {
+        let mut all = Vec::new();
+        for s in [a, b] {
+            match s {
+                TypeSource::OneOf(v) => all.extend(v),
+                s => all.push(s),
+            }
+        }
+        let mut out: Vec<TypeSource> = Vec::new();
+        for s in all {
+            let key = format!("{s:?}");
+            if !s.is_null() && !out.iter().any(|o| format!("{o:?}") == key) {
+                out.push(s);
+            }
+        }
+        match out.len() {
+            0 => TypeSource::Literal(PrimitiveType::Null),
+            1 => out.pop().unwrap_or(TypeSource::Opaque),
+            _ => TypeSource::OneOf(out),
+        }
+    }
 }
 
 /// The local an extractor records an unannotated function's returned expression under: a

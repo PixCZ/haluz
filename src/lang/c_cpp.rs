@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::Arc;
 
 use tree_sitter::{Language, Node, Tree};
 
@@ -8,7 +9,7 @@ use crate::ir::{
     normalize_type_name,
 };
 use crate::lang::{
-    LanguageLayer, compact_signature, constructor_call, find_enclosing_scope, named,
+    LanguageLayer, compact_signature, constructor_call, find_enclosing_scope, memo_receiver, named,
     named_child_count, node_span, node_text, path_receiver, receiver_link, type_alias_import,
     unwrap_parens,
 };
@@ -567,6 +568,10 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
 }
 
 fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
+    memo_receiver(node, src, 0, || parse_receiver_uncached(node, src))
+}
+
+fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
     let Some(_link) = receiver_link() else {
         return Some(ReceiverExpr::Unknown);
     };
@@ -590,7 +595,7 @@ fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
                     receiver: func
                         .child_by_field_name("argument")
                         .and_then(|a| parse_receiver(a, src))
-                        .map(Box::new),
+                        .map(Arc::new),
                     method: node_text(func.child_by_field_name("field")?, src).to_string(),
                     arg_count,
                 }),

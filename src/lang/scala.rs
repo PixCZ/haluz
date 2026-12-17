@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::Arc;
 
 use tree_sitter::{Language, Node, Tree};
 
@@ -8,7 +9,7 @@ use crate::ir::{
     normalize_type_name,
 };
 use crate::lang::{
-    LanguageLayer, compact_signature, constructor_call, find_enclosing_scope, named,
+    LanguageLayer, compact_signature, constructor_call, find_enclosing_scope, memo_receiver, named,
     named_child_count, node_span, node_text, receiver_link, unwrap_parens,
 };
 
@@ -54,6 +55,21 @@ fn walk(
 ) {
     match node.kind() {
         "import_declaration" => {
+            let kids = named(node);
+            // `import a.b.Logger`, `import a.b.{Logger, X}`: names a type brings in as is.
+            let plain: Vec<Node<'_>> = match kids.last() {
+                Some(sel) if sel.kind() == "namespace_selectors" => named(*sel),
+                Some(last) => vec![*last],
+                None => Vec::new(),
+            };
+            for n in plain.into_iter().filter(|n| n.kind() == "identifier") {
+                let name = node_text(n, src).to_string();
+                facts.imports.push(Import {
+                    local_name: name.clone(),
+                    original_name: name,
+                    module_path: node_text(node, src).to_string(),
+                });
+            }
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
                 if child.kind() == "namespace_selectors" {
@@ -371,6 +387,10 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
 }
 
 fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
+    memo_receiver(node, src, 0, || parse_receiver_uncached(node, src))
+}
+
+fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
     let Some(_link) = receiver_link() else {
         return Some(ReceiverExpr::Unknown);
     };
@@ -394,7 +414,7 @@ fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
                     receiver: func
                         .child_by_field_name("value")
                         .and_then(|v| parse_receiver(v, src))
-                        .map(Box::new),
+                        .map(Arc::new),
                     method: node_text(func.child_by_field_name("field")?, src).to_string(),
                     arg_count,
                 }),

@@ -8369,7 +8369,8 @@ fn impact_diff_changed_lines_of_a_crlf_cp1250_diff() {
 
 /// Fluent chains and deep nesting: each query must finish quickly. A chain's inner receiver was
 /// resolved once per rule that asked for it (2^n or 3^n for n links), and extractors recursed
-/// once per tree level on a fixed stack (a stack overflow at a few thousand levels).
+/// once per tree level on a fixed stack (a stack overflow at a few thousand levels). On Unix the
+/// queries run on a 1 MiB main stack, where a per-link recursion of 1000 links overflowed.
 #[test]
 fn long_chains_and_deep_nesting_resolve_without_blowup() {
     let fx = TempFixture::new("long_chains");
@@ -8395,14 +8396,47 @@ fn long_chains_and_deep_nesting_resolve_without_blowup() {
             links(60, ".AddScoped<IS, S>()"),
         ),
     );
+    fx.write(
+        "ts/f.ts",
+        &format!(
+            "import {{ B }} from './b';\nexport function filtered(xs: B[]) {{ xs{}[0].run(); }}\n",
+            links(1000, ".filter(x => true)"),
+        ),
+    );
+    fx.write(
+        "java/U.java",
+        &format!(
+            "import java.util.List;\nclass B {{ B attr(String k) {{ return this; }} void run() {{}} }}\nclass U {{\n  void go(B b) {{ b{}.run(); }}\n  void all(List<B> xs) {{ xs.stream(){}.findFirst().get().run(); }}\n}}\n",
+            links(1000, ".attr(\"k\")"),
+            links(1000, ".filter(x -> true)"),
+        ),
+    );
+    fx.write(
+        "vb/M.vb",
+        &format!(
+            "Public Class B\n    Public Function Attr() As B\n        Return Me\n    End Function\n    Public Sub Run()\n    End Sub\nEnd Class\nPublic Class U\n    Public Sub Go(b As B)\n        b{}.Run()\n    End Sub\nEnd Class\n",
+            links(1000, ".Attr()"),
+        ),
+    );
     let cases = [
-        // Past the extractor's link cap the chain's start is unknown: its type comes from every
-        // `attr()` agreeing, so the call is listed, but as probable.
-        ("ts", "B.run", "probable: B (inferred via attr())"),
+        // Every link of the 2000-link chain is resolved, from its start.
+        ("ts", "B.run", "exact: B (inferred via attr())"),
         ("cs", "S.Run", "exact: S"),
+        ("java", "B.run", "exact: B (inferred via attr())"),
+        ("vb", "B.Run", "exact: B (inferred via Attr())"),
     ];
     for (dir, query, tag) in cases {
-        let mut child = Command::new(haluz_bin())
+        // shortcut: not `cs`, whose 60-link chain is extracted on the calling thread (trees under
+        // `SHALLOW_TREE_DEPTH`), which overflows 1 MiB unoptimized; lift once that path is sized.
+        let mut cmd = if cfg!(unix) && dir != "cs" {
+            let mut c = Command::new("sh");
+            c.args(["-c", "ulimit -s 1024 && exec \"$0\" \"$@\""])
+                .arg(haluz_bin());
+            c
+        } else {
+            Command::new(haluz_bin())
+        };
+        let mut child = cmd
             .args(["--query", query, "--no-source", "--path"])
             .arg(fx.path().join(dir))
             .stdout(Stdio::piped())
@@ -8425,9 +8459,19 @@ fn long_chains_and_deep_nesting_resolve_without_blowup() {
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(text.contains(tag), "{dir} `{query}` lacks [{tag}]:\n{text}");
+        assert!(!text.contains("probable"), "{dir} `{query}`:\n{text}");
         if dir == "ts" {
-            // The constructor nested 3000 deep and the 2000-link chain are listed too.
-            assert!(text.contains("u.ts:3") && text.contains("u.ts:4"), "{text}");
+            // The constructor nested 3000 deep, the 2000-link chain and the 1000 filters.
+            assert!(
+                text.contains("u.ts:3") && text.contains("u.ts:4") && text.contains("f.ts:2"),
+                "{text}"
+            );
+        }
+        if dir == "java" {
+            assert!(
+                text.contains("U.java:4") && text.contains("U.java:5"),
+                "{text}"
+            );
         }
     }
 }

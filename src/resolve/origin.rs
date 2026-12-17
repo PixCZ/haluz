@@ -1,0 +1,416 @@
+//! Whether a type name a file uses is the repo's type or a library's same-named one:
+//! `import { Logger } from '@nestjs/common'`, `import org.slf4j.Logger`, `use Monolog\Logger`
+//! beside a repo `class Logger`.
+
+use super::names::code_lang;
+use super::*;
+
+/// What the `tsconfig*.json`, `package.json` and `Cargo.toml` files of one directory declare.
+#[derive(Default, Clone)]
+pub(super) struct NpmDir {
+    /// tsconfig `paths` keys without their `*`: `@core/`, `@core`.
+    aliases: Vec<String>,
+    /// Declared dependencies, each with whether it is the repo's own (`workspace:`, `file:`).
+    deps: Vec<(String, bool)>,
+    /// `Cargo.toml` `[package]` name.
+    crate_name: Option<String>,
+}
+
+impl QuerySession {
+    /// `Some(true)` when `name` as `path`'s file uses it is a repo type (or nothing says
+    /// otherwise), `Some(false)` when the file takes it from a library, `None` when it cannot
+    /// tell.
+    pub(super) fn names_repo_type(
+        &mut self,
+        path: &Path,
+        facts: &FileFacts,
+        name: &str,
+    ) -> Option<bool> {
+        if facts.types.iter().any(|t| t.name == name) {
+            return Some(true);
+        }
+        let key = (path.to_path_buf(), name.to_string());
+        if let Some(hit) = self.origins.get(&key) {
+            return *hit;
+        }
+        let found = self.names_repo_type_uncached(path, facts, name);
+        self.origins.insert(key, found);
+        found
+    }
+
+    fn names_repo_type_uncached(
+        &mut self,
+        path: &Path,
+        facts: &FileFacts,
+        name: &str,
+    ) -> Option<bool> {
+        let lang = code_lang(path, facts.lang);
+        let imp = facts
+            .imports
+            .iter()
+            .find(|i| i.local_name == name && i.original_name != "*")
+            .cloned();
+        if lang == LangId::CSharp {
+            return self.cs_names_repo_type(path, name);
+        }
+        // Nothing imported under the name: the language's own lookup (same package, a global
+        // script) decides, as before.
+        let Some(imp) = imp else {
+            return Some(true);
+        };
+        let module = imp.module_path.trim_matches(['"', '\'', '`']).to_string();
+        match lang {
+            LangId::TypeScript | LangId::JavaScript => {
+                self.npm_names_repo_type(path, facts, &module)
+            }
+            LangId::Java | LangId::Kotlin | LangId::Scala | LangId::Php => {
+                let sep = if lang == LangId::Php { '\\' } else { '.' };
+                let text = module.trim_start_matches("import ").trim();
+                // Scala `import a.b.{Logger, X}`: the package before the selector.
+                let pkg = match text.split_once(".{") {
+                    Some((pkg, _)) => pkg,
+                    None => text.rsplit_once(sep).map_or("", |(pkg, _)| pkg),
+                }
+                .trim_start_matches(sep);
+                let repo = self.repo_packages(&imp.original_name);
+                if repo.is_empty() {
+                    return Some(true);
+                }
+                // A nested type's import names its outer class after the package.
+                Some(
+                    repo.iter()
+                        .any(|r| pkg == r || pkg.starts_with(&format!("{r}{sep}"))),
+                )
+            }
+            LangId::Python => {
+                if module.starts_with('.') {
+                    return Some(true);
+                }
+                Some(!self.imported_files(path, lang, &imp).is_empty())
+            }
+            LangId::Rust => {
+                let head = module.split("::").next().unwrap_or_default();
+                if matches!(head, "crate" | "self" | "super") {
+                    return Some(true);
+                }
+                // `mod log;` in the file, or a workspace crate: the one holding the type (named
+                // apart from its directory: `grep_searcher` in `crates/searcher`) or the file's
+                // own, whose examples and tests name it (`grep::printer::ColorSpecs`).
+                let src = self.sources.get(path).map_or("", String::as_str);
+                if src.contains(&format!("mod {head}")) {
+                    return Some(true);
+                }
+                let dashed = head.replace('_', "-");
+                let holders: Vec<PathBuf> = self
+                    .files
+                    .iter()
+                    .filter(|(_, f)| f.types.iter().any(|t| t.name == imp.original_name))
+                    .map(|(p, _)| p.clone())
+                    .collect();
+                Some(holders.iter().chain([&path.to_path_buf()]).any(|p| {
+                    p.components().any(|c| {
+                        let c = c.as_os_str();
+                        c == head || c == dashed.as_str()
+                    }) || self.crate_name(p).is_some_and(|n| n == head || n == dashed)
+                }))
+            }
+            _ => Some(true),
+        }
+    }
+
+    /// Packages (Java, Kotlin, Scala), namespaces (C#, PHP) of the loaded types named `name`.
+    fn repo_packages(&self, name: &str) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .files
+            .iter()
+            .filter(|(_, f)| f.types.iter().any(|t| t.name == name))
+            .filter_map(|(p, _)| source_package(self.sources.get(p)?).map(str::to_string))
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// C# imports namespaces, not types: the file means a repo `name` when one's namespace is
+    /// its own, encloses it, is spelled out with the name, or is opened by a `using` (one inside
+    /// a namespace names it relative to the enclosing ones: `using Internal;` in `namespace
+    /// MediatR.Pipeline`). Otherwise it is open: a `global using` in a file the query did not
+    /// load may open it.
+    fn cs_names_repo_type(&self, path: &Path, name: &str) -> Option<bool> {
+        let src = self.sources.get(path).map_or("", String::as_str);
+        let spelled = src.match_indices(name).any(|(i, _)| {
+            let ident = |c: char| c.is_alphanumeric() || c == '_';
+            !src[..i].ends_with(ident) && !src[i + name.len()..].starts_with(ident)
+        });
+        let repo = self.repo_packages(name);
+        if !spelled || repo.is_empty() {
+            return Some(true);
+        }
+        let own = source_package(src).unwrap_or_default();
+        let opened = wildcard_imports(src);
+        let encloses = |outer: &str| own == outer || own.starts_with(&format!("{outer}."));
+        let visible = |ns: &str| {
+            encloses(ns)
+                // `Emby.Library.LibraryManager _m;`, `using M = Emby.Library.LibraryManager;`.
+                || src.contains(&format!("{ns}.{name}"))
+                || opened.iter().map(|o| o.trim()).any(|o| {
+                    ns == o
+                        || ns
+                            .strip_suffix(o)
+                            .and_then(|p| p.strip_suffix('.'))
+                            .is_some_and(encloses)
+                })
+        };
+        repo.iter().any(|ns| visible(ns)).then_some(true)
+    }
+
+    /// A bare module specifier (`@nestjs/common`, `@core/user`, `lodash`): a registry package
+    /// the nearest `package.json` depends on is a library; a tsconfig `paths` alias or a
+    /// workspace package is the repo's when its file is found. A scope no alias declares is a
+    /// package.
+    fn npm_names_repo_type(
+        &mut self,
+        path: &Path,
+        facts: &FileFacts,
+        module: &str,
+    ) -> Option<bool> {
+        if module.starts_with(['.', '/']) {
+            return Some(true);
+        }
+        if module.starts_with("node:") {
+            return Some(false);
+        }
+        let name = facts
+            .imports
+            .iter()
+            .find(|i| i.module_path.trim_matches(['"', '\'', '`']) == module)
+            .map(|i| i.local_name.clone())
+            .unwrap_or_default();
+        let found = |s: &mut Self| s.repo_class(&name, facts).is_some();
+        let mut dirs: Vec<PathBuf> = path
+            .ancestors()
+            .skip(1)
+            .take_while(|d| d.starts_with(&self.root))
+            .map(Path::to_path_buf)
+            .collect();
+        if dirs.is_empty() {
+            dirs.extend(path.parent().map(Path::to_path_buf));
+        }
+        let configs: Vec<NpmDir> = dirs.iter().map(|d| self.npm_dir(d)).collect();
+        if configs
+            .iter()
+            .flat_map(|c| &c.aliases)
+            .any(|a| module == a.trim_end_matches('/') || module.starts_with(a.as_str()))
+        {
+            return found(self).then_some(true);
+        }
+        let package = npm_package_name(module);
+        if let Some(own) = configs
+            .iter()
+            .flat_map(|c| &c.deps)
+            .find(|(d, _)| *d == package)
+            .map(|(_, own)| *own)
+        {
+            return if own {
+                found(self).then_some(true)
+            } else {
+                Some(false)
+            };
+        }
+        // `@scope/pkg` that no alias names is a package even when a repo folder shares its last
+        // segment (`@nestjs/common`, `src/common/`); a deeper `@app/web/services/x` whose tail
+        // names a repo file is an alias defined where we cannot see it (a bundler, a nested
+        // tsconfig). `~/x`, `#x`, `@/x` are aliases a bundler may define.
+        let scoped = module.starts_with('@') && !module.starts_with("@/");
+        if scoped && module.split('/').count() <= 2 {
+            return Some(false);
+        }
+        if found(self) {
+            return Some(true);
+        }
+        if module.starts_with(['~', '#', '@']) {
+            None
+        } else {
+            Some(false)
+        }
+    }
+
+    /// The package name of the nearest `Cargo.toml` above `path` inside the root.
+    fn crate_name(&mut self, path: &Path) -> Option<String> {
+        let dirs: Vec<PathBuf> = path
+            .ancestors()
+            .skip(1)
+            .take_while(|d| d.starts_with(&self.root))
+            .map(Path::to_path_buf)
+            .collect();
+        dirs.iter().find_map(|d| self.npm_dir(d).crate_name)
+    }
+
+    fn npm_dir(&mut self, dir: &Path) -> NpmDir {
+        if let Some(hit) = self.npm_dirs.get(dir) {
+            return hit.clone();
+        }
+        let mut out = NpmDir::default();
+        let read = |f: &str| {
+            crate::vfs::read_file_capped(&dir.join(f), 1 << 20)
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+        };
+        for f in [
+            "tsconfig.json",
+            "tsconfig.base.json",
+            "tsconfig.app.json",
+            "jsconfig.json",
+        ] {
+            if let Some(text) = read(f) {
+                out.aliases.extend(
+                    object_keys(&text, "\"paths\"")
+                        .into_iter()
+                        .map(|k| k.trim_end_matches('*').to_string()),
+                );
+            }
+        }
+        out.crate_name = read("Cargo.toml").and_then(|t| cargo_package_name(&t));
+        if let Some(text) = read("package.json") {
+            for section in [
+                "\"dependencies\"",
+                "\"devDependencies\"",
+                "\"peerDependencies\"",
+                "\"optionalDependencies\"",
+            ] {
+                for (k, v) in object_entries(&text, section) {
+                    let own = ["workspace:", "file:", "link:", "portal:"]
+                        .iter()
+                        .any(|p| v.starts_with(p));
+                    out.deps.push((k, own));
+                }
+            }
+        }
+        self.npm_dirs.insert(dir.to_path_buf(), out.clone());
+        out
+    }
+}
+
+/// The `[package]` name of a `Cargo.toml` text.
+fn cargo_package_name(text: &str) -> Option<String> {
+    let at = text.find("[package]")?;
+    text[at..]
+        .lines()
+        .skip(1)
+        .take_while(|l| !l.trim_start().starts_with('['))
+        .find_map(|l| {
+            let (k, v) = l.split_once('=')?;
+            (k.trim() == "name").then(|| v.trim().trim_matches(['"', '\'']).to_string())
+        })
+}
+
+/// `@scope/pkg/sub` -> `@scope/pkg`, `lodash/fp` -> `lodash`.
+fn npm_package_name(module: &str) -> String {
+    let mut segs = module.split('/');
+    match (segs.next(), segs.next()) {
+        (Some(scope), Some(pkg)) if scope.starts_with('@') => format!("{scope}/{pkg}"),
+        (Some(first), _) => first.to_string(),
+        _ => module.to_string(),
+    }
+}
+
+fn object_keys(text: &str, key: &str) -> Vec<String> {
+    object_entries(text, key)
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect()
+}
+
+/// The string-keyed members of the object under `key` in a JSON or JSONC text (comments and
+/// trailing commas allowed): each key with its value's text when that is a string.
+// shortcut: the first `key` anywhere in the text is taken; nested same-named keys are rare in
+// tsconfig and package.json.
+fn object_entries(text: &str, key: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Some(at) = text.find(key) else {
+        return out;
+    };
+    let rest = &text[at + key.len()..];
+    let Some(open) = rest.find('{') else {
+        return out;
+    };
+    if !rest[..open]
+        .trim()
+        .trim_start_matches(':')
+        .trim()
+        .is_empty()
+    {
+        return out;
+    }
+    let mut depth = 0i32;
+    let mut chars = rest[open + 1..].chars().peekable();
+    // The last string read at the object's own level, and whether it is a member's value.
+    let (mut pending, mut in_value) = (None::<String>, false);
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                let mut s = String::new();
+                while let Some(c) = chars.next() {
+                    match c {
+                        '\\' => s.extend(chars.next()),
+                        '"' => break,
+                        c => s.push(c),
+                    }
+                }
+                if depth > 0 {
+                    continue;
+                }
+                match out.last_mut() {
+                    Some((_, v)) if in_value => {
+                        *v = s;
+                        in_value = false;
+                    }
+                    _ => pending = Some(s),
+                }
+            }
+            '/' if chars.peek() == Some(&'/') => {
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+            }
+            '{' | '[' => {
+                depth += 1;
+                in_value = false;
+            }
+            '}' | ']' if depth == 0 => break,
+            '}' | ']' => depth -= 1,
+            ':' if depth == 0 => {
+                if let Some(k) = pending.take() {
+                    out.push((k, String::new()));
+                    in_value = true;
+                }
+            }
+            ',' if depth == 0 => in_value = false,
+            _ => {}
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_jsonc_object_members() {
+        let text = r#"{ "compilerOptions": { // aliases
+            "paths": { "@core/*": ["src/core/*"], "@app": ["src/app"], }, },
+          "dependencies": { "@nestjs/common": "^10", "@acme/shared": "workspace:*" } }"#;
+        assert_eq!(object_keys(text, "\"paths\""), vec!["@core/*", "@app"]);
+        assert_eq!(
+            object_entries(text, "\"dependencies\""),
+            vec![
+                ("@nestjs/common".to_string(), "^10".to_string()),
+                ("@acme/shared".to_string(), "workspace:*".to_string())
+            ]
+        );
+        assert_eq!(npm_package_name("@nestjs/common/x"), "@nestjs/common");
+        assert_eq!(npm_package_name("lodash/fp"), "lodash");
+    }
+}

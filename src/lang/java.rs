@@ -1,17 +1,20 @@
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use tree_sitter::{Language, Node, Tree};
 
 use crate::ir::{
     ArgExpr, CallSite, FieldDef, FileFacts, Import, LangId, LocalBinding, ParamDef, PrimitiveType,
     ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
-    normalize_type_name,
+    normalize_type_name, split_top_level,
 };
 use crate::lang::{
     LanguageLayer, callback_param_locals, compact_signature, constructor_call,
-    element_lambda_locals, find_enclosing_scope, method_ref, named, named_child_count, node_span,
-    node_text, project_element, receiver_link, resolve_bounded_type_ref, unwrap_parens,
+    element_lambda_locals, find_enclosing_scope, memo_receiver, method_ref, named,
+    named_child_count, node_span, node_text, project_element, receiver_link,
+    resolve_bounded_type_ref, unwrap_parens,
 };
 
 pub struct JavaLayer;
@@ -368,6 +371,46 @@ fn walk(
         "local_variable_declaration" => {
             if let Some(sym_idx) = cur_sym {
                 extract_local(node, src, sym_idx, type_bounds, facts);
+                // `Consumer<User> c = u -> u.greet()`: the interface's type arguments type the
+                // lambda's parameters.
+                let ty = node
+                    .child_by_field_name("type")
+                    .map(|t| node_text(t, src))
+                    .unwrap_or_default();
+                let lambda = node
+                    .child_by_field_name("declarator")
+                    .and_then(|d| d.child_by_field_name("value"))
+                    .filter(|v| v.kind() == "lambda_expression");
+                if let (Some(lambda), Some((base, args))) = (lambda, ty.split_once('<'))
+                    && matches!(
+                        base.trim(),
+                        "Consumer"
+                            | "Predicate"
+                            | "Function"
+                            | "UnaryOperator"
+                            | "BiConsumer"
+                            | "BiFunction"
+                            | "BiPredicate"
+                            | "BinaryOperator"
+                    )
+                {
+                    let args = split_top_level(args.trim_end().trim_end_matches('>'), ',');
+                    let unary = matches!(base.trim(), "UnaryOperator" | "BinaryOperator");
+                    for (i, p) in lambda_param_names(lambda, src).into_iter().enumerate() {
+                        let Some(arg) = args.get(if unary { 0 } else { i }) else {
+                            continue;
+                        };
+                        facts.symbols[sym_idx].locals.push(LocalBinding {
+                            name: p,
+                            decl_byte: lambda.start_byte(),
+                            scope_span: node_span(lambda),
+                            source: TypeSource::Explicit(resolve_bounded_type_ref(
+                                arg.trim(),
+                                type_bounds,
+                            )),
+                        });
+                    }
+                }
             }
         }
         // `case Circle c -> c.area()`: the binding lives in its own arm, so arms binding the
@@ -844,8 +887,22 @@ fn lombok_members(
     bounds: &HashMap<String, String>,
     facts: &mut FileFacts,
 ) {
-    // `import lombok.*;` is not kept in `facts.imports`, so look at the text.
-    if !src.windows(6).any(|w| w == b"lombok") {
+    // `import lombok.*;` is not kept in `facts.imports`, so look at the text, once per source:
+    // per class it made a file of n classes cost n^2.
+    thread_local! {
+        static MENTIONS_LOMBOK: Cell<(usize, usize, bool)> = const { Cell::new((0, 0, false)) };
+    }
+    let here = (src.as_ptr() as usize, src.len());
+    let mentions = MENTIONS_LOMBOK.with(|c| {
+        let (ptr, len, hit) = c.get();
+        if (ptr, len) == here {
+            return hit;
+        }
+        let hit = src.windows(6).any(|w| w == b"lombok");
+        c.set((here.0, here.1, hit));
+        hit
+    });
+    if !mentions {
         return;
     }
     let Some(body) = node.child_by_field_name("body") else {
@@ -1335,9 +1392,19 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
             })
         }
         "identifier" => Some(TypeSource::Alias(node_text(node, src).to_string())),
-        // `c ? new Foo() : foo`: both branches have the variable's type.
-        "ternary_expression" => infer_expr_source(node.child_by_field_name("consequence")?, src)
-            .or_else(|| infer_expr_source(node.child_by_field_name("alternative")?, src)),
+        // `c ? new Foo() : foo`: `var` takes the type both branches share; one only when they
+        // agree.
+        "ternary_expression" => {
+            let branch = |f: &str| {
+                node.child_by_field_name(f)
+                    .and_then(|n| infer_expr_source(n, src))
+                    .unwrap_or(TypeSource::Opaque)
+            };
+            Some(TypeSource::either(
+                branch("consequence"),
+                branch("alternative"),
+            ))
+        }
         "cast_expression" => node
             .child_by_field_name("type")
             .map(|t| TypeSource::Explicit(TypeRef::from_raw(node_text(t, src)))),
@@ -1346,6 +1413,10 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
 }
 
 fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
+    memo_receiver(node, src, 0, || parse_receiver_uncached(node, src))
+}
+
+fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
     let Some(_link) = receiver_link() else {
         return Some(ReceiverExpr::Unknown);
     };
@@ -1377,6 +1448,24 @@ fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
             ))))
         }
         "field_access" => {
+            let mut root = node;
+            while root.kind() == "field_access"
+                && root
+                    .child_by_field_name("field")
+                    .is_some_and(|f| !matches!(f.kind(), "this" | "super"))
+                && let Some(obj) = root.child_by_field_name("object")
+            {
+                root = unwrap_parens(obj);
+            }
+            // `Outer.this.repo.save()`, `make().repo.save()`: a field of a computed value.
+            if !matches!(root.kind(), "identifier" | "this") {
+                let obj = node.child_by_field_name("object")?;
+                let field = node_text(node.child_by_field_name("field")?, src);
+                return Some(ReceiverExpr::Field(
+                    Arc::new(parse_receiver(obj, src)?),
+                    field.to_string(),
+                ));
+            }
             let mut chain = Vec::new();
             collect_field_chain(node, src, &mut chain);
             if chain.is_empty() {
@@ -1398,7 +1487,7 @@ fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
             let receiver = node
                 .child_by_field_name("object")
                 .and_then(|o| parse_receiver(o, src))
-                .map(Box::new);
+                .map(Arc::new);
             let args = node.child_by_field_name("arguments");
             let arg_count = named_child_count(args);
             // `fetch(key, Foo.class)`: a repo method `<T> T fetch(String, Class<T>)` returns a Foo;
@@ -1479,7 +1568,7 @@ fn mapped_by_reference(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
         !matches!(&receiver, Some(ReceiverExpr::Ident(n)) if n.starts_with(char::is_uppercase)),
     );
     Some(ReceiverExpr::CallChain {
-        receiver: receiver.map(Box::new),
+        receiver: receiver.map(Arc::new),
         method: node_text(last, src).to_string(),
         arg_count,
     })
@@ -1511,7 +1600,7 @@ fn mapped_by_lambda(
         .as_ref()
         .and_then(|b| project_element(b, node_text(param, src), parse_receiver(body, src)?));
     Some(projected.unwrap_or(ReceiverExpr::CallChain {
-        receiver: base.map(Box::new),
+        receiver: base.map(Arc::new),
         method: method.to_string(),
         arg_count: 1,
     }))
@@ -1663,7 +1752,7 @@ fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
                         receiver: arg
                             .child_by_field_name("object")
                             .and_then(|o| parse_receiver(o, src))
-                            .map(Box::new),
+                            .map(Arc::new),
                         method: node_text(name_node, src).to_string(),
                         arg_count: named_child_count(arg.child_by_field_name("arguments")),
                     }

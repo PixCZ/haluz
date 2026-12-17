@@ -16,11 +16,11 @@ pub mod ts_js;
 pub mod vb;
 pub mod web;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use tree_sitter::{Language, Node, Tree};
 
@@ -957,10 +957,63 @@ fn tree_depth(tree: &Tree) -> usize {
 /// Links of a receiver expression an extractor follows (`a.b().c()...`): every call of a chain
 /// carries its whole receiver, so an unbounded one made a chain of n links cost n^2 at parse time
 /// and as deep a recursion; the links past it become `ReceiverExpr::Unknown`.
-const MAX_RECEIVER_LINKS: usize = 64;
+const MAX_RECEIVER_LINKS: usize = 4096;
 
 thread_local! {
     static RECEIVER_LINKS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// A node's span and kind, which a memoized receiver must still match.
+type NodeShape = (usize, usize, u16);
+
+/// Receivers parsed in the current source, by node: every call of a chain carries its whole
+/// receiver, so parsing it again per call made a chain of n links cost n^2 (tree-sitter field
+/// lookups compare names). Shared `Arc` links keep the stored chains linear too.
+#[derive(Default)]
+struct ReceiverMemo {
+    source: (usize, usize),
+    parsed: HashMap<(usize, usize), (NodeShape, Option<ReceiverExpr>)>,
+}
+
+thread_local! {
+    static RECEIVER_MEMO: RefCell<ReceiverMemo> = RefCell::new(ReceiverMemo::default());
+}
+
+/// `parse(node)` once per node of `src` (and `variant`, a parse option such as Go's receiver
+/// name): another source starts afresh, and a node id reused by another tree over the same
+/// buffer must match the stored span and kind.
+pub fn memo_receiver(
+    node: Node<'_>,
+    src: &[u8],
+    variant: usize,
+    parse: impl FnOnce() -> Option<ReceiverExpr>,
+) -> Option<ReceiverExpr> {
+    let source = (src.as_ptr() as usize, src.len());
+    let key = (node.id(), variant);
+    let shape = (node.start_byte(), node.end_byte(), node.kind_id());
+    let hit = RECEIVER_MEMO.with(|m| {
+        let mut m = m.try_borrow_mut().ok()?;
+        if m.source != source {
+            m.source = source;
+            m.parsed.clear();
+        }
+        m.parsed
+            .get(&key)
+            .filter(|(s, _)| *s == shape)
+            .map(|(_, r)| r.clone())
+    });
+    if let Some(hit) = hit {
+        return hit;
+    }
+    let parsed = parse();
+    RECEIVER_MEMO.with(|m| {
+        if let Ok(mut m) = m.try_borrow_mut()
+            && m.source == source
+        {
+            m.parsed.insert(key, (shape, parsed.clone()));
+        }
+    });
+    parsed
 }
 
 /// One level of a `parse_receiver` recursion, held while it runs.
@@ -990,15 +1043,19 @@ pub fn project_element(
     param: &str,
     body: ReceiverExpr,
 ) -> Option<ReceiverExpr> {
-    let inner = |r: Option<Box<ReceiverExpr>>| -> Option<Option<Box<ReceiverExpr>>> {
-        Some(Some(Box::new(project_element(base, param, *r?)?)))
+    let inner = |r: Option<Arc<ReceiverExpr>>| -> Option<Option<Arc<ReceiverExpr>>> {
+        Some(Some(Arc::new(project_element(
+            base,
+            param,
+            ReceiverExpr::clone(&*r?),
+        )?)))
     };
     Some(match body {
         ReceiverExpr::Ident(n) if n == param => base.clone(),
         ReceiverExpr::FieldChain(chain) if chain.first().is_some_and(|f| f == param) => chain
             .into_iter()
             .skip(1)
-            .fold(base.clone(), |r, f| ReceiverExpr::Field(Box::new(r), f)),
+            .fold(base.clone(), |r, f| ReceiverExpr::Field(Arc::new(r), f)),
         ReceiverExpr::CallChain {
             receiver,
             method,
@@ -1008,12 +1065,15 @@ pub fn project_element(
             method,
             arg_count,
         },
-        ReceiverExpr::Field(r, f) => {
-            ReceiverExpr::Field(Box::new(project_element(base, param, *r)?), f)
-        }
-        ReceiverExpr::Element(r) => {
-            ReceiverExpr::Element(Box::new(project_element(base, param, *r)?))
-        }
+        ReceiverExpr::Field(r, f) => ReceiverExpr::Field(
+            Arc::new(project_element(base, param, ReceiverExpr::clone(&r))?),
+            f,
+        ),
+        ReceiverExpr::Element(r) => ReceiverExpr::Element(Arc::new(project_element(
+            base,
+            param,
+            ReceiverExpr::clone(&r),
+        )?)),
         _ => return None,
     })
 }
@@ -1179,7 +1239,7 @@ pub fn method_ref(
 
 /// Iteration methods whose lambda gets the receiver's elements (`all.forEach(s -> ...)`,
 /// `items.Where(x => ...)`, `arr.map(s => ...)`, `opt.ifPresent(s -> ...)`).
-const ELEMENT_LAMBDA_METHODS: &[&str] = &[
+pub(crate) const ELEMENT_LAMBDA_METHODS: &[&str] = &[
     // Java streams / collections / Optional
     "forEach",
     "forEachOrdered",
@@ -1418,6 +1478,153 @@ pub fn top_level_scope(node: Node<'_>) -> Span {
     } else {
         scope
     }
+}
+
+/// Kinds that open a function or class of their own, across grammars: a function's `return`s
+/// and an assignment's reach stop there.
+const NESTED_FN_KINDS: &[&str] = &[
+    "arrow_function",
+    "function_expression",
+    "function",
+    "function_declaration",
+    "generator_function",
+    "generator_function_declaration",
+    "method_definition",
+    "class",
+    "class_declaration",
+    "class_body",
+    "function_definition",
+    "lambda",
+    "lambda_expression",
+    "lambda_literal",
+    "anonymous_function",
+    "anonymous_function_creation_expression",
+    "closure_expression",
+    "function_item",
+    "method_declaration",
+    "method",
+    "singleton_method",
+    "do_block",
+];
+
+/// Kinds that run their children in order, once, whenever they run themselves.
+const STRAIGHT_KINDS: &[&str] = &[
+    "expression_statement",
+    "parenthesized_expression",
+    "sequence_expression",
+    "await_expression",
+    "labeled_statement",
+    "expression_list",
+    "statement_block",
+    "block",
+    "compound_statement",
+    "body_statement",
+    "statements",
+    // Python `with`, C# `using`: the body runs whenever the statement does.
+    "with_statement",
+    "using_statement",
+];
+
+/// Every `return_kind` statement of a function body, none of a nested function or class.
+pub fn body_returns<'a>(body: Node<'a>, return_kind: &str) -> Vec<Node<'a>> {
+    let mut out = Vec::new();
+    let mut stack = vec![body];
+    while let Some(n) = stack.pop() {
+        if n.kind() == return_kind {
+            out.push(n);
+        } else if n == body || !NESTED_FN_KINDS.contains(&n.kind()) {
+            let mut c = n.walk();
+            let kids: Vec<Node<'a>> = n.named_children(&mut c).collect();
+            stack.extend(kids.into_iter().rev());
+        }
+    }
+    out
+}
+
+/// Whether an assignment surely ran once the code after it in the variable's scope runs:
+/// `None` when nothing between it and that scope (starting at `scope_start`; with none, the
+/// enclosing function) branches or loops, so it holds to the scope's end. Otherwise the block
+/// inside the branch it surely holds in (`if (c) { x = b; .. }`), else the assignment itself.
+pub fn branch_region(node: Node<'_>, scope_start: Option<usize>) -> Option<Span> {
+    let mut region = None;
+    let mut cur = node.parent();
+    while let Some(p) = cur {
+        let reached = match scope_start {
+            Some(s) => p.start_byte() <= s,
+            None => NESTED_FN_KINDS.contains(&p.kind()),
+        };
+        if reached {
+            return None;
+        }
+        if region.is_none()
+            && matches!(
+                p.kind(),
+                "statement_block"
+                    | "block"
+                    | "compound_statement"
+                    | "body_statement"
+                    | "statements"
+                    | "then"
+                    | "else"
+                    | "do"
+            )
+        {
+            region = Some(node_span(p));
+        }
+        if !STRAIGHT_KINDS.contains(&p.kind()) {
+            return Some(region.unwrap_or_else(|| node_span(node)));
+        }
+        cur = p.parent();
+    }
+    None
+}
+
+/// Records `name = value` (the assignment `node`) in symbol `sym_idx`: from here on the variable
+/// holds `source`, or, assigned in a branch, may hold it past the branch (`TypeSource::Branch`).
+/// A variable declared with a type keeps that type.
+pub fn reassign(
+    facts: &mut FileFacts,
+    sym_idx: usize,
+    node: Node<'_>,
+    name: &str,
+    source: TypeSource,
+) {
+    let Some(sym) = facts.symbols.get(sym_idx) else {
+        return;
+    };
+    let at = node.start_byte();
+    if sym
+        .params
+        .iter()
+        .any(|p| p.name == name && p.type_ref.is_some())
+    {
+        return;
+    }
+    let decl = sym
+        .locals
+        .iter()
+        .filter(|b| {
+            b.name == name
+                && b.decl_byte < at
+                && at <= b.scope_span.end_byte
+                && !matches!(b.source, TypeSource::Branch(_))
+        })
+        .max_by_key(|b| b.decl_byte);
+    if decl.is_some_and(|d| matches!(d.source, TypeSource::Explicit(_))) {
+        return;
+    }
+    let scope = decl.map(|d| d.scope_span);
+    let (scope_span, source) = match branch_region(node, scope.map(|s| s.start_byte)) {
+        None => (scope.unwrap_or_else(|| find_enclosing_scope(node)), source),
+        Some(region) => (region, TypeSource::Branch(Box::new(source))),
+    };
+    // At its end: the value is read before the variable holds it (`x = x.next`).
+    facts.symbols[sym_idx].locals.push(LocalBinding {
+        name: name.to_string(),
+        decl_byte: node.end_byte(),
+        scope_span,
+        source,
+    });
 }
 
 pub fn named_child_count(node: Option<Node<'_>>) -> usize {
