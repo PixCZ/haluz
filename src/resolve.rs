@@ -1160,6 +1160,17 @@ impl QuerySession {
         if !named.is_empty() {
             return named;
         }
+        // Lombok's `PostBuilder` lives in `Post`'s file.
+        if let Some(base) = ty
+            .strip_suffix("BuilderImpl")
+            .or_else(|| ty.strip_suffix("Builder"))
+            .filter(|b| starts_uppercase(b))
+        {
+            let named = self.files_named(base);
+            if !named.is_empty() {
+                return named;
+            }
+        }
         let mut out = Vec::new();
         let ty = ty.split('<').next().unwrap_or(ty);
         let (qual, base) = match ty.rsplit_once(['.', ':']) {
@@ -1313,6 +1324,48 @@ impl QuerySession {
                 src.lines()
                     .take(60)
                     .any(|l| l.strip_prefix("package ").is_some_and(|n| n.trim() == pkg))
+            })
+    }
+
+    /// Java: every def owned by `ty` is a nested `Outer.ty` (no Lombok builder), and the calling
+    /// file names `ty` but never `Outer`: its `ty` is another, same-named type.
+    // shortcut: a subclass of a subclass of `Outer` sees `ty` too; read supertypes if that shows up.
+    fn hidden_nested_owner(
+        &self,
+        path: &Path,
+        facts: &FileFacts,
+        defs: &[MatchedDef],
+        ty: &str,
+    ) -> bool {
+        if facts.lang != LangId::Java {
+            return false;
+        }
+        let Some(src) = self.sources.get(path) else {
+            return false;
+        };
+        let names = |word: &str| {
+            src.match_indices(word).any(|(i, _)| {
+                let ident = |c: char| c.is_alphanumeric() || c == '_';
+                !src[..i].ends_with(ident) && !src[i + word.len()..].starts_with(ident)
+            })
+        };
+        // A type the file never names reached it through a call or callback, typed elsewhere.
+        if !names(ty) {
+            return false;
+        }
+        let mut owned = defs
+            .iter()
+            .filter(|d| d.def.owner_type.as_deref() == Some(ty))
+            .peekable();
+        owned.peek().is_some()
+            && owned.all(|d| {
+                d.path != path
+                    && !d.def.signature.ends_with("// lombok")
+                    && self.files.get(&d.path).is_some_and(|f| {
+                        lexical_outers(f, ty)
+                            .first()
+                            .is_some_and(|outer| !names(outer))
+                    })
             })
     }
 
@@ -1650,7 +1703,7 @@ impl QuerySession {
                 defs.extend(found);
             }
         }
-        let exact_types = if bare_exact.is_empty() {
+        let mut exact_types = if bare_exact.is_empty() {
             exact_types
         } else {
             bare_exact
@@ -1679,7 +1732,12 @@ impl QuerySession {
                 .next()
                 .map(|c| c.to_uppercase().chain(cap).collect())
                 .unwrap_or_default();
-            accessors = ["get", "is", "set"].map(|p| format!("{p}{cap}")).to_vec();
+            accessors = ["get", "is", "set", "with"]
+                .map(|p| format!("{p}{cap}"))
+                .to_vec();
+            // Lombok's builder setter is named like the field, on `{Owner}Builder`.
+            // shortcut: a subclass's `@SuperBuilder` inheriting the setter is not followed.
+            let builders = [format!("{owner}Builder"), format!("{owner}BuilderImpl")];
             // shortcut: a second (Java-only) walk; fold the accessors into the first scan if
             // field queries on large Java repos get slow.
             let pat: Vec<String> = accessors
@@ -1704,7 +1762,15 @@ impl QuerySession {
                             || set_contains(&exact_types, o, false)
                             || set_contains(&hierarchy_types, o, false)
                     });
-                    if owned && accessors.contains(&sym.name) {
+                    let builder = sym.name == symbol
+                        && sym
+                            .owner_type
+                            .as_ref()
+                            .is_some_and(|o| builders.contains(o));
+                    if builder {
+                        exact_types.extend(builders.iter().cloned());
+                    }
+                    if (owned && accessors.contains(&sym.name)) || builder {
                         defs.push(MatchedDef {
                             path: path.clone(),
                             sym_idx: idx,
@@ -1818,7 +1884,17 @@ impl QuerySession {
     fn owner_candidates(&mut self, owner: &str, symbol: &str) -> Result<OwnerScope, String> {
         self.extra_walks_remaining = 0;
         let exts = all_extensions();
-        let owner_pat = word_pattern(owner);
+        // `PostBuilder.title`: a Lombok builder is named nowhere; the files naming `Post` declare
+        // and call it.
+        let owner_pat = match owner
+            .strip_suffix("BuilderImpl")
+            .or_else(|| owner.strip_suffix("Builder"))
+        {
+            Some(base) if starts_uppercase(base) => {
+                format!("{}|{}", word_pattern(owner), word_pattern(base))
+            }
+            _ => word_pattern(owner),
+        };
         let sym_pat = ident_boundary_pattern(symbol);
         let combined_pat = format!("{owner_pat}|{sym_pat}");
 
@@ -2348,6 +2424,10 @@ impl QuerySession {
                                 })
                         })
                     {
+                        filtered_out += 1;
+                        continue;
+                    }
+                    if self.hidden_nested_owner(path, &facts, defs, &resolved_base) {
                         filtered_out += 1;
                         continue;
                     }
@@ -3866,14 +3946,19 @@ impl QuerySession {
                     (!ty.is_empty()).then(|| (ty, format!("lookup {method}<>()")))
                 };
                 let factory = dotnet && GENERIC_FACTORY_METHODS.contains(&method.as_str());
-                if self.is_outside_callee(
-                    file_path,
-                    facts,
-                    call,
-                    receiver.as_deref(),
-                    method,
-                    depth,
-                ) {
+                // Java's class-literal argument fixes only a repo method's `Class<T>` parameter;
+                // a library's (`LoggerFactory.getLogger(Foo.class)`) says nothing.
+                let java = facts.lang == LangId::Java;
+                if !java
+                    && self.is_outside_callee(
+                        file_path,
+                        facts,
+                        call,
+                        receiver.as_deref(),
+                        method,
+                        depth,
+                    )
+                {
                     if factory {
                         return type_arg(0);
                     }
@@ -3896,11 +3981,26 @@ impl QuerySession {
                 );
                 match &declared {
                     Some(t) if is_type_param(t) => {
-                        if let Some(i) = self.method_type_param(facts, method, t) {
+                        if java {
+                            if std::iter::once(facts)
+                                .chain(self.files.values())
+                                .flat_map(|f| &f.symbols)
+                                .any(|s| s.name == *method && class_param(s).as_ref() == Some(t))
+                            {
+                                return Some((class.clone(), format!("lookup {method}()")));
+                            }
+                        } else if let Some(i) = self.method_type_param(facts, method, t) {
                             return type_arg(i);
                         }
                     }
                     None if factory => return type_arg(0),
+                    // A library data client's `client.fetch(User.class, name)`.
+                    None if java
+                        && *arg_count >= 2
+                        && matches!(method.as_str(), "fetch" | "get" | "list" | "listAll") =>
+                    {
+                        return Some((class.clone(), format!("lookup {method}()")));
+                    }
                     _ => {}
                 }
                 let ret = self.resolve_call_return_type(
@@ -3977,7 +4077,19 @@ impl QuerySession {
                     )?
                 };
                 for (i, field) in parts.iter().enumerate().skip(1) {
-                    cur_type = self.resolve_field_type(&cur_type, field, file_path)?;
+                    cur_type = match self.resolve_field_type(&cur_type, field, file_path) {
+                        Some(t) => t,
+                        // `Outer.Inner.m()`: a nested type named through its enclosing one
+                        // (`Outer.INSTANCE` is a field).
+                        None if how == "static"
+                            && starts_uppercase(field)
+                            && field.contains(char::is_lowercase) =>
+                        {
+                            cur_type.clone_from(field);
+                            continue;
+                        }
+                        None => return None,
+                    };
                     // `sutProvider.Sut` of a `SutProvider<CipherService>`: the type argument.
                     if is_type_param(&cur_type)
                         && let Some(raw) = self.receiver_declared_type(
@@ -4170,6 +4282,34 @@ impl QuerySession {
             && let Some(field_ty) = self.resolve_field_type(owner, name, file_path)
         {
             return Some((field_ty, "field".to_string()));
+        }
+        // A local or parameter of an enclosing function, captured by a method of an anonymous
+        // class (`new TypeAdapter<T>() { void write(..) { delegate.write(..); } }`).
+        let mut outer = enclosing_sym.and_then(|i| enclosing_function(facts, i));
+        while let Some(o) = outer {
+            let sym = &facts.symbols[o];
+            if let Some(binding) = find_visible_local(&sym.locals, name, byte_offset, ci) {
+                let source = binding.source.clone();
+                let owner = sym.owner_type.clone();
+                return self.resolve_type_source(
+                    file_path,
+                    facts,
+                    Some(o),
+                    owner.as_deref(),
+                    binding.decl_byte,
+                    &source,
+                    depth + 1,
+                );
+            }
+            if let Some(tr) = sym
+                .params
+                .iter()
+                .find(|p| eq_name(&p.name, name, ci))
+                .and_then(|p| p.type_ref.as_ref())
+            {
+                return Some((qualified_type(facts, tr), "param".to_string()));
+            }
+            outer = enclosing_function(facts, o);
         }
         // A field of an enclosing class is in scope in a nested one (a JUnit `@Nested` class).
         if let Some(inner) = enclosing_type {
@@ -4484,6 +4624,9 @@ impl QuerySession {
         match recv {
             ReceiverExpr::CallChain {
                 receiver, method, ..
+            }
+            | ReceiverExpr::Lookup {
+                receiver, method, ..
             } => {
                 if ELEMENT_PRESERVING_METHODS.contains(&method.as_str()) {
                     return receiver.as_deref().is_some_and(|r| {
@@ -4574,6 +4717,20 @@ impl QuerySession {
                     )
                     .and_then(|raw| element_raw(&raw));
             }
+            // `client.fetch(Foo.class, n)` of `<T> Optional<T> fetch(Class<T>, String)`.
+            ReceiverExpr::Lookup { method, class, .. } if facts.lang == LangId::Java => {
+                return std::iter::once(facts)
+                    .chain(self.files.values())
+                    .flat_map(|f| &f.symbols)
+                    .filter(|s| s.name == *method)
+                    .find_map(|s| {
+                        let t = class_param(s)?;
+                        Some(apply_subst(
+                            &s.return_type.as_ref()?.raw,
+                            &[(t, class.clone())],
+                        ))
+                    });
+            }
             _ => return None,
         };
         let sym = enclosing_sym.and_then(|i| facts.symbols.get(i));
@@ -4617,6 +4774,23 @@ impl QuerySession {
             .or_else(|| self.member_raw(facts, enclosing_type?, name))
         {
             return Some(raw);
+        }
+        let mut outer = enclosing_sym.and_then(|i| enclosing_function(facts, i));
+        while let Some(o) = outer {
+            let sym = &facts.symbols[o];
+            if find_visible_local(&sym.locals, name, byte_offset, ci).is_some() {
+                return self.receiver_declared_type(
+                    facts,
+                    Some(o),
+                    sym.owner_type.as_deref(),
+                    byte_offset,
+                    recv,
+                );
+            }
+            if let Some(p) = sym.params.iter().find(|p| eq_name(&p.name, name, ci)) {
+                return p.type_ref.as_ref().map(|tr| tr.raw.clone());
+            }
+            outer = enclosing_function(facts, o);
         }
         if let Some(raw) = lexical_outers(facts, enclosing_type.unwrap_or_default())
             .iter()
@@ -4704,14 +4878,18 @@ impl QuerySession {
             ),
         };
 
+        // A receiver of unknown type: any same-named method may be meant, so its return type
+        // counts only when every loaded definition agrees on it.
+        let blind = receiver.is_some() && target_owner.is_none() && module.is_none();
         // Check current file first to avoid unnecessary ripgrep when helper is local.
-        if let Some(ret) = lookup(facts) {
+        if !blind && let Some(ret) = lookup(facts) {
             return Some(ret);
         }
 
         let owner_key = target_owner
             .clone()
-            .or_else(|| module.as_ref().map(|m| format!("mod {m}")));
+            .or_else(|| module.as_ref().map(|m| format!("mod {m}")))
+            .or_else(|| blind.then(|| "?".to_string()));
         let cache_key = (
             owner_key,
             callback.map_or_else(
@@ -4722,6 +4900,35 @@ impl QuerySession {
         );
         if let Some(cached) = self.return_type_cache.get(&cache_key) {
             return cached.clone();
+        }
+        if blind {
+            let mut found: Option<String> = None;
+            for f in std::iter::once(facts).chain(self.files.values()) {
+                let Some(ret) = lookup(f) else {
+                    continue;
+                };
+                let ci = f.lang.is_case_insensitive();
+                let base = normalize_type_name(&ret);
+                // Same-named methods of several types in one file must agree as well.
+                let differs = found
+                    .as_ref()
+                    .is_some_and(|prev| normalize_type_name(prev) != base)
+                    || f.symbols
+                        .iter()
+                        .filter(|s| eq_name(&s.name, method, ci) && s.params.len() == arg_count)
+                        .filter_map(|s| s.return_type.as_ref())
+                        .map(|tr| normalize_type_name(&qualified_type(f, tr)))
+                        .any(|t| !t.is_empty() && t != "void" && t != base);
+                if differs {
+                    self.return_type_cache.insert(cache_key, None);
+                    return None;
+                }
+                found.get_or_insert(ret);
+            }
+            if found.is_some() {
+                self.return_type_cache.insert(cache_key, found.clone());
+                return found;
+            }
         }
 
         // Check all already-loaded files in memory before touching the filesystem.
@@ -6396,6 +6603,25 @@ fn outer_declaring(facts: &FileFacts, inner: &str, method: &str) -> Option<Strin
     lexical_outers(facts, inner).into_iter().find(|t| owns(t))
 }
 
+/// The function whose body declares symbol `idx` (a method of an anonymous or local class, a
+/// nested function): its locals and parameters are in scope there.
+fn enclosing_function(facts: &FileFacts, idx: usize) -> Option<usize> {
+    let span = facts.symbols.get(idx)?.span;
+    facts
+        .symbols
+        .iter()
+        .enumerate()
+        .filter(|(i, s)| {
+            *i != idx
+                && s.kind != SymbolKind::Variable
+                && s.span != span
+                && s.span.start_byte <= span.start_byte
+                && span.end_byte <= s.span.end_byte
+        })
+        .min_by_key(|(_, s)| s.span.end_byte - s.span.start_byte)
+        .map(|(i, _)| i)
+}
+
 /// Java: the classes lexically enclosing `inner` in this file, innermost first.
 fn lexical_outers(facts: &FileFacts, inner: &str) -> Vec<String> {
     if facts.lang != LangId::Java {
@@ -6505,6 +6731,15 @@ fn own_type_params(sym: &SymbolDef) -> Vec<String> {
             (end > 0).then(|| p[..end].to_string())
         })
         .collect()
+}
+
+/// The type parameter `T` a Java method fixes through a `Class<T>` parameter.
+fn class_param(sym: &SymbolDef) -> Option<String> {
+    own_type_params(sym).into_iter().find(|t| {
+        [format!("Class<{t}>"), format!("Class<? extends {t}>")]
+            .iter()
+            .any(|c| sym.signature.contains(c))
+    })
 }
 
 /// `List<T>` with `T` -> `User` gives `List<User>`: whole identifiers only.
@@ -6620,8 +6855,9 @@ fn lookup_field_in_facts(
 }
 
 /// Bound on nested type resolution (receiver -> local -> call chain -> ...); stream chains like
-/// `all.stream().filter(..).forEach(s -> ..)` need about six levels.
-const MAX_RESOLVE_DEPTH: u8 = 8;
+/// `all.stream().filter(..).forEach(s -> ..)` need about six levels, and each call of a fluent
+/// builder chain (`X.builder().a(..).b(..)...build()`) about three.
+const MAX_RESOLVE_DEPTH: u8 = 32;
 
 /// A plain collection type (`List<Cart>`, `Vec<Cart>`, `list[Cart]`), not a wrapper such as
 /// `Optional<Cart>` or `Task<Cart>` whose members are the element's.

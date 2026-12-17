@@ -172,6 +172,15 @@ const WRAPPER_TYPES: &[&str] = &[
     "Queue",
     "Deque",
     "ArrayDeque",
+    "BlockingQueue",
+    "BlockingDeque",
+    "DelayQueue",
+    "PriorityQueue",
+    "LinkedBlockingQueue",
+    "ArrayBlockingQueue",
+    "PriorityBlockingQueue",
+    "ConcurrentLinkedQueue",
+    "CopyOnWriteArrayList",
     "SortedSet",
     "TreeSet",
     "LinkedHashSet",
@@ -475,13 +484,23 @@ pub fn callback_param_type(raw: &str, idx: usize) -> Option<TypeRef> {
         let s = s.trim_end_matches('?');
         let start = s.find('<')?;
         let args = split_top_level(s.strip_suffix('>')?.get(start + 1..)?, ',');
-        let inputs = match normalize_type_name(s.get(..start)?).as_str() {
+        let (inputs, idx) = match normalize_type_name(s.get(..start)?).as_str() {
             "Expression" => return callback_param_type(args.first()?, idx),
-            "Action" => &args[..],
-            "Func" => args.split_last()?.1,
+            // Java's `java.util.function` interfaces
+            "Action" | "Consumer" | "BiConsumer" | "Predicate" | "BiPredicate"
+            | "ToIntFunction" | "ToLongFunction" | "ToDoubleFunction" => (&args[..], idx),
+            "Func" | "Function" | "BiFunction" => (args.split_last()?.1, idx),
+            // `(a, b) -> ..` of a `BinaryOperator<T>`: both are `T`.
+            "UnaryOperator" | "BinaryOperator" if idx < 2 => (&args[..], 0),
             _ => return None,
         };
-        let tr = TypeRef::from_raw(inputs.get(idx)?);
+        let tr = TypeRef::from_raw(
+            inputs
+                .get(idx)?
+                .trim()
+                .trim_start_matches("? super ")
+                .trim_start_matches("? extends "),
+        );
         return (!tr.base.is_empty()).then_some(tr);
     }
     let mut depth = 0i32;

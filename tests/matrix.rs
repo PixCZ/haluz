@@ -1009,6 +1009,207 @@ test "saves" {
 /// Go interface methods and package-qualified types, module constants in outlines, and
 /// queries by an import alias.
 const GAPS: &[Case] = &[
+    Case {
+        lang: "java-callback-param-of-functional-interface",
+        files: &[
+            (
+                "Emitter.java",
+                "import java.util.function.Consumer;\npublic interface Emitter {\n    void emit(String type, Consumer<Payload.PayloadBuilder> data);\n}\n",
+            ),
+            (
+                "Payload.java",
+                "public class Payload {\n    public static class PayloadBuilder {\n        public PayloadBuilder subject(String s) { return this; }\n    }\n}\n",
+            ),
+            (
+                "Other.java",
+                "public class Other {\n    Other subject(String s) { return this; }\n}\n",
+            ),
+            (
+                "Use.java",
+                "public class Use {\n    private final Emitter emitter;\n    private final Other other;\n    void go() {\n        emitter.emit(\"t\", builder -> builder.subject(\"x\"));\n        other.subject(\"y\");\n    }\n}\n",
+            ),
+        ],
+        checks: &[
+            Has(
+                "PayloadBuilder.subject",
+                "builder.subject(\"x\")",
+                "exact: PayloadBuilder",
+            ),
+            Not("PayloadBuilder.subject", "other.subject(\"y\")", ""),
+        ],
+    },
+    Case {
+        lang: "java-lombok-superbuilder-and-nested-data",
+        files: &[
+            (
+                "Base.java",
+                "import lombok.*;\nimport lombok.experimental.SuperBuilder;\n@Data\n@SuperBuilder\npublic class Base {\n    private String name;\n}\n",
+            ),
+            (
+                "Post.java",
+                "import lombok.*;\nimport lombok.experimental.SuperBuilder;\n@Data\n@SuperBuilder\npublic class Post extends Base {\n    private String content;\n    @Data\n    public static class Spec {\n        private boolean publish;\n    }\n}\n",
+            ),
+            (
+                "Other.java",
+                "public class Other {\n    void setPublish(boolean b) {}\n    Other content(String s) { return this; }\n}\n",
+            ),
+            (
+                "Use.java",
+                "public class Use {\n    Post make(Post.Spec spec, Other o) {\n        spec.setPublish(true);\n        o.setPublish(false);\n        o.content(\"x\");\n        return Post.builder().name(\"n\").content(\"c\").build();\n    }\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("Spec.setPublish", "spec.setPublish(true)", "exact: Spec"),
+            Not("Spec.setPublish", "o.setPublish(false)", ""),
+            Def("PostBuilder.content", "content(String content)"),
+            Has("PostBuilder.content", ".content(\"c\")", "PostBuilder"),
+            Not("PostBuilder.content", "o.content(\"x\")", ""),
+            Has("BaseBuilder.name", ".name(\"n\")", "PostBuilder"),
+            Has("PostBuilder.build", ".build()", "PostBuilder"),
+            // A field query (and so `impact` on a changed field) reaches its builder setter.
+            Has("Post.content", ".content(\"c\")", "PostBuilder"),
+            Not("Post.content", "o.content(\"x\")", ""),
+        ],
+    },
+    Case {
+        lang: "java-lombok-record-ctor-builders-long-chain",
+        files: &[
+            (
+                "Reason.java",
+                "import lombok.Builder;\n@Builder\npublic record Reason(String a, String b, String c, String d, String e, String f, String commentName) {}\n",
+            ),
+            (
+                "Ev.java",
+                "import lombok.Builder;\npublic class Ev {\n    private final String client;\n    @Builder\n    Ev(String client) { this.client = client; }\n}\n",
+            ),
+            (
+                "Other.java",
+                "public class Other {\n    Other commentName(String s) { return this; }\n    Other client(String s) { return this; }\n    void build() {}\n}\n",
+            ),
+            (
+                "Use.java",
+                "public class Use {\n    void go(Other other) {\n        Reason.builder().a(\"1\").b(\"2\").c(\"3\").d(\"4\").e(\"5\").f(\"6\").commentName(\"c\").build();\n        Ev.builder().client(\"x\").build();\n        other.commentName(\"z\").client(\"y\").build();\n    }\n}\n",
+            ),
+        ],
+        checks: &[
+            Has(
+                "ReasonBuilder.commentName",
+                "commentName(\"c\")",
+                "exact: ReasonBuilder",
+            ),
+            Not("ReasonBuilder.commentName", "other.commentName(\"z\")", ""),
+            Has(
+                "ReasonBuilder.build",
+                "commentName(\"c\").build()",
+                "exact: ReasonBuilder",
+            ),
+            Has("EvBuilder.client", "client(\"x\")", "exact: EvBuilder"),
+            Not("EvBuilder.client", "client(\"y\")", ""),
+        ],
+    },
+    Case {
+        lang: "java-captured-locals-qualified-this-super",
+        files: &[
+            (
+                "Adapter.java",
+                "public abstract class Adapter<T> {\n    abstract void write(T v);\n    void flush() {}\n}\n",
+            ),
+            (
+                "Other.java",
+                "public class Other {\n    void write(Object v) {}\n    void helper() {}\n    void flush() {}\n}\n",
+            ),
+            (
+                "Factory.java",
+                "public class Factory {\n    Adapter<String> make(Adapter<String> delegate, Other other) {\n        return new Adapter<String>() {\n            @Override\n            void write(String v) {\n                delegate.write(v);\n                other.write(v);\n                Factory.this.helper();\n                super.flush();\n            }\n        };\n    }\n    void helper() {}\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("Adapter.write", "delegate.write(v)", "Adapter"),
+            Not("Adapter.write", "other.write(v)", ""),
+            Has("Factory.helper", "Factory.this.helper()", "exact: Factory"),
+            Not("Other.helper", "Factory.this.helper()", ""),
+            Has("Adapter.flush", "super.flush()", "Adapter"),
+            Not("Other.flush", "super.flush()", ""),
+        ],
+    },
+    Case {
+        lang: "java-unresolved-receiver-name-only-return",
+        files: &[
+            (
+                "Two.java",
+                "public class Two {\n    static class A { Item getItem() { return null; } Item getOnly() { return null; } }\n    static class B { Other getItem() { return null; } }\n}\nclass Item { void run() {} }\nclass Other { void run() {} }\n",
+            ),
+            (
+                "Use.java",
+                "public class Use {\n    void go() {\n        unknown().getItem().run();\n        unknown().getOnly().run();\n    }\n}\n",
+            ),
+        ],
+        checks: &[
+            Not("Item.run", "getItem().run()", "exact"),
+            Has("Item.run", "getOnly().run()", "exact: Item"),
+        ],
+    },
+    Case {
+        lang: "java-same-named-nested-type",
+        files: &[
+            (
+                "Finder.java",
+                "public class Finder {\n    static class Query { int page() { return 1; } }\n    int find(Query q) { return q.page(); }\n}\n",
+            ),
+            ("Query.java", "public class Query extends Base {}\n"),
+            (
+                "Base.java",
+                "public class Base {\n    int page() { return 0; }\n}\n",
+            ),
+            (
+                "Svc.java",
+                "public class Svc {\n    int serve(Query q) { return q.page() + 1; }\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("Query.page", "return q.page();", "exact: Query"),
+            Not("Query.page", "q.page() + 1", ""),
+        ],
+    },
+    Case {
+        lang: "java-class-literal-generic-and-reactive-chains",
+        files: &[
+            (
+                "Fetcher.java",
+                "import java.util.Optional;\npublic class Fetcher {\n    <T> Optional<T> fetch(String key, Class<T> type) { return Optional.empty(); }\n}\n",
+            ),
+            (
+                "Basic.java",
+                "public class Basic {\n    String getLogo() { return \"\"; }\n}\n",
+            ),
+            (
+                "Other.java",
+                "public class Other {\n    String getLogo() { return \"\"; }\n}\n",
+            ),
+            (
+                "Holder.java",
+                "public class Holder {\n    Basic basic() { return null; }\n    public static class Inner { static Basic make() { return null; } }\n}\n",
+            ),
+            (
+                "Use.java",
+                "import java.util.List;\nimport java.util.concurrent.DelayQueue;\nimport org.slf4j.LoggerFactory;\npublic class Use {\n    DelayQueue<Basic> queue;\n    void go(Fetcher f, List<Holder> hs, boolean flag) throws Exception {\n        f.fetch(\"k\", Basic.class).filter(b -> b != null).map(b -> b.getLogo());\n        var x = f.fetch(\"k\", Basic.class).orElseThrow();\n        x.getLogo();\n        var n = flag ? new Basic() : null;\n        n.getLogo();\n        queue.take().getLogo();\n        hs.stream().map(Holder::basic).forEach(h -> h.getLogo());\n        Holder.Inner.make().getLogo();\n        LoggerFactory.getLogger(Other.class).getLogo();\n    }\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("Basic.getLogo", "map(b -> b.getLogo())", "exact: Basic"),
+            Has("Basic.getLogo", "x.getLogo()", "exact: Basic"),
+            Has("Basic.getLogo", "n.getLogo()", "exact: Basic"),
+            Has("Basic.getLogo", "queue.take().getLogo()", "exact: Basic"),
+            Has("Basic.getLogo", "h.getLogo()", "exact: Basic"),
+            Has(
+                "Basic.getLogo",
+                "Holder.Inner.make().getLogo()",
+                "exact: Basic",
+            ),
+            Not("Other.getLogo", "getLogger(Other.class).getLogo()", ""),
+            Not("Basic.getLogo", "getLogger(Other.class).getLogo()", ""),
+        ],
+    },
     // Czech names: the scan, the word edges and case folding must not stop at `ž` or `Č`.
     Case {
         lang: "csharp-czech-names",
