@@ -677,15 +677,6 @@ pub fn explore_structured_with_ceiling(
     crate::vfs::with_query_cache(|| explore_with_retry(req, ceiling))
 }
 
-/// Like `explore_structured_with_ceiling`, but never answers for a similar name: callers that
-/// report on exactly the requested symbol (impact) must see "not found" as such.
-pub fn explore_structured_exact_with_ceiling(
-    req: &ExploreRequest,
-    ceiling: Option<&Path>,
-) -> Result<ExploreResult, String> {
-    crate::vfs::with_query_cache(|| explore_scoped(req, ceiling))
-}
-
 fn explore_with_retry(
     req: &ExploreRequest,
     ceiling: Option<&Path>,
@@ -730,7 +721,7 @@ pub const CODE_EXPLORE_USAGE_HINT: &str = "\
 - Multi-term (up to 6): `TypeA TypeB Type.method`\n\
 - File outline / prefer file: `src/path/file.ext`, `src/path/file.ext SymA SymB`\n\
 - Web / config / SQL / literal text: `.class-name`, `<tag-name>`, `a.b.key`, `dbo.Table`, `\"exact text\"` (`\"a\" \"b\"`)\n\
-- Impact (blast radius — callers + tests): `impact [depth=1..3] <Type.method|Symbol|file:a-b|file>...` or `impact <unified diff>`\n\
+- Impact (blast radius — callers + tests): `impact [depth=1..3] <Type.method|Symbol|file:a-b|file>...`, `impact diff:FILE` or `impact <unified diff>`\n\
 - Params: `query` (required), `path` (optional repo root/subdir), `max_results` (1..200, default 20), `include_source` (bool, default true; false = locations only)";
 
 fn explore_scoped(req: &ExploreRequest, ceiling: Option<&Path>) -> Result<ExploreResult, String> {
@@ -846,6 +837,12 @@ fn explore_scoped(req: &ExploreRequest, ceiling: Option<&Path>) -> Result<Explor
     explore_at_root(req, &canon, None)
 }
 
+/// Looks `req` up in exactly `req.path`, a canonical directory: result paths stay relative to
+/// it, with no repository-root expansion or prefixing.
+pub(crate) fn explore_in_root(req: &ExploreRequest) -> Result<ExploreResult, String> {
+    explore_at_root(req, &req.path, None)
+}
+
 /// Path for messages: Windows canonical paths carry a `\\?\` prefix that means nothing to a user.
 pub(crate) fn plain_path(path: &Path) -> String {
     let s = path.display().to_string();
@@ -872,7 +869,7 @@ pub(crate) fn is_broad_directory(canon: &Path) -> bool {
     false
 }
 
-fn find_repo_root(start_dir: &Path, ceiling: Option<&Path>) -> Option<PathBuf> {
+pub(crate) fn find_repo_root(start_dir: &Path, ceiling: Option<&Path>) -> Option<PathBuf> {
     let canon_ceiling = ceiling.and_then(|c| crate::vfs::canonicalize(c).ok());
     let mut cur = start_dir.to_path_buf();
     loop {

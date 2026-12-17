@@ -111,6 +111,8 @@ impl LangId {
                     LangId::Css
                 )
                 | (LangId::Xml, LangId::Java | LangId::Kotlin)
+                // FFI
+                | (LangId::Rust | LangId::Swift | LangId::Zig | LangId::Go, LangId::C)
         )
     }
 }

@@ -7,7 +7,7 @@ use serde::Serialize;
 use crate::ir::{LangId, SymbolDef, SymbolKind, TypeKind};
 use crate::lang::{all_extensions, for_path, parse_files_parallel};
 use crate::resolve::{
-    ExploreRequest, ExploreResult, explore_structured_exact_with_ceiling, ident_boundary_pattern,
+    ExploreRequest, ExploreResult, explore_in_root, find_repo_root, ident_boundary_pattern,
     is_broad_directory, plain_path,
 };
 use crate::sandbox::{missing_within_root, validate_path_within_root};
@@ -301,7 +301,7 @@ pub fn read_diff_file(path: &Path, label: &str, ceiling: Option<&Path>) -> Resul
         None => path.to_path_buf(),
     };
     match vfs::read_file_capped(&safe, MAX_DIFF_BYTES) {
-        Some(bytes) => Ok(decode_diff_bytes(&bytes)),
+        Some(bytes) => Ok(decode_diff_bytes(bytes)),
         None => Err(if !vfs::exists(&safe) {
             format!("diff file `{label}` does not exist")
         } else if !vfs::is_file(&safe) {
@@ -316,7 +316,7 @@ pub fn read_diff_file(path: &Path, label: &str, ceiling: Option<&Path>) -> Resul
 
 /// Text of a diff file. Windows PowerShell 5.1 writes `>` redirects as UTF-16 with a BOM, so
 /// that and a UTF-8 BOM are accepted too.
-pub fn decode_diff_bytes(bytes: &[u8]) -> String {
+pub fn decode_diff_bytes(bytes: Vec<u8>) -> String {
     let utf16 = |rest: &[u8], le: bool| {
         let units: Vec<u16> = rest
             .as_chunks::<2>()
@@ -332,11 +332,13 @@ pub fn decode_diff_bytes(bytes: &[u8]) -> String {
             .collect();
         String::from_utf16_lossy(&units)
     };
-    match bytes {
+    match bytes.as_slice() {
         [0xFF, 0xFE, rest @ ..] => utf16(rest, true),
         [0xFE, 0xFF, rest @ ..] => utf16(rest, false),
         [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
-        _ => String::from_utf8_lossy(bytes).into_owned(),
+        // Valid UTF-8 keeps its buffer instead of being copied.
+        _ => String::from_utf8(bytes)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
     }
 }
 
@@ -441,119 +443,188 @@ fn merge_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     merged
 }
 
+struct HunkState {
+    cur_line: usize,
+    old_rem: usize,
+    new_rem: usize,
+    header_fallback: (usize, usize),
+    recorded_any: bool,
+    /// An open run of `-` lines; true once one of them defines something.
+    deletion: Option<bool>,
+}
+
+impl HunkState {
+    /// A run of `-` lines that no `+` line replaced leaves only a place in the new file. A deleted
+    /// definition must not mark its neighbour, so it becomes the inverted range `(cur, cur - 1)`,
+    /// which only a span holding both surrounding lines overlaps.
+    fn close_deletion(&mut self, ranges: Option<&mut Vec<(usize, usize)>>) {
+        if let Some(has_def) = self.deletion.take()
+            && let Some(ranges) = ranges
+        {
+            let ln = self.cur_line.max(1);
+            push_range(ranges, (ln, if has_def { ln - 1 } else { ln }));
+            self.recorded_any = true;
+        }
+    }
+}
+
+/// Appends a range, extending the last one in place when they touch: a large diff would otherwise
+/// keep one entry per changed line.
+fn push_range(ranges: &mut Vec<(usize, usize)>, (start, end): (usize, usize)) {
+    if let Some(last) = ranges.last_mut()
+        && start >= last.0
+        && start <= last.1.saturating_add(1)
+    {
+        last.1 = last.1.max(end);
+    } else {
+        ranges.push((start, end));
+    }
+}
+
+fn is_code_path(path: &Path) -> bool {
+    for_path(path).is_some_and(|l| !l.id().is_config() && l.id() != LangId::Markdown)
+}
+
+/// Path part of a `---` / `+++` line, without the tab-separated label.
+fn header_path_part(raw: &str) -> &str {
+    raw.split('\t').next().unwrap_or(raw).trim()
+}
+
+/// True when a `diff --git` line spells its two sides with one of git's prefix pairs. Without one
+/// (`--no-prefix`), a leading `c/` or `b/` is a directory.
+fn git_header_has_prefixes(rest: &str) -> bool {
+    const PAIRS: &[(char, char)] = &[
+        ('a', 'b'),
+        ('i', 'w'),
+        ('c', 'w'),
+        ('c', 'i'),
+        ('o', 'w'),
+        ('1', '2'),
+    ];
+    let rest = rest.trim_start_matches('"');
+    PAIRS.iter().any(|&(x, y)| {
+        // `-R` swaps the sides.
+        [(x, y), (y, x)].iter().any(|&(old, new)| {
+            rest.starts_with(&format!("{old}/"))
+                && (rest.contains(&format!(" {new}/")) || rest.contains(&format!(" \"{new}/")))
+        })
+    })
+}
+
 pub fn parse_unified_diff(diff: &str) -> (Vec<ImpactInput>, Vec<String>) {
     let mut file_ranges: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
     let mut notes: Vec<String> = Vec::new();
     let mut seen_deleted: HashSet<String> = HashSet::new();
     let mut removed_defs: BTreeSet<String> = BTreeSet::new();
     let mut added_defs: BTreeSet<String> = BTreeSet::new();
-    let all_lines: Vec<&str> = diff.lines().collect();
 
     let mut pending_old: Option<String> = None;
     let mut cur_file: Option<String> = None;
-
-    struct HunkState {
-        cur_line: usize,
-        old_rem: usize,
-        new_rem: usize,
-        header_fallback: (usize, usize),
-        recorded_any: bool,
-    }
     let mut hunk: Option<HunkState> = None;
+    // Definitions are read from code only: prose such as "the class x is" is not one.
+    let mut in_code = true;
+    let mut git_no_prefix = false;
+    let mut strip = true;
 
     let flush_hunk = |h_opt: &mut Option<HunkState>,
                       cur: Option<&str>,
                       map: &mut BTreeMap<String, Vec<(usize, usize)>>| {
-        if let Some(h) = h_opt.take()
+        if let Some(mut h) = h_opt.take()
             && let Some(file) = cur
-            && !h.recorded_any
         {
-            map.entry(file.to_string())
-                .or_default()
-                .push(h.header_fallback);
+            h.close_deletion(map.get_mut(file));
+            if !h.recorded_any {
+                push_range(map.entry(file.to_string()).or_default(), h.header_fallback);
+            }
         }
     };
 
-    for (idx, raw_line) in all_lines.iter().enumerate() {
+    let mut lines = diff.lines();
+    while let Some(raw_line) = lines.next() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         // `---`, `+++`, `@@` in a row start a new file even when the hunk counts promised more
         // lines; without this the header would be swallowed as removed/added lines.
-        let starts_file = line.starts_with("--- ")
-            && all_lines
-                .get(idx + 1)
-                .is_some_and(|l| l.starts_with("+++ "))
-            && all_lines.get(idx + 2).is_some_and(|l| l.starts_with("@@ "));
+        let starts_file = line.starts_with("--- ") && {
+            let mut ahead = lines.clone();
+            ahead.next().is_some_and(|l| l.starts_with("+++ "))
+                && ahead.next().is_some_and(|l| l.starts_with("@@ "))
+        };
 
         if let Some(ref mut h) = hunk {
             if line.starts_with("diff --git ") || starts_file {
                 flush_hunk(&mut hunk, cur_file.as_deref(), &mut file_ranges);
-            } else if let Some(first) = line.chars().next() {
-                match first {
+            } else {
+                let ranges = cur_file.as_ref().and_then(|f| file_ranges.get_mut(f));
+                // An empty line is blank context whose trailing space was stripped.
+                match line.chars().next().unwrap_or(' ') {
                     '+' => {
-                        added_defs.extend(defined_name(&line[1..]));
-                        if let Some(ref file) = cur_file {
+                        if in_code {
+                            added_defs.extend(defined_name(&line[1..]));
+                        }
+                        // The added line stands for whatever it replaced.
+                        h.deletion = None;
+                        if let Some(ranges) = ranges {
                             let ln = h.cur_line.max(1);
-                            file_ranges.entry(file.clone()).or_default().push((ln, ln));
+                            push_range(ranges, (ln, ln));
                             h.recorded_any = true;
                         }
                         h.cur_line = h.cur_line.saturating_add(1);
                         h.new_rem = h.new_rem.saturating_sub(1);
-                        if h.old_rem == 0 && h.new_rem == 0 {
-                            hunk = None;
-                        }
-                        continue;
                     }
                     '-' => {
-                        removed_defs.extend(defined_name(&line[1..]));
-                        if let Some(ref file) = cur_file {
-                            let ln = h.cur_line.max(1);
-                            file_ranges.entry(file.clone()).or_default().push((ln, ln));
-                            h.recorded_any = true;
-                        }
+                        let name = if in_code {
+                            defined_name(&line[1..])
+                        } else {
+                            None
+                        };
+                        *h.deletion.get_or_insert(false) |= name.is_some();
+                        removed_defs.extend(name);
                         h.old_rem = h.old_rem.saturating_sub(1);
-                        if h.old_rem == 0 && h.new_rem == 0 {
-                            hunk = None;
-                        }
-                        continue;
                     }
                     ' ' => {
+                        h.close_deletion(ranges);
                         h.cur_line = h.cur_line.saturating_add(1);
                         h.old_rem = h.old_rem.saturating_sub(1);
                         h.new_rem = h.new_rem.saturating_sub(1);
-                        if h.old_rem == 0 && h.new_rem == 0 {
-                            hunk = None;
-                        }
-                        continue;
                     }
-                    '\\' => {
-                        continue;
-                    }
+                    '\\' => continue,
                     _ => {
                         flush_hunk(&mut hunk, cur_file.as_deref(), &mut file_ranges);
                     }
                 }
-            } else {
-                // Empty line inside hunk counts as blank context if a diff stripped trailing space.
-                h.cur_line = h.cur_line.saturating_add(1);
-                h.old_rem = h.old_rem.saturating_sub(1);
-                h.new_rem = h.new_rem.saturating_sub(1);
-                if h.old_rem == 0 && h.new_rem == 0 {
-                    hunk = None;
+                if let Some(ref mut h) = hunk {
+                    if h.old_rem == 0 && h.new_rem == 0 {
+                        h.close_deletion(cur_file.as_ref().and_then(|f| file_ranges.get_mut(f)));
+                        hunk = None;
+                    }
+                    continue;
                 }
-                continue;
             }
         }
 
         if let Some(rest) = line.strip_prefix("diff --git ") {
             flush_hunk(&mut hunk, cur_file.as_deref(), &mut file_ranges);
-            pending_old = parse_git_diff_old_path(rest);
+            git_no_prefix = !git_header_has_prefixes(rest);
+            strip = !git_no_prefix;
+            pending_old = parse_git_diff_old_path(rest, strip);
             cur_file = None;
         } else if let Some(raw_old) = line.strip_prefix("--- ") {
             flush_hunk(&mut hunk, cur_file.as_deref(), &mut file_ranges);
-            pending_old = normalize_diff_header_path(raw_old, "a/");
+            // Both sides spelled alike (`--no-prefix`, Subversion): a leading `b/` is a directory.
+            let same = lines
+                .clone()
+                .next()
+                .and_then(|l| l.strip_prefix("+++ "))
+                .is_some_and(|new| header_path_part(new) == header_path_part(raw_old));
+            strip = !(git_no_prefix || same);
+            pending_old = normalize_diff_header_path(raw_old, strip);
+            in_code = pending_old
+                .as_deref()
+                .is_none_or(|p| is_code_path(Path::new(p)));
         } else if let Some(raw_new) = line.strip_prefix("+++ ") {
             flush_hunk(&mut hunk, cur_file.as_deref(), &mut file_ranges);
-            if let Some(path) = normalize_diff_header_path(raw_new, "b/") {
+            if let Some(path) = normalize_diff_header_path(raw_new, strip) {
+                in_code = is_code_path(Path::new(&path));
                 file_ranges.entry(path.clone()).or_default();
                 cur_file = Some(path);
             } else {
@@ -567,7 +638,12 @@ pub fn parse_unified_diff(diff: &str) -> (Vec<ImpactInput>, Vec<String>) {
         } else if line.starts_with("@@ ")
             && let Some((old_c, new_s, new_c)) = parse_hunk_header(line)
         {
-            let start = new_s.max(1);
+            // An empty new side (`+N,0`, as `-U0` writes) names the line *before* the deletion.
+            let start = if new_c == 0 {
+                new_s.saturating_add(1)
+            } else {
+                new_s.max(1)
+            };
             let end = start.saturating_add(new_c.saturating_sub(1));
             hunk = Some(HunkState {
                 cur_line: start,
@@ -575,6 +651,7 @@ pub fn parse_unified_diff(diff: &str) -> (Vec<ImpactInput>, Vec<String>) {
                 new_rem: new_c,
                 header_fallback: (start, end),
                 recorded_any: false,
+                deletion: None,
             });
         }
     }
@@ -621,35 +698,182 @@ fn defined_name(line: &str) -> Option<String> {
         "sub",
         "proc",
     ];
-    let t = line.trim_start();
+    // Only these may stand before the keyword; any other word means prose or an expression.
+    const MODIFIERS: &[&str] = &[
+        "pub",
+        "async",
+        "unsafe",
+        "const",
+        "static",
+        "extern",
+        "export",
+        "default",
+        "public",
+        "private",
+        "protected",
+        "internal",
+        "fileprivate",
+        "abstract",
+        "final",
+        "sealed",
+        "virtual",
+        "override",
+        "partial",
+        "open",
+        "data",
+        "inline",
+        "suspend",
+        "declare",
+        "local",
+        "case",
+        "implicit",
+        "lazy",
+        "operator",
+        "tailrec",
+        "infix",
+        "actual",
+        "expect",
+        "external",
+        "companion",
+        "value",
+        "inner",
+        "annotation",
+        "readonly",
+        "ref",
+        "new",
+        "typedef",
+        "template",
+        "mutating",
+        "nonisolated",
+        "indirect",
+        "Public",
+        "Private",
+        "Protected",
+        "Friend",
+        "Shared",
+        "Partial",
+    ];
+    let mut rest = line.trim_start();
     if ["//", "#", "*", "/*", "--", ";"]
         .iter()
-        .any(|c| t.starts_with(c))
+        .any(|c| rest.starts_with(c))
     {
         return None;
     }
-    let mut words = t
-        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .filter(|w| !w.is_empty());
-    // The keyword leads the line after a few modifiers (`pub async unsafe fn`).
-    for _ in 0..5 {
-        let w = words.next()?;
-        if KEYWORDS.contains(&w) {
-            return words
-                .next()
-                .filter(|n| !n.starts_with(|c: char| c.is_ascii_digit()))
-                .map(str::to_string);
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut keyword = "";
+    loop {
+        rest = rest.trim_start();
+        if keyword.is_empty() {
+            // Annotations (`@objc`, `@Test(..)`); Java's `@interface` is itself the keyword.
+            if let Some(annotation) = rest.strip_prefix('@')
+                && !annotation.starts_with("interface ")
+            {
+                rest = annotation.trim_start_matches(|c| is_word(c) || c == '.');
+                if rest.starts_with('(') {
+                    rest = skip_group(rest, '(', ')')?;
+                }
+                continue;
+            }
+            rest = rest.strip_prefix('@').unwrap_or(rest);
+        } else {
+            rest = rest.trim_start_matches(['*', '&']).trim_start();
+            // Go receiver `func (r *T) Name`, Kotlin `fun <T> name`.
+            if keyword == "func" && rest.starts_with('(') {
+                rest = skip_group(rest, '(', ')')?;
+                continue;
+            }
+            if rest.starts_with('<') {
+                rest = skip_group(rest, '<', '>')?;
+                continue;
+            }
+        }
+        let end = rest.find(|c| !is_word(c)).unwrap_or(rest.len());
+        let (word, tail) = rest.split_at(end);
+        rest = tail;
+        if word.is_empty() {
+            return None;
+        }
+        if KEYWORDS.contains(&word) {
+            keyword = word;
+        } else if keyword.is_empty() {
+            if !MODIFIERS.contains(&word) {
+                return None;
+            }
+            // `pub(crate)`, `private[pkg]`, `template <..>`, `extern "system"`.
+            if rest.starts_with('(') {
+                rest = skip_group(rest, '(', ')')?;
+            } else if rest.starts_with('[') {
+                rest = skip_group(rest, '[', ']')?;
+            } else if word == "template" && rest.trim_start().starts_with('<') {
+                rest = skip_group(rest.trim_start(), '<', '>')?;
+            } else if word == "extern"
+                && let Some(abi) = rest.trim_start().strip_prefix('"')
+            {
+                rest = abi.split_once('"')?.1;
+            }
+        } else if let Some(member) = rest.strip_prefix('.') {
+            // `def self.name`, `fun Type.name`: the last segment is the name.
+            rest = member;
+        } else {
+            return (!word.starts_with(|c: char| c.is_ascii_digit())).then(|| word.to_string());
+        }
+    }
+}
+
+/// What follows the bracketed group `s` starts with; `None` if it does not close on this line.
+fn skip_group(s: &str, open: char, close: char) -> Option<&str> {
+    let mut depth = 0usize;
+    for (i, c) in s.char_indices() {
+        if c == open {
+            depth += 1;
+        } else if c == close {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return s.get(i + c.len_utf8()..);
+            }
         }
     }
     None
 }
 
-fn parse_git_diff_old_path(rest: &str) -> Option<String> {
+fn parse_git_diff_old_path(rest: &str, strip: bool) -> Option<String> {
     let first = rest.split_whitespace().next()?;
-    normalize_diff_header_path(first, "a/")
+    normalize_diff_header_path(first, strip)
 }
 
-fn normalize_diff_header_path(raw: &str, prefix: &str) -> Option<String> {
+/// Undoes git's C-style quoting (`core.quotePath`): `\303\251` is the UTF-8 bytes of one letter.
+fn unquote_git_path(quoted: &str) -> String {
+    let mut out = Vec::with_capacity(quoted.len());
+    let mut bytes = quoted.bytes().peekable();
+    while let Some(b) = bytes.next() {
+        if b != b'\\' {
+            out.push(b);
+            continue;
+        }
+        match bytes.next() {
+            Some(b't') => out.push(b'\t'),
+            Some(b'n') => out.push(b'\n'),
+            Some(b'r') => out.push(b'\r'),
+            Some(d @ b'0'..=b'7') => {
+                let mut value = u32::from(d - b'0');
+                for _ in 0..2 {
+                    if let Some(n) = bytes.next_if(|n| (b'0'..=b'7').contains(n)) {
+                        value = value * 8 + u32::from(n - b'0');
+                    }
+                }
+                out.push(value as u8);
+            }
+            Some(other) => out.push(other),
+            None => out.push(b'\\'),
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `strip` drops git's one-character side prefix (`a/`, `b/`, or the `mnemonicPrefix` ones).
+fn normalize_diff_header_path(raw: &str, strip: bool) -> Option<String> {
+    const PREFIXES: &[&str] = &["a/", "b/", "i/", "w/", "c/", "o/", "1/", "2/"];
     let mut s = raw.trim();
     if let Some((path, label)) = s.split_once('\t') {
         // Subversion marks a path that is absent on this side `(nonexistent)`.
@@ -658,13 +882,15 @@ fn normalize_diff_header_path(raw: &str, prefix: &str) -> Option<String> {
         }
         s = path.trim();
     }
+    let unquoted;
     if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
-        s = &s[1..s.len() - 1];
+        unquoted = unquote_git_path(&s[1..s.len() - 1]);
+        s = &unquoted;
     }
     if s == "/dev/null" || s.is_empty() {
         return None;
     }
-    if let Some(stripped) = s.strip_prefix(prefix) {
+    if strip && let Some(stripped) = PREFIXES.iter().find_map(|p| s.strip_prefix(p)) {
         s = stripped;
     } else if let Some(stripped) = s.strip_prefix("./") {
         s = stripped;
@@ -858,6 +1084,16 @@ fn analyze_at_root(
         ));
     }
 
+    if let Some(repo) = find_repo_root(root, ceiling)
+        && repo != root
+    {
+        notes.push(format!(
+            "searched `{}` only; callers elsewhere in the repository `{}` are not included (pass it as `path`)",
+            plain_path(root),
+            plain_path(&repo)
+        ));
+    }
+
     let has_file_inputs = !file_inputs.is_empty();
     let has_symbol_inputs = !symbol_inputs.is_empty();
     let mode = match (has_file_inputs, has_symbol_inputs) {
@@ -876,14 +1112,10 @@ fn analyze_at_root(
     // In mixed diffs (e.g., XML/Markdown docs alongside source code), skip config/doc files so
     // XML tags and shell variables do not starve actual code targets. Config-only diffs still run.
     if req.from_diff {
-        let has_code_files = file_inputs.iter().any(|f| {
-            for_path(&f.safe).is_some_and(|l| !l.id().is_config() && l.id() != LangId::Markdown)
-        });
+        let has_code_files = file_inputs.iter().any(|f| is_code_path(&f.safe));
         if has_code_files {
             let before = file_inputs.len();
-            file_inputs.retain(|f| {
-                for_path(&f.safe).is_some_and(|l| !l.id().is_config() && l.id() != LangId::Markdown)
-            });
+            file_inputs.retain(|f| is_code_path(&f.safe));
             let skipped_non_code = before.saturating_sub(file_inputs.len());
             if skipped_non_code > 0 {
                 notes.push(format!(
@@ -1020,7 +1252,12 @@ fn analyze_at_root(
                 }
             }
 
-            if !matched_any {
+            // A bare deletion point (`end < start`) need not sit inside any symbol.
+            if !matched_any
+                && ranges
+                    .as_ref()
+                    .is_none_or(|r| r.iter().any(|&(start, end)| start <= end))
+            {
                 notes.push(format!("no parsed symbols in changed lines of {rel}"));
             }
         }
@@ -1078,6 +1315,10 @@ fn analyze_at_root(
     let mut states: Vec<TargetBfsState> = Vec::with_capacity(seeds.len());
     let mut missing_symbols: Vec<String> = Vec::new();
     let mut ambiguous_errors: Vec<String> = Vec::new();
+    // A lookup returns at most PER_LOOKUP_MAX_RESULTS calls; past the first hop that is silent.
+    let mut hop_trimmed = false;
+    let mut unsearched_files = 0usize;
+    let mut failed_lookups: Vec<String> = Vec::new();
 
     for seed in seeds {
         if cancelled() {
@@ -1085,8 +1326,22 @@ fn analyze_at_root(
         }
         let target_name = seed.query_name.clone();
         let removed = seed.kind == "removed";
-        match init_target_bfs(seed, root, ceiling, &changed_file_set)? {
+        let outcome = match init_target_bfs(seed, root, &changed_file_set) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                failed_lookups.push(format!("`{target_name}`: {e}"));
+                continue;
+            }
+        };
+        match outcome {
             TargetInitOutcome::Active(state) => {
+                unsearched_files = unsearched_files.max(state.unsearched_files);
+                if state.homonyms > 0 {
+                    notes.push(format!(
+                        "removed `{}`: {} definition(s) with this name remain; some callers may refer to them",
+                        state.seed.query_name, state.homonyms
+                    ));
+                }
                 if let Some(n) = state.lookup_total {
                     notes.push(format!(
                         "`{}`: {n} call sites found, the first {PER_LOOKUP_MAX_RESULTS} analyzed; direct and test counts are a lower bound",
@@ -1154,8 +1409,14 @@ fn analyze_at_root(
                 } else {
                     caller_sym.clone()
                 };
-                let res = run_lookup(&hop_query, root, ceiling)?;
-                hop_cache.insert(cache_key.clone(), res);
+                match run_lookup(&hop_query, root) {
+                    Ok(res) => {
+                        hop_trimmed |= res.total_calls > res.calls.len() + res.test_calls.len();
+                        unsearched_files = unsearched_files.max(res.truncated_files);
+                        hop_cache.insert(cache_key.clone(), res);
+                    }
+                    Err(e) => failed_lookups.push(format!("`{caller_sym}`: {e}")),
+                }
             }
             if let Some(res) = hop_cache.get(&cache_key) {
                 apply_hop_calls(
@@ -1173,20 +1434,38 @@ fn analyze_at_root(
 
     let mut target_impacts: Vec<TargetImpact> = Vec::with_capacity(states.len());
     let mut affected_map: HashMap<String, (usize, bool)> = HashMap::new();
+    let mut outside_diff_callers = 0usize;
     for state in states {
-        let impact = finalize_target_bfs(state, max_results);
-        for c in impact
-            .direct_callers
-            .iter()
-            .chain(impact.transitive_callers.iter())
-        {
+        for c in state.prod_map.values() {
             let entry = affected_map
                 .entry(c.path.clone())
                 .or_insert((0, c.outside_diff));
             entry.0 += 1;
             entry.1 = entry.1 || c.outside_diff;
+            outside_diff_callers += usize::from(c.outside_diff);
         }
-        target_impacts.push(impact);
+        target_impacts.push(finalize_target_bfs(state, max_results));
+    }
+
+    if !failed_lookups.is_empty() {
+        if target_impacts.is_empty() && changed_tests.is_empty() {
+            return Err(failed_lookups.join("; "));
+        }
+        notes.extend(
+            failed_lookups
+                .iter()
+                .map(|f| format!("lookup failed, counts are a lower bound: {f}")),
+        );
+    }
+    if hop_trimmed {
+        notes.push(format!(
+            "a transitive lookup found more than {PER_LOOKUP_MAX_RESULTS} call sites; transitive callers are a lower bound"
+        ));
+    }
+    if unsearched_files > 0 {
+        notes.push(format!(
+            "candidate file cap reached, {unsearched_files} file(s) not searched; counts are a lower bound"
+        ));
     }
 
     if !missing_symbols.is_empty() {
@@ -1224,12 +1503,6 @@ fn analyze_at_root(
     let total_direct_callers: usize = target_impacts.iter().map(|t| t.total_direct).sum();
     let total_transitive_callers: usize = target_impacts.iter().map(|t| t.total_transitive).sum();
     let total_tests: usize = target_impacts.iter().map(|t| t.total_tests).sum();
-    let outside_diff_callers: usize = target_impacts
-        .iter()
-        .flat_map(|t| t.direct_callers.iter().chain(t.transitive_callers.iter()))
-        .filter(|c| c.outside_diff)
-        .count();
-
     let targets_without_nearby_tests: Vec<String> = target_impacts
         .iter()
         .filter(|t| t.total_tests == 0 && t.kind != "variable")
@@ -1252,14 +1525,18 @@ fn analyze_at_root(
     });
 
     let total_callers = total_direct_callers + total_transitive_callers;
-    let blast_radius =
-        if affected_files.len() > 8 || total_callers > 20 || expansion_capped || frontier_trimmed {
-            "high"
-        } else if affected_files.len() > 2 || total_callers > 5 {
-            "medium"
-        } else {
-            "low"
-        };
+    let blast_radius = if affected_files.len() > 8
+        || total_callers > 20
+        || expansion_capped
+        || frontier_trimmed
+        || hop_trimmed
+    {
+        "high"
+    } else if affected_files.len() > 2 || total_callers > 5 {
+        "medium"
+    } else {
+        "low"
+    };
 
     Ok(ImpactResult {
         query: req.raw_query.clone(),
@@ -1286,10 +1563,14 @@ struct TargetBfsState {
     seed: TargetSeed,
     prod_map: HashMap<(String, usize, String), CallerRef>,
     test_map: HashMap<(String, usize, String), TestRef>,
-    visited: HashSet<String>,
+    /// Callers already queued, by name and file: same-named functions elsewhere are others.
+    visited: HashSet<(String, String)>,
     frontier: Vec<(String, String)>,
     /// Call sites the first lookup found when it returned fewer (the lookup caps its results).
     lookup_total: Option<usize>,
+    unsearched_files: usize,
+    /// Definitions still carrying the name of a removed target.
+    homonyms: usize,
 }
 
 enum TargetInitOutcome {
@@ -1314,7 +1595,6 @@ fn patterns_for_target(query_name: &str) -> Vec<String> {
 fn init_target_bfs(
     mut seed: TargetSeed,
     root: &Path,
-    ceiling: Option<&Path>,
     changed_file_set: &HashSet<String>,
 ) -> Result<TargetInitOutcome, String> {
     let known_rel = seed.rel_path.clone();
@@ -1322,7 +1602,7 @@ fn init_target_bfs(
         Some(rel) if !rel.contains(char::is_whitespace) => format!("{rel} {}", seed.query_name),
         _ => seed.query_name.clone(),
     };
-    let hop1 = run_lookup(&hop1_query, root, ceiling)?;
+    let hop1 = run_lookup(&hop1_query, root)?;
 
     if known_rel.is_none()
         && hop1.defs.is_empty()
@@ -1391,7 +1671,15 @@ fn init_target_bfs(
         langs
     };
 
-    if known_rel.is_none() && !is_generic_bare {
+    // A removed definition has no location: a survivor of the same name is some other symbol.
+    let removed = seed.kind == "removed";
+    let homonyms = if removed {
+        hop1.defs.len() + hop1.types.len()
+    } else {
+        0
+    };
+
+    if known_rel.is_none() && !is_generic_bare && !removed {
         if hop1.types.len() == 1
             && let Some(t) = hop1.types.first()
         {
@@ -1420,8 +1708,12 @@ fn init_target_bfs(
 
     let mut prod_map: HashMap<(String, usize, String), CallerRef> = HashMap::new();
     let mut test_map: HashMap<(String, usize, String), TestRef> = HashMap::new();
-    let mut visited: HashSet<String> = HashSet::new();
-    visited.insert(seed.query_name.clone());
+    let mut visited: HashSet<(String, String)> = HashSet::new();
+    visited.insert((
+        seed.query_name.clone(),
+        seed.rel_path.clone().unwrap_or_default(),
+    ));
+    let unsearched_files = hop1.truncated_files;
     let mut frontier: Vec<(String, String)> = Vec::new();
     let lookup_total =
         (hop1.total_calls > hop1.calls.len() + hop1.test_calls.len()).then_some(hop1.total_calls);
@@ -1450,7 +1742,7 @@ fn init_target_bfs(
                 is_type_target && matches!(c.reason.as_str(), "return" | "param" | "local");
             let can_expand = !passive_type_mention
                 && is_expandable_caller(&c.enclosing, c.confidence)
-                && visited.insert(c.enclosing.clone());
+                && visited.insert((c.enclosing.clone(), c.path.clone()));
             if can_expand {
                 frontier.push((c.enclosing.clone(), c.path.clone()));
             }
@@ -1475,6 +1767,8 @@ fn init_target_bfs(
         visited,
         frontier,
         lookup_total,
+        unsearched_files,
+        homonyms,
     })))
 }
 
@@ -1513,7 +1807,9 @@ fn apply_hop_calls(
             let outside_diff = !changed_file_set.is_empty() && !changed_file_set.contains(&c2.path);
             let can_expand = hop < max_depth
                 && is_expandable_caller(&c2.enclosing, c2.confidence)
-                && state.visited.insert(c2.enclosing.clone());
+                && state
+                    .visited
+                    .insert((c2.enclosing.clone(), c2.path.clone()));
             if can_expand {
                 state.frontier.push((c2.enclosing.clone(), c2.path.clone()));
             }
@@ -1608,14 +1904,14 @@ fn is_module_decl(sym: &SymbolDef) -> bool {
     sym.kind == SymbolKind::Variable && sym.signature.split_whitespace().take(3).any(|w| w == "mod")
 }
 
-fn run_lookup(query: &str, root: &Path, ceiling: Option<&Path>) -> Result<ExploreResult, String> {
+fn run_lookup(query: &str, root: &Path) -> Result<ExploreResult, String> {
     let req = ExploreRequest {
         query: query.to_string(),
         path: root.to_path_buf(),
         max_results: PER_LOOKUP_MAX_RESULTS,
         include_source: false,
     };
-    explore_structured_exact_with_ceiling(&req, ceiling)
+    explore_in_root(&req)
 }
 
 fn is_inside_seed(seed: &TargetSeed, path: &str, line: usize) -> bool {
@@ -1663,6 +1959,9 @@ fn span_has_uncovered_lines(
             }
             let lo = a.max(outer_start);
             let hi = b.min(outer_end);
+            if lo > hi {
+                return !covered_ranges.iter().any(|&(cs, ce)| cs <= hi && ce >= lo);
+            }
             range_has_uncovered_line(lo, hi, &covered_ranges)
         }),
     }
@@ -1993,6 +2292,90 @@ deleted file mode 100644
     }
 
     #[test]
+    fn diff_paths_are_unquoted_and_side_prefixes_stripped() {
+        let paths = |diff: &str| -> Vec<String> {
+            parse_unified_diff(diff)
+                .0
+                .into_iter()
+                .filter_map(|i| match i {
+                    ImpactInput::File { path, .. } => Some(path),
+                    _ => None,
+                })
+                .collect()
+        };
+        let one = "@@ -1 +1 @@\n-a\n+b\n";
+        for (header, want) in [
+            (
+                "diff --git \"a/\\303\\251.rs\" \"b/\\303\\251.rs\"\n--- \"a/\\303\\251.rs\"\n+++ \"b/\\303\\251.rs\"\n",
+                "\u{e9}.rs",
+            ),
+            ("diff --git i/x.rs w/x.rs\n--- i/x.rs\n+++ w/x.rs\n", "x.rs"),
+            (
+                "diff --git b/my f.rs b/my f.rs\n--- b/my f.rs\n+++ b/my f.rs\n",
+                "b/my f.rs",
+            ),
+            (
+                "diff --git b/x.rs b/x.rs\n--- /dev/null\n+++ b/x.rs\n",
+                "b/x.rs",
+            ),
+            (
+                "diff --git c/x.rs c/y.rs\n--- c/x.rs\n+++ c/y.rs\n",
+                "c/y.rs",
+            ),
+        ] {
+            assert_eq!(paths(&format!("{header}{one}")), [want], "{header}");
+        }
+    }
+
+    #[test]
+    fn deleted_definitions_do_not_mark_neighbours_and_prose_defines_nothing() {
+        let ranges = |diff: &str| parse_unified_diff(diff).0;
+        let file = |path: &str, r: (usize, usize)| ImpactInput::File {
+            path: path.to_string(),
+            ranges: Some(vec![r]),
+        };
+        assert_eq!(
+            ranges("--- a/x.rs\n+++ b/x.rs\n@@ -1,3 +1,2 @@\n a\n-fn gone() {}\n b\n"),
+            [
+                file("x.rs", (2, 1)),
+                ImpactInput::Removed("gone".to_string())
+            ]
+        );
+        // `-U0`: `+1,0` is the line before the deletion.
+        assert_eq!(
+            ranges("--- a/x.rs\n+++ b/x.rs\n@@ -2 +1,0 @@\n-    x();\n"),
+            [file("x.rs", (2, 2))]
+        );
+        assert_eq!(
+            ranges("--- a/R.md\n+++ b/R.md\n@@ -1 +1 @@\n-The class beta is.\n+x\n"),
+            [file("R.md", (1, 1))]
+        );
+        for (line, name) in [
+            ("pub(crate) async fn a() {", Some("a")),
+            ("func (r *T) Run() error {", Some("Run")),
+            ("enum class Color {", Some("Color")),
+            ("def self.build", Some("build")),
+            ("app.get('/', function(req, res) {", None),
+            ("self.fun = make()", None),
+            ("The class beta is the entry point.", None),
+            ("@objc func tapped() {", Some("tapped")),
+            ("@Test(timeout = 1) fun slow() {", Some("slow")),
+            ("public @interface Ann {", Some("Ann")),
+            ("mutating func push() {", Some("push")),
+            ("pub extern \"C-unwind\" fn cb() {", Some("cb")),
+            (
+                "template <typename T = vector<int>> class Vec {",
+                Some("Vec"),
+            ),
+            ("private[pkg] def run() = {", Some("run")),
+            ("function &ref() {", Some("ref")),
+            ("@property", None),
+        ] {
+            assert_eq!(defined_name(line).as_deref(), name, "{line}");
+        }
+    }
+
+    #[test]
     fn parse_impact_query_handles_bare_depth_and_ranges() {
         assert!(!is_impact_query("impact"));
         assert!(!is_impact_query("  impact  "));
@@ -2036,7 +2419,7 @@ deleted file mode 100644
         let mut u8bom = vec![0xEF, 0xBB, 0xBF];
         u8bom.extend(diff.bytes());
         for bytes in [le, be, u8bom, diff.as_bytes().to_vec()] {
-            let text = decode_diff_bytes(&bytes);
+            let text = decode_diff_bytes(bytes);
             assert_eq!(text, diff);
             let (inputs, _) = diff_inputs(&text, "t").expect("a diff");
             assert_eq!(inputs.len(), 1);
@@ -2051,11 +2434,11 @@ deleted file mode 100644
         let err = parse_impact_query("impact diff:C:\\nope.diff", &tmp, None).unwrap_err();
         assert!(err.contains("does not exist"), "{err}");
         assert_eq!(
-            normalize_diff_header_path("src/x.rs\t(nonexistent)", "b/"),
+            normalize_diff_header_path("src/x.rs\t(nonexistent)", true),
             None
         );
         assert_eq!(
-            normalize_diff_header_path("src/x.rs\t(working copy)", "b/").as_deref(),
+            normalize_diff_header_path("src/x.rs\t(working copy)", true).as_deref(),
             Some("src/x.rs")
         );
     }

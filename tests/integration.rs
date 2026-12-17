@@ -5573,3 +5573,65 @@ fn impact_diff_token_accepts_a_diff_that_only_deletes_files() {
     assert!(!empty.status.success());
     assert!(String::from_utf8_lossy(&empty.stderr).contains("`diff:` needs a file path"));
 }
+
+#[test]
+fn impact_in_a_repository_subdirectory_keeps_paths_and_removed_homonyms_apart() {
+    let fx = TempFixture::new("impact_subdir");
+    fx.write(".git/HEAD", "ref: refs/heads/main\n");
+    fx.write(
+        "sub/lib.rs",
+        "pub fn alpha(n: u32) -> u32 {\n    if n == 0 { 0 } else { alpha(n - 1) }\n}\n\npub fn user() -> u32 {\n    alpha(1) + gamma()\n}\n",
+    );
+    fx.write("sub/other.rs", "pub fn gamma() -> u32 {\n    3\n}\n");
+    let run = |args: &[&str]| {
+        let out = Command::new(haluz_bin())
+            .arg("impact")
+            .args(args)
+            .arg("--path")
+            .arg(fx.path().join("sub"))
+            .output()
+            .expect("run impact");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    };
+
+    let (ok, text) = run(&["lib.rs:1-3"]);
+    assert!(ok, "{text}");
+    assert!(text.contains("Direct callers: 1 "), "{text}");
+    assert!(text.contains("Outside diff: 0"), "{text}");
+    assert!(text.contains("elsewhere in the repository"), "{text}");
+
+    fx.write(
+        "sub/gone.diff",
+        "--- a/lib.rs\n+++ b/lib.rs\n@@ -1,4 +1,1 @@\n-pub fn gamma() -> u32 {\n-    0\n-}\n pub fn alpha(n: u32) -> u32 {\n",
+    );
+    let diff = fx.path().join("sub/gone.diff");
+    let (ok, text) = run(&["--diff", diff.to_str().expect("utf-8 path")]);
+    assert!(ok, "{text}");
+    assert!(text.contains("gamma` [removed]"), "{text}");
+    assert!(text.contains("with this name remain"), "{text}");
+
+    let (ok, _) = run(&["alpha", "--diff", diff.to_str().expect("utf-8 path")]);
+    assert!(!ok, "targets next to --diff must be refused");
+}
+
+#[test]
+fn impact_reports_capped_transitive_lookups_and_counts_before_truncating() {
+    let fx = TempFixture::new("impact_hop_cap");
+    let mut src = String::from("pub fn target_x() {}\n\npub fn hub_y() {\n    target_x();\n}\n");
+    for i in 0..70 {
+        src.push_str(&format!("pub fn c_{i}() {{\n    hub_y();\n}}\n"));
+    }
+    fx.write("src/lib.rs", &src);
+    let out = Command::new(haluz_bin())
+        .args(["impact", "target_x", "-n", "1", "--path"])
+        .arg(fx.path())
+        .output()
+        .expect("run impact");
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("transitive lookup found more than"), "{text}");
+    assert!(text.contains("blast radius: high"), "{text}");
+}

@@ -358,7 +358,12 @@ fn run_impact_cli(args: &[String]) {
     }
 
     let max_results = max_results.clamp(1, 200);
-    let res = if let Some(df) = diff_file.as_ref().filter(|d| d.as_os_str() != "-") {
+    let res = if diff_file.is_some() && !targets.is_empty() {
+        Err(format!(
+            "`--diff` cannot be combined with targets: {}",
+            targets.join(" ")
+        ))
+    } else if let Some(df) = diff_file.as_ref().filter(|d| d.as_os_str() != "-") {
         let label = df.display().to_string();
         read_diff_file(df, &label, None)
             .and_then(|text| diff_inputs(&text, &label))
@@ -387,7 +392,7 @@ fn run_impact_cli(args: &[String]) {
         } else if buf.len() as u64 > MAX_DIFF_BYTES {
             Err("diff on stdin is too large (max 64 MB)".to_string())
         } else {
-            diff_inputs(&decode_diff_bytes(&buf), "stdin").and_then(|(inputs, mut notes)| {
+            diff_inputs(&decode_diff_bytes(buf), "stdin").and_then(|(inputs, mut notes)| {
                 notes.extend(depth_note);
                 analyze_impact_with_ceiling(
                     &ImpactRequest {
