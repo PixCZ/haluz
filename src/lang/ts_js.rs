@@ -242,7 +242,11 @@ fn walk(
                 for member in body.named_children(&mut bcursor) {
                     match member.kind() {
                         "public_field_definition" | "field_definition" | "property_signature" => {
-                            if let Some(fname) = member.child_by_field_name("name") {
+                            // JavaScript's `field_definition` names it `property`.
+                            let fname = member.child_by_field_name("name");
+                            if let Some(fname) =
+                                fname.or_else(|| member.child_by_field_name("property"))
+                            {
                                 let value = member.child_by_field_name("value");
                                 let ann = member.child_by_field_name("type");
                                 // `scene: App["scene"]`: the type of `App`'s field.

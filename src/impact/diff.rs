@@ -1,25 +1,18 @@
-//! Unified diff parsing and how a diff changed each definition: added, signature or body.
+//! Unified diff parsing, and how a diff changed each definition: the old text of every changed
+//! file is rebuilt from the current one and its hunks, both are parsed, and their definitions
+//! compared by qualified name and parameters.
 
 use super::*;
-use crate::ir::fold_case;
+use crate::ir::{FileFacts, fold_case};
 use overloads::{Contract, DeclChange, compare_decls};
+use std::cmp::Reverse;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DiffDetail {
-    /// By the path of the `File` input.
+    /// By the path of the `File` input; a deleted file's by its old path.
     pub(super) files: BTreeMap<String, FileDiff>,
-    /// Every removed code line, whitespace collapsed: a `+` line equal to one was moved or
-    /// re-indented, not changed.
-    removed_lines: BTreeSet<String>,
-    /// Names defined on removed lines anywhere in the diff: one added again was moved.
-    removed_defs: BTreeSet<String>,
-    /// The same, case folded (`fold_case`), for VB, Pascal and SQL names.
-    removed_defs_folded: HashSet<String>,
-    /// Changed lines in diff order by the path of the `File` input (a deleted file's by its old
-    /// path): what each target shows of its change.
+    /// Changed lines in diff order, keyed alike: what each target shows of its change.
     pub(super) lines: BTreeMap<String, Vec<DiffLine>>,
-    /// Qualified names of the definitions on removed lines, which `DiffLine::def` indexes.
-    pub(super) defs: Vec<String>,
     /// Old paths of the deleted files.
     pub(super) deleted: Vec<String>,
 }
@@ -40,8 +33,6 @@ pub(super) struct DiffLine {
     pub(super) change: ChangeLine,
     /// The new-file line it sits at: for a removed line, the one after it.
     pub(super) at: usize,
-    /// For a removed line: the definition an earlier line of its run of `-` lines declared.
-    pub(super) def: Option<usize>,
 }
 
 const OLD_PATH_USES: &str = " (uses by its old path, such as imports, are not traced)";
@@ -49,181 +40,658 @@ const OLD_PATH_USES: &str = " (uses by its old path, such as imports, are not tr
 /// Changed lines kept for the targets: past this a huge diff costs no more memory.
 const MAX_KEPT_LINES: usize = 100_000;
 
+/// One file's hunks, enough to rebuild its old text.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct FileDiff {
-    /// New-file lines `+` lines hold, sorted and merged once parsed.
-    added: Vec<(usize, usize)>,
-    /// New-file lines where more code was removed than put back (a dropped parameter or
-    /// annotation leaves no `+` line to look at); true when only plain lines were deleted there.
-    /// Sorted once parsed.
-    lost: Vec<(usize, bool)>,
-    /// Words on this file's removed lines: a name among them existed before. In a file whose
-    /// language ignores case, also case folded.
-    removed_words: BTreeSet<String>,
-    /// This file's removed code lines, `\0` before each run of them: the old declarations.
-    removed_text: String,
-    /// Each run of `removed_text`: the new-file line it sat before and where its text starts.
-    runs: Vec<(usize, usize)>,
+    /// A renamed file's old path: the language its old text is parsed in.
+    old_path: Option<String>,
+    /// Each hunk's count of old and new lines before it, and its lines: `-`, `+` or ` ` and
+    /// the text, each ending in `\n`. Code files only.
+    hunks: Vec<(usize, usize, String)>,
+}
+
+/// A changed file's old text and where its lines changed.
+pub(super) struct Rebuilt {
+    text: String,
+    /// Removed old lines and the new-file line after each.
+    removed: Vec<(usize, usize)>,
+    /// Added new lines.
+    added: Vec<usize>,
 }
 
 impl FileDiff {
-    pub(super) fn removed_text(&self) -> &str {
-        &self.removed_text
-    }
-
-    /// Each run of removed code lines and the new-file line it sat before.
-    pub(super) fn removed_runs(&self) -> impl Iterator<Item = (usize, &str)> {
-        self.runs.iter().map(|&(at, start)| {
-            let rest = self.removed_text.get(start..).unwrap_or("");
-            (at, rest.split('\0').next().unwrap_or(""))
-        })
-    }
-
-    fn is_added(&self, l: usize) -> bool {
-        let i = self.added.partition_point(|&(a, _)| a <= l);
-        i > 0 && self.added[i - 1].1 >= l
-    }
-
-    /// The new-file lines `first..=last` of `head` as they read before: added lines dropped,
-    /// removed runs put back where they sat. A run right above `first` belonged to it when it
-    /// replaced that line or held an annotation.
-    fn old_head(&self, head: &str, first: usize, last: usize) -> String {
-        let run = |k: usize| {
-            let start = self.runs.get(k).map_or(0, |r| r.1);
-            let end = self.removed_text[start..]
-                .find('\0')
-                .map_or(self.removed_text.len(), |e| start + e);
-            &self.removed_text[start..end]
+    /// The old text: `src` with the hunks undone. `None` when a context or added line is not
+    /// `src`'s line at its place (the diff is stale or of another tree).
+    fn rebuild(&self, src: &str) -> Option<Rebuilt> {
+        let same = |file: &str, diff: &str| {
+            file.trim_end() == diff.trim_start_matches('\u{feff}').trim_end()
         };
-        let from = self.runs.partition_point(|&(at, _)| at < first);
-        let mut out = String::with_capacity(head.len());
-        let mut k = from;
-        for (l, line) in (first..=last).zip(head.split('\n')) {
-            while let Some(&(at, _)) = self.runs.get(k)
-                && at <= l
-            {
-                let text = run(k);
-                let own = l > first
-                    || self.is_added(first)
-                    || text
-                        .lines()
-                        .any(|t| t.trim_start().starts_with(['@', '[', '<', '#']));
-                if own {
-                    out.push_str(text);
+        let mut file = src.split_inclusive('\n');
+        let mut out = Rebuilt {
+            text: String::with_capacity(src.len()),
+            removed: Vec::new(),
+            added: Vec::new(),
+        };
+        let (mut old_no, mut new_no) = (0usize, 0usize);
+        let copy = |line: &str, text: &mut String| {
+            text.push_str(line.trim_end_matches(['\n', '\r']));
+            text.push('\n');
+        };
+        for (_, new_before, body) in &self.hunks {
+            while new_no < *new_before {
+                copy(file.next()?, &mut out.text);
+                (old_no, new_no) = (old_no + 1, new_no + 1);
+            }
+            // The old side's numbers follow from the lines; only the new side is checked.
+            if new_no != *new_before {
+                return None;
+            }
+            for line in body.lines() {
+                let (op, text) = line.split_at_checked(1)?;
+                if op == "-" {
+                    old_no += 1;
+                    out.removed.push((old_no, new_no + 1));
+                    copy(text, &mut out.text);
+                    continue;
                 }
-                k += 1;
-            }
-            if !self.is_added(l) {
-                out.push_str(line);
-                out.push('\n');
+                let f = file.next()?;
+                if !same(f, text) {
+                    return None;
+                }
+                new_no += 1;
+                if op == "+" {
+                    out.added.push(new_no);
+                } else {
+                    old_no += 1;
+                    copy(f, &mut out.text);
+                }
             }
         }
-        out
-    }
-
-    /// The `lost` entries on lines `first..=last`.
-    fn lost_in(&self, first: usize, last: usize) -> &[(usize, bool)] {
-        let lo = self.lost.partition_point(|&(l, _)| l < first);
-        let hi = self.lost.partition_point(|&(l, _)| l <= last);
-        self.lost.get(lo..hi).unwrap_or(&[])
+        file.for_each(|l| copy(l, &mut out.text));
+        Some(out)
     }
 }
 
-struct HunkState {
-    cur_line: usize,
-    old_line: usize,
-    /// The definition the open run of `-` lines declared last (`DiffDetail::defs`).
-    def: Option<usize>,
-    old_rem: usize,
-    new_rem: usize,
-    header_fallback: (usize, usize),
-    recorded_any: bool,
-    /// An open run of `-` lines; true once one of them defines something.
-    deletion: Option<bool>,
-    /// Code lines the open run of `-`/`+` lines removed and added, its first `+` line, and
-    /// whether a removed code line was no annotation (`@x`, `#[x]`, `[X]`).
-    block: (usize, usize, Option<usize>, bool),
-    /// Types declared on the hunk header and its context or removed lines, with their indent:
-    /// the owner of a C-style method one level deeper.
-    owners: Vec<(String, String)>,
-}
-
-type FileAcc = (Vec<(usize, usize)>, FileDiff);
-
-impl HunkState {
-    /// The type a method indented `indent` belongs to: the last type declared one indentation
-    /// level shallower. A deeper gap means a nested type the diff does not show.
-    fn owner_of(&self, indent: &str) -> Option<&str> {
-        let (outer, name) = self
-            .owners
-            .iter()
-            .rev()
-            .find(|(i, _)| i.len() < indent.len())?;
-        let step = indent.strip_prefix(outer.as_str())?;
-        matches!(step, "\t" | "  " | "    ").then_some(name.as_str())
-    }
-
-    /// A run of `-` lines that no `+` line replaced leaves only a place in the new file. A deleted
-    /// definition must not mark its neighbour, so it becomes the inverted range `(cur, cur - 1)`,
-    /// which only a span holding both surrounding lines overlaps.
-    fn close_deletion(&mut self, file: Option<&mut FileAcc>) {
-        let deletion = self.deletion.take();
-        let (removed, added, first_added, plain) = std::mem::take(&mut self.block);
-        let Some((ranges, diff)) = file else {
-            return;
+impl FileDiff {
+    /// The hunks' old side (as a `Rebuilt`) and new side alone, each line at its number with
+    /// blank lines between hunks.
+    fn sides(&self) -> Option<(Rebuilt, String)> {
+        let mut old = Rebuilt {
+            text: String::new(),
+            removed: Vec::new(),
+            added: Vec::new(),
         };
-        let ln = self.cur_line.max(1);
-        if let Some(has_def) = deletion {
-            push_range(ranges, (ln, if has_def { ln - 1 } else { ln }));
-            self.recorded_any = true;
+        let mut new = String::new();
+        let (mut old_no, mut new_no) = (0usize, 0usize);
+        for (old_before, new_before, body) in &self.hunks {
+            while old_no < *old_before {
+                old.text.push('\n');
+                old_no += 1;
+            }
+            while new_no < *new_before {
+                new.push('\n');
+                new_no += 1;
+            }
+            for line in body.lines() {
+                let (op, text) = line.split_at_checked(1)?;
+                if op != "+" {
+                    old_no += 1;
+                    old.text.push_str(text);
+                    old.text.push('\n');
+                    if op == "-" {
+                        old.removed.push((old_no, new_no + 1));
+                    }
+                }
+                if op != "-" {
+                    new_no += 1;
+                    new.push_str(text);
+                    new.push('\n');
+                    if op == "+" {
+                        old.added.push(new_no);
+                    }
+                }
+            }
         }
-        // A deleted definition is a `removed` target of its own, not a change of its neighbour.
-        if removed > added && deletion != Some(true) {
-            // Plain lines deleted right above a definition were its neighbour, not part of it.
-            diff.lost
-                .push((first_added.unwrap_or(ln), first_added.is_none() && plain));
+        Some((old, new))
+    }
+}
+
+impl Rebuilt {
+    /// Whether old line `old` was removed and new line `new` added elsewhere than where the
+    /// removal left off: a definition that went from one place to another, not one rewritten
+    /// in place.
+    fn moved(&self, old: usize, new: usize) -> bool {
+        let removed = self.removed.binary_search_by_key(&old, |r| r.0).ok();
+        removed.is_some_and(|r| self.removed[r].1 != new && self.added.binary_search(&new).is_ok())
+    }
+
+    fn span(&self, key: &str, (start, end): (usize, usize)) -> OldSpan {
+        let i = self.removed.partition_point(|r| r.0 < start);
+        let at = self
+            .removed
+            .get(i)
+            .filter(|r| r.0 <= end)
+            .map_or(start, |r| r.1);
+        OldSpan {
+            key: key.to_string(),
+            start,
+            end,
+            at,
         }
     }
 }
 
-/// False for blank, comment-only and lint-suppression lines of a file in `lang`: changing those
-/// changes no declaration.
-fn is_code_line(line: &str, lang: Option<LangId>) -> bool {
-    let t = line.trim();
-    !t.is_empty() && !is_comment(t, lang) && !is_suppression(t)
+/// Where a definition was: the diff's path of its file, its old lines, and the new-file line
+/// its removal sits at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct OldSpan {
+    pub(super) key: String,
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) at: usize,
 }
 
-/// A trimmed line that starts a comment in `lang`: `--i;` is C code and `#include` a directive,
-/// while `-- x` is SQL's comment and `#x` Python's.
-fn is_comment(t: &str, lang: Option<LangId>) -> bool {
-    use LangId::*;
-    let starts = |ps: &[&str]| ps.iter().any(|p| t.starts_with(p));
-    // A block comment's ` * text`, `*/`; `*x = 5;` dereferences.
-    let block = || starts(&["//", "/*", "* ", "*\t", "*/"]) || t == "*";
-    match lang {
-        Some(VisualBasic) => {
-            t.starts_with('\'')
-                || t.get(..4).is_some_and(|w| w.eq_ignore_ascii_case("rem "))
-                || t.eq_ignore_ascii_case("rem")
+/// A definition of a file's symbols, types or own-target fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum At {
+    Sym(usize),
+    Type(usize),
+    /// A type's and its field's index.
+    Field(usize, usize),
+}
+
+/// A definition as old and new are compared.
+#[derive(Debug, Clone)]
+pub(super) struct Entry {
+    at: At,
+    /// Its kind (`M`ethod or function, `V`ariable, te`X`t, `T`ype, `F`ield) and qualified name,
+    /// case folded where the language ignores case: what pairs old and new.
+    key: String,
+    pub(super) qname: String,
+    pub(super) name: String,
+    /// Its parameter types, and their count: what tells overloads apart.
+    params: String,
+    arity: usize,
+    lines: (usize, usize),
+    /// Its text from its line start, without the members it holds.
+    pub(super) text: String,
+    /// The declaration's length in `text`, up to its body.
+    head: usize,
+    /// It holds members: its own text compares without layout.
+    holder: bool,
+    pub(super) test: bool,
+}
+
+impl Entry {
+    pub(super) fn head(&self) -> &str {
+        self.text.get(..self.head).unwrap_or(&self.text)
+    }
+}
+
+/// How the diff changed a definition of the new file.
+#[derive(Debug, Clone)]
+pub(super) struct Label {
+    /// "added", "signature", "body" or "moved".
+    pub(super) kind: &'static str,
+    pub(super) contract: Option<Box<Contract>>,
+    pub(super) old: Option<OldSpan>,
+    /// A changed signature's old declaration.
+    pub(super) old_head: String,
+}
+
+/// An old definition the new files lack.
+#[derive(Debug, Clone)]
+pub(super) struct Gone {
+    pub(super) entry: Entry,
+    pub(super) old: OldSpan,
+}
+
+/// How the diff changed one file.
+pub(super) struct Compared {
+    pub(super) key: String,
+    lang: LangId,
+    /// The new file's changed and added definitions; one not here is unchanged.
+    pub(super) labels: HashMap<At, Label>,
+    pub(super) gone: Vec<Gone>,
+    /// The added definitions, which another file may have lost.
+    added: Vec<Entry>,
+}
+
+/// The definitions of `facts` (parsed from `src`) old and new are compared by.
+fn entries(facts: &FileFacts, src: &str) -> Vec<Entry> {
+    let lang = facts.lang;
+    let mut raw: Vec<(At, Span)> = Vec::new();
+    for (i, s) in facts.symbols.iter().enumerate() {
+        if !is_synthetic(s) && !is_module_decl(s) {
+            raw.push((At::Sym(i), decorated(s.span, src)));
         }
-        // `{$IFDEF X}` and `(*$R+*)` are compiler directives.
-        Some(Pascal) => starts(&["//", "{", "(*"]) && !starts(&["{$", "(*$"]),
-        Some(Sql) => starts(&["--"]) || block(),
-        Some(Lua) => t.starts_with("--"),
-        Some(Python | Ruby | Bash | Elixir | Yaml | Toml) => t.starts_with('#'),
-        Some(Properties) => starts(&["#", "!"]),
-        Some(Html | Xml | Markdown) => t.starts_with("<!--"),
-        // PHP 8 attributes are `#[..]`.
-        Some(Php) => block() || (t.starts_with('#') && !t.starts_with("#[")),
-        // C-like: `#` starts a directive or an attribute.
-        Some(_) => block(),
-        None => {
-            starts(&["//", "/*", "*", "--"])
-                // `# note` is a comment; `#[attr]`, `#!`, `#define` are code.
-                || t.strip_prefix('#').is_some_and(|r| {
-                    !r.starts_with(|c: char| c == '[' || c == '!' || c.is_ascii_alphabetic())
+    }
+    for (t, td) in facts.types.iter().enumerate() {
+        raw.push((At::Type(t), td.span));
+        if field_targets(lang, td.kind) {
+            for (f, fd) in td.fields.iter().enumerate() {
+                if fd.span.start_line > td.span.start_line && fd.span.end_line <= td.span.end_line {
+                    raw.push((At::Field(t, f), fd.span));
+                }
+            }
+        }
+    }
+    // Each one's innermost holder, outer ones first: a type before a symbol of the same span,
+    // a symbol before a field.
+    let rank = |at: At| match at {
+        At::Type(_) => 0,
+        At::Sym(_) => 1,
+        At::Field(..) => 2,
+    };
+    let mut order: Vec<usize> = (0..raw.len()).collect();
+    order.sort_by_key(|&i| {
+        let (at, s) = raw[i];
+        (s.start_byte, Reverse(s.end_byte), rank(at))
+    });
+    let mut parent: Vec<Option<usize>> = vec![None; raw.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    for &i in &order {
+        let s = raw[i].1;
+        while let Some(&top) = stack.last() {
+            let t = raw[top].1;
+            if t.start_byte <= s.start_byte && s.end_byte <= t.end_byte {
+                break;
+            }
+            stack.pop();
+        }
+        parent[i] = stack.last().copied();
+        stack.push(i);
+    }
+    // A field inside a member (a property's accessors, Python's `self.x` in `__init__`, a
+    // constructor parameter) is that member's.
+    let held = |i: usize| {
+        matches!(raw[i].0, At::Field(..)) && parent[i].is_some_and(|p| rank(raw[p].0) == 1)
+    };
+    let mut kids: Vec<Vec<usize>> = vec![Vec::new(); raw.len()];
+    for &i in &order {
+        if let Some(p) = parent[i]
+            && !held(i)
+            && (raw[p].1.start_byte, raw[p].1.end_byte) != (raw[i].1.start_byte, raw[i].1.end_byte)
+        {
+            kids[p].push(i);
+        }
+    }
+    // From the line start, past another definition ending on that line.
+    let from = |s: Span| {
+        let line = src
+            .get(..s.start_byte)
+            .map_or(0, |b| b.rfind('\n').map_or(0, |i| i + 1));
+        let before = src.get(line..s.start_byte).unwrap_or("");
+        line + before.rfind(['{', '}', ';']).map_or(0, |i| i + 1)
+    };
+    let ci = lang.is_case_insensitive();
+    let mut out = Vec::with_capacity(raw.len());
+    for &i in &order {
+        if held(i) {
+            continue;
+        }
+        let (at, span) = raw[i];
+        let (mut text, mut pos) = (String::new(), from(span));
+        for &k in &kids[i] {
+            let ks = raw[k].1;
+            let cut = from(ks).max(pos);
+            if cut < ks.end_byte {
+                text.push_str(src.get(pos..cut).unwrap_or(""));
+                pos = ks.end_byte;
+            }
+        }
+        text.push_str(src.get(pos..span.end_byte.max(pos)).unwrap_or(""));
+        text.retain(|c| c != '\r');
+        let (class, qname, name, params, member, whole) = match at {
+            At::Sym(s) => {
+                let s = &facts.symbols[s];
+                let class = match s.kind {
+                    SymbolKind::Test => 'X',
+                    SymbolKind::Variable => 'V',
+                    _ => 'M',
+                };
+                let params: Vec<&str> = (s.params.iter())
+                    .map(|p| p.type_ref.as_ref().map_or("", |t| t.raw.as_str()))
+                    .collect();
+                let member = s.kind == SymbolKind::Variable;
+                let qname = symbol_qualified_name(s);
+                (class, qname, &s.name, params.join(","), member, false)
+            }
+            At::Type(t) => {
+                let td = &facts.types[t];
+                let whole = matches!(td.kind, TypeKind::TypeAlias | TypeKind::Enum);
+                ('T', td.name.clone(), &td.name, String::new(), false, whole)
+            }
+            At::Field(t, f) => {
+                let (td, fd) = (&facts.types[t], &facts.types[t].fields[f]);
+                let qname = format!("{}.{}", td.name, fd.name);
+                ('F', qname, &fd.name, String::new(), true, false)
+            }
+        };
+        let colon = lang == LangId::Python && !member;
+        let eol = !member
+            && matches!(
+                lang,
+                LangId::Ruby | LangId::Lua | LangId::Elixir | LangId::VisualBasic
+            );
+        let head = match whole {
+            true => text.len(),
+            false => body_opener(&text, colon, eol, !member).unwrap_or(text.len()),
+        };
+        let arity = match at {
+            At::Sym(s) => facts.symbols[s].params.len(),
+            _ => 0,
+        };
+        let key = format!(
+            "{class}{}",
+            if ci { fold_case(&qname) } else { qname.clone() }
+        );
+        out.push(Entry {
+            at,
+            key,
+            qname,
+            name: name.clone(),
+            params,
+            arity,
+            lines: (span.start_line, span.end_line),
+            text,
+            head,
+            holder: !kids[i].is_empty(),
+            test: class == 'X',
+        });
+    }
+    out
+}
+
+/// What became of old definition `o` as new `n`: `None` when unchanged. `moved`: it went to
+/// another place, where the same text is a move.
+fn judge(
+    o: &Entry,
+    n: &Entry,
+    moved: bool,
+    lang: LangId,
+) -> Option<(&'static str, Option<Box<Contract>>)> {
+    let ci = lang.is_case_insensitive();
+    let eq = |a: &str, b: &str| a == b || ci && a.to_lowercase() == b.to_lowercase();
+    let flat = |e: &Entry| collapse_ws(&e.text);
+    if moved && eq(&flat(o), &flat(n)) {
+        return Some(("moved", None));
+    }
+    // A holder's own text is mostly the layout around its members and their doc comments.
+    let code = |e: &Entry| {
+        let lines = e.text.lines().filter(|l| !is_comment(l.trim(), lang));
+        collapse_ws(&lines.collect::<Vec<_>>().join("\n"))
+    };
+    if o.text == n.text || (o.holder || n.holder) && code(o) == code(n) {
+        return None;
+    }
+    // A lint suppression is no contract change; in VB, Pascal or SQL neither is a name's case.
+    let head = |e: &Entry| {
+        let head = (e.head().lines())
+            .filter(|l| !is_suppression(l.trim()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if ci { head.to_lowercase() } else { head }
+    };
+    Some(match compare_decls(&head(o), &head(n), &n.name, lang) {
+        DeclChange::Same => ("body", None),
+        DeclChange::Calls(c) => ("signature", Some(c)),
+        DeclChange::Breaks => ("signature", None),
+    })
+}
+
+type Same = fn(&Entry, &Entry) -> bool;
+
+/// Old and new definitions of one key paired: same text, then same parameter types, then in
+/// order when as many, then same parameter count. The rest were removed or added.
+fn pairs(
+    mut olds: Vec<usize>,
+    mut news: Vec<usize>,
+    old: &[Entry],
+    new: &[Entry],
+) -> Vec<(usize, usize)> {
+    if olds.len() == 1 && news.len() == 1 {
+        return vec![(olds[0], news[0])];
+    }
+    let mut out = Vec::new();
+    let by = |olds: &mut Vec<usize>, news: &mut Vec<usize>, out: &mut Vec<_>, f: Same| {
+        news.retain(|&n| match olds.iter().position(|&o| f(&old[o], &new[n])) {
+            Some(p) => {
+                out.push((olds.remove(p), n));
+                false
+            }
+            None => true,
+        });
+    };
+    // shortcut: a group of thousands (generated code, callbacks of one name) pairs in order
+    // only; pair them by text too if that shows up in real code.
+    let small = olds.len().saturating_mul(news.len()) <= 4096;
+    if small {
+        by(&mut olds, &mut news, &mut out, |a, b| a.text == b.text);
+        by(&mut olds, &mut news, &mut out, |a, b| a.params == b.params);
+    }
+    if olds.len() == news.len() {
+        out.extend(olds.drain(..).zip(news.drain(..)));
+    }
+    if small {
+        by(&mut olds, &mut news, &mut out, |a, b| a.arity == b.arity);
+    }
+    out
+}
+
+/// The old text of the changed file `key`, rebuilt from the file at `path` (`None`: deleted)
+/// and parsed. `None` when the diff does not match the file.
+pub(super) fn old_side(key: &str, file: &FileDiff, path: Option<&Path>) -> Option<OldSide> {
+    let src = match path {
+        Some(p) => crate::lang::read_source_utf8_or_cp1250(p)?,
+        None => String::new(),
+    };
+    let rb = file.rebuild(&src)?;
+    let path = Path::new(file.old_path.as_deref().unwrap_or(key));
+    let facts = crate::lang::parse_file(path, rb.text.as_bytes())?;
+    Some((rb, facts))
+}
+
+pub(super) type OldSide = (Rebuilt, FileFacts);
+
+/// How the diff changed the file `key`: its old side against `new`, its current text and facts
+/// (`None`: deleted).
+pub(super) fn compare_file(
+    key: &str,
+    (rb, old): &OldSide,
+    new: Option<(&str, &FileFacts)>,
+) -> Compared {
+    let lang = new.map_or(old.lang, |(_, f)| f.lang);
+    let old = entries(old, &rb.text);
+    let new: Vec<Entry> = new.map(|(s, f)| entries(f, s)).unwrap_or_default();
+    compare(key, lang, old, new, rb)
+}
+
+/// For a diff that does not match its file: the definitions whose first line its hunks remove
+/// and whose new side lacks them, read from the hunks alone.
+pub(super) fn removed_in_hunks(key: &str, file: &FileDiff) -> Option<Compared> {
+    let (rb, new_text) = file.sides()?;
+    let path = Path::new(file.old_path.as_deref().unwrap_or(key));
+    let parse = |text: &str| crate::lang::parse_file(path, text.as_bytes());
+    let (old, new) = (parse(&rb.text)?, parse(&new_text)?);
+    let (old, new) = (entries(&old, &rb.text), entries(&new, &new_text));
+    let mut c = compare(key, new_lang(path), old, new, &rb);
+    let header = |g: &Gone| {
+        rb.removed
+            .binary_search_by_key(&g.old.start, |r| r.0)
+            .is_ok()
+    };
+    c.gone.retain(header);
+    c.labels.clear();
+    c.added.clear();
+    Some(c)
+}
+
+fn new_lang(path: &Path) -> LangId {
+    for_path(path).map_or(LangId::Markdown, |l| l.id())
+}
+
+/// Pairs the old definitions with the new by key; `rb` tells moves.
+fn compare(key: &str, lang: LangId, old: Vec<Entry>, new: Vec<Entry>, rb: &Rebuilt) -> Compared {
+    let mut groups: HashMap<&str, (Vec<usize>, Vec<usize>)> = HashMap::new();
+    for (i, e) in old.iter().enumerate() {
+        groups.entry(&e.key).or_default().0.push(i);
+    }
+    for (i, e) in new.iter().enumerate() {
+        groups.entry(&e.key).or_default().1.push(i);
+    }
+    let mut pair_of: Vec<Option<usize>> = vec![None; new.len()];
+    let mut paired = vec![false; old.len()];
+    for (olds, news) in groups.into_values() {
+        if !olds.is_empty() && !news.is_empty() {
+            for (o, n) in pairs(olds, news, &old, &new) {
+                pair_of[n] = Some(o);
+                paired[o] = true;
+            }
+        }
+    }
+    let mut out = Compared {
+        key: key.to_string(),
+        lang,
+        labels: HashMap::new(),
+        gone: Vec::new(),
+        added: Vec::new(),
+    };
+    for (n, pair) in new.into_iter().zip(pair_of) {
+        let label = match pair.map(|o| &old[o]) {
+            Some(o) => {
+                let moved = rb.moved(o.lines.0, n.lines.0);
+                let Some((kind, contract)) = judge(o, &n, moved, lang) else {
+                    continue;
+                };
+                Label {
+                    kind,
+                    contract,
+                    old: Some(rb.span(key, o.lines)),
+                    old_head: match kind {
+                        "signature" => o.head().to_string(),
+                        _ => String::new(),
+                    },
+                }
+            }
+            None => {
+                let label = Label {
+                    kind: "added",
+                    contract: None,
+                    old: None,
+                    old_head: String::new(),
+                };
+                out.labels.insert(n.at, label);
+                out.added.push(n);
+                continue;
+            }
+        };
+        out.labels.insert(n.at, label);
+    }
+    for (o, e) in old.into_iter().enumerate() {
+        if !paired[o] {
+            out.gone.push(Gone {
+                old: rb.span(key, e.lines),
+                entry: e,
+            });
+        }
+    }
+    out
+}
+
+/// Pairs what one file lost with what another gained. The same definition in another file of
+/// its module (a C# partial class, a Go package, a Rust `impl`) is no removal; a copy under
+/// another owner or module is labelled `moved` while the old one stays removed, its callers
+/// still naming the old place.
+pub(super) fn pair_across(all: &mut [Compared], notes: &mut Vec<String>) {
+    let mut by_key: HashMap<&str, Vec<(usize, usize)>> = HashMap::new();
+    let mut by_text: HashMap<(&str, String), (usize, usize)> = HashMap::new();
+    for (f, c) in all.iter().enumerate() {
+        for (i, e) in c.added.iter().enumerate() {
+            by_key.entry(&e.key).or_default().push((f, i));
+            by_text
+                .entry((&e.name, collapse_ws(&e.text)))
+                .or_insert((f, i));
+        }
+    }
+    if by_key.is_empty() {
+        return;
+    }
+    let module = |c: &Compared, d: &Compared, qname: &str| {
+        c.lang == d.lang
+            && match c.lang {
+                LangId::TypeScript | LangId::JavaScript | LangId::Python | LangId::Lua => false,
+                LangId::Rust => qname.contains('.'),
+                LangId::Go => Path::new(&c.key).parent() == Path::new(&d.key).parent(),
+                _ => true,
+            }
+    };
+    let mut taken: HashSet<(usize, usize)> = HashSet::new();
+    let mut found: Vec<(usize, At, Option<Label>)> = Vec::new();
+    let mut renamed: Vec<String> = Vec::new();
+    let mut dropped: HashSet<(usize, usize)> = HashSet::new();
+    for (f, c) in all.iter().enumerate() {
+        for (k, g) in c.gone.iter().enumerate() {
+            let e = &g.entry;
+            let same = by_key.get(e.key.as_str()).and_then(|v| {
+                (v.iter()).find(|&&(t, i)| {
+                    t != f && !taken.contains(&(t, i)) && module(c, &all[t], &e.qname)
                 })
+            });
+            if let Some(&(t, i)) = same {
+                taken.insert((t, i));
+                let n = &all[t].added[i];
+                let label = judge(e, n, true, c.lang).map(|(kind, contract)| Label {
+                    kind,
+                    contract,
+                    old: Some(g.old.clone()),
+                    old_head: e.head().to_string(),
+                });
+                found.push((t, n.at, label));
+                dropped.insert((f, k));
+                continue;
+            }
+            if let Some(&(t, i)) = by_text.get(&(e.name.as_str(), collapse_ws(&e.text)))
+                && taken.insert((t, i))
+            {
+                let n = &all[t].added[i];
+                let label = Label {
+                    kind: "moved",
+                    contract: None,
+                    old: None,
+                    old_head: String::new(),
+                };
+                renamed.push(format!("`{}` -> `{}` ({})", e.qname, n.qname, all[t].key));
+                found.push((t, n.at, Some(label)));
+            }
         }
+    }
+    for (f, c) in all.iter_mut().enumerate() {
+        let mut k = 0;
+        c.gone.retain(|_| {
+            k += 1;
+            !dropped.contains(&(f, k - 1))
+        });
+    }
+    for (t, at, label) in found {
+        match label {
+            Some(l) => all[t].labels.insert(at, l),
+            None => all[t].labels.remove(&at),
+        };
+    }
+    if !renamed.is_empty() {
+        const SHOWN: usize = 5;
+        let more = renamed.len().saturating_sub(SHOWN);
+        renamed.truncate(SHOWN);
+        notes.push(format!(
+            "moved under another owner or module, the old one is removed: {}{}",
+            renamed.join(", "),
+            if more > 0 {
+                format!(" +{more} more")
+            } else {
+                String::new()
+            }
+        ));
     }
 }
 
@@ -259,56 +727,26 @@ fn is_suppression(t: &str) -> bool {
         })
 }
 
-/// Words of `line` that are no member access (`x.name`, `p->name`): using a name through some
-/// receiver does not declare it.
-fn own_words(line: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut start: Option<usize> = None;
-    for (i, c) in line
-        .char_indices()
-        .chain(std::iter::once((line.len(), ' ')))
-    {
-        if c.is_alphanumeric() || c == '_' {
-            start.get_or_insert(i);
-        } else if let Some(s) = start.take() {
-            let before = line[..s].trim_end();
-            if !(before.ends_with('.') || before.ends_with("->")) {
-                words.push(line[s..i].to_string());
-            }
+/// Whether the trimmed line `t` is a whole comment line in `lang`.
+fn is_comment(t: &str, lang: LangId) -> bool {
+    use LangId::*;
+    let starts = |ps: &[&str]| ps.iter().any(|p| t.starts_with(p));
+    // A block comment's ` * text`, `*/`; `*x = 5;` dereferences.
+    let block = || starts(&["//", "/*", "* ", "*\t", "*/"]) || t == "*";
+    match lang {
+        VisualBasic => {
+            t.starts_with('\'') || t.get(..4).is_some_and(|w| w.eq_ignore_ascii_case("rem "))
         }
+        // `{$IFDEF X}` and `(*$R+*)` are compiler directives.
+        Pascal => starts(&["//", "{", "(*"]) && !starts(&["{$", "(*$"]),
+        Sql => t.starts_with("--") || block(),
+        Lua => t.starts_with("--"),
+        Python | Ruby | Elixir => t.starts_with('#'),
+        // PHP 8 attributes are `#[..]`.
+        Php => block() || (t.starts_with('#') && !t.starts_with("#[")),
+        // C-like: `#` starts a directive or an attribute.
+        _ => block(),
     }
-    words
-}
-
-/// `ranges` without added blank or comment lines and deletions of nothing else: those sit
-/// between a type's members but change no type.
-pub(super) fn code_ranges(
-    ranges: &[(usize, usize)],
-    src: &str,
-    file: &FileDiff,
-    lang: LangId,
-) -> Vec<(usize, usize)> {
-    let lines: Vec<&str> = src.lines().collect();
-    let mut out = Vec::new();
-    for &(a, b) in ranges {
-        if b < a {
-            out.push((a, b));
-            continue;
-        }
-        for l in a..=b {
-            let keep = if file.is_added(l) {
-                l.checked_sub(1)
-                    .and_then(|i| lines.get(i))
-                    .is_some_and(|t| is_code_line(t, Some(lang)))
-            } else {
-                !file.lost_in(l, l).is_empty()
-            };
-            if keep {
-                push_range(&mut out, (l, l));
-            }
-        }
-    }
-    out
 }
 
 fn collapse_ws(s: &str) -> String {
@@ -358,40 +796,81 @@ fn git_header_has_prefixes(rest: &str) -> bool {
     })
 }
 
-pub fn parse_unified_diff(diff: &str) -> (Vec<ImpactInput>, Vec<String>) {
-    let mut file_ranges: BTreeMap<String, FileAcc> = BTreeMap::new();
-    let mut removed_lines: BTreeSet<String> = BTreeSet::new();
-    let mut notes: Vec<String> = Vec::new();
-    let mut seen_deleted: HashSet<String> = HashSet::new();
-    let mut deleted_files: Vec<String> = Vec::new();
-    let mut removed_defs: BTreeSet<String> = BTreeSet::new();
-    let mut added_defs: BTreeSet<String> = BTreeSet::new();
-    // Each removed name as a target: `Cart.total` when the diff shows the owner.
-    let mut removed_quals: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    // Removed from production code: a test file's deleted helpers and cases break nothing.
-    let mut prod_quals: BTreeSet<String> = BTreeSet::new();
-    // The current file (its old path when deleted) is production code.
-    let mut prod_file = true;
+struct Hunk {
+    /// The new-file line of the next line.
+    new_line: usize,
+    old_line: usize,
+    old_rem: usize,
+    new_rem: usize,
+    /// The header's new range, recorded when no line was.
+    fallback: (usize, usize),
+    recorded: bool,
+    /// An open run of `-` lines no `+` line replaced yet.
+    deleting: bool,
+}
 
+impl Hunk {
+    /// A run of `-` lines that no `+` line replaced leaves only a place in the new file: the
+    /// inverted range `(cur, cur - 1)`, which only a span holding both lines around it overlaps,
+    /// so that a deleted definition does not mark its neighbour.
+    fn close_deletion(&mut self, ranges: Option<&mut Vec<(usize, usize)>>) {
+        if std::mem::take(&mut self.deleting)
+            && let Some(ranges) = ranges
+        {
+            let ln = self.new_line.max(1);
+            push_range(ranges, (ln, ln - 1));
+            self.recorded = true;
+        }
+    }
+}
+
+fn keep_line(
+    kept: &mut BTreeMap<String, Vec<DiffLine>>,
+    count: &mut usize,
+    key: &str,
+    op: &'static str,
+    (line, at): (usize, usize),
+    text: &str,
+) {
+    if text.trim().is_empty() {
+        return;
+    }
+    *count += 1;
+    if *count > MAX_KEPT_LINES {
+        return;
+    }
+    let dl = DiffLine {
+        change: ChangeLine {
+            op,
+            line,
+            text: super::format::trim_snippet(text),
+        },
+        at,
+    };
+    match kept.get_mut(key) {
+        Some(v) => v.push(dl),
+        None => {
+            kept.insert(key.to_string(), vec![dl]);
+        }
+    }
+}
+
+pub fn parse_unified_diff(diff: &str) -> (Vec<ImpactInput>, Vec<String>) {
+    // Changed new-file lines and hunks per path; a deleted file's by its old path, without lines.
+    let mut files: BTreeMap<String, (Vec<(usize, usize)>, FileDiff)> = BTreeMap::new();
+    let mut notes: Vec<String> = Vec::new();
+    let mut deleted_files: Vec<String> = Vec::new();
+    let mut seen_deleted: HashSet<String> = HashSet::new();
     let mut pending_old: Option<String> = None;
-    let mut cur_file: Option<String> = None;
-    let mut hunk: Option<HunkState> = None;
-    // Definitions are read from code only: prose such as "the class x is" is not one.
+    // The current file's path and whether it was deleted.
+    let mut cur_file: Option<(String, bool)> = None;
+    let mut hunk: Option<Hunk> = None;
+    // Hunk text is kept for code only, which is compared old against new.
     let mut in_code = true;
-    // The current file's language: Java, C#, C, C++, Dart and TypeScript/JavaScript methods
-    // have no keyword (`public int total(int q) {`, `total(q: number) {`), comments differ.
-    let mut lang: Option<LangId> = None;
-    // VB, Pascal, SQL: names and keywords in any case; a name re-added in another case stays.
-    let mut ci = false;
-    let mut ci_removed: BTreeSet<String> = BTreeSet::new();
     let mut git_no_prefix = false;
     let mut strip = true;
-    // The changed lines and the definitions their runs of `-` lines declare.
     let mut kept: BTreeMap<String, Vec<DiffLine>> = BTreeMap::new();
     let mut kept_count = 0usize;
-    let mut defs: Vec<String> = Vec::new();
-    // A deleted file's old path: its removed definitions show their lines.
-    let mut deleted: Option<String> = None;
     // The open `diff --git` section without `---`/`+++` yet: its path once a mode line names
     // a mode change, its `rename from` and `rename to`.
     let mut bare: Option<(Option<String>, Option<String>, Option<String>)> = None;
@@ -406,21 +885,19 @@ pub fn parse_unified_diff(diff: &str) -> (Vec<ImpactInput>, Vec<String>) {
             _ => {}
         }
     };
-
-    let flush_hunk =
-        |h_opt: &mut Option<HunkState>, cur: Option<&str>, map: &mut BTreeMap<String, FileAcc>| {
-            if let Some(mut h) = h_opt.take()
-                && let Some(file) = cur
-            {
-                h.close_deletion(map.get_mut(file));
-                if !h.recorded_any {
-                    push_range(
-                        &mut map.entry(file.to_string()).or_default().0,
-                        h.header_fallback,
-                    );
-                }
+    type Files = BTreeMap<String, (Vec<(usize, usize)>, FileDiff)>;
+    let flush_hunk = |h: &mut Option<Hunk>, cur: &Option<(String, bool)>, map: &mut Files| {
+        if let Some(mut h) = h.take()
+            && let Some((file, deleted)) = cur
+            && !deleted
+            && let Some((ranges, _)) = map.get_mut(file)
+        {
+            h.close_deletion(Some(ranges));
+            if !h.recorded {
+                push_range(ranges, h.fallback);
             }
-        };
+        }
+    };
 
     let mut lines = diff.lines();
     while let Some(raw_line) = lines.next() {
@@ -435,150 +912,65 @@ pub fn parse_unified_diff(diff: &str) -> (Vec<ImpactInput>, Vec<String>) {
 
         if let Some(ref mut h) = hunk {
             if line.starts_with("diff --git ") || starts_file {
-                flush_hunk(&mut hunk, cur_file.as_deref(), &mut file_ranges);
+                flush_hunk(&mut hunk, &cur_file, &mut files);
             } else {
-                let mut file = cur_file.as_ref().and_then(|f| file_ranges.get_mut(f));
+                let op = line.chars().next().unwrap_or(' ');
+                let entry = cur_file
+                    .as_ref()
+                    .and_then(|(f, d)| Some((f.as_str(), *d, files.get_mut(f)?)));
+                let (key, deleted, ranges, body) = match entry {
+                    Some((key, deleted, (ranges, fd))) => {
+                        (Some(key), deleted, Some(ranges), fd.hunks.last_mut())
+                    }
+                    None => (None, false, None, None),
+                };
                 // An empty line is blank context whose trailing space was stripped.
-                match line.chars().next().unwrap_or(' ') {
+                let text = line.get(1..).unwrap_or("");
+                if let Some((_, _, body)) = body.filter(|_| in_code && op != '\\')
+                    && matches!(op, ' ' | '-' | '+')
+                {
+                    body.push(op);
+                    body.push_str(text);
+                    body.push('\n');
+                }
+                match op {
                     '+' => {
-                        let ln = h.cur_line.max(1);
-                        if in_code {
-                            added_defs.extend(
-                                defined_name(&line[1..], ci)
-                                    .or_else(|| keyless_method(&line[1..], lang).map(|(_, n)| n)),
-                            );
-                            h.block.1 += usize::from(is_code_line(&line[1..], lang));
-                        }
-                        h.block.2.get_or_insert(ln);
-                        // The added line stands for whatever it replaced.
-                        h.deletion = None;
-                        h.def = None;
-                        if let Some(key) = &cur_file {
-                            keep_line(&mut kept, &mut kept_count, key, "+", ln, ln, None, line);
-                        }
-                        if let Some((ranges, diff)) = file {
+                        let ln = h.new_line.max(1);
+                        h.deleting = false;
+                        if let Some(ranges) = ranges.filter(|_| !deleted) {
                             push_range(ranges, (ln, ln));
-                            push_range(&mut diff.added, (ln, ln));
-                            h.recorded_any = true;
+                            h.recorded = true;
                         }
-                        h.cur_line = h.cur_line.saturating_add(1);
+                        if let Some(key) = key {
+                            keep_line(&mut kept, &mut kept_count, key, "+", (ln, ln), text);
+                        }
+                        h.new_line += 1;
                         h.new_rem = h.new_rem.saturating_sub(1);
                     }
                     '-' => {
-                        let text = &line[1..];
-                        if in_code && let Some((_, diff)) = file.as_mut() {
-                            if h.deletion.is_none() {
-                                diff.removed_text.push('\0');
-                                diff.runs.push((h.cur_line.max(1), diff.removed_text.len()));
-                            }
-                            diff.removed_text.push_str(text);
-                            diff.removed_text.push('\n');
+                        h.deleting = true;
+                        if let Some(key) = key {
+                            let at = (h.old_line, h.new_line.max(1));
+                            keep_line(&mut kept, &mut kept_count, key, "-", at, text);
                         }
-                        // Pascal's `TCart = class` has its name first.
-                        let keyword = in_code
-                            .then(|| defined_name(text, ci).or_else(|| declared_type(text, ci)))
-                            .flatten();
-                        let method = (in_code && keyword.is_none())
-                            .then(|| keyless_method(text, lang))
-                            .flatten();
-                        *h.deletion.get_or_insert(false) |= keyword.is_some() || method.is_some();
-                        let ty = in_code.then(|| declared_type(text, ci)).flatten();
-                        if let Some(n) = keyword.as_ref().filter(|_| ci) {
-                            ci_removed.insert(n.clone());
-                        }
-                        // VB and Pascal: `TCart.Total`, else the type the method sits one level in.
-                        let owner = keyword
-                            .as_ref()
-                            .filter(|_| ci && ty.is_none())
-                            .and_then(|n| {
-                                dotted_owner(text, n)
-                                    .or_else(|| h.owner_of(indent_of(text)).map(str::to_string))
-                            });
-                        if let Some(ty) = ty {
-                            h.owners.push((indent_of(text).to_string(), ty));
-                        }
-                        if let Some(n) = &keyword {
-                            let q = owner.map_or_else(|| n.clone(), |o| format!("{o}.{n}"));
-                            removed_quals
-                                .entry(n.clone())
-                                .or_default()
-                                .insert(q.clone());
-                            if prod_file {
-                                prod_quals.insert(q.clone());
-                            }
-                            h.def = Some(defs.len());
-                            defs.push(q);
-                        }
-                        if let Some((owner, n)) = &method {
-                            // `void Cart::total()`, else the type the method sits one level in.
-                            let owner = owner.as_deref().or_else(|| h.owner_of(indent_of(text)));
-                            let q = owner.map_or_else(|| n.clone(), |o| format!("{o}.{n}"));
-                            if prod_file {
-                                prod_quals.insert(q.clone());
-                            }
-                            removed_quals
-                                .entry(n.clone())
-                                .or_default()
-                                .insert(q.clone());
-                            h.def = Some(defs.len());
-                            defs.push(q);
-                        }
-                        // A deleted file's lines show only under its removed definitions.
-                        if let Some(key) = cur_file
-                            .as_ref()
-                            .or(deleted.as_ref().filter(|_| h.def.is_some()))
-                        {
-                            let at = h.cur_line.max(1);
-                            keep_line(
-                                &mut kept,
-                                &mut kept_count,
-                                key,
-                                "-",
-                                h.old_line,
-                                at,
-                                h.def,
-                                line,
-                            );
-                        }
-                        h.old_line = h.old_line.saturating_add(1);
-                        removed_defs.extend(keyword.or(method.map(|(_, n)| n)));
-                        if in_code && is_code_line(&line[1..], lang) {
-                            h.block.0 += 1;
-                            h.block.3 |= !line[1..].trim_start().starts_with(['@', '#', '[']);
-                            removed_lines.insert(collapse_ws(&line[1..]));
-                            if ci {
-                                removed_lines.insert(collapse_ws(&line[1..]).to_lowercase());
-                            }
-                            if let Some((_, diff)) = file {
-                                let words = own_words(&line[1..]);
-                                if ci {
-                                    diff.removed_words
-                                        .extend(words.iter().map(|w| fold_case(w)));
-                                }
-                                diff.removed_words.extend(words);
-                            }
-                        }
+                        h.old_line += 1;
                         h.old_rem = h.old_rem.saturating_sub(1);
                     }
                     ' ' => {
-                        if in_code && let Some(ty) = declared_type(&line[1..], ci) {
-                            h.owners.push((indent_of(&line[1..]).to_string(), ty));
-                        }
-                        h.close_deletion(file);
-                        h.def = None;
-                        h.cur_line = h.cur_line.saturating_add(1);
-                        h.old_line = h.old_line.saturating_add(1);
+                        h.close_deletion(ranges.filter(|_| !deleted));
+                        h.new_line += 1;
+                        h.old_line += 1;
                         h.old_rem = h.old_rem.saturating_sub(1);
                         h.new_rem = h.new_rem.saturating_sub(1);
                     }
                     '\\' => continue,
-                    _ => {
-                        flush_hunk(&mut hunk, cur_file.as_deref(), &mut file_ranges);
-                    }
+                    _ => flush_hunk(&mut hunk, &cur_file, &mut files),
                 }
                 if let Some(ref mut h) = hunk {
+                    // Done: a hunk of context lines alone changed nothing.
                     if h.old_rem == 0 && h.new_rem == 0 {
-                        h.close_deletion(cur_file.as_ref().and_then(|f| file_ranges.get_mut(f)));
+                        let file = cur_file.as_ref().filter(|(_, deleted)| !deleted);
+                        h.close_deletion(file.and_then(|(f, _)| Some(&mut files.get_mut(f)?.0)));
                         hunk = None;
                     }
                     continue;
@@ -587,7 +979,7 @@ pub fn parse_unified_diff(diff: &str) -> (Vec<ImpactInput>, Vec<String>) {
         }
 
         if let Some(rest) = line.strip_prefix("diff --git ") {
-            flush_hunk(&mut hunk, cur_file.as_deref(), &mut file_ranges);
+            flush_hunk(&mut hunk, &cur_file, &mut files);
             close_bare(&mut bare, &mut notes);
             git_no_prefix = !git_header_has_prefixes(rest);
             strip = !git_no_prefix;
@@ -605,9 +997,8 @@ pub fn parse_unified_diff(diff: &str) -> (Vec<ImpactInput>, Vec<String>) {
         {
             *slot = normalize_diff_header_path(raw, false);
             cur_file = None;
-            deleted = None;
         } else if let Some(raw_old) = line.strip_prefix("--- ") {
-            flush_hunk(&mut hunk, cur_file.as_deref(), &mut file_ranges);
+            flush_hunk(&mut hunk, &cur_file, &mut files);
             if let Some((_, Some(from), Some(to))) = bare.take() {
                 notes.push(format!("renamed: {from} -> {to}{OLD_PATH_USES}"));
             }
@@ -619,66 +1010,47 @@ pub fn parse_unified_diff(diff: &str) -> (Vec<ImpactInput>, Vec<String>) {
                 .is_some_and(|new| header_path_part(new) == header_path_part(raw_old));
             strip = !(git_no_prefix || same);
             pending_old = normalize_diff_header_path(raw_old, strip);
-            in_code = pending_old
-                .as_deref()
-                .is_none_or(|p| is_code_path(Path::new(p)));
-            lang = pending_old.as_deref().and_then(path_lang);
-            ci = lang.is_some_and(LangId::is_case_insensitive);
-            prod_file = pending_old
-                .as_deref()
-                .is_none_or(|p| !is_non_prod_path(Path::new(p)));
         } else if let Some(raw_new) = line.strip_prefix("+++ ") {
-            flush_hunk(&mut hunk, cur_file.as_deref(), &mut file_ranges);
-            if let Some(path) = normalize_diff_header_path(raw_new, strip) {
+            flush_hunk(&mut hunk, &cur_file, &mut files);
+            let new = normalize_diff_header_path(raw_new, strip);
+            let deleted = new.is_none();
+            cur_file = new.or_else(|| pending_old.clone()).map(|path| {
                 in_code = is_code_path(Path::new(&path));
-                lang = path_lang(&path);
-                ci = lang.is_some_and(LangId::is_case_insensitive);
-                deleted = None;
-                prod_file = !is_non_prod_path(Path::new(&path));
-                file_ranges.entry(path.clone()).or_default();
-                cur_file = Some(path);
-            } else {
-                deleted = pending_old.take();
-                if let Some(old) = &deleted
-                    && seen_deleted.insert(old.clone())
-                {
-                    notes.push(format!("deleted file skipped: {old}"));
-                    deleted_files.push(old.clone());
-                }
-                cur_file = None;
+                let (_, fd) = files.entry(path.clone()).or_default();
+                fd.old_path = pending_old.clone().filter(|o| *o != path);
+                (path, deleted)
+            });
+            if let Some((old, true)) = &cur_file
+                && seen_deleted.insert(old.clone())
+            {
+                notes.push(format!("deleted file skipped: {old}"));
+                deleted_files.push(old.clone());
             }
         } else if line.starts_with("@@ ")
             && let Some((old_s, old_c, new_s, new_c)) = parse_hunk_header(line)
         {
-            // An empty new side (`+N,0`, as `-U0` writes) names the line *before* the deletion.
-            let start = if new_c == 0 {
-                new_s.saturating_add(1)
-            } else {
-                new_s.max(1)
-            };
-            let end = start.saturating_add(new_c.saturating_sub(1));
-            hunk = Some(HunkState {
-                cur_line: start,
-                old_line: old_s.max(1),
-                def: None,
+            // An empty side (`+N,0`, as `-U0` writes) names the line *before* the hunk.
+            let before = |s: usize, c: usize| if c == 0 { s } else { s.saturating_sub(1) };
+            let start = before(new_s, new_c) + 1;
+            if let Some((file, _)) = &cur_file
+                && let Some((_, fd)) = files.get_mut(file)
+                && in_code
+            {
+                fd.hunks
+                    .push((before(old_s, old_c), before(new_s, new_c), String::new()));
+            }
+            hunk = Some(Hunk {
+                new_line: start,
+                old_line: before(old_s, old_c) + 1,
                 old_rem: old_c,
                 new_rem: new_c,
-                header_fallback: (start, end),
-                recorded_any: false,
-                deletion: None,
-                block: (0, 0, None, false),
-                // git's hunk header names the last unindented line above: often the class.
-                owners: line
-                    .splitn(3, "@@")
-                    .nth(2)
-                    .and_then(|l| declared_type(l, ci))
-                    .map(|ty| (String::new(), ty))
-                    .into_iter()
-                    .collect(),
+                fallback: (start, start.saturating_add(new_c.saturating_sub(1))),
+                recorded: false,
+                deleting: false,
             });
         }
     }
-    flush_hunk(&mut hunk, cur_file.as_deref(), &mut file_ranges);
+    flush_hunk(&mut hunk, &cur_file, &mut files);
     close_bare(&mut bare, &mut notes);
     if kept_count > MAX_KEPT_LINES {
         notes.push(format!(
@@ -686,704 +1058,29 @@ pub fn parse_unified_diff(diff: &str) -> (Vec<ImpactInput>, Vec<String>) {
         ));
     }
 
-    let mut files: BTreeMap<String, FileDiff> = BTreeMap::new();
-    let mut inputs: Vec<ImpactInput> = file_ranges
-        .into_iter()
-        .filter_map(|(path, (ranges, diff))| {
-            if ranges.is_empty() {
-                notes.push(format!("file without line hunks skipped: {path}"));
-                None
-            } else {
-                let mut diff = diff;
-                diff.added = merge_ranges(std::mem::take(&mut diff.added));
-                diff.lost.sort_unstable();
-                files.insert(path.clone(), diff);
-                Some(ImpactInput::File {
-                    path,
-                    ranges: Some(merge_ranges(ranges)),
-                })
-            }
-        })
-        .collect();
-    // A name defined again (moved, signature changed) is no removal.
-    let added_folded: HashSet<String> = match ci_removed.is_empty() {
-        true => HashSet::new(),
-        false => added_defs.iter().map(|a| fold_case(a)).collect(),
-    };
-    inputs.extend(
-        removed_defs
-            .difference(&added_defs)
-            .filter(|n| !(ci_removed.contains(*n) && added_folded.contains(&fold_case(n))))
-            .flat_map(|n| removed_quals.get(n).into_iter().flatten())
-            .filter(|q| prod_quals.contains(*q))
-            .map(|n| ImpactInput::Removed(n.clone())),
-    );
-    if !files.is_empty() || !deleted_files.is_empty() {
+    let mut inputs: Vec<ImpactInput> = Vec::new();
+    let mut details: BTreeMap<String, FileDiff> = BTreeMap::new();
+    for (path, (ranges, fd)) in files {
+        if seen_deleted.contains(&path) {
+            details.insert(path, fd);
+        } else if ranges.is_empty() {
+            notes.push(format!("file without line hunks skipped: {path}"));
+        } else {
+            details.insert(path.clone(), fd);
+            inputs.push(ImpactInput::File {
+                path,
+                ranges: Some(merge_ranges(ranges)),
+            });
+        }
+    }
+    if !details.is_empty() {
         inputs.push(ImpactInput::Diff(Box::new(DiffDetail {
-            files,
-            removed_lines,
-            removed_defs_folded: removed_defs.iter().map(|d| fold_case(d)).collect(),
-            removed_defs,
+            files: details,
             lines: kept,
-            defs,
             deleted: deleted_files,
         })));
     }
     (inputs, notes)
-}
-
-/// `TCart` of `procedure TCart.Total(`, `dbo` of `CREATE PROCEDURE dbo.Total`.
-fn dotted_owner(line: &str, name: &str) -> Option<String> {
-    let word = |c: char| c.is_alphanumeric() || c == '_';
-    line.match_indices(name).find_map(|(at, _)| {
-        let head = line[..at].trim_end_matches(['[', '"']).strip_suffix('.')?;
-        let head = head.trim_end_matches([']', '"']);
-        let start = head
-            .char_indices()
-            .rev()
-            .find(|&(_, c)| !word(c))
-            .map_or(0, |(i, c)| i + c.len_utf8());
-        Some(head[start..].to_string()).filter(|o| !o.is_empty())
-    })
-}
-
-/// Keeps a changed line (`raw`, its diff line) for the target it falls in; blank ones show
-/// nothing.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the parser's state, one call per side"
-)]
-fn keep_line(
-    kept: &mut BTreeMap<String, Vec<DiffLine>>,
-    count: &mut usize,
-    key: &str,
-    op: &'static str,
-    line: usize,
-    at: usize,
-    def: Option<usize>,
-    raw: &str,
-) {
-    let text = raw.get(1..).unwrap_or("");
-    if text.trim().is_empty() {
-        return;
-    }
-    *count += 1;
-    if *count > MAX_KEPT_LINES {
-        return;
-    }
-    let dl = DiffLine {
-        change: ChangeLine {
-            op,
-            line,
-            text: super::format::trim_snippet(text),
-        },
-        at,
-        def,
-    };
-    match kept.get_mut(key) {
-        Some(v) => v.push(dl),
-        None => {
-            kept.insert(key.to_string(), vec![dl]);
-        }
-    }
-}
-
-/// A method header with no keyword: C-style (`c_method`), or a TypeScript/JavaScript class
-/// member (`js_method`).
-fn keyless_method(line: &str, lang: Option<LangId>) -> Option<(Option<String>, String)> {
-    match lang? {
-        LangId::Java | LangId::CSharp | LangId::C | LangId::Cpp => c_method(line),
-        LangId::Dart => c_method(line).or_else(|| dart_getter(line).map(|n| (None, n))),
-        LangId::TypeScript | LangId::JavaScript => js_method(line).map(|n| (None, n)),
-        _ => None,
-    }
-}
-
-/// The field a removed member line declares: `private int count = 0;`, `count?: number;`,
-/// `val count: Int = 0`, `pub count: i32,`, `Count int` (Go), `count = 0` (Python). `None` for
-/// methods, statements, annotations, types and enum members.
-pub(super) fn removed_field(line: &str, lang: LangId) -> Option<String> {
-    let mut t = line.trim();
-    // Rust's `pub(crate)` is no call.
-    if let Some(rest) = t.strip_prefix("pub(") {
-        t = rest.split_once(')')?.1;
-    }
-    if t.starts_with(['@', '#', '[', '/', '*', '}', '{', ')', '<']) {
-        return None;
-    }
-    let cut = t.find(['=', ';', '{', '`']).unwrap_or(t.len());
-    let (head, tail) = t.split_at(cut);
-    let head = head.trim_end().trim_end_matches(',');
-    if head.contains(['(', ')']) || head.starts_with("::") {
-        return None;
-    }
-    let (names, typed) = match head.split_once(':') {
-        Some((names, _)) => (names, true),
-        None => (head, false),
-    };
-    let words: Vec<&str> = names
-        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
-        .filter(|w| !w.is_empty())
-        .collect();
-    const NOT_FIELDS: &[&str] = &[
-        "return",
-        "else",
-        "case",
-        "default",
-        "break",
-        "continue",
-        "throw",
-        "import",
-        "package",
-        "use",
-        "using",
-        "namespace",
-        "class",
-        "interface",
-        "struct",
-        "enum",
-        "record",
-        "trait",
-        "impl",
-        "fn",
-        "def",
-        "fun",
-        "func",
-        "function",
-        "type",
-        "module",
-        "object",
-        "extends",
-        "implements",
-        "where",
-        "get",
-        "set",
-        "init",
-        "mod",
-        "async",
-        "await",
-        "yield",
-        "goto",
-        "new",
-        "delete",
-        "pass",
-        "raise",
-        "if",
-        "for",
-        "while",
-        "switch",
-        "try",
-        "catch",
-        "let",
-    ];
-    if words.iter().any(|w| NOT_FIELDS.contains(w)) {
-        return None;
-    }
-    let assigned = tail.starts_with('=') && !tail.starts_with("==");
-    let name = match (lang, typed, words.as_slice()) {
-        (_, _, []) => return None,
-        (LangId::Go, false, [name, _, ..]) => *name,
-        (LangId::Go, ..) => return None,
-        (_, true, [.., name]) => *name,
-        // An untyped one-word member is a field only when assigned: `count = 0`.
-        (LangId::Python | LangId::JavaScript | LangId::TypeScript, false, [name]) if assigned => {
-            *name
-        }
-        (_, false, [_, .., name]) => *name,
-        _ => return None,
-    };
-    let name = name.trim_start_matches('$');
-    let first = name.chars().next()?;
-    (first.is_alphabetic() || first == '_').then(|| name.to_string())
-}
-
-/// Name of a Dart getter: `int get total {`, `@override String get name => _name;`.
-fn dart_getter(line: &str) -> Option<String> {
-    let (head, body) = line.split_at(line.find(['{', '='])?);
-    if !(body.starts_with('{') || body.starts_with("=>")) {
-        return None;
-    }
-    match head.split_whitespace().collect::<Vec<_>>().as_slice() {
-        [.., "get", name]
-            if name
-                .chars()
-                .all(|c| c.is_alphanumeric() || c == '_' || c == '$') =>
-        {
-            Some(name.to_string())
-        }
-        _ => None,
-    }
-}
-
-fn indent_of(line: &str) -> &str {
-    &line[..line.len() - line.trim_start().len()]
-}
-
-/// The type a line declares (`public class Cart {`, VB `Public Class Cart`, Pascal
-/// `TCart = class(TObject)`), owner of the methods below it.
-fn declared_type(line: &str, ci: bool) -> Option<String> {
-    let is_type = |w: &str| {
-        let w = if ci {
-            w.to_ascii_lowercase()
-        } else {
-            w.to_string()
-        };
-        matches!(
-            w.as_str(),
-            "class" | "struct" | "interface" | "record" | "enum"
-        ) || (ci && matches!(w.as_str(), "structure" | "module" | "object"))
-    };
-    if ci
-        && let Some((name, kind)) = line.split_once('=')
-        && let [name] = own_words(name).as_slice()
-        && own_words(kind).first().is_some_and(|k| is_type(k))
-    {
-        return Some(name.clone());
-    }
-    let name = defined_name(line, ci)?;
-    let words = own_words(line);
-    let at = words.iter().position(|w| *w == name)?;
-    words[..at].iter().any(|w| is_type(w)).then_some(name)
-}
-
-/// Owner (`Cart::` in C++) and name of the method a C-style header declares:
-/// `public decimal Total(int q) {`, `static int *f(void)`, `void Cart::total() const`. A type
-/// and a name precede `(` and every parameter has a type and a name, which tells a declaration
-/// from a call, `return f(x);`, `new Foo(..)`, `else if (..)`, a cast, a field initialiser or a
-/// local constructed in place (`Foo f(a, 2);`).
-fn c_method(line: &str) -> Option<(Option<String>, String)> {
-    const NOT_DECL: &[&str] = &[
-        "return",
-        "new",
-        "else",
-        "if",
-        "for",
-        "foreach",
-        "while",
-        "switch",
-        "case",
-        "throw",
-        "catch",
-        "using",
-        "lock",
-        "yield",
-        "await",
-        "do",
-        "try",
-        "goto",
-        "sizeof",
-        "typeof",
-        "delete",
-        "when",
-        "is",
-        "as",
-        "in",
-        "out",
-        "ref",
-        "params",
-        "fixed",
-        "checked",
-        "unchecked",
-        "nameof",
-        "synchronized",
-        "assert",
-        "throws",
-        "operator",
-        "co_return",
-    ];
-    let mut rest = line.trim();
-    // Annotations and attributes: `@Override`, `@Test(timeout = 1)`, `[HttpGet("x")]`.
-    loop {
-        if let Some(a) = rest.strip_prefix('@') {
-            rest = a.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '.');
-            if rest.starts_with('(') {
-                rest = skip_group(rest, '(', ')')?;
-            }
-        } else if rest.starts_with('[') {
-            rest = skip_group(rest, '[', ']')?;
-        } else {
-            break;
-        }
-        rest = rest.trim_start();
-    }
-    let (head, params) = rest.split_once('(')?;
-    // Type arguments go first: `Map<K, List<V>> load(`, `public static <T> T of(`.
-    let mut plain = String::new();
-    let mut depth = 0usize;
-    for c in head.chars() {
-        match c {
-            '<' => depth += 1,
-            '>' => depth = depth.checked_sub(1)?,
-            _ if depth == 0 => plain.push(if matches!(c, '*' | '&' | '[' | ']' | '?') {
-                ' '
-            } else {
-                c
-            }),
-            _ => {}
-        }
-    }
-    let words: Vec<&str> = plain.split_whitespace().collect();
-    let ident = |w: &str| {
-        !w.is_empty()
-            && !w.starts_with(|c: char| c.is_ascii_digit())
-            && w.split("::")
-                .flat_map(|p| p.split('.'))
-                .all(|p| !p.is_empty() && p.chars().all(|c| c.is_alphanumeric() || c == '_'))
-    };
-    let (last, before) = words.split_last()?;
-    if !words.iter().all(|w| ident(w)) || words.iter().any(|w| NOT_DECL.contains(w)) {
-        return None;
-    }
-    let (owner, name) = match last.rsplit_once("::") {
-        Some((o, n)) => (Some(o.rsplit("::").next().unwrap_or(o).to_string()), n),
-        None if last.contains('.') => return None,
-        None => (None, *last),
-    };
-    // `Cart::Cart(int q) {` declares with no type; `ns::init();` calls.
-    let bodied = !rest.trim_end().ends_with(';');
-    if before.is_empty() && !(owner.is_some() && bodied) {
-        return None;
-    }
-    // Top-level parameters up to the closing `)`, or the line end when they continue below.
-    let mut parts: Vec<&str> = Vec::new();
-    let (mut start, mut depth) = (0usize, 0i32);
-    let mut end = params.len();
-    for (i, c) in params.char_indices() {
-        match c {
-            '<' | '(' | '[' | '{' => depth += 1,
-            ')' if depth == 0 => {
-                end = i;
-                break;
-            }
-            '>' | ')' | ']' | '}' => depth -= 1,
-            ',' if depth == 0 => {
-                parts.push(&params[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    parts.push(&params[start..end]);
-    let declared = |p: &str| {
-        // A default value (`int b = 2`) and annotations (`@Nullable`, `final`) aside, a
-        // parameter is a type and a name: `String... args`, `const char *s`, `List<int> xs`.
-        let p = p.split('=').next().unwrap_or(p);
-        let mut plain = String::new();
-        let mut depth = 0i32;
-        for c in p.chars() {
-            match c {
-                '<' | '(' | '[' => depth += 1,
-                '>' | ')' | ']' => depth -= 1,
-                _ if depth == 0 => plain.push(if matches!(c, '*' | '&' | '?' | '.') {
-                    ' '
-                } else {
-                    c
-                }),
-                _ => {}
-            }
-        }
-        let words: Vec<&str> = plain
-            .split_whitespace()
-            .filter(|w| !w.starts_with('@'))
-            .collect();
-        words.is_empty()
-            || words == ["void"]
-            || (words.len() >= 2 && words.iter().all(|w| ident(w)))
-    };
-    let parts: Vec<&str> = parts.into_iter().map(str::trim).collect();
-    if !(parts.len() == 1 && parts[0].is_empty()) && !parts.iter().all(|p| declared(p)) {
-        return None;
-    }
-    Some((owner, name.to_string()))
-}
-
-/// Name of the TypeScript/JavaScript class member a line declares without `function`:
-/// `save(x: number): void {`, `async load() {`, `get total() {`, `static of(a) {`, `#priv() {`,
-/// TypeScript's body-less `save(x: number): void;`. A body (or a return type) follows its `)`,
-/// unlike a call's; a callback (`it('x', () => {`) leaves its `(` open; `if (..) {` is a keyword.
-fn js_method(line: &str) -> Option<String> {
-    const MODIFIERS: &[&str] = &[
-        "public",
-        "private",
-        "protected",
-        "static",
-        "async",
-        "get",
-        "set",
-        "override",
-        "readonly",
-        "abstract",
-        "declare",
-        "accessor",
-    ];
-    const NOT_NAMES: &[&str] = &[
-        "if",
-        "for",
-        "while",
-        "switch",
-        "catch",
-        "with",
-        "function",
-        "return",
-        "constructor",
-        "super",
-        "typeof",
-        "await",
-        "yield",
-        "new",
-        "do",
-        "else",
-        "try",
-        "void",
-        "delete",
-    ];
-    let mut rest = line.trim();
-    // Decorators: `@Input()`, `@HostListener('click', ['$event'])`.
-    while let Some(a) = rest.strip_prefix('@') {
-        rest = a.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '.');
-        if rest.starts_with('(') {
-            rest = skip_group(rest, '(', ')')?;
-        }
-        rest = rest.trim_start();
-    }
-    let name = loop {
-        // A generator's `*`, a private member's `#`.
-        let body = rest.trim_start_matches(['*', '#']).trim_start();
-        let end = body
-            .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
-            .unwrap_or(body.len());
-        let (word, tail) = body.split_at(end);
-        rest = tail.trim_start();
-        if word.is_empty() || word.starts_with(|c: char| c.is_ascii_digit()) {
-            return None;
-        }
-        // `get total()` is a getter, `get(key)` a method named `get`.
-        if !MODIFIERS.contains(&word) || rest.starts_with(['(', '<', '?', '!']) {
-            break word;
-        }
-    };
-    if NOT_NAMES.contains(&name) {
-        return None;
-    }
-    rest = rest.strip_prefix(['?', '!']).unwrap_or(rest).trim_start();
-    if rest.starts_with('<') {
-        rest = skip_group(rest, '<', '>')?.trim_start();
-    }
-    if !rest.starts_with('(') {
-        return None;
-    }
-    let after = skip_group(rest, '(', ')')?.trim();
-    let typed = after.starts_with(':') && (after.contains('{') || after.ends_with(';'));
-    (after.starts_with('{') || typed).then(|| name.to_string())
-}
-
-/// Name a source line defines (`pub fn x`, `def x`, `class X`), whatever the language. A
-/// C-style method header has no keyword: see `c_method`.
-fn defined_name(line: &str, ci: bool) -> Option<String> {
-    const KEYWORDS: &[&str] = &[
-        "fn",
-        "def",
-        "function",
-        "func",
-        "fun",
-        "class",
-        "struct",
-        "enum",
-        "trait",
-        "interface",
-        "record",
-        "sub",
-        "proc",
-        "type",
-    ];
-    // Only these may stand before the keyword; any other word means prose or an expression.
-    const MODIFIERS: &[&str] = &[
-        "pub",
-        "async",
-        "unsafe",
-        "const",
-        "static",
-        "extern",
-        "export",
-        "default",
-        "public",
-        "private",
-        "protected",
-        "internal",
-        "fileprivate",
-        "abstract",
-        "final",
-        "sealed",
-        "virtual",
-        "override",
-        "partial",
-        "open",
-        "data",
-        "inline",
-        "suspend",
-        "declare",
-        "local",
-        "case",
-        "implicit",
-        "lazy",
-        "operator",
-        "tailrec",
-        "infix",
-        "actual",
-        "expect",
-        "external",
-        "companion",
-        "value",
-        "inner",
-        "annotation",
-        "readonly",
-        "ref",
-        "new",
-        "typedef",
-        "template",
-        "mutating",
-        "nonisolated",
-        "indirect",
-        "Public",
-        "Private",
-        "Protected",
-        "Friend",
-        "Shared",
-        "Partial",
-    ];
-    // VB, Pascal and SQL, compared in lower case: `Public Overloads Function`, `class procedure`,
-    // `CREATE OR ALTER PROCEDURE`.
-    const CI_KEYWORDS: &[&str] = &[
-        "property",
-        "structure",
-        "module",
-        "procedure",
-        "constructor",
-        "destructor",
-        "view",
-        "table",
-    ];
-    const CI_MODIFIERS: &[&str] = &[
-        "friend",
-        "shared",
-        "overloads",
-        "overrides",
-        "overridable",
-        "notoverridable",
-        "mustoverride",
-        "mustinherit",
-        "notinheritable",
-        "shadows",
-        "iterator",
-        "widening",
-        "narrowing",
-        "writeonly",
-        "delegate",
-        "create",
-        "alter",
-        "or",
-    ];
-    // `[dbo].[Uložit]`, VB's `[Step]`: brackets quote a name.
-    let unquoted = if ci {
-        line.replace(['[', ']'], "")
-    } else {
-        String::new()
-    };
-    let mut rest = if ci {
-        unquoted.trim_start()
-    } else {
-        line.trim_start()
-    };
-    if ["//", "#", "*", "/*", "--", ";"]
-        .iter()
-        .any(|c| rest.starts_with(c))
-        || (ci && rest.starts_with('\''))
-    {
-        return None;
-    }
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
-    let mut keyword = "";
-    loop {
-        rest = rest.trim_start();
-        if keyword.is_empty() {
-            // Annotations (`@objc`, `@Test(..)`); Java's `@interface` is itself the keyword.
-            if let Some(annotation) = rest.strip_prefix('@')
-                && !annotation.starts_with("interface ")
-            {
-                rest = annotation.trim_start_matches(|c| is_word(c) || c == '.');
-                if rest.starts_with('(') {
-                    rest = skip_group(rest, '(', ')')?;
-                }
-                continue;
-            }
-            rest = rest.strip_prefix('@').unwrap_or(rest);
-            // VB attributes: `<Obsolete()> Public Sub X()`.
-            if ci && rest.starts_with('<') {
-                rest = skip_group(rest, '<', '>')?;
-                continue;
-            }
-        } else {
-            rest = rest.trim_start_matches(['*', '&']).trim_start();
-            // Go receiver `func (r *T) Name`, Kotlin `fun <T> name`.
-            if keyword == "func" && rest.starts_with('(') {
-                rest = skip_group(rest, '(', ')')?;
-                continue;
-            }
-            if rest.starts_with('<') {
-                rest = skip_group(rest, '<', '>')?;
-                continue;
-            }
-        }
-        let end = rest.find(|c| !is_word(c)).unwrap_or(rest.len());
-        let (word, tail) = rest.split_at(end);
-        rest = tail;
-        if word.is_empty() {
-            return None;
-        }
-        let lower = word.to_ascii_lowercase();
-        let key = if ci { lower.as_str() } else { word };
-        let is_keyword = KEYWORDS.contains(&key) || (ci && CI_KEYWORDS.contains(&key));
-        if is_keyword {
-            keyword = word;
-        } else if keyword.is_empty() {
-            if !(MODIFIERS.contains(&key) || (ci && CI_MODIFIERS.contains(&key))) {
-                return None;
-            }
-            // `pub(crate)`, `private[pkg]`, `template <..>`, `extern "system"`.
-            if rest.starts_with('(') {
-                rest = skip_group(rest, '(', ')')?;
-            } else if rest.starts_with('[') {
-                rest = skip_group(rest, '[', ']')?;
-            } else if word == "template" && rest.trim_start().starts_with('<') {
-                rest = skip_group(rest.trim_start(), '<', '>')?;
-            } else if word == "extern"
-                && let Some(abi) = rest.trim_start().strip_prefix('"')
-            {
-                rest = abi.split_once('"')?.1;
-            }
-        } else if let Some(member) = rest.strip_prefix('.') {
-            // `def self.name`, `fun Type.name`: the last segment is the name.
-            rest = member;
-        } else {
-            return (!word.starts_with(|c: char| c.is_ascii_digit())).then(|| word.to_string());
-        }
-    }
-}
-
-/// What follows the bracketed group `s` starts with; `None` if it does not close on this line.
-fn skip_group(s: &str, open: char, close: char) -> Option<&str> {
-    let mut depth = 0usize;
-    for (i, c) in s.char_indices() {
-        if c == open {
-            depth += 1;
-        } else if c == close {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
-                return s.get(i + c.len_utf8()..);
-            }
-        }
-    }
-    None
 }
 
 fn parse_git_diff_old_path(rest: &str, strip: bool) -> Option<String> {
@@ -1474,118 +1171,6 @@ fn parse_hunk_header(line: &str) -> Option<(usize, usize, usize, usize)> {
         None => (new_spec.parse().ok()?, 1usize),
     };
     Some((old_start, old_count, new_start, new_count))
-}
-
-/// How a diff changed the definition `name` at `span` of `src`: declared on added lines that no
-/// removed line names ("added"), changed up to where its body opens ("signature"), or only after
-/// ("body"). In doubt it says "signature": a missed contract change costs a reviewer more than a
-/// false alarm. `member`: a field or variable, whose `{` belongs to its type or accessor list;
-/// `whole`: the whole span is declaration (type aliases, enums).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one call site, a closure over the file"
-)]
-pub(super) fn change_kind(
-    name: &str,
-    span: &Span,
-    src: &str,
-    lang: LangId,
-    member: bool,
-    whole: bool,
-    file: &FileDiff,
-    diff: &DiffDetail,
-) -> (&'static str, Option<Box<Contract>>) {
-    let text = src.get(span.start_byte..span.end_byte).unwrap_or("");
-    let colon = lang == LangId::Python && !member;
-    let eol = !member
-        && matches!(
-            lang,
-            LangId::Ruby | LangId::Lua | LangId::Elixir | LangId::VisualBasic
-        );
-    let opener = if whole {
-        None
-    } else {
-        body_opener(text, colon, eol, !member)
-    };
-    let head_len = opener.unwrap_or(text.len());
-    let (first, last) = (
-        span.start_line,
-        span.start_line + text.get(..head_len).unwrap_or("").matches('\n').count(),
-    );
-    let added = |l: usize| file.is_added(l);
-    // VB, Pascal, SQL: a name or line that only changed case is the same.
-    let ci = lang.is_case_insensitive();
-    let folded = fold_case(name);
-    let had_def =
-        diff.removed_defs.contains(name) || (ci && diff.removed_defs_folded.contains(&folded));
-    let had_word =
-        file.removed_words.contains(name) || (ci && file.removed_words.contains(&folded));
-    let flat = |l: &str| {
-        let l = collapse_ws(l);
-        if ci { l.to_lowercase() } else { l }
-    };
-    if (first..=last).all(added) && !had_def && !had_word {
-        return ("added", None);
-    }
-    let line_start = src
-        .get(..span.start_byte)
-        .and_then(|s| s.rfind('\n'))
-        .map_or(0, |i| i + 1);
-    let head = src
-        .get(line_start..span.start_byte + head_len)
-        .unwrap_or("");
-    // A changed declaration against its old text: callers its change cannot break are told
-    // apart per call; one only re-laid out is a body change.
-    let signature = || {
-        let old = file.old_head(head, first, last);
-        let old = match whole {
-            true => old.as_str(),
-            false => {
-                let cut = body_opener(&old, colon, eol, !member).unwrap_or(old.len());
-                old.get(..cut).unwrap_or(&old)
-            }
-        };
-        match compare_decls(old, head, name, lang) {
-            DeclChange::Same => ("body", None),
-            DeclChange::Calls(c) => ("signature", Some(c)),
-            DeclChange::Breaks => ("signature", None),
-        }
-    };
-    if file
-        .lost_in(first, last)
-        .iter()
-        .any(|&(l, plain)| !(plain && l == first))
-    {
-        return signature();
-    }
-    let opens = opener
-        .and_then(|o| text.get(o..))
-        .and_then(|t| t.chars().next());
-    let lines = src.get(line_start..).unwrap_or("").lines();
-    for ((full, part), l) in lines.zip(head.split('\n')).zip(first..) {
-        // Equal to a removed line: moved or re-indented.
-        if !added(l) || !is_code_line(full, Some(lang)) || diff.removed_lines.contains(&flat(full))
-        {
-            continue;
-        }
-        // A one-line definition: only what precedes its body is declaration.
-        if l == last
-            && let Some(open) = opens
-        {
-            let part = flat(part);
-            if part.is_empty()
-                || diff
-                    .removed_lines
-                    .range(part.clone()..)
-                    .take_while(|r| r.starts_with(&part))
-                    .any(|r| r[part.len()..].trim_start().starts_with(open))
-            {
-                continue;
-            }
-        }
-        return signature();
-    }
-    ("body", None)
 }
 
 /// Byte offset in `text`, a definition, where its body opens: `{` (`brace`), `=`, `=>` or `;`
@@ -1685,6 +1270,17 @@ mod tests {
         (inputs, notes)
     }
 
+    fn detail(diff: &str) -> DiffDetail {
+        parse_unified_diff(diff)
+            .0
+            .into_iter()
+            .find_map(|i| match i {
+                ImpactInput::Diff(d) => Some(*d),
+                _ => None,
+            })
+            .expect("diff detail")
+    }
+
     #[test]
     fn parse_unified_diff_tracks_hunk_lines_without_context_bleed() {
         let diff = "\
@@ -1711,16 +1307,20 @@ deleted file mode 100644
         let (inputs, notes) = targets(diff);
         assert_eq!(
             inputs,
-            vec![
-                ImpactInput::File {
-                    path: "src/foo.rs".to_string(),
-                    ranges: Some(vec![(13, 14)]),
-                },
-                // The deleted file's definitions are traced by name: its callers break.
-                ImpactInput::Removed("gone".to_string()),
-            ]
+            vec![ImpactInput::File {
+                path: "src/foo.rs".to_string(),
+                ranges: Some(vec![(13, 13)]),
+            }]
         );
         assert_eq!(notes, vec!["deleted file skipped: src/old.rs"]);
+        // The deleted file's definitions come from its old text: its callers break.
+        let d = detail(diff);
+        assert_eq!(d.deleted, ["src/old.rs"]);
+        let file = &d.files["src/old.rs"];
+        let old = old_side("src/old.rs", file, None).expect("matches");
+        let gone = compare_file("src/old.rs", &old, None);
+        let names: Vec<&str> = gone.gone.iter().map(|g| g.entry.qname.as_str()).collect();
+        assert_eq!(names, ["gone"]);
     }
 
     #[test]
@@ -1739,7 +1339,7 @@ deleted file mode 100644
             inputs,
             vec![ImpactInput::File {
                 path: "a.rs".to_string(),
-                ranges: Some(vec![(6, 6)]),
+                ranges: Some(vec![(6, 5)]),
             }]
         );
     }
@@ -1781,7 +1381,7 @@ deleted file mode 100644
     }
 
     #[test]
-    fn deleted_definitions_do_not_mark_neighbours_and_prose_defines_nothing() {
+    fn deletions_are_places_between_lines() {
         let ranges = |diff: &str| targets(diff).0;
         let file = |path: &str, r: (usize, usize)| ImpactInput::File {
             path: path.to_string(),
@@ -1789,63 +1389,77 @@ deleted file mode 100644
         };
         assert_eq!(
             ranges("--- a/x.rs\n+++ b/x.rs\n@@ -1,3 +1,2 @@\n a\n-fn gone() {}\n b\n"),
-            [
-                file("x.rs", (2, 1)),
-                ImpactInput::Removed("gone".to_string())
-            ]
+            [file("x.rs", (2, 1))]
         );
         // `-U0`: `+1,0` is the line before the deletion.
         assert_eq!(
             ranges("--- a/x.rs\n+++ b/x.rs\n@@ -2 +1,0 @@\n-    x();\n"),
-            [file("x.rs", (2, 2))]
+            [file("x.rs", (2, 1))]
         );
         assert_eq!(
             ranges("--- a/R.md\n+++ b/R.md\n@@ -1 +1 @@\n-The class beta is.\n+x\n"),
             [file("R.md", (1, 1))]
         );
-        for (line, name) in [
-            ("pub(crate) async fn a() {", Some("a")),
-            ("func (r *T) Run() error {", Some("Run")),
-            ("enum class Color {", Some("Color")),
-            ("def self.build", Some("build")),
-            ("app.get('/', function(req, res) {", None),
-            ("self.fun = make()", None),
-            ("The class beta is the entry point.", None),
-            ("@objc func tapped() {", Some("tapped")),
-            ("@Test(timeout = 1) fun slow() {", Some("slow")),
-            ("public @interface Ann {", Some("Ann")),
-            ("mutating func push() {", Some("push")),
-            ("pub extern \"C-unwind\" fn cb() {", Some("cb")),
-            (
-                "template <typename T = vector<int>> class Vec {",
-                Some("Vec"),
-            ),
-            ("private[pkg] def run() = {", Some("run")),
-            ("function &ref() {", Some("ref")),
-            ("@property", None),
-        ] {
-            assert_eq!(defined_name(line, false).as_deref(), name, "{line}");
-        }
     }
 
-    /// Each file is one hunk body of ` `, `-`, `+` lines. Returns how every definition of the
-    /// new files changed, by name in line order (overloads repeat a name).
-    fn changes(files: &[(&str, &str)]) -> Vec<(String, &'static str)> {
+    #[test]
+    fn old_text_is_rebuilt_only_from_a_matching_diff() {
+        let d = detail(
+            "--- a/a.py\n+++ b/a.py\n@@ -1,3 +1,3 @@\n a = 1\n-b = 2\n+b = 3\n c = 4\n@@ -9 +8,0 @@\n-z = 0\n",
+        );
+        let file = &d.files["a.py"];
+        let now = "a = 1\r\nb = 3\r\nc = 4\r\n5\n6\n7\n8\n9\n";
+        let rb = file.rebuild(now).expect("matches");
+        assert_eq!(rb.text, "a = 1\nb = 2\nc = 4\n5\n6\n7\n8\n9\nz = 0\n");
+        assert_eq!(rb.removed, [(2, 2), (9, 9)]);
+        assert_eq!(rb.added, [2]);
+        assert!(file.rebuild("a = 1\nb = 4\nc = 4\n").is_none());
+        assert!(file.rebuild("a = 1\nb = 3\n").is_none());
+    }
+
+    #[test]
+    fn changed_lines_keep_their_side_line() {
+        let d = detail(
+            "--- a/A.java\r\n+++ b/A.java\r\n@@ -10,6 +20,5 @@ class A {\r\n     int a() {\r\n-        return 1;\r\n+        return 2;\r\n     }\r\n-    void gone() {\r\n-\r\n-    }\r\n     int b;\r\n",
+        );
+        let got: Vec<(&str, usize, usize, &str)> = d.lines["A.java"]
+            .iter()
+            .map(|l| (l.change.op, l.change.line, l.at, l.change.text.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("-", 11, 21, "return 1;"),
+                ("+", 21, 21, "return 2;"),
+                ("-", 13, 23, "void gone() {"),
+                // The blank line shows nothing.
+                ("-", 15, 23, "}"),
+            ]
+        );
+        // `-U0`: the deletion sits before the line after it; a deleted file's lines are kept.
+        let d = detail(
+            "--- a/x.rs\n+++ b/x.rs\n@@ -4 +3,0 @@\n-    x();\n--- a/old.rs\n+++ /dev/null\n@@ -1,3 +0,0 @@\n-use a;\n-fn gone() {\n-}\n",
+        );
+        assert_eq!(d.lines["x.rs"][0].at, 4);
+        assert_eq!(d.lines["x.rs"][0].change.line, 4);
+        let old: Vec<usize> = d.lines["old.rs"].iter().map(|l| l.change.line).collect();
+        assert_eq!(old, [1, 2, 3]);
+    }
+
+    /// Each file is one hunk body of ` `, `-`, `+` lines. Returns how every changed definition
+    /// of the new files changed, by name in line order (overloads repeat a name), and what the
+    /// old files lost.
+    fn changes(files: &[(&str, &str)]) -> (Vec<(String, &'static str)>, Vec<String>) {
         let mut diff = String::new();
         for (path, body) in files {
             let old = body.lines().filter(|l| !l.starts_with('+')).count();
             let new = body.lines().filter(|l| !l.starts_with('-')).count();
-            diff += &format!("--- a/{path}\n+++ b/{path}\n@@ -1,{old} +1,{new} @@\n{body}");
+            let (o, n) = (usize::from(old > 0), usize::from(new > 0));
+            diff += &format!("--- a/{path}\n+++ b/{path}\n@@ -{o},{old} +{n},{new} @@\n{body}");
         }
-        let (inputs, _) = parse_unified_diff(&diff);
-        let detail = inputs
-            .iter()
-            .find_map(|i| match i {
-                ImpactInput::Diff(d) => Some(d),
-                _ => None,
-            })
-            .expect("diff detail");
-        let mut out = Vec::new();
+        let detail = detail(&diff);
+        let mut all = Vec::new();
+        let mut parsed = Vec::new();
         for (path, body) in files {
             let src: String = body
                 .lines()
@@ -1854,31 +1468,38 @@ deleted file mode 100644
                 .collect();
             let facts = crate::lang::parse_file(Path::new(path), src.as_bytes()).expect("parsed");
             let file = &detail.files[*path];
-            let kind = |name: &str, span: &Span, member: bool, whole: bool| {
-                change_kind(name, span, &src, facts.lang, member, whole, file, detail).0
-            };
-            let mut found: Vec<(usize, String, &'static str)> = Vec::new();
-            for s in facts.symbols.iter().filter(|s| !is_synthetic(s)) {
-                let member = s.kind == SymbolKind::Variable;
-                let k = kind(&s.name, &s.span, member, false);
-                found.push((s.span.start_line, symbol_qualified_name(s), k));
-            }
-            for t in &facts.types {
-                let whole = matches!(t.kind, TypeKind::TypeAlias | TypeKind::Enum);
-                found.push((
-                    t.span.start_line,
-                    t.name.clone(),
-                    kind(&t.name, &t.span, false, whole),
-                ));
-                for f in &t.fields {
-                    let k = kind(&f.name, &f.span, true, false);
-                    found.push((f.span.start_line, format!("{}.{}", t.name, f.name), k));
-                }
-            }
+            let rb = file.rebuild(&src).expect("matches");
+            let old = crate::lang::parse_file(Path::new(path), rb.text.as_bytes()).expect("old");
+            all.push(compare_file(path, &(rb, old), Some((&src, &facts))));
+            parsed.push(facts);
+        }
+        pair_across(&mut all, &mut Vec::new());
+        let mut out = Vec::new();
+        let mut gone = Vec::new();
+        for (c, facts) in all.iter().zip(&parsed) {
+            let mut found: Vec<(usize, String, &'static str)> = (c.labels.iter())
+                .map(|(at, l)| {
+                    let (line, name) = match *at {
+                        At::Sym(i) => {
+                            let s = &facts.symbols[i];
+                            (s.span.start_line, symbol_qualified_name(s))
+                        }
+                        At::Type(t) => {
+                            (facts.types[t].span.start_line, facts.types[t].name.clone())
+                        }
+                        At::Field(t, f) => {
+                            let (t, f) = (&facts.types[t], &facts.types[t].fields[f]);
+                            (f.span.start_line, format!("{}.{}", t.name, f.name))
+                        }
+                    };
+                    (line, name, l.kind)
+                })
+                .collect();
             found.sort();
             out.extend(found.into_iter().map(|(_, n, k)| (n, k)));
+            gone.extend(c.gone.iter().map(|g| g.entry.qname.clone()));
         }
-        out
+        (out, gone)
     }
 
     fn kinds_of<'a>(all: &'a [(String, &'static str)], name: &str) -> Vec<&'a str> {
@@ -1889,219 +1510,8 @@ deleted file mode 100644
     }
 
     #[test]
-    fn c_method_tells_headers_from_statements() {
-        for line in [
-            "    public void pay(int amount) {",
-            "    @Override public String toString() {",
-            "    [HttpGet] public async Task<IActionResult> Get(int id)",
-            "    static int Count(this IEnumerable<int> xs, int n = 2)",
-            "    void clear();",
-            "void Cart::clear() {",
-        ] {
-            assert!(c_method(line).is_some(), "{line}");
-        }
-        assert_eq!(
-            c_method("int Cart::total(int a) const {"),
-            Some((Some("Cart".to_string()), "total".to_string()))
-        );
-        for line in [
-            "        foo(x);",
-            "        return foo(x);",
-            "        new Widget(a, 4);",
-            "        throw new Error(msg);",
-            "        } else if (other(a)) {",
-            "        if (check(a)) {",
-            "        while (next(it)) {",
-            "        Foo f(a, 2);",
-            "        int total = compute(a, 3);",
-            "    private int total = compute(a, b);",
-            "        return (int) cast(a);",
-            "        await Save(x);",
-            "        x = a.b(c);",
-            "        Foo.bar(x);",
-        ] {
-            assert!(c_method(line).is_none(), "{line}");
-        }
-    }
-
-    #[test]
-    fn comment_lines_depend_on_the_language() {
-        use LangId::*;
-        for (line, lang) in [
-            ("' note", VisualBasic),
-            ("REM note", VisualBasic),
-            ("{ note }", Pascal),
-            ("(* note *)", Pascal),
-            ("// note", Pascal),
-            ("-- note", Sql),
-            ("-- note", Lua),
-            ("#note", Python),
-            ("* continues a block comment", Java),
-            ("*/", CSharp),
-            ("# note", Php),
-        ] {
-            assert!(!is_code_line(line, Some(lang)), "{lang:?} {line}");
-        }
-        for (line, lang) in [
-            ("*x = 5;", Rust),
-            ("*p++;", C),
-            ("--i;", C),
-            ("--count;", Java),
-            ("#include <stdio.h>", C),
-            ("#if DEBUG", CSharp),
-            ("#[derive(Debug)]", Rust),
-            ("#[Route('/x')]", Php),
-            ("{$IFDEF DEBUG}", Pascal),
-            ("Remove(x)", VisualBasic),
-            ("SELECT 1 -- note", Sql),
-            ("#count = 0;", TypeScript),
-        ] {
-            assert!(is_code_line(line, Some(lang)), "{lang:?} {line}");
-        }
-        // A comment between parameters changes no signature.
-        for (path, body) in [
-            (
-                "m.py",
-                " def run(a,\n+        #note\n         b):\n     return 1\n",
-            ),
-            (
-                "Svc.vb",
-                " Public Class Svc\n     Public Sub Run(\n+        ' note\n         a As Integer)\n         Work()\n     End Sub\n End Class\n",
-            ),
-        ] {
-            let all = changes(&[(path, body)]);
-            assert!(all.iter().any(|(_, k)| *k == "body"), "{path}: {all:?}");
-            assert!(
-                !all.iter().any(|(_, k)| *k == "signature"),
-                "{path}: {all:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn keyless_methods_of_typescript_and_dart_are_definitions() {
-        let ts = Some(LangId::TypeScript);
-        for (line, name) in [
-            ("  save(x: number): void {", "save"),
-            ("  async load() {", "load"),
-            ("  get total() {", "total"),
-            ("  get(key: string) {", "get"),
-            ("  static of(a, b) {", "of"),
-            ("  #priv() {", "priv"),
-            ("  *items() {", "items"),
-            (
-                "  @HostListener('click', ['$event']) onClick(e) {",
-                "onClick",
-            ),
-            (
-                "  private async fetch<T>(url: string): Promise<T> {",
-                "fetch",
-            ),
-            ("  save(x: number): void;", "save"),
-            ("  find?(id: number): Item;", "find"),
-        ] {
-            assert_eq!(
-                keyless_method(line, ts).map(|(_, n)| n).as_deref(),
-                Some(name),
-                "{line}"
-            );
-        }
-        for line in [
-            "    save(x);",
-            "    this.save(x);",
-            "    if (ready(x)) {",
-            "    } else if (x) {",
-            "    for (const x of xs) {",
-            "    switch (kind) {",
-            "    } catch (e) {",
-            "    while (next()) {",
-            "describe('cart', () => {",
-            "  it('adds', async () => {",
-            "  beforeEach(() => {",
-            "  it('adds', () => {});",
-            "    onClick: () => {",
-            "    handler: function (e) {",
-            "    items.forEach((x) => {",
-            "    async (x) => {",
-            "  constructor(private a: A) {",
-            "  static {",
-            "  private readonly count = 0;",
-            "    return (x) {",
-        ] {
-            assert_eq!(keyless_method(line, ts), None, "{line}");
-        }
-        let dart = Some(LangId::Dart);
-        for line in ["  int get total {", "  @override String get name => _name;"] {
-            assert!(keyless_method(line, dart).is_some(), "{line}");
-        }
-        assert_eq!(keyless_method("  final x = map.get(key);", dart), None);
-        // Removed with its owner, so its callers are traced; a signature change is no removal.
-        let (inputs, _) = targets(
-            "--- a/cart.ts\n+++ b/cart.ts\n@@ -1,8 +1,5 @@\n export class Cart {\n-  save(x: number): void {\n-    this.items.push(x);\n-  }\n-  load(a) {\n+  load(a, b) {\n     return a;\n   }\n }\n",
-        );
-        assert!(
-            inputs.contains(&ImpactInput::Removed("Cart.save".to_string())),
-            "{inputs:?}"
-        );
-        assert!(
-            !inputs
-                .iter()
-                .any(|i| matches!(i, ImpactInput::Removed(n) if n.ends_with("load")))
-        );
-    }
-
-    #[test]
-    fn changed_lines_keep_their_side_line_and_definition() {
-        let detail = |diff: &str| {
-            parse_unified_diff(diff)
-                .0
-                .into_iter()
-                .find_map(|i| match i {
-                    ImpactInput::Diff(d) => Some(*d),
-                    _ => None,
-                })
-                .expect("diff detail")
-        };
-        let d = detail(
-            "--- a/A.java\r\n+++ b/A.java\r\n@@ -10,6 +20,5 @@ class A {\r\n     int a() {\r\n-        return 1;\r\n+        return 2;\r\n     }\r\n-    void gone() {\r\n-\r\n-    }\r\n     int b;\r\n",
-        );
-        let got: Vec<(&str, usize, usize, Option<&str>, &str)> = d.lines["A.java"]
-            .iter()
-            .map(|l| {
-                let def = l.def.map(|k| d.defs[k].as_str());
-                (
-                    l.change.op,
-                    l.change.line,
-                    l.at,
-                    def,
-                    l.change.text.as_str(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            got,
-            [
-                ("-", 11, 21, None, "return 1;"),
-                ("+", 21, 21, None, "return 2;"),
-                ("-", 13, 23, Some("A.gone"), "void gone() {"),
-                // The blank line shows nothing; the run still belongs to `gone`.
-                ("-", 15, 23, Some("A.gone"), "}"),
-            ]
-        );
-        // `-U0`: the deletion sits before the line after it; a deleted file's lines are kept
-        // only under its definitions.
-        let d = detail(
-            "--- a/x.rs\n+++ b/x.rs\n@@ -4 +3,0 @@\n-    x();\n--- a/old.rs\n+++ /dev/null\n@@ -1,3 +0,0 @@\n-use a;\n-fn gone() {\n-}\n",
-        );
-        assert_eq!(d.lines["x.rs"][0].at, 4);
-        assert_eq!(d.lines["x.rs"][0].change.line, 4);
-        let old: Vec<usize> = d.lines["old.rs"].iter().map(|l| l.change.line).collect();
-        assert_eq!(old, [2, 3]);
-    }
-
-    #[test]
     fn diff_tells_added_signature_and_body_changes_apart() {
-        let py = changes(&[(
+        let (py, _) = changes(&[(
             "m.py",
             " import os
 +
@@ -2112,7 +1522,7 @@ deleted file mode 100644
 +def one(x): return x + 1
 -def two(x): return x
 +def two(x, y): return x
- 
+
  def multi(
 -    a,
 +    a: int,
@@ -2120,20 +1530,20 @@ deleted file mode 100644
  ):
 -    pass
 +    return 1
- 
+
  def lost(
      a,
 -    c,
  ):
      pass
- 
+
  def commented(
 +    # why
      a,
  ):
 -    pass
 +    return 0
- 
+
  class K:
 -  def m(self):
 -      return 1
@@ -2152,8 +1562,9 @@ deleted file mode 100644
         // A comment between parameters, a re-indented method: no declaration changed.
         assert_eq!(k("commented"), ["body"], "{py:?}");
         assert_eq!(k("K.m"), ["body"], "{py:?}");
+        assert!(k("K").is_empty(), "{py:?}");
 
-        let java = changes(&[(
+        let (java, gone) = changes(&[(
             "Svc.java",
             " public class Svc {
 -    private int timeout = 30;
@@ -2197,7 +1608,7 @@ deleted file mode 100644
 ",
         )]);
         let k = |n: &str| kinds_of(&java, n);
-        // Overloads are told apart by where each is declared.
+        // Overloads are paired by their parameters.
         assert_eq!(k("Svc.run"), ["body", "signature"], "{java:?}");
         assert_eq!(k("Svc.get"), ["signature"], "{java:?}");
         assert_eq!(k("Svc.added"), ["added"], "{java:?}");
@@ -2205,13 +1616,15 @@ deleted file mode 100644
         assert_eq!(k("Svc.multi"), ["body"], "{java:?}");
         assert_eq!(k("Svc.timeout"), ["body"], "{java:?}");
         assert_eq!(k("Svc.retries"), ["signature"], "{java:?}");
-        // A method deleted above another is no change of it (Java defs are not traced by name);
-        // a deleted annotation is.
-        assert_eq!(k("Svc.after"), ["body"], "{java:?}");
+        // A method deleted above another is no change of it; a deleted annotation is.
+        assert!(k("Svc.after").is_empty(), "{java:?}");
+        assert_eq!(gone, ["Svc.gone"]);
         assert_eq!(k("Svc.undeprecated"), ["signature"], "{java:?}");
         // A lint suppression is no contract change.
         assert_eq!(k("Svc.unsuppressed"), ["body"], "{java:?}");
         assert_eq!(k("Svc.suppressed"), ["body"], "{java:?}");
+        // Its members changed, the class itself did not.
+        assert!(k("Svc").is_empty(), "{java:?}");
         for line in [
             "#[allow(dead_code)]",
             "#[expect(clippy::too_many_arguments, reason = \"x (y)\")]",
@@ -2221,7 +1634,7 @@ deleted file mode 100644
             "[System.Diagnostics.CodeAnalysis.SuppressMessage(\"a\", \"b\")]",
             "#pragma warning disable CS0618",
         ] {
-            assert!(!is_code_line(line, None), "{line}");
+            assert!(is_suppression(line), "{line}");
         }
         for line in [
             "#[derive(Debug)]",
@@ -2229,23 +1642,36 @@ deleted file mode 100644
             "@Deprecated",
             "@SuppressWarnings(\"x\") @Inject()",
             "[Obsolete(\"x\")]",
-            "@allow(\"admin\")",
         ] {
-            assert!(is_code_line(line, None), "{line}");
+            assert!(!is_suppression(line), "{line}");
         }
 
-        // Moved to another file unchanged: neither added nor a new signature.
-        let moved = changes(&[
+        // Moved to another module unchanged: the old one is removed, the copy moved.
+        let (moved, gone) = changes(&[
             ("old.py", "-def moved(a):\n-    return a\n keep = 1\n"),
             (
                 "new.py",
                 "+def moved(a):\n+    return a\n+\n+def brand_new(a):\n+    return a\n",
             ),
         ]);
-        assert_eq!(kinds_of(&moved, "moved"), ["body"], "{moved:?}");
+        assert_eq!(kinds_of(&moved, "moved"), ["moved"], "{moved:?}");
         assert_eq!(kinds_of(&moved, "brand_new"), ["added"], "{moved:?}");
+        assert_eq!(gone, ["moved"]);
+        // Within a module (a C# partial class), with an edit: no removal.
+        let (moved, gone) = changes(&[
+            (
+                "A.cs",
+                " partial class Cart {\n-    int Total(int q) { return q; }\n }\n",
+            ),
+            (
+                "B.cs",
+                " partial class Cart {\n+    int Total(int q) { return q + 1; }\n }\n",
+            ),
+        ]);
+        assert_eq!(kinds_of(&moved, "Cart.Total"), ["body"], "{moved:?}");
+        assert!(gone.is_empty(), "{gone:?}");
 
-        let ts = changes(&[(
+        let (ts, _) = changes(&[(
             "a.ts",
             "-export const f = (a: number) => a;
 +export const f = (a: number, b = 1) => a;

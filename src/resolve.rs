@@ -617,6 +617,18 @@ fn explore_at_root(
         };
         return explore_at_root_once(&bare, root, orig_file);
     }
+    // `gradle.properties version`: the key of the named configuration file, not a code symbol
+    // of the same name (`a.version()`).
+    if orig_file
+        .and_then(for_path)
+        .is_some_and(|l| l.id().is_config())
+    {
+        let mut session = QuerySession::new(root.to_path_buf());
+        session.prefer_path = orig_file.map(Path::to_path_buf);
+        if let Some(cfg) = session.config_key_lookup(q, q, req.max_results, req.include_source)? {
+            return Ok(cfg);
+        }
+    }
     let res = explore_at_root_once(req, root, orig_file)?;
     if res.total_defs == 0
         && res.total_calls == 0
@@ -2530,6 +2542,33 @@ impl QuerySession {
                     }
                 } else {
                     match &call.receiver {
+                        // A free function named with its file is reached through a receiver
+                        // only when that names its module (`util.save`, Go `st.Open`), not on
+                        // a value (`this.users.save(u)`). Python `pkg.util.save`: its last part.
+                        Some(recv)
+                            if home.as_deref().is_some_and(|h| {
+                                let name = match recv {
+                                    ReceiverExpr::Ident(n) => Some(n),
+                                    ReceiverExpr::FieldChain(c)
+                                        if c.first().is_some_and(|f| f != "this") =>
+                                    {
+                                        c.last()
+                                    }
+                                    _ => None,
+                                };
+                                !name.is_some_and(|n| {
+                                    in_module(h, n)
+                                        || facts.imports.iter().any(|i| {
+                                            i.local_name == *n
+                                                && (i.original_name == "*"
+                                                    || in_module(h, &module_dir_name(i)))
+                                        })
+                                })
+                            }) =>
+                        {
+                            filtered_out += 1;
+                            continue;
+                        }
                         Some(recv) => {
                             if let Some((ty, how)) =
                                 self.resolve_receiver_type(path, &facts, call, recv, 0)
@@ -3561,11 +3600,14 @@ impl QuerySession {
             include_source,
             ResultKind::Calls,
         );
-        // `@Value("${server.port}")`: the key as text in the code.
-        if q.contains('.')
-            && let Some(lit) =
-                self.try_literal_phrase_search(&format!("\"{q}\""), max_results, include_source)?
-        {
+        // `@Value("${server.port}")`: the key as text in the code; a plain word (`version`) only
+        // as a placeholder or a whole string.
+        let text = if q.contains('.') {
+            format!("\"{q}\"")
+        } else {
+            format!("'${{{q}}}' '${{{q}:' '\"{q}\"'")
+        };
+        if let Some(lit) = self.try_literal_phrase_search(&text, max_results, include_source)? {
             res.absorb(lit);
         }
         Ok(Some(res))
@@ -4537,6 +4579,30 @@ impl QuerySession {
         arg_count: usize,
         depth: u8,
     ) -> Option<String> {
+        // C# `Get(1)`, `this.Get(1)`, `base.Get(1)` in a `Repo<Customer>`: the own or inherited
+        // method, the base's type arguments filled in, not a same-named one of another class.
+        if matches!(
+            facts.lang,
+            LangId::CSharp | LangId::VisualBasic | LangId::Java
+        ) && let Some(own) = enclosing_type
+            && match receiver {
+                None | Some(ReceiverExpr::This) => true,
+                Some(ReceiverExpr::Ident(b)) => {
+                    matches!(b.to_ascii_lowercase().as_str(), "base" | "mybase" | "super")
+                }
+                _ => false,
+            }
+        {
+            // Loads the bases declaring it.
+            self.nearest_declaring(own, method, facts);
+            if let Some(raw) = self.member_raw_in(facts, own, method, Some(arg_count))
+                && let ty = qualified_type(facts, &TypeRef::from_raw(&raw))
+                && !ty.is_empty()
+                && !is_type_param(&ty)
+            {
+                return Some(ty);
+            }
+        }
         let ret = self.resolve_declared_return_type(
             file_path,
             facts,
@@ -5179,6 +5245,17 @@ impl QuerySession {
     /// Declared type of member `member` of the type `owner_raw` (`SutProvider<Cipher>`), inherited
     /// ones too, with the type parameters along the way replaced by their arguments.
     fn member_raw(&self, facts: &FileFacts, owner_raw: &str, member: &str) -> Option<String> {
+        self.member_raw_in(facts, owner_raw, member, None)
+    }
+
+    /// `member_raw`, or with `args` the return type of a method taking that many arguments.
+    fn member_raw_in(
+        &self,
+        facts: &FileFacts,
+        owner_raw: &str,
+        member: &str,
+        args: Option<usize>,
+    ) -> Option<String> {
         let ci = facts.lang.is_case_insensitive();
         let mut queue = vec![owner_raw.to_string()];
         let mut seen = HashSet::new();
@@ -5191,13 +5268,24 @@ impl QuerySession {
             }
             let subst = self.generic_subst(facts, &raw);
             let files = || std::iter::once(facts).chain(self.files.values());
-            if let Some(tr) = files()
-                .flat_map(|f| &f.types)
-                .filter(|t| eq_name(&t.name, &name, ci))
-                .flat_map(|t| &t.fields)
-                .find(|f| eq_name(&f.name, member, ci))
-                .and_then(|f| f.type_ref.as_ref())
-            {
+            let found = match args {
+                None => files()
+                    .flat_map(|f| &f.types)
+                    .filter(|t| eq_name(&t.name, &name, ci))
+                    .flat_map(|t| &t.fields)
+                    .find(|f| eq_name(&f.name, member, ci))
+                    .and_then(|f| f.type_ref.as_ref()),
+                Some(n) => files()
+                    .flat_map(|f| &f.symbols)
+                    .filter(|s| {
+                        s.owner_type
+                            .as_deref()
+                            .is_some_and(|o| eq_name(o, &name, ci))
+                    })
+                    .find(|s| eq_name(&s.name, member, ci) && arity_fits(s, n))
+                    .and_then(|s| s.return_type.as_ref()),
+            };
+            if let Some(tr) = found {
                 return Some(apply_subst(&tr.raw, &subst));
             }
             queue.extend(

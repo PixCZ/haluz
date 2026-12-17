@@ -10,6 +10,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use haluz::impact::{ImpactResult, TargetImpact};
+
 /// One language's syntax as templates: `{M}` members, `{T}` top-level items, `{D}` Pascal's
 /// interface declarations, `{F}` fields. An empty template: the change does not apply.
 #[derive(Clone, Copy)]
@@ -434,13 +436,6 @@ const LIMITS: &[(&str, &str, &str, Caller, &str)] = &[
     ("pascal", "field-rename", "", Caller::Absent, FIELD_TYPE),
     ("pascal", "field-delete", "", Caller::Absent, FIELD_TYPE),
     (
-        "javascript",
-        "field-init",
-        "",
-        Caller::Absent,
-        "JavaScript class fields are not parsed",
-    ),
-    (
         "pascal",
         "constant",
         "",
@@ -810,7 +805,7 @@ fn cases(l: &Lang) -> Vec<Case> {
             (sp, Some(shop1.clone())),
         ],
         &target,
-        Some("body"),
+        Some("moved"),
         Kept,
     );
     let mut extras: Vec<(&str, String)> =
@@ -1189,7 +1184,7 @@ fn special(l: &Lang) -> Vec<Case> {
                     ("shop.go", shop, Some(shop)),
                 ],
                 "Cart.add",
-                Some("body"),
+                Some("moved"),
                 Kept,
             )]
         }
@@ -1383,7 +1378,12 @@ fn impact_of(
     files: &[(&str, &str, Option<&str>)],
     query: &str,
 ) -> (haluz::impact::ImpactResult, String) {
-    let dir = std::env::temp_dir().join(format!("haluz_changes_{tag}_{}", std::process::id()));
+    // `IMPACT_CHANGES_KEEP=DIR` keeps the project in `DIR/<tag>`.
+    let keep = std::env::var_os("IMPACT_CHANGES_KEEP").map(PathBuf::from);
+    let dir = keep.as_ref().map_or_else(
+        || std::env::temp_dir().join(format!("haluz_changes_{tag}_{}", std::process::id())),
+        |k| k.join(tag),
+    );
     let _ = fs::remove_dir_all(&dir);
     let mut diff = String::new();
     for &(path, old, new) in files {
@@ -1399,8 +1399,22 @@ fn impact_of(
     let res = haluz::impact::run_impact_query(&query.replace("{diff}", &diff), &dir, 50, None)
         .expect("impact");
     let text = res.format_text();
-    let _ = fs::remove_dir_all(&dir);
+    if keep.is_none() {
+        let _ = fs::remove_dir_all(&dir);
+    }
     (res, text)
+}
+
+/// The target `name` labeled `change`.
+fn target<'a>(res: &'a ImpactResult, name: &str, change: &str) -> Option<&'a TargetImpact> {
+    (res.targets.iter()).find(|t| t.target == name && t.change == Some(change))
+}
+
+/// Whether `t`'s caller on `line` of `path` breaks; `None`: not listed.
+fn breaks_at(t: &TargetImpact, path: &str, line: usize) -> Option<bool> {
+    (t.direct_callers.iter())
+        .find(|c| c.path == path && c.line == line)
+        .map(|c| c.breaking)
 }
 
 const SHOP: &str = "public class Shop {\n    void run(Cart c) {\n        c.add(1);\n    }\n}\n";
@@ -1525,4 +1539,264 @@ fn plain_ranges_name_their_lines_as_given() {
         "impact diff:change.diff Shop.java:1",
     );
     assert!(!text.contains("changed lines of Shop.java"), "{text}");
+}
+
+#[test]
+fn removed_method_stays_removed_beside_an_added_namesake() {
+    let order = "public class Order {\n    public int total() {\n        return 1;\n    }\n    public int id() {\n        return 2;\n    }\n}\n";
+    let order_new = "public class Order {\n    public int id() {\n        return 2;\n    }\n}\n";
+    let repo = "public class JpaOrderRepository {\n}\n";
+    let repo_new = "public class JpaOrderRepository {\n    public int total() {\n        return 3;\n    }\n}\n";
+    let shop = "public class Shop {\n    int run(Order o) {\n        return o.total();\n    }\n}\n";
+    let (res, text) = impact_of(
+        "namesake",
+        &[
+            ("Order.java", order, Some(order_new)),
+            ("JpaOrderRepository.java", repo, Some(repo_new)),
+            ("Shop.java", shop, Some(shop)),
+        ],
+        "impact diff:change.diff",
+    );
+    let removed = target(&res, "Order.total", "removed").expect(&text);
+    assert_eq!(breaks_at(removed, "Shop.java", 3), Some(true), "{text}");
+    assert!(
+        target(&res, "JpaOrderRepository.total", "added").is_some(),
+        "{text}"
+    );
+}
+
+#[test]
+fn removed_method_in_a_block_namespace_keeps_its_class() {
+    let methods: String = (0..5)
+        .map(|i| {
+            format!("        public int M{i}()\n        {{\n            return {i};\n        }}\n")
+        })
+        .collect();
+    let cart = format!(
+        "namespace Store\n{{\n    public class Cart\n    {{\n{methods}        public int Id()\n        {{\n            return 2;\n        }}\n    }}\n}}\n"
+    );
+    let shop = "namespace Store\n{\n    public class Shop\n    {\n        public int Run(Cart c)\n        {\n            return c.Total();\n        }\n    }\n}\n";
+    let dir = std::env::temp_dir().join(format!("haluz_changes_block_ns_{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("mkdir");
+    fs::write(dir.join("Cart.cs"), &cart).expect("write");
+    fs::write(dir.join("Shop.cs"), shop).expect("write");
+    // `git diff`'s three context lines: the class header is far above the hunk.
+    let diff = "--- a/Cart.cs\n+++ b/Cart.cs\n@@ -22,10 +22,6 @@ namespace Store\n         {\n             return 4;\n         }\n-        public int Total()\n-        {\n-            return 1;\n-        }\n         public int Id()\n         {\n             return 2;\n";
+    let res = haluz::impact::run_impact_query(&format!("impact {diff}"), &dir, 50, None);
+    let _ = fs::remove_dir_all(&dir);
+    let res = res.expect("impact");
+    let text = res.format_text();
+    let removed = target(&res, "Cart.Total", "removed").expect(&text);
+    assert_eq!(breaks_at(removed, "Shop.cs", 7), Some(true), "{text}");
+}
+
+#[test]
+fn extracted_method_named_like_an_old_local_is_added() {
+    let old = "public class Cart {\n    public int total() {\n        int sub = 1;\n        return sub;\n    }\n}\n";
+    let new = "public class Cart {\n    public int total() {\n        return sub();\n    }\n    public int sub() {\n        return 1;\n    }\n}\n";
+    let (res, text) = impact_of(
+        "extracted",
+        &[("Cart.java", old, Some(new))],
+        "impact diff:change.diff",
+    );
+    assert!(target(&res, "Cart.sub", "added").is_some(), "{text}");
+    assert!(target(&res, "Cart.total", "body").is_some(), "{text}");
+}
+
+#[test]
+fn added_overload_beside_a_changed_sibling_is_its_own_target() {
+    let new = "public class Cart {\n    public int add(int a) {\n        return a + 1;\n    }\n    public int add(String s) {\n        return 0;\n    }\n}\n";
+    let (res, text) = impact_of(
+        "overload_added",
+        &[
+            ("Cart.java", CART, Some(new)),
+            ("Shop.java", SHOP, Some(SHOP)),
+        ],
+        "impact diff:change.diff",
+    );
+    assert!(target(&res, "Cart.add", "body").is_some(), "{text}");
+    assert!(target(&res, "Cart.add", "added").is_some(), "{text}");
+}
+
+#[test]
+fn a_method_moved_to_another_class_is_removed_there() {
+    let cart = "public class Cart {\n    public int id() {\n        return 2;\n    }\n    public int add(int a) {\n        return a;\n    }\n}\n";
+    let cart_new = "public class Cart {\n    public int id() {\n        return 2;\n    }\n}\n";
+    let basket = |v: &str| {
+        format!(
+            "public class Basket {{\n    public int add(int a) {{\n        return {v};\n    }}\n}}\n"
+        )
+    };
+    for (tag, body, label) in [
+        ("moved_same", "a", "moved"),
+        ("moved_edit", "a + 1", "added"),
+    ] {
+        let (res, text) = impact_of(
+            tag,
+            &[
+                ("Cart.java", cart, Some(cart_new)),
+                ("Basket.java", "", Some(&basket(body))),
+                ("Shop.java", SHOP, Some(SHOP)),
+            ],
+            "impact diff:change.diff",
+        );
+        let removed = target(&res, "Cart.add", "removed").expect(&text);
+        assert_eq!(breaks_at(removed, "Shop.java", 3), Some(true), "{text}");
+        assert!(target(&res, "Basket.add", label).is_some(), "{text}");
+        let note = res
+            .notes
+            .iter()
+            .any(|n| n.contains("moved under another owner"));
+        assert_eq!(note, label == "moved", "{text}");
+    }
+}
+
+#[test]
+fn a_call_over_several_lines_is_judged_whole() {
+    let cart = |ps: &str| format!("class Cart:\n    def add(self, {ps}):\n        return a\n");
+    let shop =
+        "from cart import Cart\n\n\ndef run(c: Cart):\n    return c.add(\n        1,\n    )\n";
+    let (res, text) = impact_of(
+        "multiline",
+        &[
+            ("cart.py", &cart("a"), Some(&cart("a, b=0"))),
+            ("shop.py", shop, Some(shop)),
+        ],
+        "impact diff:change.diff",
+    );
+    let t = target(&res, "Cart.add", "signature").expect(&text);
+    assert_eq!(breaks_at(t, "shop.py", 5), Some(false), "{text}");
+}
+
+#[test]
+fn python_bare_star_makes_the_rest_keyword_only() {
+    let cart = |ps: &str| format!("class Cart:\n    def add(self, {ps}):\n        return a\n");
+    let shop = "from cart import Cart\n\n\ndef run(c: Cart):\n    c.add(1)\n    c.add(1, 2)\n    c.add(1, b=2)\n";
+    let (res, text) = impact_of(
+        "kwonly",
+        &[
+            ("cart.py", &cart("a, b=0"), Some(&cart("a, *, b=0"))),
+            ("shop.py", shop, Some(shop)),
+        ],
+        "impact diff:change.diff",
+    );
+    let t = target(&res, "Cart.add", "signature").expect(&text);
+    let got: Vec<Option<bool>> = (5..=7).map(|l| breaks_at(t, "shop.py", l)).collect();
+    assert_eq!(got, [Some(false), Some(true), Some(false)], "{text}");
+}
+
+#[test]
+fn two_methods_on_one_line_are_told_apart() {
+    let cart = |v: &str| {
+        format!(
+            "public class Cart {{\n    public int a() {{ return 1; }} public int b() {{ return {v}; }}\n}}\n"
+        )
+    };
+    let (res, text) = impact_of(
+        "one_line",
+        &[("Cart.java", &cart("2"), Some(&cart("3")))],
+        "impact diff:change.diff",
+    );
+    assert!(target(&res, "Cart.b", "body").is_some(), "{text}");
+    assert!(!res.targets.iter().any(|t| t.target == "Cart.a"), "{text}");
+}
+
+#[test]
+fn a_diff_that_does_not_match_its_file_says_so() {
+    let dir = std::env::temp_dir().join(format!("haluz_changes_stale_{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("mkdir");
+    // The file moved on since the diff: its context no longer matches.
+    fs::write(
+        dir.join("Cart.java"),
+        CART.replace("return a;", "return a + 5;"),
+    )
+    .expect("write");
+    let diff = "--- a/Cart.java\n+++ b/Cart.java\n@@ -1,8 +1,5 @@\n public class Cart {\n-    public int sub(int a) {\n-        return a;\n-    }\n     public int add(int a) {\n         return a;\n     }\n }\n";
+    let res = haluz::impact::run_impact_query(&format!("impact {diff}"), &dir, 50, None);
+    let _ = fs::remove_dir_all(&dir);
+    let res = res.expect("impact");
+    let text = res.format_text();
+    assert!(text.contains("the diff does not match Cart.java"), "{text}");
+    // What its hunks remove whole is still found removed.
+    assert!(
+        text.contains("nothing references it any more: `Cart.sub`"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_changed_interface_signature_lists_implementors_of_the_old_form() {
+    let shape = |ps: &str| format!("public interface Shape {{\n    int area({ps});\n}}\n");
+    let square = "public class Square implements Shape {\n    public int area() {\n        return 1;\n    }\n}\n";
+    let (res, text) = impact_of(
+        "iface_sig",
+        &[
+            ("Shape.java", &shape(""), Some(&shape("int scale"))),
+            ("Square.java", square, Some(square)),
+        ],
+        "impact diff:change.diff",
+    );
+    let t = target(&res, "Shape.area", "signature").expect(&text);
+    assert_eq!(t.implementors.len(), 1, "{text}");
+    assert!(text.contains("still defining its old form"), "{text}");
+}
+
+#[test]
+fn a_config_key_is_used_by_placeholders_not_same_named_methods() {
+    let a = "class A {\n  String version() {\n    return \"x\";\n  }\n  void run(A a) {\n    a.version();\n    String s = \"${version}\";\n  }\n}\n";
+    let (res, text) = impact_of(
+        "config_key",
+        &[
+            ("gradle.properties", "version=1.0\n", Some("version=1.1\n")),
+            ("A.java", a, Some(a)),
+        ],
+        "impact diff:change.diff",
+    );
+    let t = (res.targets.iter())
+        .find(|t| t.target == "version")
+        .expect(&text);
+    let lines: Vec<usize> = t.direct_callers.iter().map(|c| c.line).collect();
+    assert_eq!(lines, [7], "{text}");
+}
+
+#[test]
+fn a_free_function_is_not_called_through_a_value() {
+    let util = |v: &str| format!("export function save(x: number): number {{\n  return {v};\n}}\n");
+    let svc = "import * as util from './util';\nexport class Ctl {\n  constructor(private userService: UserService) {}\n  run(u: number) {\n    this.userService.save(u);\n    util.save(u);\n  }\n}\n";
+    let (res, text) = impact_of(
+        "free_fn",
+        &[
+            ("util.ts", &util("x"), Some(&util("x + 1"))),
+            ("svc.ts", svc, Some(svc)),
+        ],
+        "impact diff:change.diff",
+    );
+    let t = target(&res, "save", "body").expect(&text);
+    let lines: Vec<usize> = t.direct_callers.iter().map(|c| c.line).collect();
+    assert_eq!(lines, [6], "{text}");
+}
+
+#[test]
+fn csharp_inherited_generic_calls_type_their_results() {
+    let customer =
+        |ps: &str| format!("public class Customer\n{{\n    public void Rename({ps}) {{ }}\n}}\n");
+    let repo = "public class Repo<T>\n{\n    public virtual T Get(int id) { return default; }\n}\npublic class OrderRepo\n{\n    public Order Get(int id) { return null; }\n}\npublic class Order\n{\n    public void Rename(string n) { }\n}\npublic class CustomerRepo : Repo<Customer>\n{\n    public override Customer Get(int id)\n    {\n        var c = base.Get(id);\n        c.Rename(\"a\");\n        return c;\n    }\n    public void Touch()\n    {\n        var c = Get(1);\n        c.Rename(\"b\");\n    }\n}\n";
+    let (res, text) = impact_of(
+        "cs_base",
+        &[
+            (
+                "Customer.cs",
+                &customer("string n"),
+                Some(&customer("string n, int x")),
+            ),
+            ("Repo.cs", repo, Some(repo)),
+        ],
+        "impact diff:change.diff",
+    );
+    let t = target(&res, "Customer.Rename", "signature").expect(&text);
+    let got: Vec<Option<bool>> = [18, 24]
+        .iter()
+        .map(|&l| breaks_at(t, "Repo.cs", l))
+        .collect();
+    assert_eq!(got, [Some(true), Some(true)], "{text}");
 }

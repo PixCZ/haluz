@@ -4259,6 +4259,7 @@ pub fn tested_helper(x: i32) -> i32 {
 }
 
 pub fn untested_helper(x: i32) -> i32 {
+    // edited
     x - 1
 }
 
@@ -4300,7 +4301,7 @@ fn test_tested_helper() {
 diff --git a/src/svc.rs b/src/svc.rs
 --- a/src/svc.rs
 +++ b/src/svc.rs
-@@ -1,24 +1,24 @@
+@@ -1,17 +1,25 @@
 -pub const MAGIC: i32 = 41;
 +pub const MAGIC: i32 = 42;
 +
@@ -4376,11 +4377,11 @@ diff --git a/tests/svc_test.rs b/tests/svc_test.rs
     // Callers in the diff's files are marked; `src/caller.rs` is outside the diff.
     assert!(
         text.contains("- src/caller.rs:4 `run_flow`\n")
-            && text.contains("- src/svc.rs:22 `nested_fn` (in diff)"),
+            && text.contains("- src/svc.rs:23 `nested_fn` (in diff)"),
         "expected caller.rs unmarked and svc.rs marked in diff:\n{text}"
     );
     assert!(
-        text.contains("## Target: `untested_helper` [function, body changed] (src/svc.rs:12-14) — 1 direct, 0 transitive, no nearby tests (depth <= 2)"),
+        text.contains("## Target: `untested_helper` [function, body changed] (src/svc.rs:12-15) — 1 direct, 0 transitive, no nearby tests (depth <= 2)"),
         "expected untested_helper marked with no nearby tests:\n{text}"
     );
     assert!(

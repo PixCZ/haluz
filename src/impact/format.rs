@@ -138,7 +138,7 @@ impl ImpactResult {
         if missing > 0 {
             let _ = writeln!(
                 out,
-                "- Breaking risk: {missing} implementor(s) lack an added abstract method"
+                "- Breaking risk: {missing} implementor(s) lack an added or changed abstract method"
             );
         }
         let mut kinds: Vec<(&str, usize)> = Vec::new();
@@ -195,7 +195,7 @@ impl ImpactResult {
         for t in &self.targets {
             let detail = match t.change {
                 Some("added") => Detail::Added,
-                Some("body") if self.targets.len() > 1 => Detail::Body,
+                Some("body" | "moved") if self.targets.len() > 1 => Detail::Body,
                 _ => Detail::Full,
             };
             self.write_target(
@@ -309,6 +309,7 @@ impl ImpactResult {
             Some("added") => ", added",
             Some("signature") => ", signature changed",
             Some("body") => ", body changed",
+            Some("moved") => ", moved",
             _ => "",
         };
         let tests = if self.targets_without_nearby_tests.contains(&t.target) {
@@ -461,7 +462,10 @@ impl ImpactResult {
         }
 
         if !t.implementors.is_empty() {
-            let _ = writeln!(out, "### Implementors missing it");
+            let _ = match t.change {
+                Some("added") => writeln!(out, "### Implementors missing it"),
+                _ => writeln!(out, "### Implementors still defining its old form"),
+            };
             for i in &t.implementors {
                 shown_files.insert(&i.path);
                 let _ = writeln!(out, "- {}:{} `{}`", i.path, i.line, i.name);

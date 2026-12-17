@@ -216,6 +216,9 @@ struct Param {
     shape: String,
     optional: bool,
     variadic: bool,
+    /// Python's keyword-only parameters, after `*` or `*args`, and `**kwargs`: no positional
+    /// argument binds to them.
+    keyword: bool,
 }
 
 /// How an old and a new declaration of one name differ.
@@ -305,6 +308,20 @@ impl Contract {
         })
     }
 
+    /// Whether `decl`, an implementor's declaration of the method, still takes the old
+    /// parameters and not the new ones.
+    pub(super) fn stale(&self, decl: &str) -> bool {
+        let (Some(old), Some(new)) = (&self.old, &self.new) else {
+            return false;
+        };
+        let shapes = |ps: &[Param]| ps.iter().map(|p| p.shape.clone()).collect::<Vec<_>>();
+        let decl = squeeze(decl, self.lang);
+        let params = split_decl(&decl, &self.name).and_then(|(_, p)| p);
+        params
+            .and_then(|p| parse_param_list(p, self.lang))
+            .is_some_and(|ps| shapes(&ps) == shapes(old) && shapes(&ps) != shapes(new))
+    }
+
     fn fits(&self, args: &[String]) -> bool {
         let (Some(old), Some(new)) = (&self.old, &self.new) else {
             return true;
@@ -324,9 +341,10 @@ impl Contract {
                 None => return false,
             }
         }
-        let at = |ps: &[Param], i: usize| match ps.get(i) {
-            Some(p) => Some(p.clone()),
-            None => ps.last().filter(|p| p.variadic).cloned(),
+        let at = |ps: &[Param], i: usize| {
+            let mut ps = ps.iter().filter(|p| !p.keyword);
+            let last = ps.clone().next_back().filter(|p| p.variadic);
+            ps.nth(i).or(last).cloned()
         };
         for i in 0..positional {
             match (at(old, i), at(new, i)) {
@@ -343,15 +361,22 @@ impl Contract {
                     .is_some_and(|m| m == n || ci && eq_ignore_case(m, n))
             })
         };
+        // Whether a positional argument binds `ps[i]`.
+        let bound = |ps: &[Param], i: usize| {
+            !ps[i].keyword && ps[..i].iter().filter(|p| !p.keyword).count() < positional
+        };
         for n in &named {
             match (by_name(old, n), by_name(new, n)) {
                 (Some(o), Some(i))
-                    if i >= positional && same_shape(&old[o].shape, &new[i].shape, self.lang) => {}
+                    if !bound(new, i) && same_shape(&old[o].shape, &new[i].shape, self.lang) => {}
                 _ => return false,
             }
         }
-        new.iter().enumerate().skip(positional).all(|(i, p)| {
-            p.optional || p.variadic || named.iter().any(|n| by_name(new, n) == Some(i))
+        new.iter().enumerate().all(|(i, p)| {
+            bound(new, i)
+                || p.optional
+                || p.variadic
+                || named.iter().any(|n| by_name(new, n) == Some(i))
         })
     }
 }
@@ -417,8 +442,9 @@ fn call_args(line: &str, name: &str, lang: LangId) -> Vec<Option<Vec<String>>> {
         let args = after.strip_prefix('(').and_then(|inner| {
             let (parts, end) = split_top(inner, &[','])?;
             let mut args: Vec<String> = parts.into_iter().map(|p| p.trim().to_string()).collect();
-            if args.len() == 1 && args[0].is_empty() {
-                args.clear();
+            // `f()` and a trailing comma (`f(\n    1,\n)`) leave one empty part.
+            if args.last().is_some_and(String::is_empty) {
+                args.pop();
             }
             if matches!(lang, LangId::Kotlin | LangId::Swift)
                 && inner[end + 1..].trim_start().starts_with('{')
@@ -706,6 +732,7 @@ fn parse_param_list(list: &str, lang: LangId) -> Option<Vec<Param>> {
         .filter(|p| !p.is_empty() && p != "void")
         .collect();
     let mut params: Vec<Param> = Vec::new();
+    let mut keyword = false;
     for (i, p) in parts.iter().enumerate() {
         let receiver = match lang {
             LangId::Python => i == 0 && matches!(p.split([':', '=']).next(), Some("self" | "cls")),
@@ -720,11 +747,16 @@ fn parse_param_list(list: &str, lang: LangId) -> Option<Vec<Param>> {
             }
             _ => false,
         };
-        // Python's `/` ends the positional-only ones and says nothing to a caller.
-        if receiver || lang == LangId::Python && p == "/" {
+        // Python's `/` ends the positional-only ones and says nothing to a caller; `*` starts
+        // the keyword-only ones.
+        if receiver || lang == LangId::Python && (p == "/" || p == "*") {
+            keyword |= p == "*";
             continue;
         }
-        params.push(parse_param(p, lang)?);
+        let mut param = parse_param(p, lang)?;
+        param.keyword = keyword || lang == LangId::Python && p.starts_with("**");
+        keyword |= lang == LangId::Python && p.starts_with('*');
+        params.push(param);
     }
     // `a, b int` (Go), `a, b: Integer` (Pascal): a bare name has the type after it.
     if matches!(lang, LangId::Go | LangId::Pascal) && params.iter().any(|p| !p.shape.is_empty()) {
@@ -833,6 +865,7 @@ fn parse_param(p: &str, lang: LangId) -> Option<Param> {
         shape,
         optional,
         variadic,
+        keyword: false,
     })
 }
 
