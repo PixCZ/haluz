@@ -11,7 +11,7 @@ use crate::ir::{
 use crate::lang::{
     LanguageLayer, callback_param_locals, compact_signature, element_lambda_locals_in,
     find_enclosing_scope, named, named_child_count, node_span, node_text, path_receiver,
-    type_alias_import, unwrap_parens,
+    receiver_link, type_alias_import, unwrap_parens,
 };
 
 pub struct RustLayer;
@@ -1015,6 +1015,9 @@ fn in_test_code(node: Node<'_>, src: &[u8]) -> bool {
 }
 
 fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
+    let Some(_link) = receiver_link() else {
+        return Some(ReceiverExpr::Unknown);
+    };
     let node = unwrap_rust_wrappers(node);
     match node.kind() {
         "self" => Some(ReceiverExpr::This),

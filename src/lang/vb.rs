@@ -5,7 +5,7 @@ use crate::ir::{
     ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
     normalize_type_name,
 };
-use crate::lang::LanguageLayer;
+use crate::lang::{LanguageLayer, receiver_link};
 
 pub struct VisualBasicLayer;
 
@@ -1403,6 +1403,9 @@ fn count_call_args(toks: &[Tok], open_idx: usize) -> usize {
 }
 
 fn parse_expr_receiver(toks: &[Tok], with_recv: Option<&ReceiverExpr>) -> Option<ReceiverExpr> {
+    let Some(_link) = receiver_link() else {
+        return Some(ReceiverExpr::Unknown);
+    };
     if toks.is_empty() {
         return with_recv.cloned();
     }

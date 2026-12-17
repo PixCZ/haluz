@@ -497,6 +497,12 @@ fn extract_embedded_script(raw: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut Fil
         }
     }
     facts.symbols.extend(sub.symbols);
+    // Vue `<script setup>` declares its state at the top: `const a = useApi(); a.increment()`.
+    for loc in &mut sub.top_locals {
+        loc.decl_byte += base_byte;
+        shift_span(&mut loc.scope_span, base_line, base_byte);
+    }
+    facts.top_locals.extend(sub.top_locals);
 
     for call in &mut sub.calls {
         call.line += base_line;

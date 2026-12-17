@@ -9,7 +9,8 @@ use crate::ir::{
 };
 use crate::lang::{
     LanguageLayer, compact_signature, constructor_call, find_enclosing_scope, named,
-    named_child_count, node_span, node_text, path_receiver, type_alias_import, unwrap_parens,
+    named_child_count, node_span, node_text, path_receiver, receiver_link, type_alias_import,
+    unwrap_parens,
 };
 
 pub struct CLayer;
@@ -566,6 +567,9 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
 }
 
 fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
+    let Some(_link) = receiver_link() else {
+        return Some(ReceiverExpr::Unknown);
+    };
     let node = unwrap_parens(node);
     match node.kind() {
         "this" => Some(ReceiverExpr::This),

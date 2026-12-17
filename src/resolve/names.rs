@@ -25,7 +25,7 @@ fn covered(lang: LangId) -> bool {
 }
 
 /// The language of a file's code: a Vue or Svelte component's scripts are TypeScript.
-fn code_lang(path: &Path, lang: LangId) -> LangId {
+pub(super) fn code_lang(path: &Path, lang: LangId) -> LangId {
     if lang == LangId::Html && crate::lang::web::is_component(path) {
         LangId::TypeScript
     } else {
@@ -428,6 +428,60 @@ impl QuerySession {
         symbol: &str,
         def_files: &HashSet<PathBuf>,
     ) -> HashSet<PathBuf> {
+        self.load_reexports(candidates, symbol);
+        let mut via = def_files.clone();
+        for _ in 0..4 {
+            let found: Vec<PathBuf> = self
+                .files
+                .iter()
+                .filter(|(p, facts)| {
+                    let lang = code_lang(p, facts.lang);
+                    !via.contains(*p)
+                        && covered(lang)
+                        && !facts
+                            .symbols
+                            .iter()
+                            .any(|s| s.name == symbol && s.owner_type.is_none())
+                        && facts.imports.iter().any(|i| {
+                            (i.local_name == "*"
+                                || (i.local_name == symbol && i.original_name == symbol))
+                                && self.import_reaches(facts, p, lang, i, symbol, &via)
+                        })
+                })
+                .map(|(p, _)| p.clone())
+                .collect();
+            if found.is_empty() {
+                break;
+            }
+            via.extend(found);
+        }
+        via
+    }
+
+    /// The files `imp` names, looked up on disk when the file index lacks them (it may hold only
+    /// one query's candidates).
+    pub(super) fn imported_files(
+        &mut self,
+        from: &Path,
+        lang: LangId,
+        imp: &Import,
+    ) -> Vec<PathBuf> {
+        let files = self.import_files(from, lang, imp);
+        if !files.is_empty() {
+            return files;
+        }
+        let files = probe_module(from, lang, &imp.module_path, &self.root);
+        self.index_source_files(files.clone());
+        files
+    }
+
+    /// Loads `candidates` and the files they take `symbol` from (`export * from './calc'`,
+    /// `export { X } from`, a package `__init__.py` import); returns them all.
+    pub(super) fn load_reexports(
+        &mut self,
+        candidates: &[PathBuf],
+        symbol: &str,
+    ) -> HashSet<PathBuf> {
         let mut seen: HashSet<PathBuf> = candidates.iter().cloned().collect();
         let mut frontier = candidates.to_vec();
         for _ in 0..4 {
@@ -471,33 +525,7 @@ impl QuerySession {
             self.load_files_parallel(&next);
             frontier = next;
         }
-        let mut via = def_files.clone();
-        for _ in 0..4 {
-            let found: Vec<PathBuf> = self
-                .files
-                .iter()
-                .filter(|(p, facts)| {
-                    let lang = code_lang(p, facts.lang);
-                    !via.contains(*p)
-                        && covered(lang)
-                        && !facts
-                            .symbols
-                            .iter()
-                            .any(|s| s.name == symbol && s.owner_type.is_none())
-                        && facts.imports.iter().any(|i| {
-                            (i.local_name == "*"
-                                || (i.local_name == symbol && i.original_name == symbol))
-                                && self.import_reaches(facts, p, lang, i, symbol, &via)
-                        })
-                })
-                .map(|(p, _)| p.clone())
-                .collect();
-            if found.is_empty() {
-                break;
-            }
-            via.extend(found);
-        }
-        via
+        seen
     }
 
     /// Whether `imp` brings the name from a file in `via`. A Rust import's module part is

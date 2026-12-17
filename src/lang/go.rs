@@ -9,7 +9,7 @@ use crate::ir::{
 };
 use crate::lang::{
     LanguageLayer, compact_signature, constructor_call, find_enclosing_scope, method_ref, named,
-    named_child_count, node_span, node_text, type_alias_import, unwrap_parens,
+    named_child_count, node_span, node_text, receiver_link, type_alias_import, unwrap_parens,
 };
 
 pub struct GoLayer;
@@ -640,6 +640,9 @@ fn infer_expr_source(node: Node<'_>, src: &[u8], recv_var: Option<&str>) -> Opti
 }
 
 fn parse_receiver(node: Node<'_>, src: &[u8], recv_var: Option<&str>) -> Option<ReceiverExpr> {
+    let Some(_link) = receiver_link() else {
+        return Some(ReceiverExpr::Unknown);
+    };
     let node = unwrap_go_wrappers(node);
     match node.kind() {
         "identifier" => {

@@ -11,7 +11,7 @@ use crate::ir::{
 use crate::lang::{
     LanguageLayer, callback_param_locals, compact_signature, constructor_call,
     element_lambda_locals, find_enclosing_scope, method_ref, named, named_child_count, node_span,
-    node_text, resolve_bounded_type_ref, unwrap_parens,
+    node_text, project_element, receiver_link, resolve_bounded_type_ref, unwrap_parens,
 };
 
 pub struct JavaLayer;
@@ -150,7 +150,8 @@ fn walk(
             };
 
             let mut supertypes = Vec::new();
-            for field in ["superclass", "interfaces", "super_interfaces", "permits"] {
+            // Not `permits`: a sealed type lists its subtypes there, not its supertypes.
+            for field in ["superclass", "interfaces", "super_interfaces"] {
                 if let Some(sup_node) = node.child_by_field_name(field) {
                     collect_type_names(sup_node, src, &mut supertypes);
                 }
@@ -367,6 +368,28 @@ fn walk(
         "local_variable_declaration" => {
             if let Some(sym_idx) = cur_sym {
                 extract_local(node, src, sym_idx, type_bounds, facts);
+            }
+        }
+        // `case Circle c -> c.area()`: the binding lives in its own arm, so arms binding the
+        // same name to other types do not collide.
+        "type_pattern" => {
+            let parts = named(node);
+            if let (Some(sym_idx), Some(&ty), Some(&name)) = (cur_sym, parts.first(), parts.last())
+                && name.kind() == "identifier"
+                && parts.len() == 2
+            {
+                let arm = std::iter::successors(node.parent(), |p| p.parent())
+                    .take(4)
+                    .find(|p| matches!(p.kind(), "switch_rule" | "switch_block_statement_group"));
+                facts.symbols[sym_idx].locals.push(LocalBinding {
+                    name: node_text(name, src).to_string(),
+                    decl_byte: node.start_byte(),
+                    scope_span: arm.map_or_else(|| find_enclosing_scope(node), node_span),
+                    source: TypeSource::Explicit(resolve_bounded_type_ref(
+                        node_text(ty, src).trim(),
+                        type_bounds,
+                    )),
+                });
             }
         }
         // `Storage::save`, `this::save`, `s::save`; `Storage::new` constructs.
@@ -1323,6 +1346,9 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
 }
 
 fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
+    let Some(_link) = receiver_link() else {
+        return Some(ReceiverExpr::Unknown);
+    };
     let node = unwrap_parens(node);
     match node.kind() {
         "this" => Some(ReceiverExpr::This),
@@ -1430,6 +1456,9 @@ fn mapped_by_reference(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
     let [arg] = named(node.child_by_field_name("arguments")?)[..] else {
         return None;
     };
+    if arg.kind() == "lambda_expression" {
+        return mapped_by_lambda(node, arg, method, src);
+    }
     if arg.kind() != "method_reference" {
         return None;
     }
@@ -1454,6 +1483,38 @@ fn mapped_by_reference(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
         method: node_text(last, src).to_string(),
         arg_count,
     })
+}
+
+/// `opt.map(u -> u.getAddress())`: see [`project_element`]. Once the shape matches, the object is
+/// parsed here and only here: a caller parsing it again would double the cost per link.
+fn mapped_by_lambda(
+    node: Node<'_>,
+    lambda: Node<'_>,
+    method: &str,
+    src: &[u8],
+) -> Option<ReceiverExpr> {
+    let params = lambda.child_by_field_name("parameters")?;
+    let param = match params.kind() {
+        "identifier" => params,
+        _ => match named(params)[..] {
+            [p] if p.kind() == "identifier" => p,
+            [p] => p.child_by_field_name("name")?,
+            _ => return None,
+        },
+    };
+    let body = lambda
+        .child_by_field_name("body")
+        .filter(|b| b.kind() != "block")?;
+    let object = node.child_by_field_name("object")?;
+    let base = parse_receiver(object, src);
+    let projected = base
+        .as_ref()
+        .and_then(|b| project_element(b, node_text(param, src), parse_receiver(body, src)?));
+    Some(projected.unwrap_or(ReceiverExpr::CallChain {
+        receiver: base.map(Box::new),
+        method: method.to_string(),
+        arg_count: 1,
+    }))
 }
 
 enum Factory<'a> {
@@ -1499,7 +1560,10 @@ fn typed_factory<'a>(node: Node<'a>, src: &[u8]) -> Option<Factory<'a>> {
     // Mockito: `verify(m).run()`, `verify(m, times(2)).run()`, `spy(real).run()`; a user-defined
     // `Jwt.verify(token)` is not one, hence the qualifier check.
     let mockito = match object_node {
-        Some(o) => matches!(node_text(o, src), "Mockito" | "BDDMockito"),
+        // The kind first: the text of a long chain's object costs its whole length per link.
+        Some(o) => {
+            o.kind() == "identifier" && matches!(node_text(o, src), "Mockito" | "BDDMockito")
+        }
         // A bare `verify(x)` is Mockito's only when the file mentions it.
         None => src.windows(7).any(|w| w == b"mockito"),
     };
@@ -1516,7 +1580,8 @@ fn typed_factory<'a>(node: Node<'a>, src: &[u8]) -> Option<Factory<'a>> {
     {
         return Some(Factory::Wrap(first));
     }
-    let object = node_text(object_node?, src);
+    let object = object_node.filter(|o| o.kind() == "identifier")?;
+    let object = node_text(object, src);
     let wraps = matches!(
         object,
         "Optional"

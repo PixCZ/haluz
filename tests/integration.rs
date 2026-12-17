@@ -8334,3 +8334,68 @@ fn impact_diff_changed_lines_of_a_crlf_cp1250_diff() {
         ["-3 return \"\u{10d}aj!\";", "+3 return \"\u{10d}aj\";"]
     );
 }
+
+/// Fluent chains and deep nesting: each query must finish quickly. A chain's inner receiver was
+/// resolved once per rule that asked for it (2^n or 3^n for n links), and extractors recursed
+/// once per tree level on a fixed stack (a stack overflow at a few thousand levels).
+#[test]
+fn long_chains_and_deep_nesting_resolve_without_blowup() {
+    let fx = TempFixture::new("long_chains");
+    let links = |n: usize, link: &str| link.repeat(n);
+    fx.write(
+        "ts/b.ts",
+        "export class B { attr(k: string, v: number): B { return this; } get(c: any): B { return this; } run() {} }\n",
+    );
+    fx.write(
+        "ts/u.ts",
+        &format!(
+            "import {{ B }} from './b';\nexport function go(b: B) {{ b{}.run(); }}\nexport function deep() {{ {}{}.run(); }}\nexport function long(b: B) {{ b{}.run(); }}\n",
+            links(60, ".attr(\"k\", 1).get(B)"),
+            "new B(".repeat(3000),
+            ")".repeat(3000),
+            links(2000, ".attr(\"k\", 1)"),
+        ),
+    );
+    fx.write(
+        "cs/R.cs",
+        &format!(
+            "namespace App {{ public interface IS {{}} public class S : IS {{ public void Run() {{}} }}\npublic static class R {{ public static void Add(IServiceCollection services) {{ services{}.BuildServiceProvider().GetService<S>().Run(); }} }} }}\n",
+            links(60, ".AddScoped<IS, S>()"),
+        ),
+    );
+    let cases = [
+        // Past the extractor's link cap the chain's start is unknown: its type comes from every
+        // `attr()` agreeing, so the call is listed, but as probable.
+        ("ts", "B.run", "probable: B (inferred via attr())"),
+        ("cs", "S.Run", "exact: S"),
+    ];
+    for (dir, query, tag) in cases {
+        let mut child = Command::new(haluz_bin())
+            .args(["--query", query, "--no-source", "--path"])
+            .arg(fx.path().join(dir))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn query");
+        let start = std::time::Instant::now();
+        while child.try_wait().expect("poll query").is_none() {
+            if start.elapsed() > std::time::Duration::from_secs(60) {
+                let _ = child.kill();
+                panic!("{dir} `{query}` did not finish in 60 s");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let out = child.wait_with_output().expect("query output");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{dir}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(text.contains(tag), "{dir} `{query}` lacks [{tag}]:\n{text}");
+        if dir == "ts" {
+            // The constructor nested 3000 deep and the 2000-link chain are listed too.
+            assert!(text.contains("u.ts:3") && text.contains("u.ts:4"), "{text}");
+        }
+    }
+}

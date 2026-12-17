@@ -16,6 +16,7 @@ pub mod ts_js;
 pub mod vb;
 pub mod web;
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -145,13 +146,7 @@ pub fn parse_file(path: &Path, source: &[u8]) -> Option<FileFacts> {
         let tree = ts_generic_line_fallback(layer.id(), ext, &parsed, tree);
         let tree = export_macro_fallback(layer.id(), &parsed, tree);
         let tree = pascal_conditional_fallback(layer.id(), &parsed, tree);
-        let mut facts = layer.extract(path, source, &tree);
-        facts.prune_opaque_top_locals();
-        facts
-            .symbols
-            .extend(top_level_vars(layer.id(), tree.root_node(), source));
-        embedded_sql::add_embedded_sql(layer.id(), tree.root_node(), source, &mut facts);
-        Some(facts)
+        Some(extract_tree(layer, path, source, &tree))
     } else {
         Some(layer.extract_source(path, source))
     }
@@ -874,17 +869,132 @@ fn parse_one_reusing(
         let tree = ts_generic_line_fallback(id, ext, &parsed, tree);
         let tree = export_macro_fallback(id, &parsed, tree);
         let tree = pascal_conditional_fallback(id, &parsed, tree);
-        let mut facts = layer.extract(path, content.as_bytes(), &tree);
-        facts.prune_opaque_top_locals();
-        facts
-            .symbols
-            .extend(top_level_vars(id, tree.root_node(), content.as_bytes()));
-        embedded_sql::add_embedded_sql(id, tree.root_node(), content.as_bytes(), &mut facts);
-        facts
+        extract_tree(layer, path, content.as_bytes(), &tree)
     } else {
         layer.extract_source(path, content.as_bytes())
     };
     Some((path.to_path_buf(), content, facts))
+}
+
+/// Tree levels the extractors may recurse through on a parse worker's default 2 MiB stack.
+const SHALLOW_TREE_DEPTH: usize = 200;
+/// Stack per tree level of a deeper tree: the walks recurse once or twice per level, with frames
+/// several times larger in an unoptimized build. Only touched pages are committed.
+const STACK_PER_LEVEL: usize = if cfg!(debug_assertions) {
+    64 << 10
+} else {
+    16 << 10
+};
+
+/// A layer's facts of a parsed tree. The extractors recurse on the tree, so a deep one (a fluent
+/// chain of thousands of links, deeply nested arguments) is extracted on a thread whose stack
+/// grows with its depth; if that thread cannot run, the file yields no facts rather than abort.
+fn extract_tree(layer: &dyn LanguageLayer, path: &Path, src: &[u8], tree: &Tree) -> FileFacts {
+    let run = || {
+        let mut facts = layer.extract(path, src, tree);
+        facts.prune_opaque_top_locals();
+        facts
+            .symbols
+            .extend(top_level_vars(layer.id(), tree.root_node(), src));
+        embedded_sql::add_embedded_sql(layer.id(), tree.root_node(), src, &mut facts);
+        facts
+    };
+    let depth = tree_depth(tree);
+    if depth <= SHALLOW_TREE_DEPTH {
+        return run();
+    }
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size((depth * STACK_PER_LEVEL).saturating_add(8 << 20))
+            .spawn_scoped(scope, run)
+            .ok()?
+            .join()
+            .ok()
+    })
+    .unwrap_or_else(|| FileFacts::empty(path, layer.id()))
+}
+
+/// The deepest level of `tree`, walked without recursion.
+fn tree_depth(tree: &Tree) -> usize {
+    let mut cursor = tree.walk();
+    let (mut depth, mut max) = (0, 0);
+    loop {
+        if cursor.goto_first_child() {
+            depth += 1;
+            max = max.max(depth);
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return max;
+            }
+            depth -= 1;
+        }
+    }
+}
+
+/// Links of a receiver expression an extractor follows (`a.b().c()...`): every call of a chain
+/// carries its whole receiver, so an unbounded one made a chain of n links cost n^2 at parse time
+/// and as deep a recursion; the links past it become `ReceiverExpr::Unknown`.
+const MAX_RECEIVER_LINKS: usize = 64;
+
+thread_local! {
+    static RECEIVER_LINKS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// One level of a `parse_receiver` recursion, held while it runs.
+pub struct ReceiverLink;
+
+impl Drop for ReceiverLink {
+    fn drop(&mut self) {
+        RECEIVER_LINKS.with(|c| c.set(c.get().saturating_sub(1)));
+    }
+}
+
+/// Enters one more link of a receiver; `None` past `MAX_RECEIVER_LINKS`.
+pub fn receiver_link() -> Option<ReceiverLink> {
+    RECEIVER_LINKS.with(|c| {
+        (c.get() < MAX_RECEIVER_LINKS).then(|| {
+            c.set(c.get() + 1);
+            ReceiverLink
+        })
+    })
+}
+
+/// `xs.map(u -> u.getAddress())`, `xs.Select(x => x.Child)`: the mapped collection, read as the
+/// projection of its element (`xs.getAddress()`), the way the resolver already reads a collection
+/// as its element. `None` when the body does not start at the parameter.
+pub fn project_element(
+    base: &ReceiverExpr,
+    param: &str,
+    body: ReceiverExpr,
+) -> Option<ReceiverExpr> {
+    let inner = |r: Option<Box<ReceiverExpr>>| -> Option<Option<Box<ReceiverExpr>>> {
+        Some(Some(Box::new(project_element(base, param, *r?)?)))
+    };
+    Some(match body {
+        ReceiverExpr::Ident(n) if n == param => base.clone(),
+        ReceiverExpr::FieldChain(chain) if chain.first().is_some_and(|f| f == param) => chain
+            .into_iter()
+            .skip(1)
+            .fold(base.clone(), |r, f| ReceiverExpr::Field(Box::new(r), f)),
+        ReceiverExpr::CallChain {
+            receiver,
+            method,
+            arg_count,
+        } => ReceiverExpr::CallChain {
+            receiver: inner(receiver)?,
+            method,
+            arg_count,
+        },
+        ReceiverExpr::Field(r, f) => {
+            ReceiverExpr::Field(Box::new(project_element(base, param, *r)?), f)
+        }
+        ReceiverExpr::Element(r) => {
+            ReceiverExpr::Element(Box::new(project_element(base, param, *r)?))
+        }
+        _ => return None,
+    })
 }
 
 // --- Shared CST helpers ---

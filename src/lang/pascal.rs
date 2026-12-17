@@ -9,7 +9,7 @@ use crate::ir::{
 };
 use crate::lang::{
     LanguageLayer, compact_signature, find_enclosing_scope, named, node_span, node_text,
-    top_level_scope, unwrap_parens,
+    receiver_link, top_level_scope, unwrap_parens,
 };
 
 pub struct PascalLayer;
@@ -410,6 +410,9 @@ fn bare_call(
 }
 
 fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
+    let Some(_link) = receiver_link() else {
+        return Some(ReceiverExpr::Unknown);
+    };
     let node = unwrap_parens(node);
     match node.kind() {
         "identifier" => {

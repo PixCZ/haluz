@@ -80,6 +80,23 @@ impl LangId {
         )
     }
 
+    /// Whether a member of the enclosing class is reached only through `this.` / `self.` / `$this->`
+    /// (or Go's receiver): a bare name there is a local, parameter or module binding, never a field.
+    pub fn fields_need_receiver(self) -> bool {
+        matches!(
+            self,
+            LangId::TypeScript
+                | LangId::JavaScript
+                | LangId::Python
+                | LangId::Php
+                | LangId::Rust
+                | LangId::Go
+                | LangId::Ruby
+                | LangId::Lua
+                | LangId::Zig
+        )
+    }
+
     pub fn is_case_insensitive(self) -> bool {
         matches!(self, LangId::VisualBasic | LangId::Pascal | LangId::Sql)
     }
@@ -630,7 +647,7 @@ impl PrimitiveType {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Hash)]
 pub enum ReceiverExpr {
     This,
     Ident(String),
@@ -659,6 +676,8 @@ pub enum ReceiverExpr {
     },
     /// A table, view or routine named by SQL inside a host-language string.
     Sql,
+    /// An expression the extractor did not follow: a chain past its link limit.
+    Unknown,
 }
 
 #[derive(Debug, Clone)]
@@ -714,7 +733,17 @@ pub enum TypeSource {
         arg_index: usize,
         param_index: Option<usize>,
     },
+    /// `const h: Handler = (c) => ..`: parameter `index` of the function type (or alias of one)
+    /// the variable is annotated with.
+    FnParam {
+        fn_type: String,
+        index: usize,
+    },
 }
+
+/// The local an extractor records an unannotated function's returned expression under: a
+/// keyword, so no variable can shadow or be shadowed by it.
+pub const RETURN_LOCAL: &str = "return";
 
 #[derive(Debug, Clone)]
 pub struct LocalBinding {

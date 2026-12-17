@@ -10,7 +10,8 @@ use crate::ir::{
 };
 use crate::lang::{
     LanguageLayer, compact_signature, find_enclosing_scope, method_ref, named, named_child_count,
-    node_span, node_text, resolve_bounded_type_ref, type_alias_import, unwrap_parens,
+    node_span, node_text, receiver_link, resolve_bounded_type_ref, type_alias_import,
+    unwrap_parens,
 };
 
 pub struct KotlinLayer;
@@ -513,6 +514,9 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
 }
 
 fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
+    let Some(_link) = receiver_link() else {
+        return Some(ReceiverExpr::Unknown);
+    };
     let node = unwrap_parens(node);
     match node.kind() {
         "this_expression" => Some(ReceiverExpr::This),

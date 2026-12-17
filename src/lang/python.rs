@@ -9,7 +9,7 @@ use crate::ir::{
 };
 use crate::lang::{
     LanguageLayer, compact_signature, find_enclosing_scope, named, named_child_count, node_span,
-    node_text, top_level_scope, unwrap_parens,
+    node_text, receiver_link, top_level_scope, unwrap_parens,
 };
 
 pub struct PythonLayer;
@@ -258,12 +258,15 @@ fn walk(
                     );
                 }
             }
-            if let (Some(left), Some(right)) = (
-                node.child_by_field_name("left")
-                    .filter(|l| l.kind() == "identifier"),
-                node.child_by_field_name("right")
-                    .and_then(|r| parse_receiver(r, src)),
-            ) {
+            // Bound even when the iterable is not followed: the loop variable still shadows an
+            // outer `r`.
+            if let Some(left) = node
+                .child_by_field_name("left")
+                .filter(|l| l.kind() == "identifier")
+            {
+                let right = node
+                    .child_by_field_name("right")
+                    .and_then(|r| parse_receiver(r, src));
                 push_local(
                     facts,
                     cur_sym,
@@ -271,7 +274,7 @@ fn walk(
                         name: node_text(left, src).to_string(),
                         decl_byte: node.start_byte(),
                         scope_span: node_span(node),
-                        source: TypeSource::ElementOf(right),
+                        source: right.map_or(TypeSource::Opaque, TypeSource::ElementOf),
                     },
                 );
             }
@@ -701,8 +704,13 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
 }
 
 fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
+    let Some(_link) = receiver_link() else {
+        return Some(ReceiverExpr::Unknown);
+    };
     let node = unwrap_await(node);
     match node.kind() {
+        // `for r in [Other()]`: a literal list, read as its first element.
+        "list" | "set" => parse_receiver(node.named_child(0)?, src),
         "identifier" => {
             let txt = node_text(node, src);
             if txt == "self" {

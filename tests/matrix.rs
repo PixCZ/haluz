@@ -19,8 +19,11 @@ enum Check {
     Has(&'static str, &'static str, &'static str),
     Not(&'static str, &'static str, &'static str),
     Def(&'static str, &'static str),
+    /// Anywhere in the output (callees, notes), present or absent.
+    Out(&'static str, &'static str),
+    NoOut(&'static str, &'static str),
 }
-use Check::{Def, Has, InTests, Not};
+use Check::{Def, Has, InTests, NoOut, Not, Out};
 
 struct Case {
     lang: &'static str,
@@ -1146,7 +1149,8 @@ const GAPS: &[Case] = &[
         ],
         checks: &[
             Not("Item.run", "getItem().run()", "exact"),
-            Has("Item.run", "getOnly().run()", "exact: Item"),
+            // Typed only by every loaded `getOnly()` agreeing: listed, but not as exact.
+            Has("Item.run", "getOnly().run()", "probable: Item"),
         ],
     },
     Case {
@@ -3260,7 +3264,12 @@ public class UseInbox {
             Has("Person.email", "person.getEmail()", "exact: Person"),
             Has("Storage.save", "repo.find(1).save(7)", "exact"),
             Has("Storage.save", "svc.repo().store().save(8)", "exact"),
-            Has("Storage.Save", "svc.Repo().Store().Save(9)", "exact"),
+            // `service.go` is not loaded for this query: `Store()` is typed by agreement.
+            Has(
+                "Storage.Save",
+                "svc.Repo().Store().Save(9)",
+                "probable: storage.Storage",
+            ),
             Has("Site", "return &Site{}", "new"),
             Has("later", "later { 1 }", "direct call"),
             Not("Inbox.Clear", "mail.Received(1).Clear()", ""),
@@ -7369,6 +7378,506 @@ class App {
             Not("Other.Use", "Use(", ""),
         ],
     },
+    Case {
+        lang: "ts-inject-path-alias-and-barrel",
+        files: &[
+            (
+                "tsconfig.json",
+                r#"{ "compilerOptions": { "baseUrl": ".", "paths": { "@core/*": ["src/core/*"], "@core": ["src/core/index.ts"] } } }
+"#,
+            ),
+            (
+                "src/core/user.service.ts",
+                r#"export class UserService { load(id: number) { return id; } }
+"#,
+            ),
+            (
+                "src/core/other.service.ts",
+                r#"export class OtherService { load(id: number) { return -id; } }
+"#,
+            ),
+            (
+                "src/core/index.ts",
+                r#"export * from './user.service';
+export * from './other.service';
+"#,
+            ),
+            (
+                "src/feature/a.ts",
+                r#"import { inject } from '@angular/core';
+import { UserService } from '@core/user.service';
+export function a() {
+  const u = inject(UserService);
+  u.load(21);
+}
+"#,
+            ),
+            (
+                "src/feature/b.ts",
+                r#"import { inject } from '@angular/core';
+import { UserService, OtherService } from '@core';
+export function b() {
+  const u = inject(UserService);
+  u.load(22);
+  const o = inject(OtherService);
+  o.load(23);
+}
+"#,
+            ),
+            // tsconfig `paths` maps `@app/*` onto `apps/web/src/app/*`: deeper than the import.
+            (
+                "apps/web/src/app/services/token.service.ts",
+                r#"export class TokenService { drop() { return 1; } }
+"#,
+            ),
+            (
+                "apps/web/src/app/header.ts",
+                r#"import { inject } from '@angular/core';
+import { TokenService } from '@app/web/services/token.service';
+export class Header {
+  private readonly tokens = inject(
+    TokenService
+  );
+  logout() { this.tokens.drop(); }
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("UserService.load", "u.load(21)", "exact"),
+            Has("UserService.load", "u.load(22)", "exact"),
+            Not("UserService.load", "o.load(23)", ""),
+            Has("TokenService.drop", "this.tokens.drop()", "exact"),
+        ],
+    },
+    Case {
+        lang: "ts-bare-name-is-no-field",
+        files: &[
+            (
+                "a.ts",
+                r#"export class Repo { save(x: number) { return x; } }
+export class Other { save(x: number) { return -x; } }
+export const repo = new Other();
+"#,
+            ),
+            (
+                "b.ts",
+                r#"import { repo, Repo } from './a';
+import { inject } from '@angular/core';
+export class Svc {
+  private repo = inject(Repo);
+  run() {
+    repo.save(1);
+    this.repo.save(3);
+  }
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Other.save", "repo.save(1)", "exact"),
+            Not("Repo.save", "repo.save(1)", ""),
+            Has("Repo.save", "this.repo.save(3)", "exact"),
+        ],
+    },
+    Case {
+        lang: "java-lombok-callees-by-name",
+        files: &[
+            (
+                "Post.java",
+                r#"import lombok.Data;
+@Data
+public class Post {
+    private String title;
+    private String body;
+}
+"#,
+            ),
+            (
+                "Use.java",
+                r#"public class Use {
+    void fill(Post p) {
+        p.setTitle("t");
+        p.setBody("b");
+    }
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Out("Use.fill", "setBody():"),
+            Out("Use.fill", "setTitle():"),
+        ],
+    },
+    Case {
+        lang: "csharp-generic-type-is-no-member",
+        files: &[(
+            "A.cs",
+            r#"using System.Collections.Generic;
+namespace App {
+public class Result<T> { public T Value; }
+public class Job {
+  public int Result { get; set; }
+  void M() {
+    var x = Result + 1;
+    Result<int> y = null;
+    var z = new Result<string>();
+  }
+}
+}
+"#,
+        )],
+        checks: &[
+            Has("Job.Result", "var x = Result + 1;", ""),
+            Not("Job.Result", "Result<int> y", ""),
+            Not("Job.Result", "new Result<string>()", ""),
+        ],
+    },
+    Case {
+        lang: "java-same-name-in-two-packages",
+        files: &[
+            (
+                "src/com/acme/svc/UserService.java",
+                r#"package com.acme.svc;
+public class UserService { public Object find(Long id) { return null; } }
+"#,
+            ),
+            (
+                "src/com/acme/other/UserService.java",
+                r#"package com.acme.other;
+public class UserService {
+  public Object find(Long id) { return null; }
+  public void use() { find(1L); }
+}
+"#,
+            ),
+            (
+                "src/com/acme/other/Client.java",
+                r#"package com.acme.other;
+public class Client {
+  private final UserService userService = new UserService();
+  void go() {
+    userService.find(2L);
+    com.acme.svc.UserService s = null;
+    s.find(3L);
+  }
+}
+"#,
+            ),
+            (
+                "src/com/acme/web/UserController.java",
+                r#"package com.acme.web;
+import com.acme.svc.UserService;
+public class UserController {
+  private UserService userService;
+  Object get(Long id) { return userService.find(id); }
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("com.acme.svc.UserService.find", "s.find(3L)", "exact"),
+            Has(
+                "com.acme.svc.UserService.find",
+                "return userService.find(id)",
+                "exact",
+            ),
+            Not("com.acme.svc.UserService.find", "userService.find(2L)", ""),
+            Not("com.acme.svc.UserService.find", "find(1L)", ""),
+            Has(
+                "com.acme.other.UserService.find",
+                "userService.find(2L)",
+                "exact",
+            ),
+            Not(
+                "com.acme.other.UserService.find",
+                "return userService.find(id)",
+                "",
+            ),
+            NoOut("com.acme.svc.UserService.find", "other/UserService.java:2"),
+        ],
+    },
+    Case {
+        lang: "csharp-same-name-undecided-is-probable",
+        files: &[
+            (
+                "A/Repo.cs",
+                r#"namespace App.A;
+public class Repo { public void Save(int x) {} }
+"#,
+            ),
+            (
+                "B/Repo.cs",
+                r#"namespace App.B;
+public class Repo { public void Save(int x) {} }
+"#,
+            ),
+            (
+                "C/UseA.cs",
+                r#"using App.A;
+namespace App.C;
+public class UseA { private Repo r; void Go() { r.Save(1); } }
+"#,
+            ),
+            (
+                "C/UseB.cs",
+                r#"namespace App.B;
+public class UseB { private Repo r; void Go() { r.Save(2); } }
+"#,
+            ),
+            (
+                "C/Both.cs",
+                r#"using App.A;
+using App.B;
+namespace App.C;
+public class Both { private Repo r; void Go() { r.Save(3); } }
+"#,
+            ),
+        ],
+        checks: &[
+            Has("App.A.Repo.Save", "r.Save(1)", "exact"),
+            Not("App.A.Repo.Save", "r.Save(2)", ""),
+            Has("App.A.Repo.Save", "r.Save(3)", "probable"),
+            Not("App.A.Repo.Save", "r.Save(3)", "exact"),
+        ],
+    },
+    Case {
+        lang: "java-switch-pattern-and-optional-lambda",
+        files: &[
+            (
+                "Shape.java",
+                r#"sealed interface Shape permits Circle, Square { double area(); }
+record Circle(double r) implements Shape { public double area() { return r; } }
+record Square(double s) implements Shape { public double area() { return s; } public Square grow() { return this; } }
+class Address { String format() { return ""; } }
+class User { Address getAddress() { return null; } }
+interface Users { java.util.Optional<User> findById(long id); }
+"#,
+            ),
+            (
+                "A.java",
+                r#"class A {
+  Users users;
+  double t(Shape s) {
+    return switch (s) {
+      case Circle c -> c.area();
+      case Square sq -> sq.grow().area();
+    };
+  }
+  String city(long id) {
+    return users.findById(id).map(u -> u.getAddress()).map(a -> a.format()).orElse("");
+  }
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Circle.area", "c.area()", "exact"),
+            Not("Circle.area", "sq.grow().area()", ""),
+            Has("Address.format", "a.format()", "exact"),
+        ],
+    },
+    Case {
+        lang: "csharp-query-syntax-select-first-and-moq",
+        files: &[(
+            "R.cs",
+            r#"using System.Linq;
+using System.Collections.Generic;
+public class Child { public void Ping() {} }
+public class Order { public Child Child; public Order WithTotal(int n) => this; }
+public class Other { public Order WithTotal(int n) => null; public void Ping() {} }
+public interface IRepository<T> { T Get(int id); IQueryable<T> Query(); }
+public class Svc {
+  IRepository<Order> repo;
+  void M() {
+    var q = from x in repo.Query() where x != null select x.WithTotal(1);
+    repo.Query().Select(o => o.Child).First().Ping();
+  }
+}
+public class T1 {
+  private readonly Mock<IRepository<Order>> _repo = new();
+  void F() {
+    _repo.Setup(r => r.Get(1));
+  }
+}
+"#,
+        )],
+        checks: &[
+            Has("Order.WithTotal", "select x.WithTotal(1)", "exact"),
+            Has("Child.Ping", "First().Ping()", "exact"),
+            Not("Other.Ping", "First().Ping()", ""),
+            Has("IRepository.Get", "r.Get(1)", "exact"),
+        ],
+    },
+    Case {
+        lang: "ts-getter-generic-field-hooks-and-arrows",
+        files: &[
+            (
+                "g.ts",
+                r#"export class Logger { warn(m: string) {} }
+export class Other { warn(m: string) {} }
+export class Svc<T> { constructor(public dep: T) {} get(): T { return this.dep; } }
+export class Holder {
+  private s = new Svc<Logger>(new Logger());
+  private get log() { return this.s.get(); }
+  run() {
+    this.log.warn('a');
+    this.s.dep.warn('b');
+  }
+}
+"#,
+            ),
+            (
+                "ctx.tsx",
+                r#"import { createContext, useContext } from 'react';
+export class CartStore { add(id: string) {} }
+export const CartContext = createContext<CartStore>(new CartStore());
+export function useCart() { return useContext(CartContext); }
+export function Button() {
+  const cart = useCart();
+  cart.add('x');
+}
+"#,
+            ),
+            (
+                "arrows.ts",
+                r#"export class Ctx { json(x: number) { return x; } }
+export class Repo { save(x: number) { return x; } }
+export type Handler = (c: Ctx) => number;
+export function outer() {
+  const h: Handler = (c) => c.json(1);
+  const make = () => new Repo();
+  make().save(2);
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Logger.warn", "this.log.warn('a')", "exact"),
+            Has("Logger.warn", "this.s.dep.warn('b')", "exact"),
+            Not("Other.warn", "warn(", ""),
+            Has("CartStore.add", "cart.add('x')", "exact"),
+            Has("Ctx.json", "c.json(1)", "exact"),
+            Has("Repo.save", "make().save(2)", "exact"),
+        ],
+    },
+    Case {
+        lang: "vue-script-setup-state",
+        files: &[
+            (
+                "src/stores/counter.ts",
+                r#"export class CounterApi { increment(by: number) { return by; } reset() {} }
+export const api = new CounterApi();
+export function useApi(): CounterApi { return api; }
+"#,
+            ),
+            (
+                "src/components/Counter.vue",
+                r#"<template><button @click="inc">{{ n }}</button></template>
+<script setup lang="ts">
+import { ref } from 'vue';
+import { useApi, api } from '../stores/counter';
+const n = ref(0);
+const a = useApi();
+function inc() {
+  n.value = a.increment(1);
+  api.reset();
+}
+</script>
+"#,
+            ),
+        ],
+        checks: &[
+            Has("CounterApi.increment", "a.increment(1)", "exact"),
+            Has("CounterApi.reset", "api.reset()", "exact"),
+            Not("CounterApi.reset", "a.increment(1)", ""),
+        ],
+    },
+    Case {
+        lang: "python-loop-variable-shadows",
+        files: &[
+            (
+                "pkg/__init__.py",
+                r#"class Repo:
+    def save(self, n):
+        pass
+
+class Other:
+    def save(self, n):
+        pass
+"#,
+            ),
+            (
+                "main.py",
+                r#"from pkg import Repo, Other
+
+def go():
+    r = Repo()
+    r.save(1)
+    for r in [Other()]:
+        r.save(3)
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Repo.save", "r.save(1)", "exact"),
+            Not("Repo.save", "r.save(3)", ""),
+            Has("Other.save", "r.save(3)", "exact"),
+        ],
+    },
+    Case {
+        lang: "blind-agreement-and-sibling",
+        files: &[
+            (
+                "Mailer.java",
+                r#"public class Mailer { public Receipt send(String msg) { return new Receipt(); } }
+"#,
+            ),
+            (
+                "Receipt.java",
+                r#"public class Receipt { public String body() { return ""; } }
+"#,
+            ),
+            (
+                "Use.java",
+                r#"public class Use {
+  void go() {
+    externalClient().send("x").body();
+    new Mailer().send("y").body();
+  }
+}
+"#,
+            ),
+            (
+                "Shape.java",
+                r#"sealed interface Shape permits Circle, Square { double area(); }
+record Circle(double r) implements Shape { public double area() { return r; } }
+record Square(double s) implements Shape { public double area() { return s; } }
+class B {
+  void m(Square sq, Circle c) {
+    sq.area();
+    c.area();
+  }
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has(
+                "Receipt.body",
+                "externalClient().send(\"x\").body()",
+                "probable",
+            ),
+            Not(
+                "Receipt.body",
+                "externalClient().send(\"x\").body()",
+                "exact",
+            ),
+            Has("Receipt.body", "new Mailer().send(\"y\").body()", "exact"),
+            Has("Circle.area", "c.area()", "exact"),
+            Not("Circle.area", "sq.area()", ""),
+        ],
+    },
 ];
 
 /// Listed calls as (`- path:line in `fn` [tag]`, snippet) pairs.
@@ -7430,6 +7939,16 @@ fn same_scenario_resolves_in_every_language() {
                     let out = run(&dir, q);
                     let ok = defs_section(&out).contains(text);
                     (q, ok, (format!("def `{text}` missing"), out))
+                }
+                Out(q, text) | NoOut(q, text) => {
+                    let out = run(&dir, q);
+                    let want = matches!(check, Out(..));
+                    let verb = if want { "missing" } else { "unexpected" };
+                    (
+                        q,
+                        out.contains(text) == want,
+                        (format!("{verb} `{text}`"), out),
+                    )
                 }
             };
             if !ok {

@@ -5,14 +5,15 @@ use tree_sitter::{Language, Node, Tree};
 
 use crate::ir::{
     ArgExpr, CallSite, FieldDef, FileFacts, Import, LangId, LocalBinding, ParamDef, PrimitiveType,
-    ReceiverExpr, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
+    RETURN_LOCAL, ReceiverExpr, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
     normalize_type_name,
 };
 use crate::lang::web::{extract_angular_decorator, is_test_hook_attr};
 use crate::lang::{
     LanguageLayer, callback_param_locals, compact_signature, constructor_call,
     element_lambda_locals, find_enclosing_scope, method_ref, named, named_child_count, node_span,
-    node_text, resolve_bounded_type_ref, top_level_scope, unwrap_parens,
+    node_text, project_element, receiver_link, resolve_bounded_type_ref, top_level_scope,
+    unwrap_parens,
 };
 
 pub struct TypeScriptLayer;
@@ -216,6 +217,18 @@ fn walk(
                 _ => TypeKind::Class,
             };
 
+            // `class Svc<T>`: positions of its parameters, for `Svc<Logger>`'s `dep: T`.
+            let params: Vec<String> = node
+                .child_by_field_name("type_parameters")
+                .map(named)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|p| p.child_by_field_name("name"))
+                .map(|n| node_text(n, src).to_string())
+                .collect();
+            if !params.is_empty() {
+                facts.generics.params.push((type_name.clone(), params));
+            }
             let class_bounds = extract_ts_type_bounds(node, src, type_bounds);
             let mut supertypes = Vec::new();
             let mut fields = Vec::new();
@@ -288,12 +301,14 @@ fn walk(
                             });
                         }
                         // `get self(): Storage`: read like a field.
-                        "method_definition"
-                            if member.child(0).is_some_and(|c| c.kind() == "get") =>
-                        {
+                        "method_definition" if is_getter(member) => {
                             if let Some(n) = member.child_by_field_name("name") {
                                 fields.push(FieldDef {
-                                    init: None,
+                                    // `get log() { return this.s.get(); }`: typed by its return.
+                                    init: member
+                                        .child_by_field_name("body")
+                                        .and_then(|b| body_return(b, src))
+                                        .map(|(_, s)| s),
                                     name: node_text(n, src).to_string(),
                                     type_ref: member.child_by_field_name("return_type").map(|t| {
                                         resolve_bounded_type_ref(
@@ -357,7 +372,7 @@ fn walk(
             let sym_bounds = extract_ts_type_bounds(node, src, type_bounds);
             let kind = if name == "constructor" {
                 SymbolKind::Constructor
-            } else if node.child(0).is_some_and(|c| c.kind() == "get") {
+            } else if is_getter(node) {
                 // A getter is read like a field (see the type's `fields`).
                 SymbolKind::Variable
             } else if matches!(
@@ -382,6 +397,12 @@ fn walk(
             let body = node.child_by_field_name("body");
             let sig = compact_signature(src, node, body.map(|b| b.start_byte()));
             let sym_idx = facts.symbols.len();
+            let mut locals = node
+                .child_by_field_name("parameters")
+                .map_or_else(Vec::new, |p| {
+                    destructured_param_locals(p, src, node.start_byte(), node_span(node))
+                });
+            locals.extend(return_local(return_type.is_none(), body, node, src));
             facts.symbols.push(SymbolDef {
                 name,
                 owner_type: cur_type.map(str::to_string),
@@ -391,11 +412,7 @@ fn walk(
                 return_type,
                 signature: sig,
                 span: node_span(node),
-                locals: node
-                    .child_by_field_name("parameters")
-                    .map_or_else(Vec::new, |p| {
-                        destructured_param_locals(p, src, node.start_byte(), node_span(node))
-                    }),
+                locals,
             });
             if let Some(b) = body {
                 walk(b, src, cur_type, Some(sym_idx), &sym_bounds, facts);
@@ -440,11 +457,13 @@ fn walk(
                 } else {
                     SymbolKind::Function
                 },
+                locals: return_local(return_type.is_none(), body, node, src)
+                    .into_iter()
+                    .collect(),
                 params,
                 return_type,
                 signature: compact_signature(src, node, body.map(|b| b.start_byte())),
                 span: node_span(node),
-                locals: Vec::new(),
             });
             walk(val, src, cur_type, Some(idx), &fn_bounds, facts);
             return;
@@ -1157,6 +1176,13 @@ fn extract_var_decls(
                 .or_else(|| body.and_then(|b| constructed_type(b, src)));
             let sig = compact_signature(src, node, body.map(|b| b.start_byte()));
             let idx = facts.symbols.len();
+            let mut locals = val
+                .child_by_field_name("parameters")
+                .map_or_else(Vec::new, |p| {
+                    destructured_param_locals(p, src, val.start_byte(), node_span(val))
+                });
+            locals.extend(return_local(return_type.is_none(), body, node, src));
+            locals.extend(typed_arrow_params(child, val, &params, src));
             facts.symbols.push(SymbolDef {
                 name,
                 owner_type: cur_type.map(str::to_string),
@@ -1166,11 +1192,7 @@ fn extract_var_decls(
                 return_type,
                 signature: sig,
                 span: node_span(node),
-                locals: val
-                    .child_by_field_name("parameters")
-                    .map_or_else(Vec::new, |p| {
-                        destructured_param_locals(p, src, val.start_byte(), node_span(val))
-                    }),
+                locals,
             });
             if let Some(b) = body {
                 walk(b, src, cur_type, Some(idx), &arrow_bounds, facts);
@@ -1208,6 +1230,40 @@ fn extract_var_decls(
                     None => facts.top_locals.push(binding),
                 }
             }
+            continue;
+        }
+        // A local `const make = () => new Repo()`: its return under `make()`, a name no variable
+        // has; `const h: Handler = (c) => ..`: `c` typed by the annotation.
+        if let (Some(val), Some(sym_idx)) =
+            (value.filter(|v| v.kind() == "arrow_function"), cur_sym)
+        {
+            let params = val
+                .child_by_field_name("parameters")
+                .map(|p| extract_params(p, src, type_bounds))
+                .unwrap_or_default();
+            let mut locals = typed_arrow_params(child, val, &params, src);
+            let body = val.child_by_field_name("body");
+            let ret = match val.child_by_field_name("return_type") {
+                Some(t) => Some((
+                    val.start_byte(),
+                    TypeSource::Explicit(resolve_bounded_type_ref(
+                        strip_type_colon(node_text(t, src)),
+                        type_bounds,
+                    )),
+                )),
+                None => body
+                    .and_then(|b| body_return(b, src))
+                    .map(|(e, s)| (e.start_byte(), s)),
+            };
+            if let Some((decl_byte, source)) = ret {
+                locals.push(LocalBinding {
+                    name: format!("{}()", node_text(name_node, src)),
+                    decl_byte,
+                    scope_span,
+                    source,
+                });
+            }
+            facts.symbols[sym_idx].locals.extend(locals);
             continue;
         }
         if name_node.kind() == "identifier" {
@@ -1341,7 +1397,31 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
     }
 }
 
+/// `map(x => x.child)`: the arrow's single parameter and expression body.
+fn arrow_projection(call: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
+    let [arrow] = named(call.child_by_field_name("arguments")?)[..] else {
+        return None;
+    };
+    if arrow.kind() != "arrow_function" {
+        return None;
+    }
+    let body = arrow
+        .child_by_field_name("body")
+        .filter(|b| b.kind() != "statement_block")?;
+    let param = match arrow.child_by_field_name("parameter") {
+        Some(p) => p,
+        None => match named(arrow.child_by_field_name("parameters")?)[..] {
+            [p] => p.child_by_field_name("pattern")?,
+            _ => return None,
+        },
+    };
+    (param.kind() == "identifier").then_some((param, body))
+}
+
 fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
+    let Some(_link) = receiver_link() else {
+        return Some(ReceiverExpr::Unknown);
+    };
     let node = unwrap_await_and_parens(node);
     match node.kind() {
         // `(o as Storage).m()`, `(<Storage>o).m()`; `(s as any)` keeps the receiver `s`.
@@ -1357,6 +1437,8 @@ fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
             .and_then(|inner| parse_receiver(inner, src)),
         // `xs[0].m()`: the element type of the indexed collection.
         "subscript_expression" => parse_receiver(node.child_by_field_name("object")?, src),
+        // `[new Other()].forEach(o => o.save())`: a literal array, read as its first element.
+        "array" => parse_receiver(node.named_child(0)?, src),
         "this" => Some(ReceiverExpr::This),
         // `super.m()`: resolved to the base class.
         "identifier" | "super" => Some(ReceiverExpr::Ident(node_text(node, src).to_string())),
@@ -1383,8 +1465,17 @@ fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
                     let method = node_text(func.child_by_field_name("property")?, src).to_string();
                     let receiver = func
                         .child_by_field_name("object")
-                        .and_then(|o| parse_receiver(o, src))
-                        .map(Box::new);
+                        .and_then(|o| parse_receiver(o, src));
+                    // `xs.map(x => x.child)`: see `project_element`; the object is parsed once.
+                    if method == "map"
+                        && let Some(base) = &receiver
+                        && let Some((param, body)) = arrow_projection(node)
+                        && let Some(p) = parse_receiver(body, src)
+                            .and_then(|b| project_element(base, node_text(param, src), b))
+                    {
+                        return Some(p);
+                    }
+                    let receiver = receiver.map(Box::new);
                     Some(ReceiverExpr::CallChain {
                         receiver,
                         method,
@@ -1472,21 +1563,24 @@ fn call_function(func: Node<'_>) -> Node<'_> {
 
 /// Callees that hand out a dependency by its class: Angular `inject(X)` / `TestBed.inject(X)` /
 /// `injector.get(X)`, NestJS `moduleRef.get(X)` / `app.get(X)` / `moduleRef.resolve(X)`.
-const LOOKUP_CALLEES: &[&str] = &["inject", "get", "resolve"];
+/// React's `createContext<CartStore>(..)` / `useContext(CartContext)` read the same way: the
+/// context stands for the value it carries.
+const LOOKUP_CALLEES: &[&str] = &["inject", "get", "resolve", "createContext", "useContext"];
 
 /// `inject(UserService)`, `moduleRef.get<UserService>(..)`: a lookup of a class-named
 /// dependency (an explicit type argument names it first), when the callee is a lookup name.
 fn lookup_call(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
     let func = call_function(node.child_by_field_name("function")?);
-    let (method, receiver) = match func.kind() {
+    let (method, object) = match func.kind() {
         "identifier" => (node_text(func, src), None),
         "member_expression" => (
             node_text(func.child_by_field_name("property")?, src),
-            func.child_by_field_name("object")
-                .and_then(|o| parse_receiver(o, src)),
+            func.child_by_field_name("object"),
         ),
         _ => return None,
     };
+    // The name is checked before the receiver is parsed: parsing it first and again in the
+    // caller made every fluent chain cost 2^links.
     if !LOOKUP_CALLEES.contains(&method) {
         return None;
     }
@@ -1501,7 +1595,7 @@ fn lookup_call(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
     class
         .starts_with(char::is_uppercase)
         .then(|| ReceiverExpr::Lookup {
-            receiver: receiver.map(Box::new),
+            receiver: object.and_then(|o| parse_receiver(o, src)).map(Box::new),
             method: method.to_string(),
             arg_count: named_child_count(Some(args)),
             class: class.to_string(),
@@ -1616,6 +1710,80 @@ fn destructured_names(pat: Node<'_>, src: &[u8]) -> Vec<(String, String)> {
 }
 
 /// The created type with its type arguments: `new Emitter<[Held]>()` -> `Emitter<[Held]>`.
+/// `get log()`, `private get log()`: the `get` keyword may follow modifiers.
+fn is_getter(method: Node<'_>) -> bool {
+    let mut c = method.walk();
+    method
+        .children(&mut c)
+        .take_while(|k| k.kind() != "property_identifier")
+        .any(|k| k.kind() == "get")
+}
+
+/// `const h: Handler = (c) => ..`: the untyped parameters, typed by the variable's annotation.
+fn typed_arrow_params(
+    declarator: Node<'_>,
+    arrow: Node<'_>,
+    params: &[ParamDef],
+    src: &[u8],
+) -> Vec<LocalBinding> {
+    let Some(ann) = declarator.child_by_field_name("type") else {
+        return Vec::new();
+    };
+    let fn_type = strip_type_colon(node_text(ann, src)).to_string();
+    params
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| {
+            p.type_ref.is_none()
+                && p.name
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+        })
+        .map(|(index, p)| LocalBinding {
+            name: p.name.clone(),
+            decl_byte: arrow.start_byte(),
+            scope_span: node_span(arrow),
+            source: TypeSource::FnParam {
+                fn_type: fn_type.clone(),
+                index,
+            },
+        })
+        .collect()
+}
+
+/// What an unannotated function returns: an arrow's expression body, or the first `return` among
+/// the body's own statements (one nested in a block or a callback is not read).
+fn body_return<'a>(body: Node<'a>, src: &[u8]) -> Option<(Node<'a>, TypeSource)> {
+    let expr = if body.kind() == "statement_block" {
+        named(body)
+            .into_iter()
+            .find(|c| c.kind() == "return_statement")?
+            .named_child(0)?
+    } else {
+        body
+    };
+    Some((expr, infer_expr_source(expr, src)?))
+}
+
+/// The binding `RETURN_LOCAL` an unannotated function's return type is read from (see
+/// [`body_return`]), resolved in the function's scope at its `return`.
+fn return_local(
+    unannotated: bool,
+    body: Option<Node<'_>>,
+    func: Node<'_>,
+    src: &[u8],
+) -> Option<LocalBinding> {
+    let (expr, source) = body
+        .filter(|_| unannotated)
+        .and_then(|b| body_return(b, src))?;
+    Some(LocalBinding {
+        name: RETURN_LOCAL.to_string(),
+        decl_byte: expr.start_byte(),
+        scope_span: node_span(func),
+        source,
+    })
+}
+
 fn constructed_type(node: Node<'_>, src: &[u8]) -> Option<TypeRef> {
     if node.kind() != "new_expression" {
         return None;

@@ -11,7 +11,7 @@ use crate::ir::{
 use crate::lang::{
     LanguageLayer, callback_param_locals, compact_signature, constructor_call,
     element_lambda_locals, find_enclosing_scope, method_ref, named, named_child_count, node_span,
-    node_text, resolve_bounded_type_ref, unwrap_parens,
+    node_text, project_element, receiver_link, resolve_bounded_type_ref, unwrap_parens,
 };
 
 pub struct CSharpLayer;
@@ -405,6 +405,30 @@ fn walk(
                         });
                     }
                 }
+            }
+        }
+        // `from x in repo.Query() ... select x.Total()`: `x` is an element, in the whole query.
+        "from_clause" => {
+            let ty = node.child_by_field_name("type");
+            let source = match ty {
+                Some(t) => Some(TypeSource::Explicit(resolve_bounded_type_ref(
+                    node_text(t, src),
+                    type_bounds,
+                ))),
+                None => named(node)
+                    .last()
+                    .and_then(|e| parse_receiver(*e, src))
+                    .map(TypeSource::ElementOf),
+            };
+            if let (Some(sym_idx), Some(name), Some(source)) =
+                (cur_sym, node.child_by_field_name("name"), source)
+            {
+                facts.symbols[sym_idx].locals.push(LocalBinding {
+                    name: node_text(name, src).to_string(),
+                    decl_byte: node.start_byte(),
+                    scope_span: node_span(node.parent().unwrap_or(node)),
+                    source,
+                });
             }
         }
         // `foreach (Storage s in xs)`, `foreach (var s in xs)`, `o is Storage m`, `catch (E e)`,
@@ -933,6 +957,9 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
 }
 
 fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
+    let Some(_link) = receiver_link() else {
+        return Some(ReceiverExpr::Unknown);
+    };
     let node = unwrap_await_and_parens(node);
     match node.kind() {
         "this" => Some(ReceiverExpr::This),
@@ -972,7 +999,19 @@ fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
             }
             let func = unwrap_parens(node.child_by_field_name("function")?);
             let arg_count = named_child_count(node.child_by_field_name("arguments"));
+            let projection = select_projection(node, src);
             let (name, receiver) = match member_parts(func) {
+                // `xs.Select(x => x.Child)`: see `project_element`; the object is parsed once.
+                Some((name, Some(expr))) if let Some((param, body)) = projection => {
+                    let base = parse_receiver(expr, src);
+                    if let Some(p) = base
+                        .as_ref()
+                        .and_then(|b| project_element(b, &param, parse_receiver(body, src)?))
+                    {
+                        return Some(p);
+                    }
+                    (name, base.map(Box::new))
+                }
                 Some((name, expr)) => (
                     name,
                     expr.and_then(|e| parse_receiver(e, src)).map(Box::new),
@@ -984,7 +1023,7 @@ fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
             };
             let method = node_text(name, src).to_string();
             // `sp.GetRequiredService<IRepo>()`: the resolver decides what the type argument means.
-            Some(match type_args(name, src) {
+            Some(match type_args(func, src) {
                 Some(class) => ReceiverExpr::Lookup {
                     receiver,
                     method,
@@ -1071,9 +1110,41 @@ fn same_receiver<'a>(inv: Node<'a>, src: &[u8]) -> Option<Node<'a>> {
     identity.then_some(recv)
 }
 
-/// Type arguments of a generic method name (`Get<IRepo, int>` -> `IRepo, int`).
-fn type_args(name: Node<'_>, src: &[u8]) -> Option<String> {
-    let generic = name.parent().filter(|p| p.kind() == "generic_name")?;
+/// `Select(x => x.Child)`: its parameter and expression body.
+fn select_projection<'a>(inv: Node<'a>, src: &[u8]) -> Option<(String, Node<'a>)> {
+    let func = unwrap_parens(inv.child_by_field_name("function")?);
+    let name =
+        (func.kind() == "member_access_expression").then(|| func.child_by_field_name("name"))??;
+    if node_text(name, src) != "Select" {
+        return None;
+    }
+    let [arg] = named(inv.child_by_field_name("arguments")?)[..] else {
+        return None;
+    };
+    let lambda = arg
+        .named_child(0)
+        .filter(|l| l.kind() == "lambda_expression")?;
+    let body = lambda
+        .child_by_field_name("body")
+        .filter(|b| b.kind() != "block")?;
+    match &lambda_param_names(lambda, src)[..] {
+        [p] => Some((p.clone(), body)),
+        _ => None,
+    }
+}
+
+/// Type arguments of a called generic method (`Get<IRepo, int>` -> `IRepo, int`). Read from the
+/// callee, not by `parent()`, which costs a walk from the root: per link of a long chain.
+fn type_args(func: Node<'_>, src: &[u8]) -> Option<String> {
+    let generic = match func.kind() {
+        "member_access_expression" => func.child_by_field_name("name"),
+        "conditional_access_expression" => named(func)
+            .into_iter()
+            .find(|c| c.kind() == "member_binding_expression")
+            .and_then(|b| b.child_by_field_name("name")),
+        _ => Some(func),
+    }
+    .filter(|g| g.kind() == "generic_name")?;
     let list = named(generic)
         .into_iter()
         .find(|c| c.kind() == "type_argument_list")?;
