@@ -39,29 +39,18 @@ Core invariants:
 
 ## Structure
 
-| Path                             | Purpose                                                                           |
-| -------------------------------- | --------------------------------------------------------------------------------- |
-| `src/main.rs`                    | `haluz` CLI & MCP stdio entrypoint (`mcp`, `--query`, `impact`, `sandbox-check`)  |
-| `src/lib.rs`                     | Crate module exports                                                              |
-| `src/search.rs`                  | Parallel ripgrep walk (`ignore`) + short-circuit matcher (`grep-searcher`)        |
-| `src/ir.rs`                      | Normalized semantic IR (types, supertypes, fields, imports, symbols, calls)       |
-| `src/lang/`                      | `LanguageLayer` implementations across 26 languages (Tree-sitter + VB.NET)        |
-| `src/lang/config.rs`             | YAML, JSON, XML, TOML, `.properties`: keys as defs, queried on demand             |
-| `src/resolve.rs`                 | Ephemeral `QuerySession`, type/overload/hierarchy resolver, compact output        |
-| `src/impact.rs`                  | Optional blast-radius analysis (transitive callers, diff/line mapping, tests)     |
-| `src/sandbox.rs`                 | macOS Seatbelt & Linux Landlock sandboxes + `run_sandbox_self_check`              |
-| `src/bin/haluz-setup/`           | Separate `haluz-setup` installer (`install`, `setup`, `uninstall`)                |
-| `tests/integration.rs`           | End-to-end language, MCP stdio, sandbox, and installer integration tests          |
-| `scripts/check.sh`               | Verification gate (`cargo fmt --check`, `clippy -D warnings`, `cargo test`)       |
-| `scripts/prune-target.sh`        | Prunes superseded `target/` artifacts while keeping active caches warm            |
-| `package.json`, `npx/haluz.js`   | Distribution-only npx launcher from GitHub (never published to npm)               |
-| `scripts/create-dev-cert.sh`     | One-time self-signed `"haluz Dev"` `.p12` generator for release signing           |
-| `packaging/homebrew/haluz.rb`    | Source-build Homebrew formula (`PixCZ/homebrew-tap`)                              |
-| `packaging/winget/PixCZ.Haluz/`  | Portable winget manifest drafts (`PixCZ.Haluz`)                                   |
-| `packaging/release-notes/`       | User-facing notes per tag (`vX.Y.Z.md`), placed on the GitHub Release             |
-| `.github/workflows/`             | CI (`check.sh` + release build), Audit (`cargo audit`), and Release               |
-| `.claude/rules/`                 | Style and testing rules                                                           |
-| `.claude/agents/cmd-runner.md`   | Subagent instructions for long build/test/audit command runs                      |
+| Path                   | Purpose                                                                          |
+| ---------------------- | -------------------------------------------------------------------------------- |
+| `src/main.rs`          | CLI & MCP stdio entrypoint (`mcp`, `--query`, `impact`, `sandbox-check`)         |
+| `src/search.rs`        | Parallel ripgrep walk (`ignore`) + short-circuit matcher (`grep-searcher`)       |
+| `src/ir.rs`            | Normalized semantic IR (types, supertypes, fields, imports, symbols, calls)      |
+| `src/lang/`            | `LanguageLayer` per language (Tree-sitter + VB.NET); `config.rs` = config keys   |
+| `src/resolve.rs`       | Ephemeral `QuerySession`, type/overload/hierarchy resolver, compact output       |
+| `src/impact.rs`        | Blast-radius analysis (transitive callers, diff/line mapping, tests)             |
+| `src/sandbox.rs`       | macOS Seatbelt & Linux Landlock sandboxes + `run_sandbox_self_check`             |
+| `src/bin/haluz-setup/` | Separate installer binary (`install`, `setup`, `uninstall`)                      |
+| `tests/`               | `integration.rs` (end-to-end), `matrix.rs` (per-language `GAPS` cases)           |
+| `scripts/`             | `check.sh` (gate), `prune-target.sh`; releasing: `packaging/RELEASING.md`        |
 
 ## Working Mode: Write Less Code
 
@@ -74,9 +63,9 @@ Follow Ponytail minimalism:
   check as passing.
 - `unsafe` belongs strictly in OS sandbox FFI boundaries (`src/sandbox.rs`), and every `unsafe`
   block must carry an accurate `// SAFETY:` comment.
-- Navigate this repo with haluz itself before grep/sed/Read: `mcp__haluz__code_explore`, or
-  `target/release/haluz -q 'Type.method' --path . --no-source` (also in subagent briefs). It is
-  the cheapest lookup and dogfoods the tool.
+- Navigate with haluz itself, before grep/sed/Read: `mcp__haluz__code_explore`, or
+  `target/release/haluz -q 'Type.method' --path . --no-source`. Say so in every subagent brief; a
+  diff is checked with `impact diff:FILE`.
 - Mechanical multi-site edits (add an argument to every caller, rename, swap a pattern): use
   ast-grep, `sg run -l rust -p 'f($$$A)' -r 'f($$$A, None)'` (preview the diff, then `-U`), not
   sed or pasted patches. Logic changes stay with normal edits; macro bodies are token trees and
@@ -93,14 +82,11 @@ Follow Ponytail minimalism:
 ## Dev Loop & Checks
 
 - Quick compile check: `cargo check`
-- Full verification gate: `./scripts/check.sh` (`cargo fmt -- --check`,
-  `cargo clippy --all-targets -- -D warnings`, `cargo test`)
+- Full verification gate: `./scripts/check.sh` (steps in `.claude/rules/testing.md`)
 - Release binaries: `cargo build --release --locked` (`target/release/haluz`,
   `target/release/haluz-setup`)
 - Sandbox self-check: `./target/release/haluz sandbox-check`
 - Prune stale build cache: `./scripts/prune-target.sh` (`--dry-run` to preview; keeps active debug/release caches warm)
-- Never touch real user configs (`~/.claude.json`, `~/.codex`, etc.) in tests; use isolated temp
-  directories.
 - Markdown tables: pad cells with spaces so columns align in plain text.
 - Extractor/resolver fixes: add a `Case` to `GAPS` in `tests/matrix.rs` (`Def`/`Has`/`Not`
   checks on query output) and confirm it fails without the fix.
@@ -109,32 +95,12 @@ Follow Ponytail minimalism:
   devlog live in `.claude/local/` (git-excluded), clones and indexes in `.claude/tmp/scip-eval/`.
   Treat indexer artifacts (macro-expanded refs, dynamic dispatch, generic calls) as noise, not bugs.
 
-## Release & Distribution
+## Git & Releases
 
-- **GitHub repositories (owner `PixCZ`, license `GPL-3.0-or-later`)**:
-  - Main repo: `https://github.com/PixCZ/haluz` (`main` branch, annotated tags `vX.Y.Z`, GitHub
-    Releases).
-  - Homebrew tap repo: `https://github.com/PixCZ/homebrew-tap` (`Formula/haluz.rb`, installable via
-    `brew install PixCZ/tap/haluz`).
 - **Git & GitHub auth hygiene**: before committing or pushing in either `haluz` or `homebrew-tap`,
   verify `gh api user --jq '.login'` returns `PixCZ` and that repo-local git config (`user.name`,
   personal `user.email`, `user.useConfigOnly = true`, and repo-local `credential.helper` cleared
   then set to `!/opt/homebrew/bin/gh auth git-credential`) is active rather than inherited global
   config or keychain entries. Never embed email addresses in source, docs, or formulas.
-- **Release checklist**:
-  1. Check crate updates (`cargo update --dry-run --verbose` and `cargo audit`), apply
-     compatible/supported updates, and bump `version` in `Cargo.toml` and `package.json`.
-  2. Verify with `./scripts/check.sh` and `cargo build --release --locked`.
-  3. Write `packaging/release-notes/vX.Y.Z.md` (committed before tagging) with user-facing
-     highlights.
-  4. Commit on `main`, create annotated tag `vX.Y.Z`, and push `main` + `vX.Y.Z` to `PixCZ/haluz`.
-     The tag triggers `.github/workflows/release.yml`: it builds the CycloneDX SBOM, the verified
-     Apple Silicon Homebrew bottle, the signed Windows portable zips `haluz-X.Y.Z-x64.zip` and `-arm64.zip`, static
-     (musl) Linux x64/arm64 tarballs, and the gzipped per-platform binaries (macOS x64/arm64,
-     Windows x64/arm64, Linux x64/arm64) the npx launcher downloads, with SLSA provenance. A final `publish` job then creates the GitHub Release with all
-     assets at once, moves the `stable` tag (followed by `npx github:PixCZ/haluz#stable`), and pushes
-     the formula to `PixCZ/homebrew-tap` (requires `TAP_TOKEN` secret). Never move `stable` by hand.
-     Code signing on macOS and Windows uses optional `SIGNING_CERT_P12` and
-     `SIGNING_CERT_PASSWORD` secrets (created once via `scripts/create-dev-cert.sh`).
-  5. Run `./scripts/prune-target.sh` after pushing the release to remove superseded build
-     artifacts while keeping the active debug and release caches warm.
+
+Repos, tag workflow and the release checklist: `packaging/RELEASING.md`.
