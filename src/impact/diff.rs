@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::ir::{FileFacts, fold_case};
-use overloads::{Contract, DeclChange, compare_decls};
+use overloads::{Contract, DeclChange, compare_decls, member_ctor};
 use std::cmp::Reverse;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -220,6 +220,57 @@ pub(super) struct Entry {
     /// It holds members: its own text compares without layout.
     holder: bool,
     pub(super) test: bool,
+    /// A type's members and marks: what its uses take from it besides its header.
+    parts: Option<Box<Parts>>,
+}
+
+/// A type as its uses see it besides its header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Parts {
+    kind: TypeKind,
+    /// Its decorator lines (`@dataclass`), which a parser may leave out of its span.
+    marks: String,
+    /// Each member's name and text, in order.
+    members: Vec<(String, String)>,
+}
+
+/// How a type's members are passed where it is built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Form {
+    /// A brace literal names them: Rust and Go structs, TypeScript interfaces.
+    Literal,
+    /// They are a generated constructor's parameters: Python dataclasses, Lombok.
+    Ctor,
+    /// An exhaustive match lists them: Rust enums.
+    Variants,
+    Other,
+}
+
+/// What a changed type takes from its uses besides its header's contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Shape {
+    pub(super) form: Form,
+    /// Every mention breaks: its generic parameters changed, or its members were not read.
+    pub(super) mentions: bool,
+    /// Members a literal must now name that it did not have to, or variants it gained.
+    pub(super) fresh: Vec<String>,
+    /// Members it lost, or variants whose payload changed: a use naming one breaks.
+    pub(super) gone: Vec<String>,
+    /// Go: its members changed in order or count, which an unkeyed literal lists.
+    pub(super) reordered: bool,
+}
+
+impl Shape {
+    /// Whether a use can break by it beyond its header's contract.
+    pub(super) fn takes(&self) -> bool {
+        self.mentions
+            || match self.form {
+                Form::Literal | Form::Variants => {
+                    !self.fresh.is_empty() || !self.gone.is_empty() || self.reordered
+                }
+                Form::Ctor | Form::Other => false,
+            }
+    }
 }
 
 impl Entry {
@@ -252,6 +303,8 @@ pub(super) struct Compared {
     lang: LangId,
     /// The new file's changed and added definitions; one not here is unchanged.
     pub(super) labels: HashMap<At, Label>,
+    /// The new file's changed types: what their uses take from them, labelled or not.
+    pub(super) shapes: HashMap<At, Shape>,
     pub(super) gone: Vec<Gone>,
     /// The added definitions, which another file may have lost.
     added: Vec<Entry>,
@@ -307,6 +360,31 @@ fn entries(facts: &FileFacts, src: &str) -> Vec<Entry> {
     let held = |i: usize| {
         matches!(raw[i].0, At::Field(..)) && parent[i].is_some_and(|p| rank(raw[p].0) == 1)
     };
+    // Each type's members: its own fields, or (a Rust enum's variants) what the parser lists.
+    let mut members: HashMap<usize, Vec<(String, String)>> = HashMap::new();
+    let member = |fd: &FieldDef| {
+        let text = src.get(fd.span.start_byte..fd.span.end_byte).unwrap_or("");
+        (fd.name.clone(), collapse_ws(text))
+    };
+    for &i in &order {
+        if let At::Field(t, f) = raw[i].0
+            && !held(i)
+        {
+            members
+                .entry(t)
+                .or_default()
+                .push(member(&facts.types[t].fields[f]));
+        }
+    }
+    for (t, td) in facts.types.iter().enumerate() {
+        if !field_targets(lang, td.kind) {
+            let inside = |f: &&FieldDef| {
+                f.span.start_byte >= td.span.start_byte && f.span.end_byte <= td.span.end_byte
+            };
+            let own = td.fields.iter().filter(inside).map(member);
+            members.insert(t, own.collect());
+        }
+    }
     let mut kids: Vec<Vec<usize>> = vec![Vec::new(); raw.len()];
     for &i in &order {
         if let Some(p) = parent[i]
@@ -359,7 +437,9 @@ fn entries(facts: &FileFacts, src: &str) -> Vec<Entry> {
             }
             At::Type(t) => {
                 let td = &facts.types[t];
-                let whole = matches!(td.kind, TypeKind::TypeAlias | TypeKind::Enum);
+                // An enum whose variants were not read compares whole.
+                let whole = td.kind == TypeKind::TypeAlias
+                    || td.kind == TypeKind::Enum && members.get(&t).is_none_or(Vec::is_empty);
                 ('T', td.name.clone(), &td.name, String::new(), false, whole)
             }
             At::Field(t, f) => {
@@ -398,6 +478,18 @@ fn entries(facts: &FileFacts, src: &str) -> Vec<Entry> {
             head,
             holder: !kids[i].is_empty(),
             test: class == 'X',
+            parts: match at {
+                At::Type(t) => {
+                    let td = &facts.types[t];
+                    let marks = super::decorated(td.span, src).start_byte;
+                    Some(Box::new(Parts {
+                        kind: td.kind,
+                        marks: src.get(marks..td.span.start_byte).unwrap_or("").to_string(),
+                        members: members.remove(&t).unwrap_or_default(),
+                    }))
+                }
+                _ => None,
+            },
         });
     }
     out
@@ -438,6 +530,202 @@ fn judge(
         DeclChange::Calls(c) => ("signature", Some(c)),
         DeclChange::Breaks => ("signature", None),
     })
+}
+
+/// A label and, for a changed signature, its contract.
+type Judgment = Option<(&'static str, Option<Box<Contract>>)>;
+
+/// What became of old definition `o` as new `n` (`judge`), and for a type what its uses take
+/// from it: its label says `signature` only when its header, its construction or its variants
+/// changed in a way a use can break by.
+fn label_of(o: &Entry, n: &Entry, moved: bool, lang: LangId) -> (Judgment, Option<Shape>) {
+    let judged = judge(o, n, moved, lang);
+    let (Some(po), Some(pn)) = (&o.parts, &n.parts) else {
+        return (judged, None);
+    };
+    if judged.is_none() && po == pn || judged.as_ref().is_some_and(|j| j.0 == "moved") {
+        return (judged, None);
+    }
+    let form = form_of(lang, pn, n.head());
+    fn required(p: &Parts, form: Form, lang: LangId) -> Vec<&str> {
+        (p.members.iter())
+            .filter(|(_, text)| match form {
+                Form::Literal => lang != LangId::Go && !optional_member(text, lang),
+                Form::Variants => true,
+                _ => false,
+            })
+            .map(|(name, _)| name.as_str())
+            .collect()
+    }
+    let (was, now) = (required(po, form, lang), required(pn, form, lang));
+    // Sets, so a type with thousands of members costs no square.
+    let was: HashSet<&str> = was.into_iter().collect();
+    let kept: HashSet<&(String, String)> = pn.members.iter().collect();
+    let names: HashSet<&str> = pn.members.iter().map(|m| m.0.as_str()).collect();
+    let shape = Shape {
+        form,
+        // Generic parameters changed, or an enum's variants not read (it compares whole).
+        mentions: generics(o.head(), &o.name) != generics(n.head(), &n.name)
+            || pn.kind == TypeKind::Enum && pn.members.is_empty() && o.text != n.text,
+        fresh: (now.iter())
+            .filter(|m| !was.contains(*m))
+            .map(|m| m.to_string())
+            .collect(),
+        // A variant whose payload changed breaks what names it as a lost one does.
+        gone: (po.members.iter())
+            .filter(|m| {
+                !names.contains(m.0.as_str()) || form == Form::Variants && !kept.contains(m)
+            })
+            .map(|m| m.0.clone())
+            .collect(),
+        // Order and count only: a retyped member is its own target's (an untyped constant in
+        // an unkeyed literal still fits).
+        reordered: lang == LangId::Go
+            && (po.members.iter().map(|m| &m.0)).ne(pn.members.iter().map(|m| &m.0)),
+    };
+    let mut contract = judged.as_ref().and_then(|j| j.1.clone());
+    if form == Form::Ctor && contract.as_ref().is_none_or(|c| !c.changes_params()) {
+        let params = |p: &Parts| ctor_params(p, lang, n.head());
+        contract = member_ctor(&n.name, lang, &params(po), &params(pn)).map(Box::new);
+    }
+    let takes = shape.takes()
+        || (contract.as_ref()).is_some_and(|c| c.changes_params() || c.narrowed.is_some());
+    let kind = match judged.as_ref().map(|j| j.0) {
+        _ if takes => "signature",
+        Some(k) => k,
+        None => return (None, Some(shape)),
+    };
+    (Some((kind, contract)), Some(shape))
+}
+
+/// How a type of `lang` is built from its members, its header `head` and marks telling.
+fn form_of(lang: LangId, p: &Parts, head: &str) -> Form {
+    let marked = |names: &[&str]| {
+        (p.marks.lines().chain(head.lines()))
+            .map(str::trim_start)
+            .any(|l| names.iter().any(|n| l.starts_with(n)))
+    };
+    match (lang, p.kind) {
+        (LangId::Rust | LangId::Go, TypeKind::Struct) => Form::Literal,
+        (LangId::TypeScript, TypeKind::Interface) => Form::Literal,
+        (LangId::Rust, TypeKind::Enum) => Form::Variants,
+        (LangId::Python, TypeKind::Class)
+            if marked(&[
+                "@dataclass",
+                "@dataclasses.dataclass",
+                "@attr.s",
+                "@define",
+                "@frozen",
+            ]) =>
+        {
+            Form::Ctor
+        }
+        // Lombok's generated constructor, unless a no-argument one stands beside it.
+        (LangId::Java, TypeKind::Class)
+            if marked(&[
+                "@AllArgsConstructor",
+                "@RequiredArgsConstructor",
+                "@Value",
+                "@Data",
+            ]) && !marked(&["@NoArgsConstructor"]) =>
+        {
+            Form::Ctor
+        }
+        _ => Form::Other,
+    }
+}
+
+/// A member a literal may leave out: TypeScript's `x?: T`, a default (`a: u32 = 0`).
+fn optional_member(text: &str, lang: LangId) -> bool {
+    match lang {
+        LangId::TypeScript => text
+            .split(':')
+            .next()
+            .is_some_and(|n| n.trim_end().ends_with('?')),
+        _ => text.contains('='),
+    }
+}
+
+/// The generated constructor's parameters, as `lang` writes them: a dataclass's fields
+/// (`x`, `y=0`; a type no caller is checked against), the fields Lombok's `@AllArgsConstructor`
+/// (`@Value`) or `@RequiredArgsConstructor` (`@Data`: final or `@NonNull` ones) takes.
+fn ctor_params(p: &Parts, lang: LangId, head: &str) -> Vec<String> {
+    // Annotations a parser leaves out of the type's span sit in its marks.
+    let head = format!("{}{head}", p.marks);
+    let all = head.contains("@AllArgsConstructor") || head.contains("@Value");
+    let mut out = Vec::new();
+    for (name, text) in &p.members {
+        let text = text.trim_end_matches(';').trim();
+        let (decl, init) = match text.split_once('=') {
+            Some((d, _)) => (d.trim_end(), true),
+            None => (text, false),
+        };
+        match lang {
+            LangId::Python if !decl.contains("ClassVar") => {
+                out.push(if init {
+                    format!("{name}=0")
+                } else {
+                    name.clone()
+                });
+            }
+            LangId::Java => {
+                let words: Vec<&str> = decl.split_whitespace().collect();
+                let fin = words.contains(&"final") || head.contains("@Value");
+                let taken = match all {
+                    true => !(fin && init),
+                    false => !init && (fin || decl.contains("@NonNull")),
+                };
+                if !words.contains(&"static") && taken {
+                    let typed = words.iter().filter(|w| !w.starts_with('@'));
+                    let typed = typed.filter(|w| !MODIFIERS.contains(w));
+                    out.push(typed.copied().collect::<Vec<_>>().join(" "));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+const MODIFIERS: &[&str] = &[
+    "public",
+    "protected",
+    "private",
+    "final",
+    "transient",
+    "volatile",
+];
+
+/// A type's generic parameter list after its name in `head` (`<T>`, Go's `[T any]`): what every
+/// mention of it spells.
+fn generics(head: &str, name: &str) -> String {
+    let flat = collapse_ws(head);
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    for (at, _) in flat.match_indices(name) {
+        let after = &flat[at + name.len()..];
+        if flat[..at].ends_with(word) || after.starts_with(word) {
+            continue;
+        }
+        let after = after.trim_start();
+        let (open, close) = match after.chars().next() {
+            Some('<') => ('<', '>'),
+            Some('[') => ('[', ']'),
+            _ => return String::new(),
+        };
+        let mut depth = 0usize;
+        for (i, c) in after.char_indices() {
+            if c == open {
+                depth += 1;
+            } else if c == close {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return after[..=i].replace(' ', "");
+                }
+            }
+        }
+        return after.replace(' ', "");
+    }
+    String::new()
 }
 
 type Same = fn(&Entry, &Entry) -> bool;
@@ -554,6 +842,7 @@ fn compare(key: &str, lang: LangId, old: Vec<Entry>, new: Vec<Entry>, rb: &Rebui
         key: key.to_string(),
         lang,
         labels: HashMap::new(),
+        shapes: HashMap::new(),
         gone: Vec::new(),
         added: Vec::new(),
     };
@@ -561,7 +850,11 @@ fn compare(key: &str, lang: LangId, old: Vec<Entry>, new: Vec<Entry>, rb: &Rebui
         let label = match pair.map(|o| &old[o]) {
             Some(o) => {
                 let moved = rb.moved(o.lines.0, n.lines.0);
-                let Some((kind, contract)) = judge(o, &n, moved, lang) else {
+                let (judged, shape) = label_of(o, &n, moved, lang);
+                if let Some(shape) = shape {
+                    out.shapes.insert(n.at, shape);
+                }
+                let Some((kind, contract)) = judged else {
                     continue;
                 };
                 Label {
@@ -627,7 +920,7 @@ pub(super) fn pair_across(all: &mut [Compared], notes: &mut Vec<String>) {
             }
     };
     let mut taken: HashSet<(usize, usize)> = HashSet::new();
-    let mut found: Vec<(usize, At, Option<Label>)> = Vec::new();
+    let mut found: Vec<(usize, At, Option<Label>, Option<Shape>)> = Vec::new();
     let mut renamed: Vec<String> = Vec::new();
     let mut dropped: HashSet<(usize, usize)> = HashSet::new();
     for (f, c) in all.iter().enumerate() {
@@ -641,13 +934,14 @@ pub(super) fn pair_across(all: &mut [Compared], notes: &mut Vec<String>) {
             if let Some(&(t, i)) = same {
                 taken.insert((t, i));
                 let n = &all[t].added[i];
-                let label = judge(e, n, true, c.lang).map(|(kind, contract)| Label {
+                let (judged, shape) = label_of(e, n, true, c.lang);
+                let label = judged.map(|(kind, contract)| Label {
                     kind,
                     contract,
                     old: Some(g.old.clone()),
                     old_head: e.head().to_string(),
                 });
-                found.push((t, n.at, label));
+                found.push((t, n.at, label, shape));
                 dropped.insert((f, k));
                 continue;
             }
@@ -662,7 +956,7 @@ pub(super) fn pair_across(all: &mut [Compared], notes: &mut Vec<String>) {
                     old_head: String::new(),
                 };
                 renamed.push(format!("`{}` -> `{}` ({})", e.qname, n.qname, all[t].key));
-                found.push((t, n.at, Some(label)));
+                found.push((t, n.at, Some(label), None));
             }
         }
     }
@@ -673,7 +967,10 @@ pub(super) fn pair_across(all: &mut [Compared], notes: &mut Vec<String>) {
             !dropped.contains(&(f, k - 1))
         });
     }
-    for (t, at, label) in found {
+    for (t, at, label, shape) in found {
+        if let Some(shape) = shape {
+            all[t].shapes.insert(at, shape);
+        }
         match label {
             Some(l) => all[t].labels.insert(at, l),
             None => all[t].labels.remove(&at),

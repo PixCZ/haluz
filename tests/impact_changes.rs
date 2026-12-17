@@ -696,13 +696,26 @@ fn cases(l: &Lang) -> Vec<Case> {
             sig,
             Breaks,
         );
+        // A caller using the result may no longer fit it; one dropping it still compiles.
+        let used = match l.name {
+            "go" => shop(l, &format!("println({})", call(l, "add", "1"))),
+            _ => shop(l, &fill(l.field_use, &[("{n}", "add(1)")])),
+        };
         edit(
             "return-type",
             base.clone(),
             one(l.mods, &[a.clone()], l.long, "1"),
-            &shop1,
+            &used,
             sig,
             Breaks,
+        );
+        edit(
+            "return-type-ignored",
+            base.clone(),
+            one(l.mods, &[a.clone()], l.long, "1"),
+            &shop1,
+            sig,
+            Kept,
         );
     }
     if !l.narrow.1.is_empty() || !l.narrow.0.is_empty() {
@@ -2559,5 +2572,673 @@ fn breaking_decision_matrix() {
         failures.len(),
         cells.len(),
         failures.join("\n=====\n")
+    );
+}
+
+/// A changed type, one cell of {member added (optional, required), removed, retyped, enum
+/// member added, generics, supertype dropped, renamed, widened, narrowed} x {mention as a
+/// parameter, construction, exhaustive match, member use}, or a changed function whose callers
+/// still fit: its files (path, old, new), the target's label (`None`: no such target), and each
+/// caller (path, a text on its line, the first use in its function) with the mark the
+/// language gives it.
+struct TypeCell {
+    id: &'static str,
+    files: Vec<(&'static str, String, String)>,
+    target: &'static str,
+    label: Option<&'static str>,
+    uses: Vec<(&'static str, &'static str, Caller)>,
+}
+
+fn type_cells() -> Vec<TypeCell> {
+    use Caller::*;
+    let sig = Some("signature");
+    let cell = |id,
+                files: &[(&'static str, &str, &str)],
+                target,
+                label,
+                uses: &[(&'static str, &'static str, Caller)]| TypeCell {
+        id,
+        files: files
+            .iter()
+            .map(|&(p, o, n)| (p, o.to_string(), n.to_string()))
+            .collect(),
+        target,
+        label,
+        uses: uses.to_vec(),
+    };
+    // Rust: a struct built by literals, an enum matched.
+    let rs_cart = |fields: &str| format!("pub struct Cart {{\n{fields}}}\n");
+    let rs_use = "use crate::cart::Cart;\n\npub fn take(c: &Cart) -> u32 {\n    0\n}\n\npub fn make() -> Cart {\n    Cart { a: 1, b: 2 }\n}\n\npub fn fill() -> Cart {\n    Cart { a: 1, ..base() }\n}\n";
+    let rs_mode = |vs: &str| format!("pub enum Mode {{\n{vs}}}\n");
+    let rs_match = "use crate::mode::Mode;\n\npub fn speed(m: Mode) -> u32 {\n    match m {\n        Mode::Fast => 1,\n        Mode::Slow => 2,\n    }\n}\n\npub fn rest(m: Mode) -> u32 {\n    match m {\n        Mode::Fast => 1,\n        _ => 2,\n    }\n}\n\npub fn pick() -> Mode {\n    Mode::Slow\n}\n";
+    let ab = "    pub a: u32,\n    pub b: u32,\n";
+    let mut out = vec![
+        cell(
+            "rust-add-required",
+            &[
+                (
+                    "src/cart.rs",
+                    &rs_cart(ab),
+                    &rs_cart(&format!("{ab}    pub c: u32,\n")),
+                ),
+                ("src/shop.rs", rs_use, rs_use),
+            ],
+            "Cart",
+            sig,
+            &[
+                ("src/shop.rs", "c: &Cart", Kept),
+                ("src/shop.rs", "make() -> Cart", Breaks),
+                ("src/shop.rs", "fill() -> Cart", Kept),
+            ],
+        ),
+        cell(
+            "rust-remove-member",
+            &[
+                (
+                    "src/cart.rs",
+                    &rs_cart(&format!("{ab}    pub c: u32,\n")),
+                    &rs_cart("    pub a: u32,\n    pub c: u32,\n"),
+                ),
+                ("src/shop.rs", rs_use, rs_use),
+            ],
+            "Cart",
+            sig,
+            &[
+                ("src/shop.rs", "c: &Cart", Kept),
+                ("src/shop.rs", "make() -> Cart", Breaks),
+                ("src/shop.rs", "fill() -> Cart", Kept),
+            ],
+        ),
+        cell(
+            "rust-retype-member",
+            &[
+                (
+                    "src/cart.rs",
+                    &rs_cart(ab),
+                    &rs_cart("    pub a: u64,\n    pub b: u32,\n"),
+                ),
+                ("src/shop.rs", rs_use, rs_use),
+            ],
+            "Cart",
+            Some("body"),
+            &[
+                ("src/shop.rs", "c: &Cart", Kept),
+                ("src/shop.rs", "make() -> Cart", Kept),
+            ],
+        ),
+        cell(
+            "rust-generics",
+            &[
+                (
+                    "src/cart.rs",
+                    &rs_cart(ab),
+                    &rs_cart(ab).replace("Cart {", "Cart<T> {"),
+                ),
+                ("src/shop.rs", rs_use, rs_use),
+            ],
+            "Cart",
+            sig,
+            &[("src/shop.rs", "c: &Cart", Breaks)],
+        ),
+        cell(
+            "rust-widen",
+            &[
+                (
+                    "src/cart.rs",
+                    &rs_cart(ab).replace("pub struct", "pub(crate) struct"),
+                    &rs_cart(ab),
+                ),
+                ("src/shop.rs", rs_use, rs_use),
+            ],
+            "Cart",
+            sig,
+            &[
+                ("src/shop.rs", "c: &Cart", Kept),
+                ("src/shop.rs", "make() -> Cart", Kept),
+            ],
+        ),
+        cell(
+            "rust-narrow",
+            &[
+                (
+                    "src/cart.rs",
+                    &rs_cart(ab),
+                    &rs_cart(ab).replace("pub struct", "pub(crate) struct"),
+                ),
+                ("src/shop.rs", rs_use, rs_use),
+                (
+                    "tests/it.rs",
+                    "use app::cart::Cart;\n\nfn t(c: Cart) {}\n",
+                    "use app::cart::Cart;\n\nfn t(c: Cart) {}\n",
+                ),
+            ],
+            "Cart",
+            sig,
+            &[
+                ("src/shop.rs", "c: &Cart", Kept),
+                ("tests/it.rs", "c: Cart", Breaks),
+            ],
+        ),
+        cell(
+            "rust-add-variant",
+            &[
+                (
+                    "src/mode.rs",
+                    &rs_mode("    Fast,\n    Slow,\n"),
+                    &rs_mode("    Fast,\n    Slow,\n    Eco,\n"),
+                ),
+                ("src/speed.rs", rs_match, rs_match),
+            ],
+            "Mode",
+            sig,
+            &[
+                ("src/speed.rs", "speed(m: Mode)", Breaks),
+                ("src/speed.rs", "rest(m: Mode)", Kept),
+                ("src/speed.rs", "pick() -> Mode", Kept),
+            ],
+        ),
+        cell(
+            "rust-remove-variant",
+            &[
+                (
+                    "src/mode.rs",
+                    &rs_mode("    Fast,\n    Slow,\n    Eco,\n"),
+                    &rs_mode("    Fast,\n    Eco,\n"),
+                ),
+                ("src/speed.rs", rs_match, rs_match),
+            ],
+            "Mode",
+            sig,
+            &[
+                ("src/speed.rs", "speed(m: Mode)", Breaks),
+                ("src/speed.rs", "rest(m: Mode)", Kept),
+                ("src/speed.rs", "pick() -> Mode", Breaks),
+            ],
+        ),
+        cell(
+            "rust-variant-payload",
+            &[
+                (
+                    "src/mode.rs",
+                    &rs_mode("    Fast,\n    Slow,\n"),
+                    &rs_mode("    Fast(u8),\n    Slow,\n"),
+                ),
+                ("src/speed.rs", rs_match, rs_match),
+            ],
+            "Mode",
+            sig,
+            &[
+                ("src/speed.rs", "speed(m: Mode)", Breaks),
+                ("src/speed.rs", "rest(m: Mode)", Breaks),
+                ("src/speed.rs", "pick() -> Mode", Kept),
+            ],
+        ),
+        cell(
+            "rust-rename",
+            &[
+                (
+                    "src/cart.rs",
+                    &rs_cart(ab),
+                    &rs_cart(ab).replace("Cart", "Basket"),
+                ),
+                ("src/shop.rs", rs_use, rs_use),
+            ],
+            "Cart",
+            Some("removed"),
+            &[("src/shop.rs", "c: &Cart", Breaks)],
+        ),
+    ];
+    // Go: keyed and unkeyed literals.
+    let go_cart = |fields: &str| format!("package shop\n\ntype Cart struct {{\n{fields}}}\n");
+    let go_use = "package shop\n\nfunc take(c *Cart) int {\n\treturn 0\n}\n\nfunc keyed() Cart {\n\treturn Cart{A: 1, B: 2}\n}\n\nfunc plain() Cart {\n\treturn Cart{1, 2}\n}\n";
+    let go_ab = "\tA int\n\tB int\n";
+    out.extend([
+        cell(
+            "go-add-member",
+            &[
+                (
+                    "cart.go",
+                    &go_cart(go_ab),
+                    &go_cart(&format!("{go_ab}\tC int\n")),
+                ),
+                ("use.go", go_use, go_use),
+            ],
+            "Cart",
+            sig,
+            &[
+                ("use.go", "c *Cart", Kept),
+                ("use.go", "Cart{A: 1", Kept),
+                ("use.go", "Cart{1, 2}", Breaks),
+            ],
+        ),
+        cell(
+            "go-remove-member",
+            &[
+                ("cart.go", &go_cart(go_ab), &go_cart("\tA int\n")),
+                ("use.go", go_use, go_use),
+            ],
+            "Cart",
+            sig,
+            &[
+                ("use.go", "c *Cart", Kept),
+                ("use.go", "Cart{A: 1", Breaks),
+                ("use.go", "Cart{1, 2}", Breaks),
+            ],
+        ),
+        cell(
+            "go-generics",
+            &[
+                (
+                    "cart.go",
+                    &go_cart(go_ab),
+                    &go_cart(go_ab).replace("Cart struct", "Cart[T any] struct"),
+                ),
+                ("use.go", go_use, go_use),
+            ],
+            "Cart",
+            sig,
+            &[("use.go", "c *Cart", Breaks)],
+        ),
+    ]);
+    // TypeScript: object literals typed as an interface.
+    let ts_cart = |members: &str| {
+        format!(
+            "export interface Base {{\n    id: number;\n}}\n\nexport interface Cart {{\n{members}}}\n"
+        )
+    };
+    let ts_use = "import { Cart } from \"./cart\";\n\nexport function take(c: Cart): number {\n    return 0;\n}\n\nexport function make(): number {\n    const c: Cart = { a: 1, b: 2 };\n    return c.a;\n}\n";
+    let ts_ab = "    a: number;\n    b: number;\n";
+    out.extend([
+        cell(
+            "ts-add-optional",
+            &[
+                (
+                    "cart.ts",
+                    &ts_cart(ts_ab),
+                    &ts_cart(&format!("{ts_ab}    c?: number;\n")),
+                ),
+                ("use.ts", ts_use, ts_use),
+            ],
+            "Cart",
+            Some("body"),
+            &[
+                ("use.ts", "c: Cart)", Kept),
+                ("use.ts", "const c: Cart", Kept),
+            ],
+        ),
+        cell(
+            "ts-add-required",
+            &[
+                (
+                    "cart.ts",
+                    &ts_cart(ts_ab),
+                    &ts_cart(&format!("{ts_ab}    c: number;\n")),
+                ),
+                ("use.ts", ts_use, ts_use),
+            ],
+            "Cart",
+            sig,
+            &[
+                ("use.ts", "c: Cart)", Kept),
+                ("use.ts", "const c: Cart", Breaks),
+            ],
+        ),
+        cell(
+            "ts-remove-member",
+            &[
+                ("cart.ts", &ts_cart(ts_ab), &ts_cart("    a: number;\n")),
+                ("use.ts", ts_use, ts_use),
+            ],
+            "Cart",
+            sig,
+            &[
+                ("use.ts", "c: Cart)", Kept),
+                ("use.ts", "const c: Cart", Breaks),
+            ],
+        ),
+        cell(
+            "ts-generics",
+            &[
+                (
+                    "cart.ts",
+                    &ts_cart(ts_ab),
+                    &ts_cart(ts_ab).replace("Cart {", "Cart<T> {"),
+                ),
+                ("use.ts", ts_use, ts_use),
+            ],
+            "Cart",
+            sig,
+            &[("use.ts", "c: Cart)", Breaks)],
+        ),
+        cell(
+            "ts-drop-supertype",
+            &[
+                (
+                    "cart.ts",
+                    &ts_cart(ts_ab).replace("Cart {", "Cart extends Base {"),
+                    &ts_cart(ts_ab),
+                ),
+                ("use.ts", ts_use, ts_use),
+            ],
+            "Cart",
+            sig,
+            &[
+                ("use.ts", "c: Cart)", Kept),
+                ("use.ts", "const c: Cart", Kept),
+            ],
+        ),
+    ]);
+    // Python: a dataclass's fields are its constructor's parameters.
+    let py_cart = |fields: &str| {
+        format!("from dataclasses import dataclass\n\n\n@dataclass\nclass Cart:\n{fields}")
+    };
+    let py_use = "from cart import Cart\n\n\ndef take(c: Cart) -> int:\n    return 0\n\n\ndef make() -> Cart:\n    return Cart(1, 2)\n\n\ndef named() -> Cart:\n    return Cart(a=1, b=2)\n";
+    let py_ab = "    a: int\n    b: int\n";
+    out.extend([
+        cell(
+            "python-add-optional",
+            &[
+                (
+                    "cart.py",
+                    &py_cart(py_ab),
+                    &py_cart(&format!("{py_ab}    c: int = 0\n")),
+                ),
+                ("use.py", py_use, py_use),
+            ],
+            "Cart",
+            sig,
+            &[
+                ("use.py", "c: Cart", Kept),
+                ("use.py", "Cart(1, 2)", Kept),
+                ("use.py", "Cart(a=1", Kept),
+            ],
+        ),
+        cell(
+            "python-add-required",
+            &[
+                (
+                    "cart.py",
+                    &py_cart(py_ab),
+                    &py_cart(&format!("{py_ab}    c: int\n")),
+                ),
+                ("use.py", py_use, py_use),
+            ],
+            "Cart",
+            sig,
+            &[
+                ("use.py", "c: Cart", Kept),
+                ("use.py", "Cart(1, 2)", Breaks),
+                ("use.py", "Cart(a=1", Breaks),
+            ],
+        ),
+        cell(
+            "python-remove-member",
+            &[
+                ("cart.py", &py_cart(py_ab), &py_cart("    a: int\n")),
+                ("use.py", py_use, py_use),
+            ],
+            "Cart",
+            sig,
+            &[
+                ("use.py", "c: Cart", Kept),
+                ("use.py", "Cart(1, 2)", Breaks),
+                ("use.py", "Cart(a=1", Breaks),
+            ],
+        ),
+        cell(
+            "python-retype-member",
+            &[
+                (
+                    "cart.py",
+                    &py_cart(py_ab),
+                    &py_cart("    a: str\n    b: int\n"),
+                ),
+                ("use.py", py_use, py_use),
+            ],
+            "Cart",
+            Some("body"),
+            &[("use.py", "c: Cart", Kept), ("use.py", "Cart(1, 2)", Kept)],
+        ),
+    ]);
+    // Java: Lombok's generated constructors, a record, generics, visibility, supertypes.
+    let j_cart = |ann: &str, fields: &str| {
+        format!(
+            "package app;\n\nimport lombok.*;\n\n{ann}public class Cart extends Base {{\n{fields}}}\n"
+        )
+    };
+    let j_use = "package app;\n\npublic class Shop {\n    void run(Cart c) {\n        Cart d = new Cart(1, 2);\n    }\n}\n";
+    let j_ab = "    private int a;\n    private int b;\n";
+    let j_fin = "    private final int a;\n    private final int b;\n";
+    let j_other = "package other;\n\nimport app.Cart;\n\npublic class Far {\n    void run(Cart c) {\n    }\n}\n";
+    out.extend([
+        cell(
+            "java-lombok-add-member",
+            &[("app/Cart.java", &j_cart("@AllArgsConstructor\n", j_ab), &j_cart("@AllArgsConstructor\n", &format!("{j_ab}    private int c;\n"))), ("app/Shop.java", j_use, j_use)],
+            "Cart",
+            sig,
+            &[("app/Shop.java", "void run(Cart c)", Kept), ("app/Shop.java", "new Cart(1, 2)", Breaks)],
+        ),
+        cell(
+            "java-lombok-add-optional",
+            &[("app/Cart.java", &j_cart("@RequiredArgsConstructor\n", j_fin), &j_cart("@RequiredArgsConstructor\n", &format!("{j_fin}    private int c;\n"))), ("app/Shop.java", j_use, j_use)],
+            "Cart",
+            Some("body"),
+            &[("app/Shop.java", "void run(Cart c)", Kept), ("app/Shop.java", "new Cart(1, 2)", Kept)],
+        ),
+        cell(
+            "java-class-add-member",
+            &[("app/Cart.java", &j_cart("", j_ab), &j_cart("", &format!("{j_ab}    private int c;\n"))), ("app/Shop.java", j_use, j_use)],
+            "Cart",
+            Some("body"),
+            &[("app/Shop.java", "void run(Cart c)", Kept)],
+        ),
+        cell(
+            "java-drop-supertype",
+            &[("app/Cart.java", &j_cart("", j_ab), &j_cart("", j_ab).replace(" extends Base", "")), ("app/Shop.java", j_use, j_use)],
+            "Cart",
+            sig,
+            &[("app/Shop.java", "void run(Cart c)", Kept)],
+        ),
+        cell(
+            "java-narrow",
+            &[
+                ("app/Cart.java", &j_cart("", j_ab), &j_cart("", j_ab).replace("public class", "class")),
+                ("app/Shop.java", j_use, j_use),
+                ("other/Far.java", j_other, j_other),
+            ],
+            "Cart",
+            sig,
+            &[("app/Shop.java", "void run(Cart c)", Kept), ("other/Far.java", "void run(Cart c)", Breaks)],
+        ),
+        cell(
+            "java-generics",
+            &[
+                ("app/Box.java", "package app;\n\npublic class Box<T> {\n}\n", "package app;\n\npublic class Box<K, V> {\n}\n"),
+                ("app/Shop.java", "package app;\n\npublic class Shop {\n    void run(Box<String> b) {\n    }\n}\n", "package app;\n\npublic class Shop {\n    void run(Box<String> b) {\n    }\n}\n"),
+            ],
+            "Box",
+            sig,
+            &[("app/Shop.java", "Box<String> b", Breaks)],
+        ),
+        cell(
+            "java-record-add-component",
+            &[
+                ("app/Point.java", "package app;\n\npublic record Point(int x) {\n}\n", "package app;\n\npublic record Point(int x, int y) {\n}\n"),
+                ("app/Shop.java", "package app;\n\npublic class Shop {\n    void run(Point p) {\n        Point q = new Point(1);\n    }\n}\n", "package app;\n\npublic class Shop {\n    void run(Point p) {\n        Point q = new Point(1);\n    }\n}\n"),
+            ],
+            "Point",
+            sig,
+            &[("app/Shop.java", "void run(Point p)", Kept), ("app/Shop.java", "new Point(1)", Breaks)],
+        ),
+    ]);
+    // C#: a positional record, generics, internal.
+    let cs_use = "public class Shop\n{\n    public void Run(Point p)\n    {\n        var q = new Point(1);\n    }\n}\n";
+    out.extend([
+        cell(
+            "csharp-record-add-component",
+            &[("Point.cs", "public record Point(int X);\n", "public record Point(int X, int Y);\n"), ("Shop.cs", cs_use, cs_use)],
+            "Point",
+            sig,
+            &[("Shop.cs", "Run(Point p)", Kept), ("Shop.cs", "new Point(1)", Breaks)],
+        ),
+        cell(
+            "csharp-class-add-member",
+            &[
+                ("Point.cs", "public class Point\n{\n    public int X { get; set; }\n}\n", "public class Point\n{\n    public int X { get; set; }\n    public int Y { get; set; }\n}\n"),
+                ("Shop.cs", cs_use, cs_use),
+            ],
+            "Point",
+            None,
+            &[("Shop.cs", "Run(Point p)", Absent)],
+        ),
+        cell(
+            "csharp-narrow",
+            &[
+                ("App/Point.cs", "public class Point\n{\n}\n", "internal class Point\n{\n}\n"),
+                ("App/Shop.cs", cs_use, cs_use),
+                ("Other/Far.cs", "public class Far\n{\n    public void Run(Point p)\n    {\n    }\n}\n", "public class Far\n{\n    public void Run(Point p)\n    {\n    }\n}\n"),
+            ],
+            "Point",
+            sig,
+            &[("App/Shop.cs", "Run(Point p)", Kept), ("Other/Far.cs", "Run(Point p)", Breaks)],
+        ),
+    ]);
+    // Kotlin: a data class's primary constructor.
+    let kt_use = "fun run(c: Cart): Cart {\n    return Cart(1)\n}\n";
+    out.extend([
+        cell(
+            "kotlin-add-required",
+            &[
+                (
+                    "Cart.kt",
+                    "data class Cart(val a: Int)\n",
+                    "data class Cart(val a: Int, val b: Int)\n",
+                ),
+                ("Use.kt", kt_use, kt_use),
+            ],
+            "Cart",
+            sig,
+            &[
+                ("Use.kt", "fun run(c: Cart)", Kept),
+                ("Use.kt", "Cart(1)", Breaks),
+            ],
+        ),
+        cell(
+            "kotlin-add-optional",
+            &[
+                (
+                    "Cart.kt",
+                    "data class Cart(val a: Int)\n",
+                    "data class Cart(val a: Int, val b: Int = 0)\n",
+                ),
+                ("Use.kt", kt_use, kt_use),
+            ],
+            "Cart",
+            sig,
+            &[
+                ("Use.kt", "fun run(c: Cart)", Kept),
+                ("Use.kt", "Cart(1)", Kept),
+            ],
+        ),
+    ]);
+    // Rust functions and constants: a `cfg` twin left alone, an argument retyped with its
+    // parameter, a widened visibility.
+    let walk = |deep: &str| {
+        format!(
+            "#[cfg(unix)]\npub fn walk(p: &str) -> u32 {{\n    1\n}}\n\n#[cfg(not(unix))]\npub fn walk(p: &str{deep}) -> u32 {{\n    2\n}}\n"
+        )
+    };
+    let walk_use = "use crate::w::walk;\n\npub fn one() -> u32 {\n    walk(\"x\")\n}\n\npub fn two() -> u32 {\n    walk(\"x\", true)\n}\n";
+    let total = |t: &str| format!("pub fn total(n: {t}) -> u64 {{\n    0\n}}\n");
+    let sum = |t: &str| {
+        format!(
+            "use crate::t::total;\n\npub fn a() -> u64 {{\n    let n: {t} = 1;\n    total(n)\n}}\n\npub fn b() -> u64 {{\n    let m: u32 = 1;\n    total(m)\n}}\n"
+        )
+    };
+    let limit =
+        |vis: &str| format!("{vis}const LIMIT: u32 = 5;\n\nfn f() -> u32 {{\n    LIMIT\n}}\n");
+    out.extend([
+        cell(
+            "rust-cfg-twin",
+            &[
+                (
+                    "src/w.rs",
+                    &walk(", deep: bool"),
+                    &walk(", deep: bool, n: u32"),
+                ),
+                ("src/u.rs", walk_use, walk_use),
+            ],
+            "walk",
+            sig,
+            &[
+                ("src/u.rs", "walk(\"x\")", Kept),
+                ("src/u.rs", "walk(\"x\", true)", Breaks),
+            ],
+        ),
+        cell(
+            "rust-retyped-argument",
+            &[
+                ("src/t.rs", &total("u32"), &total("u64")),
+                ("src/s.rs", &sum("u32"), &sum("u64")),
+            ],
+            "total",
+            sig,
+            &[
+                ("src/s.rs", "total(n)", Kept),
+                ("src/s.rs", "total(m)", Breaks),
+            ],
+        ),
+        cell(
+            "rust-widen-const",
+            &[("src/l.rs", &limit(""), &limit("pub "))],
+            "LIMIT",
+            sig,
+            &[("src/l.rs", "    LIMIT", Kept)],
+        ),
+    ]);
+    out
+}
+
+#[test]
+fn type_changes_mark_only_what_a_use_takes() {
+    let mut bad = Vec::new();
+    for c in type_cells() {
+        let files: Vec<(&str, Option<&str>, Option<&str>)> = (c.files.iter())
+            .map(|(p, o, n)| (*p, Some(o.as_str()), Some(n.as_str())))
+            .collect();
+        let (res, v, text) =
+            impact_sides(&format!("t_{}", c.id), &files, "impact diff:change.diff");
+        let label = (res.targets.iter())
+            .find(|t| t.target == c.target)
+            .and_then(|t| t.change);
+        if label != c.label {
+            bad.push(format!(
+                "{}: label want {:?}, got {label:?}\n{text}",
+                c.id, c.label
+            ));
+            continue;
+        }
+        for &(path, needle, want) in &c.uses {
+            let src = &c.files.iter().find(|f| f.0 == path).expect("use file").2;
+            let at = src.find(needle).expect("needle");
+            let line = src[..at].matches('\n').count() as u64 + 1;
+            let got = match marked(&v, path, line) {
+                None => Caller::Absent,
+                Some(true) => Caller::Breaks,
+                Some(false) => Caller::Kept,
+            };
+            if got != want {
+                bad.push(format!(
+                    "{}: {path}:{line} want {want:?}, got {got:?}\n{text}",
+                    c.id
+                ));
+            }
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "{} differ:\n{}",
+        bad.len(),
+        bad.join("\n=====\n")
     );
 }

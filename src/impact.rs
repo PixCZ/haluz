@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use serde::Serialize;
 
@@ -22,12 +23,12 @@ mod overloads;
 mod verdict;
 
 use diff::{
-    At, Compared, FileDiff, Label, OldSpan, body_opener, compare_file, is_code_path, old_side,
-    pair_across, removed_in_hunks,
+    At, Compared, FileDiff, Label, OldSpan, Shape, body_opener, compare_file, is_code_path,
+    old_side, pair_across, removed_in_hunks,
 };
 pub use diff::{ChangeLine, DiffDetail, parse_unified_diff};
 use overloads::{
-    Arity, Contract, Overloads, arity_of, ctor_named_apart, declared_arities, overloaded,
+    Arity, Contract, Overloads, arity_of, ctor_named_apart, declared_arities, overloaded, unchanged,
 };
 use verdict::{Judged, Origin, Use};
 
@@ -732,6 +733,8 @@ impl TargetSeed {
             contract: None,
             old: None,
             blind: false,
+            shape: None,
+            variants: Vec::new(),
         }
     }
 }
@@ -757,6 +760,11 @@ struct TargetSeed {
     /// Removed per a diff that does not match its file, and no owner found: its callers, found
     /// by its bare name, are not judged.
     blind: bool,
+    /// A changed type: what its uses take from it. A member's change it falls back for does
+    /// not become its own.
+    shape: Option<Box<Shape>>,
+    /// Unchanged same-named twins of a changed function in its file (`cfg`, `#ifdef`).
+    variants: Vec<Contract>,
 }
 
 fn analyze_at_root(
@@ -1590,10 +1598,21 @@ fn seed_file(
         match same {
             Some(k) => {
                 let s = &mut seeds[k];
+                let was = s.change;
                 if change_rank(kind) < change_rank(s.change) {
                     s.change = kind;
                 }
+                // A body change beside a changed signature (a `cfg` twin) keeps its contract;
+                // two different contracts keep none.
+                let sig = |k: Option<&str>| k == Some("signature");
                 if kind != Some("added") && s.contract != contract {
+                    s.contract = match (sig(was), sig(kind)) {
+                        (true, false) => s.contract.take(),
+                        (false, true) => contract,
+                        _ => None,
+                    };
+                }
+                if !sig(s.change) {
                     s.contract = None;
                 }
                 if callable {
@@ -1620,6 +1639,39 @@ fn seed_file(
                     old,
                     ..TargetSeed::symbol(String::new())
                 });
+            }
+        }
+    }
+
+    // Elsewhere one name defined twice in a file is a `cfg` or `#ifdef` twin: a call the
+    // unchanged one takes may mean it.
+    if cmp.is_some() && !overloaded(facts.lang) && !touched.is_empty() {
+        let lang = facts.lang;
+        let mut names: HashMap<String, Vec<usize>> = HashMap::new();
+        let mine: HashSet<(usize, usize)> = (touched.iter())
+            .map(|&(_, t, k)| {
+                names.entry(symbol_qualified_name(t)).or_default().push(k);
+                (t.span.start_byte, t.span.end_byte)
+            })
+            .collect();
+        let callable = |s: &&SymbolDef| {
+            matches!(s.kind, SymbolKind::Method | SymbolKind::Function)
+                && !mine.contains(&(s.span.start_byte, s.span.end_byte))
+        };
+        for sym in facts.symbols.iter().filter(callable) {
+            let Some(ks) = names.get(&symbol_qualified_name(sym)) else {
+                continue;
+            };
+            let text = src
+                .get(sym.span.start_byte..sym.span.end_byte)
+                .unwrap_or("");
+            let colon = lang == LangId::Python;
+            let eol = matches!(lang, LangId::Ruby | LangId::Lua | LangId::Elixir);
+            let head = text.get(..body_opener(text, colon, eol, true).unwrap_or(text.len()));
+            if let Some(c) = head.and_then(|h| unchanged(h, &sym.name, lang)) {
+                for &k in ks {
+                    seeds[k].variants.push(c.clone());
+                }
             }
         }
     }
@@ -1711,6 +1763,11 @@ fn seed_file(
                 contract,
                 old,
                 blind: false,
+                shape: cmp
+                    .and_then(|c| c.shapes.get(&At::Type(t)))
+                    .cloned()
+                    .map(Box::new),
+                variants: Vec::new(),
             };
             // A changed field, property or enum member is a target of its own: its
             // accesses resolve, while its type reports every mention of the type. A
@@ -1758,6 +1815,8 @@ fn seed_file(
                     contract,
                     old,
                     blind: false,
+                    shape: None,
+                    variants: Vec::new(),
                 });
             }
             match cmp {
@@ -1958,8 +2017,11 @@ fn init_targets(
                     run.type_changes.extend(change.map(|c| (key, c)));
                     continue;
                 }
-                ty.change = change;
-                ty.contract = contract;
+                // A changed type speaks for itself: what changed in the field is the field's.
+                match ty.shape {
+                    Some(_) => ty.change = ty.change.or(Some("body")),
+                    None => (ty.change, ty.contract) = (change, contract),
+                }
                 outcome = init_target_bfs(*ty, root, changed_file_set);
             }
             let outcome = match outcome {
@@ -2189,11 +2251,13 @@ fn summarize_targets(
     };
     // A call whose arguments run past its line is judged through its closing parenthesis; a
     // calling file is parsed when what it imports matters.
-    let mut sources: HashMap<String, Option<String>> = HashMap::new();
+    // Shared, not copied: every judged use reads its file.
+    let mut sources: HashMap<String, Option<Rc<str>>> = HashMap::new();
     let mut facts: HashMap<String, Option<crate::ir::FileFacts>> = HashMap::new();
-    let mut source = |path: &str| -> Option<String> {
-        let src = (sources.entry(path.to_string()))
-            .or_insert_with(|| crate::lang::read_source_utf8_or_cp1250(&root.join(path)));
+    let mut source = |path: &str| -> Option<Rc<str>> {
+        let src = (sources.entry(path.to_string())).or_insert_with(|| {
+            crate::lang::read_source_utf8_or_cp1250(&root.join(path)).map(Rc::from)
+        });
         src.clone()
     };
     let call_text = |line: usize, snippet: &str, src: Option<&str>| {
@@ -2212,6 +2276,7 @@ fn summarize_targets(
     for mut state in states {
         for (key, c) in type_changes {
             if (&state.seed.query_name, &state.seed.rel_path) == (&key.0, &key.1)
+                && state.seed.shape.is_none()
                 && change_rank(Some(c)) < change_rank(state.seed.change)
             {
                 state.seed.change = Some(c);
@@ -2232,6 +2297,11 @@ fn summarize_targets(
                 Some(Origin::new(&name, &o.key, lang, source(&o.key).as_deref()))
             });
         let contract = state.seed.contract.clone();
+        let (shape, variants) = (
+            state.seed.shape.take(),
+            std::mem::take(&mut state.seed.variants),
+        );
+        let rel = state.seed.rel_path.clone();
         let judged = Judged {
             change,
             contract: contract.as_deref(),
@@ -2240,6 +2310,10 @@ fn summarize_targets(
                 false => name.rsplit_once('.').map(|(o, _)| o),
             },
             is_type,
+            shape: shape.as_deref(),
+            variants: &variants,
+            file: rel.as_deref(),
+            lang: rel.as_deref().and_then(path_lang),
             origin: origin.as_ref(),
             blind: state.seed.blind,
         };
@@ -2250,17 +2324,15 @@ fn summarize_targets(
         };
         contract_change |= reach == usize::MAX;
         // Judges a direct use, prod or test, by the one rule.
-        let mut judge = |path: &str, line: usize, snippet: &str| {
-            if !judged.judges_calls() {
+        let mut judge = |path: &str, line: usize, enclosing: &str, snippet: &str| {
+            if !judged.judges_calls() || edited(path, line) {
                 return false;
             }
-            let edited = edited(path, line);
-            let open = snippet.matches('(').count() > snippet.matches(')').count();
-            let src = (open || judged.origin.is_some())
-                .then(|| source(path))
-                .flatten();
+            // The source around a use: its whole call, a literal or match it opens, the
+            // declaration of an argument.
+            let src = source(path);
             let text = call_text(line, snippet, src.as_deref());
-            let file = match (&judged.origin, src) {
+            let file = match (&judged.origin, &src) {
                 (Some(_), Some(src)) => (facts.entry(path.to_string()))
                     .or_insert_with(|| crate::lang::parse_file(Path::new(path), src.as_bytes()))
                     .as_ref(),
@@ -2272,8 +2344,12 @@ fn summarize_targets(
                 &Use::Call {
                     text: &text,
                     path,
-                    edited,
+                    line,
+                    enclosing,
+                    edited: false,
                     file,
+                    src: src.as_deref(),
+                    edited_at: &|n| edited(path, n),
                 },
             )
         };
@@ -2290,7 +2366,7 @@ fn summarize_targets(
             if c.depth <= reach {
                 radius.insert(site.clone());
             }
-            c.breaking = c.depth == 1 && judge(&c.path, c.line, &c.snippet);
+            c.breaking = c.depth == 1 && judge(&c.path, c.line, &c.enclosing, &c.snippet);
             if c.breaking {
                 breaking.entry(site.clone()).or_insert(false);
             }
@@ -2301,7 +2377,7 @@ fn summarize_targets(
         }
         for t in state.test_map.values_mut() {
             let site = (t.path.clone(), t.line);
-            t.breaking = t.depth == 1 && judge(&t.path, t.line, &t.snippet);
+            t.breaking = t.depth == 1 && judge(&t.path, t.line, &t.enclosing, &t.snippet);
             if t.breaking {
                 breaking.entry(site.clone()).or_insert(true);
             }

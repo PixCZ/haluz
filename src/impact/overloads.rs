@@ -243,6 +243,11 @@ pub(super) struct Contract {
     lang: LangId,
     old: Option<Vec<Param>>,
     new: Option<Vec<Param>>,
+    /// The visibility it narrowed to (0 private .. 2 protected): callers outside that scope
+    /// break, which only their place tells.
+    pub(super) narrowed: Option<u8>,
+    /// Its return type changed: a call that uses the result may break.
+    returns: bool,
 }
 
 /// Compares the old and new text of the declaration of `name` (from its line start up to its
@@ -262,9 +267,12 @@ pub(super) fn compare_decls(old: &str, new: &str, name: &str, lang: LangId) -> D
     else {
         return DeclChange::Breaks;
     };
-    if o_params.is_some() != n_params.is_some() || !harmless_rest(&o_rest, &n_rest, lang) {
+    if o_params.is_some() != n_params.is_some() {
         return DeclChange::Breaks;
     }
+    let Some((narrowed, returns)) = rest_change(&o_rest, &n_rest, lang) else {
+        return DeclChange::Breaks;
+    };
     let params = |p: Option<&str>| p.map(|p| parse_param_list(p, lang));
     match (params(o_params), params(n_params)) {
         (Some(None), _) | (_, Some(None)) => DeclChange::Breaks,
@@ -273,8 +281,49 @@ pub(super) fn compare_decls(old: &str, new: &str, name: &str, lang: LangId) -> D
             lang,
             old: old.flatten(),
             new: new.flatten(),
+            narrowed,
+            returns,
         })),
     }
+}
+
+/// The declaration `head` of `name` as a contract that did not change: what a call fitting this
+/// unchanged variant (a `cfg` or `#ifdef` twin of a changed one) passes. `None` when not read.
+pub(super) fn unchanged(head: &str, name: &str, lang: LangId) -> Option<Contract> {
+    let name = match lang.is_case_insensitive() {
+        true => name.to_lowercase(),
+        false => name.to_string(),
+    };
+    let head = squeeze(head, lang);
+    let params = parse_param_list(split_decl(&head, &name)?.1?, lang)?;
+    Some(Contract {
+        name,
+        lang,
+        old: Some(params.clone()),
+        new: Some(params),
+        narrowed: None,
+        returns: false,
+    })
+}
+
+/// The constructor a type's members make (Python's dataclass fields, the fields of a Lombok
+/// `@AllArgsConstructor`), old and new, each member written as a parameter of `lang`. `None`
+/// when one is not read.
+pub(super) fn member_ctor(
+    name: &str,
+    lang: LangId,
+    old: &[String],
+    new: &[String],
+) -> Option<Contract> {
+    let read = |ps: &[String]| parse_param_list(&squeeze(&ps.join(","), lang), lang);
+    Some(Contract {
+        name: name.to_string(),
+        lang,
+        old: Some(read(old)?),
+        new: Some(read(new)?),
+        narrowed: None,
+        returns: false,
+    })
 }
 
 /// A constructor named apart from its type, called as the type (`new Cart(..)`, `Cart(..)`).
@@ -294,7 +343,20 @@ impl Contract {
     /// it there whose arguments do not fit the new declaration as they fit the old one, or a use
     /// not read as a call. `owner`: the target's type, the name a constructor is called by;
     /// `is_type`: a type's other mentions do not call it.
-    pub(super) fn breaks(&self, line: &str, owner: Option<&str>, is_type: bool) -> bool {
+    /// `retyped`: whether an argument names a variable whose declaration the diff changed too,
+    /// so that it may fit a retyped parameter.
+    pub(super) fn breaks(
+        &self,
+        line: &str,
+        owner: Option<&str>,
+        is_type: bool,
+        retyped: &dyn Fn(&str) -> bool,
+    ) -> bool {
+        // No parameter list and no return type: a field, constant or type whose declaration
+        // changed harmlessly (narrowing is judged by the caller's place).
+        if self.old.is_none() && self.new.is_none() && !self.returns {
+            return false;
+        }
         let ctor = ctor_named_apart(&self.name, self.lang) || owner.is_some_and(|o| o == self.name);
         let name = match owner {
             Some(o) if ctor => o,
@@ -304,11 +366,40 @@ impl Contract {
         if uses.is_empty() {
             return !is_type;
         }
+        let used = || self.returns && !result_ignored(line, name, self.lang);
         uses.iter().any(|u| match u {
-            Some(args) => !self.fits(args),
+            Some(args) => !self.fits(args, retyped) || used(),
             // A type's or constructor's name not called: `Cart x`, `c: Cart`.
             None => !is_type && !ctor,
         })
+    }
+
+    /// Whether `line` calls it with arguments its old declaration took: a call that another
+    /// constructor serves is not this one's, and a mention beside the call (`Cart c = new
+    /// Cart(1)`) calls nothing.
+    pub(super) fn accepted_before(&self, line: &str) -> bool {
+        let old = Contract {
+            new: self.old.clone(),
+            ..self.clone()
+        };
+        let calls: Vec<Vec<String>> = (call_args(line, &self.name, self.lang).into_iter())
+            .flatten()
+            .collect();
+        !calls.is_empty() && calls.iter().all(|a| old.fits(a, &|_| false))
+    }
+
+    /// Whether its parameters changed (not only its visibility or return type).
+    pub(super) fn changes_params(&self) -> bool {
+        self.old != self.new
+    }
+
+    /// Whether `line` calls it with arguments this unchanged declaration takes.
+    pub(super) fn accepts(&self, line: &str) -> bool {
+        let uses = call_args(line, &self.name, self.lang);
+        !uses.is_empty()
+            && uses
+                .iter()
+                .all(|u| u.as_ref().is_some_and(|a| self.fits(a, &|_| false)))
     }
 
     /// Whether an implementor whose own declarations of the method are `decls` no longer
@@ -344,7 +435,7 @@ impl Contract {
         read.is_some_and(|ps| !ps.is_empty() && !ps.iter().any(|p| fits(p)))
     }
 
-    fn fits(&self, args: &[String]) -> bool {
+    fn fits(&self, args: &[String], retyped: &dyn Fn(&str) -> bool) -> bool {
         let (Some(old), Some(new)) = (&self.old, &self.new) else {
             return true;
         };
@@ -368,10 +459,11 @@ impl Contract {
             let last = ps.clone().next_back().filter(|p| p.variadic);
             ps.nth(i).or(last).cloned()
         };
-        for i in 0..positional {
+        for (i, arg) in args.iter().enumerate().take(positional) {
             match (at(old, i), at(new, i)) {
                 (Some(o), Some(n))
-                    if same_shape(&o.shape, &n.shape, self.lang) && o.variadic == n.variadic => {}
+                    if o.variadic == n.variadic
+                        && (same_shape(&o.shape, &n.shape, self.lang) || retyped(arg)) => {}
                 _ => return false,
             }
         }
@@ -417,6 +509,40 @@ fn named_arg(a: &str, lang: LangId) -> Option<String> {
     let sep = seps.iter().find(|s| rest.starts_with(**s))?;
     let after = &rest[sep.len()..];
     (end > 0 && !after.starts_with(['=', ':'])).then(|| a[..end].to_string())
+}
+
+/// Whether the call of `name` on `line` is a statement of its own, its result dropped: nothing
+/// but a receiver chain before it (`self.`, `a::b::`, `await`, Go's `go`/`defer`, a discard
+/// `_ =`), nothing but
+/// `;` after it. Rust's and the C family's need the `;` (else it may be a value), Python's and
+/// Go's none.
+fn result_ignored(line: &str, name: &str, lang: LangId) -> bool {
+    let t = line.trim();
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let Some(at) = (t.match_indices(name))
+        .map(|(at, _)| at)
+        .find(|&at| !t[..at].ends_with(word) && !t[at + name.len()..].starts_with(word))
+    else {
+        return false;
+    };
+    let mut pre = t[..at].trim_start();
+    for lead in ["let _ =", "_ =", "await ", "go ", "defer ", "try "] {
+        pre = pre.strip_prefix(lead).unwrap_or(pre).trim_start();
+    }
+    // A chain of names and calls: no assignment, `return`, operator or argument list of its own.
+    let chain = pre
+        .chars()
+        .all(|c| word(c) || matches!(c, '.' | ':' | '?' | '!' | '-' | '>'));
+    let after = t[at + name.len()..].trim_start();
+    let Some((_, end)) = after.strip_prefix('(').and_then(|a| split_top(a, &[','])) else {
+        return false;
+    };
+    let rest = after[end + 2..].trim();
+    let semi = matches!(
+        lang,
+        LangId::Rust | LangId::Java | LangId::CSharp | LangId::C | LangId::Cpp | LangId::Php
+    );
+    chain && (rest == ";" || rest.is_empty() && !semi)
 }
 
 /// Parameter types equal, or differing only by a `const` the new one added (C, C++: it still
@@ -608,28 +734,59 @@ fn split_decl<'a>(text: &'a str, name: &str) -> Option<(String, Option<&'a str>)
     None
 }
 
-/// Whether the text around the name changed only in ways no caller notices: wider visibility,
-/// Java annotations, deprecation, a `const` a C++ method added.
-fn harmless_rest(old: &str, new: &str, lang: LangId) -> bool {
-    let (Some(old), Some(new)) = (unmarked(old, lang, false), unmarked(new, lang, true)) else {
-        return false;
-    };
+/// How the text around the name changed, when only in ways a call can judge: the visibility it
+/// narrowed to, and whether its return type changed. Wider visibility, Java annotations,
+/// deprecation and a `const` a C++ method added are harmless. `None`: anything else.
+fn rest_change(old: &str, new: &str, lang: LangId) -> Option<(Option<u8>, bool)> {
+    let (old, new) = (unmarked(old, lang, false)?, unmarked(new, lang, true)?);
     let (old, new) = (squeeze(&old, lang), squeeze(&new, lang));
     let (old_rank, old) = visibility(&old, lang);
     let (new_rank, new) = visibility(&new, lang);
-    if new_rank < old_rank {
-        return false;
-    }
-    if old == new {
-        return true;
-    }
+    let narrowed = (new_rank < old_rank).then_some(new_rank);
     // `int total() const`: a const method still serves every caller.
-    matches!(lang, LangId::Cpp | LangId::C)
-        && new.split_once('\0').is_some_and(|(pre, post)| {
-            post.strip_prefix("const").is_some_and(|p| {
-                !p.starts_with(char::is_alphanumeric) && format!("{pre}\0{p}") == old
+    let constant = || {
+        matches!(lang, LangId::Cpp | LangId::C)
+            && new.split_once('\0').is_some_and(|(pre, post)| {
+                post.strip_prefix("const").is_some_and(|p| {
+                    !p.starts_with(char::is_alphanumeric) && format!("{pre}\0{p}") == old
+                })
             })
-        })
+    };
+    if old == new || constant() {
+        return Some((narrowed, false));
+    }
+    // The return type alone: after the parameters (`-> T`, `: T`), else the last word before
+    // the name (`static int`).
+    let (o_pre, o_post) = old.split_once('\0')?;
+    let (n_pre, n_post) = new.split_once('\0')?;
+    let after = matches!(
+        lang,
+        LangId::Rust
+            | LangId::TypeScript
+            | LangId::Python
+            | LangId::Go
+            | LangId::Kotlin
+            | LangId::Swift
+            | LangId::Scala
+            | LangId::Php
+            | LangId::Pascal
+            | LangId::VisualBasic
+    );
+    let drop_last = |pre: &str| {
+        let pre = pre.trim_end();
+        pre.rfind(' ').map_or("", |i| &pre[..i]).to_string()
+    };
+    let returns = match after {
+        true => o_pre == n_pre,
+        false => {
+            matches!(
+                lang,
+                LangId::Java | LangId::CSharp | LangId::C | LangId::Cpp
+            ) && o_post == n_post
+                && drop_last(o_pre) == drop_last(n_pre)
+        }
+    };
+    returns.then_some((narrowed, true))
 }
 
 /// `text` without the marks no caller compiles against: Java's annotations (calls bind to the

@@ -9,6 +9,7 @@ use std::path::Path;
 
 use crate::ir::{FileFacts, Import, LangId, SymbolKind};
 
+use super::diff::{Form, Shape};
 use super::overloads::Contract;
 
 /// A changed target as its uses are judged.
@@ -21,6 +22,14 @@ pub(super) struct Judged<'a> {
     pub(super) owner: Option<&'a str>,
     /// A type: its other mentions call nothing.
     pub(super) is_type: bool,
+    /// A changed type: what its uses take from it apart from its header's contract.
+    pub(super) shape: Option<&'a Shape>,
+    /// Unchanged twins of a changed function in its file (`cfg`, `#ifdef` variants): a call
+    /// one of them takes may mean it.
+    pub(super) variants: &'a [Contract],
+    /// Its file and language: what a narrowed visibility still reaches.
+    pub(super) file: Option<&'a str>,
+    pub(super) lang: Option<LangId>,
     /// A removed free function's old module: what a calling file imports decides.
     pub(super) origin: Option<&'a Origin>,
     /// Its owner is unknown (a diff that does not match its file): the callers found by its
@@ -38,13 +47,18 @@ impl Judged<'_> {
 
 /// A use of a target.
 pub(super) enum Use<'a> {
-    /// A direct call: its text through its closing parenthesis, its file (parsed when the
-    /// target's origin matters), and whether the diff edited it.
+    /// A direct call or mention: its text through its closing parenthesis, its file and line,
+    /// the function it sits in, whether the diff edited it, the calling file parsed (when the
+    /// target's origin matters) and its source, and which of its lines the diff edited.
     Call {
         text: &'a str,
         path: &'a str,
+        line: usize,
+        enclosing: &'a str,
         edited: bool,
         file: Option<&'a FileFacts>,
+        src: Option<&'a str>,
+        edited_at: &'a dyn Fn(usize) -> bool,
     },
     /// An implementor of the target's owner and its own declarations of the method.
     Implementor { decls: &'a [String] },
@@ -64,16 +78,430 @@ pub(super) fn breaks(t: &Judged, u: &Use) -> bool {
         Use::Call {
             text,
             path,
+            line,
+            enclosing,
             edited,
             file,
+            src,
+            edited_at,
         } => {
-            !edited
-                && t.judges_calls()
-                && t.origin.is_none_or(|o| o.reached(text, path, file))
-                && t.contract
-                    .is_none_or(|k| k.breaks(text, t.owner, t.is_type))
+            if edited || !t.judges_calls() || !t.origin.is_none_or(|o| o.reached(text, path, file))
+            {
+                return false;
+            }
+            let narrowed = t.contract.and_then(|k| k.narrowed);
+            if narrowed.is_some_and(|rank| !in_scope(t, rank, path, enclosing)) {
+                return true;
+            }
+            if t.variants.iter().any(|v| v.accepts(text)) {
+                return false;
+            }
+            let retyped = |arg: &str| src.is_some_and(|s| retyped(s, line, arg, edited_at));
+            if let (true, Some(s), Some(name)) = (t.is_type, t.shape, t.owner) {
+                let at = Site {
+                    name,
+                    lang: t.lang,
+                    src,
+                    line,
+                    edited_at,
+                    enclosing,
+                };
+                return type_use_breaks(t, s, text, &at, &retyped);
+            }
+            t.contract
+                .is_none_or(|k| k.breaks(text, t.owner, t.is_type, &retyped))
         }
     }
+}
+
+/// Whether a caller in `path` (inside `enclosing`) still sees a definition narrowed to `rank`
+/// (0 private, 1 package or crate, 2 protected); what cannot be told is out of scope.
+fn in_scope(t: &Judged, rank: u8, path: &str, enclosing: &str) -> bool {
+    let Some(file) = t.file else {
+        return false;
+    };
+    let dir = |p: &str| Path::new(p).parent().map(Path::to_path_buf);
+    // A member's owner: `Cart` for `Cart.add`, the type itself for a type.
+    let class = t.owner.filter(|o| !o.is_empty());
+    let same_class = class.is_some_and(|o| {
+        enclosing == o
+            || enclosing
+                .strip_prefix(o)
+                .is_some_and(|r| r.starts_with('.'))
+    });
+    match (t.lang, rank) {
+        // A Rust or Kotlin private item is its module's or file's.
+        (Some(LangId::Rust | LangId::Kotlin), 0) => path == file,
+        // `pub(crate)`: the crate, told by the `src/` it sits under.
+        (Some(LangId::Rust), _) => crate_dir(path).is_some_and(|c| Some(c) == crate_dir(file)),
+        (_, 1) => dir(path) == dir(file),
+        (_, _) => path == file && (class.is_none() || same_class),
+    }
+}
+
+/// The crate a Rust source sits in, by the `src/` directory it is under (`None`: tests, benches
+/// and examples, crates of their own).
+fn crate_dir(path: &str) -> Option<&str> {
+    let p = path.replace('\\', "/");
+    let at = match p.starts_with("src/") {
+        true => 0,
+        false => p.rfind("/src/")? + 1,
+    };
+    path.get(..at)
+}
+
+/// Where a use of a changed type sits.
+struct Site<'a> {
+    name: &'a str,
+    lang: Option<LangId>,
+    src: Option<&'a str>,
+    line: usize,
+    edited_at: &'a dyn Fn(usize) -> bool,
+    /// The function it sits in, whose other lines a lookup that lists one use per function
+    /// does not give.
+    enclosing: &'a str,
+}
+
+/// Whether a use of the changed type `t` (shaped `s`) breaks: a mention as a parameter, return,
+/// field, local, import, cast or type argument only when its generic parameters changed; else
+/// a use naming a member it lost, a construction its members no longer fit (a call of a
+/// constructor they make, a brace literal), or the first arm of an exhaustive match that lacks
+/// a variant it gained.
+fn type_use_breaks(
+    t: &Judged,
+    s: &Shape,
+    text: &str,
+    at: &Site,
+    retyped: &dyn Fn(&str) -> bool,
+) -> bool {
+    if s.mentions {
+        return true;
+    }
+    let lang = at.lang.unwrap_or(LangId::Markdown);
+    if let Some(k) = t.contract
+        && (s.form != Form::Ctor || k.accepted_before(text))
+        && k.breaks(text, t.owner, true, retyped)
+    {
+        return true;
+    }
+    let sep = match lang {
+        LangId::Rust | LangId::Cpp | LangId::Php => "::",
+        _ => ".",
+    };
+    let gone: Vec<String> = (s.gone.iter())
+        .map(|g| format!("{}{sep}{g}", at.name))
+        .collect();
+    if gone.iter().any(|g| has_word(text, g)) {
+        return true;
+    }
+    let Some(src) = at.src else {
+        return false;
+    };
+    let (first, last) = fn_body(src, at).unwrap_or((at.line, at.line));
+    let rows = line_start(src, first)
+        .and_then(|i| src.get(i..))
+        .unwrap_or("");
+    (rows.split('\n').take(last + 1 - first).enumerate()).any(|(k, row)| {
+        let n = first + k;
+        if !has_word(row, at.name) || (at.edited_at)(n) {
+            return false;
+        }
+        let here = Site { line: n, ..*at };
+        gone.iter().any(|g| has_word(row, g))
+            || match s.form {
+                Form::Literal => literal_breaks(s, lang, src, &here),
+                Form::Variants => !s.fresh.is_empty() && match_breaks(lang, src, &here),
+                _ => false,
+            }
+    })
+}
+
+/// The lines of the function holding the use, found without a parse (literals and matches are
+/// Rust, Go and TypeScript, brace languages): the nearest line at or above the use naming the
+/// function before a `(`, through the brace closing the first one after the name. `None` when
+/// that block does not hold the use.
+fn fn_body(src: &str, at: &Site) -> Option<(usize, usize)> {
+    let name = at
+        .enclosing
+        .rsplit(['.', ':'])
+        .next()
+        .filter(|n| !n.is_empty())?;
+    let from = line_start(src, at.line.saturating_sub(5000).max(1))?;
+    let upto = line_start(src, at.line + 1).unwrap_or(src.len());
+    let head = src[from..upto].rmatch_indices(name).find_map(|(i, _)| {
+        let i = from + i;
+        let after = src[i + name.len()..].trim_start();
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        let whole = !src[..i].ends_with(word) && !src[i + name.len()..].starts_with(word);
+        (whole && (after.starts_with('(') || after.starts_with('<'))).then_some(i)
+    })?;
+    let open = head + src[head..].find('{')?;
+    let close = closing(src, open)?;
+    let (first, last) = (line_of(src, head), line_of(src, close));
+    (first <= at.line && at.line <= last).then_some((first, last))
+}
+
+/// The byte offset where 1-based `line` starts in `src`.
+fn line_start(src: &str, line: usize) -> Option<usize> {
+    match line {
+        0 => None,
+        1 => Some(0),
+        _ => (src.match_indices('\n')).nth(line - 2).map(|(i, _)| i + 1),
+    }
+}
+
+/// The 1-based line of byte offset `at` in `src`.
+fn line_of(src: &str, at: usize) -> usize {
+    src.get(..at).map_or(0, |b| b.matches('\n').count()) + 1
+}
+
+/// The offset of the bracket closing the one at `open` (`{`, `(`, `[`), past strings; `None`
+/// past a cap, which keeps a huge file from being walked.
+fn closing(src: &str, open: usize) -> Option<usize> {
+    let b = src.as_bytes();
+    let (mut depth, mut i) = (0usize, open);
+    let cap = open.saturating_add(64 * 1024).min(b.len());
+    while i < cap {
+        match b[i] {
+            q @ (b'"' | b'`') => {
+                i += 1;
+                while i < cap && b[i] != q {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'{' | b'(' | b'[' => depth += 1,
+            b'}' | b')' | b']' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether a line in `from..=to` was edited: a literal or match the diff rewrote was updated.
+fn edited_between(at: &Site, from: usize, to: usize) -> bool {
+    (from..=to).any(|n| (at.edited_at)(n))
+}
+
+/// A brace literal of the type on the use's line (Rust `T { .. }` and patterns alike, Go
+/// `T{..}`, TypeScript `x: T = { .. }`) that the diff left alone and that names a member the
+/// type lost, misses one it now requires, or (Go, unkeyed) lists members whose order or types
+/// changed. A literal not read is no break.
+fn literal_breaks(s: &Shape, lang: LangId, src: &str, at: &Site) -> bool {
+    let Some((start, row)) = row(src, at.line) else {
+        return false;
+    };
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let name = at.name;
+    // Where a suffix of the line starts in `src`.
+    let offset = |rest: &str| start + row.len() - rest.len();
+    let open = (row.match_indices(name)).find_map(|(i, _)| {
+        let after = &row[i + name.len()..];
+        if row[..i].ends_with(word) || after.starts_with(word) {
+            return None;
+        }
+        let (before, rest) = (row[..i].trim_end(), after.trim_start());
+        match lang {
+            LangId::Rust => {
+                const DECL: &[&str] = &["struct", "enum", "union", "impl", "for", "trait", "type"];
+                let kw = before.rsplit(|c: char| !word(c)).next().unwrap_or("");
+                let rest = match rest.strip_prefix("::<") {
+                    Some(g) => g.get(g.find('>')? + 1..)?.trim_start(),
+                    None => rest,
+                };
+                (rest.starts_with('{') && !before.ends_with("->") && !DECL.contains(&kw))
+                    .then(|| offset(rest))
+            }
+            LangId::Go => {
+                (after.starts_with('{') && !before.ends_with(']') && !before.ends_with("type"))
+                    .then(|| offset(after))
+            }
+            LangId::TypeScript => {
+                let rest = rest.strip_prefix('=')?.trim_start();
+                (before.ends_with(':') && rest.starts_with('{')).then(|| offset(rest))
+            }
+            _ => None,
+        }
+    });
+    let Some(open) = open else {
+        return false;
+    };
+    let Some(close) = closing(src, open) else {
+        return false;
+    };
+    if edited_between(at, at.line, line_of(src, close)) {
+        return false;
+    }
+    let mut keys: Vec<String> = Vec::new();
+    let (mut spread, mut unkeyed) = (false, false);
+    for part in split_top_level(&src[open + 1..close], b",") {
+        let part: Vec<&str> = (part.lines())
+            .map(|l| l.split("//").next().unwrap_or(""))
+            .collect();
+        let part = part.join(" ");
+        let part = part.trim().trim_start_matches(['"', '\'']);
+        if part.is_empty() {
+            continue;
+        }
+        if part.starts_with("..") {
+            spread = true;
+            continue;
+        }
+        let end = part.find(|c: char| !word(c)).unwrap_or(part.len());
+        let (key, rest) = (&part[..end], part[end..].trim_start_matches(['"', '\'']));
+        let rest = rest.trim_start();
+        let keyed = rest.starts_with(':') && !rest.starts_with("::");
+        if !key.is_empty() && (keyed || rest.is_empty() && lang != LangId::Go) {
+            keys.push(key.to_string());
+        } else if lang == LangId::Go {
+            unkeyed = true;
+        } else {
+            // A computed key, a method, a binding mode: not read.
+            return false;
+        }
+    }
+    if unkeyed {
+        return s.reordered;
+    }
+    keys.iter().any(|k| s.gone.contains(k)) || !spread && s.fresh.iter().any(|f| !keys.contains(f))
+}
+
+/// An arm naming the type in a Rust `match` that has no catch-all arm (`_`, a binding), when
+/// the diff left the whole match alone: a variant the type gained is not handled there.
+fn match_breaks(lang: LangId, src: &str, at: &Site) -> bool {
+    if lang != LangId::Rust {
+        return false;
+    }
+    let (arrow, opener) = ("=>", "match");
+    let Some((start, row)) = row(src, at.line) else {
+        return false;
+    };
+    let arm = format!("{}::", at.name);
+    let Some(i) = row.find(&arm).filter(|&i| row[i..].contains(arrow)) else {
+        return false;
+    };
+    // The block holding the arm: the nearest `{` left open before it.
+    let mention = start + i;
+    let b = src.as_bytes();
+    let floor = mention.saturating_sub(64 * 1024);
+    let (mut depth, mut j) = (0usize, mention);
+    let open = loop {
+        if j <= floor {
+            return false;
+        }
+        j -= 1;
+        match b[j] {
+            b'}' => depth += 1,
+            b'{' if depth == 0 => break j,
+            b'{' => depth -= 1,
+            _ => {}
+        }
+    };
+    let head = src[..open].rfind('\n').map_or(0, |k| k + 1);
+    if !has_word(&src[head..open], opener) {
+        return false;
+    }
+    let Some(close) = closing(src, open) else {
+        return false;
+    };
+    if edited_between(at, line_of(src, open), line_of(src, close)) {
+        return false;
+    }
+    let body = &src[open + 1..close];
+    let catch_all = split_top_level(body, b",\n").into_iter().any(|seg| {
+        let Some((pat, _)) = seg.split_once(arrow) else {
+            return false;
+        };
+        let pat = pat.trim().trim_start_matches('|').trim();
+        pat.starts_with(|c: char| c.is_lowercase() || c == '_')
+            && pat.chars().all(|c| c.is_alphanumeric() || c == '_')
+    });
+    !catch_all
+}
+
+/// Line `line` (1-based) of `src` and where it starts.
+fn row(src: &str, line: usize) -> Option<(usize, &str)> {
+    let start = line_start(src, line)?;
+    let rest = src.get(start..)?;
+    Some((start, rest.split('\n').next().unwrap_or("")))
+}
+
+/// `text` split at `seps` outside brackets and strings.
+fn split_top_level<'t>(text: &'t str, seps: &[u8]) -> Vec<&'t str> {
+    let b = text.as_bytes();
+    let (mut out, mut depth, mut from, mut i) = (Vec::new(), 0usize, 0usize, 0usize);
+    while i < b.len() {
+        match b[i] {
+            q @ (b'"' | b'`') => {
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'{' | b'(' | b'[' => depth += 1,
+            b'}' | b')' | b']' => depth = depth.saturating_sub(1),
+            c if depth == 0 && seps.contains(&c) => {
+                out.push(text.get(from..i).unwrap_or(""));
+                from = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push(text.get(from..).unwrap_or(""));
+    out
+}
+
+/// Whether the argument `arg` of the call on `line` names a variable (or a field, `self.x`)
+/// whose nearest declaration above the call the diff edited: retyped with the parameter.
+fn retyped(src: &str, line: usize, arg: &str, edited_at: &dyn Fn(usize) -> bool) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let a = arg.trim().trim_start_matches(['&', '*']).trim_start();
+    let a = a.strip_prefix("mut ").unwrap_or(a);
+    let a = (a.strip_prefix("self.").or_else(|| a.strip_prefix("this."))).unwrap_or(a);
+    if a.is_empty() || !a.chars().all(word) || a.starts_with(|c: char| c.is_ascii_digit()) {
+        return false;
+    }
+    let above: Vec<&str> = src.lines().take(line.saturating_sub(1)).collect();
+    (above.iter().enumerate().rev().take(5000))
+        .find(|(_, l)| declares(l, a))
+        .is_some_and(|(n, _)| edited_at(n + 1))
+}
+
+/// Whether `l` declares `name`: `let`/`var`/`val` and the like before it, a type annotation or
+/// `:=` after it (`name: T`), a typed parameter or local (`T name =`, `T name)`), a closure
+/// parameter, or a first assignment at the line start.
+fn declares(l: &str, name: &str) -> bool {
+    const NOT_TYPE: &[&str] = &[
+        "return", "else", "case", "throw", "yield", "await", "new", "in", "is", "as", "not", "and",
+        "or", "typeof", "if", "while", "match", "when", "print",
+    ];
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    l.match_indices(name).any(|(at, _)| {
+        let (pre, post) = (&l[..at], &l[at + name.len()..]);
+        if pre.ends_with(word) || post.starts_with(word) {
+            return false;
+        }
+        let (pre, post) = (pre.trim_end(), post.trim_start());
+        let last = pre.rsplit(|c: char| !word(c)).next().unwrap_or("");
+        let keyword = matches!(
+            last,
+            "let" | "mut" | "var" | "val" | "const" | "auto" | "final" | "for"
+        );
+        let assigned = post.starts_with('=') && !post.starts_with("==");
+        keyword
+            || post.starts_with(':') && !post.starts_with("::")
+            || pre.ends_with('|') && post.starts_with(['|', ',', ':'])
+            || pre.is_empty() && assigned
+            || pre.ends_with(|c: char| word(c) || matches!(c, '>' | ']' | '?'))
+                && !NOT_TYPE.contains(&last)
+                && (assigned || post.starts_with([';', ',', ')']))
+    })
 }
 
 /// Where a removed free function was (Python, TypeScript, JavaScript, Rust, Go): a call reaches
