@@ -1,0 +1,345 @@
+use std::path::Path;
+
+use super::MAX_EXACT_TERMS;
+use crate::ir::normalize_type_name;
+use crate::lang::for_path;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ParsedQuery {
+    Qualified {
+        owner_type: Option<String>,
+        symbol: String,
+        arg_types: Option<Vec<String>>,
+    },
+    SingleIdent {
+        ident: String,
+        selector_hint: bool,
+    },
+    Natural(Vec<String>),
+}
+
+pub(super) fn parse_query(raw: &str) -> ParsedQuery {
+    let trimmed = raw.trim();
+
+    // Check for `Owner.method(Arg1, Arg2)` / `Owner::method(...)` / `method(Arg1)`
+    if let Some((head, args_part)) = split_call_signature(trimmed) {
+        let arg_types: Vec<String> = if args_part.trim().is_empty() {
+            Vec::new()
+        } else {
+            args_part
+                .split(',')
+                // `GrantedAuthority...`: the element type; each passed argument is one element.
+                .map(|s| normalize_type_name(s.trim().trim_end_matches("...")))
+                .filter(|s| !s.is_empty())
+                .collect()
+        };
+        if let Some((owner, sym)) = split_qualified_name(head) {
+            return ParsedQuery::Qualified {
+                owner_type: Some(owner),
+                symbol: sym,
+                arg_types: Some(arg_types),
+            };
+        }
+        if is_identifier(head) {
+            return ParsedQuery::Qualified {
+                owner_type: None,
+                symbol: head.to_string(),
+                arg_types: Some(arg_types),
+            };
+        }
+    }
+
+    if extract_quoted_phrases(trimmed).is_some() {
+        return ParsedQuery::Natural(Vec::new());
+    }
+
+    if trimmed.len() >= 3
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        return ParsedQuery::Natural(extract_query_tokens(&trimmed[1..trimmed.len() - 1]));
+    }
+
+    if !trimmed.contains(char::is_whitespace) {
+        // HTML tag query `<gov-button>` -> `gov-button`
+        if let Some(inner) = trimmed.strip_prefix('<').and_then(|s| s.strip_suffix('>'))
+            && (is_identifier(inner) || is_web_identifier(inner))
+        {
+            return ParsedQuery::SingleIdent {
+                ident: inner.to_string(),
+                selector_hint: true,
+            };
+        }
+        // CSS selector query `.gov-navigation` / `#main-nav`
+        if let Some(rest) = trimmed
+            .strip_prefix('.')
+            .or_else(|| trimmed.strip_prefix('#'))
+            && (is_identifier(rest) || is_web_identifier(rest))
+        {
+            return ParsedQuery::SingleIdent {
+                ident: rest.to_string(),
+                selector_hint: true,
+            };
+        }
+        if let Some((owner, sym)) = split_qualified_name(trimmed) {
+            return ParsedQuery::Qualified {
+                owner_type: Some(owner),
+                symbol: sym,
+                arg_types: None,
+            };
+        }
+        if is_identifier(trimmed) {
+            return ParsedQuery::SingleIdent {
+                ident: trimmed.to_string(),
+                selector_hint: false,
+            };
+        }
+        if is_web_identifier(trimmed) {
+            return ParsedQuery::SingleIdent {
+                ident: trimmed.to_string(),
+                selector_hint: true,
+            };
+        }
+    }
+
+    // Natural-language / multi-term query.
+    let tokens = extract_query_tokens(trimmed);
+    if tokens.len() == 2
+        && is_identifier(&tokens[0])
+        && starts_uppercase(&tokens[0])
+        && !starts_uppercase(&tokens[1])
+    {
+        return ParsedQuery::Qualified {
+            owner_type: Some(tokens[0].clone()),
+            symbol: tokens[1].clone(),
+            arg_types: None,
+        };
+    }
+    if tokens.len() == 1 {
+        let tok = &tokens[0];
+        if let Some((owner, sym)) = split_qualified_name(tok) {
+            return ParsedQuery::Qualified {
+                owner_type: Some(owner),
+                symbol: sym,
+                arg_types: None,
+            };
+        }
+        return ParsedQuery::SingleIdent {
+            ident: tok.clone(),
+            selector_hint: is_web_identifier(tok),
+        };
+    }
+    ParsedQuery::Natural(tokens)
+}
+
+fn split_call_signature(s: &str) -> Option<(&str, &str)> {
+    let open = s.find('(')?;
+    let close = s.rfind(')')?;
+    if close <= open || close != s.len() - 1 {
+        return None;
+    }
+    let head = s[..open].trim();
+    if head.contains(char::is_whitespace) {
+        return None;
+    }
+    Some((head, &s[open + 1..close]))
+}
+
+fn split_qualified_name(s: &str) -> Option<(String, String)> {
+    for sep in ["::", ".", "#"] {
+        if let Some((left, right)) = s.rsplit_once(sep) {
+            let l = normalize_type_name(left);
+            let r = right.trim();
+            // Only the member may end in `?`/`!` (`Foo.valid?`); `user!.save` is not an owner.
+            if is_identifier(&l) && !l.ends_with(['?', '!']) && is_identifier(r) {
+                return Some((l, r.to_string()));
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn is_identifier(s: &str) -> bool {
+    // Ruby/Elixir names may end in one `?` or `!` (`valid?`, `save!`).
+    let s = s.strip_suffix(['?', '!']).unwrap_or(s);
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+        && s.chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+}
+
+fn is_web_identifier(s: &str) -> bool {
+    !s.is_empty()
+        && s.contains('-')
+        && s.chars().any(|c| c.is_ascii_alphabetic())
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '$'))
+}
+
+pub(super) fn starts_uppercase(s: &str) -> bool {
+    s.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+}
+
+pub(super) fn extract_query_tokens(raw: &str) -> Vec<String> {
+    const STOPWORDS: &[&str] = &[
+        "how",
+        "does",
+        "do",
+        "is",
+        "are",
+        "where",
+        "what",
+        "who",
+        "which",
+        "when",
+        "why",
+        "the",
+        "a",
+        "an",
+        "in",
+        "on",
+        "of",
+        "to",
+        "for",
+        "with",
+        "from",
+        "by",
+        "and",
+        "or",
+        "call",
+        "calls",
+        "called",
+        "calling",
+        "use",
+        "uses",
+        "used",
+        "using",
+        "method",
+        "function",
+        "class",
+        "struct",
+        "interface",
+        "trait",
+        "find",
+        "show",
+        "get",
+        // Czech stopwords
+        "kde",
+        "jak",
+        "co",
+        "kdo",
+        "se",
+        "je",
+        "jsou",
+        "vola",
+        "volá",
+        "pouziva",
+        "používá",
+        "metoda",
+        "metodu",
+        "tridy",
+        "třídy",
+        "trida",
+        "třída",
+        "funkce",
+        "najdi",
+        "ukaz",
+    ];
+    let mut out = Vec::new();
+    for raw_tok in
+        raw.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | ':' | '-'))
+    {
+        let tok = raw_tok.trim_matches(|c: char| c == '.' || c == ':');
+        if tok.len() < 2 {
+            continue;
+        }
+        let lower = tok.to_ascii_lowercase();
+        if STOPWORDS.contains(&lower.as_str()) {
+            continue;
+        }
+        if !out.iter().any(|existing: &String| existing == tok) {
+            out.push(tok.to_string());
+        }
+    }
+    out
+}
+
+pub(super) fn extract_quoted_phrases(trimmed: &str) -> Option<Vec<String>> {
+    let mut s = trimmed;
+    let mut out = Vec::new();
+    while !s.is_empty() {
+        let quote = s.as_bytes().first().copied()?;
+        if !matches!(quote, b'"' | b'\'') {
+            return None;
+        }
+        let rest = &s[1..];
+        let close = rest.find(quote as char)?;
+        let inner = rest[..close].trim();
+        if inner.len() < 3 {
+            return None;
+        }
+        out.push(inner.to_string());
+        s = &rest[close + 1..];
+        if s.is_empty() {
+            break;
+        }
+        if !s.starts_with(char::is_whitespace) {
+            return None;
+        }
+        s = s.trim_start();
+    }
+    (2..=MAX_EXACT_TERMS).contains(&out.len()).then_some(out)
+}
+
+/// Quoted text, or 3+ words whose words after the first are plain lowercase, reads as a
+/// message (`Working outside of application context`) rather than a list of identifiers.
+pub(super) fn looks_like_sentence(raw: &str) -> bool {
+    let t = raw.trim();
+    if extract_quoted_phrases(t).is_some() {
+        return true;
+    }
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+    {
+        return true;
+    }
+    let words: Vec<&str> = t.split_whitespace().collect();
+    words.len() >= 3
+        && words[1..].iter().all(|w| {
+            w.chars()
+                .all(|c| c.is_lowercase() || c.is_ascii_punctuation() && c != '_')
+        })
+}
+
+pub(super) fn looks_like_file_path(q: &str) -> bool {
+    !q.contains(char::is_whitespace)
+        && (q.contains('/') || q.contains('\\') || for_path(Path::new(q)).is_some())
+}
+
+/// `data-test="odeslat"`, `[data-test=odeslat]`: the spellings an attribute selector appears in
+/// (HTML, a CSS selector in a string, an escaped string). None unless the query has that shape.
+pub(super) fn attribute_phrases(q: &str) -> Option<Vec<String>> {
+    let q = q.trim();
+    let inner = q
+        .strip_prefix('[')
+        .map_or(q, |s| s.strip_suffix(']').unwrap_or(s));
+    let (name, value) = inner.split_once('=')?;
+    let (name, value) = (name.trim(), value.trim().trim_matches(['"', '\'', '\\']));
+    let name_ok = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'));
+    let value_ok = !value.is_empty()
+        && !value.starts_with('=')
+        && !value.contains(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '[' | ']'));
+    (name_ok && value_ok).then(|| {
+        vec![
+            format!("{name}=\"{value}\""),
+            format!("{name}='{value}'"),
+            format!("{name}=\\\"{value}\\\""),
+            format!("{name}={value}"),
+        ]
+    })
+}

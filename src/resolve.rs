@@ -19,6 +19,20 @@ use crate::search::{
     is_non_prod_path, regex_escape, scan_owner_and_symbol,
 };
 
+mod format;
+mod query;
+mod tables;
+
+use query::{
+    ParsedQuery, attribute_phrases, extract_query_tokens, extract_quoted_phrases, is_identifier,
+    looks_like_file_path, looks_like_sentence, parse_query, starts_uppercase,
+};
+use tables::{
+    BUILTIN_RECEIVER_TYPES, COLLECTION_OWN_METHODS, ELEMENT_PRESERVING_METHODS,
+    EXTRA_TEXT_EXTENSIONS, GENERIC_PRODUCER_NAMES, IGNORED_UNIVERSAL_TYPES, LIBRARY_GENERICS,
+    MOCK_IDENTITY_METHODS, TRIVIAL_CALLEE_NAMES,
+};
+
 const MAX_OWNER_FILES: usize = 1_000;
 const MAX_OWNER_ONLY_PARSE: usize = 100;
 const MAX_OWNER_ONLY_TEST_PARSE: usize = 25;
@@ -36,85 +50,6 @@ const MAX_TEST_RESULTS: usize = 8;
 const MIN_OUTLINE_RESULTS: usize = 200;
 /// Most terms a multi-term query looks up one by one before falling back to scoring.
 const MAX_EXACT_TERMS: usize = 6;
-
-const EXTRA_TEXT_EXTENSIONS: &[&str] = &[
-    "json",
-    "jsonc",
-    "yaml",
-    "yml",
-    "toml",
-    "xml",
-    "properties",
-    "ini",
-    "cfg",
-    "conf",
-    "md",
-    "txt",
-    "csv",
-];
-
-const IGNORED_UNIVERSAL_TYPES: &[&str] = &[
-    "Object",
-    "Error",
-    "Exception",
-    "RuntimeException",
-    "Throwable",
-    "Serializable",
-    "Cloneable",
-    "Comparable",
-    "Closeable",
-    "AutoCloseable",
-    "IDisposable",
-    "IEnumerable",
-    "IEquatable",
-    "IComparable",
-    "Clone",
-    "Copy",
-    "Debug",
-    "Display",
-    "Default",
-    "Send",
-    "Sync",
-    "PartialEq",
-    "Eq",
-    "Hash",
-    "Ord",
-    "PartialOrd",
-    "Drop",
-    "Any",
-    "String",
-    "Record",
-    "Readonly",
-    "Partial",
-    "Required",
-    "Promise",
-    "Task",
-    "ValueTask",
-];
-
-const GENERIC_PRODUCER_NAMES: &[&str] = &[
-    "get", "set", "new", "build", "run", "init", "clone", "from", "into", "default", "unwrap",
-    "ok", "next", "read", "write", "call", "create", "make", "of", "parse", "value", "apply",
-    "handle",
-];
-
-const TRIVIAL_CALLEE_NAMES: &[&str] = &[
-    "Ok",
-    "Err",
-    "Some",
-    "None",
-    "to_string",
-    "to_owned",
-    "into",
-    "from",
-    "clone",
-    "default",
-    "unwrap",
-    "expect",
-    "as_str",
-    "as_ref",
-    "as_deref",
-];
 
 pub struct ExploreRequest {
     pub query: String,
@@ -310,319 +245,6 @@ impl ExploreResult {
             add(&mut c.path);
         }
     }
-
-    pub fn format_text(&self) -> String {
-        let mut out = String::new();
-        if self.symbol.is_empty() && self.total_defs == 0 && self.total_calls == 0 {
-            let _ = writeln!(
-                out,
-                "# {} — 0 defs, 0 calls (no searchable terms)\n\n{}",
-                self.query, CODE_EXPLORE_USAGE_HINT
-            );
-            return out;
-        }
-        let (item_noun, item_plural, section_hdr) = match self.result_kind {
-            ResultKind::Calls => ("call", "calls", "\n## Calls\n"),
-            ResultKind::TypeUsages => ("usage", "usages", "\n## Usages\n"),
-            ResultKind::TextMatches => ("match", "matches", "\n## Matches\n"),
-        };
-        if self.filtered_out > 0 {
-            let filter_desc = match self.filtered_terms.as_slice() {
-                [(sym, _)] => format!("other '{sym}' call(s)"),
-                terms if terms.len() > 1 => {
-                    let parts: Vec<String> =
-                        terms.iter().map(|(s, n)| format!("{n} '{s}'")).collect();
-                    format!("other call(s): {}", parts.join(", "))
-                }
-                _ => {
-                    let syms = self
-                        .symbol
-                        .split(' ')
-                        .map(|t| format!("'{t}'"))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    format!("other {syms} call(s)")
-                }
-            };
-            let _ = writeln!(
-                out,
-                "# {} — {} def(s), {} {item_noun}(s) (filtered {} {filter_desc})",
-                self.query, self.total_defs, self.total_calls, self.filtered_out
-            );
-        } else {
-            let _ = writeln!(
-                out,
-                "# {} — {} def(s), {} {item_noun}(s)",
-                self.query, self.total_defs, self.total_calls
-            );
-        }
-        let is_multi_term = self.symbol.contains(' ');
-        let trunc_suffix = |terms: &[(String, usize)]| -> String {
-            if !is_multi_term || terms.is_empty() {
-                return String::new();
-            }
-            match terms {
-                [(sym, _)] => format!(": '{sym}'"),
-                _ => {
-                    let parts: Vec<String> =
-                        terms.iter().map(|(s, n)| format!("{n} '{s}'")).collect();
-                    format!(": {}", parts.join(", "))
-                }
-            }
-        };
-        if let Some(note) = &self.scope_note {
-            let _ = writeln!(out, "> Scope: {note}");
-        }
-        if self.truncated_files > 0 {
-            let _ = writeln!(
-                out,
-                "> Note: {} additional matching file(s) skipped due to scan limit; narrow `path` for complete results.",
-                self.truncated_files
-            );
-        }
-
-        if !self.types.is_empty()
-            || (!self.defs.is_empty() && self.result_kind != ResultKind::TypeUsages)
-        {
-            out.push_str("\n## Defs\n");
-            for td in &self.types {
-                let sups = if td.supertypes.is_empty() {
-                    String::new()
-                } else if td.path.ends_with(".sql") {
-                    // A foreign key is a relation, not inheritance.
-                    format!(" -> {}", td.supertypes.join(", "))
-                } else {
-                    format!(" : {}", td.supertypes.join(", "))
-                };
-                let _ = writeln!(
-                    out,
-                    "- {}:{}-{} `type {}{}`",
-                    td.path, td.start_line, td.end_line, td.name, sups
-                );
-            }
-            if self.result_kind != ResultKind::TypeUsages {
-                for d in &self.defs {
-                    let owner_tag = d
-                        .owner_type
-                        .as_deref()
-                        .map(|o| format!("[{o}] "))
-                        .unwrap_or_default();
-                    let _ = writeln!(
-                        out,
-                        "- {}:{}-{} {owner_tag}`{}`",
-                        d.path, d.start_line, d.end_line, d.signature
-                    );
-                }
-                let shown = self.types.len() + self.defs.len();
-                if self.total_defs > shown {
-                    let _ = writeln!(
-                        out,
-                        "- ... ({} more defs truncated by max_results={}{})",
-                        self.total_defs - shown,
-                        self.max_results,
-                        trunc_suffix(&self.truncated_defs)
-                    );
-                }
-            } else if self.total_types > self.types.len() {
-                let _ = writeln!(
-                    out,
-                    "- ... ({} more defs truncated by max_results={}{})",
-                    self.total_types - self.types.len(),
-                    self.max_results,
-                    trunc_suffix(&self.truncated_defs)
-                );
-            }
-        }
-        if self.result_kind == ResultKind::TypeUsages && !self.defs.is_empty() {
-            out.push_str("\n## Members\n");
-            let shown: Vec<String> = self
-                .defs
-                .iter()
-                .take(MAX_TYPE_COMPACT_MEMBERS)
-                .map(|d| format!("{}:{}", d.name, d.start_line))
-                .collect();
-            for chunk in shown.chunks(8) {
-                let _ = writeln!(out, "- {}", chunk.join(", "));
-            }
-            let total_members = self.total_defs.saturating_sub(self.total_types);
-            if total_members > shown.len() {
-                let _ = writeln!(out, "- ... (+{} more members)", total_members - shown.len());
-            }
-        }
-
-        if !self.calls.is_empty() {
-            out.push_str(section_hdr);
-            for c in &self.calls {
-                let tag = if c.confidence == "unresolved" {
-                    "[unresolved receiver]".to_string()
-                } else {
-                    format!("[{}: {}]", c.confidence, c.reason)
-                };
-                let _ = writeln!(
-                    out,
-                    "- {}:{} in `{}` {tag}\n  {}",
-                    c.path, c.line, c.enclosing, c.snippet
-                );
-            }
-            if self.total_prod_calls > self.calls.len() {
-                let _ = writeln!(
-                    out,
-                    "- ... ({} more {item_plural} truncated by max_results={}{})",
-                    self.total_prod_calls - self.calls.len(),
-                    self.max_results,
-                    trunc_suffix(&self.truncated_prod_calls)
-                );
-            }
-        }
-
-        if !self.test_calls.is_empty() {
-            out.push_str("\n## Tests & examples\n");
-            for c in &self.test_calls {
-                let tag = if c.confidence == "unresolved" {
-                    "[unresolved receiver]".to_string()
-                } else {
-                    format!("[{}: {}]", c.confidence, c.reason)
-                };
-                let _ = writeln!(
-                    out,
-                    "- {}:{} in `{}` {tag}\n  {}",
-                    c.path, c.line, c.enclosing, c.snippet
-                );
-            }
-            if self.total_test_calls > self.test_calls.len() {
-                let _ = writeln!(
-                    out,
-                    "- ... ({} more test {item_plural}{})",
-                    self.total_test_calls - self.test_calls.len(),
-                    trunc_suffix(&self.truncated_test_calls)
-                );
-            }
-        }
-
-        if !self.callees.is_empty() {
-            out.push_str("\n## Callees\n");
-            let shown: Vec<&str> = self
-                .callees
-                .iter()
-                .take(MAX_SHOWN_CALLEES)
-                .map(String::as_str)
-                .collect();
-            let _ = writeln!(out, "- {}", shown.join(", "));
-            if self.callees.len() > MAX_SHOWN_CALLEES {
-                let _ = writeln!(
-                    out,
-                    "- ... (+{} more callees)",
-                    self.callees.len() - MAX_SHOWN_CALLEES
-                );
-            }
-        }
-
-        if !self.suggestions.is_empty() {
-            out.push_str("\n## Did you mean\n");
-            let _ = writeln!(out, "- {}", self.suggestions.join(", "));
-        }
-
-        if self.include_source && (!self.defs.is_empty() || !self.types.is_empty()) {
-            let block_count = self.types.iter().filter(|t| t.source.is_some()).count()
-                + self.defs.iter().filter(|d| d.source.is_some()).count();
-            if block_count > 0 {
-                let total_available_lines: usize = self
-                    .types
-                    .iter()
-                    .filter_map(|t| t.source.as_deref())
-                    .chain(self.defs.iter().filter_map(|d| d.source.as_deref()))
-                    .map(|s| s.lines().count())
-                    .sum();
-                let fair_share = block_count > 1 && total_available_lines > MAX_TOTAL_SOURCE_LINES;
-                let mut budget_left = MAX_TOTAL_SOURCE_LINES;
-                let mut rem_blocks = block_count;
-                let mut omitted: Vec<String> = Vec::new();
-
-                out.push_str("\n## Source\n");
-                for t in &self.types {
-                    let Some(src) = &t.source else { continue };
-                    if budget_left == 0 {
-                        omitted.push(format!("{}:{}-{}", t.path, t.start_line, t.end_line));
-                        continue;
-                    }
-                    let src_lines: Vec<&str> = src.lines().collect();
-                    let take_n = if fair_share {
-                        src_lines
-                            .len()
-                            .min((budget_left / rem_blocks.max(1)).max(20).min(budget_left))
-                    } else {
-                        src_lines.len()
-                    };
-                    let _ = writeln!(out, "### {}", t.path);
-                    for (offset, line_txt) in src_lines.iter().take(take_n).enumerate() {
-                        let _ = writeln!(out, "{:>4}: {line_txt}", t.start_line + offset);
-                    }
-                    budget_left = budget_left.saturating_sub(take_n);
-                    rem_blocks = rem_blocks.saturating_sub(1);
-                    let total_trunc =
-                        t.source_truncated_lines + src_lines.len().saturating_sub(take_n);
-                    if total_trunc > 0 {
-                        let shown_end = t.end_line.saturating_sub(total_trunc);
-                        let _ = writeln!(
-                            out,
-                            "... (lines {}-{} omitted; read this range if full body is needed)",
-                            shown_end + 1,
-                            t.end_line
-                        );
-                    }
-                }
-                for d in &self.defs {
-                    let Some(src) = &d.source else { continue };
-                    if budget_left == 0 {
-                        omitted.push(format!("{}:{}-{}", d.path, d.start_line, d.end_line));
-                        continue;
-                    }
-                    let src_lines: Vec<&str> = src.lines().collect();
-                    let take_n = if fair_share {
-                        src_lines
-                            .len()
-                            .min((budget_left / rem_blocks.max(1)).max(20).min(budget_left))
-                    } else {
-                        src_lines.len()
-                    };
-                    let _ = writeln!(out, "### {}", d.path);
-                    for (offset, line_txt) in src_lines.iter().take(take_n).enumerate() {
-                        let _ = writeln!(out, "{:>4}: {line_txt}", d.start_line + offset);
-                    }
-                    budget_left = budget_left.saturating_sub(take_n);
-                    rem_blocks = rem_blocks.saturating_sub(1);
-                    let total_trunc =
-                        d.source_truncated_lines + src_lines.len().saturating_sub(take_n);
-                    if total_trunc > 0 {
-                        let _ = writeln!(out, "... ({total_trunc} more lines)");
-                    }
-                }
-                if !omitted.is_empty() {
-                    let _ = writeln!(
-                        out,
-                        "... (source truncated; omitted: {})",
-                        omitted.join(", ")
-                    );
-                }
-            }
-        }
-
-        out
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ParsedQuery {
-    Qualified {
-        owner_type: Option<String>,
-        symbol: String,
-        arg_types: Option<Vec<String>>,
-    },
-    SingleIdent {
-        ident: String,
-        selector_hint: bool,
-    },
-    Natural(Vec<String>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1311,253 +933,8 @@ fn explore_at_root_once(
     }
 }
 
-fn parse_query(raw: &str) -> ParsedQuery {
-    let trimmed = raw.trim();
-
-    // Check for `Owner.method(Arg1, Arg2)` / `Owner::method(...)` / `method(Arg1)`
-    if let Some((head, args_part)) = split_call_signature(trimmed) {
-        let arg_types: Vec<String> = if args_part.trim().is_empty() {
-            Vec::new()
-        } else {
-            args_part
-                .split(',')
-                // `GrantedAuthority...`: the element type; each passed argument is one element.
-                .map(|s| normalize_type_name(s.trim().trim_end_matches("...")))
-                .filter(|s| !s.is_empty())
-                .collect()
-        };
-        if let Some((owner, sym)) = split_qualified_name(head) {
-            return ParsedQuery::Qualified {
-                owner_type: Some(owner),
-                symbol: sym,
-                arg_types: Some(arg_types),
-            };
-        }
-        if is_identifier(head) {
-            return ParsedQuery::Qualified {
-                owner_type: None,
-                symbol: head.to_string(),
-                arg_types: Some(arg_types),
-            };
-        }
-    }
-
-    if extract_quoted_phrases(trimmed).is_some() {
-        return ParsedQuery::Natural(Vec::new());
-    }
-
-    if trimmed.len() >= 3
-        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
-            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
-    {
-        return ParsedQuery::Natural(extract_query_tokens(&trimmed[1..trimmed.len() - 1]));
-    }
-
-    if !trimmed.contains(char::is_whitespace) {
-        // HTML tag query `<gov-button>` -> `gov-button`
-        if let Some(inner) = trimmed.strip_prefix('<').and_then(|s| s.strip_suffix('>'))
-            && (is_identifier(inner) || is_web_identifier(inner))
-        {
-            return ParsedQuery::SingleIdent {
-                ident: inner.to_string(),
-                selector_hint: true,
-            };
-        }
-        // CSS selector query `.gov-navigation` / `#main-nav`
-        if let Some(rest) = trimmed
-            .strip_prefix('.')
-            .or_else(|| trimmed.strip_prefix('#'))
-            && (is_identifier(rest) || is_web_identifier(rest))
-        {
-            return ParsedQuery::SingleIdent {
-                ident: rest.to_string(),
-                selector_hint: true,
-            };
-        }
-        if let Some((owner, sym)) = split_qualified_name(trimmed) {
-            return ParsedQuery::Qualified {
-                owner_type: Some(owner),
-                symbol: sym,
-                arg_types: None,
-            };
-        }
-        if is_identifier(trimmed) {
-            return ParsedQuery::SingleIdent {
-                ident: trimmed.to_string(),
-                selector_hint: false,
-            };
-        }
-        if is_web_identifier(trimmed) {
-            return ParsedQuery::SingleIdent {
-                ident: trimmed.to_string(),
-                selector_hint: true,
-            };
-        }
-    }
-
-    // Natural-language / multi-term query.
-    let tokens = extract_query_tokens(trimmed);
-    if tokens.len() == 2
-        && is_identifier(&tokens[0])
-        && starts_uppercase(&tokens[0])
-        && !starts_uppercase(&tokens[1])
-    {
-        return ParsedQuery::Qualified {
-            owner_type: Some(tokens[0].clone()),
-            symbol: tokens[1].clone(),
-            arg_types: None,
-        };
-    }
-    if tokens.len() == 1 {
-        let tok = &tokens[0];
-        if let Some((owner, sym)) = split_qualified_name(tok) {
-            return ParsedQuery::Qualified {
-                owner_type: Some(owner),
-                symbol: sym,
-                arg_types: None,
-            };
-        }
-        return ParsedQuery::SingleIdent {
-            ident: tok.clone(),
-            selector_hint: is_web_identifier(tok),
-        };
-    }
-    ParsedQuery::Natural(tokens)
-}
-
-fn split_call_signature(s: &str) -> Option<(&str, &str)> {
-    let open = s.find('(')?;
-    let close = s.rfind(')')?;
-    if close <= open || close != s.len() - 1 {
-        return None;
-    }
-    let head = s[..open].trim();
-    if head.contains(char::is_whitespace) {
-        return None;
-    }
-    Some((head, &s[open + 1..close]))
-}
-
-fn split_qualified_name(s: &str) -> Option<(String, String)> {
-    for sep in ["::", ".", "#"] {
-        if let Some((left, right)) = s.rsplit_once(sep) {
-            let l = normalize_type_name(left);
-            let r = right.trim();
-            // Only the member may end in `?`/`!` (`Foo.valid?`); `user!.save` is not an owner.
-            if is_identifier(&l) && !l.ends_with(['?', '!']) && is_identifier(r) {
-                return Some((l, r.to_string()));
-            }
-        }
-    }
-    None
-}
-
-fn is_identifier(s: &str) -> bool {
-    // Ruby/Elixir names may end in one `?` or `!` (`valid?`, `save!`).
-    let s = s.strip_suffix(['?', '!']).unwrap_or(s);
-    !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
-        && s.chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
-}
-
-fn is_web_identifier(s: &str) -> bool {
-    !s.is_empty()
-        && s.contains('-')
-        && s.chars().any(|c| c.is_ascii_alphabetic())
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '$'))
-}
-
-fn starts_uppercase(s: &str) -> bool {
-    s.chars().next().is_some_and(|c| c.is_ascii_uppercase())
-}
-
-fn extract_query_tokens(raw: &str) -> Vec<String> {
-    const STOPWORDS: &[&str] = &[
-        "how",
-        "does",
-        "do",
-        "is",
-        "are",
-        "where",
-        "what",
-        "who",
-        "which",
-        "when",
-        "why",
-        "the",
-        "a",
-        "an",
-        "in",
-        "on",
-        "of",
-        "to",
-        "for",
-        "with",
-        "from",
-        "by",
-        "and",
-        "or",
-        "call",
-        "calls",
-        "called",
-        "calling",
-        "use",
-        "uses",
-        "used",
-        "using",
-        "method",
-        "function",
-        "class",
-        "struct",
-        "interface",
-        "trait",
-        "find",
-        "show",
-        "get",
-        // Czech stopwords
-        "kde",
-        "jak",
-        "co",
-        "kdo",
-        "se",
-        "je",
-        "jsou",
-        "vola",
-        "volá",
-        "pouziva",
-        "používá",
-        "metoda",
-        "metodu",
-        "tridy",
-        "třídy",
-        "trida",
-        "třída",
-        "funkce",
-        "najdi",
-        "ukaz",
-    ];
-    let mut out = Vec::new();
-    for raw_tok in
-        raw.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | ':' | '-'))
-    {
-        let tok = raw_tok.trim_matches(|c: char| c == '.' || c == ':');
-        if tok.len() < 2 {
-            continue;
-        }
-        let lower = tok.to_ascii_lowercase();
-        if STOPWORDS.contains(&lower.as_str()) {
-            continue;
-        }
-        if !out.iter().any(|existing: &String| existing == tok) {
-            out.push(tok.to_string());
-        }
-    }
-    out
-}
+/// Candidate files of a qualified query, the owner's exact types and its hierarchy.
+type OwnerScope = (Vec<PathBuf>, HashSet<String>, HashSet<String>);
 
 /// Ephemeral per-query parsing and resolution session. Dropped after every `explore` call.
 struct QuerySession {
@@ -2026,323 +1403,9 @@ impl QuerySession {
         self.files_by_name.clear();
         self.files_by_dir.clear();
         let (mut candidates, exact_types, hierarchy_types) = if let Some(owner) = owner_type {
-            // Qualified queries mostly resolve from the files that mention the owner or member;
-            // a helper's type in another file (`repo.find(1).save()` with `Repo` elsewhere) is
-            // found by file name (`files_named`), as a content walk would double the query time.
-            self.extra_walks_remaining = 0;
-            let exts = all_extensions();
-            let owner_esc = regex_escape(owner);
-            let owner_pat = format!(r"(?-u)\b{owner_esc}\b");
-            let sym_pat = ident_boundary_pattern(symbol);
-            let combined_pat = format!(r"(?-u)\b{owner_esc}\b|{sym_pat}");
-
-            let scan = scan_owner_and_symbol(
-                &self.root,
-                &owner_pat,
-                &sym_pat,
-                &combined_pat,
-                &exts,
-                MAX_OWNER_FILES,
-                MAX_SYMBOL_ONLY_FILES,
-            )?;
-            self.note_truncated(scan.truncated_files);
-            for p in scan.source_files {
-                if let Some(dir) = p.parent() {
-                    self.files_by_dir
-                        .entry(dir.to_path_buf())
-                        .or_default()
-                        .push(p.clone());
-                }
-                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                    self.files_by_name
-                        .entry(flat_name(stem))
-                        .or_default()
-                        .push(p);
-                }
-            }
-
-            let mut owner_parse_list = scan.owner_and_symbol.clone();
-            let prod_owner_only: Vec<&PathBuf> = scan
-                .owner_only
-                .iter()
-                .filter(|p| !is_non_prod_path(Path::new(&self.rel_path(p))))
-                .collect();
-            if !prod_owner_only.is_empty() {
-                for p in prod_owner_only.into_iter().take(MAX_OWNER_ONLY_PARSE) {
-                    owner_parse_list.push(p.clone());
-                }
-            } else {
-                for p in scan.owner_only.iter().take(MAX_OWNER_ONLY_TEST_PARSE) {
-                    owner_parse_list.push(p.clone());
-                }
-            }
-            self.load_files_parallel(&owner_parse_list);
-
-            let (exact, supers, subs, extra_tokens) =
-                collect_owner_context(&owner_parse_list, &self.files, owner, symbol);
-            let mut hierarchy: HashSet<String> = supers.union(&subs).cloned().collect();
-
-            // Ancestors matter mostly when the owner inherits `symbol`: ancestors that declare it
-            // contain `symbol` and are reached through `symbol_only` without a walk.
-            // shortcut: when the owner overrides `symbol`, an ancestor reachable only through an
-            // intermediate type lacking `symbol` is missed; walk upward too if recall matters
-            // more than one extra full-tree walk per query.
-            let owner_defines_symbol = owner_parse_list.iter().any(|p| {
-                self.files.get(p).is_some_and(|f| {
-                    let ci = f.lang.is_case_insensitive();
-                    f.symbols.iter().any(|s| {
-                        eq_name(&s.name, symbol, ci)
-                            && s.owner_type
-                                .as_deref()
-                                .is_some_and(|o| eq_name(o, owner, ci))
-                    })
-                })
-            });
-
-            // Transitive closure (up to 4 rounds), walking ancestors upward and descendants
-            // downward separately so siblings never leak into the hierarchy.
-            let mut seen_types: HashSet<String> = exact.union(&hierarchy).cloned().collect();
-            let mut up: Vec<String> = supers.into_iter().collect();
-            let mut down: Vec<String> = subs.into_iter().collect();
-            up.sort();
-            down.sort();
-            let usable = |ts: &[String]| -> Vec<String> {
-                ts.iter()
-                    .filter(|t| t.len() >= 3 && !IGNORED_UNIVERSAL_TYPES.contains(&t.as_str()))
-                    .cloned()
-                    .collect()
-            };
-            let alt_pat = |ts: &[String]| {
-                let alts: Vec<String> = ts.iter().map(|t| regex_escape(t)).collect();
-                format!(r"(?-u)\b({})\b", alts.join("|"))
-            };
-
-            let mut symbol_candidates = scan.owner_and_symbol;
-            // Generated members (Lombok `getName()`) are not in the file text, so the owner's own
-            // file qualifies through its parsed symbols.
-            for p in &owner_parse_list {
-                let generated = self.files.get(p).is_some_and(|f| {
-                    let ci = f.lang.is_case_insensitive();
-                    f.symbols.iter().any(|s| {
-                        eq_name(&s.name, symbol, ci)
-                            && s.owner_type
-                                .as_deref()
-                                .is_some_and(|o| eq_name(o, owner, ci))
-                    })
-                });
-                if generated && !symbol_candidates.contains(p) {
-                    symbol_candidates.push(p.clone());
-                }
-            }
-            for round in 0..4 {
-                let up_tokens = usable(&up);
-                let down_tokens = usable(&down);
-                if up_tokens.is_empty() && down_tokens.is_empty() {
-                    break;
-                }
-                let mut all_tokens = up_tokens.clone();
-                all_tokens.extend(down_tokens.iter().cloned());
-                if !scan.symbol_only.is_empty()
-                    && let Ok(phase2) = filter_paths_matching(
-                        &scan.symbol_only,
-                        &alt_pat(&all_tokens),
-                        MAX_SCAN_FILES,
-                    )
-                {
-                    self.load_files_parallel(&phase2);
-                    symbol_candidates.extend(phase2);
-                }
-                // A full walk only finds types whose files lack `symbol`: intermediate
-                // descendants of extendable types, or ancestors of an owner inheriting `symbol`.
-                let mut walk_tokens: Vec<String> = if owner_defines_symbol {
-                    Vec::new()
-                } else {
-                    up_tokens.clone()
-                };
-                walk_tokens.extend(
-                    down_tokens
-                        .iter()
-                        .filter(|t| !self.is_leaf_type(t))
-                        .cloned(),
-                );
-                if round < 2
-                    && !walk_tokens.is_empty()
-                    && walk_tokens.len() <= 25
-                    && let Ok(extra_scan) =
-                        find_candidate_files(&self.root, &alt_pat(&walk_tokens), &exts, 200)
-                {
-                    self.note_truncated(
-                        extra_scan
-                            .total_matched
-                            .saturating_sub(extra_scan.files.len()),
-                    );
-                    self.load_files_parallel(&extra_scan.files);
-                }
-
-                // Every loaded file is inspected: declarations already in memory cost no I/O.
-                let mut next_up: Vec<String> = Vec::new();
-                let mut next_down: Vec<String> = Vec::new();
-                for facts in self.files.values() {
-                    let ci = facts.lang.is_case_insensitive();
-                    for td in &facts.types {
-                        if IGNORED_UNIVERSAL_TYPES.contains(&td.name.as_str()) {
-                            continue;
-                        }
-                        if td
-                            .supertypes
-                            .iter()
-                            .any(|s| down_tokens.iter().any(|ft| eq_name(s, ft, ci)))
-                            && !set_contains(&seen_types, &td.name, ci)
-                        {
-                            next_down.push(td.name.clone());
-                        }
-                        if up_tokens.iter().any(|ft| eq_name(&td.name, ft, ci)) {
-                            for sup in &td.supertypes {
-                                if !IGNORED_UNIVERSAL_TYPES.contains(&sup.as_str())
-                                    && !set_contains(&seen_types, sup, ci)
-                                {
-                                    next_up.push(sup.clone());
-                                }
-                            }
-                        }
-                    }
-                }
-                for next in [&mut next_up, &mut next_down] {
-                    next.sort();
-                    next.dedup();
-                    for t in next.iter() {
-                        hierarchy.insert(t.clone());
-                        seen_types.insert(t.clone());
-                    }
-                }
-                up = next_up;
-                down = next_down;
-            }
-
-            // C# extension methods (`app.MapDefaultEndpoints()`) are called without naming their
-            // static class, so every file naming the method is a candidate.
-            let extension_def = owner_parse_list.iter().any(|p| {
-                self.files.get(p).is_some_and(|f| {
-                    let ci = f.lang.is_case_insensitive();
-                    matches!(f.lang, LangId::CSharp | LangId::VisualBasic)
-                        && f.symbols.iter().any(|s| {
-                            eq_name(&s.name, symbol, ci)
-                                && s.trait_name
-                                    .as_deref()
-                                    .is_some_and(|t| eq_name(t, owner, ci))
-                        })
-                })
-            });
-            if extension_def {
-                let dotnet: Vec<PathBuf> = scan
-                    .symbol_only
-                    .iter()
-                    .filter(|p| {
-                        for_path(p)
-                            .is_some_and(|l| matches!(l.id(), LangId::CSharp | LangId::VisualBasic))
-                    })
-                    .cloned()
-                    .collect();
-                self.load_files_parallel(&dotnet);
-                symbol_candidates.extend(dotnet);
-            } else if !extra_tokens.is_empty() && !scan.symbol_only.is_empty() {
-                let alts: Vec<String> = extra_tokens.iter().map(|t| regex_escape(t)).collect();
-                let extra_pat = format!(r"(?-u)\b({})\b", alts.join("|"));
-                if let Ok(phase2) =
-                    filter_paths_matching(&scan.symbol_only, &extra_pat, MAX_SCAN_FILES)
-                {
-                    self.load_files_parallel(&phase2);
-                    symbol_candidates.extend(phase2);
-                }
-            }
-            // Link companion Angular `.html` templates matching loaded `.ts` component files.
-            if !scan.symbol_only.is_empty() {
-                let sym_only_set: HashSet<&PathBuf> = scan.symbol_only.iter().collect();
-                let mut companion_htmls: Vec<PathBuf> = Vec::new();
-                for p in &owner_parse_list {
-                    if p.extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("ts"))
-                    {
-                        let html_p = p.with_extension("html");
-                        if sym_only_set.contains(&html_p) && !companion_htmls.contains(&html_p) {
-                            companion_htmls.push(html_p);
-                        }
-                    }
-                }
-                // `UserCard.title`: `UserCard.vue` declares its props without naming itself.
-                companion_htmls.extend(self.files_named(owner).into_iter().filter(|p| {
-                    sym_only_set.contains(p)
-                        && p.extension()
-                            .is_some_and(|e| e.eq_ignore_ascii_case("vue") || e == "svelte")
-                }));
-                if !companion_htmls.is_empty() {
-                    self.load_files_parallel(&companion_htmls);
-                    symbol_candidates.extend(companion_htmls);
-                }
-            }
-            // `utils.parse` with `import * as utils from './utils'`: `utils.ts` names `parse`
-            // but not `utils`.
-            let modules: HashSet<String> = symbol_candidates
-                .iter()
-                .filter_map(|p| self.files.get(p))
-                .flat_map(|f| f.imports.iter())
-                .filter(|i| is_module_import(i, owner))
-                .map(module_dir_name)
-                .collect();
-            let module_files: Vec<PathBuf> = scan
-                .symbol_only
-                .iter()
-                .filter(|p| modules.iter().any(|m| in_module(p, m)))
-                .cloned()
-                .collect();
-            self.load_files_parallel(&module_files);
-            symbol_candidates.extend(module_files);
-            // A file can call `owner.symbol` without ever naming `owner`: the type comes from a
-            // return value (`users.find(id).getName()`). For a symbol this rare, parse them all.
-            if scan.symbol_only.len() <= MAX_SYMBOL_ONLY_PARSE {
-                self.load_files_parallel(&scan.symbol_only);
-                symbol_candidates.extend(scan.symbol_only.iter().cloned());
-            }
-            symbol_candidates.sort();
-            symbol_candidates.dedup();
-            (symbol_candidates, exact, hierarchy)
+            self.owner_candidates(owner, symbol)?
         } else {
-            // Only allow 1 helper lookup when overload argument types need resolving.
-            self.extra_walks_remaining = usize::from(arg_types.is_some());
-            let scan = self.search_ident(symbol, MAX_SCAN_FILES)?;
-            self.note_truncated(scan.total_matched.saturating_sub(scan.files.len()));
-            let mut candidates = scan.files;
-            self.load_files_parallel(&candidates);
-            // `import UserCard from './UserCard.vue'`: a single-file component is named only by
-            // its file, which need not mention `UserCard` or `<user-card>`.
-            let pascal = pascal_case(symbol);
-            let sfc: Vec<PathBuf> = candidates
-                .iter()
-                .filter_map(|p| Some((p.parent()?, self.files.get(p)?)))
-                .flat_map(|(dir, f)| f.imports.iter().map(move |i| (dir, i)))
-                .filter(|(_, i)| i.local_name == pascal)
-                .filter_map(|(dir, i)| {
-                    let m = i.module_path.trim_matches(['"', '\'', '`']);
-                    let rel = m.strip_suffix(".vue").or(m.strip_suffix(".svelte"))?;
-                    rel.starts_with('.').then(|| {
-                        let mut target = dir.to_path_buf();
-                        for seg in m.split('/') {
-                            match seg {
-                                "." | "" => {}
-                                ".." => {
-                                    target.pop();
-                                }
-                                s => target.push(s),
-                            }
-                        }
-                        target
-                    })
-                })
-                .filter(|p| crate::vfs::is_file(p) && !candidates.contains(p))
-                .collect();
-            self.load_files_parallel(&sfc);
-            candidates.extend(sfc);
+            let candidates = self.symbol_candidates(symbol, arg_types.is_some())?;
             (candidates, HashSet::new(), HashSet::new())
         };
 
@@ -2525,6 +1588,420 @@ impl QuerySession {
                 }
             }
         }
+        let (mut calls, filtered_out) = self.match_symbol_calls(
+            &candidates,
+            symbol,
+            owner_type,
+            arg_types,
+            &defs,
+            &exact_types,
+            &hierarchy_types,
+            &accessors,
+        );
+
+        // `getByTestId('login')`, `cy.get('[data-cy=login]')` use a `data-testid="login"` hook.
+        let hook_def = defs.iter().any(|d| {
+            ["data-test", "data-cy", "data-qa"]
+                .iter()
+                .any(|h| d.def.signature.contains(h))
+        });
+        if owner_type.is_none() && (selector_hint || hook_def) {
+            self.collect_string_selector_matches(
+                &candidates,
+                symbol,
+                &defs,
+                !selector_hint,
+                &mut calls,
+            );
+        }
+
+        self.match_method_refs(
+            &candidates,
+            symbol,
+            owner_type,
+            &defs,
+            &exact_types,
+            &hierarchy_types,
+            &mut calls,
+        );
+        if field_query {
+            self.match_field_accesses(
+                &candidates,
+                symbol,
+                &field_defs,
+                &exact_types,
+                &hierarchy_types,
+                &mut calls,
+            );
+        }
+
+        calls.sort_by(|a, b| {
+            a.confidence
+                .cmp(&b.confidence)
+                .then_with(|| a.path.cmp(&b.path))
+                .then_with(|| a.line.cmp(&b.line))
+        });
+
+        let callees = self.collect_outgoing_callees(&defs);
+        let suggestions = if defs.is_empty() && calls.is_empty() && filtered_out == 0 {
+            self.suggest_similar_names(symbol)
+        } else {
+            Vec::new()
+        };
+
+        Ok(self.build_result(
+            raw_query,
+            symbol,
+            &defs,
+            &[],
+            &calls,
+            filtered_out,
+            &callees,
+            &suggestions,
+            max_results,
+            include_source,
+            ResultKind::Calls,
+        ))
+    }
+
+    /// Qualified queries mostly resolve from the files that mention the owner or member;
+    /// a helper's type in another file (`repo.find(1).save()` with `Repo` elsewhere) is
+    /// found by file name (`files_named`), as a content walk would double the query time.
+    fn owner_candidates(&mut self, owner: &str, symbol: &str) -> Result<OwnerScope, String> {
+        self.extra_walks_remaining = 0;
+        let exts = all_extensions();
+        let owner_esc = regex_escape(owner);
+        let owner_pat = format!(r"(?-u)\b{owner_esc}\b");
+        let sym_pat = ident_boundary_pattern(symbol);
+        let combined_pat = format!(r"(?-u)\b{owner_esc}\b|{sym_pat}");
+
+        let scan = scan_owner_and_symbol(
+            &self.root,
+            &owner_pat,
+            &sym_pat,
+            &combined_pat,
+            &exts,
+            MAX_OWNER_FILES,
+            MAX_SYMBOL_ONLY_FILES,
+        )?;
+        self.note_truncated(scan.truncated_files);
+        for p in scan.source_files {
+            if let Some(dir) = p.parent() {
+                self.files_by_dir
+                    .entry(dir.to_path_buf())
+                    .or_default()
+                    .push(p.clone());
+            }
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                self.files_by_name
+                    .entry(flat_name(stem))
+                    .or_default()
+                    .push(p);
+            }
+        }
+
+        let mut owner_parse_list = scan.owner_and_symbol.clone();
+        let prod_owner_only: Vec<&PathBuf> = scan
+            .owner_only
+            .iter()
+            .filter(|p| !is_non_prod_path(Path::new(&self.rel_path(p))))
+            .collect();
+        if !prod_owner_only.is_empty() {
+            for p in prod_owner_only.into_iter().take(MAX_OWNER_ONLY_PARSE) {
+                owner_parse_list.push(p.clone());
+            }
+        } else {
+            for p in scan.owner_only.iter().take(MAX_OWNER_ONLY_TEST_PARSE) {
+                owner_parse_list.push(p.clone());
+            }
+        }
+        self.load_files_parallel(&owner_parse_list);
+
+        let (exact, supers, subs, extra_tokens) =
+            collect_owner_context(&owner_parse_list, &self.files, owner, symbol);
+        let mut hierarchy: HashSet<String> = supers.union(&subs).cloned().collect();
+
+        // Ancestors matter mostly when the owner inherits `symbol`: ancestors that declare it
+        // contain `symbol` and are reached through `symbol_only` without a walk.
+        // shortcut: when the owner overrides `symbol`, an ancestor reachable only through an
+        // intermediate type lacking `symbol` is missed; walk upward too if recall matters
+        // more than one extra full-tree walk per query.
+        let owner_defines_symbol = owner_parse_list.iter().any(|p| {
+            self.files.get(p).is_some_and(|f| {
+                let ci = f.lang.is_case_insensitive();
+                f.symbols.iter().any(|s| {
+                    eq_name(&s.name, symbol, ci)
+                        && s.owner_type
+                            .as_deref()
+                            .is_some_and(|o| eq_name(o, owner, ci))
+                })
+            })
+        });
+
+        // Transitive closure (up to 4 rounds), walking ancestors upward and descendants
+        // downward separately so siblings never leak into the hierarchy.
+        let mut seen_types: HashSet<String> = exact.union(&hierarchy).cloned().collect();
+        let mut up: Vec<String> = supers.into_iter().collect();
+        let mut down: Vec<String> = subs.into_iter().collect();
+        up.sort();
+        down.sort();
+        let usable = |ts: &[String]| -> Vec<String> {
+            ts.iter()
+                .filter(|t| t.len() >= 3 && !IGNORED_UNIVERSAL_TYPES.contains(&t.as_str()))
+                .cloned()
+                .collect()
+        };
+        let alt_pat = |ts: &[String]| {
+            let alts: Vec<String> = ts.iter().map(|t| regex_escape(t)).collect();
+            format!(r"(?-u)\b({})\b", alts.join("|"))
+        };
+
+        let mut symbol_candidates = scan.owner_and_symbol;
+        // Generated members (Lombok `getName()`) are not in the file text, so the owner's own
+        // file qualifies through its parsed symbols.
+        for p in &owner_parse_list {
+            let generated = self.files.get(p).is_some_and(|f| {
+                let ci = f.lang.is_case_insensitive();
+                f.symbols.iter().any(|s| {
+                    eq_name(&s.name, symbol, ci)
+                        && s.owner_type
+                            .as_deref()
+                            .is_some_and(|o| eq_name(o, owner, ci))
+                })
+            });
+            if generated && !symbol_candidates.contains(p) {
+                symbol_candidates.push(p.clone());
+            }
+        }
+        for round in 0..4 {
+            let up_tokens = usable(&up);
+            let down_tokens = usable(&down);
+            if up_tokens.is_empty() && down_tokens.is_empty() {
+                break;
+            }
+            let mut all_tokens = up_tokens.clone();
+            all_tokens.extend(down_tokens.iter().cloned());
+            if !scan.symbol_only.is_empty()
+                && let Ok(phase2) =
+                    filter_paths_matching(&scan.symbol_only, &alt_pat(&all_tokens), MAX_SCAN_FILES)
+            {
+                self.load_files_parallel(&phase2);
+                symbol_candidates.extend(phase2);
+            }
+            // A full walk only finds types whose files lack `symbol`: intermediate
+            // descendants of extendable types, or ancestors of an owner inheriting `symbol`.
+            let mut walk_tokens: Vec<String> = if owner_defines_symbol {
+                Vec::new()
+            } else {
+                up_tokens.clone()
+            };
+            walk_tokens.extend(
+                down_tokens
+                    .iter()
+                    .filter(|t| !self.is_leaf_type(t))
+                    .cloned(),
+            );
+            if round < 2
+                && !walk_tokens.is_empty()
+                && walk_tokens.len() <= 25
+                && let Ok(extra_scan) =
+                    find_candidate_files(&self.root, &alt_pat(&walk_tokens), &exts, 200)
+            {
+                self.note_truncated(
+                    extra_scan
+                        .total_matched
+                        .saturating_sub(extra_scan.files.len()),
+                );
+                self.load_files_parallel(&extra_scan.files);
+            }
+
+            // Every loaded file is inspected: declarations already in memory cost no I/O.
+            let mut next_up: Vec<String> = Vec::new();
+            let mut next_down: Vec<String> = Vec::new();
+            for facts in self.files.values() {
+                let ci = facts.lang.is_case_insensitive();
+                for td in &facts.types {
+                    if IGNORED_UNIVERSAL_TYPES.contains(&td.name.as_str()) {
+                        continue;
+                    }
+                    if td
+                        .supertypes
+                        .iter()
+                        .any(|s| down_tokens.iter().any(|ft| eq_name(s, ft, ci)))
+                        && !set_contains(&seen_types, &td.name, ci)
+                    {
+                        next_down.push(td.name.clone());
+                    }
+                    if up_tokens.iter().any(|ft| eq_name(&td.name, ft, ci)) {
+                        for sup in &td.supertypes {
+                            if !IGNORED_UNIVERSAL_TYPES.contains(&sup.as_str())
+                                && !set_contains(&seen_types, sup, ci)
+                            {
+                                next_up.push(sup.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            for next in [&mut next_up, &mut next_down] {
+                next.sort();
+                next.dedup();
+                for t in next.iter() {
+                    hierarchy.insert(t.clone());
+                    seen_types.insert(t.clone());
+                }
+            }
+            up = next_up;
+            down = next_down;
+        }
+
+        // C# extension methods (`app.MapDefaultEndpoints()`) are called without naming their
+        // static class, so every file naming the method is a candidate.
+        let extension_def = owner_parse_list.iter().any(|p| {
+            self.files.get(p).is_some_and(|f| {
+                let ci = f.lang.is_case_insensitive();
+                matches!(f.lang, LangId::CSharp | LangId::VisualBasic)
+                    && f.symbols.iter().any(|s| {
+                        eq_name(&s.name, symbol, ci)
+                            && s.trait_name
+                                .as_deref()
+                                .is_some_and(|t| eq_name(t, owner, ci))
+                    })
+            })
+        });
+        if extension_def {
+            let dotnet: Vec<PathBuf> = scan
+                .symbol_only
+                .iter()
+                .filter(|p| {
+                    for_path(p)
+                        .is_some_and(|l| matches!(l.id(), LangId::CSharp | LangId::VisualBasic))
+                })
+                .cloned()
+                .collect();
+            self.load_files_parallel(&dotnet);
+            symbol_candidates.extend(dotnet);
+        } else if !extra_tokens.is_empty() && !scan.symbol_only.is_empty() {
+            let alts: Vec<String> = extra_tokens.iter().map(|t| regex_escape(t)).collect();
+            let extra_pat = format!(r"(?-u)\b({})\b", alts.join("|"));
+            if let Ok(phase2) = filter_paths_matching(&scan.symbol_only, &extra_pat, MAX_SCAN_FILES)
+            {
+                self.load_files_parallel(&phase2);
+                symbol_candidates.extend(phase2);
+            }
+        }
+        // Link companion Angular `.html` templates matching loaded `.ts` component files.
+        if !scan.symbol_only.is_empty() {
+            let sym_only_set: HashSet<&PathBuf> = scan.symbol_only.iter().collect();
+            let mut companion_htmls: Vec<PathBuf> = Vec::new();
+            for p in &owner_parse_list {
+                if p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("ts"))
+                {
+                    let html_p = p.with_extension("html");
+                    if sym_only_set.contains(&html_p) && !companion_htmls.contains(&html_p) {
+                        companion_htmls.push(html_p);
+                    }
+                }
+            }
+            // `UserCard.title`: `UserCard.vue` declares its props without naming itself.
+            companion_htmls.extend(self.files_named(owner).into_iter().filter(|p| {
+                sym_only_set.contains(p)
+                    && p.extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("vue") || e == "svelte")
+            }));
+            if !companion_htmls.is_empty() {
+                self.load_files_parallel(&companion_htmls);
+                symbol_candidates.extend(companion_htmls);
+            }
+        }
+        // `utils.parse` with `import * as utils from './utils'`: `utils.ts` names `parse`
+        // but not `utils`.
+        let modules: HashSet<String> = symbol_candidates
+            .iter()
+            .filter_map(|p| self.files.get(p))
+            .flat_map(|f| f.imports.iter())
+            .filter(|i| is_module_import(i, owner))
+            .map(module_dir_name)
+            .collect();
+        let module_files: Vec<PathBuf> = scan
+            .symbol_only
+            .iter()
+            .filter(|p| modules.iter().any(|m| in_module(p, m)))
+            .cloned()
+            .collect();
+        self.load_files_parallel(&module_files);
+        symbol_candidates.extend(module_files);
+        // A file can call `owner.symbol` without ever naming `owner`: the type comes from a
+        // return value (`users.find(id).getName()`). For a symbol this rare, parse them all.
+        if scan.symbol_only.len() <= MAX_SYMBOL_ONLY_PARSE {
+            self.load_files_parallel(&scan.symbol_only);
+            symbol_candidates.extend(scan.symbol_only.iter().cloned());
+        }
+        symbol_candidates.sort();
+        symbol_candidates.dedup();
+        Ok((symbol_candidates, exact, hierarchy))
+    }
+
+    /// Files that may define or call a bare `symbol`; `resolve_args` allows one helper lookup.
+    fn symbol_candidates(
+        &mut self,
+        symbol: &str,
+        resolve_args: bool,
+    ) -> Result<Vec<PathBuf>, String> {
+        // Only allow 1 helper lookup when overload argument types need resolving.
+        self.extra_walks_remaining = usize::from(resolve_args);
+        let scan = self.search_ident(symbol, MAX_SCAN_FILES)?;
+        self.note_truncated(scan.total_matched.saturating_sub(scan.files.len()));
+        let mut candidates = scan.files;
+        self.load_files_parallel(&candidates);
+        // `import UserCard from './UserCard.vue'`: a single-file component is named only by
+        // its file, which need not mention `UserCard` or `<user-card>`.
+        let pascal = pascal_case(symbol);
+        let sfc: Vec<PathBuf> = candidates
+            .iter()
+            .filter_map(|p| Some((p.parent()?, self.files.get(p)?)))
+            .flat_map(|(dir, f)| f.imports.iter().map(move |i| (dir, i)))
+            .filter(|(_, i)| i.local_name == pascal)
+            .filter_map(|(dir, i)| {
+                let m = i.module_path.trim_matches(['"', '\'', '`']);
+                let rel = m.strip_suffix(".vue").or(m.strip_suffix(".svelte"))?;
+                rel.starts_with('.').then(|| {
+                    let mut target = dir.to_path_buf();
+                    for seg in m.split('/') {
+                        match seg {
+                            "." | "" => {}
+                            ".." => {
+                                target.pop();
+                            }
+                            s => target.push(s),
+                        }
+                    }
+                    target
+                })
+            })
+            .filter(|p| crate::vfs::is_file(p) && !candidates.contains(p))
+            .collect();
+        self.load_files_parallel(&sfc);
+        candidates.extend(sfc);
+        Ok(candidates)
+    }
+
+    /// Calls of `symbol` (or its Java accessors) in `candidates` that bind to `defs`, and how
+    /// many same-named calls were dropped as binding elsewhere.
+    #[allow(clippy::too_many_arguments)]
+    fn match_symbol_calls(
+        &mut self,
+        candidates: &[PathBuf],
+        symbol: &str,
+        owner_type: Option<&str>,
+        arg_types: Option<&[String]>,
+        defs: &[MatchedDef],
+        exact_types: &HashSet<String>,
+        hierarchy_types: &HashSet<String>,
+        accessors: &[String],
+    ) -> (Vec<MatchedCall>, usize) {
         let wanted = |name: &str, ci: bool| {
             eq_name(name, symbol, ci) || accessors.iter().any(|a| eq_name(name, a, ci))
         };
@@ -2539,8 +2016,8 @@ impl QuerySession {
                 f.symbols.iter().any(|s| {
                     eq_name(&s.name, symbol, ci)
                         && s.owner_type.as_deref().is_some_and(|o| {
-                            !set_contains(&exact_types, o, ci)
-                                && !set_contains(&hierarchy_types, o, ci)
+                            !set_contains(exact_types, o, ci)
+                                && !set_contains(hierarchy_types, o, ci)
                         })
                 })
             });
@@ -2559,7 +2036,7 @@ impl QuerySession {
             .filter_map(|d| d.def.owner_type.as_deref())
             .collect();
 
-        for path in &candidates {
+        for path in candidates {
             let has_match = self.files.get(path).is_some_and(|f| {
                 let ci = f.lang.is_case_insensitive();
                 f.calls.iter().any(|c| wanted(&c.callee_name, ci))
@@ -2692,7 +2169,7 @@ impl QuerySession {
                                         && t.supertypes.iter().any(|sup| {
                                             let base = normalize_type_name(sup);
                                             let last = base.rsplit('.').next().unwrap_or(&base);
-                                            set_contains(&hierarchy_types, last, ci)
+                                            set_contains(hierarchy_types, last, ci)
                                         })
                                 })
                         })
@@ -2700,14 +2177,14 @@ impl QuerySession {
                         filtered_out += 1;
                         continue;
                     }
-                    if set_contains(&exact_types, &resolved_base, ci) {
+                    if set_contains(exact_types, &resolved_base, ci) {
                         let shown = if type_package(&resolved_ty).is_some() {
                             &resolved_ty
                         } else {
                             &resolved_base
                         };
                         format!("{shown} ({how})")
-                    } else if set_contains(&hierarchy_types, &resolved_base, ci) {
+                    } else if set_contains(hierarchy_types, &resolved_base, ci) {
                         // A receiver typed as an external base (`TextWriter`) can dispatch to any
                         // override; attributing it to this derived override is speculative and
                         // shows up as hierarchy FP noise. Keep only repo-known hierarchy receivers.
@@ -2739,8 +2216,8 @@ impl QuerySession {
                                     end_byte: call.byte_offset,
                                 },
                                 &resolved_base,
-                                &exact_types,
-                                &hierarchy_types,
+                                exact_types,
+                                hierarchy_types,
                                 ci,
                             )
                         {
@@ -2873,70 +2350,7 @@ impl QuerySession {
                 });
             }
         }
-
-        // `getByTestId('login')`, `cy.get('[data-cy=login]')` use a `data-testid="login"` hook.
-        let hook_def = defs.iter().any(|d| {
-            ["data-test", "data-cy", "data-qa"]
-                .iter()
-                .any(|h| d.def.signature.contains(h))
-        });
-        if owner_type.is_none() && (selector_hint || hook_def) {
-            self.collect_string_selector_matches(
-                &candidates,
-                symbol,
-                &defs,
-                !selector_hint,
-                &mut calls,
-            );
-        }
-
-        self.match_method_refs(
-            &candidates,
-            symbol,
-            owner_type,
-            &defs,
-            &exact_types,
-            &hierarchy_types,
-            &mut calls,
-        );
-        if field_query {
-            self.match_field_accesses(
-                &candidates,
-                symbol,
-                &field_defs,
-                &exact_types,
-                &hierarchy_types,
-                &mut calls,
-            );
-        }
-
-        calls.sort_by(|a, b| {
-            a.confidence
-                .cmp(&b.confidence)
-                .then_with(|| a.path.cmp(&b.path))
-                .then_with(|| a.line.cmp(&b.line))
-        });
-
-        let callees = self.collect_outgoing_callees(&defs);
-        let suggestions = if defs.is_empty() && calls.is_empty() && filtered_out == 0 {
-            self.suggest_similar_names(symbol)
-        } else {
-            Vec::new()
-        };
-
-        Ok(self.build_result(
-            raw_query,
-            symbol,
-            &defs,
-            &[],
-            &calls,
-            filtered_out,
-            &callees,
-            &suggestions,
-            max_results,
-            include_source,
-            ResultKind::Calls,
-        ))
+        (calls, filtered_out)
     }
 
     /// Methods used as values (`r.Get(path, h.List)`, `this::save`): listed only where the
@@ -5977,60 +5391,8 @@ fn levenshtein(a: &str, b: &str) -> usize {
     prev[n]
 }
 
-fn extract_quoted_phrases(trimmed: &str) -> Option<Vec<String>> {
-    let mut s = trimmed;
-    let mut out = Vec::new();
-    while !s.is_empty() {
-        let quote = s.as_bytes().first().copied()?;
-        if !matches!(quote, b'"' | b'\'') {
-            return None;
-        }
-        let rest = &s[1..];
-        let close = rest.find(quote as char)?;
-        let inner = rest[..close].trim();
-        if inner.len() < 3 {
-            return None;
-        }
-        out.push(inner.to_string());
-        s = &rest[close + 1..];
-        if s.is_empty() {
-            break;
-        }
-        if !s.starts_with(char::is_whitespace) {
-            return None;
-        }
-        s = s.trim_start();
-    }
-    (2..=MAX_EXACT_TERMS).contains(&out.len()).then_some(out)
-}
-
-/// Quoted text, or 3+ words whose words after the first are plain lowercase, reads as a
-/// message (`Working outside of application context`) rather than a list of identifiers.
-fn looks_like_sentence(raw: &str) -> bool {
-    let t = raw.trim();
-    if extract_quoted_phrases(t).is_some() {
-        return true;
-    }
-    if t.len() >= 2
-        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
-    {
-        return true;
-    }
-    let words: Vec<&str> = t.split_whitespace().collect();
-    words.len() >= 3
-        && words[1..].iter().all(|w| {
-            w.chars()
-                .all(|c| c.is_lowercase() || c.is_ascii_punctuation() && c != '_')
-        })
-}
-
 fn is_zero(v: &usize) -> bool {
     *v == 0
-}
-
-fn looks_like_file_path(q: &str) -> bool {
-    !q.contains(char::is_whitespace)
-        && (q.contains('/') || q.contains('\\') || for_path(Path::new(q)).is_some())
 }
 
 pub(crate) fn ident_boundary_pattern(ident: &str) -> String {
@@ -6259,80 +5621,6 @@ fn lexical_outers(facts: &FileFacts, inner: &str) -> Vec<String> {
     outers.into_iter().map(|t| t.name.clone()).collect()
 }
 
-/// Spring Data / MyBatis-Plus repositories: the library's own methods are not in the repo, so
-/// `interface Users extends JpaRepository<User, Long>` would leave `users.findById(1).get()`
-/// untyped. (type names, type parameters, (method, return type) over those parameters.)
-type LibGeneric = (
-    &'static [&'static str],
-    &'static [&'static str],
-    &'static [(&'static str, &'static str)],
-);
-const LIBRARY_GENERICS: &[LibGeneric] = &[
-    (
-        &[
-            "CrudRepository",
-            "ListCrudRepository",
-            "PagingAndSortingRepository",
-            "ListPagingAndSortingRepository",
-            "JpaRepository",
-            "MongoRepository",
-            "ReactiveCrudRepository",
-            "ReactiveSortingRepository",
-            "ReactiveMongoRepository",
-            "R2dbcRepository",
-            "ElasticsearchRepository",
-            "CassandraRepository",
-            "KeyValueRepository",
-        ],
-        &["T", "ID"],
-        &[
-            ("findById", "Optional<T>"),
-            ("findAll", "List<T>"),
-            ("findAllById", "List<T>"),
-            ("save", "T"),
-            ("saveAndFlush", "T"),
-            ("saveAll", "List<T>"),
-            ("getReferenceById", "T"),
-            ("getById", "T"),
-            ("getOne", "T"),
-            ("findOne", "Optional<T>"),
-        ],
-    ),
-    (
-        &["BaseMapper"],
-        &["T"],
-        &[
-            ("selectById", "T"),
-            ("selectOne", "T"),
-            ("selectList", "List<T>"),
-            ("selectBatchIds", "List<T>"),
-            ("selectPage", "Page<T>"),
-        ],
-    ),
-    (
-        &["IService"],
-        &["T"],
-        &[
-            ("getById", "T"),
-            ("getOne", "T"),
-            ("list", "List<T>"),
-            ("listByIds", "List<T>"),
-            ("page", "Page<T>"),
-        ],
-    ),
-    (
-        &["ServiceImpl"],
-        &["M", "T"],
-        &[
-            ("getById", "T"),
-            ("getOne", "T"),
-            ("list", "List<T>"),
-            ("listByIds", "List<T>"),
-            ("page", "Page<T>"),
-        ],
-    ),
-];
-
 /// Return type of a library generic's method with its parameters read as `args`.
 fn library_return_type(
     sup: &str,
@@ -6379,32 +5667,6 @@ fn apply_subst(raw: &str, subst: &[(String, String)]) -> String {
     out
 }
 
-/// `data-test="odeslat"`, `[data-test=odeslat]`: the spellings an attribute selector appears in
-/// (HTML, a CSS selector in a string, an escaped string). None unless the query has that shape.
-fn attribute_phrases(q: &str) -> Option<Vec<String>> {
-    let q = q.trim();
-    let inner = q
-        .strip_prefix('[')
-        .map_or(q, |s| s.strip_suffix(']').unwrap_or(s));
-    let (name, value) = inner.split_once('=')?;
-    let (name, value) = (name.trim(), value.trim().trim_matches(['"', '\'', '\\']));
-    let name_ok = !name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'));
-    let value_ok = !value.is_empty()
-        && !value.starts_with('=')
-        && !value.contains(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '[' | ']'));
-    (name_ok && value_ok).then(|| {
-        vec![
-            format!("{name}=\"{value}\""),
-            format!("{name}='{value}'"),
-            format!("{name}=\\\"{value}\\\""),
-            format!("{name}={value}"),
-        ]
-    })
-}
-
 fn resolve_import_alias(facts: &FileFacts, name: &str) -> String {
     let norm = normalize_type_name(name);
     let ci = facts.lang.is_case_insensitive();
@@ -6438,128 +5700,6 @@ fn lookup_field_in_facts(facts: &FileFacts, owner_type: &str, field_name: &str) 
 /// `all.stream().filter(..).forEach(s -> ..)` need about six levels.
 const MAX_RESOLVE_DEPTH: u8 = 8;
 
-const MOCK_IDENTITY_METHODS: &[&str] = &[
-    "Received",
-    "DidNotReceive",
-    "ReceivedWithAnyArgs",
-    "DidNotReceiveWithAnyArgs",
-];
-
-/// Built-in value and library types whose members are never a repo definition (see the bare-name
-/// branch of call matching): language primitives, strings, web/runtime globals, core collections.
-const BUILTIN_RECEIVER_TYPES: &[&str] = &[
-    "string",
-    "str",
-    "String",
-    "number",
-    "Number",
-    "bigint",
-    "boolean",
-    "bool",
-    "Boolean",
-    "symbol",
-    "int",
-    "Integer",
-    "long",
-    "Long",
-    "short",
-    "byte",
-    "char",
-    "Character",
-    "float",
-    "double",
-    "Double",
-    "decimal",
-    "usize",
-    "isize",
-    "u8",
-    "u16",
-    "u32",
-    "u64",
-    "i32",
-    "i64",
-    "f32",
-    "f64",
-    "object",
-    "Object",
-    "any",
-    "unknown",
-    "void",
-    "JSON",
-    "Math",
-    "Array",
-    "Date",
-    "RegExp",
-    "Map",
-    "Set",
-    "WeakMap",
-    "WeakSet",
-    "Promise",
-    "URL",
-    "URLSearchParams",
-    "Headers",
-    "FormData",
-    "Blob",
-    "ArrayBuffer",
-    "Uint8Array",
-    "Int8Array",
-    "Uint16Array",
-    "Uint32Array",
-    "Float32Array",
-    "Float64Array",
-    "Buffer",
-    "Deno",
-    "Bun",
-    "TextEncoder",
-    "TextDecoder",
-    "AbortController",
-    "TemplateStringsArray",
-    "bytes",
-    "list",
-    "dict",
-    "set",
-    "tuple",
-    "frozenset",
-];
-
-/// Members every collection type has itself: called on a collection they never reach its elements.
-const COLLECTION_OWN_METHODS: &[&str] = &[
-    "Add",
-    "AddRange",
-    "Clear",
-    "Contains",
-    "Count",
-    "Remove",
-    "RemoveAt",
-    "RemoveAll",
-    "Insert",
-    "IndexOf",
-    "Sort",
-    "Reverse",
-    "ToArray",
-    "CopyTo",
-    "add",
-    "addAll",
-    "remove",
-    "clear",
-    "contains",
-    "size",
-    "isEmpty",
-    "indexOf",
-    "sort",
-    "toArray",
-    "push",
-    "pop",
-    "peek",
-    "offer",
-    "poll",
-    "append",
-    "extend",
-    "insert",
-    "len",
-    "is_empty",
-];
-
 /// A plain collection type (`List<Cart>`, `Vec<Cart>`, `list[Cart]`), not a wrapper such as
 /// `Optional<Cart>` or `Task<Cart>` whose members are the element's.
 fn is_plain_collection(raw: &str) -> bool {
@@ -6589,110 +5729,6 @@ fn is_plain_collection(raw: &str) -> bool {
                 | "IReadOnlyCollection"
         )
 }
-
-/// Library methods that keep a collection's element type (see `resolve_call_return_type`).
-const ELEMENT_PRESERVING_METHODS: &[&str] = &[
-    // Java streams / collections / Optional
-    "stream",
-    "parallelStream",
-    "filter",
-    "sorted",
-    "distinct",
-    "peek",
-    "limit",
-    "skip",
-    "toList",
-    "collect",
-    "get",
-    "getFirst",
-    "getLast",
-    "findFirst",
-    "findAny",
-    "orElse",
-    "orElseThrow",
-    "orElseGet",
-    "iterator",
-    "next",
-    // Spring / Reactor: `ResponseEntity<T>.getBody()`, `Page<T>.getContent()`, `Mono<T>.block()`.
-    "getBody",
-    "getContent",
-    "block",
-    "blockFirst",
-    "blockLast",
-    "poll",
-    "pop",
-    "element",
-    "join",
-    // Rust iterators over a collection keep its element type
-    "iter",
-    "iter_mut",
-    "into_iter",
-    "cloned",
-    "copied",
-    "rev",
-    "take",
-    // Rust Option / Result
-    "unwrap",
-    "expect",
-    "unwrap_or",
-    "unwrap_or_else",
-    "unwrap_or_default",
-    // C# LINQ / EF Core / tasks
-    "Where",
-    "OrderBy",
-    "OrderByDescending",
-    "ThenBy",
-    "ThenByDescending",
-    "Skip",
-    "Take",
-    "SkipWhile",
-    "TakeWhile",
-    "Distinct",
-    "DistinctBy",
-    "Reverse",
-    "ToList",
-    "ToArray",
-    "ToHashSet",
-    "AsEnumerable",
-    "AsQueryable",
-    "AsNoTracking",
-    "Include",
-    "ThenInclude",
-    "First",
-    "FirstOrDefault",
-    "Last",
-    "LastOrDefault",
-    "Single",
-    "SingleOrDefault",
-    "ElementAt",
-    "ElementAtOrDefault",
-    "Find",
-    "FindLast",
-    "MinBy",
-    "MaxBy",
-    "ToListAsync",
-    "ToArrayAsync",
-    "FirstAsync",
-    "FirstOrDefaultAsync",
-    "SingleAsync",
-    "SingleOrDefaultAsync",
-    "FindAsync",
-    "GetAwaiter",
-    "GetResult",
-    "Result",
-    // TS/JS arrays and promises
-    "slice",
-    "concat",
-    "reverse",
-    "sort",
-    "toSorted",
-    "toReversed",
-    "find",
-    "findLast",
-    "at",
-    "shift",
-    "asObservable",
-];
 
 /// `T`, `E`, `TEntity`: a generic parameter rather than a concrete type.
 fn is_type_param(t: &str) -> bool {
