@@ -104,6 +104,60 @@ impl LangId {
         matches!(self, LangId::VisualBasic | LangId::Pascal | LangId::Sql)
     }
 
+    pub fn is_ts_js(self) -> bool {
+        matches!(self, LangId::TypeScript | LangId::JavaScript)
+    }
+
+    pub fn is_c_cpp(self) -> bool {
+        matches!(self, LangId::C | LangId::Cpp)
+    }
+
+    pub fn is_rust_go(self) -> bool {
+        matches!(self, LangId::Rust | LangId::Go)
+    }
+
+    pub fn is_cs_vb(self) -> bool {
+        matches!(self, LangId::CSharp | LangId::VisualBasic)
+    }
+
+    /// Languages whose overloads are separate methods told apart by their arguments (TypeScript's
+    /// overload signatures share one body; Scala's implicit parameter lists hide arguments). C is
+    /// in: a `.h` header parses as C and may hold C++ classes, and a C file's one definition per
+    /// name has no sibling to tell apart.
+    pub fn overloaded(self) -> bool {
+        matches!(
+            self,
+            LangId::Java
+                | LangId::CSharp
+                | LangId::Kotlin
+                | LangId::Cpp
+                | LangId::C
+                | LangId::VisualBasic
+        )
+    }
+
+    /// Whether `name` is a constructor named apart from its type, called as the type
+    /// (`new Cart(..)`, `Cart(..)`).
+    pub fn ctor_named_apart(self, name: &str) -> bool {
+        match self {
+            LangId::Python => name == "__init__",
+            LangId::TypeScript | LangId::JavaScript => name == "constructor",
+            LangId::Php => name.eq_ignore_ascii_case("__construct"),
+            LangId::Ruby => name == "initialize",
+            LangId::VisualBasic => name.eq_ignore_ascii_case("new"),
+            _ => false,
+        }
+    }
+
+    /// Languages where a file's own free function shadows same-named ones elsewhere. Not C/C++
+    /// (headers declare what sources define), nor Kotlin, C#, Swift... (overloads across files).
+    pub fn own_function_shadows(self) -> bool {
+        matches!(
+            self,
+            LangId::Rust | LangId::Python | LangId::JavaScript | LangId::TypeScript | LangId::Go
+        )
+    }
+
     /// Whether code in `self` (caller) can directly call or reference a symbol defined in `target`.
     pub fn can_call(self, target: LangId) -> bool {
         if self == target {
@@ -605,6 +659,19 @@ pub enum TypeKind {
     TypeAlias,
 }
 
+impl TypeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TypeKind::Class => "class",
+            TypeKind::Interface => "interface",
+            TypeKind::Struct => "struct",
+            TypeKind::Trait => "trait",
+            TypeKind::Enum => "enum",
+            TypeKind::TypeAlias => "type_alias",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TypeDef {
     pub name: String,
@@ -632,6 +699,18 @@ pub enum SymbolKind {
     Test,
     /// A module-level constant or variable (`const MaxItems = 10`, `static NAME: &str`).
     Variable,
+}
+
+impl SymbolKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SymbolKind::Method => "method",
+            SymbolKind::Function => "function",
+            SymbolKind::Constructor => "constructor",
+            SymbolKind::Test => "test",
+            SymbolKind::Variable => "variable",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -855,6 +934,21 @@ pub struct FileFacts {
     /// Type parameters and generic supertypes of this file's types (Java and C# so far); lets a
     /// return type `T` of an inherited method become `User` for `extends BaseService<User, Long>`.
     pub generics: Generics,
+}
+
+impl SymbolDef {
+    /// `Owner.name`, or the bare name of a free symbol.
+    pub fn qualified_name(&self) -> String {
+        match &self.owner_type {
+            Some(owner) => format!("{owner}.{}", self.name),
+            None => self.name.clone(),
+        }
+    }
+}
+
+/// Serde's `skip_serializing_if` for counts left out at zero.
+pub fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 impl FileFacts {

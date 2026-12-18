@@ -11,7 +11,7 @@ use crate::ir::{FileFacts, Import, LangId, SymbolKind, TypeSource};
 use crate::text::{has_word, is_ident, is_ident_dollar, line_of, line_start, row, word_hits};
 
 use super::diff::{Form, Shape};
-use super::overloads::{Contract, overloaded};
+use super::overloads::Contract;
 
 /// A changed target as its uses are judged.
 pub(super) struct Judged<'a> {
@@ -99,7 +99,7 @@ pub(super) fn breaks(t: &Judged, u: &Use) -> bool {
             // An untouched overload that takes the call: it was that one's unless the changed
             // one took it too (a `cfg` twin's call may mean either).
             if t.variants.iter().any(|v| v.accepts(text))
-                && !(t.lang.is_some_and(overloaded)
+                && !(t.lang.is_some_and(LangId::overloaded)
                     && t.contract.is_none_or(|k| k.accepted_before(text)))
             {
                 return false;
@@ -389,7 +389,7 @@ fn literal_breaks(s: &Shape, lang: LangId, src: &str, at: &Site) -> bool {
     let mut keys: Vec<String> = Vec::new();
     let (mut spread, mut unkeyed, mut first_row, mut gone_here) = (false, false, true, false);
     // Rust's and Go's literals list each key as a use of its own (`member_literals`).
-    let own_rows = matches!(lang, LangId::Rust | LangId::Go);
+    let own_rows = lang.is_rust_go();
     for raw in split_top_level(&src[open + 1..close], b",") {
         // A gone key on a later row is then the removed member's own use, marked there.
         let here =

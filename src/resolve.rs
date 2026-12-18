@@ -10,7 +10,7 @@ use serde::Serialize;
 use crate::ir::{
     ArgExpr, CallSite, FileFacts, Import, LangId, LocalBinding, ParamDef, RETURN_LOCAL,
     ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
-    callback_param_type, canonical_primitive_name, dictionary_args, eq_ignore_case,
+    callback_param_type, canonical_primitive_name, dictionary_args, eq_ignore_case, is_zero,
     normalize_type_name, split_top_level,
 };
 use crate::lang::{
@@ -1414,7 +1414,7 @@ impl QuerySession {
     /// Whether a receiver-less call of `name` in `facts`' file means another function than the
     /// one in `home`: one the file defines itself, or one it imports from a file mapped elsewhere.
     fn calls_own_free_function(&self, facts: &FileFacts, name: &str, home: &Path) -> bool {
-        if !own_function_shadows(facts.lang) {
+        if !facts.lang.own_function_shadows() {
             return false;
         }
         // Go: a bare call names its own package (directory), short of a dot import.
@@ -2321,7 +2321,7 @@ impl QuerySession {
         let extension_def = owner_parse_list.iter().any(|p| {
             self.files.get(p).is_some_and(|f| {
                 let ci = f.lang.is_case_insensitive();
-                matches!(f.lang, LangId::CSharp | LangId::VisualBasic)
+                f.lang.is_cs_vb()
                     && f.symbols.iter().any(|s| {
                         eq_name(&s.name, symbol, ci)
                             && s.trait_name
@@ -2334,10 +2334,7 @@ impl QuerySession {
             let dotnet: Vec<PathBuf> = scan
                 .symbol_only
                 .iter()
-                .filter(|p| {
-                    for_path(p)
-                        .is_some_and(|l| matches!(l.id(), LangId::CSharp | LangId::VisualBasic))
-                })
+                .filter(|p| for_path(p).is_some_and(|l| l.id().is_cs_vb()))
                 .cloned()
                 .collect();
             self.load_files_parallel(&dotnet);
@@ -2490,7 +2487,7 @@ impl QuerySession {
             .iter()
             .filter(|d| {
                 self.files.get(&d.path).is_some_and(|f| {
-                    matches!(f.lang, LangId::CSharp | LangId::VisualBasic)
+                    f.lang.is_cs_vb()
                         && owner_type
                             .zip(d.def.trait_name.as_deref())
                             .is_some_and(|(o, t)| eq_name(t, o, f.lang.is_case_insensitive()))
@@ -2545,7 +2542,7 @@ impl QuerySession {
             };
             let ci = facts.lang.is_case_insensitive();
             // Only C#/VB calls can reach an extension method.
-            let ext_types: &[&str] = if matches!(facts.lang, LangId::CSharp | LangId::VisualBasic) {
+            let ext_types: &[&str] = if facts.lang.is_cs_vb() {
                 &ext_types
             } else {
                 &[]
@@ -2624,7 +2621,7 @@ impl QuerySession {
                 // Go and Rust: a receiver of unknown type may be the owner's when no other repo
                 // type defines the name; listed weakly, the reader decides.
                 } else if implicit_ok
-                    && matches!(facts.lang, LangId::Go | LangId::Rust)
+                    && facts.lang.is_rust_go()
                     && let Some(recv) = &call.receiver
                     && self
                         .resolve_receiver_type(path, &facts, call, recv, 0)
@@ -2933,7 +2930,7 @@ impl QuerySession {
                             let at = src.get(call.byte_offset..).unwrap_or("");
                             at.strip_prefix("new")
                                 .is_some_and(|r| r.starts_with(char::is_whitespace))
-                                || matches!(facts.lang, LangId::Go | LangId::Rust)
+                                || facts.lang.is_rust_go()
                                     && at
                                         .strip_prefix(call.callee_name.as_str())
                                         .is_some_and(|r| r.trim_start().starts_with('{'))
@@ -3632,7 +3629,7 @@ impl QuerySession {
             let Some(facts) = self.files.get(path) else {
                 continue;
             };
-            if !matches!(facts.lang, LangId::TypeScript | LangId::JavaScript) {
+            if !facts.lang.is_ts_js() {
                 continue;
             }
             let Some(src) = self.sources.get(path) else {
@@ -3663,10 +3660,7 @@ impl QuerySession {
                         .iter()
                         .filter(|s| s.span.start_line <= line_num && line_num <= s.span.end_line)
                         .min_by_key(|s| s.span.end_line - s.span.start_line)
-                        .map(|s| match &s.owner_type {
-                            Some(o) => format!("{o}.{}", s.name),
-                            None => s.name.clone(),
-                        })
+                        .map(|s| s.qualified_name())
                         .unwrap_or_else(|| "<top-level>".to_string());
                     additions.push(MatchedCall {
                         path: path.clone(),
@@ -3762,10 +3756,7 @@ impl QuerySession {
                                     s.span.start_line <= line_num && line_num <= s.span.end_line
                                 })
                                 .min_by_key(|s| s.span.end_line - s.span.start_line)
-                                .map(|s| match &s.owner_type {
-                                    Some(o) => format!("{o}.{}", s.name),
-                                    None => s.name.clone(),
-                                })
+                                .map(|s| s.qualified_name())
                         })
                         .unwrap_or_else(|| "<top-level>".to_string());
                     phrase_matches.push(MatchedCall {
@@ -3927,10 +3918,7 @@ impl QuerySession {
                 continue;
             };
             for (idx, sym) in facts.symbols.iter().enumerate() {
-                let full = match &sym.owner_type {
-                    Some(o) => format!("{o}.{}", sym.name),
-                    None => sym.name.clone(),
-                };
+                let full = sym.qualified_name();
                 if full == q
                     || full.ends_with(&format!(".{q}"))
                     || (!q.contains('.') && sym.name == q)
@@ -4411,7 +4399,7 @@ impl QuerySession {
                 arg_count,
                 class,
             } => {
-                let dotnet = matches!(facts.lang, LangId::CSharp | LangId::VisualBasic);
+                let dotnet = facts.lang.is_cs_vb();
                 // C#/VB `Get<IRepo, int>`: the explicit type arguments.
                 let type_arg = |i: usize| {
                     let arg = split_top_level(class, ',')
@@ -4966,7 +4954,7 @@ impl QuerySession {
             return Some((pinned, "static".to_string()));
         }
         // The browser's global `window` (its `interface Window` may be extended by the repo).
-        if name == "window" && matches!(facts.lang, LangId::TypeScript | LangId::JavaScript) {
+        if name == "window" && facts.lang.is_ts_js() {
             return Some(("Window".to_string(), "global".to_string()));
         }
 
@@ -5328,8 +5316,7 @@ impl QuerySession {
             Some(t) => Some(t),
             // NSubstitute `repo.Received(1).Save()` (`static T Received<T>(this T x, int n)`,
             // often imported by a `global using`) is the same mock, unless the repo defines one.
-            None if (matches!(facts.lang, LangId::CSharp | LangId::VisualBasic)
-                && MOCK_IDENTITY_METHODS.contains(&method))
+            None if (facts.lang.is_cs_vb() && MOCK_IDENTITY_METHODS.contains(&method))
                 || (ELEMENT_PRESERVING_METHODS.contains(&method)
                     && depth <= MAX_RESOLVE_DEPTH
                     && self.is_collection_receiver(
@@ -5395,12 +5382,7 @@ impl QuerySession {
         if self.too_deep(depth) {
             return None;
         }
-        let script = |f: &FileFacts| {
-            matches!(
-                names::code_lang(&f.path, f.lang),
-                LangId::TypeScript | LangId::JavaScript
-            )
-        };
+        let script = |f: &FileFacts| names::code_lang(&f.path, f.lang).is_ts_js();
         if !script(facts) {
             return None;
         }
@@ -5433,12 +5415,7 @@ impl QuerySession {
         method: &str,
         depth: u8,
     ) -> Option<String> {
-        let script = |f: &FileFacts| {
-            matches!(
-                names::code_lang(&f.path, f.lang),
-                LangId::TypeScript | LangId::JavaScript
-            )
-        };
+        let script = |f: &FileFacts| names::code_lang(&f.path, f.lang).is_ts_js();
         let find = |f: &FileFacts| {
             f.symbols.iter().enumerate().find_map(|(idx, s)| {
                 (s.name == method && s.return_type.is_none() && s.owner_type.as_deref() == owner)
@@ -5632,7 +5609,7 @@ impl QuerySession {
                 .iter()
                 .find(|s| {
                     // Rust and Go: a free function of the file too (`let l = two()`).
-                    let free = matches!(facts.lang, LangId::Rust | LangId::Go)
+                    let free = facts.lang.is_rust_go()
                         && s.owner_type.is_none()
                         && receiver.is_none()
                         && s.kind != SymbolKind::Test;
@@ -6912,10 +6889,7 @@ impl QuerySession {
 
             // 3. Function/method parameters, return types, and local bindings
             for sym in &facts.symbols {
-                let enclosing = match &sym.owner_type {
-                    Some(o) => format!("{o}.{}", sym.name),
-                    None => sym.name.clone(),
-                };
+                let enclosing = sym.qualified_name();
                 let is_own_method = sym
                     .owner_type
                     .as_deref()
@@ -7224,7 +7198,7 @@ impl QuerySession {
             type_results.push(TypeResult {
                 path: self.rel_path(path),
                 name: td.name.clone(),
-                kind: type_kind_str(td.kind),
+                kind: td.kind.as_str(),
                 supertypes: td.supertypes.clone(),
                 start_line: td.span.start_line,
                 end_line: td.span.end_line,
@@ -7263,7 +7237,7 @@ impl QuerySession {
                 path: self.rel_path(&d.path),
                 name: d.def.name.clone(),
                 owner_type: d.def.owner_type.clone(),
-                kind: symbol_kind_str(d.def.kind),
+                kind: d.def.kind.as_str(),
                 signature: d.def.signature.clone(),
                 start_line: d.def.span.start_line,
                 end_line: d.def.span.end_line,
@@ -7410,15 +7384,6 @@ impl QuerySession {
     }
 }
 
-/// Languages where a file's own free function shadows same-named ones elsewhere. Not C/C++
-/// (headers declare what sources define), nor Kotlin, C#, Swift... (overloads across files).
-pub(crate) fn own_function_shadows(lang: LangId) -> bool {
-    matches!(
-        lang,
-        LangId::Rust | LangId::Python | LangId::JavaScript | LangId::TypeScript | LangId::Go
-    )
-}
-
 fn is_local_import(module_path: &str) -> bool {
     let m = module_path.trim_matches(['"', '\'', '`']);
     m.starts_with("crate::")
@@ -7466,10 +7431,6 @@ fn levenshtein(a: &str, b: &str) -> usize {
         std::mem::swap(&mut prev, &mut curr);
     }
     prev[n]
-}
-
-fn is_zero(v: &usize) -> bool {
-    *v == 0
 }
 
 pub(crate) fn ident_boundary_pattern(ident: &str) -> String {
@@ -7575,27 +7536,6 @@ fn find_token_line_in_span(
         }
     }
     None
-}
-
-fn type_kind_str(kind: TypeKind) -> &'static str {
-    match kind {
-        TypeKind::Class => "class",
-        TypeKind::Interface => "interface",
-        TypeKind::Struct => "struct",
-        TypeKind::Trait => "trait",
-        TypeKind::Enum => "enum",
-        TypeKind::TypeAlias => "type_alias",
-    }
-}
-
-fn symbol_kind_str(kind: SymbolKind) -> &'static str {
-    match kind {
-        SymbolKind::Method => "method",
-        SymbolKind::Function => "function",
-        SymbolKind::Constructor => "constructor",
-        SymbolKind::Test => "test",
-        SymbolKind::Variable => "variable",
-    }
 }
 
 fn find_visible_local<'a>(
@@ -8404,10 +8344,7 @@ fn matching_open(s: &str, open: char, close: char) -> Option<usize> {
 fn enclosing_label(facts: &FileFacts, call: &CallSite) -> String {
     call.enclosing_symbol
         .and_then(|idx| facts.symbols.get(idx))
-        .map(|s| match &s.owner_type {
-            Some(o) => format!("{o}.{}", s.name),
-            None => s.name.clone(),
-        })
+        .map(|s| s.qualified_name())
         .or_else(|| call.enclosing_type.clone())
         .unwrap_or_else(|| "<top-level>".to_string())
 }

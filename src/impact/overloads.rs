@@ -61,22 +61,6 @@ impl Overloads {
     }
 }
 
-/// Languages whose overloads are separate methods told apart by their arguments (TypeScript's
-/// overload signatures share one body; Scala's implicit parameter lists hide arguments). C is
-/// in: a `.h` header parses as C and may hold C++ classes, and a C file's one definition per
-/// name has no sibling to tell apart.
-pub(super) fn overloaded(lang: LangId) -> bool {
-    matches!(
-        lang,
-        LangId::Java
-            | LangId::CSharp
-            | LangId::Kotlin
-            | LangId::Cpp
-            | LangId::C
-            | LangId::VisualBasic
-    )
-}
-
 /// The arity of the declaration `d` in `src`; `None` when it cannot be read.
 pub(super) fn arity_of(src: &str, d: &SymbolDef, vb: bool) -> Option<Arity> {
     let text = src.get(d.span.start_byte..d.span.end_byte)?;
@@ -347,18 +331,6 @@ pub(super) fn member_ctor(
     })
 }
 
-/// A constructor named apart from its type, called as the type (`new Cart(..)`, `Cart(..)`).
-pub(super) fn ctor_named_apart(name: &str, lang: LangId) -> bool {
-    match lang {
-        LangId::Python => name == "__init__",
-        LangId::TypeScript | LangId::JavaScript => name == "constructor",
-        LangId::Php => name.eq_ignore_ascii_case("__construct"),
-        LangId::Ruby => name == "initialize",
-        LangId::VisualBasic => name.eq_ignore_ascii_case("new"),
-        _ => false,
-    }
-}
-
 impl Contract {
     /// Whether the use of the target on `line` (a caller's source line) may break: some call of
     /// it there whose arguments do not fit the new declaration as they fit the old one, or a use
@@ -378,7 +350,7 @@ impl Contract {
         if self.old.is_none() && self.new.is_none() && self.returns.is_none() {
             return false;
         }
-        let ctor = ctor_named_apart(&self.name, self.lang) || owner.is_some_and(|o| o == self.name);
+        let ctor = self.lang.ctor_named_apart(&self.name) || owner.is_some_and(|o| o == self.name);
         let name = match owner {
             Some(o) if ctor => o,
             _ => &self.name,
@@ -657,9 +629,7 @@ fn clashes(line: &str, name: &str, old: &str, new: &str, lang: LangId) -> bool {
         "==" | "!=" | "===" | "!==" | "<" | ">" | "<=" | ">=" => {
             literal == old && new != old && new != '?'
         }
-        "+" | "-" | "*" | "/" | "%" => {
-            matches!(lang, LangId::Rust | LangId::Go) && old == 'n' && literal == '?'
-        }
+        "+" | "-" | "*" | "/" | "%" => lang.is_rust_go() && old == 'n' && literal == '?',
         _ => false,
     }
 }
@@ -774,7 +744,7 @@ fn same_shape(old: &str, new: &str, lang: LangId) -> bool {
     if old == new {
         return true;
     }
-    if !matches!(lang, LangId::C | LangId::Cpp) {
+    if !lang.is_c_cpp() {
         return false;
     }
     let count = |s: &str| words(s).filter(|w| *w == "const").count();
@@ -808,7 +778,7 @@ fn call_args(line: &str, name: &str, lang: LangId) -> Vec<Option<Vec<String>>> {
         }
         // C++ builds by a declared variable or a template argument: `User u(..)`, `T x{..}`,
         // `make_unique<T>(..)`; `User find(const std::string& name)` declares a function.
-        let cpp = matches!(lang, LangId::Cpp | LangId::C);
+        let cpp = lang.is_c_cpp();
         let mut built = false;
         // A declaration's parameter list is no call: `User(std::string name)`, `User make()`.
         let call = |a: Vec<String>, built: bool| {
@@ -1053,7 +1023,7 @@ fn rest_change(old: &str, new: &str, lang: LangId) -> Option<(Option<u8>, Option
     // `int total() const`: a const method still serves every caller; one that lost its
     // `const` fails only a call on a const object, which only types tell (listed, unmarked).
     let constant = |new: &str, old: &str| {
-        matches!(lang, LangId::Cpp | LangId::C)
+        lang.is_c_cpp()
             && new.split_once('\0').is_some_and(|(pre, post)| {
                 post.strip_prefix("const").is_some_and(|p| {
                     !p.starts_with(char::is_alphanumeric) && format!("{pre}\0{p}") == old
@@ -1124,8 +1094,7 @@ fn rest_change(old: &str, new: &str, lang: LangId) -> Option<(Option<u8>, Option
 /// A return type that gives no value to use (`void`, Rust's `()`, a Go function or Rust one
 /// without one).
 fn no_value(ty: &str, lang: LangId) -> bool {
-    matches!(ty, "void" | "()" | "Unit" | "Void")
-        || ty.is_empty() && matches!(lang, LangId::Rust | LangId::Go)
+    matches!(ty, "void" | "()" | "Unit" | "Void") || ty.is_empty() && lang.is_rust_go()
 }
 
 /// How many values a Go function returns (`(int, error)`: 2); 1 elsewhere.

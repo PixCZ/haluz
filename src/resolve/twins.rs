@@ -434,7 +434,7 @@ impl QuerySession {
                 .filter(in_cands)
                 .collect();
             one(ks).or_else(|| match_ns(text, cands)).or_else(|| {
-                matches!(lang, LangId::TypeScript | LangId::JavaScript)
+                lang.is_ts_js()
                     .then(|| aliased_path_match(&imp.module_path, cands))?
             })
         };

@@ -380,7 +380,7 @@ fn entries(facts: &FileFacts, src: &str) -> Vec<Entry> {
     let declared = |i: usize| match raw[i].0 {
         At::Field(t, f) => {
             in_header(lang, &facts.types[t], &facts.types[t].fields[f])
-                || held(i) && matches!(lang, LangId::TypeScript | LangId::JavaScript)
+                || held(i) && lang.is_ts_js()
         }
         _ => false,
     };
@@ -483,7 +483,7 @@ fn entries(facts: &FileFacts, src: &str) -> Vec<Entry> {
                     .map(|p| p.type_ref.as_ref().map_or("", |t| t.raw.as_str()))
                     .collect();
                 let member = s.kind == SymbolKind::Variable;
-                let qname = symbol_qualified_name(s);
+                let qname = s.qualified_name();
                 (class, qname, &s.name, params.join(","), member, false)
             }
             At::Type(t) => {
@@ -1870,7 +1870,7 @@ deleted file mode 100644
                     let (line, name) = match *at {
                         At::Sym(i) => {
                             let s = &facts.symbols[i];
-                            (s.span.start_line, symbol_qualified_name(s))
+                            (s.span.start_line, s.qualified_name())
                         }
                         At::Type(t) => {
                             (facts.types[t].span.start_line, facts.types[t].name.clone())

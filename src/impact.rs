@@ -4,12 +4,12 @@ use std::rc::Rc;
 
 use serde::Serialize;
 
-use crate::ir::{FieldDef, LangId, Span, SymbolDef, SymbolKind, TypeKind, eq_ignore_case};
+use crate::ir::{FieldDef, LangId, Span, SymbolDef, SymbolKind, TypeKind, eq_ignore_case, is_zero};
 use crate::lang::{all_extensions, for_path, parse_file, parse_files_parallel};
 use crate::resolve::{
     CallResult, CalleeDef, DefResult, ExploreRequest, ExploreResult, UNKNOWN_RECEIVER,
-    explore_in_root, find_repo_root, ident_boundary_pattern, is_broad_directory,
-    own_function_shadows, plain_path, resolve_callees, with_overload_misses, with_removed_defs,
+    explore_in_root, find_repo_root, ident_boundary_pattern, is_broad_directory, plain_path,
+    resolve_callees, with_overload_misses, with_removed_defs,
 };
 use crate::sandbox::{missing_within_root, validate_path_within_root};
 use crate::search::{
@@ -29,10 +29,7 @@ use diff::{
     old_side, pair_across, removed_in_hunks,
 };
 pub use diff::{ChangeLine, DiffDetail, parse_unified_diff};
-use overloads::{
-    Arity, Contract, Overloads, arity_of, constructs, ctor_named_apart, declared_arities,
-    overloaded, unchanged,
-};
+use overloads::{Arity, Contract, Overloads, arity_of, constructs, declared_arities, unchanged};
 use verdict::{Judged, Origin, Use};
 
 pub const DEFAULT_DEPTH: usize = 2;
@@ -313,10 +310,6 @@ impl ImpactResult {
         }
         self
     }
-}
-
-fn is_zero(n: &usize) -> bool {
-    *n == 0
 }
 
 pub fn is_impact_query(query: &str) -> bool {
@@ -1681,7 +1674,7 @@ fn seed_file(
             }
         };
         matched_any = true;
-        let qname = symbol_qualified_name(sym);
+        let qname = sym.qualified_name();
         if sym.kind == SymbolKind::Test || is_test_file {
             if seen_changed_tests.insert((rel.clone(), qname.clone(), sym.span.start_line)) {
                 changed_tests.push(ChangedTestRef {
@@ -1713,7 +1706,7 @@ fn seed_file(
         // target of its own, and the calls are split among them below. An added one is
         // always apart.
         let slot = (qname.clone(), rel.clone(), kind == Some("added"));
-        let apart = overloaded(facts.lang);
+        let apart = facts.lang.overloaded();
         let same = (symbol_seeds.get(&slot).into_iter().flatten())
             .copied()
             .find(|&k| !apart || (seeds[k].change == kind && seeds[k].contract == contract));
@@ -1767,12 +1760,12 @@ fn seed_file(
 
     // Elsewhere one name defined twice in a file is a `cfg` or `#ifdef` twin: a call the
     // unchanged one takes may mean it.
-    if cmp.is_some() && !overloaded(facts.lang) && !touched.is_empty() {
+    if cmp.is_some() && !facts.lang.overloaded() && !touched.is_empty() {
         let lang = facts.lang;
         let mut names: HashMap<String, Vec<usize>> = HashMap::new();
         let mine: HashSet<(usize, usize)> = (touched.iter())
             .map(|&(_, t, k)| {
-                names.entry(symbol_qualified_name(t)).or_default().push(k);
+                names.entry(t.qualified_name()).or_default().push(k);
                 (t.span.start_byte, t.span.end_byte)
             })
             .collect();
@@ -1781,7 +1774,7 @@ fn seed_file(
                 && !mine.contains(&(s.span.start_byte, s.span.end_byte))
         };
         for sym in facts.symbols.iter().filter(callable) {
-            let Some(ks) = names.get(&symbol_qualified_name(sym)) else {
+            let Some(ks) = names.get(&sym.qualified_name()) else {
                 continue;
             };
             if let Some(c) = unchanged_contract(src, sym, lang) {
@@ -1795,7 +1788,7 @@ fn seed_file(
     // A call is one overload's: the one whose arguments it fits, else the riskiest change. Each
     // name's definitions (the old ones the diff removed included) are grouped once, so thousands
     // of methods in a file cost no square.
-    if overloaded(facts.lang) {
+    if facts.lang.overloaded() {
         let vb = facts.lang == LangId::VisualBasic;
         // A definition: the seed it belongs to (`None`: unchanged or removed), its change's
         // rank, and its arities, old ones included (`None`: not read).
@@ -1814,17 +1807,17 @@ fn seed_file(
             }
             let rank = change_rank(seeds[k].change);
             by_name
-                .entry(symbol_qualified_name(t))
+                .entry(t.qualified_name())
                 .or_default()
                 .push((Some(k), rank, ar));
         }
         let names: HashSet<String> = by_name.keys().cloned().collect();
         for s in facts.symbols.iter().filter(|s| {
             !seed_of.contains_key(&(s.span.start_byte, s.span.end_byte))
-                && names.contains(&symbol_qualified_name(s))
+                && names.contains(&s.qualified_name())
         }) {
             let ar = arity_of(src, s, vb).map(|a| vec![a]);
-            let defs = by_name.entry(symbol_qualified_name(s)).or_default();
+            let defs = by_name.entry(s.qualified_name()).or_default();
             // An untouched sibling takes the calls that fit it and not the old declaration; only
             // a changed contract judges calls by it.
             let judging: Vec<usize> = (defs.iter().filter_map(|d| d.0))
@@ -1882,7 +1875,7 @@ fn seed_file(
             let (change, contract, old) = type_label.clone().unwrap_or_default();
             let type_seed = TargetSeed {
                 query_name: td.name.clone(),
-                kind: type_kind_str(td.kind),
+                kind: td.kind.as_str(),
                 rel_path: Some(rel.clone()),
                 start_line: Some(td.span.start_line),
                 end_line: Some(td.span.end_line),
@@ -2698,7 +2691,7 @@ fn summarize_targets(
         let origin = (state.seed.old.as_ref())
             .filter(|_| change == Some("removed") && !name.contains('.'))
             .and_then(|o| {
-                let lang = path_lang(&o.key).filter(|&l| own_function_shadows(l))?;
+                let lang = path_lang(&o.key).filter(|&l| l.own_function_shadows())?;
                 Some(Origin::new(&name, &o.key, lang, source(&o.key).as_deref()))
             });
         let contract = state.seed.contract.clone();
@@ -3013,7 +3006,7 @@ fn attach_change_lines(
                             .iter()
                             .filter(|s| {
                                 !starts.contains(&s.span.start_line)
-                                    && symbol_qualified_name(s) == t.target
+                                    && s.qualified_name() == t.target
                             })
                             .map(|s| (s.span.start_line, s.span.end_line, Some(i))),
                     );
@@ -3211,7 +3204,7 @@ fn init_target_bfs(
     // A constructor named apart from its type is called as the type: `new Cart(..)`, `Cart(..)`.
     let lang = known_rel.as_deref().and_then(path_lang);
     let ctor_owner = (seed.query_name.rsplit_once('.'))
-        .filter(|(_, name)| lang.is_some_and(|l| ctor_named_apart(name, l)))
+        .filter(|(_, name)| lang.is_some_and(|l| l.ctor_named_apart(name)))
         .map(|(owner, _)| owner);
     let name = ctor_owner.unwrap_or(&seed.query_name);
     // A removed definition is put back in its file (`with_removed_defs`): asked there, its
@@ -3432,7 +3425,7 @@ fn init_target_bfs(
             removed
                 && d.owner_type.is_none()
                 && d.kind == "function"
-                && path_lang(&d.path).is_some_and(own_function_shadows)
+                && path_lang(&d.path).is_some_and(LangId::own_function_shadows)
         })
         .map(|d| d.path.clone())
         .collect();
@@ -3485,7 +3478,7 @@ fn init_target_bfs(
             .iter()
             .filter(|d| owner.is_none_or(|o| d.owner_type.as_deref() == Some(o)))
             .map(|d| {
-                let lang = path_lang(&d.path).filter(|l| overloaded(*l))?;
+                let lang = path_lang(&d.path).filter(|l| l.overloaded())?;
                 let vb = lang == LangId::VisualBasic;
                 declared_arities(&d.signature, &d.name, vb)?
                     .first()
@@ -3954,7 +3947,7 @@ fn cpp_builds(root: &Path, name: &str) -> Vec<CallResult> {
     let mut out = Vec::new();
     for file in scan.files {
         let path = rel_path_slash(root, &file);
-        if !path_lang(&path).is_some_and(|l| matches!(l, LangId::Cpp | LangId::C)) {
+        if !path_lang(&path).is_some_and(|l| l.is_c_cpp()) {
             continue;
         }
         let Some(src) = crate::lang::read_source_utf8_or_cp1250(&file) else {
@@ -4004,7 +3997,7 @@ fn own_literals(seed: &TargetSeed, root: &Path, lang: Option<LangId>) -> Vec<Cal
     // A literal breaks on its own line only by a member it must now name or a new order; one
     // naming a lost member breaks on that member's line, which this line scan cannot tell.
     let fresh = !shape.fresh.is_empty() || shape.reordered;
-    if seed.kind != "struct" || !matches!(lang, LangId::Rust | LangId::Go) || !fresh {
+    if seed.kind != "struct" || !lang.is_rust_go() || !fresh {
         return Vec::new();
     }
     let Some(src) = crate::lang::read_source_utf8_or_cp1250(&root.join(rel)) else {
@@ -4445,22 +4438,11 @@ fn unchanged_contract(src: &str, sym: &SymbolDef, lang: LangId) -> Option<Contra
     unchanged(head, &sym.name, lang)
 }
 
-fn symbol_qualified_name(sym: &SymbolDef) -> String {
-    match sym.owner_type.as_deref() {
-        Some(owner) => format!("{owner}.{}", sym.name),
-        None => sym.name.clone(),
-    }
-}
-
 /// A variable a type owns in code is a field, property or enum member; a config key stays one.
 fn symbol_kind(kind: SymbolKind, owned: bool) -> &'static str {
     match kind {
-        SymbolKind::Method => "method",
-        SymbolKind::Function => "function",
-        SymbolKind::Constructor => "constructor",
-        SymbolKind::Test => "test",
         SymbolKind::Variable if owned => "field",
-        SymbolKind::Variable => "variable",
+        _ => kind.as_str(),
     }
 }
 
@@ -4502,17 +4484,6 @@ fn change_rank(change: Option<&str>) -> u8 {
         Some("signature") => 1,
         Some("added" | "moved") => 3,
         _ => 2,
-    }
-}
-
-fn type_kind_str(kind: TypeKind) -> &'static str {
-    match kind {
-        TypeKind::Class => "class",
-        TypeKind::Interface => "interface",
-        TypeKind::Struct => "struct",
-        TypeKind::Trait => "trait",
-        TypeKind::Enum => "enum",
-        TypeKind::TypeAlias => "type_alias",
     }
 }
 
