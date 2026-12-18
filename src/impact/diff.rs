@@ -622,10 +622,17 @@ fn label_of(o: &Entry, n: &Entry, moved: bool, lang: LangId) -> (Judgment, Optio
             .filter(|m| !was.contains(*m))
             .map(|m| m.to_string())
             .collect(),
-        // A variant whose payload changed breaks what names it as a lost one does.
+        // A variant whose payload changed breaks what names it as a lost one does; one whose
+        // tuple only retyped its items, what passes or binds them as only types tell.
         gone: (po.members.iter())
             .filter(|m| {
-                !names.contains(m.0.as_str()) || form == Form::Variants && !kept.contains(m)
+                let retyped = || {
+                    let now = pn.members.iter().find(|n| n.0 == m.0);
+                    let arity = tuple_arity(&m.1, &m.0);
+                    arity.is_some() && now.and_then(|n| tuple_arity(&n.1, &n.0)) == arity
+                };
+                !names.contains(m.0.as_str())
+                    || form == Form::Variants && !kept.contains(m) && !retyped()
             })
             .map(|m| m.0.clone())
             .collect(),
@@ -758,6 +765,25 @@ const MODIFIERS: &[&str] = &[
     "transient",
     "volatile",
 ];
+
+/// How many items tuple variant `name` (`Parse(String, u32)`) holds, as written in `text`.
+fn tuple_arity(text: &str, name: &str) -> Option<usize> {
+    let inner = text[text.find(name)? + name.len()..]
+        .trim_start()
+        .strip_prefix('(')?;
+    let (mut depth, mut items, mut item) = (0usize, 0usize, false);
+    for c in inner.chars() {
+        match c {
+            '(' | '[' | '<' | '{' => depth += 1,
+            ')' if depth == 0 => return Some(items + usize::from(item)),
+            ')' | ']' | '>' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => (items, item) = (items + usize::from(item), false),
+            c if !c.is_whitespace() => item = true,
+            _ => {}
+        }
+    }
+    None
+}
 
 /// A type's generic parameter list after its name in `head` (`<T>`, Go's `[T any]`): what every
 /// mention of it spells.

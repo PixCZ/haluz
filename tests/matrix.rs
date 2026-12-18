@@ -7549,6 +7549,34 @@ func Run() {
         ],
     },
     Case {
+        lang: "go-bare-call-receiver-name-and-new",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "event/event.go",
+                "package event\n\ntype Event struct{ Name string }\n\nfunc New(name string) *Event { return &Event{Name: name} }\n",
+            ),
+            (
+                "queue/queue.go",
+                "package queue\n\ntype Buffer struct{ Flushes int }\n\nfunc (b *Buffer) Flush() { b.Flushes++ }\n\nfunc New() *Buffer { return &Buffer{} }\n",
+            ),
+            (
+                "queue/make.go",
+                "package queue\n\nfunc Make() *Buffer {\n\tq := New()\n\treturn q\n}\n",
+            ),
+            (
+                "app/app.go",
+                "package app\n\nimport (\n\t\"example.com/m/event\"\n\t\"example.com/m/queue\"\n)\n\nfunc Run() {\n\te := event.New(\"e1\")\n\t_ = e\n\tbuf := new(queue.Buffer)\n\tbuf.Flush()\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("event/event.go New", "event.New(\"e1\")", "exact"),
+            Not("event/event.go New", "q := New()", ""),
+            Has("Buffer.Flushes", "b.Flushes++", "exact"),
+            Has("Buffer.Flush", "buf.Flush()", "exact: Buffer"),
+        ],
+    },
+    Case {
         lang: "rust-same-named-types",
         files: &[
             (

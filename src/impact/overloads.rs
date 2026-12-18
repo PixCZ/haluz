@@ -276,8 +276,36 @@ pub(super) fn compare_decls(old: &str, new: &str, name: &str, lang: LangId) -> D
     let Some((narrowed, returns)) = rest_change(&o_rest, &n_rest, lang) else {
         return DeclChange::Breaks;
     };
-    let params = |p: Option<&str>| p.map(|p| parse_param_list(p, lang));
-    match (params(o_params), params(n_params)) {
+    // A parameter of a Go type parameter's type takes what its constraint allows: only types
+    // tell, so any argument fits it.
+    let generic = |text: &str| {
+        (lang == LangId::Go)
+            .then(|| {
+                text.find(&format!("{name}["))
+                    .map(|i| &text[i + name.len()..])
+            })
+            .flatten()
+            .and_then(type_params)
+            .map_or_else(Vec::new, |(ts, _)| ts)
+    };
+    let params = |p: Option<&str>, text: &str| {
+        let generic = generic(text);
+        p.map(|p| {
+            parse_param_list(p, lang).map(|ps| {
+                (ps.into_iter())
+                    .map(|mut p| {
+                        if let Some((ty, marks)) = p.shape.split_once('|')
+                            && generic.iter().any(|g| g == ty)
+                        {
+                            p.shape = format!("any|{marks}");
+                        }
+                        p
+                    })
+                    .collect::<Vec<_>>()
+            })
+        })
+    };
+    match (params(o_params, &old), params(n_params, &new)) {
         (Some(None), _) | (_, Some(None)) => DeclChange::Breaks,
         (old, new) => DeclChange::Calls(Box::new(Contract {
             name,
@@ -346,14 +374,14 @@ impl Contract {
     /// it there whose arguments do not fit the new declaration as they fit the old one, or a use
     /// not read as a call. `owner`: the target's type, the name a constructor is called by;
     /// `is_type`: a type's other mentions do not call it.
-    /// `retyped`: whether an argument names a variable whose declaration the diff changed too,
-    /// so that it may fit a retyped parameter.
+    /// `retyped`: whether an argument (and the new parameter's shape) may fit anyway: a variable
+    /// whose declaration the diff changed too, or one declared with the new parameter's type.
     pub(super) fn breaks(
         &self,
         line: &str,
         owner: Option<&str>,
         is_type: bool,
-        retyped: &dyn Fn(&str) -> bool,
+        retyped: &dyn Fn(&str, &str) -> bool,
     ) -> bool {
         // No parameter list and no return type: a field, constant or type whose declaration
         // changed harmlessly (narrowing is judged by the caller's place).
@@ -380,13 +408,41 @@ impl Contract {
                         || clashes(line, name, old, new, self.lang))
             })
         };
+        // Go's `Handlers[k](1)` indexes a field: only a declaration with parameters takes type
+        // arguments.
+        let indexed =
+            self.lang == LangId::Go && self.old.is_none() && line.contains(&format!("{name}["));
         uses.iter().any(|u| match u {
-            Some(args) => !self.fits(args, retyped) || used(),
+            Some(args) if !indexed => !self.fits(args, retyped) || used(),
             // A type's or constructor's name not called: `Cart x`, `c: Cart`; a method passed
             // as a value (`s::count`) fits a changed return type as its use decides; a retyped
             // field's read does not.
-            None => !is_type && !ctor && !(self.old.is_some() && self.returns_only()),
+            _ => {
+                !is_type
+                    && !ctor
+                    && !(self.old.is_some() && self.returns_only())
+                    && !self.nil_checked(line, name)
+            }
         })
+    }
+
+    /// Whether `line` compares Go's `name` with `nil` while its new type still takes `nil`.
+    fn nil_checked(&self, line: &str, name: &str) -> bool {
+        let nilable = |t: &str| {
+            ["func", "*", "[]", "map[", "chan"]
+                .iter()
+                .any(|p| t.starts_with(p))
+        };
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        self.lang == LangId::Go
+            && (self.returns.as_ref()).is_some_and(|(_, new)| nilable(new))
+            && line.match_indices(name).any(|(at, _)| {
+                let after = &line[at + name.len()..];
+                !line[..at].ends_with(word)
+                    && ["!= nil", "== nil"]
+                        .iter()
+                        .any(|n| after.trim_start().starts_with(n))
+            })
     }
 
     /// Whether `line` calls it with arguments its old declaration took: a call that another
@@ -400,7 +456,7 @@ impl Contract {
         let calls: Vec<Vec<String>> = (call_args(line, &self.name, self.lang).into_iter())
             .flatten()
             .collect();
-        !calls.is_empty() && calls.iter().all(|a| old.fits(a, &|_| false))
+        !calls.is_empty() && calls.iter().all(|a| old.fits(a, &|_, _| false))
     }
 
     /// Whether only its return type changed: a use it does not mark may still not fit.
@@ -424,7 +480,7 @@ impl Contract {
         !uses.is_empty()
             && uses
                 .iter()
-                .all(|u| u.as_ref().is_some_and(|a| self.fits(a, &|_| false)))
+                .all(|u| u.as_ref().is_some_and(|a| self.fits(a, &|_, _| false)))
     }
 
     /// Whether an implementor whose own declarations of the method are `decls` no longer
@@ -460,14 +516,19 @@ impl Contract {
         read.is_some_and(|ps| !ps.is_empty() && !ps.iter().any(|p| fits(p)))
     }
 
-    fn fits(&self, args: &[String], retyped: &dyn Fn(&str) -> bool) -> bool {
+    fn fits(&self, args: &[String], retyped: &dyn Fn(&str, &str) -> bool) -> bool {
         let (Some(old), Some(new)) = (&self.old, &self.new) else {
             return true;
         };
         let mut positional = 0usize;
         let mut named: Vec<String> = Vec::new();
         for a in args {
+            // A spread (`*args`, `...xs`); Rust's, Go's and C's `*x` dereferences.
             if a.starts_with('*')
+                && !matches!(
+                    self.lang,
+                    LangId::Rust | LangId::Go | LangId::C | LangId::Cpp
+                )
                 || a.starts_with("...")
                 || a.starts_with('&') && self.lang == LangId::Ruby
             {
@@ -489,7 +550,8 @@ impl Contract {
                 (Some(o), Some(n))
                     if (o.variadic == n.variadic || n.variadic)
                         && (widens(&o.shape, &n.shape, o.variadic != n.variadic, self.lang)
-                            || retyped(arg))
+                            || retyped(arg, &n.shape)
+                            || literal_binds(arg, &n.shape, self.lang))
                         && literal_fits(arg, &n.shape) => {}
                 _ => return false,
             }
@@ -552,10 +614,25 @@ fn result_ignored(line: &str, name: &str, lang: LangId) -> bool {
     for lead in ["let _ =", "_ =", "await ", "go ", "defer ", "try "] {
         pre = pre.strip_prefix(lead).unwrap_or(pre).trim_start();
     }
-    // A chain of names and calls: no assignment, `return`, operator or argument list of its own.
-    let chain = pre
-        .chars()
-        .all(|c| word(c) || matches!(c, '.' | ':' | '?' | '!' | '-' | '>'));
+    // A chain of names and calls: no assignment, `return`, operator or argument list of its own;
+    // not a line continuing a statement begun above (`.build();`). The chain's own closed
+    // argument lists do not count (`self.account(*id)?.debit(b);`).
+    let mut depth = 0usize;
+    let mut outer = String::new();
+    for c in pre.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => match depth.checked_sub(1) {
+                Some(d) => depth = d,
+                None => return false,
+            },
+            _ if depth == 0 => outer.push(c),
+            _ => {}
+        }
+    }
+    let chain = depth == 0
+        && !(lang == LangId::Rust && pre.starts_with('.'))
+        && (outer.chars()).all(|c| word(c) || matches!(c, '.' | ':' | '?' | '!' | '-' | '>'));
     let semi = matches!(
         lang,
         LangId::Rust | LangId::Java | LangId::CSharp | LangId::C | LangId::Cpp | LangId::Php
@@ -630,6 +707,24 @@ fn literal_fits(arg: &str, shape: &str) -> bool {
         type_kind(shape.split('|').next().unwrap_or("")),
     );
     a == '?' || t == '?' || a == t
+}
+
+/// Whether literal `arg` binds a parameter of shape `new` whatever the old one was: Go's untyped
+/// `10` any number type and `"a"` a `string`, Rust's `10` any integer type, `"a"` a `&str` and
+/// `"a"` or `String::from("a")` an `impl AsRef<str>` or `impl Into<String>`.
+fn literal_binds(arg: &str, new: &str, lang: LangId) -> bool {
+    let arg = arg.trim();
+    let digits = arg.trim_start_matches('-');
+    let int = !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit() || c == '_');
+    let string = arg.len() > 1 && arg.starts_with('"') && arg.ends_with('"');
+    let owned = arg.starts_with("String::from(") || arg.starts_with("format!(");
+    match (lang, new.split_once('|').unwrap_or((new, ""))) {
+        (LangId::Go, (ty, "")) => int && type_kind(ty) == 'n' || string && ty == "string",
+        (LangId::Rust, (ty, ":")) => int && type_kind(ty) == 'n' && !ty.starts_with('f'),
+        (LangId::Rust, ("str", ":&")) => string,
+        (LangId::Rust, ("impl AsRef str" | "impl Into String", ":<>")) => string || owned,
+        _ => false,
+    }
 }
 
 /// Whether a parameter of shape `new` takes every argument one of shape `old` took: the same
@@ -728,6 +823,13 @@ fn call_args(line: &str, name: &str, lang: LangId) -> Vec<Option<Vec<String>>> {
             && rest[close + 1..].trim_start().starts_with('(')
         {
             after = rest[close + 1..].trim_start();
+        } else if lang == LangId::Go
+            && after.starts_with('[')
+            && let Some((_, end)) = type_params(after)
+            && after[end..].starts_with('(')
+        {
+            // Go's type arguments: `New[int](..)`.
+            after = &after[end..];
         }
         // C++ builds by a declared variable or a template argument: `User u(..)`, `T x{..}`,
         // `make_unique<T>(..)`; `User find(const std::string& name)` declares a function.
@@ -934,6 +1036,9 @@ fn split_decl<'a>(text: &'a str, name: &str) -> Option<(String, Option<&'a str>)
             after = &rest[close + 1..];
         } else if let Some(rest) = after.strip_prefix("(of ") {
             after = &rest[rest.find(')')? + 1..];
+        } else if after.starts_with('[') {
+            // Go's type parameters: `Map[T, U any](..)`.
+            after = &after[type_params(after)?.1..];
         }
         let Some(inner) = after.strip_prefix('(') else {
             return Some((text.replacen(name, "\0", 1), None));
@@ -942,6 +1047,26 @@ fn split_decl<'a>(text: &'a str, name: &str) -> Option<(String, Option<&'a str>)
         let params = &inner[..end];
         let rest = format!("{}\0{}", &text[..at], &inner[end + 1..]);
         return Some((rest, Some(params)));
+    }
+    None
+}
+
+/// The names of the type parameters `[T, U any]` that `text` opens with, and the length through
+/// its `]`.
+fn type_params(text: &str) -> Option<(Vec<String>, usize)> {
+    let mut depth = 0usize;
+    for (i, c) in text.char_indices() {
+        match c {
+            '[' => depth += 1,
+            ']' if depth == 1 => {
+                let names = (text[1..i].split(','))
+                    .filter_map(|p| words(p).next().map(str::to_string))
+                    .collect();
+                return Some((names, i + 1));
+            }
+            ']' => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
     }
     None
 }
@@ -972,6 +1097,15 @@ fn rest_change(old: &str, new: &str, lang: LangId) -> Option<(Option<u8>, Option
     // the name (`static int`).
     let (o_pre, o_post) = old.split_once('\0')?;
     let (n_pre, n_post) = new.split_once('\0')?;
+    // A Go method's pointer or value receiver: a call on a variable takes either (on a value
+    // that is not addressable, or through an interface, only types tell: listed, unmarked).
+    let receiver = |pre: &str| match lang == LangId::Go && pre.starts_with("func(") {
+        true => pre.replace(['*', ' '], ""),
+        false => pre.to_string(),
+    };
+    if o_post == n_post && receiver(o_pre) == receiver(n_pre) {
+        return Some((narrowed, None));
+    }
     let after = matches!(
         lang,
         LangId::Rust
@@ -1357,5 +1491,17 @@ mod tests {
         let text = "Public Overloads Function SCALE(ByVal a As Integer, Optional ByVal f As String = \"\") As Integer\n\0Dim y = c.Scale(1)\nPublic Sub Log(Of T)(ParamArray xs() As T)\n";
         assert_eq!(vb(text, "Scale"), vec![(1, Some(2))]);
         assert_eq!(vb(text, "log"), vec![(0, None)]);
+    }
+
+    #[test]
+    fn a_go_receiver_made_a_pointer_breaks_no_call() {
+        let old = "func (o Order) WithStatus(s Status) Order {";
+        let new = "func (o *Order) WithStatus(s Status) Order {";
+        let call = "return o.WithStatus(model.StatusPaid)";
+        assert!(match compare_decls(old, new, "WithStatus", LangId::Go) {
+            DeclChange::Calls(k) => !k.breaks(call, None, false, &|_, _| false),
+            DeclChange::Same => true,
+            DeclChange::Breaks => false,
+        });
     }
 }

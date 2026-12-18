@@ -1413,6 +1413,16 @@ impl QuerySession {
         if !own_function_shadows(facts.lang) {
             return false;
         }
+        // Go: a bare call names its own package (directory), short of a dot import.
+        if facts.lang == LangId::Go
+            && facts.path.parent() != home.parent()
+            && !self
+                .sources
+                .get(&facts.path)
+                .is_some_and(|s| s.contains(". \""))
+        {
+            return true;
+        }
         facts
             .symbols
             .iter()
@@ -3289,6 +3299,22 @@ impl QuerySession {
                         innermost(&mut facts.types.iter().enumerate().map(|(i, t)| (i, t.span)))
                             .map(|i| facts.types[i].name.clone())
                     });
+                // Go names a method's receiver: `b.Flushes` in `func (b *Buffer) Flush()`.
+                let receiver = match receiver {
+                    ReceiverExpr::Ident(n)
+                        if facts.lang == LangId::Go
+                            && enclosing_symbol
+                                .and_then(|i| facts.symbols.get(i))
+                                .is_some_and(|s| {
+                                    (s.signature.strip_prefix("func ("))
+                                        .and_then(|r| r.split_whitespace().next())
+                                        == Some(n.as_str())
+                                }) =>
+                    {
+                        ReceiverExpr::This
+                    }
+                    r => r,
+                };
                 sites.push(CallSite {
                     callee_name: symbol.to_string(),
                     receiver: Some(receiver),

@@ -7,7 +7,7 @@
 
 use std::path::Path;
 
-use crate::ir::{FileFacts, Import, LangId, SymbolKind};
+use crate::ir::{FileFacts, Import, LangId, SymbolKind, TypeSource};
 
 use super::diff::{Form, Shape};
 use super::overloads::{Contract, overloaded};
@@ -103,7 +103,15 @@ pub(super) fn breaks(t: &Judged, u: &Use) -> bool {
             {
                 return false;
             }
-            let retyped = |arg: &str| src.is_some_and(|s| retyped(s, line, arg, edited_at));
+            // Go and Rust write a type's pointers in the type itself; elsewhere a declarator or
+            // `User[]` hides what the parse records, so the declared type proves nothing.
+            let typed = matches!(t.lang, Some(LangId::Go | LangId::Rust));
+            let retyped = |arg: &str, shape: &str| {
+                src.is_some_and(|s| {
+                    retyped(s, line, arg, edited_at)
+                        || typed && file.is_some_and(|f| declared_as(f, s, line, arg, shape))
+                })
+            };
             if let (true, Some(s), Some(name)) = (t.is_type, t.shape, t.owner) {
                 let at = Site {
                     name,
@@ -191,7 +199,7 @@ fn type_use_breaks(
     s: &Shape,
     text: &str,
     at: &Site,
-    retyped: &dyn Fn(&str) -> bool,
+    retyped: &dyn Fn(&str, &str) -> bool,
 ) -> bool {
     if s.mentions {
         return true;
@@ -218,11 +226,12 @@ fn type_use_breaks(
     };
     // Rust's lookups list each `Mode::Fast` they read: one is judged on its own line, the
     // function's other lines only for a use that names no variant (`m: Mode`).
-    let variant = lang == LangId::Rust && s.form == Form::Variants && {
-        let path = format!("{}::", at.name);
-        text.match_indices(&path)
-            .any(|(i, _)| !text[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
+    let path = format!("{}::", at.name);
+    let names_path = |t: &str| {
+        (t.match_indices(&path))
+            .any(|(i, _)| !t[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
     };
+    let variant = lang == LangId::Rust && s.form == Form::Variants && names_path(text);
     let (first, last) = match variant {
         true => (at.line, at.line),
         false => fn_body(src, at).unwrap_or((at.line, at.line)),
@@ -232,11 +241,21 @@ fn type_use_breaks(
         .unwrap_or("");
     // `Slow` after `use Mode::*`: the use's own line names the variant bare.
     let glob = s.form == Form::Variants && src.contains(&format!("{}::*", at.name));
+    // So are a Rust function's other `Mode::` paths and a Go function's `Config{` literals.
+    let literal = format!("{}{{", at.name);
+    let listed = |n: usize, row: &str| {
+        n != at.line
+            && match lang {
+                LangId::Rust => names_path(row),
+                LangId::Go => has_word(row, at.name) && row.contains(&literal),
+                _ => false,
+            }
+    };
     (rows.split('\n').take(last + 1 - first).enumerate()).any(|(k, row)| {
         let n = first + k;
         let bare = glob && n == at.line && s.gone.iter().any(|v| has_word(row, v));
         let named = has_word(row, at.name) || own_self(lang, at) && has_word(row, "Self");
-        if !(named || bare) || (at.edited_at)(n) {
+        if !(named || bare) || (at.edited_at)(n) || listed(n, row) {
             return false;
         }
         let here = Site { line: n, ..*at };
@@ -389,9 +408,15 @@ fn literal_breaks(s: &Shape, lang: LangId, src: &str, at: &Site) -> bool {
         return false;
     }
     let mut keys: Vec<String> = Vec::new();
-    let (mut spread, mut unkeyed) = (false, false);
-    for part in split_top_level(&src[open + 1..close], b",") {
-        let part: Vec<&str> = (part.lines())
+    let (mut spread, mut unkeyed, mut first_row, mut gone_here) = (false, false, true, false);
+    // Rust's and Go's literals list each key as a use of its own (`member_literals`).
+    let own_rows = matches!(lang, LangId::Rust | LangId::Go);
+    for raw in split_top_level(&src[open + 1..close], b",") {
+        // A gone key on a later row is then the removed member's own use, marked there.
+        let here =
+            !own_rows || first_row && !raw[..raw.len() - raw.trim_start().len()].contains('\n');
+        first_row &= !raw.contains('\n');
+        let part: Vec<&str> = (raw.lines())
             .map(|l| l.split("//").next().unwrap_or(""))
             .collect();
         let part = part.join(" ");
@@ -408,6 +433,7 @@ fn literal_breaks(s: &Shape, lang: LangId, src: &str, at: &Site) -> bool {
         let rest = rest.trim_start();
         let keyed = rest.starts_with(':') && !rest.starts_with("::");
         if !key.is_empty() && (keyed || rest.is_empty() && lang != LangId::Go) {
+            gone_here |= here && s.gone.iter().any(|g| g == key);
             keys.push(key.to_string());
         } else if lang == LangId::Go {
             unkeyed = true;
@@ -419,7 +445,7 @@ fn literal_breaks(s: &Shape, lang: LangId, src: &str, at: &Site) -> bool {
     if unkeyed {
         return s.reordered;
     }
-    keys.iter().any(|k| s.gone.contains(k)) || !spread && s.fresh.iter().any(|f| !keys.contains(f))
+    gone_here || !spread && s.fresh.iter().any(|f| !keys.contains(f))
 }
 
 /// The members a brace literal of `name` opening on `line` names (Rust's shorthand `Book { genre }`
@@ -628,6 +654,75 @@ fn retyped(src: &str, line: usize, arg: &str, edited_at: &dyn Fn(usize) -> bool)
     (above.iter().enumerate().rev().take(5000))
         .find(|(_, l)| declares(l, a))
         .is_some_and(|(n, _)| edited_at(n + 1))
+}
+
+/// Whether argument `arg` of the call on `line` is of the type parameter shape `shape` names
+/// (`Mem|*`, `clock Real|.`), by the parse: a literal of it (Go's `&Mem{}`, Rust's `Mem { .. }`),
+/// or a local or parameter of the function around the call declared or built as one. Compared
+/// by last name and by how many pointers or references wrap it.
+fn declared_as(f: &FileFacts, src: &str, line: usize, arg: &str, shape: &str) -> bool {
+    let name = |t: &str| {
+        let t = t.trim().trim_start_matches(['&', '*']);
+        let t = t.strip_prefix("mut ").unwrap_or(t);
+        let t = t.split(['<', '[', '{', '(']).next().unwrap_or("");
+        t.rsplit(['.', ':']).next().unwrap_or("").trim().to_string()
+    };
+    let refs = |t: &str| {
+        t.trim()
+            .chars()
+            .take_while(|c| matches!(c, '*' | '&'))
+            .count()
+    };
+    let (want, marks) = shape.split_once('|').unwrap_or((shape, ""));
+    let want = want.rsplit(' ').next().unwrap_or("");
+    let marks: Vec<char> = marks.chars().filter(|c| !matches!(c, '.' | ':')).collect();
+    if want.is_empty() || !marks.iter().all(|c| matches!(c, '*' | '&')) {
+        return false;
+    }
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    // `&x` wraps the variable's type once more, `*x` unwraps it.
+    let own = (arg.trim().chars())
+        .take_while(|c| matches!(c, '*' | '&'))
+        .fold(0isize, |n, c| if c == '&' { n + 1 } else { n - 1 });
+    let a = arg.trim().trim_start_matches(['&', '*']).trim_start();
+    let a = a.strip_prefix("mut ").unwrap_or(a);
+    let literal = (a.split_once('{').map(|(h, _)| h.trim()))
+        .filter(|h| !h.is_empty() && h.chars().all(|c| word(c) || c == '.' || c == ':'));
+    let ty = match literal {
+        Some(head) => Some((head.to_string(), 0)),
+        None if !a.is_empty() && a.chars().all(word) => {
+            let at = line_start(src, line).unwrap_or(0);
+            let sym = (f.symbols.iter())
+                .filter(|s| s.span.start_line <= line && line <= s.span.end_line)
+                .min_by_key(|s| s.span.end_line - s.span.start_line);
+            sym.and_then(|s| {
+                let local = (s.locals.iter())
+                    .filter(|b| b.name == a && b.decl_byte < at && at <= b.scope_span.end_byte)
+                    .max_by_key(|b| b.decl_byte);
+                match local {
+                    Some(b) => match &b.source {
+                        TypeSource::Explicit(t) => Some((t.raw.clone(), refs(&t.raw))),
+                        // `m := &Mem{}`, `new(Mem)`: built behind a pointer.
+                        TypeSource::Constructed(t) => {
+                            let decl = src.get(b.decl_byte..).unwrap_or("");
+                            let decl = decl.split('\n').next().unwrap_or("");
+                            let rhs = decl.split_once('=').map_or("", |(_, r)| r).trim_start();
+                            let ptr = rhs.starts_with('&') || rhs.starts_with("new(");
+                            Some((t.clone(), usize::from(ptr)))
+                        }
+                        _ => None,
+                    },
+                    None => (s.params.iter().find(|p| p.name == a))
+                        .and_then(|p| p.type_ref.as_ref())
+                        .map(|t| (t.raw.clone(), refs(&t.raw))),
+                }
+            })
+        }
+        None => None,
+    };
+    ty.is_some_and(|(t, r)| {
+        name(&t) == want && usize::try_from(own).is_ok_and(|own| own + r == marks.len())
+    })
 }
 
 /// Whether `l` declares `name`: `let`/`var`/`val` and the like before it, a type annotation or

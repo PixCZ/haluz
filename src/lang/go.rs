@@ -633,6 +633,11 @@ fn infer_expr_source(node: Node<'_>, src: &[u8], recv_var: Option<&str>) -> Opti
                         arg_count,
                     })
                 }
+                // `new(notify.Buffer)`: the type it allocates.
+                "identifier" if node_text(func, src) == "new" => node
+                    .child_by_field_name("arguments")
+                    .and_then(|a| a.named_child(0))
+                    .map(|t| TypeSource::Constructed(literal_type(t, src))),
                 "identifier" => Some(TypeSource::CallReturn {
                     receiver: None,
                     method: node_text(func, src).to_string(),

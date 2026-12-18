@@ -743,6 +743,7 @@ impl TargetSeed {
             variants: Vec::new(),
             overrode: false,
             retyped: None,
+            was_type: false,
         }
     }
 }
@@ -777,6 +778,8 @@ struct TargetSeed {
     overrode: bool,
     /// A retyped field's old and new type: a literal of the old one no longer fits.
     retyped: Option<(String, String)>,
+    /// A removed type: every mention of it breaks.
+    was_type: bool,
 }
 
 fn analyze_at_root(
@@ -1312,6 +1315,7 @@ fn build_seeds(
                     old: Some(g.old.clone()),
                     blind: is_stale && !qname.contains('.'),
                     overrode,
+                    was_type: matches!(e.at, At::Type(_)),
                     ..TargetSeed::symbol(qname)
                 });
             }
@@ -1891,6 +1895,7 @@ fn seed_file(
                 variants: Vec::new(),
                 overrode: false,
                 retyped: None,
+                was_type: false,
             };
             // A changed field, property or enum member is a target of its own: its
             // accesses resolve, while its type reports every mention of the type. A
@@ -1949,6 +1954,7 @@ fn seed_file(
                     variants: Vec::new(),
                     overrode: false,
                     retyped,
+                    was_type: false,
                 });
             }
             match cmp {
@@ -2165,11 +2171,16 @@ fn init_targets(
             if let Ok(TargetInitOutcome::Active(state)) = &mut outcome
                 && removed
             {
-                // Nothing resolved: every mention; else a member's accesses in its own file,
+                // Nothing resolved, or a Go type, whose lookup lists one use per function and
+                // none in a signature it shapes (`type Rule func(money.Cents)`), while its
+                // package names it: every mention; else a member's accesses in its own file,
                 // which lookups leave out (`u.Age` in a method of `User`).
-                let none = state.prod_map.is_empty()
-                    && state.test_map.is_empty()
-                    && state.unresolved_calls == 0;
+                let go =
+                    (state.seed.old.as_ref()).and_then(|o| path_lang(&o.key)) == Some(LangId::Go);
+                let none = state.seed.was_type && go
+                    || state.prod_map.is_empty()
+                        && state.test_map.is_empty()
+                        && state.unresolved_calls == 0;
                 if none || state.seed.query_name.contains('.') {
                     let homes = (!none).then_some(&mut homes);
                     add_mentions(state, root, changed_file_set, homes);
@@ -2363,6 +2374,9 @@ fn add_mentions(
         if home_accesses && scope.is_empty() {
             continue;
         }
+        // A removed method whose owner keeps a field of its name (Rust's `fn store(&self)` over
+        // `store: S`): only a call reads the method, `self.store` reads the field.
+        let calls_only = home_facts.is_some_and(|f| kept_field(f, owner_name, name));
         let mut receivers = vec!["this", "self"];
         receivers.extend(src.lines().filter_map(|l| {
             let recv = l.strip_prefix("func (")?.split(')').next()?;
@@ -2377,7 +2391,12 @@ fn add_mentions(
             true => verdict::module_name(&old.key, lang),
             false => owner_name.to_string(),
         };
-        let owner_in_reach = owner.is_empty() || verdict::has_word(&src, owner_name);
+        // Go writes a free name bare only inside its own package (directory).
+        let own_pkg = lang != LangId::Go || file.parent() == root.join(&old.key).parent();
+        let owner_in_reach = match owner.is_empty() {
+            true => own_pkg,
+            false => verdict::has_word(&src, owner_name),
+        };
         // The lines where the file declares the name (a definition, parameter or local), which
         // use nothing.
         let def_lines = std::cell::OnceCell::new();
@@ -2450,8 +2469,10 @@ fn add_mentions(
             let line = i + 1;
             let named = match home_accesses {
                 true => {
-                    needles.iter().any(|n| verdict::has_word(row, n))
-                        && scope.iter().any(|&(a, b)| a <= line && line <= b)
+                    needles.iter().any(|n| match calls_only {
+                        true => called(row, n),
+                        false => verdict::has_word(row, n),
+                    }) && scope.iter().any(|&(a, b)| a <= line && line <= b)
                 }
                 false => member_named(row) && !defines(line),
             };
@@ -2642,6 +2663,12 @@ fn summarize_targets(
         src.clone()
     };
     let call_text = |line: usize, snippet: &str, src: Option<&str>| {
+        // A chained call's snippet may be its statement's first line, not the use's own.
+        let row = src.and_then(|s| s.lines().nth(line.saturating_sub(1)));
+        let snippet = match row {
+            Some(row) if !row.contains(snippet.trim()) => row,
+            _ => snippet,
+        };
         if snippet.matches('(').count() <= snippet.matches(')').count() {
             return snippet.to_string();
         }
@@ -2733,8 +2760,11 @@ fn summarize_targets(
             // declaration of an argument.
             let src = source(path);
             let text = call_text(line, snippet, src.as_deref());
-            let file = match (&judged.origin, &src) {
-                (Some(_), Some(src)) => (facts.entry(path.to_string()))
+            // Parsed when the target's origin or its arguments' declared types matter.
+            let parse =
+                judged.origin.is_some() || judged.contract.is_some_and(|k| k.changes_params());
+            let file = match (parse, &src) {
+                (true, Some(src)) => (facts.entry(path.to_string()))
                     .or_insert_with(|| crate::lang::parse_file(Path::new(path), src.as_bytes()))
                     .as_ref(),
                 _ => None,
@@ -3834,6 +3864,22 @@ fn cpp_builds(root: &Path, name: &str) -> Vec<CallResult> {
     out
 }
 
+/// Whether type `owner` in `f` declares a field `name`.
+fn kept_field(f: &crate::ir::FileFacts, owner: &str, name: &str) -> bool {
+    (f.types.iter())
+        .filter(|t| t.name.rsplit('.').next() == Some(owner))
+        .any(|t| t.fields.iter().any(|d| d.name == name))
+}
+
+/// Whether `row` calls `needle` (`self.store(`, `self.get::<T>(`), not only reads it.
+fn called(row: &str, needle: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    row.match_indices(needle).any(|(i, _)| {
+        let after = &row[i + needle.len()..];
+        !row[..i].ends_with(word) && after.trim_start().starts_with(['(', ':'])
+    })
+}
+
 /// The lines of a Rust or Go struct's own file that may build it by a literal (`User { .. }`,
 /// `Self { .. }` in its `impl`), whose members changed: lookups leave a type's own file out.
 fn own_literals(seed: &TargetSeed, root: &Path, lang: Option<LangId>) -> Vec<CallerRef> {
@@ -3969,7 +4015,17 @@ fn member_literals(seed: &TargetSeed, root: &Path, changed: &HashSet<String>) ->
             .clone()
     };
     let mut sites: Vec<(String, usize, String, &str)> = Vec::new();
-    if let Some(src) = read(rel) {
+    let src = read(rel);
+    // A removed method beside a kept field of its name: the literal keys set the field.
+    let owner_name = owner.rsplit('.').next().unwrap_or(owner);
+    if seed.change == Some("removed")
+        && let Some(src) = &src
+        && parse_file(&root.join(rel), src.as_bytes())
+            .is_some_and(|f| kept_field(&f, owner_name, member))
+    {
+        return Vec::new();
+    }
+    if let Some(src) = src {
         sites.extend(
             (literal_lines(&src, owner, rust).into_iter()).flat_map(|(n, _)| {
                 [

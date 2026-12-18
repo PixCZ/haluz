@@ -688,8 +688,9 @@ fn cases(l: &Lang) -> Vec<Case> {
     }
     if !l.int.is_empty() {
         let long_a = p("a", l.long);
-        // Java, C# and C++ widen an `int` argument to a `long` parameter.
-        let widens = matches!(l.name, "java" | "csharp" | "cpp");
+        // Java, C# and C++ widen an `int` argument to a `long` parameter; Rust and Go type an
+        // integer literal by the parameter it fills.
+        let widens = matches!(l.name, "java" | "csharp" | "cpp" | "rust" | "go");
         edit(
             "param-type",
             base.clone(),
@@ -2744,8 +2745,15 @@ fn type_cells() -> Vec<TypeCell> {
             ],
             "Mode",
             sig,
+            // Each `Mode::` path is listed and judged on its own row: the non-exhaustive match
+            // marks its arm, not the parameter.
             &[
-                ("src/speed.rs", "speed(m: Mode)", Breaks),
+                ("src/speed.rs", "speed(m: Mode)", Kept),
+                (
+                    "src/speed.rs",
+                    "Mode::Fast => 1,\n        Mode::Slow",
+                    Breaks,
+                ),
                 ("src/speed.rs", "rest(m: Mode)", Kept),
                 ("src/speed.rs", "pick() -> Mode", Kept),
             ],
@@ -2763,9 +2771,11 @@ fn type_cells() -> Vec<TypeCell> {
             "Mode",
             sig,
             &[
-                ("src/speed.rs", "speed(m: Mode)", Breaks),
+                ("src/speed.rs", "speed(m: Mode)", Kept),
+                ("src/speed.rs", "Mode::Slow => 2", Breaks),
                 ("src/speed.rs", "rest(m: Mode)", Kept),
-                ("src/speed.rs", "pick() -> Mode", Breaks),
+                ("src/speed.rs", "pick() -> Mode", Kept),
+                ("src/speed.rs", "    Mode::Slow\n}", Breaks),
             ],
         ),
         cell(
@@ -2781,8 +2791,14 @@ fn type_cells() -> Vec<TypeCell> {
             "Mode",
             sig,
             &[
-                ("src/speed.rs", "speed(m: Mode)", Breaks),
-                ("src/speed.rs", "rest(m: Mode)", Breaks),
+                ("src/speed.rs", "speed(m: Mode)", Kept),
+                (
+                    "src/speed.rs",
+                    "Mode::Fast => 1,\n        Mode::Slow",
+                    Breaks,
+                ),
+                ("src/speed.rs", "rest(m: Mode)", Kept),
+                ("src/speed.rs", "Mode::Fast => 1,\n        _", Breaks),
                 ("src/speed.rs", "pick() -> Mode", Kept),
             ],
         ),
@@ -3941,4 +3957,154 @@ fn a_renamed_reexported_rust_struct_breaks_its_use_lines() {
     assert_eq!(marked(&v, "src/main.rs", 3), Some(true), "{text}");
     assert_eq!(marked(&v, "src/other.rs", 1), Some(true), "{text}");
     assert_eq!(marked(&v, "src/other.rs", 3), Some(true), "{text}");
+}
+
+// G5: a changed Go parameter or field leaves the calls that still compile unmarked: an untyped
+// literal for a float, a pointer local or `&T{}` for a former interface, a nil check of a
+// retyped func field, a pointer-made receiver, a param made generic, and type arguments
+// before the arguments; an int variable for a float still breaks.
+#[test]
+fn go_calls_that_still_compile_stay_unmarked() {
+    let lib = |hook: &str, recv: &str, scale: &str, store: &str, upper: &str, q: &str| {
+        format!(
+            "package lib\n\ntype Sink interface{{ Put(s string) }}\n\ntype Mem struct{{}}\n\nfunc (m *Mem) Put(s string) {{}}\n\ntype Hook struct {{\n\tOnDone {hook}\n}}\n\ntype Order struct{{ N int }}\n\nfunc (o {recv}) With(n int) int {{ return n }}\n\nfunc Scale(x {scale}) int {{ return 0 }}\n\nfunc Store(s {store}) {{}}\n\nfunc {upper} {{ return s }}\n\nfunc NewQ[T any](n {q}) []T {{ return nil }}\n"
+        )
+    };
+    let old = lib(
+        "func()",
+        "Order",
+        "int",
+        "Sink",
+        "Upper(s string) string",
+        "int",
+    );
+    let new = lib(
+        "func() error",
+        "*Order",
+        "float64",
+        "*Mem",
+        "Upper[S ~string](s S) S",
+        "uint",
+    );
+    let app = "package app\n\nimport \"example.com/m/lib\"\n\nfunc Run(h lib.Hook, o lib.Order) {\n\t_ = lib.Scale(2)\n\tm := &lib.Mem{}\n\tlib.Store(m)\n\tlib.Store(&lib.Mem{})\n\tif h.OnDone != nil {\n\t}\n\t_ = o.With(1)\n\t_ = lib.Upper(\"x\")\n\t_ = lib.NewQ[int](0)\n\tvar n int = 3\n\t_ = lib.Scale(n)\n}\n";
+    let gomod = "module example.com/m\n\ngo 1.22\n";
+    let (_, v, text) = impact_sides(
+        "g5_fits",
+        &[
+            ("go.mod", Some(gomod), Some(gomod)),
+            ("lib/lib.go", Some(&old), Some(&new)),
+            ("app/app.go", Some(app), Some(app)),
+        ],
+        "impact diff:change.diff",
+    );
+    let got = [6, 8, 9, 10, 12, 13, 14].map(|line| marked(&v, "app/app.go", line));
+    // `lib.NewQ[int](0)` is not listed yet: a call with type arguments is not read as one.
+    let mut want = [Some(false); 7];
+    want[6] = None;
+    assert_eq!(got, want, "{text}");
+    assert_eq!(marked(&v, "app/app.go", 16), Some(true), "{text}");
+}
+
+// G6: a removed Go type breaks its qualified mentions in a func type and a const, which the
+// type lookup misses even where it lists the parameter.
+#[test]
+fn a_removed_go_type_breaks_its_mentions_in_signatures() {
+    let lib = |t: &str| format!("package lib\n\n{t}func Use() {{}}\n");
+    let app = "package app\n\nimport \"example.com/m/lib\"\n\ntype F func(lib.Level)\n\nconst L lib.Level = 1\n\nfunc Run(l lib.Level) { lib.Use() }\n";
+    let gomod = "module example.com/m\n\ngo 1.22\n";
+    let (_, v, text) = impact_sides(
+        "g6_gone_type",
+        &[
+            ("go.mod", Some(gomod), Some(gomod)),
+            (
+                "lib/lib.go",
+                Some(&lib("type Level int\n\n")),
+                Some(&lib("")),
+            ),
+            ("app/app.go", Some(app), Some(app)),
+        ],
+        "impact diff:change.diff",
+    );
+    assert_eq!(marked(&v, "app/app.go", 5), Some(true), "{text}");
+    assert_eq!(marked(&v, "app/app.go", 7), Some(true), "{text}");
+}
+
+// R6: Rust calls that still compile stay unmarked: a string literal for `&str`, a chained call
+// judged by its own row, a tuple variant whose payload kept its arity, and a struct literal
+// whose removed key sits on a later row; a removed method beside a kept field marks only the
+// calls; a deref argument counts as one argument.
+#[test]
+fn rust_calls_that_still_compile_stay_unmarked() {
+    let lib = |name: &str, tick: &str, extra: &str, len: &str| {
+        format!(
+            "pub struct Ledger {{\n    pub len: usize,\n}}\n\npub enum Ev {{\n    Tick({tick}),\n}}\n\npub struct Cfg {{\n    pub a: u32,\n{extra}}}\n\nimpl Ledger {{\n    pub fn account(&self, id: u32, name: {name}) {{}}\n    pub fn get(&self, id: u32{len}) {{}}\n{}}}\n",
+            if len.is_empty() {
+                "    pub fn len(&self) -> usize { self.len }\n"
+            } else {
+                ""
+            }
+        )
+    };
+    let old = lib("impl Into<String>", "u32", "    pub b: u32,\n", "");
+    let new = lib("&str", "u64", "", ", strict: bool");
+    let main = "mod lib;\nuse crate::lib::*;\n\nfn run(l: &Ledger, id: &u32) {\n    l\n        .account(1, \"cash\");\n    l.account(2, \"bank\");\n    let _e = Ev::Tick(3);\n    let _c = Cfg {\n        a: 1,\n        b: 2,\n    };\n    let _n = l.len;\n    let _m = l.len();\n    l.get(*id);\n}\n";
+    let (_, v, text) = impact_sides(
+        "r6_fits",
+        &[
+            ("src/lib.rs", Some(&old), Some(&new)),
+            ("src/main.rs", Some(main), Some(main)),
+        ],
+        "impact diff:change.diff",
+    );
+    let got = [6, 7, 8, 9, 13].map(|line| marked(&v, "src/main.rs", line));
+    // `l.len` reads the kept field: no use of the removed method.
+    let mut want = [Some(false); 5];
+    want[4] = None;
+    assert_eq!(got, want, "{text}");
+    for line in [11, 14, 15] {
+        assert_eq!(
+            marked(&v, "src/main.rs", line),
+            Some(true),
+            "{line}: {text}"
+        );
+    }
+}
+
+// R7: a removed variant marks the match arm naming it, not the parameter typed by its enum.
+#[test]
+fn a_removed_rust_variant_marks_its_arm_not_the_parameter() {
+    let mode = |v: &str| format!("pub enum Mode {{\n    Fast,\n{v}}}\n");
+    let main = "mod mode;\nuse crate::mode::Mode;\n\nfn speed(m: Mode) -> u32 {\n    match m {\n        Mode::Slow => 2,\n        _ => 1,\n    }\n}\n\nfn main() {\n    println!(\"{}\", speed(Mode::Fast));\n}\n";
+    let (_, v, text) = impact_sides(
+        "r7_variant_gone",
+        &[
+            ("src/mode.rs", Some(&mode("    Slow,\n")), Some(&mode(""))),
+            ("src/main.rs", Some(main), Some(main)),
+        ],
+        "impact diff:change.diff",
+    );
+    assert_eq!(marked(&v, "src/main.rs", 6), Some(true), "{text}");
+    assert_ne!(marked(&v, "src/main.rs", 4), Some(true), "{text}");
+}
+
+// A declared type proves a fit only where the language writes pointers in the type itself: Java's
+// `User[] all` no longer fits `save(User u)`.
+#[test]
+fn a_declared_array_does_not_fit_its_element_type() {
+    let shop = |p: &str| format!("class Shop {{\n    void save({p}) {{}}\n}}\n");
+    let using = "class Use {\n    void run(Shop s, User[] all) {\n        s.save(all);\n    }\n}\n";
+    let (_, v, text) = impact_sides(
+        "j_array_param",
+        &[
+            ("Shop.java", Some(&shop("User[] us")), Some(&shop("User u"))),
+            (
+                "User.java",
+                Some("class User {}\n"),
+                Some("class User {}\n"),
+            ),
+            ("Use.java", Some(using), Some(using)),
+        ],
+        "impact diff:change.diff",
+    );
+    assert_eq!(marked(&v, "Use.java", 3), Some(true), "{text}");
 }
