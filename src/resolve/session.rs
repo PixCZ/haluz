@@ -28,6 +28,7 @@ impl QuerySession {
             warming: false,
             origins: HashMap::new(),
             holder_crates: HashMap::new(),
+            own_heads: HashMap::new(),
             npm_dirs: HashMap::new(),
             named_types: HashMap::new(),
             rule_scan: None,
@@ -92,8 +93,10 @@ impl QuerySession {
             return;
         }
         let mut templates = Vec::new();
+        let mut new_types: HashSet<String> = HashSet::new();
         for (path, content, mut facts) in parse_files_parallel(&missing, self.focus.as_deref()) {
             add_removed_defs(&path, &mut facts);
+            new_types.extend(facts.types.iter().map(|t| t.name.clone()));
             if facts.lang == LangId::Html && !crate::lang::web::is_component(&path) {
                 templates.push(path.clone());
             }
@@ -105,11 +108,19 @@ impl QuerySession {
         // A receiver left unresolved may resolve with the new files' declarations.
         self.receiver_memo.clear();
         self.inferred_returns.clear();
-        // So may a Rust import's crate: a holder loaded now names it (`names_repo_type`).
-        self.holder_crates.clear();
+        // So may a Rust import's crate: a holder loaded now names it (`names_repo_type`), only
+        // one declaring the imported type, so the other answers stand.
+        self.holder_crates
+            .retain(|(orig, _), _| !new_types.contains(orig));
         let files = &self.files;
-        self.origins.retain(|(p, _), hit| {
-            *hit != Some(false) || files.get(p).is_none_or(|f| f.lang != LangId::Rust)
+        self.origins.retain(|(p, name), hit| {
+            let Some(f) = files.get(p).filter(|f| f.lang == LangId::Rust) else {
+                return true;
+            };
+            *hit != Some(false)
+                || (f.imports.iter())
+                    .find(|i| i.local_name == *name && i.original_name != "*")
+                    .is_some_and(|i| !new_types.contains(&i.original_name))
         });
     }
 
@@ -641,6 +652,7 @@ impl QuerySession {
             }
             self.load_files_parallel(&seeds);
             let (mut asked, mut asked_alias) = (HashSet::new(), HashSet::new());
+            let mut ctx_memo = HashMap::new();
             let mut loaded = seeds.len();
             for round in 1.. {
                 let paths: Vec<PathBuf> = (self.files.iter())
@@ -648,7 +660,7 @@ impl QuerySession {
                     .map(|(p, _)| p.clone())
                     .collect();
                 let ctx = match only {
-                    Some(_) => self.rule_file_ctx(&paths),
+                    Some(_) => self.rule_file_ctx(&paths, &mut ctx_memo),
                     None => Vec::new(),
                 };
                 let facts: Vec<(&FileFacts, &str)> = (paths.iter())
@@ -718,27 +730,50 @@ impl QuerySession {
 
     /// The rules-only mode's view of each file of `paths`: its home key and the names its `use`
     /// items take from another crate (a repository type's name, or anything from `std`).
-    fn rule_file_ctx(&mut self, paths: &[PathBuf]) -> Vec<rules::FileCtx> {
+    /// `memo` keeps each file's view across the rounds: it changes only when a file declaring
+    /// a type the file imports loads (`declared` and the Rust holder scan of `names_repo_type`).
+    fn rule_file_ctx(
+        &mut self,
+        paths: &[PathBuf],
+        memo: &mut HashMap<PathBuf, rules::FileCtx>,
+    ) -> Vec<rules::FileCtx> {
+        let types_of = |f: &FileFacts| f.types.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+        let new: HashSet<String> = (paths.iter())
+            .filter(|p| !memo.contains_key(*p))
+            .filter_map(|p| self.files.get(p))
+            .flat_map(types_of)
+            .collect();
         let declared: HashSet<String> = (paths.iter())
             .filter_map(|p| self.files.get(p))
-            .flat_map(|f| f.types.iter().map(|t| t.name.clone()))
+            .flat_map(types_of)
             .collect();
         let mut out = Vec::new();
         for p in paths {
+            let kept = memo.get(p).filter(|_| {
+                (self.files.get(p))
+                    .is_none_or(|f| !f.imports.iter().any(|i| new.contains(&i.original_name)))
+            });
+            if let Some(c) = kept {
+                out.push(c.clone());
+                continue;
+            }
             let mut external = HashSet::new();
-            let imports: Vec<Import> = (self.files.get(p))
-                .map(|f| f.imports.clone())
-                .unwrap_or_default();
-            // `type A = Order` (a path of one segment) names what its target names here.
-            let used = |i: &&Import| i.local_name != "*" && i.module_path.contains("::");
-            for im in imports.iter().filter(used) {
-                let root = im.module_path.split("::").next().unwrap_or("");
-                if matches!(root, "std" | "core" | "alloc")
-                    || (declared.contains(&im.original_name)
-                        && self.loaded_names_repo_type(p, &im.local_name) == Some(false))
-                {
-                    external.insert(im.local_name.clone());
+            // The facts lent out of the map for the file's imports, rather than cloned: a clone
+            // per file and round dominated large runs. `names_repo_type` reads the file only
+            // through the facts it is given (a Rust holder scan adds `p` itself anyway).
+            if let Some(f) = self.files.remove(p) {
+                // `type A = Order` (a path of one segment) names what its target names here.
+                let used = |i: &&Import| i.local_name != "*" && i.module_path.contains("::");
+                for im in f.imports.iter().filter(used) {
+                    let root = im.module_path.split("::").next().unwrap_or("");
+                    if matches!(root, "std" | "core" | "alloc")
+                        || (declared.contains(&im.original_name)
+                            && self.names_repo_type(p, &f, &im.local_name) == Some(false))
+                    {
+                        external.insert(im.local_name.clone());
+                    }
                 }
+                self.files.insert(p.clone(), f);
             }
             let dirs = (p.strip_prefix(&self.root).ok())
                 .and_then(Path::parent)
@@ -748,23 +783,15 @@ impl QuerySession {
                 .filter_map(|c| c.as_os_str().to_str().map(str::to_string))
                 .collect();
             crates.extend(self.crate_name(p));
-            out.push(rules::FileCtx {
+            let c = rules::FileCtx {
                 key: self.file_key(p),
                 external,
                 crates,
-            });
+            };
+            memo.insert(p.clone(), c.clone());
+            out.push(c);
         }
         out
-    }
-
-    /// `names_repo_type` for a loaded file, its facts lent out of the map rather than cloned: a
-    /// clone per import of every loaded file dominated large runs. The lookup reads the file
-    /// only through the facts it is given (a Rust holder scan adds `p` itself anyway).
-    fn loaded_names_repo_type(&mut self, p: &Path, name: &str) -> Option<bool> {
-        let f = self.files.remove(p)?;
-        let hit = self.names_repo_type(p, &f, name);
-        self.files.insert(p.to_path_buf(), f);
-        hit
     }
 
     /// Files of extensions `ex` declaring any of `names`, or any of `aliases` as an alias: the

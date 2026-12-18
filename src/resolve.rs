@@ -492,6 +492,9 @@ struct QuerySession {
     /// Rust: whether a loaded declaration of a type (by name) sits in a crate named like an
     /// import's first segment; asked for every file importing the type.
     holder_crates: HashMap<(String, String), bool>,
+    /// Rust: whether an import's first segment names the file's own module or crate, by
+    /// (file, segment): a file's imports share a few, and each answer reads its whole source.
+    own_heads: HashMap<(PathBuf, String), bool>,
     /// Aliases and dependencies the npm config files of a directory declare.
     npm_dirs: HashMap<PathBuf, origin::NpmDir>,
     /// Loaded types by case-folded name, with the homes of names several share.

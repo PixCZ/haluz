@@ -229,6 +229,10 @@ fn head(t: &str) -> &str {
 /// A type text's head, element type, type arguments and held value: the string functions'
 /// values.
 fn parts(t: &str) -> (&str, Option<&str>, Vec<&str>, Option<&str>) {
+    // A plain name, most strings of a run, is its own head and has no other part.
+    if t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return (t, None, Vec::new(), None);
+    }
     let p = peel(t);
     let args = (0..).map_while(|j| targ_raw(p, j)).collect();
     (head(t), elem(t), args, held(t))
@@ -687,6 +691,7 @@ const ANY: &str = "_any";
 /// What the session tells the rules-only mode about one file: its home key (`twins.rs`), the
 /// names its `use` items take from another crate (`origin.rs`), and the names a path's first
 /// segment can give its crate (its directories under the root, its `Cargo.toml` package).
+#[derive(Clone)]
 pub(super) struct FileCtx {
     pub(super) key: String,
     pub(super) external: HashSet<String>,
@@ -695,6 +700,8 @@ pub(super) struct FileCtx {
 
 /// The declarations (name, file) each (file, name) means.
 type Meant<'a> = HashMap<(usize, &'a str), Vec<(&'a str, usize)>>;
+/// What each name written in each file is pinned to.
+type Pinned = HashMap<usize, HashMap<String, Option<String>>>;
 
 /// The loaded files' declarations and module layout, for pinning type names.
 pub(super) struct Homes<'a> {
@@ -709,7 +716,10 @@ pub(super) struct Homes<'a> {
     /// segment can name, so a path is not matched against every loaded file.
     by_stem: HashMap<&'a OsStr, Vec<usize>>,
     /// `pin` by file and name: a file writes the same type names in many type texts.
-    pinned: RefCell<HashMap<(usize, String), Option<String>>>,
+    /// Keyed by file, then name, so a hit allocates no key.
+    pinned: RefCell<Pinned>,
+    /// `pin_path` by file and path.
+    pinned_paths: RefCell<Pinned>,
     /// `means` by file and name.
     meant: RefCell<Meant<'a>>,
 }
@@ -760,6 +770,7 @@ impl<'a> Homes<'a> {
             by_path,
             by_stem,
             pinned: RefCell::default(),
+            pinned_paths: RefCell::default(),
             meant: RefCell::default(),
         }
     }
@@ -897,12 +908,15 @@ impl<'a> Homes<'a> {
 
     /// `Means(fi, n, o, fk)`: the declarations (name, file) the name `n` written in `fi` means.
     fn means(&self, fi: usize, n: &'a str) -> Vec<(&'a str, usize)> {
+        let start = (fi, n);
+        if let Some(hit) = (self.meant.try_borrow().ok()).and_then(|m| m.get(&start).cloned()) {
+            return hit;
+        }
         // Memoised per (file, name) for the run, and the pairs of one cycle of re-exports
         // (modules globbing each other) mean the same: each strongly connected component is
         // resolved once (Tarjan's algorithm, iterative), so the walk is linear in the imports
         // it follows where a walk from every start was cubic.
         let done = |x: &(usize, &'a str)| self.meant.try_borrow().is_ok_and(|m| m.contains_key(x));
-        let start = (fi, n);
         // Per pair on the walk: its visit index and lowest index reached, and where it leads.
         let mut low: HashMap<(usize, &'a str), (usize, usize)> = HashMap::from([(start, (0, 0))]);
         let mut next_of = HashMap::from([(start, self.means_next(fi, n))]);
@@ -998,15 +1012,7 @@ impl<'a> Homes<'a> {
 
     /// `Pin(fi, n, p)`: what the type name `n` written in `fi` becomes, when it changes.
     fn pin(&self, fi: usize, n: &str) -> Option<String> {
-        let key = (fi, n.to_string());
-        if let Some(hit) = (self.pinned.try_borrow().ok()).and_then(|m| m.get(&key).cloned()) {
-            return hit;
-        }
-        let out = self.pin_once(fi, n);
-        if let Ok(mut m) = self.pinned.try_borrow_mut() {
-            m.insert(key, out.clone());
-        }
-        out
+        memo(&self.pinned, fi, n, || self.pin_once(fi, n))
     }
 
     fn pin_once(&self, fi: usize, n: &str) -> Option<String> {
@@ -1037,6 +1043,12 @@ impl<'a> Homes<'a> {
     /// A qualified name (`crate::a::Error`, `io::Error`): its module's declaration, another
     /// crate's (`std::`, an import from another crate), or an undecided twin.
     fn pin_path(&self, fi: usize, path: &str) -> Option<String> {
+        memo(&self.pinned_paths, fi, path, || {
+            self.pin_path_once(fi, path)
+        })
+    }
+
+    fn pin_path_once(&self, fi: usize, path: &str) -> Option<String> {
         let segs: Vec<&str> = path.split("::").collect();
         let (n, m) = segs.split_last()?;
         if !self.repo.contains(n) || m.is_empty() {
@@ -1098,31 +1110,52 @@ impl<'a> Homes<'a> {
     /// Type text `t` written in `fi` with its names pinned; `None` when nothing changes.
     fn rewrite(&self, fi: usize, t: &str) -> Option<String> {
         let is_tok = |c: char| c.is_alphanumeric() || c == '_' || c == ':';
-        let mut out = String::new();
-        let mut changed = false;
-        let mut rest = t;
-        while let Some(start) = rest.find(|c: char| c.is_alphabetic() || c == '_') {
-            out.push_str(&rest[..start]);
-            let tail = &rest[start..];
+        // Built only once a name changes: most texts pin nothing.
+        let mut out: Option<String> = None;
+        // `t[..copied]` is in `out`; `t[..at]` is scanned.
+        let (mut copied, mut at) = (0, 0);
+        while let Some(start) =
+            (t.get(at..)).and_then(|r| r.find(|c: char| c.is_alphabetic() || c == '_'))
+        {
+            let start = at + start;
+            let tail = &t[start..];
             let end = tail.find(|c: char| !is_tok(c)).unwrap_or(tail.len());
             let tok = tail[..end].trim_end_matches(':');
-            let end = tok.len();
             let new = match tok.contains("::") {
                 true => self.pin_path(fi, tok),
                 false => self.pin(fi, tok),
             };
-            match new {
-                Some(r) => {
-                    out.push_str(&r);
-                    changed = true;
-                }
-                None => out.push_str(tok),
+            at = start + tok.len();
+            if let Some(r) = new {
+                let o = out.get_or_insert_with(String::new);
+                o.push_str(&t[copied..start]);
+                o.push_str(&r);
+                copied = at;
             }
-            rest = &tail[end..];
         }
-        out.push_str(rest);
-        changed.then_some(out)
+        out.map(|mut o| {
+            o.push_str(&t[copied..]);
+            o
+        })
     }
+}
+
+/// `f()` for name `n` written in file `fi`, memoised in `cell`; a hit allocates no key.
+fn memo(
+    cell: &RefCell<Pinned>,
+    fi: usize,
+    n: &str,
+    f: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    let hit = (cell.try_borrow().ok()).and_then(|m| m.get(&fi).and_then(|by| by.get(n)).cloned());
+    if let Some(hit) = hit {
+        return hit;
+    }
+    let out = f();
+    if let Ok(mut m) = cell.try_borrow_mut() {
+        m.entry(fi).or_default().insert(n.to_string(), out.clone());
+    }
+    out
 }
 
 /// A type impact put back after a diff removed it: placed on line 0, where no use can sit.

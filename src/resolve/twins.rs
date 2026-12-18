@@ -208,6 +208,22 @@ impl QuerySession {
         }
     }
 
+    /// The loaded files declaring a type named exactly `name`, from the index rather than a
+    /// scan of every loaded file.
+    pub(super) fn files_declaring(&self, name: &str) -> Vec<PathBuf> {
+        let Some(e) = self.named_types.get(&fold_case(name)) else {
+            return Vec::new();
+        };
+        let mut out: Vec<PathBuf> = (e.entries.iter())
+            .filter(|(p, j, _, _)| {
+                (self.files.get(p).and_then(|f| f.types.get(*j))).is_some_and(|t| t.name == name)
+            })
+            .map(|(p, _, _, _)| p.clone())
+            .collect();
+        out.dedup();
+        out
+    }
+
     /// The homes of the repo's same-named types `name`, when two or more differ: of the
     /// language family of `from` (a file), or of any language.
     pub(super) fn twin_homes(&self, name: &str, from: Option<&FileFacts>) -> Option<Vec<String>> {

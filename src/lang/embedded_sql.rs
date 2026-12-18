@@ -31,9 +31,13 @@ fn supported(lang: LangId) -> bool {
 
 /// `"a" + b + "c"`, `"a" . $b` and Python's `"a" "b"`.
 fn is_concat(n: Node<'_>, src: &[u8]) -> bool {
-    n.kind() == "concatenated_string"
+    is_concat_kind(n, n.kind(), src)
+}
+
+fn is_concat_kind(n: Node<'_>, kind: &str, src: &[u8]) -> bool {
+    kind == "concatenated_string"
         || (matches!(
-            n.kind(),
+            kind,
             "binary_expression" | "additive_expression" | "binary_operator"
         ) && n
             .child_by_field_name("operator")
@@ -233,23 +237,30 @@ fn emit(joined: &Joined, src: &[u8], facts: &mut FileFacts) {
     }
 }
 
-fn visit(lang: LangId, n: Node<'_>, src: &[u8], facts: &mut FileFacts) {
-    if is_concat(n, src) || is_string(lang, n.kind()) {
-        let mut joined = Joined {
-            text: Vec::new(),
-            pieces: Vec::new(),
-        };
-        let mut others = Vec::new();
-        flatten(lang, n, src, &mut joined, &mut others);
-        emit(&joined, src, facts);
-        for o in others {
-            visit(lang, o, src, facts);
+/// Every string or concatenation in `root`, in pre-order through named children; a
+/// concatenation's other operands are visited next. One cursor and an explicit stack: a cursor
+/// per node was most of this walk over every node of every file.
+fn visit(lang: LangId, root: Node<'_>, src: &[u8], facts: &mut FileFacts) {
+    let mut cursor = root.walk();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        let kind = n.kind();
+        if is_concat_kind(n, kind, src) || is_string(lang, kind) {
+            let mut joined = Joined {
+                text: Vec::new(),
+                pieces: Vec::new(),
+            };
+            let mut others = Vec::new();
+            flatten(lang, n, src, &mut joined, &mut others);
+            emit(&joined, src, facts);
+            stack.extend(others.into_iter().rev());
+            continue;
         }
-        return;
-    }
-    let mut c = n.walk();
-    for ch in n.named_children(&mut c) {
-        visit(lang, ch, src, facts);
+        let at = stack.len();
+        stack.extend(n.named_children(&mut cursor));
+        if let Some(added) = stack.get_mut(at..) {
+            added.reverse();
+        }
     }
 }
 

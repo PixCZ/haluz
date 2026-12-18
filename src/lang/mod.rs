@@ -703,6 +703,38 @@ pub fn parse_files_parallel(
 
     let n_threads = crate::search::worker_threads().min(paths.len());
     let next = AtomicUsize::new(0);
+    // Read first, then parse the largest files first: a large file picked up last kept the
+    // other threads idle for most of a load.
+    let mut read: Vec<(usize, String)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..n_threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut out = Vec::new();
+                    loop {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(path) = paths.get(idx) else {
+                            break;
+                        };
+                        if crate::search::cancelled() {
+                            break;
+                        }
+                        if for_path(path).is_some()
+                            && let Some(content) = read_source_utf8_or_cp1250(path)
+                        {
+                            out.push((idx, content));
+                        }
+                    }
+                    out
+                })
+            })
+            .collect();
+        (handles.into_iter())
+            .filter_map(|h| h.join().ok())
+            .flatten()
+            .collect()
+    });
+    read.sort_by_key(|(i, c)| (std::cmp::Reverse(c.len()), *i));
+    let work = Mutex::new(read.into_iter());
 
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(n_threads);
@@ -711,15 +743,14 @@ pub fn parse_files_parallel(
                 let mut parser = tree_sitter::Parser::new();
                 let mut cur_lang: Option<(&'static str, LangId)> = None;
                 let mut out = Vec::new();
-                loop {
-                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                while let Some((idx, content)) = work.lock().ok().and_then(|mut w| w.next()) {
                     let Some(path) = paths.get(idx) else {
-                        break;
+                        continue;
                     };
                     if crate::search::cancelled() {
                         break;
                     }
-                    if let Some(item) = parse_one_reusing(path, &mut parser, &mut cur_lang) {
+                    if let Some(item) = parse_read(path, content, &mut parser, &mut cur_lang) {
                         out.push(trim(item));
                     }
                 }
@@ -837,8 +868,19 @@ fn parse_one_reusing(
     parser: &mut tree_sitter::Parser,
     cur_lang: &mut Option<(&'static str, LangId)>,
 ) -> Option<(PathBuf, String, FileFacts)> {
-    let layer = for_path(path)?;
+    for_path(path)?;
     let content = read_source_utf8_or_cp1250(path)?;
+    parse_read(path, content, parser, cur_lang)
+}
+
+/// [`parse_one_reusing`] of a file already read.
+fn parse_read(
+    path: &Path,
+    content: String,
+    parser: &mut tree_sitter::Parser,
+    cur_lang: &mut Option<(&'static str, LangId)>,
+) -> Option<(PathBuf, String, FileFacts)> {
+    let layer = for_path(path)?;
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     let id = layer.id();
     if id.is_config() && content.len() > config::MAX_CONFIG_BYTES {

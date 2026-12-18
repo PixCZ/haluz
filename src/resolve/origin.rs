@@ -96,10 +96,6 @@ impl QuerySession {
                 // `mod log;` in the file, or a workspace crate: the one holding the type (named
                 // apart from its directory: `grep_searcher` in `crates/searcher`) or the file's
                 // own, whose examples and tests name it (`grep::printer::ColorSpecs`).
-                let src = self.sources.get(path).map_or("", String::as_str);
-                if src.contains(&format!("mod {head}")) {
-                    return Some(true);
-                }
                 let dashed = head.replace('_', "-");
                 let named = |s: &mut Self, p: &Path| {
                     p.components().any(|c| {
@@ -107,19 +103,24 @@ impl QuerySession {
                         c == head || c == dashed.as_str()
                     }) || s.crate_name(p).is_some_and(|n| n == head || n == dashed)
                 };
-                if named(self, path) {
+                let key = (path.to_path_buf(), head.to_string());
+                let own = match self.own_heads.get(&key) {
+                    Some(&own) => own,
+                    None => {
+                        let src = self.sources.get(path).map_or("", String::as_str);
+                        let own = src.contains(&format!("mod {head}")) || named(self, path);
+                        self.own_heads.insert(key, own);
+                        own
+                    }
+                };
+                if own {
                     return Some(true);
                 }
                 let key = (imp.original_name.clone(), head.to_string());
                 if let Some(&hit) = self.holder_crates.get(&key) {
                     return Some(hit);
                 }
-                let holders: Vec<PathBuf> = self
-                    .files
-                    .iter()
-                    .filter(|(_, f)| f.types.iter().any(|t| t.name == imp.original_name))
-                    .map(|(p, _)| p.clone())
-                    .collect();
+                let holders = self.files_declaring(&imp.original_name);
                 let hit = holders.iter().any(|p| named(self, p));
                 self.holder_crates.insert(key, hit);
                 Some(hit)

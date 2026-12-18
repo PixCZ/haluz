@@ -443,6 +443,10 @@ fn walk(
         _ => {}
     }
 
+    // Most nodes are leaves: no cursor for them.
+    if node.child_count() == 0 {
+        return;
+    }
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         walk(child, src, cur_type, cur_trait, cur_sym, facts);
@@ -452,16 +456,8 @@ fn walk(
 /// Whether path `node` names an enum variant as a value or pattern (`Mode::Fast`, or a bare
 /// `Fast` a glob imports): a CamelCase name, not a call's callee, a type, or part of a longer path.
 fn variant_path(node: Node<'_>, src: &[u8]) -> bool {
-    let Some(parent) = node.parent() else {
-        return false;
-    };
-    let callee =
-        parent.kind() == "call_expression" && parent.child_by_field_name("function") == Some(node);
-    let place = match node.kind() {
-        "scoped_type_identifier" => matches!(parent.kind(), "struct_expression" | "struct_pattern"),
-        _ => !callee && !matches!(parent.kind(), "scoped_identifier" | "generic_function"),
-    };
-    let name = match node.kind() {
+    let kind = node.kind();
+    let name = match kind {
         // The prelude's own variants are no glob's.
         "identifier" => {
             Some(node_text(node, src)).filter(|n| !["Some", "None", "Ok", "Err"].contains(n))
@@ -469,9 +465,21 @@ fn variant_path(node: Node<'_>, src: &[u8]) -> bool {
         _ => node.child_by_field_name("name").map(|n| node_text(n, src)),
     };
     let name = name.unwrap_or("");
-    place
-        && name.starts_with(|c: char| c.is_ascii_uppercase())
-        && name.contains(|c: char| c.is_ascii_lowercase())
+    // The name first: `parent()` walks down from the root, and runs for every identifier.
+    if !(name.starts_with(|c: char| c.is_ascii_uppercase())
+        && name.contains(|c: char| c.is_ascii_lowercase()))
+    {
+        return false;
+    }
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    let callee =
+        parent.kind() == "call_expression" && parent.child_by_field_name("function") == Some(node);
+    match kind {
+        "scoped_type_identifier" => matches!(parent.kind(), "struct_expression" | "struct_pattern"),
+        _ => !callee && !matches!(parent.kind(), "scoped_identifier" | "generic_function"),
+    }
 }
 
 /// A `use` path written `inline` modules deep in its file, from the file's module: each of
