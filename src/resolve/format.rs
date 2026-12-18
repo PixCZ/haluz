@@ -377,3 +377,402 @@ fn write_calls(out: &mut String, calls: &[CallResult], snippets: bool) {
         }
     }
 }
+
+impl QuerySession {
+    pub(super) fn suggest_similar_names(&mut self, ident: &str) -> Vec<String> {
+        if ident.len() < 2 {
+            return Vec::new();
+        }
+        let exts = all_extensions();
+        let pat = format!(r"(?i-u){}", regex_escape(ident));
+        let Ok(scan) = find_candidate_files(&self.root, &pat, &exts, 30) else {
+            return Vec::new();
+        };
+        let paths = scan.files;
+        self.load_files_parallel(&paths);
+
+        let lower_q = ident.to_lowercase();
+        let mut ranked: Vec<(u8, String)> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        for p in &paths {
+            let Some(facts) = self.files.get(p) else {
+                continue;
+            };
+            if facts.lang == LangId::Markdown {
+                continue; // headings are prose, not names worth suggesting
+            }
+            let names = facts
+                .types
+                .iter()
+                .map(|t| t.name.as_str())
+                .chain(facts.symbols.iter().map(|s| s.name.as_str()));
+            for name in names {
+                if name.len() < 2 {
+                    continue;
+                }
+                let lower_n = name.to_lowercase();
+                let rank = if lower_n == lower_q {
+                    0
+                } else if lower_n.starts_with(&lower_q) {
+                    1
+                } else if lower_n.contains(&lower_q)
+                    || (lower_n.len() >= 4 && lower_q.contains(&lower_n))
+                {
+                    2
+                } else {
+                    continue;
+                };
+                if seen.insert(name.to_string()) {
+                    ranked.push((rank, name.to_string()));
+                }
+            }
+        }
+
+        ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        if ranked.is_empty() && ident.len() >= 4 {
+            let prefix_len = ident.len().min(4);
+            let prefix = ident.chars().take(prefix_len).collect::<String>();
+            if prefix.is_ascii() {
+                let prefix_pat = format!(r"(?i-u){}", regex_escape(&prefix));
+                if let Ok(mut p_scan) = find_candidate_files(&self.root, &prefix_pat, &exts, 400) {
+                    // Common words (`Flyway`, `auth`) hit hundreds of files; the defining one is
+                    // usually named after the word, so parse those first.
+                    p_scan.files.sort_by_key(|f| {
+                        let stem = f.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                        !stem.to_lowercase().contains(&prefix.to_lowercase())
+                    });
+                    p_scan.files.truncate(60);
+                    self.load_files_parallel(&p_scan.files);
+                    let max_dist = if ident.len() <= 8 { 2 } else { 3 };
+                    let mut fuzzy: Vec<(usize, String)> = Vec::new();
+                    for p in &p_scan.files {
+                        let Some(facts) = self.files.get(p) else {
+                            continue;
+                        };
+                        if facts.lang == LangId::Markdown {
+                            continue; // headings are prose, not names worth suggesting
+                        }
+                        let names = facts
+                            .types
+                            .iter()
+                            .map(|t| t.name.as_str())
+                            .chain(facts.symbols.iter().map(|s| s.name.as_str()));
+                        for name in names {
+                            if name.len() < 3 || !seen.insert(name.to_string()) {
+                                continue;
+                            }
+                            // Distance 0 is otherwise impossible here: exact and substring
+                            // matches were handled above.
+                            let dist = if shares_name_token(&lower_q, name) {
+                                0
+                            } else {
+                                levenshtein(&lower_q, &name.to_lowercase())
+                            };
+                            if dist <= max_dist {
+                                fuzzy.push((dist, name.to_string()));
+                            }
+                        }
+                    }
+                    fuzzy.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                    return fuzzy.into_iter().take(8).map(|(_, n)| n).collect();
+                }
+            }
+        }
+        ranked.into_iter().take(8).map(|(_, n)| n).collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn build_result(
+        &self,
+        raw_query: &str,
+        symbol_label: &str,
+        defs: &[MatchedDef],
+        type_defs: &[(PathBuf, TypeDef)],
+        calls: &[MatchedCall],
+        filtered_out: usize,
+        callees: &[String],
+        suggestions: &[String],
+        max_results: usize,
+        include_source: bool,
+        result_kind: ResultKind,
+    ) -> ExploreResult {
+        let is_type_query = result_kind == ResultKind::TypeUsages;
+        let mut total_lines = 0usize;
+        let (mut defs, mut type_defs, mut calls) =
+            (defs.to_vec(), type_defs.to_vec(), calls.to_vec());
+        if let Some(pref) = &self.prefer_path {
+            defs.sort_by_key(|d| d.path != *pref);
+            type_defs.sort_by_key(|(p, _)| p != pref);
+            // Past the same file, nearer directories go first (stable within a rank), so the
+            // `max_results` cut and impact's per-hop expansion keep the callers nearest the hint.
+            // Confidence and usage rank still come first: a near weak match must not push out
+            // a far exact one.
+            calls.sort_by_cached_key(|c| {
+                let shared = pref
+                    .components()
+                    .zip(c.path.components())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                (
+                    c.path != *pref,
+                    c.confidence,
+                    c.sort_rank,
+                    std::cmp::Reverse(shared),
+                )
+            });
+        }
+
+        let mut type_results = Vec::new();
+        for (idx, (path, td)) in type_defs.iter().take(max_results).enumerate() {
+            let mut source = None;
+            let mut source_truncated_lines = 0usize;
+            let want_type_src = include_source && (is_type_query || defs.is_empty());
+            if want_type_src
+                && idx < 2
+                && total_lines < MAX_TOTAL_SOURCE_LINES
+                && let Some(src) = self.sources.get(path)
+            {
+                let line_cap = if is_type_query {
+                    MAX_TYPE_SOURCE_PREVIEW_LINES
+                } else {
+                    MAX_SOURCE_LINES_PER_DEF
+                };
+                let start = td.span.start_line;
+                let end = td.span.end_line.min(start + line_cap - 1);
+                let lines: Vec<&str> = src
+                    .lines()
+                    .skip(start.saturating_sub(1))
+                    .take(end - start + 1)
+                    .collect();
+                total_lines += lines.len();
+                source_truncated_lines = td.span.end_line.saturating_sub(end);
+                source = Some(lines.join("\n"));
+            }
+            type_results.push(TypeResult {
+                path: self.rel_path(path),
+                name: td.name.clone(),
+                kind: td.kind.as_str(),
+                supertypes: td.supertypes.clone(),
+                start_line: td.span.start_line,
+                end_line: td.span.end_line,
+                source,
+                source_truncated_lines,
+            });
+        }
+
+        let has_type_source = type_results.iter().any(|t| t.source.is_some());
+        let mut def_results = Vec::new();
+        for (idx, d) in defs.iter().take(max_results).enumerate() {
+            let mut source = None;
+            let mut truncated = 0usize;
+            if include_source
+                && !(is_type_query && has_type_source)
+                && idx < 5
+                && total_lines < MAX_TOTAL_SOURCE_LINES
+                && let Some(src) = self.sources.get(&d.path)
+            {
+                let start = d.def.span.start_line;
+                let end = d
+                    .def
+                    .span
+                    .end_line
+                    .min(start + MAX_SOURCE_LINES_PER_DEF - 1);
+                let lines: Vec<&str> = src
+                    .lines()
+                    .skip(start.saturating_sub(1))
+                    .take(end - start + 1)
+                    .collect();
+                total_lines += lines.len();
+                truncated = d.def.span.end_line.saturating_sub(end);
+                source = Some(lines.join("\n"));
+            }
+            def_results.push(DefResult {
+                path: self.rel_path(&d.path),
+                name: d.def.name.clone(),
+                owner_type: d.def.owner_type.clone(),
+                kind: d.def.kind.as_str(),
+                signature: d.def.signature.clone(),
+                start_line: d.def.span.start_line,
+                end_line: d.def.span.end_line,
+                source,
+                source_truncated_lines: truncated,
+            });
+        }
+
+        let at_symbol = format!("@{symbol_label}");
+        let to_call_result = |c: &MatchedCall, is_test: bool| CallResult {
+            path: self.rel_path(&c.path),
+            line: c.line,
+            enclosing: c.enclosing.clone(),
+            confidence: c.confidence.label(),
+            // `@PreAuthorize(..)` is read as a construction (`new`) or a direct call.
+            reason: if matches!(c.reason.as_str(), "new" | "direct call")
+                && c.snippet.trim_start().starts_with(&at_symbol)
+            {
+                "annotation".to_string()
+            } else {
+                c.reason.clone()
+            },
+            snippet: c.snippet.clone(),
+            is_test,
+            arity: c.arity,
+        };
+
+        let mut prod_calls: Vec<&MatchedCall> = Vec::new();
+        let mut test_only_calls: Vec<&MatchedCall> = Vec::new();
+        // Each file's test functions, gathered once: thousands of calls in a file of thousands of
+        // symbols cost no square.
+        let mut tests: HashMap<&Path, Vec<(usize, usize)>> = HashMap::new();
+        for c in &calls {
+            tests.entry(c.path.as_path()).or_insert_with(|| {
+                self.files.get(&c.path).map_or(Vec::new(), |f| {
+                    f.symbols
+                        .iter()
+                        .filter(|s| s.kind == SymbolKind::Test)
+                        .map(|s| (s.span.start_line, s.span.end_line))
+                        .collect()
+                })
+            });
+        }
+        let in_test_fn = |c: &MatchedCall| {
+            tests
+                .get(c.path.as_path())
+                .is_some_and(|t| t.iter().any(|&(a, b)| a <= c.line && c.line <= b))
+        };
+        for c in &calls {
+            if is_non_prod_path(Path::new(&self.rel_path(&c.path))) || in_test_fn(c) {
+                test_only_calls.push(c);
+            } else {
+                prod_calls.push(c);
+            }
+        }
+
+        let (call_results, test_call_results, total_prod_calls, total_test_calls): (
+            Vec<CallResult>,
+            Vec<CallResult>,
+            usize,
+            usize,
+        ) = if !prod_calls.is_empty() && !test_only_calls.is_empty() {
+            let prod_res = prod_calls
+                .iter()
+                .take(max_results)
+                .map(|c| to_call_result(c, false))
+                .collect();
+            // Rows of unknown receivers do not crowd out the tests' exact ones.
+            let test_cap = if prod_calls.iter().all(|c| c.reason == UNKNOWN_RECEIVER) {
+                max_results
+            } else {
+                max_results.min(MAX_TEST_RESULTS)
+            };
+            let test_res = test_only_calls
+                .iter()
+                .take(test_cap)
+                .map(|c| to_call_result(c, true))
+                .collect();
+            (prod_res, test_res, prod_calls.len(), test_only_calls.len())
+        } else {
+            let all_tests = prod_calls.is_empty() && !test_only_calls.is_empty();
+            let main_res = calls
+                .iter()
+                .take(max_results)
+                .map(|c| to_call_result(c, all_tests))
+                .collect();
+            (main_res, Vec::new(), calls.len(), 0)
+        };
+
+        let trunc_defs = if is_type_query {
+            type_defs.len().saturating_sub(type_results.len())
+        } else {
+            (defs.len() + type_defs.len()).saturating_sub(type_results.len() + def_results.len())
+        };
+        let trunc_prod = total_prod_calls.saturating_sub(call_results.len());
+        let trunc_test = total_test_calls.saturating_sub(test_call_results.len());
+        let term_count = |n: usize| {
+            if n > 0 {
+                vec![(symbol_label.to_string(), n)]
+            } else {
+                Vec::new()
+            }
+        };
+
+        ExploreResult {
+            query: raw_query.to_string(),
+            symbol: symbol_label.to_string(),
+            total_defs: defs.len() + type_defs.len(),
+            total_types: type_defs.len(),
+            total_calls: calls.len(),
+            filtered_out,
+            unresolved_out: 0,
+            truncated_files: self.truncated_files,
+            scope_note: None,
+            uses_note: self.resolve_budget_note(),
+            types: type_results,
+            defs: def_results,
+            calls: call_results,
+            test_calls: test_call_results,
+            callees: callees.to_vec(),
+            callee_defs: Vec::new(),
+            domain_callees: Vec::new(),
+            suggestions: suggestions.to_vec(),
+            overload_misses: self
+                .overload_misses
+                .iter()
+                .flatten()
+                .map(|c| {
+                    let is_test =
+                        is_non_prod_path(Path::new(&self.rel_path(&c.path))) || in_test_fn(c);
+                    to_call_result(c, is_test)
+                })
+                .collect(),
+            max_results,
+            include_source,
+            result_kind,
+            total_prod_calls,
+            total_test_calls,
+            filtered_terms: term_count(filtered_out),
+            truncated_defs: term_count(trunc_defs),
+            truncated_prod_calls: term_count(trunc_prod),
+            truncated_test_calls: term_count(trunc_test),
+        }
+    }
+}
+
+/// True when a camelCase/snake_case word of `name` (4+ chars) is a prefix of the lowercase query
+/// or vice versa: `antivirus` ~ `AntivirServices`, `authentication` ~ `AuthController`.
+pub(super) fn shares_name_token(lower_q: &str, name: &str) -> bool {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower = false;
+    for c in name.chars() {
+        if (!c.is_alphanumeric() || (c.is_uppercase() && prev_lower)) && !cur.is_empty() {
+            tokens.push(std::mem::take(&mut cur));
+        }
+        if c.is_alphanumeric() {
+            cur.extend(c.to_lowercase());
+        }
+        prev_lower = c.is_lowercase();
+    }
+    tokens.push(cur);
+    tokens
+        .iter()
+        .any(|t| t.len() >= 4 && (lower_q.starts_with(t.as_str()) || t.starts_with(lower_q)))
+}
+
+pub(super) fn levenshtein(a: &str, b: &str) -> usize {
+    let a_bytes = a.as_bytes();
+    let b_bytes = b.as_bytes();
+    let m = a_bytes.len();
+    let n = b_bytes.len();
+    let mut prev: Vec<usize> = (0..=n).collect();
+    let mut curr = vec![0usize; n + 1];
+    for i in 1..=m {
+        curr[0] = i;
+        for j in 1..=n {
+            let cost = usize::from(a_bytes[i - 1] != b_bytes[j - 1]);
+            curr[j] = (curr[j - 1] + 1).min(prev[j] + 1).min(prev[j - 1] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[n]
+}

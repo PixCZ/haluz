@@ -1,8 +1,8 @@
 //! Where an outgoing call goes: the repository definition a call site runs, for `code_explore`
 //! callees and `impact`'s calls from changed lines.
 
+use super::*;
 use std::collections::HashSet;
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -713,6 +713,254 @@ pub fn resolve_callees(root: &Path, files: Vec<ChangedFile>) -> (Vec<(PathBuf, C
     }
     out.sort_by_key(|(p, d)| (p.clone(), d.line));
     (out, capped)
+}
+
+impl QuerySession {
+    /// Callee labels, repository ones first, and where the repository ones are defined when a
+    /// loaded file declares them (no extra walk; see `callee_lookup`).
+    /// Outgoing calls of `defs`: all labels (repository ones first), the definitions found for
+    /// them, and the labels on repository or other domain types (the rest are calls on builtin
+    /// types, trivial names and receivers of unknown type).
+    pub(super) fn collect_outgoing_callees(
+        &mut self,
+        defs: &[MatchedDef],
+    ) -> (Vec<String>, Vec<CalleeDef>, Vec<String>) {
+        let mut repo_known = Vec::new();
+        let mut domain_other = Vec::new();
+        let mut builtin_noise = Vec::new();
+        let mut unknown = Vec::new();
+        let mut located: Vec<CalleeDef> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut located_calls: HashSet<(String, usize, Option<String>)> = HashSet::new();
+        if defs.is_empty() {
+            return (repo_known, located, Vec::new());
+        }
+        let saved_walks = self.extra_walks_remaining;
+        self.extra_walks_remaining = 0;
+
+        let mut by_path: HashMap<&PathBuf, Vec<usize>> = HashMap::new();
+        let mut ordered_paths: Vec<&PathBuf> = Vec::new();
+        for d in defs {
+            let entry = by_path.entry(&d.path).or_insert_with(|| {
+                ordered_paths.push(&d.path);
+                Vec::new()
+            });
+            entry.push(d.sym_idx);
+        }
+
+        for path in ordered_paths {
+            let Some(facts) = self.files.get(path).cloned() else {
+                continue;
+            };
+            let Some(sym_indices) = by_path.get(path) else {
+                continue;
+            };
+            for call in &facts.calls {
+                let Some(encl) = call.enclosing_symbol else {
+                    continue;
+                };
+                if !sym_indices.contains(&encl) {
+                    continue;
+                }
+                // The type whose method a repository call runs; `None` without receiver.
+                let mut owner: Option<String> = None;
+                // `com.a.Repo` and `com.b.Repo`: the twin the receiver's type names.
+                let mut pin: Option<String> = None;
+                // A library's type named like a repo type: its methods are not the repo's.
+                let mut library = false;
+                let (tier, label) = match &call.receiver {
+                    Some(recv) => {
+                        if let Some((ty, _)) =
+                            self.resolve_receiver_type(path, &facts, call, recv, 0)
+                        {
+                            // A twin's pin picks its callee; the name itself is compared below.
+                            let base = normalize_type_name(&ty);
+                            let twin_pin = pin_of(&ty)
+                                .filter(|p| {
+                                    is_marker(p) || self.twin_homes(&base, Some(&facts)).is_some()
+                                })
+                                .map(str::to_string);
+                            let ty = if twin_pin.is_some() { base } else { ty };
+                            // `import { Logger } from '@nestjs/common'` beside a repo `Logger`.
+                            library = twin_pin.as_deref() == Some(LIBRARY)
+                                || (twin_pin.is_none()
+                                    && self.names_repo_type(
+                                        path,
+                                        &facts,
+                                        &normalize_type_name(&ty),
+                                    ) == Some(false));
+                            pin = twin_pin.filter(|p| !is_marker(p));
+                            // `items.push(x)` on an `Item[]` is the array's method, not `Item.push`.
+                            let on_element = self.files.values().any(|f| {
+                                f.symbols.iter().any(|s| {
+                                    s.name == call.callee_name
+                                        && s.owner_type.as_deref() == Some(ty.as_str())
+                                })
+                            });
+                            let collection = (!on_element
+                                && self.is_collection_receiver(
+                                    &facts,
+                                    call.enclosing_symbol,
+                                    call.enclosing_type.as_deref(),
+                                    call.byte_offset,
+                                    recv,
+                                ))
+                            .then(|| {
+                                self.receiver_declared_type(
+                                    &facts,
+                                    call.enclosing_symbol,
+                                    call.enclosing_type.as_deref(),
+                                    call.byte_offset,
+                                    recv,
+                                )
+                                // `svc.ids().includes(x)`: the chained method's declared return.
+                                .or_else(|| match recv {
+                                    ReceiverExpr::CallChain { method, .. } => {
+                                        std::iter::once(&facts)
+                                            .chain(self.files.values())
+                                            .flat_map(|f| f.symbols.iter())
+                                            .filter(|s| s.name == *method)
+                                            .filter_map(|s| s.return_type.as_ref())
+                                            .map(|tr| tr.raw.clone())
+                                            .find(|raw| {
+                                                TypeRef::from_raw(raw).unwrapped.is_some()
+                                                    || raw.trim_end().ends_with("[]")
+                                            })
+                                    }
+                                    _ => None,
+                                })
+                            })
+                            .flatten();
+                            let display_ty = collection.as_deref().unwrap_or(ty.as_str());
+                            let locally_imported_type = collection.is_none()
+                                && facts.imports.iter().any(|i| {
+                                    (i.local_name == ty || i.original_name == ty)
+                                        && is_local_import(&i.module_path)
+                                });
+                            let in_repo = on_element
+                                || locally_imported_type
+                                || (collection.is_none()
+                                    && self
+                                        .files
+                                        .values()
+                                        .any(|f| f.types.iter().any(|t| t.name == ty)));
+                            let is_builtin = collection.is_some()
+                                || IGNORED_UNIVERSAL_TYPES.contains(&display_ty)
+                                || TypeRef::from_raw(display_ty).unwrapped.is_some()
+                                || TRIVIAL_CALLEE_NAMES.contains(&call.callee_name.as_str());
+                            let tier = if in_repo && !library {
+                                0
+                            } else if is_builtin {
+                                2
+                            } else {
+                                1
+                            };
+                            if collection.is_none() {
+                                owner = Some(normalize_type_name(&ty));
+                            }
+                            (tier, format!("{display_ty}.{}()", call.callee_name))
+                        } else {
+                            (3, format!("?.{}()", call.callee_name))
+                        }
+                    }
+                    None => {
+                        let locally_imported = facts.imports.iter().any(|i| {
+                            (i.local_name == call.callee_name
+                                || i.original_name == call.callee_name)
+                                && is_local_import(&i.module_path)
+                        });
+                        let in_repo = locally_imported
+                            || self.files.values().any(|f| {
+                                f.symbols.iter().any(|s| s.name == call.callee_name)
+                                    || f.types.iter().any(|t| t.name == call.callee_name)
+                            });
+                        let is_builtin = TRIVIAL_CALLEE_NAMES.contains(&call.callee_name.as_str());
+                        let tier = if in_repo {
+                            0
+                        } else if is_builtin {
+                            2
+                        } else {
+                            1
+                        };
+                        (tier, format!("{}()", call.callee_name))
+                    }
+                };
+                let first = seen.insert(label.clone());
+                // Per argument count: `save("a", 1)` and `save("b")` run different overloads.
+                // The receiver's or constructed type's file by its name: a parse, no scan.
+                let ty = owner
+                    .clone()
+                    .or_else(|| call.receiver.is_none().then(|| call.callee_name.clone()));
+                if tier <= 1
+                    && located.len() < MAX_SHOWN_CALLEES
+                    && let Some(ty) = &ty
+                {
+                    let files = self.files_for_type(ty, &facts);
+                    self.load_files_parallel(&files);
+                }
+                let pkg = pin.filter(|_| tier <= 1);
+                if tier <= 1
+                    && !library
+                    && located.len() < MAX_SHOWN_CALLEES
+                    && located_calls.insert((label.clone(), call.args.len(), pkg.clone()))
+                {
+                    let owner_in = match (&pkg, &owner) {
+                        (Some(p), Some(o)) => Some(format!("{p}.{o}")),
+                        _ => owner.clone(),
+                    };
+                    let (hits, candidate) = callees::pick_callee(self.callee_lookup(
+                        &facts,
+                        call,
+                        owner_in.as_deref(),
+                        false,
+                    ));
+                    // A definition this answer prints (recursion included) needs no pointer.
+                    let shown = |p: &PathBuf, line: usize| {
+                        defs.iter().any(|d| {
+                            d.path == *p
+                                && d.def.span.start_line <= line
+                                && line <= d.def.span.end_line
+                        })
+                    };
+                    for h in hits {
+                        let path = self.rel_path(&h.path);
+                        // By name too: Lombok's `@Data` puts every generated setter on one line.
+                        let listed = located.iter().any(|c| {
+                            c.path == path && c.start_line == h.span.start_line && c.name == h.name
+                        });
+                        if !shown(&h.path, h.span.start_line) && !listed {
+                            located.push(CalleeDef {
+                                name: h.name,
+                                path,
+                                start_line: h.span.start_line,
+                                end_line: h.span.end_line,
+                                signature: h.signature,
+                                line: call.line,
+                                candidate,
+                                outside_diff: None,
+                                callee: label.clone(),
+                            });
+                        }
+                    }
+                }
+                if first {
+                    match tier {
+                        0 => repo_known.push(label),
+                        1 => domain_other.push(label),
+                        2 => builtin_noise.push(label),
+                        _ => unknown.push(label),
+                    }
+                }
+            }
+        }
+
+        self.extra_walks_remaining = saved_walks;
+        let domain = repo_known.iter().chain(&domain_other).cloned().collect();
+        repo_known.extend(domain_other);
+        repo_known.extend(builtin_noise);
+        repo_known.extend(unknown);
+        (repo_known, located, domain)
+    }
 }
 
 #[cfg(test)]

@@ -1,0 +1,542 @@
+//! The query session's own work: budgets, loading and indexing files, and finding the files
+//! that may hold a name.
+
+use super::*;
+
+impl QuerySession {
+    pub(super) fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            files: BTreeMap::new(),
+            sources: HashMap::new(),
+            ident_search_cache: HashMap::new(),
+            return_type_cache: HashMap::new(),
+            field_type_cache: HashMap::new(),
+            extra_walks_remaining: 0,
+            focus: None,
+            files_by_name: HashMap::new(),
+            files_by_dir: HashMap::new(),
+            truncated_files: 0,
+            prefer_path: None,
+            declaring_scanned: HashSet::new(),
+            overload_misses: KEEP_OVERLOAD_MISSES.with(Cell::get).then(Vec::new),
+            receiver_memo: HashMap::new(),
+            blind_hits: 0,
+            inferred_returns: HashMap::new(),
+            depth_cutoffs: 0,
+            resolve_budget: MAX_RESOLVE_STEPS,
+            warming: false,
+            origins: HashMap::new(),
+            npm_dirs: HashMap::new(),
+            named_types: HashMap::new(),
+        }
+    }
+
+    /// Whether a resolution `depth` levels down must stop; counts the stop (`depth_cutoffs`).
+    pub(super) fn too_deep(&mut self, depth: u8) -> bool {
+        let deep = depth > MAX_RESOLVE_DEPTH;
+        self.depth_cutoffs += usize::from(deep);
+        deep
+    }
+
+    /// The note an answer carries when `resolve_budget` ran out: some receivers stayed unresolved.
+    pub(super) fn resolve_budget_note(&self) -> Option<String> {
+        (self.resolve_budget == 0).then(|| {
+            "type resolution stopped at its step limit; some calls may be unresolved".to_string()
+        })
+    }
+
+    pub(super) fn note_truncated(&mut self, skipped: usize) {
+        self.truncated_files = self.truncated_files.max(skipped);
+    }
+
+    /// Fills `files_by_name` / `files_by_dir` from a walk's source files.
+    pub(super) fn index_source_files(&mut self, files: Vec<PathBuf>) {
+        for p in files {
+            if let Some(dir) = p.parent() {
+                self.files_by_dir
+                    .entry(dir.to_path_buf())
+                    .or_default()
+                    .push(p.clone());
+            }
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                self.files_by_name
+                    .entry(flat_name(stem))
+                    .or_default()
+                    .push(p);
+            }
+        }
+    }
+
+    pub(super) fn load_files_parallel(&mut self, paths: &[PathBuf]) {
+        let missing: Vec<PathBuf> = paths
+            .iter()
+            .filter(|p| !self.files.contains_key(*p))
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let mut templates = Vec::new();
+        for (path, content, mut facts) in parse_files_parallel(&missing, self.focus.as_deref()) {
+            add_removed_defs(&path, &mut facts);
+            if facts.lang == LangId::Html && !crate::lang::web::is_component(&path) {
+                templates.push(path.clone());
+            }
+            self.sources.insert(path.clone(), content);
+            self.files.insert(path.clone(), facts);
+            self.index_types(&path);
+        }
+        self.bind_templates(&templates);
+        // A receiver left unresolved may resolve with the new files' declarations.
+        self.receiver_memo.clear();
+        self.inferred_returns.clear();
+    }
+
+    /// An external Angular template belongs to the classes whose `@Component` names it in
+    /// `templateUrl` (`GfXRayPageComponent` of `x-ray-page.component.html`), not to the class its
+    /// file name suggests, which the extractor bound it to. Owners come from the loaded `.ts`
+    /// files and the template's sibling `.ts` files, read directly; with none, the guess stays.
+    pub(super) fn bind_templates(&mut self, templates: &[PathBuf]) {
+        if templates.is_empty() {
+            return;
+        }
+        let mut named: Vec<(PathBuf, String)> = (self.sources.iter())
+            .filter(|(p, _)| p.extension().is_some_and(|e| e == "ts"))
+            .flat_map(|(p, src)| template_urls(p, src))
+            .collect();
+        for t in templates {
+            for ts in crate::lang::web::template_siblings(t) {
+                if !self.sources.contains_key(&ts)
+                    && let Some(b) =
+                        crate::vfs::read_file_capped(&ts, crate::search::MAX_FILE_BYTES)
+                    && let Ok(src) = String::from_utf8(b)
+                {
+                    named.extend(template_urls(&ts, &src));
+                }
+            }
+            let mut owners: Vec<String> = Vec::new();
+            for (_, c) in named.iter().filter(|(p, _)| p == t) {
+                if !owners.contains(c) {
+                    owners.push(c.clone());
+                }
+            }
+            let (Some(first), Some(facts)) = (owners.first(), self.files.get_mut(t)) else {
+                continue;
+            };
+            let guess = crate::lang::web::template_class_guess(t);
+            for c in facts.calls.iter_mut().chain(facts.method_refs.iter_mut()) {
+                if c.enclosing_type.as_deref() == Some(&guess) {
+                    c.enclosing_type = Some(first.clone());
+                }
+            }
+            for s in &mut facts.symbols {
+                if s.owner_type.as_deref() == Some(&guess) {
+                    s.owner_type = Some(first.clone());
+                }
+            }
+            // A template several components share is each one's: its uses fit every owner.
+            let bound: Vec<CallSite> = (facts.calls.iter())
+                .filter(|c| c.enclosing_type.as_ref() == Some(first))
+                .cloned()
+                .collect();
+            for other in &owners[1..] {
+                facts.calls.extend(bound.iter().cloned().map(|c| CallSite {
+                    enclosing_type: Some(other.clone()),
+                    ..c
+                }));
+            }
+        }
+    }
+
+    /// Sets the name parsing trims facts to (`None`: keep all). Files trimmed for another name
+    /// (`Scan Finding` queries) lack facts this one needs, so they are parsed again.
+    pub(super) fn set_focus(&mut self, name: Option<&str>) {
+        let stale = self
+            .focus
+            .as_deref()
+            .is_some_and(|old| name.is_none_or(|new| !eq_ignore_case(old, new)));
+        if stale {
+            self.files.clear();
+            self.sources.clear();
+            self.named_types.clear();
+            self.receiver_memo.clear();
+            self.inferred_returns.clear();
+        }
+        self.focus = name.map(str::to_string);
+    }
+
+    pub(super) fn search_ident(
+        &mut self,
+        ident: &str,
+        max_files: usize,
+    ) -> Result<CandidateScan, String> {
+        if let Some((cached_max, cached_paths, cached_total)) = self.ident_search_cache.get(ident)
+            && (*cached_max >= max_files || cached_paths.len() < *cached_max)
+        {
+            let mut res = cached_paths.clone();
+            res.truncate(max_files);
+            return Ok(CandidateScan {
+                files: res,
+                total_matched: *cached_total,
+            });
+        }
+        let exts = all_extensions();
+        let mut pat = ident_boundary_pattern(ident);
+        // `.btn { &-primary {} &__icon {} }` defines `btn-primary` / `btn__icon` without the text.
+        let nestable = ident.contains('-') || ident.contains("__");
+        for (at, _) in ident
+            .match_indices(['-', '_'])
+            .filter(|&(at, _)| nestable && at > 0)
+        {
+            let suffix = &ident[at..];
+            if suffix.bytes().any(|b| b.is_ascii_alphanumeric()) {
+                pat.push_str(&format!(
+                    "|(?-u)&{}(?:$|[^A-Za-z0-9_-])",
+                    regex_escape(suffix)
+                ));
+            }
+        }
+        let mut scan = find_candidate_files(&self.root, &pat, &exts, max_files)?;
+        // A file that lost its definition of `ident` may no longer mention it.
+        REMOVED_DEFS.with_borrow(|all| {
+            for (path, gone) in all {
+                let defines = gone.symbols.iter().any(|s| s.name == ident)
+                    || (gone.types.iter())
+                        .any(|t| t.name == ident || t.fields.iter().any(|f| f.name == ident));
+                if defines && !scan.files.contains(path) {
+                    scan.files.push(path.clone());
+                }
+            }
+        });
+        self.ident_search_cache.insert(
+            ident.to_string(),
+            (max_files, scan.files.clone(), scan.total_matched),
+        );
+        Ok(scan)
+    }
+
+    /// Files that may declare `ty` as seen from `from`, found without a content walk: named
+    /// after it, else what an import of `from` points to (`import { Repo } from './data'`,
+    /// `from app.models import Repo`, Go/Java/Kotlin package directories, Rust modules).
+    /// shortcut: a C# type in a file named otherwise stays unresolved (namespaces do not map to
+    /// paths); a content walk would find it but doubles large-repo queries.
+    pub(super) fn files_for_type(&self, ty: &str, from: &FileFacts) -> Vec<PathBuf> {
+        let named = self.files_named(ty);
+        if !named.is_empty() {
+            return named;
+        }
+        // Lombok's `PostBuilder` lives in `Post`'s file.
+        if let Some(base) = ty
+            .strip_suffix("BuilderImpl")
+            .or_else(|| ty.strip_suffix("Builder"))
+            .filter(|b| starts_uppercase(b))
+        {
+            let named = self.files_named(base);
+            if !named.is_empty() {
+                return named;
+            }
+        }
+        let mut out = Vec::new();
+        let ty = ty.split('<').next().unwrap_or(ty);
+        let (qual, base) = match ty.rsplit_once(['.', ':']) {
+            Some((q, b)) => (Some(q.trim_end_matches(':')), b),
+            None => (None, ty),
+        };
+        for imp in &from.imports {
+            if imp.local_name == base || qual.is_some_and(|q| imp.local_name == q) {
+                out.extend(self.import_files(&from.path, from.lang, imp));
+            }
+        }
+        // Go: an unqualified type lives in the same package, i.e. directory.
+        if from.lang == LangId::Go
+            && qual.is_none()
+            && let Some(same) = from.path.parent().and_then(|d| self.files_by_dir.get(d))
+        {
+            out.extend(same.iter().cloned());
+        }
+        out.sort();
+        out.dedup();
+        out.truncate(MAX_HELPER_FILES);
+        out
+    }
+
+    /// Whether a receiver-less call of `name` in `facts`' file means another function than the
+    /// one in `home`: one the file defines itself, or one it imports from a file mapped elsewhere.
+    pub(super) fn calls_own_free_function(
+        &self,
+        facts: &FileFacts,
+        name: &str,
+        home: &Path,
+    ) -> bool {
+        if !facts.lang.own_function_shadows() {
+            return false;
+        }
+        // Go: a bare call names its own package (directory), short of a dot import.
+        if facts.lang == LangId::Go
+            && facts.path.parent() != home.parent()
+            && !self
+                .sources
+                .get(&facts.path)
+                .is_some_and(|s| s.contains(". \""))
+        {
+            return true;
+        }
+        facts
+            .symbols
+            .iter()
+            .any(|s| s.name == name && s.owner_type.is_none() && s.kind == SymbolKind::Function)
+            || facts.imports.iter().any(|imp| {
+                imp.local_name == name && {
+                    let files = self.import_files(&facts.path, facts.lang, imp);
+                    !files.is_empty() && !files.iter().any(|f| f == home)
+                }
+            })
+    }
+
+    /// Source files an import refers to; empty when its module does not map to a path.
+    pub(super) fn import_files(&self, from: &Path, lang: LangId, imp: &Import) -> Vec<PathBuf> {
+        let module = imp.module_path.trim_matches(['"', '\'', '`']);
+        let by_suffix = |segs: &[&str], init: &str| -> Vec<PathBuf> {
+            let Some(last) = segs.last() else {
+                return Vec::new();
+            };
+            let suffix: PathBuf = segs.iter().collect();
+            let package = suffix.join(init);
+            [flat_name(last), flat_name(init)]
+                .iter()
+                .filter_map(|k| self.files_by_name.get(k))
+                .flatten()
+                .filter(|p| {
+                    let bare = p.with_extension("");
+                    bare.ends_with(&suffix) || bare.ends_with(&package)
+                })
+                .cloned()
+                .collect()
+        };
+        // The longest directory suffix that exists: Go import paths carry a module prefix
+        // (`github.com/acme/app/service`) the checkout does not. Two segments at least, so an
+        // external `java.util` or `net/http` does not match every `util/` or `http/` directory.
+        let in_dir = |segs: &[&str]| -> Vec<PathBuf> {
+            let segs: Vec<&str> = segs.iter().copied().filter(|s| !s.is_empty()).collect();
+            (segs.len().min(2)..=segs.len())
+                .rev()
+                .map(|k| segs[segs.len() - k..].iter().collect::<PathBuf>())
+                .map(|suffix| {
+                    self.files_by_dir
+                        .iter()
+                        .filter(|(d, _)| d.ends_with(&suffix))
+                        .flat_map(|(_, fs)| fs.iter().cloned())
+                        .collect::<Vec<_>>()
+                })
+                .find(|fs| !fs.is_empty())
+                .unwrap_or_default()
+        };
+        match lang {
+            LangId::TypeScript | LangId::JavaScript if module.starts_with('.') => {
+                let target = join_relative(from, module);
+                // ESM TypeScript imports `./repo.js` for `repo.ts`.
+                let bare = match target.extension().and_then(|e| e.to_str()) {
+                    Some("js" | "ts" | "tsx" | "jsx" | "mjs" | "cjs" | "mts" | "cts") => {
+                        target.with_extension("")
+                    }
+                    _ => target,
+                };
+                let Some(stem) = bare.file_name().and_then(|s| s.to_str()) else {
+                    return Vec::new();
+                };
+                [flat_name(stem), "index".to_string()]
+                    .iter()
+                    .filter_map(|k| self.files_by_name.get(k))
+                    .flatten()
+                    .filter(|p| p.with_extension("") == bare || p.parent() == Some(bare.as_path()))
+                    .cloned()
+                    .collect()
+            }
+            LangId::Python => {
+                let segs: Vec<&str> = module.split('.').filter(|s| !s.is_empty()).collect();
+                let mut files = by_suffix(&segs, "__init__");
+                // `from app import models`: the imported name may be the module itself.
+                let mut with_name = segs.clone();
+                with_name.push(&imp.original_name);
+                files.extend(by_suffix(&with_name, "__init__"));
+                files
+            }
+            LangId::Rust => {
+                let segs: Vec<&str> = module
+                    .split("::")
+                    .filter(|s| !matches!(*s, "" | "crate" | "self" | "super"))
+                    .collect();
+                // `use crate::store::Repo`: the module is `store`.
+                match segs.split_last() {
+                    Some((_, module_segs)) if !module_segs.is_empty() => {
+                        by_suffix(module_segs, "mod")
+                    }
+                    _ => Vec::new(),
+                }
+            }
+            LangId::Go => in_dir(&module.split('/').collect::<Vec<_>>()),
+            LangId::Java | LangId::Kotlin | LangId::Scala => {
+                let segs: Vec<&str> = module.split('.').collect();
+                // `com.acme.data.Repo`: the package directory `acme/data`.
+                segs.split_last()
+                    .map_or_else(Vec::new, |(_, pkg)| in_dir(pkg))
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Source files named after `ty` (`Repo.java`, `repo.ts`, `repo_service.go` for
+    /// `RepoService`): the usual home of its definition, found without reading file contents.
+    /// Whether `path` is in the package/module `pkg`: by directory name, or (Go) by its `package`
+    /// clause, since the checkout folder of a library root rarely carries the package name.
+    pub(super) fn in_package(&self, path: &Path, pkg: &str) -> bool {
+        in_module(path, pkg)
+            || self.sources.get(path).is_some_and(|src| {
+                src.lines()
+                    .take(60)
+                    .any(|l| l.strip_prefix("package ").is_some_and(|n| n.trim() == pkg))
+            })
+    }
+
+    /// The query picks one of several same-named `owner` types: `com.acme.svc.UserService.find`
+    /// by its package qualifier, `svc/UserService.java UserService.find` by the file it names.
+    pub(super) fn twins(&self, raw_query: &str, owner: &str, symbol: &str) -> Option<Twins> {
+        let all = self.twin_homes(owner, None)?;
+        let last = raw_query.split_whitespace().last().unwrap_or_default();
+        let last = last.split('(').next().unwrap_or_default();
+        let qualifier = last
+            .strip_suffix(symbol)
+            .and_then(|q| q.strip_suffix('.'))
+            .and_then(|q| q.strip_suffix(owner))
+            .and_then(|q| q.strip_suffix('.').or_else(|| q.strip_suffix("::")))
+            .filter(|q| !q.is_empty());
+        let meant = match qualifier {
+            Some(q) => twins::match_ns(q, &all),
+            None => self
+                .prefer_path
+                .as_ref()
+                .and_then(|p| self.owner_home(p, owner, None)),
+        }?;
+        Some(Twins {
+            owner: owner.to_string(),
+            meant,
+            all,
+        })
+    }
+
+    /// Java: every def owned by `ty` is a nested `Outer.ty` (no Lombok builder), and the calling
+    /// file names `ty` but never `Outer`: its `ty` is another, same-named type.
+    // shortcut: a subclass of a subclass of `Outer` sees `ty` too; read supertypes if that shows up.
+    pub(super) fn hidden_nested_owner(
+        &self,
+        path: &Path,
+        facts: &FileFacts,
+        defs: &[MatchedDef],
+        ty: &str,
+    ) -> bool {
+        if facts.lang != LangId::Java {
+            return false;
+        }
+        let Some(src) = self.sources.get(path) else {
+            return false;
+        };
+        // A type the file never names reached it through a call or callback, typed elsewhere.
+        if !has_word(src, ty) {
+            return false;
+        }
+        let mut owned = defs
+            .iter()
+            .filter(|d| d.def.owner_type.as_deref() == Some(ty))
+            .peekable();
+        owned.peek().is_some()
+            && owned.all(|d| {
+                d.path != path
+                    && !d.def.signature.ends_with("// lombok")
+                    && self.files.get(&d.path).is_some_and(|f| {
+                        lexical_outers(f, ty)
+                            .first()
+                            .is_some_and(|outer| !has_word(src, outer))
+                    })
+            })
+    }
+
+    pub(super) fn files_named(&self, ty: &str) -> Vec<PathBuf> {
+        let ty = ty.split('<').next().unwrap_or(ty);
+        let base = ty.rsplit(['.', ':']).next().unwrap_or(ty);
+        let mut files = self
+            .files_by_name
+            .get(&flat_name(base))
+            .cloned()
+            .unwrap_or_default();
+        files.truncate(MAX_HELPER_FILES);
+        files
+    }
+
+    pub(super) fn search_any_ident(
+        &self,
+        idents: &[String],
+        max_files: usize,
+    ) -> Result<CandidateScan, String> {
+        let exts = all_extensions();
+        let alts: Vec<String> = idents.iter().map(|s| ident_boundary_pattern(s)).collect();
+        let pat = alts.join("|");
+        find_candidate_files(&self.root, &pat, &exts, max_files)
+    }
+
+    /// True when every loaded declaration of `name` is a type that cannot be subclassed.
+    pub(super) fn is_leaf_type(&self, name: &str) -> bool {
+        let mut found = false;
+        for (path, facts) in &self.files {
+            let ci = facts.lang.is_case_insensitive();
+            for td in facts.types.iter().filter(|td| eq_name(&td.name, name, ci)) {
+                let src = self.sources.get(path).map_or("", String::as_str);
+                if !type_is_leaf(facts.lang, src, td) {
+                    return false;
+                }
+                found = true;
+            }
+        }
+        found
+    }
+
+    pub(super) fn rel_path(&self, path: &Path) -> String {
+        let rel = self.rel_path_native(path);
+        // One output format on every OS; on Unix `\\` is a legal file-name byte, so keep it.
+        if cfg!(windows) {
+            rel.replace('\\', "/")
+        } else {
+            rel
+        }
+    }
+
+    pub(super) fn rel_path_native(&self, path: &Path) -> String {
+        if let Ok(rel) = path.strip_prefix(&self.root) {
+            if rel.as_os_str().is_empty() {
+                // The root is a single file.
+                return path.file_name().map_or_else(
+                    || path.to_string_lossy().into_owned(),
+                    |n| n.to_string_lossy().into_owned(),
+                );
+            }
+            return rel.to_string_lossy().into_owned();
+        }
+        if let Ok(canon_root) = crate::vfs::canonicalize(&self.root)
+            && let Ok(rel) = path.strip_prefix(&canon_root)
+        {
+            return rel.to_string_lossy().into_owned();
+        }
+        path.to_string_lossy().into_owned()
+    }
+
+    pub(super) fn call_snippet(&self, path: &Path, byte_offset: usize, line: usize) -> String {
+        self.sources.get(path).map_or_else(String::new, |src| {
+            let s = line_snippet_at(src, byte_offset);
+            if s.is_empty() {
+                line_snippet_1based(src, line)
+            } else {
+                s
+            }
+        })
+    }
+}

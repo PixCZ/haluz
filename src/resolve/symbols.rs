@@ -1,0 +1,1009 @@
+//! Exploring a symbol: a file's outline, a name's definitions and candidates, and the uses of a
+//! type.
+
+use super::*;
+
+impl QuerySession {
+    pub(super) fn explore_file_outline(
+        &mut self,
+        raw_query: &str,
+        file_path: &Path,
+        max_results: usize,
+    ) -> Result<ExploreResult, String> {
+        let paths = vec![file_path.to_path_buf()];
+        self.load_files_parallel(&paths);
+        let Some(facts) = self.files.get(file_path) else {
+            return Err(crate::search::unread_file_note(file_path)
+                .unwrap_or_else(|| format!("could not parse file `{}`", plain_path(file_path))));
+        };
+        let type_defs: Vec<(PathBuf, TypeDef)> = facts
+            .types
+            .iter()
+            .cloned()
+            .map(|td| (file_path.to_path_buf(), td))
+            .collect();
+        let mut seen_defs: HashSet<(usize, usize, String)> = HashSet::new();
+        let mut defs: Vec<MatchedDef> = facts
+            .symbols
+            .iter()
+            .enumerate()
+            .filter(|(_, sym)| {
+                seen_defs.insert((
+                    sym.span.start_line,
+                    sym.span.end_line,
+                    sym.signature.clone(),
+                ))
+            })
+            .map(|(idx, sym)| MatchedDef {
+                path: file_path.to_path_buf(),
+                sym_idx: idx,
+                def: sym.clone(),
+            })
+            .collect();
+        // Read top to bottom: module constants are appended after the extractor's symbols.
+        defs.sort_by_key(|d| d.def.span.start_line);
+        // A configuration file lists its top two levels; the leaves are found by key.
+        let mut nested_keys = 0;
+        if facts.lang.is_config() {
+            let before = defs.len();
+            defs.retain(|d| {
+                d.def
+                    .owner_type
+                    .as_deref()
+                    .is_none_or(|o| o.split('.').count() <= 2)
+            });
+            nested_keys = before - defs.len();
+        }
+
+        let mut outline_calls: Vec<MatchedCall> = Vec::new();
+        if facts.lang == LangId::Html {
+            let src_bytes = self.sources.get(file_path).map(String::as_bytes);
+            let mut seen_calls: HashSet<(usize, String)> = HashSet::new();
+            for c in &facts.calls {
+                let is_custom_tag =
+                    src_bytes.and_then(|b| b.get(c.byte_offset.saturating_sub(1))) == Some(&b'<');
+                let is_test_hook = c.callee_name.starts_with("data-test")
+                    || c.callee_name.starts_with("data-cy")
+                    || c.callee_name.starts_with("data-qa");
+                if (c.receiver.is_some() || is_custom_tag || is_test_hook)
+                    && seen_calls.insert((c.line, c.callee_name.clone()))
+                {
+                    let reason = if is_custom_tag {
+                        "component"
+                    } else if is_test_hook {
+                        "test hook"
+                    } else {
+                        "template binding"
+                    };
+                    outline_calls.push(MatchedCall {
+                        path: file_path.to_path_buf(),
+                        line: c.line,
+                        enclosing: c
+                            .enclosing_type
+                            .clone()
+                            .unwrap_or_else(|| "<top-level>".to_string()),
+                        confidence: Confidence::Exact,
+                        // Several bindings share a line: name the one this entry is for.
+                        reason: if reason == "template binding" {
+                            format!("{reason} `{}`", c.callee_name)
+                        } else {
+                            reason.to_string()
+                        },
+                        snippet: self.call_snippet(file_path, c.byte_offset, c.line),
+                        sort_rank: 0,
+                        arity: None,
+                    });
+                }
+            }
+        }
+
+        let label = self.rel_path(file_path);
+        let mut res = self.build_result(
+            raw_query,
+            &label,
+            &defs,
+            &type_defs,
+            &outline_calls,
+            0,
+            &[],
+            &[],
+            // Config outlines can be huge (`package-lock.json`): they keep `max_results`.
+            if facts.lang.is_config() {
+                max_results
+            } else {
+                max_results.max(MIN_OUTLINE_RESULTS)
+            },
+            false,
+            ResultKind::Calls,
+        );
+        if nested_keys > 0 {
+            res.scope_note = Some(format!(
+                "{nested_keys} deeper key(s) not listed; ask for one by its path (`a.b.c`)."
+            ));
+        }
+        Ok(res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn explore_symbol(
+        &mut self,
+        raw_query: &str,
+        owner_type: Option<&str>,
+        symbol: &str,
+        arg_types: Option<&[String]>,
+        selector_hint: bool,
+        max_results: usize,
+        include_source: bool,
+    ) -> Result<ExploreResult, String> {
+        self.set_focus(Some(symbol));
+        self.files_by_name.clear();
+        self.files_by_dir.clear();
+        let (mut candidates, exact_types, hierarchy_types) = if let Some(owner) = owner_type {
+            self.owner_candidates(owner, symbol)?
+        } else {
+            let candidates = self.symbol_candidates(symbol, arg_types.is_some())?;
+            (candidates, HashSet::new(), HashSet::new())
+        };
+
+        // `storage.Open` / `utils.parse`: the owner is a package or namespace import, so free
+        // functions in that module are its members.
+        let owner_module = owner_type.and_then(|owner| {
+            candidates
+                .iter()
+                .filter_map(|p| self.files.get(p))
+                .flat_map(|f| f.imports.iter())
+                .find(|i| is_module_import(i, owner))
+                .map(module_dir_name)
+        });
+        let mut defs: Vec<MatchedDef> = Vec::new();
+        for path in &candidates {
+            let Some(facts) = self.files.get(path) else {
+                continue;
+            };
+            let ci = facts.lang.is_case_insensitive();
+            for (idx, sym) in facts.symbols.iter().enumerate() {
+                if !eq_name(&sym.name, symbol, ci) {
+                    continue;
+                }
+                if let Some(owner) = owner_type {
+                    let sym_owner = sym.owner_type.as_deref().unwrap_or("");
+                    let matches_owner = eq_name(sym_owner, owner, ci)
+                        || sym
+                            .trait_name
+                            .as_deref()
+                            .is_some_and(|t| eq_name(t, owner, ci))
+                        || set_contains(&exact_types, sym_owner, ci)
+                        || set_contains(&hierarchy_types, sym_owner, ci)
+                        || (sym.owner_type.is_none()
+                            && owner_module.as_deref().is_some_and(|m| in_module(path, m)));
+                    if !matches_owner {
+                        continue;
+                    }
+                }
+                if let Some(expected_args) = arg_types
+                    && !def_matches_arg_types(sym, expected_args)
+                {
+                    continue;
+                }
+                defs.push(MatchedDef {
+                    path: path.clone(),
+                    sym_idx: idx,
+                    def: sym.clone(),
+                });
+            }
+        }
+        // `Storage.Name`, `Color.Red`: a field, property, constant or enum member.
+        let only_members = defs.iter().all(|d| d.def.kind == SymbolKind::Variable);
+        // A bare `vlastniNazev` names a field when no method does. Only a compound name
+        // (camelCase, snake_case) and a few owners: `size` or `id` is in half the classes.
+        let compound = symbol.chars().skip(1).any(|c| c.is_uppercase() || c == '_');
+        let bare_fields = owner_type.is_none() && defs.is_empty() && compound;
+        let mut bare_exact: HashSet<String> = HashSet::new();
+        if only_members && arg_types.is_none() && (owner_type.is_some() || bare_fields) {
+            let mut found: Vec<MatchedDef> = Vec::new();
+            for path in &candidates {
+                let Some(facts) = self.files.get(path) else {
+                    continue;
+                };
+                let ci = facts.lang.is_case_insensitive();
+                let owners = facts.types.iter().filter(|td| match owner_type {
+                    Some(owner) => {
+                        eq_name(&td.name, owner, ci)
+                            || set_contains(&exact_types, &td.name, ci)
+                            || set_contains(&hierarchy_types, &td.name, ci)
+                    }
+                    None => true,
+                });
+                for (td, f) in owners.flat_map(|td| td.fields.iter().map(move |f| (td, f))) {
+                    // A property with accessor bodies is already listed as a symbol.
+                    if !eq_name(&f.name, symbol, ci)
+                        || defs
+                            .iter()
+                            .chain(&found)
+                            .any(|d| d.path == *path && d.def.span.start_line == f.span.start_line)
+                    {
+                        continue;
+                    }
+                    let signature = self
+                        .sources
+                        .get(path)
+                        .and_then(|s| s.lines().nth(f.span.start_line.saturating_sub(1)))
+                        .map_or_else(|| f.name.clone(), |l| l.trim().to_string());
+                    found.push(MatchedDef {
+                        path: path.clone(),
+                        // No symbol: a field has no body to collect callees from.
+                        sym_idx: usize::MAX,
+                        def: SymbolDef {
+                            name: f.name.clone(),
+                            owner_type: Some(td.name.clone()),
+                            trait_name: None,
+                            kind: SymbolKind::Variable,
+                            params: Vec::new(),
+                            return_type: f.type_ref.clone(),
+                            signature,
+                            span: f.span,
+                            locals: Vec::new(),
+                        },
+                    });
+                }
+            }
+            if bare_fields {
+                let owners: HashSet<&str> = found
+                    .iter()
+                    .filter_map(|d| d.def.owner_type.as_deref())
+                    .collect();
+                if owners.len() <= 6 {
+                    bare_exact = owners.iter().map(|o| (*o).to_string()).collect();
+                    defs.extend(found);
+                }
+            } else {
+                defs.extend(found);
+            }
+        }
+        let mut exact_types = if bare_exact.is_empty() {
+            exact_types
+        } else {
+            bare_exact
+        };
+
+        // Java beans read and write fields through `getLastName()` / `setLastName(x)`; Lombok
+        // generates them without a def, so their calls are searched either way.
+        let field_query =
+            !defs.is_empty() && defs.iter().all(|d| d.def.kind == SymbolKind::Variable);
+        let mut field_defs = if field_query {
+            defs.clone()
+        } else {
+            Vec::new()
+        };
+        let mut accessors: Vec<String> = Vec::new();
+        if field_query
+            && let Some(owner) = owner_type
+            && defs.iter().any(|d| {
+                self.files
+                    .get(&d.path)
+                    .is_some_and(|f| f.lang == LangId::Java)
+            })
+        {
+            let mut cap = symbol.chars();
+            let cap: String = cap
+                .next()
+                .map(|c| c.to_uppercase().chain(cap).collect())
+                .unwrap_or_default();
+            accessors = ["get", "is", "set", "with"]
+                .map(|p| format!("{p}{cap}"))
+                .to_vec();
+            // Lombok's builder setter is named like the field, on `{Owner}Builder`.
+            // shortcut: a subclass's `@SuperBuilder` inheriting the setter is not followed.
+            let builders = [format!("{owner}Builder"), format!("{owner}BuilderImpl")];
+            // shortcut: a second (Java-only) walk; fold the accessors into the first scan if
+            // field queries on large Java repos get slow.
+            let pat: Vec<String> = accessors
+                .iter()
+                .map(|a| ident_boundary_pattern(a))
+                .collect();
+            if let Ok(scan) =
+                find_candidate_files(&self.root, &pat.join("|"), &["java"], MAX_SCAN_FILES)
+            {
+                self.note_truncated(scan.total_matched.saturating_sub(scan.files.len()));
+                self.load_files_parallel(&scan.files);
+                let known: HashSet<PathBuf> = candidates.iter().cloned().collect();
+                candidates.extend(scan.files.into_iter().filter(|p| !known.contains(p)));
+            }
+            for path in &candidates {
+                let Some(facts) = self.files.get(path) else {
+                    continue;
+                };
+                for (idx, sym) in facts.symbols.iter().enumerate() {
+                    let owned = sym.owner_type.as_deref().is_some_and(|o| {
+                        o == owner
+                            || set_contains(&exact_types, o, false)
+                            || set_contains(&hierarchy_types, o, false)
+                    });
+                    let builder = sym.name == symbol
+                        && sym
+                            .owner_type
+                            .as_ref()
+                            .is_some_and(|o| builders.contains(o));
+                    if builder {
+                        exact_types.extend(builders.iter().cloned());
+                    }
+                    if (owned && accessors.contains(&sym.name)) || builder {
+                        defs.push(MatchedDef {
+                            path: path.clone(),
+                            sym_idx: idx,
+                            def: sym.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        let twins = owner_type.and_then(|o| self.twins(raw_query, o, symbol));
+        if let Some(tw) = &twins {
+            let meant = |d: &MatchedDef| {
+                d.def.owner_type.as_deref() != Some(tw.owner.as_str())
+                    || self
+                        .owner_home(&d.path, &tw.owner, Some(&d.def.span))
+                        .is_none_or(|p| p == tw.meant)
+            };
+            defs.retain(meant);
+            field_defs.retain(meant);
+        }
+        let (mut calls, mut filtered_out, mut unresolved_out) = self.match_symbol_calls(
+            &candidates,
+            symbol,
+            owner_type,
+            arg_types,
+            &defs,
+            &exact_types,
+            &hierarchy_types,
+            &accessors,
+            twins.as_ref(),
+        );
+
+        // `getByTestId('login')`, `cy.get('[data-cy=login]')` use a `data-testid="login"` hook.
+        let hook_def = defs.iter().any(|d| {
+            ["data-test", "data-cy", "data-qa"]
+                .iter()
+                .any(|h| d.def.signature.contains(h))
+        });
+        if owner_type.is_none() && (selector_hint || hook_def) {
+            self.collect_string_selector_matches(
+                &candidates,
+                symbol,
+                &defs,
+                !selector_hint,
+                &mut calls,
+            );
+        }
+
+        self.match_method_refs(
+            &candidates,
+            symbol,
+            owner_type,
+            &defs,
+            &exact_types,
+            &hierarchy_types,
+            &mut calls,
+        );
+        // A member no def declares any more (a field a diff removed): its accesses on the owner.
+        let gone_member = defs.is_empty() && owner_type.is_some() && !exact_types.is_empty();
+        if field_query || gone_member {
+            self.match_field_accesses(
+                &candidates,
+                symbol,
+                &field_defs,
+                &exact_types,
+                &hierarchy_types,
+                &mut calls,
+            );
+        }
+        // A module-level constant or variable (`RATE`, `conf.MAX_RETRY`): only then, so function,
+        // type and member queries pay nothing.
+        let mut unsearched_lang = None;
+        if field_query && owner_type.is_none() {
+            let (unexplained, lang) =
+                self.match_module_name_uses(&candidates, symbol, &field_defs, &mut calls);
+            filtered_out += unexplained;
+            unresolved_out += unexplained;
+            unsearched_lang = lang;
+        }
+
+        calls.sort_by(|a, b| {
+            a.confidence
+                .cmp(&b.confidence)
+                .then_with(|| a.path.cmp(&b.path))
+                .then_with(|| a.line.cmp(&b.line))
+        });
+
+        let (callees, callee_defs, domain_callees) = self.collect_outgoing_callees(&defs);
+        let suggestions = if defs.is_empty() && calls.is_empty() && filtered_out == 0 {
+            self.suggest_similar_names(symbol)
+        } else {
+            Vec::new()
+        };
+
+        let mut res = self
+            .build_result(
+                raw_query,
+                symbol,
+                &defs,
+                &[],
+                &calls,
+                filtered_out,
+                &callees,
+                &suggestions,
+                max_results,
+                include_source,
+                ResultKind::Calls,
+            )
+            .with_callee_defs(callee_defs, domain_callees);
+        res.unresolved_out = unresolved_out;
+        res.uses_note = unsearched_lang.map(|l| {
+            format!(
+                "uses of module-level names are not resolved for {}; search `\"{symbol}\"` for the exact text",
+                l.as_str()
+            )
+        })
+        .or(res.uses_note.take());
+        Ok(res)
+    }
+
+    /// Qualified queries mostly resolve from the files that mention the owner or member;
+    /// a helper's type in another file (`repo.find(1).save()` with `Repo` elsewhere) is
+    /// found by file name (`files_named`), as a content walk would double the query time.
+    pub(super) fn owner_candidates(
+        &mut self,
+        owner: &str,
+        symbol: &str,
+    ) -> Result<OwnerScope, String> {
+        self.extra_walks_remaining = 0;
+        let exts = all_extensions();
+        // `PostBuilder.title`: a Lombok builder is named nowhere; the files naming `Post` declare
+        // and call it.
+        let owner_pat = match owner
+            .strip_suffix("BuilderImpl")
+            .or_else(|| owner.strip_suffix("Builder"))
+        {
+            Some(base) if starts_uppercase(base) => {
+                format!("{}|{}", word_pattern(owner), word_pattern(base))
+            }
+            _ => word_pattern(owner),
+        };
+        let sym_pat = ident_boundary_pattern(symbol);
+        let combined_pat = format!("{owner_pat}|{sym_pat}");
+
+        let scan = scan_owner_and_symbol(
+            &self.root,
+            &owner_pat,
+            &sym_pat,
+            &combined_pat,
+            &exts,
+            MAX_OWNER_FILES,
+            MAX_SYMBOL_ONLY_FILES,
+        )?;
+        self.note_truncated(scan.truncated_files);
+        self.index_source_files(scan.source_files);
+
+        let mut owner_parse_list = scan.owner_and_symbol.clone();
+        let prod_owner_only: Vec<&PathBuf> = scan
+            .owner_only
+            .iter()
+            .filter(|p| !is_non_prod_path(Path::new(&self.rel_path(p))))
+            .collect();
+        if !prod_owner_only.is_empty() {
+            for p in prod_owner_only.into_iter().take(MAX_OWNER_ONLY_PARSE) {
+                owner_parse_list.push(p.clone());
+            }
+        } else {
+            for p in scan.owner_only.iter().take(MAX_OWNER_ONLY_TEST_PARSE) {
+                owner_parse_list.push(p.clone());
+            }
+        }
+        self.load_files_parallel(&owner_parse_list);
+
+        let (exact, supers, subs, extra_tokens) =
+            collect_owner_context(&owner_parse_list, &self.files, owner, symbol);
+        let mut hierarchy: HashSet<String> = supers.union(&subs).cloned().collect();
+
+        // Ancestors matter mostly when the owner inherits `symbol`: ancestors that declare it
+        // contain `symbol` and are reached through `symbol_only` without a walk.
+        // shortcut: when the owner overrides `symbol`, an ancestor reachable only through an
+        // intermediate type lacking `symbol` is missed; walk upward too if recall matters
+        // more than one extra full-tree walk per query.
+        let owner_defines_symbol = owner_parse_list.iter().any(|p| {
+            self.files.get(p).is_some_and(|f| {
+                let ci = f.lang.is_case_insensitive();
+                f.symbols.iter().any(|s| {
+                    eq_name(&s.name, symbol, ci)
+                        && s.owner_type
+                            .as_deref()
+                            .is_some_and(|o| eq_name(o, owner, ci))
+                })
+            })
+        });
+
+        // Transitive closure (up to 4 rounds), walking ancestors upward and descendants
+        // downward separately so siblings never leak into the hierarchy.
+        let mut seen_types: HashSet<String> = exact.union(&hierarchy).cloned().collect();
+        let mut up: Vec<String> = supers.into_iter().collect();
+        let mut down: Vec<String> = subs.into_iter().collect();
+        up.sort();
+        down.sort();
+        let usable = |ts: &[String]| -> Vec<String> {
+            ts.iter()
+                .filter(|t| t.len() >= 3 && !IGNORED_UNIVERSAL_TYPES.contains(&t.as_str()))
+                .cloned()
+                .collect()
+        };
+        let alt_pat = |ts: &[String]| {
+            let alts: Vec<String> = ts.iter().map(|t| word_pattern(t)).collect();
+            alts.join("|")
+        };
+
+        let mut symbol_candidates = scan.owner_and_symbol;
+        // Generated members (Lombok `getName()`) are not in the file text, so the owner's own
+        // file qualifies through its parsed symbols.
+        for p in &owner_parse_list {
+            let generated = self.files.get(p).is_some_and(|f| {
+                let ci = f.lang.is_case_insensitive();
+                f.symbols.iter().any(|s| {
+                    eq_name(&s.name, symbol, ci)
+                        && s.owner_type
+                            .as_deref()
+                            .is_some_and(|o| eq_name(o, owner, ci))
+                })
+            });
+            if generated && !symbol_candidates.contains(p) {
+                symbol_candidates.push(p.clone());
+            }
+        }
+        for round in 0..4 {
+            let up_tokens = usable(&up);
+            let down_tokens = usable(&down);
+            if up_tokens.is_empty() && down_tokens.is_empty() {
+                break;
+            }
+            let mut all_tokens = up_tokens.clone();
+            all_tokens.extend(down_tokens.iter().cloned());
+            if !scan.symbol_only.is_empty()
+                && let Ok(phase2) =
+                    filter_paths_matching(&scan.symbol_only, &alt_pat(&all_tokens), MAX_SCAN_FILES)
+            {
+                self.load_files_parallel(&phase2);
+                symbol_candidates.extend(phase2);
+            }
+            // A full walk only finds types whose files lack `symbol`: intermediate
+            // descendants of extendable types, or ancestors of an owner inheriting `symbol`.
+            let mut walk_tokens: Vec<String> = if owner_defines_symbol {
+                Vec::new()
+            } else {
+                up_tokens.clone()
+            };
+            walk_tokens.extend(
+                down_tokens
+                    .iter()
+                    .filter(|t| !self.is_leaf_type(t))
+                    .cloned(),
+            );
+            if round < 2
+                && !walk_tokens.is_empty()
+                && walk_tokens.len() <= 25
+                && let Ok(extra_scan) =
+                    find_candidate_files(&self.root, &alt_pat(&walk_tokens), &exts, 200)
+            {
+                self.note_truncated(
+                    extra_scan
+                        .total_matched
+                        .saturating_sub(extra_scan.files.len()),
+                );
+                self.load_files_parallel(&extra_scan.files);
+            }
+
+            // Every loaded file is inspected: declarations already in memory cost no I/O.
+            let mut next_up: Vec<String> = Vec::new();
+            let mut next_down: Vec<String> = Vec::new();
+            for facts in self.files.values() {
+                let ci = facts.lang.is_case_insensitive();
+                for td in &facts.types {
+                    if IGNORED_UNIVERSAL_TYPES.contains(&td.name.as_str()) {
+                        continue;
+                    }
+                    if td
+                        .supertypes
+                        .iter()
+                        .any(|s| down_tokens.iter().any(|ft| eq_name(s, ft, ci)))
+                        && !set_contains(&seen_types, &td.name, ci)
+                    {
+                        next_down.push(td.name.clone());
+                    }
+                    if up_tokens.iter().any(|ft| eq_name(&td.name, ft, ci)) {
+                        for sup in &td.supertypes {
+                            if !IGNORED_UNIVERSAL_TYPES.contains(&sup.as_str())
+                                && !set_contains(&seen_types, sup, ci)
+                            {
+                                next_up.push(sup.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            for next in [&mut next_up, &mut next_down] {
+                next.sort();
+                next.dedup();
+                for t in next.iter() {
+                    hierarchy.insert(t.clone());
+                    seen_types.insert(t.clone());
+                }
+            }
+            up = next_up;
+            down = next_down;
+        }
+
+        // C# extension methods (`app.MapDefaultEndpoints()`) are called without naming their
+        // static class, so every file naming the method is a candidate.
+        let extension_def = owner_parse_list.iter().any(|p| {
+            self.files.get(p).is_some_and(|f| {
+                let ci = f.lang.is_case_insensitive();
+                f.lang.is_cs_vb()
+                    && f.symbols.iter().any(|s| {
+                        eq_name(&s.name, symbol, ci)
+                            && s.trait_name
+                                .as_deref()
+                                .is_some_and(|t| eq_name(t, owner, ci))
+                    })
+            })
+        });
+        if extension_def {
+            let dotnet: Vec<PathBuf> = scan
+                .symbol_only
+                .iter()
+                .filter(|p| for_path(p).is_some_and(|l| l.id().is_cs_vb()))
+                .cloned()
+                .collect();
+            self.load_files_parallel(&dotnet);
+            symbol_candidates.extend(dotnet);
+        } else if !extra_tokens.is_empty() && !scan.symbol_only.is_empty() {
+            let alts: Vec<String> = extra_tokens.iter().map(|t| word_pattern(t)).collect();
+            let extra_pat = alts.join("|");
+            if let Ok(phase2) = filter_paths_matching(&scan.symbol_only, &extra_pat, MAX_SCAN_FILES)
+            {
+                self.load_files_parallel(&phase2);
+                symbol_candidates.extend(phase2);
+            }
+        }
+        // Link companion Angular `.html` templates matching loaded `.ts` component files.
+        if !scan.symbol_only.is_empty() {
+            let sym_only_set: HashSet<&PathBuf> = scan.symbol_only.iter().collect();
+            let mut companion_htmls: Vec<PathBuf> = Vec::new();
+            for p in &owner_parse_list {
+                if p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("ts"))
+                {
+                    let html_p = p.with_extension("html");
+                    if sym_only_set.contains(&html_p) && !companion_htmls.contains(&html_p) {
+                        companion_htmls.push(html_p);
+                    }
+                }
+            }
+            // `UserCard.title`: `UserCard.vue` declares its props without naming itself.
+            companion_htmls.extend(self.files_named(owner).into_iter().filter(|p| {
+                sym_only_set.contains(p)
+                    && p.extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("vue") || e == "svelte")
+            }));
+            if !companion_htmls.is_empty() {
+                self.load_files_parallel(&companion_htmls);
+                symbol_candidates.extend(companion_htmls);
+            }
+        }
+        // `utils.parse` with `import * as utils from './utils'`: `utils.ts` names `parse`
+        // but not `utils`.
+        let modules: HashSet<String> = symbol_candidates
+            .iter()
+            .filter_map(|p| self.files.get(p))
+            .flat_map(|f| f.imports.iter())
+            .filter(|i| is_module_import(i, owner))
+            .map(module_dir_name)
+            .collect();
+        let module_files: Vec<PathBuf> = scan
+            .symbol_only
+            .iter()
+            .filter(|p| modules.iter().any(|m| in_module(p, m)))
+            .cloned()
+            .collect();
+        self.load_files_parallel(&module_files);
+        symbol_candidates.extend(module_files);
+        // A file can call `owner.symbol` without ever naming `owner`: the type comes from a
+        // return value (`users.find(id).getName()`). For a symbol this rare, parse them all.
+        if scan.symbol_only.len() <= MAX_SYMBOL_ONLY_PARSE {
+            self.load_files_parallel(&scan.symbol_only);
+            symbol_candidates.extend(scan.symbol_only.iter().cloned());
+        }
+        symbol_candidates.sort();
+        symbol_candidates.dedup();
+        Ok((symbol_candidates, exact, hierarchy))
+    }
+
+    /// Files that may define or call a bare `symbol`; `resolve_args` allows one helper lookup.
+    pub(super) fn symbol_candidates(
+        &mut self,
+        symbol: &str,
+        resolve_args: bool,
+    ) -> Result<Vec<PathBuf>, String> {
+        // Only allow 1 helper lookup when overload argument types need resolving.
+        self.extra_walks_remaining = usize::from(resolve_args);
+        let scan = self.search_ident(symbol, MAX_SCAN_FILES)?;
+        self.note_truncated(scan.total_matched.saturating_sub(scan.files.len()));
+        let mut candidates = scan.files;
+        self.load_files_parallel(&candidates);
+        // `import UserCard from './UserCard.vue'`: a single-file component is named only by
+        // its file, which need not mention `UserCard` or `<user-card>`.
+        let pascal = pascal_case(symbol);
+        let sfc: Vec<PathBuf> = candidates
+            .iter()
+            .filter_map(|p| Some((p.parent()?, self.files.get(p)?)))
+            .flat_map(|(dir, f)| f.imports.iter().map(move |i| (dir, i)))
+            .filter(|(_, i)| i.local_name == pascal)
+            .filter_map(|(dir, i)| {
+                let m = i.module_path.trim_matches(['"', '\'', '`']);
+                let rel = m.strip_suffix(".vue").or(m.strip_suffix(".svelte"))?;
+                rel.starts_with('.').then(|| {
+                    let mut target = dir.to_path_buf();
+                    for seg in m.split('/') {
+                        match seg {
+                            "." | "" => {}
+                            ".." => {
+                                target.pop();
+                            }
+                            s => target.push(s),
+                        }
+                    }
+                    target
+                })
+            })
+            .filter(|p| crate::vfs::is_file(p) && !candidates.contains(p))
+            .collect();
+        self.load_files_parallel(&sfc);
+        candidates.extend(sfc);
+        Ok(candidates)
+    }
+
+    pub(super) fn collect_type_usages(
+        &self,
+        candidates: &[PathBuf],
+        ident: &str,
+    ) -> Vec<MatchedCall> {
+        let mut usages: Vec<MatchedCall> = Vec::new();
+        let mut seen: HashSet<(PathBuf, usize)> = HashSet::new();
+        let def_files: Vec<&Path> = self
+            .files
+            .iter()
+            .filter(|(_, f)| {
+                let ci = f.lang.is_case_insensitive();
+                f.types.iter().any(|t| eq_name(&t.name, ident, ci))
+            })
+            .map(|(p, _)| p.as_path())
+            .collect();
+
+        for path in candidates {
+            let Some(facts) = self.files.get(path) else {
+                continue;
+            };
+            let src = self.sources.get(path).map(String::as_str).unwrap_or("");
+            let ci = facts.lang.is_case_insensitive();
+            // `progress.Model` is another package's `Model` unless the queried one lives there.
+            let mentions = |tr: &TypeRef, names: &[&str]| {
+                type_ref_mentions(tr, names, ci)
+                    && type_package(&qualified_type(facts, tr))
+                        .is_none_or(|pkg| def_files.iter().any(|p| self.in_package(p, pkg)))
+            };
+
+            let mut local_names: Vec<&str> = vec![ident];
+            for imp in &facts.imports {
+                if eq_name(&imp.original_name, ident, ci)
+                    && !local_names.iter().any(|n| eq_name(n, &imp.local_name, ci))
+                {
+                    local_names.push(imp.local_name.as_str());
+                }
+            }
+
+            // 1. Supertypes (`implements` / `extends`)
+            for td in &facts.types {
+                if eq_name(&td.name, ident, ci) {
+                    continue;
+                }
+                if td
+                    .supertypes
+                    .iter()
+                    .any(|s| local_names.iter().any(|n| eq_name(s, n, ci)))
+                {
+                    let line = find_token_line_in_span(
+                        src,
+                        td.span.start_line,
+                        td.span.end_line.min(td.span.start_line + 8),
+                        &local_names,
+                        ci,
+                    )
+                    .unwrap_or(td.span.start_line);
+                    if seen.insert((path.clone(), line)) {
+                        usages.push(MatchedCall {
+                            path: path.clone(),
+                            line,
+                            enclosing: td.name.clone(),
+                            confidence: Confidence::Exact,
+                            reason: "implements".to_string(),
+                            snippet: line_snippet_1based(src, line),
+                            sort_rank: 0,
+                            arity: None,
+                        });
+                    }
+                }
+
+                // 2. Fields / injected dependencies
+                for f in &td.fields {
+                    if let Some(tr) = &f.type_ref
+                        && mentions(tr, &local_names)
+                    {
+                        let line = find_token_line_in_span(
+                            src,
+                            f.span.start_line,
+                            f.span.end_line,
+                            &local_names,
+                            ci,
+                        )
+                        .unwrap_or(f.span.start_line);
+                        if seen.insert((path.clone(), line)) {
+                            usages.push(MatchedCall {
+                                path: path.clone(),
+                                line,
+                                enclosing: td.name.clone(),
+                                confidence: Confidence::Exact,
+                                reason: "field".to_string(),
+                                snippet: line_snippet_1based(src, line),
+                                sort_rank: 1,
+                                arity: None,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // 3. Function/method parameters, return types, and local bindings
+            for sym in &facts.symbols {
+                let enclosing = sym.qualified_name();
+                let is_own_method = sym
+                    .owner_type
+                    .as_deref()
+                    .is_some_and(|o| eq_name(o, ident, ci));
+
+                if !is_own_method {
+                    let in_params = sym.params.iter().any(|p| {
+                        p.type_ref
+                            .as_ref()
+                            .is_some_and(|tr| mentions(tr, &local_names))
+                    });
+                    let in_ret = sym
+                        .return_type
+                        .as_ref()
+                        .is_some_and(|tr| mentions(tr, &local_names));
+                    if let Some(reason) = match (in_params, in_ret) {
+                        (true, true) => Some("param, return"),
+                        (true, false) => Some("param"),
+                        (false, true) => Some("return"),
+                        (false, false) => None,
+                    } {
+                        let line = find_token_line_in_span(
+                            src,
+                            sym.span.start_line,
+                            sym.span.end_line.min(sym.span.start_line + 12),
+                            &local_names,
+                            ci,
+                        )
+                        .unwrap_or(sym.span.start_line);
+                        if seen.insert((path.clone(), line)) {
+                            usages.push(MatchedCall {
+                                path: path.clone(),
+                                line,
+                                enclosing: enclosing.clone(),
+                                confidence: Confidence::Exact,
+                                reason: reason.to_string(),
+                                snippet: line_snippet_1based(src, line),
+                                sort_rank: 2,
+                                arity: None,
+                            });
+                        }
+                    }
+                }
+
+                // 4a. Local bindings
+                for loc in &sym.locals {
+                    let match_kind = match &loc.source {
+                        TypeSource::Explicit(tr) if mentions(tr, &local_names) => Some("local"),
+                        TypeSource::Constructed(t)
+                            if local_names
+                                .iter()
+                                .any(|n| eq_name(&normalize_type_name(t), n, ci)) =>
+                        {
+                            Some("new")
+                        }
+                        _ => None,
+                    };
+                    if let Some(kind) = match_kind {
+                        let line = line_from_byte(src, loc.decl_byte);
+                        if seen.insert((path.clone(), line)) {
+                            usages.push(MatchedCall {
+                                path: path.clone(),
+                                line,
+                                enclosing: enclosing.clone(),
+                                confidence: Confidence::Exact,
+                                reason: kind.to_string(),
+                                snippet: line_snippet_1based(src, line),
+                                sort_rank: 3,
+                                arity: None,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // 4b. Static calls & constructor invocations
+            for call in &facts.calls {
+                let reason = match &call.receiver {
+                    Some(ReceiverExpr::Constructed(t))
+                        if local_names.iter().any(|n| eq_name(&normalize_type_name(t), n, ci)) =>
+                    {
+                        Some("new")
+                    }
+                    Some(ReceiverExpr::Ident(t))
+                        if local_names.iter().any(|n| eq_name(&normalize_type_name(t), n, ci)) =>
+                    {
+                        Some("static")
+                    }
+                    _ if local_names.iter().any(|n| eq_name(&call.callee_name, n, ci)) => {
+                        if facts.lang == LangId::Sql {
+                            Some("ref")
+                        } else {
+                            Some("new")
+                        }
+                    }
+                    _ if call.args.iter().any(|a| {
+                        matches!(a, ArgExpr::Constructed(t) if local_names.iter().any(|n| eq_name(&normalize_type_name(t), n, ci)))
+                    }) =>
+                    {
+                        Some("new")
+                    }
+                    _ => None,
+                };
+                let Some(kind) = reason else {
+                    continue;
+                };
+                if seen.insert((path.clone(), call.line)) {
+                    let enclosing = enclosing_label(facts, call);
+                    usages.push(MatchedCall {
+                        path: path.clone(),
+                        line: call.line,
+                        enclosing,
+                        confidence: Confidence::Exact,
+                        reason: kind.to_string(),
+                        snippet: self.call_snippet(path, call.byte_offset, call.line),
+                        sort_rank: 3,
+                        arity: None,
+                    });
+                }
+            }
+        }
+
+        usages.sort_by(|a, b| {
+            let a_test = is_non_prod_path(Path::new(&self.rel_path(&a.path)));
+            let b_test = is_non_prod_path(Path::new(&self.rel_path(&b.path)));
+            a_test
+                .cmp(&b_test)
+                .then_with(|| a.sort_rank.cmp(&b.sort_rank))
+                .then_with(|| a.path.cmp(&b.path))
+                .then_with(|| a.line.cmp(&b.line))
+        });
+
+        usages
+    }
+}

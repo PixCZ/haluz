@@ -1,0 +1,794 @@
+//! Query modes besides a symbol: identifiers, selectors, phrases, Lombok builders, MyBatis
+//! mappers, config keys, several terms and natural language.
+
+use super::*;
+
+impl QuerySession {
+    pub(super) fn explore_single_ident(
+        &mut self,
+        raw_query: &str,
+        ident: &str,
+        selector_hint: bool,
+        max_results: usize,
+        include_source: bool,
+    ) -> Result<ExploreResult, String> {
+        // Type usages and static calls need every call of the candidate files.
+        self.set_focus(None);
+        let scan = self.search_ident(ident, MAX_SCAN_FILES)?;
+        self.note_truncated(scan.total_matched.saturating_sub(scan.files.len()));
+        let candidates = scan.files;
+        self.load_files_parallel(&candidates);
+
+        let mut type_defs: Vec<(PathBuf, TypeDef)> = Vec::new();
+        let mut sym_defs: Vec<MatchedDef> = Vec::new();
+        let mut ci_any = false;
+        for path in &candidates {
+            let Some(facts) = self.files.get(path) else {
+                continue;
+            };
+            let ci = facts.lang.is_case_insensitive();
+            if ci {
+                ci_any = true;
+            }
+            for td in &facts.types {
+                if eq_name(&td.name, ident, ci) {
+                    type_defs.push((path.clone(), td.clone()));
+                }
+            }
+            for (idx, sym) in facts.symbols.iter().enumerate() {
+                if eq_name(&sym.name, ident, ci)
+                    || sym
+                        .owner_type
+                        .as_deref()
+                        .is_some_and(|o| eq_name(o, ident, ci))
+                {
+                    sym_defs.push(MatchedDef {
+                        path: path.clone(),
+                        sym_idx: idx,
+                        def: sym.clone(),
+                    });
+                }
+            }
+        }
+
+        // `Store` where `Store` is `import { Storage as Store }`: answer for `Storage`.
+        if type_defs.is_empty()
+            && sym_defs.is_empty()
+            && let Some(orig) = self.import_alias_target(ident)?
+        {
+            let mut res = self.explore_single_ident(
+                raw_query,
+                &orig,
+                selector_hint,
+                max_results,
+                include_source,
+            )?;
+            res.query = format!("{raw_query} (`{ident}` is an import alias of `{orig}`)");
+            return Ok(res);
+        }
+
+        if !type_defs.is_empty()
+            && sym_defs.iter().all(|d| {
+                // A `describe('UserService')` test block is titled by the type but owns nothing.
+                d.def.kind == SymbolKind::Test
+                    || d.def
+                        .owner_type
+                        .as_deref()
+                        .is_some_and(|o| eq_name(o, ident, ci_any))
+            })
+        {
+            // Type-centric query: return type def + methods + semantic usages.
+            sym_defs.retain(|d| d.def.kind != SymbolKind::Test);
+            let usages = self.collect_type_usages(&candidates, ident);
+            let (callees, callee_defs, domain_callees) = self.collect_outgoing_callees(&sym_defs);
+            return Ok(self
+                .build_result(
+                    raw_query,
+                    ident,
+                    &sym_defs,
+                    &type_defs,
+                    &usages,
+                    0,
+                    &callees,
+                    &[],
+                    max_results,
+                    include_source,
+                    ResultKind::TypeUsages,
+                )
+                .with_callee_defs(callee_defs, domain_callees));
+        }
+
+        // Otherwise run full symbol search (finds defs + calls).
+        let mut res = self.explore_symbol(
+            raw_query,
+            None,
+            ident,
+            None,
+            selector_hint,
+            max_results,
+            include_source,
+        )?;
+        // A type no file defines any more (deleted with its file) is still named by the
+        // declarations using it; its calls (`new X()`, `X()`) the search above judged.
+        if type_defs.is_empty() && sym_defs.is_empty() {
+            let usages: Vec<MatchedCall> = self
+                .collect_type_usages(&candidates, ident)
+                .into_iter()
+                .filter(|u| u.reason != "new")
+                .collect();
+            let uses = self.build_result(
+                raw_query,
+                ident,
+                &[],
+                &[],
+                &usages,
+                0,
+                &[],
+                &[],
+                max_results,
+                include_source,
+                ResultKind::TypeUsages,
+            );
+            for (all, extra) in [
+                (&mut res.calls, uses.calls),
+                (&mut res.test_calls, uses.test_calls),
+            ] {
+                for u in extra {
+                    if !all.iter().any(|c| c.path == u.path && c.line == u.line) {
+                        all.push(u);
+                        res.total_calls += 1;
+                    }
+                }
+            }
+        }
+        if !type_defs.is_empty() {
+            // A same-named method elsewhere (`Handler()`) must not hide `class Handler`.
+            let types = self.build_result(
+                raw_query,
+                ident,
+                &[],
+                &type_defs,
+                &[],
+                0,
+                &[],
+                &[],
+                max_results,
+                include_source,
+                ResultKind::TypeUsages,
+            );
+            res.total_defs += types.total_defs;
+            res.total_types += types.total_types;
+            res.types = types.types;
+            merge_term_counts(&mut res.truncated_defs, types.truncated_defs);
+        }
+        Ok(res)
+    }
+
+    pub(super) fn collect_string_selector_matches(
+        &self,
+        candidates: &[PathBuf],
+        selector: &str,
+        defs: &[MatchedDef],
+        // Only lines that look up a test hook: a plain word like `login` is in many strings.
+        hook_only: bool,
+        calls: &mut Vec<MatchedCall>,
+    ) {
+        // A def line (an Angular `selector: 'app-x'`) is not also a use of itself.
+        let already: HashSet<(&PathBuf, usize)> = calls
+            .iter()
+            .map(|c| (&c.path, c.line))
+            .chain(defs.iter().map(|d| (&d.path, d.def.span.start_line)))
+            .collect();
+        let mut additions: Vec<MatchedCall> = Vec::new();
+        for path in candidates {
+            let Some(facts) = self.files.get(path) else {
+                continue;
+            };
+            if !facts.lang.is_ts_js() {
+                continue;
+            }
+            let Some(src) = self.sources.get(path) else {
+                continue;
+            };
+            // CSS modules: `import styles from './x.module.scss'` reads `.foo` as `styles.foo`.
+            let module_reads: Vec<String> = facts
+                .imports
+                .iter()
+                .filter(|i| i.module_path.contains(".module."))
+                .map(|i| format!("{}.{selector}", i.local_name))
+                .collect();
+            for (idx, line_txt) in src.lines().enumerate() {
+                let line_num = idx + 1;
+                if already.contains(&(path, line_num)) {
+                    continue;
+                }
+                if hook_only && !["TestId", "data-"].iter().any(|h| line_txt.contains(h)) {
+                    continue;
+                }
+                if line_contains_selector_in_string(line_txt, selector)
+                    || module_reads
+                        .iter()
+                        .any(|r| contains_selector_token(line_txt, r))
+                {
+                    let enclosing = facts
+                        .symbols
+                        .iter()
+                        .filter(|s| s.span.start_line <= line_num && line_num <= s.span.end_line)
+                        .min_by_key(|s| s.span.end_line - s.span.start_line)
+                        .map(|s| s.qualified_name())
+                        .unwrap_or_else(|| "<top-level>".to_string());
+                    additions.push(MatchedCall {
+                        path: path.clone(),
+                        line: line_num,
+                        enclosing,
+                        confidence: Confidence::Probable,
+                        reason: "selector/string".to_string(),
+                        snippet: line_txt.trim().chars().take(160).collect(),
+                        sort_rank: 0,
+                        arity: None,
+                    });
+                }
+            }
+        }
+        calls.extend(additions);
+    }
+
+    pub(super) fn try_literal_phrase_search(
+        &mut self,
+        raw_query: &str,
+        max_results: usize,
+        include_source: bool,
+    ) -> Result<Option<ExploreResult>, String> {
+        let trimmed = raw_query.trim();
+        let multi_phrases = extract_quoted_phrases(trimmed);
+        let quoted = (trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\''));
+        let phrase = if quoted && trimmed.len() >= 2 {
+            trimmed[1..trimmed.len() - 1].trim()
+        } else {
+            trimmed
+        };
+        // `data-test="x"` / `[data-test=x]`: the attribute in any of its common spellings.
+        let attribute = if multi_phrases.is_none() {
+            attribute_phrases(trimmed)
+        } else {
+            None
+        };
+        if multi_phrases.is_none()
+            && (phrase.len() < 3
+                || (attribute.is_none() && !quoted && !phrase.contains(char::is_whitespace)))
+        {
+            return Ok(None);
+        }
+        let variants: Vec<String> = multi_phrases
+            .or(attribute)
+            .unwrap_or_else(|| vec![phrase.to_string()]);
+
+        let mut exts = all_extensions();
+        exts.extend_from_slice(EXTRA_TEXT_EXTENSIONS);
+        let pat = format!(
+            "(?i)(?:{})",
+            variants
+                .iter()
+                .map(|v| regex_escape(v))
+                .collect::<Vec<_>>()
+                .join("|")
+        );
+        let scan = find_candidate_files(&self.root, &pat, &exts, MAX_SCAN_FILES)?;
+        if scan.files.is_empty() {
+            return Ok(None);
+        }
+
+        self.note_truncated(scan.total_matched.saturating_sub(scan.files.len()));
+        let mut code_files: Vec<PathBuf> = Vec::new();
+        for p in &scan.files {
+            if for_path(p).is_some() {
+                code_files.push(p.clone());
+            } else if !self.sources.contains_key(p)
+                && let Some(src) = read_source_utf8_or_cp1250(p)
+            {
+                self.sources.insert(p.clone(), src);
+            }
+        }
+        self.load_files_parallel(&code_files);
+
+        let variants_lower: Vec<String> = variants.iter().map(|v| v.to_lowercase()).collect();
+        let mut phrase_matches: Vec<MatchedCall> = Vec::new();
+        for path in &scan.files {
+            let Some(src) = self.sources.get(path) else {
+                continue;
+            };
+            let facts = self.files.get(path);
+            for (idx, line_txt) in src.lines().enumerate() {
+                let line_lower = line_txt.to_lowercase();
+                if variants_lower.iter().any(|v| line_lower.contains(v)) {
+                    let line_num = idx + 1;
+                    let enclosing = facts
+                        .and_then(|f| {
+                            f.symbols
+                                .iter()
+                                .filter(|s| {
+                                    s.span.start_line <= line_num && line_num <= s.span.end_line
+                                })
+                                .min_by_key(|s| s.span.end_line - s.span.start_line)
+                                .map(|s| s.qualified_name())
+                        })
+                        .unwrap_or_else(|| "<top-level>".to_string());
+                    phrase_matches.push(MatchedCall {
+                        path: path.clone(),
+                        line: line_num,
+                        enclosing,
+                        confidence: Confidence::Exact,
+                        reason: "literal match".to_string(),
+                        snippet: line_txt.trim().chars().take(160).collect(),
+                        sort_rank: 0,
+                        arity: None,
+                    });
+                }
+            }
+        }
+        if phrase_matches.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(self.build_result(
+            raw_query,
+            phrase,
+            &[],
+            &[],
+            &phrase_matches,
+            0,
+            &[],
+            &[],
+            max_results,
+            include_source,
+            ResultKind::TextMatches,
+        )))
+    }
+
+    /// `Domain.DomainBuilder` / `DomainBuilder`: the builder methods and `Domain.builder()` that
+    /// the Lombok extractor synthesises (the builder type itself is not declared anywhere).
+    pub(super) fn lombok_builder_lookup(
+        &mut self,
+        req: &ExploreRequest,
+    ) -> Result<Option<ExploreResult>, String> {
+        let q = req.query.trim();
+        let name = q.rsplit('.').next().unwrap_or(q);
+        let Some(base) = name.strip_suffix("Builder").filter(|b| !b.is_empty()) else {
+            return Ok(None);
+        };
+        if !is_identifier(name) {
+            return Ok(None);
+        }
+        let pat = word_pattern(base);
+        let scan = find_candidate_files(&self.root, &pat, &["java"], MAX_SCAN_FILES)?;
+        self.load_files_parallel(&scan.files);
+        let mut defs: Vec<MatchedDef> = Vec::new();
+        for path in &scan.files {
+            let Some(facts) = self.files.get(path) else {
+                continue;
+            };
+            for (idx, sym) in facts.symbols.iter().enumerate() {
+                let own = sym.owner_type.as_deref() == Some(name);
+                let factory = sym.owner_type.as_deref() == Some(base) && sym.name == "builder";
+                if (own || factory) && sym.signature.ends_with("// lombok") {
+                    defs.push(MatchedDef {
+                        path: path.clone(),
+                        sym_idx: idx,
+                        def: sym.clone(),
+                    });
+                }
+            }
+        }
+        if defs.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(self.build_result(
+            &req.query,
+            name,
+            &defs,
+            &[],
+            &[],
+            0,
+            &[],
+            &[],
+            req.max_results,
+            req.include_source,
+            ResultKind::Calls,
+        )))
+    }
+
+    /// The `<select id="member">` of the mapper whose `namespace` ends in `owner`.
+    pub(super) fn mapper_xml_defs(
+        &mut self,
+        req: &ExploreRequest,
+        owner: &str,
+        member: &str,
+    ) -> Result<Option<ExploreResult>, String> {
+        let scan =
+            find_candidate_files(&self.root, &regex_escape(member), &["xml"], MAX_SCAN_FILES)?;
+        self.load_files_parallel(&scan.files);
+        let mut defs: Vec<MatchedDef> = Vec::new();
+        for path in &scan.files {
+            let Some(facts) = self.files.get(path) else {
+                continue;
+            };
+            for (idx, sym) in facts.symbols.iter().enumerate() {
+                if sym.name == member && sym.owner_type.as_deref() == Some(owner) {
+                    defs.push(MatchedDef {
+                        path: path.clone(),
+                        sym_idx: idx,
+                        def: sym.clone(),
+                    });
+                }
+            }
+        }
+        if defs.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(self.build_result(
+            &req.query,
+            member,
+            &defs,
+            &[],
+            &[],
+            0,
+            &[],
+            &[],
+            req.max_results,
+            req.include_source,
+            ResultKind::Calls,
+        )))
+    }
+
+    /// `server.port`, `build-app`, `UserMapper`: definitions in configuration files (the key, a
+    /// job, a mapper id) and uses of the name in them, plus its textual uses in the code
+    /// (`@Value("${server.port}")`). None when no configuration file has it.
+    pub(super) fn config_key_lookup(
+        &mut self,
+        raw_query: &str,
+        key: &str,
+        max_results: usize,
+        include_source: bool,
+    ) -> Result<Option<ExploreResult>, String> {
+        let q = key.trim();
+        let key_like = q.len() >= 2
+            && q.chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '-' | '@' | '/' | '*'));
+        if !key_like {
+            return Ok(None);
+        }
+        let last = q.rsplit('.').next().unwrap_or(q);
+        let exts: Vec<&str> = crate::lang::all_languages()
+            .iter()
+            .filter(|l| l.id().is_config())
+            .flat_map(|l| l.extensions().iter().copied())
+            .collect();
+        let scan =
+            find_candidate_files_in(&self.root, &regex_escape(last), &exts, MAX_SCAN_FILES, true)?;
+        self.load_files_parallel(&scan.files);
+        let mut defs: Vec<MatchedDef> = Vec::new();
+        let mut calls: Vec<MatchedCall> = Vec::new();
+        for path in &scan.files {
+            let Some(facts) = self.files.get(path) else {
+                continue;
+            };
+            for (idx, sym) in facts.symbols.iter().enumerate() {
+                let full = sym.qualified_name();
+                if full == q
+                    || full.ends_with(&format!(".{q}"))
+                    || (!q.contains('.') && sym.name == q)
+                {
+                    defs.push(MatchedDef {
+                        path: path.clone(),
+                        sym_idx: idx,
+                        def: sym.clone(),
+                    });
+                }
+            }
+            for call in facts.calls.iter().filter(|c| c.callee_name == q) {
+                calls.push(MatchedCall {
+                    path: path.clone(),
+                    line: call.line,
+                    enclosing: "<config>".to_string(),
+                    confidence: Confidence::Exact,
+                    reason: "config reference".to_string(),
+                    snippet: self.call_snippet(path, call.byte_offset, call.line),
+                    sort_rank: 0,
+                    arity: None,
+                });
+            }
+        }
+        if defs.is_empty() && calls.is_empty() {
+            return Ok(None);
+        }
+        // `.base: &base` is a key and an anchor on one line: list it once, as the name asked for.
+        defs.sort_by_key(|d| d.def.name != q);
+        let mut seen: HashSet<(PathBuf, usize)> = HashSet::new();
+        defs.retain(|d| seen.insert((d.path.clone(), d.def.span.start_line)));
+        let mut res = self.build_result(
+            raw_query,
+            q,
+            &defs,
+            &[],
+            &calls,
+            0,
+            &[],
+            &[],
+            max_results,
+            include_source,
+            ResultKind::Calls,
+        );
+        // `@Value("${server.port}")`: the key as text in the code; a plain word (`version`) only
+        // as a placeholder or a whole string.
+        let text = if q.contains('.') {
+            format!("\"{q}\"")
+        } else {
+            format!("'${{{q}}}' '${{{q}:' '\"{q}\"'")
+        };
+        if let Some(lit) = self.try_literal_phrase_search(&text, max_results, include_source)? {
+            res.absorb(lit);
+        }
+        Ok(Some(res))
+    }
+
+    /// `load_json save_json`, `Limiter.process soft_limit`: each term gets the exact lookup it
+    /// would get alone, and the results are joined. Sentences and terms that match nothing
+    /// fall through to the scored search.
+    pub(super) fn explore_terms(
+        &mut self,
+        raw_query: &str,
+        tokens: &[String],
+        max_results: usize,
+        include_source: bool,
+        // Skip a term that matches nothing (`MyEnum enum`) instead of giving up the query.
+        lenient: bool,
+    ) -> Result<Option<ExploreResult>, String> {
+        // Many terms would mean one repo walk each.
+        if looks_like_sentence(raw_query) || tokens.len() > MAX_EXACT_TERMS {
+            return Ok(None);
+        }
+        // Two capitalized words (`UserService Save` in C#/Go) first read as owner + member;
+        // otherwise they are two independent names (`Scan Finding`).
+        if let [owner, member] = tokens
+            && [owner, member]
+                .iter()
+                .all(|t| is_identifier(t) && starts_uppercase(t))
+        {
+            let res = self.explore_symbol(
+                raw_query,
+                Some(owner),
+                member,
+                None,
+                false,
+                max_results,
+                include_source,
+            )?;
+            if res.total_defs > 0 {
+                return Ok(Some(res));
+            }
+        }
+        let mut merged: Option<ExploreResult> = None;
+        for tok in tokens {
+            let mut res = match parse_query(tok) {
+                ParsedQuery::Qualified {
+                    owner_type,
+                    symbol,
+                    arg_types,
+                } => self.explore_symbol(
+                    raw_query,
+                    owner_type.as_deref(),
+                    &symbol,
+                    arg_types.as_deref(),
+                    false,
+                    max_results,
+                    include_source,
+                )?,
+                ParsedQuery::SingleIdent {
+                    ident,
+                    selector_hint,
+                } => self.explore_single_ident(
+                    raw_query,
+                    &ident,
+                    selector_hint,
+                    max_results,
+                    include_source,
+                )?,
+                ParsedQuery::Natural(_) => {
+                    if let Some(cfg) =
+                        self.config_key_lookup(raw_query, tok, max_results, include_source)?
+                    {
+                        cfg
+                    } else {
+                        return Ok(None);
+                    }
+                }
+            };
+            if res.total_defs == 0
+                && res.total_calls == 0
+                && let Some(cfg) =
+                    self.config_key_lookup(raw_query, tok, max_results, include_source)?
+            {
+                res = cfg;
+            }
+            // A term with no exact hit is likely a plain word (`request context`): score instead.
+            if res.total_defs == 0 && res.total_calls == 0 {
+                if lenient {
+                    continue;
+                }
+                return Ok(None);
+            }
+            match &mut merged {
+                Some(m) => m.absorb(res),
+                None => merged = Some(res),
+            }
+        }
+        Ok(merged)
+    }
+
+    /// Sentence-like or quoted queries search the literal phrase first; identifier-like ones
+    /// (`request context`, `UserController save`) score definitions first and fall back to
+    /// the phrase only when that finds nothing.
+    pub(super) fn explore_natural(
+        &mut self,
+        raw_query: &str,
+        tokens: &[String],
+        max_results: usize,
+        include_source: bool,
+    ) -> Result<ExploreResult, String> {
+        let literal_first = looks_like_sentence(raw_query);
+        if literal_first
+            && let Some(res) =
+                self.try_literal_phrase_search(raw_query, max_results, include_source)?
+        {
+            return Ok(res);
+        }
+        let res = self.explore_natural_scored(raw_query, tokens, max_results, include_source)?;
+        if !literal_first
+            && res.total_defs == 0
+            && res.total_calls == 0
+            && let Some(lit) =
+                self.try_literal_phrase_search(raw_query, max_results, include_source)?
+        {
+            return Ok(lit);
+        }
+        Ok(res)
+    }
+
+    pub(super) fn explore_natural_scored(
+        &mut self,
+        raw_query: &str,
+        tokens: &[String],
+        max_results: usize,
+        include_source: bool,
+    ) -> Result<ExploreResult, String> {
+        self.set_focus(None);
+        if tokens.is_empty() {
+            return Ok(self.build_result(
+                raw_query,
+                "",
+                &[],
+                &[],
+                &[],
+                0,
+                &[],
+                &[],
+                max_results,
+                include_source,
+                ResultKind::Calls,
+            ));
+        }
+        let scan = self.search_any_ident(tokens, MAX_SCAN_FILES)?;
+        self.note_truncated(scan.total_matched.saturating_sub(scan.files.len()));
+        let candidates = scan.files;
+        self.load_files_parallel(&candidates);
+
+        // Score symbols & types by token overlap.
+        let mut scored_syms: Vec<(usize, MatchedDef)> = Vec::new();
+        let mut type_defs: Vec<(PathBuf, TypeDef)> = Vec::new();
+
+        for path in &candidates {
+            let Some(facts) = self.files.get(path) else {
+                continue;
+            };
+            for td in &facts.types {
+                if tokens.iter().any(|t| eq_ignore_case(&td.name, t)) {
+                    type_defs.push((path.clone(), td.clone()));
+                }
+            }
+            for (idx, sym) in facts.symbols.iter().enumerate() {
+                let mut score = 0usize;
+                for tok in tokens {
+                    if eq_ignore_case(&sym.name, tok) {
+                        score += 3;
+                    } else if sym
+                        .owner_type
+                        .as_deref()
+                        .is_some_and(|o| eq_ignore_case(o, tok))
+                    {
+                        score += 2;
+                    } else if sym.signature.to_lowercase().contains(&tok.to_lowercase()) {
+                        score += 1;
+                    }
+                }
+                if score > 0 {
+                    scored_syms.push((
+                        score,
+                        MatchedDef {
+                            path: path.clone(),
+                            sym_idx: idx,
+                            def: sym.clone(),
+                        },
+                    ));
+                }
+            }
+        }
+
+        scored_syms.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.path.cmp(&b.1.path))
+                .then_with(|| a.1.def.span.start_line.cmp(&b.1.def.span.start_line))
+        });
+
+        let defs: Vec<MatchedDef> = scored_syms
+            .into_iter()
+            .take(max_results)
+            .map(|(_, d)| d)
+            .collect();
+
+        // Find calls among matched symbols / tokens.
+        let mut calls: Vec<MatchedCall> = Vec::new();
+        for path in &candidates {
+            let has_match = self.files.get(path).is_some_and(|f| {
+                let ci = f.lang.is_case_insensitive();
+                f.calls
+                    .iter()
+                    .any(|c| tokens.iter().any(|t| eq_name(&c.callee_name, t, ci)))
+            });
+            if !has_match {
+                continue;
+            }
+            let Some(facts) = self.files.get(path).cloned() else {
+                continue;
+            };
+            let ci = facts.lang.is_case_insensitive();
+            for call in &facts.calls {
+                if !tokens.iter().any(|t| eq_name(&call.callee_name, t, ci)) {
+                    continue;
+                }
+                let enclosing = enclosing_label(&facts, call);
+                let reason = call
+                    .receiver
+                    .as_ref()
+                    .and_then(|r| self.resolve_receiver_type(path, &facts, call, r, 0))
+                    .map_or_else(|| "call".to_string(), |(ty, how)| format!("{ty} ({how})"));
+                calls.push(MatchedCall {
+                    path: path.clone(),
+                    line: call.line,
+                    enclosing,
+                    confidence: Confidence::Probable,
+                    reason,
+                    snippet: self.call_snippet(path, call.byte_offset, call.line),
+                    sort_rank: 0,
+                    arity: None,
+                });
+            }
+        }
+
+        let (callees, callee_defs, domain_callees) = self.collect_outgoing_callees(&defs);
+        Ok(self
+            .build_result(
+                raw_query,
+                &tokens.join(" "),
+                &defs,
+                &type_defs,
+                &calls,
+                0,
+                &callees,
+                &[],
+                max_results,
+                include_source,
+                ResultKind::Calls,
+            )
+            .with_callee_defs(callee_defs, domain_callees))
+    }
+}

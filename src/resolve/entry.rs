@@ -1,0 +1,690 @@
+//! The public entry points: a query's root and scope, retries, and the run at one root.
+
+use super::*;
+
+pub fn explore(req: &ExploreRequest) -> Result<String, String> {
+    explore_structured(req).map(|r| r.format_text())
+}
+
+pub fn explore_structured(req: &ExploreRequest) -> Result<ExploreResult, String> {
+    explore_structured_with_ceiling(req, None)
+}
+
+pub fn explore_structured_with_ceiling(
+    req: &ExploreRequest,
+    ceiling: Option<&Path>,
+) -> Result<ExploreResult, String> {
+    crate::vfs::with_query_cache(|| {
+        let mut res = explore_with_retry(req, ceiling)?;
+        if let Some(note) = crate::vfs::exclude_note() {
+            res.scope_note = Some(match res.scope_note.take() {
+                Some(prev) => format!("{prev}; {note}"),
+                None => note,
+            });
+        }
+        Ok(res)
+    })
+}
+
+pub(super) fn explore_with_retry(
+    req: &ExploreRequest,
+    ceiling: Option<&Path>,
+) -> Result<ExploreResult, String> {
+    let res = explore_scoped(req, ceiling)?;
+    // `ClickUp` with only `ClickUpClient` to suggest: answer for it instead of costing a
+    // second round. Only a name the query starts (case aside), never a typo or a shared word.
+    // shortcut: suggestions scan 30 files, so a same-prefix name further on can be missed.
+    let q = req.query.trim();
+    if res.total_defs == 0
+        && res.total_calls == 0
+        && let [only] = res.suggestions.as_slice()
+        && is_identifier(q)
+        && is_identifier(only)
+        && only.to_lowercase().starts_with(&q.to_lowercase())
+    {
+        let retry_req = ExploreRequest {
+            query: only.clone(),
+            path: req.path.clone(),
+            max_results: req.max_results,
+            include_source: req.include_source,
+        };
+        if let Ok(mut retry) = explore_scoped(&retry_req, ceiling)
+            && (retry.total_defs > 0 || retry.total_calls > 0)
+        {
+            let note = format!("no `{q}`; showing `{only}`, the only similar name found");
+            retry.scope_note = Some(match retry.scope_note {
+                Some(prev) => format!("{note}; {prev}"),
+                None => note,
+            });
+            return Ok(retry);
+        }
+    }
+    Ok(res)
+}
+
+pub const CODE_EXPLORE_USAGE_HINT: &str = "\
+`code_explore` usage — pass a code/config/text query (not prose):\n\
+- Symbol / method / overload: `Name`, `Type.method`, `Type.method(ArgType)`\n\
+- Multi-term (up to 6): `TypeA TypeB Type.method`\n\
+- File outline / prefer file: `src/path/file.ext`, `src/path/file.ext SymA SymB`\n\
+- Web / config / SQL / literal text: `.class-name`, `<tag-name>`, `a.b.key`, `dbo.Table`, `\"exact text\"` (`\"a\" \"b\"`)\n\
+- Impact (blast radius — callers + tests): `impact [depth=1..3] <Type.method|Symbol|file:a-b|file>...`, `impact diff:FILE` or `impact <unified diff>`\n\
+- Params: `query` (required), `path` (optional repo root/subdir), `max_results` (1..200, default 20), `include_source` (bool, default true; false = locations only)";
+
+pub(super) fn explore_scoped(
+    req: &ExploreRequest,
+    ceiling: Option<&Path>,
+) -> Result<ExploreResult, String> {
+    let trimmed = req.query.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "query must not be empty\n\n{CODE_EXPLORE_USAGE_HINT}"
+        ));
+    }
+    if matches!(trimmed, "?" | "--help" | "-h") {
+        return Err(CODE_EXPLORE_USAGE_HINT.to_string());
+    }
+    if crate::vfs::is_unc_or_device_path(&req.path) {
+        return Err("access denied: network/UNC paths are not allowed".to_string());
+    }
+    if !crate::vfs::exists(&req.path) {
+        return Err(format!("path does not exist: {}", req.path.display()));
+    }
+
+    let canon = crate::vfs::canonicalize(&req.path).unwrap_or_else(|_| req.path.clone());
+    if crate::vfs::is_dir(&canon) && is_broad_directory(&canon) {
+        return Err(format!(
+            "refusing to scan broad directory `{}` (home directory or filesystem root); pass a project directory in `path`",
+            plain_path(&canon)
+        ));
+    }
+
+    if crate::vfs::is_file(&canon) {
+        let Some(parent) = canon.parent() else {
+            return Err(format!("invalid file path `{}`", req.path.display()));
+        };
+        let file_label = canon
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
+        if is_broad_directory(parent) {
+            // A file directly in `$HOME` or `/`: scan just that file, as before expansion existed.
+            let mut res = explore_at_root(req, &canon, Some(&canon))?;
+            res.scope_note = Some(format!(
+                "searched only file `{file_label}` (its directory is too broad to scan)"
+            ));
+            return Ok(res);
+        }
+        let mut expanded_root =
+            find_repo_root(parent, ceiling).unwrap_or_else(|| parent.to_path_buf());
+        // The walk skips hidden entries below its root, so a file under `.config/` etc. would
+        // vanish from its own results; root the walk at its directory instead.
+        let hidden_below_root = canon.strip_prefix(&expanded_root).is_ok_and(|rel| {
+            rel.parent().is_some_and(|dirs| {
+                dirs.components()
+                    .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+            })
+        });
+        if is_broad_directory(&expanded_root) || hidden_below_root {
+            expanded_root = parent.to_path_buf();
+        }
+        // Pinned: the named file counts even when `--exclude` or an ignore rule hides it.
+        let mut res = crate::search::with_pinned_file(&canon, || {
+            explore_at_root(req, &expanded_root, Some(&canon))
+        })?;
+        res.scope_note = Some(format!(
+            "expanded from file `{file_label}` to `{}`",
+            plain_path(&expanded_root)
+        ));
+        note_unread_file(&mut res, &canon);
+        return Ok(res);
+    }
+
+    if let Some(repo_root) = find_repo_root(&canon, ceiling)
+        && repo_root != canon
+    {
+        let sub_rel = canon
+            .strip_prefix(&repo_root)
+            .map(|p| {
+                let s = p.display().to_string();
+                if cfg!(windows) {
+                    s.replace('\\', "/")
+                } else {
+                    s
+                }
+            })
+            .unwrap_or_else(|_| req.path.display().to_string());
+        let mut res = match explore_at_root(req, &canon, None) {
+            // A file path may be relative to the repository root rather than the subdirectory.
+            Err(e) => return explore_at_root(req, &repo_root, None).map_err(|_| e),
+            Ok(r) => r,
+        };
+        let is_outline = looks_like_file_path(req.query.trim()) && {
+            let qp = Path::new(req.query.trim());
+            let c = if qp.is_absolute() {
+                qp.to_path_buf()
+            } else {
+                canon.join(qp)
+            };
+            crate::vfs::is_file(&c) && for_path(&c).is_some()
+        };
+        if res.total_defs == 0 && res.total_calls == 0 && !is_outline {
+            let mut retry = explore_at_root(req, &repo_root, None)?;
+            if retry.total_defs > 0 || retry.total_calls > 0 {
+                retry.scope_note = Some(format!(
+                    "no matches in subdirectory `{sub_rel}`, expanded to repository root `{}`",
+                    plain_path(&repo_root)
+                ));
+                return Ok(retry);
+            }
+        }
+        res.prefix_paths(&sub_rel);
+        res.scope_note = Some(format!(
+            "searched subdirectory `{sub_rel}` (repository root: `{}`)",
+            plain_path(&repo_root)
+        ));
+        return Ok(res);
+    }
+
+    explore_at_root(req, &canon, None)
+}
+
+/// Looks `req` up in exactly `req.path`, a canonical directory: result paths stay relative to
+/// it, with no repository-root expansion or prefixing.
+pub(crate) fn explore_in_root(req: &ExploreRequest) -> Result<ExploreResult, String> {
+    explore_at_root(req, &req.path, None)
+}
+
+/// Path for messages: Windows canonical paths carry a `\\?\` prefix that means nothing to a user.
+pub(crate) fn plain_path(path: &Path) -> String {
+    let s = path.display().to_string();
+    match s.strip_prefix(r"\\?\") {
+        // `\\?\UNC\server\share` is a network path: it needs more than the prefix removed.
+        Some(rest) if !rest.starts_with("UNC\\") => rest.to_string(),
+        _ => s,
+    }
+}
+
+pub(crate) fn is_broad_directory(canon: &Path) -> bool {
+    if canon.parent().is_none() {
+        return true;
+    }
+    for var in ["HOME", "USERPROFILE"] {
+        if let Ok(home) = std::env::var(var)
+            && !home.trim().is_empty()
+            && let Ok(canon_home) = crate::vfs::canonicalize(Path::new(&home))
+            && canon == canon_home
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn find_repo_root(start_dir: &Path, ceiling: Option<&Path>) -> Option<PathBuf> {
+    let canon_ceiling = ceiling.and_then(|c| crate::vfs::canonicalize(c).ok());
+    let mut cur = start_dir.to_path_buf();
+    loop {
+        if is_broad_directory(&cur) {
+            return None;
+        }
+        if crate::vfs::exists(&cur.join(".git"))
+            || crate::vfs::exists(&cur.join(".hg"))
+            || crate::vfs::exists(&cur.join(".svn"))
+        {
+            return Some(cur);
+        }
+        if let Some(ref ceil) = canon_ceiling
+            && &cur == ceil
+        {
+            return None;
+        }
+        cur = cur.parent()?.to_path_buf();
+    }
+}
+
+pub(super) fn explore_at_root(
+    req: &ExploreRequest,
+    root: &Path,
+    orig_file: Option<&Path>,
+) -> Result<ExploreResult, String> {
+    // `valid?` / `save!` are Ruby/Elixir names, but `User?` (nullable) and `my_macro!` (Rust)
+    // mean the bare name: types go straight to the bare name, members retry without the suffix
+    // when the literal name finds nothing.
+    // shortcut: a Rust `my_macro!` query still pays a second pass; skip it per language if slow.
+    let q = req.query.trim();
+    if let Some(stripped) = q.strip_suffix(['?', '!'])
+        && stripped.starts_with(|c: char| c.is_uppercase())
+        && is_identifier(stripped)
+    {
+        let bare = ExploreRequest {
+            query: stripped.to_string(),
+            path: req.path.clone(),
+            max_results: req.max_results,
+            include_source: req.include_source,
+        };
+        return explore_at_root_once(&bare, root, orig_file);
+    }
+    // `gradle.properties version`: the key of the named configuration file, not a code symbol
+    // of the same name (`a.version()`).
+    if orig_file
+        .and_then(for_path)
+        .is_some_and(|l| l.id().is_config())
+    {
+        let mut session = QuerySession::new(root.to_path_buf());
+        session.prefer_path = orig_file.map(Path::to_path_buf);
+        if let Some(cfg) = session.config_key_lookup(q, q, req.max_results, req.include_source)? {
+            return Ok(cfg);
+        }
+    }
+    let res = explore_at_root_once(req, root, orig_file)?;
+    if res.total_defs == 0
+        && res.total_calls == 0
+        && let Some(stripped) = q.strip_suffix(['?', '!'])
+        && !stripped.is_empty()
+    {
+        let retry = ExploreRequest {
+            query: stripped.to_string(),
+            path: req.path.clone(),
+            max_results: req.max_results,
+            include_source: req.include_source,
+        };
+        return explore_at_root_once(&retry, root, orig_file);
+    }
+    // `UserMapper.selectById`: the Java method, plus its `<select id>` in the mapper XML.
+    if res.total_defs > 0
+        && let Some((owner, member)) = q.split_once('.')
+        && !member.contains('.')
+        && ["Mapper", "Dao", "DAO"].iter().any(|s| owner.ends_with(s))
+    {
+        let mut session = QuerySession::new(root.to_path_buf());
+        if let Some(xml) = session.mapper_xml_defs(req, owner, member)? {
+            let mut res = res;
+            res.absorb(xml);
+            return Ok(res);
+        }
+    }
+    // `Domain.DomainBuilder`: the builder Lombok writes for `@Builder class Domain`.
+    if res.total_defs == 0 && res.total_calls == 0 {
+        let mut session = QuerySession::new(root.to_path_buf());
+        if let Some(builder) = session.lombok_builder_lookup(req)? {
+            return Ok(builder);
+        }
+    }
+    // Nothing in the code: a configuration key (`server.port`) or a job, bean or class named
+    // in YAML / XML / `.properties`.
+    if res.total_defs == 0 && res.total_calls == 0 {
+        let mut session = QuerySession::new(root.to_path_buf());
+        session.prefer_path = orig_file.map(Path::to_path_buf);
+        if let Some(cfg) = session.config_key_lookup(
+            &req.query,
+            &req.query,
+            req.max_results,
+            req.include_source,
+        )? {
+            return Ok(cfg);
+        }
+    }
+    Ok(res)
+}
+
+/// Says so in the answer when the file a query or `path` names could not be read.
+pub(super) fn note_unread_file(res: &mut ExploreResult, file: &Path) {
+    if let Some(note) = crate::search::unread_file_note(file) {
+        res.scope_note = Some(match res.scope_note.take() {
+            Some(prev) => format!("{note}; {prev}"),
+            None => note,
+        });
+    }
+}
+
+pub(super) fn explore_at_root_once(
+    req: &ExploreRequest,
+    root: &Path,
+    orig_file: Option<&Path>,
+) -> Result<ExploreResult, String> {
+    let orig_parent = orig_file.and_then(Path::parent);
+    let trimmed_q = req.query.trim();
+    // `src/app.go Type.run Type.stop`: an existing source file, then what to look up in it.
+    if let Some((first, rest)) = trimmed_q.split_once(char::is_whitespace)
+        && !rest.trim().is_empty()
+        && looks_like_file_path(first)
+        && for_path(Path::new(first)).is_some()
+    {
+        let file = root.join(first);
+        if crate::vfs::is_file(&file)
+            && let Ok(safe) = validate_path_within_root(&file, root)
+        {
+            let rest_req = ExploreRequest {
+                query: rest.trim().to_string(),
+                path: req.path.clone(),
+                max_results: req.max_results,
+                include_source: req.include_source,
+            };
+            // Through `explore_at_root`, so a key in the named config file is found too. Pinned:
+            // a named file counts even when `--exclude` or an ignore rule hides it.
+            let mut res = crate::search::with_pinned_file(&safe, || {
+                explore_at_root(&rest_req, root, Some(&safe))
+            })?;
+            note_unread_file(&mut res, &safe);
+            return Ok(res);
+        }
+    }
+    // `client.py` for `pkg/client.py`: a bare file name finds the file.
+    if !trimmed_q.contains(['/', '\\', ' '])
+        && looks_like_file_path(trimmed_q)
+        && !crate::vfs::exists(&root.join(trimmed_q))
+        && orig_parent.is_none_or(|p| !crate::vfs::exists(&p.join(trimmed_q)))
+    {
+        let found: Vec<PathBuf> = if crate::vfs::is_broker_active() {
+            crate::vfs::walk_files(root, true, &[])
+                .into_iter()
+                .filter(|p| p.file_name() == Some(std::ffi::OsStr::new(trimmed_q)))
+                .take(20)
+                .map(|p| p.strip_prefix(root).unwrap_or(&p).to_path_buf())
+                .collect()
+        } else {
+            crate::vfs::walk_builder(root, true)
+                .build()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+                .filter(|e| e.file_name() == trimmed_q)
+                .take(20)
+                .map(|e| {
+                    e.path()
+                        .strip_prefix(root)
+                        .unwrap_or(e.path())
+                        .to_path_buf()
+                })
+                .collect()
+        };
+        match found.as_slice() {
+            [one] => {
+                let rel = ExploreRequest {
+                    query: one.display().to_string(),
+                    path: req.path.clone(),
+                    max_results: req.max_results,
+                    include_source: req.include_source,
+                };
+                return explore_at_root_once(&rel, root, orig_file);
+            }
+            [] => {}
+            many => {
+                let session = QuerySession::new(root.to_path_buf());
+                let mut res = session.build_result(
+                    trimmed_q,
+                    trimmed_q,
+                    &[],
+                    &[],
+                    &[],
+                    0,
+                    &[],
+                    &[],
+                    req.max_results,
+                    req.include_source,
+                    ResultKind::Calls,
+                );
+                res.scope_note = Some(format!(
+                    "`{trimmed_q}` is {} files; ask for one by its path: {}.",
+                    many.len(),
+                    many.iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+                return Ok(res);
+            }
+        }
+    }
+    // `application.properties`, `pom.xml`: a file haluz does not parse. Say where it is, not `0`.
+    if !trimmed_q.contains(['/', '\\', ' '])
+        && for_path(Path::new(trimmed_q)).is_none()
+        && let Some((stem, ext)) = trimmed_q.rsplit_once('.')
+        && !stem.is_empty()
+        && stem.starts_with(|c: char| c.is_lowercase())
+        && matches!(
+            ext,
+            "properties"
+                | "xml"
+                | "yml"
+                | "yaml"
+                | "json"
+                | "toml"
+                | "ini"
+                | "cfg"
+                | "conf"
+                | "gradle"
+                | "kts"
+                | "txt"
+                | "md"
+                | "env"
+                | "lock"
+                | "csv"
+                | "tf"
+        )
+    {
+        let found: Vec<String> = if crate::vfs::is_broker_active() {
+            crate::vfs::walk_files(root, false, &[])
+                .into_iter()
+                .filter(|p| p.file_name() == Some(std::ffi::OsStr::new(trimmed_q)))
+                .take(20)
+                .map(|p| p.strip_prefix(root).unwrap_or(&p).display().to_string())
+                .collect()
+        } else {
+            crate::vfs::walk_builder(root, false)
+                .build()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+                .filter(|e| e.file_name() == trimmed_q)
+                .take(20)
+                .map(|e| {
+                    e.path()
+                        .strip_prefix(root)
+                        .unwrap_or(e.path())
+                        .display()
+                        .to_string()
+                })
+                .collect()
+        };
+        if !found.is_empty() {
+            let session = QuerySession::new(root.to_path_buf());
+            let mut res = session.build_result(
+                trimmed_q,
+                trimmed_q,
+                &[],
+                &[],
+                &[],
+                0,
+                &[],
+                &[],
+                req.max_results,
+                req.include_source,
+                ResultKind::Calls,
+            );
+            res.scope_note = Some(format!(
+                "`{trimmed_q}` is not a language haluz parses (no outline). Found: {}. Read it directly.",
+                found.join(", ")
+            ));
+            return Ok(res);
+        }
+    }
+    // A path with spaces counts only when that file exists, so prose like `read src/a.rs` stays a query.
+    let spaced_file = trimmed_q.contains(char::is_whitespace)
+        && for_path(Path::new(trimmed_q)).is_some()
+        && (crate::vfs::is_file(&root.join(trimmed_q))
+            || orig_parent.is_some_and(|p| crate::vfs::is_file(&p.join(trimmed_q))));
+    if spaced_file || looks_like_file_path(trimmed_q) {
+        let q_path = Path::new(trimmed_q);
+        let candidate = if q_path.is_absolute() {
+            q_path.to_path_buf()
+        } else {
+            let direct = root.join(q_path);
+            if crate::vfs::exists(&direct) {
+                direct
+            } else if let Some(p) = orig_parent {
+                p.join(q_path)
+            } else {
+                direct
+            }
+        };
+        if crate::vfs::exists(&candidate) {
+            let safe_path = validate_path_within_root(&candidate, root)?;
+            if crate::vfs::is_file(&safe_path) && for_path(&safe_path).is_some() {
+                let mut session = QuerySession::new(root.to_path_buf());
+                return session.explore_file_outline(&req.query, &safe_path, req.max_results);
+            }
+        } else if trimmed_q.contains("..") {
+            return Err(format!("access denied or file not found: `{trimmed_q}`"));
+        } else if (trimmed_q.contains('/') || trimmed_q.contains('\\'))
+            && for_path(q_path).is_some()
+        {
+            // A source path that does not exist must not fall through to a fuzzy text search.
+            return Err(format!("file not found: `{trimmed_q}`"));
+        }
+    }
+
+    let parsed = parse_query(&req.query);
+    let mut session = QuerySession::new(root.to_path_buf());
+    session.prefer_path = orig_file.map(Path::to_path_buf);
+    if attribute_phrases(&req.query).is_some()
+        && let Some(lit) =
+            session.try_literal_phrase_search(&req.query, req.max_results, req.include_source)?
+    {
+        return Ok(lit);
+    }
+
+    match parsed {
+        ParsedQuery::Qualified {
+            owner_type,
+            symbol,
+            arg_types,
+        } => {
+            let mut res = session.explore_symbol(
+                &req.query,
+                owner_type.as_deref(),
+                &symbol,
+                arg_types.as_deref(),
+                false,
+                req.max_results,
+                req.include_source,
+            )?;
+            // `Store.save` where `Store` is `import { Storage as Store }`.
+            if res.total_defs == 0
+                && let Some(owner) = owner_type.as_deref()
+                && let Some(orig) = session.import_alias_target(owner)?
+            {
+                res = session.explore_symbol(
+                    &req.query,
+                    Some(&orig),
+                    &symbol,
+                    arg_types.as_deref(),
+                    false,
+                    req.max_results,
+                    req.include_source,
+                )?;
+                res.query = format!("{} (`{owner}` is an import alias of `{orig}`)", req.query);
+            }
+            // `Storage.Builder`: a nested type, not a member.
+            if res.total_defs == 0
+                && res.total_calls == 0
+                && arg_types.is_none()
+                && starts_uppercase(&symbol)
+            {
+                let nested = session.explore_single_ident(
+                    &req.query,
+                    &symbol,
+                    false,
+                    req.max_results,
+                    req.include_source,
+                )?;
+                let mut nested = nested;
+                // `StatusA.Converter`: only the `Converter` that sits inside `StatusA`.
+                if let Some(owner) = owner_type.as_deref() {
+                    let mut owner_spans: Vec<(String, usize, usize)> = Vec::new();
+                    for (path, facts) in &session.files {
+                        for t in facts.types.iter().filter(|t| t.name == owner) {
+                            owner_spans.push((
+                                session.rel_path(path),
+                                t.span.start_line,
+                                t.span.end_line,
+                            ));
+                        }
+                    }
+                    if !owner_spans.is_empty() {
+                        nested.types.retain(|t| {
+                            owner_spans.iter().any(|(p, from, to)| {
+                                *p == t.path && *from <= t.start_line && t.end_line <= *to
+                            })
+                        });
+                        // The members and usages listed belong to the kept types only.
+                        let kept: Vec<(String, usize, usize)> = nested
+                            .types
+                            .iter()
+                            .map(|t| (t.path.clone(), t.start_line, t.end_line))
+                            .collect();
+                        nested.defs.retain(|d| {
+                            kept.iter().any(|(p, from, to)| {
+                                *p == d.path && *from <= d.start_line && d.end_line <= *to
+                            })
+                        });
+                        nested.total_types = nested.types.len();
+                        nested.total_defs = nested.types.len() + nested.defs.len();
+                        nested.truncated_defs.clear();
+                    }
+                }
+                if !nested.types.is_empty() {
+                    return Ok(nested);
+                }
+            }
+            // `MyEnum enum`: the second word is no member of the first; look each up on its own.
+            if res.total_defs == 0
+                && res.total_calls == 0
+                && req.query.trim().contains(char::is_whitespace)
+                && let Some(joined) = session.explore_terms(
+                    &req.query,
+                    &extract_query_tokens(&req.query),
+                    req.max_results,
+                    req.include_source,
+                    true,
+                )?
+            {
+                return Ok(joined);
+            }
+            if res.total_defs == 0
+                && res.total_calls == 0
+                && req.query.trim().contains(char::is_whitespace)
+                && let Some(lit) = session.try_literal_phrase_search(
+                    &req.query,
+                    req.max_results,
+                    req.include_source,
+                )?
+            {
+                return Ok(lit);
+            }
+            Ok(res)
+        }
+        ParsedQuery::SingleIdent {
+            ident,
+            selector_hint,
+        } => session.explore_single_ident(
+            &req.query,
+            &ident,
+            selector_hint,
+            req.max_results,
+            req.include_source,
+        ),
+        ParsedQuery::Natural(tokens) => {
+            if let Some(res) = session.explore_terms(
+                &req.query,
+                &tokens,
+                req.max_results,
+                req.include_source,
+                false,
+            )? {
+                return Ok(res);
+            }
+            session.explore_natural(&req.query, &tokens, req.max_results, req.include_source)
+        }
+    }
+}
