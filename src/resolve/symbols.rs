@@ -487,10 +487,7 @@ impl QuerySession {
         )?;
         self.note_truncated(scan.truncated_files);
         let both = scan.owner_and_symbol.iter();
-        self.rule_scan = Some((
-            both.clone().chain(&scan.symbol_only).cloned().collect(),
-            both.chain(&scan.owner_only).cloned().collect(),
-        ));
+        self.rule_scan = Some(both.chain(&scan.owner_only).cloned().collect());
         self.index_source_files(scan.source_files);
 
         let mut owner_parse_list = scan.owner_and_symbol.clone();
@@ -728,6 +725,10 @@ impl QuerySession {
         if scan.symbol_only.len() <= MAX_SYMBOL_ONLY_PARSE {
             self.load_files_parallel(&scan.symbol_only);
             symbol_candidates.extend(scan.symbol_only.iter().cloned());
+        } else if self.rule_scan.is_some() {
+            // Too common a name to parse every file: the receiver rules see only the files
+            // judged, and the answer says so where they run.
+            self.rules_unjudged = true;
         }
         symbol_candidates.sort();
         symbol_candidates.dedup();

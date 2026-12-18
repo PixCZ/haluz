@@ -484,11 +484,12 @@ struct QuerySession {
     npm_dirs: HashMap<PathBuf, origin::NpmDir>,
     /// Loaded types by case-folded name, with the homes of names several share.
     named_types: HashMap<String, twins::NamedTypes>,
-    /// An owner query's scan for the receiver rules: files naming the symbol, files naming the
-    /// owner.
-    rule_scan: Option<(Vec<PathBuf>, Vec<PathBuf>)>,
+    /// An owner query's files naming the owner, for the receiver rules.
+    rule_scan: Option<Vec<PathBuf>>,
     /// The receiver rules stopped at `MAX_RULE_ROUNDS` or `MAX_RULE_FILES`.
     rules_cut: bool,
+    /// Files naming the symbol were left unparsed (`MAX_SYMBOL_ONLY_PARSE`).
+    rules_unjudged: bool,
 }
 
 fn is_local_import(module_path: &str) -> bool {

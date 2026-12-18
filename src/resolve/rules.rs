@@ -11,12 +11,13 @@
 //! Types are raw type texts, compared by their last path segment (`head`) like the resolver.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 use datafrog::{Iteration, Relation};
 
 use super::Confidence;
 use crate::ir::{
-    FileFacts, LangId, RETURN_LOCAL, ReceiverExpr, SymbolKind, TypeKind, TypeSource,
+    CallSite, FileFacts, LangId, RETURN_LOCAL, ReceiverExpr, SymbolKind, TypeKind, TypeSource,
     split_top_level,
 };
 
@@ -590,15 +591,20 @@ pub(super) struct Flags {
     trait_supers: bool,
 }
 
+/// A call the rules found: file index, call index, label.
+type Hit = (usize, usize, Confidence);
+
 /// Calls of `owner.name` (`owner` empty for a free function) among `files` (facts, source):
 /// `(file index, call index, label)`, plus the type and function names whose declarations the
-/// rules looked up (the next round loads the files declaring them).
+/// rules looked up (the next round loads the files declaring them), and the receiver types
+/// they looked up as aliases only.
 pub(super) fn callers(
     files: &[(&FileFacts, &str)],
     owner: &str,
     name: &str,
     flags: Flags,
-) -> (Vec<(usize, usize, Confidence)>, Vec<String>) {
+    skip: &HashSet<(PathBuf, usize)>,
+) -> (Vec<Hit>, Vec<String>, Vec<String>) {
     let mut b = Builder {
         s: Strings::default(),
         i: Input::default(),
@@ -607,19 +613,16 @@ pub(super) fn callers(
     let mut sites = Vec::new();
     let mut sym_base: Id = 0;
     for (fi, (f, src)) in files.iter().enumerate() {
+        let site =
+            |c: &&CallSite| c.callee_name == name && !skip.contains(&(f.path.clone(), c.line));
         let mut hot = vec![false; f.symbols.len()];
-        for c in f.calls.iter().filter(|c| c.callee_name == name) {
+        for c in f.calls.iter().filter(site) {
             if let Some(h) = c.enclosing_symbol.and_then(|i| hot.get_mut(i)) {
                 *h = true;
             }
         }
         b.load_file(f, sym_base, &hot, fi as Id);
-        for (ci, c) in f
-            .calls
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.callee_name == name)
-        {
+        for (ci, c) in f.calls.iter().enumerate().filter(|(_, c)| site(c)) {
             let id = sites.len() as Id;
             let top = sym_base + f.symbols.len() as Id;
             let s = c.enclosing_symbol.map_or(top, |i| sym_base + i as Id);
@@ -656,7 +659,7 @@ pub(super) fn callers(
         f4: flags.trait_supers,
     };
     let funcs = Funcs::new(&mut b.s);
-    let (hits, wants) = solve(&b.i, &funcs, &consts);
+    let (hits, wants, aliases) = solve(&b.i, &funcs, &consts);
     let label = |l: u8| match l {
         0 => Confidence::Exact,
         1 => Confidence::Hierarchy,
@@ -667,11 +670,13 @@ pub(super) fn callers(
         .into_iter()
         .filter_map(|(c, l)| sites.get(c as usize).map(|&(fi, ci)| (fi, ci, label(l))))
         .collect();
-    let wants = wants
-        .into_iter()
-        .filter_map(|w| b.s.strs.get(w as usize))
-        .map(|w| w.to_string());
-    (out, wants.collect())
+    let names = |v: Vec<Id>| -> Vec<String> {
+        (v.into_iter())
+            .filter_map(|w| b.s.strs.get(w as usize))
+            .map(|w| w.to_string())
+            .collect()
+    };
+    (out, names(wants), names(aliases))
 }
 
 struct Consts {
@@ -754,7 +759,7 @@ fn get<K: Ord + Copy, V: Ord + Copy>(r: &Relation<(K, V)>, k: K) -> impl Iterato
 
 /// Runs the program to its fixpoint, stratum by stratum: each negated relation is complete
 /// before a rule reads its complement. Returns each call's strongest label and the `Want` names.
-fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<(Id, u8)>, Vec<Id>) {
+fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<(Id, u8)>, Vec<Id>, Vec<Id>) {
     let (o, m) = (k.o, k.m);
     let e_at: HashMap<Id, (Id, usize)> = inp.e_at.iter().map(|&(e, s, at)| (e, (s, at))).collect();
     let sym_owner = Relation::from_iter(inp.sym_owner.iter().copied());
@@ -1511,24 +1516,50 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<(Id, u8)>, Vec<Id>) {
     }
 
     // ---- Names whose declarations the rules looked up: the next round loads their files.
-    // Want(h) <- ExprType(_, t), let h = head(t).
+    // A base's type is looked up for the member read on it, until a loaded type declares it
+    // (an element has no name: its base's type is looked up). A receiver's own type matters
+    // only as an alias the loaded files do not declare (`use x::Engine as Motor`).
+    // Known(t, f) <- MethodOf(t, f, _, _).
+    // Known(t, f) <- FieldName(t, f).
+    // Ask(h, f) <- Need(e), EField(e, b, f), ExprType(b, t), let h = head(t), !Known(h, f).
+    // Ask(h, f) <- Need(e), ECall(e, b, f), ExprType(b, t), let h = head(t), !Known(h, f).
+    // Ask(h, "") <- Need(e), EElem(e, b), ExprType(b, t), let h = head(t).
+    // Ask(tr, f) <- Ask(t, f), Implements(t, tr).
+    // Want(h) <- Ask(h, _).
     // Want(m) <- Need(e), ECallFree(e, m).
-    // Want(tr) <- Want(t), Implements(t, tr).
+    // Want(m) <- Query(_, m), Hit(_, 2).    (an untyped call counts while no other type has `m`)
+    // AliasWant(h) <- CallRecv(_, e), ExprType(e, t), let h = head(t), !TypeDecl(h).
+    let known: HashSet<(Id, Id)> = (method_of.iter().map(|&(t, mm, _, _)| (t, mm)))
+        .chain(field_name.iter().map(|&(tf, ())| tf))
+        .collect();
+    let reads = (inp.e_field.iter().chain(inp.e_call.iter()).copied())
+        .chain(inp.e_elem.iter().map(|&(e, b)| (e, b, k.empty)))
+        .filter(|(e, _, _)| needed(e));
+    let mut ask: Vec<(Id, Id)> = Vec::new();
+    for (_, b, fl) in reads {
+        ask.extend(
+            get(&expr_head, b)
+                .filter(|&h| !known.contains(&(h, fl)))
+                .map(|h| (h, fl)),
+        );
+    }
     let implements: Relation<(Id, Id)> = Relation::from_iter(inp.implements.iter().copied());
     let wants: Relation<Id> = {
         let mut it = Iteration::new();
-        let want = it.variable::<(Id, ())>("want");
-        want.extend(expr_head.iter().map(|&(_, h)| (h, ())));
-        want.extend(
-            inp.e_call_free
-                .iter()
-                .filter(|(e, _)| needed(e))
-                .map(|&(_, mm)| (mm, ())),
-        );
+        let ask_v = it.variable::<(Id, Id)>("ask");
+        ask_v.extend(ask);
         while it.changed() {
-            want.from_join(&want, &implements, |_, _, &tr| (tr, ()));
+            ask_v.from_join(&ask_v, &implements, |_, &fl, &tr| (tr, fl));
         }
-        Relation::from_iter(want.complete().iter().map(|&(w, ())| w))
+        let free = (inp.e_call_free.iter())
+            .filter(|(e, _)| needed(e))
+            .map(|&(_, mm)| mm)
+            .chain(best.iter().any(|&(_, l)| l == 2).then_some(m));
+        Relation::from_iter(ask_v.complete().iter().map(|&(h, _)| h).chain(free))
     };
-    (best, wants.iter().copied().collect())
+    let aliases = (inp.call_recv.iter())
+        .flat_map(|&(_, e)| get(&expr_head, e))
+        .filter(|&h| !set(&type_decl, h))
+        .collect();
+    (best, wants.iter().copied().collect(), aliases)
 }

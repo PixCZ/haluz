@@ -194,12 +194,27 @@ impl QuerySession {
         if off || lang.rules_mode() == RulesMode::Off {
             return;
         }
+        self.rules_cut |= self.rules_unjudged;
         let listed: HashSet<(PathBuf, usize)> =
             calls.iter().map(|c| (c.path.clone(), c.line)).collect();
-        for mut c in self.rule_calls(owner, symbol, lang) {
+        // The rules type only the receivers of calls they could add: not listed, nor bound
+        // elsewhere to a type. Judged now, while the resolver's memo of these receivers holds.
+        let mut by_file: BTreeMap<PathBuf, HashSet<usize>> = BTreeMap::new();
+        for (p, l) in elsewhere {
+            by_file.entry(p.clone()).or_default().insert(*l);
+        }
+        let mut skip = listed.clone();
+        for (p, lines) in by_file {
+            let bound = self.bound_lines(&p, &lines, symbol);
+            skip.extend(bound.into_iter().map(|l| (p.clone(), l)));
+        }
+        let found = self.rule_calls(owner, symbol, lang, &skip);
+        for mut c in found {
             let site = (c.path.clone(), c.line);
+            // Loading declarations may have bound a receiver the resolver left a bare name.
             if listed.contains(&site)
-                || elsewhere.contains(&site) && self.bound_to_a_type(&c, symbol)
+                || elsewhere.contains(&site)
+                    && !(self.bound_lines(&c.path, &HashSet::from([c.line]), symbol)).is_empty()
             {
                 continue;
             }
@@ -210,30 +225,40 @@ impl QuerySession {
         }
     }
 
-    /// Whether the resolver typed the receiver of call `c` of `symbol` as a declared type or a
-    /// library's: then it bound the call elsewhere for good. The rules know neither a type's
-    /// home nor its origin, so they bring back only a call whose receiver the resolver read
-    /// as a name that is no type (an alias or re-export it did not follow).
-    fn bound_to_a_type(&mut self, c: &MatchedCall, symbol: &str) -> bool {
-        let Some(facts) = self.files.get(&c.path).cloned() else {
-            return true;
+    /// The lines among `lines` of `path` whose call of `symbol` the resolver typed as a
+    /// declared type or a library's: there it bound the call elsewhere for good. The rules
+    /// know neither a type's home nor its origin, so they bring back only a call whose
+    /// receiver the resolver read as a name that is no type (an alias or re-export it did not
+    /// follow).
+    fn bound_lines(&mut self, path: &Path, lines: &HashSet<usize>, symbol: &str) -> HashSet<usize> {
+        let Some(facts) = self.files.get(path).cloned() else {
+            return lines.clone();
         };
         let ci = facts.lang.is_case_insensitive();
         let last = |n: &str| n.rsplit(['.', ':']).next().unwrap_or(n).to_string();
-        (facts.calls.iter())
-            .filter(|k| k.line == c.line && eq_name(&k.callee_name, symbol, ci))
-            .any(|k| {
-                let Some(recv) = &k.receiver else {
-                    return true;
-                };
-                let Some((ty, _)) = self.resolve_receiver_type(&c.path, &facts, k, recv, 0) else {
-                    return false;
-                };
-                let base = last(&normalize_type_name(&ty));
-                pin_of(&ty) == Some(LIBRARY)
-                    || (self.files.values())
-                        .any(|f| f.types.iter().any(|t| eq_name(&last(&t.name), &base, ci)))
-            })
+        let mut bound = HashSet::new();
+        let calls = (facts.calls.iter())
+            .filter(|k| lines.contains(&k.line) && eq_name(&k.callee_name, symbol, ci));
+        for k in calls {
+            if bound.contains(&k.line) {
+                continue;
+            }
+            let hit = match &k.receiver {
+                None => true,
+                Some(recv) => self
+                    .resolve_receiver_type(path, &facts, k, recv, 0)
+                    .is_some_and(|(ty, _)| {
+                        let base = last(&normalize_type_name(&ty));
+                        pin_of(&ty) == Some(LIBRARY)
+                            || (self.files.values())
+                                .any(|f| f.types.iter().any(|t| eq_name(&last(&t.name), &base, ci)))
+                    }),
+            };
+            if hit {
+                bound.insert(k.line);
+            }
+        }
+        bound
     }
 
     /// Judges one call of the queried name: dropped, with whether its receiver stayed

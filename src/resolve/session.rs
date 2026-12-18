@@ -31,6 +31,7 @@ impl QuerySession {
             named_types: HashMap::new(),
             rule_scan: None,
             rules_cut: false,
+            rules_unjudged: false,
         }
     }
 
@@ -49,7 +50,7 @@ impl QuerySession {
                 "type resolution stopped at its step limit; some calls may be unresolved",
             ),
             self.rules_cut.then_some(
-                "receiver rules stopped at their round or file limit; some labels may be weaker",
+                "receiver rules stopped at a limit; some calls through aliases may be missing",
             ),
         ]
         .into_iter()
@@ -556,7 +557,7 @@ impl QuerySession {
 /// Most rounds of declaration loading the receiver rules run before answering with what they
 /// have; each round loads the files declaring the names the previous one looked up.
 const MAX_RULE_ROUNDS: usize = 8;
-/// Most files the rules' rounds load in all (the queried name's own files come first).
+/// Most files the rules' rounds load in all (the owner's declarations come first).
 const MAX_RULE_FILES: usize = 2_000;
 
 /// `struct A`, `type A =`, `fn a`, `use x::B as A`, and impls for `A` (`impl<T> A<T>`,
@@ -593,13 +594,14 @@ fn decl_pattern(names: &[String], as_trait: bool, rust: bool) -> String {
 }
 
 impl QuerySession {
-    /// Calls of `owner.symbol` the receiver rules find in `lang`'s family: the queried name's
-    /// files first, then in rounds the declarations of the names the rules looked up.
+    /// Calls of `owner.symbol` the receiver rules find in `lang`'s family, `skip` aside: in the
+    /// files loaded already, then in rounds with the declarations of the names they looked up.
     pub(super) fn rule_calls(
         &mut self,
         owner: Option<&str>,
         symbol: &str,
         lang: LangId,
+        skip: &HashSet<(PathBuf, usize)>,
     ) -> Vec<MatchedCall> {
         let (fam, flags) = rules::family(lang);
         let ex: Vec<&'static str> = crate::lang::all_languages()
@@ -613,11 +615,10 @@ impl QuerySession {
                 .is_some_and(|x| ex.contains(&x))
         };
         let rust = lang == LangId::Rust;
-        // An owner query's call sites name the method; the owner's declarations and impls carry
-        // its methods and traits. A bare name's files are loaded already.
+        // The resolver judged the call sites in the files it loaded (the rules add nothing
+        // elsewhere); the owner's declarations and impls carry its methods and traits.
         let mut seeds: Vec<PathBuf> = Vec::new();
-        if let Some((sym, own)) = self.rule_scan.take() {
-            seeds.extend(sym.into_iter().filter(|p| in_family(p)));
+        if let Some(own) = self.rule_scan.take() {
             let own: Vec<PathBuf> = own.into_iter().filter(|p| in_family(p)).collect();
             let pat = decl_pattern(&[owner.unwrap_or("").to_string()], true, rust);
             seeds.extend(filter_paths_matching(&own, &pat, MAX_SCAN_FILES).unwrap_or_default());
@@ -630,7 +631,7 @@ impl QuerySession {
                 seeds.truncate(MAX_RULE_FILES);
             }
             self.load_files_parallel(&seeds);
-            let mut asked: HashSet<String> = HashSet::new();
+            let (mut asked, mut asked_alias) = (HashSet::new(), HashSet::new());
             let mut loaded = seeds.len();
             for round in 1.. {
                 let paths: Vec<&PathBuf> = (self.files.iter())
@@ -643,21 +644,27 @@ impl QuerySession {
                         self.files.get(*p).map(|f| (f, src))
                     })
                     .collect();
-                let (hits, wants) = rules::callers(&facts, owner.unwrap_or(""), symbol, flags);
+                let (hits, wants, aliases) =
+                    rules::callers(&facts, owner.unwrap_or(""), symbol, flags, skip);
                 let hits: Vec<(PathBuf, usize, Confidence)> = (hits.into_iter())
                     .filter_map(|(fi, ci, l)| Some((facts.get(fi)?.0.path.clone(), ci, l)))
                     .collect();
                 // Only identifiers can be declared: `""` or `dyn A + 'static` match every file.
+                let ident = |w: &String| {
+                    !w.is_empty() && w.chars().all(|c| c.is_alphanumeric() || c == '_')
+                };
                 let new: Vec<String> = (wants.into_iter())
-                    .filter(|w| !w.is_empty() && w.chars().all(|c| c.is_alphanumeric() || c == '_'))
-                    .filter(|w| asked.insert(w.clone()))
+                    .filter(|w| ident(w) && asked.insert(w.clone()))
+                    .collect();
+                let new_aliases: Vec<String> = (aliases.into_iter())
+                    .filter(|w| ident(w) && !asked.contains(w) && asked_alias.insert(w.clone()))
                     .collect();
                 let mut missing: Vec<PathBuf> = Vec::new();
-                if !new.is_empty() {
+                if !new.is_empty() || !new_aliases.is_empty() {
                     if round >= MAX_RULE_ROUNDS || loaded >= MAX_RULE_FILES {
                         self.rules_cut = true;
                     } else {
-                        missing = self.rule_declaring(&new, &ex, rust);
+                        missing = self.rule_declaring(&new, &new_aliases, &ex, rust);
                         missing.retain(|p| !self.files.contains_key(p));
                         if loaded + missing.len() > MAX_RULE_FILES {
                             self.rules_cut = true;
@@ -694,16 +701,38 @@ impl QuerySession {
         })
     }
 
-    /// Files of extensions `ex` declaring any of `names`: the literal word scan first, the
-    /// declaration pattern over its hits.
-    fn rule_declaring(&mut self, names: &[String], ex: &[&str], rust: bool) -> Vec<PathBuf> {
-        let alt: Vec<String> = names.iter().map(|n| regex_escape(n)).collect();
-        let words = format!(r"(?-u)\b(?:{})\b", alt.join("|"));
+    /// Files of extensions `ex` declaring any of `names`, or any of `aliases` as an alias: the
+    /// literal word scan first, the declaration pattern over its hits.
+    fn rule_declaring(
+        &mut self,
+        names: &[String],
+        aliases: &[String],
+        ex: &[&str],
+        rust: bool,
+    ) -> Vec<PathBuf> {
+        let esc = |v: &[String]| {
+            v.iter()
+                .map(|n| regex_escape(n))
+                .collect::<Vec<_>>()
+                .join("|")
+        };
+        let words = format!(r"(?-u)\b(?:{})\b", esc(&[names, aliases].concat()));
         let Ok(scan) = find_candidate_files(&self.root, &words, ex, MAX_SCAN_FILES) else {
             return Vec::new();
         };
         self.note_truncated(scan.total_matched.saturating_sub(scan.files.len()));
-        let pat = decl_pattern(names, false, rust);
+        // A receiver's type the loaded files do not declare: an alias (`type A =`, `use x::B as
+        // A`, `using A =`, `typedef B A;`) or a type declared elsewhere, which the resolver
+        // bound the call to. Its declaration is enough; its `impl`s are not wanted.
+        let alias = format!(
+            r"(?m-u)\b(?:type|as|using|struct|enum|union|trait|class|interface|record)\s+(?:{0})\b|\btypedef\b[^;]*\b(?:{0})\s*;",
+            esc(aliases)
+        );
+        let pat = match (names.is_empty(), aliases.is_empty()) {
+            (false, false) => format!("{}|{alias}", decl_pattern(names, false, rust)),
+            (false, true) => decl_pattern(names, false, rust),
+            _ => alias,
+        };
         filter_paths_matching(&scan.files, &pat, MAX_SCAN_FILES).unwrap_or_default()
     }
 }
