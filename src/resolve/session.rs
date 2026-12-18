@@ -612,16 +612,16 @@ fn decl_pattern(names: &[String], as_trait: bool, rust: bool) -> String {
 }
 
 impl QuerySession {
-    /// Calls of `owner.symbol` the receiver rules find in `lang`'s family, `skip` aside: in the
-    /// files loaded already, then in rounds with the declarations of the names they looked up.
+    /// Calls of `owner.symbol` the receiver rules find in `lang`'s family, each with its index
+    /// in its file's calls: in the files loaded already, then in rounds with the declarations
+    /// of the names they looked up.
     pub(super) fn rule_calls(
         &mut self,
         owner: Option<&str>,
         symbol: &str,
         lang: LangId,
-        skip: &HashSet<(PathBuf, usize)>,
-        only: Option<rules::Only<'_>>,
-    ) -> (Vec<MatchedCall>, usize) {
+        only: rules::Only<'_>,
+    ) -> (Vec<(usize, MatchedCall)>, usize) {
         let (fam, flags) = rules::family(lang);
         let ex: Vec<&'static str> = crate::lang::all_languages()
             .iter()
@@ -659,19 +659,22 @@ impl QuerySession {
                     .filter(|(_, f)| fam.contains(&f.lang))
                     .map(|(p, _)| p.clone())
                     .collect();
-                let ctx = match only {
-                    Some(_) => self.rule_file_ctx(&paths, &mut ctx_memo),
-                    None => Vec::new(),
-                };
+                let ctx = self.rule_file_ctx(&paths, &mut ctx_memo);
                 let facts: Vec<(&FileFacts, &str)> = (paths.iter())
                     .filter_map(|p| {
                         let src = self.sources.get(p).map_or("", String::as_str);
                         self.files.get(p).map(|f| (f, src))
                     })
                     .collect();
-                let o = only.map(|q| rules::Only { ctx: &ctx, ..q });
-                let (hits, wants, aliases, unresolved) =
-                    rules::callers(&facts, owner.unwrap_or(""), symbol, flags, skip, o.as_ref());
+                let o = rules::Only { ctx: &ctx, ..only };
+                let (hits, wants, aliases, unresolved) = rules::callers(
+                    &facts,
+                    owner.unwrap_or(""),
+                    symbol,
+                    flags,
+                    &HashSet::new(),
+                    Some(&o),
+                );
                 let hits: Vec<(PathBuf, usize, Confidence, String)> = (hits.into_iter())
                     .filter_map(|(fi, ci, l, r)| Some((facts.get(fi)?.0.path.clone(), ci, l, r)))
                     .collect();
@@ -699,11 +702,11 @@ impl QuerySession {
                     }
                 }
                 if missing.is_empty() {
-                    let calls: Vec<MatchedCall> = (hits.into_iter())
+                    let calls: Vec<(usize, MatchedCall)> = (hits.into_iter())
                         .filter_map(|(path, ci, confidence, reason)| {
                             let f = self.files.get(&path)?;
                             let call = f.calls.get(ci)?;
-                            Some(MatchedCall {
+                            let c = MatchedCall {
                                 path: f.path.clone(),
                                 line: call.line,
                                 enclosing: enclosing_label(f, call),
@@ -716,7 +719,8 @@ impl QuerySession {
                                     .iter()
                                     .any(|a| matches!(a, ArgExpr::Named { .. })))
                                 .then_some(call.args.len()),
-                            })
+                            };
+                            Some((ci, c))
                         })
                         .collect();
                     return (calls, unresolved);

@@ -1140,7 +1140,7 @@ const GAPS: &[Case] = &[
         checks: &[Has(
             "Node.ToUnknown",
             "doc.First()->Next()->ToUnknown()",
-            "probable: receiver rules",
+            "exact: Node",
         )],
     },
     Case {
@@ -8251,6 +8251,123 @@ public:
             Not("billing.Client.send", "q2", ""),
             Has("shipping.Client.send", "q3", "exact"),
             Not("billing.Client.send", "q3", ""),
+        ],
+    },
+    // C++ twins in two headers, their methods defined in sources inside the namespace; a
+    // source opens one with `using namespace`.
+    Case {
+        lang: "cpp-namespace-twins-header-and-source",
+        files: &[
+            (
+                "src/billing.h",
+                "#pragma once\nnamespace billing {\nclass Client {\npublic:\n    void send(int n);\n};\n}\n",
+            ),
+            (
+                "src/shipping.h",
+                "#pragma once\nnamespace shipping {\nclass Client {\npublic:\n    void send(int n);\n};\n}\n",
+            ),
+            (
+                "src/billing.cpp",
+                "#include \"billing.h\"\nnamespace billing {\nvoid Client::send(int n) {}\n}\n",
+            ),
+            (
+                "src/shipping.cpp",
+                "#include \"shipping.h\"\nnamespace shipping {\nvoid Client::send(int n) {}\n}\n",
+            ),
+            (
+                "src/app.cpp",
+                "#include \"billing.h\"\n#include \"shipping.h\"\nusing namespace billing;\nvoid run(Client& c, shipping::Client& s) {\n    c.send(1);\n    s.send(2);\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("billing.Client.send", "c.send(1)", "[exact"),
+            Not("billing.Client.send", "s.send(2)", ""),
+            Has("shipping.Client.send", "s.send(2)", "[exact"),
+            Not("shipping.Client.send", "c.send(1)", ""),
+        ],
+    },
+    // A class declared in a header, its methods defined in a source: an implicit `this` call,
+    // an explicit one and a pointer's.
+    Case {
+        lang: "cpp-header-decl-source-def-implicit-this",
+        files: &[
+            (
+                "src/repo.h",
+                "#pragma once\nclass Repo {\npublic:\n    void save(int n);\n    void run();\n};\nclass Other {\npublic:\n    void save(int n) {}\n};\n",
+            ),
+            (
+                "src/repo.cpp",
+                "#include \"repo.h\"\nvoid Repo::save(int n) {}\nvoid Repo::run() {\n    save(1);\n    this->save(2);\n}\n",
+            ),
+            (
+                "src/main.cpp",
+                "#include \"repo.h\"\nint main() {\n    Repo* r = new Repo();\n    r->save(3);\n    Other o;\n    o.save(4);\n    return 0;\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("Repo.save", "save(1)", "[exact: Repo (this/self)"),
+            Has("Repo.save", "this->save(2)", "[exact"),
+            Has("Repo.save", "r->save(3)", "[exact: Repo"),
+            Not("Repo.save", "o.save(4)", ""),
+        ],
+    },
+    // Overloads by argument count: the query's argument types keep the call that takes them.
+    Case {
+        lang: "cpp-overload-by-arg-count",
+        files: &[(
+            "src/main.cpp",
+            "class Repo {\npublic:\n    void save(int n) {}\n    void save(int n, int m) {}\n};\nint main() {\n    Repo a;\n    a.save(1);\n    a.save(2, 3);\n    return 0;\n}\n",
+        )],
+        checks: &[
+            Has("Repo.save(int, int)", "a.save(2, 3)", "[exact"),
+            Not("Repo.save(int, int)", "a.save(1)", ""),
+            Has("Repo.save(int)", "a.save(1)", "[exact"),
+            Not("Repo.save(int)", "a.save(2, 3)", ""),
+        ],
+    },
+    // A middle class's override is what its subclass calls: the base's method only through
+    // the hierarchy at most.
+    Case {
+        lang: "cpp-middle-class-override",
+        files: &[(
+            "src/main.cpp",
+            "class Base {\npublic:\n    virtual void save(int n) {}\n};\nclass Mid : public Base {\npublic:\n    void save(int n) override {}\n};\nclass Leaf : public Mid {};\nint main() {\n    Leaf l;\n    l.save(1);\n    Mid m;\n    m.save(2);\n    return 0;\n}\n",
+        )],
+        checks: &[
+            Has("Mid.save", "l.save(1)", ""),
+            Has("Base.save", "l.save(1)", "[hierarchy"),
+            Has("Mid.save", "m.save(2)", "[exact"),
+        ],
+    },
+    // Two calls on one line are told apart by their own arguments, not by the line.
+    Case {
+        lang: "cpp-overloads-on-one-line",
+        files: &[(
+            "src/main.cpp",
+            "class Repo {\npublic:\n    int save(int n) { return n; }\n    int save(int n, int m) { return n; }\n};\nclass Other {\npublic:\n    int save(int n, int m) { return n; }\n};\nint main() {\n    Repo a;\n    Other o;\n    a.save(1); a.save(2, 3);\n    o.save(4, 5); a.save(6);\n    return 0;\n}\n",
+        )],
+        checks: &[
+            Has("Repo.save(int)", "a.save(6)", "[exact"),
+            Has("Repo.save(int, int)", "a.save(2, 3)", "[exact"),
+            Not("Repo.save(int, int)", "a.save(6)", ""),
+        ],
+    },
+    // A `.h` file is parsed as C++; its calls of a C++ method are the rules', like a `.cpp`'s.
+    Case {
+        lang: "cpp-method-called-in-a-h-header",
+        files: &[
+            (
+                "src/repo.hpp",
+                "class Repo {\npublic:\n    void save(int n) {}\n};\ntypedef Repo RepoT;\n",
+            ),
+            (
+                "src/helper.h",
+                "#include \"repo.hpp\"\ninline void h1() {\n    RepoT t;\n    t.save(1);\n    Repo().save(3);\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("Repo.save", "t.save(1)", "[exact"),
+            Has("Repo.save", "Repo().save(3)", "[exact"),
         ],
     },
     Case {

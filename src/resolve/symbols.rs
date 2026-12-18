@@ -349,7 +349,7 @@ impl QuerySession {
             defs.retain(meant);
             field_defs.retain(meant);
         }
-        let (mut calls, mut filtered_out, mut unresolved_out, elsewhere) = self.match_symbol_calls(
+        let (mut calls, mut filtered_out, mut unresolved_out) = self.match_symbol_calls(
             &candidates,
             symbol,
             owner_type,
@@ -360,14 +360,13 @@ impl QuerySession {
             &accessors,
             twins.as_ref(),
         );
-        // Rust has no overloads: argument types select no call the rules list.
         let (out, unresolved) = self.apply_rules(
             owner_type,
             symbol,
             &defs,
             &mut calls,
-            &elsewhere,
-            arg_types.is_some(),
+            arg_types,
+            twins.as_ref().map(|t| t.meant.as_str()),
         );
         filtered_out += out;
         unresolved_out += unresolved;

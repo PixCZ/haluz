@@ -42,8 +42,6 @@ pub enum LangId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RulesMode {
     Off,
-    /// Calls only the rules find are added, `probable` at most.
-    Add,
     /// The rules decide every call of the name in the language's family, label and reason;
     /// the hand-written matcher is not consulted.
     Only,
@@ -160,15 +158,12 @@ impl LangId {
         }
     }
 
-    /// Whether the receiver rules (`resolve/rules.rs`) decide this language's call sites alone
-    /// (Rust: recall, precision and exact precision no lower than the hand-written matcher's)
-    /// or add to the hand-written resolver's calls, chosen by measurement on SCIP-indexed
-    /// repositories: added where the rows raised recall and were at least 0.8 right;
-    /// unmeasured languages stay off.
+    /// Whether the receiver rules (`resolve/rules.rs`) decide this language's call sites alone,
+    /// chosen by measurement against the hand-written matcher on SCIP-indexed repositories
+    /// (Rust, C++); the others stay off.
     pub fn rules_mode(self) -> RulesMode {
         match self {
-            LangId::Rust => RulesMode::Only,
-            LangId::Cpp => RulesMode::Add,
+            LangId::Rust | LangId::Cpp => RulesMode::Only,
             _ => RulesMode::Off,
         }
     }

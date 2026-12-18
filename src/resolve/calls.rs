@@ -37,7 +37,7 @@ impl QuerySession {
         hierarchy_types: &HashSet<String>,
         accessors: &[String],
         twins: Option<&Twins>,
-    ) -> (Vec<MatchedCall>, usize, usize, HashSet<(PathBuf, usize)>) {
+    ) -> (Vec<MatchedCall>, usize, usize) {
         let wanted = |name: &str, ci: bool| {
             eq_name(name, symbol, ci) || accessors.iter().any(|a| eq_name(name, a, ci))
         };
@@ -45,9 +45,6 @@ impl QuerySession {
         let mut calls: Vec<MatchedCall> = Vec::new();
         let mut filtered_out = 0usize;
         let mut unresolved_out = 0usize;
-        // Calls judged to bind elsewhere (another type, a library's): the receiver rules, which
-        // know neither homes nor origins, do not bring them back.
-        let mut bound_elsewhere: HashSet<(PathBuf, usize)> = HashSet::new();
         // `.json()` could belong to any type with a static `json`: implicit members only count
         // when no loaded type outside the owner's hierarchy also defines the name.
         let implicit_ok = owner_type.is_some()
@@ -121,11 +118,12 @@ impl QuerySession {
             home,
             elsewhere,
         };
+        // Files the receiver rules decide alone are not judged here.
+        let (ruled, headers) = self.rules_scope(defs);
         for path in candidates {
-            // Files the receiver rules decide alone are not judged here.
             let has_match = self.files.get(path).is_some_and(|f| {
                 let ci = f.lang.is_case_insensitive();
-                self.rules_mode(f.lang) != RulesMode::Only
+                !rules::decided(&ruled, headers, f)
                     && f.calls.iter().any(|c| wanted(&c.callee_name, ci))
             });
             if !has_match {
@@ -151,9 +149,6 @@ impl QuerySession {
                         CallVerdict::Drop(unresolved) => {
                             filtered_out += 1;
                             unresolved_out += usize::from(unresolved);
-                            if !unresolved {
-                                bound_elsewhere.insert((path.clone(), call.line));
-                            }
                             continue;
                         }
                     };
@@ -166,7 +161,7 @@ impl QuerySession {
                 }
             }
         }
-        (calls, filtered_out, unresolved_out, bound_elsewhere)
+        (calls, filtered_out, unresolved_out)
     }
 
     /// The receiver rules' mode in `lang`: by [`LangId::rules_mode`], or in development builds
@@ -179,93 +174,88 @@ impl QuerySession {
         }
     }
 
+    /// Whose call sites the receiver rules decide for a query of `defs`: the loaded rules-only
+    /// languages, and whether C headers too. A `.h` is often C++, so a query of C++ definitions
+    /// (in a C++ file, or methods) has the rules decide its headers like any C++ file; one of C
+    /// functions only stays wholly with the hand-written matcher, C++ call sites included.
+    pub(super) fn rules_scope(&self, defs: &[MatchedDef]) -> (Vec<LangId>, bool) {
+        let kinds: Vec<(LangId, bool)> = (defs.iter())
+            .filter_map(|d| Some((self.files.get(&d.path)?.lang, d.def.owner_type.is_some())))
+            .filter(|(l, _)| matches!(l, LangId::C | LangId::Cpp))
+            .collect();
+        let cpp = (kinds.iter()).any(|&(l, owned)| l == LangId::Cpp || owned);
+        let c = !cpp && !kinds.is_empty();
+        let mut langs: Vec<LangId> = (self.files.values())
+            .map(|f| f.lang)
+            .filter(|&l| self.rules_mode(l) == RulesMode::Only && !(c && l == LangId::Cpp))
+            .collect();
+        langs.sort_unstable_by_key(|l| *l as u8);
+        langs.dedup();
+        let headers = cpp && self.rules_mode(LangId::Cpp) == RulesMode::Only;
+        (langs, headers)
+    }
+
     /// Lists the calls of `owner.symbol` in the files the receiver rules decide alone
-    /// ([`RulesMode::Only`]), whatever the defs' language, and adds the calls only the rules
-    /// find in the language of the first def where it is [`RulesMode::Add`], each `probable`
-    /// at most. Returns how many calls of the name the rules-only languages left out, and how
-    /// many of those with a receiver of unknown type.
+    /// ([`QuerySession::rules_scope`]), whatever the defs' language. Returns how many calls of
+    /// the name they left out, and how many of those with a receiver of unknown type.
     pub(super) fn apply_rules(
         &mut self,
         owner: Option<&str>,
         symbol: &str,
         defs: &[MatchedDef],
         calls: &mut Vec<MatchedCall>,
-        elsewhere: &HashSet<(PathBuf, usize)>,
-        arg_typed: bool,
+        arg_types: Option<&[String]>,
+        meant: Option<&str>,
     ) -> (usize, usize) {
-        let mut only: Vec<LangId> = (self.files.values())
-            .filter(|f| self.rules_mode(f.lang) == RulesMode::Only)
+        let (langs, headers) = self.rules_scope(defs);
+        // One pass per family: a C header's calls go with C++'s.
+        let mut fams: Vec<LangId> = (self.files.values())
+            .filter(|f| rules::decided(&langs, headers, f))
             .filter(|f| f.calls.iter().any(|c| c.callee_name == symbol))
-            .map(|f| f.lang)
+            .map(|f| match f.lang {
+                LangId::C => LangId::Cpp,
+                l => l,
+            })
             .collect();
-        only.sort_unstable_by_key(|l| *l as u8);
-        only.dedup();
+        fams.sort_unstable_by_key(|l| *l as u8);
+        fams.dedup();
         let mut out = (0, 0);
-        for lang in only {
-            let (f, u) = self.rules_only(owner, symbol, defs, lang, calls);
+        for lang in fams {
+            let scope = (langs.as_slice(), headers);
+            let (f, u) = self.rules_only(owner, symbol, defs, lang, scope, calls, arg_types, meant);
             out = (out.0 + f, out.1 + u);
         }
-        let lang = defs
-            .iter()
-            .find_map(|d| self.files.get(&d.path).map(|f| f.lang))
-            .filter(|l| !rules::family(*l).0.is_empty());
         // The files left unparsed may hold the calls the rules would list, though no file
         // loaded calls the name.
+        let lang = defs
+            .iter()
+            .find_map(|d| self.files.get(&d.path).map(|f| f.lang));
         if lang.is_some_and(|l| self.rules_mode(l) == RulesMode::Only) {
             self.rules_cut |= self.rules_unjudged;
-        }
-        let Some(lang) = lang.filter(|l| self.rules_mode(*l) == RulesMode::Add) else {
-            return out;
-        };
-        // A bare name's rules look for free-function calls only; its methods' rows stay as judged.
-        if arg_typed || owner.is_none() && defs.iter().any(|d| d.def.owner_type.is_some()) {
-            return out;
-        }
-        self.rules_cut |= self.rules_unjudged;
-        let listed: HashSet<(PathBuf, usize)> =
-            calls.iter().map(|c| (c.path.clone(), c.line)).collect();
-        // The rules type only the receivers of calls they could add: not listed, nor bound
-        // elsewhere to a type. Judged now, while the resolver's memo of these receivers holds.
-        let mut by_file: BTreeMap<PathBuf, HashSet<usize>> = BTreeMap::new();
-        for (p, l) in elsewhere {
-            by_file.entry(p.clone()).or_default().insert(*l);
-        }
-        let mut skip = listed.clone();
-        for (p, lines) in by_file {
-            let bound = self.bound_lines(&p, &lines, symbol);
-            skip.extend(bound.into_iter().map(|l| (p.clone(), l)));
-        }
-        let (found, _) = self.rule_calls(owner, symbol, lang, &skip, None);
-        for mut c in found {
-            let site = (c.path.clone(), c.line);
-            // Loading declarations may have bound a receiver the resolver left a bare name.
-            if listed.contains(&site)
-                || elsewhere.contains(&site)
-                    && !(self.bound_lines(&c.path, &HashSet::from([c.line]), symbol)).is_empty()
-            {
-                continue;
-            }
-            // The rules know no namespaces, overloads or origins: what they find is likely,
-            // never proven.
-            c.confidence = c.confidence.max(Confidence::Probable);
-            calls.push(c);
         }
         out
     }
 
-    /// [`RulesMode::Only`]: the rules list the calls of `symbol` in `lang`'s family, for the
-    /// owner or, for a bare name, every call of it. Returns how many calls of the name they
-    /// left out, and how many of those with a receiver of unknown type.
+    /// The rules list the calls of `symbol` in `lang`'s family, in the files of `scope`
+    /// ([`QuerySession::rules_scope`]), for the owner or, for a bare name, every call of it.
+    /// Returns how many calls of the name they left out, and how many of those with a
+    /// receiver of unknown type.
+    #[allow(clippy::too_many_arguments)]
     fn rules_only(
         &mut self,
         owner: Option<&str>,
         symbol: &str,
         defs: &[MatchedDef],
         lang: LangId,
+        (langs, headers): (&[LangId], bool),
         calls: &mut Vec<MatchedCall>,
+        arg_types: Option<&[String]>,
+        meant: Option<&str>,
     ) -> (usize, usize) {
         self.rules_cut |= self.rules_unjudged;
-        let def_files: Vec<PathBuf> = defs.iter().map(|d| d.path.clone()).collect();
+        let def_files: Vec<(PathBuf, usize)> = (defs.iter())
+            .map(|d| (d.path.clone(), d.def.span.start_byte))
+            .collect();
         let owners: Vec<String> = (defs.iter())
             .filter_map(|d| d.def.owner_type.clone())
             .collect();
@@ -282,53 +272,44 @@ impl QuerySession {
             def_files: &def_files,
             bare: owner.is_none().then_some((owners.as_slice(), free)),
             home: home.as_deref(),
+            langs,
+            headers,
+            meant,
         };
-        let (found, unresolved) = self.rule_calls(owner, symbol, lang, &HashSet::new(), Some(q));
-        let (fam, _) = rules::family(lang);
+        let (mut found, unresolved) = self.rule_calls(owner, symbol, lang, q);
+        // C++ overloads: a query's argument types keep the calls that can take them, as the
+        // hand-written matcher judges each (`args.rs`). Rust has none.
+        if let Some(expected) = arg_types.filter(|_| lang == LangId::Cpp) {
+            let variadic =
+                (defs.iter()).any(|d| d.def.params.last().is_some_and(|p| p.is_variadic));
+            let mut facts: HashMap<PathBuf, FileFacts> = HashMap::new();
+            found.retain_mut(|(ci, c)| {
+                if !facts.contains_key(&c.path)
+                    && let Some(f) = self.files.get(&c.path).cloned()
+                {
+                    facts.insert(c.path.clone(), f);
+                }
+                let Some(f) = facts.get(&c.path) else {
+                    return false;
+                };
+                let call = f.calls.get(*ci);
+                match call.and_then(|k| self.match_call_args(&c.path, f, k, expected, variadic)) {
+                    Some(conf) => {
+                        c.confidence = c.confidence.max(conf);
+                        true
+                    }
+                    None => false,
+                }
+            });
+        }
         // Counted by call, as the hand-written matcher counts the calls it drops.
         let named = (self.files.values())
-            .filter(|f| fam.contains(&f.lang))
+            .filter(|f| rules::decided(langs, headers, f))
             .map(|f| f.calls.iter().filter(|c| c.callee_name == symbol).count())
             .sum::<usize>();
         let listed = found.len();
-        calls.extend(found);
+        calls.extend(found.into_iter().map(|(_, c)| c));
         (named.saturating_sub(listed), unresolved)
-    }
-
-    /// The lines among `lines` of `path` whose call of `symbol` the resolver typed as a
-    /// declared type or a library's: there it bound the call elsewhere for good. The rules
-    /// know neither a type's home nor its origin, so they bring back only a call whose
-    /// receiver the resolver read as a name that is no type (an alias or re-export it did not
-    /// follow).
-    fn bound_lines(&mut self, path: &Path, lines: &HashSet<usize>, symbol: &str) -> HashSet<usize> {
-        let Some(facts) = self.files.get(path).cloned() else {
-            return lines.clone();
-        };
-        let ci = facts.lang.is_case_insensitive();
-        let last = |n: &str| n.rsplit(['.', ':']).next().unwrap_or(n).to_string();
-        let mut bound = HashSet::new();
-        let calls = (facts.calls.iter())
-            .filter(|k| lines.contains(&k.line) && eq_name(&k.callee_name, symbol, ci));
-        for k in calls {
-            if bound.contains(&k.line) {
-                continue;
-            }
-            let hit = match &k.receiver {
-                None => true,
-                Some(recv) => self
-                    .resolve_receiver_type(path, &facts, k, recv, 0)
-                    .is_some_and(|(ty, _)| {
-                        let base = last(&normalize_type_name(&ty));
-                        pin_of(&ty) == Some(LIBRARY)
-                            || (self.files.values())
-                                .any(|f| f.types.iter().any(|t| eq_name(&last(&t.name), &base, ci)))
-                    }),
-            };
-            if hit {
-                bound.insert(k.line);
-            }
-        }
-        bound
     }
 
     /// Judges one call of the queried name: dropped, with whether its receiver stayed

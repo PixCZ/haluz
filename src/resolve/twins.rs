@@ -13,7 +13,7 @@ pub(super) const UNDECIDED: &str = "?";
 /// Pin of a library type that shares its name with repo types.
 pub(super) const LIBRARY: &str = "!";
 /// The home of a type outside any package or namespace.
-const GLOBAL: &str = "global";
+pub(super) const GLOBAL: &str = "global";
 
 /// The loaded types of one name (case folded): where each is declared and, once there are two
 /// or more, its home (package, namespace or file).

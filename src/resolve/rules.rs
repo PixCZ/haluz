@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 
 use datafrog::{Iteration, Relation};
 
+use super::twins::{GLOBAL, match_ns};
 use super::{Confidence, in_module, module_dir_name, removed_type};
 use crate::ir::{
     CallSite, FileFacts, LangId, RETURN_LOCAL, ReceiverExpr, SymbolKind, TypeDef, TypeKind,
@@ -63,6 +64,9 @@ const WRAPPERS: &[&str] = &[
     "Future",
     "Awaitable",
 ];
+/// C++'s own: a class of the repository named like another language's wrapper (`Box<T>`,
+/// `Result<T>`) has its own methods.
+const CXX_WRAPPERS: &[&str] = &["shared_ptr", "unique_ptr", "weak_ptr", "optional"];
 const PASSTHROUGH: &[&str] = &[
     "unwrap",
     "expect",
@@ -179,7 +183,8 @@ fn targ_raw(t: &str, i: usize) -> Option<&str> {
         .nth(i)
 }
 
-fn peel(mut t: &str) -> &str {
+fn peel(mut t: &str, cxx: bool) -> &str {
+    let wrappers = if cxx { CXX_WRAPPERS } else { WRAPPERS };
     loop {
         let before = t;
         t = t.trim();
@@ -207,7 +212,7 @@ fn peel(mut t: &str) -> &str {
                 .find(|a| !NULLS.contains(a))
                 .unwrap_or(t);
         }
-        if WRAPPERS.contains(&base_name(t))
+        if wrappers.contains(&base_name(t))
             && let Some(a) = targ_raw(t, 0)
         {
             t = a;
@@ -218,8 +223,8 @@ fn peel(mut t: &str) -> &str {
     }
 }
 
-fn head(t: &str) -> &str {
-    let p = peel(t);
+fn head(t: &str, cxx: bool) -> &str {
+    let p = peel(t, cxx);
     if p.starts_with('[') || p.ends_with("[]") {
         return "";
     }
@@ -228,14 +233,14 @@ fn head(t: &str) -> &str {
 
 /// A type text's head, element type, type arguments and held value: the string functions'
 /// values.
-fn parts(t: &str) -> (&str, Option<&str>, Vec<&str>, Option<&str>) {
+fn parts(t: &str, cxx: bool) -> (&str, Option<&str>, Vec<&str>, Option<&str>) {
     // A plain name, most strings of a run, is its own head and has no other part.
     if t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
         return (t, None, Vec::new(), None);
     }
-    let p = peel(t);
+    let p = peel(t, cxx);
     let args = (0..).map_while(|j| targ_raw(p, j)).collect();
-    (head(t), elem(t), args, held(t))
+    (head(t, cxx), elem(t, cxx), args, held(t).filter(|_| !cxx))
 }
 
 /// The value an `Option` or `Result` holds, which its closures take (`opt.map(|a| ..)`):
@@ -248,8 +253,8 @@ fn held(t: &str) -> Option<&str> {
         .flatten()
 }
 
-fn elem(t: &str) -> Option<&str> {
-    let t = peel(t);
+fn elem(t: &str, cxx: bool) -> Option<&str> {
+    let t = peel(t, cxx);
     if let Some(r) = t.strip_prefix("[]") {
         return Some(r);
     }
@@ -303,6 +308,10 @@ struct Input {
     call_bare: Vec<Id>,
     /// `CallIn(c, t)`: call `c` is inside type `t`.
     call_in: Vec<(Id, Id)>,
+    /// C++ `CrtpCall(c)`: `static_cast<D*>(this)->m()`; `CrtpOf(b, d)`: `d` derives from
+    /// `b<d>`.
+    crtp_call: Vec<Id>,
+    crtp_of: Vec<(Id, Id)>,
     /// `CallFile(c, fi)`, `TypeIn(fi, t)`: the file of a call, the types a file declares.
     call_file: Vec<(Id, Id)>,
     type_in: Vec<(Id, Id)>,
@@ -336,6 +345,8 @@ struct Input {
     sym_bound: Vec<(Id, Id, Id)>,
     /// `Method(o, m, r, s)`: `o` declares method `m` returning `r` (`""` when unwritten).
     method: Vec<(Id, Id, Id, Id)>,
+    /// C++ `VirtualDecl(o, m)`: `o` declares `m` `virtual`, `override` or `final`.
+    virt: Vec<(Id, Id)>,
     /// `RetVal(m, s, v)`: unannotated function `m` (symbol `s`) returns value `v`.
     ret_val: Vec<(Id, Id, Id)>,
     /// `FnDef(m, r)`: a free function and its return type.
@@ -373,12 +384,16 @@ struct Builder<'a> {
     fi: usize,
     /// How each typed-value node was written: `new`, `cast`, `literal`.
     how_ty: HashMap<Id, &'static str>,
+    /// C++ in the rules-only mode (`Flag(5)`); `at`: where the type texts being read are
+    /// written, the namespace that decides a twin's name.
+    cxx: bool,
+    at: usize,
 }
 
 impl<'a> Builder<'a> {
     /// A type text written in the file being loaded, its names pinned to their homes.
     fn t(&mut self, t: &'a str) -> Id {
-        match self.homes.and_then(|h| h.rewrite(self.fi, t)) {
+        match self.homes.and_then(|h| h.rewrite(self.fi, t, self.at)) {
             Some(r) => self.s.cow(Cow::Owned(r)),
             None => self.s.id(t),
         }
@@ -386,15 +401,15 @@ impl<'a> Builder<'a> {
 
     /// The head of a supertype text written in the file being loaded, pinned.
     fn t_head(&mut self, t: &'a str) -> Id {
-        match self.homes.and_then(|h| h.rewrite(self.fi, t)) {
-            Some(r) => self.s.cow(Cow::Owned(head(&r).to_string())),
-            None => self.s.id(head(t)),
+        match self.homes.and_then(|h| h.rewrite(self.fi, t, self.at)) {
+            Some(r) => self.s.cow(Cow::Owned(head(&r, self.cxx).to_string())),
+            None => self.s.id(head(t, self.cxx)),
         }
     }
 
     /// A type text computed from the file being loaded, pinned.
     fn t_owned(&mut self, t: String) -> Id {
-        let r = self.homes.and_then(|h| h.rewrite(self.fi, &t));
+        let r = self.homes.and_then(|h| h.rewrite(self.fi, &t, self.at));
         self.s.cow(Cow::Owned(r.unwrap_or(t)))
     }
 
@@ -407,11 +422,17 @@ impl<'a> Builder<'a> {
 
     fn name(&mut self, n: &'a str, s: Id, at: usize) -> Id {
         let e = self.node(s, at);
-        if matches!(n, "self" | "this" | "Self" | "Me" | "MyClass" | "static") {
+        // C++'s one such keyword is `this`: a `self`, `base` or `parent` there is a value.
+        let this = match self.cxx {
+            true => n == "this",
+            false => matches!(n, "self" | "this" | "Self" | "Me" | "MyClass" | "static"),
+        };
+        if this {
             self.i.e_self.push(e);
-        } else if matches!(n, "super" | "base" | "MyBase" | "parent") {
+        } else if !self.cxx && matches!(n, "super" | "base" | "MyBase" | "parent") {
             self.i.e_super.push(e);
         } else {
+            self.at = at;
             let n = self.t(n);
             self.i.e_name.push((e, n));
         }
@@ -420,6 +441,7 @@ impl<'a> Builder<'a> {
 
     fn ty(&mut self, t: &'a str, s: Id, at: usize) -> Id {
         let e = self.node(s, at);
+        self.at = at;
         let t = self.t(t);
         self.i.e_ty.push((e, t));
         e
@@ -439,6 +461,19 @@ impl<'a> Builder<'a> {
     }
 
     fn call(&mut self, recv: Option<&'a ReceiverExpr>, m: &'a str, s: Id, at: usize) -> Id {
+        // C++: `std::make_unique<T>()` makes the smart pointer of its type argument.
+        // ExprType(e, unique_ptr<T>) <- Flag(5), ECall(e, _, make_unique<T>).
+        let made = (m.strip_prefix("make_unique<").map(|t| ("unique_ptr", t)))
+            .or_else(|| m.strip_prefix("make_shared<").map(|t| ("shared_ptr", t)));
+        if self.cxx
+            && let Some((ptr, t)) = made
+        {
+            let e = self.node(s, at);
+            self.at = at;
+            let t = self.t_owned(format!("{ptr}<{t}"));
+            self.i.e_ty.push((e, t));
+            return e;
+        }
         let b = recv.map(|r| self.recv(r, s, at));
         let e = self.node(s, at);
         let m = self.s.id(m);
@@ -451,7 +486,7 @@ impl<'a> Builder<'a> {
 
     fn recv(&mut self, r: &'a ReceiverExpr, s: Id, at: usize) -> Id {
         match r {
-            ReceiverExpr::This => self.name("self", s, at),
+            ReceiverExpr::This => self.name("this", s, at),
             ReceiverExpr::Ident(n) => self.name(n, s, at),
             ReceiverExpr::FieldChain(v) => {
                 let mut e = self.name(v.first().map_or("", String::as_str), s, at);
@@ -550,6 +585,7 @@ impl<'a> Builder<'a> {
                 .push((top, n, l.decl_byte, l.scope_span.end_byte, v));
         }
         for t in &f.types {
+            self.at = t.span.start_byte;
             let tn = self.t(&t.name);
             if matches!(t.kind, TypeKind::Trait | TypeKind::Interface) {
                 self.i.trait_def.push(tn);
@@ -564,6 +600,26 @@ impl<'a> Builder<'a> {
             for sup in t.supertypes.iter().filter(|_| !gone) {
                 let h = self.t_head(sup);
                 self.i.implements.push((tn, h));
+            }
+            if self.cxx {
+                let src = self
+                    .homes
+                    .and_then(|h| h.files.get(self.fi))
+                    .map_or("", |x| x.1);
+                let body = src.get(t.span.start_byte..t.span.end_byte).unwrap_or("");
+                // CrtpOf(b, t) <- Flag(5), TypeDef(t), Super(t, b), written `b<t>`.
+                let bases = body.split('{').next().unwrap_or("");
+                for sup in &t.supertypes {
+                    let args = bases
+                        .split(&format!("{sup}<"))
+                        .nth(1)
+                        .and_then(|r| r.split('>').next());
+                    let last = |a: &str| a.trim().rsplit("::").next().unwrap_or("").to_string();
+                    if args.is_some_and(|a| last(a.split(',').next().unwrap_or("")) == t.name) {
+                        let b = self.t_head(sup);
+                        self.i.crtp_of.push((b, tn));
+                    }
+                }
             }
             for fd in &t.fields {
                 let name = self.s.id(&fd.name);
@@ -597,7 +653,15 @@ impl<'a> Builder<'a> {
         for im in &f.imports {
             let l = self.s.id(&im.local_name);
             self.i.import_in.push((top, l));
-            if im.local_name != im.original_name && im.local_name != "*" {
+            // C++: an alias sharing a declared type's name is meant only where the homes say.
+            let declared = || {
+                self.homes
+                    .is_some_and(|h| h.repo.contains(im.local_name.as_str()))
+            };
+            if im.local_name != im.original_name
+                && im.local_name != "*"
+                && !(self.cxx && declared())
+            {
                 let o = self.s.id(&im.original_name);
                 self.i.alias.push((l, o));
             }
@@ -605,6 +669,7 @@ impl<'a> Builder<'a> {
         for (i, s) in f.symbols.iter().enumerate() {
             let id = base + i as Id;
             self.i.sym_top.push((id, top));
+            self.at = s.span.start_byte;
             let ret = self.t(s.return_type.as_ref().map_or("", |t| t.raw.as_str()));
             let name = self.s.id(&s.name);
             match &s.owner_type {
@@ -616,6 +681,12 @@ impl<'a> Builder<'a> {
                     }
                     self.i.sym_owner.push((id, o));
                     self.i.method.push((o, name, ret, id));
+                    let kw = |w: &str| {
+                        (s.signature.split(|c: char| !c.is_alphanumeric())).any(|x| x == w)
+                    };
+                    if self.cxx && (kw("virtual") || kw("override") || kw("final")) {
+                        self.i.virt.push((o, name));
+                    }
                 }
                 None if s.kind != SymbolKind::Variable => {
                     self.i.fn_def.push((name, ret));
@@ -645,6 +716,7 @@ impl<'a> Builder<'a> {
             if !hot.get(i).copied().unwrap_or(false) {
                 continue;
             }
+            self.at = s.span.start_byte;
             for p in &s.params {
                 let n = self.s.id(&p.name);
                 self.i.param_name.push((id, n));
@@ -722,10 +794,23 @@ pub(super) struct Homes<'a> {
     pinned_paths: RefCell<Pinned>,
     /// `means` by file and name.
     meant: RefCell<Meant<'a>>,
+    /// C++: per file its scopes, the files it includes, and the namespaces declaring each type
+    /// name (its twins are the names of two or more).
+    cxx: bool,
+    scopes: Vec<CxxScopes>,
+    includes: Vec<Vec<usize>>,
+    ns_of: HashMap<&'a str, Vec<String>>,
+    /// C++: `typedef Repo R;` / `using R = Repo;` by name: what it means, its file, its
+    /// namespace.
+    aliases: HashMap<&'a str, Vec<(&'a str, usize, String)>>,
 }
 
 impl<'a> Homes<'a> {
-    pub(super) fn new(files: &'a [(&'a FileFacts, &'a str)], ctx: &'a [FileCtx]) -> Self {
+    pub(super) fn new(
+        files: &'a [(&'a FileFacts, &'a str)],
+        ctx: &'a [FileCtx],
+        cxx: bool,
+    ) -> Self {
         let mut decl = HashSet::new();
         let mut at: HashMap<&str, HashSet<usize>> = HashMap::new();
         for (fi, (f, src)) in files.iter().enumerate() {
@@ -742,10 +827,64 @@ impl<'a> Homes<'a> {
                 at.entry(t.name.as_str()).or_default().insert(fi);
             }
         }
-        let twins = at
+        let mut twins: HashSet<&str> = at
             .iter()
             .filter(|(_, v)| v.len() > 1)
             .map(|(n, _)| *n)
+            .collect();
+        // C++: a type's home is its namespace, not its file (a header declares a class that
+        // sources define; one header may declare two namespaces' same-named classes).
+        // NsOf(n, k) <- Flag(5), TypeDef(fi, n), NamespaceAt(fi, start, k).
+        // Twin(n) <- Flag(5), NsOf(n, k), NsOf(n, k2), (k != k2).
+        let mut scopes = Vec::new();
+        let mut ns_of: HashMap<&str, Vec<String>> = HashMap::new();
+        if cxx {
+            scopes = files.iter().map(|(_, src)| cxx_scopes(src)).collect();
+            for (fi, (f, _)) in files.iter().enumerate() {
+                for t in &f.types {
+                    let k = ns_in(scopes.get(fi), t.span.start_byte);
+                    let ks = ns_of.entry(t.name.as_str()).or_default();
+                    if !ks.contains(&k) {
+                        ks.push(k);
+                    }
+                }
+            }
+            twins = (ns_of.iter())
+                .filter(|(_, v)| v.len() > 1)
+                .map(|(n, _)| *n)
+                .collect();
+        }
+        // CxxAlias(n, o, fi, k) <- Flag(5), Import(fi, n, o, p), (n != o), (!p.contains("::")),
+        //     TypeDef(_, o), AliasAt(fi, n, at), NamespaceAt(fi, at, k).
+        let mut aliases: HashMap<&str, Vec<(&str, usize, String)>> = HashMap::new();
+        for (fi, (f, src)) in files.iter().enumerate().filter(|_| cxx) {
+            for im in &f.imports {
+                let (n, o) = (im.local_name.as_str(), im.original_name.as_str());
+                if n == o || im.module_path.contains("::") || !at.contains_key(o) {
+                    continue;
+                }
+                let k = ns_in(scopes.get(fi), alias_at(src, n));
+                aliases.entry(n).or_default().push((o, fi, k));
+            }
+        }
+        // `#include "x/y.h"`: the loaded files whose path ends so.
+        let mut by_name: HashMap<&OsStr, Vec<usize>> = HashMap::new();
+        for (i, (f, _)) in files.iter().enumerate() {
+            if let Some(n) = f.path.file_name() {
+                by_name.entry(n).or_default().push(i);
+            }
+        }
+        let includes = (scopes.iter())
+            .map(|sc| {
+                (sc.includes.iter())
+                    .flat_map(|inc| {
+                        let inc = Path::new(inc);
+                        let named = inc.file_name().and_then(|n| by_name.get(n));
+                        let hits = named.into_iter().flatten().copied();
+                        hits.filter(move |&j| files.get(j).is_some_and(|f| f.0.path.ends_with(inc)))
+                    })
+                    .collect()
+            })
             .collect();
         let repo = at.keys().copied().collect();
         let by_path = (files.iter().enumerate())
@@ -772,7 +911,162 @@ impl<'a> Homes<'a> {
             pinned: RefCell::default(),
             pinned_paths: RefCell::default(),
             meant: RefCell::default(),
+            cxx,
+            scopes,
+            includes,
+            ns_of,
+            aliases,
         }
+    }
+
+    /// C++: the twin a type name `tok` (maybe qualified) written at byte `at` of `fi` means,
+    /// pinned `Name@ns` (`Name@_any` when nothing decides); `None` for a name of no twins.
+    /// Pin(fi, n, n@k) <- Flag(5), Twin(n), Written(fi, q::n, at), MatchNs(q, k).
+    /// Pin(fi, n, n@k) <- Flag(5), Twin(n), Written(fi, n, at), Decide(fi, n, at, k).
+    /// Pin(fi, n, n@_any) <- Flag(5), Twin(n), Written(fi, n, at), !Decide(fi, n, at, _).
+    fn pin_cxx(&self, fi: usize, tok: &str, at: usize) -> Option<String> {
+        let (qual, n) = match tok.rsplit_once("::") {
+            Some((q, n)) => (Some(q), n),
+            None => (None, tok),
+        };
+        let cands = self.ns_of.get(n).filter(|_| self.twins.contains(n))?;
+        let k = match qual {
+            Some(q) => match_ns(q, cands),
+            None => self.decide_cxx(fi, n, at, cands),
+        };
+        Some(format!("{n}@{}", k.as_deref().unwrap_or(ANY)))
+    }
+
+    /// Which namespace of `cands` the bare name `n` written at byte `at` of `fi` means, as the
+    /// hand-written resolver decides it (`twins.rs` `decide_home`), in the order of C++ lookup:
+    /// Decide(fi, n, at, k) <- TypeAround(fi, n, at, t), NsOf(t, k).
+    /// Decide(fi, n, at, k) <- !TypeAround(fi, n, at, _), OwnTypes(fi, n) = {k}.
+    /// Decide(fi, n, at, k) <- !OwnType(fi, n), Enclosing(fi, at, k), (k != global), NsOf(n, k).
+    /// Decide(fi, n, at, k) <- !OwnType(fi, n), !Enclosed(..), Import(fi, n, _, q::n), MatchNs(q, k).
+    /// Decide(fi, n, at, global) <- !OwnType(fi, n), !Enclosed(..), !Imported(fi, n), NsOf(n, global).
+    /// Decide(fi, n, at, k) <- ..., UsingNamespace(fi, w, at), MatchNs(w, k), (exactly one).
+    fn decide_cxx(&self, fi: usize, n: &str, at: usize, cands: &[String]) -> Option<String> {
+        let (f, _) = self.files.get(fi)?;
+        let lines = self.scopes.get(fi);
+        let own: Vec<&TypeDef> = f.types.iter().filter(|t| t.name == n).collect();
+        let around = (own.iter())
+            .filter(|t| t.span.start_byte <= at && at < t.span.end_byte)
+            .max_by_key(|t| t.span.start_byte);
+        if let Some(t) = around {
+            return Some(ns_in(lines, t.span.start_byte));
+        }
+        let mut ks: Vec<String> = own
+            .iter()
+            .map(|t| ns_in(lines, t.span.start_byte))
+            .collect();
+        ks.sort_unstable();
+        ks.dedup();
+        if let [k] = ks.as_slice() {
+            return Some(k.clone());
+        }
+        // The enclosing namespace and those around it hide a `using ns::T` at the top level
+        // (g++'s lookup), which in turn wins over the global namespace.
+        let here = ns_in(lines, at);
+        let mut ns = Some(here.as_str()).filter(|x| *x != GLOBAL);
+        while let Some(x) = ns {
+            if cands.iter().any(|k| k == x) {
+                return Some(x.to_string());
+            }
+            ns = x.rsplit_once('.').map(|(outer, _)| outer);
+        }
+        if own.is_empty()
+            && let Some(im) = f.imports.iter().find(|i| i.local_name == n)
+        {
+            return (im.module_path.rsplit_once("::")).and_then(|(q, _)| match_ns(q, cands));
+        }
+        if cands.iter().any(|k| k == GLOBAL) {
+            return Some(GLOBAL.to_string());
+        }
+        let mut opened: Vec<String> = (self.opened(fi, at))
+            .filter_map(|w| match_ns(w, cands))
+            .collect();
+        opened.sort_unstable();
+        opened.dedup();
+        match opened.as_slice() {
+            [k] => Some(k.clone()),
+            _ => None,
+        }
+    }
+
+    /// UsingNamespace(fi, w, at): the `using namespace w;` in scope at byte `at` of `fi`.
+    fn opened(&self, fi: usize, at: usize) -> impl Iterator<Item = &str> {
+        let us = self.scopes.get(fi).map_or(&[][..], |s| s.usings.as_slice());
+        (us.iter())
+            .filter(move |(b, _, e)| *b < at && at < *e)
+            .map(|(_, w, _)| w.as_str())
+    }
+
+    /// C++: what an alias name `tok` (maybe qualified) written at byte `at` of `fi` means, its
+    /// chain followed; `None` where no alias of the name is meant. An alias is in scope in its
+    /// namespace, through a `using namespace` or a qualifier naming it; one that shares its
+    /// name with a declared type is meant only there and in the files that include its header.
+    /// InScope(fi, at, k) <- (k == global) or Enclosing(fi, at, k) or UsingNamespace(fi, k, at).
+    /// AliasAt(fi, n, at, o) <- CxxAlias(n, o, fa, k), InScope(fi, at, k), (!TypeDef(_, n) or
+    ///     Sees(fi, fa)), !(... o2 != o).
+    /// AliasAt(fi, n, at, o) <- !TypeDef(_, n), CxxAlias(n, o, _, _), !(CxxAlias(n, o2, ..), o2 != o).
+    /// Pin(fi, n, o) <- Flag(5), AliasAt(fi, n, at, o), !Twin(o).   (chains followed)
+    fn alias_cxx(&self, fi: usize, tok: &str, at: usize) -> Option<String> {
+        let (qual, mut n) = match tok.rsplit_once("::") {
+            Some((q, n)) => (Some(q), n),
+            None => (None, tok),
+        };
+        let around: Vec<&str> = (self.scopes.get(fi).into_iter())
+            .flat_map(|s| &s.blocks)
+            .filter(|(b, e, _)| *b < at && at < *e)
+            .map(|(_, _, k)| k.as_str())
+            .collect();
+        let mut o = None;
+        for _ in 0..8 {
+            let Some(all) = self.aliases.get(n) else {
+                break;
+            };
+            let in_scope = |k: &String| match qual.filter(|_| o.is_none()) {
+                Some("") => k == GLOBAL,
+                Some(q) => match_ns(q, std::slice::from_ref(k)).is_some(),
+                None => {
+                    k == GLOBAL
+                        || around.contains(&k.as_str())
+                        || self
+                            .opened(fi, at)
+                            .any(|w| match_ns(w, std::slice::from_ref(k)).is_some())
+                }
+            };
+            let declared = self.repo.contains(n);
+            let meant: Vec<&str> = (all.iter())
+                .filter(|(_, fa, k)| in_scope(k) && (!declared || self.sees(fi, *fa)))
+                .map(|(t, ..)| *t)
+                .collect();
+            let meant = match meant.is_empty() && !declared {
+                true => all.iter().map(|(t, ..)| *t).collect(),
+                false => meant,
+            };
+            match meant.split_first() {
+                Some((&t, rest)) if rest.iter().all(|&r| r == t) && t != n => {
+                    o = Some(t);
+                    n = t;
+                }
+                _ => break,
+            }
+        }
+        o.filter(|o| !self.twins.contains(o)).map(str::to_string)
+    }
+
+    /// Sees(fi, fa): `fi` is `fa` or includes it, maybe through other headers.
+    fn sees(&self, fi: usize, fa: usize) -> bool {
+        let (mut seen, mut todo) = (HashSet::from([fi]), vec![fi]);
+        while let Some(x) = todo.pop() {
+            if x == fa {
+                return true;
+            }
+            let next = self.includes.get(x).into_iter().flatten();
+            todo.extend(next.filter(|&&j| seen.insert(j)));
+        }
+        false
     }
 
     fn loaded(&self, p: &Path) -> Option<usize> {
@@ -1108,7 +1402,7 @@ impl<'a> Homes<'a> {
     }
 
     /// Type text `t` written in `fi` with its names pinned; `None` when nothing changes.
-    fn rewrite(&self, fi: usize, t: &str) -> Option<String> {
+    fn rewrite(&self, fi: usize, t: &str, pos: usize) -> Option<String> {
         let is_tok = |c: char| c.is_alphanumeric() || c == '_' || c == ':';
         // Built only once a name changes: most texts pin nothing.
         let mut out: Option<String> = None;
@@ -1121,7 +1415,10 @@ impl<'a> Homes<'a> {
             let tail = &t[start..];
             let end = tail.find(|c: char| !is_tok(c)).unwrap_or(tail.len());
             let tok = tail[..end].trim_end_matches(':');
+            let last = tok.rsplit("::").next().unwrap_or(tok);
             let new = match tok.contains("::") {
+                _ if self.cxx && self.twins.contains(last) => self.pin_cxx(fi, tok, pos),
+                _ if self.cxx && self.aliases.contains_key(last) => self.alias_cxx(fi, tok, pos),
                 true => self.pin_path(fi, tok),
                 false => self.pin(fi, tok),
             };
@@ -1138,6 +1435,173 @@ impl<'a> Homes<'a> {
             o
         })
     }
+}
+
+/// One C++ source's scopes, read once per file: its named `namespace` blocks (open byte, close
+/// byte, dotted name as written), its `using namespace` directives (byte, namespace, the end of
+/// the braces around it) and its `#include "..."` paths.
+#[derive(Default)]
+struct CxxScopes {
+    blocks: Vec<(usize, usize, String)>,
+    usings: Vec<(usize, String, usize)>,
+    includes: Vec<String>,
+}
+
+/// Reads [`CxxScopes`] by brace depth, past comments, strings and preprocessor lines.
+fn cxx_scopes(src: &str) -> CxxScopes {
+    let b = src.as_bytes();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let skip_ws = |mut i: usize| {
+        while b.get(i).is_some_and(|c| c.is_ascii_whitespace()) {
+            i += 1;
+        }
+        i
+    };
+    // A (qualified) name from `i`: its end and its text, dotted.
+    let name_at = |i: usize| {
+        let mut j = i;
+        while b.get(j).is_some_and(|&c| ident(c) || c == b':') {
+            j += 1;
+        }
+        (j, src.get(i..j).unwrap_or("").replace("::", "."))
+    };
+    let mut out = CxxScopes::default();
+    // Per open brace: the namespace block it opens, and the first `using` written inside it.
+    let mut open: Vec<(Option<usize>, usize)> = Vec::new();
+    let mut pending: Option<(usize, String)> = None;
+    let (mut i, mut line_start) = (0, true);
+    while let Some(&c) = b.get(i) {
+        let at_line_start = line_start;
+        line_start = c == b'\n' || line_start && c.is_ascii_whitespace();
+        match c {
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                i = src
+                    .get(i..)
+                    .and_then(|r| r.find('\n'))
+                    .map_or(b.len(), |j| i + j);
+                continue;
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i = src
+                    .get(i + 2..)
+                    .and_then(|r| r.find("*/"))
+                    .map_or(b.len(), |j| i + j + 4);
+                continue;
+            }
+            b'#' if at_line_start => {
+                let (j, word) = name_at(skip_ws(i + 1));
+                let k = skip_ws(j);
+                if word == "include" && b.get(k) == Some(&b'"') {
+                    let path = src.get(k + 1..).and_then(|r| r.split(['"', '\n']).next());
+                    out.includes.extend(path.map(str::to_string));
+                }
+                // To the line's end, continued lines too.
+                let mut j = i;
+                while let Some(&x) = b.get(j) {
+                    if x == b'\n' && b.get(j.wrapping_sub(1)) != Some(&b'\\') {
+                        break;
+                    }
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+            b'"' | b'\'' if c == b'"' || i == 0 || !b.get(i - 1).copied().is_some_and(ident) => {
+                // A raw string `R"d(..)d"` ends at its delimiter, others at the unescaped quote.
+                let raw = c == b'"' && i > 0 && b.get(i - 1) == Some(&b'R');
+                let end = match raw {
+                    true => src.get(i + 1..).and_then(|r| {
+                        let d = r.split('(').next()?;
+                        r.find(&format!("){d}\"")).map(|j| i + 1 + j + d.len() + 1)
+                    }),
+                    false => {
+                        let mut j = i + 1;
+                        while let Some(&x) = b.get(j) {
+                            match x {
+                                b'\\' => j += 1,
+                                b'\n' => break,
+                                _ if x == c => break,
+                                _ => {}
+                            }
+                            j += 1;
+                        }
+                        Some(j)
+                    }
+                };
+                i = end.unwrap_or(b.len()) + 1;
+                continue;
+            }
+            b'{' => {
+                let ns = pending.take().map(|(start, n)| {
+                    out.blocks.push((start, usize::MAX, n));
+                    out.blocks.len() - 1
+                });
+                open.push((ns, out.usings.len()));
+            }
+            b'}' => {
+                if let Some((ns, first)) = open.pop() {
+                    if let Some(blk) = ns.and_then(|k| out.blocks.get_mut(k)) {
+                        blk.1 = i;
+                    }
+                    for u in out
+                        .usings
+                        .iter_mut()
+                        .skip(first)
+                        .filter(|u| u.2 == usize::MAX)
+                    {
+                        u.2 = i;
+                    }
+                }
+            }
+            b';' => pending = None,
+            _ if ident(c) && (i == 0 || !b.get(i - 1).copied().is_some_and(ident)) => {
+                let (j, word) = name_at(i);
+                match word.as_str() {
+                    "namespace" => {
+                        let (k, n) = name_at(skip_ws(j));
+                        // An anonymous namespace's braces are plain ones.
+                        pending = (!n.is_empty()).then_some((i, n));
+                        i = k;
+                    }
+                    "using" => {
+                        let (k, w) = name_at(skip_ws(j));
+                        if w == "namespace" {
+                            let (k2, n) = name_at(skip_ws(k));
+                            out.usings.push((i, n, usize::MAX));
+                            i = k2;
+                        } else {
+                            i = j;
+                        }
+                    }
+                    _ => i = j,
+                }
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+/// NamespaceAt(fi, at, k): the innermost named `namespace` block around byte `at`, else the
+/// global one.
+fn ns_in(scopes: Option<&CxxScopes>, at: usize) -> String {
+    (scopes.into_iter().flat_map(|s| &s.blocks))
+        .rfind(|(b, e, _)| *b < at && at < *e)
+        .map_or_else(|| GLOBAL.to_string(), |(_, _, k)| k.clone())
+}
+
+/// AliasAt(fi, n, at): where `using n =` or `typedef .. n;` is written, `0` when not found.
+fn alias_at(src: &str, n: &str) -> usize {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    (src.match_indices(n))
+        .find(|&(i, _)| {
+            let before = src.get(..i).and_then(|r| r.chars().next_back());
+            let after = src.get(i + n.len()..).unwrap_or("").trim_start();
+            !before.is_some_and(ident) && (after.starts_with('=') || after.starts_with(';'))
+        })
+        .map_or(0, |(i, _)| i)
 }
 
 /// `f()` for name `n` written in file `fi`, memoised in `cell`; a hit allocates no key.
@@ -1163,10 +1627,14 @@ fn readded(t: &TypeDef) -> bool {
     t.span.start_line == 0
 }
 
+/// Whether the call at `at` is written on a value the extractor left unparsed (`a.b().m(`,
+/// C++ `X::make()->m(`).
 fn method_call(src: &str, at: usize, name: &str) -> bool {
     let rest = src.get(at..).unwrap_or("");
-    rest.find(name)
-        .is_some_and(|i| rest[..i].trim_end().ends_with('.'))
+    rest.find(name).is_some_and(|i| {
+        let before = rest[..i].trim_end();
+        before.ends_with('.') || before.ends_with("->")
+    })
 }
 
 /// The languages one query's rules see together, and their switches.
@@ -1178,6 +1646,7 @@ pub(super) fn family(l: LangId) -> (&'static [LangId], Flags) {
         structural,
         extensions,
         trait_supers: l == Rust,
+        cxx: matches!(l, C | Cpp),
     };
     match l {
         TypeScript | JavaScript => (&[TypeScript, JavaScript], f(false, false, false)),
@@ -1203,6 +1672,15 @@ pub(super) struct Flags {
     structural: bool,
     extensions: bool,
     trait_supers: bool,
+    /// C++: namespaces are the homes of types, a class inherits its bases' methods.
+    cxx: bool,
+}
+
+/// Whether the rules decide the call sites of `f`: a file of `langs`, or with `headers` a C
+/// header (`.h`, parsed as C++).
+pub(super) fn decided(langs: &[LangId], headers: bool, f: &FileFacts) -> bool {
+    let h = || (f.path.extension()).is_some_and(|x| x.eq_ignore_ascii_case("h"));
+    langs.contains(&f.lang) || headers && f.lang == LangId::C && h()
 }
 
 /// A call the rules found: file index, call index, label, reason.
@@ -1219,11 +1697,18 @@ type Ruled = (Id, u8, Id, How);
 #[derive(Clone, Copy)]
 pub(super) struct Only<'a> {
     pub(super) ctx: &'a [FileCtx],
-    pub(super) def_files: &'a [PathBuf],
+    /// Where each definition starts: its namespace pins a C++ twin.
+    pub(super) def_files: &'a [(PathBuf, usize)],
     /// A bare name's query: its definitions' owners, and whether one is a free function.
     pub(super) bare: Option<(&'a [String], bool)>,
     /// A free function's file the query named (`src/main.rs print_help`).
     pub(super) home: Option<&'a Path>,
+    /// The languages whose call sites the rules decide, and whether C headers (see
+    /// [`decided`]).
+    pub(super) langs: &'a [LangId],
+    pub(super) headers: bool,
+    /// The twin the query names (`billing.Client.send`): its home, a C++ namespace.
+    pub(super) meant: Option<&'a str>,
 }
 
 /// How a receiver got its type, as the reason text says it.
@@ -1259,7 +1744,8 @@ pub(super) fn callers<'a>(
     skip: &HashSet<(PathBuf, usize)>,
     only: Option<&Only<'a>>,
 ) -> Callers {
-    let homes = only.map(|o| Homes::new(files, o.ctx));
+    let cxx = flags.cxx && only.is_some();
+    let homes = only.map(|o| Homes::new(files, o.ctx, cxx));
     let mut b = Builder {
         s: Strings::default(),
         i: Input::default(),
@@ -1267,13 +1753,18 @@ pub(super) fn callers<'a>(
         homes: homes.as_ref(),
         fi: 0,
         how_ty: HashMap::new(),
+        cxx,
+        at: 0,
     };
     let mut sites = Vec::new();
     let mut path_calls = HashSet::new();
+    let mut qual_calls = HashSet::new();
     let mut sym_base: Id = 0;
     for (fi, (f, src)) in files.iter().enumerate() {
-        let site =
-            |c: &&CallSite| c.callee_name == name && !skip.contains(&(f.path.clone(), c.line));
+        let decided = only.is_none_or(|o| decided(o.langs, o.headers, f));
+        let site = |c: &&CallSite| {
+            decided && c.callee_name == name && !skip.contains(&(f.path.clone(), c.line))
+        };
         let mut hot = vec![false; f.symbols.len()];
         for c in f.calls.iter().filter(site) {
             if let Some(h) = c.enclosing_symbol.and_then(|i| hot.get_mut(i)) {
@@ -1287,6 +1778,7 @@ pub(super) fn callers<'a>(
             let top = sym_base + f.symbols.len() as Id;
             let s = c.enclosing_symbol.map_or(top, |i| sym_base + i as Id);
             b.i.call_file.push((id, fi as Id));
+            b.at = c.byte_offset;
             if let Some(t) = &c.enclosing_type {
                 let t = b.t(t);
                 b.i.call_in.push((id, t));
@@ -1296,14 +1788,28 @@ pub(super) fn callers<'a>(
                     let e = b.recv(r, s, c.byte_offset);
                     b.i.call_recv.push((id, e));
                 }
+                // C++ `const_cast<const Node*>(this)->m(`: the cast names a declared class.
+                None if let Some(t) = cxx_cast(src, c.byte_offset, name)
+                    .filter(|t| homes.as_ref().is_some_and(|h| h.repo.contains(t))) =>
+                {
+                    let e = b.ty(t, s, c.byte_offset);
+                    b.how_ty.insert(e, "cast");
+                    b.i.call_recv.push((id, e));
+                }
                 None if method_call(src, c.byte_offset, name) => {
                     let e = b.node(s, c.byte_offset);
                     b.i.call_recv.push((id, e));
+                    if cxx && crtp_call(src, c.byte_offset, name) {
+                        b.i.crtp_call.push(id);
+                    }
                 }
                 None => b.i.call_bare.push(id),
             }
             if path_call(src, c.byte_offset, name) {
                 path_calls.insert(id);
+            }
+            if qualified_call(src, c.byte_offset, name) {
+                qual_calls.insert(id);
             }
             sites.push((fi, ci));
         }
@@ -1316,10 +1822,20 @@ pub(super) fn callers<'a>(
     if let (Some(h), Some(only)) = (&homes, only)
         && !owner.is_empty()
     {
-        for p in only.def_files {
-            if let Some(pinned) = h.loaded(p).and_then(|fi| h.pin(fi, owner)) {
+        for (p, at) in only.def_files {
+            let pin = |fi| match cxx {
+                true => h.pin_cxx(fi, owner, *at),
+                false => h.pin(fi, owner),
+            };
+            if let Some(pinned) = h.loaded(p).and_then(pin) {
                 os.push(b.s.cow(Cow::Owned(pinned)));
             }
+        }
+        // C++: a twin's definitions in a source without its class are named by the query.
+        // Query(n@k, m) <- Flag(5), Meant(k), Twin(n).
+        if let Some(k) = only.meant.filter(|_| cxx && h.twins.contains(owner)) {
+            os.retain(|&x| x == o);
+            os.push(b.s.cow(Cow::Owned(format!("{owner}@{k}"))));
         }
         any = Some(b.s.cow(Cow::Owned(format!("{owner}@{ANY}"))));
     }
@@ -1388,8 +1904,10 @@ pub(super) fn callers<'a>(
         f2: flags.structural,
         f3: flags.extensions,
         f4: flags.trait_supers,
+        f5: cxx,
         only: only.is_some(),
         path_calls,
+        qual_calls,
         bare: None,
         builtin,
         home: home.is_some(),
@@ -1397,7 +1915,7 @@ pub(super) fn callers<'a>(
         home_mods,
         repo_mods,
     };
-    let funcs = Funcs::new(&mut b.s);
+    let funcs = Funcs::new(&mut b.s, cxx);
     let mut consts = consts;
     if only.is_some() {
         let pinned: Vec<(&str, &str, Id)> = (b.s.strs.iter().enumerate())
@@ -1433,6 +1951,8 @@ pub(super) fn callers<'a>(
         match t.split_once('@') {
             Some((n, h)) => match (h.parse::<usize>().ok()).and_then(|fk| only?.ctx.get(fk)) {
                 Some(c) => format!("{}.{n}", c.key),
+                // C++: the namespace the pin names (`billing.Client`).
+                None if cxx && h != LIB && h != ANY => format!("{h}.{n}"),
                 None => n.to_string(),
             },
             None => t.to_string(),
@@ -1477,6 +1997,69 @@ pub(super) fn callers<'a>(
     (out, names(wants), names(aliases), unresolved)
 }
 
+/// Whether the call at `at` is written on `static_cast<D*>(this)` (or `<D&>(*this)`), as a
+/// C++ class template calls its derived class (CRTP).
+fn crtp_call(src: &str, at: usize, name: &str) -> bool {
+    let rest = src.get(at..).unwrap_or("");
+    rest.find(name).is_some_and(|i| {
+        let before = src.get(..at + i).unwrap_or("").trim_end();
+        let on = (before
+            .strip_suffix("->")
+            .or_else(|| before.strip_suffix('.')))
+        .unwrap_or("");
+        let cast = (on.trim_end().strip_suffix("(this)"))
+            .or_else(|| on.trim_end().strip_suffix("(*this)"))
+            .unwrap_or("");
+        cast.ends_with('>') && cast.rsplit("static_cast<").nth(1).is_some()
+    })
+}
+
+/// The class a C++ cast names when the call at `at` is written on it:
+/// `static_cast<const T*>(e)->m(` gives `T`; a qualified or template type gives none.
+fn cxx_cast<'s>(src: &'s str, at: usize, name: &str) -> Option<&'s str> {
+    let i = src.get(at..)?.find(name)?;
+    let before = src.get(..at + i)?.trim_end();
+    let on = before
+        .strip_suffix("->")
+        .or_else(|| before.strip_suffix('.'))?;
+    let on = on.trim_end().strip_suffix(')')?;
+    // The cast's operand: back to its matching `(`.
+    let mut depth = 1;
+    let open = on.char_indices().rev().find_map(|(j, ch)| {
+        depth += match ch {
+            ')' => 1,
+            '(' => -1,
+            _ => 0,
+        };
+        (depth == 0).then_some(j)
+    })?;
+    let head = on[..open].trim_end().strip_suffix('>')?;
+    let (kind, t) = head.rsplit_once('<')?;
+    let kind = kind.trim_end();
+    let cast = [
+        "static_cast",
+        "const_cast",
+        "dynamic_cast",
+        "reinterpret_cast",
+    ];
+    if !cast.iter().any(|c| kind.ends_with(c)) {
+        return None;
+    }
+    let t = t
+        .trim()
+        .trim_start_matches("const ")
+        .trim_end_matches(['*', '&', ' ']);
+    let t = t.trim().strip_suffix(" const").unwrap_or(t.trim());
+    (!t.is_empty() && t.chars().all(|c| c.is_alphanumeric() || c == '_')).then_some(t)
+}
+
+/// Whether the call at `at` is written after `::`: a path names its scope, never `this`.
+fn qualified_call(src: &str, at: usize, name: &str) -> bool {
+    let rest = src.get(at..).unwrap_or("");
+    rest.find(name)
+        .is_some_and(|i| src.get(..at + i).unwrap_or("").trim_end().ends_with("::"))
+}
+
 /// Whether the call at `at` is written through a module path (`util::save(`), not on a value
 /// or a type (`Repo::save(`).
 fn path_call(src: &str, at: usize, name: &str) -> bool {
@@ -1512,10 +2095,14 @@ struct Consts {
     f2: bool,
     f3: bool,
     f4: bool,
+    /// C++ in the rules-only mode (see [`Flags`]).
+    f5: bool,
     /// The rules decide every call of the name (pins, reasons, unique receiver types).
     only: bool,
     /// Calls written through a path (`util::save(`).
     path_calls: HashSet<Id>,
+    /// Calls written after `::` (`util::save(`, `::save(`, `Repo::save(`).
+    qual_calls: HashSet<Id>,
     /// A bare name's query (rules-only): the names of its definitions' owners, and whether one
     /// definition is a free function.
     bare: Option<(HashSet<Id>, bool)>,
@@ -1545,7 +2132,7 @@ struct Funcs {
 }
 
 impl Funcs {
-    fn new(s: &mut Strings) -> Self {
+    fn new(s: &mut Strings, cxx: bool) -> Self {
         let (mut head_v, mut targ_v, mut elem_v, mut held_v, mut type_name) = (
             Vec::new(),
             Vec::new(),
@@ -1559,7 +2146,7 @@ impl Funcs {
             // A borrowed text's parts borrow the facts too; an owned (pinned) one's are copied.
             let (h, el, args, hv) = match t {
                 Cow::Borrowed(b) => {
-                    let (h, el, args, hv) = parts(b);
+                    let (h, el, args, hv) = parts(b, cxx);
                     (
                         Cow::Borrowed(h),
                         el.map(Cow::Borrowed),
@@ -1568,7 +2155,7 @@ impl Funcs {
                     )
                 }
                 Cow::Owned(o) => {
-                    let (h, el, args, hv) = parts(&o);
+                    let (h, el, args, hv) = parts(&o, cxx);
                     let own = |x: &str| Cow::Owned(x.to_string());
                     (
                         own(h),
@@ -1930,6 +2517,18 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
         // ExprType(e, m) <- Need(e), ECallFree(e, m), TypeDecl(m).
         if set(&type_decl, mm) {
             seeds.push((e, mm));
+        }
+        // C++: a bare call in a method is `this->m()`, the class's own or inherited method.
+        // ExprType(e, r) <- Flag(5), Need(e), ECallFree(e, m), EAt(e, s, _), SymOwner(s, o),
+        //     MethodOf(o, m, r, _), (!r.is_empty()).
+        if k.f5
+            && let Some(&(s, _)) = e_at.get(&e)
+        {
+            for ow in owner_of(s) {
+                let rs = (method_of.iter())
+                    .filter(|&&(t, m2, r, _)| t == ow && m2 == mm && r != k.empty);
+                seeds.extend(rs.map(|&(_, _, r, _)| (e, r)));
+            }
         }
     }
     // A closure's parameter typed by the callee's callback parameter (`F: Fn(&Order)`).
@@ -2335,7 +2934,7 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
     if k.f1 && o != k.empty {
         // Implicit `this`: a bare call inside a class calls its own (or an inherited) method.
         // RecvTy(c, t) <- Flag(1), Query(o, m), (!o.is_empty()), Call(c, m), CallBare(c),
-        //     CallIn(c, t).
+        //     CallIn(c, t), !QualCall(c).
         // ... or, when that type has no such method, an outer type of the same file that does.
         // InnerHas(c) <- CallBare(c), Call(c, m), CallIn(c, t), MethodOf(t, m, _, _).
         // RecvTy(c, t) <- Flag(1), Query(o, m), (!o.is_empty()), Call(c, m), CallBare(c),
@@ -2347,7 +2946,7 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
             .collect();
         let type_in: Relation<(Id, Id)> = Relation::from_iter(inp.type_in.iter().copied());
         let call_file: Relation<(Id, Id)> = Relation::from_iter(inp.call_file.iter().copied());
-        for &c in &inp.call_bare {
+        for &c in inp.call_bare.iter().filter(|c| !k.qual_calls.contains(c)) {
             let ins: Vec<Id> = get(&call_in, c).collect();
             recv_ty.extend(ins.iter().map(|&t| (c, t)));
             if ins.iter().any(|t| method_of_m.contains(t)) {
@@ -2358,6 +2957,17 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
                 recv_ty.extend(types.map(|t| (c, t)));
             }
         }
+    }
+    // C++ CRTP: the template calls each class that derives from it with itself.
+    // RecvTy(c, d) <- Flag(5), CrtpCall(c), CallIn(c, b), CrtpOf(b, d).
+    let crtp_of: Relation<(Id, Id)> = Relation::from_iter(inp.crtp_of.iter().copied());
+    let mut crtp_open = Vec::new();
+    for &c in inp.crtp_call.iter().filter(|_| k.f5) {
+        let ds: Vec<Id> = get(&call_in, c).flat_map(|b| get(&crtp_of, b)).collect();
+        if ds.is_empty() {
+            crtp_open.push(c);
+        }
+        recv_ty.extend(ds.into_iter().map(|d| (c, d)));
     }
     let recv_ty = Relation::from_vec(recv_ty);
     // Typed(c) <- RecvTy(c, _).
@@ -2374,6 +2984,20 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
     let sub_o = |x: Id| k.os.iter().any(|&o| is_sub(x, o));
     let o_sub = |x: Id| k.os.iter().any(|&o| is_sub(o, x));
     let o_defines = k.os.iter().any(|&o| defines_m(o));
+    // C++: a call of `m` on `x` dispatches when a declaration of `m` in `x`'s hierarchy is
+    // virtual (an `override` below `x` implies a virtual one above it); otherwise it binds to
+    // the first declaration up from `x`.
+    // Virtual(x) <- Flag(5), VirtualDecl(t, m), (t == x or Sub(x, t) or Sub(t, x)).
+    let virt = |x: Id| {
+        (inp.virt.iter()).any(|&(t, mm)| mm == m && (t == x || is_sub(x, t) || is_sub(t, x)))
+    };
+    let overriders: Vec<Id> = match k.f5 {
+        true => (defines.iter())
+            .filter(|&&(_, mm)| mm == m)
+            .map(|&(y, _)| y)
+            .collect(),
+        false => Vec::new(),
+    };
     // Rules-only: a receiver typed several ways is the owner only probably.
     // Multi(c) <- Flag(only), RecvTy(c, x), RecvTy(c, y), (x != y), TypeDecl(x), TypeDecl(y).
     let mut multi: HashSet<Id> = HashSet::new();
@@ -2430,9 +3054,13 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
             if get(&recv_ty, c).any(|x| k.builtin.contains(&x) && !own.contains(&x)) {
                 continue;
             }
+            // `save(1)` read as `this->save(1)` in a class without `save` is the free function,
+            // for sure, as the hand-written matcher has it.
+            // Hit(c, 0) <- Bare, Flag(1), !Home, CallRecv(c, e), ESelf(e), RecvTy(c, x).
+            let implicit = k.f1 && inp.e_self.binary_search(&e).is_ok();
             for x in get(&recv_ty, c) {
                 match () {
-                    _ if own.contains(&x) || stat(&e) => hits.push((c, 0, x)),
+                    _ if own.contains(&x) || stat(&e) || implicit => hits.push((c, 0, x)),
                     _ => hits.push((c, if *free { 3 } else { 0 }, x)),
                 }
             }
@@ -2456,12 +3084,29 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
         }
         // Hit(c, 0) <- Query(o, m), Call(c, m), RecvTy(c, x), Sub(x, o), !Defines(x, m).
         // Hit(c, 1) <- Query(o, m), Call(c, m), RecvTy(c, x), Sub(x, o), Defines(x, m).
+        // C++: `x`'s call runs the method of the first class up from `x` that declares `m` (a
+        // middle one's too is the owner's only through the hierarchy) or, `m` virtual, an
+        // override below `x`.
+        // Hit(c, 1) <- Flag(5), Query(o, m), Call(c, m), RecvTy(c, x), Sub(x, o), Sub(x, y),
+        //     Sub(y, o), Defines(y, m).
+        // Hit(c, 1) <- Flag(5), Query(o, m), Call(c, m), RecvTy(c, x), Sub(x, o), Virtual(x),
+        //     Sub(y, x), Defines(y, m).
         if sub_o(x) && k.any != Some(x) {
-            hits.push((c, if defines_m(x) { 1 } else { 0 }, x));
+            let middle = || {
+                (overriders.iter())
+                    .any(|&y| is_sub(x, y) && !is_o(y) && k.os.iter().any(|&o| is_sub(y, o)))
+            };
+            let below = || virt(x) && overriders.iter().any(|&y| is_sub(y, x));
+            let hier = defines_m(x) || k.f5 && (middle() || below());
+            hits.push((c, u8::from(hier), x));
         }
         // Hit(c, 1) <- Query(o, m), Call(c, m), RecvTy(c, tr), Sub(o, tr), Defines(tr, m),
         //     (!Flag(4) or TraitDef(tr)).
-        if o_sub(x) && defines_m(x) && (!k.f4 || set(&trait_def, x)) {
+        // C++: or `tr` inherits the `m` the owner overrides (`Other* o; o->m()`, `Sub : Other`).
+        // Hit(c, 1) <- Flag(5), Query(o, m), Defines(o, m), Call(c, m), RecvTy(c, tr),
+        //     Sub(o, tr), Sub(tr, a), Defines(a, m).
+        let inherits = || k.f5 && o_defines && overriders.iter().any(|&a| is_sub(x, a));
+        if o_sub(x) && (defines_m(x) || inherits()) && (!k.f4 || set(&trait_def, x)) {
             hits.push((c, 1, x));
         }
         // A value known only by its bound (`S: Store`) may be the queried implementor.
@@ -2470,6 +3115,11 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
         if set(&trait_def, x) && o_sub(x) && o_defines && !defines_m(x) {
             hits.push((c, 3, x));
         }
+    }
+    // ... and, with no such class known, any class that defines `m` only probably.
+    // Hit(c, 3) <- Flag(5), Query(o, m), Defines(o, m), CrtpCall(c), !RecvTy(c, _).
+    if o_defines {
+        hits.extend(crtp_open.iter().map(|&c| (c, 3, o)));
     }
     // Hit(c, 0) <- Query(o, m), (o.is_empty()), Call(c, m), CallBare(c), FnDef(m, _).
     // Rules-only: a function nested in a method is declared with the method's owner.
@@ -2751,8 +3401,15 @@ mod tests {
                 crates: Vec::new(),
             })
             .collect();
-        let def_files: Vec<PathBuf> = only
-            .map(|(d, _)| vec![PathBuf::from(format!("/x/src/{d}"))])
+        // The definition: the first symbol of the name in the named file.
+        let def_files: Vec<(PathBuf, usize)> = only
+            .map(|(d, _)| {
+                let p = PathBuf::from(format!("/x/src/{d}"));
+                let at = (facts.iter().find(|f| f.path == p))
+                    .and_then(|f| f.symbols.iter().find(|s| s.name == name))
+                    .map_or(0, |s| s.span.start_byte);
+                vec![(p, at)]
+            })
             .unwrap_or_default();
         let home = home.map(|h| PathBuf::from(format!("/x/src/{h}")));
         let o = only.map(|_| Only {
@@ -2760,8 +3417,13 @@ mod tests {
             def_files: &def_files,
             bare,
             home: home.as_deref(),
+            langs: &[LangId::Rust, LangId::Cpp],
+            headers: true,
+            meant: None,
         });
-        let (_, flags) = family(LangId::Rust);
+        // The first file's language family: Rust, or C++ for `.cpp`/`.hpp` fixtures.
+        let lang = facts.first().map_or(LangId::Rust, |f| f.lang);
+        let (_, flags) = family(lang);
         let (hits, _, _, unresolved) =
             callers(&pairs, owner, name, flags, &HashSet::new(), o.as_ref());
         let mut out: Vec<_> = (hits.into_iter())
@@ -3097,5 +3759,384 @@ mod tests {
         let files = [("repo.rs", REPO), ("c.rs", call), ("other.rs", other)];
         let (got, unresolved) = run_q(&files, "Repo", "save", Some(("repo.rs", &[])), None, None);
         assert_eq!((got.len(), unresolved), (0, 1), "{got:?}");
+    }
+
+    /// C++ rows as `(file, line, label, reason)` in the rules-only mode, the owner's
+    /// definition the first symbol of the name in `def_file`.
+    fn cxx(
+        files: &[(&str, &str)],
+        owner: &str,
+        name: &str,
+        def_file: &str,
+    ) -> Vec<(usize, Confidence, String)> {
+        let got = run(files, owner, name, Some((def_file, &[])));
+        got.into_iter().map(|g| (g.1, g.2, g.3)).collect()
+    }
+
+    const CLIENTS: &str = "namespace billing {\nclass Client {\npublic:\n    void send(int n) {}\n};\n}\n\
+                           namespace shipping {\nclass Client {\npublic:\n    void send(int n) {}\n};\n}\n";
+
+    #[test]
+    fn cxx_namespace_twins_are_told_apart() {
+        let app = "#include \"clients.h\"\nusing billing::Client;\nvoid run(Client& c, shipping::Client& s) {\n    \
+                   c.send(1);\n    s.send(2);\n}\nnamespace shipping {\nvoid go(Client& x) {\n    x.send(3);\n}\n}\n";
+        let got = cxx(
+            &[("clients.h", CLIENTS), ("app.cpp", app)],
+            "Client",
+            "send",
+            "clients.h",
+        );
+        assert_eq!(
+            got,
+            [(4, Confidence::Exact, "billing.Client (param)".to_string())]
+        );
+    }
+
+    #[test]
+    fn cxx_header_declares_what_the_source_defines() {
+        let h = "class Repo {\npublic:\n    void save(int n);\n    void run();\n};\n";
+        let src = "#include \"repo.h\"\nvoid Repo::save(int n) {}\nvoid Repo::run() {\n    save(1);\n    \
+                   this->save(2);\n}\nvoid go(Repo* r) {\n    r->save(3);\n}\n";
+        let got = cxx(
+            &[("repo.h", h), ("repo.cpp", src)],
+            "Repo",
+            "save",
+            "repo.cpp",
+        );
+        let rows: Vec<(usize, Confidence)> = got.iter().map(|g| (g.0, g.1)).collect();
+        assert_eq!(
+            rows,
+            [
+                (4, Confidence::Exact),
+                (5, Confidence::Exact),
+                (8, Confidence::Exact)
+            ],
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn cxx_a_middle_override_is_the_owners_only_through_the_hierarchy() {
+        let h = "class Base {\npublic:\n    virtual void save(int n) {}\n};\nclass Mid : public Base {\npublic:\n    \
+                 void save(int n) override {}\n};\nclass Leaf : public Mid {};\nclass Other : public Base {};\n\
+                 void go(Leaf l, Other o, Mid m) {\n    l.save(1);\n    o.save(2);\n    m.save(3);\n}\n";
+        let got = cxx(&[("a.cpp", h)], "Base", "save", "a.cpp");
+        let rows: Vec<(usize, Confidence)> = got.iter().map(|g| (g.0, g.1)).collect();
+        let (e, h) = (Confidence::Exact, Confidence::Hierarchy);
+        assert_eq!(rows, [(12, h), (13, e), (14, h)], "{got:?}");
+    }
+
+    #[test]
+    fn cxx_a_bare_call_in_a_class_without_the_method_is_the_free_function() {
+        let src = "void save(int n) {}\nclass W {\npublic:\n    void f() {\n        save(1);\n    }\n};\n";
+        let owners: Vec<String> = Vec::new();
+        let (got, _) = run_q(
+            &[("m.cpp", src)],
+            "",
+            "save",
+            Some(("m.cpp", &[])),
+            Some((&owners, true)),
+            None,
+        );
+        let rows: Vec<(usize, Confidence)> = got.iter().map(|g| (g.1, g.2)).collect();
+        assert_eq!(rows, [(5, Confidence::Exact)], "{got:?}");
+    }
+
+    #[test]
+    fn cxx_a_bare_call_in_a_method_is_typed_as_this_one() {
+        let src = "class Decl;\nclass Node {\npublic:\n    Node* First() { return 0; }\n    Decl* ToDecl() { return 0; }\n    \
+                   void f() {\n        First()->ToDecl();\n    }\n};\nclass Other {\npublic:\n    Decl* ToDecl() { return 0; }\n};\n";
+        let got = cxx(&[("n.cpp", src)], "Node", "ToDecl", "n.cpp");
+        assert_eq!(
+            got,
+            [(
+                7,
+                Confidence::Exact,
+                "Node (inferred via First())".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn cxx_an_alias_in_a_header_and_make_unique_name_the_type() {
+        let h = "#include <memory>\nclass Repo {\npublic:\n    void save(int n) {}\n};\ntypedef Repo RepoT;\nusing RepoA = Repo;\n";
+        let src = "#include \"repo.h\"\nint main() {\n    RepoT t;\n    t.save(1);\n    RepoA a;\n    a.save(2);\n    \
+                   auto u = std::make_unique<Repo>();\n    u->save(3);\n    return 0;\n}\n";
+        let other = "class Other {\npublic:\n    void save(int n) {}\n};\n";
+        let got = cxx(
+            &[("repo.h", h), ("main.cpp", src), ("other.h", other)],
+            "Repo",
+            "save",
+            "repo.h",
+        );
+        let rows: Vec<(usize, Confidence)> = got.iter().map(|g| (g.0, g.1)).collect();
+        assert_eq!(
+            rows,
+            [
+                (4, Confidence::Exact),
+                (6, Confidence::Exact),
+                (8, Confidence::Exact)
+            ],
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn cxx_a_local_named_parent_is_a_value() {
+        let src = "class Node {\npublic:\n    Node* Last() { return 0; }\n};\nclass Other {\npublic:\n    Node* Last() { return 0; }\n};\n\
+                   int main() {\n    {\n        Node* parent = 0;\n        parent->Last();\n    }\n    return 0;\n}\n";
+        let got = cxx(&[("m.cpp", src)], "Node", "Last", "m.cpp");
+        assert_eq!(got, [(12, Confidence::Exact, "Node (local)".to_string())]);
+    }
+
+    /// `(line, label)` of [`cxx`]'s rows.
+    fn cxx_rows(files: &[(&str, &str)], owner: &str, def_file: &str) -> Vec<(usize, Confidence)> {
+        let got = cxx(files, owner, "save", def_file);
+        got.iter().map(|g| (g.0, g.1)).collect()
+    }
+
+    #[test]
+    fn cxx_a_qualified_or_unparsed_call_in_a_method_is_no_this_call() {
+        let src = [
+            "namespace util { void save(int n) {} }",
+            "void save(int n) {}",
+            "class Client { public: static Client* make() { return 0; } void save(int n) {} };",
+            "class Repo {",
+            "public:",
+            "    void save(int n) {}",
+            "    void run() {",
+            "        util::save(1);",
+            "        ::save(2);",
+            "        Client::make()->save(3);",
+            "        save(4);",
+            "    }",
+            "};",
+        ]
+        .join("\n");
+        let rows = cxx_rows(&[("r.cpp", &src)], "Repo", "r.cpp");
+        assert_eq!(rows, [(11, Confidence::Exact)]);
+    }
+
+    #[test]
+    fn cxx_base_and_self_are_values() {
+        let src = [
+            "class Repo { public: void save(int n) {} };",
+            "class Root { public: void save(int n) {} };",
+            "class Kid : public Root {",
+            "public:",
+            "    void work(Repo* base, Repo* self) {",
+            "        base->save(1);",
+            "        self->save(2);",
+            "    }",
+            "};",
+        ]
+        .join("\n");
+        let got = cxx(&[("k.cpp", &src)], "Repo", "save", "k.cpp");
+        let param = |l| (l, Confidence::Exact, "Repo (param)".to_string());
+        assert_eq!(got, [param(6), param(7)]);
+    }
+
+    #[test]
+    fn cxx_an_alias_is_meant_where_it_is_visible() {
+        let repo = "class Repo { public: void save(int n) {} };\nnamespace detail {\nusing Base = Repo;\n}\n";
+        let base = "class Base { public: void save(int n) {} };\n";
+        let main = "#include \"base.hpp\"\nvoid go(Base& b) {\n    b.save(1);\n}\n";
+        let uses = [
+            "#include \"repo.hpp\"",
+            "namespace detail {",
+            "void f(Base& b) {",
+            "    b.save(2);",
+            "}",
+            "}",
+            "void g(detail::Base& d) {",
+            "    d.save(3);",
+            "}",
+        ]
+        .join("\n");
+        let files = [
+            ("repo.hpp", repo),
+            ("base.hpp", base),
+            ("main.cpp", main),
+            ("use.cpp", &uses),
+        ];
+        let rows = |owner: &str, def: &str| -> Vec<(String, usize, Confidence)> {
+            let got = run(&files, owner, "save", Some((def, &[])));
+            let file = |p: &str| p.rsplit('/').next().unwrap_or("").to_string();
+            got.into_iter().map(|g| (file(&g.0), g.1, g.2)).collect()
+        };
+        let e = Confidence::Exact;
+        assert_eq!(
+            rows("Repo", "repo.hpp"),
+            [("use.cpp".to_string(), 4, e), ("use.cpp".to_string(), 8, e)]
+        );
+        assert_eq!(rows("Base", "base.hpp"), [("main.cpp".to_string(), 3, e)]);
+    }
+
+    const STATIC_TWINS: &str = "namespace billing {\nclass Client {\npublic:\n    static void save(int n) {}\n};\n}\n\
+                                namespace shipping {\nclass Client {\npublic:\n    static void save(int n) {}\n};\n}\n";
+
+    #[test]
+    fn cxx_a_static_receiver_in_a_free_function_is_its_namespace_s_twin() {
+        let app = "namespace shipping {\nvoid a() {\n    Client::save(1);\n}\n}\nnamespace billing {\nvoid z() {\n    Client::save(2);\n}\n}\n";
+        let got = cxx(
+            &[("clients.hpp", STATIC_TWINS), ("app.cpp", app)],
+            "Client",
+            "save",
+            "clients.hpp",
+        );
+        assert_eq!(
+            got,
+            [(8, Confidence::Exact, "billing.Client (static)".to_string())]
+        );
+    }
+
+    #[test]
+    fn cxx_a_closed_namespace_block_no_longer_encloses() {
+        let app = "namespace billing {\nvoid helper() {}\n}\nclass App {\n    void run() {\n        Client::save(1);\n    }\n};\n";
+        let got = cxx(
+            &[("clients.hpp", STATIC_TWINS), ("app.cpp", app)],
+            "Client",
+            "save",
+            "clients.hpp",
+        );
+        // Outside both namespaces: either twin, only probably.
+        let rows: Vec<(usize, Confidence)> = got.iter().map(|g| (g.0, g.1)).collect();
+        assert_eq!(rows, [(6, Confidence::Probable)], "{got:?}");
+    }
+
+    #[test]
+    fn cxx_a_using_namespace_in_a_function_body_stays_there() {
+        let app = "using namespace shipping;\nvoid run() {\n    Client::save(1);\n}\nvoid inner() {\n    using namespace billing;\n}\n\
+                   void later() {\n    using namespace billing;\n    Client::save(2);\n}\n";
+        let got = cxx(
+            &[("clients.hpp", STATIC_TWINS), ("app.cpp", app)],
+            "Client",
+            "save",
+            "clients.hpp",
+        );
+        let rows: Vec<(usize, Confidence)> = got.iter().map(|g| (g.0, g.1)).collect();
+        // `later` opens both: either twin, only probably.
+        assert_eq!(rows, [(10, Confidence::Probable)], "{got:?}");
+    }
+
+    #[test]
+    fn cxx_an_override_below_a_non_overriding_class_is_reached_through_it() {
+        let src = [
+            "class Base {",
+            "public:",
+            "    virtual void save(int n) {}",
+            "};",
+            "class Other : public Base {};",
+            "class Sub : public Other {",
+            "public:",
+            "    void save(int n) override {}",
+            "};",
+            "class Multi : public Other {};",
+            "class Plain { public: void save(int n) {} };",
+            "class Kid : public Plain {};",
+            "class Hider : public Plain { public: void save(int n) {} };",
+            "void go(Other* o, Multi m, Kid k) {",
+            "    o->save(1);",
+            "    m.save(2);",
+            "    k.save(3);",
+            "}",
+        ]
+        .join("\n");
+        let (e, h) = (Confidence::Exact, Confidence::Hierarchy);
+        let files = [("a.cpp", src.as_str())];
+        // `Multi` has no override below it; `Plain::save` is not virtual, so `Hider` hides it.
+        assert_eq!(cxx_rows(&files, "Base", "a.cpp"), [(15, h), (16, e)]);
+        assert_eq!(cxx_rows(&files, "Sub", "a.cpp"), [(15, h)]);
+        assert_eq!(cxx_rows(&files, "Plain", "a.cpp"), [(17, e)]);
+    }
+
+    #[test]
+    fn cxx_a_class_named_like_a_rust_wrapper_has_its_own_methods() {
+        let h = "class Other { public: void save(int n) {} };\n\
+                 template <class T> class Box {\npublic:\n    T get() { return T(); }\n    void save(int n) {}\n};\n";
+        let src = "#include \"r.hpp\"\nint main() {\n    Box<Other> b;\n    b.get().save(1);\n    b.save(2);\n    return 0;\n}\n";
+        let files = [("r.hpp", h), ("main.cpp", src)];
+        assert_eq!(cxx_rows(&files, "Other", "r.hpp"), [(4, Confidence::Exact)]);
+        assert_eq!(cxx_rows(&files, "Box", "r.hpp"), [(5, Confidence::Exact)]);
+    }
+
+    #[test]
+    fn cxx_a_crtp_call_is_its_deriving_class_s() {
+        let crtp = "template <class D> class Crtp {\npublic:\n    void run() { static_cast<D*>(this)->save(1); }\n};\n";
+        let h = format!(
+            "{crtp}class Impl : public Crtp<Impl> {{\npublic:\n    void save(int n) {{}}\n}};\n\
+             class Repo {{ public: void save(int n) {{}} }};\n"
+        );
+        let files = [("c.hpp", h.as_str())];
+        assert_eq!(cxx_rows(&files, "Impl", "c.hpp"), [(3, Confidence::Exact)]);
+        assert_eq!(cxx_rows(&files, "Repo", "c.hpp"), []);
+        // No class known to derive from it: any class's, only probably.
+        let open = format!(
+            "{crtp}class Repo {{ public: void save(int n) {{}} }};\nclass Other {{ public: void save(int n) {{}} }};\n"
+        );
+        let files = [("c.hpp", open.as_str())];
+        assert_eq!(
+            cxx_rows(&files, "Repo", "c.hpp"),
+            [(3, Confidence::Probable)]
+        );
+    }
+
+    #[test]
+    fn cxx_a_call_on_a_cast_is_the_cast_class_s() {
+        let src = [
+            "class Node {",
+            "public:",
+            "    const Node* save(int n) const { return 0; }",
+            "    Node* save(int n) {",
+            "        return const_cast<Node*>(const_cast<const Node*>(this)->save(n));",
+            "    }",
+            "};",
+            "class Handle { public: Node* save(int n) { return 0; } };",
+        ]
+        .join("\n");
+        let files = [("n.hpp", src.as_str())];
+        assert_eq!(cxx_rows(&files, "Node", "n.hpp"), [(5, Confidence::Exact)]);
+        assert_eq!(cxx_rows(&files, "Handle", "n.hpp"), []);
+    }
+
+    #[test]
+    fn cxx_a_middle_class_bringing_the_base_s_method_in_keeps_its_callers() {
+        let src = [
+            "class Base {",
+            "public:",
+            "    void save(int n) {}",
+            "};",
+            "class Mid : public Base {",
+            "public:",
+            "    using Base::save;",
+            "    void save(const char* s) {}",
+            "};",
+            "class Leaf : public Mid {};",
+            "void go(Leaf l, Mid m) {",
+            "    l.save(1);",
+            "    m.save(2);",
+            "}",
+        ]
+        .join("\n");
+        let h = Confidence::Hierarchy;
+        assert_eq!(
+            cxx_rows(&[("a.cpp", &src)], "Base", "a.cpp"),
+            [(12, h), (13, h)]
+        );
+    }
+
+    #[test]
+    fn cxx_scopes_track_braces_past_comments_and_strings() {
+        let src = "namespace a {\n// }\nconst char* s = \"}\";\nchar c = '}';\nnamespace {\nint x;\n}\n\
+                   namespace b::c {\nusing namespace d;\n}\n}\nint tail;\n";
+        let sc = cxx_scopes(src);
+        let at = |w: &str| src.find(w).unwrap_or(0);
+        assert_eq!(ns_in(Some(&sc), at("int x")), "a");
+        assert_eq!(ns_in(Some(&sc), at("using namespace d")), "b.c");
+        assert_eq!(ns_in(Some(&sc), at("int tail")), GLOBAL);
+        let us: Vec<(&str, bool)> = (sc.usings.iter())
+            .map(|(_, w, e)| (w.as_str(), *e < at("int tail")))
+            .collect();
+        assert_eq!(us, [("d", true)]);
     }
 }
