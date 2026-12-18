@@ -9511,6 +9511,96 @@ class B {
             Not("Circle.area", "sq.area()", ""),
         ],
     },
+    Case {
+        lang: "angular-template-owner-by-template-url",
+        files: &[
+            (
+                "src/app/xray/x-ray-page.component.ts",
+                "import { Component } from '@angular/core';\n@Component({\n  selector: 'gf-x-ray-page',\n  templateUrl: './x-ray-page.component.html'\n})\nexport class GfXRayPageComponent {\n  isLoading = false;\n  ready = true;\n  total = 0;\n  price = 1;\n  onRulesUpdated(event: any) { }\n}\n",
+            ),
+            (
+                "src/app/xray/x-ray-page.component.html",
+                "<gf-rules (rulesUpdated)=\"onRulesUpdated($event)\"></gf-rules>\n@if (!isLoading && ready) { <i>x</i> }\n@let total = price * 2;\n<b>{{ total }}</b>\n<input #isLoading /> {{ isLoading.value }}\n",
+            ),
+            (
+                "src/app/card/user-card.ts",
+                "import { Component } from '@angular/core';\n@Component({ selector: 'app-user-card', templateUrl: './user-card.html' })\nexport class UserCard {\n  name = '';\n  save(a: number) { }\n}\n",
+            ),
+            (
+                "src/app/card/user-card.html",
+                "<button (click)=\"save(1)\">{{ name }}</button>\n",
+            ),
+            (
+                "src/app/home/home-summary.component.ts",
+                "import { Component } from '@angular/core';\n@Component({ selector: 'gf-home-summary', templateUrl: 'home-summary.html' })\nexport class GfHomeSummaryComponent {\n  update() { }\n}\n",
+            ),
+            (
+                "src/app/home/home-summary.html",
+                "<a (click)=\"update()\">u</a>\n",
+            ),
+            (
+                "src/app/shared/a.component.ts",
+                "import { Component } from '@angular/core';\n@Component({ selector: 'app-a', templateUrl: './list.component.html' })\nexport class AComponent { reload() { } }\n",
+            ),
+            (
+                "src/app/shared/b.component.ts",
+                "import { Component } from '@angular/core';\n@Component({ selector: 'app-b', templateUrl: './list.component.html' })\nexport class BComponent { reload() { } }\n",
+            ),
+            (
+                "src/app/shared/list.component.html",
+                "<button (click)=\"reload()\">x</button>\n",
+            ),
+            (
+                "src/app/inh/base.ts",
+                "export abstract class BasePage { refresh(n: number) { } }\n",
+            ),
+            (
+                "src/app/inh/detail.page.ts",
+                "import { Component } from '@angular/core';\nimport { BasePage } from './base';\n@Component({ selector: 'app-detail', templateUrl: './detail.page.html' })\nexport class GfDetailPage extends BasePage { }\n",
+            ),
+            (
+                "src/app/inh/detail.page.html",
+                "<ion-button (click)=\"refresh(2)\">r</ion-button>\n",
+            ),
+        ],
+        checks: &[
+            // The class is the one whose `templateUrl` names the file, not its file name's.
+            Has(
+                "GfXRayPageComponent.onRulesUpdated",
+                "onRulesUpdated($event)",
+                "exact: GfXRayPageComponent",
+            ),
+            Has(
+                "onRulesUpdated",
+                "onRulesUpdated($event)",
+                "in `GfXRayPageComponent`",
+            ),
+            // `&&` ends the grammar's text node; the `@if` condition reads on past it.
+            Has(
+                "GfXRayPageComponent.ready",
+                "@if (!isLoading && ready)",
+                "exact",
+            ),
+            Has("GfXRayPageComponent.isLoading", "@if (!isLoading", "exact"),
+            Has("GfXRayPageComponent.price", "@let total = price", "exact"),
+            // `#isLoading` and `@let total` shadow the members.
+            Not("GfXRayPageComponent.isLoading", "isLoading.value", ""),
+            Not("GfXRayPageComponent.total", "{{ total }}", ""),
+            // New-style file names: `user-card.html` of `user-card.ts` or `.component.ts`.
+            Has("UserCard.save", "save(1)", "exact: UserCard"),
+            Has("UserCard.name", "{{ name }}", "exact: UserCard"),
+            Has(
+                "GfHomeSummaryComponent.update",
+                "update()",
+                "exact: GfHomeSummaryComponent",
+            ),
+            // A shared template is each owner's.
+            Has("AComponent.reload", "reload()", "exact: AComponent"),
+            Has("BComponent.reload", "reload()", "exact: BComponent"),
+            // An inherited member called from the template is the base's.
+            Has("BasePage.refresh", "refresh(2)", "GfDetailPage"),
+        ],
+    },
 ];
 
 /// Listed calls as (`- path:line in `fn` [tag]`, snippet) pairs.

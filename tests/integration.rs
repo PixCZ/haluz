@@ -8475,3 +8475,45 @@ fn long_chains_and_deep_nesting_resolve_without_blowup() {
         }
     }
 }
+
+#[test]
+fn impact_lists_angular_template_uses_of_component_members() {
+    let fx = TempFixture::new("ng_template_impact");
+    fx.write(
+        "src/app/x-ray-page.component.ts",
+        "import { Component } from '@angular/core';\n@Component({\n  selector: 'gf-x-ray-page',\n  templateUrl: './x-ray-page.component.html'\n})\nexport class GfXRayPageComponent {\n  onRulesUpdated(event: any, force: boolean) { }\n  reset(event?: any) { }\n}\n",
+    );
+    fx.write(
+        "src/app/x-ray-page.component.html",
+        "<gf-rules (rulesUpdated)=\"onRulesUpdated($event)\"></gf-rules>\n@if (isLoading) { <span (click)=\"reset()\">x</span> }\n",
+    );
+    let diff = "diff --git a/src/app/x-ray-page.component.ts b/src/app/x-ray-page.component.ts\n--- a/src/app/x-ray-page.component.ts\n+++ b/src/app/x-ray-page.component.ts\n@@ -6,4 +6,4 @@\n export class GfXRayPageComponent {\n-  isLoading = false;\n-  onRulesUpdated(event: any) { }\n-  reset() { }\n+  onRulesUpdated(event: any, force: boolean) { }\n+  reset(event?: any) { }\n }\n";
+    let out = impact_stdin(fx.path(), diff.as_bytes());
+    let section = |name: &str| {
+        let at = out
+            .find(&format!("## Target: `{name}`"))
+            .unwrap_or(out.len());
+        let rest = &out[at..];
+        rest[1..]
+            .find("\n## ")
+            .map_or(rest, |e| &rest[..e + 1])
+            .to_string()
+    };
+    // A template call that no longer fits the signature breaks; one that still fits does not.
+    assert!(
+        section("GfXRayPageComponent.onRulesUpdated")
+            .contains("- src/app/x-ray-page.component.html:1 `GfXRayPageComponent` [breaking]"),
+        "{out}"
+    );
+    let reset = section("GfXRayPageComponent.reset");
+    assert!(
+        reset.contains("x-ray-page.component.html:2") && !reset.contains("[breaking]"),
+        "{out}"
+    );
+    // A removed property lists its template reads.
+    assert!(
+        section("GfXRayPageComponent.isLoading")
+            .contains("- src/app/x-ray-page.component.html:2 `GfXRayPageComponent` [breaking]"),
+        "{out}"
+    );
+}

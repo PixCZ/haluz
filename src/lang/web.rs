@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tree_sitter::{Language, Node, Parser, Range, Tree};
 
@@ -8,6 +8,7 @@ use crate::ir::{
 };
 use crate::lang::ts_js::TypeScriptLayer;
 use crate::lang::{LanguageLayer, compact_signature, node_span, node_text, top_level_vars};
+use crate::search::MAX_FILE_BYTES;
 
 pub struct HtmlLayer;
 pub struct CssLayer;
@@ -223,6 +224,7 @@ fn walk_template(
     let mut ctx = HtmlCtx {
         path,
         src,
+        src_text: std::str::from_utf8(src).unwrap_or_default(),
         companion,
         ts_parser: if has_ts { Some(&mut ts_parser) } else { None },
         locals: HashSet::new(),
@@ -367,12 +369,33 @@ impl LanguageLayer for CssLayer {
     }
 }
 
-/// Derives companion Angular class name from template filenames like `cit-header.component.html`
-/// -> `CitHeaderComponent` or `poplatky-obcan.page.html` -> `PoplatkyObcanPage`.
+/// The class an external Angular template is guessed to belong to, from its file name:
+/// `cit-header.component.html` -> `CitHeaderComponent`, `user-card.html` -> `UserCard`. A query
+/// rebinds the template to the class whose `templateUrl` names it (resolve.rs).
+pub(crate) fn template_class_guess(path: &Path) -> String {
+    pascal_case(
+        &path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .replace('.', "-"),
+    )
+}
+
+/// Where the class of template `x.html` usually lives: `x.ts`, or `x.component.ts` for a
+/// template named in the new style next to an old-style class file.
+pub(crate) fn template_siblings(path: &Path) -> [PathBuf; 2] {
+    [
+        path.with_extension("ts"),
+        path.with_extension("component.ts"),
+    ]
+}
+
+/// The guessed class of a file that is an Angular template: one named like `x.component.html`,
+/// or one a sibling `.ts` names (`user-card.html` of `user-card.ts`; a read each, no scan).
 fn derive_angular_component_type(path: &Path) -> Option<String> {
-    let stem = path.file_stem()?.to_str()?;
-    let lower = stem.to_ascii_lowercase();
-    let is_angular = [
+    let stem = path.file_stem()?.to_str()?.to_ascii_lowercase();
+    let suffixed = [
         ".component",
         ".page",
         ".dialog",
@@ -382,21 +405,20 @@ fn derive_angular_component_type(path: &Path) -> Option<String> {
         ".view",
     ]
     .iter()
-    .any(|suf| lower.ends_with(suf));
-    if !is_angular {
-        return None;
-    }
-    let mut out = String::new();
-    for seg in stem.split(['-', '_', '.']) {
-        let mut chars = seg.chars();
-        if let Some(first) = chars.next() {
-            for up in first.to_uppercase() {
-                out.push(up);
-            }
-            out.push_str(chars.as_str());
-        }
-    }
-    if out.is_empty() { None } else { Some(out) }
+    .any(|suf| stem.ends_with(suf));
+    let named_by_sibling = || {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        template_siblings(path).iter().any(|ts| {
+            crate::vfs::read_file_capped(ts, MAX_FILE_BYTES).is_some_and(|ts| {
+                find(&ts, b"templateUrl", 0).is_some() && find(&ts, name.as_bytes(), 0).is_some()
+            })
+        })
+    };
+    let template = suffixed || (!is_component(path) && named_by_sibling());
+    Some(template_class_guess(path)).filter(|n| template && !n.is_empty())
 }
 
 // --- HTML / Angular / Vue / Svelte via tree-sitter-html ---
@@ -404,6 +426,7 @@ fn derive_angular_component_type(path: &Path) -> Option<String> {
 struct HtmlCtx<'a> {
     path: &'a Path,
     src: &'a [u8],
+    src_text: &'a str,
     companion: Option<&'a str>,
     ts_parser: Option<&'a mut Parser>,
     /// Template-declared names (`@for (a of ..)`, `let a`, `as a`, `#ref`, `v-for="a in .."`),
@@ -803,43 +826,67 @@ fn extract_text_bindings(text_node: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut
         return;
     }
 
+    // The grammar ends a text node at `&`, `<` and `>`, so `@if (a && b)` / `{{ n > 0 }}` spill
+    // into the nodes after it: an expression opened in this node is read on into the file.
+    let tail = (ctx.src_text.get(base_byte..))
+        .filter(|t| t.starts_with(text))
+        .unwrap_or(text);
     let mut search_from = 0usize;
-    while let Some(rel_open) = text[search_from..].find("{{") {
+    while let Some(rel_open) = text.get(search_from..).and_then(|t| t.find("{{")) {
         let open = search_from + rel_open + 2;
-        if let Some(rel_close) = text[open..].find("}}") {
-            let expr = &text[open..open + rel_close];
-            let line_delta = text[..open].bytes().filter(|&b| b == b'\n').count();
-            extract_ts_expr_calls(
-                ctx,
-                expr,
-                base_line + line_delta,
-                base_byte + open,
-                false,
-                facts,
-            );
-            search_from = open + rel_close + 2;
-        } else {
+        let Some(rel_close) = tail[open..].find("}}") else {
             break;
-        }
+        };
+        let expr = &tail[open..open + rel_close];
+        let line_delta = tail[..open].bytes().filter(|&b| b == b'\n').count();
+        extract_ts_expr_calls(
+            ctx,
+            expr,
+            base_line + line_delta,
+            base_byte + open,
+            false,
+            facts,
+        );
+        search_from = open + rel_close + 2;
     }
 
     // Angular control flow `@if (...)`, `@else if (...)`, `@for (...)`, `@switch (...)`
-    let bytes = text.as_bytes();
+    let bytes = tail.as_bytes();
     let mut i = 0usize;
-    while i < bytes.len() {
+    while i < text.len() {
         if bytes[i] == b'@' {
-            let rest = &text[i + 1..];
+            let rest = &tail[i + 1..];
             let kw_end = rest
                 .find(|c: char| !c.is_ascii_alphabetic())
                 .unwrap_or(rest.len());
             let kw = &rest[..kw_end];
-            if matches!(kw, "if" | "for" | "switch" | "else")
-                && let Some(p_rel) = rest[kw_end..].find('(')
+            let mut after = rest[kw_end..].trim_start();
+            if kw == "else" {
+                after = after.strip_prefix("if").map_or(after, str::trim_start);
+            }
+            // `@let total = price * 2;` declares a template local, read like `let` in `*ngFor`.
+            if kw == "let"
+                && rest[kw_end..].starts_with(char::is_whitespace)
+                && let Some(end) = rest.find(';')
             {
-                let open = i + 1 + kw_end + p_rel;
+                let line_delta = tail[..i].bytes().filter(|&b| b == b'\n').count();
+                let expr = &rest[..end];
+                extract_ts_expr_calls(
+                    ctx,
+                    expr,
+                    base_line + line_delta,
+                    base_byte + i + 1,
+                    false,
+                    facts,
+                );
+                i += 1 + end;
+                continue;
+            }
+            if matches!(kw, "if" | "for" | "switch" | "else") && after.starts_with('(') {
+                let open = tail.len() - after.len();
                 if let Some(close) = find_matching_paren(bytes, open) {
-                    let expr = &text[open + 1..close];
-                    let line_delta = text[..open + 1].bytes().filter(|&b| b == b'\n').count();
+                    let expr = &tail[open + 1..close];
+                    let line_delta = tail[..open + 1].bytes().filter(|&b| b == b'\n').count();
                     extract_ts_expr_calls(
                         ctx,
                         expr,

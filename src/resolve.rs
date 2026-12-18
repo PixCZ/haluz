@@ -1227,15 +1227,76 @@ impl QuerySession {
         if missing.is_empty() {
             return;
         }
+        let mut templates = Vec::new();
         for (path, content, mut facts) in parse_files_parallel(&missing, self.focus.as_deref()) {
             add_removed_defs(&path, &mut facts);
+            if facts.lang == LangId::Html && !crate::lang::web::is_component(&path) {
+                templates.push(path.clone());
+            }
             self.sources.insert(path.clone(), content);
             self.files.insert(path.clone(), facts);
             self.index_types(&path);
         }
+        self.bind_templates(&templates);
         // A receiver left unresolved may resolve with the new files' declarations.
         self.receiver_memo.clear();
         self.inferred_returns.clear();
+    }
+
+    /// An external Angular template belongs to the classes whose `@Component` names it in
+    /// `templateUrl` (`GfXRayPageComponent` of `x-ray-page.component.html`), not to the class its
+    /// file name suggests, which the extractor bound it to. Owners come from the loaded `.ts`
+    /// files and the template's sibling `.ts` files, read directly; with none, the guess stays.
+    fn bind_templates(&mut self, templates: &[PathBuf]) {
+        if templates.is_empty() {
+            return;
+        }
+        let mut named: Vec<(PathBuf, String)> = (self.sources.iter())
+            .filter(|(p, _)| p.extension().is_some_and(|e| e == "ts"))
+            .flat_map(|(p, src)| template_urls(p, src))
+            .collect();
+        for t in templates {
+            for ts in crate::lang::web::template_siblings(t) {
+                if !self.sources.contains_key(&ts)
+                    && let Some(b) =
+                        crate::vfs::read_file_capped(&ts, crate::search::MAX_FILE_BYTES)
+                    && let Ok(src) = String::from_utf8(b)
+                {
+                    named.extend(template_urls(&ts, &src));
+                }
+            }
+            let mut owners: Vec<String> = Vec::new();
+            for (_, c) in named.iter().filter(|(p, _)| p == t) {
+                if !owners.contains(c) {
+                    owners.push(c.clone());
+                }
+            }
+            let (Some(first), Some(facts)) = (owners.first(), self.files.get_mut(t)) else {
+                continue;
+            };
+            let guess = crate::lang::web::template_class_guess(t);
+            for c in facts.calls.iter_mut().chain(facts.method_refs.iter_mut()) {
+                if c.enclosing_type.as_deref() == Some(&guess) {
+                    c.enclosing_type = Some(first.clone());
+                }
+            }
+            for s in &mut facts.symbols {
+                if s.owner_type.as_deref() == Some(&guess) {
+                    s.owner_type = Some(first.clone());
+                }
+            }
+            // A template several components share is each one's: its uses fit every owner.
+            let bound: Vec<CallSite> = (facts.calls.iter())
+                .filter(|c| c.enclosing_type.as_ref() == Some(first))
+                .cloned()
+                .collect();
+            for other in &owners[1..] {
+                facts.calls.extend(bound.iter().cloned().map(|c| CallSite {
+                    enclosing_type: Some(other.clone()),
+                    ..c
+                }));
+            }
+        }
     }
 
     /// Sets the name parsing trims facts to (`None`: keep all). Files trimmed for another name
@@ -1404,16 +1465,7 @@ impl QuerySession {
         };
         match lang {
             LangId::TypeScript | LangId::JavaScript if module.starts_with('.') => {
-                let mut target = from.parent().map(Path::to_path_buf).unwrap_or_default();
-                for seg in module.split('/') {
-                    match seg {
-                        "." | "" => {}
-                        ".." => {
-                            target.pop();
-                        }
-                        s => target.push(s),
-                    }
-                }
+                let target = join_relative(from, module);
                 // ESM TypeScript imports `./repo.js` for `repo.ts`.
                 let bare = match target.extension().and_then(|e| e.to_str()) {
                     Some("js" | "ts" | "tsx" | "jsx" | "mjs" | "cjs" | "mts" | "cts") => {
@@ -8157,6 +8209,59 @@ fn text_receiver(head: &str) -> Option<ReceiverExpr> {
         [one] => ReceiverExpr::Ident(one.clone()),
         _ => ReceiverExpr::FieldChain(parts),
     })
+}
+
+/// `./a/../b.ts` taken from the directory of `from`.
+fn join_relative(from: &Path, rel: &str) -> PathBuf {
+    let mut target = from.parent().map(Path::to_path_buf).unwrap_or_default();
+    for seg in rel.split('/') {
+        match seg {
+            "." | "" => {}
+            ".." => {
+                target.pop();
+            }
+            s => target.push(s),
+        }
+    }
+    target
+}
+
+/// The templates a `.ts` file's `templateUrl`s name, each with its class: a decorator's class is
+/// the first one declared after it.
+fn template_urls(ts: &Path, src: &str) -> Vec<(PathBuf, String)> {
+    let mut out = Vec::new();
+    for (at, key) in src.match_indices("templateUrl") {
+        let Some(rest) = src[at + key.len()..].trim_start().strip_prefix(':') else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(q) = rest
+            .chars()
+            .next()
+            .filter(|c| matches!(c, '\'' | '"' | '`'))
+        else {
+            continue;
+        };
+        let Some(end) = rest[1..].find(q).map(|e| e + 1) else {
+            continue;
+        };
+        let template = join_relative(ts, &rest[1..end]);
+        let after = &rest[end..];
+        let class = after.match_indices("class ").find_map(|(i, _)| {
+            // `export default class X`, `}) class X`; not `// the class below`.
+            let line = after[..i].rsplit('\n').next().unwrap_or_default();
+            let word_start = (line.split_whitespace())
+                .all(|w| matches!(w, "export" | "default" | "abstract") || w.ends_with(')'));
+            let name: String = after[i + 6..]
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
+                .collect();
+            (word_start && !name.is_empty()).then_some(name)
+        });
+        out.extend(class.map(|c| (template, c)));
+    }
+    out
 }
 
 /// Lowercase name without `.`, `_`, `-`, so `repo_service`, `repo.service` and `RepoService`
