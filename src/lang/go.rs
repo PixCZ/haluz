@@ -595,12 +595,25 @@ fn extract_call(
     });
 }
 
+/// A composite literal's type with its package kept (`billing.Client`): which of same-named
+/// types of several packages it builds.
+fn literal_type(t: Node<'_>, src: &[u8]) -> String {
+    let t = match t.kind() {
+        "generic_type" => t.child_by_field_name("type").unwrap_or(t),
+        _ => t,
+    };
+    match t.kind() {
+        "qualified_type" => node_text(t, src).to_string(),
+        _ => normalize_type_name(node_text(t, src)),
+    }
+}
+
 fn infer_expr_source(node: Node<'_>, src: &[u8], recv_var: Option<&str>) -> Option<TypeSource> {
     let node = unwrap_go_wrappers(node);
     match node.kind() {
         "composite_literal" => node
             .child_by_field_name("type")
-            .map(|t| TypeSource::Constructed(normalize_type_name(node_text(t, src)))),
+            .map(|t| TypeSource::Constructed(literal_type(t, src))),
         // `c := in.(*Command)`: the asserted type.
         "type_assertion_expression" => node
             .child_by_field_name("type")
@@ -673,7 +686,7 @@ fn parse_receiver_uncached(
         }
         "composite_literal" => node
             .child_by_field_name("type")
-            .map(|t| ReceiverExpr::Constructed(normalize_type_name(node_text(t, src)))),
+            .map(|t| ReceiverExpr::Constructed(literal_type(t, src))),
         "selector_expression" => {
             let mut chain = Vec::new();
             collect_selector_chain(node, src, recv_var, &mut chain);
@@ -748,7 +761,7 @@ fn parse_args(args_node: Node<'_>, src: &[u8], recv_var: Option<&str>) -> Vec<Ar
             "identifier" => ArgExpr::Ident(node_text(arg, src).to_string()),
             "composite_literal" => arg
                 .child_by_field_name("type")
-                .map(|t| ArgExpr::Constructed(normalize_type_name(node_text(t, src))))
+                .map(|t| ArgExpr::Constructed(literal_type(t, src)))
                 .unwrap_or(ArgExpr::Unknown),
             "call_expression" => {
                 if let Some(func) = arg.child_by_field_name("function") {

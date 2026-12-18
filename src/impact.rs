@@ -57,6 +57,8 @@ const FOCUS_TOTAL: usize = 1000;
 const TARGET_CAP_NOTE: &str = "target list capped at";
 /// The reason of a removed definition's mention that no lookup resolved.
 const UNRESOLVED_MENTION: &str = "mention not resolved";
+/// A retyped member's literal key whose value type a parse does not tell: listed, not marked.
+const VALUE_UNREAD: &str = "literal key, value type not read";
 /// Breaking call sites past which a change's blast radius is high: a handful can be fixed by
 /// hand in one sitting, more is a migration.
 const BREAKING_HIGH: usize = 5;
@@ -740,6 +742,7 @@ impl TargetSeed {
             shape: None,
             variants: Vec::new(),
             overrode: false,
+            retyped: None,
         }
     }
 }
@@ -772,6 +775,8 @@ struct TargetSeed {
     variants: Vec<Contract>,
     /// A removed method that was itself marked as overriding: what overrides it still does.
     overrode: bool,
+    /// A retyped field's old and new type: a literal of the old one no longer fits.
+    retyped: Option<(String, String)>,
 }
 
 fn analyze_at_root(
@@ -1686,7 +1691,9 @@ fn seed_file(
         );
         // An added abstract method its implementors lack, or a changed one they still define
         // in its old form.
-        if (kind == Some("added") || kind == Some("signature") && contract.is_some())
+        // A body taken away (a default method made required) is one they must now define.
+        if (matches!(kind, Some("added" | "body"))
+            || kind == Some("signature") && contract.is_some())
             && let Some(owner) = abstract_owner(sym, facts, src)
         {
             abstract_added.insert((qname.clone(), rel.clone()), owner);
@@ -1883,6 +1890,7 @@ fn seed_file(
                     .map(Box::new),
                 variants: Vec::new(),
                 overrode: false,
+                retyped: None,
             };
             // A changed field, property or enum member is a target of its own: its
             // accesses resolve, while its type reports every mention of the type. A
@@ -1898,9 +1906,16 @@ fn seed_file(
                 .collect();
             for &(fi, f) in &fields {
                 let (start, end) = (f.span.start_line, f.span.end_line);
+                let mut retyped = None;
                 let (change, contract, old) = match cmp {
                     Some(_) => match label(At::Field(t, fi)) {
-                        Some(l) => carry(l),
+                        Some(l) => {
+                            retyped = (l.kind == "signature")
+                                .then(|| verdict::declared_type(&l.old_head, &f.name))
+                                .flatten()
+                                .zip(f.type_ref.as_ref().map(|r| r.raw.clone()));
+                            carry(l)
+                        }
                         None => continue,
                     },
                     // A property with accessors, a Python `self.x` in `__init__`, a
@@ -1933,6 +1948,7 @@ fn seed_file(
                     shape: None,
                     variants: Vec::new(),
                     overrode: false,
+                    retyped,
                 });
             }
             match cmp {
@@ -2122,7 +2138,30 @@ fn init_targets(
             let change = seed.change;
             let contract = seed.contract.clone();
             let fallback = seed.fallback.clone();
+            let mut keys = member_literals(&seed, root, changed_file_set);
+            keys.extend(use_lines(&seed, root, changed_file_set));
             let mut outcome = init_target_bfs(seed, root, changed_file_set);
+            if let Ok(TargetInitOutcome::Active(state)) = &mut outcome {
+                for c in keys {
+                    let key = (c.path.clone(), c.line, String::new());
+                    if is_non_prod_path(Path::new(&c.path)) {
+                        // A test's unread value stays unmarked as a mention does.
+                        let unread = c.reason == VALUE_UNREAD;
+                        state.test_map.entry(key).or_insert_with(|| TestRef {
+                            path: c.path,
+                            line: c.line,
+                            enclosing: if unread { String::new() } else { c.enclosing },
+                            depth: 1,
+                            via: None,
+                            confidence: if unread { "possible" } else { c.confidence },
+                            snippet: c.snippet,
+                            breaking: false,
+                        });
+                    } else {
+                        state.prod_map.entry(key).or_insert(c);
+                    }
+                }
+            }
             if let Ok(TargetInitOutcome::Active(state)) = &mut outcome
                 && removed
             {
@@ -2645,9 +2684,15 @@ fn summarize_targets(
             .map(|o| o.key.clone());
         let own_file = |p: &str| !name.contains('.') && home_key.as_deref() == Some(p);
         // A mention naming the member through its owner (`UserService::describe`) means it.
+        // A removed free definition's old module names it too (`text::upper`, Go's `util.Pad`).
+        let module =
+            (home_key.as_deref()).and_then(|k| Some(verdict::module_name(k, path_lang(k)?)));
         let qualified = |text: &str| {
-            (name.rsplit_once('.')).is_some_and(|(o, m)| {
-                let o = o.rsplit('.').next().unwrap_or(o);
+            let owner = match name.rsplit_once('.') {
+                Some((o, m)) => Some((o.rsplit('.').next().unwrap_or(o), m)),
+                None => module.as_deref().map(|o| (o, name.as_str())),
+            };
+            owner.is_some_and(|(o, m)| {
                 verdict::has_word(text, &format!("{o}::{m}"))
                     || verdict::has_word(text, &format!("{o}.{m}"))
             })
@@ -2726,6 +2771,7 @@ fn summarize_targets(
             // names the owner.
             c.breaking = c.depth == 1
                 && (c.reason != UNRESOLVED_MENTION || own_file(&c.path) || qualified(&c.snippet))
+                && c.reason != VALUE_UNREAD
                 && judge(&c.path, c.line, &c.enclosing, &c.snippet);
             if !c.breaking && c.depth == 1 && contract.as_ref().is_some_and(|k| k.returns_only()) {
                 c.reason = "return type changed".to_string();
@@ -2754,7 +2800,8 @@ fn summarize_targets(
             Some((rel.clone(), set.abstract_added.get(&key)?.clone()))
         });
         let mut impact = finalize_target_bfs(state, max_results);
-        if (change == Some("added") || change == Some("signature") && contract.is_some())
+        if (matches!(change, Some("added" | "body"))
+            || change == Some("signature") && contract.is_some())
             && let Some((rel, owner)) = abstract_owner
             && !cancelled()
         {
@@ -3560,7 +3607,7 @@ fn finalize_target_bfs(state: TargetBfsState, max_results: usize) -> TargetImpac
 }
 
 /// The owner of `sym` when `sym` is a method without a body that its owner's implementors must
-/// define: one in a Java/C#/TypeScript/Kotlin interface, a Rust trait, or one marked `abstract`.
+/// define: one in a Java/C#/TypeScript/Kotlin/Go interface, a Rust trait, or one marked `abstract`.
 fn abstract_owner(sym: &SymbolDef, facts: &crate::ir::FileFacts, src: &str) -> Option<String> {
     let owner = sym.owner_type.as_deref()?;
     let lang = facts.lang;
@@ -3574,6 +3621,7 @@ fn abstract_owner(sym: &SymbolDef, facts: &crate::ir::FileFacts, src: &str) -> O
                 | LangId::Kotlin
                 | LangId::Cpp
                 | LangId::C
+                | LangId::Go
         )
         // `perim?(): number` is optional.
         || sym.signature.contains(&format!("{}?", sym.name))
@@ -3620,6 +3668,9 @@ fn implementors_missing(
     if defs.total_defs > defs.defs.len() {
         return Vec::new();
     }
+    if path_lang(rel) == Some(LangId::Go) {
+        return go_implementors(root, owner, method, judged, &types);
+    }
     let langs: Vec<LangId> = path_lang(rel).into_iter().collect();
     let mut out: Vec<ImplementorRef> = Vec::new();
     for c in types.calls.iter().chain(&types.test_calls) {
@@ -3646,6 +3697,101 @@ fn implementors_missing(
                 line: c.line,
                 name: c.enclosing.clone(),
             });
+        }
+    }
+    out
+}
+
+/// Go types satisfy an interface by their methods alone: the types declaring every method
+/// `owner` had (by name) that now lack `method` or define it in its old form. Each breaks where
+/// the code converts one it builds to the interface (`iface` its lookup): a variable declared as
+/// it, an argument of a function taking it, a return of one returning it, a field holding it;
+/// with no such line, its declaration stands for it.
+fn go_implementors(
+    root: &Path,
+    owner: &str,
+    method: &str,
+    judged: &Judged,
+    iface: &ExploreResult,
+) -> Vec<ImplementorRef> {
+    let dir = |p: &str| Path::new(p).parent().map(Path::to_path_buf);
+    // The concrete methods named `name`, by their type and package.
+    let methods = |name: &str| -> Vec<DefResult> {
+        let Ok(found) = run_lookup(name, root) else {
+            return Vec::new();
+        };
+        (found.defs.into_iter())
+            .filter(|d| d.signature.starts_with("func") && d.path.ends_with(".go"))
+            .filter(|d| d.owner_type.as_deref().is_some_and(|o| o != owner))
+            .collect()
+    };
+    let key = |d: &DefResult| (d.owner_type.clone().unwrap_or_default(), dir(&d.path));
+    // Each type with a file declaring one of its methods.
+    let mut types: Option<BTreeMap<(String, Option<PathBuf>), String>> = None;
+    for m in (iface.defs.iter()).filter(|d| d.owner_type.as_deref() == Some(owner)) {
+        if judged.change == Some("added") && m.name == method {
+            continue;
+        }
+        let have: BTreeMap<_, _> = (methods(&m.name).iter())
+            .map(|d| (key(d), d.path.clone()))
+            .collect();
+        let kept = match types.take() {
+            Some(mut t) => {
+                t.retain(|k, _| have.contains_key(k));
+                t
+            }
+            None => have,
+        };
+        if kept.is_empty() {
+            return Vec::new();
+        }
+        types = Some(kept);
+    }
+    let own = methods(method);
+    let slots: Vec<&CallResult> = iface.calls.iter().chain(&iface.test_calls).collect();
+    let last = |e: &str| e.rsplit('.').next().unwrap_or(e).to_string();
+    let mut out = Vec::new();
+    for ((ty, at), file) in types.unwrap_or_default() {
+        let decls: Vec<String> = (own.iter())
+            .filter(|d| key(d) == (ty.clone(), at.clone()))
+            .map(|d| d.signature.clone())
+            .collect();
+        if !verdict::breaks(judged, &Use::Implementor { decls: &decls }) {
+            continue;
+        }
+        let Ok(built) = run_lookup(&format!("{file} {ty}"), root) else {
+            continue;
+        };
+        let converted = |b: &CallResult| {
+            slots.iter().any(|u| {
+                let f = last(&u.enclosing);
+                let field = u.snippet.split_whitespace().next().unwrap_or("");
+                u.reason.contains("local") && (&u.path, u.line) == (&b.path, b.line)
+                    || u.reason.contains("param") && b.snippet.contains(&format!("{f}("))
+                    || u.reason.contains("return")
+                        && u.enclosing == b.enclosing
+                        && b.snippet.trim_start().starts_with("return")
+                    || u.reason == "field"
+                        && (b.snippet.contains(&format!("{field}:"))
+                            || b.snippet.contains(&format!(".{field} =")))
+            })
+        };
+        let sites: Vec<ImplementorRef> = (built.calls.iter().chain(&built.test_calls))
+            .filter(|b| b.reason == "new" && converted(b))
+            .map(|b| ImplementorRef {
+                path: b.path.clone(),
+                line: b.line,
+                name: ty.clone(),
+            })
+            .collect();
+        match (sites.is_empty(), built.types.iter().find(|t| t.name == ty)) {
+            (false, _) => out.extend(sites),
+            (true, Some(t)) => out.push(ImplementorRef {
+                path: t.path.clone(),
+                line: t.start_line,
+                name: ty.clone(),
+            }),
+            (true, None) => {}
         }
     }
     out
@@ -3705,12 +3851,31 @@ fn own_literals(seed: &TargetSeed, root: &Path, lang: Option<LangId>) -> Vec<Cal
         return Vec::new();
     };
     let name = seed.query_name.as_str();
+    (literal_lines(&src, name, rust).into_iter())
+        .filter(|&(line, _)| !is_inside_seed(seed, rel, line))
+        .map(|(line, l)| CallerRef {
+            path: rel.clone(),
+            line,
+            enclosing: String::new(),
+            depth: 1,
+            via: None,
+            confidence: "exact",
+            reason: "new".to_string(),
+            snippet: format::trim_snippet(l),
+            outside_diff: false,
+            breaking: false,
+        })
+        .collect()
+}
+
+/// The lines of `src`, a Rust or Go struct `name`'s own file, that may open a literal of it
+/// (`Self { .. }` in its own `impl` too), with their text.
+fn literal_lines<'s>(src: &'s str, name: &str, rust: bool) -> Vec<(usize, &'s str)> {
     let decl = [
         "impl", "pub", "struct", "enum", "trait", "type", "fn", "func",
     ];
     (src.lines().enumerate())
-        .filter_map(|(i, l)| {
-            let line = i + 1;
+        .filter(|&(i, l)| {
             let first = l.split_whitespace().next().unwrap_or("");
             let named = verdict::has_word(l, name)
                 || rust && verdict::has_word(l, "Self") && {
@@ -3721,21 +3886,136 @@ fn own_literals(seed: &TargetSeed, root: &Path, lang: Option<LangId>) -> Vec<Cal
                         verdict::has_word(h.rsplit(" for ").next().unwrap_or(h), name)
                     })
                 };
-            (named && l.contains('{') && !decl.contains(&first) && !is_inside_seed(seed, rel, line))
-                .then(|| CallerRef {
-                    path: rel.clone(),
-                    line,
+            named && l.contains('{') && !decl.contains(&first)
+        })
+        .map(|(i, l)| (i + 1, l))
+        .collect()
+}
+
+/// The `use` lines of Rust files importing removed definition `name` (`pub use model::Book;`,
+/// `use crate::{Book, Member};`): one no longer resolves, a re-export's too.
+fn use_lines(seed: &TargetSeed, root: &Path, changed: &HashSet<String>) -> Vec<CallerRef> {
+    let name = seed.query_name.as_str();
+    let rust = (seed.old.as_ref()).is_some_and(|o| path_lang(&o.key) == Some(LangId::Rust));
+    if seed.change != Some("removed") || name.contains('.') || !rust {
+        return Vec::new();
+    }
+    let pat = ident_boundary_pattern(name);
+    let Ok(scan) = find_candidate_files(root, &pat, &["rs"], PER_LOOKUP_MAX_RESULTS) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for file in scan.files {
+        let Some(src) = crate::lang::read_source_utf8_or_cp1250(&file) else {
+            continue;
+        };
+        let imported = parse_file(&file, src.as_bytes())
+            .is_some_and(|f| f.imports.iter().any(|i| i.original_name == name));
+        if !imported {
+            continue;
+        }
+        let path = rel_path_slash(root, &file);
+        let mut within = false;
+        for (i, l) in src.lines().enumerate() {
+            let t = l.trim_start();
+            let t = t.strip_prefix("pub").map_or(t, |r| {
+                let r = r.trim_start();
+                r.strip_prefix('(')
+                    .and_then(|r| Some(r[r.find(')')? + 1..].trim_start()))
+                    .unwrap_or(r)
+            });
+            within |= t.starts_with("use ");
+            if within && verdict::has_word(l, name) {
+                out.push(CallerRef {
+                    path: path.clone(),
+                    line: i + 1,
                     enclosing: String::new(),
                     depth: 1,
                     via: None,
                     confidence: "exact",
-                    reason: "new".to_string(),
+                    reason: "import".to_string(),
                     snippet: format::trim_snippet(l),
-                    outside_diff: false,
+                    outside_diff: !changed.is_empty() && !changed.contains(&path),
                     breaking: false,
-                })
-        })
-        .collect()
+                });
+            }
+            within &= !l.contains(';');
+        }
+    }
+    out
+}
+
+/// The lines naming changed member `m` of a Rust or Go struct as a key of a literal of it (`Book
+/// { pages: 10, .. }`, `Self { genre }`, Go's `Book{Pages: 10}`): in its own file and where its
+/// lookup builds one. A removed member breaks each; a retyped one only a literal value of a kind
+/// its old type took and its new one does not.
+fn member_literals(seed: &TargetSeed, root: &Path, changed: &HashSet<String>) -> Vec<CallerRef> {
+    let rel = (seed.rel_path.as_ref()).or(seed.old.as_ref().map(|o| &o.key));
+    let (Some(rel), Some((owner, member))) = (rel, seed.query_name.rsplit_once('.')) else {
+        return Vec::new();
+    };
+    let lang = path_lang(rel);
+    let rust = lang == Some(LangId::Rust);
+    if !matches!(lang, Some(LangId::Rust | LangId::Go))
+        || !matches!(seed.change, Some("removed"))
+            && !(seed.change == Some("signature") && seed.retyped.is_some())
+    {
+        return Vec::new();
+    }
+    let mut sources: HashMap<String, Option<String>> = HashMap::new();
+    let mut read = |p: &str| {
+        (sources.entry(p.to_string()))
+            .or_insert_with(|| crate::lang::read_source_utf8_or_cp1250(&root.join(p)))
+            .clone()
+    };
+    let mut sites: Vec<(String, usize, String, &str)> = Vec::new();
+    if let Some(src) = read(rel) {
+        sites.extend(
+            (literal_lines(&src, owner, rust).into_iter()).flat_map(|(n, _)| {
+                [
+                    (rel.clone(), n, String::new(), owner),
+                    (rel.clone(), n, String::new(), "Self"),
+                ]
+            }),
+        );
+    }
+    if let Ok(found) = run_lookup(&format!("{rel} {owner}"), root) {
+        sites.extend(
+            (found.calls.iter().chain(&found.test_calls))
+                .filter(|c| c.reason == "new" && c.path != *rel)
+                .map(|c| (c.path.clone(), c.line, c.enclosing.clone(), owner)),
+        );
+    }
+    let mut out: Vec<CallerRef> = Vec::new();
+    for (path, line, enclosing, name) in sites {
+        let Some(src) = read(&path) else {
+            continue;
+        };
+        for (_, at, value) in verdict::literal_keys(&src, line, name)
+            .into_iter()
+            .filter(|k| k.0 == member)
+        {
+            if out.iter().any(|c| (&c.path, c.line) == (&path, at)) {
+                continue;
+            }
+            let fits = (seed.retyped.as_ref()).is_none_or(|(old, new)| {
+                verdict::retyped_literal(&value, old, new, lang.unwrap_or(LangId::Rust))
+            });
+            out.push(CallerRef {
+                path: path.clone(),
+                line: at,
+                enclosing: enclosing.clone(),
+                depth: 1,
+                via: None,
+                confidence: "exact",
+                reason: (if fits { "literal key" } else { VALUE_UNREAD }).to_string(),
+                snippet: format::trim_snippet(src.lines().nth(at - 1).unwrap_or("")),
+                outside_diff: !changed.is_empty() && !changed.contains(&path),
+                breaking: false,
+            });
+        }
+    }
+    out
 }
 
 /// The methods of `owner`'s direct subtypes that override its `method` (defined in `rel`) by

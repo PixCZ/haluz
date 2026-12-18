@@ -71,7 +71,8 @@ pub(super) fn breaks(t: &Judged, u: &Use) -> bool {
     }
     match *u {
         Use::Implementor { decls } => match t.change {
-            Some("added") => decls.is_empty(),
+            // A body taken away: a default method made required.
+            Some("added" | "body") => decls.is_empty(),
             Some("signature") => t.contract.is_some_and(|k| k.implementor_breaks(decls)),
             Some("removed") => !decls.is_empty(),
             _ => false,
@@ -215,21 +216,34 @@ fn type_use_breaks(
     let Some(src) = at.src else {
         return false;
     };
-    let (first, last) = fn_body(src, at).unwrap_or((at.line, at.line));
+    // Rust's lookups list each `Mode::Fast` they read: one is judged on its own line, the
+    // function's other lines only for a use that names no variant (`m: Mode`).
+    let variant = lang == LangId::Rust && s.form == Form::Variants && {
+        let path = format!("{}::", at.name);
+        text.match_indices(&path)
+            .any(|(i, _)| !text[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
+    };
+    let (first, last) = match variant {
+        true => (at.line, at.line),
+        false => fn_body(src, at).unwrap_or((at.line, at.line)),
+    };
     let rows = line_start(src, first)
         .and_then(|i| src.get(i..))
         .unwrap_or("");
+    // `Slow` after `use Mode::*`: the use's own line names the variant bare.
+    let glob = s.form == Form::Variants && src.contains(&format!("{}::*", at.name));
     (rows.split('\n').take(last + 1 - first).enumerate()).any(|(k, row)| {
         let n = first + k;
+        let bare = glob && n == at.line && s.gone.iter().any(|v| has_word(row, v));
         let named = has_word(row, at.name) || own_self(lang, at) && has_word(row, "Self");
-        if !named || (at.edited_at)(n) {
+        if !(named || bare) || (at.edited_at)(n) {
             return false;
         }
         let here = Site { line: n, ..*at };
-        gone.iter().any(|g| has_word(row, g))
+        bare || gone.iter().any(|g| has_word(row, g))
             || match s.form {
                 Form::Literal => literal_breaks(s, lang, src, &here),
-                Form::Variants => !s.fresh.is_empty() && match_breaks(lang, src, &here),
+                Form::Variants => !s.fresh.is_empty() && match_breaks(lang, src, &here, &s.gone),
                 _ => false,
             }
     })
@@ -408,9 +422,106 @@ fn literal_breaks(s: &Shape, lang: LangId, src: &str, at: &Site) -> bool {
     keys.iter().any(|k| s.gone.contains(k)) || !spread && s.fresh.iter().any(|f| !keys.contains(f))
 }
 
+/// The members a brace literal of `name` opening on `line` names (Rust's shorthand `Book { genre }`
+/// too): each with the line it is named on and its value.
+pub(super) fn literal_keys(src: &str, line: usize, name: &str) -> Vec<(String, usize, String)> {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let Some((start, row)) = row(src, line) else {
+        return Vec::new();
+    };
+    let open = row.match_indices(name).find_map(|(i, _)| {
+        let rest = row[i + name.len()..].trim_start();
+        (!row[..i].ends_with(word) && rest.starts_with('{')).then(|| start + row.len() - rest.len())
+    });
+    let Some((open, close)) = open.and_then(|o| Some((o, closing(src, o)?))) else {
+        return Vec::new();
+    };
+    let body = &src[open + 1..close];
+    let mut out = Vec::new();
+    for part in split_top_level(body, b",") {
+        let part = part.trim();
+        let key: &str = &part[..part.find(|c: char| !word(c)).unwrap_or(part.len())];
+        let rest = part[key.len()..].trim_start();
+        let value = match rest.strip_prefix(':') {
+            Some(v) if !v.starts_with(':') => v.trim(),
+            None if rest.is_empty() => key,
+            _ => continue,
+        };
+        // Where the part starts in `body`: it is a slice of it.
+        let at = part.as_ptr() as usize - body.as_ptr() as usize;
+        if !key.is_empty() {
+            out.push((
+                key.to_string(),
+                line_of(src, open + 1 + at),
+                value.to_string(),
+            ));
+        }
+    }
+    out
+}
+
+/// The type a member's declaration `head` gives `name`: Rust's `pub pages: u32,`, Go's `Pages int`.
+pub(super) fn declared_type(head: &str, name: &str) -> Option<String> {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let (i, _) = (head.match_indices(name))
+        .find(|(i, _)| !head[..*i].ends_with(word) && !head[i + name.len()..].starts_with(word))?;
+    let ty = head[i + name.len()..].trim_start().trim_start_matches(':');
+    let ty = ty
+        .split("//")
+        .next()
+        .unwrap_or("")
+        .split('`')
+        .next()
+        .unwrap_or("");
+    let ty = ty.trim().trim_end_matches([',', ';']).trim();
+    (!ty.is_empty()).then(|| ty.to_string())
+}
+
+/// Whether literal value `v` is of a kind type `old` took and `new` does not (`10` for a `u32` made
+/// a `String`): what a retyped member breaks without type checking.
+pub(super) fn retyped_literal(v: &str, old: &str, new: &str, lang: LangId) -> bool {
+    let v = v.trim();
+    let lit = match v.chars().next() {
+        Some('"' | '`') => "str",
+        Some('\'') => "char",
+        _ if v == "true" || v == "false" => "bool",
+        Some(c)
+            if c.is_ascii_digit()
+                || c == '-' && v[1..].starts_with(|c: char| c.is_ascii_digit()) =>
+        {
+            match v.contains('.') {
+                true => "float",
+                false => "int",
+            }
+        }
+        _ => return false,
+    };
+    let go = lang == LangId::Go;
+    let kind = |t: &str| match t
+        .trim()
+        .trim_start_matches('&')
+        .trim_start_matches("'static ")
+    {
+        "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128"
+        | "isize" | "int" | "int8" | "int16" | "int32" | "int64" | "uint" | "uint8" | "uint16"
+        | "uint32" | "uint64" | "uintptr" | "byte" | "rune" => "int",
+        "f32" | "f64" | "float32" | "float64" => "float",
+        "str" | "string" => "str",
+        "bool" => "bool",
+        "char" => "char",
+        _ => "",
+    };
+    // Go's untyped constants: an integer fits a float, a rune an integer.
+    let fits = |t: &str| {
+        let k = kind(t);
+        k == lit || go && (lit, k) == ("int", "float") || go && (lit, k) == ("char", "int")
+    };
+    fits(old) && !fits(new)
+}
+
 /// An arm naming the type in a Rust `match` that has no catch-all arm (`_`, a binding), when
 /// the diff left the whole match alone: a variant the type gained is not handled there.
-fn match_breaks(lang: LangId, src: &str, at: &Site) -> bool {
+fn match_breaks(lang: LangId, src: &str, at: &Site, gone: &[String]) -> bool {
     if lang != LangId::Rust {
         return false;
     }
@@ -440,7 +551,12 @@ fn match_breaks(lang: LangId, src: &str, at: &Site) -> bool {
         }
     };
     let head = src[..open].rfind('\n').map_or(0, |k| k + 1);
-    if !has_word(&src[head..open], opener) {
+    // The first arm speaks for its match.
+    if !has_word(&src[head..open], opener)
+        || src
+            .get(open + 1..mention)
+            .is_some_and(|a| a.contains(arrow))
+    {
         return false;
     }
     let Some(close) = closing(src, open) else {
@@ -450,6 +566,10 @@ fn match_breaks(lang: LangId, src: &str, at: &Site) -> bool {
         return false;
     }
     let body = &src[open + 1..close];
+    // An arm naming a lost variant fails first; rustc then skips the exhaustiveness check.
+    if gone.iter().any(|v| has_word(body, v)) {
+        return false;
+    }
     let catch_all = split_top_level(body, b",\n").into_iter().any(|seg| {
         let Some((pat, _)) = seg.split_once(arrow) else {
             return false;

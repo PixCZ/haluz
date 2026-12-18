@@ -7503,6 +7503,51 @@ func (c *Client) Send(tag string) error { return nil }
             Not("billing/client.go Client.Send", "q2", ""),
         ],
     },
+    // A composite literal's package qualifier picks its twin.
+    Case {
+        lang: "go-twin-composite-literal",
+        files: &[
+            (
+                "app/app.go",
+                r##"package app
+
+import (
+	"example.com/m/a"
+	"example.com/m/b"
+)
+
+func Run() {
+	x := &a.Client{}
+	x.Send("p1")
+	y := &b.Client{}
+	y.Send("q1")
+	u := a.Client{}
+	u.Send("p2")
+	(&b.Client{}).Send("q2")
+}
+"##,
+            ),
+            (
+                "a/a.go",
+                "package a\n\ntype Client struct{}\n\nfunc (c *Client) Send(tag string) error { return nil }\n",
+            ),
+            (
+                "b/b.go",
+                "package b\n\ntype Client struct{}\n\nfunc (c *Client) Send(tag string) error { return nil }\n",
+            ),
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+        ],
+        checks: &[
+            Has("a/a.go Client.Send", "p1", "exact"),
+            Not("b/b.go Client.Send", "p1", ""),
+            Has("a/a.go Client.Send", "p2", "exact"),
+            Not("b/b.go Client.Send", "p2", ""),
+            Has("b/b.go Client.Send", "q1", "exact"),
+            Not("a/a.go Client.Send", "q1", ""),
+            Has("b/b.go Client.Send", "q2", "exact"),
+            Not("a/a.go Client.Send", "q2", ""),
+        ],
+    },
     Case {
         lang: "rust-same-named-types",
         files: &[

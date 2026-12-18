@@ -2838,6 +2838,34 @@ fn type_cells() -> Vec<TypeCell> {
                 ("use.go", "Cart{1, 2}", Breaks),
             ],
         ),
+        // A member renamed in place keeps its slot in an unkeyed literal.
+        cell(
+            "go-rename-member",
+            &[
+                ("cart.go", &go_cart(go_ab), &go_cart("\tX int\n\tB int\n")),
+                ("use.go", go_use, go_use),
+            ],
+            "Cart",
+            sig,
+            &[
+                ("use.go", "c *Cart", Kept),
+                ("use.go", "Cart{A: 1", Breaks),
+                ("use.go", "Cart{1, 2}", Kept),
+            ],
+        ),
+        cell(
+            "go-unexport-member",
+            &[
+                ("cart.go", &go_cart(go_ab), &go_cart("\tA int\n\tb int\n")),
+                ("use.go", go_use, go_use),
+            ],
+            "Cart",
+            sig,
+            &[
+                ("use.go", "c *Cart", Kept),
+                ("use.go", "Cart{1, 2}", Breaks),
+            ],
+        ),
         cell(
             "go-generics",
             &[
@@ -3792,4 +3820,125 @@ fn header_defaults_follow_their_own_overload() {
         "impact diff:change.diff",
     );
     assert_eq!(marked(&v, "src/main.cpp", 4), Some(false), "{text}");
+}
+
+// G1: a method added to a Go interface lists each type left without it where it becomes the
+// interface (argument, assignment, return), not where an interface value is passed on.
+#[test]
+fn a_go_interface_lists_conversions_of_types_lacking_an_added_method() {
+    let cat = |m: &str| {
+        format!("package lib\n\ntype Catalog interface {{\n\tFind(id int) string\n{m}}}\n")
+    };
+    let shelf = "package lib\n\ntype Shelf struct{}\n\nfunc (s *Shelf) Find(id int) string { return \"\" }\n";
+    let using = "package lib\n\ntype Lib struct {\n\tcat Catalog\n}\n\nfunc NewLib(c Catalog) *Lib { return &Lib{cat: c} }\n\nfunc Open() Catalog {\n\treturn &Shelf{}\n}\n\nfunc Run() {\n\tvar c Catalog = &Shelf{}\n\tNewLib(&Shelf{})\n\tNewLib(c)\n}\n";
+    let (res, text) = impact_of(
+        "g1_iface",
+        &[
+            ("lib/catalog.go", &cat(""), Some(&cat("\tCount() int\n"))),
+            ("lib/shelf.go", shelf, Some(shelf)),
+            ("lib/use.go", using, Some(using)),
+        ],
+        "impact diff:change.diff",
+    );
+    let t = target(&res, "Catalog.Count", "added").expect(&text);
+    let mut lines: Vec<_> = (t.implementors.iter())
+        .filter(|i| i.path == "lib/use.go")
+        .map(|i| i.line)
+        .collect();
+    lines.sort_unstable();
+    assert_eq!(lines, [10, 14, 15], "{text}");
+}
+
+// R1: a renamed variant breaks its uses in other files: qualified, in patterns and through a
+// glob import, but not its sibling's.
+#[test]
+fn a_renamed_rust_variant_breaks_its_uses_elsewhere() {
+    let mode = |v: &str| format!("pub enum Mode {{\n    Fast,\n    {v},\n}}\n");
+    let main = "mod mode;\nuse crate::mode::Mode;\nuse crate::mode::Mode::*;\n\nfn speed(m: Mode) -> u32 {\n    match m {\n        Fast => 1,\n        Slow => 2,\n    }\n}\n\nfn main() {\n    let x = Some(Slow);\n    if let Some(Mode::Slow) = x {}\n    println!(\"{}\", speed(Mode::Fast));\n}\n\nfn name(m: Mode) -> u32 {\n    match m {\n        Mode::Fast => 1,\n        Mode::Slow => 2,\n    }\n}\n";
+    let (_, v, text) = impact_sides(
+        "r1_variant",
+        &[
+            ("src/mode.rs", Some(&mode("Slow")), Some(&mode("Calm"))),
+            ("src/main.rs", Some(main), Some(main)),
+        ],
+        "impact diff:change.diff",
+    );
+    for line in [8, 13, 14, 21] {
+        assert_eq!(
+            marked(&v, "src/main.rs", line),
+            Some(true),
+            "{line}: {text}"
+        );
+    }
+    // The match names the lost variant, so its first arm is no exhaustiveness error.
+    for line in [15, 20] {
+        assert_ne!(
+            marked(&v, "src/main.rs", line),
+            Some(true),
+            "{line}: {text}"
+        );
+    }
+}
+
+// R2: a removed field breaks its literal keys, its owner's `Self { .. }` included; a retyped one
+// marks a key only where the value is visibly of the old type.
+#[test]
+fn rust_field_changes_reach_literal_keys() {
+    let book = |pages: &str, genre: &str| {
+        format!(
+            "pub struct Book {{\n    pub pages: {pages},\n{genre}}}\n\nimpl Book {{\n    pub fn new(x: u32) -> Self {{\n        Self {{\n            pages: x.min(9),\n            genre: String::new(),\n        }}\n    }}\n}}\n"
+        )
+    };
+    let main = "mod book;\nuse book::Book;\n\nfn main() {\n    let b = Book {\n        pages: 10,\n        genre: String::new(),\n    };\n    println!(\"{}\", b.pages);\n}\n";
+    let kept = book("u32", "    pub genre: String,\n");
+    let (_, v, text) = impact_sides(
+        "r2_removed",
+        &[
+            ("src/book.rs", Some(&kept), Some(&book("u32", ""))),
+            ("src/main.rs", Some(main), Some(main)),
+        ],
+        "impact diff:change.diff",
+    );
+    assert_eq!(marked(&v, "src/book.rs", 9), Some(true), "{text}");
+    assert_eq!(marked(&v, "src/main.rs", 7), Some(true), "{text}");
+    let retyped = book("String", "    pub genre: String,\n");
+    let (_, v, text) = impact_sides(
+        "r2_retyped",
+        &[
+            ("src/book.rs", Some(&kept), Some(&retyped)),
+            ("src/main.rs", Some(main), Some(main)),
+        ],
+        "impact diff:change.diff",
+    );
+    assert_eq!(marked(&v, "src/main.rs", 6), Some(true), "{text}");
+    assert_eq!(marked(&v, "src/book.rs", 9), Some(false), "{text}");
+}
+
+// R3: renaming a re-exported struct breaks the `pub use` and the imports through it.
+#[test]
+fn a_renamed_reexported_rust_struct_breaks_its_use_lines() {
+    let book = |n: &str| format!("pub struct {n} {{\n    pub n: u32,\n}}\n");
+    let main = "mod model;\nmod other;\npub use model::book::Book;\n\nfn main() {\n    println!(\"{}\", other::f(&Book { n: 1 }));\n}\n";
+    let other = "use crate::Book;\n\npub fn f(b: &Book) -> u32 {\n    b.n\n}\n";
+    let (_, v, text) = impact_sides(
+        "r3_reexport",
+        &[
+            (
+                "src/model/book.rs",
+                Some(&book("Book")),
+                Some(&book("Volume")),
+            ),
+            (
+                "src/model/mod.rs",
+                Some("pub mod book;\n"),
+                Some("pub mod book;\n"),
+            ),
+            ("src/main.rs", Some(main), Some(main)),
+            ("src/other.rs", Some(other), Some(other)),
+        ],
+        "impact diff:change.diff",
+    );
+    assert_eq!(marked(&v, "src/main.rs", 3), Some(true), "{text}");
+    assert_eq!(marked(&v, "src/other.rs", 1), Some(true), "{text}");
+    assert_eq!(marked(&v, "src/other.rs", 3), Some(true), "{text}");
 }

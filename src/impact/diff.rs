@@ -630,9 +630,21 @@ fn label_of(o: &Entry, n: &Entry, moved: bool, lang: LangId) -> (Judgment, Optio
             .map(|m| m.0.clone())
             .collect(),
         // Order and count only: a retyped member is its own target's (an untyped constant in
-        // an unkeyed literal still fits).
-        reordered: lang == LangId::Go
-            && (po.members.iter().map(|m| &m.0)).ne(pn.members.iter().map(|m| &m.0)),
+        // an unkeyed literal still fits), one renamed in place keeps its slot. shortcut: one
+        // turned unexported counts too, though a literal in its own package may still list it;
+        // tell them apart by the literal's package when that matters.
+        reordered: lang == LangId::Go && {
+            let (a, b) = (&po.members, &pn.members);
+            let moved = |(i, m): (usize, &(String, String))| {
+                (b.iter()).position(|n| n.0 == m.0).is_some_and(|j| j != i)
+            };
+            let exported = |p: &[(String, String)]| {
+                (p.iter())
+                    .filter(|m| m.0.starts_with(char::is_uppercase))
+                    .count()
+            };
+            a.len() != b.len() || a.iter().enumerate().any(moved) || exported(b) < exported(a)
+        },
     };
     let mut contract = judged.as_ref().and_then(|j| j.1.clone());
     if form == Form::Ctor && contract.as_ref().is_none_or(|c| !c.changes_params()) {
@@ -1008,6 +1020,13 @@ pub(super) fn pair_across(all: &mut [Compared], notes: &mut Vec<String>) {
                 };
                 renamed.push(format!("`{}` -> `{}` ({})", e.qname, n.qname, all[t].key));
                 found.push((t, n.at, Some(label), None));
+                // Its owner renamed with it: a use reaching it through a value still does, one
+                // naming the old owner is the owner's.
+                if (e.qname.rsplit_once('.'))
+                    .is_some_and(|(o, _)| c.gone.iter().any(|g| g.entry.qname == o))
+                {
+                    dropped.insert((f, k));
+                }
             }
         }
     }

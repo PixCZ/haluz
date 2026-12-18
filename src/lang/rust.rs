@@ -114,8 +114,6 @@ fn walk(
                         }
                     }
                 } else if kind == TypeKind::Enum {
-                    // shortcut: variants are defs only; `Type::Variant` uses are not tracked as
-                    // member accesses, so a unit variant reads as "0 calls"; add when needed.
                     let mut bcur = body.walk();
                     for v in body.named_children(&mut bcur) {
                         if v.kind() == "enum_variant"
@@ -372,6 +370,45 @@ fn walk(
         "call_expression" => {
             extract_call(node, src, cur_type, cur_sym, facts);
         }
+        // `Genre::History` read or matched, `Event::Borrowed(d)`, `Event::Returned { .. }`: a use
+        // of the variant (a call of a tuple one is the call's).
+        "scoped_identifier" | "scoped_type_identifier" if variant_path(node, src) => {
+            if let (Some(name), Some(recv)) = (
+                node.child_by_field_name("name"),
+                (node.child_by_field_name("path")).and_then(|p| path_receiver(p, src)),
+            ) {
+                facts.calls.push(CallSite {
+                    callee_name: node_text(name, src).to_string(),
+                    receiver: Some(recv),
+                    args: Vec::new(),
+                    enclosing_symbol: cur_sym,
+                    enclosing_type: cur_type.map(str::to_string),
+                    line: name.start_position().row + 1,
+                    byte_offset: node.start_byte(),
+                });
+            }
+            return;
+        }
+        // `History` after `use Genre::*`: the variant of the one enum the file globs.
+        "identifier" if variant_path(node, src) => {
+            let mut globs = (facts.imports.iter())
+                .filter(|i| i.local_name == "*")
+                .filter(|i| {
+                    let last = i.module_path.rsplit("::").next().unwrap_or("");
+                    last.starts_with(|c: char| c.is_ascii_uppercase())
+                });
+            if let (Some(g), None) = (globs.next(), globs.next()) {
+                facts.calls.push(CallSite {
+                    callee_name: node_text(node, src).to_string(),
+                    receiver: Some(ReceiverExpr::Ident(g.module_path.clone())),
+                    args: Vec::new(),
+                    enclosing_symbol: cur_sym,
+                    enclosing_type: cur_type.map(str::to_string),
+                    line: node.start_position().row + 1,
+                    byte_offset: node.start_byte(),
+                });
+            }
+        }
         "macro_invocation" => {
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
@@ -388,6 +425,31 @@ fn walk(
     for child in node.named_children(&mut cursor) {
         walk(child, src, cur_type, cur_trait, cur_sym, facts);
     }
+}
+
+/// Whether path `node` names an enum variant as a value or pattern (`Mode::Fast`, or a bare
+/// `Fast` a glob imports): a CamelCase name, not a call's callee, a type, or part of a longer path.
+fn variant_path(node: Node<'_>, src: &[u8]) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    let callee =
+        parent.kind() == "call_expression" && parent.child_by_field_name("function") == Some(node);
+    let place = match node.kind() {
+        "scoped_type_identifier" => matches!(parent.kind(), "struct_expression" | "struct_pattern"),
+        _ => !callee && !matches!(parent.kind(), "scoped_identifier" | "generic_function"),
+    };
+    let name = match node.kind() {
+        // The prelude's own variants are no glob's.
+        "identifier" => {
+            Some(node_text(node, src)).filter(|n| !["Some", "None", "Ok", "Err"].contains(n))
+        }
+        _ => node.child_by_field_name("name").map(|n| node_text(n, src)),
+    };
+    let name = name.unwrap_or("");
+    place
+        && name.starts_with(|c: char| c.is_ascii_uppercase())
+        && name.contains(|c: char| c.is_ascii_lowercase())
 }
 
 /// `prefix`: the path of the enclosing `use` groups, so `use crate::{a::{B}}` records `crate::a::B`.
