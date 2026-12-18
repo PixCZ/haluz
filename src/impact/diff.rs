@@ -789,32 +789,27 @@ fn tuple_arity(text: &str, name: &str) -> Option<usize> {
 /// mention of it spells.
 fn generics(head: &str, name: &str) -> String {
     let flat = collapse_ws(head);
-    let word = |c: char| c.is_alphanumeric() || c == '_';
-    for (at, _) in flat.match_indices(name) {
-        let after = &flat[at + name.len()..];
-        if flat[..at].ends_with(word) || after.starts_with(word) {
-            continue;
-        }
-        let after = after.trim_start();
-        let (open, close) = match after.chars().next() {
-            Some('<') => ('<', '>'),
-            Some('[') => ('[', ']'),
-            _ => return String::new(),
-        };
-        let mut depth = 0usize;
-        for (i, c) in after.char_indices() {
-            if c == open {
-                depth += 1;
-            } else if c == close {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return after[..=i].replace(' ', "");
-                }
+    let Some(at) = word_hits(&flat, name, false, false).next() else {
+        return String::new();
+    };
+    let after = flat[at + name.len()..].trim_start();
+    let (open, close) = match after.chars().next() {
+        Some('<') => ('<', '>'),
+        Some('[') => ('[', ']'),
+        _ => return String::new(),
+    };
+    let mut depth = 0usize;
+    for (i, c) in after.char_indices() {
+        if c == open {
+            depth += 1;
+        } else if c == close {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return after[..=i].replace(' ', "");
             }
         }
-        return after.replace(' ', "");
     }
-    String::new()
+    after.replace(' ', "")
 }
 
 type Same = fn(&Entry, &Entry) -> bool;

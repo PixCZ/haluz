@@ -138,10 +138,7 @@ impl QuerySession {
     /// load may open it.
     fn cs_names_repo_type(&self, path: &Path, name: &str) -> Option<bool> {
         let src = self.sources.get(path).map_or("", String::as_str);
-        let spelled = src.match_indices(name).any(|(i, _)| {
-            let ident = |c: char| c.is_alphanumeric() || c == '_';
-            !src[..i].ends_with(ident) && !src[i + name.len()..].starts_with(ident)
-        });
+        let spelled = has_word(src, name);
         let repo = self.repo_packages(name);
         if !spelled || repo.is_empty() {
             return Some(true);

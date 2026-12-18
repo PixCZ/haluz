@@ -7,6 +7,7 @@
 //! by position) is no breaking caller.
 
 use crate::ir::{LangId, SymbolDef, eq_ignore_case};
+use crate::text::{is_ident, is_ident_dollar, word_hits};
 
 /// How many arguments a declaration takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,17 +88,9 @@ pub(super) fn arity_of(src: &str, d: &SymbolDef, vb: bool) -> Option<Arity> {
 /// `vb`: Visual Basic, whose names match in any case and are declared by `Sub`, `Function`
 /// or `Property` right before them.
 pub(super) fn declared_arities(text: &str, name: &str, vb: bool) -> Option<Vec<Arity>> {
-    let word = |c: char| c.is_alphanumeric() || c == '_';
     let mut out = Vec::new();
-    let at_name = |at: usize| {
-        let cand = text.get(at..at + name.len())?;
-        (cand == name || (vb && eq_ignore_case(cand, name))).then_some(at)
-    };
-    for at in text.char_indices().filter_map(|(at, _)| at_name(at)) {
+    for at in word_hits(text, name, false, vb) {
         let after = &text[at + name.len()..];
-        if text[..at].ends_with(word) || after.starts_with(word) {
-            continue;
-        }
         // `Foo<T>(`: C# and Kotlin type parameters after the name; VB's `Foo(Of T)(`.
         let after = after.trim_start();
         let after = match after.strip_prefix('<') {
@@ -141,14 +134,11 @@ fn declares(head: &str) -> bool {
     let head = head.trim();
     // `void Cart::total(`: the owner's path belongs to the name.
     let head = match head.strip_suffix("::") {
-        Some(h) => h.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_'),
+        Some(h) => h.trim_end_matches(is_ident),
         None => head,
     }
     .trim_end();
-    let last_word = head
-        .rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .next()
-        .unwrap_or("");
+    let last_word = head.rsplit(|c: char| !is_ident(c)).next().unwrap_or("");
     head.chars().any(char::is_alphanumeric)
         && !["//", "/*", "*", "#"].iter().any(|p| head.starts_with(p))
         && head.ends_with(|c: char| {
@@ -433,12 +423,11 @@ impl Contract {
                 .iter()
                 .any(|p| t.starts_with(p))
         };
-        let word = |c: char| c.is_alphanumeric() || c == '_';
         self.lang == LangId::Go
             && (self.returns.as_ref()).is_some_and(|(_, new)| nilable(new))
             && line.match_indices(name).any(|(at, _)| {
                 let after = &line[at + name.len()..];
-                !line[..at].ends_with(word)
+                !line[..at].ends_with(is_ident)
                     && ["!= nil", "== nil"]
                         .iter()
                         .any(|n| after.trim_start().starts_with(n))
@@ -593,7 +582,7 @@ fn named_arg(a: &str, lang: LangId) -> Option<String> {
         LangId::VisualBasic => &[":="],
         _ => return None,
     };
-    let end = a.find(|c: char| !(c.is_alphanumeric() || c == '_'))?;
+    let end = a.find(|c: char| !is_ident(c))?;
     let rest = a[end..].trim_start();
     let sep = seps.iter().find(|s| rest.starts_with(**s))?;
     let after = &rest[sep.len()..];
@@ -606,7 +595,6 @@ fn named_arg(a: &str, lang: LangId) -> Option<String> {
 /// `;` after it. Rust's and the C family's need the `;` (else it may be a value), Python's and
 /// Go's none.
 fn result_ignored(line: &str, name: &str, lang: LangId) -> bool {
-    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     let Some((pre, rest)) = around_call(line.trim(), name) else {
         return false;
     };
@@ -632,7 +620,8 @@ fn result_ignored(line: &str, name: &str, lang: LangId) -> bool {
     }
     let chain = depth == 0
         && !(lang == LangId::Rust && pre.starts_with('.'))
-        && (outer.chars()).all(|c| word(c) || matches!(c, '.' | ':' | '?' | '!' | '-' | '>'));
+        && (outer.chars())
+            .all(|c| is_ident_dollar(c) || matches!(c, '.' | ':' | '?' | '!' | '-' | '>'));
     let semi = matches!(
         lang,
         LangId::Rust | LangId::Java | LangId::CSharp | LangId::C | LangId::Cpp | LangId::Php
@@ -642,10 +631,7 @@ fn result_ignored(line: &str, name: &str, lang: LangId) -> bool {
 
 /// The text before the first call of `name` on `t` and the text after its argument list.
 fn around_call<'a>(t: &'a str, name: &str) -> Option<(&'a str, &'a str)> {
-    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
-    let at = (t.match_indices(name))
-        .map(|(at, _)| at)
-        .find(|&at| !t[..at].ends_with(word) && !t[at + name.len()..].starts_with(word))?;
+    let at = word_hits(t, name, true, false).next()?;
     let after = t[at + name.len()..].trim_start();
     let (_, end) = after.strip_prefix('(').and_then(|a| split_top(a, &[',']))?;
     Some((&t[..at], after[end + 2..].trim()))
@@ -797,26 +783,15 @@ fn same_shape(old: &str, new: &str, lang: LangId) -> bool {
 }
 
 fn words(s: &str) -> impl Iterator<Item = &str> {
-    s.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+    s.split(|c: char| !is_ident_dollar(c))
         .filter(|w| !w.is_empty())
 }
 
 /// Every use of `name` on `line`: its arguments when called (`f(a, b)`, `new F<T>(a)`, Kotlin's
 /// trailing lambda one more), `None` when not called or the arguments do not close there.
 fn call_args(line: &str, name: &str, lang: LangId) -> Vec<Option<Vec<String>>> {
-    let ci = lang.is_case_insensitive();
-    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     let mut out = Vec::new();
-    for (at, _) in line.char_indices() {
-        let Some(cand) = line.get(at..at + name.len()) else {
-            continue;
-        };
-        if !(cand == name || ci && eq_ignore_case(cand, name))
-            || line[..at].ends_with(word)
-            || line[at + name.len()..].starts_with(word)
-        {
-            continue;
-        }
+    for at in word_hits(line, name, true, lang.is_case_insensitive()) {
         let mut after = line[at + name.len()..].trim_start();
         if let Some(rest) = after.strip_prefix('<')
             && let Some(close) = rest.find('>')
@@ -841,7 +816,9 @@ fn call_args(line: &str, name: &str, lang: LangId) -> Vec<Option<Vec<String>>> {
             (!cpp || !decl).then_some(a)
         };
         if cpp {
-            let var = after.find(|c: char| !word(c)).unwrap_or(after.len());
+            let var = after
+                .find(|c: char| !is_ident_dollar(c))
+                .unwrap_or(after.len());
             let rest = after[var..].trim_start();
             if let Some(r) = after.strip_prefix('>')
                 && line[..at].ends_with('<')
@@ -972,7 +949,6 @@ fn squeeze(text: &str, lang: LangId) -> String {
         lang,
         LangId::Python | LangId::Ruby | LangId::Elixir | LangId::Bash
     );
-    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     let mut out = String::new();
     let mut gap = false;
     let mut chars = text.char_indices().peekable();
@@ -1005,7 +981,7 @@ fn squeeze(text: &str, lang: LangId) -> String {
             gap = true;
             continue;
         }
-        if gap && out.ends_with(word) && word(c) {
+        if gap && out.ends_with(is_ident_dollar) && is_ident_dollar(c) {
             out.push(' ');
         }
         gap = false;
@@ -1025,30 +1001,24 @@ fn squeeze(text: &str, lang: LangId) -> String {
 /// A squeezed declaration as the text around `name` and its parameter list (`None`: it has no
 /// list, a field or a type without one).
 fn split_decl<'a>(text: &'a str, name: &str) -> Option<(String, Option<&'a str>)> {
-    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
-    for (at, _) in text.match_indices(name) {
-        if text[..at].ends_with(word) || text[at + name.len()..].starts_with(word) {
-            continue;
-        }
-        let mut after = &text[at + name.len()..];
-        if let Some(rest) = after.strip_prefix('<') {
-            let close = rest.find('>')?;
-            after = &rest[close + 1..];
-        } else if let Some(rest) = after.strip_prefix("(of ") {
-            after = &rest[rest.find(')')? + 1..];
-        } else if after.starts_with('[') {
-            // Go's type parameters: `Map[T, U any](..)`.
-            after = &after[type_params(after)?.1..];
-        }
-        let Some(inner) = after.strip_prefix('(') else {
-            return Some((text.replacen(name, "\0", 1), None));
-        };
-        let (_, end) = split_top(inner, &[','])?;
-        let params = &inner[..end];
-        let rest = format!("{}\0{}", &text[..at], &inner[end + 1..]);
-        return Some((rest, Some(params)));
+    let at = word_hits(text, name, true, false).next()?;
+    let mut after = &text[at + name.len()..];
+    if let Some(rest) = after.strip_prefix('<') {
+        let close = rest.find('>')?;
+        after = &rest[close + 1..];
+    } else if let Some(rest) = after.strip_prefix("(of ") {
+        after = &rest[rest.find(')')? + 1..];
+    } else if after.starts_with('[') {
+        // Go's type parameters: `Map[T, U any](..)`.
+        after = &after[type_params(after)?.1..];
     }
-    None
+    let Some(inner) = after.strip_prefix('(') else {
+        return Some((text.replacen(name, "\0", 1), None));
+    };
+    let (_, end) = split_top(inner, &[','])?;
+    let params = &inner[..end];
+    let rest = format!("{}\0{}", &text[..at], &inner[end + 1..]);
+    Some((rest, Some(params)))
 }
 
 /// The names of the type parameters `[T, U any]` that `text` opens with, and the length through
@@ -1169,15 +1139,9 @@ fn results(ty: &str, lang: LangId) -> usize {
 /// Whether the use of `name` on `line` writes the type `ty` before it: a variable declared with
 /// the old return type (`int n = s.count()`, `let n: usize = ..`, `var n int = ..`).
 fn states_type(line: &str, name: &str, ty: &str) -> bool {
-    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
-    let at = (line.match_indices(name))
-        .map(|(at, _)| at)
-        .find(|&at| !line[..at].ends_with(word) && !line[at + name.len()..].starts_with(word));
+    let at = word_hits(line, name, true, false).next();
     let before = at.map_or("", |at| &line[..at]);
-    !ty.is_empty()
-        && before
-            .match_indices(ty)
-            .any(|(i, _)| !before[..i].ends_with(word) && !before[i + ty.len()..].starts_with(word))
+    !ty.is_empty() && word_hits(before, ty, true, false).next().is_some()
 }
 
 /// `text` without the marks no caller compiles against: Java's annotations (calls bind to the
@@ -1201,7 +1165,7 @@ fn unmarked(text: &str, lang: LangId, new: bool) -> Option<String> {
             let mut end = at + mark.len();
             // A Java annotation's name, but not `@interface`.
             end += out[end..]
-                .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+                .find(|c: char| !(is_ident(c) || c == '.'))
                 .unwrap_or(out.len() - end);
             if out[at..end].starts_with("@interface") {
                 from = end;
@@ -1235,14 +1199,10 @@ fn visibility(text: &str, lang: LangId) -> (u8, String) {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while !rest.is_empty() {
-        let start = rest
-            .find(|c: char| c.is_alphanumeric() || c == '_')
-            .unwrap_or(rest.len());
+        let start = rest.find(is_ident).unwrap_or(rest.len());
         out.push_str(&rest[..start]);
         rest = &rest[start..];
-        let end = rest
-            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
-            .unwrap_or(rest.len());
+        let end = rest.find(|c: char| !is_ident(c)).unwrap_or(rest.len());
         let w = &rest[..end];
         let lead_ok = !out.ends_with(['.', '$']);
         let r = match w.to_ascii_lowercase().as_str() {

@@ -131,13 +131,7 @@ fn aliased_path_match(t: &str, cands: &[String]) -> Option<String> {
 /// A path segment as a file key spells it: `user.service` -> `user_service`.
 fn key_segment(s: &str) -> String {
     s.chars()
-        .map(|c| {
-            if c.is_alphanumeric() || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
+        .map(|c| if is_ident(c) { c } else { '_' })
         .collect()
 }
 
@@ -583,11 +577,7 @@ impl QuerySession {
         resolved: String,
         at: Option<usize>,
     ) -> String {
-        if resolved.is_empty()
-            || !resolved
-                .chars()
-                .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
-        {
+        if resolved.is_empty() || !resolved.chars().all(is_ident_dollar) {
             return resolved;
         }
         let Some(cands) = self.twin_homes(&resolved, Some(facts)) else {

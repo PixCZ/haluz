@@ -54,22 +54,20 @@ fn is_value_def(d: &SymbolDef) -> bool {
     d.kind == SymbolKind::Variable
         && d.owner_type.is_none()
         && !tail.starts_with('(')
-        && !head
-            .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '!'))
-            .any(|w| {
-                matches!(
-                    w,
-                    "mod"
-                        | "namespace"
-                        | "module"
-                        | "typedef"
-                        | "using"
-                        | "concept"
-                        | "template"
-                        | "type"
-                        | "macro_rules!"
-                )
-            })
+        && !head.split(|c: char| !(is_ident(c) || c == '!')).any(|w| {
+            matches!(
+                w,
+                "mod"
+                    | "namespace"
+                    | "module"
+                    | "typedef"
+                    | "using"
+                    | "concept"
+                    | "template"
+                    | "type"
+                    | "macro_rules!"
+            )
+        })
 }
 
 /// How a use relates to the name.
@@ -220,7 +218,7 @@ impl QuerySession {
         };
         let root = tree.root_node();
         // `$x` is another name than `x` in PHP and JS, while Bash's `$MAX` reads `MAX`.
-        let word = |c: char| c.is_alphanumeric() || c == '_' || (c == '$' && lang != LangId::Bash);
+        let word = |c: char| is_ident(c) || (c == '$' && lang != LangId::Bash);
         let mut scan: Vec<&str> = vec![symbol];
         scan.extend(names.iter().map(|n| n.0).filter(|n| *n != symbol));
         let mut heads: HashMap<String, Option<(Confidence, String)>> = HashMap::new();
@@ -375,7 +373,7 @@ impl QuerySession {
                             *scope == Some(i) && (lang == LangId::Python || *at < u.at)
                         }) || s.params.iter().any(|p| {
                             p.name
-                                .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+                                .split(|c: char| !is_ident_dollar(c))
                                 .any(|t| t == u.name)
                         }) || find_visible_local(&s.locals, u.name, u.at, false).is_some()
                     }));

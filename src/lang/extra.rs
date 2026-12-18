@@ -12,6 +12,7 @@ use crate::lang::{
     named_child_count, node_span, node_text, reassign, type_alias_import, unwrap_parens,
     written_type,
 };
+use crate::text::is_ident;
 
 pub struct RubyLayer;
 pub struct SwiftLayer;
@@ -1632,7 +1633,7 @@ fn chain_receiver(node: Node<'_>, src: &[u8], obj: &str, member: &str) -> Option
             t
         };
         out.push(t.to_string());
-        !t.is_empty() && t.chars().all(|c| c.is_alphanumeric() || c == '_')
+        !t.is_empty() && t.chars().all(is_ident)
     }
     let mut chain = Vec::new();
     if !parts(node, src, obj, member, &mut chain) {

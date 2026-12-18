@@ -16,6 +16,7 @@ use crate::search::{
     cancelled, find_candidate_files, is_non_prod_path, mentioned_words, prescan_patterns,
     with_scan_cache, word_pattern,
 };
+use crate::text::{has_word, is_ident, word_hits};
 use crate::vfs;
 
 mod diff;
@@ -1297,8 +1298,7 @@ fn build_seeds(
                 None => e.qname.clone(),
             };
             let arity = declared_arities(e.head(), &e.name, vb).and_then(|a| a.first().copied());
-            let overrode =
-                e.head().contains("@Override") || verdict::has_word(e.head(), "override");
+            let overrode = e.head().contains("@Override") || has_word(e.head(), "override");
             if let Some(&i) = removed.get(&qname) {
                 set.seeds[i].overrode &= overrode;
                 let o = &mut set.seeds[i].overloads;
@@ -2399,7 +2399,7 @@ fn add_mentions(
         let own_pkg = lang != LangId::Go || file.parent() == root.join(&old.key).parent();
         let owner_in_reach = match owner.is_empty() {
             true => own_pkg,
-            false => verdict::has_word(&src, owner_name),
+            false => has_word(&src, owner_name),
         };
         // The lines where the file declares the name (a definition, parameter or local), which
         // use nothing.
@@ -2426,23 +2426,16 @@ fn add_mentions(
                     .filter_map(|s| {
                         let rows = src.lines().enumerate().skip(s.start_line.saturating_sub(1));
                         let mut rows = rows.take(s.end_line + 1 - s.start_line.min(s.end_line));
-                        rows.find(|(_, l)| verdict::has_word(l, name))
-                            .map(|(i, _)| i + 1)
+                        rows.find(|(_, l)| has_word(l, name)).map(|(i, _)| i + 1)
                     })
                     .chain(locals)
                     .collect::<Vec<usize>>()
             });
             lines.contains(&line)
         };
-        let word = |c: char| c.is_alphanumeric() || c == '_';
         let member_named = |row: &str| {
-            row.match_indices(name).any(|(i, _)| {
+            word_hits(row, name, false, false).any(|i| {
                 let (before, after) = (&row[..i], &row[i + name.len()..]);
-                if before.chars().next_back().is_some_and(word)
-                    || after.chars().next().is_some_and(word)
-                {
-                    return false;
-                }
                 // A property key or type member (`{ format: "x" }`, `label?: string`).
                 let rest = after.trim_start().trim_start_matches('?').trim_start();
                 if rest.starts_with(':') && !rest.starts_with("::") {
@@ -2456,7 +2449,7 @@ fn add_mentions(
                     Some(q) => q
                         .trim_end()
                         .strip_suffix(qualifier.as_str())
-                        .is_some_and(|rest| !rest.chars().next_back().is_some_and(word)),
+                        .is_some_and(|rest| !rest.ends_with(is_ident)),
                     None => owner_in_reach,
                 }
             })
@@ -2475,7 +2468,7 @@ fn add_mentions(
                 true => {
                     needles.iter().any(|n| match calls_only {
                         true => called(row, n),
-                        false => verdict::has_word(row, n),
+                        false => has_word(row, n),
                     }) && scope.iter().any(|&(a, b)| a <= line && line <= b)
                 }
                 false => member_named(row) && !defines(line),
@@ -2724,8 +2717,7 @@ fn summarize_targets(
                 None => module.as_deref().map(|o| (o, name.as_str())),
             };
             owner.is_some_and(|(o, m)| {
-                verdict::has_word(text, &format!("{o}::{m}"))
-                    || verdict::has_word(text, &format!("{o}.{m}"))
+                has_word(text, &format!("{o}::{m}")) || has_word(text, &format!("{o}.{m}"))
             })
         };
         let (shape, variants) = (
@@ -3274,7 +3266,7 @@ fn init_target_bfs(
         && let Some(src) = crate::lang::read_source_utf8_or_cp1250(&root.join(home))
     {
         let own = |c: &CallResult| {
-            verdict::has_word(&c.snippet, field) || !verdict::accessor_kept(&src, &c.snippet, field)
+            has_word(&c.snippet, field) || !verdict::accessor_kept(&src, &c.snippet, field)
         };
         hop1.calls.retain(own);
         hop1.test_calls.retain(own);
@@ -3295,8 +3287,7 @@ fn init_target_bfs(
             let pat = format!(".{field}");
             c.snippet.match_indices(&pat).any(|(i, _)| {
                 let after = &c.snippet[i + pat.len()..];
-                !after.starts_with(|ch: char| ch.is_alphanumeric() || ch == '_')
-                    && !after.trim_start().starts_with(['(', ':'])
+                !after.starts_with(is_ident) && !after.trim_start().starts_with(['(', ':'])
             })
         };
         let before = hop1.calls.len() + hop1.test_calls.len();
@@ -3997,10 +3988,9 @@ fn kept_field(f: &crate::ir::FileFacts, owner: &str, name: &str) -> bool {
 
 /// Whether `row` calls `needle` (`self.store(`, `self.get::<T>(`), not only reads it.
 fn called(row: &str, needle: &str) -> bool {
-    let word = |c: char| c.is_alphanumeric() || c == '_';
     row.match_indices(needle).any(|(i, _)| {
         let after = &row[i + needle.len()..];
-        !row[..i].ends_with(word) && after.trim_start().starts_with(['(', ':'])
+        !row[..i].ends_with(is_ident) && after.trim_start().starts_with(['(', ':'])
     })
 }
 
@@ -4047,13 +4037,13 @@ fn literal_lines<'s>(src: &'s str, name: &str, rust: bool) -> Vec<(usize, &'s st
     (src.lines().enumerate())
         .filter(|&(i, l)| {
             let first = l.split_whitespace().next().unwrap_or("");
-            let named = verdict::has_word(l, name)
-                || rust && verdict::has_word(l, "Self") && {
+            let named = has_word(l, name)
+                || rust && has_word(l, "Self") && {
                     // `Self` is this type only inside its own `impl`.
                     let header = src.lines().take(i).filter(|h| h.starts_with("impl")).last();
                     header.is_some_and(|h| {
                         let h = h.split_once('{').map_or(h, |(h, _)| h);
-                        verdict::has_word(h.rsplit(" for ").next().unwrap_or(h), name)
+                        has_word(h.rsplit(" for ").next().unwrap_or(h), name)
                     })
                 };
             named && l.contains('{') && !decl.contains(&first)
@@ -4095,7 +4085,7 @@ fn use_lines(seed: &TargetSeed, root: &Path, changed: &HashSet<String>) -> Vec<C
                     .unwrap_or(r)
             });
             within |= t.starts_with("use ");
-            if within && verdict::has_word(l, name) {
+            if within && has_word(l, name) {
                 out.push(CallerRef {
                     path: path.clone(),
                     line: i + 1,
@@ -4303,10 +4293,10 @@ fn overrides(src: &str, line: usize, owner: &str) -> bool {
     let near = lines.get(at.saturating_sub(1)..=at).unwrap_or_default();
     let marked = near
         .iter()
-        .any(|l| l.contains("@Override") || verdict::has_word(l, "override"));
+        .any(|l| l.contains("@Override") || has_word(l, "override"));
     let rust_impl = (lines.get(..at).unwrap_or_default().iter().rev())
         .find(|l| l.trim_start().starts_with("impl"))
-        .is_some_and(|l| l.contains(" for ") && verdict::has_word(l, owner));
+        .is_some_and(|l| l.contains(" for ") && has_word(l, owner));
     marked || rust_impl && line > 0
 }
 

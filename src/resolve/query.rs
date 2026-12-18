@@ -3,6 +3,7 @@ use std::path::Path;
 use super::MAX_EXACT_TERMS;
 use crate::ir::normalize_type_name;
 use crate::lang::for_path;
+use crate::text::is_ident_dollar;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ParsedQuery {
@@ -163,8 +164,7 @@ pub(super) fn is_identifier(s: &str) -> bool {
     // Ruby/Elixir names may end in one `?` or `!` (`valid?`, `save!`).
     let s = s.strip_suffix(['?', '!']).unwrap_or(s);
     !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+        && s.chars().all(is_ident_dollar)
         && s.chars()
             .next()
             .is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$')

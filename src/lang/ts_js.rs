@@ -16,6 +16,7 @@ use crate::lang::{
     named_child_count, node_span, node_text, project_element, reassign, receiver_link,
     resolve_bounded_type_ref, top_level_scope, unwrap_parens, written_type,
 };
+use crate::text::is_ident_dollar;
 
 pub struct TypeScriptLayer;
 pub struct JavaScriptLayer;
@@ -1852,12 +1853,7 @@ fn typed_arrow_params(
     params
         .iter()
         .enumerate()
-        .filter(|(_, p)| {
-            p.type_ref.is_none()
-                && p.name
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
-        })
+        .filter(|(_, p)| p.type_ref.is_none() && p.name.chars().all(is_ident_dollar))
         .map(|(index, p)| LocalBinding {
             name: p.name.clone(),
             decl_byte: arrow.start_byte(),

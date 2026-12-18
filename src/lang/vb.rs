@@ -7,6 +7,7 @@ use crate::ir::{
     normalize_type_name,
 };
 use crate::lang::{ELEMENT_LAMBDA_METHODS, LanguageLayer, receiver_link};
+use crate::text::is_ident;
 
 pub struct VisualBasicLayer;
 
@@ -338,12 +339,11 @@ fn tokenize_stmt(seg: &str, base_byte: usize) -> Vec<Tok> {
             continue;
         }
         // Identifier; VB names may hold any letter (`Uložit`, `Číslo`).
-        let word = |c: char| c.is_alphanumeric() || c == '_';
         if let Some(rest) = seg.get(i..)
             && rest.starts_with(|c: char| c.is_alphabetic() || c == '_')
         {
             let start = i;
-            i += rest.find(|c: char| !word(c)).unwrap_or(rest.len());
+            i += rest.find(|c: char| !is_ident(c)).unwrap_or(rest.len());
             let mut end = i;
             // Optional VB type suffix (`$`, `%`, `&`, `@`, `#`, `!`)
             if i < bytes.len() && matches!(bytes[i], b'$' | b'%' | b'&' | b'@' | b'#' | b'!') {

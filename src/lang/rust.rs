@@ -14,6 +14,7 @@ use crate::lang::{
     find_enclosing_scope, memo_receiver, named, named_child_count, node_span, node_text,
     path_receiver, reassign, receiver_link, type_alias_import, unwrap_parens, written_type,
 };
+use crate::text::is_ident;
 
 pub struct RustLayer;
 
@@ -761,7 +762,7 @@ fn bounded_type(raw: &str, bounds: &HashMap<String, String>) -> TypeRef {
     let mut out = String::with_capacity(raw.len());
     let mut word = String::new();
     for c in raw.chars().chain(std::iter::once(' ')) {
-        if c.is_alphanumeric() || c == '_' {
+        if is_ident(c) {
             word.push(c);
             continue;
         }

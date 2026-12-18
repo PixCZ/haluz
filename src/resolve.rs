@@ -22,6 +22,7 @@ use crate::search::{
     CandidateScan, filter_paths_matching, find_candidate_files, find_candidate_files_in,
     is_non_prod_path, regex_escape, scan_owner_and_symbol, word_pattern,
 };
+use crate::text::{has_word, is_ident, is_ident_dollar, line_of};
 
 mod callees;
 mod format;
@@ -1585,14 +1586,8 @@ impl QuerySession {
         let Some(src) = self.sources.get(path) else {
             return false;
         };
-        let names = |word: &str| {
-            src.match_indices(word).any(|(i, _)| {
-                let ident = |c: char| c.is_alphanumeric() || c == '_';
-                !src[..i].ends_with(ident) && !src[i + word.len()..].starts_with(ident)
-            })
-        };
         // A type the file never names reached it through a call or callback, typed elsewhere.
-        if !names(ty) {
+        if !has_word(src, ty) {
             return false;
         }
         let mut owned = defs
@@ -1606,7 +1601,7 @@ impl QuerySession {
                     && self.files.get(&d.path).is_some_and(|f| {
                         lexical_outers(f, ty)
                             .first()
-                            .is_some_and(|outer| !names(outer))
+                            .is_some_and(|outer| !has_word(src, outer))
                     })
             })
     }
@@ -3048,7 +3043,7 @@ impl QuerySession {
                             // Destructured `({ newElement, scene }) =>` params too.
                             || sym.params.iter().any(|p| {
                                 p.name
-                                    .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+                                    .split(|c: char| !is_ident_dollar(c))
                                     .any(|t| eq_name(t, symbol, ci))
                             })
                     });
@@ -3168,7 +3163,6 @@ impl QuerySession {
         hierarchy_types: &HashSet<String>,
         calls: &mut Vec<MatchedCall>,
     ) {
-        let is_ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
         // C# `OrderStatus OrderStatus`: a bare `OrderStatus.Shipped` names the enum.
         let enum_files: Vec<PathBuf> = self
             .files_named(symbol)
@@ -3200,7 +3194,7 @@ impl QuerySession {
             );
             for (at, _) in src.match_indices(symbol) {
                 let (before, after) = (&src[..at], &src[at + symbol.len()..]);
-                if after.starts_with(is_ident) || after.trim_start().starts_with('(') {
+                if after.starts_with(is_ident_dollar) || after.trim_start().starts_with('(') {
                     continue;
                 }
                 let head = before
@@ -3217,9 +3211,9 @@ impl QuerySession {
                             .strip_prefix("case ")
                             .is_some_and(|l| {
                                 l.chars()
-                                    .all(|c| is_ident(c) || c == ',' || c.is_whitespace())
+                                    .all(|c| is_ident_dollar(c) || c == ',' || c.is_whitespace())
                             });
-                        (label && !before.ends_with(is_ident))
+                        (label && !before.ends_with(is_ident_dollar))
                             .then(|| fields.first().and_then(|d| d.def.owner_type.clone()))
                             .flatten()
                     })
@@ -3238,7 +3232,7 @@ impl QuerySession {
                     {
                         // The qualifier stays: `shop.shipping.Invoice.MAX` names its twin.
                         let from = head
-                            .rfind(|c: char| !(is_ident(c) || c == '.'))
+                            .rfind(|c: char| !(is_ident_dollar(c) || c == '.'))
                             .map_or(0, |i| i + 1);
                         ReceiverExpr::Ident(head[from..].trim_start_matches('.').to_string())
                     }
@@ -3254,7 +3248,8 @@ impl QuerySession {
                         let line_start = before.rfind('\n').map_or(0, |i| i + 1);
                         let line_head = &before[line_start..];
                         let next = after.split('\n').next().unwrap_or("").trim_start();
-                        let next_word: String = next.chars().take_while(|&c| is_ident(c)).collect();
+                        let next_word: String =
+                            next.chars().take_while(|&c| is_ident_dollar(c)).collect();
                         // `OrderStatus status` declares a variable of that type.
                         let declares =
                             matches!(facts.lang, LangId::Java | LangId::CSharp | LangId::Cpp)
@@ -3281,7 +3276,7 @@ impl QuerySession {
                             || generic
                             || declares
                             || (also_type && next.starts_with('.'))
-                            || before.ends_with(is_ident)
+                            || before.ends_with(is_ident_dollar)
                             || line_head.contains("//")
                             || line_head.trim_start().starts_with('*')
                         {
@@ -3309,7 +3304,7 @@ impl QuerySession {
                         }
                     }
                 };
-                let line = before.matches('\n').count() + 1;
+                let line = line_of(src, at);
                 let innermost = |spans: &mut dyn Iterator<Item = (usize, Span)>| {
                     spans
                         .filter(|(_, sp)| sp.start_line <= line && line <= sp.end_line)
@@ -4924,7 +4919,7 @@ impl QuerySession {
                 // A destructured parameter's name is its pattern text (`{ o }`, `[a, o]`).
                 sym.params.iter().any(|p| {
                     p.name
-                        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+                        .split(|c: char| !is_ident_dollar(c))
                         .any(|t| eq_name(t, name, ci))
                 })
             });
@@ -7769,11 +7764,10 @@ fn generic_args(raw: &str) -> Vec<&str> {
 fn own_type_params(sym: &SymbolDef) -> Vec<String> {
     let sig = sym.signature.as_str();
     let name = sym.name.as_str();
-    let ident = |c: char| c.is_alphanumeric() || c == '_';
     let Some(at) = sig
         .match_indices(name)
         .map(|(i, _)| i)
-        .find(|&i| !sig[..i].ends_with(ident) && sig[i + name.len()..].starts_with(['<', '(']))
+        .find(|&i| !sig[..i].ends_with(is_ident) && sig[i + name.len()..].starts_with(['<', '(']))
     else {
         return Vec::new();
     };
@@ -7817,7 +7811,7 @@ fn own_type_params(sym: &SymbolDef) -> Vec<String> {
             let p = ["in ", "out ", "reified ", "const "]
                 .iter()
                 .fold(p, |p, k| p.strip_prefix(k).unwrap_or(p));
-            let end = p.find(|c: char| !ident(c)).unwrap_or(p.len());
+            let end = p.find(|c: char| !is_ident(c)).unwrap_or(p.len());
             (end > 0).then(|| p[..end].to_string())
         })
         .collect()
@@ -7848,7 +7842,7 @@ fn apply_subst(raw: &str, subst: &[(String, String)]) -> String {
         }
     };
     for c in raw.chars() {
-        if c.is_alphanumeric() || c == '_' {
+        if is_ident(c) {
             word.push(c);
         } else {
             flush(&mut word, &mut out);
@@ -8125,7 +8119,7 @@ fn qualified_type(facts: &FileFacts, tr: &TypeRef) -> String {
     }
     let suffix = format!(".{effective}");
     tr.raw
-        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+        .split(|c: char| !(is_ident(c) || c == '.'))
         .find_map(|tok| tok.strip_suffix(suffix.as_str()))
         .and_then(|q| facts.imports.iter().find(|i| i.local_name == q))
         .map_or(base, |imp| format!("{}.{effective}", module_dir_name(imp)))
@@ -8200,7 +8194,6 @@ fn module_dir_name(import: &Import) -> String {
 /// Receiver of a member access from the source text before its `.`: `s`, `this.a.b`,
 /// `$this`, `get()`, `repo.find(1)`, `items[0]`, `x!`.
 fn text_receiver(head: &str) -> Option<ReceiverExpr> {
-    let is_ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     let head = head.trim_end_matches('!');
     if let Some(inner) = head.strip_suffix(']') {
         let open = matching_open(inner, '[', ']')?;
@@ -8210,7 +8203,7 @@ fn text_receiver(head: &str) -> Option<ReceiverExpr> {
         let open = matching_open(inner, '(', ')')?;
         let args = &inner[open + 1..];
         let before = &inner[..open];
-        let name_start = before.trim_end_matches(is_ident).len();
+        let name_start = before.trim_end_matches(is_ident_dollar).len();
         let method = &before[name_start..];
         if method.is_empty() || method.starts_with(|c: char| c.is_ascii_digit()) {
             return None;
@@ -8222,7 +8215,7 @@ fn text_receiver(head: &str) -> Option<ReceiverExpr> {
             .or_else(|| rest.strip_suffix("->"))
         {
             Some(r) => Some(Arc::new(text_receiver(r)?)),
-            None if rest.ends_with(is_ident) => return None,
+            None if rest.ends_with(is_ident_dollar) => return None,
             None => None,
         };
         let mut depth = 0i32;
@@ -8249,7 +8242,7 @@ fn text_receiver(head: &str) -> Option<ReceiverExpr> {
         });
     }
     let start = head
-        .trim_end_matches(|c: char| is_ident(c) || c == '.')
+        .trim_end_matches(|c: char| is_ident_dollar(c) || c == '.')
         .len();
     let text = &head[start..];
     if text.is_empty() || head[..start].ends_with([')', ']', '>', '?', '!']) {
@@ -8340,10 +8333,9 @@ fn destructures(src: &str, from: usize, to: usize, name: &str) -> bool {
     let Some(body) = src.get(from..to) else {
         return false;
     };
-    let is_ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     ["const", "let", "var"].iter().any(|kw| {
         body.match_indices(kw).any(|(i, _)| {
-            if body[..i].ends_with(is_ident) {
+            if body[..i].ends_with(is_ident_dollar) {
                 return false;
             }
             let rest = body[i + kw.len()..].trim_start();
@@ -8357,7 +8349,7 @@ fn destructures(src: &str, from: usize, to: usize, name: &str) -> bool {
                 pat.split(',').any(|item| {
                     let bound = item.rsplit(':').next().unwrap_or(item);
                     let bound = bound.split('=').next().unwrap_or(bound);
-                    bound.trim_matches(|c: char| !is_ident(c)) == name
+                    bound.trim_matches(|c: char| !is_ident_dollar(c)) == name
                 })
             })
         })
@@ -8388,7 +8380,7 @@ fn initializer_type(before: &str, after: &str) -> Option<String> {
     let new_kw = pre[..ty_start].trim_end();
     let is_new = new_kw
         .strip_suffix("new")
-        .is_some_and(|b| !b.ends_with(|c: char| c.is_alphanumeric() || c == '_'));
+        .is_some_and(|b| !b.ends_with(is_ident));
     (!ty.is_empty() && is_new).then(|| normalize_type_name(ty))
 }
 
@@ -8853,11 +8845,10 @@ fn type_is_leaf(lang: LangId, src: &str, td: &TypeDef) -> bool {
     // `@Entity(name = "User")` or `[Obsolete("static")]` are never read as modifiers.
     let end = td.span.end_byte.min(td.span.start_byte.saturating_add(400));
     let head = src.get(td.span.start_byte..end).unwrap_or("");
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
     let mut toks: Vec<&str> = Vec::new();
     let mut word_start = None;
     for (i, c) in head.char_indices() {
-        if is_word(c) {
+        if is_ident(c) {
             word_start.get_or_insert(i);
             continue;
         }
@@ -8892,7 +8883,7 @@ fn type_is_leaf(lang: LangId, src: &str, td: &TypeDef) -> bool {
     let words: Vec<&str> = toks[..name_at]
         .iter()
         .rev()
-        .take_while(|t| t.starts_with(is_word))
+        .take_while(|t| t.starts_with(is_ident))
         .copied()
         .collect();
     let has = |m: &str| words.iter().any(|w| eq_name(w, m, ci));

@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::text::is_ident_dollar;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LangId {
     Java,
@@ -555,12 +557,8 @@ pub fn callback_param_type(raw: &str, idx: usize) -> Option<TypeRef> {
         .split_once(':')?;
     let tr = TypeRef::from_raw(ty);
     // `{ a, b }: Opts` splits badly on `,`; any non-identifier result is dropped.
-    let ok = !name.contains(['{', '['])
-        && !tr.base.is_empty()
-        && tr
-            .base
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '_' || c == '$');
+    let ok =
+        !name.contains(['{', '[']) && !tr.base.is_empty() && tr.base.chars().all(is_ident_dollar);
     ok.then_some(tr)
 }
 

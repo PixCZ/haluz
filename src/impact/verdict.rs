@@ -8,6 +8,7 @@
 use std::path::Path;
 
 use crate::ir::{FileFacts, Import, LangId, SymbolKind, TypeSource};
+use crate::text::{has_word, is_ident, is_ident_dollar, line_of, line_start, row, word_hits};
 
 use super::diff::{Form, Shape};
 use super::overloads::{Contract, overloaded};
@@ -227,10 +228,7 @@ fn type_use_breaks(
     // Rust's lookups list each `Mode::Fast` they read: one is judged on its own line, the
     // function's other lines only for a use that names no variant (`m: Mode`).
     let path = format!("{}::", at.name);
-    let names_path = |t: &str| {
-        (t.match_indices(&path))
-            .any(|(i, _)| !t[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
-    };
+    let names_path = |t: &str| (t.match_indices(&path)).any(|(i, _)| !t[..i].ends_with(is_ident));
     let variant = lang == LangId::Rust && s.form == Form::Variants && names_path(text);
     let (first, last) = match variant {
         true => (at.line, at.line),
@@ -290,28 +288,13 @@ fn fn_body(src: &str, at: &Site) -> Option<(usize, usize)> {
     let head = src[from..upto].rmatch_indices(name).find_map(|(i, _)| {
         let i = from + i;
         let after = src[i + name.len()..].trim_start();
-        let word = |c: char| c.is_alphanumeric() || c == '_';
-        let whole = !src[..i].ends_with(word) && !src[i + name.len()..].starts_with(word);
+        let whole = !src[..i].ends_with(is_ident) && !src[i + name.len()..].starts_with(is_ident);
         (whole && (after.starts_with('(') || after.starts_with('<'))).then_some(i)
     })?;
     let open = head + src[head..].find('{')?;
     let close = closing(src, open)?;
     let (first, last) = (line_of(src, head), line_of(src, close));
     (first <= at.line && at.line <= last).then_some((first, last))
-}
-
-/// The byte offset where 1-based `line` starts in `src`.
-fn line_start(src: &str, line: usize) -> Option<usize> {
-    match line {
-        0 => None,
-        1 => Some(0),
-        _ => (src.match_indices('\n')).nth(line - 2).map(|(i, _)| i + 1),
-    }
-}
-
-/// The 1-based line of byte offset `at` in `src`.
-fn line_of(src: &str, at: usize) -> usize {
-    src.get(..at).map_or(0, |b| b.matches('\n').count()) + 1
 }
 
 /// The offset of the bracket closing the one at `open` (`{`, `(`, `[`), past strings; `None`
@@ -355,7 +338,6 @@ fn literal_breaks(s: &Shape, lang: LangId, src: &str, at: &Site) -> bool {
     let Some((start, row)) = row(src, at.line) else {
         return false;
     };
-    let word = |c: char| c.is_alphanumeric() || c == '_';
     // `Self { .. }` in its own `impl` names it too.
     let name = match lang {
         LangId::Rust if !has_word(row, at.name) && own_self(lang, at) => "Self",
@@ -363,16 +345,13 @@ fn literal_breaks(s: &Shape, lang: LangId, src: &str, at: &Site) -> bool {
     };
     // Where a suffix of the line starts in `src`.
     let offset = |rest: &str| start + row.len() - rest.len();
-    let open = (row.match_indices(name)).find_map(|(i, _)| {
+    let open = word_hits(row, name, false, false).find_map(|i| {
         let after = &row[i + name.len()..];
-        if row[..i].ends_with(word) || after.starts_with(word) {
-            return None;
-        }
         let (before, rest) = (row[..i].trim_end(), after.trim_start());
         match lang {
             LangId::Rust => {
                 const DECL: &[&str] = &["struct", "enum", "union", "impl", "for", "trait", "type"];
-                let kw = before.rsplit(|c: char| !word(c)).next().unwrap_or("");
+                let kw = before.rsplit(|c: char| !is_ident(c)).next().unwrap_or("");
                 let rest = match rest.strip_prefix("::<") {
                     Some(g) => g.get(g.find('>')? + 1..)?.trim_start(),
                     None => rest,
@@ -428,7 +407,7 @@ fn literal_breaks(s: &Shape, lang: LangId, src: &str, at: &Site) -> bool {
             spread = true;
             continue;
         }
-        let end = part.find(|c: char| !word(c)).unwrap_or(part.len());
+        let end = part.find(|c: char| !is_ident(c)).unwrap_or(part.len());
         let (key, rest) = (&part[..end], part[end..].trim_start_matches(['"', '\'']));
         let rest = rest.trim_start();
         let keyed = rest.starts_with(':') && !rest.starts_with("::");
@@ -451,13 +430,13 @@ fn literal_breaks(s: &Shape, lang: LangId, src: &str, at: &Site) -> bool {
 /// The members a brace literal of `name` opening on `line` names (Rust's shorthand `Book { genre }`
 /// too): each with the line it is named on and its value.
 pub(super) fn literal_keys(src: &str, line: usize, name: &str) -> Vec<(String, usize, String)> {
-    let word = |c: char| c.is_alphanumeric() || c == '_';
     let Some((start, row)) = row(src, line) else {
         return Vec::new();
     };
     let open = row.match_indices(name).find_map(|(i, _)| {
         let rest = row[i + name.len()..].trim_start();
-        (!row[..i].ends_with(word) && rest.starts_with('{')).then(|| start + row.len() - rest.len())
+        (!row[..i].ends_with(is_ident) && rest.starts_with('{'))
+            .then(|| start + row.len() - rest.len())
     });
     let Some((open, close)) = open.and_then(|o| Some((o, closing(src, o)?))) else {
         return Vec::new();
@@ -466,7 +445,7 @@ pub(super) fn literal_keys(src: &str, line: usize, name: &str) -> Vec<(String, u
     let mut out = Vec::new();
     for part in split_top_level(body, b",") {
         let part = part.trim();
-        let key: &str = &part[..part.find(|c: char| !word(c)).unwrap_or(part.len())];
+        let key: &str = &part[..part.find(|c: char| !is_ident(c)).unwrap_or(part.len())];
         let rest = part[key.len()..].trim_start();
         let value = match rest.strip_prefix(':') {
             Some(v) if !v.starts_with(':') => v.trim(),
@@ -488,9 +467,7 @@ pub(super) fn literal_keys(src: &str, line: usize, name: &str) -> Vec<(String, u
 
 /// The type a member's declaration `head` gives `name`: Rust's `pub pages: u32,`, Go's `Pages int`.
 pub(super) fn declared_type(head: &str, name: &str) -> Option<String> {
-    let word = |c: char| c.is_alphanumeric() || c == '_';
-    let (i, _) = (head.match_indices(name))
-        .find(|(i, _)| !head[..*i].ends_with(word) && !head[i + name.len()..].starts_with(word))?;
+    let i = word_hits(head, name, false, false).next()?;
     let ty = head[i + name.len()..].trim_start().trim_start_matches(':');
     let ty = ty
         .split("//")
@@ -601,17 +578,9 @@ fn match_breaks(lang: LangId, src: &str, at: &Site, gone: &[String]) -> bool {
             return false;
         };
         let pat = pat.trim().trim_start_matches('|').trim();
-        pat.starts_with(|c: char| c.is_lowercase() || c == '_')
-            && pat.chars().all(|c| c.is_alphanumeric() || c == '_')
+        pat.starts_with(|c: char| c.is_lowercase() || c == '_') && pat.chars().all(is_ident)
     });
     !catch_all
-}
-
-/// Line `line` (1-based) of `src` and where it starts.
-fn row(src: &str, line: usize) -> Option<(usize, &str)> {
-    let start = line_start(src, line)?;
-    let rest = src.get(start..)?;
-    Some((start, rest.split('\n').next().unwrap_or("")))
 }
 
 /// `text` split at `seps` outside brackets and strings.
@@ -643,11 +612,13 @@ fn split_top_level<'t>(text: &'t str, seps: &[u8]) -> Vec<&'t str> {
 /// Whether the argument `arg` of the call on `line` names a variable (or a field, `self.x`)
 /// whose nearest declaration above the call the diff edited: retyped with the parameter.
 fn retyped(src: &str, line: usize, arg: &str, edited_at: &dyn Fn(usize) -> bool) -> bool {
-    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     let a = arg.trim().trim_start_matches(['&', '*']).trim_start();
     let a = a.strip_prefix("mut ").unwrap_or(a);
     let a = (a.strip_prefix("self.").or_else(|| a.strip_prefix("this."))).unwrap_or(a);
-    if a.is_empty() || !a.chars().all(word) || a.starts_with(|c: char| c.is_ascii_digit()) {
+    if a.is_empty()
+        || !a.chars().all(is_ident_dollar)
+        || a.starts_with(|c: char| c.is_ascii_digit())
+    {
         return false;
     }
     let above: Vec<&str> = src.lines().take(line.saturating_sub(1)).collect();
@@ -679,7 +650,6 @@ fn declared_as(f: &FileFacts, src: &str, line: usize, arg: &str, shape: &str) ->
     if want.is_empty() || !marks.iter().all(|c| matches!(c, '*' | '&')) {
         return false;
     }
-    let word = |c: char| c.is_alphanumeric() || c == '_';
     // `&x` wraps the variable's type once more, `*x` unwraps it.
     let own = (arg.trim().chars())
         .take_while(|c| matches!(c, '*' | '&'))
@@ -687,10 +657,10 @@ fn declared_as(f: &FileFacts, src: &str, line: usize, arg: &str, shape: &str) ->
     let a = arg.trim().trim_start_matches(['&', '*']).trim_start();
     let a = a.strip_prefix("mut ").unwrap_or(a);
     let literal = (a.split_once('{').map(|(h, _)| h.trim()))
-        .filter(|h| !h.is_empty() && h.chars().all(|c| word(c) || c == '.' || c == ':'));
+        .filter(|h| !h.is_empty() && h.chars().all(|c| is_ident(c) || c == '.' || c == ':'));
     let ty = match literal {
         Some(head) => Some((head.to_string(), 0)),
-        None if !a.is_empty() && a.chars().all(word) => {
+        None if !a.is_empty() && a.chars().all(is_ident) => {
             let at = line_start(src, line).unwrap_or(0);
             let sym = (f.symbols.iter())
                 .filter(|s| s.span.start_line <= line && line <= s.span.end_line)
@@ -733,14 +703,12 @@ fn declares(l: &str, name: &str) -> bool {
         "return", "else", "case", "throw", "yield", "await", "new", "in", "is", "as", "not", "and",
         "or", "typeof", "if", "while", "match", "when", "print",
     ];
-    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
-    l.match_indices(name).any(|(at, _)| {
-        let (pre, post) = (&l[..at], &l[at + name.len()..]);
-        if pre.ends_with(word) || post.starts_with(word) {
-            return false;
-        }
-        let (pre, post) = (pre.trim_end(), post.trim_start());
-        let last = pre.rsplit(|c: char| !word(c)).next().unwrap_or("");
+    word_hits(l, name, true, false).any(|at| {
+        let (pre, post) = (l[..at].trim_end(), l[at + name.len()..].trim_start());
+        let last = pre
+            .rsplit(|c: char| !is_ident_dollar(c))
+            .next()
+            .unwrap_or("");
         let keyword = matches!(
             last,
             "let" | "mut" | "var" | "val" | "const" | "auto" | "final" | "for"
@@ -750,7 +718,7 @@ fn declares(l: &str, name: &str) -> bool {
             || post.starts_with(':') && !post.starts_with("::")
             || pre.ends_with('|') && post.starts_with(['|', ',', ':'])
             || pre.is_empty() && assigned
-            || pre.ends_with(|c: char| word(c) || matches!(c, '>' | ']' | '?'))
+            || pre.ends_with(|c: char| is_ident_dollar(c) || matches!(c, '>' | ']' | '?'))
                 && !NOT_TYPE.contains(&last)
                 && (assigned || post.starts_with([';', ',', ')']))
     })
@@ -903,26 +871,13 @@ fn parent_module(file: &str) -> String {
 /// What qualifies the first mention of `name` in `text`: `a` in `a.helper(`, `diff::helper(` or
 /// `pkg.MaxAge`.
 fn qualifier<'t>(text: &'t str, name: &str) -> Option<&'t str> {
-    let word = |c: char| c.is_alphanumeric() || c == '_';
-    for (at, _) in text.match_indices(name) {
-        let (before, after) = (&text[..at], &text[at + name.len()..]);
-        if before.ends_with(word) || after.starts_with(word) {
-            continue;
-        }
-        let before = before.trim_end();
-        let rest = (before.strip_suffix('.'))
-            .or_else(|| before.strip_suffix("::"))?
-            .trim_end();
-        let start = rest.rfind(|c: char| !word(c)).map_or(0, |i| i + 1);
-        return rest.get(start..).filter(|q| !q.is_empty());
-    }
-    None
-}
-
-pub(super) fn has_word(line: &str, name: &str) -> bool {
-    let word = |c: char| c.is_alphanumeric() || c == '_';
-    line.match_indices(name)
-        .any(|(at, _)| !line[..at].ends_with(word) && !line[at + name.len()..].starts_with(word))
+    let at = word_hits(text, name, false, false).next()?;
+    let before = text[..at].trim_end();
+    let rest = (before.strip_suffix('.'))
+        .or_else(|| before.strip_suffix("::"))?
+        .trim_end();
+    let start = rest.rfind(|c: char| !is_ident(c)).map_or(0, |i| i + 1);
+    rest.get(start..).filter(|q| !q.is_empty())
 }
 
 #[cfg(test)]
