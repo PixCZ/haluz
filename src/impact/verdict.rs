@@ -10,7 +10,7 @@ use std::path::Path;
 use crate::ir::{FileFacts, Import, LangId, SymbolKind};
 
 use super::diff::{Form, Shape};
-use super::overloads::Contract;
+use super::overloads::{Contract, overloaded};
 
 /// A changed target as its uses are judged.
 pub(super) struct Judged<'a> {
@@ -35,6 +35,10 @@ pub(super) struct Judged<'a> {
     /// Its owner is unknown (a diff that does not match its file): the callers found by its
     /// bare name may mean any homonym, so none is judged.
     pub(super) blind: bool,
+    /// A member's own name (`age` of `User.age`).
+    pub(super) member: Option<&'a str>,
+    /// A removed definition's file as it is now.
+    pub(super) home: Option<&'a str>,
 }
 
 impl Judged<'_> {
@@ -73,6 +77,7 @@ pub(super) fn breaks(t: &Judged, u: &Use) -> bool {
         Use::Implementor { decls } => match t.change {
             Some("added") => decls.is_empty(),
             Some("signature") => t.contract.is_some_and(|k| k.implementor_breaks(decls)),
+            Some("removed") => !decls.is_empty(),
             _ => false,
         },
         Use::Call {
@@ -89,11 +94,24 @@ pub(super) fn breaks(t: &Judged, u: &Use) -> bool {
             {
                 return false;
             }
+            // A removed field reached by its accessor (`getAge()`) that its file still defines:
+            // only a generated accessor went with it.
+            if let (Some("removed"), Some(field), Some(home)) = (t.change, t.member, t.home)
+                && !has_word(text, field)
+                && accessor_kept(home, text, field)
+            {
+                return false;
+            }
             let narrowed = t.contract.and_then(|k| k.narrowed);
             if narrowed.is_some_and(|rank| !in_scope(t, rank, path, enclosing)) {
                 return true;
             }
-            if t.variants.iter().any(|v| v.accepts(text)) {
+            // An untouched overload that takes the call: it was that one's unless the changed
+            // one took it too (a `cfg` twin's call may mean either).
+            if t.variants.iter().any(|v| v.accepts(text))
+                && !(t.lang.is_some_and(overloaded)
+                    && t.contract.is_none_or(|k| k.accepted_before(text)))
+            {
                 return false;
             }
             let retyped = |arg: &str| src.is_some_and(|s| retyped(s, line, arg, edited_at));
@@ -112,6 +130,18 @@ pub(super) fn breaks(t: &Judged, u: &Use) -> bool {
                 .is_none_or(|k| k.breaks(text, t.owner, t.is_type, &retyped))
         }
     }
+}
+
+/// Whether `text` calls an accessor of `field` (`getAge`, `isAdult`, `setAge`) that `home` writes.
+fn accessor_kept(home: &str, text: &str, field: &str) -> bool {
+    let mut cs = field.chars();
+    let Some(first) = cs.next() else {
+        return false;
+    };
+    let cap: String = first.to_uppercase().chain(cs).collect();
+    (["get", "is", "set"].iter())
+        .map(|p| format!("{p}{cap}"))
+        .any(|a| has_word(text, &a) && has_word(home, &a))
 }
 
 /// Whether a caller in `path` (inside `enclosing`) still sees a definition narrowed to `rank`
@@ -203,7 +233,8 @@ fn type_use_breaks(
         .unwrap_or("");
     (rows.split('\n').take(last + 1 - first).enumerate()).any(|(k, row)| {
         let n = first + k;
-        if !has_word(row, at.name) || (at.edited_at)(n) {
+        let named = has_word(row, at.name) || own_self(lang, at) && has_word(row, "Self");
+        if !named || (at.edited_at)(n) {
             return false;
         }
         let here = Site { line: n, ..*at };
@@ -214,6 +245,13 @@ fn type_use_breaks(
                 _ => false,
             }
     })
+}
+
+/// Whether `Self` at the use means the type: Rust, in its own `impl` (`User::new`), or a line
+/// of its own file found without a lookup (no enclosing name).
+fn own_self(lang: LangId, at: &Site) -> bool {
+    let rest = at.enclosing.strip_prefix(at.name).unwrap_or("-");
+    lang == LangId::Rust && (at.enclosing.is_empty() || rest.starts_with(['.', ':']))
 }
 
 /// The lines of the function holding the use, found without a parse (literals and matches are
@@ -297,7 +335,11 @@ fn literal_breaks(s: &Shape, lang: LangId, src: &str, at: &Site) -> bool {
         return false;
     };
     let word = |c: char| c.is_alphanumeric() || c == '_';
-    let name = at.name;
+    // `Self { .. }` in its own `impl` names it too.
+    let name = match lang {
+        LangId::Rust if !has_word(row, at.name) && own_self(lang, at) => "Self",
+        _ => at.name,
+    };
     // Where a suffix of the line starts in `src`.
     let offset = |rest: &str| start + row.len() - rest.len();
     let open = (row.match_indices(name)).find_map(|(i, _)| {
@@ -320,6 +362,13 @@ fn literal_breaks(s: &Shape, lang: LangId, src: &str, at: &Site) -> bool {
             LangId::Go => {
                 (after.starts_with('{') && !before.ends_with(']') && !before.ends_with("type"))
                     .then(|| offset(after))
+            }
+            LangId::TypeScript if before.ends_with("):") && rest.starts_with('{') => {
+                // A function returning the type: the object literal it returns is one.
+                let body = offset(rest);
+                let end = closing(src, body)?;
+                let ret = src[body..end].find("return {")?;
+                Some(body + ret + "return ".len())
             }
             LangId::TypeScript => {
                 let rest = rest.strip_prefix('=')?.trim_start();
@@ -648,13 +697,13 @@ fn parent_module(file: &str) -> String {
         .map_or(String::new(), |s| s.to_string_lossy().into())
 }
 
-/// What qualifies the first call of `name` in `text`: `a` in `a.helper(` or `diff::helper(`.
+/// What qualifies the first mention of `name` in `text`: `a` in `a.helper(`, `diff::helper(` or
+/// `pkg.MaxAge`.
 fn qualifier<'t>(text: &'t str, name: &str) -> Option<&'t str> {
     let word = |c: char| c.is_alphanumeric() || c == '_';
     for (at, _) in text.match_indices(name) {
         let (before, after) = (&text[..at], &text[at + name.len()..]);
-        if before.ends_with(word) || !after.trim_start().starts_with('(') || after.starts_with(word)
-        {
+        if before.ends_with(word) || after.starts_with(word) {
             continue;
         }
         let before = before.trim_end();
@@ -667,7 +716,7 @@ fn qualifier<'t>(text: &'t str, name: &str) -> Option<&'t str> {
     None
 }
 
-fn has_word(line: &str, name: &str) -> bool {
+pub(super) fn has_word(line: &str, name: &str) -> bool {
     let word = |c: char| c.is_alphanumeric() || c == '_';
     line.match_indices(name)
         .any(|(at, _)| !line[..at].ends_with(word) && !line[at + name.len()..].starts_with(word))

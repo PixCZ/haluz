@@ -403,8 +403,8 @@ impl ImpactResult {
                     let entries = cs
                         .iter()
                         .map(|c| {
-                            let name = short_name(&c.enclosing, path);
-                            (c.line, format!("`{name}`{}", caller_tags(c, true)))
+                            let name = ticked(&c.enclosing, path);
+                            (c.line, format!("{name}{}", caller_tags(c, true)))
                         })
                         .collect();
                     file_line(out, path, vec![(String::new(), entries)], end);
@@ -415,13 +415,13 @@ impl ImpactResult {
                     let _ = writeln!(out, "- {path}{end}");
                 }
                 for c in cs {
-                    let name = short_name(&c.enclosing, path);
-                    let tags = caller_tags(c, true);
+                    let who = format!("{}{}", ticked(&c.enclosing, path), caller_tags(c, true));
+                    let who = who.trim_start();
                     let indent = if lone {
-                        let _ = writeln!(out, "- {path}:{} `{name}`{tags}{end}", c.line);
+                        let _ = writeln!(out, "- {path}:{} {who}{end}", c.line);
                         "  "
                     } else {
-                        let _ = writeln!(out, "  - {} `{name}`{tags}", c.line);
+                        let _ = writeln!(out, "  - {} {who}", c.line);
                         "    "
                     };
                     if snippets && !c.snippet.trim().is_empty() {
@@ -468,11 +468,7 @@ impl ImpactResult {
                         let via = via_suffix(c.via.as_deref(), c.depth);
                         let entry = (
                             c.line,
-                            format!(
-                                "`{}`{}",
-                                short_name(&c.enclosing, path),
-                                caller_tags(c, false)
-                            ),
+                            format!("{}{}", ticked(&c.enclosing, path), caller_tags(c, false)),
                         );
                         match runs.last_mut() {
                             Some((v, e)) if *v == via => e.push(entry),
@@ -538,11 +534,19 @@ fn via_suffix(via: Option<&str>, depth: usize) -> String {
 
 /// `- path: `a`, `b` via `f``: test names once each, by how they were reached, weaker matches
 /// tagged; a lone test as `- path:line `a``.
+/// The enclosing function as shown, in backticks; nothing for a line read as text alone.
+fn ticked(enclosing: &str, path: &str) -> String {
+    match short_name(enclosing, path) {
+        "" => String::new(),
+        name => format!("`{name}`"),
+    }
+}
+
 fn write_tests(out: &mut String, path: &str, ts: &[&TestRef]) {
     let mut runs: Vec<(String, Vec<String>)> = Vec::new();
     for tc in ts {
         let suffix = via_suffix(tc.via.as_deref(), tc.depth);
-        let mut name = format!("`{}`", short_name(&tc.enclosing, path));
+        let mut name = ticked(&tc.enclosing, path);
         if tc.confidence != "exact" {
             let _ = write!(name, " [{}]", tc.confidence);
         }

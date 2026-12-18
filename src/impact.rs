@@ -7,13 +7,14 @@ use serde::Serialize;
 use crate::ir::{FieldDef, LangId, Span, SymbolDef, SymbolKind, TypeKind, eq_ignore_case};
 use crate::lang::{all_extensions, for_path, parse_files_parallel};
 use crate::resolve::{
-    CalleeDef, DefResult, ExploreRequest, ExploreResult, explore_in_root, find_repo_root,
-    ident_boundary_pattern, is_broad_directory, own_function_shadows, plain_path, resolve_callees,
-    with_overload_misses,
+    CallResult, CalleeDef, DefResult, ExploreRequest, ExploreResult, explore_in_root,
+    find_repo_root, ident_boundary_pattern, is_broad_directory, own_function_shadows, plain_path,
+    resolve_callees, with_overload_misses, with_removed_defs,
 };
 use crate::sandbox::{missing_within_root, validate_path_within_root};
 use crate::search::{
-    cancelled, is_non_prod_path, mentioned_words, prescan_patterns, with_scan_cache, word_pattern,
+    cancelled, find_candidate_files, is_non_prod_path, mentioned_words, prescan_patterns,
+    with_scan_cache, word_pattern,
 };
 use crate::vfs;
 
@@ -28,7 +29,8 @@ use diff::{
 };
 pub use diff::{ChangeLine, DiffDetail, parse_unified_diff};
 use overloads::{
-    Arity, Contract, Overloads, arity_of, ctor_named_apart, declared_arities, overloaded, unchanged,
+    Arity, Contract, Overloads, arity_of, constructs, ctor_named_apart, declared_arities,
+    overloaded, unchanged,
 };
 use verdict::{Judged, Origin, Use};
 
@@ -53,6 +55,8 @@ const FOCUS_LINES: usize = 200;
 const FOCUS_TOTAL: usize = 1000;
 /// Starts the note on a capped target list; the text answer lists the omitted targets instead.
 const TARGET_CAP_NOTE: &str = "target list capped at";
+/// The reason of a removed definition's mention that no lookup resolved.
+const UNRESOLVED_MENTION: &str = "mention not resolved";
 /// Breaking call sites past which a change's blast radius is high: a handful can be fixed by
 /// hand in one sitting, more is a migration.
 const BREAKING_HIGH: usize = 5;
@@ -799,14 +803,16 @@ fn analyze_at_root(
     }
     let unreferenced = unreferenced_removed(&mut set.seeds, root);
     let mut rest = cap_targets(&mut set.seeds);
-    let mut run = init_targets(
-        std::mem::take(&mut set.seeds),
-        &mut rest,
-        unreferenced,
-        root,
-        &inputs.changed_file_set,
-        &mut notes,
-    )?;
+    let mut run = with_removed_defs(std::mem::take(&mut set.removed_defs), || {
+        init_targets(
+            std::mem::take(&mut set.seeds),
+            &mut rest,
+            unreferenced,
+            root,
+            &inputs.changed_file_set,
+            &mut notes,
+        )
+    })?;
     let omitted = omitted_targets(rest, &mut notes);
     let truncated_targets = omitted.len();
     // `truncated_targets` keeps the total: tens of thousands of names cost an agent too much.
@@ -1130,6 +1136,9 @@ struct SeedSet {
     symbol_seeds: HashMap<(String, String, bool), Vec<usize>>,
     /// Changed files kept parsed for the callees of their changed lines.
     parsed: HashMap<PathBuf, (String, crate::ir::FileFacts)>,
+    /// What each changed file lost, by its path: put back while targets are looked up
+    /// (`with_removed_defs`), so a removed definition's uses resolve as they did.
+    removed_defs: HashMap<PathBuf, crate::ir::FileFacts>,
 }
 
 fn build_seeds(
@@ -1209,6 +1218,16 @@ fn build_seeds(
             .flatten()
             .collect();
     pair_across(&mut compared, notes);
+    for c in &compared {
+        let Some(i) = jobs.iter().position(|j| j.0 == c.key) else {
+            continue;
+        };
+        if let (Some(path), Some(Some(Some((_, old))))) = (jobs[i].2, olds.get(i)) {
+            let lost = (set.removed_defs.entry(path.to_path_buf()))
+                .or_insert_with(|| crate::ir::FileFacts::empty(path, old.lang));
+            removed_defs(old, c.gone.iter().map(|g| g.entry.at), lost);
+        }
+    }
     let by_key: HashMap<&str, &Compared> = compared.iter().map(|c| (c.key.as_str(), c)).collect();
 
     let mut parsed = std::mem::take(&mut set.parsed);
@@ -1286,12 +1305,91 @@ fn build_seeds(
             }
         }
     }
+    // C++: the header's declaration holds the default arguments an out-of-line definition may
+    // not repeat; its calls are judged by the declaration.
+    let header = |p: &str| p.ends_with(".h") || p.ends_with(".hh") || p.ends_with(".hpp");
+    let declared: HashMap<String, Box<Contract>> = (set.seeds.iter())
+        .filter(|s| s.rel_path.as_deref().is_some_and(header))
+        .filter_map(|s| Some((s.query_name.clone(), s.contract.clone()?)))
+        .collect();
+    for s in &mut set.seeds {
+        let cpp = s
+            .rel_path
+            .as_deref()
+            .is_some_and(|p| path_lang(p) == Some(LangId::Cpp));
+        if cpp
+            && s.contract.is_some()
+            && let Some(c) = declared.get(&s.query_name)
+        {
+            s.contract = Some(c.clone());
+        }
+    }
     for sym in symbols {
         if set.seen_seeds.insert((sym.clone(), None)) {
             set.seeds.push(TargetSeed::symbol(sym));
         }
     }
     set
+}
+
+/// Adds the definitions of `old` at `gone` to `lost`, placed where no use can sit in them (line
+/// 0, past any byte): put back in the new file, they must not hold its calls.
+fn removed_defs(
+    old: &crate::ir::FileFacts,
+    gone: impl Iterator<Item = At>,
+    lost: &mut crate::ir::FileFacts,
+) {
+    let nowhere = |mut s: Span| {
+        (s.start_line, s.end_line) = (0, 0);
+        (s.start_byte, s.end_byte) = (usize::MAX / 2, usize::MAX / 2);
+        s
+    };
+    let mut gone: Vec<At> = gone.collect();
+    // A removed type first, so its removed fields join it.
+    gone.sort_by_key(|a| !matches!(a, At::Type(_)));
+    for at in gone {
+        match at {
+            At::Sym(i) => lost.symbols.extend(old.symbols.get(i).map(|d| SymbolDef {
+                span: nowhere(d.span),
+                locals: Vec::new(),
+                ..d.clone()
+            })),
+            At::Type(i) => lost.types.extend(old.types.get(i).map(|t| {
+                crate::ir::TypeDef {
+                    span: nowhere(t.span),
+                    fields: (t.fields.iter())
+                        .map(|f| FieldDef {
+                            span: nowhere(f.span),
+                            ..f.clone()
+                        })
+                        .collect(),
+                    ..t.clone()
+                }
+            })),
+            At::Field(t, f) => {
+                let Some((td, fd)) = old
+                    .types
+                    .get(t)
+                    .and_then(|td| Some((td, td.fields.get(f)?)))
+                else {
+                    continue;
+                };
+                let fd = FieldDef {
+                    span: nowhere(fd.span),
+                    ..fd.clone()
+                };
+                match lost.types.iter_mut().find(|g| g.name == td.name) {
+                    Some(g) if g.fields.iter().any(|f| f.name == fd.name) => {}
+                    Some(g) => g.fields.push(fd),
+                    None => lost.types.push(crate::ir::TypeDef {
+                        span: nowhere(td.span),
+                        fields: vec![fd],
+                        ..td.clone()
+                    }),
+                }
+            }
+        }
+    }
 }
 
 /// `f` of each item on the worker threads; `None` where a worker panicked.
@@ -1662,13 +1760,7 @@ fn seed_file(
             let Some(ks) = names.get(&symbol_qualified_name(sym)) else {
                 continue;
             };
-            let text = src
-                .get(sym.span.start_byte..sym.span.end_byte)
-                .unwrap_or("");
-            let colon = lang == LangId::Python;
-            let eol = matches!(lang, LangId::Ruby | LangId::Lua | LangId::Elixir);
-            let head = text.get(..body_opener(text, colon, eol, true).unwrap_or(text.len()));
-            if let Some(c) = head.and_then(|h| unchanged(h, &sym.name, lang)) {
+            if let Some(c) = unchanged_contract(src, sym, lang) {
                 for &k in ks {
                     seeds[k].variants.push(c.clone());
                 }
@@ -1709,6 +1801,19 @@ fn seed_file(
         }) {
             let ar = arity_of(src, s, vb).map(|a| vec![a]);
             let defs = by_name.entry(symbol_qualified_name(s)).or_default();
+            // An untouched sibling takes the calls that fit it and not the old declaration; only
+            // a changed contract judges calls by it.
+            let judging: Vec<usize> = (defs.iter().filter_map(|d| d.0))
+                .filter(|&k| seeds[k].contract.is_some())
+                .collect();
+            if let Some(c) = (!judging.is_empty())
+                .then(|| unchanged_contract(src, s, facts.lang))
+                .flatten()
+            {
+                for k in judging {
+                    seeds[k].variants.push(c.clone());
+                }
+            }
             defs.push((None, 4, ar));
         }
         for g in cmp.map_or(&[][..], |c| c.gone.as_slice()) {
@@ -1984,6 +2089,8 @@ fn init_targets(
     let key = |s: &TargetSeed| (s.query_name.clone(), s.rel_path.clone());
     let mut seed_keys: HashSet<(String, Option<String>)> = HashSet::new();
     let exts = all_extensions();
+    // The changed files whose removed members `add_mentions` reads accesses of, read once.
+    let mut homes: HashMap<PathBuf, Option<Rc<str>>> = HashMap::new();
     let mut batch = seeds;
     while !batch.is_empty() && !cancelled() {
         seed_keys.extend(batch.iter().map(key));
@@ -2005,6 +2112,19 @@ fn init_targets(
             let contract = seed.contract.clone();
             let fallback = seed.fallback.clone();
             let mut outcome = init_target_bfs(seed, root, changed_file_set);
+            if let Ok(TargetInitOutcome::Active(state)) = &mut outcome
+                && removed
+            {
+                // Nothing resolved: every mention; else a member's accesses in its own file,
+                // which lookups leave out (`u.Age` in a method of `User`).
+                let none = state.prod_map.is_empty()
+                    && state.test_map.is_empty()
+                    && state.unresolved_calls == 0;
+                if none || state.seed.query_name.contains('.') {
+                    let homes = (!none).then_some(&mut homes);
+                    add_mentions(state, root, changed_file_set, homes);
+                }
+            }
             // No access of the field resolved (an untyped receiver, `Mode::Fast`): its type
             // stands for it rather than a false zero.
             if let Ok(TargetInitOutcome::Active(state)) = &outcome
@@ -2119,6 +2239,161 @@ fn init_targets(
     Ok(run)
 }
 
+/// Lists, unconfirmed, the lines of code its language can call that still write the name of a
+/// removed definition none of whose uses a lookup found (a string, a macro, a homonym, a form the
+/// resolver does not read): a name still written is never "no use".
+fn add_mentions(
+    state: &mut TargetBfsState,
+    root: &Path,
+    changed: &HashSet<String>,
+    homes: Option<&mut HashMap<PathBuf, Option<Rc<str>>>>,
+) {
+    let home_accesses = homes.is_some();
+    let name = (state.seed.query_name.rsplit('.').next()).unwrap_or_default();
+    let Some(old) = state.seed.old.clone() else {
+        return;
+    };
+    let Some(lang) = path_lang(&old.key) else {
+        return;
+    };
+    let files = match home_accesses {
+        true => vec![root.join(&old.key)],
+        false => {
+            let pat = ident_boundary_pattern(name);
+            match find_candidate_files(root, &pat, &all_extensions(), PER_LOOKUP_MAX_RESULTS) {
+                Ok(scan) => scan.files,
+                Err(_) => return,
+            }
+        }
+    };
+    let mut left = PER_LOOKUP_MAX_RESULTS;
+    let mut homes = homes;
+    for file in files {
+        let path = rel_path_slash(root, &file);
+        if !path_lang(&path).is_some_and(|l| l.can_call(lang)) {
+            continue;
+        }
+        let read = || crate::lang::read_source_utf8_or_cp1250(&file).map(Rc::from);
+        let src: Option<Rc<str>> = match homes.as_deref_mut() {
+            Some(h) => h.entry(file.clone()).or_insert_with(read).clone(),
+            None => read(),
+        };
+        let Some(src) = src else {
+            continue;
+        };
+        // An owner's member read off it names it right after a dot.
+        if home_accesses && !src.contains(&format!(".{name}")) {
+            continue;
+        }
+        // In its own file a member is read off its owner's receiver: `this.x`, `self.x`, Go's
+        // `u.x` in `func (u *User)`; an owner gone from the file has no such reads.
+        let owner = (state.seed.query_name.rsplit_once('.')).map_or("", |(o, _)| o);
+        let mut receivers = vec!["this", "self"];
+        receivers.extend(src.lines().filter_map(|l| {
+            let recv = l.strip_prefix("func (")?.split(')').next()?;
+            let (var, ty) = recv.split_once(' ')?;
+            (ty.trim_start_matches('*') == owner).then_some(var)
+        }));
+        let kinds = [
+            "type",
+            "class",
+            "struct",
+            "interface",
+            "record",
+            "enum",
+            "trait",
+        ];
+        let defined = kinds
+            .iter()
+            .any(|k| verdict::has_word(&src, &format!("{k} {owner}")));
+        if home_accesses && !defined {
+            continue;
+        }
+        let needles: Vec<String> = receivers.iter().map(|r| format!("{r}.{name}")).collect();
+        // A member is written after its owner's name, or bare where the owner is in reach;
+        // `b.name` on another receiver is the lookup's to judge, and it found no use.
+        let owner_name = owner.rsplit('.').next().unwrap_or_default();
+        let owner_in_reach = verdict::has_word(&src, owner_name);
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        let member_named = |row: &str| {
+            row.match_indices(name).any(|(i, _)| {
+                let (before, after) = (&row[..i], &row[i + name.len()..]);
+                if before.chars().next_back().is_some_and(word)
+                    || after.chars().next().is_some_and(word)
+                {
+                    return false;
+                }
+                let before = before.trim_end();
+                match [".", "::", "->"]
+                    .iter()
+                    .find_map(|s| before.strip_suffix(s))
+                {
+                    Some(q) => q
+                        .trim_end()
+                        .strip_suffix(owner_name)
+                        .is_some_and(|rest| !rest.chars().next_back().is_some_and(word)),
+                    None => owner_in_reach,
+                }
+            })
+        };
+        let comment = |t: &str| {
+            ["//", "#", "*", "/*", "--"]
+                .iter()
+                .any(|c| t.starts_with(c))
+        };
+        for (i, row) in src.lines().enumerate() {
+            if left == 0 {
+                return;
+            }
+            let named = match home_accesses {
+                true => needles.iter().any(|n| verdict::has_word(row, n)),
+                false if owner.is_empty() => verdict::has_word(row, name),
+                false => member_named(row),
+            };
+            let line = i + 1;
+            let listed = |k: &(String, usize, String)| k.0 == path && k.1 == line;
+            if comment(row.trim_start())
+                || !named
+                || state.prod_map.keys().any(listed)
+                || state.test_map.keys().any(listed)
+            {
+                continue;
+            }
+            left -= 1;
+            let snippet = format::trim_snippet(row);
+            let key = (path.clone(), line, String::new());
+            if is_non_prod_path(Path::new(&path)) {
+                state.test_map.entry(key).or_insert_with(|| TestRef {
+                    path: path.clone(),
+                    line,
+                    enclosing: String::new(),
+                    depth: 1,
+                    via: None,
+                    confidence: "possible",
+                    snippet,
+                    breaking: false,
+                });
+            } else {
+                state.prod_map.entry(key).or_insert_with(|| CallerRef {
+                    path: path.clone(),
+                    line,
+                    enclosing: String::new(),
+                    depth: 1,
+                    via: None,
+                    confidence: "possible",
+                    reason: match home_accesses {
+                        true => "read off its owner in its own file".to_string(),
+                        false => UNRESOLVED_MENTION.to_string(),
+                    },
+                    snippet,
+                    outside_diff: !changed.is_empty() && !changed.contains(&path),
+                    breaking: false,
+                });
+            }
+        }
+    }
+}
+
 /// Follows the targets' callers up to `depth` hops.
 fn expand_hops(
     run: &mut BfsRun,
@@ -2225,6 +2500,8 @@ fn summarize_targets(
 ) -> Totals {
     type Site = (String, usize);
     let mut target_impacts: Vec<TargetImpact> = Vec::with_capacity(states.len());
+    // A type's direct subtypes, looked up once for all its changed methods.
+    let mut subtypes: HashMap<(String, String), Vec<(String, String)>> = HashMap::new();
     let mut affected_map: HashMap<String, (HashSet<usize>, bool)> = HashMap::new();
     let [mut direct, mut transitive, mut tests, mut outside]: [HashSet<Site>; 4] =
         Default::default();
@@ -2297,6 +2574,20 @@ fn summarize_targets(
                 Some(Origin::new(&name, &o.key, lang, source(&o.key).as_deref()))
             });
         let contract = state.seed.contract.clone();
+        // A removed definition's file as it is now, and whether a use sits in it.
+        let home_key = (state.seed.old.as_ref())
+            .filter(|_| change == Some("removed"))
+            .map(|o| o.key.clone());
+        let home = home_key.as_deref().and_then(&mut source);
+        let own_file = |p: &str| !name.contains('.') && home_key.as_deref() == Some(p);
+        // A mention naming the member through its owner (`UserService::describe`) means it.
+        let qualified = |text: &str| {
+            (name.rsplit_once('.')).is_some_and(|(o, m)| {
+                let o = o.rsplit('.').next().unwrap_or(o);
+                verdict::has_word(text, &format!("{o}::{m}"))
+                    || verdict::has_word(text, &format!("{o}.{m}"))
+            })
+        };
         let (shape, variants) = (
             state.seed.shape.take(),
             std::mem::take(&mut state.seed.variants),
@@ -2316,6 +2607,8 @@ fn summarize_targets(
             lang: rel.as_deref().and_then(path_lang),
             origin: origin.as_ref(),
             blind: state.seed.blind,
+            member: name.rsplit('.').next().filter(|_| name.contains('.')),
+            home: home.as_deref(),
         };
         let reach = match change {
             Some("added" | "moved") => 0,
@@ -2366,7 +2659,14 @@ fn summarize_targets(
             if c.depth <= reach {
                 radius.insert(site.clone());
             }
-            c.breaking = c.depth == 1 && judge(&c.path, c.line, &c.enclosing, &c.snippet);
+            // A mention no lookup resolved breaks only where the name was defined or when it
+            // names the owner.
+            c.breaking = c.depth == 1
+                && (c.reason != UNRESOLVED_MENTION || own_file(&c.path) || qualified(&c.snippet))
+                && judge(&c.path, c.line, &c.enclosing, &c.snippet);
+            if !c.breaking && c.depth == 1 && contract.as_ref().is_some_and(|k| k.returns_only()) {
+                c.reason = "return type changed".to_string();
+            }
             if c.breaking {
                 breaking.entry(site.clone()).or_insert(false);
             }
@@ -2377,7 +2677,10 @@ fn summarize_targets(
         }
         for t in state.test_map.values_mut() {
             let site = (t.path.clone(), t.line);
-            t.breaking = t.depth == 1 && judge(&t.path, t.line, &t.enclosing, &t.snippet);
+            let mention =
+                t.confidence == "possible" && t.enclosing.is_empty() && !qualified(&t.snippet);
+            t.breaking =
+                t.depth == 1 && !mention && judge(&t.path, t.line, &t.enclosing, &t.snippet);
             if t.breaking {
                 breaking.entry(site.clone()).or_insert(true);
             }
@@ -2394,10 +2697,42 @@ fn summarize_targets(
         {
             let method = impact.target.rsplit('.').next().unwrap_or("");
             impact.implementors = implementors_missing(root, &rel, &owner, method, &judged);
-            for i in &impact.implementors {
-                implementors.insert((i.path.clone(), i.line));
-                radius.insert((i.path.clone(), i.line));
+            // A C++ class lacking a pure virtual method fails where it is built.
+            if matches!(path_lang(&rel), Some(LangId::Cpp | LangId::C)) {
+                for c in std::mem::take(&mut impact.implementors) {
+                    impact
+                        .implementors
+                        .extend(
+                            cpp_builds(root, &c.name)
+                                .into_iter()
+                                .map(|b| ImplementorRef {
+                                    path: b.path,
+                                    line: b.line,
+                                    name: c.name.clone(),
+                                }),
+                        );
+                }
             }
+        }
+        // A method removed or given new parameters: what overrode it overrides nothing now.
+        let retyped = contract.as_ref().is_some_and(|k| k.changes_params());
+        if (change == Some("removed") || change == Some("signature") && retyped)
+            && let Some((owner, method)) = name.rsplit_once('.')
+            && let Some(at) = rel.as_deref().or(home_key.as_deref())
+            && !is_type
+            && !cancelled()
+        {
+            let subs = (subtypes.entry((at.to_string(), owner.to_string())))
+                .or_insert_with(|| direct_subtypes(root, at, owner));
+            for i in overriders(root, at, owner, method, subs, &judged, &mut source) {
+                if !(impact.implementors.iter()).any(|o| (&o.path, o.line) == (&i.path, i.line)) {
+                    impact.implementors.push(i);
+                }
+            }
+        }
+        for i in &impact.implementors {
+            implementors.insert((i.path.clone(), i.line));
+            radius.insert((i.path.clone(), i.line));
         }
         target_impacts.push(impact);
     }
@@ -2691,7 +3026,12 @@ fn init_target_bfs(
         .filter(|(_, name)| lang.is_some_and(|l| ctor_named_apart(name, l)))
         .map(|(owner, _)| owner);
     let name = ctor_owner.unwrap_or(&seed.query_name);
-    let hop1_query = match known_rel.as_deref() {
+    // A removed definition is put back in its file (`with_removed_defs`): asked there, its
+    // uses resolve to it.
+    let home = (seed.old.as_ref().filter(|_| seed.kind == "removed"))
+        .map(|o| o.key.as_str())
+        .filter(|k| vfs::is_file(&root.join(k)));
+    let hop1_query = match known_rel.as_deref().or(home) {
         Some(rel) if !rel.contains(char::is_whitespace) => format!("{rel} {name}"),
         _ => name.to_string(),
     };
@@ -2700,12 +3040,66 @@ fn init_target_bfs(
     // signature's, those the new one no longer accepts.
     let removed_overload = seed.kind == "removed" && seed.overloads.is_some();
     let signature = seed.change == Some("signature");
-    let hop1 = match removed_overload || signature {
+    let mut hop1 = match removed_overload || signature {
         true => with_overload_misses(|| run_lookup(&hop1_query, root))?,
         false => run_lookup(&hop1_query, root)?,
     };
+    // A C++ constructor is called through its type: `User u(..)`, `T x{..}`, `make_unique<T>(..)`.
+    if let (Some(LangId::Cpp | LangId::C), Some((owner, member))) =
+        (lang, seed.query_name.rsplit_once('.'))
+        && owner.rsplit('.').next() == Some(member)
+        && let Some(rel) = known_rel.as_deref()
+        && let Ok(uses) = run_lookup(&format!("{rel} {member}"), root)
+    {
+        let builds = |c: &CallResult| constructs(&c.snippet, member);
+        hop1.calls.extend(uses.calls.into_iter().filter(builds));
+        hop1.test_calls
+            .extend(uses.test_calls.into_iter().filter(builds));
+        for c in cpp_builds(root, member) {
+            let seen = |k: &CallResult| (&k.path, k.line) == (&c.path, c.line);
+            if !hop1.calls.iter().chain(&hop1.test_calls).any(seen) {
+                match c.is_test {
+                    true => hop1.test_calls.push(c),
+                    false => hop1.calls.push(c),
+                }
+            }
+        }
+    }
+    // The removed definitions put back sit on line 0: no survivor.
+    let lost_type = hop1.types.iter().any(|t| t.start_line == 0);
+    hop1.defs.retain(|d| d.start_line > 0);
+    hop1.types.retain(|t| t.start_line > 0);
+    // A use inside a removed definition went with it.
+    hop1.calls.retain(|c| c.line > 0);
+    hop1.test_calls.retain(|c| c.line > 0);
+    // A removed type's methods declared apart (Go receivers, Rust `impl`) still name it.
+    let receivers: Vec<CallerRef> = (hop1.defs.iter())
+        .filter(|d| lost_type && d.owner_type.as_deref() == Some(seed.query_name.as_str()))
+        .map(|d| CallerRef {
+            path: d.path.clone(),
+            line: d.start_line,
+            enclosing: format!("{}.{}", seed.query_name, d.name),
+            depth: 1,
+            via: None,
+            confidence: "exact",
+            reason: "method of the removed type".to_string(),
+            snippet: format::trim_snippet(&d.signature),
+            outside_diff: false,
+            breaking: false,
+        })
+        .collect();
+    let resolved = |r: &CallerRef| {
+        let at = |c: &CallResult| (&c.path, c.line) == (&r.path, r.line);
+        hop1.calls.iter().chain(&hop1.test_calls).any(at)
+    };
+    let literals: Vec<CallerRef> = own_literals(&seed, root, lang);
+    let receivers = receivers
+        .into_iter()
+        .chain(literals.into_iter().filter(|r| !resolved(r)))
+        .collect::<Vec<_>>();
 
     if known_rel.is_none()
+        && home.is_none()
         && hop1.defs.is_empty()
         && hop1.types.is_empty()
         && hop1.calls.is_empty()
@@ -2774,10 +3168,13 @@ fn init_target_bfs(
 
     // A removed definition has no location: a survivor of the same name is some other symbol.
     let removed = seed.kind == "removed";
-    let homonyms = if removed {
-        hop1.defs.len() + hop1.types.len()
-    } else {
-        0
+    let own_name = seed.query_name.rsplit('.').next().unwrap_or_default();
+    let homonyms = match removed {
+        true => {
+            (hop1.defs.iter().filter(|d| d.name == own_name).count())
+                + (hop1.types.iter().filter(|t| t.name == own_name).count())
+        }
+        false => 0,
     };
     // A file still defining a removed function's name calls its own one without a receiver.
     let survivor_files: HashSet<String> = hop1
@@ -2860,9 +3257,14 @@ fn init_target_bfs(
             Some(ov) => c.arity.is_some_and(|n| ov.touched_fits(n)),
             None => signature,
         });
+    for r in receivers {
+        prod_map.insert((r.path.clone(), r.line, r.enclosing.clone()), r);
+    }
     let mut overload_calls = 0usize;
     for mut c in hop1.calls.into_iter().chain(hop1.test_calls).chain(misses) {
-        if is_inside_seed(&seed, &c.path, c.line) || (ctor && c.reason != "new") {
+        // A type constructing itself in its own body (`new Order(..)` in `withStatus`) uses it.
+        let own_new = c.reason == "new" && matches!(seed.kind, "class" | "struct");
+        if is_inside_seed(&seed, &c.path, c.line) && !own_new || (ctor && c.reason != "new") {
             continue;
         }
         // A call that fits a sibling as well goes to the riskiest change, marked as a guess.
@@ -3067,7 +3469,13 @@ fn abstract_owner(sym: &SymbolDef, facts: &crate::ir::FileFacts, src: &str) -> O
     if sym.kind != SymbolKind::Method
         || !matches!(
             lang,
-            LangId::Java | LangId::CSharp | LangId::TypeScript | LangId::Rust | LangId::Kotlin
+            LangId::Java
+                | LangId::CSharp
+                | LangId::TypeScript
+                | LangId::Rust
+                | LangId::Kotlin
+                | LangId::Cpp
+                | LangId::C
         )
         // `perim?(): number` is optional.
         || sym.signature.contains(&format!("{}?", sym.name))
@@ -3084,8 +3492,14 @@ fn abstract_owner(sym: &SymbolDef, facts: &crate::ir::FileFacts, src: &str) -> O
             && t.span.start_line <= sym.span.start_line
             && sym.span.end_line <= t.span.end_line
     });
+    // C++'s pure virtual: `virtual size_t size() const = 0;`.
+    let pure = text
+        .trim_end()
+        .trim_end_matches(';')
+        .trim_end()
+        .ends_with("= 0");
     let is_abstract = sym.signature.split_whitespace().any(|w| w == "abstract");
-    (!has_body && (interface || is_abstract)).then(|| owner.to_string())
+    (pure || !has_body && (interface || is_abstract)).then(|| owner.to_string())
 }
 
 /// The types implementing `owner` (defined in `rel`) that define no `method`, or with `stale` (its
@@ -3137,6 +3551,156 @@ fn implementors_missing(
         }
     }
     out
+}
+
+/// The lines building a C++ `name` (`User u(..)`, `Repo r;`, `make_unique<User>(..)`), read as
+/// text with no enclosing function. shortcut: lookups miss such declarations; drop this once
+/// the resolver reports them.
+fn cpp_builds(root: &Path, name: &str) -> Vec<CallResult> {
+    let pat = ident_boundary_pattern(name);
+    let Ok(scan) = find_candidate_files(root, &pat, &all_extensions(), PER_LOOKUP_MAX_RESULTS)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for file in scan.files {
+        let path = rel_path_slash(root, &file);
+        if !path_lang(&path).is_some_and(|l| matches!(l, LangId::Cpp | LangId::C)) {
+            continue;
+        }
+        let Some(src) = crate::lang::read_source_utf8_or_cp1250(&file) else {
+            continue;
+        };
+        let is_test = is_non_prod_path(Path::new(&path));
+        out.extend(
+            (src.lines().enumerate())
+                .filter(|(_, row)| constructs(row, name))
+                .map(|(i, row)| CallResult {
+                    path: path.clone(),
+                    line: i + 1,
+                    enclosing: String::new(),
+                    confidence: "possible",
+                    reason: "new".to_string(),
+                    snippet: format::trim_snippet(row),
+                    is_test,
+                    arity: None,
+                }),
+        );
+    }
+    out
+}
+
+/// The lines of a Rust or Go struct's own file that may build it by a literal (`User { .. }`,
+/// `Self { .. }` in its `impl`), whose members changed: lookups leave a type's own file out.
+fn own_literals(seed: &TargetSeed, root: &Path, lang: Option<LangId>) -> Vec<CallerRef> {
+    let (Some(rel), Some(shape), Some(lang)) = (&seed.rel_path, &seed.shape, lang) else {
+        return Vec::new();
+    };
+    let rust = lang == LangId::Rust;
+    // A literal breaks on its own line only by a member it must now name or a new order; one
+    // naming a lost member breaks on that member's line, which this line scan cannot tell.
+    let fresh = !shape.fresh.is_empty() || shape.reordered;
+    if seed.kind != "struct" || !matches!(lang, LangId::Rust | LangId::Go) || !fresh {
+        return Vec::new();
+    }
+    let Some(src) = crate::lang::read_source_utf8_or_cp1250(&root.join(rel)) else {
+        return Vec::new();
+    };
+    let name = seed.query_name.as_str();
+    let decl = [
+        "impl", "pub", "struct", "enum", "trait", "type", "fn", "func",
+    ];
+    (src.lines().enumerate())
+        .filter_map(|(i, l)| {
+            let line = i + 1;
+            let first = l.split_whitespace().next().unwrap_or("");
+            let named = verdict::has_word(l, name)
+                || rust && verdict::has_word(l, "Self") && {
+                    // `Self` is this type only inside its own `impl`.
+                    let header = src.lines().take(i).filter(|h| h.starts_with("impl")).last();
+                    header.is_some_and(|h| {
+                        let h = h.split_once('{').map_or(h, |(h, _)| h);
+                        verdict::has_word(h.rsplit(" for ").next().unwrap_or(h), name)
+                    })
+                };
+            (named && l.contains('{') && !decl.contains(&first) && !is_inside_seed(seed, rel, line))
+                .then(|| CallerRef {
+                    path: rel.clone(),
+                    line,
+                    enclosing: String::new(),
+                    depth: 1,
+                    via: None,
+                    confidence: "exact",
+                    reason: "new".to_string(),
+                    snippet: format::trim_snippet(l),
+                    outside_diff: false,
+                    breaking: false,
+                })
+        })
+        .collect()
+}
+
+/// The methods of `owner`'s direct subtypes that override its `method` (defined in `rel`) by
+/// mark (`@Override`, `override`, a Rust `impl Trait for`) and that its removal or new
+/// parameters leave overriding nothing: a compile error. An unmarked namesake still compiles.
+fn overriders(
+    root: &Path,
+    rel: &str,
+    owner: &str,
+    method: &str,
+    subs: &[(String, String)],
+    judged: &Judged,
+    source: &mut dyn FnMut(&str) -> Option<Rc<str>>,
+) -> Vec<ImplementorRef> {
+    if subs.is_empty() {
+        return Vec::new();
+    }
+    let Ok(defs) = run_lookup(&format!("{rel} {owner}.{method}"), root) else {
+        return Vec::new();
+    };
+    let mut out: Vec<ImplementorRef> = Vec::new();
+    for (path, sub) in subs {
+        for d in (defs.defs.iter())
+            .filter(|d| &d.path == path && d.owner_type.as_deref() == Some(sub.as_str()))
+        {
+            let marked = source(&d.path).is_some_and(|src| overrides(&src, d.start_line, owner));
+            let decls = [d.signature.clone()];
+            if marked && verdict::breaks(judged, &Use::Implementor { decls: &decls }) {
+                out.push(ImplementorRef {
+                    path: d.path.clone(),
+                    line: d.start_line,
+                    name: sub.clone(),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// The types that extend or implement `owner` (defined in `rel`): (path, name).
+fn direct_subtypes(root: &Path, rel: &str, owner: &str) -> Vec<(String, String)> {
+    let Ok(types) = run_lookup(&format!("{rel} {owner}"), root) else {
+        return Vec::new();
+    };
+    (types.calls.into_iter().chain(types.test_calls))
+        .filter(|c| c.reason == "implements")
+        .map(|c| (c.path, c.enclosing))
+        .collect()
+}
+
+/// Whether the method declared on `line` of `src` says it overrides: `@Override` or `override`
+/// on the line or the one above, or a Rust `impl` block for trait `owner` holding it.
+fn overrides(src: &str, line: usize, owner: &str) -> bool {
+    let lines: Vec<&str> = src.lines().collect();
+    let at = line.saturating_sub(1);
+    let near = lines.get(at.saturating_sub(1)..=at).unwrap_or_default();
+    let marked = near
+        .iter()
+        .any(|l| l.contains("@Override") || verdict::has_word(l, "override"));
+    let rust_impl = (lines.get(..at).unwrap_or_default().iter().rev())
+        .find(|l| l.trim_start().starts_with("impl"))
+        .is_some_and(|l| l.contains(" for ") && verdict::has_word(l, owner));
+    marked || rust_impl && line > 0
 }
 
 /// Whether the call on `line`, through its closing parenthesis when `src` is known, touches a
@@ -3273,6 +3837,15 @@ fn range_has_uncovered_line(lo: usize, hi: usize, covered: &[(usize, usize)]) ->
         }
     }
     cur <= hi
+}
+
+/// The contract of a declaration the diff left alone: the calls it takes as it is.
+fn unchanged_contract(src: &str, sym: &SymbolDef, lang: LangId) -> Option<Contract> {
+    let text = src.get(sym.span.start_byte..sym.span.end_byte)?;
+    let colon = lang == LangId::Python;
+    let eol = matches!(lang, LangId::Ruby | LangId::Lua | LangId::Elixir);
+    let head = text.get(..body_opener(text, colon, eol, true).unwrap_or(text.len()))?;
+    unchanged(head, &sym.name, lang)
 }
 
 fn symbol_qualified_name(sym: &SymbolDef) -> String {

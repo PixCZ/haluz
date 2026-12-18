@@ -6348,10 +6348,10 @@ fn impact_diff_labels_added_signature_body_and_removed_targets() {
         got.windows(2).all(|w| rank(&w[0]) <= rank(&w[1])),
         "{got:?}"
     );
-    // sig, multi and Svc.gone have one caller outside the diff, the bare `gone` one more (the
-    // Java call bearing its name does not reach the Python module); bod, one and fresh do not
-    // count, and a call site counts once.
-    assert_eq!(v["breaking_callers"], 4, "{v}");
+    // sig and Svc.gone have one caller outside the diff, the bare `gone` one more (the Java call
+    // bearing its name does not reach the Python module); multi only widened `int` to `long`,
+    // bod, one and fresh do not count, and a call site counts once.
+    assert_eq!(v["breaking_callers"], 3, "{v}");
 
     let out = Command::new(haluz_bin())
         .args(["impact", "--path"])
@@ -6365,7 +6365,7 @@ fn impact_diff_labels_added_signature_body_and_removed_targets() {
     assert!(text.contains("[method, body changed]"), "{text}");
     assert!(text.contains("[method, added]"), "{text}");
     assert!(
-        text.contains("Breaking risk: 4 caller(s) on unchanged lines"),
+        text.contains("Breaking risk: 3 caller(s) on unchanged lines"),
         "{text}"
     );
 }

@@ -3,7 +3,7 @@
 //! compared by qualified name and parameters.
 
 use super::*;
-use crate::ir::{FileFacts, fold_case};
+use crate::ir::{FileFacts, TypeDef, fold_case};
 use overloads::{Contract, DeclChange, compare_decls, member_ctor};
 use std::cmp::Reverse;
 
@@ -203,7 +203,7 @@ pub(super) enum At {
 /// A definition as old and new are compared.
 #[derive(Debug, Clone)]
 pub(super) struct Entry {
-    at: At,
+    pub(super) at: At,
     /// Its kind (`M`ethod or function, `V`ariable, te`X`t, `T`ype, `F`ield) and qualified name,
     /// case folded where the language ignores case: what pairs old and new.
     key: String,
@@ -310,6 +310,20 @@ pub(super) struct Compared {
     added: Vec<Entry>,
 }
 
+/// Whether field `fd` is a component its type's first line declares (`record Order(.., double
+/// total)`, C#'s positional record, Kotlin's `class User(val name: String)`), or a C++ enum's
+/// constant: an entry of its own while its type's text keeps it.
+fn in_header(lang: LangId, td: &TypeDef, fd: &FieldDef) -> bool {
+    let inside = fd.span.start_byte > td.span.start_byte;
+    match lang {
+        LangId::Java | LangId::CSharp | LangId::Kotlin | LangId::Scala => {
+            inside && fd.span.start_line == td.span.start_line
+        }
+        LangId::Cpp | LangId::C => inside && td.kind == TypeKind::Enum,
+        _ => false,
+    }
+}
+
 /// The definitions of `facts` (parsed from `src`) old and new are compared by.
 fn entries(facts: &FileFacts, src: &str) -> Vec<Entry> {
     let lang = facts.lang;
@@ -321,9 +335,10 @@ fn entries(facts: &FileFacts, src: &str) -> Vec<Entry> {
     }
     for (t, td) in facts.types.iter().enumerate() {
         raw.push((At::Type(t), td.span));
-        if field_targets(lang, td.kind) {
+        if field_targets(lang, td.kind) || td.fields.iter().any(|f| in_header(lang, td, f)) {
             for (f, fd) in td.fields.iter().enumerate() {
-                if fd.span.start_line > td.span.start_line && fd.span.end_line <= td.span.end_line {
+                let below = fd.span.start_line > td.span.start_line;
+                if (below || in_header(lang, td, fd)) && fd.span.end_line <= td.span.end_line {
                     raw.push((At::Field(t, f), fd.span));
                 }
             }
@@ -360,6 +375,15 @@ fn entries(facts: &FileFacts, src: &str) -> Vec<Entry> {
     let held = |i: usize| {
         matches!(raw[i].0, At::Field(..)) && parent[i].is_some_and(|p| rank(raw[p].0) == 1)
     };
+    // A member its type's header or constructor declares (a record component, a TypeScript
+    // parameter property): its holder's text keeps it, yet its own entry tells it went.
+    let declared = |i: usize| match raw[i].0 {
+        At::Field(t, f) => {
+            in_header(lang, &facts.types[t], &facts.types[t].fields[f])
+                || held(i) && matches!(lang, LangId::TypeScript | LangId::JavaScript)
+        }
+        _ => false,
+    };
     // Each type's members: its own fields, or (a Rust enum's variants) what the parser lists.
     let mut members: HashMap<usize, Vec<(String, String)>> = HashMap::new();
     let member = |fd: &FieldDef| {
@@ -369,6 +393,7 @@ fn entries(facts: &FileFacts, src: &str) -> Vec<Entry> {
     for &i in &order {
         if let At::Field(t, f) = raw[i].0
             && !held(i)
+            && !declared(i)
         {
             members
                 .entry(t)
@@ -389,6 +414,7 @@ fn entries(facts: &FileFacts, src: &str) -> Vec<Entry> {
     for &i in &order {
         if let Some(p) = parent[i]
             && !held(i)
+            && !declared(i)
             && (raw[p].1.start_byte, raw[p].1.end_byte) != (raw[i].1.start_byte, raw[i].1.end_byte)
         {
             kids[p].push(i);
@@ -405,11 +431,16 @@ fn entries(facts: &FileFacts, src: &str) -> Vec<Entry> {
     let ci = lang.is_case_insensitive();
     let mut out = Vec::with_capacity(raw.len());
     for &i in &order {
-        if held(i) {
+        if held(i) && !declared(i) {
             continue;
         }
         let (at, span) = raw[i];
-        let (mut text, mut pos) = (String::new(), from(span));
+        let start = if declared(i) {
+            span.start_byte
+        } else {
+            from(span)
+        };
+        let (mut text, mut pos) = (String::new(), start);
         for &k in &kids[i] {
             let ks = raw[k].1;
             let cut = from(ks).max(pos);
@@ -420,6 +451,26 @@ fn entries(facts: &FileFacts, src: &str) -> Vec<Entry> {
         }
         text.push_str(src.get(pos..span.end_byte.max(pos)).unwrap_or(""));
         text.retain(|c| c != '\r');
+        // A C++ member's access is the section it sits in (`private:` above it): moved under
+        // another label, its declaration changed.
+        if let (LangId::Cpp | LangId::C, At::Sym(_), Some(p)) = (lang, at, parent[i])
+            && let At::Type(t) = raw[p].0
+        {
+            let td = &facts.types[t];
+            let before = src.get(td.span.start_byte..span.start_byte).unwrap_or("");
+            let label = (["public", "protected", "private"].into_iter())
+                .filter_map(|l| before.rfind(&format!("{l}:")).map(|at| (at, l)))
+                .max()
+                .map(|(_, l)| l)
+                .or(match td.kind {
+                    TypeKind::Class => Some("private"),
+                    TypeKind::Struct => Some("public"),
+                    _ => None,
+                });
+            if let Some(l) = label {
+                text.insert_str(0, &format!("{l} "));
+            }
+        }
         let (class, qname, name, params, member, whole) = match at {
             At::Sym(s) => {
                 let s = &facts.symbols[s];

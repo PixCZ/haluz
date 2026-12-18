@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
@@ -65,6 +65,41 @@ thread_local! {
     /// Set by `impact` around the lookup of a removed overload or a changed signature: see
     /// `with_overload_misses`.
     static KEEP_OVERLOAD_MISSES: Cell<bool> = const { Cell::new(false) };
+    /// Set by `impact` while it looks its targets up: see `with_removed_defs`.
+    static REMOVED_DEFS: RefCell<HashMap<PathBuf, FileFacts>> = RefCell::new(HashMap::new());
+}
+
+/// Runs `f` with each file of `defs` parsed with the definitions listed for it (those a diff
+/// removed from it) added back: a use of a removed constant, field or method still resolves to
+/// it as it did before the change (bare in its class, through an import, `Type::method`).
+pub(crate) fn with_removed_defs<T>(defs: HashMap<PathBuf, FileFacts>, f: impl FnOnce() -> T) -> T {
+    REMOVED_DEFS.set(defs);
+    let out = f();
+    REMOVED_DEFS.take();
+    out
+}
+
+/// Adds the removed definitions `with_removed_defs` holds for `path` to its `facts`; a field
+/// joins its type when the type is still there.
+fn add_removed_defs(path: &Path, facts: &mut FileFacts) {
+    REMOVED_DEFS.with_borrow(|all| {
+        let Some(gone) = all.get(path) else {
+            return;
+        };
+        facts.symbols.extend(gone.symbols.iter().cloned());
+        for t in &gone.types {
+            match facts.types.iter_mut().find(|n| n.name == t.name) {
+                Some(n) => {
+                    let fresh: Vec<_> = (t.fields.iter())
+                        .filter(|f| !n.fields.iter().any(|m| m.name == f.name))
+                        .cloned()
+                        .collect();
+                    n.fields.extend(fresh);
+                }
+                None => facts.types.push(t.clone()),
+            }
+        }
+    });
 }
 
 /// Runs `f` with C# calls that no queried overload accepts kept aside in
@@ -1187,7 +1222,8 @@ impl QuerySession {
         if missing.is_empty() {
             return;
         }
-        for (path, content, facts) in parse_files_parallel(&missing, self.focus.as_deref()) {
+        for (path, content, mut facts) in parse_files_parallel(&missing, self.focus.as_deref()) {
+            add_removed_defs(&path, &mut facts);
             self.sources.insert(path.clone(), content);
             self.files.insert(path, facts);
         }
@@ -1239,7 +1275,18 @@ impl QuerySession {
                 ));
             }
         }
-        let scan = find_candidate_files(&self.root, &pat, &exts, max_files)?;
+        let mut scan = find_candidate_files(&self.root, &pat, &exts, max_files)?;
+        // A file that lost its definition of `ident` may no longer mention it.
+        REMOVED_DEFS.with_borrow(|all| {
+            for (path, gone) in all {
+                let defines = gone.symbols.iter().any(|s| s.name == ident)
+                    || (gone.types.iter())
+                        .any(|t| t.name == ident || t.fields.iter().any(|f| f.name == ident));
+                if defines && !scan.files.contains(path) {
+                    scan.files.push(path.clone());
+                }
+            }
+        });
         self.ident_search_cache.insert(
             ident.to_string(),
             (max_files, scan.files.clone(), scan.total_matched),

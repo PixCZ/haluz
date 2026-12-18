@@ -453,8 +453,8 @@ const LIMITS: &[(&str, &str, &str, Caller, &str)] = &[
         "java",
         "overload-other-call",
         "signature",
-        Caller::Breaks,
-        "overloads of one arity differ by argument types, which are not resolved",
+        Caller::Kept,
+        "a call whose argument count fits the other overload too stays listed as a guess",
     ),
 ];
 
@@ -688,26 +688,30 @@ fn cases(l: &Lang) -> Vec<Case> {
     }
     if !l.int.is_empty() {
         let long_a = p("a", l.long);
+        // Java, C# and C++ widen an `int` argument to a `long` parameter.
+        let widens = matches!(l.name, "java" | "csharp" | "cpp");
         edit(
             "param-type",
             base.clone(),
             one(l.mods, &[long_a], l.int, "1"),
             &shop1,
             sig,
-            Breaks,
+            if widens { Kept } else { Breaks },
         );
-        // A caller using the result may no longer fit it; one dropping it still compiles.
+        // A caller stating the old result type no longer fits it; one taking the result as
+        // it comes may still fit, which only a type check tells: listed, not marked.
         let used = match l.name {
             "go" => shop(l, &format!("println({})", call(l, "add", "1"))),
             _ => shop(l, &fill(l.field_use, &[("{n}", "add(1)")])),
         };
+        let states = l.field_use.starts_with(&format!("{} ", l.int)) && l.name != "go";
         edit(
             "return-type",
             base.clone(),
             one(l.mods, &[a.clone()], l.long, "1"),
             &used,
             sig,
-            Breaks,
+            if states { Breaks } else { Kept },
         );
         edit(
             "return-type-ignored",
@@ -1825,7 +1829,12 @@ fn impact_raw(
     diff: &str,
     query: &str,
 ) -> (ImpactResult, serde_json::Value, String) {
-    let dir = std::env::temp_dir().join(format!("haluz_raw_{tag}_{}", std::process::id()));
+    // `IMPACT_CHANGES_KEEP=DIR` keeps the project in `DIR/<tag>`.
+    let keep = std::env::var_os("IMPACT_CHANGES_KEEP").map(PathBuf::from);
+    let dir = keep.as_ref().map_or_else(
+        || std::env::temp_dir().join(format!("haluz_raw_{tag}_{}", std::process::id())),
+        |k| k.join(tag),
+    );
     let _ = fs::remove_dir_all(&dir);
     for &(path, text) in tree {
         let full = dir.join(path);
@@ -1835,7 +1844,9 @@ fn impact_raw(
     fs::create_dir_all(&dir).expect("mkdir");
     fs::write(dir.join("change.diff"), diff).expect("write diff");
     let res = haluz::impact::run_impact_query(query, &dir, 50, None);
-    let _ = fs::remove_dir_all(&dir);
+    if keep.is_none() {
+        let _ = fs::remove_dir_all(&dir);
+    }
     let res = res.expect("impact");
     let json = serde_json::to_value(&res).expect("json");
     let text = res.format_text();
@@ -2057,7 +2068,9 @@ fn a_removed_function_breaks_only_callers_of_its_old_module() {
             .collect();
         let (_, v, text) = impact_sides(&format!("b2_{tag}"), &files, "impact diff:change.diff");
         let got: Vec<_> = at.iter().map(|&(p, l)| marked(&v, p, l)).collect();
-        assert_eq!(got, [Some(false), Some(true), Some(true)], "{tag}:\n{text}");
+        // The namesake's caller: unmarked, or unlisted once it resolves to the survivor.
+        assert_ne!(got[0], Some(true), "{tag}:\n{text}");
+        assert_eq!(got[1..], [Some(true), Some(true)], "{tag}:\n{text}");
         let at_a = (files.iter()).position(|f| f.0.ends_with(&format!("a.{tag}")));
         files[at_a.expect("a")].2 = Some(re);
         let (_, v, text) = impact_sides(&format!("b2r_{tag}"), &files, "impact diff:change.diff");
@@ -3241,4 +3254,302 @@ fn type_changes_mark_only_what_a_use_takes() {
         bad.len(),
         bad.join("\n=====\n")
     );
+}
+
+/// The listing of `path:line` in the target `name`: (breaking, reason).
+fn listed(v: &serde_json::Value, name: &str, path: &str, line: u64) -> Option<(bool, String)> {
+    let empty = Vec::new();
+    let t = (v["targets"].as_array().unwrap_or(&empty).iter()).find(|t| t["target"] == name)?;
+    let c = (t["direct_callers"].as_array().unwrap_or(&empty).iter())
+        .find(|c| c["path"] == path && c["line"] == line)?;
+    Some((
+        c["breaking"] == true,
+        c["reason"].as_str().unwrap_or("").to_string(),
+    ))
+}
+
+// A1: a renamed constant is found through its old definition, read bare or qualified.
+#[test]
+fn a_renamed_constant_breaks_its_readers() {
+    let util = |n: &str| {
+        format!(
+            "package util\n\nconst {n} = 10\n\nfunc Cut(s string) string {{\n\tif len(s) > MaxLen {{\n\t\treturn s[:MaxLen]\n\t}}\n\treturn s\n}}\n"
+        )
+    };
+    let app = "package app\n\nimport \"ex/util\"\n\nfunc Run() int {\n\treturn util.MaxLen\n}\n";
+    let gomod = "module ex\n\ngo 1.21\n";
+    let (_, v, text) = impact_sides(
+        "c_a1",
+        &[
+            ("go.mod", Some(gomod), Some(gomod)),
+            (
+                "util/strings.go",
+                Some(&util("MaxLen")),
+                Some(&util("MaxLength")),
+            ),
+            ("app/main.go", Some(app), Some(app)),
+        ],
+        "impact diff:change.diff",
+    );
+    for (path, line) in [
+        ("app/main.go", 6),
+        ("util/strings.go", 6),
+        ("util/strings.go", 7),
+    ] {
+        assert_eq!(marked(&v, path, line), Some(true), "{path}:{line}: {text}");
+    }
+}
+
+// A3: a call that fits an untouched sibling overload better stays off the changed one.
+#[test]
+fn a_call_fitting_an_untouched_overload_stays_off() {
+    let mail = |ps: &str| {
+        format!(
+            "public class Mail {{\n    public void send(int code) {{\n    }}\n    public void send({ps}) {{\n    }}\n}}\n"
+        )
+    };
+    let using = "public class Use {\n    void a(Mail m) {\n        m.send(5);\n        m.send(\"x\");\n    }\n}\n";
+    let (_, v, text) = impact_sides(
+        "c_a3",
+        &[
+            (
+                "Mail.java",
+                Some(&mail("String to")),
+                Some(&mail("String to, int prio")),
+            ),
+            ("Use.java", Some(using), Some(using)),
+        ],
+        "impact diff:change.diff",
+    );
+    assert_ne!(marked(&v, "Use.java", 3), Some(true), "{text}");
+    assert_eq!(marked(&v, "Use.java", 4), Some(true), "{text}");
+}
+
+// A4: a C++ default argument declared only in the header covers calls of the source definition.
+#[test]
+fn a_header_default_covers_the_source_definition() {
+    let h = |ps: &str| format!("struct Calc {{\n    int scale(int k{ps});\n}};\n");
+    let cpp = |ps: &str| {
+        format!("#include \"calc.h\"\n\nint Calc::scale(int k{ps}) {{\n    return k;\n}}\n")
+    };
+    let main = "#include \"calc.h\"\n\nint run(Calc& c) {\n    return c.scale(3);\n}\n";
+    let (_, v, text) = impact_sides(
+        "c_a4",
+        &[
+            ("src/calc.h", Some(&h("")), Some(&h(", int f = 1"))),
+            ("src/calc.cpp", Some(&cpp("")), Some(&cpp(", int f"))),
+            ("src/main.cpp", Some(main), Some(main)),
+        ],
+        "impact diff:change.diff",
+    );
+    assert_ne!(marked(&v, "src/main.cpp", 4), Some(true), "{text}");
+}
+
+// A5: a return-type-only change lists its callers, and marks only a use that states the old type.
+#[test]
+fn a_return_type_change_marks_only_uses_of_the_old_type() {
+    let cart = |t: &str| {
+        format!("public class Cart {{\n    public {t} total() {{\n        return 1;\n    }}\n}}\n")
+    };
+    let using = "public class Use {\n    void a(Cart c) {\n        c.total();\n        int t = c.total();\n        System.out.println(c.total());\n    }\n}\n";
+    let (_, v, text) = impact_sides(
+        "c_a5",
+        &[
+            ("Cart.java", Some(&cart("int")), Some(&cart("long"))),
+            ("Use.java", Some(using), Some(using)),
+        ],
+        "impact diff:change.diff",
+    );
+    let (b, reason) = listed(&v, "Cart.total", "Use.java", 5).expect(&text);
+    assert!(!b && reason.contains("return type changed"), "{text}");
+    assert_eq!(marked(&v, "Use.java", 3), Some(false), "{text}");
+    assert_eq!(marked(&v, "Use.java", 4), Some(true), "{text}");
+}
+
+// B1: a widened parameter still takes the old arguments.
+#[test]
+fn a_widened_parameter_keeps_its_callers() {
+    let cart =
+        |t: &str| format!("public class Cart {{\n    public void add({t} n) {{\n    }}\n}}\n");
+    let using = "public class Use {\n    void a(Cart c) {\n        c.add(1);\n    }\n}\n";
+    let (_, v, text) = impact_sides(
+        "c_b1",
+        &[
+            ("Cart.java", Some(&cart("int")), Some(&cart("long"))),
+            ("Use.java", Some(using), Some(using)),
+        ],
+        "impact diff:change.diff",
+    );
+    assert_eq!(marked(&v, "Use.java", 3), Some(false), "{text}");
+}
+
+// B2: renaming a record component or a parameter property removes its member.
+#[test]
+fn a_renamed_record_component_removes_its_accessor() {
+    let rec = |n: &str| format!("public record User(String {n}, int age) {{\n}}\n");
+    let using = "public class Use {\n    String a(User u) {\n        return u.name();\n    }\n}\n";
+    let (_, v, text) = impact_sides(
+        "c_b2_java",
+        &[
+            ("User.java", Some(&rec("name")), Some(&rec("fullName"))),
+            ("Use.java", Some(using), Some(using)),
+        ],
+        "impact diff:change.diff",
+    );
+    assert_eq!(marked(&v, "Use.java", 3), Some(true), "{text}");
+    let user =
+        |n: &str| format!("export class User {{\n    constructor(public {n}: string) {{}}\n}}\n");
+    let using = "import { User } from \"./user\";\nexport function a(u: User): string {\n    return u.name;\n}\n";
+    let (_, v, text) = impact_sides(
+        "c_b2_ts",
+        &[
+            ("user.ts", Some(&user("name")), Some(&user("title"))),
+            ("use.ts", Some(using), Some(using)),
+        ],
+        "impact diff:change.diff",
+    );
+    assert_eq!(marked(&v, "use.ts", 3), Some(true), "{text}");
+}
+
+// B3: a subclass overriding a changed base method no longer overrides it.
+#[test]
+fn an_overrider_of_a_changed_base_method_is_listed() {
+    let base =
+        |ps: &str| format!("public class Base {{\n    public void run({ps}) {{\n    }}\n}}\n");
+    let sub =
+        "public class Sub extends Base {\n    @Override\n    public void run(int a) {\n    }\n}\n";
+    let (res, _, text) = impact_sides(
+        "c_b3",
+        &[
+            (
+                "Base.java",
+                Some(&base("int a")),
+                Some(&base("int a, int b")),
+            ),
+            ("Sub.java", Some(sub), Some(sub)),
+        ],
+        "impact diff:change.diff",
+    );
+    let t = target(&res, "Base.run", "signature").expect(&text);
+    assert!(
+        t.implementors.iter().any(|i| i.path == "Sub.java"),
+        "{text}"
+    );
+}
+
+// B4: C++ constructions by every form, a member moved under `private:`, a removed enum-class
+// constant, and an implementor of a pure virtual method.
+#[test]
+fn cpp_constructions_access_enum_class_and_pure_virtuals() {
+    let p = |ps: &str| format!("struct P {{\n    P({ps}) {{}}\n}};\n");
+    let main = "#include \"p.h\"\n#include <memory>\n\nvoid run() {\n    P a(1);\n    P b{1};\n    auto c = std::make_unique<P>(1);\n}\n";
+    let (_, v, text) = impact_sides(
+        "c_b4_ctor",
+        &[
+            ("src/p.h", Some(&p("int x")), Some(&p("int x, int y"))),
+            ("src/main.cpp", Some(main), Some(main)),
+        ],
+        "impact diff:change.diff",
+    );
+    for line in [5, 6, 7] {
+        assert_eq!(
+            marked(&v, "src/main.cpp", line),
+            Some(true),
+            "line {line}: {text}"
+        );
+    }
+    let c = |sec: &str| format!("class C {{\npublic:\n    int n;\n{sec}    void f();\n}};\n");
+    let main = "#include \"c.h\"\n\nvoid run(C& c) {\n    c.f();\n}\n";
+    let (_, v, text) = impact_sides(
+        "c_b4_private",
+        &[
+            ("src/c.h", Some(&c("")), Some(&c("private:\n"))),
+            ("src/main.cpp", Some(main), Some(main)),
+        ],
+        "impact diff:change.diff",
+    );
+    assert_eq!(marked(&v, "src/main.cpp", 4), Some(true), "{text}");
+    let e = |more: &str| format!("enum class Color {{\n    Red,\n{more}}};\n");
+    let main = "#include \"color.h\"\n\nColor run() {\n    return Color::Green;\n}\n";
+    let (_, v, text) = impact_sides(
+        "c_b4_enum",
+        &[
+            ("src/color.h", Some(&e("    Green,\n")), Some(&e(""))),
+            ("src/main.cpp", Some(main), Some(main)),
+        ],
+        "impact diff:change.diff",
+    );
+    assert_eq!(marked(&v, "src/main.cpp", 4), Some(true), "{text}");
+    let shape =
+        |ps: &str| format!("struct Shape {{\n    virtual double area({ps}) const = 0;\n}};\n");
+    let sq = "#include \"shape.h\"\n\nstruct Sq : Shape {\n    double area() const override { return 1; }\n};\n";
+    let (res, _, text) = impact_sides(
+        "c_b4_pure",
+        &[
+            ("src/shape.h", Some(&shape("")), Some(&shape("double k"))),
+            ("src/sq.h", Some(sq), Some(sq)),
+        ],
+        "impact diff:change.diff",
+    );
+    let t = target(&res, "Shape.area", "signature").expect(&text);
+    assert!(
+        t.implementors.iter().any(|i| i.path == "src/sq.h"),
+        "{text}"
+    );
+}
+
+// B7: a struct literal through `Self` inside its own impl takes the new field too.
+#[test]
+fn a_self_literal_in_its_own_impl_breaks() {
+    let user = |f: &str| {
+        format!(
+            "pub struct User {{\n    pub name: String,\n{f}}}\n\nimpl User {{\n    pub fn new(name: String) -> Self {{\n        Self {{ name }}\n    }}\n}}\n"
+        )
+    };
+    let (_, v, text) = impact_sides(
+        "c_b7",
+        &[(
+            "src/user.rs",
+            Some(&user("")),
+            Some(&user("    pub age: u32,\n")),
+        )],
+        "impact diff:change.diff",
+    );
+    assert_eq!(marked(&v, "src/user.rs", 8), Some(true), "{text}");
+}
+
+// C: dropping `const` from a C++ method lists its callers without marking them.
+#[test]
+fn a_dropped_cpp_const_is_not_breaking() {
+    let c = |q: &str| format!("struct C {{\n    int get(){q};\n}};\n");
+    let main = "#include \"c.h\"\n\nint run(C& c) {\n    return c.get();\n}\n";
+    let (_, v, text) = impact_sides(
+        "c_const",
+        &[
+            ("src/c.h", Some(&c(" const")), Some(&c(""))),
+            ("src/main.cpp", Some(main), Some(main)),
+        ],
+        "impact diff:change.diff",
+    );
+    assert_eq!(marked(&v, "src/main.cpp", 4), Some(false), "{text}");
+}
+
+// Go names grouped parameters once for the type that follows them.
+#[test]
+fn go_grouped_parameters_take_the_following_type() {
+    let calc = |ps: &str| format!("package calc\n\nfunc Add({ps}) int {{\n    return 0\n}}\n");
+    let main = "package calc\n\nfunc run() int {\n    return Add(1, 2)\n}\n";
+    let (_, v, text) = impact_sides(
+        "c_go_group",
+        &[
+            (
+                "calc/calc.go",
+                Some(&calc("a, b int")),
+                Some(&calc("a int, b int")),
+            ),
+            ("calc/main.go", Some(main), Some(main)),
+        ],
+        "impact diff:change.diff",
+    );
+    assert_ne!(marked(&v, "calc/main.go", 4), Some(true), "{text}");
 }
