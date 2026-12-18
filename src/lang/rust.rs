@@ -239,6 +239,9 @@ fn walk(
             let body = node.child_by_field_name("body");
             let sig = compact_signature(src, node, body.map(|b| b.start_byte()));
             let sym_idx = facts.symbols.len();
+            for (p, b) in bounds.iter().filter(|(_, b)| !b.starts_with("Fn")) {
+                (facts.generics.sym_bounds).push((sym_idx, p.clone(), b.clone()));
+            }
             facts.symbols.push(SymbolDef {
                 name,
                 owner_type: cur_type.map(str::to_string),

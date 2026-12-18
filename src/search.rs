@@ -148,14 +148,23 @@ struct ScanCache {
 
 static SCAN_CACHE: Mutex<Option<HashMap<ThreadId, ScanCache>>> = Mutex::new(None);
 
-struct ScanCacheGuard(ThreadId);
+/// Ends a thread's scan cache, putting back the one it nested in (an impact run's, around a
+/// lookup's own).
+struct ScanCacheGuard(ThreadId, Option<ScanCache>);
 
 impl Drop for ScanCacheGuard {
     fn drop(&mut self) {
         if let Ok(mut guard) = SCAN_CACHE.lock()
             && let Some(map) = guard.as_mut()
         {
-            map.remove(&self.0);
+            match self.1.take() {
+                Some(outer) => {
+                    map.insert(self.0, outer);
+                }
+                None => {
+                    map.remove(&self.0);
+                }
+            }
             if map.is_empty() {
                 *guard = None;
             }
@@ -185,8 +194,9 @@ fn cache_ext_key(cache_exts: &[String], req_exts: &[String]) -> Option<String> {
 pub fn with_scan_cache<R>(root: &Path, extensions: &[&str], f: impl FnOnce() -> R) -> R {
     let tid = std::thread::current().id();
     let norm = normalize_exts(extensions);
+    let mut outer = None;
     if let Ok(mut guard) = SCAN_CACHE.lock() {
-        guard.get_or_insert_with(HashMap::new).insert(
+        outer = guard.get_or_insert_with(HashMap::new).insert(
             tid,
             ScanCache {
                 root: root.to_path_buf(),
@@ -196,7 +206,7 @@ pub fn with_scan_cache<R>(root: &Path, extensions: &[&str], f: impl FnOnce() -> 
             },
         );
     }
-    let _drop_guard = ScanCacheGuard(tid);
+    let _drop_guard = ScanCacheGuard(tid, outer);
     f()
 }
 

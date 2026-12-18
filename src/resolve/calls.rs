@@ -37,7 +37,7 @@ impl QuerySession {
         hierarchy_types: &HashSet<String>,
         accessors: &[String],
         twins: Option<&Twins>,
-    ) -> (Vec<MatchedCall>, usize, usize) {
+    ) -> (Vec<MatchedCall>, usize, usize, HashSet<(PathBuf, usize)>) {
         let wanted = |name: &str, ci: bool| {
             eq_name(name, symbol, ci) || accessors.iter().any(|a| eq_name(name, a, ci))
         };
@@ -45,6 +45,9 @@ impl QuerySession {
         let mut calls: Vec<MatchedCall> = Vec::new();
         let mut filtered_out = 0usize;
         let mut unresolved_out = 0usize;
+        // Calls judged to bind elsewhere (another type, a library's): the receiver rules, which
+        // know neither homes nor origins, do not bring them back.
+        let mut bound_elsewhere: HashSet<(PathBuf, usize)> = HashSet::new();
         // `.json()` could belong to any type with a static `json`: implicit members only count
         // when no loaded type outside the owner's hierarchy also defines the name.
         let implicit_ok = owner_type.is_some()
@@ -146,6 +149,9 @@ impl QuerySession {
                         CallVerdict::Drop(unresolved) => {
                             filtered_out += 1;
                             unresolved_out += usize::from(unresolved);
+                            if !unresolved {
+                                bound_elsewhere.insert((path.clone(), call.line));
+                            }
                             continue;
                         }
                     };
@@ -158,7 +164,76 @@ impl QuerySession {
                 }
             }
         }
-        (calls, filtered_out, unresolved_out)
+        (calls, filtered_out, unresolved_out, bound_elsewhere)
+    }
+
+    /// Adds the calls of `owner.symbol` that only the receiver rules find, in the language of
+    /// its first def and where [`LangId::rules_mode`] says so, each `probable` at most.
+    pub(super) fn apply_rules(
+        &mut self,
+        owner: Option<&str>,
+        symbol: &str,
+        defs: &[MatchedDef],
+        calls: &mut Vec<MatchedCall>,
+        elsewhere: &HashSet<(PathBuf, usize)>,
+    ) {
+        let Some(lang) = defs
+            .iter()
+            .find_map(|d| self.files.get(&d.path).map(|f| f.lang))
+            .filter(|l| !rules::family(*l).0.is_empty())
+        else {
+            return;
+        };
+        // A bare name's rules look for free-function calls only; its methods' rows stay as judged.
+        if owner.is_none() && defs.iter().any(|d| d.def.owner_type.is_some()) {
+            return;
+        }
+        // Development builds can switch the rules off to compare (`HALUZ_RULES=off`); a release
+        // answers by the table alone.
+        let off = cfg!(debug_assertions) && std::env::var("HALUZ_RULES").is_ok_and(|v| v == "off");
+        if off || lang.rules_mode() == RulesMode::Off {
+            return;
+        }
+        let listed: HashSet<(PathBuf, usize)> =
+            calls.iter().map(|c| (c.path.clone(), c.line)).collect();
+        for mut c in self.rule_calls(owner, symbol, lang) {
+            let site = (c.path.clone(), c.line);
+            if listed.contains(&site)
+                || elsewhere.contains(&site) && self.bound_to_a_type(&c, symbol)
+            {
+                continue;
+            }
+            // The rules know no namespaces, overloads or origins: what they find is likely,
+            // never proven.
+            c.confidence = c.confidence.max(Confidence::Probable);
+            calls.push(c);
+        }
+    }
+
+    /// Whether the resolver typed the receiver of call `c` of `symbol` as a declared type or a
+    /// library's: then it bound the call elsewhere for good. The rules know neither a type's
+    /// home nor its origin, so they bring back only a call whose receiver the resolver read
+    /// as a name that is no type (an alias or re-export it did not follow).
+    fn bound_to_a_type(&mut self, c: &MatchedCall, symbol: &str) -> bool {
+        let Some(facts) = self.files.get(&c.path).cloned() else {
+            return true;
+        };
+        let ci = facts.lang.is_case_insensitive();
+        let last = |n: &str| n.rsplit(['.', ':']).next().unwrap_or(n).to_string();
+        (facts.calls.iter())
+            .filter(|k| k.line == c.line && eq_name(&k.callee_name, symbol, ci))
+            .any(|k| {
+                let Some(recv) = &k.receiver else {
+                    return true;
+                };
+                let Some((ty, _)) = self.resolve_receiver_type(&c.path, &facts, k, recv, 0) else {
+                    return false;
+                };
+                let base = last(&normalize_type_name(&ty));
+                pin_of(&ty) == Some(LIBRARY)
+                    || (self.files.values())
+                        .any(|f| f.types.iter().any(|t| eq_name(&last(&t.name), &base, ci)))
+            })
     }
 
     /// Judges one call of the queried name: dropped, with whether its receiver stayed
@@ -524,6 +599,28 @@ impl QuerySession {
                         {
                             return CallVerdict::Drop(false);
                         }
+                        // A free function is reached through a module or type name, or the
+                        // browser's `window`; on a value the name is that type's method.
+                        // Kotlin's `fun String.save()` is a free function with a receiver.
+                        // A listed method of the receiver's own type is called for sure, and a
+                        // bare `save(1)` inside a class that has none is the free function,
+                        // read as `this.save(1)` where `this` is implicit.
+                        let own = defs.iter().any(|d| {
+                            (d.def.owner_type.as_deref()).is_some_and(|o| eq_name(o, &base, ci))
+                        });
+                        let implicit = matches!(recv, ReceiverExpr::This)
+                            && super::callees::implicit_this(facts.lang);
+                        if !matches!(how.as_str(), "static" | "global")
+                            && facts.lang != LangId::Kotlin
+                            && !own
+                            && !implicit
+                            && defs.iter().any(|d| {
+                                d.def.owner_type.is_none()
+                                    && matches!(d.def.kind, SymbolKind::Function | SymbolKind::Test)
+                            })
+                        {
+                            confidence = Confidence::Probable;
+                        }
                         format!("{ty} ({how})")
                     } else if matches!(recv, ReceiverExpr::Constructed(t) if t.starts_with('<')) {
                         // A binding on a component the repo does not define: a kebab
@@ -552,6 +649,21 @@ impl QuerySession {
                 }
                 None if elsewhere.contains(path) => {
                     return CallVerdict::Drop(false);
+                }
+                // `(*self).find(x)`: a method call whose receiver the extractor did not parse.
+                None if self.sources.get(path).is_some_and(|src| {
+                    let at = src.get(call.byte_offset..).unwrap_or("");
+                    // Followed by `(`: Angular's `[class.active]` is a binding, not a call.
+                    at.find(call.callee_name.as_str()).is_some_and(|i| {
+                        at.get(..i).is_some_and(|b| b.trim_end().ends_with('.'))
+                            && at
+                                .get(i + call.callee_name.len()..)
+                                .is_some_and(|r| r.starts_with('('))
+                    })
+                }) =>
+                {
+                    confidence = Confidence::Unresolved;
+                    "unresolved receiver".to_string()
                 }
                 None => "direct call".to_string(),
             }

@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use crate::ir::{
     ArgExpr, CallSite, FileFacts, Import, LangId, LocalBinding, ParamDef, RETURN_LOCAL,
-    ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
+    ReceiverExpr, RulesMode, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
     callback_param_type, canonical_primitive_name, dictionary_args, eq_ignore_case, is_zero,
     normalize_type_name, split_top_level,
 };
@@ -20,7 +20,7 @@ use crate::lang::{
 use crate::sandbox::validate_path_within_root;
 use crate::search::{
     CandidateScan, filter_paths_matching, find_candidate_files, find_candidate_files_in,
-    is_non_prod_path, regex_escape, scan_owner_and_symbol, word_pattern,
+    is_non_prod_path, regex_escape, scan_owner_and_symbol, with_scan_cache, word_pattern,
 };
 use crate::text::{has_word, is_ident, is_ident_dollar, line_of};
 
@@ -35,6 +35,7 @@ mod modes;
 mod names;
 mod origin;
 mod query;
+mod rules;
 mod session;
 mod symbols;
 mod tables;
@@ -483,6 +484,11 @@ struct QuerySession {
     npm_dirs: HashMap<PathBuf, origin::NpmDir>,
     /// Loaded types by case-folded name, with the homes of names several share.
     named_types: HashMap<String, twins::NamedTypes>,
+    /// An owner query's scan for the receiver rules: files naming the symbol, files naming the
+    /// owner.
+    rule_scan: Option<(Vec<PathBuf>, Vec<PathBuf>)>,
+    /// The receiver rules stopped at `MAX_RULE_ROUNDS` or `MAX_RULE_FILES`.
+    rules_cut: bool,
 }
 
 fn is_local_import(module_path: &str) -> bool {

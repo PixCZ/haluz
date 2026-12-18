@@ -134,7 +134,7 @@ pub(crate) fn write_located(
 }
 
 /// Languages where a bare `m()` inside a class may be that class's own method.
-fn implicit_this(lang: LangId) -> bool {
+pub(super) fn implicit_this(lang: LangId) -> bool {
     !matches!(
         lang,
         LangId::Python

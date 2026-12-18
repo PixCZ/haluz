@@ -38,6 +38,14 @@ pub enum LangId {
     Properties,
 }
 
+/// See [`LangId::rules_mode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RulesMode {
+    Off,
+    /// Calls only the rules find are added, `probable` at most.
+    Add,
+}
+
 impl LangId {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -146,6 +154,16 @@ impl LangId {
             LangId::Ruby => name == "initialize",
             LangId::VisualBasic => name.eq_ignore_ascii_case("new"),
             _ => false,
+        }
+    }
+
+    /// Whether the receiver rules (`resolve/rules.rs`) add to the hand-written resolver's calls
+    /// in this language, chosen by measurement on SCIP-indexed repositories: on where the rows
+    /// they add raised recall and were at least 0.8 right; unmeasured languages stay off.
+    pub fn rules_mode(self) -> RulesMode {
+        match self {
+            LangId::Cpp | LangId::Rust => RulesMode::Add,
+            _ => RulesMode::Off,
         }
     }
 
@@ -911,6 +929,9 @@ pub struct Generics {
     /// `class UserService extends BaseService<User, Long>`: type, supertype, type arguments
     /// (empty for a non-generic supertype, so plain inheritance is recorded too).
     pub supers: Vec<(String, String, Vec<String>)>,
+    /// Rust: symbol index, a type parameter in scope there (its own or its `impl`'s), its first
+    /// non-callable bound (read by the receiver rules, `resolve/rules.rs`).
+    pub sym_bounds: Vec<(usize, String, String)>,
 }
 
 #[derive(Debug, Clone)]

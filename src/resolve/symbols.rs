@@ -136,6 +136,7 @@ impl QuerySession {
         include_source: bool,
     ) -> Result<ExploreResult, String> {
         self.set_focus(Some(symbol));
+        self.rule_scan = None;
         self.files_by_name.clear();
         self.files_by_dir.clear();
         let (mut candidates, exact_types, hierarchy_types) = if let Some(owner) = owner_type {
@@ -348,7 +349,7 @@ impl QuerySession {
             defs.retain(meant);
             field_defs.retain(meant);
         }
-        let (mut calls, mut filtered_out, mut unresolved_out) = self.match_symbol_calls(
+        let (mut calls, mut filtered_out, mut unresolved_out, elsewhere) = self.match_symbol_calls(
             &candidates,
             symbol,
             owner_type,
@@ -359,6 +360,9 @@ impl QuerySession {
             &accessors,
             twins.as_ref(),
         );
+        if arg_types.is_none() {
+            self.apply_rules(owner_type, symbol, &defs, &mut calls, &elsewhere);
+        }
 
         // `getByTestId('login')`, `cy.get('[data-cy=login]')` use a `data-testid="login"` hook.
         let hook_def = defs.iter().any(|d| {
@@ -482,6 +486,11 @@ impl QuerySession {
             MAX_SYMBOL_ONLY_FILES,
         )?;
         self.note_truncated(scan.truncated_files);
+        let both = scan.owner_and_symbol.iter();
+        self.rule_scan = Some((
+            both.clone().chain(&scan.symbol_only).cloned().collect(),
+            both.chain(&scan.owner_only).cloned().collect(),
+        ));
         self.index_source_files(scan.source_files);
 
         let mut owner_parse_list = scan.owner_and_symbol.clone();

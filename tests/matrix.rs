@@ -1012,6 +1012,136 @@ test "saves" {
 /// Go interface methods and package-qualified types, module constants in outlines, and
 /// queries by an import alias.
 const GAPS: &[Case] = &[
+    // A bare free-function query: a typed value's call of the name is its type's method, listed
+    // as probable; the module-qualified call is the function's.
+    Case {
+        lang: "go-bare-free-function-vs-method",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.21\n"),
+            ("util/util.go", "package util\n\nfunc Save(n int) {}\n"),
+            (
+                "repo/repo.go",
+                "package repo\n\ntype Repo struct{}\n\nfunc (r *Repo) Save(n int) {}\n\ntype Other struct{}\n",
+            ),
+            (
+                "main.go",
+                "package main\n\nimport (\n\t\"example.com/m/repo\"\n\t\"example.com/m/util\"\n)\n\nfunc main() {\n\tr := &repo.Repo{}\n\tr.Save(2)\n\tutil.Save(3)\n\to := &repo.Other{}\n\to.Save(4)\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("Save", "util.Save(3)", "[exact"),
+            // `Repo.Save` is listed too, and this calls it for sure.
+            Has("Save", "r.Save(2)", "[exact"),
+            // No listed `Save` is `Other`'s: not the free function, at most likely.
+            Has("Save", "o.Save(4)", "[probable"),
+            Not("Save", "o.Save(4)", "[exact"),
+        ],
+    },
+    Case {
+        lang: "typescript-bare-free-function-vs-method",
+        files: &[
+            ("util.ts", "export function save(n: number) {}\n"),
+            (
+                "repo.ts",
+                "export class Repo {\n  save(n: number) {}\n}\nexport class Other {}\n",
+            ),
+            (
+                "main.ts",
+                "import * as util from './util';\nimport { Other, Repo } from './repo';\nexport function run(r: Repo, o: Other) {\n  r.save(2);\n  util.save(3);\n  o.save(4);\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("save", "util.save(3)", "[exact"),
+            Has("save", "r.save(2)", "[exact: Repo"),
+            Has("save", "o.save(4)", "[probable: Other"),
+            Not("save", "o.save(4)", "[exact"),
+        ],
+    },
+    Case {
+        lang: "python-bare-free-function-vs-method",
+        files: &[
+            ("util.py", "def save(n):\n    pass\n"),
+            (
+                "repo.py",
+                "class Repo:\n    def save(self, n):\n        pass\n\n\nclass Other:\n    pass\n",
+            ),
+            (
+                "main.py",
+                "import util\nfrom repo import Other, Repo\n\ndef run():\n    r = Repo()\n    r.save(2)\n    util.save(3)\n    o = Other()\n    o.save(4)\n",
+            ),
+        ],
+        checks: &[
+            Has("save", "util.save(3)", "[exact"),
+            Has("save", "r.save(2)", "[exact: Repo"),
+            Has("save", "o.save(4)", "[probable: Other"),
+            Not("save", "o.save(4)", "[exact"),
+        ],
+    },
+    Case {
+        lang: "cpp-bare-free-function-called-inside-a-class",
+        files: &[(
+            "main.cpp",
+            "void save(int n) {}\n\nclass W {\npublic:\n    void f() {\n        save(1);\n    }\n};\n",
+        )],
+        // Read as `this->save(1)`, but `W` has no `save`: the free function, for sure.
+        checks: &[
+            Has("save", "save(1)", "[exact"),
+            Not("save", "save(1)", "[probable"),
+        ],
+    },
+    Case {
+        lang: "rust-bare-free-function-vs-method",
+        files: &[(
+            "src/main.rs",
+            "use std::fs::File;\nmod util {\n    pub fn save(n: i32) {}\n}\npub struct Repo;\nimpl Repo {\n    pub fn save(&self, n: i32) {}\n    fn me(&self) {\n        (*self).save(6);\n    }\n}\nfn run(r: Repo, f: File) {\n    r.save(2);\n    util::save(3);\n    f.save(5);\n}\nfn main() {}\n",
+        )],
+        checks: &[
+            Has("save", "util::save(3)", "[exact"),
+            Has("save", "r.save(2)", "[exact: Repo"),
+            Has("save", "f.save(5)", "[probable: File"),
+            Not("save", "f.save(5)", "[exact"),
+            // A method call whose receiver the extractor did not parse.
+            Has("save", "(*self).save(6)", "unresolved receiver"),
+        ],
+    },
+    // The receiver rules (`resolve/rules.rs`) follow a re-export, an alias chain and a return
+    // typed by a bound; what they add is `probable` at most.
+    Case {
+        lang: "rust-rules-reexport-alias-bound-return",
+        files: &[
+            (
+                "src/main.rs",
+                "mod inner;\nuse inner::Motor;\nuse inner::Motor as Car;\nuse inner::deep::{Engine, Mem, Store};\ntype E1 = Car;\ntype E2 = E1;\n\nstruct Holder<S: Store> {\n    store: S,\n}\nimpl<S: Store> Holder<S> {\n    fn get(&self) -> &S {\n        &self.store\n    }\n}\n\nfn make() -> E2 {\n    Engine::new()\n}\n\nfn main() {\n    let a: Motor = Engine::new();\n    a.start();\n    let b: E2 = make();\n    b.start();\n    let h = Holder { store: Mem };\n    h.get().flush();\n}\n",
+            ),
+            (
+                "src/inner/mod.rs",
+                "pub mod deep;\npub use deep::Engine as Motor;\n",
+            ),
+            (
+                "src/inner/deep.rs",
+                "pub struct Engine {\n    pub n: u32,\n}\nimpl Engine {\n    pub fn new() -> Self {\n        Engine { n: 0 }\n    }\n    pub fn start(&self) -> u32 {\n        self.n\n    }\n}\npub trait Store {\n    fn put(&mut self, k: u32);\n}\npub struct Mem;\nimpl Store for Mem {\n    fn put(&mut self, _k: u32) {}\n}\nimpl Mem {\n    pub fn flush(&self) -> usize {\n        0\n    }\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("Engine.start", "a.start()", "[probable:"),
+            Has("Engine.start", "b.start()", "[probable:"),
+            Has("Mem.flush", "h.get().flush()", "[probable:"),
+        ],
+    },
+    // The receiver rules in C++: a stack-declared value's chain of calls through a base class's
+    // methods, whose names other types also define.
+    Case {
+        lang: "cpp-rules-return-chain-stack-decl",
+        files: &[(
+            "main.cpp",
+            "class Unknown;\nclass Node {\npublic:\n    Node* First() { return 0; }\n    Node* Next() { return 0; }\n    virtual Unknown* ToUnknown() { return 0; }\n};\nclass Doc : public Node {};\nclass Handle {\npublic:\n    Handle First() { return *this; }\n    Handle Next() { return *this; }\n    Unknown* ToUnknown() { return 0; }\n};\nint use() {\n    Doc doc;\n    return doc.First()->Next()->ToUnknown() != 0;\n}\n",
+        )],
+        checks: &[Has(
+            "Node.ToUnknown",
+            "doc.First()->Next()->ToUnknown()",
+            "probable: receiver rules",
+        )],
+    },
     Case {
         lang: "java-callback-param-of-functional-interface",
         files: &[

@@ -29,6 +29,8 @@ impl QuerySession {
             origins: HashMap::new(),
             npm_dirs: HashMap::new(),
             named_types: HashMap::new(),
+            rule_scan: None,
+            rules_cut: false,
         }
     }
 
@@ -40,10 +42,20 @@ impl QuerySession {
     }
 
     /// The note an answer carries when `resolve_budget` ran out: some receivers stayed unresolved.
+    /// Also says when the receiver rules stopped at their round or file limit.
     pub(super) fn resolve_budget_note(&self) -> Option<String> {
-        (self.resolve_budget == 0).then(|| {
-            "type resolution stopped at its step limit; some calls may be unresolved".to_string()
-        })
+        let notes: Vec<&str> = [
+            (self.resolve_budget == 0).then_some(
+                "type resolution stopped at its step limit; some calls may be unresolved",
+            ),
+            self.rules_cut.then_some(
+                "receiver rules stopped at their round or file limit; some labels may be weaker",
+            ),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!notes.is_empty()).then(|| notes.join("; "))
     }
 
     pub(super) fn note_truncated(&mut self, skipped: usize) {
@@ -538,5 +550,160 @@ impl QuerySession {
                 s
             }
         })
+    }
+}
+
+/// Most rounds of declaration loading the receiver rules run before answering with what they
+/// have; each round loads the files declaring the names the previous one looked up.
+const MAX_RULE_ROUNDS: usize = 8;
+/// Most files the rules' rounds load in all (the queried name's own files come first).
+const MAX_RULE_FILES: usize = 2_000;
+
+/// `struct A`, `type A =`, `fn a`, `use x::B as A`, and impls for `A` (`impl<T> A<T>`,
+/// `impl X for A`); `as_trait` also `impl A for X`, the implementors of a trait `A`.
+/// Other languages: a declaration keyword before the name (Go methods `func (r T) a`), or with
+/// `as_trait` any declaration line naming it (`class X extends A`, `class X : A`).
+fn decl_pattern(names: &[String], as_trait: bool, rust: bool) -> String {
+    let alt: Vec<String> = names.iter().map(|n| regex_escape(n)).collect();
+    let alt = alt.join("|");
+    if !rust {
+        // A binding declares a name only where a value follows: `const Widget& w` uses one.
+        let kw = "class|interface|struct|record|enum|trait|type|object|module|namespace|func|def|\
+                  function|fn|as|Class|Interface|Structure|Module|Enum|Function|Sub|Property|\
+                  typedef";
+        let bound = "const|let|var|using";
+        return if as_trait {
+            format!(
+                r"(?m-u)^[^\n]*\b(?:class|interface|struct|record|extends|implements|Inherits|Implements|type)\b[^\n]*\b(?:{alt})\b"
+            )
+        } else {
+            format!(
+                r"(?m-u)\b(?:{kw})\s+(?:\([^)]*\)\s*)?(?:[\w.]+\s+)?(?:{alt})\b|\b(?:{bound})\s+(?:{alt})\s*[=:]"
+            )
+        };
+    }
+    let end = if as_trait {
+        ""
+    } else {
+        r"\s*(?:<[^{;]*>)?\s*(?:\{|where\b|$)"
+    };
+    format!(
+        r"(?m-u)\b(?:struct|enum|union|trait|type|fn|as)\s+(?:{alt})\b|\bimpl\s*(?:<[^>]*>\s*)?(?:[^{{;]*?\s+for\s+)?(?:&(?:'\w+\s+)?(?:mut\s+)?)?(?:[A-Za-z0-9_]+::)*(?:{alt})\b{end}"
+    )
+}
+
+impl QuerySession {
+    /// Calls of `owner.symbol` the receiver rules find in `lang`'s family: the queried name's
+    /// files first, then in rounds the declarations of the names the rules looked up.
+    pub(super) fn rule_calls(
+        &mut self,
+        owner: Option<&str>,
+        symbol: &str,
+        lang: LangId,
+    ) -> Vec<MatchedCall> {
+        let (fam, flags) = rules::family(lang);
+        let ex: Vec<&'static str> = crate::lang::all_languages()
+            .iter()
+            .filter(|l| fam.contains(&l.id()))
+            .flat_map(|l| l.extensions().iter().copied())
+            .collect();
+        let in_family = |p: &PathBuf| {
+            p.extension()
+                .and_then(|x| x.to_str())
+                .is_some_and(|x| ex.contains(&x))
+        };
+        let rust = lang == LangId::Rust;
+        // An owner query's call sites name the method; the owner's declarations and impls carry
+        // its methods and traits. A bare name's files are loaded already.
+        let mut seeds: Vec<PathBuf> = Vec::new();
+        if let Some((sym, own)) = self.rule_scan.take() {
+            seeds.extend(sym.into_iter().filter(|p| in_family(p)));
+            let own: Vec<PathBuf> = own.into_iter().filter(|p| in_family(p)).collect();
+            let pat = decl_pattern(&[owner.unwrap_or("").to_string()], true, rust);
+            seeds.extend(filter_paths_matching(&own, &pat, MAX_SCAN_FILES).unwrap_or_default());
+        }
+        let root = self.root.clone();
+        // The rounds' declaration scans read the family's files once.
+        with_scan_cache(&root, &ex, || {
+            if seeds.len() > MAX_RULE_FILES {
+                self.rules_cut = true;
+                seeds.truncate(MAX_RULE_FILES);
+            }
+            self.load_files_parallel(&seeds);
+            let mut asked: HashSet<String> = HashSet::new();
+            let mut loaded = seeds.len();
+            for round in 1.. {
+                let paths: Vec<&PathBuf> = (self.files.iter())
+                    .filter(|(_, f)| fam.contains(&f.lang))
+                    .map(|(p, _)| p)
+                    .collect();
+                let facts: Vec<(&FileFacts, &str)> = (paths.iter())
+                    .filter_map(|p| {
+                        let src = self.sources.get(*p).map_or("", String::as_str);
+                        self.files.get(*p).map(|f| (f, src))
+                    })
+                    .collect();
+                let (hits, wants) = rules::callers(&facts, owner.unwrap_or(""), symbol, flags);
+                let hits: Vec<(PathBuf, usize, Confidence)> = (hits.into_iter())
+                    .filter_map(|(fi, ci, l)| Some((facts.get(fi)?.0.path.clone(), ci, l)))
+                    .collect();
+                // Only identifiers can be declared: `""` or `dyn A + 'static` match every file.
+                let new: Vec<String> = (wants.into_iter())
+                    .filter(|w| !w.is_empty() && w.chars().all(|c| c.is_alphanumeric() || c == '_'))
+                    .filter(|w| asked.insert(w.clone()))
+                    .collect();
+                let mut missing: Vec<PathBuf> = Vec::new();
+                if !new.is_empty() {
+                    if round >= MAX_RULE_ROUNDS || loaded >= MAX_RULE_FILES {
+                        self.rules_cut = true;
+                    } else {
+                        missing = self.rule_declaring(&new, &ex, rust);
+                        missing.retain(|p| !self.files.contains_key(p));
+                        if loaded + missing.len() > MAX_RULE_FILES {
+                            self.rules_cut = true;
+                            missing.truncate(MAX_RULE_FILES - loaded);
+                        }
+                    }
+                }
+                if missing.is_empty() {
+                    return (hits.into_iter())
+                        .filter_map(|(path, ci, confidence)| {
+                            let f = self.files.get(&path)?;
+                            let call = f.calls.get(ci)?;
+                            Some(MatchedCall {
+                                path: f.path.clone(),
+                                line: call.line,
+                                enclosing: enclosing_label(f, call),
+                                confidence,
+                                reason: "receiver rules".to_string(),
+                                snippet: self.call_snippet(&f.path, call.byte_offset, call.line),
+                                sort_rank: 0,
+                                arity: (!call
+                                    .args
+                                    .iter()
+                                    .any(|a| matches!(a, ArgExpr::Named { .. })))
+                                .then_some(call.args.len()),
+                            })
+                        })
+                        .collect();
+                }
+                loaded += missing.len();
+                self.load_files_parallel(&missing);
+            }
+            Vec::new()
+        })
+    }
+
+    /// Files of extensions `ex` declaring any of `names`: the literal word scan first, the
+    /// declaration pattern over its hits.
+    fn rule_declaring(&mut self, names: &[String], ex: &[&str], rust: bool) -> Vec<PathBuf> {
+        let alt: Vec<String> = names.iter().map(|n| regex_escape(n)).collect();
+        let words = format!(r"(?-u)\b(?:{})\b", alt.join("|"));
+        let Ok(scan) = find_candidate_files(&self.root, &words, ex, MAX_SCAN_FILES) else {
+            return Vec::new();
+        };
+        self.note_truncated(scan.total_matched.saturating_sub(scan.files.len()));
+        let pat = decl_pattern(names, false, rust);
+        filter_paths_matching(&scan.files, &pat, MAX_SCAN_FILES).unwrap_or_default()
     }
 }
