@@ -400,17 +400,6 @@ impl QuerySession {
             && defs.iter().any(|d| d.def.kind == SymbolKind::Constructor)
         {
             "new".to_string()
-        // Go: a receiver of unknown type may be the owner's when no other repo
-        // type defines the name; listed weakly, the reader decides.
-        } else if implicit_ok
-            && facts.lang == LangId::Go
-            && let Some(recv) = &call.receiver
-            && self
-                .resolve_receiver_type(path, facts, call, recv, 0)
-                .is_none()
-        {
-            confidence = Confidence::Unresolved;
-            UNKNOWN_RECEIVER.to_string()
         } else if owner_type.is_some() {
             let Some(recv) = &call.receiver else {
                 return CallVerdict::Drop(false);
@@ -580,20 +569,15 @@ impl QuerySession {
                     return CallVerdict::Drop(false);
                 }
                 // A same-named supertype from elsewhere (`jakarta.validation.Validator`
-                // vs Spring's, Go's `io.Reader` vs the repo's): without default
-                // arguments, a call no listed def can take is not a call of the queried
-                // method where overloads exist. Go has none: it may be the method's own
-                // call, broken by a changed signature, so it stays, weakly.
-                let misfit = matches!(facts.lang, LangId::Java | LangId::Go)
+                // vs Spring's): without default arguments, a call no listed def can take is
+                // not a call of the queried method where overloads exist.
+                let misfit = facts.lang == LangId::Java
                     && !accessors.contains(&call.callee_name)
                     && !defs.iter().any(|d| arity_fits(&d.def, call.args.len()));
-                if misfit && facts.lang == LangId::Java {
+                if misfit {
                     return CallVerdict::Drop(false);
                 }
-                confidence = match misfit {
-                    true => Confidence::Probable,
-                    false => Confidence::Hierarchy,
-                };
+                confidence = Confidence::Hierarchy;
                 format!("{resolved_base} via hierarchy ({how})")
             } else if ext_types.iter().any(|e| eq_name(e, &resolved_base, ci))
                 // `this object o` / `this T x` extend every type that has no own method
@@ -710,15 +694,11 @@ impl QuerySession {
                         "unresolved receiver".to_string()
                     }
                 }
-                // `new Site()`, Go `&Site{}`: a construction of a same-named type.
+                // `new Site()`: a construction of a same-named type.
                 None if self.sources.get(path).is_some_and(|src| {
                     let at = src.get(call.byte_offset..).unwrap_or("");
                     at.strip_prefix("new")
                         .is_some_and(|r| r.starts_with(char::is_whitespace))
-                        || facts.lang == LangId::Go
-                            && at
-                                .strip_prefix(call.callee_name.as_str())
-                                .is_some_and(|r| r.trim_start().starts_with('{'))
                 }) =>
                 {
                     "new".to_string()

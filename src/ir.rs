@@ -160,10 +160,10 @@ impl LangId {
 
     /// Whether the receiver rules (`resolve/rules.rs`) decide this language's call sites alone,
     /// chosen by measurement against the hand-written matcher on SCIP-indexed repositories
-    /// (Rust, C++); the others stay off.
+    /// (Rust, C++, Go); the others stay off.
     pub fn rules_mode(self) -> RulesMode {
         match self {
-            LangId::Rust | LangId::Cpp => RulesMode::Only,
+            LangId::Rust | LangId::Cpp | LangId::Go => RulesMode::Only,
             _ => RulesMode::Off,
         }
     }

@@ -787,15 +787,71 @@ impl QuerySession {
                 .filter_map(|c| c.as_os_str().to_str().map(str::to_string))
                 .collect();
             crates.extend(self.crate_name(p));
+            let go = self.files.get(p).is_some_and(|f| f.lang == LangId::Go);
+            let (key, pkgs) = match go {
+                // Shown as the package's name (`billing.Client`), as the matcher names homes.
+                true => (
+                    (p.parent().and_then(Path::file_name))
+                        .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+                    self.go_packages(p),
+                ),
+                false => (self.file_key(p), Vec::new()),
+            };
             let c = rules::FileCtx {
-                key: self.file_key(p),
+                key,
                 external,
                 crates,
+                pkgs,
             };
             memo.insert(p.clone(), c.clone());
             out.push(c);
         }
         out
+    }
+
+    /// Go: the package directory each import of the Go file `p` names, by its local name (`.`
+    /// for a dot import, which the facts leave out); `None` outside the module, the empty path
+    /// where nothing tells (see below).
+    fn go_packages(&mut self, p: &Path) -> Vec<(String, Option<PathBuf>)> {
+        let module = self.go_module(p);
+        let mut specs: Vec<(String, String)> = (self.files.get(p).into_iter())
+            .flat_map(|f| &f.imports)
+            .map(|i| (i.local_name.clone(), i.module_path.clone()))
+            .collect();
+        // `. "example.com/m/util"`, alone or in an import block.
+        let src = self.sources.get(p).map_or("", String::as_str);
+        for l in src.lines() {
+            let l = l.trim_start();
+            let l = l.strip_prefix("import").unwrap_or(l).trim_start();
+            if let Some(r) = l.strip_prefix('.').map(str::trim_start)
+                && let Some(path) = r.strip_prefix('"').and_then(|r| r.split('"').next())
+            {
+                specs.push((".".to_string(), path.to_string()));
+            }
+        }
+        let root = self.root.clone();
+        let dir = |path: &str| -> Option<PathBuf> {
+            if let Some((d, m)) = &module {
+                return match path.strip_prefix(m.as_str()) {
+                    Some("") => Some(d.clone()),
+                    Some(r) => r.strip_prefix('/').map(|r| d.join(r)),
+                    None => None,
+                };
+            }
+            // Without go.mod: a GOPATH-style tail that is a directory of the root; else a
+            // standard-library path (no dot in its first element) is outside, and any other is
+            // undecided, the empty path.
+            let segs: Vec<&str> = path.split('/').collect();
+            (0..segs.len())
+                .map(|k| root.join(segs[k..].join("/")))
+                .find(|d| d.is_dir())
+                .or_else(|| {
+                    segs.first()
+                        .filter(|s| s.contains('.'))
+                        .map(|_| PathBuf::new())
+                })
+        };
+        specs.into_iter().map(|(l, path)| (l, dir(&path))).collect()
     }
 
     /// Files of extensions `ex` declaring any of `names`, or any of `aliases` as an alias: the
@@ -825,11 +881,19 @@ impl QuerySession {
             r"(?m-u)\b(?:type|as|using|struct|enum|union|trait|class|interface|record)\s+(?:{0})\b|\btypedef\b[^;]*\b(?:{0})\s*;",
             esc(aliases)
         );
-        let pat = match (names.is_empty(), aliases.is_empty()) {
+        let mut pat = match (names.is_empty(), aliases.is_empty()) {
             (false, false) => format!("{}|{alias}", decl_pattern(names, false, rust)),
             (false, true) => decl_pattern(names, false, rust),
             _ => alias,
         };
+        // Go: a spec of a `var (` or `const (` block (`\tTools Category = iota`, `\tEpoch T`).
+        if ex.contains(&"go") && !names.is_empty() {
+            let spec = format!(
+                r"(?m-u)^\s+(?:{})(?:\s*,\s*\w+)*\s+[\w.*\[\]]+\s*(?:=|$)",
+                esc(names)
+            );
+            pat = format!("{pat}|{spec}");
+        }
         filter_paths_matching(&scan.files, &pat, MAX_SCAN_FILES).unwrap_or_default()
     }
 }

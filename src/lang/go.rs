@@ -212,11 +212,13 @@ fn walk(
                 }
             }
         }
-        "var_declaration" => {
-            if let Some(sym_idx) = cur_sym {
-                extract_var_decl(node, src, cur_recv_var, sym_idx, facts);
+        "var_declaration" | "const_declaration" => match cur_sym {
+            Some(sym_idx) if node.kind() == "var_declaration" => {
+                extract_var_decl(node, src, cur_recv_var, sym_idx, facts)
             }
-        }
+            Some(_) => {}
+            None => extract_package_vars(node, src, facts),
+        },
         // `for _, v := range xs`: `v` is an element of `xs` (the value for maps).
         "range_clause" => {
             if let (Some(sym_idx), Some(left), Some(right), Some(stmt)) = (
@@ -495,6 +497,48 @@ fn extract_var_decl(
             scope_span,
             source,
         });
+    }
+}
+
+/// Package-level `var` and `const` names with their type or value (`var Epoch = time.Unix(0,
+/// 0)`, `Tools Category = iota`): in scope in the whole package, so the file's whole span. A
+/// const spec with neither repeats the previous spec's (the spec's implicit repetition).
+fn extract_package_vars(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
+    let mut root = node;
+    while let Some(p) = root.parent() {
+        root = p;
+    }
+    let scope_span = node_span(root);
+    let specs = named(node).into_iter().flat_map(|c| match c.kind() {
+        "var_spec_list" => named(c),
+        _ => vec![c],
+    });
+    let mut last: Option<TypeSource> = None;
+    for spec in specs.filter(|s| matches!(s.kind(), "const_spec" | "var_spec")) {
+        let mut c = spec.walk();
+        let names: Vec<Node<'_>> = spec.children_by_field_name("name", &mut c).collect();
+        let values: Vec<Node<'_>> = (spec.child_by_field_name("value"))
+            .map(named)
+            .unwrap_or_default();
+        let ty = spec.child_by_field_name("type");
+        if ty.is_some() || !values.is_empty() {
+            last = ty.map(|t| TypeSource::Explicit(TypeRef::from_raw(node_text(t, src))));
+        }
+        for (i, n) in names.iter().enumerate() {
+            let source = match (&last, values.get(i)) {
+                (Some(s), _) => Some(s.clone()),
+                (None, Some(v)) if names.len() == values.len() => infer_expr_source(*v, src, None),
+                (None, _) => None,
+            };
+            if let Some(source) = source.filter(|_| node_text(*n, src) != "_") {
+                facts.top_locals.push(LocalBinding {
+                    name: node_text(*n, src).to_string(),
+                    decl_byte: 0,
+                    scope_span,
+                    source,
+                });
+            }
+        }
     }
 }
 

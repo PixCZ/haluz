@@ -8972,6 +8972,129 @@ public class Report {
             Has("src/conn.rs Conn.open", "t.open()", "exact: src.conn.Conn"),
         ],
     },
+    // Go decided by the rules alone: packages, embedding, method sets, package values.
+    Case {
+        lang: "go-rules-packages-and-embedding",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "billing/c.go",
+                "package billing\n\ntype Client struct{}\n\nfunc (c *Client) Send() {}\n\ntype Base struct{}\n\nfunc (b *Base) Close() {}\n\ntype Service struct{ *Base }\n",
+            ),
+            (
+                "shipping/c.go",
+                "package shipping\n\ntype Client struct{}\n\nfunc (c Client) Send() {}\n",
+            ),
+            (
+                "app/app.go",
+                r#"package app
+
+import (
+	bill "example.com/m/billing"
+	"example.com/m/shipping"
+)
+
+func run(x *bill.Client, y shipping.Client, s bill.Service) {
+	x.Send()
+	y.Send()
+	s.Close()
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has(
+                "billing/c.go Client.Send",
+                "x.Send()",
+                "exact: billing.Client",
+            ),
+            Not("billing/c.go Client.Send", "y.Send()", ""),
+            Has(
+                "shipping/c.go Client.Send",
+                "y.Send()",
+                "exact: shipping.Client",
+            ),
+            Not("shipping/c.go Client.Send", "x.Send()", ""),
+            Has("Base.Close", "s.Close()", "exact: Service"),
+        ],
+    },
+    Case {
+        lang: "go-rules-method-sets-and-values",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "model/m.go",
+                r#"package model
+
+import "io"
+
+type Category int
+
+const (
+	Tools Category = iota
+	Food
+)
+
+func (c Category) Label() string { return "" }
+
+func Parse(s string) (Category, error) { return Tools, nil }
+
+type Saver interface{ Save() }
+
+type Repo struct{}
+
+func (r *Repo) Save() {}
+
+type Reader interface{ Read() string }
+
+type Buf struct{ io.Reader }
+
+type Box[T any] struct{ v T }
+
+func (b *Box[T]) Get() T { return b.v }
+
+func NewBox[T any](v T) *Box[T] { return &Box[T]{v: v} }
+
+type Inner struct{ box *Box[int] }
+
+type Outer struct{ in Inner }
+"#,
+            ),
+            (
+                "app/app.go",
+                r#"package app
+
+import "example.com/m/model"
+
+func run(s model.Saver, b model.Buf, o model.Outer, p []byte) {
+	model.Tools.Label()
+	c, err := model.Parse("x")
+	_ = err
+	c.Label()
+	s.Save()
+	b.Read(p)
+	o.in.box.Get()
+	nb := model.NewBox("s")
+	nb.Get()
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Category.Label", "model.Tools.Label()", "exact: Category"),
+            Has(
+                "Category.Label",
+                "c.Label()",
+                "exact: Category (inferred via Parse())",
+            ),
+            Has("Repo.Save", "s.Save()", "hierarchy: Saver"),
+            // `io.Reader` is not the repository's `Reader`: its `Read` takes an argument.
+            Has("Reader.Read", "b.Read(p)", "probable:"),
+            Not("Reader.Read", "b.Read(p)", "exact"),
+            Has("Box.Get", "o.in.box.Get()", "exact: Box (field .box)"),
+            Has("Box.Get", "nb.Get()", "exact: Box (inferred via NewBox())"),
+        ],
+    },
 ];
 
 const HIERARCHY: &[Case] = &[

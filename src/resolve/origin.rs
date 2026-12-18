@@ -14,6 +14,8 @@ pub(super) struct NpmDir {
     deps: Vec<(String, bool)>,
     /// `Cargo.toml` `[package]` name.
     crate_name: Option<String>,
+    /// `go.mod` module path.
+    go_module: Option<String>,
 }
 
 impl QuerySession {
@@ -254,6 +256,17 @@ impl QuerySession {
         dirs.iter().find_map(|d| self.npm_dir(d).crate_name)
     }
 
+    /// The directory and module path of the nearest `go.mod` above `path` inside the root.
+    pub(super) fn go_module(&mut self, path: &Path) -> Option<(PathBuf, String)> {
+        let dirs: Vec<PathBuf> = path
+            .ancestors()
+            .skip(1)
+            .take_while(|d| d.starts_with(&self.root))
+            .map(Path::to_path_buf)
+            .collect();
+        (dirs.into_iter()).find_map(|d| self.npm_dir(&d).go_module.map(|m| (d, m)))
+    }
+
     fn npm_dir(&mut self, dir: &Path) -> NpmDir {
         if let Some(hit) = self.npm_dirs.get(dir) {
             return hit.clone();
@@ -278,6 +291,10 @@ impl QuerySession {
             }
         }
         out.crate_name = read("Cargo.toml").and_then(|t| cargo_package_name(&t));
+        out.go_module = read("go.mod").and_then(|t| {
+            let m = t.lines().find_map(|l| l.trim().strip_prefix("module "))?;
+            Some(m.trim().trim_matches('"').to_string())
+        });
         if let Some(text) = read("package.json") {
             for section in [
                 "\"dependencies\"",
