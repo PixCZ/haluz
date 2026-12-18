@@ -2,6 +2,26 @@
 
 use super::*;
 
+/// What every call of the queried name is judged against.
+struct CallScope<'a> {
+    owner_type: Option<&'a str>,
+    arg_types: Option<&'a [String]>,
+    defs: &'a [MatchedDef],
+    exact_types: &'a HashSet<String>,
+    hierarchy_types: &'a HashSet<String>,
+    accessors: &'a [String],
+    twins: Option<&'a Twins>,
+    implicit_ok: bool,
+    home: Option<PathBuf>,
+    elsewhere: HashSet<PathBuf>,
+}
+
+/// A call dropped (whether as an unresolved receiver) or kept (whether as an overload miss).
+enum CallVerdict {
+    Drop(bool),
+    Keep(MatchedCall, bool),
+}
+
 impl QuerySession {
     /// Calls of `symbol` (or its Java accessors) in `candidates` that bind to `defs`, and how
     /// many same-named calls were dropped as binding elsewhere.
@@ -86,6 +106,18 @@ impl QuerySession {
             }
         }
 
+        let scope = CallScope {
+            owner_type,
+            arg_types,
+            defs,
+            exact_types,
+            hierarchy_types,
+            accessors,
+            twins,
+            implicit_ok,
+            home,
+            elsewhere,
+        };
         for path in candidates {
             let has_match = self.files.get(path).is_some_and(|f| {
                 let ci = f.lang.is_case_insensitive();
@@ -108,431 +140,15 @@ impl QuerySession {
                 if !wanted(&call.callee_name, ci) {
                     continue;
                 }
-                let mut overload_miss = false;
-                // C# overloads: a call no queried method can take binds to another overload
-                // (`writer.WriteLineAsync()` on a `TextWriter` subclass overriding only the
-                // one-argument form), whatever its receiver. Overrides share the owner's
-                // signature, so the owner's own defs decide; subclass overloads are other methods.
-                if facts.lang == LangId::CSharp
-                    && let Some(owner) = owner_type
-                    && !defs.is_empty()
-                    && defs.iter().all(|d| d.def.kind == SymbolKind::Method)
-                {
-                    let owned = |d: &&MatchedDef| {
-                        [&d.def.owner_type, &d.def.trait_name]
-                            .iter()
-                            .any(|o| o.as_deref().is_some_and(|o| eq_name(o, owner, ci)))
+                let (matched, overload_miss) =
+                    match self.match_one_call(&scope, path, &facts, call, ext_types) {
+                        CallVerdict::Keep(matched, overload_miss) => (matched, overload_miss),
+                        CallVerdict::Drop(unresolved) => {
+                            filtered_out += 1;
+                            unresolved_out += usize::from(unresolved);
+                            continue;
+                        }
                     };
-                    let own: Vec<&MatchedDef> = if defs.iter().any(|d| owned(&d)) {
-                        defs.iter().filter(owned).collect()
-                    } else {
-                        defs.iter().collect()
-                    };
-                    // Only primitive parameters are judged: skip resolving arguments otherwise.
-                    let judged = own
-                        .iter()
-                        .any(|d| d.def.params.iter().any(|p| cs_primitive_param(p).is_some()));
-                    let arg_types: Vec<Option<String>> = call
-                        .args
-                        .iter()
-                        .map(|a| judged.then(|| self.resolve_arg_type(path, &facts, call, a))?)
-                        .collect();
-                    if !own
-                        .iter()
-                        .any(|d| Self::cs_def_accepts(call, &d.def, &arg_types))
-                    {
-                        if self.overload_misses.is_none() {
-                            filtered_out += 1;
-                            continue;
-                        }
-                        // Judged like a call to keep, and counted out once, wherever it ends.
-                        overload_miss = true;
-                    }
-                }
-                let mut confidence = Confidence::Exact;
-
-                // The contextual type of `.name()` is unknown: keep it only if the owner defines it.
-                let reason = if owner_type.is_some()
-                    && matches!(call.receiver, Some(ReceiverExpr::Implicit))
-                {
-                    if defs.is_empty() || !implicit_ok {
-                        filtered_out += 1;
-                        continue;
-                    }
-                    confidence = Confidence::Probable;
-                    "implicit member".to_string()
-                } else if !ext_types.is_empty()
-                    && let Some(recv) = &call.receiver
-                    && self
-                        .resolve_receiver_type(path, &facts, call, recv, 0)
-                        .is_none()
-                {
-                    confidence = Confidence::Unresolved;
-                    "unresolved receiver (extension)".to_string()
-                // `new Storage(1)`, C# `: base(1)`: constructions call the queried constructor.
-                } else if call.receiver.is_none()
-                    && owner_type.is_some_and(|o| eq_name(o, &call.callee_name, ci))
-                    && defs.iter().any(|d| d.def.kind == SymbolKind::Constructor)
-                {
-                    "new".to_string()
-                // Go and Rust: a receiver of unknown type may be the owner's when no other repo
-                // type defines the name; listed weakly, the reader decides.
-                } else if implicit_ok
-                    && facts.lang.is_rust_go()
-                    && let Some(recv) = &call.receiver
-                    && self
-                        .resolve_receiver_type(path, &facts, call, recv, 0)
-                        .is_none()
-                {
-                    confidence = Confidence::Unresolved;
-                    UNKNOWN_RECEIVER.to_string()
-                } else if owner_type.is_some() {
-                    let Some(recv) = &call.receiver else {
-                        filtered_out += 1;
-                        continue;
-                    };
-                    // `carts.Clear()` on a `List<Cart>` is the list's own member, not `Cart.Clear`.
-                    if COLLECTION_OWN_METHODS.contains(&call.callee_name.as_str())
-                        && self
-                            .receiver_declared_type(
-                                &facts,
-                                call.enclosing_symbol,
-                                call.enclosing_type.as_deref(),
-                                call.byte_offset,
-                                recv,
-                            )
-                            .is_some_and(|raw| {
-                                is_plain_collection(&raw)
-                                    // A repo type named like the collection owns its members.
-                                    && !owner_type
-                                        .is_some_and(|o| eq_name(o, &TypeRef::from_raw(&raw).base, ci))
-                            })
-                    {
-                        filtered_out += 1;
-                        continue;
-                    }
-                    let blind_hits = self.blind_hits;
-                    let Some((resolved_ty, how)) =
-                        self.resolve_receiver_type(path, &facts, call, recv, 0)
-                    else {
-                        filtered_out += 1;
-                        unresolved_out += usize::from(!overload_miss);
-                        continue;
-                    };
-                    // The type came from every loaded `send()` agreeing on its return type; the
-                    // receiver's own (`HttpClient.send`) may be another, unloaded one.
-                    if self.blind_hits > blind_hits {
-                        confidence = Confidence::Probable;
-                    }
-                    let resolved_base = normalize_type_name(&resolved_ty);
-                    let pin = pin_of(&resolved_ty);
-                    // A library's type named like the repo's, pinned where it was written.
-                    if pin == Some(LIBRARY) {
-                        filtered_out += 1;
-                        continue;
-                    }
-                    // `progress.Model` only matches a `Model` declared in `progress/`, or one
-                    // there that inherits the member (`page.Page` embedding `resource.Titled`).
-                    // A twin among the queried owner's supertypes is told apart by the hierarchy
-                    // walk (`Raw` includes the `Helpers` nested beside it), not by its home.
-                    let twin_super = set_contains(hierarchy_types, &resolved_base, ci)
-                        && self.twin_homes(&resolved_base, Some(&facts)).is_some();
-                    if let Some(pkg) = pin.filter(|p| !is_marker(p) && !twin_super)
-                        && !defs.iter().any(|d| {
-                            d.def
-                                .owner_type
-                                .as_deref()
-                                .is_some_and(|o| eq_name(o, &resolved_base, ci))
-                                && self.in_home(&d.path, &resolved_base, Some(&d.def.span), pkg)
-                        })
-                        && !self.files.values().any(|f| {
-                            f.types.iter().any(|t| {
-                                eq_name(&t.name, &resolved_base, ci)
-                                    && self.in_home(&f.path, &t.name, Some(&t.span), pkg)
-                                    && t.supertypes.iter().any(|sup| {
-                                        let base = normalize_type_name(sup);
-                                        let last = base.rsplit('.').next().unwrap_or(&base);
-                                        // Go: a bare embedded `Reader` is its own package's, not
-                                        // the queried one's twin in another directory.
-                                        let own = f.lang != LangId::Go
-                                            || base.contains('.')
-                                            || (defs.iter())
-                                                .any(|d| d.path.parent() == f.path.parent());
-                                        set_contains(hierarchy_types, last, ci)
-                                            || own && set_contains(exact_types, last, ci)
-                                    })
-                            })
-                        })
-                    {
-                        filtered_out += 1;
-                        continue;
-                    }
-                    if self.hidden_nested_owner(path, &facts, defs, &resolved_base) {
-                        filtered_out += 1;
-                        continue;
-                    }
-                    // Another package's same-named type is not the queried one; an undecided
-                    // one may be either.
-                    if let Some(tw) = twins.filter(|tw| eq_name(&tw.owner, &resolved_base, ci)) {
-                        // A type that reached the call unpinned is named by the calling file.
-                        let meant = match pin {
-                            Some(UNDECIDED) => None,
-                            Some(p) => Some(p.to_string()),
-                            None => self.decide_home(
-                                &facts,
-                                None,
-                                &tw.owner,
-                                &tw.owner,
-                                &tw.all,
-                                Some(call.byte_offset),
-                            ),
-                        };
-                        match meant {
-                            Some(p) if p != tw.meant => {
-                                filtered_out += 1;
-                                continue;
-                            }
-                            Some(_) => {}
-                            None => confidence = Confidence::Probable,
-                        }
-                    } else if pin == Some(UNDECIDED) {
-                        confidence = Confidence::Probable;
-                    }
-                    // `import { Logger } from '@nestjs/common'`: a library's same-named type.
-                    // A pinned twin was decided where its name was written.
-                    if pin.is_none_or(|p| p == UNDECIDED)
-                        && (set_contains(exact_types, &resolved_base, ci)
-                            || set_contains(hierarchy_types, &resolved_base, ci))
-                    {
-                        match self.names_repo_type(path, &facts, &resolved_base) {
-                            Some(false) => {
-                                filtered_out += 1;
-                                continue;
-                            }
-                            None => confidence = Confidence::Probable,
-                            Some(true) => {}
-                        }
-                    }
-                    if set_contains(exact_types, &resolved_base, ci) {
-                        let shown = if pin.is_some_and(|p| !is_marker(p)) {
-                            &resolved_ty
-                        } else {
-                            &resolved_base
-                        };
-                        format!("{shown} ({how})")
-                    } else if set_contains(hierarchy_types, &resolved_base, ci) {
-                        // `super.m()` in the queried type calls its base's `m`, not its own.
-                        if how == "super"
-                            && owner_type.is_some_and(|o| self.is_subtype_of(o, &resolved_base))
-                        {
-                            filtered_out += 1;
-                            continue;
-                        }
-                        // A receiver typed as an external base (`TextWriter`) can dispatch to any
-                        // override; attributing it to this derived override is speculative and
-                        // shows up as hierarchy FP noise. Keep only repo-known hierarchy receivers.
-                        let repo_type = self
-                            .files
-                            .values()
-                            .any(|f| f.types.iter().any(|t| eq_name(&t.name, &resolved_base, ci)));
-                        if !repo_type {
-                            filtered_out += 1;
-                            continue;
-                        }
-                        // `Request.forwarded_priority` calls a class method; a module included
-                        // in `Request` adds only instance methods.
-                        // shortcut: `extend Mod` (class-level) is recorded like `include`, so its
-                        // `Klass.mod_method` calls drop too; mark extend edges if that matters.
-                        let module_owner = || {
-                            self.files.values().flat_map(|f| &f.types).any(|t| {
-                                owner_type == Some(t.name.as_str()) && t.kind == TypeKind::Trait
-                            })
-                        };
-                        if (facts.lang == LangId::Ruby && how == "static" && module_owner())
-                            || shadowed_supertype(
-                                &self.files,
-                                path,
-                                &Span {
-                                    start_line: call.line,
-                                    end_line: call.line,
-                                    start_byte: call.byte_offset,
-                                    end_byte: call.byte_offset,
-                                },
-                                &resolved_base,
-                                exact_types,
-                                hierarchy_types,
-                                ci,
-                            )
-                        {
-                            filtered_out += 1;
-                            continue;
-                        }
-                        // A same-named supertype from elsewhere (`jakarta.validation.Validator`
-                        // vs Spring's, Go's `io.Reader` vs the repo's): without default
-                        // arguments, a call no listed def can take is not a call of the queried
-                        // method where overloads exist. Go and Rust have none: it may be the
-                        // method's own call, broken by a changed signature, so it stays, weakly.
-                        let misfit = matches!(facts.lang, LangId::Java | LangId::Go | LangId::Rust)
-                            && !accessors.contains(&call.callee_name)
-                            && !defs.iter().any(|d| arity_fits(&d.def, call.args.len()));
-                        if misfit && facts.lang == LangId::Java {
-                            filtered_out += 1;
-                            continue;
-                        }
-                        confidence = match misfit {
-                            true => Confidence::Probable,
-                            false => Confidence::Hierarchy,
-                        };
-                        format!("{resolved_base} via hierarchy ({how})")
-                    } else if ext_types.iter().any(|e| eq_name(e, &resolved_base, ci))
-                        // `this object o` / `this T x` extend every type that has no own method
-                        // of the name (instance methods win).
-                        || (ext_types.iter().any(|e| extends_any(e))
-                            && !self.declares_method(&facts, &resolved_base, &call.callee_name))
-                    {
-                        format!("extension on {resolved_base} ({how})")
-                    // An external receiver (`List`, `Type`) may implement the extended type; a
-                    // repo type must name it as a direct supertype.
-                    // shortcut: indirect subtypes and generic `this T` on repo types are missed;
-                    // walk the hierarchy of the extended type if recall matters.
-                    } else if !ext_types.is_empty()
-                        && self
-                            .files
-                            .values()
-                            .flat_map(|f| &f.types)
-                            .find(|t| eq_name(&t.name, &resolved_base, ci))
-                            .is_none_or(|t| {
-                                t.supertypes.iter().any(|s| {
-                                    let s = normalize_type_name(s);
-                                    ext_types.iter().any(|e| eq_name(e, &s, ci))
-                                })
-                            })
-                    {
-                        confidence = Confidence::Probable;
-                        format!("extension? {resolved_base} ({how})")
-                    } else {
-                        filtered_out += 1;
-                        continue;
-                    }
-                } else {
-                    match &call.receiver {
-                        // A free function named with its file is reached through a receiver
-                        // only when that names its module (`util.save`, Go `st.Open`), not on
-                        // a value (`this.users.save(u)`). Python `pkg.util.save`: its last part.
-                        Some(recv)
-                            if home.as_deref().is_some_and(|h| {
-                                let name = match recv {
-                                    ReceiverExpr::Ident(n) => Some(n),
-                                    ReceiverExpr::FieldChain(c)
-                                        if c.first().is_some_and(|f| f != "this") =>
-                                    {
-                                        c.last()
-                                    }
-                                    _ => None,
-                                };
-                                !name.is_some_and(|n| {
-                                    in_module(h, n)
-                                        || facts.imports.iter().any(|i| {
-                                            i.local_name == *n
-                                                && (i.original_name == "*"
-                                                    || in_module(h, &module_dir_name(i)))
-                                        })
-                                })
-                            }) =>
-                        {
-                            filtered_out += 1;
-                            continue;
-                        }
-                        Some(recv) => {
-                            if let Some((ty, how)) =
-                                self.resolve_receiver_type(path, &facts, call, recv, 0)
-                            {
-                                // A bare name lists every same-named call, but a built-in type
-                                // (`string.match`, `JSON.stringify`, `Map.set`) the repo does not
-                                // define itself cannot be calling a repo definition.
-                                let base = normalize_type_name(&ty);
-                                if !defs.is_empty()
-                                    && BUILTIN_RECEIVER_TYPES.contains(&base.as_str())
-                                    && !defs.iter().any(|d| {
-                                        d.def
-                                            .owner_type
-                                            .as_deref()
-                                            .is_some_and(|o| eq_name(o, &base, ci))
-                                    })
-                                    && !facts.types.iter().any(|t| eq_name(&t.name, &base, ci))
-                                    && !self.files.values().any(|f| {
-                                        f.types.iter().any(|t| eq_name(&t.name, &base, ci))
-                                    })
-                                {
-                                    filtered_out += 1;
-                                    continue;
-                                }
-                                format!("{ty} ({how})")
-                            } else if matches!(recv, ReceiverExpr::Constructed(t) if t.starts_with('<'))
-                            {
-                                // A binding on a component the repo does not define: a kebab
-                                // `(gov-click)` is a DOM event, any other name an outside prop.
-                                if !call.callee_name.contains('-') {
-                                    filtered_out += 1;
-                                    continue;
-                                }
-                                "direct call".to_string()
-                            } else {
-                                confidence = Confidence::Unresolved;
-                                "unresolved receiver".to_string()
-                            }
-                        }
-                        // `new Site()`, Go `&Site{}`: a construction of a same-named type.
-                        None if self.sources.get(path).is_some_and(|src| {
-                            let at = src.get(call.byte_offset..).unwrap_or("");
-                            at.strip_prefix("new")
-                                .is_some_and(|r| r.starts_with(char::is_whitespace))
-                                || facts.lang.is_rust_go()
-                                    && at
-                                        .strip_prefix(call.callee_name.as_str())
-                                        .is_some_and(|r| r.trim_start().starts_with('{'))
-                        }) =>
-                        {
-                            "new".to_string()
-                        }
-                        None if elsewhere.contains(path) => {
-                            filtered_out += 1;
-                            continue;
-                        }
-                        None => "direct call".to_string(),
-                    }
-                };
-
-                if let Some(expected_args) = arg_types {
-                    let variadic = defs
-                        .iter()
-                        .any(|d| d.def.params.last().is_some_and(|p| p.is_variadic));
-                    match self.match_call_args(path, &facts, call, expected_args, variadic) {
-                        Some(arg_conf) => {
-                            if arg_conf > confidence {
-                                confidence = arg_conf;
-                            }
-                        }
-                        None => {
-                            filtered_out += 1;
-                            continue;
-                        }
-                    }
-                }
-
-                let enclosing = enclosing_label(&facts, call);
-
-                let matched = MatchedCall {
-                    path: path.clone(),
-                    line: call.line,
-                    enclosing,
-                    confidence,
-                    reason,
-                    snippet: self.call_snippet(path, call.byte_offset, call.line),
-                    sort_rank: 0,
-                    arity: (!call.args.iter().any(|a| matches!(a, ArgExpr::Named { .. })))
-                        .then_some(call.args.len()),
-                };
                 match (&mut self.overload_misses, overload_miss) {
                     (Some(misses), true) => {
                         filtered_out += 1;
@@ -543,6 +159,434 @@ impl QuerySession {
             }
         }
         (calls, filtered_out, unresolved_out)
+    }
+
+    /// Judges one call of the queried name: dropped, with whether its receiver stayed
+    /// unresolved, or kept with whether no queried overload can take it.
+    fn match_one_call(
+        &mut self,
+        scope: &CallScope,
+        path: &PathBuf,
+        facts: &FileFacts,
+        call: &CallSite,
+        ext_types: &[&str],
+    ) -> CallVerdict {
+        let &CallScope {
+            owner_type,
+            arg_types,
+            defs,
+            exact_types,
+            hierarchy_types,
+            accessors,
+            twins,
+            implicit_ok,
+            ref home,
+            ref elsewhere,
+        } = scope;
+        let ci = facts.lang.is_case_insensitive();
+        let mut overload_miss = false;
+        // C# overloads: a call no queried method can take binds to another overload
+        // (`writer.WriteLineAsync()` on a `TextWriter` subclass overriding only the
+        // one-argument form), whatever its receiver. Overrides share the owner's
+        // signature, so the owner's own defs decide; subclass overloads are other methods.
+        if facts.lang == LangId::CSharp
+            && let Some(owner) = owner_type
+            && !defs.is_empty()
+            && defs.iter().all(|d| d.def.kind == SymbolKind::Method)
+        {
+            let owned = |d: &&MatchedDef| {
+                [&d.def.owner_type, &d.def.trait_name]
+                    .iter()
+                    .any(|o| o.as_deref().is_some_and(|o| eq_name(o, owner, ci)))
+            };
+            let own: Vec<&MatchedDef> = if defs.iter().any(|d| owned(&d)) {
+                defs.iter().filter(owned).collect()
+            } else {
+                defs.iter().collect()
+            };
+            // Only primitive parameters are judged: skip resolving arguments otherwise.
+            let judged = own
+                .iter()
+                .any(|d| d.def.params.iter().any(|p| cs_primitive_param(p).is_some()));
+            let arg_types: Vec<Option<String>> = call
+                .args
+                .iter()
+                .map(|a| judged.then(|| self.resolve_arg_type(path, facts, call, a))?)
+                .collect();
+            if !own
+                .iter()
+                .any(|d| Self::cs_def_accepts(call, &d.def, &arg_types))
+            {
+                if self.overload_misses.is_none() {
+                    return CallVerdict::Drop(false);
+                }
+                // Judged like a call to keep, and counted out once, wherever it ends.
+                overload_miss = true;
+            }
+        }
+        let mut confidence = Confidence::Exact;
+
+        // The contextual type of `.name()` is unknown: keep it only if the owner defines it.
+        let reason = if owner_type.is_some()
+            && matches!(call.receiver, Some(ReceiverExpr::Implicit))
+        {
+            if defs.is_empty() || !implicit_ok {
+                return CallVerdict::Drop(false);
+            }
+            confidence = Confidence::Probable;
+            "implicit member".to_string()
+        } else if !ext_types.is_empty()
+            && let Some(recv) = &call.receiver
+            && self
+                .resolve_receiver_type(path, facts, call, recv, 0)
+                .is_none()
+        {
+            confidence = Confidence::Unresolved;
+            "unresolved receiver (extension)".to_string()
+        // `new Storage(1)`, C# `: base(1)`: constructions call the queried constructor.
+        } else if call.receiver.is_none()
+            && owner_type.is_some_and(|o| eq_name(o, &call.callee_name, ci))
+            && defs.iter().any(|d| d.def.kind == SymbolKind::Constructor)
+        {
+            "new".to_string()
+        // Go and Rust: a receiver of unknown type may be the owner's when no other repo
+        // type defines the name; listed weakly, the reader decides.
+        } else if implicit_ok
+            && facts.lang.is_rust_go()
+            && let Some(recv) = &call.receiver
+            && self
+                .resolve_receiver_type(path, facts, call, recv, 0)
+                .is_none()
+        {
+            confidence = Confidence::Unresolved;
+            UNKNOWN_RECEIVER.to_string()
+        } else if owner_type.is_some() {
+            let Some(recv) = &call.receiver else {
+                return CallVerdict::Drop(false);
+            };
+            // `carts.Clear()` on a `List<Cart>` is the list's own member, not `Cart.Clear`.
+            if COLLECTION_OWN_METHODS.contains(&call.callee_name.as_str())
+                && self
+                    .receiver_declared_type(
+                        facts,
+                        call.enclosing_symbol,
+                        call.enclosing_type.as_deref(),
+                        call.byte_offset,
+                        recv,
+                    )
+                    .is_some_and(|raw| {
+                        is_plain_collection(&raw)
+                            // A repo type named like the collection owns its members.
+                            && !owner_type
+                                .is_some_and(|o| eq_name(o, &TypeRef::from_raw(&raw).base, ci))
+                    })
+            {
+                return CallVerdict::Drop(false);
+            }
+            let blind_hits = self.blind_hits;
+            let Some((resolved_ty, how)) = self.resolve_receiver_type(path, facts, call, recv, 0)
+            else {
+                return CallVerdict::Drop(!overload_miss);
+            };
+            // The type came from every loaded `send()` agreeing on its return type; the
+            // receiver's own (`HttpClient.send`) may be another, unloaded one.
+            if self.blind_hits > blind_hits {
+                confidence = Confidence::Probable;
+            }
+            let resolved_base = normalize_type_name(&resolved_ty);
+            let pin = pin_of(&resolved_ty);
+            // A library's type named like the repo's, pinned where it was written.
+            if pin == Some(LIBRARY) {
+                return CallVerdict::Drop(false);
+            }
+            // `progress.Model` only matches a `Model` declared in `progress/`, or one
+            // there that inherits the member (`page.Page` embedding `resource.Titled`).
+            // A twin among the queried owner's supertypes is told apart by the hierarchy
+            // walk (`Raw` includes the `Helpers` nested beside it), not by its home.
+            let twin_super = set_contains(hierarchy_types, &resolved_base, ci)
+                && self.twin_homes(&resolved_base, Some(facts)).is_some();
+            if let Some(pkg) = pin.filter(|p| !is_marker(p) && !twin_super)
+                && !defs.iter().any(|d| {
+                    d.def
+                        .owner_type
+                        .as_deref()
+                        .is_some_and(|o| eq_name(o, &resolved_base, ci))
+                        && self.in_home(&d.path, &resolved_base, Some(&d.def.span), pkg)
+                })
+                && !self.files.values().any(|f| {
+                    f.types.iter().any(|t| {
+                        eq_name(&t.name, &resolved_base, ci)
+                            && self.in_home(&f.path, &t.name, Some(&t.span), pkg)
+                            && t.supertypes.iter().any(|sup| {
+                                let base = normalize_type_name(sup);
+                                let last = base.rsplit('.').next().unwrap_or(&base);
+                                // Go: a bare embedded `Reader` is its own package's, not
+                                // the queried one's twin in another directory.
+                                let own = f.lang != LangId::Go
+                                    || base.contains('.')
+                                    || (defs.iter()).any(|d| d.path.parent() == f.path.parent());
+                                set_contains(hierarchy_types, last, ci)
+                                    || own && set_contains(exact_types, last, ci)
+                            })
+                    })
+                })
+            {
+                return CallVerdict::Drop(false);
+            }
+            if self.hidden_nested_owner(path, facts, defs, &resolved_base) {
+                return CallVerdict::Drop(false);
+            }
+            // Another package's same-named type is not the queried one; an undecided
+            // one may be either.
+            if let Some(tw) = twins.filter(|tw| eq_name(&tw.owner, &resolved_base, ci)) {
+                // A type that reached the call unpinned is named by the calling file.
+                let meant = match pin {
+                    Some(UNDECIDED) => None,
+                    Some(p) => Some(p.to_string()),
+                    None => self.decide_home(
+                        facts,
+                        None,
+                        &tw.owner,
+                        &tw.owner,
+                        &tw.all,
+                        Some(call.byte_offset),
+                    ),
+                };
+                match meant {
+                    Some(p) if p != tw.meant => {
+                        return CallVerdict::Drop(false);
+                    }
+                    Some(_) => {}
+                    None => confidence = Confidence::Probable,
+                }
+            } else if pin == Some(UNDECIDED) {
+                confidence = Confidence::Probable;
+            }
+            // `import { Logger } from '@nestjs/common'`: a library's same-named type.
+            // A pinned twin was decided where its name was written.
+            if pin.is_none_or(|p| p == UNDECIDED)
+                && (set_contains(exact_types, &resolved_base, ci)
+                    || set_contains(hierarchy_types, &resolved_base, ci))
+            {
+                match self.names_repo_type(path, facts, &resolved_base) {
+                    Some(false) => {
+                        return CallVerdict::Drop(false);
+                    }
+                    None => confidence = Confidence::Probable,
+                    Some(true) => {}
+                }
+            }
+            if set_contains(exact_types, &resolved_base, ci) {
+                let shown = if pin.is_some_and(|p| !is_marker(p)) {
+                    &resolved_ty
+                } else {
+                    &resolved_base
+                };
+                format!("{shown} ({how})")
+            } else if set_contains(hierarchy_types, &resolved_base, ci) {
+                // `super.m()` in the queried type calls its base's `m`, not its own.
+                if how == "super"
+                    && owner_type.is_some_and(|o| self.is_subtype_of(o, &resolved_base))
+                {
+                    return CallVerdict::Drop(false);
+                }
+                // A receiver typed as an external base (`TextWriter`) can dispatch to any
+                // override; attributing it to this derived override is speculative and
+                // shows up as hierarchy FP noise. Keep only repo-known hierarchy receivers.
+                let repo_type = self
+                    .files
+                    .values()
+                    .any(|f| f.types.iter().any(|t| eq_name(&t.name, &resolved_base, ci)));
+                if !repo_type {
+                    return CallVerdict::Drop(false);
+                }
+                // `Request.forwarded_priority` calls a class method; a module included
+                // in `Request` adds only instance methods.
+                // shortcut: `extend Mod` (class-level) is recorded like `include`, so its
+                // `Klass.mod_method` calls drop too; mark extend edges if that matters.
+                let module_owner = || {
+                    self.files
+                        .values()
+                        .flat_map(|f| &f.types)
+                        .any(|t| owner_type == Some(t.name.as_str()) && t.kind == TypeKind::Trait)
+                };
+                if (facts.lang == LangId::Ruby && how == "static" && module_owner())
+                    || shadowed_supertype(
+                        &self.files,
+                        path,
+                        &Span {
+                            start_line: call.line,
+                            end_line: call.line,
+                            start_byte: call.byte_offset,
+                            end_byte: call.byte_offset,
+                        },
+                        &resolved_base,
+                        exact_types,
+                        hierarchy_types,
+                        ci,
+                    )
+                {
+                    return CallVerdict::Drop(false);
+                }
+                // A same-named supertype from elsewhere (`jakarta.validation.Validator`
+                // vs Spring's, Go's `io.Reader` vs the repo's): without default
+                // arguments, a call no listed def can take is not a call of the queried
+                // method where overloads exist. Go and Rust have none: it may be the
+                // method's own call, broken by a changed signature, so it stays, weakly.
+                let misfit = matches!(facts.lang, LangId::Java | LangId::Go | LangId::Rust)
+                    && !accessors.contains(&call.callee_name)
+                    && !defs.iter().any(|d| arity_fits(&d.def, call.args.len()));
+                if misfit && facts.lang == LangId::Java {
+                    return CallVerdict::Drop(false);
+                }
+                confidence = match misfit {
+                    true => Confidence::Probable,
+                    false => Confidence::Hierarchy,
+                };
+                format!("{resolved_base} via hierarchy ({how})")
+            } else if ext_types.iter().any(|e| eq_name(e, &resolved_base, ci))
+                // `this object o` / `this T x` extend every type that has no own method
+                // of the name (instance methods win).
+                || (ext_types.iter().any(|e| extends_any(e))
+                    && !self.declares_method(facts, &resolved_base, &call.callee_name))
+            {
+                format!("extension on {resolved_base} ({how})")
+            // An external receiver (`List`, `Type`) may implement the extended type; a
+            // repo type must name it as a direct supertype.
+            // shortcut: indirect subtypes and generic `this T` on repo types are missed;
+            // walk the hierarchy of the extended type if recall matters.
+            } else if !ext_types.is_empty()
+                && self
+                    .files
+                    .values()
+                    .flat_map(|f| &f.types)
+                    .find(|t| eq_name(&t.name, &resolved_base, ci))
+                    .is_none_or(|t| {
+                        t.supertypes.iter().any(|s| {
+                            let s = normalize_type_name(s);
+                            ext_types.iter().any(|e| eq_name(e, &s, ci))
+                        })
+                    })
+            {
+                confidence = Confidence::Probable;
+                format!("extension? {resolved_base} ({how})")
+            } else {
+                return CallVerdict::Drop(false);
+            }
+        } else {
+            match &call.receiver {
+                // A free function named with its file is reached through a receiver
+                // only when that names its module (`util.save`, Go `st.Open`), not on
+                // a value (`this.users.save(u)`). Python `pkg.util.save`: its last part.
+                Some(recv)
+                    if home.as_deref().is_some_and(|h| {
+                        let name = match recv {
+                            ReceiverExpr::Ident(n) => Some(n),
+                            ReceiverExpr::FieldChain(c)
+                                if c.first().is_some_and(|f| f != "this") =>
+                            {
+                                c.last()
+                            }
+                            _ => None,
+                        };
+                        !name.is_some_and(|n| {
+                            in_module(h, n)
+                                || facts.imports.iter().any(|i| {
+                                    i.local_name == *n
+                                        && (i.original_name == "*"
+                                            || in_module(h, &module_dir_name(i)))
+                                })
+                        })
+                    }) =>
+                {
+                    return CallVerdict::Drop(false);
+                }
+                Some(recv) => {
+                    if let Some((ty, how)) = self.resolve_receiver_type(path, facts, call, recv, 0)
+                    {
+                        // A bare name lists every same-named call, but a built-in type
+                        // (`string.match`, `JSON.stringify`, `Map.set`) the repo does not
+                        // define itself cannot be calling a repo definition.
+                        let base = normalize_type_name(&ty);
+                        if !defs.is_empty()
+                            && BUILTIN_RECEIVER_TYPES.contains(&base.as_str())
+                            && !defs.iter().any(|d| {
+                                d.def
+                                    .owner_type
+                                    .as_deref()
+                                    .is_some_and(|o| eq_name(o, &base, ci))
+                            })
+                            && !facts.types.iter().any(|t| eq_name(&t.name, &base, ci))
+                            && !self
+                                .files
+                                .values()
+                                .any(|f| f.types.iter().any(|t| eq_name(&t.name, &base, ci)))
+                        {
+                            return CallVerdict::Drop(false);
+                        }
+                        format!("{ty} ({how})")
+                    } else if matches!(recv, ReceiverExpr::Constructed(t) if t.starts_with('<')) {
+                        // A binding on a component the repo does not define: a kebab
+                        // `(gov-click)` is a DOM event, any other name an outside prop.
+                        if !call.callee_name.contains('-') {
+                            return CallVerdict::Drop(false);
+                        }
+                        "direct call".to_string()
+                    } else {
+                        confidence = Confidence::Unresolved;
+                        "unresolved receiver".to_string()
+                    }
+                }
+                // `new Site()`, Go `&Site{}`: a construction of a same-named type.
+                None if self.sources.get(path).is_some_and(|src| {
+                    let at = src.get(call.byte_offset..).unwrap_or("");
+                    at.strip_prefix("new")
+                        .is_some_and(|r| r.starts_with(char::is_whitespace))
+                        || facts.lang.is_rust_go()
+                            && at
+                                .strip_prefix(call.callee_name.as_str())
+                                .is_some_and(|r| r.trim_start().starts_with('{'))
+                }) =>
+                {
+                    "new".to_string()
+                }
+                None if elsewhere.contains(path) => {
+                    return CallVerdict::Drop(false);
+                }
+                None => "direct call".to_string(),
+            }
+        };
+
+        if let Some(expected_args) = arg_types {
+            let variadic = defs
+                .iter()
+                .any(|d| d.def.params.last().is_some_and(|p| p.is_variadic));
+            match self.match_call_args(path, facts, call, expected_args, variadic) {
+                Some(arg_conf) => {
+                    if arg_conf > confidence {
+                        confidence = arg_conf;
+                    }
+                }
+                None => {
+                    return CallVerdict::Drop(false);
+                }
+            }
+        }
+
+        let enclosing = enclosing_label(facts, call);
+
+        let matched = MatchedCall {
+            path: path.clone(),
+            line: call.line,
+            enclosing,
+            confidence,
+            reason,
+            snippet: self.call_snippet(path, call.byte_offset, call.line),
+            sort_rank: 0,
+            arity: (!call.args.iter().any(|a| matches!(a, ArgExpr::Named { .. })))
+                .then_some(call.args.len()),
+        };
+        CallVerdict::Keep(matched, overload_miss)
     }
 
     /// Methods used as values (`r.Get(path, h.List)`, `this::save`): listed only where the
