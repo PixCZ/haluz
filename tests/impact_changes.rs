@@ -3342,7 +3342,7 @@ fn a_header_default_covers_the_source_definition() {
         ],
         "impact diff:change.diff",
     );
-    assert_ne!(marked(&v, "src/main.cpp", 4), Some(true), "{text}");
+    assert_eq!(marked(&v, "src/main.cpp", 4), Some(false), "{text}");
 }
 
 // A5: a return-type-only change lists its callers, and marks only a use that states the old type.
@@ -3551,5 +3551,245 @@ fn go_grouped_parameters_take_the_following_type() {
         ],
         "impact diff:change.diff",
     );
-    assert_ne!(marked(&v, "calc/main.go", 4), Some(true), "{text}");
+    assert_eq!(marked(&v, "calc/main.go", 4), Some(false), "{text}");
+}
+
+// A removed member read off a receiver in its own file counts only inside its owner.
+#[test]
+fn a_removed_member_is_read_in_its_own_file_only_inside_its_owner() {
+    let models = |save: &str| {
+        format!(
+            "class User:\n{save}    def touch(self):\n        return self.save()\n\n\nclass Order:\n    def save(self):\n        return 3\n\n    def submit(self):\n        return self.save()\n"
+        )
+    };
+    let main =
+        "from app.models import User\n\n\ndef go(u: User):\n    return u.save() + u.touch()\n";
+    let (_, v, text) = impact_sides(
+        "c_own_py",
+        &[
+            (
+                "app/models.py",
+                Some(&models("    def save(self):\n        return 1\n\n")),
+                Some(&models("")),
+            ),
+            ("app/main.py", Some(main), Some(main)),
+        ],
+        "impact diff:change.diff",
+    );
+    assert_eq!(marked(&v, "app/main.py", 5), Some(true), "{text}");
+    assert_eq!(marked(&v, "app/models.py", 3), Some(true), "{text}");
+    assert_eq!(marked(&v, "app/models.py", 11), None, "{text}");
+    let models = |f: &str| {
+        format!(
+            "export class User {{\n{f}  greet(): string {{\n    return \"\";\n  }}\n}}\n\nexport class Order {{\n  name: string = \"\";\n  label(): string {{\n    return this.name.toUpperCase();\n  }}\n}}\n"
+        )
+    };
+    let main = "import { Order, User } from \"./models\";\nexport function run(o: Order, u: User): string {\n  return o.name + u.name;\n}\n";
+    let (_, v, text) = impact_sides(
+        "c_own_ts",
+        &[
+            (
+                "src/models.ts",
+                Some(&models("  name: string = \"\";\n")),
+                Some(&models("")),
+            ),
+            ("src/main.ts", Some(main), Some(main)),
+        ],
+        "impact diff:change.diff",
+    );
+    assert_eq!(marked(&v, "src/main.ts", 3), Some(true), "{text}");
+    assert_eq!(marked(&v, "src/models.ts", 9), None, "{text}");
+}
+
+// An override of a removed base method still overrides what a type above the base declares.
+#[test]
+fn an_override_still_declared_above_the_base_is_not_listed() {
+    let sub = |m: &str| {
+        format!(
+            "public class Sub extends Base {{\n    @Override\n    public String {m}() {{\n        return \"s\";\n    }}\n}}\n"
+        )
+    };
+    let base = |ext: &str, m: &str| {
+        format!(
+            "public class Base{ext} {{\n{m}    public int size() {{\n        return 1;\n    }}\n}}\n"
+        )
+    };
+    let override_ts =
+        "    @Override\n    public String toString() {\n        return \"b\";\n    }\n";
+    let plain = "    public String show() {\n        return \"b\";\n    }\n";
+    let root = "public class Root {\n    public String show() {\n        return \"r\";\n    }\n}\n";
+    for (tag, ext, m, method, extra, listed) in [
+        ("object", "", override_ts, "toString", None, false),
+        ("root", " extends Root", plain, "show", Some(root), false),
+        ("none", "", plain, "show", None, true),
+    ] {
+        let (old, new) = (base(ext, m), base(ext, ""));
+        let sub = sub(method);
+        let mut files = vec![
+            ("Base.java", Some(old.as_str()), Some(new.as_str())),
+            ("Sub.java", Some(sub.as_str()), Some(sub.as_str())),
+        ];
+        files.extend(extra.map(|r| ("Root.java", Some(r), Some(r))));
+        let (res, _, text) =
+            impact_sides(&format!("c_over_{tag}"), &files, "impact diff:change.diff");
+        let hit = (res.targets.iter())
+            .flat_map(|t| &t.implementors)
+            .any(|i| i.path == "Sub.java");
+        assert_eq!(hit, listed, "{tag}: {text}");
+    }
+}
+
+// A mention no lookup resolved: not a declaration of the name, a property key, nor a member
+// of another receiver.
+#[test]
+fn an_unresolved_mention_is_no_declaration_key_or_other_receiver() {
+    let util = |f: &str| {
+        format!(
+            "{f}export function render(opts: {{ format: string }}, d: Date): string {{\n  const fmt = opts.format;\n  return fmt + d.toISOString();\n}}\n\nexport const config = {{ format: \"iso\", size: 2 }};\n"
+        )
+    };
+    let main = "import { render } from \"./util\";\nexport const s = render({ format: \"x\" }, new Date());\n";
+    let (_, v, text) = impact_sides(
+        "c_mention_ts",
+        &[
+            (
+                "src/util.ts",
+                Some(&util(
+                    "export function format(n: number): string {\n  return n.toFixed(2);\n}\n\n",
+                )),
+                Some(&util("")),
+            ),
+            ("src/main.ts", Some(main), Some(main)),
+        ],
+        "impact diff:change.diff",
+    );
+    for (path, line) in [
+        ("src/main.ts", 2),
+        ("src/util.ts", 1),
+        ("src/util.ts", 2),
+        ("src/util.ts", 6),
+    ] {
+        assert_eq!(marked(&v, path, line), None, "{path}:{line}: {text}");
+    }
+    let shape = |m: &str| format!("export interface Shape {{\n  area(): number;\n{m}}}\n");
+    let circle = "import { Shape } from \"./shape\";\nexport class Circle implements Shape {\n  area(): number {\n    return 3;\n  }\n  label(): string {\n    return \"circle\";\n  }\n}\n";
+    let (_, v, text) = impact_sides(
+        "c_mention_def",
+        &[
+            (
+                "src/shape.ts",
+                Some(&shape("  label(): string;\n")),
+                Some(&shape("")),
+            ),
+            ("src/circle.ts", Some(circle), Some(circle)),
+        ],
+        "impact diff:change.diff",
+    );
+    assert_eq!(marked(&v, "src/circle.ts", 6), None, "{text}");
+    let store = |f: &str| {
+        format!(
+            "import json\n\n\n{f}def read_config(path):\n    with open(path) as f:\n        return json.load(f)\n"
+        )
+    };
+    let app = "import pickle\n\n\ndef restore(f):\n    return pickle.load(f)\n";
+    let (_, v, text) = impact_sides(
+        "c_mention_py",
+        &[
+            (
+                "pkg/store.py",
+                Some(&store(
+                    "def load(path):\n    with open(path) as f:\n        return f.read()\n\n\n",
+                )),
+                Some(&store("")),
+            ),
+            ("pkg/app.py", Some(app), Some(app)),
+        ],
+        "impact diff:change.diff",
+    );
+    assert_eq!(marked(&v, "pkg/app.py", 5), None, "{text}");
+    assert_eq!(marked(&v, "pkg/store.py", 6), None, "{text}");
+}
+
+// rustc reports a removed type once in each `impl` block naming it, not once per method.
+#[test]
+fn a_removed_rust_type_breaks_its_impl_header_once() {
+    let book = |s: &str| {
+        format!(
+            "{s}impl Book {{\n    pub fn a(&self) -> u32 {{\n        1\n    }}\n    pub fn b(&self) -> u32 {{\n        2\n    }}\n}}\n"
+        )
+    };
+    let (_, v, text) = impact_sides(
+        "c_rust_impl",
+        &[(
+            "src/book.rs",
+            Some(&book("pub struct Book {\n    pub n: u32,\n}\n\n")),
+            Some(&book("")),
+        )],
+        "impact diff:change.diff",
+    );
+    assert_eq!(marked(&v, "src/book.rs", 1), Some(true), "{text}");
+    assert_eq!(marked(&v, "src/book.rs", 2), None, "{text}");
+    assert_eq!(marked(&v, "src/book.rs", 5), None, "{text}");
+}
+
+// A removed private field whose hand-written setter stays: the setter's calls are not its uses.
+#[test]
+fn a_kept_accessor_of_a_removed_field_is_not_its_use() {
+    let exec = |f: &str, body: &str| {
+        format!(
+            "public class Exec {{\n{f}    public void setFast(boolean fast) {{\n{body}    }}\n}}\n"
+        )
+    };
+    let using = "public class Use {\n    void a(Exec e) {\n        e.setFast(true);\n    }\n}\n";
+    let (_, v, text) = impact_sides(
+        "c_accessor",
+        &[
+            (
+                "Exec.java",
+                Some(&exec(
+                    "    private boolean fast;\n",
+                    "        this.fast = fast;\n",
+                )),
+                Some(&exec("", "")),
+            ),
+            ("Use.java", Some(using), Some(using)),
+        ],
+        "impact diff:change.diff",
+    );
+    assert_eq!(listed(&v, "Exec.fast", "Use.java", 3), None, "{text}");
+    assert_eq!(listed(&v, "Exec.fast", "Exec.java", 2), None, "{text}");
+}
+
+// C++ header overloads keep their own default arguments for their source definitions.
+#[test]
+fn header_defaults_follow_their_own_overload() {
+    let h = |a: &str, b: &str| {
+        format!(
+            "struct Calc {{\n    int scale(int k{a});\n    int scale(int k, int m, int n{b});\n}};\n"
+        )
+    };
+    let cpp = |a: &str, b: &str| {
+        format!(
+            "#include \"calc.h\"\n\nint Calc::scale(int k{a}) {{\n    return k;\n}}\n\nint Calc::scale(int k, int m, int n{b}) {{\n    return k;\n}}\n"
+        )
+    };
+    let main = "#include \"calc.h\"\n\nint run(Calc& c) {\n    return c.scale(3);\n}\n";
+    let (_, v, text) = impact_sides(
+        "c_header_overloads",
+        &[
+            (
+                "src/calc.h",
+                Some(&h("", "")),
+                Some(&h(", int f = 1", ", int o = 0")),
+            ),
+            (
+                "src/calc.cpp",
+                Some(&cpp("", "")),
+                Some(&cpp(", int f", ", int o")),
+            ),
+            ("src/main.cpp", Some(main), Some(main)),
+        ],
+        "impact diff:change.diff",
+    );
+    assert_eq!(marked(&v, "src/main.cpp", 4), Some(false), "{text}");
 }

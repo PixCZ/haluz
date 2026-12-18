@@ -408,6 +408,11 @@ impl Contract {
         self.returns.is_some() && self.old == self.new && self.narrowed.is_none()
     }
 
+    /// Its new parameter count (its old one without a new list).
+    pub(super) fn arity(&self) -> Option<usize> {
+        self.new.as_ref().or(self.old.as_ref()).map(Vec::len)
+    }
+
     /// Whether its parameters changed (not only its visibility or return type).
     pub(super) fn changes_params(&self) -> bool {
         self.old != self.new

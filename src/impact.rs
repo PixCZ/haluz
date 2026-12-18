@@ -5,7 +5,7 @@ use std::rc::Rc;
 use serde::Serialize;
 
 use crate::ir::{FieldDef, LangId, Span, SymbolDef, SymbolKind, TypeKind, eq_ignore_case};
-use crate::lang::{all_extensions, for_path, parse_files_parallel};
+use crate::lang::{all_extensions, for_path, parse_file, parse_files_parallel};
 use crate::resolve::{
     CallResult, CalleeDef, DefResult, ExploreRequest, ExploreResult, explore_in_root,
     find_repo_root, ident_boundary_pattern, is_broad_directory, own_function_shadows, plain_path,
@@ -739,6 +739,7 @@ impl TargetSeed {
             blind: false,
             shape: None,
             variants: Vec::new(),
+            overrode: false,
         }
     }
 }
@@ -769,6 +770,8 @@ struct TargetSeed {
     shape: Option<Box<Shape>>,
     /// Unchanged same-named twins of a changed function in its file (`cfg`, `#ifdef`).
     variants: Vec<Contract>,
+    /// A removed method that was itself marked as overriding: what overrides it still does.
+    overrode: bool,
 }
 
 fn analyze_at_root(
@@ -1282,7 +1285,10 @@ fn build_seeds(
                 None => e.qname.clone(),
             };
             let arity = declared_arities(e.head(), &e.name, vb).and_then(|a| a.first().copied());
+            let overrode =
+                e.head().contains("@Override") || verdict::has_word(e.head(), "override");
             if let Some(&i) = removed.get(&qname) {
+                set.seeds[i].overrode &= overrode;
                 let o = &mut set.seeds[i].overloads;
                 *o = o.take().zip(arity).map(|(mut o, a)| {
                     o.touched.push(a);
@@ -1300,6 +1306,7 @@ fn build_seeds(
                     }),
                     old: Some(g.old.clone()),
                     blind: is_stale && !qname.contains('.'),
+                    overrode,
                     ..TargetSeed::symbol(qname)
                 });
             }
@@ -1308,9 +1315,11 @@ fn build_seeds(
     // C++: the header's declaration holds the default arguments an out-of-line definition may
     // not repeat; its calls are judged by the declaration.
     let header = |p: &str| p.ends_with(".h") || p.ends_with(".hh") || p.ends_with(".hpp");
-    let declared: HashMap<String, Box<Contract>> = (set.seeds.iter())
+    // Overloads are told apart by their parameter count.
+    let key = |s: &TargetSeed| Some((s.query_name.clone(), s.contract.as_ref()?.arity()));
+    let declared: HashMap<(String, Option<usize>), Box<Contract>> = (set.seeds.iter())
         .filter(|s| s.rel_path.as_deref().is_some_and(header))
-        .filter_map(|s| Some((s.query_name.clone(), s.contract.clone()?)))
+        .filter_map(|s| Some((key(s)?, s.contract.clone()?)))
         .collect();
     for s in &mut set.seeds {
         let cpp = s
@@ -1318,8 +1327,8 @@ fn build_seeds(
             .as_deref()
             .is_some_and(|p| path_lang(p) == Some(LangId::Cpp));
         if cpp
-            && s.contract.is_some()
-            && let Some(c) = declared.get(&s.query_name)
+            && let Some(k) = key(s)
+            && let Some(c) = declared.get(&k)
         {
             s.contract = Some(c.clone());
         }
@@ -1873,6 +1882,7 @@ fn seed_file(
                     .cloned()
                     .map(Box::new),
                 variants: Vec::new(),
+                overrode: false,
             };
             // A changed field, property or enum member is a target of its own: its
             // accesses resolve, while its type reports every mention of the type. A
@@ -1922,6 +1932,7 @@ fn seed_file(
                     blind: false,
                     shape: None,
                     variants: Vec::new(),
+                    overrode: false,
                 });
             }
             match cmp {
@@ -2152,12 +2163,17 @@ fn init_targets(
                 }
             };
             match outcome {
-                // Nothing left uses it: a note, and its slot goes to the next target.
+                // Nothing left uses it: a note, and its slot goes to the next target. A removed
+                // method its hierarchy still names may leave an override overriding nothing.
                 TargetInitOutcome::Active(state)
                     if matches!(change, Some("removed" | "moved"))
                         && state.prod_map.is_empty()
                         && state.test_map.is_empty()
-                        && state.unresolved_calls == 0 =>
+                        && state.unresolved_calls == 0
+                        && !(removed
+                            && !state.seed.overrode
+                            && state.homonyms > 0
+                            && state.seed.query_name.contains('.')) =>
                 {
                     freed += 1;
                     match removed {
@@ -2285,35 +2301,77 @@ fn add_mentions(
         if home_accesses && !src.contains(&format!(".{name}")) {
             continue;
         }
-        // In its own file a member is read off its owner's receiver: `this.x`, `self.x`, Go's
-        // `u.x` in `func (u *User)`; an owner gone from the file has no such reads.
+        let facts = std::cell::OnceCell::new();
+        let parsed = || (facts.get_or_init(|| parse_file(&file, src.as_bytes()))).as_ref();
+        // In its own file a member is read off its owner's receiver inside the owner: `this.x`,
+        // `self.x`, Go's `u.x` in `func (u *User)`; an owner gone from the file has no such reads.
         let owner = (state.seed.query_name.rsplit_once('.')).map_or("", |(o, _)| o);
+        let owner_name = owner.rsplit('.').next().unwrap_or_default();
+        let last = |n: &str| n.rsplit('.').next() == Some(owner_name);
+        let home_facts = parsed().filter(|_| home_accesses);
+        let scope: Vec<(usize, usize)> = match home_facts {
+            Some(f) if f.types.iter().any(|t| last(&t.name)) => {
+                let types = (f.types.iter()).filter(|t| last(&t.name)).map(|t| t.span);
+                let methods = (f.symbols.iter())
+                    .filter(|s| s.owner_type.as_deref().is_some_and(last))
+                    .map(|s| s.span);
+                (types.chain(methods))
+                    .map(|s| (s.start_line, s.end_line))
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        if home_accesses && scope.is_empty() {
+            continue;
+        }
         let mut receivers = vec!["this", "self"];
         receivers.extend(src.lines().filter_map(|l| {
             let recv = l.strip_prefix("func (")?.split(')').next()?;
             let (var, ty) = recv.split_once(' ')?;
             (ty.trim_start_matches('*') == owner).then_some(var)
         }));
-        let kinds = [
-            "type",
-            "class",
-            "struct",
-            "interface",
-            "record",
-            "enum",
-            "trait",
-        ];
-        let defined = kinds
-            .iter()
-            .any(|k| verdict::has_word(&src, &format!("{k} {owner}")));
-        if home_accesses && !defined {
-            continue;
-        }
         let needles: Vec<String> = receivers.iter().map(|r| format!("{r}.{name}")).collect();
-        // A member is written after its owner's name, or bare where the owner is in reach;
-        // `b.name` on another receiver is the lookup's to judge, and it found no use.
-        let owner_name = owner.rsplit('.').next().unwrap_or_default();
-        let owner_in_reach = verdict::has_word(&src, owner_name);
+        // A member is written after its owner's name (a free one after its module's), or bare
+        // where the owner is in reach; `b.name` on another receiver is the lookup's to judge,
+        // and it found no use.
+        let qualifier = match owner.is_empty() {
+            true => verdict::module_name(&old.key, lang),
+            false => owner_name.to_string(),
+        };
+        let owner_in_reach = owner.is_empty() || verdict::has_word(&src, owner_name);
+        // The lines where the file declares the name (a definition, parameter or local), which
+        // use nothing.
+        let def_lines = std::cell::OnceCell::new();
+        let defines = |line: usize| {
+            let lines = def_lines.get_or_init(|| {
+                let Some(f) = parsed() else {
+                    return Vec::new();
+                };
+                let fields = f.types.iter().flat_map(|t| &t.fields);
+                let declares =
+                    |s: &&SymbolDef| s.name == name || s.params.iter().any(|p| p.name == name);
+                let spans = (f.symbols.iter().filter(declares).map(|s| s.span))
+                    .chain(f.types.iter().filter(|t| t.name == name).map(|t| t.span))
+                    .chain(fields.filter(|d| d.name == name).map(|d| d.span));
+                let locals = (f
+                    .symbols
+                    .iter()
+                    .flat_map(|s| &s.locals)
+                    .chain(&f.top_locals))
+                .filter(|l| l.name == name)
+                .filter_map(|l| Some(src.get(..l.decl_byte)?.matches('\n').count() + 1));
+                spans
+                    .filter_map(|s| {
+                        let rows = src.lines().enumerate().skip(s.start_line.saturating_sub(1));
+                        let mut rows = rows.take(s.end_line + 1 - s.start_line.min(s.end_line));
+                        rows.find(|(_, l)| verdict::has_word(l, name))
+                            .map(|(i, _)| i + 1)
+                    })
+                    .chain(locals)
+                    .collect::<Vec<usize>>()
+            });
+            lines.contains(&line)
+        };
         let word = |c: char| c.is_alphanumeric() || c == '_';
         let member_named = |row: &str| {
             row.match_indices(name).any(|(i, _)| {
@@ -2323,6 +2381,11 @@ fn add_mentions(
                 {
                     return false;
                 }
+                // A property key or type member (`{ format: "x" }`, `label?: string`).
+                let rest = after.trim_start().trim_start_matches('?').trim_start();
+                if rest.starts_with(':') && !rest.starts_with("::") {
+                    return false;
+                }
                 let before = before.trim_end();
                 match [".", "::", "->"]
                     .iter()
@@ -2330,7 +2393,7 @@ fn add_mentions(
                 {
                     Some(q) => q
                         .trim_end()
-                        .strip_suffix(owner_name)
+                        .strip_suffix(qualifier.as_str())
                         .is_some_and(|rest| !rest.chars().next_back().is_some_and(word)),
                     None => owner_in_reach,
                 }
@@ -2345,12 +2408,14 @@ fn add_mentions(
             if left == 0 {
                 return;
             }
-            let named = match home_accesses {
-                true => needles.iter().any(|n| verdict::has_word(row, n)),
-                false if owner.is_empty() => verdict::has_word(row, name),
-                false => member_named(row),
-            };
             let line = i + 1;
+            let named = match home_accesses {
+                true => {
+                    needles.iter().any(|n| verdict::has_word(row, n))
+                        && scope.iter().any(|&(a, b)| a <= line && line <= b)
+                }
+                false => member_named(row) && !defines(line),
+            };
             let listed = |k: &(String, usize, String)| k.0 == path && k.1 == line;
             if comment(row.trim_start())
                 || !named
@@ -2578,7 +2643,6 @@ fn summarize_targets(
         let home_key = (state.seed.old.as_ref())
             .filter(|_| change == Some("removed"))
             .map(|o| o.key.clone());
-        let home = home_key.as_deref().and_then(&mut source);
         let own_file = |p: &str| !name.contains('.') && home_key.as_deref() == Some(p);
         // A mention naming the member through its owner (`UserService::describe`) means it.
         let qualified = |text: &str| {
@@ -2593,6 +2657,7 @@ fn summarize_targets(
             std::mem::take(&mut state.seed.variants),
         );
         let rel = state.seed.rel_path.clone();
+        let overrode = state.seed.overrode;
         let judged = Judged {
             change,
             contract: contract.as_deref(),
@@ -2607,8 +2672,6 @@ fn summarize_targets(
             lang: rel.as_deref().and_then(path_lang),
             origin: origin.as_ref(),
             blind: state.seed.blind,
-            member: name.rsplit('.').next().filter(|_| name.contains('.')),
-            home: home.as_deref(),
         };
         let reach = match change {
             Some("added" | "moved") => 0,
@@ -2716,7 +2779,7 @@ fn summarize_targets(
         }
         // A method removed or given new parameters: what overrode it overrides nothing now.
         let retyped = contract.as_ref().is_some_and(|k| k.changes_params());
-        if (change == Some("removed") || change == Some("signature") && retyped)
+        if (change == Some("removed") && !overrode || change == Some("signature") && retyped)
             && let Some((owner, method)) = name.rsplit_once('.')
             && let Some(at) = rel.as_deref().or(home_key.as_deref())
             && !is_type
@@ -3072,22 +3135,57 @@ fn init_target_bfs(
     // A use inside a removed definition went with it.
     hop1.calls.retain(|c| c.line > 0);
     hop1.test_calls.retain(|c| c.line > 0);
-    // A removed type's methods declared apart (Go receivers, Rust `impl`) still name it.
-    let receivers: Vec<CallerRef> = (hop1.defs.iter())
+    // A removed field's accessor its file still writes (`setAge`) is a method of its own: its
+    // calls do not use the field.
+    if let (Some(home), Some((_, field))) = (home, seed.query_name.rsplit_once('.'))
+        && let Some(src) = crate::lang::read_source_utf8_or_cp1250(&root.join(home))
+    {
+        let own = |c: &CallResult| {
+            verdict::has_word(&c.snippet, field) || !verdict::accessor_kept(&src, &c.snippet, field)
+        };
+        hop1.calls.retain(own);
+        hop1.test_calls.retain(own);
+    }
+    // A removed type's methods declared apart (Go receivers, Rust `impl`) still name it; Rust
+    // names it once, in the `impl` header that holds them.
+    let mut receivers: Vec<CallerRef> = Vec::new();
+    for d in (hop1.defs.iter())
         .filter(|d| lost_type && d.owner_type.as_deref() == Some(seed.query_name.as_str()))
-        .map(|d| CallerRef {
-            path: d.path.clone(),
-            line: d.start_line,
-            enclosing: format!("{}.{}", seed.query_name, d.name),
-            depth: 1,
-            via: None,
-            confidence: "exact",
-            reason: "method of the removed type".to_string(),
-            snippet: format::trim_snippet(&d.signature),
-            outside_diff: false,
-            breaking: false,
-        })
-        .collect();
+    {
+        let header = (path_lang(&d.path) == Some(LangId::Rust))
+            .then(|| crate::lang::read_source_utf8_or_cp1250(&root.join(&d.path)))
+            .flatten()
+            .and_then(|src| {
+                let rows = src.lines().take(d.start_line.saturating_sub(1)).enumerate();
+                let (i, l) = rows
+                    .filter(|(_, l)| l.trim_start().starts_with("impl"))
+                    .last()?;
+                Some((i + 1, l.trim().to_string()))
+            });
+        let (line, enclosing, snippet, reason) = match header {
+            Some((line, l)) => (line, seed.query_name.clone(), l, "impl of the removed type"),
+            None => (
+                d.start_line,
+                format!("{}.{}", seed.query_name, d.name),
+                d.signature.clone(),
+                "method of the removed type",
+            ),
+        };
+        if !(receivers.iter()).any(|r| (&r.path, r.line) == (&d.path, line)) {
+            receivers.push(CallerRef {
+                path: d.path.clone(),
+                line,
+                enclosing,
+                depth: 1,
+                via: None,
+                confidence: "exact",
+                reason: reason.to_string(),
+                snippet: format::trim_snippet(&snippet),
+                outside_diff: false,
+                breaking: false,
+            });
+        }
+    }
     let resolved = |r: &CallerRef| {
         let at = |c: &CallResult| (&c.path, c.line) == (&r.path, r.line);
         hop1.calls.iter().chain(&hop1.test_calls).any(at)
@@ -3674,7 +3772,56 @@ fn overriders(
             }
         }
     }
+    // Still declared above `owner`, it is still overridden.
+    if !out.is_empty() && inherited(root, rel, owner, method, source) {
+        out.clear();
+    }
     out
+}
+
+/// Whether a type above `owner` (defined in `rel`), as the code is now, declares `method`, or may:
+/// one outside the repository cannot be told, and a Java class extends `Object`.
+fn inherited(
+    root: &Path,
+    rel: &str,
+    owner: &str,
+    method: &str,
+    source: &mut dyn FnMut(&str) -> Option<Rc<str>>,
+) -> bool {
+    let object = ["equals", "hashCode", "toString", "clone", "finalize"];
+    if path_lang(rel) == Some(LangId::Java) && object.contains(&method) {
+        return true;
+    }
+    let base = |t: &str| {
+        let t = t.split('<').next().unwrap_or(t).trim();
+        t.rsplit(['.', ':']).next().unwrap_or(t).to_string()
+    };
+    let owner = base(owner);
+    let mut queue = vec![(rel.to_string(), owner.clone())];
+    let mut seen: HashSet<String> = HashSet::new();
+    while let Some((path, ty)) = queue.pop() {
+        if !seen.insert(ty.clone()) {
+            continue;
+        }
+        let Ok(found) = run_lookup(&format!("{path} {ty}"), root) else {
+            return true;
+        };
+        let Some(t) = found.types.iter().find(|t| base(&t.name) == ty) else {
+            return true;
+        };
+        if ty != owner {
+            let file = source(&t.path).and_then(|s| parse_file(Path::new(&t.path), s.as_bytes()));
+            let Some(file) = file else {
+                return true;
+            };
+            let owned = |s: &&SymbolDef| s.owner_type.as_deref().map(base) == Some(ty.clone());
+            if file.symbols.iter().filter(owned).any(|s| s.name == method) {
+                return true;
+            }
+        }
+        queue.extend(t.supertypes.iter().map(|s| (t.path.clone(), base(s))));
+    }
+    false
 }
 
 /// The types that extend or implement `owner` (defined in `rel`): (path, name).

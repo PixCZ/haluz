@@ -35,10 +35,6 @@ pub(super) struct Judged<'a> {
     /// Its owner is unknown (a diff that does not match its file): the callers found by its
     /// bare name may mean any homonym, so none is judged.
     pub(super) blind: bool,
-    /// A member's own name (`age` of `User.age`).
-    pub(super) member: Option<&'a str>,
-    /// A removed definition's file as it is now.
-    pub(super) home: Option<&'a str>,
 }
 
 impl Judged<'_> {
@@ -94,14 +90,6 @@ pub(super) fn breaks(t: &Judged, u: &Use) -> bool {
             {
                 return false;
             }
-            // A removed field reached by its accessor (`getAge()`) that its file still defines:
-            // only a generated accessor went with it.
-            if let (Some("removed"), Some(field), Some(home)) = (t.change, t.member, t.home)
-                && !has_word(text, field)
-                && accessor_kept(home, text, field)
-            {
-                return false;
-            }
             let narrowed = t.contract.and_then(|k| k.narrowed);
             if narrowed.is_some_and(|rank| !in_scope(t, rank, path, enclosing)) {
                 return true;
@@ -133,7 +121,7 @@ pub(super) fn breaks(t: &Judged, u: &Use) -> bool {
 }
 
 /// Whether `text` calls an accessor of `field` (`getAge`, `isAdult`, `setAge`) that `home` writes.
-fn accessor_kept(home: &str, text: &str, field: &str) -> bool {
+pub(super) fn accessor_kept(home: &str, text: &str, field: &str) -> bool {
     let mut cs = field.chars();
     let Some(first) = cs.next() else {
         return false;
@@ -674,7 +662,7 @@ impl Origin {
 
 /// The name a file's module goes by: its stem, its directory's for a package's own file
 /// (`mod.rs`, `__init__.py`, `index.ts`, a crate root) and for any Go file.
-fn module_name(file: &str, lang: LangId) -> String {
+pub(super) fn module_name(file: &str, lang: LangId) -> String {
     let p = Path::new(file);
     let name =
         |o: Option<&std::ffi::OsStr>| o.map_or(String::new(), |s| s.to_string_lossy().into());
