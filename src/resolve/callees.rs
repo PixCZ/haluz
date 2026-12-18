@@ -164,8 +164,10 @@ fn short_signature(sig: &str) -> String {
 pub(super) fn pick_callee(mut hits: Vec<CalleeHit>) -> (Vec<CalleeHit>, bool) {
     let mut seen = HashSet::new();
     hits.retain(|h| seen.insert((h.path.clone(), h.span.start_line)));
+    // A lone definition the argument count does not fit is a guess as well.
     if hits.len() <= 1 {
-        return (hits, false);
+        let guess = hits.iter().any(|h| !h.fits);
+        return (hits, guess);
     }
     let fitting: Vec<CalleeHit> = hits.iter().filter(|h| h.fits).cloned().collect();
     match fitting.len() {
@@ -188,15 +190,26 @@ impl QuerySession {
             return Ok(None);
         };
         if let Some((ty, _)) = self.resolve_receiver_type(&facts.path, facts, call, recv, 0) {
-            return Ok(Some(normalize_type_name(&ty)));
+            let base = normalize_type_name(&ty);
+            // A library's type named like the repo's runs none of its methods.
+            return match super::pin_of(&ty) {
+                Some(super::LIBRARY) => Err(()),
+                Some(p)
+                    if !super::is_marker(p) && self.twin_homes(&base, Some(facts)).is_some() =>
+                {
+                    Ok(Some(format!("{p}.{base}")))
+                }
+                _ if self.names_repo_type(&facts.path, facts, &base) == Some(false) => Err(()),
+                _ => Ok(Some(base)),
+            };
         }
         // `utils.parse()` after `import utils`: a module. (Rust's `storage::open()` has none.)
         // `Store::new()`, `Repo.create()`: no variable of that name, so a type's static member.
         match recv {
-            ReceiverExpr::Ident(n)
-                if module_of(facts, n).is_some() || n.starts_with(|c: char| c.is_uppercase()) =>
-            {
-                Ok(Some(n.clone()))
+            ReceiverExpr::Ident(n) if module_of(facts, n).is_some() => Ok(Some(n.clone())),
+            // `billing::Client::make()`: the type, its path aside.
+            ReceiverExpr::Ident(n) if normalize_type_name(n).starts_with(char::is_uppercase) => {
+                Ok(Some(normalize_type_name(n)))
             }
             _ => Err(()),
         }
@@ -304,12 +317,8 @@ impl QuerySession {
                 hits = owned(self);
             }
             let in_pkg = |this: &Self, h: &CalleeHit| {
-                pkg.as_deref().is_some_and(|p| {
-                    this.sources
-                        .get(&h.path)
-                        .and_then(|s| super::source_package(s))
-                        == Some(p)
-                })
+                pkg.as_deref()
+                    .is_some_and(|p| this.in_home(&h.path, &ty, Some(&h.span), p))
             };
             // A qualifier that names no package (`Outer.Inner`) keeps them all.
             if seen.len() == 1 && hits.iter().any(|h| in_pkg(self, h)) {
@@ -606,6 +615,7 @@ pub fn resolve_callees(root: &Path, files: Vec<ChangedFile>) -> (Vec<(PathBuf, C
         );
         session.sources.insert(facts.path.clone(), src);
         session.files.insert(facts.path.clone(), facts.clone());
+        session.index_types(&facts.path);
         changed.push(facts);
     }
     if calls.is_empty() {

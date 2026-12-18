@@ -12,7 +12,7 @@ use crate::ir::{
 use crate::lang::{
     LanguageLayer, callback_param_locals, compact_signature, element_lambda_locals_in,
     find_enclosing_scope, memo_receiver, named, named_child_count, node_span, node_text,
-    path_receiver, reassign, receiver_link, type_alias_import, unwrap_parens,
+    path_receiver, reassign, receiver_link, type_alias_import, unwrap_parens, written_type,
 };
 
 pub struct RustLayer;
@@ -943,7 +943,7 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
     match node.kind() {
         "struct_expression" => node
             .child_by_field_name("name")
-            .map(|n| TypeSource::Constructed(normalize_type_name(node_text(n, src)))),
+            .map(|n| TypeSource::Constructed(written_type(n, src))),
         "call_expression" => {
             let func = unwrap_parens(node.child_by_field_name("function")?);
             let arg_count = named_child_count(node.child_by_field_name("arguments"));
@@ -1057,7 +1057,7 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
         }
         "struct_expression" => node
             .child_by_field_name("name")
-            .map(|n| ReceiverExpr::Constructed(normalize_type_name(node_text(n, src)))),
+            .map(|n| ReceiverExpr::Constructed(written_type(n, src))),
         "field_expression" => {
             let mut chain = Vec::new();
             collect_field_chain(node, src, &mut chain);
@@ -1143,7 +1143,7 @@ fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
             "identifier" => ArgExpr::Ident(node_text(arg, src).to_string()),
             "struct_expression" => arg
                 .child_by_field_name("name")
-                .map(|n| ArgExpr::Constructed(normalize_type_name(node_text(n, src))))
+                .map(|n| ArgExpr::Constructed(written_type(n, src)))
                 .unwrap_or(ArgExpr::Unknown),
             "call_expression" => {
                 if let Some(func) = arg.child_by_field_name("function") {
@@ -1202,7 +1202,7 @@ fn ctor_type(func: Node<'_>, src: &[u8]) -> Option<String> {
     let name = node_text(func.child_by_field_name("name")?, src);
     let path = func
         .child_by_field_name("path")
-        .map(|p| normalize_type_name(node_text(p, src)));
+        .map(|p| written_type(p, src));
     if matches!(name, "new" | "default") {
         return path;
     }
@@ -1210,7 +1210,7 @@ fn ctor_type(func: Node<'_>, src: &[u8]) -> Option<String> {
         return None;
     }
     // `crate::Wrapper(x)`: a lowercase path is a module, so the name is the type.
-    let upper = |p: &String| p.starts_with(|c: char| c.is_uppercase());
+    let upper = |p: &String| normalize_type_name(p).starts_with(|c: char| c.is_uppercase());
     Some(path.filter(upper).unwrap_or_else(|| name.to_string()))
 }
 

@@ -14,7 +14,7 @@ use crate::lang::{
     LanguageLayer, body_returns, callback_param_locals, compact_signature, constructor_call,
     element_lambda_locals, find_enclosing_scope, memo_receiver, method_ref, named,
     named_child_count, node_span, node_text, project_element, reassign, receiver_link,
-    resolve_bounded_type_ref, top_level_scope, unwrap_parens,
+    resolve_bounded_type_ref, top_level_scope, unwrap_parens, written_type,
 };
 
 pub struct TypeScriptLayer;
@@ -1401,7 +1401,7 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
             let targs = node
                 .child_by_field_name("type_arguments")
                 .map_or("", |t| node_text(t, src));
-            TypeSource::Constructed(format!("{}{targs}", normalize_type_name(node_text(c, src))))
+            TypeSource::Constructed(format!("{}{targs}", written_type(c, src)))
         }),
         "call_expression" => {
             if let Some(lookup) = lookup_call(node, src) {
@@ -1525,7 +1525,7 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
         "identifier" | "super" => Some(ReceiverExpr::Ident(node_text(node, src).to_string())),
         "new_expression" => node
             .child_by_field_name("constructor")
-            .map(|c| ReceiverExpr::Constructed(normalize_type_name(node_text(c, src)))),
+            .map(|c| ReceiverExpr::Constructed(written_type(c, src))),
         "member_expression" => {
             let mut root = node;
             while root.kind() == "member_expression"
@@ -1624,7 +1624,7 @@ fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
             "identifier" => ArgExpr::Ident(node_text(arg, src).to_string()),
             "new_expression" => arg
                 .child_by_field_name("constructor")
-                .map(|c| ArgExpr::Constructed(normalize_type_name(node_text(c, src))))
+                .map(|c| ArgExpr::Constructed(written_type(c, src)))
                 .unwrap_or(ArgExpr::Unknown),
             "call_expression" => {
                 if let Some(func) = arg.child_by_field_name("function") {
@@ -1701,7 +1701,14 @@ fn lookup_call(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
     let class = match type_args.as_deref() {
         Some([t]) if t.kind() == "type_identifier" && token_arg => *t,
         Some(_) => return None,
-        None => args.named_child(0).filter(|a| a.kind() == "identifier")?,
+        None => match args.named_child(0)? {
+            a if a.kind() == "identifier" => a,
+            // `createContext(new TodoStore())`: the default value's class.
+            a if a.kind() == "new_expression" && method == "createContext" => {
+                a.child_by_field_name("constructor")?
+            }
+            _ => return None,
+        },
     };
     let class = node_text(class, src);
     class

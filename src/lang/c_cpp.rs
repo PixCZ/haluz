@@ -11,7 +11,7 @@ use crate::ir::{
 use crate::lang::{
     LanguageLayer, compact_signature, constructor_call, find_enclosing_scope, memo_receiver, named,
     named_child_count, node_span, node_text, path_receiver, receiver_link, type_alias_import,
-    unwrap_parens,
+    unwrap_parens, written_type,
 };
 
 pub struct CLayer;
@@ -529,7 +529,7 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
     match node.kind() {
         "new_expression" => node
             .child_by_field_name("type")
-            .map(|t| TypeSource::Constructed(normalize_type_name(node_text(t, src)))),
+            .map(|t| TypeSource::Constructed(written_type(t, src))),
         "call_expression" => {
             let func = unwrap_parens(node.child_by_field_name("function")?);
             let arg_count = named_child_count(node.child_by_field_name("arguments"));
@@ -581,7 +581,7 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
         "identifier" => Some(ReceiverExpr::Ident(node_text(node, src).to_string())),
         "new_expression" => node
             .child_by_field_name("type")
-            .map(|t| ReceiverExpr::Constructed(normalize_type_name(node_text(t, src)))),
+            .map(|t| ReceiverExpr::Constructed(written_type(t, src))),
         "field_expression" => {
             let mut chain = Vec::new();
             collect_field_chain(node, src, &mut chain);
@@ -637,7 +637,7 @@ fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
             "identifier" => ArgExpr::Ident(node_text(arg, src).to_string()),
             "new_expression" => arg
                 .child_by_field_name("type")
-                .map(|t| ArgExpr::Constructed(normalize_type_name(node_text(t, src))))
+                .map(|t| ArgExpr::Constructed(written_type(t, src)))
                 .unwrap_or(ArgExpr::Unknown),
             _ => parse_literal(arg).map_or(ArgExpr::Unknown, ArgExpr::Literal),
         };

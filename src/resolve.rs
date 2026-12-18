@@ -29,6 +29,7 @@ mod names;
 mod origin;
 mod query;
 mod tables;
+mod twins;
 
 pub use callees::{CalleeDef, ChangedFile, MAX_CALLEE_LOOKUPS, resolve_callees};
 pub(crate) use callees::{short_name, write_located};
@@ -42,6 +43,7 @@ use tables::{
     EXTRA_TEXT_EXTENSIONS, GENERIC_FACTORY_METHODS, GENERIC_PRODUCER_NAMES,
     IGNORED_UNIVERSAL_TYPES, LIBRARY_GENERICS, MOCK_IDENTITY_METHODS, TRIVIAL_CALLEE_NAMES,
 };
+use twins::{LIBRARY, UNDECIDED, is_marker, pin_of};
 
 const MAX_OWNER_FILES: usize = 1_000;
 const MAX_OWNER_ONLY_PARSE: usize = 100;
@@ -1147,6 +1149,8 @@ struct QuerySession {
     origins: HashMap<(PathBuf, String), Option<bool>>,
     /// Aliases and dependencies the npm config files of a directory declare.
     npm_dirs: HashMap<PathBuf, origin::NpmDir>,
+    /// Loaded types by case-folded name, with the homes of names several share.
+    named_types: HashMap<String, twins::NamedTypes>,
 }
 
 impl QuerySession {
@@ -1174,6 +1178,7 @@ impl QuerySession {
             warming: false,
             origins: HashMap::new(),
             npm_dirs: HashMap::new(),
+            named_types: HashMap::new(),
         }
     }
 
@@ -1225,7 +1230,8 @@ impl QuerySession {
         for (path, content, mut facts) in parse_files_parallel(&missing, self.focus.as_deref()) {
             add_removed_defs(&path, &mut facts);
             self.sources.insert(path.clone(), content);
-            self.files.insert(path, facts);
+            self.files.insert(path.clone(), facts);
+            self.index_types(&path);
         }
         // A receiver left unresolved may resolve with the new files' declarations.
         self.receiver_memo.clear();
@@ -1242,6 +1248,7 @@ impl QuerySession {
         if stale {
             self.files.clear();
             self.sources.clear();
+            self.named_types.clear();
             self.receiver_memo.clear();
             self.inferred_returns.clear();
         }
@@ -1474,140 +1481,27 @@ impl QuerySession {
     /// The query picks one of several same-named `owner` types: `com.acme.svc.UserService.find`
     /// by its package qualifier, `svc/UserService.java UserService.find` by the file it names.
     fn twins(&self, raw_query: &str, owner: &str, symbol: &str) -> Option<Twins> {
-        let all = self.twin_keys(owner);
-        if all.len() < 2 {
-            return None;
-        }
+        let all = self.twin_homes(owner, None)?;
         let last = raw_query.split_whitespace().last().unwrap_or_default();
         let last = last.split('(').next().unwrap_or_default();
         let qualifier = last
             .strip_suffix(symbol)
             .and_then(|q| q.strip_suffix('.'))
             .and_then(|q| q.strip_suffix(owner))
-            .and_then(|q| q.strip_suffix('.'))
+            .and_then(|q| q.strip_suffix('.').or_else(|| q.strip_suffix("::")))
             .filter(|q| !q.is_empty());
         let meant = match qualifier {
-            Some(q) => all
-                .iter()
-                .find(|p| *p == q || p.ends_with(&format!(".{q}")))
-                .cloned(),
-            None => self.prefer_path.as_ref().and_then(|p| {
-                let f = self.files.get(p)?;
-                f.types
-                    .iter()
-                    .any(|t| t.name == owner)
-                    .then(|| self.twin_key(p, f.lang))?
-            }),
+            Some(q) => twins::match_ns(q, &all),
+            None => self
+                .prefer_path
+                .as_ref()
+                .and_then(|p| self.owner_home(p, owner, None)),
         }?;
         Some(Twins {
             owner: owner.to_string(),
             meant,
             all,
         })
-    }
-
-    /// The packages (TS/JS: files) of the loaded types named `owner`, sorted.
-    fn twin_keys(&self, owner: &str) -> Vec<String> {
-        let mut all: Vec<String> = self
-            .files
-            .iter()
-            .filter(|(_, f)| f.types.iter().any(|t| t.name == owner))
-            .filter_map(|(p, f)| self.twin_key(p, f.lang))
-            .collect();
-        all.sort();
-        all.dedup();
-        all
-    }
-
-    /// The package of the `owner` a callee's receiver means when several packages declare one
-    /// (`com.a.Repo` and `com.b.Repo`), so their methods stay apart. TS/JS files need none: the
-    /// lookup prefers the imported file.
-    fn callee_package(
-        &self,
-        path: &Path,
-        facts: &FileFacts,
-        call: &CallSite,
-        owner: &str,
-    ) -> Option<String> {
-        let recv = call.receiver.as_ref()?;
-        let all = self.twin_keys(owner);
-        if all.len() < 2 || all.iter().any(|k| k.contains(['/', '\\'])) {
-            return None;
-        }
-        let tw = Twins {
-            owner: owner.to_string(),
-            meant: String::new(),
-            all,
-        };
-        self.meant_twin(path, facts, call, recv, &tw)
-    }
-
-    /// What tells same-named types apart: their package (Java, Kotlin, Scala, C#) or, in
-    /// TS/JS, which have none, the declaring file.
-    fn twin_key(&self, path: &Path, lang: LangId) -> Option<String> {
-        match names::code_lang(path, lang) {
-            LangId::Java | LangId::Kotlin | LangId::Scala | LangId::CSharp => {
-                source_package(self.sources.get(path)?).map(str::to_string)
-            }
-            LangId::TypeScript | LangId::JavaScript => Some(path.to_string_lossy().into_owned()),
-            _ => None,
-        }
-    }
-
-    /// Which of the same-named `tw.owner` types a call's file means: a qualified declaration
-    /// (`com.acme.svc.UserService s`), its own declaration, a single-type import, its own
-    /// package, then a sole wildcard import. `None` when nothing decides.
-    fn meant_twin(
-        &self,
-        path: &Path,
-        facts: &FileFacts,
-        call: &CallSite,
-        recv: &ReceiverExpr,
-        tw: &Twins,
-    ) -> Option<String> {
-        let pick = |q: &str| {
-            tw.all
-                .iter()
-                .find(|p| *p == q || p.ends_with(&format!(".{q}")))
-                .cloned()
-        };
-        let raw = self.receiver_declared_type(
-            facts,
-            call.enclosing_symbol,
-            call.enclosing_type.as_deref(),
-            call.byte_offset,
-            recv,
-        );
-        if let Some(raw) = raw
-            && let Some((q, last)) = raw.split('<').next().unwrap_or_default().rsplit_once('.')
-            && last.trim() == tw.owner
-        {
-            return pick(q.trim());
-        }
-        let src = self.sources.get(path).map_or("", String::as_str);
-        let own = source_package(src);
-        if facts.types.iter().any(|t| t.name == tw.owner) {
-            return own.map(str::to_string);
-        }
-        let suffix = format!(".{}", tw.owner);
-        if let Some(imp) = facts
-            .imports
-            .iter()
-            .find(|i| i.local_name == tw.owner && i.module_path.ends_with(&suffix))
-        {
-            return imp.module_path.strip_suffix(&suffix).and_then(pick);
-        }
-        if let Some(own) = own.filter(|o| tw.all.iter().any(|p| p == o)) {
-            return Some(own.to_string());
-        }
-        let opened: Vec<&str> = wildcard_imports(src)
-            .into_iter()
-            .filter(|w| tw.all.iter().any(|p| p == w))
-            .collect();
-        match opened.as_slice() {
-            [one] => Some((*one).to_string()),
-            _ => None,
-        }
     }
 
     /// Java: every def owned by `ty` is a nested `Outer.ty` (no Lombok builder), and the calling
@@ -1997,7 +1891,7 @@ impl QuerySession {
         // generates them without a def, so their calls are searched either way.
         let field_query =
             !defs.is_empty() && defs.iter().all(|d| d.def.kind == SymbolKind::Variable);
-        let field_defs = if field_query {
+        let mut field_defs = if field_query {
             defs.clone()
         } else {
             Vec::new()
@@ -2066,14 +1960,14 @@ impl QuerySession {
         }
         let twins = owner_type.and_then(|o| self.twins(raw_query, o, symbol));
         if let Some(tw) = &twins {
-            defs.retain(|d| {
+            let meant = |d: &MatchedDef| {
                 d.def.owner_type.as_deref() != Some(tw.owner.as_str())
                     || self
-                        .files
-                        .get(&d.path)
-                        .and_then(|f| self.twin_key(&d.path, f.lang))
+                        .owner_home(&d.path, &tw.owner, Some(&d.def.span))
                         .is_none_or(|p| p == tw.meant)
-            });
+            };
+            defs.retain(meant);
+            field_defs.retain(meant);
         }
         let (mut calls, mut filtered_out, mut unresolved_out) = self.match_symbol_calls(
             &candidates,
@@ -2706,26 +2600,36 @@ impl QuerySession {
                         confidence = Confidence::Probable;
                     }
                     let resolved_base = normalize_type_name(&resolved_ty);
+                    let pin = pin_of(&resolved_ty);
+                    // A library's type named like the repo's, pinned where it was written.
+                    if pin == Some(LIBRARY) {
+                        filtered_out += 1;
+                        continue;
+                    }
                     // `progress.Model` only matches a `Model` declared in `progress/`, or one
                     // there that inherits the member (`page.Page` embedding `resource.Titled`).
-                    if let Some(pkg) = type_package(&resolved_ty)
+                    // A twin among the queried owner's supertypes is told apart by the hierarchy
+                    // walk (`Raw` includes the `Helpers` nested beside it), not by its home.
+                    let twin_super = set_contains(hierarchy_types, &resolved_base, ci)
+                        && self.twin_homes(&resolved_base, Some(&facts)).is_some();
+                    if let Some(pkg) = pin.filter(|p| !is_marker(p) && !twin_super)
                         && !defs.iter().any(|d| {
                             d.def
                                 .owner_type
                                 .as_deref()
                                 .is_some_and(|o| eq_name(o, &resolved_base, ci))
-                                && self.in_package(&d.path, pkg)
+                                && self.in_home(&d.path, &resolved_base, Some(&d.def.span), pkg)
                         })
                         && !self.files.values().any(|f| {
-                            self.in_package(&f.path, pkg)
-                                && f.types.iter().any(|t| {
-                                    eq_name(&t.name, &resolved_base, ci)
-                                        && t.supertypes.iter().any(|sup| {
-                                            let base = normalize_type_name(sup);
-                                            let last = base.rsplit('.').next().unwrap_or(&base);
-                                            set_contains(hierarchy_types, last, ci)
-                                        })
-                                })
+                            f.types.iter().any(|t| {
+                                eq_name(&t.name, &resolved_base, ci)
+                                    && self.in_home(&f.path, &t.name, Some(&t.span), pkg)
+                                    && t.supertypes.iter().any(|sup| {
+                                        let base = normalize_type_name(sup);
+                                        let last = base.rsplit('.').next().unwrap_or(&base);
+                                        set_contains(hierarchy_types, last, ci)
+                                    })
+                            })
                         })
                     {
                         filtered_out += 1;
@@ -2738,14 +2642,18 @@ impl QuerySession {
                     // Another package's same-named type is not the queried one; an undecided
                     // one may be either.
                     if let Some(tw) = twins.filter(|tw| eq_name(&tw.owner, &resolved_base, ci)) {
-                        let meant = if tw.all.iter().any(|k| k.contains(['/', '\\'])) {
-                            // TS/JS: the file the call's own import or declaration reaches.
-                            match self.repo_class_files(&tw.owner, &facts).as_slice() {
-                                [one] => Some(one.to_string_lossy().into_owned()),
-                                _ => None,
-                            }
-                        } else {
-                            self.meant_twin(path, &facts, call, recv, tw)
+                        // A type that reached the call unpinned is named by the calling file.
+                        let meant = match pin {
+                            Some(UNDECIDED) => None,
+                            Some(p) => Some(p.to_string()),
+                            None => self.decide_home(
+                                &facts,
+                                None,
+                                &tw.owner,
+                                &tw.owner,
+                                &tw.all,
+                                Some(call.byte_offset),
+                            ),
                         };
                         match meant {
                             Some(p) if p != tw.meant => {
@@ -2755,10 +2663,14 @@ impl QuerySession {
                             Some(_) => {}
                             None => confidence = Confidence::Probable,
                         }
+                    } else if pin == Some(UNDECIDED) {
+                        confidence = Confidence::Probable;
                     }
                     // `import { Logger } from '@nestjs/common'`: a library's same-named type.
-                    if set_contains(exact_types, &resolved_base, ci)
-                        || set_contains(hierarchy_types, &resolved_base, ci)
+                    // A pinned twin was decided where its name was written.
+                    if pin.is_none_or(|p| p == UNDECIDED)
+                        && (set_contains(exact_types, &resolved_base, ci)
+                            || set_contains(hierarchy_types, &resolved_base, ci))
                     {
                         match self.names_repo_type(path, &facts, &resolved_base) {
                             Some(false) => {
@@ -2770,7 +2682,7 @@ impl QuerySession {
                         }
                     }
                     if set_contains(exact_types, &resolved_base, ci) {
-                        let shown = if type_package(&resolved_ty).is_some() {
+                        let shown = if pin.is_some_and(|p| !is_marker(p)) {
                             &resolved_ty
                         } else {
                             &resolved_base
@@ -3065,13 +2977,20 @@ impl QuerySession {
                         .resolve_receiver_type(path, &facts, r, recv, 0)
                         .and_then(|(ty, how)| {
                             let base = normalize_type_name(&ty);
+                            let pin = pin_of(&ty);
+                            // A library's same-named type: none of the repo's methods.
+                            if pin == Some(LIBRARY) {
+                                return None;
+                            }
+                            let home = pin.filter(|p| !is_marker(p));
                             let defined_in = |d: &MatchedDef| {
                                 d.def
                                     .owner_type
                                     .as_deref()
                                     .is_some_and(|o| eq_name(o, &base, ci))
-                                    && type_package(&ty)
-                                        .is_none_or(|pkg| self.in_package(&d.path, pkg))
+                                    && home.is_none_or(|p| {
+                                        self.in_home(&d.path, &base, Some(&d.def.span), p)
+                                    })
                             };
                             // `handlers.List`: a package function (lowercase import, not a class).
                             let module = facts
@@ -3089,6 +3008,8 @@ impl QuerySession {
                                     .then(|| (Confidence::Exact, format!("function ref: {base}")))
                             } else if !defs.iter().filter(is_fn).any(defined_in) {
                                 None
+                            } else if pin == Some(UNDECIDED) {
+                                Some((Confidence::Probable, format!("method ref: {base} ({how})")))
                             } else if owner_type.is_none() || set_contains(exact_types, &base, ci) {
                                 Some((Confidence::Exact, format!("method ref: {ty} ({how})")))
                             } else if set_contains(hierarchy_types, &base, ci) {
@@ -3228,7 +3149,11 @@ impl QuerySession {
                                     })
                             }) =>
                     {
-                        ReceiverExpr::Ident(head.rsplit('.').next().unwrap_or(head).to_string())
+                        // The qualifier stays: `shop.shipping.Invoice.MAX` names its twin.
+                        let from = head
+                            .rfind(|c: char| !(is_ident(c) || c == '.'))
+                            .map_or(0, |i| i + 1);
+                        ReceiverExpr::Ident(head[from..].trim_start_matches('.').to_string())
                     }
                     Some(head) => match text_receiver(head) {
                         Some(r) => r,
@@ -3349,19 +3274,37 @@ impl QuerySession {
                     continue;
                 };
                 let base = normalize_type_name(&ty);
-                if !set_contains(hierarchy_types, &base, ci)
-                    && !set_contains(exact_types, &base, ci)
-                    && !fields.iter().any(|d| {
-                        d.def
-                            .owner_type
-                            .as_deref()
-                            .is_some_and(|o| eq_name(o, &base, ci))
-                    })
+                let pin = pin_of(&ty);
+                // Another twin's (or a library's same-named type's) field.
+                let other_twin = match pin {
+                    Some(LIBRARY) => true,
+                    Some(p) if !is_marker(p) && self.twin_homes(&base, Some(&facts)).is_some() => {
+                        !fields.iter().any(|d| {
+                            d.def
+                                .owner_type
+                                .as_deref()
+                                .is_some_and(|o| eq_name(o, &base, ci))
+                                && self.in_home(&d.path, &base, Some(&d.def.span), p)
+                        })
+                    }
+                    _ => false,
+                };
+                if other_twin
+                    || (!set_contains(hierarchy_types, &base, ci)
+                        && !set_contains(exact_types, &base, ci)
+                        && !fields.iter().any(|d| {
+                            d.def
+                                .owner_type
+                                .as_deref()
+                                .is_some_and(|o| eq_name(o, &base, ci))
+                        }))
                 {
                     continue;
                 }
                 let confidence = if set_contains(hierarchy_types, &base, ci) {
                     Confidence::Hierarchy
+                } else if pin == Some(UNDECIDED) {
+                    Confidence::Probable
                 } else {
                     Confidence::Exact
                 };
@@ -4300,6 +4243,7 @@ impl QuerySession {
                         owner = class;
                     }
                 }
+                let owner = self.pin(facts, &owner.clone(), owner, Some(call.byte_offset));
                 Some((owner, "this/self".to_string()))
             }
             // `<app-child [item]>`: the class whose selector def (loaded as a producer of the
@@ -4315,10 +4259,10 @@ impl QuerySession {
                     .map(|r| (r.base.clone(), t.clone()))
             }
             ReceiverExpr::Constructed(t) => {
-                let resolved = resolve_import_alias(facts, t);
+                let resolved = self.pinned_name(facts, t);
                 Some((resolved, "new".to_string()))
             }
-            ReceiverExpr::Cast(t) => Some((resolve_import_alias(facts, t), "cast".to_string())),
+            ReceiverExpr::Cast(t) => Some((self.pinned_name(facts, t), "cast".to_string())),
             ReceiverExpr::Field(base, field) => {
                 let (ty, _) =
                     self.resolve_receiver_type(file_path, facts, call, base, depth + 1)?;
@@ -4338,7 +4282,7 @@ impl QuerySession {
                 // A dictionary yields its value type, a collection its element.
                 if let Some(raw) = declared(self, recv) {
                     return Some((
-                        qualified_type(facts, &TypeRef::from_raw(&raw)),
+                        self.pinned_type(facts, &TypeRef::from_raw(&raw), None),
                         "element".to_string(),
                     ));
                 }
@@ -4411,6 +4355,12 @@ impl QuerySession {
                     }
                     // `useContext(CartContext)`: a context value, typed where it is created.
                     if method == "useContext" {
+                        // An imported context is a value, not the class its capital suggests.
+                        if let Some(imp) = facts.imports.iter().find(|i| i.local_name == *class)
+                            && let Some(found) = self.imported_value_type(facts, imp, depth)
+                        {
+                            return Some(found);
+                        }
                         let ctx = ReceiverExpr::Ident(class.clone());
                         return self.resolve_receiver_type(file_path, facts, call, &ctx, depth + 1);
                     }
@@ -4491,7 +4441,7 @@ impl QuerySession {
                         call.byte_offset,
                         recv,
                     )
-                    && let found = qualified_type(facts, &TypeRef::from_raw(&raw))
+                    && let found = self.pinned_type(facts, &TypeRef::from_raw(&raw), None)
                     && !is_type_param(&found)
                 {
                     return Some((found, how));
@@ -4509,7 +4459,7 @@ impl QuerySession {
                         recv,
                     )
                 {
-                    let ty = qualified_type(facts, &TypeRef::from_raw(&raw));
+                    let ty = self.pinned_type(facts, &TypeRef::from_raw(&raw), None);
                     return Some((ty, format!("field .{}", parts[parts.len() - 1])));
                 }
                 if parts.is_empty() {
@@ -4539,7 +4489,13 @@ impl QuerySession {
                             && starts_uppercase(field)
                             && field.contains(char::is_lowercase) =>
                         {
-                            cur_type.clone_from(field);
+                            // `Ship.Invoice.Parse()`: the qualifier picks the twin.
+                            cur_type = self.pin(
+                                facts,
+                                &parts[..=i].join("."),
+                                field.clone(),
+                                Some(call.byte_offset),
+                            );
                             continue;
                         }
                         None => return None,
@@ -4559,7 +4515,7 @@ impl QuerySession {
                             ),
                         };
                         if let Some(raw) = raw {
-                            cur_type = qualified_type(facts, &TypeRef::from_raw(&raw));
+                            cur_type = self.pinned_type(facts, &TypeRef::from_raw(&raw), None);
                             declared = Some((i, raw));
                         }
                     }
@@ -4781,7 +4737,7 @@ impl QuerySession {
                 .find(|t| Some(t.name.as_str()) == enclosing_type)?
                 .supertypes
                 .first()?;
-            return Some((resolve_import_alias(facts, sup), "super".to_string()));
+            return Some((self.pinned_name(facts, sup), "super".to_string()));
         }
 
         if let Some(sym_idx) = enclosing_sym
@@ -4807,7 +4763,7 @@ impl QuerySession {
                 if eq_name(&param.name, name, ci)
                     && let Some(tr) = &param.type_ref
                 {
-                    return Some((qualified_type(facts, tr), "param".to_string()));
+                    return Some((self.pinned_type(facts, tr, None), "param".to_string()));
                 }
             }
         }
@@ -4844,7 +4800,7 @@ impl QuerySession {
                 .find(|p| eq_name(&p.name, name, ci))
                 .and_then(|p| p.type_ref.as_ref())
             {
-                return Some((qualified_type(facts, tr), "param".to_string()));
+                return Some((self.pinned_type(facts, tr, None), "param".to_string()));
             }
             outer = enclosing_function(facts, o);
         }
@@ -4908,7 +4864,8 @@ impl QuerySession {
                 .any(|i| eq_name(&i.local_name, name, ci))
             || starts_uppercase(&unaliased)
         {
-            return Some((unaliased, "static".to_string()));
+            let pinned = self.pin(facts, name, unaliased, Some(byte_offset));
+            return Some((pinned, "static".to_string()));
         }
         // The browser's global `window` (its `interface Window` may be extended by the repo).
         if name == "window" && matches!(facts.lang, LangId::TypeScript | LangId::JavaScript) {
@@ -4953,7 +4910,13 @@ impl QuerySession {
                 depth + 1,
             )?;
             match &found {
-                Some((t, _)) if normalize_type_name(t) != normalize_type_name(&ty) => return None,
+                // Same-named twins disagree as well.
+                Some((t, _))
+                    if normalize_type_name(t) != normalize_type_name(&ty)
+                        || pin_of(t).zip(pin_of(&ty)).is_some_and(|(a, b)| a != b) =>
+                {
+                    return None;
+                }
                 Some(_) => {}
                 None => found = Some((ty, how)),
             }
@@ -4976,11 +4939,12 @@ impl QuerySession {
             return None;
         }
         match source {
-            TypeSource::Explicit(tr) => Some((qualified_type(facts, tr), "local".to_string())),
-            TypeSource::Constructed(t) => Some((
-                resolve_import_alias(facts, &normalize_type_name(t)),
-                "inferred new".to_string(),
-            )),
+            TypeSource::Explicit(tr) => {
+                Some((self.pinned_type(facts, tr, None), "local".to_string()))
+            }
+            TypeSource::Constructed(t) => {
+                Some((self.pinned_name(facts, t), "inferred new".to_string()))
+            }
             TypeSource::CallReturn {
                 receiver,
                 method,
@@ -5023,7 +4987,7 @@ impl QuerySession {
                         )
                         .and_then(|raw| self.member_raw(facts, &raw, field))
                 {
-                    field_ty = qualified_type(facts, &TypeRef::from_raw(&raw));
+                    field_ty = self.pinned_type(facts, &TypeRef::from_raw(&raw), None);
                 }
                 Some((field_ty, format!("inferred field .{field}")))
             }
@@ -5073,7 +5037,7 @@ impl QuerySession {
                 // shortcut: only aliases the file itself declares are followed.
                 let ci = facts.lang.is_case_insensitive();
                 let tr = callback_param_via_aliases(facts, fn_type, *index, ci, 0)?;
-                Some((qualified_type(facts, &tr), "param".to_string()))
+                Some((self.pinned_type(facts, &tr, None), "param".to_string()))
             }
             TypeSource::Receiver(receiver) => {
                 let dummy_call = CallSite {
@@ -5112,7 +5076,7 @@ impl QuerySession {
                     // `var l = new List<Foo>()` resolves to `List`; its element is `Foo`.
                     let tr = TypeRef::from_raw(&raw);
                     if tr.unwrapped.is_some() {
-                        return Some((qualified_type(facts, &tr), "element".to_string()));
+                        return Some((self.pinned_type(facts, &tr, None), "element".to_string()));
                     }
                 }
                 // Collections unwrap to their element (`List<Storage>` -> `Storage`).
@@ -5202,7 +5166,7 @@ impl QuerySession {
             // Loads the bases declaring it.
             self.nearest_declaring(own, method, facts);
             if let Some(raw) = self.member_raw_in(facts, own, method, Some(arg_count))
-                && let ty = qualified_type(facts, &TypeRef::from_raw(&raw))
+                && let ty = self.pinned_type(facts, &TypeRef::from_raw(&raw), None)
                 && !ty.is_empty()
                 && !is_type_param(&ty)
             {
@@ -5295,7 +5259,7 @@ impl QuerySession {
                         None => TypeRef::from_raw(&raw),
                     })
                     .filter(|tr| tr.unwrapped.is_some())
-                    .map(|tr| qualified_type(facts, &tr))
+                    .map(|tr| self.pinned_type(facts, &tr, None))
                     .or_else(|| {
                         self.resolve_receiver_type(file_path, facts, &dummy, recv, depth + 1)
                             .map(|(t, _)| t)
@@ -5534,6 +5498,8 @@ impl QuerySession {
                     )
                     .and_then(|raw| element_raw(&raw));
             }
+            // `new List<Invoice> { inv }`: the type as written.
+            ReceiverExpr::Constructed(t) if !t.starts_with('<') => return Some(t.clone()),
             // `client.fetch(Foo.class, n)` of `<T> Optional<T> fetch(Class<T>, String)`.
             ReceiverExpr::Lookup { method, class, .. } if facts.lang == LangId::Java => {
                 return std::iter::once(facts)
@@ -5647,6 +5613,8 @@ impl QuerySession {
             return None;
         }
         let mut module = None;
+        // The twin a pinned receiver type means: only its declarations answer.
+        let mut owner_pin: Option<String> = None;
         let target_owner = if let Some(recv) = receiver {
             let dummy = CallSite {
                 callee_name: method.to_string(),
@@ -5657,18 +5625,28 @@ impl QuerySession {
                 line: 0,
                 byte_offset,
             };
-            let ty = self
+            let resolved = self
                 .resolve_receiver_type(file_path, facts, &dummy, recv, depth + 1)
-                .map(|(ty, _)| normalize_type_name(&ty));
+                .map(|(ty, _)| ty);
+            owner_pin = resolved
+                .as_deref()
+                .and_then(pin_of)
+                .filter(|p| !is_marker(p))
+                .map(str::to_string);
+            let ty = resolved.map(|ty| normalize_type_name(&ty));
             let lowercase = |n: &str| n.starts_with(|c: char| c.is_lowercase());
             // A lowercase import (`storage.New()`) or Rust/C/C++ path (`storage::open()`) names
             // a module: only that module's free functions qualify, never a same-named one
             // elsewhere.
             module = match (&ty, recv) {
+                // `ship.New()` of `import ship ".../shipping"` resolved through its alias.
                 (Some(t), _) if lowercase(t) => facts
                     .imports
                     .iter()
-                    .find(|i| i.local_name == *t)
+                    .find(|i| {
+                        i.local_name == *t
+                            || matches!(recv, ReceiverExpr::Ident(n) if i.local_name == *n)
+                    })
                     .map(module_dir_name),
                 (None, ReceiverExpr::Ident(n))
                     if lowercase(n)
@@ -5687,9 +5665,17 @@ impl QuerySession {
         if callback.is_some() && receiver.is_some() && target_owner.is_none() && module.is_none() {
             return None;
         }
-        let lookup = |f: &FileFacts| match module.as_deref() {
+        let lookup = |this: &Self, f: &FileFacts| match module.as_deref() {
             Some(m) if !in_module(&f.path, m) => None,
+            _ if owner_pin
+                .as_deref()
+                .zip(target_owner.as_deref())
+                .is_some_and(|(p, o)| !this.may_declare(f, o, p)) =>
+            {
+                None
+            }
             m => find_return_type_in_facts(
+                this,
                 f,
                 target_owner.as_deref(),
                 m.is_some(),
@@ -5705,12 +5691,17 @@ impl QuerySession {
         // counts only when every loaded definition agrees on it.
         let blind = receiver.is_some() && target_owner.is_none() && module.is_none();
         // Check current file first to avoid unnecessary ripgrep when helper is local.
-        if !blind && let Some(ret) = lookup(facts) {
+        if !blind && let Some(ret) = lookup(self, facts) {
             return Some(ret);
         }
 
         let owner_key = target_owner
-            .clone()
+            .as_deref()
+            .map(|o| {
+                owner_pin
+                    .as_ref()
+                    .map_or_else(|| o.to_string(), |p| format!("{p}.{o}"))
+            })
             .or_else(|| module.as_ref().map(|m| format!("mod {m}")))
             .or_else(|| blind.then(|| "?".to_string()));
         let cache_key = (
@@ -5728,7 +5719,7 @@ impl QuerySession {
         if blind {
             let mut found: Option<String> = None;
             for f in std::iter::once(facts).chain(self.files.values()) {
-                let Some(ret) = lookup(f) else {
+                let Some(ret) = lookup(self, f) else {
                     continue;
                 };
                 let ci = f.lang.is_case_insensitive();
@@ -5758,7 +5749,7 @@ impl QuerySession {
 
         // Check all already-loaded files in memory before touching the filesystem.
         for f in self.files.values() {
-            if let Some(ret) = lookup(f) {
+            if let Some(ret) = lookup(self, f) {
                 self.return_type_cache.insert(cache_key, Some(ret.clone()));
                 return Some(ret);
             }
@@ -5782,7 +5773,7 @@ impl QuerySession {
         self.load_files_parallel(&candidates);
         for p in &candidates {
             if let Some(f) = self.files.get(p)
-                && let Some(ret) = lookup(f)
+                && let Some(ret) = lookup(self, f)
             {
                 self.return_type_cache.insert(cache_key, Some(ret.clone()));
                 return Some(ret);
@@ -5877,7 +5868,7 @@ impl QuerySession {
                 let in_project = self.files.values().any(defines) || defines(hint);
                 // The library's own generic only when the project has no type of that name.
                 if !in_project && let Some(ret) = library_return_type(&sup, &args, method, &subst) {
-                    return Some(qualified_type(hint, &TypeRef::from_raw(&ret)));
+                    return Some(self.pinned_type(hint, &TypeRef::from_raw(&ret), None));
                 }
                 let params: Vec<String> = self
                     .files
@@ -5892,6 +5883,7 @@ impl QuerySession {
                     .collect();
                 for f in self.files.values() {
                     if let Some(ret) = find_return_type_in_facts(
+                        self,
                         f,
                         Some(&sup),
                         false,
@@ -5994,7 +5986,7 @@ impl QuerySession {
     fn type_arg_of(&self, facts: &FileFacts, raw: &str, t: &str) -> Option<String> {
         let subst = self.generic_subst(facts, raw);
         match subst.iter().find(|(p, _)| p == t) {
-            Some((_, a)) => Some(qualified_type(facts, &TypeRef::from_raw(a)))
+            Some((_, a)) => Some(self.pinned_type(facts, &TypeRef::from_raw(a), None))
                 .filter(|ty| !ty.is_empty() && !is_type_param(ty)),
             None if subst.is_empty() => pick_generic_arg(raw, t),
             None => None,
@@ -6093,12 +6085,15 @@ impl QuerySession {
             return Some(TypeRef::from_raw(part).effective_type().to_string());
         }
         let owner = normalize_type_name(owner_type);
-        self.resolve_field_type_rec(&owner, field_name, hint_file, 0)
+        let pin = pin_of(owner_type).filter(|p| !is_marker(p));
+        self.resolve_field_type_rec(&owner, pin, field_name, hint_file, 0)
     }
 
     fn resolve_field_type_rec(
         &mut self,
         owner_type: &str,
+        // The twin of `owner_type` meant: other same-named types' fields do not answer.
+        pin: Option<&str>,
         field_name: &str,
         hint_file: &Path,
         depth: u8,
@@ -6106,13 +6101,19 @@ impl QuerySession {
         if depth > 3 {
             return None;
         }
-        let cache_key = (owner_type.to_string(), field_name.to_string());
+        let skip =
+            |this: &Self, f: &FileFacts| pin.is_some_and(|p| !this.may_declare(f, owner_type, p));
+        let cache_key = match pin {
+            Some(p) => (format!("{p}.{owner_type}"), field_name.to_string()),
+            None => (owner_type.to_string(), field_name.to_string()),
+        };
         if let Some(facts) = self.files.get(hint_file)
-            && let Some(hit) = lookup_field_in_facts(facts, owner_type, field_name)
+            && !skip(self, facts)
+            && let Some(hit) = lookup_field_in_facts(self, facts, owner_type, field_name)
         {
             return match hit {
                 FieldHit::Typed(t) => Some(t),
-                init => self.field_hit(init, hint_file.to_path_buf(), owner_type, cache_key),
+                init => self.field_hit(init, hint_file.to_path_buf(), owner_type, cache_key, depth),
             };
         }
 
@@ -6124,23 +6125,27 @@ impl QuerySession {
         let mut supertypes = Vec::new();
         let mut hit = None;
         for facts in self.files.values() {
+            if skip(self, facts) {
+                continue;
+            }
             let ci = facts.lang.is_case_insensitive();
-            if let Some(found) = lookup_field_in_facts(facts, owner_type, field_name) {
+            if let Some(found) = lookup_field_in_facts(self, facts, owner_type, field_name) {
                 hit = Some((found, facts.path.clone()));
                 break;
             }
             for td in &facts.types {
                 if eq_name(&td.name, owner_type, ci) {
                     for sup in &td.supertypes {
-                        if !supertypes.contains(sup) {
-                            supertypes.push(sup.clone());
+                        let sup = self.pinned_name(facts, sup);
+                        if !supertypes.contains(&sup) {
+                            supertypes.push(sup);
                         }
                     }
                 }
             }
         }
         if let Some((found, path)) = hit {
-            return self.field_hit(found, path, owner_type, cache_key);
+            return self.field_hit(found, path, owner_type, cache_key, depth);
         }
 
         let candidates = if !supertypes.is_empty() {
@@ -6160,33 +6165,43 @@ impl QuerySession {
         };
         self.load_files_parallel(&candidates);
         for p in &candidates {
-            let Some(facts) = self.files.get(p) else {
+            let Some(facts) = self.files.get(p).filter(|f| !skip(self, f)) else {
                 continue;
             };
             let ci = facts.lang.is_case_insensitive();
-            if let Some(found) = lookup_field_in_facts(facts, owner_type, field_name) {
-                return self.field_hit(found, p.clone(), owner_type, cache_key);
+            if let Some(found) = lookup_field_in_facts(self, facts, owner_type, field_name) {
+                return self.field_hit(found, p.clone(), owner_type, cache_key, depth);
             }
             for td in &facts.types {
                 if eq_name(&td.name, owner_type, ci) {
                     for sup in &td.supertypes {
-                        if !supertypes.contains(sup) {
-                            supertypes.push(sup.clone());
+                        let sup = self.pinned_name(facts, sup);
+                        if !supertypes.contains(&sup) {
+                            supertypes.push(sup);
                         }
                     }
                 }
             }
         }
 
-        for sup in supertypes {
-            if let Some(found) = self.resolve_field_type_rec(&sup, field_name, hint_file, depth + 1)
-            {
-                self.field_type_cache.insert(cache_key, Some(found.clone()));
-                return Some(found);
-            }
-        }
-        self.field_type_cache.insert(cache_key, None);
-        None
+        let found = self.supertype_field(&supertypes, field_name, hint_file, depth);
+        self.field_type_cache.insert(cache_key, found.clone());
+        found
+    }
+
+    /// The type of `field_name` as the first of `supertypes` (pinned names) declaring it has it.
+    fn supertype_field(
+        &mut self,
+        supertypes: &[String],
+        field_name: &str,
+        hint_file: &Path,
+        depth: u8,
+    ) -> Option<String> {
+        supertypes.iter().find_map(|sup| {
+            let pin = pin_of(sup).filter(|p| !is_marker(p));
+            let owner = normalize_type_name(sup);
+            self.resolve_field_type_rec(&owner, pin, field_name, hint_file, depth + 1)
+        })
     }
 
     /// The type of a found field: declared, or read from its initializer in the declaring class
@@ -6197,6 +6212,7 @@ impl QuerySession {
         path: PathBuf,
         owner_type: &str,
         cache_key: (String, String),
+        depth: u8,
     ) -> Option<String> {
         let (source, at) = match hit {
             FieldHit::Typed(t) => {
@@ -6210,9 +6226,18 @@ impl QuerySession {
         }
         self.field_type_cache.insert(cache_key.clone(), None);
         let facts = self.files.get(&path)?.clone();
-        let found = self
+        let mut found = self
             .resolve_type_source(&path, &facts, None, Some(owner_type), at, &source, 1)
             .map(|(t, _)| t);
+        if found.is_none() {
+            // `this.router = options.router` in a subclass assigns the field a supertype declares.
+            let ci = facts.lang.is_case_insensitive();
+            let sups: Vec<String> = (facts.types.iter())
+                .filter(|t| eq_name(&t.name, owner_type, ci))
+                .flat_map(|t| t.supertypes.iter().map(|s| self.pinned_name(&facts, s)))
+                .collect();
+            found = self.supertype_field(&sups, &cache_key.1, &path, depth);
+        }
         self.field_type_cache.insert(cache_key, found.clone());
         found
     }
@@ -6220,6 +6245,27 @@ impl QuerySession {
     /// Whether `actual` extends or implements `exp` through types the repo declares.
     fn is_subtype_of(&self, actual: &str, exp: &str) -> bool {
         let target = normalize_type_name(exp);
+        // The JDK's collections are its `Collection`s, which the repo does not declare.
+        if matches!(target.as_str(), "Collection" | "Iterable")
+            && matches!(
+                normalize_type_name(actual).as_str(),
+                "List"
+                    | "Set"
+                    | "Queue"
+                    | "Deque"
+                    | "SortedSet"
+                    | "NavigableSet"
+                    | "ArrayList"
+                    | "LinkedList"
+                    | "HashSet"
+                    | "LinkedHashSet"
+                    | "TreeSet"
+                    | "ArrayDeque"
+                    | "Collection"
+            )
+        {
+            return true;
+        }
         let mut stack = vec![normalize_type_name(actual)];
         let mut seen: HashSet<String> = HashSet::new();
         while let Some(t) = stack.pop() {
@@ -6304,7 +6350,22 @@ impl QuerySession {
                 idx
             };
             let exp = &expected[exp_idx];
-            match self.resolve_arg_type(file_path, facts, call, arg) {
+            // A declared `Set<String> all` passes the set, not the `String` it holds.
+            let wrapper = match arg {
+                ArgExpr::Ident(n) => self
+                    .receiver_declared_type(
+                        facts,
+                        call.enclosing_symbol,
+                        call.enclosing_type.as_deref(),
+                        call.byte_offset,
+                        &ReceiverExpr::Ident(n.clone()),
+                    )
+                    .map(|raw| TypeRef::from_raw(&raw))
+                    .filter(|t| t.unwrapped.is_some())
+                    .map(|t| t.base),
+                _ => None,
+            };
+            match wrapper.or_else(|| self.resolve_arg_type(file_path, facts, call, arg)) {
                 Some(actual) => {
                     if !types_compatible(&actual, exp) {
                         if self.is_subtype_of(&actual, exp) {
@@ -6372,7 +6433,7 @@ impl QuerySession {
     ) -> Option<String> {
         match arg {
             ArgExpr::Literal(p) => Some(p.canonical_name().to_string()),
-            ArgExpr::Constructed(t) => Some(resolve_import_alias(facts, t)),
+            ArgExpr::Constructed(t) => Some(self.pinned_name(facts, t)),
             ArgExpr::Ident(name) => self
                 .resolve_ident_type(
                     file_path,
@@ -6452,11 +6513,32 @@ impl QuerySession {
                 }
                 // The type whose method a repository call runs; `None` without receiver.
                 let mut owner: Option<String> = None;
+                // `com.a.Repo` and `com.b.Repo`: the twin the receiver's type names.
+                let mut pin: Option<String> = None;
+                // A library's type named like a repo type: its methods are not the repo's.
+                let mut library = false;
                 let (tier, label) = match &call.receiver {
                     Some(recv) => {
                         if let Some((ty, _)) =
                             self.resolve_receiver_type(path, &facts, call, recv, 0)
                         {
+                            // A twin's pin picks its callee; the name itself is compared below.
+                            let base = normalize_type_name(&ty);
+                            let twin_pin = pin_of(&ty)
+                                .filter(|p| {
+                                    is_marker(p) || self.twin_homes(&base, Some(&facts)).is_some()
+                                })
+                                .map(str::to_string);
+                            let ty = if twin_pin.is_some() { base } else { ty };
+                            // `import { Logger } from '@nestjs/common'` beside a repo `Logger`.
+                            library = twin_pin.as_deref() == Some(LIBRARY)
+                                || (twin_pin.is_none()
+                                    && self.names_repo_type(
+                                        path,
+                                        &facts,
+                                        &normalize_type_name(&ty),
+                                    ) == Some(false));
+                            pin = twin_pin.filter(|p| !is_marker(p));
                             // `items.push(x)` on an `Item[]` is the array's method, not `Item.push`.
                             let on_element = self.files.values().any(|f| {
                                 f.symbols.iter().any(|s| {
@@ -6515,7 +6597,7 @@ impl QuerySession {
                                 || IGNORED_UNIVERSAL_TYPES.contains(&display_ty)
                                 || TypeRef::from_raw(display_ty).unwrapped.is_some()
                                 || TRIVIAL_CALLEE_NAMES.contains(&call.callee_name.as_str());
-                            let tier = if in_repo {
+                            let tier = if in_repo && !library {
                                 0
                             } else if is_builtin {
                                 2
@@ -6565,12 +6647,9 @@ impl QuerySession {
                     let files = self.files_for_type(ty, &facts);
                     self.load_files_parallel(&files);
                 }
-                // `com.a.Repo` and `com.b.Repo`: one callee each.
-                let pkg = owner
-                    .as_deref()
-                    .filter(|_| tier <= 1)
-                    .and_then(|o| self.callee_package(path, &facts, call, o));
+                let pkg = pin.filter(|_| tier <= 1);
                 if tier <= 1
+                    && !library
                     && located.len() < MAX_SHOWN_CALLEES
                     && located_calls.insert((label.clone(), call.args.len(), pkg.clone()))
                 {
@@ -6813,12 +6892,12 @@ impl QuerySession {
             for call in &facts.calls {
                 let reason = match &call.receiver {
                     Some(ReceiverExpr::Constructed(t))
-                        if local_names.iter().any(|n| eq_name(t, n, ci)) =>
+                        if local_names.iter().any(|n| eq_name(&normalize_type_name(t), n, ci)) =>
                     {
                         Some("new")
                     }
                     Some(ReceiverExpr::Ident(t))
-                        if local_names.iter().any(|n| eq_name(t, n, ci)) =>
+                        if local_names.iter().any(|n| eq_name(&normalize_type_name(t), n, ci)) =>
                     {
                         Some("static")
                     }
@@ -6830,7 +6909,7 @@ impl QuerySession {
                         }
                     }
                     _ if call.args.iter().any(|a| {
-                        matches!(a, ArgExpr::Constructed(t) if local_names.iter().any(|n| eq_name(t, n, ci)))
+                        matches!(a, ArgExpr::Constructed(t) if local_names.iter().any(|n| eq_name(&normalize_type_name(t), n, ci)))
                     }) =>
                     {
                         Some("new")
@@ -7724,6 +7803,7 @@ enum FieldHit {
 }
 
 fn lookup_field_in_facts(
+    sess: &QuerySession,
     facts: &FileFacts,
     owner_type: &str,
     field_name: &str,
@@ -7742,7 +7822,11 @@ fn lookup_field_in_facts(
                 return Some(FieldHit::Typed(tr.raw.clone()));
             }
             if let Some(tr) = &f.type_ref {
-                return Some(FieldHit::Typed(qualified_type(facts, tr)));
+                return Some(FieldHit::Typed(sess.pinned_type(
+                    facts,
+                    tr,
+                    Some(f.span.start_byte),
+                )));
             }
             if let Some(init) = &f.init {
                 return Some(FieldHit::Init(init.clone(), f.span.start_byte));
@@ -8209,6 +8293,7 @@ fn in_module(path: &Path, module: &str) -> bool {
     reason = "one lookup shared by the callers, each flag a distinct mode"
 )]
 fn find_return_type_in_facts(
+    sess: &QuerySession,
     facts: &FileFacts,
     owner_type: Option<&str>,
     free_only: bool,
@@ -8289,7 +8374,16 @@ fn find_return_type_in_facts(
             Some(owner) if this_t && sym.owner_type.as_deref() == Some(ret.base.as_str()) => {
                 owner.to_string()
             }
-            _ => qualified_type(facts, &ret),
+            // A fluent `rule(..): this` returns its receiver.
+            _ if callback.is_none()
+                && matches!(ret.base.as_str(), "this" | "Self" | "static" | "self") =>
+            {
+                match owner_type.or(sym.owner_type.as_deref()) {
+                    Some(o) => o.to_string(),
+                    None => continue,
+                }
+            }
+            _ => sess.pinned_type(facts, &ret, Some(sym.span.start_byte)),
         };
         if resolved.is_empty()
             || resolved == "void"
@@ -8347,8 +8441,10 @@ fn def_matches_arg_types(sym: &SymbolDef, expected: &[String]) -> bool {
         } else {
             idx
         };
+        // `Collection<String> parts` is asked for as `Collection`.
         if let Some(tr) = &sym.params[p_idx].type_ref
             && !types_compatible(tr.effective_type(), exp)
+            && !types_compatible(&tr.base, exp)
         {
             return false;
         }

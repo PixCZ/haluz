@@ -10,6 +10,7 @@ use crate::ir::{
 use crate::lang::{
     LanguageLayer, compact_signature, element_lambda_locals_in, find_enclosing_scope, named,
     named_child_count, node_span, node_text, reassign, type_alias_import, unwrap_parens,
+    written_type,
 };
 
 pub struct RubyLayer;
@@ -341,9 +342,7 @@ fn walk_ruby(
                 } else if meth == Some("new")
                     && let Some(rc) = recv
                 {
-                    Some(TypeSource::Constructed(normalize_type_name(node_text(
-                        rc, src,
-                    ))))
+                    Some(TypeSource::Constructed(written_type(rc, src)))
                 } else {
                     meth.map(|m| TypeSource::CallReturn {
                         receiver: recv.and_then(|rc| ruby_recv(rc, src)),
@@ -523,7 +522,7 @@ fn ruby_recv(n: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
                 // `Rack::MockRequest.new(app).get("/")`
                 Some("new") => recv
                     .filter(|r| matches!(r.kind(), "constant" | "scope_resolution"))
-                    .map(|r| ReceiverExpr::Constructed(normalize_type_name(node_text(r, src)))),
+                    .map(|r| ReceiverExpr::Constructed(written_type(r, src))),
                 // `self.class.helper`: kept on the enclosing class.
                 Some("class") if recv.is_some_and(|r| r.kind() == "self") => {
                     Some(ReceiverExpr::This)
@@ -1016,9 +1015,7 @@ fn dart_infer(val: Node<'_>, src: &[u8]) -> Option<TypeSource> {
     if val.kind() == "new_expression"
         && let Some(t) = val.child_by_field_name("type")
     {
-        return Some(TypeSource::Constructed(normalize_type_name(node_text(
-            t, src,
-        ))));
+        return Some(TypeSource::Constructed(written_type(t, src)));
     }
     // `Storage.create(5)`: the return type of a call on a receiver.
     if val.kind() == "call_expression"
@@ -1465,9 +1462,7 @@ fn walk_zig(
                     && let Some(t) = val.named_child(0)
                 {
                     // `Order{ .x = 1 }`.
-                    Some(TypeSource::Constructed(normalize_type_name(node_text(
-                        t, src,
-                    ))))
+                    Some(TypeSource::Constructed(written_type(t, src)))
                 } else if let Some(val) = value_node
                     && val.kind() == "call_expression"
                     && let Some(f) = val.child_by_field_name("function")

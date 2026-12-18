@@ -1084,6 +1084,17 @@ pub fn node_text<'a>(node: Node<'_>, src: &'a [u8]) -> &'a str {
     node.utf8_text(src).unwrap_or("")
 }
 
+/// A constructed type as written: a plain path keeps its module qualifier (`shipping::Client`),
+/// which tells same-named types apart; generic arguments are dropped.
+pub fn written_type(n: Node<'_>, src: &[u8]) -> String {
+    let text = node_text(n, src);
+    if text.contains('<') {
+        normalize_type_name(text)
+    } else {
+        text.to_string()
+    }
+}
+
 /// Resolves a generic type parameter (e.g. `D` in `<D extends JRDataSource>`) to its upper bound.
 pub fn resolve_bounded_type_ref(raw: &str, bounds: &HashMap<String, String>) -> TypeRef {
     let norm = normalize_type_name(raw);
@@ -1175,7 +1186,8 @@ pub fn path_receiver(path: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
     if last.starts_with(|c: char| c.is_ascii_lowercase()) && !PRIMITIVES.contains(&last) {
         return None;
     }
-    Some(ReceiverExpr::Ident(normalize_type_name(text)))
+    // The module path stays (`grep::searcher::BinaryDetection`): it tells same-named types apart.
+    Some(ReceiverExpr::Ident(written_type(path, src)))
 }
 
 /// `type A = Order`: an alias is recorded like an import (`A` for `Order`) so every receiver

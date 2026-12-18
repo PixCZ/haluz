@@ -14,7 +14,7 @@ use crate::lang::{
     LanguageLayer, callback_param_locals, compact_signature, constructor_call,
     element_lambda_locals, find_enclosing_scope, memo_receiver, method_ref, named,
     named_child_count, node_span, node_text, project_element, receiver_link,
-    resolve_bounded_type_ref, unwrap_parens,
+    resolve_bounded_type_ref, unwrap_parens, written_type,
 };
 
 pub struct JavaLayer;
@@ -1435,7 +1435,7 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
         "class_literal" => Some(ReceiverExpr::Cast("Class".to_string())),
         "object_creation_expression" => node
             .child_by_field_name("type")
-            .map(|t| ReceiverExpr::Constructed(normalize_type_name(node_text(t, src)))),
+            .map(|t| ReceiverExpr::Constructed(written_type(t, src))),
         // `Outer.this.m()` is the enclosing instance; `Iface.super.m()` the interface's default.
         "field_access"
             if node
@@ -1524,7 +1524,10 @@ fn method_ref_receiver(first: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
         .filter(|f| f.starts_with(|c: char| c.is_uppercase()));
     match first.kind() {
         "this" => Some(ReceiverExpr::This),
-        _ if qualified_type.is_some() => qualified_type.map(|t| ReceiverExpr::Ident(t.to_string())),
+        // The qualifier stays: `shop.shipping.Invoice::total` tells same-named types apart.
+        _ if qualified_type.is_some() => {
+            Some(ReceiverExpr::Ident(node_text(first, src).to_string()))
+        }
         "identifier" | "field_access" | "method_invocation" => parse_receiver(first, src),
         _ => Some(ReceiverExpr::Ident(normalize_type_name(node_text(
             first, src,
@@ -1554,9 +1557,7 @@ fn mapped_by_reference(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
     let parts = named(arg);
     let (first, last) = (*parts.first()?, *parts.last()?);
     if node_text(arg, src).trim_end().ends_with("::new") {
-        return Some(ReceiverExpr::Constructed(normalize_type_name(node_text(
-            first, src,
-        ))));
+        return Some(ReceiverExpr::Constructed(written_type(first, src)));
     }
     if parts.len() < 2 || last.kind() != "identifier" {
         return None;
@@ -1744,7 +1745,7 @@ fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
             "class_literal" => ArgExpr::Constructed("Class".to_string()),
             "object_creation_expression" => arg
                 .child_by_field_name("type")
-                .map(|t| ArgExpr::Constructed(normalize_type_name(node_text(t, src))))
+                .map(|t| ArgExpr::Constructed(written_type(t, src)))
                 .unwrap_or(ArgExpr::Unknown),
             "method_invocation" => {
                 if let Some(name_node) = arg.child_by_field_name("name") {

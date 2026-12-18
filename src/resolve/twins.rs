@@ -1,0 +1,617 @@
+//! Same-named types of several packages, namespaces or files ("twins": `billing.Client` and
+//! `shipping.Client`). A type name is pinned to its twin where it is written, by the imports,
+//! package and namespace of that file, and carries the pin as a qualifier (`shipping.Client`)
+//! through locals, fields, return types and type arguments. Every consumer reads the pin, so a
+//! name written in one file and called in another keeps its meaning.
+
+use super::names::code_lang;
+use super::*;
+use crate::ir::fold_case;
+
+/// Pin of a twin nothing decides: it may be any of them.
+pub(super) const UNDECIDED: &str = "?";
+/// Pin of a library type that shares its name with repo types.
+pub(super) const LIBRARY: &str = "!";
+/// The home of a type outside any package or namespace.
+const GLOBAL: &str = "global";
+
+/// The loaded types of one name (case folded): where each is declared and, once there are two
+/// or more, its home (package, namespace or file).
+#[derive(Default)]
+pub(super) struct NamedTypes {
+    entries: Vec<(PathBuf, usize, Option<String>, LangId)>,
+    /// The distinct (language family, home) pairs, sorted; filled only when two or more types
+    /// share the name.
+    homes: Vec<(LangId, String)>,
+}
+
+/// Languages whose code names each other's types: a Java file may mean a Kotlin class, never a
+/// C# one of the same name.
+fn family(path: &Path, lang: LangId) -> LangId {
+    match code_lang(path, lang) {
+        LangId::JavaScript => LangId::TypeScript,
+        LangId::C => LangId::Cpp,
+        LangId::Kotlin | LangId::Scala => LangId::Java,
+        LangId::VisualBasic => LangId::CSharp,
+        l => l,
+    }
+}
+
+/// Separators of qualified names in any language, read as `.`.
+fn dotted(s: &str) -> String {
+    s.replace("::", ".").replace(['\\', '/', ':'], ".")
+}
+
+/// The pin of a resolved type (`shipping` in `shipping.Client`), `None` for a bare name.
+pub(super) fn pin_of(ty: &str) -> Option<&str> {
+    type_package(ty)
+}
+
+/// A pin that names no home: undecided or a library.
+pub(super) fn is_marker(pin: &str) -> bool {
+    pin == UNDECIDED || pin == LIBRARY
+}
+
+/// The key of the twin the namespace text `t` names among `cands`: equal, a suffix of it (Go
+/// import paths, nested types' outer class), it a suffix of the key (relative namespaces), else
+/// the key containing its segments. `None` when no tier has exactly one.
+pub(super) fn match_ns(t: &str, cands: &[String]) -> Option<String> {
+    let t = dotted(t);
+    let t = t.trim_matches('.');
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(k) = cands.iter().find(|k| *k == t) {
+        return Some(k.clone());
+    }
+    let longest = cands
+        .iter()
+        .filter(|k| t.ends_with(&format!(".{k}")) || t.starts_with(&format!("{k}.")))
+        .max_by_key(|k| k.len());
+    if let Some(k) = longest {
+        return Some(k.clone());
+    }
+    let unique = |hits: Vec<&String>| match hits.as_slice() {
+        [one] => Some((*one).clone()),
+        _ => None,
+    };
+    let tail = format!(".{t}");
+    if let Some(k) = unique(cands.iter().filter(|k| k.ends_with(&tail)).collect()) {
+        return Some(k);
+    }
+    let segs: Vec<&str> = t.split('.').filter(|s| !s.is_empty()).collect();
+    unique(
+        cands
+            .iter()
+            .filter(|k| {
+                let ks: Vec<&str> = k.split('.').collect();
+                ks.windows(segs.len()).any(|w| w == segs.as_slice())
+            })
+            .collect(),
+    )
+}
+
+/// The twin a path import through an alias (`@app/services/user.service`, a tsconfig `paths`
+/// entry) names: the file key of its file name sharing the most of its segments in order.
+/// `None` on a tie.
+fn aliased_path_match(t: &str, cands: &[String]) -> Option<String> {
+    let segs: Vec<String> = (t.trim_matches(['"', '\'', '`']).split('/'))
+        .filter(|s| !matches!(*s, "" | "." | ".."))
+        .map(key_segment)
+        .collect();
+    let score = |k: &String| {
+        let ks: Vec<&str> = k.split('.').collect();
+        if ks.last().copied() != segs.last().map(String::as_str) {
+            return 0;
+        }
+        // Longest common subsequence of the segments.
+        let mut row = vec![0usize; ks.len() + 1];
+        for s in &segs {
+            let mut diag = 0;
+            for (j, k) in ks.iter().enumerate() {
+                let up = row[j + 1];
+                row[j + 1] = if s == k { diag + 1 } else { up.max(row[j]) };
+                diag = up;
+            }
+        }
+        row[ks.len()]
+    };
+    let scored: Vec<(usize, &String)> = cands.iter().map(|k| (score(k), k)).collect();
+    let best = scored.iter().map(|(n, _)| *n).max().filter(|n| *n > 0)?;
+    match scored
+        .iter()
+        .filter(|(n, _)| *n == best)
+        .collect::<Vec<_>>()[..]
+    {
+        [(_, k)] => Some((*k).clone()),
+        _ => None,
+    }
+}
+
+/// A path segment as a file key spells it: `user.service` -> `user_service`.
+fn key_segment(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// The written spelling of `name` in the type text `raw`: its qualifier and local name
+/// (`legacy.User` -> `legacy`, `User`; `LegacyUser`, an alias, as is). Plain `name` if absent.
+fn written_parts(facts: &FileFacts, raw: &str, name: &str) -> (Option<String>, String) {
+    let ci = facts.lang.is_case_insensitive();
+    let alias_of = |local: &str| {
+        facts
+            .imports
+            .iter()
+            .any(|i| eq_name(&i.local_name, local, ci) && eq_name(&i.original_name, name, ci))
+    };
+    for tok in
+        raw.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '.' | ':' | '\\')))
+    {
+        let tok = tok.trim_matches([':', '.']);
+        let (qual, last) = match tok.rfind(['.', ':', '\\']) {
+            Some(i) => (Some(tok[..i].trim_end_matches(':')), &tok[i + 1..]),
+            None => (None, tok),
+        };
+        if !last.is_empty() && (eq_name(last, name, ci) || alias_of(last)) {
+            return (
+                qual.filter(|q| !q.is_empty()).map(str::to_string),
+                last.to_string(),
+            );
+        }
+    }
+    (None, name.to_string())
+}
+
+impl QuerySession {
+    /// Records the types of a just loaded file by name (and the homes of the shared names).
+    pub(super) fn index_types(&mut self, path: &Path) {
+        let Some(f) = self.files.get(path) else {
+            return;
+        };
+        let fam = family(path, f.lang);
+        let names: Vec<String> = f.types.iter().map(|t| fold_case(&t.name)).collect();
+        for (i, name) in names.into_iter().enumerate() {
+            let e = self.named_types.entry(name.clone()).or_default();
+            if e.entries.iter().any(|(p, j, _, _)| p == path && *j == i) {
+                continue;
+            }
+            e.entries.push((path.to_path_buf(), i, None, fam));
+            if e.entries.len() < 2 {
+                continue;
+            }
+            let todo: Vec<(usize, PathBuf, usize)> = e
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, _, h, _))| h.is_none())
+                .map(|(k, (p, j, _, _))| (k, p.clone(), *j))
+                .collect();
+            let found: Vec<(usize, Option<String>)> = todo
+                .into_iter()
+                .map(|(k, p, j)| (k, self.type_home(&p, j)))
+                .collect();
+            let Some(e) = self.named_types.get_mut(&name) else {
+                continue;
+            };
+            for (k, h) in found {
+                e.entries[k].2 = h;
+            }
+            let mut homes: Vec<(LangId, String)> = e
+                .entries
+                .iter()
+                .filter_map(|x| Some((x.3, x.2.clone()?)))
+                .collect();
+            homes.sort_by(|a, b| a.1.cmp(&b.1));
+            homes.dedup();
+            e.homes = homes;
+        }
+    }
+
+    /// The homes of the repo's same-named types `name`, when two or more differ: of the
+    /// language family of `from` (a file), or of any language.
+    pub(super) fn twin_homes(&self, name: &str, from: Option<&FileFacts>) -> Option<Vec<String>> {
+        let e = self.named_types.get(&fold_case(name))?;
+        if e.homes.len() < 2 {
+            return None;
+        }
+        let fam = from.map(|f| family(&f.path, f.lang));
+        let mut homes: Vec<String> = e
+            .homes
+            .iter()
+            .filter(|(l, _)| fam.is_none_or(|f| f == *l))
+            .map(|(_, h)| h.clone())
+            .collect();
+        homes.dedup();
+        (homes.len() >= 2).then_some(homes)
+    }
+
+    /// The key that tells a file apart: its root-relative path without extension, dotted.
+    pub(super) fn file_key(&self, path: &Path) -> String {
+        let rel = path
+            .strip_prefix(&self.root)
+            .unwrap_or(path)
+            .with_extension("");
+        rel.components()
+            .filter_map(|c| c.as_os_str().to_str())
+            .map(key_segment)
+            .collect::<Vec<_>>()
+            .join(".")
+    }
+
+    /// The namespace (C#, VB, PHP, C++), enclosing modules and classes (Ruby) or package (Java,
+    /// Kotlin, Scala, Go) that declares the text at byte `at` of `path`, dotted; `None` outside
+    /// any.
+    // shortcut: the nearest declaration before `at` counts, nesting and closed blocks aside (but
+    // VB's `End Namespace`); track braces if types after a closed namespace show up.
+    fn namespace_at(&self, path: &Path, lang: LangId, at: usize) -> Option<String> {
+        let src = self.sources.get(path)?;
+        let before = src.get(..at.min(src.len()))?;
+        match lang {
+            LangId::Java | LangId::Kotlin | LangId::Scala => {
+                return source_package(src).map(dotted);
+            }
+            LangId::Go => {
+                return path
+                    .parent()
+                    .and_then(Path::file_name)
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string);
+            }
+            _ => {}
+        }
+        // Ruby nests classes and modules as namespaces: the ones around `at`.
+        if lang == LangId::Ruby {
+            let f = self.files.get(path)?;
+            let mut around: Vec<&TypeDef> = f
+                .types
+                .iter()
+                .filter(|t| t.span.start_byte < at && at < t.span.end_byte)
+                .collect();
+            around.sort_by_key(|t| t.span.start_byte);
+            let names: Vec<&str> = around.iter().map(|t| t.name.as_str()).collect();
+            return (!names.is_empty()).then(|| names.join("."));
+        }
+        let kw = "namespace ";
+        let mut closed = 0usize;
+        for line in before.lines().rev() {
+            let l = line.trim_start();
+            let lower = l.to_ascii_lowercase();
+            if lang == LangId::VisualBasic && lower.starts_with("end namespace") {
+                closed += 1;
+                continue;
+            }
+            let head = if lang == LangId::VisualBasic {
+                lower.starts_with(kw).then(|| &l[kw.len()..])
+            } else {
+                l.strip_prefix(kw)
+            };
+            let Some(rest) = head else {
+                continue;
+            };
+            if closed > 0 {
+                closed -= 1;
+                continue;
+            }
+            let rest = rest.trim_start();
+            let end = rest
+                .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | ':' | '\\')))
+                .unwrap_or(rest.len());
+            let name = dotted(&rest[..end]);
+            let name = name.trim_matches('.');
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        }
+        None
+    }
+
+    /// The home of type `idx` of the loaded file `path` (see [`Self::home_at`]).
+    fn type_home(&self, path: &Path, idx: usize) -> Option<String> {
+        let f = self.files.get(path)?;
+        let td = f.types.get(idx)?;
+        Some(self.home_at(path, code_lang(path, f.lang), td.span.start_byte))
+    }
+
+    /// Where a type declared at byte `at` of `path` lives: its package or namespace where the
+    /// language has them (`GLOBAL` outside any: a partial class or reopened Ruby class spread
+    /// over files stays one type), else the file.
+    fn home_at(&self, path: &Path, lang: LangId, at: usize) -> String {
+        match lang {
+            LangId::Java
+            | LangId::Kotlin
+            | LangId::Scala
+            | LangId::Go
+            | LangId::CSharp
+            | LangId::VisualBasic
+            | LangId::Php
+            | LangId::Cpp
+            | LangId::C
+            | LangId::Ruby => self
+                .namespace_at(path, lang, at)
+                .unwrap_or_else(|| GLOBAL.to_string()),
+            _ => self.file_key(path),
+        }
+    }
+
+    /// The home of the type `owner` that declares something at `span` of `path`: the one whose
+    /// span holds it, else the file's only type of that name.
+    pub(super) fn owner_home(
+        &self,
+        path: &Path,
+        owner: &str,
+        span: Option<&Span>,
+    ) -> Option<String> {
+        let f = self.files.get(path)?;
+        let ci = f.lang.is_case_insensitive();
+        let named: Vec<usize> = (0..f.types.len())
+            .filter(|&i| eq_name(&f.types[i].name, owner, ci))
+            .collect();
+        let inside = span.and_then(|s| {
+            named
+                .iter()
+                .copied()
+                .filter(|&i| span_within(s, &f.types[i].span))
+                .min_by_key(|&i| f.types[i].span.end_byte - f.types[i].span.start_byte)
+        });
+        match (inside, named.as_slice()) {
+            (Some(i), _) => self.type_home(path, i),
+            (None, [i]) => self.type_home(path, *i),
+            // C++ `void billing::Client::send()` outside the class: by its namespace.
+            (None, [_, ..]) => {
+                span.map(|s| self.home_at(path, code_lang(path, f.lang), s.start_byte))
+            }
+            (None, []) => None,
+        }
+    }
+
+    /// Whether a definition owned by `owner` at `span` of `path` belongs to the twin `pin`.
+    /// Go keeps its old reading: a package directory or `package` clause of that name.
+    pub(super) fn in_home(&self, path: &Path, owner: &str, span: Option<&Span>, pin: &str) -> bool {
+        self.in_package(path, pin)
+            || self.owner_home(path, owner, span).is_some_and(|h| h == pin)
+            // Methods declared apart from their type (Go, Rust `impl`, C# partial elsewhere).
+            || self.files.get(path).is_some_and(|f| {
+                let ci = f.lang.is_case_insensitive();
+                !f.types.iter().any(|t| eq_name(&t.name, owner, ci))
+                    && self.home_at(
+                        path,
+                        code_lang(path, f.lang),
+                        span.map_or(0, |s| s.start_byte),
+                    ) == pin
+            })
+    }
+
+    /// Which of the twins `cands` the name `local` (qualified by `qual`) means where `facts`'
+    /// file writes it, at byte `at` when known: a qualifier or alias, the file's own type, its
+    /// import, its own package or namespace, then the one namespace it opens. `LIBRARY` when it
+    /// imports the name from elsewhere; `None` when nothing decides.
+    pub(super) fn decide_home(
+        &self,
+        facts: &FileFacts,
+        qual: Option<&str>,
+        local: &str,
+        name: &str,
+        cands: &[String],
+        at: Option<usize>,
+    ) -> Option<String> {
+        let lang = code_lang(&facts.path, facts.lang);
+        let ci = lang.is_case_insensitive();
+        let in_cands = |k: &String| cands.contains(k);
+        let one = |mut ks: Vec<String>| {
+            ks.sort();
+            ks.dedup();
+            match ks.as_slice() {
+                [k] => Some(k.clone()),
+                _ => None,
+            }
+        };
+        // The twins an import's files declare (TS, Python, Rust), else its text names.
+        let via_import = |imp: &Import, text: &str| {
+            let files = self.import_files(&facts.path, lang, imp);
+            let ks: Vec<String> = files
+                .iter()
+                .flat_map(|p| match self.files.get(p) {
+                    Some(f) => f
+                        .types
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, t)| eq_name(&t.name, name, ci))
+                        .filter_map(|(i, _)| self.type_home(p, i))
+                        .collect::<Vec<_>>(),
+                    None => vec![self.file_key(p)],
+                })
+                .filter(in_cands)
+                .collect();
+            one(ks).or_else(|| match_ns(text, cands)).or_else(|| {
+                matches!(lang, LangId::TypeScript | LangId::JavaScript)
+                    .then(|| aliased_path_match(&imp.module_path, cands))?
+            })
+        };
+        if let Some(q) = qual {
+            let head = q.split(['.', ':', '\\']).next().unwrap_or(q);
+            if let Some(imp) = facts
+                .imports
+                .iter()
+                .find(|i| eq_name(&i.local_name, head, ci) && !eq_name(&i.local_name, local, ci))
+            {
+                let module = imp
+                    .module_path
+                    .trim_matches(['"', '\'', '`'])
+                    .trim_start_matches("import ");
+                let rest = &q[head.len()..];
+                let last = dotted(module);
+                let last = last.rsplit('.').next().unwrap_or_default();
+                let text = if imp.original_name == "*" || eq_name(last, &imp.original_name, ci) {
+                    format!("{module}{rest}")
+                } else {
+                    format!("{module}.{}{rest}", imp.original_name)
+                };
+                if let Some(k) = via_import(imp, &text) {
+                    return Some(k);
+                }
+            }
+            return match_ns(q, cands);
+        }
+        let own_at = at.unwrap_or(0);
+        let own: Vec<String> = facts
+            .types
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| eq_name(&t.name, local, ci))
+            .filter_map(|(i, _)| self.type_home(&facts.path, i))
+            .collect();
+        if !own.is_empty() {
+            if let Some(k) = one(own.clone()) {
+                return Some(k);
+            }
+            // The innermost same-named type around `at`, else the nearest enclosing scope's.
+            let around = facts
+                .types
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| {
+                    eq_name(&t.name, local, ci)
+                        && t.span.start_byte <= own_at
+                        && own_at < t.span.end_byte
+                })
+                .max_by_key(|(_, t)| t.span.start_byte);
+            if let Some((i, _)) = around {
+                return self.type_home(&facts.path, i);
+            }
+            let here = self.home_at(&facts.path, lang, own_at);
+            let mut ns = here.as_str();
+            loop {
+                if own.iter().any(|k| k == ns) {
+                    return Some(ns.to_string());
+                }
+                ns = ns.rsplit_once('.')?.0;
+            }
+        }
+        if let Some(imp) = facts
+            .imports
+            .iter()
+            .find(|i| eq_name(&i.local_name, local, ci) && i.original_name != "*")
+        {
+            let module = imp
+                .module_path
+                .trim_matches(['"', '\'', '`'])
+                .trim_start_matches("import ")
+                .trim_start_matches("static ");
+            // `a.b.Client` names its package `a.b`; Python's `from a.b import Client` names it.
+            let module = match module.split_once(".{") {
+                Some((pkg, _)) => pkg.to_string(),
+                None => {
+                    let d = dotted(module);
+                    match d.rsplit_once('.') {
+                        Some((pkg, last)) if eq_name(last, &imp.original_name, ci) => {
+                            pkg.to_string()
+                        }
+                        _ => d,
+                    }
+                }
+            };
+            if let Some(k) = via_import(imp, &module) {
+                return Some(k);
+            }
+            // A package's import names its type exactly: none of the repo's.
+            let exact_imports = matches!(
+                lang,
+                LangId::Java | LangId::Kotlin | LangId::Scala | LangId::Php | LangId::CSharp
+            );
+            return exact_imports.then(|| LIBRARY.to_string());
+        }
+        let src = self.sources.get(&facts.path).map_or("", String::as_str);
+        {
+            // C# and Ruby resolve outward through the enclosing namespaces.
+            let here = self.home_at(&facts.path, lang, own_at);
+            let mut ns = here.as_str();
+            loop {
+                if let Some(k) = cands.iter().find(|k| *k == ns) {
+                    return Some(k.clone());
+                }
+                match ns.rsplit_once('.') {
+                    Some((outer, _)) if matches!(lang, LangId::CSharp | LangId::Ruby) => ns = outer,
+                    _ => break,
+                }
+            }
+        }
+        // Namespaces the file opens whole: Java/Kotlin `.*`, Scala `._`, C# `using`, VB
+        // `Imports`, C++ `using namespace`.
+        let mut opened: Vec<String> = wildcard_imports(src)
+            .into_iter()
+            .chain(src.lines().take(200).filter_map(|l| {
+                l.trim()
+                    .strip_prefix("using namespace ")
+                    .map(|r| r.trim_end_matches(';').trim())
+            }))
+            .filter_map(|w| match_ns(w, cands))
+            .collect();
+        if lang == LangId::VisualBasic {
+            opened.extend(
+                facts
+                    .imports
+                    .iter()
+                    .filter_map(|i| match_ns(&i.module_path, cands)),
+            );
+        }
+        one(opened)
+    }
+
+    /// `resolved`, the type the text `raw` of `facts`' file names, pinned to its twin when the
+    /// repo has several of its name (unchanged otherwise, or when already qualified).
+    pub(super) fn pin(
+        &self,
+        facts: &FileFacts,
+        raw: &str,
+        resolved: String,
+        at: Option<usize>,
+    ) -> String {
+        if resolved.is_empty()
+            || !resolved
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+        {
+            return resolved;
+        }
+        let Some(cands) = self.twin_homes(&resolved, Some(facts)) else {
+            return resolved;
+        };
+        let (qual, local) = written_parts(facts, raw, &resolved);
+        let key = self
+            .decide_home(facts, qual.as_deref(), &local, &resolved, &cands, at)
+            .unwrap_or_else(|| UNDECIDED.to_string());
+        format!("{key}.{resolved}")
+    }
+
+    /// The type `tr` of `facts`' file names, as [`qualified_type`] reads it, pinned.
+    pub(super) fn pinned_type(&self, facts: &FileFacts, tr: &TypeRef, at: Option<usize>) -> String {
+        self.pin(facts, &tr.raw, qualified_type(facts, tr), at)
+    }
+
+    /// A type name the file writes, through its import alias, pinned.
+    pub(super) fn pinned_name(&self, facts: &FileFacts, name: &str) -> String {
+        self.pin(facts, name, resolve_import_alias(facts, name), None)
+    }
+
+    /// Whether `f` may declare members of the twin `pin` of `owner`: it declares no type of
+    /// that name (members apart from their type), or one of that home.
+    pub(super) fn may_declare(&self, f: &FileFacts, owner: &str, pin: &str) -> bool {
+        let ci = f.lang.is_case_insensitive();
+        let mut named = f
+            .types
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| eq_name(&t.name, owner, ci))
+            .peekable();
+        named.peek().is_none()
+            || self.in_package(&f.path, pin)
+            || named.any(|(i, _)| self.type_home(&f.path, i).is_some_and(|h| h == pin))
+    }
+}

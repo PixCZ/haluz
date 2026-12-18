@@ -674,12 +674,46 @@ fn extract_call(
     });
 }
 
+/// The class a call constructs, as written: `Store()`, or `shipping.Store()` with the module
+/// qualifier kept so the resolver can tell same-named classes apart.
+fn constructed_class(func: Node<'_>, src: &[u8]) -> Option<String> {
+    let upper = |n: Node<'_>| {
+        node_text(n, src)
+            .chars()
+            .next()
+            .is_some_and(char::is_uppercase)
+    };
+    let dotted = |mut n: Node<'_>| loop {
+        match n.kind() {
+            "identifier" => return node_text(n, src) != "self",
+            "attribute" => match n.child_by_field_name("object") {
+                Some(o) => n = o,
+                None => return false,
+            },
+            _ => return false,
+        }
+    };
+    match func.kind() {
+        "identifier" if upper(func) => Some(node_text(func, src).to_string()),
+        "attribute"
+            if func.child_by_field_name("attribute").is_some_and(upper)
+                && func.child_by_field_name("object").is_some_and(dotted) =>
+        {
+            Some(node_text(func, src).to_string())
+        }
+        _ => None,
+    }
+}
+
 fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
     let node = unwrap_await(node);
     match node.kind() {
         "call" => {
             let func = unwrap_parens(node.child_by_field_name("function")?);
             let arg_count = named_child_count(node.child_by_field_name("arguments"));
+            if let Some(t) = constructed_class(func, src) {
+                return Some(TypeSource::Constructed(t));
+            }
             match func.kind() {
                 "attribute" => Some(TypeSource::CallReturn {
                     receiver: func
@@ -688,18 +722,11 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
                     method: node_text(func.child_by_field_name("attribute")?, src).to_string(),
                     arg_count,
                 }),
-                "identifier" => {
-                    let name = node_text(func, src);
-                    if name.chars().next().is_some_and(|c| c.is_uppercase()) {
-                        Some(TypeSource::Constructed(name.to_string()))
-                    } else {
-                        Some(TypeSource::CallReturn {
-                            receiver: None,
-                            method: name.to_string(),
-                            arg_count,
-                        })
-                    }
-                }
+                "identifier" => Some(TypeSource::CallReturn {
+                    receiver: None,
+                    method: node_text(func, src).to_string(),
+                    arg_count,
+                }),
                 _ => None,
             }
         }
@@ -749,6 +776,9 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
         "call" => {
             let func = unwrap_parens(node.child_by_field_name("function")?);
             let arg_count = named_child_count(node.child_by_field_name("arguments"));
+            if let Some(t) = constructed_class(func, src) {
+                return Some(ReceiverExpr::Constructed(t));
+            }
             match func.kind() {
                 "attribute" => Some(ReceiverExpr::CallChain {
                     receiver: func
@@ -758,18 +788,11 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
                     method: node_text(func.child_by_field_name("attribute")?, src).to_string(),
                     arg_count,
                 }),
-                "identifier" => {
-                    let name = node_text(func, src);
-                    if name.chars().next().is_some_and(|c| c.is_uppercase()) {
-                        Some(ReceiverExpr::Constructed(name.to_string()))
-                    } else {
-                        Some(ReceiverExpr::CallChain {
-                            receiver: None,
-                            method: name.to_string(),
-                            arg_count,
-                        })
-                    }
-                }
+                "identifier" => Some(ReceiverExpr::CallChain {
+                    receiver: None,
+                    method: node_text(func, src).to_string(),
+                    arg_count,
+                }),
                 _ => None,
             }
         }
@@ -809,16 +832,8 @@ fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
             "identifier" => ArgExpr::Ident(node_text(arg, src).to_string()),
             "call" => arg
                 .child_by_field_name("function")
-                .and_then(|f| {
-                    let f = unwrap_parens(f);
-                    if f.kind() == "identifier" {
-                        let name = node_text(f, src);
-                        if name.chars().next().is_some_and(|c| c.is_uppercase()) {
-                            return Some(ArgExpr::Constructed(name.to_string()));
-                        }
-                    }
-                    None
-                })
+                .and_then(|f| constructed_class(unwrap_parens(f), src))
+                .map(ArgExpr::Constructed)
                 .unwrap_or(ArgExpr::Unknown),
             _ => parse_literal(arg).map_or(ArgExpr::Unknown, ArgExpr::Literal),
         };

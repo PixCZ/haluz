@@ -7083,6 +7083,1175 @@ struct S {
             "",
         )],
     },
+    Case {
+        lang: "ts-same-named-classes",
+        files: &[
+            (
+                "src/billing/invoice.ts",
+                r##"export class Invoice {
+  total(): number { return 1; }
+}
+"##,
+            ),
+            (
+                "src/shipping/invoice.ts",
+                r##"export class Invoice {
+  total(): number { return 2; }
+}
+"##,
+            ),
+            (
+                "src/shipping/factory.ts",
+                r##"import { Invoice } from './invoice';
+export function makeShip(): Invoice { return new Invoice(); }
+"##,
+            ),
+            (
+                "src/log/logger.ts",
+                r##"export class Logger {
+  log(m: string): void {}
+}
+"##,
+            ),
+            (
+                "src/audit.ts",
+                r##"import { Logger } from './log/logger';
+export function audit(l: Logger) { l.log('own'); }
+"##,
+            ),
+            (
+                "src/app.ts",
+                r##"import { Invoice } from './billing/invoice';
+import { Invoice as ShipInvoice } from './shipping/invoice';
+import * as ship from './shipping/invoice';
+import { makeShip } from './shipping/factory';
+import { Logger } from '@nestjs/common';
+export class App {
+  private bill: Invoice = new Invoice();
+  private parcel: ShipInvoice;
+  private logger = new Logger('app');
+  constructor(parcel: ShipInvoice) { this.parcel = parcel; }
+  run(list: ship.Invoice[]): void {
+    this.bill.total(); // b1
+    this.parcel.total(); // s1
+    makeShip().total(); // s2
+    new ShipInvoice().total(); // s3
+    const n: ship.Invoice = makeShip();
+    n.total(); // s4
+    list.forEach(i => i.total()); // s5
+    this.logger.log('x'); // lib
+  }
+}
+"##,
+            ),
+        ],
+        checks: &[
+            Has("src/billing/invoice.ts Invoice.total", "b1", "exact"),
+            Not("src/shipping/invoice.ts Invoice.total", "b1", ""),
+            Has("src/shipping/invoice.ts Invoice.total", "s1", "exact"),
+            Not("src/billing/invoice.ts Invoice.total", "s1", ""),
+            Has("src/shipping/invoice.ts Invoice.total", "s2", "exact"),
+            Not("src/billing/invoice.ts Invoice.total", "s2", ""),
+            Has("src/shipping/invoice.ts Invoice.total", "s3", "exact"),
+            Not("src/billing/invoice.ts Invoice.total", "s3", ""),
+            Has("src/shipping/invoice.ts Invoice.total", "s4", "exact"),
+            Not("src/billing/invoice.ts Invoice.total", "s4", ""),
+            Has("src/shipping/invoice.ts Invoice.total", "s5", "exact"),
+            Not("src/billing/invoice.ts Invoice.total", "s5", ""),
+            Has("Logger.log", "own", "exact"),
+            Not("Logger.log", "lib", "exact"),
+            NoOut("App.run", "log/logger.ts"),
+        ],
+    },
+    Case {
+        lang: "java-same-named-classes",
+        files: &[
+            (
+                "src/shop/billing/Invoice.java",
+                r##"package shop.billing;
+public class Invoice {
+  public static final int MAX = 1;
+  public int amount;
+  public int total() { return 1; }
+}
+"##,
+            ),
+            (
+                "src/shop/shipping/Invoice.java",
+                r##"package shop.shipping;
+public class Invoice {
+  public static final int MAX = 2;
+  public int amount;
+  public int total() { return 2; }
+}
+"##,
+            ),
+            (
+                "src/shop/shipping/Factory.java",
+                r##"package shop.shipping;
+public class Factory {
+  public static Invoice make() { return new Invoice(); }
+}
+"##,
+            ),
+            (
+                "src/shop/log/Logger.java",
+                r##"package shop.log;
+public class Logger {
+  public void info(String m) {}
+}
+"##,
+            ),
+            (
+                "src/shop/app/Audit.java",
+                r##"package shop.app;
+import shop.log.Logger;
+public class Audit {
+  void go(Logger l) { l.info("own"); }
+}
+"##,
+            ),
+            (
+                "src/shop/app/Checkout.java",
+                r##"package shop.app;
+import shop.billing.Invoice;
+import shop.shipping.Factory;
+import java.util.List;
+import java.util.Optional;
+import java.util.logging.Logger;
+public class Checkout {
+  private final Invoice bill = new Invoice();
+  private shop.shipping.Invoice parcel;
+  private final Logger log = Logger.getLogger("x");
+  int run(List<shop.shipping.Invoice> list) {
+    int n = bill.total(); // b1
+    n += parcel.total(); // s1
+    n += Factory.make().total(); // s2
+    n += list.stream().mapToInt(shop.shipping.Invoice::total).sum(); // s3
+    n += list.stream().mapToInt(i -> i.total()).sum(); // s4
+    n += Optional.of(bill).map(Invoice::total).orElse(0); // b2
+    log.info("x"); // lib
+    n += bill.amount; // fb
+    n += parcel.amount; // fs
+    n += Invoice.MAX; // cb
+    n += shop.shipping.Invoice.MAX; // cs
+    return n;
+  }
+}
+"##,
+            ),
+        ],
+        checks: &[
+            Has("src/shop/billing/Invoice.java Invoice.total", "b1", "exact"),
+            Not("src/shop/shipping/Invoice.java Invoice.total", "b1", ""),
+            Has("src/shop/billing/Invoice.java Invoice.total", "b2", "exact"),
+            Not("src/shop/shipping/Invoice.java Invoice.total", "b2", ""),
+            Has(
+                "src/shop/shipping/Invoice.java Invoice.total",
+                "s1",
+                "exact",
+            ),
+            Not("src/shop/billing/Invoice.java Invoice.total", "s1", ""),
+            Has(
+                "src/shop/shipping/Invoice.java Invoice.total",
+                "s2",
+                "exact",
+            ),
+            Not("src/shop/billing/Invoice.java Invoice.total", "s2", ""),
+            Has(
+                "src/shop/shipping/Invoice.java Invoice.total",
+                "s3",
+                "exact",
+            ),
+            Not("src/shop/billing/Invoice.java Invoice.total", "s3", ""),
+            Has(
+                "src/shop/shipping/Invoice.java Invoice.total",
+                "s4",
+                "exact",
+            ),
+            Not("src/shop/billing/Invoice.java Invoice.total", "s4", ""),
+            Has("src/shop/billing/Invoice.java Invoice.amount", "fb", ""),
+            Not("src/shop/billing/Invoice.java Invoice.amount", "fs", ""),
+            Has("src/shop/shipping/Invoice.java Invoice.amount", "fs", ""),
+            Not("src/shop/shipping/Invoice.java Invoice.amount", "fb", ""),
+            Has("src/shop/billing/Invoice.java Invoice.MAX", "cb", ""),
+            Not("src/shop/billing/Invoice.java Invoice.MAX", "cs", ""),
+            Has("src/shop/shipping/Invoice.java Invoice.MAX", "cs", ""),
+            Not("src/shop/shipping/Invoice.java Invoice.MAX", "cb", ""),
+            Has("Logger.info", "own", "exact"),
+            Not("Logger.info", "lib", ""),
+        ],
+    },
+    Case {
+        lang: "csharp-same-named-classes",
+        files: &[
+            (
+                "Billing/Invoice.cs",
+                r##"namespace Acme.Billing
+{
+    public class Invoice
+    {
+        public int Total() => 1;
+        public static Invoice Parse(string s) => new Invoice();
+    }
+}
+"##,
+            ),
+            (
+                "Shipping/Invoice.cs",
+                r##"namespace Acme.Shipping
+{
+    public class Invoice
+    {
+        public int Total() => 2;
+        public static Invoice Parse(string s) => new Invoice();
+    }
+}
+"##,
+            ),
+            (
+                "Shipping/Factory.cs",
+                r##"namespace Acme.Shipping
+{
+    public static class Factory
+    {
+        public static Invoice Make() => new Invoice();
+    }
+}
+"##,
+            ),
+            (
+                "App/Checkout.cs",
+                r##"using System.Collections.Generic;
+using Acme.Billing;
+using Ship = Acme.Shipping;
+namespace Acme.App
+{
+    public class Checkout
+    {
+        private readonly Invoice _bill = new Invoice();
+        private Ship.Invoice _parcel = new Ship.Invoice();
+        public int Run(List<Ship.Invoice> list)
+        {
+            int n = _bill.Total(); // b1
+            n += _parcel.Total(); // s1
+            n += Ship.Factory.Make().Total(); // s2
+            n += Ship.Invoice.Parse("x").Total(); // s3
+            foreach (var i in list) n += i.Total(); // s4
+            n += Invoice.Parse("y").Total(); // b2
+            return n;
+        }
+    }
+}
+"##,
+            ),
+        ],
+        checks: &[
+            Has("Billing/Invoice.cs Invoice.Total", "b1", "exact"),
+            Not("Shipping/Invoice.cs Invoice.Total", "b1", ""),
+            Has("Billing/Invoice.cs Invoice.Total", "b2", "exact"),
+            Not("Shipping/Invoice.cs Invoice.Total", "b2", ""),
+            Has("Shipping/Invoice.cs Invoice.Total", "s1", "exact"),
+            Not("Billing/Invoice.cs Invoice.Total", "s1", ""),
+            Has("Shipping/Invoice.cs Invoice.Total", "s2", "exact"),
+            Not("Billing/Invoice.cs Invoice.Total", "s2", ""),
+            Has("Shipping/Invoice.cs Invoice.Total", "s3", "exact"),
+            Not("Billing/Invoice.cs Invoice.Total", "s3", ""),
+            Has("Shipping/Invoice.cs Invoice.Total", "s4", "exact"),
+            Not("Billing/Invoice.cs Invoice.Total", "s4", ""),
+        ],
+    },
+    Case {
+        lang: "python-same-named-classes",
+        files: &[
+            ("shop/__init__.py", r##""##),
+            ("shop/billing/__init__.py", r##""##),
+            (
+                "shop/billing/store.py",
+                r##"class Store:
+    def save(self, tag: str) -> None:
+        print("billing", tag)
+
+    def flush(self) -> int:
+        return 0
+"##,
+            ),
+            (
+                "shop/main.py",
+                r##"from shop.billing.store import Store
+from shop.shipping import store as shipping
+from shop.shipping.store import open_store
+
+
+class Checkout:
+    def __init__(self) -> None:
+        self.store = Store()
+
+    def go(self, s: Store, t: shipping.Store) -> None:
+        self.store.save("p1")
+        s.save("p2")
+        t.save("q1")
+        shipping.Store().save("q2")
+        open_store().save("q3")
+        opened = open_store()
+        opened.save("q4")
+        Store().save("p3")
+        self.store.flush()
+"##,
+            ),
+            ("shop/shipping/__init__.py", r##""##),
+            (
+                "shop/shipping/store.py",
+                r##"class Store:
+    def save(self, tag: str) -> None:
+        print("shipping", tag)
+
+
+def open_store() -> "Store":
+    return Store()
+"##,
+            ),
+        ],
+        checks: &[
+            Has("shop/billing/store.py Store.save", "p1", "exact"),
+            Not("shop/shipping/store.py Store.save", "p1", ""),
+            Has("shop/billing/store.py Store.save", "p2", "exact"),
+            Not("shop/shipping/store.py Store.save", "p2", ""),
+            Has("shop/billing/store.py Store.save", "p3", "exact"),
+            Not("shop/shipping/store.py Store.save", "p3", ""),
+            Has("shop/shipping/store.py Store.save", "q1", "exact"),
+            Not("shop/billing/store.py Store.save", "q1", ""),
+            Has("shop/shipping/store.py Store.save", "q2", "exact"),
+            Not("shop/billing/store.py Store.save", "q2", ""),
+            Has("shop/shipping/store.py Store.save", "q3", "exact"),
+            Not("shop/billing/store.py Store.save", "q3", ""),
+            Has("shop/shipping/store.py Store.save", "q4", "exact"),
+            Not("shop/billing/store.py Store.save", "q4", ""),
+        ],
+    },
+    Case {
+        lang: "go-same-named-types",
+        files: &[
+            (
+                "app/app.go",
+                r##"package app
+
+import (
+	"example.com/go2/billing"
+	ship "example.com/go2/shipping"
+)
+
+type App struct {
+	bill *billing.Client
+	ship *ship.Client
+}
+
+func (a *App) Run(c *billing.Client) {
+	a.bill.Send("p1")
+	a.ship.Send("q1")
+	c.Send("p2")
+	billing.New().Send("p3")
+	s := ship.New("dhl")
+	s.Send("q2")
+	b := billing.New()
+	_ = b.Send("p4")
+}
+"##,
+            ),
+            (
+                "billing/client.go",
+                r##"package billing
+
+type Client struct{}
+
+func New() *Client { return &Client{} }
+
+func (c *Client) Send(tag string) error { return nil }
+"##,
+            ),
+            (
+                "go.mod",
+                r##"module example.com/go2
+
+go 1.22
+"##,
+            ),
+            (
+                "shipping/client.go",
+                r##"package shipping
+
+type Client struct{ Carrier string }
+
+func New(carrier string) *Client { return &Client{Carrier: carrier} }
+
+func (c *Client) Send(tag string) error { return nil }
+"##,
+            ),
+        ],
+        checks: &[
+            Has("billing/client.go Client.Send", "p1", "exact"),
+            Not("shipping/client.go Client.Send", "p1", ""),
+            Has("billing/client.go Client.Send", "p2", "exact"),
+            Not("shipping/client.go Client.Send", "p2", ""),
+            Has("billing/client.go Client.Send", "p3", "exact"),
+            Not("shipping/client.go Client.Send", "p3", ""),
+            Has("billing/client.go Client.Send", "p4", "exact"),
+            Not("shipping/client.go Client.Send", "p4", ""),
+            Has("shipping/client.go Client.Send", "q1", "exact"),
+            Not("billing/client.go Client.Send", "q1", ""),
+            Has("shipping/client.go Client.Send", "q2", "exact"),
+            Not("billing/client.go Client.Send", "q2", ""),
+        ],
+    },
+    Case {
+        lang: "rust-same-named-types",
+        files: &[
+            (
+                "Cargo.lock",
+                r##"# This file is automatically @generated by Cargo.
+# It is not intended for manual editing.
+version = 4
+
+[[package]]
+name = "rs2"
+version = "0.1.0"
+"##,
+            ),
+            (
+                "Cargo.toml",
+                r##"[package]
+name = "rs2"
+version = "0.1.0"
+edition = "2021"
+"##,
+            ),
+            (
+                "src/billing/mod.rs",
+                r##"pub struct Client;
+impl Client {
+    pub fn new() -> Self { Client }
+    pub fn send(&self, tag: &str) { println!("billing {tag}"); }
+}
+"##,
+            ),
+            (
+                "src/main.rs",
+                r##"mod billing;
+mod shipping;
+
+use billing::Client;
+
+struct App { bill: Client, ship: shipping::Client }
+
+impl App {
+    fn run(&self, c: &Client) {
+        self.bill.send("p1");
+        self.ship.send("q1");
+        c.send("p2");
+        Client::new().send("p3");
+        let s = shipping::Client::new("dhl");
+        s.send("q2");
+        let b = Client::new();
+        b.send("p4");
+    }
+}
+
+fn main() {
+    let a = App { bill: Client::new(), ship: shipping::Client::new("x") };
+    a.run(&Client::new());
+}
+"##,
+            ),
+            (
+                "src/shipping/mod.rs",
+                r##"pub struct Client { pub carrier: String }
+impl Client {
+    pub fn new(carrier: &str) -> Self { Client { carrier: carrier.into() } }
+    pub fn send(&self, tag: &str) { println!("shipping {tag} {}", self.carrier); }
+}
+"##,
+            ),
+        ],
+        checks: &[
+            Has("src/billing/mod.rs Client.send", "p1", "exact"),
+            Not("src/shipping/mod.rs Client.send", "p1", ""),
+            Has("src/billing/mod.rs Client.send", "p2", "exact"),
+            Not("src/shipping/mod.rs Client.send", "p2", ""),
+            Has("src/billing/mod.rs Client.send", "p3", "exact"),
+            Not("src/shipping/mod.rs Client.send", "p3", ""),
+            Has("src/billing/mod.rs Client.send", "p4", "exact"),
+            Not("src/shipping/mod.rs Client.send", "p4", ""),
+            Has("src/shipping/mod.rs Client.send", "q1", "exact"),
+            Not("src/billing/mod.rs Client.send", "q1", ""),
+            Has("src/shipping/mod.rs Client.send", "q2", "exact"),
+            Not("src/billing/mod.rs Client.send", "q2", ""),
+        ],
+    },
+    Case {
+        lang: "php-same-named-classes",
+        files: &[
+            (
+                "src/App/App.php",
+                r##"<?php
+namespace Shop\App;
+
+use Shop\Billing\Client;
+use Shop\Shipping\Client as ShipClient;
+use Shop\Shipping\Shipper;
+
+class App
+{
+    public function __construct(private Client $bill, private ShipClient $ship, private Shipper $shipper) {}
+    public function run(Client $c): void
+    {
+        $this->bill->send('p1');
+        $this->ship->send('q1');
+        $c->send('p2');
+        (new Client())->send('p3');
+        $s = $this->shipper->open();
+        $s->send('q2');
+    }
+}
+"##,
+            ),
+            (
+                "src/Billing/Client.php",
+                r##"<?php
+namespace Shop\Billing;
+class Client { public function send(string $tag): void {} }
+"##,
+            ),
+            (
+                "src/Shipping/Client.php",
+                r##"<?php
+namespace Shop\Shipping;
+class Client { public function send(string $tag): void {} }
+class Shipper { public function open(): Client { return new Client(); } }
+"##,
+            ),
+        ],
+        checks: &[
+            Has("src/Billing/Client.php Client.send", "p1", "exact"),
+            Not("src/Shipping/Client.php Client.send", "p1", ""),
+            Has("src/Billing/Client.php Client.send", "p2", "exact"),
+            Not("src/Shipping/Client.php Client.send", "p2", ""),
+            Has("src/Billing/Client.php Client.send", "p3", "exact"),
+            Not("src/Shipping/Client.php Client.send", "p3", ""),
+            Has("src/Shipping/Client.php Client.send", "q1", "exact"),
+            Not("src/Billing/Client.php Client.send", "q1", ""),
+            Has("src/Shipping/Client.php Client.send", "q2", "exact"),
+            Not("src/Billing/Client.php Client.send", "q2", ""),
+        ],
+    },
+    Case {
+        lang: "vb-same-named-classes",
+        files: &[
+            (
+                "App.vb",
+                r##"Imports Billing
+
+Public Class App
+    Private ReadOnly _bill As New Client()
+    Private ReadOnly _ship As New Shipping.Client()
+    Private ReadOnly _shipper As New Shipping.Shipper()
+
+    Public Sub Run(c As Client)
+        _bill.Send("p1")
+        _ship.Send("q1")
+        c.Send("p2")
+        Dim s = _shipper.Open()
+        s.Send("q2")
+    End Sub
+End Class
+"##,
+            ),
+            (
+                "Clients.vb",
+                r##"Namespace Billing
+    Public Class Client
+        Public Sub Send(tag As String)
+        End Sub
+    End Class
+End Namespace
+
+Namespace Shipping
+    Public Class Client
+        Public Sub Send(tag As String)
+        End Sub
+    End Class
+    Public Class Shipper
+        Public Function Open() As Client
+            Return New Client()
+        End Function
+    End Class
+End Namespace
+"##,
+            ),
+        ],
+        checks: &[
+            Has("Billing.Client.Send", "p1", "exact"),
+            Not("Shipping.Client.Send", "p1", ""),
+            Has("Billing.Client.Send", "p2", "exact"),
+            Not("Shipping.Client.Send", "p2", ""),
+            Has("Shipping.Client.Send", "q1", "exact"),
+            Not("Billing.Client.Send", "q1", ""),
+            Has("Shipping.Client.Send", "q2", "exact"),
+            Not("Billing.Client.Send", "q2", ""),
+        ],
+    },
+    Case {
+        lang: "cpp-same-named-classes",
+        files: &[
+            (
+                "src/app.cpp",
+                r##"#include "clients.h"
+using billing::Client;
+class App {
+public:
+    void run(Client& c, shipping::Client& s) {
+        bill_.send("p1");
+        ship_.send("q1");
+        c.send("p2");
+        s.send("q2");
+        Client().send("p3");
+        shipping::Client local;
+        local.send("q3");
+    }
+private:
+    Client bill_;
+    shipping::Client ship_;
+};
+"##,
+            ),
+            (
+                "src/clients.h",
+                r##"#pragma once
+#include <string>
+namespace billing {
+class Client {
+public:
+    void send(const std::string& tag) {}
+};
+}
+namespace shipping {
+class Client {
+public:
+    void send(const std::string& tag) {}
+};
+}
+"##,
+            ),
+        ],
+        checks: &[
+            Has("billing.Client.send", "p1", "exact"),
+            Not("shipping.Client.send", "p1", ""),
+            Has("billing.Client.send", "p2", "exact"),
+            Not("shipping.Client.send", "p2", ""),
+            Has("shipping.Client.send", "q1", "exact"),
+            Not("billing.Client.send", "q1", ""),
+            Has("shipping.Client.send", "q2", "exact"),
+            Not("billing.Client.send", "q2", ""),
+            Has("shipping.Client.send", "q3", "exact"),
+            Not("billing.Client.send", "q3", ""),
+        ],
+    },
+    Case {
+        lang: "ruby-same-named-classes",
+        files: &[(
+            "lib/stores.rb",
+            r##"module Billing
+  class Store
+    def put(tag); end
+  end
+end
+
+module Shipping
+  class Store
+    def put(tag); end
+  end
+end
+
+class App
+  def run
+    Billing::Store.new.put('p1')
+    s = Shipping::Store.new
+    s.put('q1')
+    b = Billing::Store.new
+    b.put('p2')
+  end
+end
+"##,
+        )],
+        checks: &[
+            Has("Billing.Store.put", "p1", "exact"),
+            Not("Shipping.Store.put", "p1", ""),
+            Has("Billing.Store.put", "p2", "exact"),
+            Not("Shipping.Store.put", "p2", ""),
+            Has("Shipping.Store.put", "q1", "exact"),
+            Not("Billing.Store.put", "q1", ""),
+        ],
+    },
+    Case {
+        lang: "scala-same-named-classes",
+        files: &[
+            (
+                "src/main/scala/shop/app/App.scala",
+                r##"package shop.app
+
+import shop.billing.Client
+import shop.shipping.Shipper
+
+class App(bill: Client, ship: shop.shipping.Client, shipper: Shipper) {
+  def run(c: Client): Unit = {
+    bill.send("p1")
+    ship.send("q1")
+    c.send("p2")
+    new Client().send("p3")
+    val s = shipper.open()
+    s.send("q2")
+  }
+}
+"##,
+            ),
+            (
+                "src/main/scala/shop/billing/Client.scala",
+                r##"package shop.billing
+
+class Client {
+  def send(tag: String): Unit = println(s"billing $tag")
+}
+"##,
+            ),
+            (
+                "src/main/scala/shop/shipping/Client.scala",
+                r##"package shop.shipping
+
+class Client(val carrier: String) {
+  def send(tag: String): Unit = println(s"shipping $tag")
+}
+class Shipper {
+  def open(): Client = new Client("dhl")
+}
+"##,
+            ),
+        ],
+        checks: &[
+            Has(
+                "src/main/scala/shop/billing/Client.scala Client.send",
+                "p1",
+                "exact",
+            ),
+            Not(
+                "src/main/scala/shop/shipping/Client.scala Client.send",
+                "p1",
+                "",
+            ),
+            Has(
+                "src/main/scala/shop/billing/Client.scala Client.send",
+                "p2",
+                "exact",
+            ),
+            Not(
+                "src/main/scala/shop/shipping/Client.scala Client.send",
+                "p2",
+                "",
+            ),
+            Has(
+                "src/main/scala/shop/billing/Client.scala Client.send",
+                "p3",
+                "exact",
+            ),
+            Not(
+                "src/main/scala/shop/shipping/Client.scala Client.send",
+                "p3",
+                "",
+            ),
+            Has(
+                "src/main/scala/shop/shipping/Client.scala Client.send",
+                "q1",
+                "exact",
+            ),
+            Not(
+                "src/main/scala/shop/billing/Client.scala Client.send",
+                "q1",
+                "",
+            ),
+            Has(
+                "src/main/scala/shop/shipping/Client.scala Client.send",
+                "q2",
+                "exact",
+            ),
+            Not(
+                "src/main/scala/shop/billing/Client.scala Client.send",
+                "q2",
+                "",
+            ),
+        ],
+    },
+    Case {
+        lang: "kotlin-same-named-classes",
+        files: &[
+            (
+                "src/main/kotlin/shop/app/App.kt",
+                r##"package shop.app
+
+import shop.billing.Client
+import shop.shipping.Shipper
+import shop.shipping.Client as ShipClient
+
+class App(private val bill: Client, private val ship: ShipClient, private val shipper: Shipper) {
+    fun run(c: Client) {
+        bill.send("p1")
+        ship.send("q1")
+        c.send("p2")
+        Client().send("p3")
+        val s = shipper.open()
+        s.send("q2")
+        shipper.open().send("q3")
+        val explicit: shop.shipping.Client = ShipClient("x")
+        explicit.send("q4")
+    }
+}
+"##,
+            ),
+            (
+                "src/main/kotlin/shop/billing/Client.kt",
+                r##"package shop.billing
+
+class Client {
+    fun send(tag: String) = println("billing $tag")
+}
+"##,
+            ),
+            (
+                "src/main/kotlin/shop/shipping/Client.kt",
+                r##"package shop.shipping
+
+class Client(val carrier: String) {
+    fun send(tag: String) = println("shipping $tag")
+}
+
+class Shipper {
+    fun open(): Client = Client("dhl")
+}
+"##,
+            ),
+        ],
+        checks: &[
+            Has(
+                "src/main/kotlin/shop/billing/Client.kt Client.send",
+                "p1",
+                "exact",
+            ),
+            Not(
+                "src/main/kotlin/shop/shipping/Client.kt Client.send",
+                "p1",
+                "",
+            ),
+            Has(
+                "src/main/kotlin/shop/billing/Client.kt Client.send",
+                "p2",
+                "exact",
+            ),
+            Not(
+                "src/main/kotlin/shop/shipping/Client.kt Client.send",
+                "p2",
+                "",
+            ),
+            Has(
+                "src/main/kotlin/shop/billing/Client.kt Client.send",
+                "p3",
+                "exact",
+            ),
+            Not(
+                "src/main/kotlin/shop/shipping/Client.kt Client.send",
+                "p3",
+                "",
+            ),
+            Has(
+                "src/main/kotlin/shop/shipping/Client.kt Client.send",
+                "q1",
+                "exact",
+            ),
+            Not(
+                "src/main/kotlin/shop/billing/Client.kt Client.send",
+                "q1",
+                "",
+            ),
+            Has(
+                "src/main/kotlin/shop/shipping/Client.kt Client.send",
+                "q2",
+                "exact",
+            ),
+            Not(
+                "src/main/kotlin/shop/billing/Client.kt Client.send",
+                "q2",
+                "",
+            ),
+            Has(
+                "src/main/kotlin/shop/shipping/Client.kt Client.send",
+                "q3",
+                "exact",
+            ),
+            Not(
+                "src/main/kotlin/shop/billing/Client.kt Client.send",
+                "q3",
+                "",
+            ),
+            Has(
+                "src/main/kotlin/shop/shipping/Client.kt Client.send",
+                "q4",
+                "exact",
+            ),
+            Not(
+                "src/main/kotlin/shop/billing/Client.kt Client.send",
+                "q4",
+                "",
+            ),
+        ],
+    },
+    Case {
+        // The subclass assigns the field its base declares (`this.router = options.router`):
+        // the base's declared type answers, the twin `Hono` in `preset.ts` does not.
+        lang: "ts-same-named-subclass-assigns-base-field",
+        files: &[
+            (
+                "router.ts",
+                r##"export interface Router<T> {
+  match(method: string, path: string): T
+}
+"##,
+            ),
+            (
+                "trie.ts",
+                r##"import type { Router } from './router'
+export class TrieRouter<T> implements Router<T> {
+  match(method: string, path: string): T { return null as T }
+}
+"##,
+            ),
+            (
+                "hono-base.ts",
+                r##"import type { Router } from './router'
+export type HonoOptions<E> = { router?: Router<E> } & ({ a?: E } | { b?: E })
+class Hono<E> {
+  router!: Router<E>
+}
+export { Hono as HonoBase }
+"##,
+            ),
+            (
+                "hono.ts",
+                r##"import { HonoBase } from './hono-base'
+import type { HonoOptions } from './hono-base'
+import { TrieRouter } from './trie'
+export class Hono<E> extends HonoBase<E> {
+  constructor(options: HonoOptions<E> = {}) {
+    super()
+    this.router = options.router
+  }
+}
+"##,
+            ),
+            (
+                "preset.ts",
+                r##"import { HonoBase } from './hono-base'
+export class Hono extends HonoBase {}
+"##,
+            ),
+            (
+                "dev.ts",
+                r##"import type { Hono } from './hono'
+export const routerName = (app: Hono<string>) => {
+  app.router.match('GET', '/') // c1
+}
+"##,
+            ),
+        ],
+        checks: &[Has("Router.match", "c1", "exact")],
+    },
+    Case {
+        // A tsconfig `paths` import (`@ghost/api/...`) the resolver cannot follow still names
+        // its twin by the path segments it shares with one file.
+        lang: "ts-same-named-alias-path-import",
+        files: &[
+            (
+                "apps/api/src/services/user/user.service.ts",
+                r##"export class UserService {
+  public count(n?: number) { return 1 }
+}
+"##,
+            ),
+            (
+                "apps/client/src/app/services/user/user.service.ts",
+                r##"export class UserService {
+  public count(n?: number) { return 2 }
+}
+"##,
+            ),
+            (
+                "apps/api/src/app/info/info.service.ts",
+                r##"import { UserService } from '@ghost/api/services/user/user.service';
+export class InfoService {
+  public constructor(private readonly userService: UserService) {}
+  public a() { return this.userService.count(1) } // c1
+  public b(u: UserService) { return u.count(2) } // c2
+}
+"##,
+            ),
+        ],
+        checks: &[
+            Has(
+                "apps/api/src/services/user/user.service.ts UserService.count",
+                "c1",
+                "exact",
+            ),
+            Has(
+                "apps/api/src/services/user/user.service.ts UserService.count",
+                "c2",
+                "exact",
+            ),
+            Not(
+                "apps/client/src/app/services/user/user.service.ts UserService.count",
+                "c1",
+                "",
+            ),
+            Not(
+                "apps/client/src/app/services/user/user.service.ts UserService.count",
+                "c2",
+                "",
+            ),
+        ],
+    },
+    Case {
+        lang: "ts-fluent-this-return",
+        files: &[
+            (
+                "v.ts",
+                r##"export class Validator<T> {
+  rule(f: (v: T) => boolean): this { return this; }
+  check(v: T): T { return v; }
+}
+export const userV = new Validator<string>()
+  .rule(s => !!s)
+  .rule(s => s.length > 0); // r2
+"##,
+            ),
+            (
+                "app.ts",
+                r##"import { userV, Validator } from './v';
+const local = new Validator<number>().rule(n => n > 0);
+export function go() {
+  userV.check('x'); // c1
+  local.check(1); // c2
+}
+"##,
+            ),
+        ],
+        checks: &[
+            Has("Validator.check", "c1", "exact"),
+            Has("Validator.check", "c2", "exact"),
+            Has(
+                "Validator.rule",
+                "",
+                "exact: Validator (inferred via rule())",
+            ),
+        ],
+    },
+    Case {
+        lang: "ts-react-context-default-value",
+        files: &[
+            (
+                "store.ts",
+                r##"import { createContext } from 'react';
+export class TodoStore {
+  snapshot(): number[] { return []; }
+}
+export const StoreContext = createContext(new TodoStore());
+"##,
+            ),
+            (
+                "hooks.ts",
+                r##"import { useContext } from 'react';
+import { StoreContext } from './store';
+export function useStore() {
+  const store = useContext(StoreContext);
+  return store.snapshot();
+}
+"##,
+            ),
+        ],
+        checks: &[Has("TodoStore.snapshot", "store.snapshot()", "exact")],
+    },
+    Case {
+        lang: "csharp-property-pattern-designation",
+        files: &[(
+            "Shop.cs",
+            r##"namespace Shop
+{
+    public enum OrderStatus { Paid, Open }
+    public class Order
+    {
+        public OrderStatus Status { get; set; }
+        public decimal Tax(decimal r) => r;
+    }
+    public class Svc
+    {
+        public string Describe(object x) => x switch
+        {
+            Order { Status: OrderStatus.Paid } o => $"paid {o.Tax(0.1m)}",
+            _ => "?",
+        };
+    }
+}
+"##,
+        )],
+        checks: &[Has("Order.Tax", "o.Tax(0.1m)", "exact")],
+    },
+    Case {
+        lang: "ts-lone-callee-arity-misfit",
+        files: &[(
+            "app.ts",
+            r##"function fmt(a: string, b: string): string { return a + b; }
+export function run(): string {
+  return fmt('x');
+}
+"##,
+        )],
+        checks: &[Out("run", "fmt():1 [candidate]")],
+    },
+    Case {
+        lang: "java-overload-collection-param",
+        files: &[
+            (
+                "src/u/Strings.java",
+                r##"package u;
+import java.util.*;
+public final class Strings {
+  public static String join(Collection<String> parts) { return String.join(",", parts); }
+  public static String join(String sep, String... parts) { return String.join(sep, parts); }
+}
+"##,
+            ),
+            (
+                "src/a/Report.java",
+                r##"package a;
+import java.util.*;
+import u.Strings;
+public class Report {
+  String tags(Set<String> all) {
+    return Strings.join(all);
+  }
+}
+"##,
+            ),
+        ],
+        checks: &[
+            Def("Strings.join(Collection)", "Strings.java:4"),
+            Has("Strings.join(Collection)", "Strings.join(all)", ""),
+            Not("Strings.join(String, String...)", "Strings.join(all)", ""),
+        ],
+    },
 ];
 
 const HIERARCHY: &[Case] = &[

@@ -10,7 +10,7 @@ use crate::ir::{
 };
 use crate::lang::{
     LanguageLayer, body_returns, compact_signature, constructor_call, memo_receiver, named,
-    named_child_count, node_span, node_text, reassign, receiver_link, unwrap_parens,
+    named_child_count, node_span, node_text, reassign, receiver_link, unwrap_parens, written_type,
 };
 
 pub struct PhpLayer;
@@ -402,7 +402,7 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
     match node.kind() {
         "object_creation_expression" => node
             .named_child(0)
-            .map(|c| TypeSource::Constructed(normalize_type_name(node_text(c, src)))),
+            .map(|c| TypeSource::Constructed(written_type(c, src))),
         "member_call_expression" | "nullsafe_member_call_expression" => {
             Some(TypeSource::CallReturn {
                 receiver: node
@@ -453,7 +453,7 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
         }
         "object_creation_expression" => node
             .named_child(0)
-            .map(|c| ReceiverExpr::Constructed(normalize_type_name(node_text(c, src)))),
+            .map(|c| ReceiverExpr::Constructed(written_type(c, src))),
         "member_access_expression" => {
             let mut chain = Vec::new();
             collect_chain(node, src, &mut chain);
@@ -508,7 +508,7 @@ fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
             "variable_name" => ArgExpr::Ident(strip_dollar(node_text(arg, src))),
             "object_creation_expression" => arg
                 .named_child(0)
-                .map(|c| ArgExpr::Constructed(normalize_type_name(node_text(c, src))))
+                .map(|c| ArgExpr::Constructed(written_type(c, src)))
                 .unwrap_or(ArgExpr::Unknown),
             _ => parse_literal(arg).map_or(ArgExpr::Unknown, ArgExpr::Literal),
         };

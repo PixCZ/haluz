@@ -13,7 +13,7 @@ use crate::lang::{
     LanguageLayer, callback_param_locals, compact_signature, constructor_call,
     element_lambda_locals, find_enclosing_scope, memo_receiver, method_ref, named,
     named_child_count, node_span, node_text, project_element, receiver_link,
-    resolve_bounded_type_ref, unwrap_parens,
+    resolve_bounded_type_ref, unwrap_parens, written_type,
 };
 
 pub struct CSharpLayer;
@@ -434,9 +434,11 @@ fn walk(
             }
         }
         // `foreach (Storage s in xs)`, `foreach (var s in xs)`, `o is Storage m`, `catch (E e)`,
-        // `Make(out Storage s)` (`out var s` is typed in `extract_invocation`).
+        // `Order { Paid: true } o`, `Make(out Storage s)` (`out var s` is typed in
+        // `extract_invocation`).
         "foreach_statement"
         | "declaration_pattern"
+        | "recursive_pattern"
         | "catch_declaration"
         | "declaration_expression" => {
             let (name, ty) = if node.kind() == "foreach_statement" {
@@ -998,9 +1000,10 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
         "this" => Some(ReceiverExpr::This),
         // `base.M()`: resolved to the base class declaring `M`.
         "identifier" | "base" => Some(ReceiverExpr::Ident(node_text(node, src).to_string())),
+        // Type arguments kept: `new List<Invoice> { inv }.Total()` needs the element type.
         "object_creation_expression" => node
             .child_by_field_name("type")
-            .map(|t| ReceiverExpr::Constructed(normalize_type_name(node_text(t, src)))),
+            .map(|t| ReceiverExpr::Constructed(node_text(t, src).trim().to_string())),
         "member_access_expression" | "conditional_access_expression" => {
             let mut names = Vec::new();
             let base = member_chain_base(node, src, &mut names);
@@ -1272,11 +1275,11 @@ fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
             // `(IRequest<T>) x` has the cast type, as `new T()` has `T`.
             "cast_expression" => arg
                 .child_by_field_name("type")
-                .map(|t| ArgExpr::Constructed(normalize_type_name(node_text(t, src))))
+                .map(|t| ArgExpr::Constructed(written_type(t, src)))
                 .unwrap_or(ArgExpr::Unknown),
             "object_creation_expression" => arg
                 .child_by_field_name("type")
-                .map(|t| ArgExpr::Constructed(normalize_type_name(node_text(t, src))))
+                .map(|t| ArgExpr::Constructed(written_type(t, src)))
                 .unwrap_or(ArgExpr::Unknown),
             "invocation_expression" => {
                 if let Some(func) = arg.child_by_field_name("function") {
