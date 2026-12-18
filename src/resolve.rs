@@ -369,6 +369,9 @@ impl ExploreResult {
     }
 }
 
+/// The reason of a call listed though its receiver's type is unknown: never a proven break.
+pub(crate) const UNKNOWN_RECEIVER: &str = "receiver of unknown type";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Confidence {
     Exact,
@@ -2623,6 +2626,17 @@ impl QuerySession {
                     && defs.iter().any(|d| d.def.kind == SymbolKind::Constructor)
                 {
                     "new".to_string()
+                // Go and Rust: a receiver of unknown type may be the owner's when no other repo
+                // type defines the name; listed weakly, the reader decides.
+                } else if implicit_ok
+                    && matches!(facts.lang, LangId::Go | LangId::Rust)
+                    && let Some(recv) = &call.receiver
+                    && self
+                        .resolve_receiver_type(path, &facts, call, recv, 0)
+                        .is_none()
+                {
+                    confidence = Confidence::Unresolved;
+                    UNKNOWN_RECEIVER.to_string()
                 } else if owner_type.is_some() {
                     let Some(recv) = &call.receiver else {
                         filtered_out += 1;
@@ -2689,7 +2703,14 @@ impl QuerySession {
                                     && t.supertypes.iter().any(|sup| {
                                         let base = normalize_type_name(sup);
                                         let last = base.rsplit('.').next().unwrap_or(&base);
+                                        // Go: a bare embedded `Reader` is its own package's, not
+                                        // the queried one's twin in another directory.
+                                        let own = f.lang != LangId::Go
+                                            || base.contains('.')
+                                            || (defs.iter())
+                                                .any(|d| d.path.parent() == f.path.parent());
                                         set_contains(hierarchy_types, last, ci)
+                                            || own && set_contains(exact_types, last, ci)
                                     })
                             })
                         })
@@ -2798,17 +2819,21 @@ impl QuerySession {
                             continue;
                         }
                         // A same-named supertype from elsewhere (`jakarta.validation.Validator`
-                        // vs Spring's): in languages without default arguments, a call no
-                        // listed def can take is not a call of the queried method.
-                        let strict = matches!(facts.lang, LangId::Java | LangId::Go | LangId::Rust);
-                        if strict
+                        // vs Spring's, Go's `io.Reader` vs the repo's): without default
+                        // arguments, a call no listed def can take is not a call of the queried
+                        // method where overloads exist. Go and Rust have none: it may be the
+                        // method's own call, broken by a changed signature, so it stays, weakly.
+                        let misfit = matches!(facts.lang, LangId::Java | LangId::Go | LangId::Rust)
                             && !accessors.contains(&call.callee_name)
-                            && !defs.iter().any(|d| arity_fits(&d.def, call.args.len()))
-                        {
+                            && !defs.iter().any(|d| arity_fits(&d.def, call.args.len()));
+                        if misfit && facts.lang == LangId::Java {
                             filtered_out += 1;
                             continue;
                         }
-                        confidence = Confidence::Hierarchy;
+                        confidence = match misfit {
+                            true => Confidence::Probable,
+                            false => Confidence::Hierarchy,
+                        };
                         format!("{resolved_base} via hierarchy ({how})")
                     } else if ext_types.iter().any(|e| eq_name(e, &resolved_base, ci))
                         // `this object o` / `this T x` extend every type that has no own method
@@ -5604,16 +5629,21 @@ impl QuerySession {
             }
             // `var p = GetSutProvider()`: an own method's declared return type.
             TypeSource::CallReturn {
-                receiver: None | Some(ReceiverExpr::This),
+                receiver: receiver @ (None | Some(ReceiverExpr::This)),
                 method,
                 ..
             } => facts
                 .symbols
                 .iter()
                 .find(|s| {
+                    // Rust and Go: a free function of the file too (`let l = two()`).
+                    let free = matches!(facts.lang, LangId::Rust | LangId::Go)
+                        && s.owner_type.is_none()
+                        && receiver.is_none()
+                        && s.kind != SymbolKind::Test;
                     eq_name(&s.name, method, ci)
-                        && s.owner_type.is_some()
-                        && s.owner_type.as_deref() == enclosing_type
+                        && (s.owner_type.is_some() || free)
+                        && (s.owner_type.as_deref() == enclosing_type || free)
                 })
                 .and_then(|s| s.return_type.as_ref())
                 .map(|tr| tr.raw.clone()),
@@ -7306,7 +7336,12 @@ impl QuerySession {
                 .take(max_results)
                 .map(|c| to_call_result(c, false))
                 .collect();
-            let test_cap = max_results.min(MAX_TEST_RESULTS);
+            // Rows of unknown receivers do not crowd out the tests' exact ones.
+            let test_cap = if prod_calls.iter().all(|c| c.reason == UNKNOWN_RECEIVER) {
+                max_results
+            } else {
+                max_results.min(MAX_TEST_RESULTS)
+            };
             let test_res = test_only_calls
                 .iter()
                 .take(test_cap)

@@ -4108,3 +4108,81 @@ fn a_declared_array_does_not_fit_its_element_type() {
     );
     assert_eq!(marked(&v, "Use.java", 3), Some(true), "{text}");
 }
+
+// G7: a Go interface method gaining a parameter marks its calls through an interface embedding
+// it; the values that may convert a broken implementor to it are listed, unmarked.
+#[test]
+fn go_interface_change_lists_values_that_may_convert_implementors() {
+    let lib = |get: &str| {
+        format!(
+            "package store\n\ntype Reader interface {{\n\t{get}\n}}\n\ntype Store interface {{\n\tReader\n}}\n\ntype Mem struct{{}}\n\nfunc (m *Mem) Get(id int) string {{ return \"\" }}\n\nfunc NewMem() *Mem {{ return &Mem{{}} }}\n\nfunc Count(r Reader) int {{ return 0 }}\n"
+        )
+    };
+    let old = lib("Get(id int) string");
+    let new = lib("Get(id int, fresh bool) string");
+    let app = "package app\n\nimport \"example.com/m/store\"\n\ntype Inv struct{ st store.Store }\n\nfunc (i *Inv) Find(id int) string { return i.st.Get(id) }\n\nfunc Run() {\n\tmem := store.NewMem()\n\t_ = store.Count(mem)\n}\n";
+    let gomod = "module example.com/m\n\ngo 1.22\n";
+    let (_, v, text) = impact_sides(
+        "g7_iface_convert",
+        &[
+            ("go.mod", Some(gomod), Some(gomod)),
+            ("store/store.go", Some(&old), Some(&new)),
+            ("app/app.go", Some(app), Some(app)),
+        ],
+        "impact diff:change.diff",
+    );
+    assert_eq!(marked(&v, "app/app.go", 7), Some(true), "{text}");
+    assert_eq!(marked(&v, "app/app.go", 10), Some(false), "{text}");
+    assert_eq!(marked(&v, "app/app.go", 11), Some(false), "{text}");
+}
+
+// R7: a Rust method call on a receiver of unknown type is listed, never marked.
+#[test]
+fn rust_unknown_receiver_is_listed_unmarked() {
+    let lib = |sig: &str| format!("pub struct Ledger;\n\nimpl Ledger {{\n    {sig} {{}}\n}}\n");
+    let app = "use crate::ledger::Ledger;\n\npub fn run(s: &str, l: &Ledger) {\n    l.settle_all(1);\n    let x = serde_json::from_str(s).unwrap();\n    x.settle_all(1);\n}\n";
+    let (_, v, text) = impact_sides(
+        "r7_unknown_recv",
+        &[
+            (
+                "src/ledger.rs",
+                Some(&lib("pub fn settle_all(&self, n: u8)")),
+                Some(&lib("pub fn settle_all(&self, n: u8, all: bool)")),
+            ),
+            ("src/app.rs", Some(app), Some(app)),
+            (
+                "src/lib.rs",
+                Some("pub mod app;\npub mod ledger;\n"),
+                Some("pub mod app;\npub mod ledger;\n"),
+            ),
+        ],
+        "impact diff:change.diff",
+    );
+    assert_eq!(marked(&v, "src/app.rs", 4), Some(true), "{text}");
+    assert_eq!(marked(&v, "src/app.rs", 6), Some(false), "{text}");
+}
+
+// A constructor named like another package's (`mem.New`, `app.New`) does not hide the literal the
+// other one builds: the implementor still breaks where it is converted.
+#[test]
+fn go_same_named_constructors_keep_the_implementor_site() {
+    let store = |get: &str| format!("package store\n\ntype Store interface {{\n\t{get}\n}}\n");
+    let mem = "package mem\n\ntype Mem struct{}\n\nfunc (m *Mem) Get(id int) string { return \"\" }\n\nfunc New() *Mem { return &Mem{} }\n";
+    let app = "package app\n\nimport (\n\t\"example.com/m/mem\"\n\t\"example.com/m/store\"\n)\n\ntype App struct {\n\tst store.Store\n}\n\nfunc New() *App {\n\treturn &App{st: &mem.Mem{}}\n}\n";
+    let gomod = "module example.com/m\n\ngo 1.22\n";
+    let (_, _, text) = impact_sides(
+        "g8_ctor_names",
+        &[
+            ("go.mod", Some(gomod), Some(gomod)),
+            (
+                "store/store.go",
+                Some(&store("Get(id int) string")),
+                Some(&store("Get(id int, strict bool) string")),
+            ),
+            ("mem/mem.go", Some(mem), Some(mem)),
+            ("app/app.go", Some(app), Some(app)),
+        ],
+        "impact diff:change.diff",
+    );
+    assert!(text.contains("app/app.go:13 `Mem`"), "{text}");
+}

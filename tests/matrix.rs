@@ -7549,6 +7549,63 @@ func Run() {
         ],
     },
     Case {
+        lang: "go-embedded-interface-and-unknown-receivers",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "store/store.go",
+                "package store\n\ntype Reader interface {\n\tFetch(id int) string\n}\n\ntype Store interface {\n\tReader\n}\n",
+            ),
+            (
+                "app/app.go",
+                "package app\n\nimport (\n\t\"encoding/json\"\n\t\"example.com/m/store\"\n)\n\ntype Inv struct{ st store.Store }\n\nfunc (i *Inv) Find(id int) string { return i.st.Fetch(id) }\n\nfunc Load(b []byte) string {\n\tvar v map[string]store.Reader\n\t_ = json.Unmarshal(b, &v)\n\treturn pick(v).Fetch(1)\n}\n",
+            ),
+            (
+                "app/cache.go",
+                "package app\n\nimport \"example.com/m/store\"\n\ntype Cached struct{ store.Store }\n\nfunc (c *Cached) Get(id int) string { return c.Store.Fetch(id) }\n",
+            ),
+        ],
+        checks: &[
+            Has("Reader.Fetch", "i.st.Fetch(id)", "hierarchy"),
+            Has("Reader.Fetch", "pick(v).Fetch(1)", "unresolved"),
+            Has("Reader.Fetch", "c.Store.Fetch(id)", "hierarchy"),
+        ],
+    },
+    Case {
+        lang: "rust-unknown-receiver-listed",
+        files: &[(
+            "src/lib.rs",
+            "pub struct Ledger;\n\nimpl Ledger {\n    pub fn settle_all(&self) {}\n}\n\npub fn run(s: &str) {\n    let l = serde_json::from_str(s).unwrap();\n    l.settle_all();\n}\n",
+        )],
+        checks: &[Has("Ledger.settle_all", "l.settle_all()", "unresolved")],
+    },
+    Case {
+        lang: "go-library-supertype-and-twin-package",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "rd/rd.go",
+                "package rd\n\ntype Reader interface {\n\tRead() string\n}\n",
+            ),
+            (
+                "other/other.go",
+                "package other\n\ntype Reader interface {\n\tRead() string\n}\n\ntype Store interface {\n\tReader\n}\n",
+            ),
+            (
+                "app/app.go",
+                "package app\n\nimport (\n\t\"io\"\n\n\t\"example.com/m/other\"\n)\n\ntype Buf struct {\n\tio.Reader\n}\n\nfunc f(b Buf, p []byte) {\n\tb.Read(p)\n}\n\nfunc use(s other.Store) {\n\ts.Read()\n}\n",
+            ),
+        ],
+        checks: &[
+            // `io.Reader` takes an argument the repo's `Read()` does not: a weak row at most.
+            Has("rd/rd.go Reader.Read", "b.Read(p)", "[probable:"),
+            Not("rd/rd.go Reader.Read", "b.Read(p)", "[hierarchy:"),
+            // `other.Store` embeds its own package's `Reader`, not `rd`'s.
+            Not("rd/rd.go Reader.Read", "s.Read()", "[hierarchy:"),
+            Has("other/other.go Reader.Read", "s.Read()", "[hierarchy:"),
+        ],
+    },
+    Case {
         lang: "go-bare-call-receiver-name-and-new",
         files: &[
             ("go.mod", "module example.com/m\n\ngo 1.22\n"),

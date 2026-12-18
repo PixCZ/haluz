@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -7,9 +7,9 @@ use serde::Serialize;
 use crate::ir::{FieldDef, LangId, Span, SymbolDef, SymbolKind, TypeKind, eq_ignore_case};
 use crate::lang::{all_extensions, for_path, parse_file, parse_files_parallel};
 use crate::resolve::{
-    CallResult, CalleeDef, DefResult, ExploreRequest, ExploreResult, explore_in_root,
-    find_repo_root, ident_boundary_pattern, is_broad_directory, own_function_shadows, plain_path,
-    resolve_callees, with_overload_misses, with_removed_defs,
+    CallResult, CalleeDef, DefResult, ExploreRequest, ExploreResult, UNKNOWN_RECEIVER,
+    explore_in_root, find_repo_root, ident_boundary_pattern, is_broad_directory,
+    own_function_shadows, plain_path, resolve_callees, with_overload_misses, with_removed_defs,
 };
 use crate::sandbox::{missing_within_root, validate_path_within_root};
 use crate::search::{
@@ -57,6 +57,10 @@ const FOCUS_TOTAL: usize = 1000;
 const TARGET_CAP_NOTE: &str = "target list capped at";
 /// The reason of a removed definition's mention that no lookup resolved.
 const UNRESOLVED_MENTION: &str = "mention not resolved";
+/// A Go value that may be converted to an interface whose implementors broke.
+const MAY_CONVERT: &str = "may pass an implementor to the interface";
+/// Functions taking a changed Go interface whose callers get listed.
+const MAX_IFACE_TAKERS: usize = 8;
 /// A retyped member's literal key whose value type a parse does not tell: listed, not marked.
 const VALUE_UNREAD: &str = "literal key, value type not read";
 /// Breaking call sites past which a change's blast radius is high: a handful can be fixed by
@@ -2802,6 +2806,7 @@ fn summarize_targets(
             c.breaking = c.depth == 1
                 && (c.reason != UNRESOLVED_MENTION || own_file(&c.path) || qualified(&c.snippet))
                 && c.reason != VALUE_UNREAD
+                && c.reason != UNKNOWN_RECEIVER
                 && judge(&c.path, c.line, &c.enclosing, &c.snippet);
             if !c.breaking && c.depth == 1 && contract.as_ref().is_some_and(|k| k.returns_only()) {
                 c.reason = "return type changed".to_string();
@@ -2818,8 +2823,11 @@ fn summarize_targets(
             let site = (t.path.clone(), t.line);
             let mention =
                 t.confidence == "possible" && t.enclosing.is_empty() && !qualified(&t.snippet);
-            t.breaking =
-                t.depth == 1 && !mention && judge(&t.path, t.line, &t.enclosing, &t.snippet);
+            // A receiver of unknown type is listed, never proven.
+            t.breaking = t.depth == 1
+                && !mention
+                && t.confidence != "unresolved"
+                && judge(&t.path, t.line, &t.enclosing, &t.snippet);
             if t.breaking {
                 breaking.entry(site.clone()).or_insert(true);
             }
@@ -2836,7 +2844,55 @@ fn summarize_targets(
             && !cancelled()
         {
             let method = impact.target.rsplit('.').next().unwrap_or("");
-            impact.implementors = implementors_missing(root, &rel, &owner, method, &judged);
+            let (found, maybe) = implementors_missing(root, &rel, &owner, method, &judged);
+            impact.implementors = found;
+            // Values that may reach the interface: listed, the reader decides.
+            for c in maybe {
+                let at = |p: &String, l: usize| (p, l) == (&c.path, c.line);
+                if (impact.direct_callers.iter()).any(|r| at(&r.path, r.line))
+                    || (impact.tests.iter()).any(|r| at(&r.path, r.line))
+                    || (impact.implementors.iter()).any(|r| at(&r.path, r.line))
+                {
+                    continue;
+                }
+                if c.is_test {
+                    impact.total_tests += 1;
+                    if impact.tests.len() >= max_results {
+                        continue;
+                    }
+                    tests.insert((c.path.clone(), c.line));
+                    impact.tests.push(TestRef {
+                        path: c.path,
+                        line: c.line,
+                        enclosing: c.enclosing,
+                        depth: 1,
+                        via: None,
+                        confidence: "possible",
+                        snippet: c.snippet,
+                        breaking: false,
+                    });
+                } else {
+                    impact.total_direct += 1;
+                    if impact.direct_callers.len() >= max_results {
+                        continue;
+                    }
+                    direct.insert((c.path.clone(), c.line));
+                    let outside_diff =
+                        !changed_file_set.is_empty() && !changed_file_set.contains(&c.path);
+                    impact.direct_callers.push(CallerRef {
+                        path: c.path,
+                        line: c.line,
+                        enclosing: c.enclosing,
+                        depth: 1,
+                        via: None,
+                        confidence: "possible",
+                        reason: MAY_CONVERT.to_string(),
+                        snippet: c.snippet,
+                        outside_diff,
+                        breaking: false,
+                    });
+                }
+            }
             // A C++ class lacking a pure virtual method fails where it is built.
             if matches!(path_lang(&rel), Some(LangId::Cpp | LangId::C)) {
                 for c in std::mem::take(&mut impact.implementors) {
@@ -3223,6 +3279,32 @@ fn init_target_bfs(
         hop1.calls.retain(own);
         hop1.test_calls.retain(own);
     }
+    // Rust keeps a field and a method of one name apart: `t.title()` calls the method, only
+    // `t.title` reads the field.
+    if lang == Some(LangId::Rust)
+        && seed.kind == "field"
+        && let Some((owner, field)) = seed.query_name.rsplit_once('.')
+        && (hop1.defs.iter()).any(|d| {
+            d.kind == "method"
+                && d.name == field
+                && (d.owner_type.as_deref()).and_then(|o| o.rsplit('.').next())
+                    == owner.rsplit('.').next()
+        })
+    {
+        let reads = |c: &CallResult| {
+            let pat = format!(".{field}");
+            c.snippet.match_indices(&pat).any(|(i, _)| {
+                let after = &c.snippet[i + pat.len()..];
+                !after.starts_with(|ch: char| ch.is_alphanumeric() || ch == '_')
+                    && !after.trim_start().starts_with(['(', ':'])
+            })
+        };
+        let before = hop1.calls.len() + hop1.test_calls.len();
+        hop1.calls.retain(reads);
+        hop1.test_calls.retain(reads);
+        let dropped = before - hop1.calls.len() - hop1.test_calls.len();
+        hop1.total_calls = hop1.total_calls.saturating_sub(dropped);
+    }
     // A removed type's methods declared apart (Go receivers, Rust `impl`) still name it; Rust
     // names it once, in the `impl` header that holds them.
     let mut receivers: Vec<CallerRef> = Vec::new();
@@ -3477,7 +3559,9 @@ fn init_target_bfs(
             let outside_diff = !changed_file_set.is_empty() && !changed_file_set.contains(&c.path);
             let passive_type_mention =
                 is_type_target && matches!(c.reason.as_str(), "return" | "param" | "local");
+            // A receiver of unknown type is a guess: its callers are not the change's.
             let can_expand = !passive_type_mention
+                && c.reason != UNKNOWN_RECEIVER
                 && is_expandable_caller(&c.enclosing, c.confidence)
                 && visited.insert((c.enclosing.clone(), c.path.clone()));
             if can_expand {
@@ -3688,15 +3772,15 @@ fn implementors_missing(
     owner: &str,
     method: &str,
     judged: &Judged,
-) -> Vec<ImplementorRef> {
+) -> (Vec<ImplementorRef>, Vec<CallResult>) {
     let (Ok(types), Ok(defs)) = (
         run_lookup(&format!("{rel} {owner}"), root),
         run_lookup(&format!("{rel} {owner}.{method}"), root),
     ) else {
-        return Vec::new();
+        return Default::default();
     };
     if defs.total_defs > defs.defs.len() {
-        return Vec::new();
+        return Default::default();
     }
     if path_lang(rel) == Some(LangId::Go) {
         return go_implementors(root, owner, method, judged, &types);
@@ -3729,21 +3813,22 @@ fn implementors_missing(
             });
         }
     }
-    out
+    (out, Vec::new())
 }
 
 /// Go types satisfy an interface by their methods alone: the types declaring every method
 /// `owner` had (by name) that now lack `method` or define it in its old form. Each breaks where
 /// the code converts one it builds to the interface (`iface` its lookup): a variable declared as
 /// it, an argument of a function taking it, a return of one returning it, a field holding it;
-/// with no such line, its declaration stands for it.
+/// with no such line, its declaration stands for it. Also the uses that may convert one (a value
+/// built elsewhere, a call of a function taking the interface): listed, not proven.
 fn go_implementors(
     root: &Path,
     owner: &str,
     method: &str,
     judged: &Judged,
     iface: &ExploreResult,
-) -> Vec<ImplementorRef> {
+) -> (Vec<ImplementorRef>, Vec<CallResult>) {
     let dir = |p: &str| Path::new(p).parent().map(Path::to_path_buf);
     // The concrete methods named `name`, by their type and package.
     let methods = |name: &str| -> Vec<DefResult> {
@@ -3756,6 +3841,30 @@ fn go_implementors(
             .collect()
     };
     let key = |d: &DefResult| (d.owner_type.clone().unwrap_or_default(), dir(&d.path));
+    let mut slots: Vec<CallResult> = (iface.calls.iter().chain(&iface.test_calls))
+        .cloned()
+        .collect();
+    // An interface embedding `owner` (`Store` of `Reader`) takes its implementors as well.
+    for u in (iface.calls.iter()).filter(|u| u.reason == "implements") {
+        if let Ok(sub) = run_lookup(&format!("{} {}", u.path, u.enclosing), root)
+            && (sub.types.iter()).any(|t| t.name == u.enclosing && t.kind == "interface")
+        {
+            slots.extend(sub.calls.into_iter().chain(sub.test_calls));
+        }
+    }
+    let mut maybe: Vec<CallResult> = Vec::new();
+    // Calls of the functions taking the interface may pass an implementor that broke.
+    if judged.change != Some("body") {
+        let takers: BTreeSet<(String, String)> = (slots.iter())
+            .filter(|u| u.reason.contains("param"))
+            .map(|u| (u.path.clone(), u.enclosing.clone()))
+            .collect();
+        for (path, f) in takers.into_iter().take(MAX_IFACE_TAKERS) {
+            if let Ok(c) = run_lookup(&format!("{path} {f}"), root) {
+                maybe.extend(c.calls.into_iter().chain(c.test_calls));
+            }
+        }
+    }
     // Each type with a file declaring one of its methods.
     let mut types: Option<BTreeMap<(String, Option<PathBuf>), String>> = None;
     for m in (iface.defs.iter()).filter(|d| d.owner_type.as_deref() == Some(owner)) {
@@ -3773,12 +3882,11 @@ fn go_implementors(
             None => have,
         };
         if kept.is_empty() {
-            return Vec::new();
+            return (Vec::new(), maybe);
         }
         types = Some(kept);
     }
     let own = methods(method);
-    let slots: Vec<&CallResult> = iface.calls.iter().chain(&iface.test_calls).collect();
     let last = |e: &str| e.rsplit('.').next().unwrap_or(e).to_string();
     let mut out = Vec::new();
     for ((ty, at), file) in types.unwrap_or_default() {
@@ -3806,8 +3914,24 @@ fn go_implementors(
                             || b.snippet.contains(&format!(".{field} =")))
             })
         };
-        let sites: Vec<ImplementorRef> = (built.calls.iter().chain(&built.test_calls))
-            .filter(|b| b.reason == "new" && converted(b))
+        let mut builds: Vec<CallResult> = (built.calls.iter().chain(&built.test_calls))
+            .filter(|b| b.reason == "new")
+            .cloned()
+            .collect();
+        // `func NewMem() *Mem`: its callers build one too.
+        let ctors: Vec<&CallResult> = (built.calls.iter())
+            .filter(|b| b.reason == "return" && !b.enclosing.contains('.'))
+            .collect();
+        for f in &ctors {
+            if let Ok(c) = run_lookup(&format!("{} {}", f.path, f.enclosing), root) {
+                builds.extend(c.calls.into_iter().chain(c.test_calls));
+            }
+        }
+        builds.retain(|b| !(ctors.iter()).any(|f| f.enclosing == b.enclosing && f.path == b.path));
+        let (sites, rest): (Vec<CallResult>, Vec<CallResult>) =
+            builds.into_iter().partition(|b| converted(b));
+        maybe.extend(rest);
+        let sites: Vec<ImplementorRef> = (sites.iter())
             .map(|b| ImplementorRef {
                 path: b.path.clone(),
                 line: b.line,
@@ -3824,7 +3948,7 @@ fn go_implementors(
             (true, None) => {}
         }
     }
-    out
+    (out, maybe)
 }
 
 /// The lines building a C++ `name` (`User u(..)`, `Repo r;`, `make_unique<User>(..)`), read as

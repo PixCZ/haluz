@@ -324,6 +324,13 @@ fn extract_struct_fields(
             // Anonymous embedded struct/interface acts as a supertype.
             if let Some(tr) = &type_ref {
                 supertypes.push(tr.base.clone());
+                // It is also a field named by its type (`c.Store.Get(id)`).
+                fields.push(FieldDef {
+                    init: None,
+                    name: tr.base.rsplit('.').next().unwrap_or(&tr.base).to_string(),
+                    type_ref: type_ref.clone(),
+                    span: node_span(child),
+                });
             }
         } else {
             for name in names {
@@ -546,17 +553,7 @@ fn extract_call(
     let Some(func) = node.child_by_field_name("function") else {
         return;
     };
-    let mut func = unwrap_parens(func);
-    // `Map[Order](xs)`: explicit type arguments wrap the callee.
-    if matches!(
-        func.kind(),
-        "index_expression" | "type_instantiation_expression"
-    ) && let Some(inner) = func
-        .child_by_field_name("operand")
-        .or_else(|| func.named_child(0))
-    {
-        func = unwrap_parens(inner);
-    }
+    let func = callee(func);
     let (callee_name, receiver, line) = match func.kind() {
         "selector_expression" => {
             let Some(field) = func.child_by_field_name("field") else {
@@ -595,6 +592,18 @@ fn extract_call(
     });
 }
 
+/// A call's callee: `Map[Order](xs)`'s explicit type arguments wrap it.
+fn callee(func: Node<'_>) -> Node<'_> {
+    let func = unwrap_parens(func);
+    match func.kind() {
+        "index_expression" | "type_instantiation_expression" => func
+            .child_by_field_name("operand")
+            .or_else(|| func.named_child(0))
+            .map_or(func, unwrap_parens),
+        _ => func,
+    }
+}
+
 /// A composite literal's type with its package kept (`billing.Client`): which of same-named
 /// types of several packages it builds.
 fn literal_type(t: Node<'_>, src: &[u8]) -> String {
@@ -619,7 +628,7 @@ fn infer_expr_source(node: Node<'_>, src: &[u8], recv_var: Option<&str>) -> Opti
             .child_by_field_name("type")
             .map(|t| TypeSource::Explicit(TypeRef::from_raw(node_text(t, src)))),
         "call_expression" => {
-            let func = unwrap_parens(node.child_by_field_name("function")?);
+            let func = callee(node.child_by_field_name("function")?);
             let arg_count = named_child_count(node.child_by_field_name("arguments"));
             match func.kind() {
                 "selector_expression" => {
@@ -702,7 +711,7 @@ fn parse_receiver_uncached(
             }
         }
         "call_expression" => {
-            let func = unwrap_parens(node.child_by_field_name("function")?);
+            let func = callee(node.child_by_field_name("function")?);
             let arg_count = named_child_count(node.child_by_field_name("arguments"));
             match func.kind() {
                 "selector_expression" => {
@@ -770,7 +779,7 @@ fn parse_args(args_node: Node<'_>, src: &[u8], recv_var: Option<&str>) -> Vec<Ar
                 .unwrap_or(ArgExpr::Unknown),
             "call_expression" => {
                 if let Some(func) = arg.child_by_field_name("function") {
-                    let func = unwrap_parens(func);
+                    let func = callee(func);
                     let arg_count = named_child_count(arg.child_by_field_name("arguments"));
                     match func.kind() {
                         "selector_expression" => func

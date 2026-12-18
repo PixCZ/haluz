@@ -316,7 +316,17 @@ impl QuerySession {
     fn type_home(&self, path: &Path, idx: usize) -> Option<String> {
         let f = self.files.get(path)?;
         let td = f.types.get(idx)?;
-        Some(self.home_at(path, code_lang(path, f.lang), td.span.start_byte))
+        // Rust `impl Render for Account` in another file declares no `Account` of its own.
+        let at = td.span.start_byte;
+        if f.lang == LangId::Rust
+            && (self.sources.get(path)).is_some_and(|s| {
+                let head = s.get(at..).unwrap_or("");
+                head.starts_with("impl") || head.starts_with("unsafe impl")
+            })
+        {
+            return None;
+        }
+        Some(self.home_at(path, code_lang(path, f.lang), at))
     }
 
     /// Where a type declared at byte `at` of `path` lives: its package or namespace where the

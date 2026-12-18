@@ -7,7 +7,7 @@ use tree_sitter::{Language, Node, Tree};
 use crate::ir::{
     ArgExpr, CallSite, FieldDef, FileFacts, Import, LangId, LocalBinding, ParamDef, PrimitiveType,
     ReceiverExpr, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
-    normalize_type_name,
+    normalize_type_name, split_top_level,
 };
 use crate::lang::{
     LanguageLayer, callback_param_locals, compact_signature, element_lambda_locals_in,
@@ -95,6 +95,18 @@ fn walk(
                 _ => TypeKind::Struct,
             };
             let mut fields = Vec::new();
+            let bounds = type_param_bounds(node, src);
+            // `struct Ledger<S: Store>`: `S` of a `Ledger<MemoryStore>` is `MemoryStore`.
+            if let Some(tp) = node.child_by_field_name("type_parameters") {
+                let names: Vec<String> = (named(tp).into_iter())
+                    .filter(|c| c.kind() == "type_parameter")
+                    .filter_map(|c| c.child_by_field_name("name"))
+                    .map(|n| node_text(n, src).to_string())
+                    .collect();
+                if !names.is_empty() {
+                    facts.generics.params.push((name.clone(), names));
+                }
+            }
             if let Some(body) = node.child_by_field_name("body") {
                 if body.kind() == "field_declaration_list" {
                     let mut bcur = body.walk();
@@ -104,7 +116,7 @@ fn walk(
                         {
                             let type_ref = f
                                 .child_by_field_name("type")
-                                .map(|t| TypeRef::from_raw(node_text(t, src)));
+                                .map(|t| bounded_type(node_text(t, src), &bounds));
                             fields.push(FieldDef {
                                 init: None,
                                 name: node_text(fn_node, src).to_string(),
@@ -208,21 +220,18 @@ fn walk(
             } else {
                 SymbolKind::Function
             };
-            let fn_bounds = fn_trait_bounds(node, src);
+            let bounds = type_param_bounds(node, src);
             let mut params = node
                 .child_by_field_name("parameters")
                 .map(|p| extract_params(p, src))
                 .unwrap_or_default();
             // `f: F` with `F: Fn(&Order)`: the parameter's type is the callable bound.
             for p in &mut params {
-                if let Some(b) = p
-                    .type_ref
-                    .as_ref()
-                    .and_then(|t| fn_bounds.get(t.raw.trim()))
-                {
-                    p.type_ref = Some(TypeRef::from_raw(b));
+                if let Some(t) = &p.type_ref {
+                    p.type_ref = Some(bounded_type(&t.raw, &bounds));
                 }
             }
+            // A returned `S` stays a parameter: the caller's `Ledger<MemoryStore>` decides it.
             let return_type = node
                 .child_by_field_name("return_type")
                 .map(|t| TypeRef::from_raw(node_text(t, src)));
@@ -672,17 +681,52 @@ const RUST_ITER_METHODS: &[&str] = &[
     "find_map",
 ];
 
-/// `fn each<F: Fn(&Order)>(..)` / `where F: Fn(&Order)`: callable bounds by type parameter name.
-fn fn_trait_bounds(func: Node<'_>, src: &[u8]) -> HashMap<String, String> {
-    let mut out = HashMap::new();
+/// `fn each<F: Fn(&Order)>(..)` / `where F: Fn(&Order)`: callable bounds by type parameter name;
+/// `S: Store + Clone`: the first bound that is not a std marker (`S` is used as a `Store`).
+/// Those of the item `func` and of the `impl`/`trait` around it.
+fn type_param_bounds(func: Node<'_>, src: &[u8]) -> HashMap<String, String> {
+    let mut out = func
+        .parent()
+        .filter(|p| p.kind() == "declaration_list")
+        .and_then(|p| p.parent())
+        .filter(|p| matches!(p.kind(), "impl_item" | "trait_item"))
+        .map(|p| type_param_bounds(p, src))
+        .unwrap_or_default();
     let mut add = |name: Option<Node<'_>>, bounds: Option<Node<'_>>| {
         if let (Some(n), Some(b)) = (name, bounds) {
             let text = node_text(b, src).trim().trim_start_matches(':').trim();
-            if ["Fn(", "FnMut(", "FnOnce("]
+            let bound = if ["Fn(", "FnMut(", "FnOnce("]
                 .iter()
                 .any(|p| text.starts_with(p))
             {
-                out.insert(node_text(n, src).to_string(), text.to_string());
+                Some(text)
+            } else {
+                split_top_level(text, '+')
+                    .into_iter()
+                    .map(str::trim)
+                    .find(|b| {
+                        !b.starts_with(['\'', '?'])
+                            && !b.starts_with("Fn")
+                            && !matches!(
+                                *b,
+                                "Send"
+                                    | "Sync"
+                                    | "Sized"
+                                    | "Unpin"
+                                    | "Copy"
+                                    | "Clone"
+                                    | "Debug"
+                                    | "Default"
+                                    | "PartialEq"
+                                    | "Eq"
+                                    | "Hash"
+                                    | "PartialOrd"
+                                    | "Ord"
+                            )
+                    })
+            };
+            if let Some(bound) = bound.filter(|b| !b.is_empty()) {
+                out.insert(node_text(n, src).to_string(), bound.to_string());
             }
         }
     };
@@ -706,6 +750,30 @@ fn fn_trait_bounds(func: Node<'_>, src: &[u8]) -> HashMap<String, String> {
         }
     }
     out
+}
+
+/// `raw` with its type parameters read as their bounds (`&S` as `&Store`); a callable bound only
+/// for the whole type (`F`).
+fn bounded_type(raw: &str, bounds: &HashMap<String, String>) -> TypeRef {
+    if let Some(b) = bounds.get(raw.trim()) {
+        return TypeRef::from_raw(b);
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut word = String::new();
+    for c in raw.chars().chain(std::iter::once(' ')) {
+        if c.is_alphanumeric() || c == '_' {
+            word.push(c);
+            continue;
+        }
+        match bounds.get(&word) {
+            Some(b) if !b.starts_with("Fn") => out.push_str(b),
+            _ => out.push_str(&word),
+        }
+        word.clear();
+        out.push(c);
+    }
+    out.pop();
+    TypeRef::from_raw(&out)
 }
 
 /// Names of an untyped closure's parameters: `|o|`, `|&o|`, `|(i, o)|` yields none for the tuple.
@@ -895,6 +963,9 @@ fn parse_macro_receiver(
         let m_idx = before_dot - 1;
         let method = node_text(children[m_idx], src).to_string();
         let recv = parse_macro_receiver(children, m_idx, src).map(Arc::new);
+        if recv.is_none() && tuple_ctor(&method) {
+            return Some(ReceiverExpr::Constructed(method));
+        }
         let arg_count = parse_macro_args(children[before_dot], src).len();
         return Some(ReceiverExpr::CallChain {
             receiver: recv,
@@ -1044,6 +1115,9 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
                 "identifier" if matches!(node_text(func, src), "Some" | "Ok") => {
                     infer_expr_source(node.child_by_field_name("arguments")?.named_child(0)?, src)
                 }
+                "identifier" if tuple_ctor(node_text(func, src)) => {
+                    Some(TypeSource::Constructed(node_text(func, src).to_string()))
+                }
                 "identifier" => Some(TypeSource::CallReturn {
                     receiver: None,
                     method: node_text(func, src).to_string(),
@@ -1160,6 +1234,9 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
                         arg_count,
                     })
                 }
+                "identifier" if tuple_ctor(node_text(func, src)) => {
+                    Some(ReceiverExpr::Constructed(node_text(func, src).to_string()))
+                }
                 "identifier" => Some(ReceiverExpr::CallChain {
                     receiver: None,
                     method: node_text(func, src).to_string(),
@@ -1240,6 +1317,9 @@ fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
                                 }
                             })
                             .unwrap_or(ArgExpr::Unknown),
+                        "identifier" if tuple_ctor(node_text(func, src)) => {
+                            ArgExpr::Constructed(node_text(func, src).to_string())
+                        }
                         "identifier" => ArgExpr::Call {
                             receiver: None,
                             method: node_text(func, src).to_string(),
@@ -1256,6 +1336,14 @@ fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
         out.push(parsed);
     }
     out
+}
+
+/// `Amount(5)`: a CamelCase callee is a tuple struct's (or an imported tuple variant's)
+/// constructor; `Some`/`Ok`/`Err` wrap their argument instead.
+fn tuple_ctor(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_uppercase())
+        && name.contains(|c: char| c.is_ascii_lowercase())
+        && !matches!(name, "Some" | "Ok" | "Err")
 }
 
 /// `Foo::new()`, `Foo::default()`, and `Error::Io(e)` / `crate::Wrapper(x)`: an uppercase last
