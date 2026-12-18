@@ -602,6 +602,7 @@ impl QuerySession {
         symbol: &str,
         lang: LangId,
         skip: &HashSet<(PathBuf, usize)>,
+        only: Option<&[PathBuf]>,
     ) -> Vec<MatchedCall> {
         let (fam, flags) = rules::family(lang);
         let ex: Vec<&'static str> = crate::lang::all_languages()
@@ -634,20 +635,28 @@ impl QuerySession {
             let (mut asked, mut asked_alias) = (HashSet::new(), HashSet::new());
             let mut loaded = seeds.len();
             for round in 1.. {
-                let paths: Vec<&PathBuf> = (self.files.iter())
+                let paths: Vec<PathBuf> = (self.files.iter())
                     .filter(|(_, f)| fam.contains(&f.lang))
-                    .map(|(p, _)| p)
+                    .map(|(p, _)| p.clone())
                     .collect();
+                let ctx = match only {
+                    Some(_) => self.rule_file_ctx(&paths),
+                    None => Vec::new(),
+                };
                 let facts: Vec<(&FileFacts, &str)> = (paths.iter())
                     .filter_map(|p| {
-                        let src = self.sources.get(*p).map_or("", String::as_str);
-                        self.files.get(*p).map(|f| (f, src))
+                        let src = self.sources.get(p).map_or("", String::as_str);
+                        self.files.get(p).map(|f| (f, src))
                     })
                     .collect();
+                let o = only.map(|def_files| rules::Only {
+                    ctx: &ctx,
+                    def_files,
+                });
                 let (hits, wants, aliases) =
-                    rules::callers(&facts, owner.unwrap_or(""), symbol, flags, skip);
-                let hits: Vec<(PathBuf, usize, Confidence)> = (hits.into_iter())
-                    .filter_map(|(fi, ci, l)| Some((facts.get(fi)?.0.path.clone(), ci, l)))
+                    rules::callers(&facts, owner.unwrap_or(""), symbol, flags, skip, o.as_ref());
+                let hits: Vec<(PathBuf, usize, Confidence, String)> = (hits.into_iter())
+                    .filter_map(|(fi, ci, l, r)| Some((facts.get(fi)?.0.path.clone(), ci, l, r)))
                     .collect();
                 // Only identifiers can be declared: `""` or `dyn A + 'static` match every file.
                 let ident = |w: &String| {
@@ -674,7 +683,7 @@ impl QuerySession {
                 }
                 if missing.is_empty() {
                     return (hits.into_iter())
-                        .filter_map(|(path, ci, confidence)| {
+                        .filter_map(|(path, ci, confidence, reason)| {
                             let f = self.files.get(&path)?;
                             let call = f.calls.get(ci)?;
                             Some(MatchedCall {
@@ -682,7 +691,7 @@ impl QuerySession {
                                 line: call.line,
                                 enclosing: enclosing_label(f, call),
                                 confidence,
-                                reason: "receiver rules".to_string(),
+                                reason,
                                 snippet: self.call_snippet(&f.path, call.byte_offset, call.line),
                                 sort_rank: 0,
                                 arity: (!call
@@ -699,6 +708,38 @@ impl QuerySession {
             }
             Vec::new()
         })
+    }
+
+    /// The rules-only mode's view of each file of `paths`: its home key and the names its `use`
+    /// items take from another crate (a repository type's name, or anything from `std`).
+    fn rule_file_ctx(&mut self, paths: &[PathBuf]) -> Vec<rules::FileCtx> {
+        let declared: HashSet<String> = (paths.iter())
+            .filter_map(|p| self.files.get(p))
+            .flat_map(|f| f.types.iter().map(|t| t.name.clone()))
+            .collect();
+        let mut out = Vec::new();
+        for p in paths {
+            let mut external = HashSet::new();
+            let imports: Vec<Import> = (self.files.get(p))
+                .map(|f| f.imports.clone())
+                .unwrap_or_default();
+            for im in imports.iter().filter(|i| i.local_name != "*") {
+                let root = im.module_path.split("::").next().unwrap_or("");
+                if matches!(root, "std" | "core" | "alloc") {
+                    external.insert(im.local_name.clone());
+                } else if declared.contains(&im.original_name)
+                    && let Some(f) = self.files.get(p).cloned()
+                    && self.names_repo_type(p, &f, &im.local_name) == Some(false)
+                {
+                    external.insert(im.local_name.clone());
+                }
+            }
+            out.push(rules::FileCtx {
+                key: self.file_key(p),
+                external,
+            });
+        }
+        out
     }
 
     /// Files of extensions `ex` declaring any of `names`, or any of `aliases` as an alias: the

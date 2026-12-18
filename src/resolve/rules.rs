@@ -10,8 +10,9 @@
 //!
 //! Types are raw type texts, compared by their last path segment (`head`) like the resolver.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use datafrog::{Iteration, Relation};
 
@@ -223,6 +224,13 @@ fn head(t: &str) -> &str {
     base_name(p)
 }
 
+/// A type text's head, element type and type arguments: the string functions' values.
+fn parts(t: &str) -> (&str, Option<&str>, Vec<&str>) {
+    let p = peel(t);
+    let args = (0..).map_while(|j| targ_raw(p, j)).collect();
+    (head(t), elem(t), args)
+}
+
 fn elem(t: &str) -> Option<&str> {
     let t = peel(t);
     if let Some(r) = t.strip_prefix("[]") {
@@ -245,20 +253,25 @@ fn elem(t: &str) -> Option<&str> {
     }
 }
 
-/// Strings of one run, and what the rules' string functions give for each.
+/// Strings of one run, and what the rules' string functions give for each. A type text pinned
+/// to its home (see [`pins`]) is a new string; every other one borrows the facts.
 #[derive(Default)]
 struct Strings<'a> {
-    ids: HashMap<&'a str, Id>,
-    strs: Vec<&'a str>,
+    ids: HashMap<Cow<'a, str>, Id>,
+    strs: Vec<Cow<'a, str>>,
 }
 
 impl<'a> Strings<'a> {
     fn id(&mut self, s: &'a str) -> Id {
-        if let Some(&i) = self.ids.get(s) {
+        self.cow(Cow::Borrowed(s))
+    }
+
+    fn cow(&mut self, s: Cow<'a, str>) -> Id {
+        if let Some(&i) = self.ids.get(s.as_ref()) {
             return i;
         }
         let i = self.strs.len() as Id;
-        self.strs.push(s);
+        self.strs.push(s.clone());
         self.ids.insert(s, i);
         i
     }
@@ -330,9 +343,30 @@ struct Builder<'a> {
     s: Strings<'a>,
     i: Input,
     next: Id,
+    /// The rules-only mode's homes, to pin the type names of file `fi` being loaded.
+    homes: Option<&'a Homes<'a>>,
+    fi: usize,
+    /// How each typed-value node was written: `new`, `cast`, `literal`.
+    how_ty: HashMap<Id, &'static str>,
 }
 
 impl<'a> Builder<'a> {
+    /// A type text written in the file being loaded, its names pinned to their homes.
+    fn t(&mut self, t: &'a str) -> Id {
+        match self.homes.and_then(|h| h.rewrite(self.fi, t)) {
+            Some(r) => self.s.cow(Cow::Owned(r)),
+            None => self.s.id(t),
+        }
+    }
+
+    /// The head of a supertype text written in the file being loaded, pinned.
+    fn t_head(&mut self, t: &'a str) -> Id {
+        match self.homes.and_then(|h| h.rewrite(self.fi, t)) {
+            Some(r) => self.s.cow(Cow::Owned(head(&r).to_string())),
+            None => self.s.id(head(t)),
+        }
+    }
+
     fn node(&mut self, s: Id, at: usize) -> Id {
         let e = self.next;
         self.next += 1;
@@ -347,7 +381,7 @@ impl<'a> Builder<'a> {
         } else if matches!(n, "super" | "base" | "MyBase" | "parent") {
             self.i.e_super.push(e);
         } else {
-            let n = self.s.id(n);
+            let n = self.t(n);
             self.i.e_name.push((e, n));
         }
         e
@@ -355,7 +389,7 @@ impl<'a> Builder<'a> {
 
     fn ty(&mut self, t: &'a str, s: Id, at: usize) -> Id {
         let e = self.node(s, at);
-        let t = self.s.id(t);
+        let t = self.t(t);
         self.i.e_ty.push((e, t));
         e
     }
@@ -395,9 +429,16 @@ impl<'a> Builder<'a> {
                 }
                 e
             }
-            ReceiverExpr::Constructed(t)
-            | ReceiverExpr::Cast(t)
-            | ReceiverExpr::Lookup { class: t, .. } => self.ty(t, s, at),
+            ReceiverExpr::Constructed(t) | ReceiverExpr::Lookup { class: t, .. } => {
+                let e = self.ty(t, s, at);
+                self.how_ty.insert(e, "new");
+                e
+            }
+            ReceiverExpr::Cast(t) => {
+                let e = self.ty(t, s, at);
+                self.how_ty.insert(e, "cast");
+                e
+            }
             ReceiverExpr::CallChain {
                 receiver, method, ..
             } => self.call(receiver.as_deref(), method, s, at),
@@ -417,7 +458,11 @@ impl<'a> Builder<'a> {
         match src {
             TypeSource::Explicit(t) => self.ty(&t.raw, s, at),
             TypeSource::Constructed(t) => self.ty(t, s, at),
-            TypeSource::Literal(p) => self.ty(p.canonical_name(), s, at),
+            TypeSource::Literal(p) => {
+                let e = self.ty(p.canonical_name(), s, at);
+                self.how_ty.insert(e, "literal");
+                e
+            }
             TypeSource::CallReturn {
                 receiver, method, ..
             } => self.call(receiver.as_ref(), method, s, at),
@@ -454,20 +499,20 @@ impl<'a> Builder<'a> {
                 .push((top, n, l.decl_byte, l.scope_span.end_byte, v));
         }
         for t in &f.types {
-            let tn = self.s.id(&t.name);
+            let tn = self.t(&t.name);
             if matches!(t.kind, TypeKind::Trait | TypeKind::Interface) {
                 self.i.trait_def.push(tn);
             }
             self.i.type_decl.push(tn);
             self.i.type_in.push((fi, tn));
             for sup in &t.supertypes {
-                let h = self.s.id(head(sup));
+                let h = self.t_head(sup);
                 self.i.implements.push((tn, h));
             }
             for fd in &t.fields {
                 let name = self.s.id(&fd.name);
                 if let Some(tr) = &fd.type_ref {
-                    let ty = self.s.id(&tr.raw);
+                    let ty = self.t(&tr.raw);
                     self.i.field.push((tn, name, ty));
                 } else if let Some(init) = &fd.init {
                     let v = self.source(init, top, fd.span.start_byte);
@@ -476,21 +521,21 @@ impl<'a> Builder<'a> {
             }
         }
         for (t, sup, args) in &f.generics.supers {
-            let (t, sup) = (self.s.id(t), self.s.id(head(sup)));
+            let (t, sup) = (self.t(t), self.t_head(sup));
             for (i, a) in args.iter().enumerate() {
-                let a = self.s.id(a);
+                let a = self.t(a);
                 self.i.super_arg.push((t, sup, i, a));
             }
         }
         for (t, ps) in &f.generics.params {
-            let t = self.s.id(t);
+            let t = self.t(t);
             for (i, p) in ps.iter().enumerate() {
                 let p = self.s.id(p);
                 self.i.type_param.push((t, i, p));
             }
         }
         for (i, p, bd) in &f.generics.sym_bounds {
-            let (p, bd) = (self.s.id(p), self.s.id(bd));
+            let (p, bd) = (self.s.id(p), self.t(bd));
             self.i.sym_bound.push((base + *i as Id, p, bd));
         }
         for im in &f.imports {
@@ -504,13 +549,11 @@ impl<'a> Builder<'a> {
         for (i, s) in f.symbols.iter().enumerate() {
             let id = base + i as Id;
             self.i.sym_top.push((id, top));
-            let ret = self
-                .s
-                .id(s.return_type.as_ref().map_or("", |t| t.raw.as_str()));
+            let ret = self.t(s.return_type.as_ref().map_or("", |t| t.raw.as_str()));
             let name = self.s.id(&s.name);
             match &s.owner_type {
                 Some(o) => {
-                    let o = self.s.id(o);
+                    let o = self.t(o);
                     if let Some(cls) = &s.trait_name {
                         let cls = self.s.id(cls);
                         self.i.ext_of.push((cls, name, o));
@@ -534,7 +577,7 @@ impl<'a> Builder<'a> {
                 let n = self.s.id(&p.name);
                 self.i.param_name.push((id, n));
                 if let Some(t) = &p.type_ref {
-                    let t = self.s.id(&t.raw);
+                    let t = self.t(&t.raw);
                     self.i.param.push((id, n, t));
                 }
             }
@@ -546,6 +589,306 @@ impl<'a> Builder<'a> {
                     .push((id, n, l.decl_byte, l.scope_span.end_byte, v));
             }
         }
+    }
+}
+
+// ---- Modules and homes (rules-only mode): which declaration a type name written in a file
+// means. Evaluated per name on demand (a bounded recursion with the rules' meaning), since only
+// the names of twin types, aliases and other crates' imports change anything.
+//
+// DeclIn(fi, n)            <- TypeDef(fi, n), !ImplBlock(fi, n).
+// Twin(n)                  <- DeclIn(fi, n), DeclIn(fj, n), (fi != fj).
+// Means(fi, n, n, fi)      <- DeclIn(fi, n).                         (a file's own type wins)
+// Means(fi, n, o2, fk)     <- !DeclIn(fi, n), Import(fi, n, o, p), (!p.contains("::")),
+//                             Means(fi, o, o2, fk).                  (`type n = o`)
+// Means(fi, n, o2, fk)     <- !DeclIn(fi, n), Import(fi, n, o, p), ModuleFile(fi, p, fj),
+//                             Means(fj, o, o2, fk).                  (`use p::o as n`, re-exports)
+// Means(fi, n, o2, fk)     <- !DeclIn(fi, n), !Imported(fi, n), Glob(fi, fj), Means(fj, n, o2, fk).
+// Pin(fi, n, o@_lib)       <- Import(fi, n, o, _), External(fi, n), DeclIn(_, o).
+// Pin(fi, n, o@fk)         <- Twin(o), Means(fi, n, o, fk), !Means(fi, n, o, fl), (fl != fk).
+// Pin(fi, n, o@_any)       <- Twin(o), Means(fi, n, o, fk), Means(fi, n, o, fl), (fl != fk).
+// Pin(fi, n, n@_any)       <- Twin(n), !Means(fi, n, _, _).
+// Pin(fi, n, o)            <- Import(fi, n, o, _), (o != n), !Twin(o).
+// `ModuleFile(fi, p, fj)`: module path `p` written in `fi` is file `fj` (`crate::`, `self::`,
+// `super::` from the crate root or the file's module; another crate's by its path's tail).
+
+/// Pin suffixes: a repository type's name taken from another crate, a twin nothing decides.
+const LIB: &str = "_lib";
+const ANY: &str = "_any";
+/// Deepest chain of aliases and re-exports followed.
+const MAX_ALIAS_DEPTH: usize = 6;
+
+/// What the session tells the rules-only mode about one file: its home key (`twins.rs`) and
+/// the names its `use` items take from another crate (`origin.rs`).
+pub(super) struct FileCtx {
+    pub(super) key: String,
+    pub(super) external: HashSet<String>,
+}
+
+/// The loaded files' declarations and module layout, for pinning type names.
+pub(super) struct Homes<'a> {
+    files: &'a [(&'a FileFacts, &'a str)],
+    ctx: &'a [FileCtx],
+    decl: HashSet<(usize, &'a str)>,
+    twins: HashSet<&'a str>,
+    /// Every declared type name (the key borrowing the facts).
+    repo: HashSet<&'a str>,
+    by_path: HashMap<&'a Path, usize>,
+}
+
+impl<'a> Homes<'a> {
+    pub(super) fn new(files: &'a [(&'a FileFacts, &'a str)], ctx: &'a [FileCtx]) -> Self {
+        let mut decl = HashSet::new();
+        let mut at: HashMap<&str, HashSet<usize>> = HashMap::new();
+        for (fi, (f, src)) in files.iter().enumerate() {
+            for t in &f.types {
+                // `impl Render for Account` in another file declares no `Account` of its own.
+                let head = src.get(t.span.start_byte..).unwrap_or("");
+                if head.starts_with("impl") || head.starts_with("unsafe impl") {
+                    continue;
+                }
+                decl.insert((fi, t.name.as_str()));
+                at.entry(t.name.as_str()).or_default().insert(fi);
+            }
+        }
+        let twins = at
+            .iter()
+            .filter(|(_, v)| v.len() > 1)
+            .map(|(n, _)| *n)
+            .collect();
+        let repo = at.keys().copied().collect();
+        let by_path = (files.iter().enumerate())
+            .map(|(i, (f, _))| (f.path.as_path(), i))
+            .collect();
+        Self {
+            files,
+            ctx,
+            decl,
+            twins,
+            repo,
+            by_path,
+        }
+    }
+
+    fn loaded(&self, p: &Path) -> Option<usize> {
+        self.by_path.get(p).copied()
+    }
+
+    /// The directory a file's child modules live in.
+    fn mod_dir(&self, fi: usize) -> Option<PathBuf> {
+        let p = &self.files.get(fi)?.0.path;
+        let stem = p.file_stem()?.to_str()?;
+        Some(match stem {
+            "mod" | "lib" | "main" => p.parent()?.to_path_buf(),
+            _ => p.parent()?.join(stem),
+        })
+    }
+
+    /// The crate root's directory: the nearest with a loaded `lib.rs`/`main.rs`, or named `src`;
+    /// a file in neither (an integration test) is its own crate root.
+    fn crate_dir(&self, fi: usize) -> Option<PathBuf> {
+        let p = &self.files.get(fi)?.0.path;
+        p.ancestors()
+            .skip(1)
+            .find(|a| {
+                self.loaded(&a.join("lib.rs")).is_some()
+                    || self.loaded(&a.join("main.rs")).is_some()
+                    || a.file_name().is_some_and(|n| n == "src")
+            })
+            .or_else(|| p.parent())
+            .map(Path::to_path_buf)
+    }
+
+    /// The loaded files of module path `segs` written in file `fi`.
+    fn module_files(&self, fi: usize, segs: &[&str]) -> Vec<usize> {
+        let at = |dir: &Path, rest: &[&str]| -> Vec<usize> {
+            let mut d = dir.to_path_buf();
+            for s in rest {
+                d.push(s);
+            }
+            let cands = match rest.is_empty() {
+                true => vec![d.join("mod.rs"), d.join("lib.rs"), d.join("main.rs")],
+                false => vec![d.with_extension("rs"), d.join("mod.rs")],
+            };
+            cands.iter().filter_map(|c| self.loaded(c)).collect()
+        };
+        match segs.first().copied() {
+            Some("crate") => self
+                .crate_dir(fi)
+                .map_or_else(Vec::new, |d| at(&d, &segs[1..])),
+            Some("self") if segs.len() == 1 => vec![fi],
+            Some("self") => self
+                .mod_dir(fi)
+                .map_or_else(Vec::new, |d| at(&d, &segs[1..])),
+            Some("super") => {
+                let ups = segs.iter().take_while(|s| **s == "super").count();
+                let mut d = self.mod_dir(fi);
+                for _ in 0..ups {
+                    d = d.and_then(|d| d.parent().map(Path::to_path_buf));
+                }
+                d.map_or_else(Vec::new, |d| at(&d, &segs[ups..]))
+            }
+            Some(_) => {
+                // A module of this crate's root, or another crate's: by its path's tail.
+                let own = self.crate_dir(fi).map_or_else(Vec::new, |d| at(&d, segs));
+                if !own.is_empty() {
+                    return own;
+                }
+                let tail: PathBuf = segs.iter().skip(1).collect();
+                (self.files.iter().enumerate())
+                    .filter(|(_, (f, _))| {
+                        let p = &f.path;
+                        match segs.len() {
+                            1 => p.ends_with("lib.rs"),
+                            _ => {
+                                p.with_extension("").ends_with(&tail)
+                                    || p.ends_with(tail.join("mod.rs"))
+                            }
+                        }
+                    })
+                    .map(|(i, _)| i)
+                    .collect()
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// `Means(fi, n, o, fk)`: the declarations (name, file) the name `n` written in `fi` means.
+    fn means(&self, fi: usize, n: &'a str, depth: usize) -> Vec<(&'a str, usize)> {
+        if self.decl.contains(&(fi, n)) {
+            return vec![(n, fi)];
+        }
+        let Some((f, _)) = self.files.get(fi) else {
+            return Vec::new();
+        };
+        if depth >= MAX_ALIAS_DEPTH {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut imported = false;
+        for im in f.imports.iter().filter(|i| i.local_name == n) {
+            imported = true;
+            let o = im.original_name.as_str();
+            let segs: Vec<&str> = im.module_path.split("::").collect();
+            match segs.split_last() {
+                Some((_, m)) if !m.is_empty() => {
+                    for fj in self.module_files(fi, m) {
+                        if fj != fi || o != n {
+                            out.extend(self.means(fj, o, depth + 1));
+                        }
+                    }
+                }
+                _ if o != n => out.extend(self.means(fi, o, depth + 1)),
+                _ => {}
+            }
+        }
+        if !imported {
+            for im in f.imports.iter().filter(|i| i.local_name == "*") {
+                let segs: Vec<&str> = im.module_path.split("::").collect();
+                for fj in self
+                    .module_files(fi, &segs)
+                    .into_iter()
+                    .filter(|&j| j != fi)
+                {
+                    out.extend(self.means(fj, n, depth + 1));
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// `Pin(fi, n, p)`: what the type name `n` written in `fi` becomes, when it changes.
+    fn pin(&self, fi: usize, n: &str) -> Option<String> {
+        let f = self.files.get(fi)?.0;
+        let im = f.imports.iter().find(|i| i.local_name == n);
+        if !self.twins.contains(n) && im.is_none() {
+            return None;
+        }
+        let key = (self.repo.get(n).copied()).or(im.map(|i| i.local_name.as_str()))?;
+        let ms = self.means(fi, key, 0);
+        let orig = ms
+            .first()
+            .map(|m| m.0)
+            .or(im.map(|i| i.original_name.as_str()))?;
+        let ext = self.ctx.get(fi).is_some_and(|c| c.external.contains(n));
+        if ext && !self.decl.contains(&(fi, n)) && self.repo.contains(orig) {
+            return Some(format!("{orig}@{LIB}"));
+        }
+        if self.twins.contains(orig) {
+            return Some(match ms.as_slice() {
+                [(_, fk)] => format!("{orig}@{fk}"),
+                _ => format!("{orig}@{ANY}"),
+            });
+        }
+        (orig != n).then(|| orig.to_string())
+    }
+
+    /// A qualified name (`crate::a::Error`, `io::Error`): its module's declaration, another
+    /// crate's (`std::`, an import from another crate), or an undecided twin.
+    fn pin_path(&self, fi: usize, path: &str) -> Option<String> {
+        let segs: Vec<&str> = path.split("::").collect();
+        let (n, m) = segs.split_last()?;
+        if !self.repo.contains(n) || m.is_empty() {
+            return None;
+        }
+        let first = *m.first()?;
+        let ext = matches!(first, "std" | "core" | "alloc")
+            || self.ctx.get(fi).is_some_and(|c| c.external.contains(first));
+        if ext {
+            return Some(format!("{n}@{LIB}"));
+        }
+        // `a::Error` with `use crate::a;`: the module the import names.
+        let f = self.files.get(fi)?.0;
+        let mut full: Vec<&str> = Vec::new();
+        if let Some(im) = f.imports.iter().find(|i| i.local_name == first) {
+            full.extend(im.module_path.split("::"));
+            full.extend(m.iter().skip(1));
+        } else {
+            full.extend(m);
+        }
+        let n = self.repo.get(n).copied()?;
+        let mut ms: Vec<(&str, usize)> = (self.module_files(fi, &full).into_iter())
+            .flat_map(|fj| self.means(fj, n, 0))
+            .collect();
+        ms.dedup();
+        if !self.twins.contains(n) {
+            return None;
+        }
+        Some(match ms.as_slice() {
+            [(o, fk)] => format!("{o}@{fk}"),
+            _ => format!("{n}@{ANY}"),
+        })
+    }
+
+    /// Type text `t` written in `fi` with its names pinned; `None` when nothing changes.
+    fn rewrite(&self, fi: usize, t: &str) -> Option<String> {
+        let is_tok = |c: char| c.is_alphanumeric() || c == '_' || c == ':';
+        let mut out = String::new();
+        let mut changed = false;
+        let mut rest = t;
+        while let Some(start) = rest.find(|c: char| c.is_alphabetic() || c == '_') {
+            out.push_str(&rest[..start]);
+            let tail = &rest[start..];
+            let end = tail.find(|c: char| !is_tok(c)).unwrap_or(tail.len());
+            let tok = tail[..end].trim_end_matches(':');
+            let end = tok.len();
+            let new = match tok.contains("::") {
+                true => self.pin_path(fi, tok),
+                false => self.pin(fi, tok),
+            };
+            match new {
+                Some(r) => {
+                    out.push_str(&r);
+                    changed = true;
+                }
+                None => out.push_str(tok),
+            }
+            rest = &tail[end..];
+        }
+        out.push_str(rest);
+        changed.then_some(out)
     }
 }
 
@@ -591,26 +934,58 @@ pub(super) struct Flags {
     trait_supers: bool,
 }
 
-/// A call the rules found: file index, call index, label.
-type Hit = (usize, usize, Confidence);
+/// A call the rules found: file index, call index, label, reason.
+type Hit = (usize, usize, Confidence, String);
+/// A hit call, its label (0 exact, 1 hierarchy, 2 probable), its receiver type and how it was typed.
+type Ruled = (Id, u8, Id, How);
+
+/// The rules-only mode's inputs beyond the facts: per file its home and other crates' names,
+/// and the files declaring the queried owner (its pinned name there is the queried type).
+pub(super) struct Only<'a> {
+    pub(super) ctx: &'a [FileCtx],
+    pub(super) def_files: &'a [PathBuf],
+}
+
+/// How a receiver got its type, as the reason text says it.
+#[derive(Clone, Copy)]
+enum How {
+    This,
+    Super,
+    Local,
+    Param,
+    Field,
+    Static,
+    FieldOf(Id),
+    Via(Id),
+    Element,
+    Ty(Id),
+    Other,
+}
 
 /// Calls of `owner.name` (`owner` empty for a free function) among `files` (facts, source):
-/// `(file index, call index, label)`, plus the type and function names whose declarations the
-/// rules looked up (the next round loads the files declaring them), and the receiver types
-/// they looked up as aliases only.
-pub(super) fn callers(
-    files: &[(&FileFacts, &str)],
+/// `(file index, call index, label, reason)`, plus the type and function names whose
+/// declarations the rules looked up (the next round loads the files declaring them), and the
+/// receiver types they looked up as aliases only. With `only`, the rules decide every call of
+/// the name: they pin type names to their homes and label as the hand-written matcher would.
+pub(super) fn callers<'a>(
+    files: &'a [(&'a FileFacts, &'a str)],
     owner: &str,
     name: &str,
     flags: Flags,
     skip: &HashSet<(PathBuf, usize)>,
+    only: Option<&Only<'a>>,
 ) -> (Vec<Hit>, Vec<String>, Vec<String>) {
+    let homes = only.map(|o| Homes::new(files, o.ctx));
     let mut b = Builder {
         s: Strings::default(),
         i: Input::default(),
         next: 0,
+        homes: homes.as_ref(),
+        fi: 0,
+        how_ty: HashMap::new(),
     };
     let mut sites = Vec::new();
+    let mut path_calls = HashSet::new();
     let mut sym_base: Id = 0;
     for (fi, (f, src)) in files.iter().enumerate() {
         let site =
@@ -621,6 +996,7 @@ pub(super) fn callers(
                 *h = true;
             }
         }
+        b.fi = fi;
         b.load_file(f, sym_base, &hot, fi as Id);
         for (ci, c) in f.calls.iter().enumerate().filter(|(_, c)| site(c)) {
             let id = sites.len() as Id;
@@ -628,7 +1004,7 @@ pub(super) fn callers(
             let s = c.enclosing_symbol.map_or(top, |i| sym_base + i as Id);
             b.i.call_file.push((id, fi as Id));
             if let Some(t) = &c.enclosing_type {
-                let t = b.s.id(t);
+                let t = b.t(t);
                 b.i.call_in.push((id, t));
             }
             match &c.receiver {
@@ -642,13 +1018,34 @@ pub(super) fn callers(
                 }
                 None => b.i.call_bare.push(id),
             }
+            if path_call(src, c.byte_offset, name) {
+                path_calls.insert(id);
+            }
             sites.push((fi, ci));
         }
         sym_base += f.symbols.len() as Id + 1;
     }
     let (o, m) = (b.s.id(owner), b.s.id(name));
+    // The queried owner as each of its definitions' files names it, and undecided.
+    let mut os = vec![o];
+    let mut any = None;
+    if let (Some(h), Some(only)) = (&homes, only)
+        && !owner.is_empty()
+    {
+        for p in only.def_files {
+            if let Some(pinned) = h.loaded(p).and_then(|fi| h.pin(fi, owner)) {
+                os.push(b.s.cow(Cow::Owned(pinned)));
+            }
+        }
+        any = Some(b.s.cow(Cow::Owned(format!("{owner}@{ANY}"))));
+    }
+    os.sort_unstable();
+    os.dedup();
     let consts = Consts {
         o,
+        os,
+        any,
+        undecided: Vec::new(),
         m,
         empty: b.s.id(""),
         passthrough: PASSTHROUGH.iter().map(|p| b.s.id(p)).collect(),
@@ -657,8 +1054,22 @@ pub(super) fn callers(
         f2: flags.structural,
         f3: flags.extensions,
         f4: flags.trait_supers,
+        only: only.is_some(),
+        path_calls,
     };
     let funcs = Funcs::new(&mut b.s);
+    let mut consts = consts;
+    if only.is_some() {
+        let pinned: Vec<(&str, &str, Id)> = (b.s.strs.iter().enumerate())
+            .filter_map(|(i, t)| t.split_once('@').map(|(n, h)| (n, h, i as Id)))
+            .collect();
+        for &(n, h, a) in pinned.iter().filter(|(_, h, _)| *h == ANY) {
+            let vs = pinned
+                .iter()
+                .filter(|(n2, h2, _)| *n2 == n && *h2 != h && *h2 != LIB);
+            consts.undecided.extend(vs.map(|&(_, _, v)| (a, v)));
+        }
+    }
     let (hits, wants, aliases) = solve(&b.i, &funcs, &consts);
     let label = |l: u8| match l {
         0 => Confidence::Exact,
@@ -666,21 +1077,82 @@ pub(super) fn callers(
         2 => Confidence::Unresolved,
         _ => Confidence::Probable,
     };
-    let out = hits
-        .into_iter()
-        .filter_map(|(c, l)| sites.get(c as usize).map(|&(fi, ci)| (fi, ci, label(l))))
+    let strs = &b.s.strs;
+    let text = |i: Id| strs.get(i as usize).map_or("", |s| s.as_ref());
+    // `Name@fk` shows as the type its home qualifies, a marker pin as the bare name.
+    let shown = |x: Id| {
+        let t = text(x);
+        match t.split_once('@') {
+            Some((n, h)) => match (h.parse::<usize>().ok()).and_then(|fk| only?.ctx.get(fk)) {
+                Some(c) => format!("{}.{n}", c.key),
+                None => n.to_string(),
+            },
+            None => t.to_string(),
+        }
+    };
+    let how_text = |h: How| match h {
+        How::This => "this/self".to_string(),
+        How::Super => "super".to_string(),
+        How::Local => "local".to_string(),
+        How::Param => "param".to_string(),
+        How::Field => "field".to_string(),
+        How::Static => "static".to_string(),
+        How::FieldOf(f) => format!("field .{}", text(f)),
+        How::Via(m) => format!("inferred via {}()", text(m)),
+        How::Element => "element".to_string(),
+        How::Ty(e) => b.how_ty.get(&e).copied().unwrap_or("new").to_string(),
+        How::Other => "receiver rules".to_string(),
+    };
+    let out = (hits.into_iter())
+        .filter_map(|(c, l, x, how)| {
+            let &(fi, ci) = sites.get(c as usize)?;
+            let reason = match (only.is_some(), l) {
+                (false, _) => "receiver rules".to_string(),
+                (true, 2) if owner.is_empty() => "unresolved receiver".to_string(),
+                (true, 2) => super::UNKNOWN_RECEIVER.to_string(),
+                (true, _) if x == consts.empty => "direct call".to_string(),
+                (true, 1) => format!("{} via hierarchy ({})", shown(x), how_text(how)),
+                (true, _) => format!("{} ({})", shown(x), how_text(how)),
+            };
+            Some((fi, ci, label(l), reason))
+        })
         .collect();
     let names = |v: Vec<Id>| -> Vec<String> {
         (v.into_iter())
-            .filter_map(|w| b.s.strs.get(w as usize))
+            .filter_map(|w| strs.get(w as usize))
             .map(|w| w.to_string())
             .collect()
     };
     (out, names(wants), names(aliases))
 }
 
+/// Whether the call at `at` is written through a module path (`util::save(`), not on a value
+/// or a type (`Repo::save(`).
+fn path_call(src: &str, at: usize, name: &str) -> bool {
+    let rest = src.get(at..).unwrap_or("");
+    // A call in a macro's arguments starts at its name, any other at its path.
+    rest.find(name).is_some_and(|i| {
+        let before = src.get(..at + i).unwrap_or("").trim_end();
+        let q = before.strip_suffix("::").unwrap_or("");
+        let q = q
+            .get(
+                q.rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':'))
+                    .map_or(0, |j| j + 1)..,
+            )
+            .unwrap_or("");
+        let last = q.rsplit("::").next().unwrap_or("");
+        last.starts_with(|c: char| c.is_ascii_lowercase()) && !q.ends_with('>')
+    })
+}
+
 struct Consts {
     o: Id,
+    /// The queried owner's names: `o` and its pinned forms (rules-only mode).
+    os: Vec<Id>,
+    /// `Owner@_any`: the owner's name where a file does not say which twin it means.
+    any: Option<Id>,
+    /// `Undecided(a, v)`: `Name@_any` may be any twin `Name@home`.
+    undecided: Vec<(Id, Id)>,
     m: Id,
     empty: Id,
     passthrough: HashSet<Id>,
@@ -689,6 +1161,10 @@ struct Consts {
     f2: bool,
     f3: bool,
     f4: bool,
+    /// The rules decide every call of the name (pins, reasons, unique receiver types).
+    only: bool,
+    /// Calls written through a path (`util::save(`).
+    path_calls: HashSet<Id>,
 }
 
 /// The string functions as relations over every interned string, closed under themselves
@@ -708,20 +1184,37 @@ impl Funcs {
         let (mut head_v, mut targ_v, mut elem_v, mut type_name) =
             (Vec::new(), Vec::new(), Vec::new(), HashSet::new());
         let mut i = 0;
-        while let Some(&t) = s.strs.get(i) {
+        while let Some(t) = s.strs.get(i).cloned() {
             let id = i as Id;
-            let h = head(t);
+            // A borrowed text's parts borrow the facts too; an owned (pinned) one's are copied.
+            let (h, el, args) = match t {
+                Cow::Borrowed(b) => {
+                    let (h, el, args) = parts(b);
+                    (
+                        Cow::Borrowed(h),
+                        el.map(Cow::Borrowed),
+                        args.into_iter().map(Cow::Borrowed).collect(),
+                    )
+                }
+                Cow::Owned(o) => {
+                    let (h, el, args) = parts(&o);
+                    let own = |x: &str| Cow::Owned(x.to_string());
+                    (
+                        own(h),
+                        el.map(own),
+                        args.into_iter().map(own).collect::<Vec<_>>(),
+                    )
+                }
+            };
             if h.starts_with(|c: char| c.is_ascii_uppercase()) {
                 type_name.insert(id);
             }
-            head_v.push((id, s.id(h)));
-            if let Some(el) = elem(t) {
-                elem_v.push((id, s.id(el)));
+            head_v.push((id, s.cow(h)));
+            if let Some(el) = el {
+                elem_v.push((id, s.cow(el)));
             }
-            let p = peel(t);
-            for j in 0.. {
-                let Some(a) = targ_raw(p, j) else { break };
-                targ_v.push(((id, j), s.id(a)));
+            for (j, a) in args.into_iter().enumerate() {
+                targ_v.push(((id, j), s.cow(a)));
             }
             i += 1;
         }
@@ -759,7 +1252,7 @@ fn get<K: Ord + Copy, V: Ord + Copy>(r: &Relation<(K, V)>, k: K) -> impl Iterato
 
 /// Runs the program to its fixpoint, stratum by stratum: each negated relation is complete
 /// before a rule reads its complement. Returns each call's strongest label and the `Want` names.
-fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<(Id, u8)>, Vec<Id>, Vec<Id>) {
+fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>) {
     let (o, m) = (k.o, k.m);
     let e_at: HashMap<Id, (Id, usize)> = inp.e_at.iter().map(|&(e, s, at)| (e, (s, at))).collect();
     let sym_owner = Relation::from_iter(inp.sym_owner.iter().copied());
@@ -851,6 +1344,9 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<(Id, u8)>, Vec<Id>, Vec<Id>
             );
         }
     }
+    // An undecided twin has the members of every twin of its name.
+    // Super(a, v) <- Undecided(a, v).
+    supers.extend(k.undecided.iter().copied());
     let supers = Relation::from_vec(supers);
     // Sub(t, s) <- Super(t, s).
     // Sub(t, s) <- Sub(t, x), Super(x, s).
@@ -914,11 +1410,14 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<(Id, u8)>, Vec<Id>, Vec<Id>
     // MethodOf(t, m, r, s) <- Sub(t, tr), Method(tr, m, r, s).    (inherited and default methods)
     let method_by_o: Relation<(Id, (Id, Id, Id))> =
         Relation::from_iter(inp.method.iter().map(|&(ow, mm, r, s)| (ow, (mm, r, s))));
+    // Rules-only: an impl's own method overrides the trait's default.
+    // MethodOf(t, m, r, s) <- Flag(only), Sub(t, tr), Method(tr, m, r, s), !Defines(t, m).
     let method_of: Relation<(Id, Id, Id, Id)> = Relation::from_iter(
         inp.method.iter().copied().chain(
             Relation::from_join(&sub_by_s, &method_by_o, |_, &t, &(mm, r, s)| (t, mm, r, s))
                 .iter()
-                .copied(),
+                .copied()
+                .filter(|&(t, mm, _, _)| !k.only || !set(&defines, (t, mm))),
         ),
     );
 
@@ -1385,6 +1884,16 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<(Id, u8)>, Vec<Id>, Vec<Id>
             .copied()
             .filter(|&(_, h)| h != k.empty)
             .collect();
+    // Rust facts drop `v[i]` (`let g = &self.globs[i]`): a receiver typed as a collection may
+    // be its element.
+    // RecvTy(c, h) <- Flag(only), CallRecv(c, e), ExprType(e, t), let Some(el) = elem(t),
+    //     let h = head(el), (!h.is_empty()).
+    if k.only {
+        let rt = Relation::from_join(&recv_by_e, &expr_type, |_, &c, &t| (t, c));
+        let re = Relation::from_join(&rt, &f.elem, |_, &c, &el| (el, c));
+        let rh = Relation::from_join(&re, &f.head, |_, &c, &h| (c, h));
+        recv_ty.extend(rh.iter().copied().filter(|&(_, h)| h != k.empty));
+    }
     let call_in: Relation<(Id, Id)> = Relation::from_iter(inp.call_in.iter().copied());
     let defines_m = |t: Id| set(&defines, (t, m));
     if k.f1 && o != k.empty {
@@ -1418,43 +1927,72 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<(Id, u8)>, Vec<Id>, Vec<Id>
     // Typed(c) <- RecvTy(c, _).
     let typed: HashSet<Id> = recv_ty.iter().map(|&(c, _)| c).collect();
 
-    // ---- Hits: 0 exact, 1 hierarchy, 2 unresolved, 3 probable.
-    let mut hits: Vec<(Id, u8)> = Vec::new();
+    // ---- Hits: 0 exact, 1 hierarchy, 2 unresolved, 3 probable; each with the receiver's head.
+    // `Query(o, m)` holds for every name of the queried owner (`k.os`: pinned in the rules-only
+    // mode); `Undecided(u)` for the owner's name a file leaves undecided among its twins.
+    let mut hits: Vec<(Id, u8, Id)> = Vec::new();
     let recv_of: HashMap<Id, Id> = inp.call_recv.iter().copied().collect();
     let call_bare: HashSet<Id> = inp.call_bare.iter().copied().collect();
     let is_sub = |t: Id, s: Id| set(&sub, (t, s));
+    let is_o = |x: Id| k.os.contains(&x);
+    let sub_o = |x: Id| k.os.iter().any(|&o| is_sub(x, o));
+    let o_sub = |x: Id| k.os.iter().any(|&o| is_sub(o, x));
+    let o_defines = k.os.iter().any(|&o| defines_m(o));
+    // Rules-only: a receiver typed several ways is the owner only probably.
+    // Multi(c) <- Flag(only), RecvTy(c, x), RecvTy(c, y), (x != y), TypeDecl(x), TypeDecl(y).
+    let mut multi: HashSet<Id> = HashSet::new();
+    if k.only {
+        let decl: Vec<&(Id, Id)> = (recv_ty.iter())
+            .filter(|(_, x)| set(&type_decl, *x))
+            .collect();
+        for w in decl.windows(2) {
+            if let [(c1, _), (c2, _)] = w
+                && c1 == c2
+            {
+                multi.insert(*c1);
+            }
+        }
+    }
     for &(c, x) in recv_ty.iter() {
-        if x == o {
+        if is_o(x) {
             // Hit(c, 0) <- Query(o, m), Call(c, m), RecvTy(c, o), CallRecv(c, e), !Erased(e).
             // Hit(c, 1) <- Query(o, m), Call(c, m), RecvTy(c, o), CallRecv(c, e), Erased(e).
             if let Some(&e) = recv_of.get(&c) {
-                hits.push((c, if set(&erased, e) { 1 } else { 0 }));
+                hits.push((c, if set(&erased, e) { 1 } else { 0 }, x));
             }
             // Hit(c, 0) <- Query(o, m), Call(c, m), RecvTy(c, o), CallBare(c).
             if call_bare.contains(&c) {
-                hits.push((c, 0));
+                hits.push((c, 0, x));
             }
+        }
+        // Hit(c, 3) <- Flag(only), Undecided(u), Call(c, m), RecvTy(c, u).
+        if k.any == Some(x) {
+            hits.push((c, 3, x));
         }
         // Hit(c, 0) <- Query(o, m), Call(c, m), RecvTy(c, x), Sub(x, o), !Defines(x, m).
         // Hit(c, 1) <- Query(o, m), Call(c, m), RecvTy(c, x), Sub(x, o), Defines(x, m).
-        if is_sub(x, o) {
-            hits.push((c, if defines_m(x) { 1 } else { 0 }));
+        if sub_o(x) && k.any != Some(x) {
+            hits.push((c, if defines_m(x) { 1 } else { 0 }, x));
         }
         // Hit(c, 1) <- Query(o, m), Call(c, m), RecvTy(c, tr), Sub(o, tr), Defines(tr, m),
         //     (!Flag(4) or TraitDef(tr)).
-        if is_sub(o, x) && defines_m(x) && (!k.f4 || set(&trait_def, x)) {
-            hits.push((c, 1));
+        if o_sub(x) && defines_m(x) && (!k.f4 || set(&trait_def, x)) {
+            hits.push((c, 1, x));
         }
         // A value known only by its bound (`S: Store`) may be the queried implementor.
         // Hit(c, 3) <- Query(o, m), Call(c, m), RecvTy(c, tr), TraitDef(tr), Sub(o, tr),
         //     Defines(o, m), !Defines(tr, m).
-        if set(&trait_def, x) && is_sub(o, x) && defines_m(o) && !defines_m(x) {
-            hits.push((c, 3));
+        if set(&trait_def, x) && o_sub(x) && o_defines && !defines_m(x) {
+            hits.push((c, 3, x));
         }
     }
     // Hit(c, 0) <- Query(o, m), (o.is_empty()), Call(c, m), CallBare(c), FnDef(m, _).
-    if o == k.empty && fn_names.contains(&m) {
-        hits.extend(inp.call_bare.iter().map(|&c| (c, 0)));
+    // Rules-only: a function nested in a method is declared with the method's owner.
+    // Hit(c, 0) <- Flag(only), Query(o, m), (o.is_empty()), Call(c, m), CallBare(c),
+    //     Defines(_, m).
+    let any_def = k.only && defines.iter().any(|&(_, mm)| mm == m);
+    if o == k.empty && (fn_names.contains(&m) || any_def) {
+        hits.extend(inp.call_bare.iter().map(|&c| (c, 0, k.empty)));
     }
     // C#/VB extension methods: the receiver is the extended (`this`) parameter.
     if k.f3 {
@@ -1468,27 +2006,33 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<(Id, u8)>, Vec<Id>, Vec<Id>
                 // Hit(c, 0) <- Flag(3), Query(o, m), ExtOf(o, m, x), Call(c, m), RecvTy(c, t),
                 //     Sub(t, x).
                 if t == x || is_sub(t, x) {
-                    hits.push((c, 0));
+                    hits.push((c, 0, t));
                 }
                 // Hit(c, 3) <- Flag(3), Query(o, m), ExtOf(o, m, x), !TypeDecl(x), Call(c, m),
                 //     RecvTy(c, t), !TypeDecl(t), (t != x).
                 if !set(&type_decl, x) && !set(&type_decl, t) && t != x {
-                    hits.push((c, 3));
+                    hits.push((c, 3, t));
                 }
             }
             // Hit(c, 3) <- Flag(3), Query(o, m), ExtOf(o, m, x), !TypeDecl(x), Call(c, m),
             //     CallRecv(c, _), !Typed(c).
             if !set(&type_decl, x) {
                 let untyped = inp.call_recv.iter().filter(|(c, _)| !typed.contains(c));
-                hits.extend(untyped.map(|&(c, _)| (c, 3)));
+                hits.extend(untyped.map(|&(c, _)| (c, 3, x)));
             }
         }
     }
     // Hit(c, 0) <- Query(o, m), (o.is_empty()), Call(c, m), CallRecv(c, e), ModPath(e),
-    //     FnDef(m, _).
+    //     FnDef(m, _), (!Flag(only) or PathCall(c)).
+    // Rules-only: a module path the extractor left unparsed (inside a macro's arguments).
+    // Hit(c, 0) <- Flag(only), Query(o, m), (o.is_empty()), Call(c, m), CallRecv(c, _),
+    //     PathCall(c), !Typed(c), FnDef(m, _).
     if o == k.empty && fn_names.contains(&m) {
-        let modp = inp.call_recv.iter().filter(|&&(_, e)| set(&mod_path, e));
-        hits.extend(modp.map(|&(c, _)| (c, 0)));
+        let modp = (inp.call_recv.iter()).filter(|&&(c, e)| match k.only {
+            true => k.path_calls.contains(&c) && (set(&mod_path, e) || !typed.contains(&c)),
+            false => set(&mod_path, e),
+        });
+        hits.extend(modp.map(|&(c, _)| (c, 0, k.empty)));
     }
     // An untyped receiver: listed only when no unrelated repository type defines the name.
     // Related(o, x) <- Query(o, _), Sub(o, x).
@@ -1498,22 +2042,73 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<(Id, u8)>, Vec<Id>, Vec<Id>
     //     !Ambiguous(m), !Ext(e).
     let ambiguous = defines
         .iter()
-        .any(|&(x, mm)| mm == m && x != o && !is_sub(o, x) && !is_sub(x, o));
+        .any(|&(x, mm)| mm == m && !is_o(x) && Some(x) != k.any && !o_sub(x) && !sub_o(x));
     if o != k.empty && !ambiguous {
         let untyped = inp
             .call_recv
             .iter()
             .filter(|(c, e)| !typed.contains(c) && !set(&ext, *e));
-        hits.extend(untyped.map(|&(c, _)| (c, 2)));
+        hits.extend(untyped.map(|&(c, _)| (c, 2, k.empty)));
     }
-    hits.sort_unstable();
-    let mut best: Vec<(Id, u8)> = Vec::new();
-    for (c, l) in hits {
-        match best.last_mut() {
-            Some((pc, pl)) if *pc == c => *pl = (*pl).min(l),
-            _ => best.push((c, l)),
+    // Hit(c, 3) <- Hit(c, 0), Multi(c).    (the exact label needs one receiver type)
+    for h in hits.iter_mut() {
+        if h.1 == 0 && multi.contains(&h.0) {
+            h.1 = 3;
         }
     }
+    hits.sort_unstable_by_key(|&(c, l, _)| (c, l));
+    let mut best: Vec<(Id, u8, Id)> = Vec::new();
+    for h in hits {
+        if best.last().is_none_or(|b| b.0 != h.0) {
+            best.push(h);
+        }
+    }
+    let how = |c: Id| -> How {
+        let Some(&e) = recv_of.get(&c) else {
+            return How::Other;
+        };
+        if inp.e_self.binary_search(&e).is_ok() {
+            return How::This;
+        }
+        if inp.e_super.binary_search(&e).is_ok() {
+            return How::Super;
+        }
+        if let Some(&(_, n)) = inp.e_name.iter().find(|(x, _)| *x == e) {
+            return match () {
+                _ if set(&has_local, e) => How::Local,
+                _ if set(&param_hit, e) => How::Param,
+                _ if set(&has_field, e) => How::Field,
+                _ if f.type_name.contains(&n) => How::Static,
+                _ => How::Other,
+            };
+        }
+        if let Some(&(_, _, fl)) = inp.e_field.iter().find(|(x, _, _)| *x == e) {
+            return How::FieldOf(fl);
+        }
+        if let Some(&(_, _, mm)) = inp.e_call.iter().find(|(x, _, _)| *x == e) {
+            return How::Via(mm);
+        }
+        if let Some(&(_, mm)) = inp.e_call_free.iter().find(|(x, _)| *x == e) {
+            return How::Via(mm);
+        }
+        if inp.e_elem.iter().any(|(x, _)| *x == e) {
+            return How::Element;
+        }
+        if inp.e_ty.iter().any(|(x, _)| *x == e) {
+            return How::Ty(e);
+        }
+        How::Other
+    };
+    let best: Vec<Ruled> = match k.only {
+        true => best
+            .into_iter()
+            .map(|(c, l, x)| (c, l, x, how(c)))
+            .collect(),
+        false => best
+            .into_iter()
+            .map(|(c, l, x)| (c, l, x, How::Other))
+            .collect(),
+    };
 
     // ---- Names whose declarations the rules looked up: the next round loads their files.
     // A base's type is looked up for the member read on it, until a loaded type declares it
@@ -1554,7 +2149,7 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<(Id, u8)>, Vec<Id>, Vec<Id>
         let free = (inp.e_call_free.iter())
             .filter(|(e, _)| needed(e))
             .map(|&(_, mm)| mm)
-            .chain(best.iter().any(|&(_, l)| l == 2).then_some(m));
+            .chain(best.iter().any(|&(_, l, _, _)| l == 2).then_some(m));
         Relation::from_iter(ask_v.complete().iter().map(|&(h, _)| h).chain(free))
     };
     let aliases = (inp.call_recv.iter())
@@ -1562,4 +2157,177 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<(Id, u8)>, Vec<Id>, Vec<Id>
         .filter(|&h| !set(&type_decl, h))
         .collect();
     (best, wants.iter().copied().collect(), aliases)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Calls of `owner.name` the rules find among the Rust `files` (path under `/x/src/`, source),
+    /// as `(file, line, label, reason)`; with `only`, in the rules-only mode with the queried
+    /// owner declared in `def_file` and `external` taken from another crate by every file.
+    fn run(
+        files: &[(&str, &str)],
+        owner: &str,
+        name: &str,
+        only: Option<(&str, &[&str])>,
+    ) -> Vec<(String, usize, Confidence, String)> {
+        let facts: Vec<FileFacts> = (files.iter())
+            .filter_map(|(p, src)| {
+                crate::lang::parse_file(&PathBuf::from(format!("/x/src/{p}")), src.as_bytes())
+            })
+            .collect();
+        let pairs: Vec<(&FileFacts, &str)> =
+            facts.iter().zip(files).map(|(f, (_, s))| (f, *s)).collect();
+        let ctx: Vec<FileCtx> = (files.iter())
+            .map(|(p, _)| FileCtx {
+                key: p.trim_end_matches(".rs").replace('/', "."),
+                external: only.map_or_else(HashSet::new, |(_, e)| {
+                    e.iter().map(|s| (*s).to_string()).collect()
+                }),
+            })
+            .collect();
+        let def_files: Vec<PathBuf> = only
+            .map(|(d, _)| vec![PathBuf::from(format!("/x/src/{d}"))])
+            .unwrap_or_default();
+        let o = only.map(|_| Only {
+            ctx: &ctx,
+            def_files: &def_files,
+        });
+        let (_, flags) = family(LangId::Rust);
+        let (hits, _, _) = callers(&pairs, owner, name, flags, &HashSet::new(), o.as_ref());
+        let mut out: Vec<_> = (hits.into_iter())
+            .filter_map(|(fi, ci, l, r)| {
+                let line = facts.get(fi)?.calls.get(ci)?.line;
+                Some((files.get(fi)?.0.to_string(), line, l, r))
+            })
+            .collect();
+        out.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+        out
+    }
+
+    const REPO: &str = "pub struct Repo;\nimpl Repo { pub fn save(&self) {} }\n";
+
+    #[test]
+    fn field_and_return_type_the_receiver() {
+        let svc = "use crate::repo::Repo;\npub struct Svc { repo: Repo }\nimpl Svc {\n\
+                   fn get(&self) -> Repo { Repo }\n\
+                   fn go(&self) {\n self.repo.save();\n self.get().save();\n }\n}\n";
+        let got = run(
+            &[("repo.rs", REPO), ("svc.rs", svc)],
+            "Repo",
+            "save",
+            Some(("repo.rs", &[])),
+        );
+        let want = [
+            ("svc.rs", 6, Confidence::Exact, "Repo (field .repo)"),
+            ("svc.rs", 7, Confidence::Exact, "Repo (inferred via get())"),
+        ];
+        assert_eq!(got.len(), 2, "{got:?}");
+        for ((f, l, c, r), w) in got.iter().zip(want) {
+            assert_eq!((f.as_str(), *l, *c, r.as_str()), w);
+        }
+    }
+
+    #[test]
+    fn reexported_alias_names_the_type_across_modules() {
+        let lib = "mod repo;\npub use crate::repo::Repo as Store;\n";
+        let user = "use crate::Store;\nfn go(s: Store) {\n s.save();\n}\n";
+        let got = run(
+            &[("repo.rs", REPO), ("lib.rs", lib), ("user.rs", user)],
+            "Repo",
+            "save",
+            Some(("repo.rs", &[])),
+        );
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!((got[0].1, got[0].2), (3, Confidence::Exact));
+        assert_eq!(got[0].3, "Repo (param)");
+    }
+
+    #[test]
+    fn a_trait_object_reaches_the_implementor_by_hierarchy() {
+        // `Mem: Store`: a `&dyn Store` may be a `Mem`, whose own `save` overrides the default.
+        let src = "pub trait Store { fn save(&self) {} }\n\
+                   pub struct Mem;\nimpl Store for Mem { fn save(&self) {} }\n\
+                   fn go(s: &dyn Store) {\n s.save();\n}\n";
+        let got = run(&[("m.rs", src)], "Mem", "save", Some(("m.rs", &[])));
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].2, Confidence::Hierarchy);
+        assert!(got[0].3.contains("via hierarchy (param)"), "{got:?}");
+    }
+
+    #[test]
+    fn untyped_receiver_is_listed_only_when_no_other_type_defines_the_name() {
+        // A receiver the extractor did not parse: no type, and nothing says it is external.
+        let call = "fn go(r: &R) {\n let x = 1;\n (*r).save();\n}\n";
+        let got = run(
+            &[("repo.rs", REPO), ("c.rs", call)],
+            "Repo",
+            "save",
+            Some(("repo.rs", &[])),
+        );
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(
+            (got[0].2, got[0].3.as_str()),
+            (Confidence::Unresolved, super::super::UNKNOWN_RECEIVER)
+        );
+        let other = "pub struct Other;\nimpl Other { pub fn save(&self) {} }\n";
+        let got = run(
+            &[("repo.rs", REPO), ("c.rs", call), ("other.rs", other)],
+            "Repo",
+            "save",
+            Some(("repo.rs", &[])),
+        );
+        assert!(got.is_empty(), "{got:?}");
+    }
+
+    #[test]
+    fn a_local_shadows_the_parameter() {
+        let other = "pub struct Other;\nimpl Other { pub fn save(&self) {} }\n";
+        let call = "use crate::repo::Repo;\nuse crate::other::Other;\n\
+                    fn go(r: Repo) {\n r.save();\n let r = Other;\n r.save();\n}\n";
+        let got = run(
+            &[("repo.rs", REPO), ("other.rs", other), ("c.rs", call)],
+            "Repo",
+            "save",
+            Some(("repo.rs", &[])),
+        );
+        let lines: Vec<usize> = got.iter().map(|g| g.1).collect();
+        assert_eq!(lines, [4], "{got:?}");
+    }
+
+    #[test]
+    fn same_named_types_in_two_modules_are_two_types() {
+        let client = "pub struct Client;\nimpl Client { pub fn send(&self) {} }\n";
+        let call = "use crate::billing::Client;\nfn go(c: Client) {\n c.send();\n}\n";
+        let files = [
+            ("billing/mod.rs", client),
+            ("shipping/mod.rs", client),
+            ("main.rs", call),
+        ];
+        let got = run(&files, "Client", "send", Some(("billing/mod.rs", &[])));
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].2, Confidence::Exact);
+        assert_eq!(got[0].3, "billing.mod.Client (param)");
+        assert!(run(&files, "Client", "send", Some(("shipping/mod.rs", &[]))).is_empty());
+    }
+
+    #[test]
+    fn a_library_type_is_not_the_repository_type() {
+        let call = "use log_crate::Repo;\nfn go(r: Repo) {\n r.save();\n}\n";
+        let files = [("repo.rs", REPO), ("c.rs", call)];
+        assert!(run(&files, "Repo", "save", Some(("repo.rs", &["Repo"]))).is_empty());
+        assert_eq!(run(&files, "Repo", "save", Some(("repo.rs", &[]))).len(), 1);
+    }
+
+    #[test]
+    fn add_mode_caps_nothing_itself_and_gives_no_reason() {
+        let call = "use crate::repo::Repo;\nfn go(r: Repo) {\n r.save();\n}\n";
+        let got = run(&[("repo.rs", REPO), ("c.rs", call)], "Repo", "save", None);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(
+            (got[0].2, got[0].3.as_str()),
+            (Confidence::Exact, "receiver rules")
+        );
+    }
 }

@@ -121,10 +121,15 @@ impl QuerySession {
             home,
             elsewhere,
         };
+        // Files the receiver rules decide alone are not judged here.
+        let ruled: &[LangId] = match self.rules_lang(defs) {
+            Some((lang, RulesMode::Only)) if arg_types.is_none() => rules::family(lang).0,
+            _ => &[],
+        };
         for path in candidates {
             let has_match = self.files.get(path).is_some_and(|f| {
                 let ci = f.lang.is_case_insensitive();
-                f.calls.iter().any(|c| wanted(&c.callee_name, ci))
+                !ruled.contains(&f.lang) && f.calls.iter().any(|c| wanted(&c.callee_name, ci))
             });
             if !has_match {
                 continue;
@@ -167,8 +172,29 @@ impl QuerySession {
         (calls, filtered_out, unresolved_out, bound_elsewhere)
     }
 
+    /// The receiver rules' mode for a query whose first def is in `defs`' language: by
+    /// [`LangId::rules_mode`], or in development builds `HALUZ_RULES=off|only`.
+    pub(super) fn rules_lang(&self, defs: &[MatchedDef]) -> Option<(LangId, RulesMode)> {
+        let lang = defs
+            .iter()
+            .find_map(|d| self.files.get(&d.path).map(|f| f.lang))
+            .filter(|l| !rules::family(*l).0.is_empty())?;
+        let dev = match cfg!(debug_assertions) {
+            true => std::env::var("HALUZ_RULES").ok(),
+            false => None,
+        };
+        let mode = match dev.as_deref() {
+            Some("off") => RulesMode::Off,
+            Some("only") if lang == LangId::Rust => RulesMode::Only,
+            _ => lang.rules_mode(),
+        };
+        Some((lang, mode))
+    }
+
     /// Adds the calls of `owner.symbol` that only the receiver rules find, in the language of
-    /// its first def and where [`LangId::rules_mode`] says so, each `probable` at most.
+    /// its first def and where [`LangId::rules_mode`] says so, each `probable` at most; in
+    /// [`RulesMode::Only`] lists every call the rules find in that language's family (the
+    /// hand-written matcher left its files alone) and returns how many it filtered out.
     pub(super) fn apply_rules(
         &mut self,
         owner: Option<&str>,
@@ -176,23 +202,19 @@ impl QuerySession {
         defs: &[MatchedDef],
         calls: &mut Vec<MatchedCall>,
         elsewhere: &HashSet<(PathBuf, usize)>,
-    ) {
-        let Some(lang) = defs
-            .iter()
-            .find_map(|d| self.files.get(&d.path).map(|f| f.lang))
-            .filter(|l| !rules::family(*l).0.is_empty())
-        else {
-            return;
+    ) -> usize {
+        let Some((lang, mode)) = self.rules_lang(defs) else {
+            return 0;
         };
+        if mode == RulesMode::Only {
+            return self.rules_only(owner, symbol, defs, lang, calls);
+        }
         // A bare name's rules look for free-function calls only; its methods' rows stay as judged.
         if owner.is_none() && defs.iter().any(|d| d.def.owner_type.is_some()) {
-            return;
+            return 0;
         }
-        // Development builds can switch the rules off to compare (`HALUZ_RULES=off`); a release
-        // answers by the table alone.
-        let off = cfg!(debug_assertions) && std::env::var("HALUZ_RULES").is_ok_and(|v| v == "off");
-        if off || lang.rules_mode() == RulesMode::Off {
-            return;
+        if mode == RulesMode::Off {
+            return 0;
         }
         self.rules_cut |= self.rules_unjudged;
         let listed: HashSet<(PathBuf, usize)> =
@@ -208,7 +230,7 @@ impl QuerySession {
             let bound = self.bound_lines(&p, &lines, symbol);
             skip.extend(bound.into_iter().map(|l| (p.clone(), l)));
         }
-        let found = self.rule_calls(owner, symbol, lang, &skip);
+        let found = self.rule_calls(owner, symbol, lang, &skip, None);
         for mut c in found {
             let site = (c.path.clone(), c.line);
             // Loading declarations may have bound a receiver the resolver left a bare name.
@@ -223,6 +245,56 @@ impl QuerySession {
             c.confidence = c.confidence.max(Confidence::Probable);
             calls.push(c);
         }
+        0
+    }
+
+    /// [`RulesMode::Only`]: the rules list the calls of `symbol` in `lang`'s family, for the
+    /// owner, or for a bare name as a free function and as each def owner's method.
+    fn rules_only(
+        &mut self,
+        owner: Option<&str>,
+        symbol: &str,
+        defs: &[MatchedDef],
+        lang: LangId,
+        calls: &mut Vec<MatchedCall>,
+    ) -> usize {
+        self.rules_cut |= self.rules_unjudged;
+        // A bare name is a free function (or one nested in a method) and each owner's method.
+        let mut owners: Vec<Option<&str>> = match owner {
+            Some(o) => vec![Some(o)],
+            None => (defs.iter().map(|d| d.def.owner_type.as_deref()))
+                .chain([None])
+                .collect(),
+        };
+        owners.sort_unstable();
+        owners.dedup();
+        let mut best: BTreeMap<(PathBuf, usize), MatchedCall> = BTreeMap::new();
+        for o in owners {
+            let def_files: Vec<PathBuf> = (defs.iter())
+                .filter(|d| owner.is_some() || d.def.owner_type.as_deref() == o)
+                .map(|d| d.path.clone())
+                .collect();
+            for c in self.rule_calls(o, symbol, lang, &HashSet::new(), Some(&def_files)) {
+                let key = (c.path.clone(), c.line);
+                if best.get(&key).is_none_or(|b| c.confidence < b.confidence) {
+                    best.insert(key, c);
+                }
+            }
+        }
+        let (fam, _) = rules::family(lang);
+        let named = (self.files.values())
+            .filter(|f| fam.contains(&f.lang))
+            .map(|f| {
+                let lines: HashSet<usize> = (f.calls.iter())
+                    .filter(|c| c.callee_name == symbol)
+                    .map(|c| c.line)
+                    .collect();
+                lines.len()
+            })
+            .sum::<usize>();
+        let listed = best.len();
+        calls.extend(best.into_values());
+        named.saturating_sub(listed)
     }
 
     /// The lines among `lines` of `path` whose call of `symbol` the resolver typed as a

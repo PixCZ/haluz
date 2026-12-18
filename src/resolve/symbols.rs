@@ -361,7 +361,7 @@ impl QuerySession {
             twins.as_ref(),
         );
         if arg_types.is_none() {
-            self.apply_rules(owner_type, symbol, &defs, &mut calls, &elsewhere);
+            filtered_out += self.apply_rules(owner_type, symbol, &defs, &mut calls, &elsewhere);
         }
 
         // `getByTestId('login')`, `cy.get('[data-cy=login]')` use a `data-testid="login"` hook.

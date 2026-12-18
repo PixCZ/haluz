@@ -44,6 +44,9 @@ pub enum RulesMode {
     Off,
     /// Calls only the rules find are added, `probable` at most.
     Add,
+    /// The rules decide every call of the name in the language's family, label and reason;
+    /// the hand-written matcher is not consulted.
+    Only,
 }
 
 impl LangId {
