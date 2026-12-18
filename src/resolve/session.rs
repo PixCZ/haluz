@@ -27,6 +27,7 @@ impl QuerySession {
             resolve_budget: MAX_RESOLVE_STEPS,
             warming: false,
             origins: HashMap::new(),
+            holder_crates: HashMap::new(),
             npm_dirs: HashMap::new(),
             named_types: HashMap::new(),
             rule_scan: None,
@@ -104,6 +105,12 @@ impl QuerySession {
         // A receiver left unresolved may resolve with the new files' declarations.
         self.receiver_memo.clear();
         self.inferred_returns.clear();
+        // So may a Rust import's crate: a holder loaded now names it (`names_repo_type`).
+        self.holder_crates.clear();
+        let files = &self.files;
+        self.origins.retain(|(p, _), hit| {
+            *hit != Some(false) || files.get(p).is_none_or(|f| f.lang != LangId::Rust)
+        });
     }
 
     /// An external Angular template belongs to the classes whose `@Component` names it in
@@ -602,8 +609,8 @@ impl QuerySession {
         symbol: &str,
         lang: LangId,
         skip: &HashSet<(PathBuf, usize)>,
-        only: Option<&[PathBuf]>,
-    ) -> Vec<MatchedCall> {
+        only: Option<rules::Only<'_>>,
+    ) -> (Vec<MatchedCall>, usize) {
         let (fam, flags) = rules::family(lang);
         let ex: Vec<&'static str> = crate::lang::all_languages()
             .iter()
@@ -617,10 +624,11 @@ impl QuerySession {
         };
         let rust = lang == LangId::Rust;
         // The resolver judged the call sites in the files it loaded (the rules add nothing
-        // elsewhere); the owner's declarations and impls carry its methods and traits.
+        // elsewhere); the owner's declarations and impls carry its methods and traits. Each
+        // family's pass (Rust's, then C++'s in a mixed repository) takes its own.
         let mut seeds: Vec<PathBuf> = Vec::new();
-        if let Some(own) = self.rule_scan.take() {
-            let own: Vec<PathBuf> = own.into_iter().filter(|p| in_family(p)).collect();
+        if let Some(own) = &self.rule_scan {
+            let own: Vec<PathBuf> = own.iter().filter(|p| in_family(p)).cloned().collect();
             let pat = decl_pattern(&[owner.unwrap_or("").to_string()], true, rust);
             seeds.extend(filter_paths_matching(&own, &pat, MAX_SCAN_FILES).unwrap_or_default());
         }
@@ -649,11 +657,8 @@ impl QuerySession {
                         self.files.get(p).map(|f| (f, src))
                     })
                     .collect();
-                let o = only.map(|def_files| rules::Only {
-                    ctx: &ctx,
-                    def_files,
-                });
-                let (hits, wants, aliases) =
+                let o = only.map(|q| rules::Only { ctx: &ctx, ..q });
+                let (hits, wants, aliases, unresolved) =
                     rules::callers(&facts, owner.unwrap_or(""), symbol, flags, skip, o.as_ref());
                 let hits: Vec<(PathBuf, usize, Confidence, String)> = (hits.into_iter())
                     .filter_map(|(fi, ci, l, r)| Some((facts.get(fi)?.0.path.clone(), ci, l, r)))
@@ -682,7 +687,7 @@ impl QuerySession {
                     }
                 }
                 if missing.is_empty() {
-                    return (hits.into_iter())
+                    let calls: Vec<MatchedCall> = (hits.into_iter())
                         .filter_map(|(path, ci, confidence, reason)| {
                             let f = self.files.get(&path)?;
                             let call = f.calls.get(ci)?;
@@ -702,11 +707,12 @@ impl QuerySession {
                             })
                         })
                         .collect();
+                    return (calls, unresolved);
                 }
                 loaded += missing.len();
                 self.load_files_parallel(&missing);
             }
-            Vec::new()
+            (Vec::new(), 0)
         })
     }
 
@@ -723,23 +729,42 @@ impl QuerySession {
             let imports: Vec<Import> = (self.files.get(p))
                 .map(|f| f.imports.clone())
                 .unwrap_or_default();
-            for im in imports.iter().filter(|i| i.local_name != "*") {
+            // `type A = Order` (a path of one segment) names what its target names here.
+            let used = |i: &&Import| i.local_name != "*" && i.module_path.contains("::");
+            for im in imports.iter().filter(used) {
                 let root = im.module_path.split("::").next().unwrap_or("");
-                if matches!(root, "std" | "core" | "alloc") {
-                    external.insert(im.local_name.clone());
-                } else if declared.contains(&im.original_name)
-                    && let Some(f) = self.files.get(p).cloned()
-                    && self.names_repo_type(p, &f, &im.local_name) == Some(false)
+                if matches!(root, "std" | "core" | "alloc")
+                    || (declared.contains(&im.original_name)
+                        && self.loaded_names_repo_type(p, &im.local_name) == Some(false))
                 {
                     external.insert(im.local_name.clone());
                 }
             }
+            let dirs = (p.strip_prefix(&self.root).ok())
+                .and_then(Path::parent)
+                .into_iter()
+                .flat_map(Path::components);
+            let mut crates: Vec<String> = dirs
+                .filter_map(|c| c.as_os_str().to_str().map(str::to_string))
+                .collect();
+            crates.extend(self.crate_name(p));
             out.push(rules::FileCtx {
                 key: self.file_key(p),
                 external,
+                crates,
             });
         }
         out
+    }
+
+    /// `names_repo_type` for a loaded file, its facts lent out of the map rather than cloned: a
+    /// clone per import of every loaded file dominated large runs. The lookup reads the file
+    /// only through the facts it is given (a Rust holder scan adds `p` itself anyway).
+    fn loaded_names_repo_type(&mut self, p: &Path, name: &str) -> Option<bool> {
+        let f = self.files.remove(p)?;
+        let hit = self.names_repo_type(p, &f, name);
+        self.files.insert(p.to_path_buf(), f);
+        hit
     }
 
     /// Files of extensions `ex` declaring any of `names`, or any of `aliases` as an alias: the

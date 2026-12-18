@@ -121,15 +121,12 @@ impl QuerySession {
             home,
             elsewhere,
         };
-        // Files the receiver rules decide alone are not judged here.
-        let ruled: &[LangId] = match self.rules_lang(defs) {
-            Some((lang, RulesMode::Only)) if arg_types.is_none() => rules::family(lang).0,
-            _ => &[],
-        };
         for path in candidates {
+            // Files the receiver rules decide alone are not judged here.
             let has_match = self.files.get(path).is_some_and(|f| {
                 let ci = f.lang.is_case_insensitive();
-                !ruled.contains(&f.lang) && f.calls.iter().any(|c| wanted(&c.callee_name, ci))
+                self.rules_mode(f.lang) != RulesMode::Only
+                    && f.calls.iter().any(|c| wanted(&c.callee_name, ci))
             });
             if !has_match {
                 continue;
@@ -172,29 +169,21 @@ impl QuerySession {
         (calls, filtered_out, unresolved_out, bound_elsewhere)
     }
 
-    /// The receiver rules' mode for a query whose first def is in `defs`' language: by
-    /// [`LangId::rules_mode`], or in development builds `HALUZ_RULES=off|only`.
-    pub(super) fn rules_lang(&self, defs: &[MatchedDef]) -> Option<(LangId, RulesMode)> {
-        let lang = defs
-            .iter()
-            .find_map(|d| self.files.get(&d.path).map(|f| f.lang))
-            .filter(|l| !rules::family(*l).0.is_empty())?;
-        let dev = match cfg!(debug_assertions) {
-            true => std::env::var("HALUZ_RULES").ok(),
-            false => None,
-        };
-        let mode = match dev.as_deref() {
-            Some("off") => RulesMode::Off,
-            Some("only") if lang == LangId::Rust => RulesMode::Only,
-            _ => lang.rules_mode(),
-        };
-        Some((lang, mode))
+    /// The receiver rules' mode in `lang`: by [`LangId::rules_mode`], or in development builds
+    /// off with `HALUZ_RULES=off`.
+    pub(super) fn rules_mode(&self, lang: LangId) -> RulesMode {
+        let off = cfg!(debug_assertions) && std::env::var("HALUZ_RULES").is_ok_and(|v| v == "off");
+        match off {
+            true => RulesMode::Off,
+            false => lang.rules_mode(),
+        }
     }
 
-    /// Adds the calls of `owner.symbol` that only the receiver rules find, in the language of
-    /// its first def and where [`LangId::rules_mode`] says so, each `probable` at most; in
-    /// [`RulesMode::Only`] lists every call the rules find in that language's family (the
-    /// hand-written matcher left its files alone) and returns how many it filtered out.
+    /// Lists the calls of `owner.symbol` in the files the receiver rules decide alone
+    /// ([`RulesMode::Only`]), whatever the defs' language, and adds the calls only the rules
+    /// find in the language of the first def where it is [`RulesMode::Add`], each `probable`
+    /// at most. Returns how many calls of the name the rules-only languages left out, and how
+    /// many of those with a receiver of unknown type.
     pub(super) fn apply_rules(
         &mut self,
         owner: Option<&str>,
@@ -202,19 +191,35 @@ impl QuerySession {
         defs: &[MatchedDef],
         calls: &mut Vec<MatchedCall>,
         elsewhere: &HashSet<(PathBuf, usize)>,
-    ) -> usize {
-        let Some((lang, mode)) = self.rules_lang(defs) else {
-            return 0;
+        arg_typed: bool,
+    ) -> (usize, usize) {
+        let mut only: Vec<LangId> = (self.files.values())
+            .filter(|f| self.rules_mode(f.lang) == RulesMode::Only)
+            .filter(|f| f.calls.iter().any(|c| c.callee_name == symbol))
+            .map(|f| f.lang)
+            .collect();
+        only.sort_unstable_by_key(|l| *l as u8);
+        only.dedup();
+        let mut out = (0, 0);
+        for lang in only {
+            let (f, u) = self.rules_only(owner, symbol, defs, lang, calls);
+            out = (out.0 + f, out.1 + u);
+        }
+        let lang = defs
+            .iter()
+            .find_map(|d| self.files.get(&d.path).map(|f| f.lang))
+            .filter(|l| !rules::family(*l).0.is_empty());
+        // The files left unparsed may hold the calls the rules would list, though no file
+        // loaded calls the name.
+        if lang.is_some_and(|l| self.rules_mode(l) == RulesMode::Only) {
+            self.rules_cut |= self.rules_unjudged;
+        }
+        let Some(lang) = lang.filter(|l| self.rules_mode(*l) == RulesMode::Add) else {
+            return out;
         };
-        if mode == RulesMode::Only {
-            return self.rules_only(owner, symbol, defs, lang, calls);
-        }
         // A bare name's rules look for free-function calls only; its methods' rows stay as judged.
-        if owner.is_none() && defs.iter().any(|d| d.def.owner_type.is_some()) {
-            return 0;
-        }
-        if mode == RulesMode::Off {
-            return 0;
+        if arg_typed || owner.is_none() && defs.iter().any(|d| d.def.owner_type.is_some()) {
+            return out;
         }
         self.rules_cut |= self.rules_unjudged;
         let listed: HashSet<(PathBuf, usize)> =
@@ -230,7 +235,7 @@ impl QuerySession {
             let bound = self.bound_lines(&p, &lines, symbol);
             skip.extend(bound.into_iter().map(|l| (p.clone(), l)));
         }
-        let found = self.rule_calls(owner, symbol, lang, &skip, None);
+        let (found, _) = self.rule_calls(owner, symbol, lang, &skip, None);
         for mut c in found {
             let site = (c.path.clone(), c.line);
             // Loading declarations may have bound a receiver the resolver left a bare name.
@@ -245,11 +250,12 @@ impl QuerySession {
             c.confidence = c.confidence.max(Confidence::Probable);
             calls.push(c);
         }
-        0
+        out
     }
 
     /// [`RulesMode::Only`]: the rules list the calls of `symbol` in `lang`'s family, for the
-    /// owner, or for a bare name as a free function and as each def owner's method.
+    /// owner or, for a bare name, every call of it. Returns how many calls of the name they
+    /// left out, and how many of those with a receiver of unknown type.
     fn rules_only(
         &mut self,
         owner: Option<&str>,
@@ -257,44 +263,36 @@ impl QuerySession {
         defs: &[MatchedDef],
         lang: LangId,
         calls: &mut Vec<MatchedCall>,
-    ) -> usize {
+    ) -> (usize, usize) {
         self.rules_cut |= self.rules_unjudged;
-        // A bare name is a free function (or one nested in a method) and each owner's method.
-        let mut owners: Vec<Option<&str>> = match owner {
-            Some(o) => vec![Some(o)],
-            None => (defs.iter().map(|d| d.def.owner_type.as_deref()))
-                .chain([None])
-                .collect(),
+        let def_files: Vec<PathBuf> = defs.iter().map(|d| d.path.clone()).collect();
+        let owners: Vec<String> = (defs.iter())
+            .filter_map(|d| d.def.owner_type.clone())
+            .collect();
+        let free = defs.iter().any(|d| {
+            d.def.owner_type.is_none()
+                && matches!(d.def.kind, SymbolKind::Function | SymbolKind::Test)
+        });
+        // A free function named with its file (`src/main.rs print_help`, impact's lookups).
+        let home = self.prefer_path.clone().filter(|p| {
+            owner.is_none() && (defs.iter()).any(|d| d.path == *p && d.def.owner_type.is_none())
+        });
+        let q = rules::Only {
+            ctx: &[],
+            def_files: &def_files,
+            bare: owner.is_none().then_some((owners.as_slice(), free)),
+            home: home.as_deref(),
         };
-        owners.sort_unstable();
-        owners.dedup();
-        let mut best: BTreeMap<(PathBuf, usize), MatchedCall> = BTreeMap::new();
-        for o in owners {
-            let def_files: Vec<PathBuf> = (defs.iter())
-                .filter(|d| owner.is_some() || d.def.owner_type.as_deref() == o)
-                .map(|d| d.path.clone())
-                .collect();
-            for c in self.rule_calls(o, symbol, lang, &HashSet::new(), Some(&def_files)) {
-                let key = (c.path.clone(), c.line);
-                if best.get(&key).is_none_or(|b| c.confidence < b.confidence) {
-                    best.insert(key, c);
-                }
-            }
-        }
+        let (found, unresolved) = self.rule_calls(owner, symbol, lang, &HashSet::new(), Some(q));
         let (fam, _) = rules::family(lang);
+        // Counted by call, as the hand-written matcher counts the calls it drops.
         let named = (self.files.values())
             .filter(|f| fam.contains(&f.lang))
-            .map(|f| {
-                let lines: HashSet<usize> = (f.calls.iter())
-                    .filter(|c| c.callee_name == symbol)
-                    .map(|c| c.line)
-                    .collect();
-                lines.len()
-            })
+            .map(|f| f.calls.iter().filter(|c| c.callee_name == symbol).count())
             .sum::<usize>();
-        let listed = best.len();
-        calls.extend(best.into_values());
-        named.saturating_sub(listed)
+        let listed = found.len();
+        calls.extend(found);
+        (named.saturating_sub(listed), unresolved)
     }
 
     /// The lines among `lines` of `path` whose call of `symbol` the resolver typed as a
@@ -421,10 +419,10 @@ impl QuerySession {
             && defs.iter().any(|d| d.def.kind == SymbolKind::Constructor)
         {
             "new".to_string()
-        // Go and Rust: a receiver of unknown type may be the owner's when no other repo
+        // Go: a receiver of unknown type may be the owner's when no other repo
         // type defines the name; listed weakly, the reader decides.
         } else if implicit_ok
-            && facts.lang.is_rust_go()
+            && facts.lang == LangId::Go
             && let Some(recv) = &call.receiver
             && self
                 .resolve_receiver_type(path, facts, call, recv, 0)
@@ -603,9 +601,9 @@ impl QuerySession {
                 // A same-named supertype from elsewhere (`jakarta.validation.Validator`
                 // vs Spring's, Go's `io.Reader` vs the repo's): without default
                 // arguments, a call no listed def can take is not a call of the queried
-                // method where overloads exist. Go and Rust have none: it may be the
-                // method's own call, broken by a changed signature, so it stays, weakly.
-                let misfit = matches!(facts.lang, LangId::Java | LangId::Go | LangId::Rust)
+                // method where overloads exist. Go has none: it may be the method's own
+                // call, broken by a changed signature, so it stays, weakly.
+                let misfit = matches!(facts.lang, LangId::Java | LangId::Go)
                     && !accessors.contains(&call.callee_name)
                     && !defs.iter().any(|d| arity_fits(&d.def, call.args.len()));
                 if misfit && facts.lang == LangId::Java {
@@ -736,7 +734,7 @@ impl QuerySession {
                     let at = src.get(call.byte_offset..).unwrap_or("");
                     at.strip_prefix("new")
                         .is_some_and(|r| r.starts_with(char::is_whitespace))
-                        || facts.lang.is_rust_go()
+                        || facts.lang == LangId::Go
                             && at
                                 .strip_prefix(call.callee_name.as_str())
                                 .is_some_and(|r| r.trim_start().starts_with('{'))

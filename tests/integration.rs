@@ -8517,3 +8517,26 @@ fn impact_lists_angular_template_uses_of_component_members() {
         "{out}"
     );
 }
+
+// More files call the name than the query parses: the receiver rules saw none of them, and the
+// answer says so even though no parsed file calls it.
+#[test]
+fn rust_unparsed_callers_are_noted() {
+    let fx = TempFixture::new("rust_unjudged");
+    fx.write("Cargo.toml", "[package]\nname = \"app\"\n");
+    fx.write(
+        "src/repo.rs",
+        "pub struct Repo;\nimpl Repo { pub fn save(&self) {} }\npub fn mk() -> Repo { Repo }\n",
+    );
+    let mut main = String::from("mod repo;\n");
+    for i in 0..330 {
+        main.push_str(&format!("mod m{i};\n"));
+        fx.write(
+            &format!("src/m{i}.rs"),
+            "use crate::repo::mk;\npub fn f() { let x = mk(); x.save(); }\n",
+        );
+    }
+    fx.write("src/main.rs", &format!("{main}fn main() {{}}\n"));
+    let out = run_explore(fx.path(), "Repo.save");
+    assert!(out.contains("receiver rules stopped at a limit"), "{out}");
+}

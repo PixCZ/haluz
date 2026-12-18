@@ -95,6 +95,15 @@ pub(crate) fn with_removed_defs<T>(defs: HashMap<PathBuf, FileFacts>, f: impl Fn
     out
 }
 
+/// Whether type `name` of `path` is one `with_removed_defs` added back: in Rust a removed
+/// `impl Trait for T`, after which `T` is no `Trait`.
+fn removed_type(path: &Path, name: &str) -> bool {
+    REMOVED_DEFS.with_borrow(|all| {
+        all.get(path)
+            .is_some_and(|g| g.types.iter().any(|t| t.name == name))
+    })
+}
+
 /// Adds the removed definitions `with_removed_defs` holds for `path` to its `facts`; a field
 /// joins its type when the type is still there.
 fn add_removed_defs(path: &Path, facts: &mut FileFacts) {
@@ -480,6 +489,9 @@ struct QuerySession {
     warming: bool,
     /// `names_repo_type` by (file, type name).
     origins: HashMap<(PathBuf, String), Option<bool>>,
+    /// Rust: whether a loaded declaration of a type (by name) sits in a crate named like an
+    /// import's first segment; asked for every file importing the type.
+    holder_crates: HashMap<(String, String), bool>,
     /// Aliases and dependencies the npm config files of a directory declare.
     npm_dirs: HashMap<PathBuf, origin::NpmDir>,
     /// Loaded types by case-folded name, with the homes of names several share.

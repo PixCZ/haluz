@@ -360,9 +360,17 @@ impl QuerySession {
             &accessors,
             twins.as_ref(),
         );
-        if arg_types.is_none() {
-            filtered_out += self.apply_rules(owner_type, symbol, &defs, &mut calls, &elsewhere);
-        }
+        // Rust has no overloads: argument types select no call the rules list.
+        let (out, unresolved) = self.apply_rules(
+            owner_type,
+            symbol,
+            &defs,
+            &mut calls,
+            &elsewhere,
+            arg_types.is_some(),
+        );
+        filtered_out += out;
+        unresolved_out += unresolved;
 
         // `getByTestId('login')`, `cy.get('[data-cy=login]')` use a `data-testid="login"` hook.
         let hook_def = defs.iter().any(|d| {

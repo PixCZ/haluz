@@ -4162,6 +4162,65 @@ fn rust_unknown_receiver_is_listed_unmarked() {
     assert_eq!(marked(&v, "src/app.rs", 6), Some(false), "{text}");
 }
 
+// A removed `impl Trait for T`: calls through the trait reach `T`'s methods no more.
+#[test]
+fn rust_removed_trait_impl_leaves_the_calls_through_the_trait() {
+    let imp = "\nimpl Describe for Prio {\n    fn name(&self) -> String {\n        String::new()\n    }\n}\n";
+    let text = |imp: &str| {
+        format!(
+            "use crate::prio::Prio;\n\npub trait Describe {{\n    fn name(&self) -> String;\n    fn describe(&self) -> String {{\n        self.name()\n    }}\n}}\n{imp}"
+        )
+    };
+    let prio = "pub struct Prio;\n";
+    let app = "use crate::prio::Prio;\nuse crate::text::Describe;\n\npub fn run(p: Prio, d: &dyn Describe) {\n    p.name();\n    d.name();\n}\n";
+    let lib = "pub mod app;\npub mod prio;\npub mod text;\n";
+    let (_, v, out) = impact_sides(
+        "r8_removed_impl",
+        &[
+            ("src/text.rs", Some(&text(imp)), Some(&text(""))),
+            ("src/prio.rs", Some(prio), Some(prio)),
+            ("src/app.rs", Some(app), Some(app)),
+            ("src/lib.rs", Some(lib), Some(lib)),
+        ],
+        "impact diff:change.diff",
+    );
+    assert!(out.contains("## Target: `Prio.name` [removed]"), "{out}");
+    assert_eq!(marked(&v, "src/app.rs", 6), None, "{out}");
+    assert_eq!(marked(&v, "src/text.rs", 6), None, "{out}");
+    // `Prio` has no `name` left: its own call stops compiling.
+    assert_eq!(marked(&v, "src/app.rs", 5), Some(true), "{out}");
+}
+
+// A removed field puts its type back for the field alone: the live `Prio` still implements
+// `Describe`, so a call through the trait breaks with the changed signature.
+#[test]
+fn rust_removed_field_keeps_the_type_s_traits() {
+    let prio = |b: &str, x: &str| {
+        format!(
+            "use crate::text::Describe;\n\npub struct Prio {{\n    pub a: u8,\n{b}}}\n\nimpl Describe for Prio {{\n    fn name(&self{x}) -> String {{\n        String::new()\n    }}\n}}\n"
+        )
+    };
+    let text = "pub trait Describe {\n    fn name(&self) -> String;\n}\n";
+    let app = "use crate::prio::Prio;\nuse crate::text::Describe;\n\npub fn run(p: Prio, d: &dyn Describe) {\n    p.name();\n    d.name();\n}\n";
+    let lib = "pub mod app;\npub mod prio;\npub mod text;\n";
+    let (_, v, out) = impact_sides(
+        "r8_removed_field_traits",
+        &[
+            (
+                "src/prio.rs",
+                Some(&prio("    pub b: u8,\n", "")),
+                Some(&prio("", ", x: u8")),
+            ),
+            ("src/text.rs", Some(text), Some(text)),
+            ("src/app.rs", Some(app), Some(app)),
+            ("src/lib.rs", Some(lib), Some(lib)),
+        ],
+        "impact diff:change.diff",
+    );
+    assert_eq!(marked(&v, "src/app.rs", 5), Some(true), "{out}");
+    assert_eq!(marked(&v, "src/app.rs", 6), Some(true), "{out}");
+}
+
 // A constructor named like another package's (`mem.New`, `app.New`) does not hide the literal the
 // other one builds: the implementor still breaks where it is converted.
 #[test]

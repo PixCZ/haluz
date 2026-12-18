@@ -101,18 +101,28 @@ impl QuerySession {
                     return Some(true);
                 }
                 let dashed = head.replace('_', "-");
+                let named = |s: &mut Self, p: &Path| {
+                    p.components().any(|c| {
+                        let c = c.as_os_str();
+                        c == head || c == dashed.as_str()
+                    }) || s.crate_name(p).is_some_and(|n| n == head || n == dashed)
+                };
+                if named(self, path) {
+                    return Some(true);
+                }
+                let key = (imp.original_name.clone(), head.to_string());
+                if let Some(&hit) = self.holder_crates.get(&key) {
+                    return Some(hit);
+                }
                 let holders: Vec<PathBuf> = self
                     .files
                     .iter()
                     .filter(|(_, f)| f.types.iter().any(|t| t.name == imp.original_name))
                     .map(|(p, _)| p.clone())
                     .collect();
-                Some(holders.iter().chain([&path.to_path_buf()]).any(|p| {
-                    p.components().any(|c| {
-                        let c = c.as_os_str();
-                        c == head || c == dashed.as_str()
-                    }) || self.crate_name(p).is_some_and(|n| n == head || n == dashed)
-                }))
+                let hit = holders.iter().any(|p| named(self, p));
+                self.holder_crates.insert(key, hit);
+                Some(hit)
             }
             _ => Some(true),
         }
@@ -233,7 +243,7 @@ impl QuerySession {
     }
 
     /// The package name of the nearest `Cargo.toml` above `path` inside the root.
-    fn crate_name(&mut self, path: &Path) -> Option<String> {
+    pub(super) fn crate_name(&mut self, path: &Path) -> Option<String> {
         let dirs: Vec<PathBuf> = path
             .ancestors()
             .skip(1)

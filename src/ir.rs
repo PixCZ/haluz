@@ -160,12 +160,15 @@ impl LangId {
         }
     }
 
-    /// Whether the receiver rules (`resolve/rules.rs`) add to the hand-written resolver's calls
-    /// in this language, chosen by measurement on SCIP-indexed repositories: on where the rows
-    /// they add raised recall and were at least 0.8 right; unmeasured languages stay off.
+    /// Whether the receiver rules (`resolve/rules.rs`) decide this language's call sites alone
+    /// (Rust: recall, precision and exact precision no lower than the hand-written matcher's)
+    /// or add to the hand-written resolver's calls, chosen by measurement on SCIP-indexed
+    /// repositories: added where the rows raised recall and were at least 0.8 right;
+    /// unmeasured languages stay off.
     pub fn rules_mode(self) -> RulesMode {
         match self {
-            LangId::Cpp | LangId::Rust => RulesMode::Add,
+            LangId::Rust => RulesMode::Only,
+            LangId::Cpp => RulesMode::Add,
             _ => RulesMode::Off,
         }
     }

@@ -72,7 +72,16 @@ fn walk(
     match node.kind() {
         "use_declaration" => {
             if let Some(arg) = node.child_by_field_name("argument") {
+                let from = facts.imports.len();
                 extract_use(arg, src, "", &mut facts.imports);
+                // Imports are the file's: `super::` inside an inline `mod tests { .. }` names
+                // the file's own module, not its parent.
+                let inline = std::iter::successors(node.parent(), |n| n.parent())
+                    .filter(|n| n.kind() == "mod_item")
+                    .count();
+                for im in facts.imports.get_mut(from..).into_iter().flatten() {
+                    im.module_path = file_relative(&im.module_path, inline);
+                }
             }
             return;
         }
@@ -463,6 +472,25 @@ fn variant_path(node: Node<'_>, src: &[u8]) -> bool {
     place
         && name.starts_with(|c: char| c.is_ascii_uppercase())
         && name.contains(|c: char| c.is_ascii_lowercase())
+}
+
+/// A `use` path written `inline` modules deep in its file, from the file's module: each of
+/// those modules takes one leading `super` (shortcut: what stays inside the file is read as
+/// `self`, the inline modules' own names dropped; spell them if nested `mod`s matter).
+fn file_relative(path: &str, inline: usize) -> String {
+    let ups = path.split("::").take_while(|s| *s == "super").count();
+    if inline == 0 || ups == 0 {
+        return path.to_string();
+    }
+    let rest: Vec<&str> = path.split("::").skip(ups.min(inline)).collect();
+    match ups <= inline {
+        true => ["self"]
+            .into_iter()
+            .chain(rest)
+            .collect::<Vec<_>>()
+            .join("::"),
+        false => rest.join("::"),
+    }
 }
 
 /// `prefix`: the path of the enclosing `use` groups, so `use crate::{a::{B}}` records `crate::a::B`.
@@ -1081,6 +1109,10 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
         "struct_expression" => node
             .child_by_field_name("name")
             .map(|n| TypeSource::Constructed(written_type(n, src))),
+        // `Priority::High`: a value of its enum.
+        "scoped_identifier" if variant_path(node, src) => {
+            ctor_type(node, src).map(TypeSource::Constructed)
+        }
         "call_expression" => {
             let func = unwrap_parens(node.child_by_field_name("function")?);
             let arg_count = named_child_count(node.child_by_field_name("arguments"));
@@ -1198,6 +1230,9 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
         "struct_expression" => node
             .child_by_field_name("name")
             .map(|n| ReceiverExpr::Constructed(written_type(n, src))),
+        "scoped_identifier" if variant_path(node, src) => {
+            ctor_type(node, src).map(ReceiverExpr::Constructed)
+        }
         "field_expression" => {
             let mut chain = Vec::new();
             collect_field_chain(node, src, &mut chain);

@@ -1123,8 +1123,9 @@ const GAPS: &[Case] = &[
             ),
         ],
         checks: &[
-            Has("Engine.start", "a.start()", "[probable:"),
-            Has("Engine.start", "b.start()", "[probable:"),
+            // `deep` in `inner/mod.rs` is its child module: the renames reach `Engine`.
+            Has("Engine.start", "a.start()", "[exact: Engine"),
+            Has("Engine.start", "b.start()", "[exact: Engine"),
             Has("Mem.flush", "h.get().flush()", "[probable:"),
         ],
     },
@@ -7764,6 +7765,243 @@ func Run() {
         ],
     },
     Case {
+        lang: "rust-rules-same-named-in-modules",
+        files: &[
+            ("src/lib.rs", "mod billing;\nmod shipping;\nmod app;\n"),
+            (
+                "src/billing/mod.rs",
+                "pub struct Client;\nimpl Client {\n    pub fn send(&self) {}\n}\n",
+            ),
+            (
+                "src/shipping/mod.rs",
+                "pub struct Client;\nimpl Client {\n    pub fn send(&self) {}\n}\n",
+            ),
+            (
+                "src/app.rs",
+                r#"use crate::billing::Client;
+use crate::shipping::Client as ShipClient;
+
+fn run(b: Client, sc: ShipClient) {
+    b.send();
+    sc.send();
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Client.send", "b.send()", "exact: src.billing.mod.Client"),
+            Has("Client.send", "sc.send()", "exact: src.shipping.mod.Client"),
+            Not("Client.send", "b.send()", "shipping"),
+        ],
+    },
+    Case {
+        lang: "rust-rules-library-vs-repo-type",
+        files: &[
+            ("src/lib.rs", "mod logger;\nmod app;\n"),
+            (
+                "src/logger.rs",
+                "pub struct Logger;\nimpl Logger {\n    pub fn log(&self) {}\n}\n",
+            ),
+            (
+                "src/app.rs",
+                r#"use crate::logger::Logger as Mine;
+use log_lib::Logger;
+
+fn run(l: Logger, m: Mine) {
+    l.log();
+    m.log();
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Not("Logger.log", "l.log()", ""),
+            Has("Logger.log", "m.log()", "exact: Logger"),
+        ],
+    },
+    Case {
+        lang: "rust-rules-aliased-reexport",
+        files: &[
+            (
+                "src/lib.rs",
+                "mod repo;\nmod app;\npub use crate::repo::Repo as Store;\n",
+            ),
+            (
+                "src/repo.rs",
+                "pub struct Repo;\nimpl Repo {\n    pub fn save(&self) {}\n}\npub struct Other;\nimpl Other {\n    pub fn save(&self) {}\n}\n",
+            ),
+            (
+                "src/app.rs",
+                "use crate::Store;\nuse crate::repo::Other;\n\nfn run(s: Store, o: Other) {\n    s.save();\n    o.save();\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("Repo.save", "s.save()", "Repo"),
+            Not("Repo.save", "o.save()", ""),
+            Has("Other.save", "o.save()", "exact: Other"),
+            Not("Other.save", "s.save()", ""),
+        ],
+    },
+    Case {
+        lang: "rust-rules-trait-default-method",
+        files: &[(
+            "src/lib.rs",
+            r#"pub trait Greet {
+    fn hi(&self) {}
+}
+pub struct Dog;
+impl Greet for Dog {}
+pub struct Cat;
+impl Greet for Cat {
+    fn hi(&self) {}
+}
+fn run(d: Dog, c: Cat) {
+    d.hi();
+    c.hi();
+}
+"#,
+        )],
+        checks: &[
+            Has("Greet.hi", "d.hi()", "Dog"),
+            Not("Greet.hi", "c.hi()", "exact"),
+            Has("Cat.hi", "c.hi()", "exact: Cat"),
+            Not("Cat.hi", "d.hi()", ""),
+        ],
+    },
+    Case {
+        lang: "rust-rules-closure-bound",
+        files: &[(
+            "src/lib.rs",
+            r#"pub struct Order;
+impl Order {
+    pub fn ship(&self) {}
+}
+pub struct Other;
+impl Other {
+    pub fn ship(&self) {}
+}
+pub struct Svc;
+impl Svc {
+    pub fn each<F: Fn(&Order)>(&self, f: F) {}
+}
+fn run(v: Svc) {
+    v.each(|p| p.ship());
+}
+"#,
+        )],
+        checks: &[
+            Has(
+                "Order.ship",
+                "p.ship()",
+                "exact: Order (callback of each())",
+            ),
+            Not("Other.ship", "p.ship()", ""),
+        ],
+    },
+    Case {
+        lang: "rust-rules-match-binding",
+        files: &[
+            // An import named like the binding in another file leaves the binding local here.
+            (
+                "src/main.rs",
+                "use ledger::{amount, Amount};\nfn main() {}\n",
+            ),
+            (
+                "src/lib.rs",
+                r#"pub mod amount {
+    pub fn zero() {}
+}
+pub struct Amount;
+impl Amount {
+    pub fn cents(&self) -> i64 { 0 }
+}
+pub enum Txn {
+    Withdraw(u32, Amount),
+}
+fn run(t: Txn) {
+    match t {
+        Txn::Withdraw(_, amount) => {
+            amount.cents();
+        }
+    }
+}
+"#,
+            ),
+        ],
+        checks: &[
+            // The extractor records no pattern bindings: listed, never claimed exact.
+            Has("Amount.cents", "amount.cents()", "unresolved receiver"),
+            Not("Amount.cents", "amount.cents()", "exact"),
+        ],
+    },
+    Case {
+        lang: "rust-rules-self-path",
+        files: &[(
+            "src/lib.rs",
+            r#"pub struct Repo;
+impl Repo {
+    fn make() -> Repo { Repo }
+    fn fresh() -> Repo { Self::make() }
+}
+pub struct Other;
+impl Other {
+    fn make() -> Other { Other }
+    fn fresh() -> Other { Self::make() }
+}
+"#,
+        )],
+        checks: &[
+            Has("Repo.make", "Self::make()", "exact: Repo (this/self)"),
+            Has("Other.make", "Self::make()", "exact: Other (this/self)"),
+            Not("Repo.make", "Self::make()", "Other"),
+        ],
+    },
+    Case {
+        lang: "rust-rules-option-closure-variant-module",
+        files: &[
+            (
+                "src/util.rs",
+                "pub fn join() -> String {\n    String::new()\n}\n",
+            ),
+            (
+                "src/lib.rs",
+                r#"mod util;
+pub struct Account;
+impl Account {
+    pub fn balance(&self) -> i64 { 0 }
+}
+pub struct Other;
+impl Other {
+    pub fn balance(&self) -> i64 { 0 }
+}
+#[derive(Clone, Copy)]
+pub enum Priority {
+    Low,
+    High,
+}
+impl Priority {
+    pub fn name(&self) -> String { String::new() }
+}
+fn run(a: Option<&Account>, o: Other) {
+    a.map(|x| x.balance());
+    o.balance();
+    Priority::Low.name();
+    let p = Priority::High;
+    p.name();
+    println!("{}", util::join());
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Account.balance", "x.balance()", "exact: Account (element)"),
+            Not("Account.balance", "o.balance()", ""),
+            Has("Priority.name", "Priority::Low.name()", "exact: Priority"),
+            Has("Priority.name", "p.name()", "exact: Priority"),
+            Has("src/util.rs join", "util::join()", "exact: util (static)"),
+        ],
+    },
+    Case {
         lang: "rust-same-named-types",
         files: &[
             (
@@ -8510,6 +8748,111 @@ public class Report {
             Def("Strings.join(Collection)", "Strings.java:4"),
             Has("Strings.join(Collection)", "Strings.join(all)", ""),
             Not("Strings.join(String, String...)", "Strings.join(all)", ""),
+        ],
+    },
+    // A path into another workspace crate names that crate's root, not every `lib.rs` loaded.
+    Case {
+        lang: "rust-rules-other-crate-root",
+        files: &[
+            ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n"),
+            ("crates/alpha/Cargo.toml", "[package]\nname = \"alpha\"\n"),
+            ("crates/beta/Cargo.toml", "[package]\nname = \"beta\"\n"),
+            ("crates/app/Cargo.toml", "[package]\nname = \"app\"\n"),
+            (
+                "crates/alpha/src/lib.rs",
+                "pub struct Conn;\nimpl Conn {\n    pub fn open(&self) {}\n}\n",
+            ),
+            (
+                "crates/beta/src/lib.rs",
+                "pub struct Conn;\nimpl Conn {\n    pub fn open(&self) {}\n}\n",
+            ),
+            (
+                "crates/app/src/main.rs",
+                "use alpha::Conn;\nuse beta::Conn as BConn;\nfn a(x: Conn) {\n    x.open();\n}\nfn b(y: BConn) {\n    y.open();\n}\n",
+            ),
+        ],
+        checks: &[
+            Has(
+                "alpha::Conn.open",
+                "x.open()",
+                "exact: crates.alpha.src.lib.Conn",
+            ),
+            Not("alpha::Conn.open", "y.open()", ""),
+            Has(
+                "beta::Conn.open",
+                "y.open()",
+                "exact: crates.beta.src.lib.Conn",
+            ),
+        ],
+    },
+    // A crate root the loader did not reach (it only re-exports) leaves the name undecided.
+    Case {
+        lang: "rust-rules-other-crate-root-unloaded",
+        files: &[
+            ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n"),
+            ("crates/alpha/Cargo.toml", "[package]\nname = \"alpha\"\n"),
+            ("crates/beta/Cargo.toml", "[package]\nname = \"beta\"\n"),
+            ("crates/app/Cargo.toml", "[package]\nname = \"app\"\n"),
+            (
+                "crates/alpha/src/lib.rs",
+                "pub struct Conn;\nimpl Conn {\n    pub fn open(&self) {}\n}\n",
+            ),
+            ("crates/beta/src/lib.rs", "mod inner;\npub use inner::*;\n"),
+            (
+                "crates/beta/src/inner.rs",
+                "pub struct Conn;\nimpl Conn {\n    pub fn open(&self) {}\n}\n",
+            ),
+            (
+                "crates/app/src/main.rs",
+                "use alpha::Conn;\nuse beta::Conn as BConn;\nfn a(x: Conn) {\n    x.open();\n}\nfn b(y: BConn) {\n    y.open();\n}\n",
+            ),
+        ],
+        checks: &[
+            Has(
+                "alpha::Conn.open",
+                "x.open()",
+                "exact: crates.alpha.src.lib.Conn",
+            ),
+            Not("alpha::Conn.open", "y.open()", "exact"),
+            Has("crates/beta/src/inner.rs Conn.open", "y.open()", "probable"),
+        ],
+    },
+    // A relative path in `net/mod.rs` names its own child module first; `super::` in an inline
+    // module names the file's module.
+    Case {
+        lang: "rust-rules-relative-path-own-module",
+        files: &[
+            (
+                "src/main.rs",
+                "mod conn;\nmod net;\nuse conn::Conn;\nfn top(t: Conn) {\n    t.open();\n}\nfn main() {}\n",
+            ),
+            (
+                "src/conn.rs",
+                "pub struct Conn;\nimpl Conn {\n    pub fn open(&self) {}\n}\n",
+            ),
+            (
+                "src/net/conn.rs",
+                "pub struct Conn;\nimpl Conn {\n    pub fn open(&self) {}\n}\n",
+            ),
+            (
+                "src/net/mod.rs",
+                "mod conn;\nuse conn::Conn;\nfn n(c: Conn) {\n    c.open();\n}\nmod deep {\n    use super::Conn;\n    fn d(k: Conn) {\n        k.open();\n    }\n}\n",
+            ),
+        ],
+        checks: &[
+            Has(
+                "src/net/conn.rs Conn.open",
+                "c.open()",
+                "exact: src.net.conn.Conn",
+            ),
+            Has(
+                "src/net/conn.rs Conn.open",
+                "k.open()",
+                "exact: src.net.conn.Conn",
+            ),
+            Not("src/conn.rs Conn.open", "c.open()", ""),
+            Not("src/conn.rs Conn.open", "k.open()", ""),
+            Has("src/conn.rs Conn.open", "t.open()", "exact: src.conn.Conn"),
         ],
     },
 ];
