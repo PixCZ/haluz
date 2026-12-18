@@ -25,7 +25,7 @@ mod overloads;
 mod verdict;
 
 use diff::{
-    At, Compared, FileDiff, Label, OldSpan, Shape, body_opener, compare_file, is_code_path,
+    At, Change, Compared, FileDiff, Label, OldSpan, Shape, body_opener, compare_file, is_code_path,
     old_side, pair_across, removed_in_hunks,
 };
 pub use diff::{ChangeLine, DiffDetail, parse_unified_diff};
@@ -753,8 +753,8 @@ struct TargetSeed {
     rel_path: Option<String>,
     start_line: Option<usize>,
     end_line: Option<usize>,
-    /// How a diff changed it: "added", "signature", "body", "moved" or "removed".
-    change: Option<&'static str>,
+    /// How a diff changed it.
+    change: Option<Change>,
     /// For a field: its type, used when no access of the field resolves.
     fallback: Option<Box<TargetSeed>>,
     /// A method whose owner has overloads the change left alone (a removed one's siblings are
@@ -1303,11 +1303,11 @@ fn build_seeds(
                 removed.insert(qname.clone(), set.seeds.len());
                 set.seeds.push(TargetSeed {
                     kind: "removed",
-                    change: Some("removed"),
+                    change: Some(Change::Removed),
                     overloads: arity.map(|a| Overloads {
                         touched: vec![a],
                         untouched: Vec::new(),
-                        rank: change_rank(Some("removed")),
+                        rank: change_rank(Some(Change::Removed)),
                     }),
                     old: Some(g.old.clone()),
                     blind: is_stale && !qname.contains('.'),
@@ -1693,8 +1693,8 @@ fn seed_file(
         // An added abstract method its implementors lack, or a changed one they still define
         // in its old form.
         // A body taken away (a default method made required) is one they must now define.
-        if (matches!(kind, Some("added" | "body"))
-            || kind == Some("signature") && contract.is_some())
+        if (matches!(kind, Some(Change::Added | Change::Body))
+            || kind == Some(Change::Signature) && contract.is_some())
             && let Some(owner) = abstract_owner(sym, facts, src)
         {
             abstract_added.insert((qname.clone(), rel.clone()), owner);
@@ -1705,7 +1705,7 @@ fn seed_file(
         // that tells them apart by their arguments, each differently changed overload is a
         // target of its own, and the calls are split among them below. An added one is
         // always apart.
-        let slot = (qname.clone(), rel.clone(), kind == Some("added"));
+        let slot = (qname.clone(), rel.clone(), kind == Some(Change::Added));
         let apart = facts.lang.overloaded();
         let same = (symbol_seeds.get(&slot).into_iter().flatten())
             .copied()
@@ -1719,8 +1719,8 @@ fn seed_file(
                 }
                 // A body change beside a changed signature (a `cfg` twin) keeps its contract;
                 // two different contracts keep none.
-                let sig = |k: Option<&str>| k == Some("signature");
-                if kind != Some("added") && s.contract != contract {
+                let sig = |k: Option<Change>| k == Some(Change::Signature);
+                if kind != Some(Change::Added) && s.contract != contract {
                     s.contract = match (sig(was), sig(kind)) {
                         (true, false) => s.contract.take(),
                         (false, true) => contract,
@@ -1798,7 +1798,7 @@ fn seed_file(
         for &(i, t, k) in &touched {
             seed_of.insert((t.span.start_byte, t.span.end_byte), k);
             let mut ar: Option<Vec<Arity>> = arity_of(src, t, vb).map(|a| vec![a]);
-            if let Some(l) = label(At::Sym(i)).filter(|l| l.kind == "signature") {
+            if let Some(l) = label(At::Sym(i)).filter(|l| l.kind == Change::Signature) {
                 let before = declared_arities(&l.old_head, &t.name, vb).filter(|b| !b.is_empty());
                 ar = ar.zip(before).map(|(mut a, b)| {
                     a.extend(b);
@@ -1912,7 +1912,7 @@ fn seed_file(
                 let (change, contract, old) = match cmp {
                     Some(_) => match label(At::Field(t, fi)) {
                         Some(l) => {
-                            retyped = (l.kind == "signature")
+                            retyped = (l.kind == Change::Signature)
                                 .then(|| verdict::declared_type(&l.old_head, &f.name))
                                 .flatten()
                                 .zip(f.type_ref.as_ref().map(|r| r.raw.clone()));
@@ -1942,7 +1942,7 @@ fn seed_file(
                     end_line: Some(end),
                     change,
                     // Nothing calls an added field yet: zero callers is the answer.
-                    fallback: (change != Some("added")).then(|| Box::new(type_seed.clone())),
+                    fallback: (change != Some(Change::Added)).then(|| Box::new(type_seed.clone())),
                     overloads: None,
                     contract,
                     old,
@@ -2037,7 +2037,7 @@ fn cap_targets(seeds: &mut Vec<TargetSeed>) -> Vec<TargetSeed> {
     // deletion must not crowd out every signature and body change.
     let removed = seeds
         .iter()
-        .take_while(|s| s.change == Some("removed"))
+        .take_while(|s| s.change == Some(Change::Removed))
         .count();
     let others = seeds.len() - removed;
     let keep_removed = removed.min(
@@ -2057,7 +2057,7 @@ fn cap_targets(seeds: &mut Vec<TargetSeed>) -> Vec<TargetSeed> {
 fn omitted_targets(rest: Vec<TargetSeed>, notes: &mut Vec<String>) -> Vec<OmittedTarget> {
     let omitted: Vec<OmittedTarget> = (rest.into_iter())
         .map(|s| OmittedTarget {
-            risky: matches!(s.change, Some("removed" | "signature")),
+            risky: matches!(s.change, Some(Change::Removed | Change::Signature)),
             name: s.query_name,
             path: s.rel_path,
             lines: s.start_line.zip(s.end_line),
@@ -2086,7 +2086,7 @@ fn omitted_targets(rest: Vec<TargetSeed>, notes: &mut Vec<String>) -> Vec<Omitte
 struct BfsRun {
     states: Vec<TargetBfsState>,
     // Changes a field passed on to a type target it fell back to.
-    type_changes: Vec<((String, Option<String>), &'static str)>,
+    type_changes: Vec<((String, Option<String>), Change)>,
     missing_symbols: Vec<String>,
     ambiguous_errors: Vec<String>,
     failed_lookups: Vec<String>,
@@ -2197,7 +2197,7 @@ fn init_targets(
                 }
                 // A changed type speaks for itself: what changed in the field is the field's.
                 match ty.shape {
-                    Some(_) => ty.change = ty.change.or(Some("body")),
+                    Some(_) => ty.change = ty.change.or(Some(Change::Body)),
                     None => (ty.change, ty.contract) = (change, contract),
                 }
                 outcome = init_target_bfs(*ty, root, changed_file_set);
@@ -2213,7 +2213,7 @@ fn init_targets(
                 // Nothing left uses it: a note, and its slot goes to the next target. A removed
                 // method its hierarchy still names may leave an override overriding nothing.
                 TargetInitOutcome::Active(state)
-                    if matches!(change, Some("removed" | "moved"))
+                    if matches!(change, Some(Change::Removed | Change::Moved))
                         && state.prod_map.is_empty()
                         && state.test_map.is_empty()
                         && state.unresolved_calls == 0
@@ -2271,7 +2271,7 @@ fn init_targets(
         let mut at = 0;
         while batch.len() < freed && at < rest.len() {
             match rest[at].change {
-                Some("removed" | "moved") => at += 1,
+                Some(Change::Removed | Change::Moved) => at += 1,
                 _ => batch.push(rest.remove(at)),
             }
         }
@@ -2606,7 +2606,7 @@ struct Totals {
 
 fn summarize_targets(
     states: Vec<TargetBfsState>,
-    type_changes: &[((String, Option<String>), &'static str)],
+    type_changes: &[((String, Option<String>), Change)],
     set: &SeedSet,
     files: &[ResolvedFileInput],
     changed_file_set: &HashSet<String>,
@@ -2675,9 +2675,9 @@ fn summarize_targets(
         for (key, c) in type_changes {
             if (&state.seed.query_name, &state.seed.rel_path) == (&key.0, &key.1)
                 && state.seed.shape.is_none()
-                && change_rank(Some(c)) < change_rank(state.seed.change)
+                && change_rank(Some(*c)) < change_rank(state.seed.change)
             {
-                state.seed.change = Some(c);
+                state.seed.change = Some(*c);
                 state.seed.contract = None;
             }
         }
@@ -2689,7 +2689,7 @@ fn summarize_targets(
         let name = state.seed.query_name.clone();
         // A removed free function is reached through its old module only.
         let origin = (state.seed.old.as_ref())
-            .filter(|_| change == Some("removed") && !name.contains('.'))
+            .filter(|_| change == Some(Change::Removed) && !name.contains('.'))
             .and_then(|o| {
                 let lang = path_lang(&o.key).filter(|&l| l.own_function_shadows())?;
                 Some(Origin::new(&name, &o.key, lang, source(&o.key).as_deref()))
@@ -2697,7 +2697,7 @@ fn summarize_targets(
         let contract = state.seed.contract.clone();
         // A removed definition's file as it is now, and whether a use sits in it.
         let home_key = (state.seed.old.as_ref())
-            .filter(|_| change == Some("removed"))
+            .filter(|_| change == Some(Change::Removed))
             .map(|o| o.key.clone());
         let own_file = |p: &str| !name.contains('.') && home_key.as_deref() == Some(p);
         // A mention naming the member through its owner (`UserService::describe`) means it.
@@ -2735,8 +2735,8 @@ fn summarize_targets(
             blind: state.seed.blind,
         };
         let reach = match change {
-            Some("added" | "moved") => 0,
-            Some("body") => 1,
+            Some(Change::Added | Change::Moved) => 0,
+            Some(Change::Body) => 1,
             _ => usize::MAX,
         };
         contract_change |= reach == usize::MAX;
@@ -2823,8 +2823,8 @@ fn summarize_targets(
             Some((rel.clone(), set.abstract_added.get(&key)?.clone()))
         });
         let mut impact = finalize_target_bfs(state, max_results);
-        if (matches!(change, Some("added" | "body"))
-            || change == Some("signature") && contract.is_some())
+        if (matches!(change, Some(Change::Added | Change::Body))
+            || change == Some(Change::Signature) && contract.is_some())
             && let Some((rel, owner)) = abstract_owner
             && !cancelled()
         {
@@ -2897,7 +2897,8 @@ fn summarize_targets(
         }
         // A method removed or given new parameters: what overrode it overrides nothing now.
         let retyped = contract.as_ref().is_some_and(|k| k.changes_params());
-        if (change == Some("removed") && !overrode || change == Some("signature") && retyped)
+        if (change == Some(Change::Removed) && !overrode
+            || change == Some(Change::Signature) && retyped)
             && let Some((owner, method)) = name.rsplit_once('.')
             && let Some(at) = rel.as_deref().or(home_key.as_deref())
             && !is_type
@@ -2961,10 +2962,10 @@ fn attach_change_lines(
 ) {
     let caps: Vec<usize> = targets
         .iter()
-        .map(|t| match (focused, t.change) {
+        .map(|t| match (focused, t.change.and_then(Change::parse)) {
             (true, Some(_)) => FOCUS_LINES,
-            (false, Some("removed" | "signature")) => CHANGE_LINES_RISKY,
-            (false, Some("body")) => CHANGE_LINES_BODY,
+            (false, Some(Change::Removed | Change::Signature)) => CHANGE_LINES_RISKY,
+            (false, Some(Change::Body)) => CHANGE_LINES_BODY,
             _ => 0,
         })
         .collect();
@@ -3220,7 +3221,7 @@ fn init_target_bfs(
     // A removed overload's broken calls are those no surviving sibling accepts; a changed
     // signature's, those the new one no longer accepts.
     let removed_overload = seed.kind == "removed" && seed.overloads.is_some();
-    let signature = seed.change == Some("signature");
+    let signature = seed.change == Some(Change::Signature);
     let mut hop1 = match removed_overload || signature {
         true => with_overload_misses(|| run_lookup(&hop1_query, root))?,
         false => run_lookup(&hop1_query, root)?,
@@ -3688,7 +3689,7 @@ fn finalize_target_bfs(state: TargetBfsState, max_results: usize) -> TargetImpac
         path: state.seed.rel_path,
         start_line: state.seed.start_line,
         end_line: state.seed.end_line,
-        change: state.seed.change,
+        change: state.seed.change.map(Change::as_str),
         total_direct,
         total_transitive,
         total_tests,
@@ -3838,7 +3839,7 @@ fn go_implementors(
     }
     let mut maybe: Vec<CallResult> = Vec::new();
     // Calls of the functions taking the interface may pass an implementor that broke.
-    if judged.change != Some("body") {
+    if judged.change != Some(Change::Body) {
         let takers: BTreeSet<(String, String)> = (slots.iter())
             .filter(|u| u.reason.contains("param"))
             .map(|u| (u.path.clone(), u.enclosing.clone()))
@@ -3852,7 +3853,7 @@ fn go_implementors(
     // Each type with a file declaring one of its methods.
     let mut types: Option<BTreeMap<(String, Option<PathBuf>), String>> = None;
     for m in (iface.defs.iter()).filter(|d| d.owner_type.as_deref() == Some(owner)) {
-        if judged.change == Some("added") && m.name == method {
+        if judged.change == Some(Change::Added) && m.name == method {
             continue;
         }
         let have: BTreeMap<_, _> = (methods(&m.name).iter())
@@ -4050,7 +4051,7 @@ fn literal_lines<'s>(src: &'s str, name: &str, rust: bool) -> Vec<(usize, &'s st
 fn use_lines(seed: &TargetSeed, root: &Path, changed: &HashSet<String>) -> Vec<CallerRef> {
     let name = seed.query_name.as_str();
     let rust = (seed.old.as_ref()).is_some_and(|o| path_lang(&o.key) == Some(LangId::Rust));
-    if seed.change != Some("removed") || name.contains('.') || !rust {
+    if seed.change != Some(Change::Removed) || name.contains('.') || !rust {
         return Vec::new();
     }
     let pat = ident_boundary_pattern(name);
@@ -4110,8 +4111,8 @@ fn member_literals(seed: &TargetSeed, root: &Path, changed: &HashSet<String>) ->
     let lang = path_lang(rel);
     let rust = lang == Some(LangId::Rust);
     if !matches!(lang, Some(LangId::Rust | LangId::Go))
-        || !matches!(seed.change, Some("removed"))
-            && !(seed.change == Some("signature") && seed.retyped.is_some())
+        || !matches!(seed.change, Some(Change::Removed))
+            && !(seed.change == Some(Change::Signature) && seed.retyped.is_some())
     {
         return Vec::new();
     }
@@ -4125,7 +4126,7 @@ fn member_literals(seed: &TargetSeed, root: &Path, changed: &HashSet<String>) ->
     let src = read(rel);
     // A removed method beside a kept field of its name: the literal keys set the field.
     let owner_name = owner.rsplit('.').next().unwrap_or(owner);
-    if seed.change == Some("removed")
+    if seed.change == Some(Change::Removed)
         && let Some(src) = &src
         && parse_file(&root.join(rel), src.as_bytes())
             .is_some_and(|f| kept_field(&f, owner_name, member))
@@ -4478,11 +4479,11 @@ fn field_targets(lang: LangId, kind: TypeKind) -> bool {
 }
 
 /// Removed first, added last: the order the target cap keeps them in.
-fn change_rank(change: Option<&str>) -> u8 {
+fn change_rank(change: Option<Change>) -> u8 {
     match change {
-        Some("removed") => 0,
-        Some("signature") => 1,
-        Some("added" | "moved") => 3,
+        Some(Change::Removed) => 0,
+        Some(Change::Signature) => 1,
+        Some(Change::Added | Change::Moved) => 3,
         _ => 2,
     }
 }

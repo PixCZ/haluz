@@ -10,13 +10,13 @@ use std::path::Path;
 use crate::ir::{FileFacts, Import, LangId, SymbolKind, TypeSource};
 use crate::text::{has_word, is_ident, is_ident_dollar, line_of, line_start, row, word_hits};
 
-use super::diff::{Form, Shape};
+use super::diff::{Change, Form, Shape};
 use super::overloads::Contract;
 
 /// A changed target as its uses are judged.
 pub(super) struct Judged<'a> {
-    /// "removed", "signature", "added", ...
-    pub(super) change: Option<&'static str>,
+    /// How the diff changed the target.
+    pub(super) change: Option<Change>,
     /// A changed signature's old and new parameters (`None`: every call breaks).
     pub(super) contract: Option<&'a Contract>,
     /// The target's type, the name its constructor is called by.
@@ -42,7 +42,7 @@ impl Judged<'_> {
     /// Whether any call of it can break: the change takes something away and its owner is
     /// known.
     pub(super) fn judges_calls(&self) -> bool {
-        !self.blind && matches!(self.change, Some("signature" | "removed"))
+        !self.blind && matches!(self.change, Some(Change::Signature | Change::Removed))
     }
 }
 
@@ -73,9 +73,9 @@ pub(super) fn breaks(t: &Judged, u: &Use) -> bool {
     match *u {
         Use::Implementor { decls } => match t.change {
             // A body taken away: a default method made required.
-            Some("added" | "body") => decls.is_empty(),
-            Some("signature") => t.contract.is_some_and(|k| k.implementor_breaks(decls)),
-            Some("removed") => !decls.is_empty(),
+            Some(Change::Added | Change::Body) => decls.is_empty(),
+            Some(Change::Signature) => t.contract.is_some_and(|k| k.implementor_breaks(decls)),
+            Some(Change::Removed) => !decls.is_empty(),
             _ => false,
         },
         Use::Call {

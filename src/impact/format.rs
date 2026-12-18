@@ -7,8 +7,8 @@ use std::fmt::Write as _;
 use crate::resolve::{short_name, write_located};
 
 use super::{
-    CallerRef, FOCUS_LINES, FOCUS_TOTAL, ImpactResult, MAX_CHANGED_TESTS_SHOWN, MAX_IMPACT_TARGETS,
-    TARGET_CAP_NOTE, TargetImpact, TestRef,
+    CallerRef, Change, FOCUS_LINES, FOCUS_TOTAL, ImpactResult, MAX_CHANGED_TESTS_SHOWN,
+    MAX_IMPACT_TARGETS, TARGET_CAP_NOTE, TargetImpact, TestRef,
 };
 
 /// Past this many targets, each lists fewer transitive callers and tests.
@@ -155,7 +155,7 @@ impl ImpactResult {
                 None => kinds.push((c, 1)),
             }
         }
-        kinds.sort_by_key(|(k, _)| super::change_rank(Some(k)));
+        kinds.sort_by_key(|(k, _)| super::change_rank(Change::parse(k)));
         let kinds = match kinds.is_empty() {
             true => String::new(),
             false => format!(
@@ -211,9 +211,9 @@ impl ImpactResult {
         };
         let mut shown_files: HashSet<&str> = HashSet::new();
         for t in &self.targets {
-            let detail = match t.change {
-                Some("added") => Detail::Added,
-                Some("body" | "moved") if self.targets.len() > 1 => Detail::Body,
+            let detail = match t.change.and_then(Change::parse) {
+                Some(Change::Added) => Detail::Added,
+                Some(Change::Body | Change::Moved) if self.targets.len() > 1 => Detail::Body,
                 _ => Detail::Full,
             };
             self.write_target(
@@ -336,11 +336,11 @@ impl ImpactResult {
             (Some(p), _, _) => format!(" ({p})"),
             _ => String::new(),
         };
-        let change = match t.change {
-            Some("added") => ", added",
-            Some("signature") => ", signature changed",
-            Some("body") => ", body changed",
-            Some("moved") => ", moved",
+        let change = match t.change.and_then(Change::parse) {
+            Some(Change::Added) => ", added",
+            Some(Change::Signature) => ", signature changed",
+            Some(Change::Body) => ", body changed",
+            Some(Change::Moved) => ", moved",
             _ => "",
         };
         let tests = if self.targets_without_nearby_tests.contains(&t.target) {
@@ -495,8 +495,8 @@ impl ImpactResult {
         }
 
         if !t.implementors.is_empty() {
-            let _ = match t.change {
-                Some("added") => writeln!(out, "### Implementors missing it"),
+            let _ = match t.change.and_then(Change::parse) {
+                Some(Change::Added) => writeln!(out, "### Implementors missing it"),
                 _ => writeln!(out, "### Implementors still defining its old form"),
             };
             for i in &t.implementors {

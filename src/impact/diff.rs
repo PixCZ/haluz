@@ -279,11 +279,41 @@ impl Entry {
     }
 }
 
+/// How a diff changed a target. Variants in the order of their names, which they print as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Change {
+    Added,
+    Body,
+    Moved,
+    Removed,
+    Signature,
+}
+
+impl Change {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Change::Added => "added",
+            Change::Body => "body",
+            Change::Moved => "moved",
+            Change::Removed => "removed",
+            Change::Signature => "signature",
+        }
+    }
+
+    /// The change a printed name stands for: `as_str` undone.
+    pub(super) fn parse(name: &str) -> Option<Change> {
+        use Change::*;
+        [Added, Body, Moved, Removed, Signature]
+            .into_iter()
+            .find(|c| c.as_str() == name)
+    }
+}
+
 /// How the diff changed a definition of the new file.
 #[derive(Debug, Clone)]
 pub(super) struct Label {
-    /// "added", "signature", "body" or "moved".
-    pub(super) kind: &'static str,
+    /// Never `Removed`: a removed definition is a `Gone`.
+    pub(super) kind: Change,
     pub(super) contract: Option<Box<Contract>>,
     pub(super) old: Option<OldSpan>,
     /// A changed signature's old declaration.
@@ -553,12 +583,12 @@ fn judge(
     n: &Entry,
     moved: bool,
     lang: LangId,
-) -> Option<(&'static str, Option<Box<Contract>>)> {
+) -> Option<(Change, Option<Box<Contract>>)> {
     let ci = lang.is_case_insensitive();
     let eq = |a: &str, b: &str| a == b || ci && a.to_lowercase() == b.to_lowercase();
     let flat = |e: &Entry| collapse_ws(&e.text);
     if moved && eq(&flat(o), &flat(n)) {
-        return Some(("moved", None));
+        return Some((Change::Moved, None));
     }
     // A holder's own text is mostly the layout around its members and their doc comments.
     let code = |e: &Entry| {
@@ -577,14 +607,14 @@ fn judge(
         if ci { head.to_lowercase() } else { head }
     };
     Some(match compare_decls(&head(o), &head(n), &n.name, lang) {
-        DeclChange::Same => ("body", None),
-        DeclChange::Calls(c) => ("signature", Some(c)),
-        DeclChange::Breaks => ("signature", None),
+        DeclChange::Same => (Change::Body, None),
+        DeclChange::Calls(c) => (Change::Signature, Some(c)),
+        DeclChange::Breaks => (Change::Signature, None),
     })
 }
 
 /// A label and, for a changed signature, its contract.
-type Judgment = Option<(&'static str, Option<Box<Contract>>)>;
+type Judgment = Option<(Change, Option<Box<Contract>>)>;
 
 /// What became of old definition `o` as new `n` (`judge`), and for a type what its uses take
 /// from it: its label says `signature` only when its header, its construction or its variants
@@ -594,7 +624,7 @@ fn label_of(o: &Entry, n: &Entry, moved: bool, lang: LangId) -> (Judgment, Optio
     let (Some(po), Some(pn)) = (&o.parts, &n.parts) else {
         return (judged, None);
     };
-    if judged.is_none() && po == pn || judged.as_ref().is_some_and(|j| j.0 == "moved") {
+    if judged.is_none() && po == pn || judged.as_ref().is_some_and(|j| j.0 == Change::Moved) {
         return (judged, None);
     }
     let form = form_of(lang, pn, n.head());
@@ -661,7 +691,7 @@ fn label_of(o: &Entry, n: &Entry, moved: bool, lang: LangId) -> (Judgment, Optio
     let takes = shape.takes()
         || (contract.as_ref()).is_some_and(|c| c.changes_params() || c.narrowed.is_some());
     let kind = match judged.as_ref().map(|j| j.0) {
-        _ if takes => "signature",
+        _ if takes => Change::Signature,
         Some(k) => k,
         None => return (None, Some(shape)),
     };
@@ -946,14 +976,14 @@ fn compare(key: &str, lang: LangId, old: Vec<Entry>, new: Vec<Entry>, rb: &Rebui
                     contract,
                     old: Some(rb.span(key, o.lines)),
                     old_head: match kind {
-                        "signature" => o.head().to_string(),
+                        Change::Signature => o.head().to_string(),
                         _ => String::new(),
                     },
                 }
             }
             None => {
                 let label = Label {
-                    kind: "added",
+                    kind: Change::Added,
                     contract: None,
                     old: None,
                     old_head: String::new(),
@@ -1034,7 +1064,7 @@ pub(super) fn pair_across(all: &mut [Compared], notes: &mut Vec<String>) {
             {
                 let n = &all[t].added[i];
                 let label = Label {
-                    kind: "moved",
+                    kind: Change::Moved,
                     contract: None,
                     old: None,
                     old_head: String::new(),
@@ -1880,7 +1910,7 @@ deleted file mode 100644
                             (f.span.start_line, format!("{}.{}", t.name, f.name))
                         }
                     };
-                    (line, name, l.kind)
+                    (line, name, l.kind.as_str())
                 })
                 .collect();
             found.sort();
