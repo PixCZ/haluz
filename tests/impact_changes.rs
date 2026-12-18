@@ -1,6 +1,6 @@
-//! How `impact` labels each kind of change and whether it marks the callers `[breaking]`, per
-//! language: a table of change kinds rendered for each language with the outcome the language's
-//! semantics give, and the known limits of a tool without type checking.
+//! How `impact` labels each kind of change and which callers it lists, per language: a table of
+//! change kinds rendered for each language with the uses the language's semantics give, and the
+//! known limits of a tool without type checking.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -407,10 +407,8 @@ const LANGS: &[Lang] = &[
 /// What a case expects of the caller in `Shop`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Caller {
-    /// Listed and `[breaking]`.
-    Breaks,
-    /// Listed, not breaking.
-    Kept,
+    /// Listed.
+    Listed,
     /// Not listed.
     Absent,
 }
@@ -453,7 +451,7 @@ const LIMITS: &[(&str, &str, &str, Caller, &str)] = &[
         "java",
         "overload-other-call",
         "signature",
-        Caller::Kept,
+        Caller::Listed,
         "a call whose argument count fits the other overload too stays listed as a guess",
     ),
 ];
@@ -468,7 +466,7 @@ struct Case {
     /// The target's change, `None` when it must not be a target.
     label: Option<&'static str>,
     caller: Caller,
-    /// Implementors the target lists as lacking it (an added abstract method).
+    /// Implementors the target lists (an added or changed abstract method).
     implementors: usize,
 }
 
@@ -600,7 +598,7 @@ fn cases(l: &Lang) -> Vec<Case> {
         one(l.mods, &[a.clone()], l.int, "2"),
         &shop1,
         Some("body"),
-        Kept,
+        Listed,
     );
     let (meth, decl) = m(l.mods, &[a.clone()], l.int, "1");
     let cut = meth.trim_end_matches('\n').rfind('\n').map_or(0, |i| i + 1);
@@ -611,7 +609,7 @@ fn cases(l: &Lang) -> Vec<Case> {
         cart(l, &[(commented, decl)], "", ""),
         &shop1,
         Some("body"),
-        Kept,
+        Listed,
     );
     let two = [a.clone(), b.clone()];
     let ws = cart(
@@ -626,7 +624,7 @@ fn cases(l: &Lang) -> Vec<Case> {
         ws,
         &shop2,
         Some("body"),
-        Kept,
+        Listed,
     );
     edit(
         "add-required",
@@ -634,7 +632,7 @@ fn cases(l: &Lang) -> Vec<Case> {
         one(l.mods, &two, l.int, "1"),
         &shop1,
         sig,
-        Breaks,
+        Listed,
     );
     if !l.popt.is_empty() {
         let opt = param(l.popt, "b", l.int);
@@ -644,7 +642,7 @@ fn cases(l: &Lang) -> Vec<Case> {
             one(l.mods, &[a.clone(), opt], l.int, "1"),
             &shop1,
             sig,
-            Kept,
+            Listed,
         );
     }
     if !l.pvar.is_empty() {
@@ -655,7 +653,7 @@ fn cases(l: &Lang) -> Vec<Case> {
             one(l.mods, &[a.clone(), var], l.int, "1"),
             &shop1,
             sig,
-            Kept,
+            Listed,
         );
     }
     edit(
@@ -664,7 +662,7 @@ fn cases(l: &Lang) -> Vec<Case> {
         base.clone(),
         &shop2,
         sig,
-        Breaks,
+        Listed,
     );
     let x = p("x", l.int);
     edit(
@@ -673,7 +671,7 @@ fn cases(l: &Lang) -> Vec<Case> {
         one(l.mods, &[x.clone()], l.int, "1"),
         &shop1,
         sig,
-        Kept,
+        Listed,
     );
     if !l.named.is_empty() {
         let named = shop(l, &call(l, "add", &fill(l.named, &[("{n}", "a")])));
@@ -683,36 +681,30 @@ fn cases(l: &Lang) -> Vec<Case> {
             one(l.mods, &[x], l.int, "1"),
             &named,
             sig,
-            Breaks,
+            Listed,
         );
     }
     if !l.int.is_empty() {
         let long_a = p("a", l.long);
-        // Java, C# and C++ widen an `int` argument to a `long` parameter; Rust and Go type an
-        // integer literal by the parameter it fills.
-        let widens = matches!(l.name, "java" | "csharp" | "cpp" | "rust" | "go");
         edit(
             "param-type",
             base.clone(),
             one(l.mods, &[long_a], l.int, "1"),
             &shop1,
             sig,
-            if widens { Kept } else { Breaks },
+            Listed,
         );
-        // A caller stating the old result type no longer fits it; one taking the result as
-        // it comes may still fit, which only a type check tells: listed, not marked.
         let used = match l.name {
             "go" => shop(l, &format!("println({})", call(l, "add", "1"))),
             _ => shop(l, &fill(l.field_use, &[("{n}", "add(1)")])),
         };
-        let states = l.field_use.starts_with(&format!("{} ", l.int)) && l.name != "go";
         edit(
             "return-type",
             base.clone(),
             one(l.mods, &[a.clone()], l.long, "1"),
             &used,
             sig,
-            if states { Breaks } else { Kept },
+            Listed,
         );
         edit(
             "return-type-ignored",
@@ -720,7 +712,7 @@ fn cases(l: &Lang) -> Vec<Case> {
             one(l.mods, &[a.clone()], l.long, "1"),
             &shop1,
             sig,
-            Kept,
+            Listed,
         );
     }
     if !l.narrow.1.is_empty() || !l.narrow.0.is_empty() {
@@ -730,7 +722,7 @@ fn cases(l: &Lang) -> Vec<Case> {
             one(l.narrow.1, &[a.clone()], l.int, "1"),
             &shop1,
             sig,
-            Breaks,
+            Listed,
         );
     }
     if l.widen != ("", "") {
@@ -740,7 +732,7 @@ fn cases(l: &Lang) -> Vec<Case> {
             one(l.widen.1, &[a.clone()], l.int, "1"),
             &shop1,
             sig,
-            Kept,
+            Listed,
         );
     }
     if !l.stat.is_empty() {
@@ -750,7 +742,7 @@ fn cases(l: &Lang) -> Vec<Case> {
             one(l.stat, &[a.clone()], l.int, "1"),
             &shop1,
             sig,
-            Breaks,
+            Listed,
         );
     }
     // The caller's own line changed with the signature: the diff already updates it.
@@ -763,7 +755,7 @@ fn cases(l: &Lang) -> Vec<Case> {
         ],
         &target,
         sig,
-        Kept,
+        Listed,
     );
     let other = m(l.mods, &[a.clone()], l.int, "1");
     let renamed = method(l, l.mods, "sum", &[a.clone()], l.int, "1");
@@ -776,7 +768,7 @@ fn cases(l: &Lang) -> Vec<Case> {
         ],
         &target,
         Some("removed"),
-        Breaks,
+        Listed,
     );
     let extra = method(l, l.mods, "extra", &[a.clone()], l.int, "1");
     push(
@@ -791,7 +783,7 @@ fn cases(l: &Lang) -> Vec<Case> {
         ],
         &target,
         Some("removed"),
-        Breaks,
+        Listed,
     );
     push(
         "new-method",
@@ -824,7 +816,7 @@ fn cases(l: &Lang) -> Vec<Case> {
         ],
         &target,
         Some("moved"),
-        Kept,
+        Listed,
     );
     let mut extras: Vec<(&str, String)> =
         l.extra.iter().map(|(p, s)| (*p, s.to_string())).collect();
@@ -838,11 +830,11 @@ fn cases(l: &Lang) -> Vec<Case> {
         new.clone(),
         &target,
         Some("removed"),
-        Breaks,
+        Listed,
     );
     if !l.int.is_empty() {
         let owner = l.owner;
-        push("delete-file-type", old, new, owner, Some("removed"), Breaks);
+        push("delete-file-type", old, new, owner, Some("removed"), Listed);
     }
     // The caller in the same file as the changed method.
     let mut same = cart(
@@ -896,7 +888,7 @@ fn cases(l: &Lang) -> Vec<Case> {
             vec![(cp, Some(same_new))],
             &target,
             sig,
-            Breaks,
+            Listed,
         );
     }
     if !l.ctor.is_empty() {
@@ -904,12 +896,12 @@ fn cases(l: &Lang) -> Vec<Case> {
         let cshop = shop(l, &fill(l.ctor_call, &[("{args}", "1")]));
         let ctor_case =
             |id, new_ps: &[String], caller| (id, ctor(&[a.clone()]), ctor(new_ps), caller);
-        let mut cs = vec![ctor_case("ctor-add-required", &two, Breaks)];
+        let mut cs = vec![ctor_case("ctor-add-required", &two, Listed)];
         if !l.popt.is_empty() {
             cs.push(ctor_case(
                 "ctor-add-optional",
                 &[a.clone(), param(l.popt, "b", l.int)],
-                Kept,
+                Listed,
             ));
         }
         for (id, o, n, caller) in cs {
@@ -950,7 +942,7 @@ fn cases(l: &Lang) -> Vec<Case> {
                 f(l.int, "count", "1"),
                 f(l.long, "count", "1"),
                 sig,
-                Breaks,
+                Listed,
             );
         }
         if l.field.contains("{v}") {
@@ -959,7 +951,7 @@ fn cases(l: &Lang) -> Vec<Case> {
                 f(l.int, "count", "1"),
                 f(l.int, "count", "2"),
                 Some("body"),
-                Kept,
+                Listed,
             );
         }
         fcase(
@@ -967,14 +959,14 @@ fn cases(l: &Lang) -> Vec<Case> {
             f(l.int, "count", "1"),
             f(l.int, "total", "1"),
             Some("removed"),
-            Breaks,
+            Listed,
         );
         fcase(
             "field-delete",
             f(l.int, "count", "1"),
             cart(l, &[extra.clone()], "", ""),
             Some("removed"),
-            Breaks,
+            Listed,
         );
     }
     if !l.konst.is_empty() {
@@ -992,7 +984,7 @@ fn cases(l: &Lang) -> Vec<Case> {
             vec![(cp, Some(k("2"))), (sp, Some(kshop.clone()))],
             l.konst_target,
             Some("body"),
-            Kept,
+            Listed,
         );
     }
     out.extend(special(l));
@@ -1081,7 +1073,7 @@ fn special(l: &Lang) -> Vec<Case> {
                     ],
                     "Cart.add",
                     sig,
-                    Kept,
+                    Listed,
                 ),
                 whole(
                     "annotation-remove",
@@ -1091,7 +1083,7 @@ fn special(l: &Lang) -> Vec<Case> {
                     ],
                     "Cart.add",
                     sig,
-                    Kept,
+                    Listed,
                 ),
                 whole(
                     "annotation-retouch",
@@ -1101,7 +1093,7 @@ fn special(l: &Lang) -> Vec<Case> {
                     ],
                     "Cart.add",
                     Some("body"),
-                    Kept,
+                    Listed,
                 ),
                 whole(
                     "overload-changed",
@@ -1111,7 +1103,7 @@ fn special(l: &Lang) -> Vec<Case> {
                     ],
                     "Cart.add",
                     sig,
-                    Breaks,
+                    Listed,
                 ),
                 whole(
                     "overload-other-call",
@@ -1131,7 +1123,7 @@ fn special(l: &Lang) -> Vec<Case> {
                     ],
                     "Item.add",
                     sig,
-                    Breaks,
+                    Listed,
                 ),
                 iface,
             ]
@@ -1152,7 +1144,7 @@ fn special(l: &Lang) -> Vec<Case> {
                 ],
                 "Cart.Add",
                 sig,
-                Kept,
+                Listed,
             )]
         }
         "python" => {
@@ -1177,7 +1169,7 @@ fn special(l: &Lang) -> Vec<Case> {
                     ],
                     "Cart.add",
                     sig,
-                    Breaks,
+                    Listed,
                 ),
                 // The only call is in the changed function, on an unchanged line.
                 whole(
@@ -1203,7 +1195,7 @@ fn special(l: &Lang) -> Vec<Case> {
                 ],
                 "Cart.add",
                 Some("moved"),
-                Kept,
+                Listed,
             )]
         }
         _ => Vec::new(),
@@ -1268,7 +1260,7 @@ fn unified(path: &str, old: Option<&str>, new: Option<&str>) -> String {
 }
 
 /// Runs one case in `dir`: what it gave (label, caller), or an error.
-/// What a case gave: the target's change, its caller in `run`, its implementors lacking it.
+/// What a case gave: the target's change, its caller in `run`, its implementors.
 type Outcome = (Option<&'static str>, Caller, usize);
 
 fn run_case(dir: &Path, case: &Case) -> (Outcome, String) {
@@ -1308,15 +1300,12 @@ fn run_case(dir: &Path, case: &Case) -> (Outcome, String) {
     else {
         return ((None, Caller::Absent, 0), format!("{diff}\n{text}"));
     };
-    // `run` may use the target on more lines (`c: Cart`, `Cart(1)`): any breaking one breaks it.
-    let lines: Vec<bool> = (t.direct_callers.iter())
-        .filter(|c| c.enclosing.to_ascii_lowercase().ends_with("run"))
-        .map(|c| c.breaking)
-        .collect();
-    let caller = match (lines.is_empty(), lines.contains(&true)) {
-        (true, _) => Caller::Absent,
-        (false, true) => Caller::Breaks,
-        (false, false) => Caller::Kept,
+    // `run` may use the target on more lines (`c: Cart`, `Cart(1)`): any one lists it.
+    let caller = match (t.direct_callers.iter())
+        .any(|c| c.enclosing.to_ascii_lowercase().ends_with("run"))
+    {
+        true => Caller::Listed,
+        false => Caller::Absent,
     };
     let out = format!("{diff}\n{text}");
     ((t.change, caller, t.implementors.len()), out)
@@ -1428,11 +1417,9 @@ fn target<'a>(res: &'a ImpactResult, name: &str, change: &str) -> Option<&'a Tar
     (res.targets.iter()).find(|t| t.target == name && t.change == Some(change))
 }
 
-/// Whether `t`'s caller on `line` of `path` breaks; `None`: not listed.
-fn breaks_at(t: &TargetImpact, path: &str, line: usize) -> Option<bool> {
-    (t.direct_callers.iter())
-        .find(|c| c.path == path && c.line == line)
-        .map(|c| c.breaking)
+/// Whether `t` lists a caller on `line` of `path`.
+fn has_caller(t: &TargetImpact, path: &str, line: usize) -> bool {
+    (t.direct_callers.iter()).any(|c| c.path == path && c.line == line)
 }
 
 const SHOP: &str = "public class Shop {\n    void run(Cart c) {\n        c.add(1);\n    }\n}\n";
@@ -1440,7 +1427,7 @@ const CART: &str =
     "public class Cart {\n    public int add(int a) {\n        return a;\n    }\n}\n";
 
 #[test]
-fn deleting_a_file_breaks_its_callers_and_type_users() {
+fn deleting_a_file_lists_its_callers_and_type_users() {
     // Only `Cart.java` changes: a diff of deletions alone still has changed files.
     let shop = "public class Shop {\n    Cart keep(Cart c) {\n        return c;\n    }\n    void run(Cart c) {\n        c.add(1);\n    }\n}\n";
     let (res, text) = impact_of(
@@ -1448,13 +1435,13 @@ fn deleting_a_file_breaks_its_callers_and_type_users() {
         &[("Cart.java", CART, None), ("Shop.java", shop, Some(shop))],
         "impact diff:change.diff",
     );
-    let breaking = |name: &str| {
+    let callers = |name: &str| {
         let t = res.targets.iter().find(|t| t.target == name).expect(name);
-        t.direct_callers.iter().filter(|c| c.breaking).count()
+        t.direct_callers.len()
     };
-    assert_eq!(breaking("Cart.add"), 1, "{text}");
+    assert_eq!(callers("Cart.add"), 1, "{text}");
     // A parameter and a return type use the removed type: something references it.
-    assert!(breaking("Cart") >= 1, "{text}");
+    assert!(callers("Cart") >= 1, "{text}");
     assert!(!text.contains("nothing references it"), "{text}");
 }
 
@@ -1576,7 +1563,7 @@ fn removed_method_stays_removed_beside_an_added_namesake() {
         "impact diff:change.diff",
     );
     let removed = target(&res, "Order.total", "removed").expect(&text);
-    assert_eq!(breaks_at(removed, "Shop.java", 3), Some(true), "{text}");
+    assert!(has_caller(removed, "Shop.java", 3), "{text}");
     assert!(
         target(&res, "JpaOrderRepository.total", "added").is_some(),
         "{text}"
@@ -1605,7 +1592,7 @@ fn removed_method_in_a_block_namespace_keeps_its_class() {
     let res = res.expect("impact");
     let text = res.format_text();
     let removed = target(&res, "Cart.Total", "removed").expect(&text);
-    assert_eq!(breaks_at(removed, "Shop.cs", 7), Some(true), "{text}");
+    assert!(has_caller(removed, "Shop.cs", 7), "{text}");
 }
 
 #[test]
@@ -1659,7 +1646,7 @@ fn a_method_moved_to_another_class_is_removed_there() {
             "impact diff:change.diff",
         );
         let removed = target(&res, "Cart.add", "removed").expect(&text);
-        assert_eq!(breaks_at(removed, "Shop.java", 3), Some(true), "{text}");
+        assert!(has_caller(removed, "Shop.java", 3), "{text}");
         // A moved definition nothing calls is named in the notes, not analyzed.
         let unused = format!("{label}, no call or use of it found: `Basket.add`");
         let shown = target(&res, "Basket.add", label).is_some();
@@ -1686,11 +1673,11 @@ fn a_call_over_several_lines_is_judged_whole() {
         "impact diff:change.diff",
     );
     let t = target(&res, "Cart.add", "signature").expect(&text);
-    assert_eq!(breaks_at(t, "shop.py", 5), Some(false), "{text}");
+    assert!(has_caller(t, "shop.py", 5), "{text}");
 }
 
 #[test]
-fn python_bare_star_makes_the_rest_keyword_only() {
+fn python_bare_star_lists_every_call() {
     let cart = |ps: &str| format!("class Cart:\n    def add(self, {ps}):\n        return a\n");
     let shop = "from cart import Cart\n\n\ndef run(c: Cart):\n    c.add(1)\n    c.add(1, 2)\n    c.add(1, b=2)\n";
     let (res, text) = impact_of(
@@ -1702,8 +1689,7 @@ fn python_bare_star_makes_the_rest_keyword_only() {
         "impact diff:change.diff",
     );
     let t = target(&res, "Cart.add", "signature").expect(&text);
-    let got: Vec<Option<bool>> = (5..=7).map(|l| breaks_at(t, "shop.py", l)).collect();
-    assert_eq!(got, [Some(false), Some(true), Some(false)], "{text}");
+    assert!((5..=7).all(|l| has_caller(t, "shop.py", l)), "{text}");
 }
 
 #[test]
@@ -1758,8 +1744,12 @@ fn a_changed_interface_signature_lists_implementors_of_the_old_form() {
         "impact diff:change.diff",
     );
     let t = target(&res, "Shape.area", "signature").expect(&text);
-    assert_eq!(t.implementors.len(), 1, "{text}");
-    assert!(text.contains("still defining its old form"), "{text}");
+    // The class and its method overriding the old form.
+    assert!(
+        !t.implementors.is_empty() && t.implementors.iter().all(|i| i.path == "Square.java"),
+        "{text}"
+    );
+    assert!(text.contains("### Implementors and overriders"), "{text}");
 }
 
 #[test]
@@ -1815,11 +1805,10 @@ fn csharp_inherited_generic_calls_type_their_results() {
         "impact diff:change.diff",
     );
     let t = target(&res, "Customer.Rename", "signature").expect(&text);
-    let got: Vec<Option<bool>> = [18, 24]
-        .iter()
-        .map(|&l| breaks_at(t, "Repo.cs", l))
-        .collect();
-    assert_eq!(got, [Some(true), Some(true)], "{text}");
+    assert!(
+        [18, 24].iter().all(|&l| has_caller(t, "Repo.cs", l)),
+        "{text}"
+    );
 }
 
 /// A project whose tree is `tree` and whose diff is `diff` (which need not match it), the
@@ -1871,23 +1860,19 @@ fn impact_sides(
     impact_raw(tag, &tree, &diff, query)
 }
 
-/// Every listing of a call at `path:line` (callers and tests of every target): whether any
-/// marks it breaking, `None` when none lists it.
-fn marked(v: &serde_json::Value, path: &str, line: u64) -> Option<bool> {
+/// Whether any target lists a call at `path:line` among its callers or tests.
+fn listed_at(v: &serde_json::Value, path: &str, line: u64) -> bool {
     let empty = Vec::new();
-    let refs = (v["targets"].as_array().unwrap_or(&empty).iter())
+    (v["targets"].as_array().unwrap_or(&empty).iter())
         .flat_map(|t| ["direct_callers", "tests"].map(|k| t[k].as_array().unwrap_or(&empty)))
         .flatten()
-        .filter(|c| c["path"] == path && c["line"] == line);
-    refs.fold(None, |acc, c| {
-        Some(acc.unwrap_or(false) || c["breaking"] == true)
-    })
+        .any(|c| c["path"] == path && c["line"] == line)
 }
 
-// B1: each changed overload is a target of its own, so a body change of one does not mark the
-// calls of another whose signature changed; a call fitting both goes to the riskier one.
+// B1: each changed overload is a target of its own, listing its own calls; a call fitting both
+// goes to the riskier one.
 #[test]
-fn each_changed_overload_is_judged_on_its_own() {
+fn each_changed_overload_is_a_target_of_its_own() {
     let mail = |second: &str, first_body: &str| {
         format!(
             "public class Mail {{\n    public void send(String to) {{\n        System.out.println({first_body});\n    }}\n    public void send({second}) {{\n        System.out.println(to);\n    }}\n}}\n"
@@ -1906,8 +1891,8 @@ fn each_changed_overload_is_judged_on_its_own() {
     );
     assert!(target(&res, "Mail.send", "body").is_some(), "{text}");
     assert!(target(&res, "Mail.send", "signature").is_some(), "{text}");
-    assert_eq!(marked(&v, "Use.java", 3), Some(false), "{text}");
-    assert_eq!(marked(&v, "Use.java", 6), Some(true), "{text}");
+    assert!(listed_at(&v, "Use.java", 3), "{text}");
+    assert!(listed_at(&v, "Use.java", 6), "{text}");
 
     // `send(n)` fits the body-changed `send(String)` and the re-typed `send(int)`: the
     // signature change claims it, and says another overload fits too.
@@ -1939,10 +1924,9 @@ fn each_changed_overload_is_judged_on_its_own() {
     assert!(body.direct_callers.is_empty(), "{text}");
 }
 
-// B2: a removed free function breaks the callers that reach it through its old module, not
-// those that import a surviving namesake; a re-export at the old place keeps them all.
+// B2: a removed free function lists the callers that reach it through its old module.
 #[test]
-fn a_removed_function_breaks_only_callers_of_its_old_module() {
+fn a_removed_function_lists_the_callers_of_its_old_module() {
     type Files = Vec<(&'static str, Option<&'static str>, Option<&'static str>)>;
     let py: Files = vec![
         ("pkg/__init__.py", Some(""), Some("")),
@@ -2029,60 +2013,35 @@ fn a_removed_function_breaks_only_callers_of_its_old_module() {
             None,
         ),
     ];
-    let reexport = [
-        (
-            "py",
-            "from pkg.b import helper\n\n\ndef other():\n    return 1\n",
-        ),
-        (
-            "ts",
-            "export { helper } from \"./b\";\nexport function other() { return 1; }\n",
-        ),
-        (
-            "rs",
-            "pub use crate::b::helper;\npub fn other() -> i32 { 1 }\n",
-        ),
-    ];
-    for (tag, files, at, re) in [
-        (
-            "py",
-            py,
-            [("c.py", 5), ("d.py", 5), ("e.py", 5)],
-            reexport[0].1,
-        ),
+    for (tag, files, at) in [
+        ("py", py, [("c.py", 5), ("d.py", 5), ("e.py", 5)]),
         (
             "ts",
             ts,
             [("src/c.ts", 2), ("src/d.ts", 2), ("src/e.ts", 2)],
-            reexport[1].1,
         ),
         (
             "rs",
             rs,
             [("src/c.rs", 2), ("src/d.rs", 2), ("src/e.rs", 1)],
-            reexport[2].1,
         ),
     ] {
         // A file left alone stays as it was.
-        let mut files: Files = (files.into_iter())
+        let files: Files = (files.into_iter())
             .map(|(p, o, n)| (p, o, if n.is_none() && o != Some("") { o } else { n }))
             .collect();
         let (_, v, text) = impact_sides(&format!("b2_{tag}"), &files, "impact diff:change.diff");
-        let got: Vec<_> = at.iter().map(|&(p, l)| marked(&v, p, l)).collect();
-        // The namesake's caller: unmarked, or unlisted once it resolves to the survivor.
-        assert_ne!(got[0], Some(true), "{tag}:\n{text}");
-        assert_eq!(got[1..], [Some(true), Some(true)], "{tag}:\n{text}");
-        let at_a = (files.iter()).position(|f| f.0.ends_with(&format!("a.{tag}")));
-        files[at_a.expect("a")].2 = Some(re);
-        let (_, v, text) = impact_sides(&format!("b2r_{tag}"), &files, "impact diff:change.diff");
-        assert_eq!(v["breaking_callers"], 0, "{tag} re-export:\n{text}");
+        assert!(
+            at[1..].iter().all(|&(p, l)| listed_at(&v, p, l)),
+            "{tag}:\n{text}"
+        );
     }
 }
 
-// B3 and B11: a test calling a changed signature breaks too, is counted apart, and one breaking
-// caller is no low blast radius.
+// B3: a test calling a changed signature is listed too, with no verdict on either caller; one
+// production caller in one file is a low blast radius.
 #[test]
-fn a_test_caller_of_a_changed_signature_is_breaking() {
+fn a_test_caller_of_a_changed_signature_is_listed() {
     let cart = |ps: &str| {
         format!(
             "public class Cart {{\n    public int add({ps}) {{\n        return a;\n    }}\n}}\n"
@@ -2103,19 +2062,11 @@ fn a_test_caller_of_a_changed_signature_is_breaking() {
         ],
         "impact diff:change.diff",
     );
-    assert_eq!(
-        marked(&v, "src/test/java/CartTest.java", 4),
-        Some(true),
-        "{text}"
-    );
-    assert_eq!(
-        (&v["breaking_callers"], &v["breaking_tests"]),
-        (&2.into(), &1.into()),
-        "{text}"
-    );
-    assert!(text.contains("`adds` [breaking]"), "{text}");
-    assert!(text.contains("(1 of them in tests)"), "{text}");
-    assert_eq!(v["blast_radius"], "medium", "{text}");
+    assert!(listed_at(&v, "src/test/java/CartTest.java", 4), "{text}");
+    assert!(listed_at(&v, "src/main/java/Shop.java", 3), "{text}");
+    assert!(!text.to_lowercase().contains("breaking"), "{text}");
+    assert!(v.get("breaking_callers").is_none(), "{text}");
+    assert_eq!(v["blast_radius"], "low", "{text}");
 }
 
 /// `n` Java classes `S{i}` whose `m{i}` changes as `change` gives, each with a caller when
@@ -2180,8 +2131,8 @@ fn unused_removed_definitions_free_their_slots() {
     );
 }
 
-// B11: the risky targets past the cap are named first; many breaking callers are a high
-// blast radius.
+// B11: the risky targets past the cap are named first; callers in many files are a high blast
+// radius.
 #[test]
 fn risky_targets_past_the_cap_are_named_first() {
     let mut files = many(0..5, "body", true);
@@ -2203,14 +2154,13 @@ fn a_stale_diff_removes_nothing_the_file_still_has() {
     let a_new = "public class A {\n    public int foo(int a) {\n        return a;\n    }\n}\n";
     let b = "public class B {\n    public int bar(int a) {\n        return a;\n    }\n    void u(B b, A x) {\n        b.bar(1);\n        x.bar(2);\n    }\n}\n";
     // The tree is still the old one.
-    let (_, v, text) = impact_raw(
+    let (_, _, text) = impact_raw(
         "b5",
         &[("A.java", a), ("B.java", b)],
         &unified("A.java", Some(a), Some(a_new)),
         "impact diff:change.diff",
     );
     assert!(text.contains("the diff does not match A.java"), "{text}");
-    assert_eq!(v["breaking_callers"], 0, "{text}");
     assert!(!text.contains("[removed]"), "{text}");
 }
 
@@ -2235,8 +2185,8 @@ fn header_overloads_are_told_apart() {
         ],
         "impact diff:change.diff",
     );
-    assert_eq!(marked(&v, "src/main.cpp", 4), None, "{text}");
-    assert_eq!(marked(&v, "src/main.cpp", 5), Some(true), "{text}");
+    assert!(!listed_at(&v, "src/main.cpp", 4), "{text}");
+    assert!(listed_at(&v, "src/main.cpp", 5), "{text}");
 }
 
 // B7: a call site counts once however many changed targets it calls.
@@ -2257,14 +2207,13 @@ fn a_call_site_counts_once() {
         ],
         "impact diff:change.diff",
     );
-    assert_eq!(v["breaking_callers"], 1, "{text}");
     assert_eq!(v["total_direct_callers"], 1, "{text}");
-    assert!(text.contains("Breaking risk: 1 caller(s)"), "{text}");
 }
 
-// B9: TypeScript lets an implementor take fewer parameters than its interface; Java does not.
+// B9: an implementor of a changed interface method is listed, whether its language lets it take
+// fewer parameters (TypeScript) or not (Java).
 #[test]
-fn an_implementor_with_fewer_parameters_breaks_by_its_language() {
+fn an_implementor_of_a_changed_interface_method_is_listed() {
     let ts = |ps: &str| format!("export interface Repo {{\n    save({ps}): void;\n}}\n");
     let mem = "import { Repo } from \"./repo\";\nexport class Mem implements Repo {\n    save(user: string): void {\n    }\n}\n";
     let (res, _, text) = impact_sides(
@@ -2280,7 +2229,10 @@ fn an_implementor_with_fewer_parameters_breaks_by_its_language() {
         "impact diff:change.diff",
     );
     let t = target(&res, "Repo.save", "signature").expect(&text);
-    assert!(t.implementors.is_empty(), "{text}");
+    assert!(
+        !t.implementors.is_empty() && t.implementors.iter().all(|i| i.name == "Mem"),
+        "{text}"
+    );
     let java = |ps: &str| format!("public interface Repo {{\n    void save({ps});\n}}\n");
     let mem = "public class Mem implements Repo {\n    public void save(String user) {\n    }\n}\n";
     let (res, _, text) = impact_sides(
@@ -2296,7 +2248,10 @@ fn an_implementor_with_fewer_parameters_breaks_by_its_language() {
         "impact diff:change.diff",
     );
     let t = target(&res, "Repo.save", "signature").expect(&text);
-    assert_eq!(t.implementors.len(), 1, "{text}");
+    assert!(
+        !t.implementors.is_empty() && t.implementors.iter().all(|i| i.name == "Mem"),
+        "{text}"
+    );
 }
 
 // B10: `Main.go` names a method when no such file exists.
@@ -2321,7 +2276,7 @@ fn a_focus_that_is_no_file_is_a_name() {
     assert_eq!(names, ["Main.go"], "{text}");
 }
 
-/// The breaking decision as each language decides it: (change, context) -> breaks.
+/// Whether a call breaks as each language decides it: (change, context) -> breaks.
 const CHANGES: &[&str] = &[
     "removed", "more", "fewer", "typed", "optional", "renamed", "moved",
 ];
@@ -2359,15 +2314,6 @@ fn semantics(lang: &str, change: &str, ctx: &str) -> Option<bool> {
 
 /// The cells where this tool knowingly differs from the language: (language, change,
 /// context, what it gives, why).
-const MATRIX_LIMITS: &[(&str, &str, &str, bool, &str)] = &[
-    ("python", "typed", "unchanged", true, PY_TYPED),
-    ("python", "typed", "test", true, PY_TYPED),
-    ("python", "typed", "multiline", true, PY_TYPED),
-];
-
-const PY_TYPED: &str = "a changed annotation is a changed contract: a type checker rejects the \
-    call, though the interpreter runs it";
-
 /// A file's path, old and new text.
 type Sides = (String, Option<String>, Option<String>);
 
@@ -2532,15 +2478,16 @@ fn matrix_files(lang: &str, change: &str, ctx: &str) -> (Vec<Sides>, String, u64
 }
 
 #[test]
-fn breaking_decision_matrix() {
-    let cells: Vec<(&str, &str, &str, bool)> = ["java", "csharp", "typescript", "python"]
+fn breaking_calls_are_listed() {
+    // A call that breaks must be listed; one that does not may be listed too.
+    let cells: Vec<(&str, &str, &str)> = ["java", "csharp", "typescript", "python"]
         .iter()
         .flat_map(|&l| {
             CHANGES
                 .iter()
                 .flat_map(move |&c| CONTEXTS.iter().map(move |&x| (l, c, x)))
         })
-        .filter_map(|(l, c, x)| Some((l, c, x, semantics(l, c, x)?)))
+        .filter(|&(l, c, x)| semantics(l, c, x) == Some(true))
         .collect();
     let threads = 8;
     let failures: Vec<String> = std::thread::scope(|s| {
@@ -2549,7 +2496,7 @@ fn breaking_decision_matrix() {
                 let cells = &cells;
                 s.spawn(move || {
                     let mut bad = Vec::new();
-                    for (n, &(l, c, x, want)) in cells.iter().enumerate() {
+                    for (n, &(l, c, x)) in cells.iter().enumerate() {
                         if n % threads != k {
                             continue;
                         }
@@ -2559,12 +2506,8 @@ fn breaking_decision_matrix() {
                             .collect();
                         let tag = format!("m_{l}_{c}_{x}");
                         let (_, v, text) = impact_sides(&tag, &files, "impact diff:change.diff");
-                        let got = marked(&v, &at, line) == Some(true);
-                        let want = (MATRIX_LIMITS.iter())
-                            .find(|&&(ll, cc, xx, ..)| (ll, cc, xx) == (l, c, x))
-                            .map_or(want, |&(.., g, _)| g);
-                        if got != want {
-                            bad.push(format!("{l}/{c}/{x}: want {want}, got {got}\n{text}"));
+                        if !listed_at(&v, &at, line) {
+                            bad.push(format!("{l}/{c}/{x}: breaks, not listed\n{text}"));
                         }
                     }
                     bad
@@ -2593,8 +2536,7 @@ fn breaking_decision_matrix() {
 /// member added, generics, supertype dropped, renamed, widened, narrowed} x {mention as a
 /// parameter, construction, exhaustive match, member use}, or a changed function whose callers
 /// still fit: its files (path, old, new), the target's label (`None`: no such target), and each
-/// caller (path, a text on its line, the first use in its function) with the mark the
-/// language gives it.
+/// caller (path, a text on its line, the first use in its function) and whether it is listed.
 struct TypeCell {
     id: &'static str,
     files: Vec<(&'static str, String, String)>,
@@ -2640,9 +2582,9 @@ fn type_cells() -> Vec<TypeCell> {
             "Cart",
             sig,
             &[
-                ("src/shop.rs", "c: &Cart", Kept),
-                ("src/shop.rs", "make() -> Cart", Breaks),
-                ("src/shop.rs", "fill() -> Cart", Kept),
+                ("src/shop.rs", "c: &Cart", Listed),
+                ("src/shop.rs", "make() -> Cart", Listed),
+                ("src/shop.rs", "fill() -> Cart", Listed),
             ],
         ),
         cell(
@@ -2658,9 +2600,9 @@ fn type_cells() -> Vec<TypeCell> {
             "Cart",
             sig,
             &[
-                ("src/shop.rs", "c: &Cart", Kept),
-                ("src/shop.rs", "make() -> Cart", Breaks),
-                ("src/shop.rs", "fill() -> Cart", Kept),
+                ("src/shop.rs", "c: &Cart", Listed),
+                ("src/shop.rs", "make() -> Cart", Listed),
+                ("src/shop.rs", "fill() -> Cart", Listed),
             ],
         ),
         cell(
@@ -2676,8 +2618,8 @@ fn type_cells() -> Vec<TypeCell> {
             "Cart",
             Some("body"),
             &[
-                ("src/shop.rs", "c: &Cart", Kept),
-                ("src/shop.rs", "make() -> Cart", Kept),
+                ("src/shop.rs", "c: &Cart", Listed),
+                ("src/shop.rs", "make() -> Cart", Listed),
             ],
         ),
         cell(
@@ -2692,7 +2634,7 @@ fn type_cells() -> Vec<TypeCell> {
             ],
             "Cart",
             sig,
-            &[("src/shop.rs", "c: &Cart", Breaks)],
+            &[("src/shop.rs", "c: &Cart", Listed)],
         ),
         cell(
             "rust-widen",
@@ -2707,8 +2649,8 @@ fn type_cells() -> Vec<TypeCell> {
             "Cart",
             sig,
             &[
-                ("src/shop.rs", "c: &Cart", Kept),
-                ("src/shop.rs", "make() -> Cart", Kept),
+                ("src/shop.rs", "c: &Cart", Listed),
+                ("src/shop.rs", "make() -> Cart", Listed),
             ],
         ),
         cell(
@@ -2729,8 +2671,8 @@ fn type_cells() -> Vec<TypeCell> {
             "Cart",
             sig,
             &[
-                ("src/shop.rs", "c: &Cart", Kept),
-                ("tests/it.rs", "c: Cart", Breaks),
+                ("src/shop.rs", "c: &Cart", Listed),
+                ("tests/it.rs", "c: Cart", Listed),
             ],
         ),
         cell(
@@ -2745,17 +2687,16 @@ fn type_cells() -> Vec<TypeCell> {
             ],
             "Mode",
             sig,
-            // Each `Mode::` path is listed and judged on its own row: the non-exhaustive match
-            // marks its arm, not the parameter.
+            // Each `Mode::` path is listed on its own row.
             &[
-                ("src/speed.rs", "speed(m: Mode)", Kept),
+                ("src/speed.rs", "speed(m: Mode)", Listed),
                 (
                     "src/speed.rs",
                     "Mode::Fast => 1,\n        Mode::Slow",
-                    Breaks,
+                    Listed,
                 ),
-                ("src/speed.rs", "rest(m: Mode)", Kept),
-                ("src/speed.rs", "pick() -> Mode", Kept),
+                ("src/speed.rs", "rest(m: Mode)", Listed),
+                ("src/speed.rs", "pick() -> Mode", Listed),
             ],
         ),
         cell(
@@ -2771,11 +2712,11 @@ fn type_cells() -> Vec<TypeCell> {
             "Mode",
             sig,
             &[
-                ("src/speed.rs", "speed(m: Mode)", Kept),
-                ("src/speed.rs", "Mode::Slow => 2", Breaks),
-                ("src/speed.rs", "rest(m: Mode)", Kept),
-                ("src/speed.rs", "pick() -> Mode", Kept),
-                ("src/speed.rs", "    Mode::Slow\n}", Breaks),
+                ("src/speed.rs", "speed(m: Mode)", Listed),
+                ("src/speed.rs", "Mode::Slow => 2", Listed),
+                ("src/speed.rs", "rest(m: Mode)", Listed),
+                ("src/speed.rs", "pick() -> Mode", Listed),
+                ("src/speed.rs", "    Mode::Slow\n}", Listed),
             ],
         ),
         cell(
@@ -2791,15 +2732,15 @@ fn type_cells() -> Vec<TypeCell> {
             "Mode",
             sig,
             &[
-                ("src/speed.rs", "speed(m: Mode)", Kept),
+                ("src/speed.rs", "speed(m: Mode)", Listed),
                 (
                     "src/speed.rs",
                     "Mode::Fast => 1,\n        Mode::Slow",
-                    Breaks,
+                    Listed,
                 ),
-                ("src/speed.rs", "rest(m: Mode)", Kept),
-                ("src/speed.rs", "Mode::Fast => 1,\n        _", Breaks),
-                ("src/speed.rs", "pick() -> Mode", Kept),
+                ("src/speed.rs", "rest(m: Mode)", Listed),
+                ("src/speed.rs", "Mode::Fast => 1,\n        _", Listed),
+                ("src/speed.rs", "pick() -> Mode", Listed),
             ],
         ),
         cell(
@@ -2814,7 +2755,7 @@ fn type_cells() -> Vec<TypeCell> {
             ],
             "Cart",
             Some("removed"),
-            &[("src/shop.rs", "c: &Cart", Breaks)],
+            &[("src/shop.rs", "c: &Cart", Listed)],
         ),
     ];
     // Go: keyed and unkeyed literals.
@@ -2835,9 +2776,9 @@ fn type_cells() -> Vec<TypeCell> {
             "Cart",
             sig,
             &[
-                ("use.go", "c *Cart", Kept),
-                ("use.go", "Cart{A: 1", Kept),
-                ("use.go", "Cart{1, 2}", Breaks),
+                ("use.go", "c *Cart", Listed),
+                ("use.go", "Cart{A: 1", Listed),
+                ("use.go", "Cart{1, 2}", Listed),
             ],
         ),
         cell(
@@ -2849,9 +2790,9 @@ fn type_cells() -> Vec<TypeCell> {
             "Cart",
             sig,
             &[
-                ("use.go", "c *Cart", Kept),
-                ("use.go", "Cart{A: 1", Breaks),
-                ("use.go", "Cart{1, 2}", Breaks),
+                ("use.go", "c *Cart", Listed),
+                ("use.go", "Cart{A: 1", Listed),
+                ("use.go", "Cart{1, 2}", Listed),
             ],
         ),
         // A member renamed in place keeps its slot in an unkeyed literal.
@@ -2864,9 +2805,9 @@ fn type_cells() -> Vec<TypeCell> {
             "Cart",
             sig,
             &[
-                ("use.go", "c *Cart", Kept),
-                ("use.go", "Cart{A: 1", Breaks),
-                ("use.go", "Cart{1, 2}", Kept),
+                ("use.go", "c *Cart", Listed),
+                ("use.go", "Cart{A: 1", Listed),
+                ("use.go", "Cart{1, 2}", Listed),
             ],
         ),
         cell(
@@ -2878,8 +2819,8 @@ fn type_cells() -> Vec<TypeCell> {
             "Cart",
             sig,
             &[
-                ("use.go", "c *Cart", Kept),
-                ("use.go", "Cart{1, 2}", Breaks),
+                ("use.go", "c *Cart", Listed),
+                ("use.go", "Cart{1, 2}", Listed),
             ],
         ),
         cell(
@@ -2894,7 +2835,7 @@ fn type_cells() -> Vec<TypeCell> {
             ],
             "Cart",
             sig,
-            &[("use.go", "c *Cart", Breaks)],
+            &[("use.go", "c *Cart", Listed)],
         ),
     ]);
     // TypeScript: object literals typed as an interface.
@@ -2919,8 +2860,8 @@ fn type_cells() -> Vec<TypeCell> {
             "Cart",
             Some("body"),
             &[
-                ("use.ts", "c: Cart)", Kept),
-                ("use.ts", "const c: Cart", Kept),
+                ("use.ts", "c: Cart)", Listed),
+                ("use.ts", "const c: Cart", Listed),
             ],
         ),
         cell(
@@ -2936,8 +2877,8 @@ fn type_cells() -> Vec<TypeCell> {
             "Cart",
             sig,
             &[
-                ("use.ts", "c: Cart)", Kept),
-                ("use.ts", "const c: Cart", Breaks),
+                ("use.ts", "c: Cart)", Listed),
+                ("use.ts", "const c: Cart", Listed),
             ],
         ),
         cell(
@@ -2949,8 +2890,8 @@ fn type_cells() -> Vec<TypeCell> {
             "Cart",
             sig,
             &[
-                ("use.ts", "c: Cart)", Kept),
-                ("use.ts", "const c: Cart", Breaks),
+                ("use.ts", "c: Cart)", Listed),
+                ("use.ts", "const c: Cart", Listed),
             ],
         ),
         cell(
@@ -2965,7 +2906,7 @@ fn type_cells() -> Vec<TypeCell> {
             ],
             "Cart",
             sig,
-            &[("use.ts", "c: Cart)", Breaks)],
+            &[("use.ts", "c: Cart)", Listed)],
         ),
         cell(
             "ts-drop-supertype",
@@ -2980,8 +2921,8 @@ fn type_cells() -> Vec<TypeCell> {
             "Cart",
             sig,
             &[
-                ("use.ts", "c: Cart)", Kept),
-                ("use.ts", "const c: Cart", Kept),
+                ("use.ts", "c: Cart)", Listed),
+                ("use.ts", "const c: Cart", Listed),
             ],
         ),
     ]);
@@ -3005,9 +2946,9 @@ fn type_cells() -> Vec<TypeCell> {
             "Cart",
             sig,
             &[
-                ("use.py", "c: Cart", Kept),
-                ("use.py", "Cart(1, 2)", Kept),
-                ("use.py", "Cart(a=1", Kept),
+                ("use.py", "c: Cart", Listed),
+                ("use.py", "Cart(1, 2)", Listed),
+                ("use.py", "Cart(a=1", Listed),
             ],
         ),
         cell(
@@ -3023,9 +2964,9 @@ fn type_cells() -> Vec<TypeCell> {
             "Cart",
             sig,
             &[
-                ("use.py", "c: Cart", Kept),
-                ("use.py", "Cart(1, 2)", Breaks),
-                ("use.py", "Cart(a=1", Breaks),
+                ("use.py", "c: Cart", Listed),
+                ("use.py", "Cart(1, 2)", Listed),
+                ("use.py", "Cart(a=1", Listed),
             ],
         ),
         cell(
@@ -3037,9 +2978,9 @@ fn type_cells() -> Vec<TypeCell> {
             "Cart",
             sig,
             &[
-                ("use.py", "c: Cart", Kept),
-                ("use.py", "Cart(1, 2)", Breaks),
-                ("use.py", "Cart(a=1", Breaks),
+                ("use.py", "c: Cart", Listed),
+                ("use.py", "Cart(1, 2)", Listed),
+                ("use.py", "Cart(a=1", Listed),
             ],
         ),
         cell(
@@ -3054,7 +2995,10 @@ fn type_cells() -> Vec<TypeCell> {
             ],
             "Cart",
             Some("body"),
-            &[("use.py", "c: Cart", Kept), ("use.py", "Cart(1, 2)", Kept)],
+            &[
+                ("use.py", "c: Cart", Listed),
+                ("use.py", "Cart(1, 2)", Listed),
+            ],
         ),
     ]);
     // Java: Lombok's generated constructors, a record, generics, visibility, supertypes.
@@ -3073,28 +3017,28 @@ fn type_cells() -> Vec<TypeCell> {
             &[("app/Cart.java", &j_cart("@AllArgsConstructor\n", j_ab), &j_cart("@AllArgsConstructor\n", &format!("{j_ab}    private int c;\n"))), ("app/Shop.java", j_use, j_use)],
             "Cart",
             sig,
-            &[("app/Shop.java", "void run(Cart c)", Kept), ("app/Shop.java", "new Cart(1, 2)", Breaks)],
+            &[("app/Shop.java", "void run(Cart c)", Listed), ("app/Shop.java", "new Cart(1, 2)", Listed)],
         ),
         cell(
             "java-lombok-add-optional",
             &[("app/Cart.java", &j_cart("@RequiredArgsConstructor\n", j_fin), &j_cart("@RequiredArgsConstructor\n", &format!("{j_fin}    private int c;\n"))), ("app/Shop.java", j_use, j_use)],
             "Cart",
             Some("body"),
-            &[("app/Shop.java", "void run(Cart c)", Kept), ("app/Shop.java", "new Cart(1, 2)", Kept)],
+            &[("app/Shop.java", "void run(Cart c)", Listed), ("app/Shop.java", "new Cart(1, 2)", Listed)],
         ),
         cell(
             "java-class-add-member",
             &[("app/Cart.java", &j_cart("", j_ab), &j_cart("", &format!("{j_ab}    private int c;\n"))), ("app/Shop.java", j_use, j_use)],
             "Cart",
             Some("body"),
-            &[("app/Shop.java", "void run(Cart c)", Kept)],
+            &[("app/Shop.java", "void run(Cart c)", Listed)],
         ),
         cell(
             "java-drop-supertype",
             &[("app/Cart.java", &j_cart("", j_ab), &j_cart("", j_ab).replace(" extends Base", "")), ("app/Shop.java", j_use, j_use)],
             "Cart",
             sig,
-            &[("app/Shop.java", "void run(Cart c)", Kept)],
+            &[("app/Shop.java", "void run(Cart c)", Listed)],
         ),
         cell(
             "java-narrow",
@@ -3105,7 +3049,7 @@ fn type_cells() -> Vec<TypeCell> {
             ],
             "Cart",
             sig,
-            &[("app/Shop.java", "void run(Cart c)", Kept), ("other/Far.java", "void run(Cart c)", Breaks)],
+            &[("app/Shop.java", "void run(Cart c)", Listed), ("other/Far.java", "void run(Cart c)", Listed)],
         ),
         cell(
             "java-generics",
@@ -3115,7 +3059,7 @@ fn type_cells() -> Vec<TypeCell> {
             ],
             "Box",
             sig,
-            &[("app/Shop.java", "Box<String> b", Breaks)],
+            &[("app/Shop.java", "Box<String> b", Listed)],
         ),
         cell(
             "java-record-add-component",
@@ -3125,7 +3069,7 @@ fn type_cells() -> Vec<TypeCell> {
             ],
             "Point",
             sig,
-            &[("app/Shop.java", "void run(Point p)", Kept), ("app/Shop.java", "new Point(1)", Breaks)],
+            &[("app/Shop.java", "void run(Point p)", Listed), ("app/Shop.java", "new Point(1)", Listed)],
         ),
     ]);
     // C#: a positional record, generics, internal.
@@ -3136,7 +3080,7 @@ fn type_cells() -> Vec<TypeCell> {
             &[("Point.cs", "public record Point(int X);\n", "public record Point(int X, int Y);\n"), ("Shop.cs", cs_use, cs_use)],
             "Point",
             sig,
-            &[("Shop.cs", "Run(Point p)", Kept), ("Shop.cs", "new Point(1)", Breaks)],
+            &[("Shop.cs", "Run(Point p)", Listed), ("Shop.cs", "new Point(1)", Listed)],
         ),
         cell(
             "csharp-class-add-member",
@@ -3157,7 +3101,7 @@ fn type_cells() -> Vec<TypeCell> {
             ],
             "Point",
             sig,
-            &[("App/Shop.cs", "Run(Point p)", Kept), ("Other/Far.cs", "Run(Point p)", Breaks)],
+            &[("App/Shop.cs", "Run(Point p)", Listed), ("Other/Far.cs", "Run(Point p)", Listed)],
         ),
     ]);
     // Kotlin: a data class's primary constructor.
@@ -3176,8 +3120,8 @@ fn type_cells() -> Vec<TypeCell> {
             "Cart",
             sig,
             &[
-                ("Use.kt", "fun run(c: Cart)", Kept),
-                ("Use.kt", "Cart(1)", Breaks),
+                ("Use.kt", "fun run(c: Cart)", Listed),
+                ("Use.kt", "Cart(1)", Listed),
             ],
         ),
         cell(
@@ -3193,8 +3137,8 @@ fn type_cells() -> Vec<TypeCell> {
             "Cart",
             sig,
             &[
-                ("Use.kt", "fun run(c: Cart)", Kept),
-                ("Use.kt", "Cart(1)", Kept),
+                ("Use.kt", "fun run(c: Cart)", Listed),
+                ("Use.kt", "Cart(1)", Listed),
             ],
         ),
     ]);
@@ -3228,8 +3172,8 @@ fn type_cells() -> Vec<TypeCell> {
             "walk",
             sig,
             &[
-                ("src/u.rs", "walk(\"x\")", Kept),
-                ("src/u.rs", "walk(\"x\", true)", Breaks),
+                ("src/u.rs", "walk(\"x\")", Listed),
+                ("src/u.rs", "walk(\"x\", true)", Listed),
             ],
         ),
         cell(
@@ -3241,8 +3185,8 @@ fn type_cells() -> Vec<TypeCell> {
             "total",
             sig,
             &[
-                ("src/s.rs", "total(n)", Kept),
-                ("src/s.rs", "total(m)", Breaks),
+                ("src/s.rs", "total(n)", Listed),
+                ("src/s.rs", "total(m)", Listed),
             ],
         ),
         cell(
@@ -3250,14 +3194,14 @@ fn type_cells() -> Vec<TypeCell> {
             &[("src/l.rs", &limit(""), &limit("pub "))],
             "LIMIT",
             sig,
-            &[("src/l.rs", "    LIMIT", Kept)],
+            &[("src/l.rs", "    LIMIT", Listed)],
         ),
     ]);
     out
 }
 
 #[test]
-fn type_changes_mark_only_what_a_use_takes() {
+fn type_changes_list_their_uses() {
     let mut bad = Vec::new();
     for c in type_cells() {
         let files: Vec<(&str, Option<&str>, Option<&str>)> = (c.files.iter())
@@ -3279,10 +3223,9 @@ fn type_changes_mark_only_what_a_use_takes() {
             let src = &c.files.iter().find(|f| f.0 == path).expect("use file").2;
             let at = src.find(needle).expect("needle");
             let line = src[..at].matches('\n').count() as u64 + 1;
-            let got = match marked(&v, path, line) {
-                None => Caller::Absent,
-                Some(true) => Caller::Breaks,
-                Some(false) => Caller::Kept,
+            let got = match listed_at(&v, path, line) {
+                true => Caller::Listed,
+                false => Caller::Absent,
             };
             if got != want {
                 bad.push(format!(
@@ -3300,21 +3243,18 @@ fn type_changes_mark_only_what_a_use_takes() {
     );
 }
 
-/// The listing of `path:line` in the target `name`: (breaking, reason).
-fn listed(v: &serde_json::Value, name: &str, path: &str, line: u64) -> Option<(bool, String)> {
+/// Whether the target `name` lists a caller at `path:line`.
+fn listed(v: &serde_json::Value, name: &str, path: &str, line: u64) -> bool {
     let empty = Vec::new();
-    let t = (v["targets"].as_array().unwrap_or(&empty).iter()).find(|t| t["target"] == name)?;
-    let c = (t["direct_callers"].as_array().unwrap_or(&empty).iter())
-        .find(|c| c["path"] == path && c["line"] == line)?;
-    Some((
-        c["breaking"] == true,
-        c["reason"].as_str().unwrap_or("").to_string(),
-    ))
+    (v["targets"].as_array().unwrap_or(&empty).iter())
+        .filter(|t| t["target"] == name)
+        .flat_map(|t| t["direct_callers"].as_array().unwrap_or(&empty))
+        .any(|c| c["path"] == path && c["line"] == line)
 }
 
 // A1: a renamed constant is found through its old definition, read bare or qualified.
 #[test]
-fn a_renamed_constant_breaks_its_readers() {
+fn a_renamed_constant_lists_its_readers() {
     let util = |n: &str| {
         format!(
             "package util\n\nconst {n} = 10\n\nfunc Cut(s string) string {{\n\tif len(s) > MaxLen {{\n\t\treturn s[:MaxLen]\n\t}}\n\treturn s\n}}\n"
@@ -3340,7 +3280,7 @@ fn a_renamed_constant_breaks_its_readers() {
         ("util/strings.go", 6),
         ("util/strings.go", 7),
     ] {
-        assert_eq!(marked(&v, path, line), Some(true), "{path}:{line}: {text}");
+        assert!(listed_at(&v, path, line), "{path}:{line}: {text}");
     }
 }
 
@@ -3365,8 +3305,7 @@ fn a_call_fitting_an_untouched_overload_stays_off() {
         ],
         "impact diff:change.diff",
     );
-    assert_ne!(marked(&v, "Use.java", 3), Some(true), "{text}");
-    assert_eq!(marked(&v, "Use.java", 4), Some(true), "{text}");
+    assert!(listed_at(&v, "Use.java", 4), "{text}");
 }
 
 // A4: a C++ default argument declared only in the header covers calls of the source definition.
@@ -3386,12 +3325,12 @@ fn a_header_default_covers_the_source_definition() {
         ],
         "impact diff:change.diff",
     );
-    assert_eq!(marked(&v, "src/main.cpp", 4), Some(false), "{text}");
+    assert!(listed_at(&v, "src/main.cpp", 4), "{text}");
 }
 
-// A5: a return-type-only change lists its callers, and marks only a use that states the old type.
+// A5: a return-type-only change lists its callers.
 #[test]
-fn a_return_type_change_marks_only_uses_of_the_old_type() {
+fn a_return_type_change_lists_its_callers() {
     let cart = |t: &str| {
         format!("public class Cart {{\n    public {t} total() {{\n        return 1;\n    }}\n}}\n")
     };
@@ -3404,15 +3343,14 @@ fn a_return_type_change_marks_only_uses_of_the_old_type() {
         ],
         "impact diff:change.diff",
     );
-    let (b, reason) = listed(&v, "Cart.total", "Use.java", 5).expect(&text);
-    assert!(!b && reason.contains("return type changed"), "{text}");
-    assert_eq!(marked(&v, "Use.java", 3), Some(false), "{text}");
-    assert_eq!(marked(&v, "Use.java", 4), Some(true), "{text}");
+    assert!(listed(&v, "Cart.total", "Use.java", 5), "{text}");
+    assert!(listed_at(&v, "Use.java", 3), "{text}");
+    assert!(listed_at(&v, "Use.java", 4), "{text}");
 }
 
-// B1: a widened parameter still takes the old arguments.
+// B1: a widened parameter lists the callers it still takes.
 #[test]
-fn a_widened_parameter_keeps_its_callers() {
+fn a_widened_parameter_lists_its_callers() {
     let cart =
         |t: &str| format!("public class Cart {{\n    public void add({t} n) {{\n    }}\n}}\n");
     let using = "public class Use {\n    void a(Cart c) {\n        c.add(1);\n    }\n}\n";
@@ -3424,7 +3362,7 @@ fn a_widened_parameter_keeps_its_callers() {
         ],
         "impact diff:change.diff",
     );
-    assert_eq!(marked(&v, "Use.java", 3), Some(false), "{text}");
+    assert!(listed_at(&v, "Use.java", 3), "{text}");
 }
 
 // B2: renaming a record component or a parameter property removes its member.
@@ -3440,7 +3378,7 @@ fn a_renamed_record_component_removes_its_accessor() {
         ],
         "impact diff:change.diff",
     );
-    assert_eq!(marked(&v, "Use.java", 3), Some(true), "{text}");
+    assert!(listed_at(&v, "Use.java", 3), "{text}");
     let user =
         |n: &str| format!("export class User {{\n    constructor(public {n}: string) {{}}\n}}\n");
     let using = "import { User } from \"./user\";\nexport function a(u: User): string {\n    return u.name;\n}\n";
@@ -3452,7 +3390,7 @@ fn a_renamed_record_component_removes_its_accessor() {
         ],
         "impact diff:change.diff",
     );
-    assert_eq!(marked(&v, "use.ts", 3), Some(true), "{text}");
+    assert!(listed_at(&v, "use.ts", 3), "{text}");
 }
 
 // B3: a subclass overriding a changed base method no longer overrides it.
@@ -3496,11 +3434,7 @@ fn cpp_constructions_access_enum_class_and_pure_virtuals() {
         "impact diff:change.diff",
     );
     for line in [5, 6, 7] {
-        assert_eq!(
-            marked(&v, "src/main.cpp", line),
-            Some(true),
-            "line {line}: {text}"
-        );
+        assert!(listed_at(&v, "src/main.cpp", line), "line {line}: {text}");
     }
     let c = |sec: &str| format!("class C {{\npublic:\n    int n;\n{sec}    void f();\n}};\n");
     let main = "#include \"c.h\"\n\nvoid run(C& c) {\n    c.f();\n}\n";
@@ -3512,7 +3446,7 @@ fn cpp_constructions_access_enum_class_and_pure_virtuals() {
         ],
         "impact diff:change.diff",
     );
-    assert_eq!(marked(&v, "src/main.cpp", 4), Some(true), "{text}");
+    assert!(listed_at(&v, "src/main.cpp", 4), "{text}");
     let e = |more: &str| format!("enum class Color {{\n    Red,\n{more}}};\n");
     let main = "#include \"color.h\"\n\nColor run() {\n    return Color::Green;\n}\n";
     let (_, v, text) = impact_sides(
@@ -3523,7 +3457,7 @@ fn cpp_constructions_access_enum_class_and_pure_virtuals() {
         ],
         "impact diff:change.diff",
     );
-    assert_eq!(marked(&v, "src/main.cpp", 4), Some(true), "{text}");
+    assert!(listed_at(&v, "src/main.cpp", 4), "{text}");
     let shape =
         |ps: &str| format!("struct Shape {{\n    virtual double area({ps}) const = 0;\n}};\n");
     let sq = "#include \"shape.h\"\n\nstruct Sq : Shape {\n    double area() const override { return 1; }\n};\n";
@@ -3542,9 +3476,9 @@ fn cpp_constructions_access_enum_class_and_pure_virtuals() {
     );
 }
 
-// B7: a struct literal through `Self` inside its own impl takes the new field too.
+// B7: a struct literal through `Self` inside its own impl is listed when a field is added.
 #[test]
-fn a_self_literal_in_its_own_impl_breaks() {
+fn a_self_literal_in_its_own_impl_is_listed() {
     let user = |f: &str| {
         format!(
             "pub struct User {{\n    pub name: String,\n{f}}}\n\nimpl User {{\n    pub fn new(name: String) -> Self {{\n        Self {{ name }}\n    }}\n}}\n"
@@ -3559,12 +3493,12 @@ fn a_self_literal_in_its_own_impl_breaks() {
         )],
         "impact diff:change.diff",
     );
-    assert_eq!(marked(&v, "src/user.rs", 8), Some(true), "{text}");
+    assert!(listed_at(&v, "src/user.rs", 8), "{text}");
 }
 
-// C: dropping `const` from a C++ method lists its callers without marking them.
+// C: dropping `const` from a C++ method lists its callers.
 #[test]
-fn a_dropped_cpp_const_is_not_breaking() {
+fn a_dropped_cpp_const_lists_its_callers() {
     let c = |q: &str| format!("struct C {{\n    int get(){q};\n}};\n");
     let main = "#include \"c.h\"\n\nint run(C& c) {\n    return c.get();\n}\n";
     let (_, v, text) = impact_sides(
@@ -3575,7 +3509,7 @@ fn a_dropped_cpp_const_is_not_breaking() {
         ],
         "impact diff:change.diff",
     );
-    assert_eq!(marked(&v, "src/main.cpp", 4), Some(false), "{text}");
+    assert!(listed_at(&v, "src/main.cpp", 4), "{text}");
 }
 
 // Go names grouped parameters once for the type that follows them.
@@ -3595,7 +3529,7 @@ fn go_grouped_parameters_take_the_following_type() {
         ],
         "impact diff:change.diff",
     );
-    assert_eq!(marked(&v, "calc/main.go", 4), Some(false), "{text}");
+    assert!(listed_at(&v, "calc/main.go", 4), "{text}");
 }
 
 // A removed member read off a receiver in its own file counts only inside its owner.
@@ -3620,9 +3554,9 @@ fn a_removed_member_is_read_in_its_own_file_only_inside_its_owner() {
         ],
         "impact diff:change.diff",
     );
-    assert_eq!(marked(&v, "app/main.py", 5), Some(true), "{text}");
-    assert_eq!(marked(&v, "app/models.py", 3), Some(true), "{text}");
-    assert_eq!(marked(&v, "app/models.py", 11), None, "{text}");
+    assert!(listed_at(&v, "app/main.py", 5), "{text}");
+    assert!(listed_at(&v, "app/models.py", 3), "{text}");
+    assert!(!listed_at(&v, "app/models.py", 11), "{text}");
     let models = |f: &str| {
         format!(
             "export class User {{\n{f}  greet(): string {{\n    return \"\";\n  }}\n}}\n\nexport class Order {{\n  name: string = \"\";\n  label(): string {{\n    return this.name.toUpperCase();\n  }}\n}}\n"
@@ -3641,13 +3575,14 @@ fn a_removed_member_is_read_in_its_own_file_only_inside_its_owner() {
         ],
         "impact diff:change.diff",
     );
-    assert_eq!(marked(&v, "src/main.ts", 3), Some(true), "{text}");
-    assert_eq!(marked(&v, "src/models.ts", 9), None, "{text}");
+    assert!(listed_at(&v, "src/main.ts", 3), "{text}");
+    assert!(!listed_at(&v, "src/models.ts", 9), "{text}");
 }
 
-// An override of a removed base method still overrides what a type above the base declares.
+// The overrides of a removed base method are listed, also where a type above the base still
+// declares it; not when the removed method overrode one itself (`toString`).
 #[test]
-fn an_override_still_declared_above_the_base_is_not_listed() {
+fn the_overrides_of_a_removed_base_method_are_listed() {
     let sub = |m: &str| {
         format!(
             "public class Sub extends Base {{\n    @Override\n    public String {m}() {{\n        return \"s\";\n    }}\n}}\n"
@@ -3664,7 +3599,7 @@ fn an_override_still_declared_above_the_base_is_not_listed() {
     let root = "public class Root {\n    public String show() {\n        return \"r\";\n    }\n}\n";
     for (tag, ext, m, method, extra, listed) in [
         ("object", "", override_ts, "toString", None, false),
-        ("root", " extends Root", plain, "show", Some(root), false),
+        ("root", " extends Root", plain, "show", Some(root), true),
         ("none", "", plain, "show", None, true),
     ] {
         let (old, new) = (base(ext, m), base(ext, ""));
@@ -3713,7 +3648,7 @@ fn an_unresolved_mention_is_no_declaration_key_or_other_receiver() {
         ("src/util.ts", 2),
         ("src/util.ts", 6),
     ] {
-        assert_eq!(marked(&v, path, line), None, "{path}:{line}: {text}");
+        assert!(!listed_at(&v, path, line), "{path}:{line}: {text}");
     }
     let shape = |m: &str| format!("export interface Shape {{\n  area(): number;\n{m}}}\n");
     let circle = "import { Shape } from \"./shape\";\nexport class Circle implements Shape {\n  area(): number {\n    return 3;\n  }\n  label(): string {\n    return \"circle\";\n  }\n}\n";
@@ -3729,7 +3664,7 @@ fn an_unresolved_mention_is_no_declaration_key_or_other_receiver() {
         ],
         "impact diff:change.diff",
     );
-    assert_eq!(marked(&v, "src/circle.ts", 6), None, "{text}");
+    assert!(!listed_at(&v, "src/circle.ts", 6), "{text}");
     let store = |f: &str| {
         format!(
             "import json\n\n\n{f}def read_config(path):\n    with open(path) as f:\n        return json.load(f)\n"
@@ -3750,13 +3685,13 @@ fn an_unresolved_mention_is_no_declaration_key_or_other_receiver() {
         ],
         "impact diff:change.diff",
     );
-    assert_eq!(marked(&v, "pkg/app.py", 5), None, "{text}");
-    assert_eq!(marked(&v, "pkg/store.py", 6), None, "{text}");
+    assert!(!listed_at(&v, "pkg/app.py", 5), "{text}");
+    assert!(!listed_at(&v, "pkg/store.py", 6), "{text}");
 }
 
-// rustc reports a removed type once in each `impl` block naming it, not once per method.
+// A removed type is listed once in each `impl` block naming it, not once per method.
 #[test]
-fn a_removed_rust_type_breaks_its_impl_header_once() {
+fn a_removed_rust_type_lists_its_impl_header_once() {
     let book = |s: &str| {
         format!(
             "{s}impl Book {{\n    pub fn a(&self) -> u32 {{\n        1\n    }}\n    pub fn b(&self) -> u32 {{\n        2\n    }}\n}}\n"
@@ -3771,9 +3706,9 @@ fn a_removed_rust_type_breaks_its_impl_header_once() {
         )],
         "impact diff:change.diff",
     );
-    assert_eq!(marked(&v, "src/book.rs", 1), Some(true), "{text}");
-    assert_eq!(marked(&v, "src/book.rs", 2), None, "{text}");
-    assert_eq!(marked(&v, "src/book.rs", 5), None, "{text}");
+    assert!(listed_at(&v, "src/book.rs", 1), "{text}");
+    assert!(!listed_at(&v, "src/book.rs", 2), "{text}");
+    assert!(!listed_at(&v, "src/book.rs", 5), "{text}");
 }
 
 // A removed private field whose hand-written setter stays: the setter's calls are not its uses.
@@ -3800,8 +3735,8 @@ fn a_kept_accessor_of_a_removed_field_is_not_its_use() {
         ],
         "impact diff:change.diff",
     );
-    assert_eq!(listed(&v, "Exec.fast", "Use.java", 3), None, "{text}");
-    assert_eq!(listed(&v, "Exec.fast", "Exec.java", 2), None, "{text}");
+    assert!(!listed(&v, "Exec.fast", "Use.java", 3), "{text}");
+    assert!(!listed(&v, "Exec.fast", "Exec.java", 2), "{text}");
 }
 
 // C++ header overloads keep their own default arguments for their source definitions.
@@ -3835,7 +3770,7 @@ fn header_defaults_follow_their_own_overload() {
         ],
         "impact diff:change.diff",
     );
-    assert_eq!(marked(&v, "src/main.cpp", 4), Some(false), "{text}");
+    assert!(listed_at(&v, "src/main.cpp", 4), "{text}");
 }
 
 // G1: a method added to a Go interface lists each type left without it where it becomes the
@@ -3865,10 +3800,10 @@ fn a_go_interface_lists_conversions_of_types_lacking_an_added_method() {
     assert_eq!(lines, [10, 14, 15], "{text}");
 }
 
-// R1: a renamed variant breaks its uses in other files: qualified, in patterns and through a
-// glob import, but not its sibling's.
+// R1: a renamed variant lists its uses in other files: qualified, in patterns and through a
+// glob import.
 #[test]
-fn a_renamed_rust_variant_breaks_its_uses_elsewhere() {
+fn a_renamed_rust_variant_lists_its_uses_elsewhere() {
     let mode = |v: &str| format!("pub enum Mode {{\n    Fast,\n    {v},\n}}\n");
     let main = "mod mode;\nuse crate::mode::Mode;\nuse crate::mode::Mode::*;\n\nfn speed(m: Mode) -> u32 {\n    match m {\n        Fast => 1,\n        Slow => 2,\n    }\n}\n\nfn main() {\n    let x = Some(Slow);\n    if let Some(Mode::Slow) = x {}\n    println!(\"{}\", speed(Mode::Fast));\n}\n\nfn name(m: Mode) -> u32 {\n    match m {\n        Mode::Fast => 1,\n        Mode::Slow => 2,\n    }\n}\n";
     let (_, v, text) = impact_sides(
@@ -3880,24 +3815,11 @@ fn a_renamed_rust_variant_breaks_its_uses_elsewhere() {
         "impact diff:change.diff",
     );
     for line in [8, 13, 14, 21] {
-        assert_eq!(
-            marked(&v, "src/main.rs", line),
-            Some(true),
-            "{line}: {text}"
-        );
-    }
-    // The match names the lost variant, so its first arm is no exhaustiveness error.
-    for line in [15, 20] {
-        assert_ne!(
-            marked(&v, "src/main.rs", line),
-            Some(true),
-            "{line}: {text}"
-        );
+        assert!(listed_at(&v, "src/main.rs", line), "{line}: {text}");
     }
 }
 
-// R2: a removed field breaks its literal keys, its owner's `Self { .. }` included; a retyped one
-// marks a key only where the value is visibly of the old type.
+// R2: a removed or retyped field lists its literal keys, its owner's `Self { .. }` included.
 #[test]
 fn rust_field_changes_reach_literal_keys() {
     let book = |pages: &str, genre: &str| {
@@ -3915,8 +3837,8 @@ fn rust_field_changes_reach_literal_keys() {
         ],
         "impact diff:change.diff",
     );
-    assert_eq!(marked(&v, "src/book.rs", 9), Some(true), "{text}");
-    assert_eq!(marked(&v, "src/main.rs", 7), Some(true), "{text}");
+    assert!(listed_at(&v, "src/book.rs", 9), "{text}");
+    assert!(listed_at(&v, "src/main.rs", 7), "{text}");
     let retyped = book("String", "    pub genre: String,\n");
     let (_, v, text) = impact_sides(
         "r2_retyped",
@@ -3926,13 +3848,13 @@ fn rust_field_changes_reach_literal_keys() {
         ],
         "impact diff:change.diff",
     );
-    assert_eq!(marked(&v, "src/main.rs", 6), Some(true), "{text}");
-    assert_eq!(marked(&v, "src/book.rs", 9), Some(false), "{text}");
+    assert!(listed_at(&v, "src/main.rs", 6), "{text}");
+    assert!(listed_at(&v, "src/book.rs", 9), "{text}");
 }
 
-// R3: renaming a re-exported struct breaks the `pub use` and the imports through it.
+// R3: renaming a re-exported struct lists the `pub use` and the imports through it.
 #[test]
-fn a_renamed_reexported_rust_struct_breaks_its_use_lines() {
+fn a_renamed_reexported_rust_struct_lists_its_use_lines() {
     let book = |n: &str| format!("pub struct {n} {{\n    pub n: u32,\n}}\n");
     let main = "mod model;\nmod other;\npub use model::book::Book;\n\nfn main() {\n    println!(\"{}\", other::f(&Book { n: 1 }));\n}\n";
     let other = "use crate::Book;\n\npub fn f(b: &Book) -> u32 {\n    b.n\n}\n";
@@ -3954,17 +3876,16 @@ fn a_renamed_reexported_rust_struct_breaks_its_use_lines() {
         ],
         "impact diff:change.diff",
     );
-    assert_eq!(marked(&v, "src/main.rs", 3), Some(true), "{text}");
-    assert_eq!(marked(&v, "src/other.rs", 1), Some(true), "{text}");
-    assert_eq!(marked(&v, "src/other.rs", 3), Some(true), "{text}");
+    assert!(listed_at(&v, "src/main.rs", 3), "{text}");
+    assert!(listed_at(&v, "src/other.rs", 1), "{text}");
+    assert!(listed_at(&v, "src/other.rs", 3), "{text}");
 }
 
-// G5: a changed Go parameter or field leaves the calls that still compile unmarked: an untyped
+// G5: a changed Go parameter or field lists its calls, those that still compile too: an untyped
 // literal for a float, a pointer local or `&T{}` for a former interface, a nil check of a
-// retyped func field, a pointer-made receiver, a param made generic, and type arguments
-// before the arguments; an int variable for a float still breaks.
+// retyped func field, a pointer-made receiver, a param made generic, an int variable for a float.
 #[test]
-fn go_calls_that_still_compile_stay_unmarked() {
+fn go_calls_that_still_compile_are_listed() {
     let lib = |hook: &str, recv: &str, scale: &str, store: &str, upper: &str, q: &str| {
         format!(
             "package lib\n\ntype Sink interface{{ Put(s string) }}\n\ntype Mem struct{{}}\n\nfunc (m *Mem) Put(s string) {{}}\n\ntype Hook struct {{\n\tOnDone {hook}\n}}\n\ntype Order struct{{ N int }}\n\nfunc (o {recv}) With(n int) int {{ return n }}\n\nfunc Scale(x {scale}) int {{ return 0 }}\n\nfunc Store(s {store}) {{}}\n\nfunc {upper} {{ return s }}\n\nfunc NewQ[T any](n {q}) []T {{ return nil }}\n"
@@ -3997,18 +3918,18 @@ fn go_calls_that_still_compile_stay_unmarked() {
         ],
         "impact diff:change.diff",
     );
-    let got = [6, 8, 9, 10, 12, 13, 14].map(|line| marked(&v, "app/app.go", line));
+    let got = [6, 8, 9, 10, 12, 13, 14].map(|line| listed_at(&v, "app/app.go", line));
     // `lib.NewQ[int](0)` is not listed yet: a call with type arguments is not read as one.
-    let mut want = [Some(false); 7];
-    want[6] = None;
+    let mut want = [true; 7];
+    want[6] = false;
     assert_eq!(got, want, "{text}");
-    assert_eq!(marked(&v, "app/app.go", 16), Some(true), "{text}");
+    assert!(listed_at(&v, "app/app.go", 16), "{text}");
 }
 
-// G6: a removed Go type breaks its qualified mentions in a func type and a const, which the
+// G6: a removed Go type lists its qualified mentions in a func type and a const, which the
 // type lookup misses even where it lists the parameter.
 #[test]
-fn a_removed_go_type_breaks_its_mentions_in_signatures() {
+fn a_removed_go_type_lists_its_mentions_in_signatures() {
     let lib = |t: &str| format!("package lib\n\n{t}func Use() {{}}\n");
     let app = "package app\n\nimport \"example.com/m/lib\"\n\ntype F func(lib.Level)\n\nconst L lib.Level = 1\n\nfunc Run(l lib.Level) { lib.Use() }\n";
     let gomod = "module example.com/m\n\ngo 1.22\n";
@@ -4025,16 +3946,16 @@ fn a_removed_go_type_breaks_its_mentions_in_signatures() {
         ],
         "impact diff:change.diff",
     );
-    assert_eq!(marked(&v, "app/app.go", 5), Some(true), "{text}");
-    assert_eq!(marked(&v, "app/app.go", 7), Some(true), "{text}");
+    assert!(listed_at(&v, "app/app.go", 5), "{text}");
+    assert!(listed_at(&v, "app/app.go", 7), "{text}");
 }
 
-// R6: Rust calls that still compile stay unmarked: a string literal for `&str`, a chained call
-// judged by its own row, a tuple variant whose payload kept its arity, and a struct literal
-// whose removed key sits on a later row; a removed method beside a kept field marks only the
-// calls; a deref argument counts as one argument.
+// R6: Rust uses of changed members are listed, those that still compile too: a string literal
+// for `&str`, a chained call, a tuple variant whose payload kept its arity, and a struct literal
+// whose removed key sits on a later row; a removed method beside a kept field lists only the
+// calls.
 #[test]
-fn rust_calls_that_still_compile_stay_unmarked() {
+fn rust_calls_that_still_compile_are_listed() {
     let lib = |name: &str, tick: &str, extra: &str, len: &str| {
         format!(
             "pub struct Ledger {{\n    pub len: usize,\n}}\n\npub enum Ev {{\n    Tick({tick}),\n}}\n\npub struct Cfg {{\n    pub a: u32,\n{extra}}}\n\nimpl Ledger {{\n    pub fn account(&self, id: u32, name: {name}) {{}}\n    pub fn get(&self, id: u32{len}) {{}}\n{}}}\n",
@@ -4056,23 +3977,19 @@ fn rust_calls_that_still_compile_stay_unmarked() {
         ],
         "impact diff:change.diff",
     );
-    let got = [6, 7, 8, 9, 13].map(|line| marked(&v, "src/main.rs", line));
+    let got = [6, 7, 8, 9, 13].map(|line| listed_at(&v, "src/main.rs", line));
     // `l.len` reads the kept field: no use of the removed method.
-    let mut want = [Some(false); 5];
-    want[4] = None;
+    let mut want = [true; 5];
+    want[4] = false;
     assert_eq!(got, want, "{text}");
     for line in [11, 14, 15] {
-        assert_eq!(
-            marked(&v, "src/main.rs", line),
-            Some(true),
-            "{line}: {text}"
-        );
+        assert!(listed_at(&v, "src/main.rs", line), "{line}: {text}");
     }
 }
 
-// R7: a removed variant marks the match arm naming it, not the parameter typed by its enum.
+// R7: a removed variant lists the match arm naming it.
 #[test]
-fn a_removed_rust_variant_marks_its_arm_not_the_parameter() {
+fn a_removed_rust_variant_lists_its_arm() {
     let mode = |v: &str| format!("pub enum Mode {{\n    Fast,\n{v}}}\n");
     let main = "mod mode;\nuse crate::mode::Mode;\n\nfn speed(m: Mode) -> u32 {\n    match m {\n        Mode::Slow => 2,\n        _ => 1,\n    }\n}\n\nfn main() {\n    println!(\"{}\", speed(Mode::Fast));\n}\n";
     let (_, v, text) = impact_sides(
@@ -4083,14 +4000,12 @@ fn a_removed_rust_variant_marks_its_arm_not_the_parameter() {
         ],
         "impact diff:change.diff",
     );
-    assert_eq!(marked(&v, "src/main.rs", 6), Some(true), "{text}");
-    assert_ne!(marked(&v, "src/main.rs", 4), Some(true), "{text}");
+    assert!(listed_at(&v, "src/main.rs", 6), "{text}");
 }
 
-// A declared type proves a fit only where the language writes pointers in the type itself: Java's
-// `User[] all` no longer fits `save(User u)`.
+// A call passing Java's `User[] all` to `save(User u)`, retyped from `User[]`, is listed.
 #[test]
-fn a_declared_array_does_not_fit_its_element_type() {
+fn a_declared_array_argument_is_listed() {
     let shop = |p: &str| format!("class Shop {{\n    void save({p}) {{}}\n}}\n");
     let using = "class Use {\n    void run(Shop s, User[] all) {\n        s.save(all);\n    }\n}\n";
     let (_, v, text) = impact_sides(
@@ -4106,11 +4021,11 @@ fn a_declared_array_does_not_fit_its_element_type() {
         ],
         "impact diff:change.diff",
     );
-    assert_eq!(marked(&v, "Use.java", 3), Some(true), "{text}");
+    assert!(listed_at(&v, "Use.java", 3), "{text}");
 }
 
-// G7: a Go interface method gaining a parameter marks its calls through an interface embedding
-// it; the values that may convert a broken implementor to it are listed, unmarked.
+// G7: a Go interface method gaining a parameter lists its calls through an interface embedding
+// it and the values that may convert an implementor to it.
 #[test]
 fn go_interface_change_lists_values_that_may_convert_implementors() {
     let lib = |get: &str| {
@@ -4131,14 +4046,14 @@ fn go_interface_change_lists_values_that_may_convert_implementors() {
         ],
         "impact diff:change.diff",
     );
-    assert_eq!(marked(&v, "app/app.go", 7), Some(true), "{text}");
-    assert_eq!(marked(&v, "app/app.go", 10), Some(false), "{text}");
-    assert_eq!(marked(&v, "app/app.go", 11), Some(false), "{text}");
+    assert!(listed_at(&v, "app/app.go", 7), "{text}");
+    assert!(listed_at(&v, "app/app.go", 10), "{text}");
+    assert!(listed_at(&v, "app/app.go", 11), "{text}");
 }
 
-// R7: a Rust method call on a receiver of unknown type is listed, never marked.
+// R7: a Rust method call on a receiver of unknown type is listed.
 #[test]
-fn rust_unknown_receiver_is_listed_unmarked() {
+fn rust_unknown_receiver_is_listed() {
     let lib = |sig: &str| format!("pub struct Ledger;\n\nimpl Ledger {{\n    {sig} {{}}\n}}\n");
     let app = "use crate::ledger::Ledger;\n\npub fn run(s: &str, l: &Ledger) {\n    l.settle_all(1);\n    let x = serde_json::from_str(s).unwrap();\n    x.settle_all(1);\n}\n";
     let (_, v, text) = impact_sides(
@@ -4158,8 +4073,8 @@ fn rust_unknown_receiver_is_listed_unmarked() {
         ],
         "impact diff:change.diff",
     );
-    assert_eq!(marked(&v, "src/app.rs", 4), Some(true), "{text}");
-    assert_eq!(marked(&v, "src/app.rs", 6), Some(false), "{text}");
+    assert!(listed_at(&v, "src/app.rs", 4), "{text}");
+    assert!(listed_at(&v, "src/app.rs", 6), "{text}");
 }
 
 // A removed `impl Trait for T`: calls through the trait reach `T`'s methods no more.
@@ -4185,14 +4100,14 @@ fn rust_removed_trait_impl_leaves_the_calls_through_the_trait() {
         "impact diff:change.diff",
     );
     assert!(out.contains("## Target: `Prio.name` [removed]"), "{out}");
-    assert_eq!(marked(&v, "src/app.rs", 6), None, "{out}");
-    assert_eq!(marked(&v, "src/text.rs", 6), None, "{out}");
+    assert!(!listed_at(&v, "src/app.rs", 6), "{out}");
+    assert!(!listed_at(&v, "src/text.rs", 6), "{out}");
     // `Prio` has no `name` left: its own call stops compiling.
-    assert_eq!(marked(&v, "src/app.rs", 5), Some(true), "{out}");
+    assert!(listed_at(&v, "src/app.rs", 5), "{out}");
 }
 
 // A removed field puts its type back for the field alone: the live `Prio` still implements
-// `Describe`, so a call through the trait breaks with the changed signature.
+// `Describe`, so a call through the trait is listed under the changed signature.
 #[test]
 fn rust_removed_field_keeps_the_type_s_traits() {
     let prio = |b: &str, x: &str| {
@@ -4217,12 +4132,12 @@ fn rust_removed_field_keeps_the_type_s_traits() {
         ],
         "impact diff:change.diff",
     );
-    assert_eq!(marked(&v, "src/app.rs", 5), Some(true), "{out}");
-    assert_eq!(marked(&v, "src/app.rs", 6), Some(true), "{out}");
+    assert!(listed_at(&v, "src/app.rs", 5), "{out}");
+    assert!(listed_at(&v, "src/app.rs", 6), "{out}");
 }
 
 // A constructor named like another package's (`mem.New`, `app.New`) does not hide the literal the
-// other one builds: the implementor still breaks where it is converted.
+// other one builds: the implementor is still listed where it is converted.
 #[test]
 fn go_same_named_constructors_keep_the_implementor_site() {
     let store = |get: &str| format!("package store\n\ntype Store interface {{\n\t{get}\n}}\n");

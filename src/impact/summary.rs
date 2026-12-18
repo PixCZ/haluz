@@ -1,4 +1,4 @@
-//! What the targets add up to: totals, breaking callers, notes, change lines and callees.
+//! What the targets add up to: totals, implementors, notes, change lines and callees.
 
 use super::*;
 
@@ -12,18 +12,12 @@ pub(super) struct Totals {
     pub(super) transitive: usize,
     pub(super) tests: usize,
     pub(super) outside_diff_callers: usize,
-    pub(super) breaking_callers: usize,
-    pub(super) breaking_tests: usize,
-    pub(super) radius_callers: usize,
-    pub(super) radius_files: usize,
-    pub(super) contract_change: bool,
 }
 
 pub(super) fn summarize_targets(
     states: Vec<TargetBfsState>,
     type_changes: &[((String, Option<String>), Change)],
     set: &SeedSet,
-    files: &[ResolvedFileInput],
     changed_file_set: &HashSet<String>,
     root: &Path,
     max_results: usize,
@@ -35,65 +29,13 @@ pub(super) fn summarize_targets(
     let mut affected_map: HashMap<String, (HashSet<usize>, bool)> = HashMap::new();
     let [mut direct, mut transitive, mut tests, mut outside]: [HashSet<Site>; 4] =
         Default::default();
-    // Breaking call sites, each with whether it is a test's, and implementors.
-    let mut breaking: HashMap<Site, bool> = HashMap::new();
-    let mut implementors: HashSet<Site> = HashSet::new();
-    // Blast radius counts the callers a change can break: none for an added definition, the
-    // direct ones for a body change, all of them for a changed signature, a removed definition
-    // or a plain symbol query.
-    let mut radius: HashSet<Site> = HashSet::new();
-    let mut contract_change = false;
-    // Changed lines (and source) per changed file: a call there may sit on an unchanged line.
-    let changed_inputs: HashMap<&str, &ResolvedFileInput> =
-        files.iter().map(|f| (f.rel.as_str(), f)).collect();
-    let edited = |path: &str, line: usize| {
-        let outside = !changed_file_set.is_empty() && !changed_file_set.contains(path);
-        let unchanged_line = changed_inputs.get(path).is_some_and(|f| {
-            let src = set.parsed.get(&f.safe).map(|(s, _)| s.as_str());
-            f.ranges
-                .as_deref()
-                .is_some_and(|r| !call_touches_ranges(line, src, r))
-        });
-        !(outside || unchanged_line)
-    };
-    // A call whose arguments run past its line is judged through its closing parenthesis; a
-    // calling file is parsed when what it imports matters.
-    // Shared, not copied: every judged use reads its file.
-    let mut sources: HashMap<String, Option<Rc<str>>> = HashMap::new();
-    let mut facts: HashMap<String, Option<crate::ir::FileFacts>> = HashMap::new();
-    let mut source = |path: &str| -> Option<Rc<str>> {
-        let src = (sources.entry(path.to_string())).or_insert_with(|| {
-            crate::lang::read_source_utf8_or_cp1250(&root.join(path)).map(Rc::from)
-        });
-        src.clone()
-    };
-    let call_text = |line: usize, snippet: &str, src: Option<&str>| {
-        // A chained call's snippet may be its statement's first line, not the use's own.
-        let row = src.and_then(|s| s.lines().nth(line.saturating_sub(1)));
-        let snippet = match row {
-            Some(row) if !row.contains(snippet.trim()) => row,
-            _ => snippet,
-        };
-        if snippet.matches('(').count() <= snippet.matches(')').count() {
-            return snippet.to_string();
-        }
-        match src {
-            Some(src) => {
-                let end = call_end_line(src, line);
-                let lines = src.lines().skip(line.saturating_sub(1));
-                lines.take(end + 1 - line).collect::<Vec<_>>().join(" ")
-            }
-            None => snippet.to_string(),
-        }
-    };
     for mut state in states {
         for (key, c) in type_changes {
             if (&state.seed.query_name, &state.seed.rel_path) == (&key.0, &key.1)
-                && state.seed.shape.is_none()
+                && !state.seed.compared
                 && change_rank(Some(*c)) < change_rank(state.seed.change)
             {
                 state.seed.change = Some(*c);
-                state.seed.contract = None;
             }
         }
         let change = state.seed.change;
@@ -102,93 +44,13 @@ pub(super) fn summarize_targets(
             "class" | "interface" | "struct" | "trait" | "enum" | "type_alias"
         );
         let name = state.seed.query_name.clone();
-        // A removed free function is reached through its old module only.
-        let origin = (state.seed.old.as_ref())
-            .filter(|_| change == Some(Change::Removed) && !name.contains('.'))
-            .and_then(|o| {
-                let lang = path_lang(&o.key).filter(|&l| l.own_function_shadows())?;
-                Some(Origin::new(&name, &o.key, lang, source(&o.key).as_deref()))
-            });
-        let contract = state.seed.contract.clone();
-        // A removed definition's file as it is now, and whether a use sits in it.
+        // A removed definition's file as it is now.
         let home_key = (state.seed.old.as_ref())
             .filter(|_| change == Some(Change::Removed))
             .map(|o| o.key.clone());
-        let own_file = |p: &str| !name.contains('.') && home_key.as_deref() == Some(p);
-        // A mention naming the member through its owner (`UserService::describe`) means it.
-        // A removed free definition's old module names it too (`text::upper`, Go's `util.Pad`).
-        let module =
-            (home_key.as_deref()).and_then(|k| Some(verdict::module_name(k, path_lang(k)?)));
-        let qualified = |text: &str| {
-            let owner = match name.rsplit_once('.') {
-                Some((o, m)) => Some((o.rsplit('.').next().unwrap_or(o), m)),
-                None => module.as_deref().map(|o| (o, name.as_str())),
-            };
-            owner.is_some_and(|(o, m)| {
-                has_word(text, &format!("{o}::{m}")) || has_word(text, &format!("{o}.{m}"))
-            })
-        };
-        let (shape, variants) = (
-            state.seed.shape.take(),
-            std::mem::take(&mut state.seed.variants),
-        );
         let rel = state.seed.rel_path.clone();
         let overrode = state.seed.overrode;
-        let judged = Judged {
-            change,
-            contract: contract.as_deref(),
-            owner: match is_type {
-                true => Some(name.as_str()),
-                false => name.rsplit_once('.').map(|(o, _)| o),
-            },
-            is_type,
-            shape: shape.as_deref(),
-            variants: &variants,
-            file: rel.as_deref(),
-            lang: rel.as_deref().and_then(path_lang),
-            origin: origin.as_ref(),
-            blind: state.seed.blind,
-        };
-        let reach = match change {
-            Some(Change::Added | Change::Moved) => 0,
-            Some(Change::Body) => 1,
-            _ => usize::MAX,
-        };
-        contract_change |= reach == usize::MAX;
-        // Judges a direct use, prod or test, by the one rule.
-        let mut judge = |path: &str, line: usize, enclosing: &str, snippet: &str| {
-            if !judged.judges_calls() || edited(path, line) {
-                return false;
-            }
-            // The source around a use: its whole call, a literal or match it opens, the
-            // declaration of an argument.
-            let src = source(path);
-            let text = call_text(line, snippet, src.as_deref());
-            // Parsed when the target's origin or its arguments' declared types matter.
-            let parse =
-                judged.origin.is_some() || judged.contract.is_some_and(|k| k.changes_params());
-            let file = match (parse, &src) {
-                (true, Some(src)) => (facts.entry(path.to_string()))
-                    .or_insert_with(|| crate::lang::parse_file(Path::new(path), src.as_bytes()))
-                    .as_ref(),
-                _ => None,
-            };
-            let file = file.map(|f| f as &crate::ir::FileFacts);
-            verdict::breaks(
-                &judged,
-                &Use::Call {
-                    text: &text,
-                    path,
-                    line,
-                    enclosing,
-                    edited: false,
-                    file,
-                    src: src.as_deref(),
-                    edited_at: &|n| edited(path, n),
-                },
-            )
-        };
-        for c in state.prod_map.values_mut() {
+        for c in state.prod_map.values() {
             let site = (c.path.clone(), c.line);
             let entry = affected_map
                 .entry(c.path.clone())
@@ -198,56 +60,28 @@ pub(super) fn summarize_targets(
             if c.outside_diff {
                 outside.insert(site.clone());
             }
-            if c.depth <= reach {
-                radius.insert(site.clone());
-            }
-            // A mention no lookup resolved breaks only where the name was defined or when it
-            // names the owner.
-            c.breaking = c.depth == 1
-                && (c.reason != UNRESOLVED_MENTION || own_file(&c.path) || qualified(&c.snippet))
-                && c.reason != VALUE_UNREAD
-                && c.reason != UNKNOWN_RECEIVER
-                && judge(&c.path, c.line, &c.enclosing, &c.snippet);
-            if !c.breaking && c.depth == 1 && contract.as_ref().is_some_and(|k| k.returns_only()) {
-                c.reason = "return type changed".to_string();
-            }
-            if c.breaking {
-                breaking.entry(site.clone()).or_insert(false);
-            }
             match c.depth {
                 1 => direct.insert(site),
                 _ => transitive.insert(site),
             };
         }
-        for t in state.test_map.values_mut() {
-            let site = (t.path.clone(), t.line);
-            let mention =
-                t.confidence == "possible" && t.enclosing.is_empty() && !qualified(&t.snippet);
-            // A receiver of unknown type is listed, never proven.
-            t.breaking = t.depth == 1
-                && !mention
-                && t.confidence != "unresolved"
-                && judge(&t.path, t.line, &t.enclosing, &t.snippet);
-            if t.breaking {
-                breaking.entry(site.clone()).or_insert(true);
-            }
-            tests.insert(site);
-        }
+        tests.extend(state.test_map.values().map(|t| (t.path.clone(), t.line)));
         let abstract_owner = state.seed.rel_path.as_ref().and_then(|rel| {
             let key = (state.seed.query_name.clone(), rel.clone());
             Some((rel.clone(), set.abstract_added.get(&key)?.clone()))
         });
         let mut impact = finalize_target_bfs(state, max_results);
-        if (matches!(change, Some(Change::Added | Change::Body))
-            || change == Some(Change::Signature) && contract.is_some())
-            && let Some((rel, owner)) = abstract_owner
+        if matches!(
+            change,
+            Some(Change::Added | Change::Body | Change::Signature)
+        ) && let Some((rel, owner)) = abstract_owner
             && !cancelled()
         {
-            let sites = add_implementors_missing(
+            let sites = add_implementors(
                 &mut impact,
                 &rel,
                 &owner,
-                &judged,
+                change,
                 root,
                 changed_file_set,
                 max_results,
@@ -259,10 +93,8 @@ pub(super) fn summarize_targets(
                 };
             }
         }
-        // A method removed or given new parameters: what overrode it overrides nothing now.
-        let retyped = contract.as_ref().is_some_and(|k| k.changes_params());
-        if (change == Some(Change::Removed) && !overrode
-            || change == Some(Change::Signature) && retyped)
+        // A method removed or re-declared: what overrode it.
+        if (change == Some(Change::Removed) && !overrode || change == Some(Change::Signature))
             && let Some((owner, method)) = name.rsplit_once('.')
             && let Some(at) = rel.as_deref().or(home_key.as_deref())
             && !is_type
@@ -270,50 +102,38 @@ pub(super) fn summarize_targets(
         {
             let subs = (subtypes.entry((at.to_string(), owner.to_string())))
                 .or_insert_with(|| direct_subtypes(root, at, owner));
-            for i in overriders(root, at, owner, method, subs, &judged, &mut source) {
+            for i in overriders(root, at, owner, method, subs) {
                 if !(impact.implementors.iter()).any(|o| (&o.path, o.line) == (&i.path, i.line)) {
                     impact.implementors.push(i);
                 }
             }
         }
-        for i in &impact.implementors {
-            implementors.insert((i.path.clone(), i.line));
-            radius.insert((i.path.clone(), i.line));
-        }
         target_impacts.push(impact);
     }
-    let affected_files = sorted_affected(affected_map);
-    let radius_files: HashSet<&str> = radius.iter().map(|(p, _)| p.as_str()).collect();
     Totals {
         targets: target_impacts,
-        affected_files,
+        affected_files: sorted_affected(affected_map),
         direct: direct.len(),
         transitive: transitive.len(),
         tests: tests.len(),
         outside_diff_callers: outside.len(),
-        breaking_callers: breaking.len() + implementors.len(),
-        breaking_tests: breaking.values().filter(|&&t| t).count(),
-        radius_callers: radius.len(),
-        radius_files: radius_files.len(),
-        contract_change,
     }
 }
 
-/// What an added abstract method's implementors lack (or a changed one's still define in its old
-/// form), and the values that may reach the interface; the sites it adds to the totals, each with
-/// whether it is a test's.
-fn add_implementors_missing(
+/// Lists an added or changed abstract method's implementors, and the values that may reach the
+/// interface; the sites it adds to the totals, each with whether it is a test's.
+fn add_implementors(
     impact: &mut TargetImpact,
     rel: &str,
     owner: &str,
-    judged: &Judged,
+    change: Option<Change>,
     root: &Path,
     changed_file_set: &HashSet<String>,
     max_results: usize,
 ) -> Vec<(bool, (String, usize))> {
     let mut sites = Vec::new();
     let method = impact.target.rsplit('.').next().unwrap_or("");
-    let (found, maybe) = implementors_missing(root, rel, owner, method, judged);
+    let (found, maybe) = implementors(root, rel, owner, method, change);
     impact.implementors = found;
     // Values that may reach the interface: listed, the reader decides.
     for c in maybe {
@@ -338,7 +158,6 @@ fn add_implementors_missing(
                 via: None,
                 confidence: "possible",
                 snippet: c.snippet,
-                breaking: false,
             });
         } else {
             impact.total_direct += 1;
@@ -357,11 +176,10 @@ fn add_implementors_missing(
                 reason: MAY_CONVERT.to_string(),
                 snippet: c.snippet,
                 outside_diff,
-                breaking: false,
             });
         }
     }
-    // A C++ class lacking a pure virtual method fails where it is built.
+    // A C++ class lacking a pure virtual method fails where it is built: listed there.
     if matches!(path_lang(rel), Some(LangId::Cpp | LangId::C)) {
         for c in std::mem::take(&mut impact.implementors) {
             impact

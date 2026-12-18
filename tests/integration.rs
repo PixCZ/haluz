@@ -6348,10 +6348,6 @@ fn impact_diff_labels_added_signature_body_and_removed_targets() {
         got.windows(2).all(|w| rank(&w[0]) <= rank(&w[1])),
         "{got:?}"
     );
-    // sig and Svc.gone have one caller outside the diff, the bare `gone` one more (the Java call
-    // bearing its name does not reach the Python module); multi only widened `int` to `long`,
-    // bod, one and fresh do not count, and a call site counts once.
-    assert_eq!(v["breaking_callers"], 3, "{v}");
 
     let out = Command::new(haluz_bin())
         .args(["impact", "--path"])
@@ -6364,16 +6360,12 @@ fn impact_diff_labels_added_signature_body_and_removed_targets() {
     assert!(text.contains("[method, signature changed]"), "{text}");
     assert!(text.contains("[method, body changed]"), "{text}");
     assert!(text.contains("[method, added]"), "{text}");
-    assert!(
-        text.contains("Breaking risk: 3 caller(s) on unchanged lines"),
-        "{text}"
-    );
+    assert!(!text.to_lowercase().contains("breaking"), "{text}");
 }
 
-/// A changed file's own unchanged lines still call what the diff removed; a call the diff
-/// edited, or one whose argument line it edited, may already fit.
+/// A changed file's own lines that call what the diff removed are listed, edited or not.
 #[test]
-fn impact_diff_counts_breaking_callers_on_unchanged_lines_of_changed_files() {
+fn impact_diff_lists_callers_on_the_lines_of_changed_files() {
     let fx = TempFixture::new("impact_breaking_same_file");
     let diff = write_diff(
         &fx,
@@ -6402,22 +6394,21 @@ fn impact_diff_counts_breaking_callers_on_unchanged_lines_of_changed_files() {
         ],
     );
     let v = impact_json(&fx, &diff);
-    assert_eq!(v["breaking_callers"], 1, "{v}");
     let gone = v["targets"]
         .as_array()
         .expect("targets")
         .iter()
         .find(|t| t["target"] == "B.gone")
         .expect("B.gone target");
-    let flagged: Vec<(u64, bool)> = gone["direct_callers"]
+    let lines: Vec<u64> = gone["direct_callers"]
         .as_array()
         .expect("callers")
         .iter()
-        .map(|c| (c["line"].as_u64().unwrap_or(0), c["breaking"] == true))
+        .map(|c| c["line"].as_u64().unwrap_or(0))
         .collect();
-    assert!(flagged.contains(&(6, true)), "{flagged:?}");
-    assert!(flagged.contains(&(9, false)), "{flagged:?}");
-    assert!(flagged.contains(&(13, false)), "{flagged:?}");
+    for line in [6, 9, 13] {
+        assert!(lines.contains(&line), "{lines:?}");
+    }
     let out = Command::new(haluz_bin())
         .args(["impact", "--path"])
         .arg(fx.path())
@@ -6427,7 +6418,7 @@ fn impact_diff_counts_breaking_callers_on_unchanged_lines_of_changed_files() {
         .expect("run impact");
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
-        text.contains("  - 6 `C.x` [breaking]\n") && text.contains("  - 9 `C.y`\n"),
+        text.contains("  - 6 `C.x`\n") && text.contains("  - 9 `C.y`\n"),
         "{text}"
     );
 }
@@ -6551,13 +6542,12 @@ fn impact_removed_function_ignores_calls_of_a_surviving_homonym() {
         .filter_map(|c| c["path"].as_str())
         .collect();
     assert_eq!(paths, vec!["use.py"], "{v}");
-    assert_eq!(v["breaking_callers"], 1, "{v}");
 }
 
-/// A method without a body added to an interface, trait or abstract class breaks every concrete
-/// implementor not defining it; a default method, an optional one or an abstract implementor not.
+/// A method without a body added to an interface, trait or abstract class lists the concrete
+/// implementors; a default method or an abstract implementor not.
 #[test]
-fn impact_added_abstract_method_lists_implementors_missing_it() {
+fn impact_added_abstract_method_lists_implementors() {
     let fx = TempFixture::new("impact_implementors");
     let mut diff = String::new();
     for (path, lines) in [
@@ -6638,7 +6628,7 @@ fn impact_added_abstract_method_lists_implementors_missing_it() {
         "class KSq : KShape {\n    override fun area() = 1\n}\n",
     );
     let v = impact_json(&fx, &diff);
-    let missing = |target: &str| -> Vec<String> {
+    let implementors = |target: &str| -> Vec<String> {
         v["targets"]
             .as_array()
             .expect("targets")
@@ -6648,16 +6638,20 @@ fn impact_added_abstract_method_lists_implementors_missing_it() {
             .filter_map(|i| i["name"].as_str().map(str::to_string))
             .collect()
     };
-    assert_eq!(missing("JShape.perim"), vec!["JSq"], "{v}");
-    assert_eq!(missing("JBase.size"), vec!["JSub"], "{v}");
-    assert_eq!(missing("ICsShape.Perim"), vec!["CsSq"], "{v}");
-    assert_eq!(missing("TsShape.perim"), vec!["TsSq"], "{v}");
-    assert_eq!(missing("RShape.perim"), vec!["RSq"], "{v}");
-    assert_eq!(missing("KShape.perim"), vec!["KSq"], "{v}");
+    // Every concrete implementor, those already defining the method too (`JFull`).
+    assert_eq!(implementors("JShape.perim"), vec!["JSq", "JFull"], "{v}");
+    assert_eq!(implementors("JBase.size"), vec!["JSub"], "{v}");
+    assert_eq!(
+        implementors("ICsShape.Perim"),
+        vec!["CsSq", "CsFull"],
+        "{v}"
+    );
+    assert_eq!(implementors("TsShape.perim"), vec!["TsSq"], "{v}");
+    assert_eq!(implementors("RShape.perim"), vec!["RSq", "RFull"], "{v}");
+    assert_eq!(implementors("KShape.perim"), vec!["KSq"], "{v}");
     for none in ["JShape.twice", "TsShape.opt", "RShape.twice"] {
-        assert!(missing(none).is_empty(), "{none}: {v}");
+        assert!(implementors(none).is_empty(), "{none}: {v}");
     }
-    assert_eq!(v["breaking_callers"], 6, "{v}");
 }
 
 /// Definitions deleted from a test file are not traced, and the unreferenced removals share one
@@ -6854,9 +6848,10 @@ fn impact_text_groups_callers_by_file_and_counts_cuts() {
     );
 }
 
+/// The blast radius counts direct and transitive callers whatever the change.
 #[test]
-fn impact_body_change_counts_direct_callers_for_the_blast_radius() {
-    // `leaf` has one direct caller and 30 transitive ones over 10 files.
+fn impact_blast_radius_counts_direct_and_transitive_callers() {
+    // `leaf` has one direct caller and 40 transitive ones over 11 files.
     let fx = TempFixture::new("impact_body_radius");
     let mut hub = String::from("pub fn hub() -> i32 {\n    leaf()\n}\n");
     for i in 0..30 {
@@ -6876,7 +6871,7 @@ fn impact_body_change_counts_direct_callers_for_the_blast_radius() {
     );
     let v = impact_json(&fx, &body);
     assert_eq!(target_changes(&v), ["leaf@1:function:body"], "{v}");
-    assert_eq!(v["blast_radius"], "low", "{v}");
+    assert_eq!(v["blast_radius"], "high", "{v}");
 
     let sig = write_diff(
         &fx,
@@ -7605,11 +7600,8 @@ fn impact_drops_callers_whose_argument_count_fits_only_an_untouched_overload() {
         let removed_target = &text[text.find("[removed]").unwrap_or(0)..];
         let section = removed_target.split("## Target").next().unwrap_or_default();
         assert!(!section.contains(&one), "{lang}:\n{text}");
-        // C# resolution rejects a call no remaining overload accepts; it must still show as broken.
-        assert!(
-            section.contains(&format!("{two} [breaking]")),
-            "{lang}:\n{text}"
-        );
+        // C# resolution rejects a call no remaining overload accepts; it must still be listed.
+        assert!(section.contains(&two), "{lang}:\n{text}");
     }
 }
 
@@ -7710,7 +7702,7 @@ fn czech_names_in_cp1250_sources_queries_exact_text_and_removal_diffs() {
     let out = impact_stdin(fx.path(), &cp1250(removal));
     assert!(
         out.contains("## Target: `TSkladW.Načíst` [removed]")
-            && out.contains("- pas/SkladW.pas:31 `TKlientW.Beh` [breaking]"),
+            && out.contains("- pas/SkladW.pas:31 `TKlientW.Beh`"),
         "cp1250 Pascal removal:\n{out}"
     );
     // The same for C#, as a UTF-8 diff of the cp1250 file it made.
@@ -7720,7 +7712,7 @@ fn czech_names_in_cp1250_sources_queries_exact_text_and_removal_diffs() {
     let out = impact_stdin(fx.path(), removal.as_bytes());
     assert!(
         out.contains("## Target: `SkladW.Načíst` [removed]")
-            && out.contains("- cs/SkladW.cs:8 `KlientW.Běh` [breaking]"),
+            && out.contains("- cs/SkladW.cs:8 `KlientW.Běh`"),
         "UTF-8 C# removal:\n{out}"
     );
 }
@@ -7769,8 +7761,7 @@ fn vb_and_pascal_diffs_label_removed_case_only_and_signature_changes() {
     let removal = "diff --git a/vb/Calc.vb b/vb/Calc.vb\n--- a/vb/Calc.vb\n+++ b/vb/Calc.vb\n@@ -1,8 +1,4 @@\n Public Class Calc\n-    Public Function Add(ByVal a As Integer, ByVal b As Integer) As Integer\n-        Return a + b\n-    End Function\n-\n     Private Sub Helper(ByVal x As String, _\n                        ByVal y As String)\n     End Sub\n";
     let out = impact_stdin(fx.path(), removal.as_bytes());
     assert!(
-        out.contains("## Target: `Calc.Add` [removed]")
-            && out.contains("- vb/User.vb:3 `Run` [breaking]"),
+        out.contains("## Target: `Calc.Add` [removed]") && out.contains("- vb/User.vb:3 `Run`"),
         "VB removal:\n{out}"
     );
 
@@ -7808,8 +7799,7 @@ fn vb_and_pascal_diffs_label_removed_case_only_and_signature_changes() {
     let removal = "diff --git a/pas/Foo.pas b/pas/Foo.pas\n--- a/pas/Foo.pas\n+++ b/pas/Foo.pas\n@@ -6,4 +6,3 @@ type\n   TFoo = class\n   public\n-    procedure Bar(a: Integer);\n   end;\n@@ -12,7 +11,2 @@\n implementation\n \n-procedure TFoo.Bar(a: Integer);\n-begin\n-  WriteLn(a);\n-end;\n-\n end.\n";
     let out = impact_stdin(fx.path(), removal.as_bytes());
     assert!(
-        out.contains("## Target: `TFoo.Bar` [removed]")
-            && out.contains("- pas/User.pas:13 `Run` [breaking]"),
+        out.contains("## Target: `TFoo.Bar` [removed]") && out.contains("- pas/User.pas:13 `Run`"),
         "Pascal removal:\n{out}"
     );
 }
@@ -8191,7 +8181,6 @@ fn impact_diff_focus_ignores_case_in_case_insensitive_languages() {
     let run = run.unwrap_or_else(|| panic!("{text}"));
     assert_eq!(run.change, Some("signature"), "{text}");
     assert_eq!(run.change_lines.len(), 2, "{text}");
-    assert_eq!(res.breaking_callers, 1, "{text}");
     for t in res.targets.iter().filter(|t| t.change.is_none()) {
         assert!(t.change_lines.is_empty(), "{text}");
     }
@@ -8499,21 +8488,18 @@ fn impact_lists_angular_template_uses_of_component_members() {
             .map_or(rest, |e| &rest[..e + 1])
             .to_string()
     };
-    // A template call that no longer fits the signature breaks; one that still fits does not.
+    // A template call of a changed signature is listed, whether it still fits or not.
     assert!(
         section("GfXRayPageComponent.onRulesUpdated")
-            .contains("- src/app/x-ray-page.component.html:1 `GfXRayPageComponent` [breaking]"),
+            .contains("- src/app/x-ray-page.component.html:1 `GfXRayPageComponent`"),
         "{out}"
     );
     let reset = section("GfXRayPageComponent.reset");
-    assert!(
-        reset.contains("x-ray-page.component.html:2") && !reset.contains("[breaking]"),
-        "{out}"
-    );
+    assert!(reset.contains("x-ray-page.component.html:2"), "{out}");
     // A removed property lists its template reads.
     assert!(
         section("GfXRayPageComponent.isLoading")
-            .contains("- src/app/x-ray-page.component.html:2 `GfXRayPageComponent` [breaking]"),
+            .contains("- src/app/x-ray-page.component.html:2 `GfXRayPageComponent`"),
         "{out}"
     );
 }

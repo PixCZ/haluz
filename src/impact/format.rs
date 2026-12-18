@@ -13,8 +13,7 @@ use super::{
 
 /// Past this many targets, each lists fewer transitive callers and tests.
 const FEW_TARGETS: usize = 3;
-/// Transitive callers (and tests) listed per target when many targets share the answer, or for
-/// a body change, whose callers keep compiling.
+/// Transitive callers (and tests) listed per target when many targets share the answer.
 const MANY_TARGETS_LISTED: usize = 6;
 /// The same for a body change among many targets.
 const BODY_LISTED: usize = 4;
@@ -27,7 +26,8 @@ const MAX_OTHER_FILES: usize = 10;
 enum Detail {
     /// A removed or re-declared definition, or a target asked for by name: one caller per line.
     Full,
-    /// A body change among others: callers keep compiling, one line per file.
+    /// A body change among others: callers were written against the same declaration, one line
+    /// per file.
     Body,
     /// A new definition: its own line, direct callers and the calls it makes.
     Added,
@@ -75,19 +75,13 @@ fn file_line(out: &mut String, path: &str, runs: Vec<(String, Vec<(usize, String
     let _ = writeln!(out, "- {path}{sep}{}{end}", parts.join("; "));
 }
 
-/// ` [probable: reason]` unless exact, ` [breaking]` for a caller the change breaks.
+/// ` [probable: reason]` unless exact.
 fn caller_tags(c: &CallerRef, reason: bool) -> String {
-    let mut tags = String::new();
-    if c.confidence != "exact" {
-        let _ = match reason && !c.reason.is_empty() {
-            true => write!(tags, " [{}: {}]", c.confidence, c.reason),
-            false => write!(tags, " [{}]", c.confidence),
-        };
+    match (c.confidence, reason && !c.reason.is_empty()) {
+        ("exact", _) => String::new(),
+        (conf, true) => format!(" [{conf}: {}]", c.reason),
+        (conf, false) => format!(" [{conf}]"),
     }
-    if c.breaking {
-        tags.push_str(" [breaking]");
-    }
-    tags
 }
 
 pub(super) fn trim_snippet(s: &str) -> String {
@@ -127,27 +121,6 @@ impl ImpactResult {
             "# Impact: {target_label} ({}, {depth_desc}) — blast radius: {}",
             self.mode, self.blast_radius
         );
-        let missing: HashSet<(&str, usize)> = (self.targets.iter())
-            .flat_map(|t| t.implementors.iter().map(|i| (i.path.as_str(), i.line)))
-            .collect();
-        let callers = self.breaking_callers.saturating_sub(missing.len());
-        let missing = missing.len();
-        if callers > 0 {
-            let tests = match self.breaking_tests {
-                0 => String::new(),
-                n => format!(" ({n} of them in tests)"),
-            };
-            let _ = writeln!(
-                out,
-                "- Breaking risk: {callers} caller(s) on unchanged lines still use changed signatures/removed definitions{tests}"
-            );
-        }
-        if missing > 0 {
-            let _ = writeln!(
-                out,
-                "- Breaking risk: {missing} implementor(s) lack an added or changed abstract method"
-            );
-        }
         let mut kinds: Vec<(&str, usize)> = Vec::new();
         for c in self.targets.iter().filter_map(|t| t.change) {
             match kinds.iter_mut().find(|(k, _)| *k == c) {
@@ -495,10 +468,7 @@ impl ImpactResult {
         }
 
         if !t.implementors.is_empty() {
-            let _ = match t.change.and_then(Change::parse) {
-                Some(Change::Added) => writeln!(out, "### Implementors missing it"),
-                _ => writeln!(out, "### Implementors still defining its old form"),
-            };
+            let _ = writeln!(out, "### Implementors and overriders");
             for i in &t.implementors {
                 shown_files.insert(&i.path);
                 let _ = writeln!(out, "- {}:{} `{}`", i.path, i.line, i.name);
@@ -549,9 +519,6 @@ fn write_tests(out: &mut String, path: &str, ts: &[&TestRef]) {
         let mut name = ticked(&tc.enclosing, path);
         if tc.confidence != "exact" {
             let _ = write!(name, " [{}]", tc.confidence);
-        }
-        if tc.breaking {
-            name.push_str(" [breaking]");
         }
         match runs.iter_mut().find(|(s, _)| *s == suffix) {
             Some((_, names)) if names.contains(&name) => {}

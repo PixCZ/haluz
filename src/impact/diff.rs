@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::ir::{FileFacts, TypeDef, fold_case};
-use overloads::{Contract, DeclChange, compare_decls, member_ctor};
+use overloads::squeeze;
 use std::cmp::Reverse;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -236,7 +236,7 @@ struct Parts {
 
 /// How a type's members are passed where it is built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Form {
+enum Form {
     /// A brace literal names them: Rust and Go structs, TypeScript interfaces.
     Literal,
     /// They are a generated constructor's parameters: Python dataclasses, Lombok.
@@ -244,33 +244,6 @@ pub(super) enum Form {
     /// An exhaustive match lists them: Rust enums.
     Variants,
     Other,
-}
-
-/// What a changed type takes from its uses besides its header's contract.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Shape {
-    pub(super) form: Form,
-    /// Every mention breaks: its generic parameters changed, or its members were not read.
-    pub(super) mentions: bool,
-    /// Members a literal must now name that it did not have to, or variants it gained.
-    pub(super) fresh: Vec<String>,
-    /// Members it lost, or variants whose payload changed: a use naming one breaks.
-    pub(super) gone: Vec<String>,
-    /// Go: its members changed in order or count, which an unkeyed literal lists.
-    pub(super) reordered: bool,
-}
-
-impl Shape {
-    /// Whether a use can break by it beyond its header's contract.
-    pub(super) fn takes(&self) -> bool {
-        self.mentions
-            || match self.form {
-                Form::Literal | Form::Variants => {
-                    !self.fresh.is_empty() || !self.gone.is_empty() || self.reordered
-                }
-                Form::Ctor | Form::Other => false,
-            }
-    }
 }
 
 impl Entry {
@@ -314,7 +287,6 @@ impl Change {
 pub(super) struct Label {
     /// Never `Removed`: a removed definition is a `Gone`.
     pub(super) kind: Change,
-    pub(super) contract: Option<Box<Contract>>,
     pub(super) old: Option<OldSpan>,
     /// A changed signature's old declaration.
     pub(super) old_head: String,
@@ -333,8 +305,8 @@ pub(super) struct Compared {
     lang: LangId,
     /// The new file's changed and added definitions; one not here is unchanged.
     pub(super) labels: HashMap<At, Label>,
-    /// The new file's changed types: what their uses take from them, labelled or not.
-    pub(super) shapes: HashMap<At, Shape>,
+    /// The new file's types whose own text or members changed, labelled or not.
+    pub(super) types_changed: HashSet<At>,
     pub(super) gone: Vec<Gone>,
     /// The added definitions, which another file may have lost.
     added: Vec<Entry>,
@@ -578,17 +550,12 @@ fn entries(facts: &FileFacts, src: &str) -> Vec<Entry> {
 
 /// What became of old definition `o` as new `n`: `None` when unchanged. `moved`: it went to
 /// another place, where the same text is a move.
-fn judge(
-    o: &Entry,
-    n: &Entry,
-    moved: bool,
-    lang: LangId,
-) -> Option<(Change, Option<Box<Contract>>)> {
+fn judge(o: &Entry, n: &Entry, moved: bool, lang: LangId) -> Option<Change> {
     let ci = lang.is_case_insensitive();
     let eq = |a: &str, b: &str| a == b || ci && a.to_lowercase() == b.to_lowercase();
     let flat = |e: &Entry| collapse_ws(&e.text);
     if moved && eq(&flat(o), &flat(n)) {
-        return Some((Change::Moved, None));
+        return Some(Change::Moved);
     }
     // A holder's own text is mostly the layout around its members and their doc comments.
     let code = |e: &Entry| {
@@ -606,26 +573,23 @@ fn judge(
             .join("\n");
         if ci { head.to_lowercase() } else { head }
     };
-    Some(match compare_decls(&head(o), &head(n), &n.name, lang) {
-        DeclChange::Same => (Change::Body, None),
-        DeclChange::Calls(c) => (Change::Signature, Some(c)),
-        DeclChange::Breaks => (Change::Signature, None),
+    // Only layout, comments or a trailing comma changed in the declaration: a body change.
+    Some(match squeeze(&head(o), lang) == squeeze(&head(n), lang) {
+        true => Change::Body,
+        false => Change::Signature,
     })
 }
 
-/// A label and, for a changed signature, its contract.
-type Judgment = Option<(Change, Option<Box<Contract>>)>;
-
-/// What became of old definition `o` as new `n` (`judge`), and for a type what its uses take
-/// from it: its label says `signature` only when its header, its construction or its variants
-/// changed in a way a use can break by.
-fn label_of(o: &Entry, n: &Entry, moved: bool, lang: LangId) -> (Judgment, Option<Shape>) {
+/// What became of old definition `o` as new `n` (`judge`), and whether it is a type whose own
+/// text or members changed: a type's label says `signature` when its header, the members a
+/// literal or a generated constructor takes, or its variants changed.
+fn label_of(o: &Entry, n: &Entry, moved: bool, lang: LangId) -> (Option<Change>, bool) {
     let judged = judge(o, n, moved, lang);
     let (Some(po), Some(pn)) = (&o.parts, &n.parts) else {
-        return (judged, None);
+        return (judged, false);
     };
-    if judged.is_none() && po == pn || judged.as_ref().is_some_and(|j| j.0 == Change::Moved) {
-        return (judged, None);
+    if judged.is_none() && po == pn || judged == Some(Change::Moved) {
+        return (judged, false);
     }
     let form = form_of(lang, pn, n.head());
     fn required(p: &Parts, form: Form, lang: LangId) -> Vec<&str> {
@@ -643,59 +607,49 @@ fn label_of(o: &Entry, n: &Entry, moved: bool, lang: LangId) -> (Judgment, Optio
     let was: HashSet<&str> = was.into_iter().collect();
     let kept: HashSet<&(String, String)> = pn.members.iter().collect();
     let names: HashSet<&str> = pn.members.iter().map(|m| m.0.as_str()).collect();
-    let shape = Shape {
-        form,
-        // Generic parameters changed, or an enum's variants not read (it compares whole).
-        mentions: generics(o.head(), &o.name) != generics(n.head(), &n.name)
-            || pn.kind == TypeKind::Enum && pn.members.is_empty() && o.text != n.text,
-        fresh: (now.iter())
-            .filter(|m| !was.contains(*m))
-            .map(|m| m.to_string())
-            .collect(),
-        // A variant whose payload changed breaks what names it as a lost one does; one whose
-        // tuple only retyped its items, what passes or binds them as only types tell.
-        gone: (po.members.iter())
-            .filter(|m| {
-                let retyped = || {
-                    let now = pn.members.iter().find(|n| n.0 == m.0);
-                    let arity = tuple_arity(&m.1, &m.0);
-                    arity.is_some() && now.and_then(|n| tuple_arity(&n.1, &n.0)) == arity
-                };
-                !names.contains(m.0.as_str())
-                    || form == Form::Variants && !kept.contains(m) && !retyped()
-            })
-            .map(|m| m.0.clone())
-            .collect(),
-        // Order and count only: a retyped member is its own target's (an untyped constant in
-        // an unkeyed literal still fits), one renamed in place keeps its slot. shortcut: one
-        // turned unexported counts too, though a literal in its own package may still list it;
-        // tell them apart by the literal's package when that matters.
-        reordered: lang == LangId::Go && {
-            let (a, b) = (&po.members, &pn.members);
-            let moved = |(i, m): (usize, &(String, String))| {
-                (b.iter()).position(|n| n.0 == m.0).is_some_and(|j| j != i)
-            };
-            let exported = |p: &[(String, String)]| {
-                (p.iter())
-                    .filter(|m| m.0.starts_with(char::is_uppercase))
-                    .count()
-            };
-            a.len() != b.len() || a.iter().enumerate().any(moved) || exported(b) < exported(a)
-        },
+    // Generic parameters changed, or an enum's variants not read (it compares whole).
+    let mentions = generics(o.head(), &o.name) != generics(n.head(), &n.name)
+        || pn.kind == TypeKind::Enum && pn.members.is_empty() && o.text != n.text;
+    // Members a literal must now name that it did not have to, or variants it gained.
+    let fresh = now.iter().any(|m| !was.contains(*m));
+    // Members it lost, or variants whose payload changed; not one whose tuple only retyped its
+    // items.
+    let gone = (po.members.iter()).any(|m| {
+        let retyped = || {
+            let now = pn.members.iter().find(|n| n.0 == m.0);
+            let arity = tuple_arity(&m.1, &m.0);
+            arity.is_some() && now.and_then(|n| tuple_arity(&n.1, &n.0)) == arity
+        };
+        !names.contains(m.0.as_str()) || form == Form::Variants && !kept.contains(m) && !retyped()
+    });
+    // Go: order and count only, which an unkeyed literal lists: a retyped member is its own
+    // target's, one renamed in place keeps its slot.
+    let reordered = lang == LangId::Go && {
+        let (a, b) = (&po.members, &pn.members);
+        let moved = |(i, m): (usize, &(String, String))| {
+            (b.iter()).position(|n| n.0 == m.0).is_some_and(|j| j != i)
+        };
+        let exported = |p: &[(String, String)]| {
+            (p.iter())
+                .filter(|m| m.0.starts_with(char::is_uppercase))
+                .count()
+        };
+        a.len() != b.len() || a.iter().enumerate().any(moved) || exported(b) < exported(a)
     };
-    let mut contract = judged.as_ref().and_then(|j| j.1.clone());
-    if form == Form::Ctor && contract.as_ref().is_none_or(|c| !c.changes_params()) {
-        let params = |p: &Parts| ctor_params(p, lang, n.head());
-        contract = member_ctor(&n.name, lang, &params(po), &params(pn)).map(Box::new);
-    }
-    let takes = shape.takes()
-        || (contract.as_ref()).is_some_and(|c| c.changes_params() || c.narrowed.is_some());
-    let kind = match judged.as_ref().map(|j| j.0) {
-        _ if takes => Change::Signature,
+    let members = match form {
+        Form::Literal | Form::Variants => fresh || gone || reordered,
+        Form::Ctor => {
+            let params = |p: &Parts| squeeze(&ctor_params(p, lang, n.head()).join(","), lang);
+            params(po) != params(pn)
+        }
+        Form::Other => false,
+    };
+    let kind = match judged {
+        _ if mentions || members => Change::Signature,
         Some(k) => k,
-        None => return (None, Some(shape)),
+        None => return (None, true),
     };
-    (Some((kind, contract)), Some(shape))
+    (Some(kind), true)
 }
 
 /// How a type of `lang` is built from its members, its header `head` and marks telling.
@@ -956,7 +910,7 @@ fn compare(key: &str, lang: LangId, old: Vec<Entry>, new: Vec<Entry>, rb: &Rebui
         key: key.to_string(),
         lang,
         labels: HashMap::new(),
-        shapes: HashMap::new(),
+        types_changed: HashSet::new(),
         gone: Vec::new(),
         added: Vec::new(),
     };
@@ -964,16 +918,15 @@ fn compare(key: &str, lang: LangId, old: Vec<Entry>, new: Vec<Entry>, rb: &Rebui
         let label = match pair.map(|o| &old[o]) {
             Some(o) => {
                 let moved = rb.moved(o.lines.0, n.lines.0);
-                let (judged, shape) = label_of(o, &n, moved, lang);
-                if let Some(shape) = shape {
-                    out.shapes.insert(n.at, shape);
+                let (judged, type_changed) = label_of(o, &n, moved, lang);
+                if type_changed {
+                    out.types_changed.insert(n.at);
                 }
-                let Some((kind, contract)) = judged else {
+                let Some(kind) = judged else {
                     continue;
                 };
                 Label {
                     kind,
-                    contract,
                     old: Some(rb.span(key, o.lines)),
                     old_head: match kind {
                         Change::Signature => o.head().to_string(),
@@ -984,7 +937,6 @@ fn compare(key: &str, lang: LangId, old: Vec<Entry>, new: Vec<Entry>, rb: &Rebui
             None => {
                 let label = Label {
                     kind: Change::Added,
-                    contract: None,
                     old: None,
                     old_head: String::new(),
                 };
@@ -1034,7 +986,7 @@ pub(super) fn pair_across(all: &mut [Compared], notes: &mut Vec<String>) {
             }
     };
     let mut taken: HashSet<(usize, usize)> = HashSet::new();
-    let mut found: Vec<(usize, At, Option<Label>, Option<Shape>)> = Vec::new();
+    let mut found: Vec<(usize, At, Option<Label>, bool)> = Vec::new();
     let mut renamed: Vec<String> = Vec::new();
     let mut dropped: HashSet<(usize, usize)> = HashSet::new();
     for (f, c) in all.iter().enumerate() {
@@ -1048,14 +1000,13 @@ pub(super) fn pair_across(all: &mut [Compared], notes: &mut Vec<String>) {
             if let Some(&(t, i)) = same {
                 taken.insert((t, i));
                 let n = &all[t].added[i];
-                let (judged, shape) = label_of(e, n, true, c.lang);
-                let label = judged.map(|(kind, contract)| Label {
+                let (judged, type_changed) = label_of(e, n, true, c.lang);
+                let label = judged.map(|kind| Label {
                     kind,
-                    contract,
                     old: Some(g.old.clone()),
                     old_head: e.head().to_string(),
                 });
-                found.push((t, n.at, label, shape));
+                found.push((t, n.at, label, type_changed));
                 dropped.insert((f, k));
                 continue;
             }
@@ -1065,12 +1016,11 @@ pub(super) fn pair_across(all: &mut [Compared], notes: &mut Vec<String>) {
                 let n = &all[t].added[i];
                 let label = Label {
                     kind: Change::Moved,
-                    contract: None,
                     old: None,
                     old_head: String::new(),
                 };
                 renamed.push(format!("`{}` -> `{}` ({})", e.qname, n.qname, all[t].key));
-                found.push((t, n.at, Some(label), None));
+                found.push((t, n.at, Some(label), false));
                 // Its owner renamed with it: a use reaching it through a value still does, one
                 // naming the old owner is the owner's.
                 if (e.qname.rsplit_once('.'))
@@ -1088,9 +1038,9 @@ pub(super) fn pair_across(all: &mut [Compared], notes: &mut Vec<String>) {
             !dropped.contains(&(f, k - 1))
         });
     }
-    for (t, at, label, shape) in found {
-        if let Some(shape) = shape {
-            all[t].shapes.insert(at, shape);
+    for (t, at, label, type_changed) in found {
+        if type_changed {
+            all[t].types_changed.insert(at);
         }
         match label {
             Some(l) => all[t].labels.insert(at, l),

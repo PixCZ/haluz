@@ -287,8 +287,8 @@ pub(super) fn build_seeds(
     parsed.retain(|p, _| files.iter().any(|f| &f.safe == p && f.ranges.is_some()));
     set.parsed = parsed;
 
-    // What the old files defined and the new ones lack: whatever still calls it breaks. A
-    // test's deleted helpers and cases break nothing.
+    // What the old files defined and the new ones lack: whatever still uses it is listed. A
+    // test's deleted helpers and cases are no target.
     let mut removed: HashMap<String, usize> = HashMap::new();
     let tagged = (compared.iter().map(|c| (c, false))).chain(fragments.iter().map(|c| (c, true)));
     for (c, is_stale) in tagged {
@@ -336,33 +336,11 @@ pub(super) fn build_seeds(
                         rank: change_rank(Some(Change::Removed)),
                     }),
                     old: Some(g.old.clone()),
-                    blind: is_stale && !qname.contains('.'),
                     overrode,
                     was_type: matches!(e.at, At::Type(_)),
                     ..TargetSeed::symbol(qname)
                 });
             }
-        }
-    }
-    // C++: the header's declaration holds the default arguments an out-of-line definition may
-    // not repeat; its calls are judged by the declaration.
-    let header = |p: &str| p.ends_with(".h") || p.ends_with(".hh") || p.ends_with(".hpp");
-    // Overloads are told apart by their parameter count.
-    let key = |s: &TargetSeed| Some((s.query_name.clone(), s.contract.as_ref()?.arity()));
-    let declared: HashMap<(String, Option<usize>), Box<Contract>> = (set.seeds.iter())
-        .filter(|s| s.rel_path.as_deref().is_some_and(header))
-        .filter_map(|s| Some((key(s)?, s.contract.clone()?)))
-        .collect();
-    for s in &mut set.seeds {
-        let cpp = s
-            .rel_path
-            .as_deref()
-            .is_some_and(|p| path_lang(p) == Some(LangId::Cpp));
-        if cpp
-            && let Some(k) = key(s)
-            && let Some(c) = declared.get(&k)
-        {
-            s.contract = Some(c.clone());
         }
     }
     for sym in symbols {
@@ -638,7 +616,7 @@ pub(super) fn seed_file(
     let mut matched_any = cmp.is_some_and(|c| !c.gone.is_empty());
     let label = |at: At| cmp.and_then(|c| c.labels.get(&at));
     // What a target of a comparison carries over.
-    let carry = |l: &Label| (Some(l.kind), l.contract.clone(), l.old.clone());
+    let carry = |l: &Label| (Some(l.kind), l.old.clone());
     // Symbol spans by start, with the furthest end reached so far: what holds a span is a
     // search, in files of thousands of members.
     let mut by_start: Vec<(usize, usize)> = (facts.symbols.iter())
@@ -676,7 +654,7 @@ pub(super) fn seed_file(
         if is_synthetic(sym) || is_module_decl(sym) {
             continue;
         }
-        let (kind, contract, old) = match cmp {
+        let (kind, old) = match cmp {
             Some(_) => match label(At::Sym(i)) {
                 Some(l) => carry(l),
                 None => continue,
@@ -696,7 +674,7 @@ pub(super) fn seed_file(
                 {
                     continue;
                 }
-                (None, None, None)
+                (None, None)
             }
         };
         matched_any = true;
@@ -716,11 +694,9 @@ pub(super) fn seed_file(
             sym.kind,
             SymbolKind::Method | SymbolKind::Function | SymbolKind::Constructor
         );
-        // An added abstract method its implementors lack, or a changed one they still define
-        // in its old form.
-        // A body taken away (a default method made required) is one they must now define.
-        if (matches!(kind, Some(Change::Added | Change::Body))
-            || kind == Some(Change::Signature) && contract.is_some())
+        // An added or changed abstract method (a default method's body taken away included):
+        // its owner's implementors are listed.
+        if matches!(kind, Some(Change::Added | Change::Body | Change::Signature))
             && let Some(owner) = abstract_owner(sym, facts, src)
         {
             abstract_added.insert((qname.clone(), rel.clone()), owner);
@@ -728,33 +704,19 @@ pub(super) fn seed_file(
         // Callers are found by name: a name's definitions changed alike share one target
         // (Pascal's declaration and its implementation, overloads with one change), the
         // riskiest change speaking for them where overloads are not told apart. In a language
-        // that tells them apart by their arguments, each differently changed overload is a
-        // target of its own, and the calls are split among them below. An added one is
-        // always apart.
+        // that tells them apart by their arguments, each overload with a changed signature or
+        // a different change is a target of its own, and the calls are split among them below.
+        // An added one is always apart.
         let slot = (qname.clone(), rel.clone(), kind == Some(Change::Added));
         let apart = facts.lang.overloaded();
         let same = (symbol_seeds.get(&slot).into_iter().flatten())
             .copied()
-            .find(|&k| !apart || (seeds[k].change == kind && seeds[k].contract == contract));
+            .find(|&k| !apart || (seeds[k].change == kind && kind != Some(Change::Signature)));
         match same {
             Some(k) => {
                 let s = &mut seeds[k];
-                let was = s.change;
                 if change_rank(kind) < change_rank(s.change) {
                     s.change = kind;
-                }
-                // A body change beside a changed signature (a `cfg` twin) keeps its contract;
-                // two different contracts keep none.
-                let sig = |k: Option<Change>| k == Some(Change::Signature);
-                if kind != Some(Change::Added) && s.contract != contract {
-                    s.contract = match (sig(was), sig(kind)) {
-                        (true, false) => s.contract.take(),
-                        (false, true) => contract,
-                        _ => None,
-                    };
-                }
-                if !sig(s.change) {
-                    s.contract = None;
                 }
                 if callable {
                     touched.push((i, sym, k));
@@ -776,7 +738,6 @@ pub(super) fn seed_file(
                     start_line: Some(sym.span.start_line),
                     end_line: Some(sym.span.end_line),
                     change: kind,
-                    contract,
                     old,
                     ..TargetSeed::symbol(String::new())
                 });
@@ -784,9 +745,6 @@ pub(super) fn seed_file(
         }
     }
 
-    if cmp.is_some() && !facts.lang.overloaded() && !touched.is_empty() {
-        twin_variants(seeds, &touched, facts, src);
-    }
     if facts.lang.overloaded() {
         split_overloads(seeds, &touched, facts, src, cmp);
     }
@@ -795,9 +753,9 @@ pub(super) fn seed_file(
         for (t, td) in facts.types.iter().enumerate() {
             let type_label = match cmp {
                 Some(_) => label(At::Type(t)).map(carry),
-                None => Some((None, None, None)),
+                None => Some((None, None)),
             };
-            let (change, contract, old) = type_label.clone().unwrap_or_default();
+            let (change, old) = type_label.clone().unwrap_or_default();
             let type_seed = TargetSeed {
                 query_name: td.name.clone(),
                 kind: td.kind.as_str(),
@@ -807,16 +765,9 @@ pub(super) fn seed_file(
                 change,
                 fallback: None,
                 overloads: None,
-                contract,
                 old,
-                blind: false,
-                shape: cmp
-                    .and_then(|c| c.shapes.get(&At::Type(t)))
-                    .cloned()
-                    .map(Box::new),
-                variants: Vec::new(),
+                compared: cmp.is_some_and(|c| c.types_changed.contains(&At::Type(t))),
                 overrode: false,
-                retyped: None,
                 was_type: false,
             };
             // A changed field, property or enum member is a target of its own: its
@@ -833,16 +784,9 @@ pub(super) fn seed_file(
                 .collect();
             for &(fi, f) in &fields {
                 let (start, end) = (f.span.start_line, f.span.end_line);
-                let mut retyped = None;
-                let (change, contract, old) = match cmp {
+                let (change, old) = match cmp {
                     Some(_) => match label(At::Field(t, fi)) {
-                        Some(l) => {
-                            retyped = (l.kind == Change::Signature)
-                                .then(|| verdict::declared_type(&l.old_head, &f.name))
-                                .flatten()
-                                .zip(f.type_ref.as_ref().map(|r| r.raw.clone()));
-                            carry(l)
-                        }
+                        Some(l) => carry(l),
                         None => continue,
                     },
                     // A property with accessors, a Python `self.x` in `__init__`, a
@@ -852,7 +796,7 @@ pub(super) fn seed_file(
                     {
                         continue;
                     }
-                    None => (None, None, None),
+                    None => (None, None),
                 };
                 matched_any = true;
                 let qname = format!("{}.{}", td.name, f.name);
@@ -869,13 +813,9 @@ pub(super) fn seed_file(
                     // Nothing calls an added field yet: zero callers is the answer.
                     fallback: (change != Some(Change::Added)).then(|| Box::new(type_seed.clone())),
                     overloads: None,
-                    contract,
                     old,
-                    blind: false,
-                    shape: None,
-                    variants: Vec::new(),
+                    compared: false,
                     overrode: false,
-                    retyped,
                     was_type: false,
                 });
             }
@@ -910,38 +850,6 @@ pub(super) fn seed_file(
     {
         let lines = if in_diff { "changed" } else { "the given" };
         notes.push(format!("no parsed symbols in {lines} lines of {rel}"));
-    }
-}
-
-/// Elsewhere one name defined twice in a file is a `cfg` or `#ifdef` twin: a call the
-/// unchanged one takes may mean it.
-fn twin_variants(
-    seeds: &mut [TargetSeed],
-    touched: &[(usize, &SymbolDef, usize)],
-    facts: &crate::ir::FileFacts,
-    src: &str,
-) {
-    let lang = facts.lang;
-    let mut names: HashMap<String, Vec<usize>> = HashMap::new();
-    let mine: HashSet<(usize, usize)> = (touched.iter())
-        .map(|&(_, t, k)| {
-            names.entry(t.qualified_name()).or_default().push(k);
-            (t.span.start_byte, t.span.end_byte)
-        })
-        .collect();
-    let callable = |s: &&SymbolDef| {
-        matches!(s.kind, SymbolKind::Method | SymbolKind::Function)
-            && !mine.contains(&(s.span.start_byte, s.span.end_byte))
-    };
-    for sym in facts.symbols.iter().filter(callable) {
-        let Some(ks) = names.get(&sym.qualified_name()) else {
-            continue;
-        };
-        if let Some(c) = unchanged_contract(src, sym, lang) {
-            for &k in ks {
-                seeds[k].variants.push(c.clone());
-            }
-        }
     }
 }
 
@@ -986,21 +894,10 @@ fn split_overloads(
             && names.contains(&s.qualified_name())
     }) {
         let ar = arity_of(src, s, vb).map(|a| vec![a]);
-        let defs = by_name.entry(s.qualified_name()).or_default();
-        // An untouched sibling takes the calls that fit it and not the old declaration; only
-        // a changed contract judges calls by it.
-        let judging: Vec<usize> = (defs.iter().filter_map(|d| d.0))
-            .filter(|&k| seeds[k].contract.is_some())
-            .collect();
-        if let Some(c) = (!judging.is_empty())
-            .then(|| unchanged_contract(src, s, facts.lang))
-            .flatten()
-        {
-            for k in judging {
-                seeds[k].variants.push(c.clone());
-            }
-        }
-        defs.push((None, 4, ar));
+        by_name
+            .entry(s.qualified_name())
+            .or_default()
+            .push((None, 4, ar));
     }
     for g in cmp.map_or(&[][..], |c| c.gone.as_slice()) {
         if let Some(defs) = by_name.get_mut(&g.entry.qname) {
@@ -1034,7 +931,7 @@ fn split_overloads(
     }
 }
 
-/// Removed definitions that no file mentions any more: nothing can break, so they take no target
+/// Removed definitions that no file mentions any more: nothing uses them, so they take no target
 /// slot. One pass over the files decides for all of them; a name it cannot judge is kept.
 pub(super) fn unreferenced_removed(seeds: &mut Vec<TargetSeed>, root: &Path) -> Vec<String> {
     // A name only its own word pattern finds: the lookup searches for nothing else.

@@ -61,7 +61,6 @@ pub(super) fn init_targets(
             let target_name = seed.query_name.clone();
             let removed = seed.kind == "removed";
             let change = seed.change;
-            let contract = seed.contract.clone();
             let fallback = seed.fallback.clone();
             let mut keys = member_literals(&seed, root, changed_file_set);
             keys.extend(use_lines(&seed, root, changed_file_set));
@@ -70,17 +69,14 @@ pub(super) fn init_targets(
                 for c in keys {
                     let key = (c.path.clone(), c.line, String::new());
                     if is_non_prod_path(Path::new(&c.path)) {
-                        // A test's unread value stays unmarked as a mention does.
-                        let unread = c.reason == VALUE_UNREAD;
                         state.test_map.entry(key).or_insert_with(|| TestRef {
                             path: c.path,
                             line: c.line,
-                            enclosing: if unread { String::new() } else { c.enclosing },
+                            enclosing: c.enclosing,
                             depth: 1,
                             via: None,
-                            confidence: if unread { "possible" } else { c.confidence },
+                            confidence: c.confidence,
                             snippet: c.snippet,
-                            breaking: false,
                         });
                     } else {
                         state.prod_map.entry(key).or_insert(c);
@@ -118,9 +114,9 @@ pub(super) fn init_targets(
                     continue;
                 }
                 // A changed type speaks for itself: what changed in the field is the field's.
-                match ty.shape {
-                    Some(_) => ty.change = ty.change.or(Some(Change::Body)),
-                    None => (ty.change, ty.contract) = (change, contract),
+                match ty.compared {
+                    true => ty.change = ty.change.or(Some(Change::Body)),
+                    false => ty.change = change,
                 }
                 outcome = init_target_bfs(*ty, root, changed_file_set);
             }
@@ -307,7 +303,7 @@ pub(super) fn add_mentions(
         // where the owner is in reach; `b.name` on another receiver is the lookup's to judge,
         // and it found no use.
         let qualifier = match owner.is_empty() {
-            true => verdict::module_name(&old.key, lang),
+            true => module_name(&old.key, lang),
             false => owner_name.to_string(),
         };
         // Go writes a free name bare only inside its own package (directory).
@@ -408,7 +404,6 @@ pub(super) fn add_mentions(
                     via: None,
                     confidence: "possible",
                     snippet,
-                    breaking: false,
                 });
             } else {
                 state.prod_map.entry(key).or_insert_with(|| CallerRef {
@@ -424,7 +419,6 @@ pub(super) fn add_mentions(
                     },
                     snippet,
                     outside_diff: !changed.is_empty() && !changed.contains(&path),
-                    breaking: false,
                 });
             }
         }
@@ -566,7 +560,7 @@ pub(super) fn init_target_bfs(
         _ => name.to_string(),
     };
     let ctor = ctor_owner.is_some();
-    // A removed overload's broken calls are those no surviving sibling accepts; a changed
+    // A removed overload's calls include those no surviving sibling accepts; a changed
     // signature's, those the new one no longer accepts.
     let removed_overload = seed.kind == "removed" && seed.overloads.is_some();
     let signature = seed.change == Some(Change::Signature);
@@ -587,9 +581,8 @@ pub(super) fn init_target_bfs(
     if let (Some(home), Some((_, field))) = (home, seed.query_name.rsplit_once('.'))
         && let Some(src) = crate::lang::read_source_utf8_or_cp1250(&root.join(home))
     {
-        let own = |c: &CallResult| {
-            has_word(&c.snippet, field) || !verdict::accessor_kept(&src, &c.snippet, field)
-        };
+        let own =
+            |c: &CallResult| has_word(&c.snippet, field) || !accessor_kept(&src, &c.snippet, field);
         hop1.calls.retain(own);
         hop1.test_calls.retain(own);
     }
@@ -760,7 +753,6 @@ pub(super) fn init_target_bfs(
                 via: None,
                 confidence: c.confidence,
                 snippet: c.snippet,
-                breaking: false,
             });
         } else {
             let outside_diff = !changed_file_set.is_empty() && !changed_file_set.contains(&c.path);
@@ -784,7 +776,6 @@ pub(super) fn init_target_bfs(
                 reason: c.reason,
                 snippet: c.snippet,
                 outside_diff,
-                breaking: false,
             });
         }
     }
@@ -904,7 +895,6 @@ fn removed_type_receivers(
                 reason: reason.to_string(),
                 snippet: format::trim_snippet(&snippet),
                 outside_diff: false,
-                breaking: false,
             });
         }
     }
@@ -995,7 +985,6 @@ pub(super) fn apply_hop_calls(
                 via: Some(caller_sym.to_string()),
                 confidence: c2.confidence,
                 snippet: c2.snippet.clone(),
-                breaking: false,
             });
         } else {
             let outside_diff = !changed_file_set.is_empty() && !changed_file_set.contains(&c2.path);
@@ -1017,7 +1006,6 @@ pub(super) fn apply_hop_calls(
                 reason: c2.reason.clone(),
                 snippet: c2.snippet.clone(),
                 outside_diff,
-                breaking: false,
             });
         }
     }

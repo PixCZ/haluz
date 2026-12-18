@@ -27,7 +27,6 @@ mod query;
 mod scans;
 mod seeds;
 mod summary;
-mod verdict;
 use bfs::*;
 pub use query::*;
 use scans::*;
@@ -35,12 +34,11 @@ use seeds::*;
 use summary::*;
 
 use diff::{
-    At, Change, Compared, FileDiff, Label, OldSpan, Shape, body_opener, compare_file, is_code_path,
+    At, Change, Compared, FileDiff, Label, OldSpan, body_opener, compare_file, is_code_path,
     old_side, pair_across, removed_in_hunks,
 };
 pub use diff::{ChangeLine, DiffDetail, parse_unified_diff};
-use overloads::{Arity, Contract, Overloads, arity_of, constructs, declared_arities, unchanged};
-use verdict::{Judged, Origin, Use};
+use overloads::{Arity, Overloads, arity_of, constructs, declared_arities};
 
 pub const DEFAULT_DEPTH: usize = 2;
 pub const MAX_DEPTH: usize = 3;
@@ -52,8 +50,8 @@ const MAX_CHANGED_TESTS_SHOWN: usize = 25;
 /// Omitted target names the JSON answer lists.
 const MAX_OMITTED_LISTED: usize = 200;
 /// Changed lines a target shows, by risk: a removed or re-declared definition's old declaration
-/// is what its callers are judged by, a body change needs less, and an added definition is its
-/// source, one query away.
+/// is what its callers were written against, a body change needs less, and an added definition is
+/// its source, one query away.
 const CHANGE_LINES_RISKY: usize = 12;
 const CHANGE_LINES_BODY: usize = 8;
 /// Changed lines in the whole answer: a big diff stays an overview.
@@ -65,15 +63,10 @@ const FOCUS_TOTAL: usize = 1000;
 const TARGET_CAP_NOTE: &str = "target list capped at";
 /// The reason of a removed definition's mention that no lookup resolved.
 const UNRESOLVED_MENTION: &str = "mention not resolved";
-/// A Go value that may be converted to an interface whose implementors broke.
+/// A Go value that may be converted to an interface whose method changed.
 const MAY_CONVERT: &str = "may pass an implementor to the interface";
 /// Functions taking a changed Go interface whose callers get listed.
 const MAX_IFACE_TAKERS: usize = 8;
-/// A retyped member's literal key whose value type a parse does not tell: listed, not marked.
-const VALUE_UNREAD: &str = "literal key, value type not read";
-/// Breaking call sites past which a change's blast radius is high: a handful can be fixed by
-/// hand in one sitting, more is a migration.
-const BREAKING_HIGH: usize = 5;
 
 const GENERIC_BARE_NAMES: &[&str] = &[
     "main",
@@ -144,9 +137,6 @@ pub struct CallerRef {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub snippet: String,
     pub outside_diff: bool,
-    /// A direct caller of a removed or re-declared target on a line the diff left alone.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub breaking: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -160,9 +150,6 @@ pub struct TestRef {
     pub confidence: &'static str,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub snippet: String,
-    /// A direct call the change breaks, as `CallerRef::breaking`.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub breaking: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -173,8 +160,8 @@ pub struct ChangedTestRef {
     pub end_line: usize,
 }
 
-/// A concrete type implementing an interface, trait or abstract class that now requires a method
-/// the type does not define.
+/// A concrete type implementing an interface, trait or abstract class whose method was added or
+/// changed, or a subtype's method overriding a removed or changed one.
 #[derive(Debug, Clone, Serialize)]
 pub struct ImplementorRef {
     pub path: String,
@@ -215,7 +202,8 @@ pub struct TargetImpact {
     /// Repository definitions the target's changed lines call: the contracts the change uses.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub callees: Vec<CalleeDef>,
-    /// For an added abstract method: implementors that do not define it yet.
+    /// For an added or changed abstract method: its owner's implementors; for a removed or
+    /// re-declared method: the overrides in direct subtypes.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub implementors: Vec<ImplementorRef>,
     /// Diff only: the target's changed lines, in diff order, as many as its risk allows.
@@ -249,9 +237,9 @@ pub struct ImpactResult {
     pub depth: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_depth: Option<usize>,
-    /// "high" past 8 files or 20 call sites a change can break, past `BREAKING_HIGH` breaking
-    /// ones, or for a contract change whose callers were not all followed; "medium" past 2 files
-    /// or 5 call sites, or with any breaking one; else "low".
+    /// By the production call sites listed: "high" past 8 files with callers or 20 direct and
+    /// transitive call sites, or when the callers were not all followed (a capped expansion);
+    /// "medium" past 2 files or 5 call sites; else "low".
     pub blast_radius: &'static str,
     /// Targets analyzed. With `truncated_targets` and `unused_targets`, every target the input
     /// gave.
@@ -265,7 +253,7 @@ pub struct ImpactResult {
     /// `MAX_OMITTED_LISTED`; `truncated_targets` counts them all).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omitted_targets: Vec<String>,
-    /// Of `omitted_targets`, the removed and re-declared ones: their callers may break.
+    /// Of `omitted_targets`, the removed and re-declared ones: their callers may need changes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub risky_omitted_targets: Vec<String>,
     /// `omitted_targets` with their files, for the text answer.
@@ -282,13 +270,6 @@ pub struct ImpactResult {
     pub total_tests: usize,
     /// Production call sites, direct or transitive, in files the diff did not change.
     pub outside_diff_callers: usize,
-    /// Direct call sites, production and test, on lines the diff left alone, that a removed or
-    /// re-declared target breaks, plus implementors missing an added abstract method or no
-    /// longer implementing a changed one.
-    pub breaking_callers: usize,
-    /// Of `breaking_callers`, the call sites in tests.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub breaking_tests: usize,
     pub targets_without_nearby_tests: Vec<String>,
     pub changed_files: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -404,13 +385,9 @@ impl TargetSeed {
             change: None,
             fallback: None,
             overloads: None,
-            contract: None,
             old: None,
-            blind: false,
-            shape: None,
-            variants: Vec::new(),
+            compared: false,
             overrode: false,
-            retyped: None,
             was_type: false,
         }
     }
@@ -430,23 +407,15 @@ struct TargetSeed {
     /// A method whose owner has overloads the change left alone (a removed one's siblings are
     /// filled in from its lookup).
     overloads: Option<Overloads>,
-    /// A changed signature's old and new parameters: which calls it breaks.
-    contract: Option<Box<Contract>>,
     /// Where it was in the old file.
     old: Option<OldSpan>,
-    /// Removed per a diff that does not match its file, and no owner found: its callers, found
-    /// by its bare name, are not judged.
-    blind: bool,
-    /// A changed type: what its uses take from it. A member's change it falls back for does
-    /// not become its own.
-    shape: Option<Box<Shape>>,
-    /// Unchanged same-named twins of a changed function in its file (`cfg`, `#ifdef`).
-    variants: Vec<Contract>,
-    /// A removed method that was itself marked as overriding: what overrides it still does.
+    /// A type whose own text or members the diff changed: a member's change it falls back for
+    /// does not become its own.
+    compared: bool,
+    /// A removed method that was itself marked as overriding: what overrides it overrides the
+    /// base it overrode, so it is not listed.
     overrode: bool,
-    /// A retyped field's old and new type: a literal of the old one no longer fits.
-    retyped: Option<(String, String)>,
-    /// A removed type: every mention of it breaks.
+    /// A removed type: every mention of it is listed.
     was_type: bool,
 }
 
@@ -519,7 +488,6 @@ fn analyze_at_root(
         states,
         &type_changes,
         &set,
-        &inputs.files,
         &inputs.changed_file_set,
         root,
         max_results,
@@ -602,16 +570,14 @@ fn analyze_at_root(
         .map(|t| t.target.clone())
         .collect();
 
-    // A capped expansion means many transitive callers: only a contract change breaks those.
-    // Code that breaks on lines the diff left alone is never a low risk.
+    // How much production code reaches the targets, as listed: files with callers and call
+    // sites, direct and transitive. A capped expansion means more than was followed.
+    let files = totals.affected_files.len();
+    let callers = totals.direct + totals.transitive;
     let capped = expansion_capped || frontier_trimmed || hop_trimmed;
-    let blast_radius = if totals.radius_files > 8
-        || totals.radius_callers > 20
-        || (capped && totals.contract_change)
-        || totals.breaking_callers > BREAKING_HIGH
-    {
+    let blast_radius = if files > 8 || callers > 20 || capped {
         "high"
-    } else if totals.radius_files > 2 || totals.radius_callers > 5 || totals.breaking_callers > 0 {
+    } else if files > 2 || callers > 5 {
         "medium"
     } else {
         "low"
@@ -633,8 +599,6 @@ fn analyze_at_root(
         total_transitive_callers: totals.transitive,
         total_tests: totals.tests,
         outside_diff_callers: totals.outside_diff_callers,
-        breaking_callers: totals.breaking_callers,
-        breaking_tests: totals.breaking_tests,
         targets_without_nearby_tests,
         changed_files: inputs.changed_files,
         changed_tests,
@@ -645,38 +609,6 @@ fn analyze_at_root(
         focused,
         cli: None,
     })
-}
-
-/// Whether the call on `line`, through its closing parenthesis when `src` is known, touches a
-/// changed line: a call the diff edited (or one of its argument lines) may fit the new form.
-fn call_touches_ranges(line: usize, src: Option<&str>, ranges: &[(usize, usize)]) -> bool {
-    let end = src.map_or(line, |s| call_end_line(s, line));
-    ranges.iter().any(|&(a, b)| {
-        if b < a {
-            // A deletion point: lines went missing between `a - 1` and `a`.
-            line < a && a <= end
-        } else {
-            a <= end && line <= b
-        }
-    })
-}
-
-/// The line closing the parentheses opened from `line` on (at most 30 lines; else `line`).
-fn call_end_line(src: &str, line: usize) -> usize {
-    let (mut open, mut close) = (0usize, 0usize);
-    for (i, text) in src
-        .lines()
-        .skip(line.saturating_sub(1))
-        .take(30)
-        .enumerate()
-    {
-        open += text.matches('(').count();
-        close += text.matches(')').count();
-        if close >= open {
-            return line + i;
-        }
-    }
-    line
 }
 
 fn path_lang(path: &str) -> Option<LangId> {
@@ -781,15 +713,6 @@ fn range_has_uncovered_line(lo: usize, hi: usize, covered: &[(usize, usize)]) ->
         }
     }
     cur <= hi
-}
-
-/// The contract of a declaration the diff left alone: the calls it takes as it is.
-fn unchanged_contract(src: &str, sym: &SymbolDef, lang: LangId) -> Option<Contract> {
-    let text = src.get(sym.span.start_byte..sym.span.end_byte)?;
-    let colon = lang == LangId::Python;
-    let eol = matches!(lang, LangId::Ruby | LangId::Lua | LangId::Elixir);
-    let head = text.get(..body_opener(text, colon, eol, true).unwrap_or(text.len()))?;
-    unchanged(head, &sym.name, lang)
 }
 
 /// A variable a type owns in code is a field, property or enum member; a config key stays one.
