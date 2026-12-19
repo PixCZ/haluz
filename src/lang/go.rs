@@ -187,6 +187,18 @@ fn walk(
                 }
                 _ => (TypeKind::TypeAlias, Vec::new(), Vec::new()),
             };
+            // `type Pair[K, V any]`: the parameters, for the arguments of an instance.
+            if let Some(tps) = node.child_by_field_name("type_parameters") {
+                let mut params = Vec::new();
+                for decl in named(tps) {
+                    let mut cur = decl.walk();
+                    params.extend(
+                        (decl.children_by_field_name("name", &mut cur))
+                            .map(|n| node_text(n, src).to_string()),
+                    );
+                }
+                facts.generics.params.push((name.clone(), params));
+            }
             facts.types.push(TypeDef {
                 name,
                 kind,
@@ -236,7 +248,7 @@ fn walk(
                 locals: body.map_or_else(Vec::new, |b| result_locals(node, b, src)),
             });
             // Only for the interface literals a signature writes.
-            for sig_part in ["parameters", "result"] {
+            for sig_part in ["type_parameters", "parameters", "result"] {
                 if let Some(n) = node.child_by_field_name(sig_part) {
                     walk(n, src, None, None, None, facts);
                 }
@@ -747,6 +759,13 @@ fn value_ref(
             method_ref(v, name, receiver, src, cur_type, cur_sym)
         }),
         "identifier" if allow_ident => Some(method_ref(v, v, None, src, cur_type, cur_sym)),
+        // `f := Map[int, int]`: an instantiated function as a value. shortcut: a one-argument
+        // `Map[int]` parses as an index expression and is listed only as a call argument.
+        "type_instantiation_expression" => v
+            .child_by_field_name("type")
+            .or_else(|| v.named_child(0))
+            .filter(|n| matches!(n.kind(), "identifier" | "type_identifier"))
+            .map(|n| method_ref(n, n, None, src, cur_type, cur_sym)),
         _ => None,
     };
     facts.method_refs.extend(site);
@@ -849,10 +868,16 @@ fn builtin_like_first<'t>(call: Node<'t>, func: Node<'t>, src: &[u8]) -> Option<
 /// A composite literal's type with its package kept (`billing.Client`): which of same-named
 /// types of several packages it builds. A collection's stays whole, for its key and element.
 fn literal_type(t: Node<'_>, src: &[u8]) -> String {
-    let t = match t.kind() {
-        "generic_type" => t.child_by_field_name("type").unwrap_or(t),
-        _ => t,
-    };
+    // An instance keeps its arguments (`Pair[int, U]`): a field or result typed by a parameter
+    // reads them.
+    if t.kind() == "generic_type"
+        && let Some(base) = t.child_by_field_name("type")
+    {
+        let rest = node_text(t, src)
+            .get(node_text(base, src).len()..)
+            .unwrap_or("");
+        return literal_type(base, src) + rest;
+    }
     match t.kind() {
         "qualified_type"
         | "slice_type"

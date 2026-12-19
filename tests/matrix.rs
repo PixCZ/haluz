@@ -10948,6 +10948,50 @@ func use(l Logged, f *File) {
             Has("Fn", "Fn() // free", "exact"),
         ],
     },
+    // constraint-1, constraint-2: an inline constraint and a core type give a parameter's value
+    // the constraint's methods.
+    Case {
+        lang: "go-spec-constraint",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "main.go",
+                "package main\n\ntype I interface{ M() }\n\ntype T struct{}\n\nfunc (T) M() {}\n\n\
+                 func inline[P interface{ M() }](p P) {\n\tp.M() // inl\n}\n\n\
+                 func core[S ~[]E, E I](s S) {\n\ts[0].M() // core\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("T.M", "p.M() // inl", "hierarchy"),
+            Not("I.M", "p.M() // inl", ""),
+            Has("I.M", "s[0].M() // core", "exact"),
+            Has("T.M", "s[0].M() // core", "hierarchy"),
+        ],
+    },
+    // instantiation-4, -5, -6: an instantiated function used as a value, a field and a method
+    // result typed by a parameter of an instance.
+    Case {
+        lang: "go-spec-instantiation",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "main.go",
+                "package main\n\ntype T struct{}\n\nfunc (T) M() {}\n\ntype U struct{}\n\nfunc (U) M() {}\n\n\
+                 func Map[E, R any](xs []E) []R { return nil }\n\n\
+                 type Pair[K, V any] struct {\n\tk K\n\tv V\n}\n\n\
+                 type List[E any] struct{ items []E }\n\nfunc (l *List[E]) Get() E { return l.items[0] }\n\n\
+                 func f() {\n\tg := Map[int, int] // val\n\t_ = g\n\tp := Pair[int, U]{}\n\tp.v.M() // fld\n\
+                 \tvar l List[U]\n\tl.Get().M() // res\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("Map", "g := Map[int, int] // val", "exact"),
+            Has("U.M", "p.v.M() // fld", "exact"),
+            Not("T.M", "p.v.M() // fld", ""),
+            Has("U.M", "l.Get().M() // res", "exact"),
+            Not("T.M", "l.Get().M() // res", ""),
+        ],
+    },
     // B1: another module of the root (go.work, `replace`) is the repository's.
     Case {
         lang: "go-rules-several-modules",
@@ -11226,7 +11270,8 @@ func index(bs []*B, arr [2]*B, grid [][]*B, m map[string]*B, h *Holder, named Bs
             Not("A.Do", "// literal key", ""),
             Not("B.Do", "// elem field", ""),
             Not("A.Do", "// generic", "exact"),
-            Not("B.Do", "// generic", ""),
+            // An inline constraint's implementers are listed (constraint-1).
+            Has("B.Do", "// generic", "hierarchy"),
         ],
     },
     // An explicit import name wins even when it equals the guess from the path

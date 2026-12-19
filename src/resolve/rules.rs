@@ -2529,13 +2529,25 @@ fn go_tparams(sig: &str) -> Vec<(&str, &str)> {
         let named = c
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.');
-        let c = match named && !matches!(c, "any" | "comparable") {
+        // An interface literal is a type known by its text as written (see the extractor).
+        let literal = c.starts_with("interface") && c.ends_with('}');
+        // A core type (`S ~[]E`) is the type a value of the parameter is read as.
+        let core = c.trim_start_matches('~');
+        let core = (core.starts_with("[]") || core.starts_with("map[")) && !core.contains('|');
+        let c = match (named || literal) && !matches!(c, "any" | "comparable") {
             true => c,
+            false if core => c.trim_start_matches('~'),
             false => "any",
         };
         out.extend(pending.drain(..).chain([n]).map(|n| (n, c)));
     }
-    out.extend(pending.into_iter().map(|n| (n, "any")));
+    // A receiver's parameter stays itself: the type's own parameter, which an instance's
+    // arguments replace (`List[U].Get()`).
+    out.extend(
+        pending
+            .into_iter()
+            .map(|n| (n, if receiver { n } else { "any" })),
+    );
     out
 }
 
@@ -2544,6 +2556,12 @@ fn go_tparam_subst(t: &str, tps: &[(&str, &str)]) -> Option<String> {
     if tps.is_empty() {
         return None;
     }
+    // Twice: a core type (`S` -> `[]E`) names a parameter itself.
+    let once = go_tparam_subst_once(t, tps)?;
+    Some(go_tparam_subst_once(&once, tps).unwrap_or(once))
+}
+
+fn go_tparam_subst_once(t: &str, tps: &[(&str, &str)]) -> Option<String> {
     let ident = |c: char| c.is_alphanumeric() || c == '_';
     let (mut out, mut last, mut at) = (String::new(), 0, 0);
     while let Some(i) = t.get(at..).and_then(|r| r.find(ident)).map(|i| at + i) {
