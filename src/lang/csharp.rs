@@ -518,7 +518,15 @@ fn walk(
             }
         }
         "invocation_expression" => {
-            extract_invocation(node, src, cur_type, cur_sym, facts);
+            // `nameof(C.M)` runs nothing (§12.8.23): no call, only its operand as a method ref
+            // that `match_method_refs` lists weakly. shortcut: a method the repo itself names
+            // `nameof` is not seen as a call; drop this when one shows up.
+            if node
+                .child_by_field_name("function")
+                .is_none_or(|f| node_text(f, src) != "nameof")
+            {
+                extract_invocation(node, src, cur_type, cur_sym, facts);
+            }
         }
         // `obj[i]`: a call of the receiver type's indexer, queried as `Owner.this`.
         // shortcut: receivers resolve through collections (`IList<Grid> gs; gs[0]` reads as
@@ -529,6 +537,8 @@ fn walk(
                 .and_then(|e| parse_receiver(e, src))
             {
                 facts.calls.push(CallSite {
+                    type_args: 0,
+                    ref_args: 0,
                     callee_name: "this".to_string(),
                     receiver: Some(receiver),
                     args: node
@@ -697,24 +707,45 @@ fn extract_params(
     let mut cursor = params.walk();
     for child in params.children(&mut cursor) {
         // `params T[] rest` is no `parameter` node: its type and name follow the keyword inline.
-        let (name, type_node, is_variadic, is_optional) = match child.kind() {
+        let (name, type_node, is_variadic, is_optional, mode) = match child.kind() {
             "parameter" => {
                 let mut c = child.walk();
                 let is_optional = child.children(&mut c).any(|k| k.kind() == "=");
+                let mut c = child.walk();
+                let words: Vec<&str> = child
+                    .children(&mut c)
+                    .flat_map(|k| node_text(k, src).split_whitespace())
+                    .collect();
+                let has = |w: &str| words.contains(&w);
+                // §15.6.2: `ref`/`out` must be written at the call. `in`, `ref readonly` and the
+                // receiver of `this ref` also take a plain argument.
+                let mode = if has("in")
+                    || ((has("ref") || has("out")) && (has("this") || has("readonly")))
+                {
+                    "in"
+                } else if has("ref") {
+                    "ref"
+                } else if has("out") {
+                    "out"
+                } else {
+                    ""
+                };
                 (
                     child.child_by_field_name("name"),
                     child.child_by_field_name("type"),
                     false,
                     is_optional,
+                    mode,
                 )
             }
             "params" => {
                 let ty = child.next_named_sibling();
-                (ty.and_then(|t| t.next_named_sibling()), ty, true, false)
+                (ty.and_then(|t| t.next_named_sibling()), ty, true, false, "")
             }
             _ => continue,
         };
         out.push(ParamDef {
+            mode,
             name: name
                 .map(|n| node_text(n, src).to_string())
                 .unwrap_or_default(),
@@ -929,6 +960,10 @@ fn extract_invocation(
         .unwrap_or_default();
 
     facts.calls.push(CallSite {
+        type_args: type_arg_count(func, src),
+        ref_args: node
+            .child_by_field_name("arguments")
+            .map_or(0, ref_arg_mask),
         callee_name,
         receiver,
         args,
@@ -1201,6 +1236,39 @@ fn type_args(func: Node<'_>, src: &[u8]) -> Option<String> {
     (!args.is_empty()).then(|| args.join(", "))
 }
 
+/// `int[n]` -> `int[]`, `int[2, 3]` -> `int[,]`, `int[2][]` -> `int[][]`: an array type as a
+/// parameter spells it, sizes left out.
+fn array_type_text(t: Node<'_>, src: &[u8]) -> String {
+    match (t.child_by_field_name("type"), t.child_by_field_name("rank")) {
+        (Some(elem), Some(rank)) if t.kind() == "array_type" => {
+            let mut c = rank.walk();
+            let commas = rank.children(&mut c).filter(|k| k.kind() == ",").count();
+            format!("{}[{}]", array_type_text(elem, src), ",".repeat(commas))
+        }
+        _ => written_type(t, src),
+    }
+}
+
+/// How many type arguments the call writes (`G<int, string>()`: 2).
+fn type_arg_count(func: Node<'_>, src: &[u8]) -> usize {
+    type_args(func, src).map_or(0, |a| split_top_level(&a, ',').len())
+}
+
+/// Bit `i`: argument `i` is written `ref x` or `out x` (anonymous `ref`/`out` tokens of the
+/// `argument` node). Indexed as `parse_args` indexes.
+fn ref_arg_mask(args: Node<'_>) -> u32 {
+    let mut cursor = args.walk();
+    args.named_children(&mut cursor)
+        .enumerate()
+        .filter(|(i, a)| {
+            let mut c = a.walk();
+            *i < 32
+                && a.children(&mut c)
+                    .any(|k| matches!(k.kind(), "ref" | "out"))
+        })
+        .fold(0, |m, (i, _)| m | (1 << i))
+}
+
 /// The type a target-typed `new(...)` builds: `Foo x = new()`, `Foo P { get; } = new()`,
 /// `return new()` (unwrapping `Task<Foo>`).
 fn target_type<'a>(node: Node<'a>, src: &[u8]) -> Option<Node<'a>> {
@@ -1290,6 +1358,11 @@ fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
             "object_creation_expression" => arg
                 .child_by_field_name("type")
                 .map(|t| ArgExpr::Constructed(written_type(t, src)))
+                .unwrap_or(ArgExpr::Unknown),
+            // `new int[n]`, `new C1[] { a }`: an array of the written element type.
+            "array_creation_expression" => arg
+                .child_by_field_name("type")
+                .map(|t| ArgExpr::Constructed(array_type_text(t, src)))
                 .unwrap_or(ArgExpr::Unknown),
             "invocation_expression" => {
                 if let Some(func) = arg.child_by_field_name("function") {

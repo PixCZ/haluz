@@ -42,7 +42,16 @@ pub(super) fn parse_query(raw: &str) -> ParsedQuery {
             args_part
                 .split(',')
                 // `GrantedAuthority...`: the element type; each passed argument is one element.
-                .map(|s| normalize_type_name(s.trim().trim_end_matches("...")))
+                .map(|s| {
+                    let s = s.trim().trim_end_matches("...");
+                    // C# `R(ref int)`, `O(out int)`: the passing mode is not the type;
+                    // `cs_spells` reads it.
+                    let s = ["ref ", "out ", "in "]
+                        .iter()
+                        .find_map(|m| s.strip_prefix(m))
+                        .unwrap_or(s);
+                    normalize_type_name(s)
+                })
                 .filter(|s| !s.is_empty())
                 .collect()
         };
@@ -152,7 +161,12 @@ fn split_call_signature(s: &str) -> Option<(&str, &str)> {
         return None;
     }
     let head = s[..open].trim();
-    if head.contains(char::is_whitespace) {
+    // `G<T, U>(..)`: only the name before `<` has to be one word.
+    if head
+        .split('<')
+        .next()
+        .is_some_and(|name| name.contains(char::is_whitespace))
+    {
         return None;
     }
     Some((head, &s[open + 1..close]))

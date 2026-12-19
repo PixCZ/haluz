@@ -242,27 +242,30 @@ fn squeeze(s: &str) -> String {
     s.split_whitespace().collect()
 }
 
-/// Whether the signature query `raw` spells `def`'s parameter types exactly as declared (`int[]`,
-/// `List<T>`), spaces aside.
+/// Whether the signature query `raw` spells `def` exactly as declared: its parameter types with
+/// their passing mode (`int[]`, `List<T>`, `ref int`) and the number of its type parameters
+/// (§7.6), spaces aside.
 pub(super) fn cs_spells(raw: &str, def: &SymbolDef) -> bool {
-    let Some(args) = raw
+    let Some((head, args)) = raw
         .find('(')
         .zip(raw.rfind(')'))
-        .and_then(|(o, c)| raw.get(o + 1..c))
+        .and_then(|(o, c)| Some((raw.get(..o)?, raw.get(o + 1..c)?)))
     else {
         return false;
     };
+    let arity = (head.trim_end().strip_suffix('>'))
+        .and_then(|h| h.rsplit_once('<'))
+        .map_or(0, |(_, list)| list.split(',').count());
     let want: Vec<String> = split_top_level(args, ',')
         .into_iter()
         .map(squeeze)
         .filter(|s| !s.is_empty())
         .collect();
-    want.len() == def.params.len()
-        && def
-            .params
-            .iter()
-            .zip(&want)
-            .all(|(p, w)| p.type_ref.as_ref().is_some_and(|t| squeeze(&t.raw) == *w))
+    (def.signature.ends_with("...") || arity == cs_tparams(def).0.len())
+        && want.len() == def.params.len()
+        && def.params.iter().zip(&want).all(|(p, w)| {
+            (p.type_ref.as_ref()).is_some_and(|t| squeeze(&format!("{}{}", p.mode, t.raw)) == *w)
+        })
 }
 
 /// The class that declares a C# method: an extension method's static class, not the type it extends.
@@ -337,14 +340,19 @@ fn cs_widens(from: &str, to: &str) -> bool {
     to_any.contains(&to) || (from == "char" && to == "ushort")
 }
 
-/// The method's own type parameters, read from its signature (`Gn<T, U>(`).
-fn cs_tparams(def: &SymbolDef) -> Vec<&str> {
+/// The method's own type parameters and what follows them, read from its signature
+/// (`Gn<T, U>(T a) where T : I` -> `T`, `U` and `(T a) where T : I`). Takes the occurrence of
+/// `Name<..>` that the parameter list follows (`Maybe<T> Maybe<T>(T v)` has two).
+fn cs_tparams(def: &SymbolDef) -> (Vec<&str>, &str) {
     let open = format!("{}<", def.name);
-    let rest = def
-        .signature
-        .find(&open)
-        .and_then(|i| def.signature.get(i + open.len()..));
-    rest.and_then(|r| Some(r.get(..r.find('>')?)?.split(',').map(str::trim).collect()))
+    def.signature
+        .match_indices(&open)
+        .find_map(|(i, _)| {
+            let (list, rest) = def.signature.get(i + open.len()..)?.split_once('>')?;
+            rest.trim_start()
+                .starts_with('(')
+                .then(|| (list.split(',').map(str::trim).collect(), rest))
+        })
         .unwrap_or_default()
 }
 
@@ -521,7 +529,25 @@ impl QuerySession {
         if !arity_fits(def, n) {
             return None;
         }
-        let tps = cs_tparams(def);
+        let (tps, rest) = cs_tparams(def);
+        // §12.6.4.2: written type arguments pick the methods with that many type parameters.
+        // Without them every type parameter is inferred (§12.6.3), so the parameter list has to
+        // mention it. A signature `compact_signature` cut (`...`) is not judged. The list is read
+        // from the signature: a constrained parameter's `type_ref` is its bound, not `T`.
+        if !def.signature.ends_with("...") {
+            let list = rest.split(" where ").next().unwrap_or(rest);
+            let inferable = |tp: &&str| {
+                list.split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .any(|w| w == *tp)
+            };
+            let fits = match call.type_args {
+                0 => tps.iter().all(inferable),
+                n => n == tps.len(),
+            };
+            if !fits {
+                return None;
+            }
+        }
         let defaults = n < def.params.iter().filter(|p| !p.is_variadic).count();
         let mut fit = CsFit {
             slots: Vec::new(),
@@ -538,6 +564,16 @@ impl QuerySession {
                     .get(i)
                     .or_else(|| def.params.last().filter(|p| p.is_variadic))?,
             };
+            // §12.6.4.2: `ref x`/`out x` goes to a `ref`/`out` parameter and nothing else does;
+            // an `in` parameter takes either form.
+            // shortcut: `ref` is not told from `out` (overloads may not differ only in that) and
+            // `in x` counts as plain; record the word per argument if a miss shows up.
+            if i < 32
+                && param.mode != "in"
+                && ((call.ref_args >> i) & 1 == 1) != matches!(param.mode, "ref" | "out")
+            {
+                return None;
+            }
             let (Some(p), t) = (
                 param.type_ref.as_ref().map(|r| squeeze(&r.raw)),
                 types.get(i).and_then(|t| t.as_deref()),

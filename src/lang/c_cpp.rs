@@ -432,6 +432,7 @@ fn extract_params(params: Node<'_>, src: &[u8]) -> Vec<ParamDef> {
             .map(|d| extract_declarator_ident(d, src))
             .unwrap_or_default();
         out.push(ParamDef {
+            mode: "",
             name,
             type_ref,
             is_variadic: false,
@@ -559,6 +560,8 @@ fn extract_call(
         .unwrap_or_default();
 
     facts.calls.push(CallSite {
+        type_args: 0,
+        ref_args: 0,
         callee_name,
         receiver,
         args,

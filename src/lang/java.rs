@@ -309,6 +309,8 @@ fn walk(
                 && let Some(name) = node.child_by_field_name("name")
             {
                 facts.calls.push(CallSite {
+                    type_args: 0,
+                    ref_args: 0,
                     callee_name: "close".to_string(),
                     receiver: Some(ReceiverExpr::Ident(node_text(name, src).to_string())),
                     args: Vec::new(),
@@ -539,6 +541,8 @@ fn walk(
                     };
                 for (callee_name, at) in keys {
                     facts.calls.push(CallSite {
+                        type_args: 0,
+                        ref_args: 0,
                         callee_name,
                         receiver: Some(owner.clone()),
                         args: Vec::new(),
@@ -643,6 +647,8 @@ fn walk(
                     .unwrap_or_default();
                 let line = name_node.start_position().row + 1;
                 facts.calls.push(CallSite {
+                    type_args: 0,
+                    ref_args: 0,
                     callee_name: callee,
                     receiver,
                     args,
@@ -763,6 +769,7 @@ fn one_param(name: &str, ty: &TypeRef) -> Vec<ParamDef> {
         type_ref: Some(ty.clone()),
         is_variadic: false,
         is_optional: false,
+        mode: "",
     }]
 }
 
@@ -1281,6 +1288,7 @@ fn extract_params(
                     .child_by_field_name("type")
                     .map(|t| resolve_bounded_type_ref(node_text(t, src), type_bounds));
                 out.push(ParamDef {
+                    mode: "",
                     name,
                     type_ref,
                     is_variadic: false,
@@ -1301,6 +1309,7 @@ fn extract_params(
                     }
                 }
                 out.push(ParamDef {
+                    mode: "",
                     name,
                     type_ref,
                     is_variadic: true,

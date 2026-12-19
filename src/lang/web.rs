@@ -722,6 +722,8 @@ fn extract_tag(tag_node: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut FileFacts)
             }
         } else if is_test_hook_attr(attr_name) {
             facts.calls.push(CallSite {
+                type_args: 0,
+                ref_args: 0,
                 callee_name: attr_name.to_string(),
                 receiver: None,
                 args: Vec::new(),
@@ -748,6 +750,8 @@ fn extract_tag(tag_node: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut FileFacts)
             }
         } else if attr_name.starts_with("aria-") {
             facts.calls.push(CallSite {
+                type_args: 0,
+                ref_args: 0,
                 callee_name: attr_name.to_string(),
                 receiver: None,
                 args: Vec::new(),
@@ -763,6 +767,8 @@ fn extract_tag(tag_node: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut FileFacts)
             for cls in val.split_whitespace() {
                 if !cls.contains('{') && !cls.contains('}') && is_css_ident(cls) {
                     facts.calls.push(CallSite {
+                        type_args: 0,
+                        ref_args: 0,
                         callee_name: cls.to_string(),
                         receiver: None,
                         args: Vec::new(),
@@ -776,6 +782,8 @@ fn extract_tag(tag_node: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut FileFacts)
         } else if let Some(ev_name) = parse_event_binding_name(attr_name) {
             if ev_name.contains('-') && binding.is_none() {
                 facts.calls.push(CallSite {
+                    type_args: 0,
+                    ref_args: 0,
                     callee_name: ev_name.to_string(),
                     receiver: None,
                     args: Vec::new(),
@@ -906,6 +914,8 @@ fn extract_text_bindings(text_node: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut
 
 fn bare_call(name: &str, companion: Option<&str>, line: usize, byte_offset: usize) -> CallSite {
     CallSite {
+        type_args: 0,
+        ref_args: 0,
         callee_name: name.to_string(),
         receiver: None,
         args: Vec::new(),
@@ -1114,6 +1124,8 @@ fn extract_ts_expr_calls(
             find_bare_handler_in_cst(tree.root_node(), expr.as_bytes(), ctx.companion)
     {
         facts.calls.push(CallSite {
+            type_args: 0,
+            ref_args: 0,
             callee_name: name,
             receiver: recv,
             args: Vec::new(),
@@ -1147,6 +1159,8 @@ fn extract_ts_expr_calls(
             && !(before.ends_with('|') && !before.ends_with("||"))
         {
             facts.calls.push(CallSite {
+                type_args: 0,
+                ref_args: 0,
                 callee_name: name.to_string(),
                 receiver: None,
                 args: Vec::new(),
@@ -1165,6 +1179,8 @@ fn extract_ts_expr_calls(
             continue;
         }
         facts.calls.push(CallSite {
+            type_args: 0,
+            ref_args: 0,
             callee_name: name.to_string(),
             receiver: ctx.companion.map(|_| ReceiverExpr::This),
             args: Vec::new(),

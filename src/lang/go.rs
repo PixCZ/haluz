@@ -402,6 +402,8 @@ fn walk(
                 .filter(|n| n.kind() == "type_identifier")
             {
                 facts.calls.push(CallSite {
+                    type_args: 0,
+                    ref_args: 0,
                     callee_name: node_text(name, src).to_string(),
                     receiver: None,
                     args: Vec::new(),
@@ -562,6 +564,7 @@ fn extract_params(params: Node<'_>, src: &[u8]) -> Vec<ParamDef> {
         }
         if names.is_empty() {
             out.push(ParamDef {
+                mode: "",
                 name: String::new(),
                 type_ref,
                 is_variadic,
@@ -570,6 +573,7 @@ fn extract_params(params: Node<'_>, src: &[u8]) -> Vec<ParamDef> {
         } else {
             for name in names {
                 out.push(ParamDef {
+                    mode: "",
                     name,
                     type_ref: type_ref.clone(),
                     is_variadic,
@@ -833,6 +837,8 @@ fn extract_call(
         .unwrap_or_default();
 
     facts.calls.push(CallSite {
+        type_args: 0,
+        ref_args: 0,
         callee_name,
         receiver,
         args,

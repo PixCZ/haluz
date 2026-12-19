@@ -98,6 +98,8 @@ fn note_placeholders(source: &[u8], facts: &mut FileFacts) {
                             .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '-'))
                     {
                         facts.calls.push(CallSite {
+                            type_args: 0,
+                            ref_args: 0,
                             callee_name: key.to_string(),
                             receiver: None,
                             args: Vec::new(),
@@ -157,6 +159,8 @@ fn add_use(facts: &mut FileFacts, name: &str, at: Node<'_>) {
         return;
     }
     facts.calls.push(CallSite {
+        type_args: 0,
+        ref_args: 0,
         callee_name: name.to_string(),
         receiver: None,
         args: Vec::new(),

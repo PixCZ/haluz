@@ -1129,6 +1129,7 @@ fn parse_single_param(seg: &[Tok]) -> Option<ParamDef> {
     }
     let type_ref = parse_as_type_after(seg, j).map(|(tr, _)| tr);
     Some(ParamDef {
+        mode: "",
         name,
         type_ref,
         is_variadic,
@@ -1634,6 +1635,8 @@ fn extract_calls_from_tokens(
                     Vec::new()
                 };
                 facts.calls.push(CallSite {
+                    type_args: 0,
+                    ref_args: 0,
                     callee_name: "New".to_string(),
                     receiver: Some(ReceiverExpr::Constructed(tname)),
                     args,
@@ -1669,6 +1672,8 @@ fn extract_calls_from_tokens(
                     let receiver = resolve_call_receiver(toks, i, cur_type, with_recv);
                     let args = parse_vb_args(&toks[open_idx + 1..close_idx]);
                     facts.calls.push(CallSite {
+                        type_args: 0,
+                        ref_args: 0,
                         callee_name: toks[i].text.clone(),
                         receiver,
                         args,

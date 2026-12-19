@@ -205,6 +205,8 @@ impl QuerySession {
                 // The context `resolve_declared_return_type` gives the inner receiver, so the
                 // memo answers its request and the inner chain is resolved once.
                 let inner_call = CallSite {
+                    type_args: 0,
+                    ref_args: 0,
                     callee_name: method.clone(),
                     receiver: None,
                     args: Vec::new(),
@@ -873,6 +875,8 @@ impl QuerySession {
             }
             TypeSource::FieldAccess { receiver, field } => {
                 let dummy_call = CallSite {
+                    type_args: 0,
+                    ref_args: 0,
                     callee_name: String::new(),
                     receiver: None,
                     args: Vec::new(),
@@ -950,6 +954,8 @@ impl QuerySession {
             }
             TypeSource::Receiver(receiver) => {
                 let dummy_call = CallSite {
+                    type_args: 0,
+                    ref_args: 0,
                     callee_name: String::new(),
                     receiver: None,
                     args: Vec::new(),
@@ -962,6 +968,8 @@ impl QuerySession {
             }
             TypeSource::ElementOf(receiver) => {
                 let dummy_call = CallSite {
+                    type_args: 0,
+                    ref_args: 0,
                     callee_name: String::new(),
                     receiver: None,
                     args: Vec::new(),
@@ -1151,6 +1159,8 @@ impl QuerySession {
                     )) =>
             {
                 let dummy = CallSite {
+                    type_args: 0,
+                    ref_args: 0,
                     callee_name: method.to_string(),
                     receiver: None,
                     args: Vec::new(),
@@ -1175,6 +1185,8 @@ impl QuerySession {
             }
             None => {
                 let dummy = CallSite {
+                    type_args: 0,
+                    ref_args: 0,
                     callee_name: method.to_string(),
                     receiver: None,
                     args: Vec::new(),
@@ -1520,6 +1532,8 @@ impl QuerySession {
         let mut owner_pin: Option<String> = None;
         let target_owner = if let Some(recv) = receiver {
             let dummy = CallSite {
+                type_args: 0,
+                ref_args: 0,
                 callee_name: method.to_string(),
                 receiver: None,
                 args: Vec::new(),
@@ -2378,6 +2392,8 @@ pub(super) fn receiver_spine<'r>(
     recv: &'r ReceiverExpr,
 ) -> Vec<(CallSite, &'r ReceiverExpr)> {
     let mut ctx = CallSite {
+        type_args: 0,
+        ref_args: 0,
         callee_name: call.callee_name.clone(),
         receiver: None,
         args: Vec::new(),

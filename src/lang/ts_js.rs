@@ -1137,6 +1137,7 @@ fn extract_params(
                 resolve_bounded_type_ref(strip_type_colon(node_text(t, src)), type_bounds)
             });
             out.push(ParamDef {
+                mode: "",
                 name,
                 type_ref,
                 is_variadic,
@@ -1144,6 +1145,7 @@ fn extract_params(
             });
         } else if child.kind() == "identifier" {
             out.push(ParamDef {
+                mode: "",
                 name: node_text(child, src).to_string(),
                 type_ref: None,
                 is_variadic: false,
@@ -1384,6 +1386,8 @@ fn extract_call(
         .unwrap_or_default();
 
     facts.calls.push(CallSite {
+        type_args: 0,
+        ref_args: 0,
         callee_name,
         receiver,
         args,

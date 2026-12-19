@@ -723,6 +723,10 @@ pub struct ParamDef {
     pub is_variadic: bool,
     /// Has a default value (C# `int b = 2`): callers may leave it out.
     pub is_optional: bool,
+    /// C#: how an argument reaches it, as declared: `ref`, `out`, or `in` for a parameter that
+    /// takes a plain or a by-reference argument (`in`, `ref readonly`, `this ref`). Empty: by
+    /// value, and every other language.
+    pub mode: &'static str,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -942,6 +946,10 @@ pub struct CallSite {
     pub enclosing_type: Option<String>,
     pub line: usize,
     pub byte_offset: usize,
+    /// Type arguments written at the call (C# `G<int, string>()`: 2); 0 when none are.
+    pub type_args: usize,
+    /// Bit `i`: argument `i` is written `ref x` or `out x` (C#).
+    pub ref_args: u32,
 }
 
 /// See `FileFacts::generics`.

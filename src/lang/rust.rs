@@ -400,6 +400,8 @@ fn walk(
                 (node.child_by_field_name("path")).and_then(|p| path_receiver(p, src)),
             ) {
                 facts.calls.push(CallSite {
+                    type_args: 0,
+                    ref_args: 0,
                     callee_name: node_text(name, src).to_string(),
                     receiver: Some(recv),
                     args: Vec::new(),
@@ -421,6 +423,8 @@ fn walk(
                 });
             if let (Some(g), None) = (globs.next(), globs.next()) {
                 facts.calls.push(CallSite {
+                    type_args: 0,
+                    ref_args: 0,
                     callee_name: node_text(node, src).to_string(),
                     receiver: Some(ReceiverExpr::Ident(g.module_path.clone())),
                     args: Vec::new(),
@@ -578,6 +582,7 @@ fn extract_params(params: Node<'_>, src: &[u8]) -> Vec<ParamDef> {
                 .child_by_field_name("type")
                 .map(|t| TypeRef::from_raw(node_text(t, src)));
             out.push(ParamDef {
+                mode: "",
                 name,
                 type_ref,
                 is_variadic: false,
@@ -698,6 +703,8 @@ fn extract_call(
         .unwrap_or_default();
 
     facts.calls.push(CallSite {
+        type_args: 0,
+        ref_args: 0,
         callee_name,
         receiver,
         args,
@@ -960,6 +967,8 @@ fn extract_macro_calls(
                 let receiver = parse_macro_receiver(&children, k, src);
                 let args = parse_macro_args(*child, src);
                 facts.calls.push(CallSite {
+                    type_args: 0,
+                    ref_args: 0,
                     callee_name: callee.to_string(),
                     receiver,
                     args,

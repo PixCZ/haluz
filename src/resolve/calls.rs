@@ -831,6 +831,7 @@ impl QuerySession {
                 shifted
                     .args
                     .insert(0, this.map_or(ArgExpr::Unknown, ArgExpr::Constructed));
+                shifted.ref_args <<= 1;
                 self.cs_binds(facts, &shifted, &exts)
             };
             match verdict {
@@ -917,6 +918,10 @@ impl QuerySession {
                 }
                 // `f(newElement)` where `newElement` is a local or parameter, not the function.
                 let src = self.sources.get(path).map_or("", String::as_str);
+                let nameof_operand = facts.lang == LangId::CSharp
+                    && src
+                        .get(..r.byte_offset)
+                        .is_some_and(|b| b.trim_end().ends_with("nameof("));
                 let shadowed = r
                     .enclosing_symbol
                     .and_then(|i| facts.symbols.get(i))
@@ -1014,6 +1019,15 @@ impl QuerySession {
                     }
                     m => m,
                 };
+                // C# `nameof(C.M)` names its operand and runs nothing: still listed, as the weakest
+                // use, so a rename of `M` sees it.
+                let matched = matched.map(|m| {
+                    if nameof_operand {
+                        (Confidence::Unresolved, "nameof operand".to_string())
+                    } else {
+                        m
+                    }
+                });
                 let Some((confidence, reason)) = matched else {
                     continue;
                 };
@@ -1219,6 +1233,8 @@ impl QuerySession {
                     r => r,
                 };
                 sites.push(CallSite {
+                    type_args: 0,
+                    ref_args: 0,
                     callee_name: symbol.to_string(),
                     receiver: Some(receiver),
                     args: Vec::new(),

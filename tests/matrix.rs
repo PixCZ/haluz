@@ -13569,6 +13569,126 @@ class Holder
             Not("Holder.Inherited", "// base", ""),
         ],
     },
+    Case {
+        lang: "csharp-spec-ref-out-args",
+        files: &[(
+            "P.cs",
+            r#"class K
+{
+    public void R(int x) {}
+    public void R(ref int x) {}
+    public void O(out int x) { x = 0; }
+    public void O(int x, int y) {}
+    public void I(in int x) {}
+    public void I(string x) {}
+    public void Go()
+    {
+        int n = 0;
+        R(n); // plain
+        R(ref n); // byref
+        O(out n); // outarg
+        I(n); // inplain
+        I(in n); // inarg
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("K.R(int)", "// plain", "exact"),
+            Not("K.R(ref int)", "// plain", ""),
+            Has("K.R(ref int)", "// byref", "exact"),
+            Not("K.R(int)", "// byref", ""),
+            Has("K.O(out int)", "// outarg", "exact"),
+            Not("K.O(int, int)", "// outarg", ""),
+            Has("K.I(in int)", "// inplain", "exact"),
+            Has("K.I(in int)", "// inarg", "exact"),
+            Not("K.I(string)", "// inplain", ""),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-type-arg-count",
+        files: &[(
+            "P.cs",
+            r#"class D {}
+class K
+{
+    public void G() {}
+    public void G<T>() {}
+    public void G<T, U>() {}
+    public void H<T>(T x) {}
+    public void H(int x) {}
+    public void B<T>(T x) where T : D {}
+    public void B(int x) {}
+    public void Go()
+    {
+        G(); // none
+        G<int>(); // one
+        G<int, string>(); // two
+        H("s"); // inferred
+        B(new D()); // bounded
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("K.G()", "// none", "exact"),
+            Not("K.G<T>()", "// none", ""),
+            Not("K.G<T, U>()", "// none", ""),
+            Has("K.G<T>()", "// one", "exact"),
+            Not("K.G()", "// one", ""),
+            Not("K.G<T, U>()", "// one", ""),
+            Has("K.G<T, U>()", "// two", "exact"),
+            Not("K.G<T>()", "// two", ""),
+            Has("K.H<T>(T)", "// inferred", "exact"),
+            Not("K.B(int)", "// bounded", ""),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-array-argument",
+        files: &[(
+            "P.cs",
+            r#"class K
+{
+    public static void Arr(int[] a) {}
+    public static void Arr(string s) {}
+    public static void Grid(int[,] a) {}
+    public static void Grid(int[] a) {}
+    public void Go()
+    {
+        K.Arr(new int[1]); // sized
+        K.Arr(new int[] { 1, 2 }); // filled
+        K.Grid(new int[2, 3]); // grid
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("K.Arr(int[])", "// sized", "exact"),
+            Not("K.Arr(string)", "// sized", ""),
+            Has("K.Arr(int[])", "// filled", "exact"),
+            Not("K.Arr(string)", "// filled", ""),
+            Not("K.Grid(int[])", "// grid", ""),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-nameof-operand",
+        files: &[(
+            "P.cs",
+            r#"class C1 { public static void M() {} }
+class K
+{
+    public string Name() { return nameof(C1.M); } // operand
+    public void Use(System.Action a) {}
+    public void Go() { Use(C1.M); } // group
+}
+"#,
+        )],
+        checks: &[
+            Has("C1.M", "// operand", "unresolved"),
+            Not("C1.M", "// operand", "exact"),
+            Has("C1.M", "// group", ""),
+        ],
+    },
 ];
 
 fn defs_section(out: &str) -> &str {

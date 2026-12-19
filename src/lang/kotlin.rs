@@ -385,6 +385,7 @@ fn extract_params(
             }
         }
         out.push(ParamDef {
+            mode: "",
             name,
             type_ref: tr,
             is_variadic: false,
@@ -458,6 +459,8 @@ fn extract_call(
         .map(|a| parse_args(a, src))
         .unwrap_or_default();
     facts.calls.push(CallSite {
+        type_args: 0,
+        ref_args: 0,
         callee_name,
         receiver,
         args,

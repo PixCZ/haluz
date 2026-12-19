@@ -365,6 +365,8 @@ fn walk_ruby(
             if let Some(m) = node.child_by_field_name("method") {
                 let line = m.start_position().row + 1;
                 facts.calls.push(CallSite {
+                    type_args: 0,
+                    ref_args: 0,
                     callee_name: node_text(m, src).to_string(),
                     // An unrecognised receiver (`list[0].save`) stays unknown instead of `self`.
                     receiver: match node.child_by_field_name("receiver") {
@@ -633,6 +635,7 @@ fn walk_swift(
                             }
                         }
                         params.push(ParamDef {
+                            mode: "",
                             name: pname,
                             type_ref: ptr,
                             is_variadic: false,
@@ -696,6 +699,8 @@ fn walk_swift(
                 let line = suf.start_position().row + 1;
                 let recv = chain_receiver(obj, src, "target", "suffix");
                 facts.calls.push(CallSite {
+                    type_args: 0,
+                    ref_args: 0,
                     callee_name: callee,
                     receiver: recv,
                     args: Vec::new(),
@@ -1083,6 +1088,8 @@ fn walk_dart(
                 ) && let Some(prop) = func.child_by_field_name("property")
                 {
                     facts.calls.push(CallSite {
+                        type_args: 0,
+                        ref_args: 0,
                         callee_name: node_text(prop, src).to_string(),
                         receiver: dart_object(func, src),
                         args: node
@@ -1254,6 +1261,7 @@ fn dart_params(list: Node<'_>, src: &[u8], out: &mut Vec<ParamDef>) {
                     continue;
                 };
                 out.push(ParamDef {
+                    mode: "",
                     name: node_text(pn, src).to_string(),
                     type_ref: (p.named_child(0).filter(|c| c.kind() == "type"))
                         .map(|t| TypeRef::from_raw(node_text(t, src))),
@@ -1547,6 +1555,8 @@ fn dart_cascade_call(
     let args = cc.child_by_field_name("arguments");
     let method = node_text(prop, src).to_string();
     facts.calls.push(CallSite {
+        type_args: 0,
+        ref_args: 0,
         callee_name: method.clone(),
         receiver: recv.clone(),
         args: args.map(|a| ident_args(a, src)).unwrap_or_default(),
@@ -1754,6 +1764,8 @@ fn walk_lua(
             {
                 let line = meth.start_position().row + 1;
                 facts.calls.push(CallSite {
+                    type_args: 0,
+                    ref_args: 0,
                     callee_name: node_text(meth, src).to_string(),
                     receiver: chain_receiver(tbl, src, "table", "field"),
                     args: Vec::new(),
@@ -1952,6 +1964,8 @@ fn walk_elixir(
                 ) {
                     let line = right.start_position().row + 1;
                     facts.calls.push(CallSite {
+                        type_args: 0,
+                        ref_args: 0,
                         callee_name: node_text(right, src).to_string(),
                         receiver: Some(ReceiverExpr::Ident(normalize_type_name(node_text(
                             left, src,
@@ -2112,6 +2126,7 @@ fn walk_zig(
                                 && let Some(pn) = p.child_by_field_name("name")
                             {
                                 params.push(ParamDef {
+                                    mode: "",
                                     name: node_text(pn, src).to_string(),
                                     type_ref: p
                                         .child_by_field_name("type")
@@ -2162,6 +2177,8 @@ fn walk_zig(
                 let line = mem.start_position().row + 1;
                 let recv = chain_receiver(obj, src, "object", "member");
                 facts.calls.push(CallSite {
+                    type_args: 0,
+                    ref_args: 0,
                     callee_name: node_text(mem, src).to_string(),
                     receiver: recv,
                     args: Vec::new(),
@@ -2234,6 +2251,8 @@ fn plain_call(
     call: Node<'_>,
 ) -> CallSite {
     CallSite {
+        type_args: 0,
+        ref_args: 0,
         callee_name: node_text(callee, src).to_string(),
         receiver: None,
         args: Vec::new(),

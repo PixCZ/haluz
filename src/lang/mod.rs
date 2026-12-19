@@ -1261,6 +1261,8 @@ pub fn constructor_call(
         return None;
     }
     Some(CallSite {
+        type_args: 0,
+        ref_args: 0,
         callee_name: name,
         receiver: None,
         args,
@@ -1281,6 +1283,8 @@ pub fn method_ref(
     cur_sym: Option<usize>,
 ) -> CallSite {
     CallSite {
+        type_args: 0,
+        ref_args: 0,
         callee_name: node_text(name, src).to_string(),
         receiver,
         args: Vec::new(),

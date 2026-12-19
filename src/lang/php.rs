@@ -300,6 +300,7 @@ fn extract_params(params: Node<'_>, src: &[u8]) -> Vec<ParamDef> {
                 .child_by_field_name("type")
                 .map(|t| TypeRef::from_raw(node_text(t, src)));
             out.push(ParamDef {
+                mode: "",
                 name,
                 type_ref,
                 is_variadic: child.kind() == "variadic_parameter",
@@ -362,6 +363,8 @@ fn extract_call(
         .map(|a| parse_args(a, src))
         .unwrap_or_default();
     facts.calls.push(CallSite {
+        type_args: 0,
+        ref_args: 0,
         callee_name,
         receiver,
         args,

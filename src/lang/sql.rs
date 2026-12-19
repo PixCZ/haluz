@@ -238,6 +238,8 @@ fn walk(
                 if !name.is_empty() {
                     let arg_count = count_exec_args(node);
                     facts.calls.push(CallSite {
+                        type_args: 0,
+                        ref_args: 0,
                         callee_name: name,
                         receiver: schema.map(ReceiverExpr::Ident),
                         args: vec![ArgExpr::Unknown; arg_count],
@@ -257,6 +259,8 @@ fn walk(
                     let (schema, name) = sql_obj_parts(ch, src);
                     if !name.is_empty() {
                         facts.calls.push(CallSite {
+                            type_args: 0,
+                            ref_args: 0,
                             callee_name: name,
                             receiver: schema.map(ReceiverExpr::Ident),
                             args: Vec::new(),
@@ -280,6 +284,8 @@ fn walk(
                     let (schema, name) = sql_obj_parts(ch, src);
                     if !name.is_empty() {
                         facts.calls.push(CallSite {
+                            type_args: 0,
+                            ref_args: 0,
                             callee_name: name,
                             receiver: schema.map(ReceiverExpr::Ident),
                             args: Vec::new(),
@@ -300,6 +306,8 @@ fn walk(
                 let (schema, name) = sql_obj_parts(target, src);
                 if !name.is_empty() {
                     facts.calls.push(CallSite {
+                        type_args: 0,
+                        ref_args: 0,
                         callee_name: name,
                         receiver: schema.map(ReceiverExpr::Ident),
                         args: Vec::new(),
@@ -316,6 +324,8 @@ fn walk(
                 let (schema, name) = sql_obj_parts(obj, src);
                 if !name.is_empty() && !is_builtin_sql_fn(&name) {
                     facts.calls.push(CallSite {
+                        type_args: 0,
+                        ref_args: 0,
                         callee_name: name,
                         receiver: schema.map(ReceiverExpr::Ident),
                         args: Vec::new(),
@@ -469,6 +479,8 @@ fn extract_alter_table(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
         locals: Vec::new(),
     });
     facts.calls.push(CallSite {
+        type_args: 0,
+        ref_args: 0,
         callee_name: name.clone(),
         receiver: schema.map(ReceiverExpr::Ident),
         args: Vec::new(),
@@ -522,6 +534,8 @@ fn collect_fk_references(
                     supertypes.push(target_name.clone());
                 }
                 facts.calls.push(CallSite {
+                    type_args: 0,
+                    ref_args: 0,
                     callee_name: target_name,
                     receiver: schema.map(ReceiverExpr::Ident),
                     args: Vec::new(),
@@ -760,6 +774,7 @@ fn extract_sql_params(args_node: Node<'_>, src: &[u8]) -> Vec<ParamDef> {
                 }
             }
             out.push(ParamDef {
+                mode: "",
                 name: p_name,
                 type_ref: p_type,
                 is_variadic: false,
@@ -819,6 +834,8 @@ fn extract_trigger(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
         let (t_schema, t_name) = sql_obj_parts(table_obj, src);
         if !t_name.is_empty() {
             facts.calls.push(CallSite {
+                type_args: 0,
+                ref_args: 0,
                 callee_name: t_name,
                 receiver: t_schema.map(ReceiverExpr::Ident),
                 args: Vec::new(),
@@ -855,6 +872,8 @@ fn extract_index(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
         let (schema, t_name) = sql_obj_parts(table_obj, src);
         if !t_name.is_empty() {
             facts.calls.push(CallSite {
+                type_args: 0,
+                ref_args: 0,
                 callee_name: t_name,
                 receiver: schema.map(ReceiverExpr::Ident),
                 args: Vec::new(),
