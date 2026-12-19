@@ -950,7 +950,11 @@ impl QuerySession {
                 .filter_map(under)
                 .max_by_key(|(n, _)| *n);
             if best.is_some() || module.is_some() {
-                return best.map(|(_, d)| d);
+                // A vendored copy stands for a package of no module of the root.
+                return (best.map(|(_, d)| d)).or_else(|| {
+                    let v = module.as_ref()?.0.join("vendor").join(path);
+                    v.is_dir().then_some(v)
+                });
             }
             // Without go.mod: a standard-library path is outside (`net/http` beside a root's
             // `http/`); else a GOPATH-style tail that is a directory of the root; else a path

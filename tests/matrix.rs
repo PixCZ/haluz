@@ -10992,6 +10992,69 @@ func use(l Logged, f *File) {
             Not("T.M", "l.Get().M() // res", ""),
         ],
     },
+    // Inference: a generic call is typed by its arguments.
+    Case {
+        lang: "go-spec-inference",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "util/util.go",
+                "package util\n\nfunc Last[E any](s []E) E { return s[0] }\n",
+            ),
+            (
+                "main.go",
+                "package main\n\nimport \"example.com/m/util\"\n\ntype T struct{}\n\nfunc (T) M() {}\n\ntype U struct{}\n\nfunc (U) M() {}\n\n\
+                 type Point []int32\n\nfunc (Point) String() string { return \"\" }\n\ntype Box[V any] struct{ v V }\n\n\
+                 func Id[P any](p P) P { return p }\n\
+                 func First[E any](s []E) E { return s[0] }\n\
+                 func Scale[S ~[]E, E ~int32](s S, c E) S { return s }\n\
+                 func Get[V any](m map[string]V) V { var v V; return v }\n\
+                 func Unbox[V any](b *Box[V]) V { return b.v }\n\n\
+                 func f() {\n\tt := T{}\n\tu := U{}\n\tId(t).M() // id\n\tFirst([]U{{}}).M() // first\n\
+                 \t_ = Scale(Point{1}, 2).String() // scale\n\tGet(map[string]T{\"a\": {}}).M() // get\n\
+                 \tUnbox(&Box[U]{}).M() // unbox\n\tx := Id(u)\n\tx.M() // local\n\
+                 \ta, b := Id(t), Id(u)\n\t_ = a\n\tb.M() // two\n\tutil.Last([]T{{}}).M() // pkg\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("T.M", "Id(t).M() // id", "exact"),
+            Not("U.M", "Id(t).M() // id", ""),
+            Has("U.M", "First([]U{{}}).M() // first", "exact"),
+            Not("T.M", "First([]U{{}}).M() // first", ""),
+            Has(
+                "Point.String",
+                "Scale(Point{1}, 2).String() // scale",
+                "exact",
+            ),
+            Has("T.M", "Get(map[string]T{\"a\": {}}).M() // get", "exact"),
+            Not("U.M", "Get(map[string]T{\"a\": {}}).M() // get", ""),
+            Has("U.M", "Unbox(&Box[U]{}).M() // unbox", "exact"),
+            Not("T.M", "Unbox(&Box[U]{}).M() // unbox", ""),
+            Has("U.M", "x.M() // local", "exact"),
+            Not("T.M", "x.M() // local", ""),
+            Not("T.M", "b.M() // two", ""),
+            Has("T.M", "util.Last([]T{{}}).M() // pkg", "exact"),
+        ],
+    },
+    // A vendored import is the copy under `vendor/`.
+    Case {
+        lang: "go-spec-vendor",
+        files: &[
+            (
+                "go.mod",
+                "module example.com/m\n\ngo 1.22\n\nrequire example.com/dep v1.0.0\n",
+            ),
+            (
+                "vendor/example.com/dep/dep.go",
+                "package dep\n\nfunc Do() {}\n",
+            ),
+            (
+                "main.go",
+                "package main\n\nimport \"example.com/dep\"\n\nfunc main() {\n\tdep.Do() // ven\n}\n",
+            ),
+        ],
+        checks: &[Has("Do", "dep.Do() // ven", "exact")],
+    },
     // B1: another module of the root (go.work, `replace`) is the repository's.
     Case {
         lang: "go-rules-several-modules",

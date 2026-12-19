@@ -267,6 +267,14 @@ fn func_ret(t: &str) -> Option<&str> {
     (!r.is_empty()).then_some(r)
 }
 
+/// Go: the one type argument of an instance `*Box[V]`, which `elem` peels away when a repository
+/// type is named like a wrapper (the rules read its pinned name, which is not peeled).
+// shortcut: one type argument only; extend with a real miss.
+fn sole_targ(t: &str) -> Option<&str> {
+    let t = t.trim_start_matches('*');
+    targ_raw(t, 0).filter(|_| t.ends_with(']') && targ_raw(t, 1).is_none())
+}
+
 /// The index of the bracket closing the one at `open` (`[` or `(`).
 fn closing(t: &str, open: usize) -> Option<usize> {
     let (o, c) = match t.as_bytes().get(open)? {
@@ -473,6 +481,11 @@ struct Input {
     file_dir: Vec<Id>,
     pkg_var: Vec<(Id, Id, Id)>,
     fn_in: Vec<(Id, Id, Id)>,
+    /// Go: `GenRet(d, m, i, k)`: function `m` of package `d` returns its type parameter, which
+    /// parameter `i` binds as itself (k 0), as its element (1) or as its key (2);
+    /// `EArg(e, i, x)`: the call `e` has argument `i` = `x`.
+    gen_ret: Vec<(Id, Id, usize, u8)>,
+    e_arg: Vec<(Id, usize, Id)>,
     pkg_ref: Vec<(Id, Id)>,
     pkg_out: Vec<Id>,
     go_new: HashSet<Id>,
@@ -632,12 +645,27 @@ impl<'a> Builder<'a> {
         // Go: `g()` may call a variable `g` of function type.
         let v = (self.go && b.is_none()).then(|| self.name(m, s, at));
         let e = self.node(s, at);
-        let m = self.s.id(m);
+        let (name, m) = (m, self.s.id(m));
         match b {
             Some(b) => self.i.e_call.push((e, b, m)),
             None => self.i.e_call_free.push((e, m)),
         }
         self.i.e_call_val.extend(v.map(|v| (e, v)));
+        // EArg(e, i, x) <- Flag(go), the call e's argument i is the name or literal x.
+        // shortcut: an argument that is a call or another expression is not read; the result
+        // must be exactly a type parameter (not `[]P`, `*P`); follow them when a real miss shows up.
+        if self.go
+            && let Some((_, src)) = self.homes.and_then(|h| h.files.get(self.fi))
+        {
+            for (i, a) in go_call_args(src, recv, name, at).into_iter().enumerate() {
+                let x = match a {
+                    Some((false, n)) => self.name(n, s, at),
+                    Some((true, t)) => self.ty(t, s, at),
+                    None => continue,
+                };
+                self.i.e_arg.push((e, i, x));
+            }
+        }
         e
     }
 
@@ -955,6 +983,33 @@ impl<'a> Builder<'a> {
                     // FnIn(d, m, r) <- Flag(go), FileDir(fi, d), FnDef(fi, m, r).
                     if self.go || self.dart {
                         self.i.fn_in.push((dir, name, ret));
+                    }
+                    // GenRet(d, m, i, k) <- Flag(go), FileDir(fi, d), FnDef(fi, m, r), r a type
+                    //     parameter, i the first parameter binding it as itself, element or key.
+                    if self.go && self.tparams.iter().any(|&(n, _)| n == go_result(raw)) {
+                        let res = go_result(raw);
+                        let bind = s
+                            .params
+                            .iter()
+                            .map_while(|p| p.type_ref.as_ref().map(|t| t.raw.trim()))
+                            .take_while(|pt| !pt.starts_with("..."))
+                            .enumerate()
+                            .find_map(|(i, pt)| {
+                                let kind = if pt == res {
+                                    0
+                                } else if elem(pt, false) == Some(res) || sole_targ(pt) == Some(res)
+                                {
+                                    1
+                                } else if key(pt) == Some(res) {
+                                    2
+                                } else {
+                                    return None;
+                                };
+                                Some((i, kind))
+                            });
+                        if let Some((i, kind)) = bind {
+                            self.i.gen_ret.push((dir, name, i, kind));
+                        }
                     }
                     // Go: a function as a value, of its function type; only one taking a
                     // function is ranged over (`for u := range raw` of `raw(yield func(U) bool)`).
@@ -2706,6 +2761,65 @@ fn go_literal(src: &str, at: usize, name: &str) -> bool {
         && head.rsplit('.').next() == Some(name)
 }
 
+/// Go: the arguments of the call of `m` written at `at`, read from the source (the file's call
+/// sites are trimmed to the queried name). One line with several calls of `m`
+/// (`a, b := Id(x), Id(y)`, a case list, a package variable) gives none unless the call is
+/// written exactly at `at`; an explicit instantiation `Id[T](x)` gives none.
+fn go_call_args<'s>(
+    src: &'s str,
+    recv: Option<&ReceiverExpr>,
+    m: &str,
+    at: usize,
+) -> Vec<Option<(bool, &'s str)>> {
+    let needle = match recv {
+        None => m.to_string(),
+        Some(ReceiverExpr::Ident(p)) => format!("{p}.{m}("),
+        Some(_) => return Vec::new(),
+    };
+    let needle = if recv.is_none() {
+        format!("{needle}(")
+    } else {
+        needle
+    };
+    let Some(rest) = src.get(at..) else {
+        return Vec::new();
+    };
+    let line = rest.find('\n').unwrap_or(rest.len());
+    let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
+    let hits: Vec<usize> = rest[..line]
+        .match_indices(&needle)
+        .map(|(i, _)| i)
+        .filter(|&i| !rest[..i].ends_with(ident))
+        .collect();
+    let at_call = hits.first().copied().filter(|&i| i == 0);
+    let alone = (hits.len() == 1 && !rest[..line].trim_end().ends_with(',')).then(|| hits[0]);
+    let Some(i) = at_call.or(alone) else {
+        return Vec::new();
+    };
+    let open = i + needle.len() - 1;
+    let Some(inner) = closing(rest, open).and_then(|c| rest.get(open + 1..c)) else {
+        return Vec::new();
+    };
+    split_top_level(inner, ',')
+        .into_iter()
+        .map(|a| {
+            let a = a.trim().trim_start_matches('&');
+            if !a.starts_with(|c: char| c.is_ascii_digit())
+                && a.chars().all(|c| c.is_alphanumeric() || c == '_')
+                && !a.is_empty()
+            {
+                return Some((false, a));
+            }
+            match a.split_once('{') {
+                Some((head, _)) if a.ends_with('}') && !head.contains(['(', ' ']) => {
+                    Some((true, head))
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 /// C++: whether the call of `name` at `at` is written after `.` (`p.reset(`), not `->`.
 fn dot_call(src: &str, at: usize, name: &str) -> bool {
     let rest = src.get(at..).unwrap_or("");
@@ -4004,6 +4118,7 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
             .chain(inp.e_key.iter().copied())
             .chain(inp.e_call_val.iter().copied())
             .chain(inp.e_alt.iter().copied())
+            .chain(inp.e_arg.iter().map(|&(e, _, x)| (e, x)))
             .chain(inp.promote.iter().map(|&(e, _, p)| (e, p)))
             .chain(bound.iter().copied())
             .chain(pkg_val.iter().copied())
@@ -4046,6 +4161,13 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
     let fn_ret = |mm: Id| get(&fn_def, mm).filter(|&r| r != k.empty);
     // Go: a function or conversion of one package, the call's own or an import's.
     let fn_in: ByPair<Id> = Relation::from_iter(inp.fn_in.iter().map(|&(d, mm, r)| ((d, mm), r)));
+    let gen_ret: Relation<((Id, Id), (usize, u8))> =
+        Relation::from_iter(inp.gen_ret.iter().map(|&(d, mm, i, kd)| ((d, mm), (i, kd))));
+    let e_arg: Relation<((Id, usize), Id)> =
+        Relation::from_iter(inp.e_arg.iter().map(|&(e, i, x)| ((e, i), x)));
+    // (kind, argument, call) of each generic call whose result is its argument's type, read
+    // as itself, element or key.
+    let mut bind: Vec<(u8, Id, Id)> = Vec::new();
     let fn_in_ret = |d: Id, mm: Id| get(&fn_in, (d, mm)).filter(|&r| r != k.empty);
     let file_dir_of = |e: Id| {
         let fi = inp.e_file.get(e as usize)?;
@@ -4122,7 +4244,15 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
             let ds = own
                 .into_iter()
                 .chain(fi.into_iter().flat_map(|fi| get(&sees, fi)));
-            seeds.extend(ds.flat_map(|d| fn_in_ret(d, mm)).map(|r| (e, r)));
+            let ds: Vec<Id> = ds.collect();
+            seeds.extend(ds.iter().flat_map(|&d| fn_in_ret(d, mm)).map(|r| (e, r)));
+            // Bind(e, x, k) <- Flag(go), Need(e), ECallFree(e, m), (its package d as for FnIn),
+            //     GenRet(d, m, i, k), EArg(e, i, x).
+            for &d in &ds {
+                for (i, kd) in get(&gen_ret, (d, mm)) {
+                    bind.extend(get(&e_arg, (e, i)).map(|x| (kd, x, e)));
+                }
+            }
             continue;
         }
         // Dart: `f()`, `Foo()` is a function or class of a library the file sees; with none,
@@ -4181,6 +4311,13 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
                     .flat_map(|d| fn_in_ret(d, mm))
                     .map(|r| (e, r)),
             );
+            // Bind(e, x, k) <- Flag(go), Need(e), ECall(e, b, m), PkgRef(b, d), GenRet(d, m, i, k),
+            //     EArg(e, i, x).
+            for d in get(&pkg_ref, b).filter(|_| k.go) {
+                for (i, kd) in get(&gen_ret, (d, mm)) {
+                    bind.extend(get(&e_arg, (e, i)).map(|x| (kd, x, e)));
+                }
+            }
         } else if set(&mod_path, b) {
             seeds.extend(fn_ret(mm).map(|r| (e, r)));
         }
@@ -4207,7 +4344,8 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
         inp.e_alt
             .iter()
             .filter(|(e, _)| needed(e))
-            .map(|&(e, x)| (x, e)),
+            .map(|&(e, x)| (x, e))
+            .chain(bind.iter().filter(|b| b.0 == 0).map(|&(_, x, e)| (x, e))),
     );
     let need_promote: Relation<(Id, (Id, Id))> = Relation::from_iter(
         (inp.promote.iter())
@@ -4224,13 +4362,15 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
         inp.e_elem
             .iter()
             .filter(|(e, _)| needed(e))
-            .map(|&(e, b)| (b, e)),
+            .map(|&(e, b)| (b, e))
+            .chain(bind.iter().filter(|b| b.0 == 1).map(|&(_, x, e)| (x, e))),
     );
     let need_key: Relation<(Id, Id)> = Relation::from_iter(
         inp.e_key
             .iter()
             .filter(|(e, _)| needed(e))
-            .map(|&(e, b)| (b, e)),
+            .map(|&(e, b)| (b, e))
+            .chain(bind.iter().filter(|b| b.0 == 2).map(|&(_, x, e)| (x, e))),
     );
     let need_call: Relation<(Id, (Id, Id))> = Relation::from_iter(
         inp.e_call
