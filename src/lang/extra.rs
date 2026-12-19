@@ -72,7 +72,6 @@ impl LanguageLayer for DartLayer {
     fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
         let mut facts = empty_facts(path, LangId::Dart);
         walk_dart(tree.root_node(), source, None, None, &mut facts);
-        dart_lexical_calls(&mut facts, source);
         facts
     }
 }
@@ -1001,6 +1000,34 @@ fn walk_dart(
                 }
             }
         }
+        // `if (y is T) ..`: a local or parameter `y` is a `T` in the branch (Dart promotes no
+        // public field).
+        "if_statement" => {
+            let test = (node.child_by_field_name("condition"))
+                .filter(|c| c.kind() == "type_test_expression");
+            let name = test
+                .and_then(|t| t.named_child(0))
+                .filter(|n| n.kind() == "identifier");
+            let ty = (test.and_then(|t| named(t).into_iter().find(|k| k.kind() == "type_test")))
+                .and_then(|t| named(t).into_iter().find(|k| k.kind() == "type"));
+            if let (Some(n), Some(ty), Some(then), Some(sym)) = (
+                name,
+                ty,
+                node.child_by_field_name("consequence"),
+                cur_sym.and_then(|i| facts.symbols.get_mut(i)),
+            ) {
+                let n = node_text(n, src);
+                if sym.params.iter().any(|p| p.name == n) || sym.locals.iter().any(|l| l.name == n)
+                {
+                    sym.locals.push(LocalBinding {
+                        name: n.to_string(),
+                        decl_byte: then.start_byte(),
+                        scope_span: node_span(then),
+                        source: TypeSource::Explicit(TypeRef::from_raw(node_text(ty, src))),
+                    });
+                }
+            }
+        }
         "function_expression" => {
             if let Some(sym) = cur_sym.and_then(|i| facts.symbols.get_mut(i)) {
                 sym.locals.extend(dart_closure_params(node, src));
@@ -1026,8 +1053,8 @@ fn walk_dart(
                         byte_offset: node.start_byte(),
                     });
                 } else if func.kind() == "identifier" {
-                    // Inside a class a bare `save()` is an implicit `this.save()` (see
-                    // `dart_lexical_calls` for the top-level function it may mean instead).
+                    // Inside a class a bare `save()` is an implicit `this.save()`, unless the
+                    // lexical scope has a `save` (the rules decide, knowing the imports).
                     let mut call = plain_call(func, src, cur_type, cur_sym, node);
                     call.receiver = cur_type.map(|_| ReceiverExpr::This);
                     facts.calls.push(call);
@@ -1194,9 +1221,15 @@ fn dart_closure_params(lambda: Node<'_>, src: &[u8]) -> Vec<LocalBinding> {
     if let Some(pl) = lambda.child_by_field_name("parameters") {
         dart_params(pl, src, &mut params);
     }
-    let (mut typed, untyped): (Vec<ParamDef>, Vec<ParamDef>) =
-        params.into_iter().partition(|p| p.type_ref.is_some());
-    let mut out: Vec<LocalBinding> = (typed.drain(..))
+    // By position, a typed parameter's left empty: the callee's callback type numbers them so.
+    let names: Vec<String> = (params.iter())
+        .map(|p| match p.type_ref {
+            Some(_) => String::new(),
+            None => p.name.clone(),
+        })
+        .collect();
+    let count = params.len();
+    let mut out: Vec<LocalBinding> = (params.into_iter())
         .filter_map(|p| {
             Some(LocalBinding {
                 name: p.name,
@@ -1206,7 +1239,6 @@ fn dart_closure_params(lambda: Node<'_>, src: &[u8]) -> Vec<LocalBinding> {
             })
         })
         .collect();
-    let names: Vec<String> = untyped.into_iter().map(|p| p.name).collect();
     // The call the closure is an argument of.
     let Some(args) = lambda.parent().filter(|a| a.kind() == "arguments") else {
         return out;
@@ -1233,9 +1265,13 @@ fn dart_closure_params(lambda: Node<'_>, src: &[u8]) -> Vec<LocalBinding> {
     let Some(method) = method else {
         return out;
     };
+    // `m.forEach((k, v) => ..)` takes a map's key and value (the rules read the receiver's two
+    // type arguments); a closure of another arity takes no element.
+    let map_pair = count == 2 && matches!(method, "forEach" | "map");
     match receiver.as_ref() {
-        Some(r) if DART_ELEMENT_METHODS.contains(&method) => {
-            out.extend(names.first().map(|p| LocalBinding {
+        Some(r) if DART_ELEMENT_METHODS.contains(&method) && !map_pair => {
+            let one = names.first().filter(|p| count == 1 && !p.is_empty());
+            out.extend(one.map(|p| LocalBinding {
                 name: p.clone(),
                 decl_byte: lambda.start_byte(),
                 scope_span: node_span(lambda),
@@ -1298,7 +1334,7 @@ fn dart_infer(val: Node<'_>, src: &[u8]) -> Option<TypeSource> {
                 "identifier" => {
                     let name = node_text(f, src);
                     if name.chars().next().is_some_and(|c| c.is_uppercase()) {
-                        return Some(TypeSource::Constructed(name.to_string()));
+                        return Some(TypeSource::Constructed(dart_constructed(val, name, src)));
                     }
                     Some(TypeSource::CallReturn {
                         receiver: None,
@@ -1360,7 +1396,8 @@ fn dart_recv(n: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
                 }
                 // `Foo().save()`: a construction.
                 "identifier" if node_text(f, src).starts_with(char::is_uppercase) => {
-                    return Some(ReceiverExpr::Constructed(node_text(f, src).to_string()));
+                    let t = dart_constructed(n, node_text(f, src), src);
+                    return Some(ReceiverExpr::Constructed(t));
                 }
                 "identifier" => (None, f),
                 _ => return None,
@@ -1383,6 +1420,12 @@ fn dart_recv(n: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
                 }
                 b => ReceiverExpr::Field(Arc::new(b), p),
             })
+        }
+        // `[1].m()`, `<T>[].m()`.
+        "list_literal" => {
+            let targs = named(n).into_iter().find(|k| k.kind() == "type_arguments");
+            let targs = targs.map_or("", |a| node_text(a, src));
+            Some(ReceiverExpr::Constructed(format!("List{targs}")))
         }
         "this" => Some(ReceiverExpr::This),
         // `super.m()`: the keyword is the object, an unnamed node.
@@ -1482,6 +1525,16 @@ fn dart_directive(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
             original_name = format!("{kw}:{}", ids.join(","));
         }
     }
+    // `part of old;` names its library, not its file: the session finds the file whose `part`
+    // names this one.
+    if uris.is_empty() && node.kind() == "part_of_directive" {
+        facts.imports.push(Import {
+            local_name,
+            original_name,
+            module_path: String::new(),
+        });
+        return;
+    }
     for uri in uris {
         facts.imports.push(Import {
             local_name: local_name.clone(),
@@ -1493,6 +1546,15 @@ fn dart_directive(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
     }
 }
 
+/// The type `Foo()` or `Foo<T>()` (call `call` of `name`) constructs, its type arguments kept:
+/// an inherited member returning `T` returns the argument.
+fn dart_constructed(call: Node<'_>, name: &str, src: &[u8]) -> String {
+    let f = call.child_by_field_name("function").map(unwrap_parens);
+    let targs = (f.filter(|f| f.kind() == "instantiation_expression"))
+        .and_then(|f| f.child_by_field_name("type_arguments"));
+    format!("{name}{}", targs.map_or("", |a| node_text(a, src)))
+}
+
 /// Callee of a call, past `(f)` and explicit type arguments (`f<T>()`, `o.read<T>()`).
 fn dart_callee(call: Node<'_>) -> Option<Node<'_>> {
     let f = unwrap_parens(call.child_by_field_name("function")?);
@@ -1500,41 +1562,6 @@ fn dart_callee(call: Node<'_>) -> Option<Node<'_>> {
         return f.child_by_field_name("function").map(unwrap_parens);
     }
     Some(f)
-}
-
-/// Dart looks a bare name up lexically before it reads it as `this.m()`: inside a class that
-/// does not declare `m` itself, a top-level function `m` of the file is meant, not an inherited
-/// method.
-/// shortcut: only the file's own functions; those of the library's other parts and of imports
-/// hide an inherited member too.
-fn dart_lexical_calls(facts: &mut FileFacts, src: &[u8]) {
-    let top: Vec<&str> = (facts.symbols.iter())
-        .filter(|s| s.owner_type.is_none() && s.kind == SymbolKind::Function)
-        .map(|s| s.name.as_str())
-        .collect();
-    let declares = |t: &str, m: &str| {
-        (facts.symbols.iter()).any(|s| s.name == m && s.owner_type.as_deref() == Some(t))
-    };
-    let written_bare = |c: &CallSite| {
-        let at = c.byte_offset;
-        src.get(at..at + c.callee_name.len()) == Some(c.callee_name.as_bytes())
-    };
-    let free: Vec<usize> = (facts.calls.iter().enumerate())
-        .filter(|(_, c)| {
-            matches!(c.receiver, Some(ReceiverExpr::This))
-                && top.contains(&c.callee_name.as_str())
-                && written_bare(c)
-                && c.enclosing_type
-                    .as_deref()
-                    .is_some_and(|t| !declares(t, &c.callee_name))
-        })
-        .map(|(i, _)| i)
-        .collect();
-    for i in free {
-        if let Some(c) = facts.calls.get_mut(i) {
-            c.receiver = None;
-        }
-    }
 }
 
 // --- Lua ---

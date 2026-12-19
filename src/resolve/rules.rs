@@ -21,8 +21,8 @@ use datafrog::{Iteration, Relation};
 use super::twins::{GLOBAL, match_ns};
 use super::{Confidence, in_module, module_dir_name, removed_type};
 use crate::ir::{
-    CallSite, FileFacts, LangId, RETURN_LOCAL, ReceiverExpr, SymbolKind, TypeDef, TypeKind,
-    TypeSource, callback_param_type, split_top_level,
+    CallSite, FileFacts, LangId, RETURN_LOCAL, ReceiverExpr, SymbolDef, SymbolKind, TypeDef,
+    TypeKind, TypeSource, callback_param_type, normalize_type_name, split_top_level,
 };
 
 type Id = u32;
@@ -333,8 +333,10 @@ struct Input {
     /// `Param(s, n, t)`: a typed parameter; `ParamName(s, n)`: any parameter.
     param: Vec<(Id, Id, Id)>,
     param_name: Vec<(Id, Id)>,
-    /// `ExtOf(cls, m, x)`: static class `cls` declares extension method `m` of type `x`.
-    ext_of: Vec<(Id, Id, Id)>,
+    /// `ExtOf(cls, m, x, d)`: static class `cls` (in package or library `d`) declares extension
+    /// method `m` of type `x`; Dart: `ExtSym(s)`, symbol `s` is an extension's member.
+    ext_of: Vec<(Id, Id, Id, Id)>,
+    ext_sym: HashSet<Id>,
     /// `SymOwner(s, o)`: symbol `s` is a member of `o`; `SymTop(s, t)`: `t` is its file's top
     /// level; `SymBound(s, p, b)`: type parameter `p` is bounded by `b` in `s`.
     sym_owner: Vec<(Id, Id)>,
@@ -386,6 +388,11 @@ struct Input {
     /// `Open(fi)`: one it sees is a repository URI no loaded file answers.
     sees: Vec<(Id, Id)>,
     dart_open: HashSet<Id>,
+    /// Dart: `ExtSees(fi, d)`, file `fi` imports library `d` (with a prefix or not) as the
+    /// combinators let the queried extension through; `Heritage(t, bases, mixins)`, the types
+    /// whose bodies `t` inherits: its superclass (a mixin's `on` types) and its mixins in order.
+    ext_sees: HashSet<(Id, Id)>,
+    heritage: HashMap<Id, (Vec<Id>, Vec<Id>)>,
 }
 
 /// Flattens receiver and type-source trees into expression facts.
@@ -661,6 +668,20 @@ impl<'a> Builder<'a> {
                 let h = self.t_head(go_embedded(body, sup).unwrap_or(sup));
                 self.i.implements.push((tn, h));
             }
+            if let Some(h) = self.homes.filter(|_| self.dart) {
+                let src = h.files.get(self.fi).map_or("", |x| x.1);
+                let head = src.get(t.span.start_byte..t.span.end_byte).unwrap_or("");
+                let head = head.split(['{', ';']).next().unwrap_or("");
+                let (bases, mixins) = dart_heritage(head);
+                let mut ids = |v: Vec<String>| -> Vec<Id> {
+                    (v.iter())
+                        .filter_map(|n| t.supertypes.iter().find(|s| *s == n))
+                        .map(|s| self.t_head(s))
+                        .collect()
+                };
+                let her = (ids(bases), ids(mixins));
+                self.i.heritage.insert(tn, her);
+            }
             if self.cxx {
                 let src = self
                     .homes
@@ -739,7 +760,10 @@ impl<'a> Builder<'a> {
                     let o = self.t(o);
                     if let Some(cls) = &s.trait_name {
                         let cls = self.s.id(cls);
-                        self.i.ext_of.push((cls, name, o));
+                        self.i.ext_of.push((cls, name, o, dir));
+                        if self.dart {
+                            self.i.ext_sym.insert(id);
+                        }
                     }
                     self.i.sym_owner.push((id, o));
                     self.i.method.push((o, name, ret, id));
@@ -823,6 +847,35 @@ impl<'a> Builder<'a> {
 // Pin(fi, n, o)            <- Import(fi, n, o, _), (o != n), !Twin(o).
 // `ModuleFile(fi, p, fj)`: module path `p` written in `fi` is file `fj` (`crate::`, `self::`,
 // `super::` from the crate root or the file's module; another crate's by its path's tail).
+
+/// Dart: the types a declaration's header (`class X extends A with M, N implements I`, `mixin M
+/// on A`, `class X = A with M`) inherits bodies from: its superclass or `on` types, then its
+/// mixins in order; an interface gives none. Names as `normalize_type_name` has them.
+fn dart_heritage(head: &str) -> (Vec<String>, Vec<String>) {
+    let mut flat = String::new();
+    let mut depth = 0usize;
+    for ch in head.chars() {
+        match ch {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => flat.push(' '),
+            _ if depth == 0 => flat.push(ch),
+            _ => {}
+        }
+    }
+    let (mut bases, mut mixins, mut at) = (Vec::new(), Vec::new(), 0u8);
+    for w in flat.split_whitespace() {
+        match w {
+            "extends" | "on" | "=" => at = 1,
+            "with" => at = 2,
+            "implements" => at = 0,
+            w if at == 1 => bases.push(normalize_type_name(w)),
+            w if at == 2 => mixins.push(normalize_type_name(w)),
+            _ => {}
+        }
+    }
+    (bases, mixins)
+}
 
 /// Dart: a combinator `show:A,b` or `hide:A,b` (see `dart_directive`) as what it shows (all,
 /// or the names) and hides.
@@ -2228,6 +2281,7 @@ pub(super) fn callers<'a>(
     let mut path_calls = HashSet::new();
     let mut qual_calls = HashSet::new();
     let mut dot_calls = HashSet::new();
+    let mut lex = Vec::new();
     let mut sym_base: Id = 0;
     for (fi, (f, src)) in files.iter().enumerate() {
         let decided = only.is_none_or(|o| decided(o.langs, o.headers, f));
@@ -2252,10 +2306,36 @@ pub(super) fn callers<'a>(
                 let t = b.t(t);
                 b.i.call_in.push((id, t));
             }
+            // Dart: a bare `m()` in a class or extension means what the lexical scope declares
+            // first: the class's own member (not an inherited one), an extension's own member
+            // (`E(this).m()`); else a top-level `m` (decided below), else `this.m()`.
+            let lexical = (dart && matches!(c.receiver, Some(ReceiverExpr::This)))
+                .then(|| src.get(c.byte_offset..))
+                .flatten()
+                .is_some_and(|r| r.starts_with(name));
+            let ext = (c.enclosing_symbol.and_then(|i| f.symbols.get(i)))
+                .and_then(|s| s.trait_name.as_deref())
+                .filter(|_| lexical);
+            let own = |s: &SymbolDef| match ext {
+                Some(e) => s.trait_name.as_deref() == Some(e),
+                None => s.trait_name.is_none() && s.owner_type == c.enclosing_type,
+            };
+            let declared = f.symbols.iter().any(|s| s.name == name && own(s))
+                || (f.types.iter().filter(|_| ext.is_none()))
+                    .filter(|t| Some(&t.name) == c.enclosing_type.as_ref())
+                    .any(|t| t.fields.iter().any(|fd| fd.name == name));
             match &c.receiver {
+                Some(_) if let Some(e) = ext.filter(|_| declared) => {
+                    let e = b.ty(e, s, c.byte_offset);
+                    b.how_ty.insert(e, "this/self");
+                    b.i.call_recv.push((id, e));
+                }
                 Some(r) => {
                     let e = b.recv(r, s, c.byte_offset);
                     b.i.call_recv.push((id, e));
+                    if lexical && !declared {
+                        lex.push((id, fi as Id));
+                    }
                 }
                 // C++ `const_cast<const Node*>(this)->m(`: the cast names a declared class.
                 None if let Some(t) = cxx_cast(src, c.byte_offset, name)
@@ -2338,12 +2418,18 @@ pub(super) fn callers<'a>(
         }
         // Sees(fi, d) <- Flag(dart), DartLib(fi, "", d).
         // Open(fi) <- Flag(dart), DartLib(fi, _, d), (Undecided(d) or !Loaded(d)).
+        // An extension applies where its library is imported, a prefix's too.
+        // ExtSees(fi, d) <- Flag(dart), Query(o, _), DartLib(fi, _, d), Admits(d, o).
         for (fi, c) in o.ctx.iter().enumerate().filter(|_| dart) {
             let by_lib = homes.as_ref().map(|h| &h.by_lib);
             for l in &c.dart {
                 let key = l
                     .key()
                     .filter(|k| by_lib.is_some_and(|m| m.contains_key(k)));
+                if let Some(k) = key.filter(|_| !owner.is_empty() && l.admits(owner)) {
+                    let d = b.s.cow(Cow::Owned(k.to_string()));
+                    b.i.ext_sees.insert((fi as Id, d));
+                }
                 match key {
                     Some(k) if l.prefix.is_empty() => {
                         let d = b.s.cow(Cow::Owned(k.to_string()));
@@ -2357,6 +2443,37 @@ pub(super) fn callers<'a>(
                 }
             }
         }
+    }
+    // Dart: a bare `m()` its class does not declare is the top-level function (or variable)
+    // `m` of its library or of a library it sees; with none, `this.m()`, only probably when it
+    // sees a library no loaded file answers.
+    // LexFree(c) <- Flag(dart), Lex(c), CallFile(c, fi), FileDir(fi, l), (FnIn(l, m, _) or
+    //     PkgVar(l, m, _)).
+    // LexFree(c) <- Flag(dart), Lex(c), CallFile(c, fi), Sees(fi, d), (FnIn(d, m, _) or
+    //     PkgVar(d, m, _)).
+    // LexOpen(c) <- Flag(dart), Lex(c), !LexFree(c), CallFile(c, fi), Open(fi).
+    let mut lex_open = HashSet::new();
+    if dart && !lex.is_empty() {
+        let mi = b.s.id(name);
+        let libs: HashSet<Id> = (b.i.fn_in.iter().map(|&(d, n, _)| (d, n)))
+            .chain(b.i.pkg_var.iter().map(|&(d, n, _)| (d, n)))
+            .filter(|&(_, n)| n == mi)
+            .map(|(d, _)| d)
+            .collect();
+        let free: HashSet<Id> = (lex.iter())
+            .filter(|&&(_, fi)| {
+                let own = b.i.file_dir.get(fi as usize);
+                own.is_some_and(|l| libs.contains(l))
+                    || (b.i.sees.iter()).any(|&(f2, d)| f2 == fi && libs.contains(&d))
+            })
+            .map(|&(c, _)| c)
+            .collect();
+        b.i.call_recv.retain(|(c, _)| !free.contains(c));
+        b.i.call_bare.extend(free.iter().copied());
+        lex_open = (lex.iter())
+            .filter(|&&(c, fi)| !free.contains(&c) && b.i.dart_open.contains(&fi))
+            .map(|&(c, _)| c)
+            .collect();
     }
     let (o, m) = (b.s.id(owner), b.s.id(name));
     // The queried owner as each of its definitions' files names it, and undecided.
@@ -2498,6 +2615,9 @@ pub(super) fn callers<'a>(
             .map(|d| b.s.cow(Cow::Owned(d)))
             .collect(),
         dart,
+        lex_open,
+        elem_fields: ["first", "last", "single"].map(|x| b.s.id(x)).into(),
+        pair_methods: ["forEach", "map"].map(|x| b.s.id(x)).into(),
     };
     let funcs = Funcs::new(&mut b.s, cxx);
     let mut consts = consts;
@@ -2608,6 +2728,32 @@ pub(super) fn callers<'a>(
             .collect()
     };
     (out, names(wants), names(aliases), unresolved)
+}
+
+/// Dart: what `Runs(t, _)` holds (see `solve`), `t` reached at `depth` up the heritage.
+fn dart_runs(
+    t: Id,
+    her: &HashMap<Id, (Vec<Id>, Vec<Id>)>,
+    supers: &Relation<(Id, Id)>,
+    defines: &dyn Fn(Id) -> bool,
+    depth: u8,
+) -> Vec<Id> {
+    if defines(t) {
+        return vec![t];
+    }
+    if depth > 32 {
+        return Vec::new();
+    }
+    let up: Vec<Id> = match her.get(&t) {
+        Some((bases, mixins)) => match mixins.iter().rev().find(|&&y| defines(y)) {
+            Some(&y) => return vec![y],
+            None => bases.clone(),
+        },
+        None => get(supers, t).collect(),
+    };
+    (up.into_iter())
+        .flat_map(|b| dart_runs(b, her, supers, defines, depth + 1))
+        .collect()
 }
 
 /// Whether the call at `at` is written on `static_cast<D*>(this)` (or `<D&>(*this)`), as a
@@ -2741,8 +2887,13 @@ struct Consts {
     go: bool,
     lib_o: Option<Id>,
     fn_dirs: Vec<Id>,
-    /// Dart in the rules-only mode (`fn_dirs` holds the function's libraries).
+    /// Dart in the rules-only mode (`fn_dirs` holds the function's libraries); `LexOpen(c)`.
     dart: bool,
+    lex_open: HashSet<Id>,
+    /// Dart: a collection's element getters; the map methods whose closure takes a key and a
+    /// value.
+    elem_fields: HashSet<Id>,
+    pair_methods: HashSet<Id>,
 }
 
 /// The string functions as relations over every interned string, closed under themselves
@@ -2918,9 +3069,12 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
 
     // ---- Hierarchy: declared supertypes and, with structural interfaces (Go), every interface
     // whose methods the queried owner all defines.
-    // Defines(o, m) <- Method(o, m, _, _).
-    let defines: Relation<(Id, Id)> =
-        Relation::from_iter(inp.method.iter().map(|&(o, m, _, _)| (o, m)));
+    // Defines(o, m) <- Method(o, m, _, s), !ExtSym(s).    (an extension's member is no override)
+    let defines: Relation<(Id, Id)> = Relation::from_iter(
+        (inp.method.iter())
+            .filter(|&&(_, _, _, s)| !inp.ext_sym.contains(&s))
+            .map(|&(o, m, _, _)| (o, m)),
+    );
     let trait_def: Relation<Id> = Relation::from_iter(inp.trait_def.iter().copied());
     let mut supers: Vec<(Id, Id)> = Vec::new();
     // Super(t, s) <- Implements(t, s).
@@ -3444,6 +3598,29 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
     let method_sym: ByPair<Id> =
         Relation::from_iter(method_of.iter().map(|&(h, mm, _, s)| ((h, mm), s)));
     let self_heads: Relation<Id> = Relation::from_iter(f.self_head.iter().map(|&(t, ())| t));
+    // Dart: types of a declared type, whose members are its own; outside ones of two type
+    // arguments (a map's key and value).
+    let declared_t: Relation<Id> = Relation::from_iter(
+        (f.head.iter())
+            .filter(|&&(_, h)| set(&type_decl, h))
+            .map(|&(t, _)| t),
+    );
+    let pairs: Relation<(Id, ())> = Relation::from_iter(
+        (f.targ.iter())
+            .filter(|&&((t, i), _)| i == 1 && !set(&declared_t, t))
+            .filter(|&&((t, _), _)| get(&f.targ, (t, 2)).next().is_none())
+            .map(|&((t, _), _)| (t, ())),
+    );
+    let need_elem_field: Relation<(Id, Id)> = Relation::from_iter(
+        (inp.e_field.iter())
+            .filter(|&&(e, _, fl)| k.dart && needed(&e) && k.elem_fields.contains(&fl))
+            .map(|&(e, b, _)| (b, e)),
+    );
+    let need_cb_pair: Relation<(Id, (Id, usize))> = Relation::from_iter(
+        (inp.e_cb.iter())
+            .filter(|&&(e, _, mm, ..)| k.dart && needed(&e) && k.pair_methods.contains(&mm))
+            .map(|&(e, b, _, _, j)| (b, (e, j))),
+    );
     let mut it = Iteration::new();
     let et = it.variable::<(Id, Id)>("expr_type");
     let et_by_t = it.variable::<(Id, Id)>("expr_type_by_type");
@@ -3469,6 +3646,10 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
     let cb_at = it.variable::<(Id, (Id, Id, usize, usize))>("callback_on_type");
     let cb_at_h = it.variable::<((Id, Id), (Id, usize, usize))>("callback_on_head");
     let cb_sym = it.variable::<((Id, usize, usize), Id)>("callback_of_method");
+    let elem_field_at = it.variable::<(Id, Id)>("element_getter_of_type");
+    let elem_field_out = it.variable::<(Id, Id)>("element_getter_of_outside_type");
+    let pair_at = it.variable::<(Id, (Id, usize))>("pair_callback_on_type");
+    let pair_arg = it.variable::<((Id, usize), Id)>("pair_callback_type_arg");
     et.extend(seeds);
     while it.changed() {
         // ExprType(e, t) <- Need(e), Bound(e, v), ExprType(v, t).
@@ -3569,6 +3750,19 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
         });
         cb_sym.from_join(&cb_at_h, &method_sym, |_, &(e, i, j), &s| ((s, i, j), e));
         et.from_join(&cb_sym, &cb_arg, |_, &e, &t| (e, t));
+        // Dart: `xs.first` (`.last`, `.single`) of an outside collection is an element.
+        // ExprType(e, el) <- Flag(dart), Need(e), EField(e, b, f), ElemField(f), ExprType(b, t),
+        //     !TypeDecl(head(t)), let Some(el) = elem(t).
+        elem_field_at.from_join(&et, &need_elem_field, |_, &t, &e| (t, e));
+        elem_field_out.from_antijoin(&elem_field_at, &declared_t, |&t, &e| (t, e));
+        et.from_join(&elem_field_out, &f.elem, |_, &e, &el| (e, el));
+        // Dart: `m.forEach((k, v) => ..)` on an outside type of two type arguments takes them.
+        // ExprType(e, a) <- Flag(dart), Need(e), ECb(e, b, m, _, j), PairMethod(m),
+        //     ExprType(b, t), !TypeDecl(head(t)), (targ(t, 1).is_some()), (targ(t, 2).is_none()),
+        //     let Some(a) = targ(t, j).
+        pair_at.from_join(&et, &need_cb_pair, |_, &t, &x| (t, x));
+        pair_arg.from_join(&pair_at, &pairs, |&t, &(e, j), _| ((t, j), e));
+        et.from_join(&pair_arg, &f.targ, |_, &e, &a| (e, a));
         // `type A = B` and `use x::B as A` (re-exports included), chained.
         // ExprType(e, a) <- ExprType(e, t), let h = head(t), Alias(h, a).
         et_by_t.from_map(&et, |&(e, t)| (t, e));
@@ -3997,12 +4191,24 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
                 .get(&c)
                 .is_some_and(|e| inp.e_super.binary_search(e).is_ok())
     };
+    // ... but in a mixin `super` is whatever precedes the mixin where it is applied: the `on`
+    // type's `m` or an override of it (a class or an `on` mixin below the type) through the
+    // hierarchy, another mixin's probably.
+    // MixSuper(c) <- SuperCall(c), CallIn(c, t), TraitDef(t).
+    // Hit(c, 3) <- MixSuper(c), CallIn(c, t), Query(o, m), TraitDef(o), Defines(o, m), (o != t).
+    let mix_super = |c: Id| on_super(c) && get(&call_in, c).any(|t| set(&trait_def, t));
+    for &(c, _) in inp.call_recv.iter().filter(|&&(c, _)| mix_super(c)) {
+        let other = |o: Id| set(&trait_def, o) && defines_m(o) && !get(&call_in, c).any(|t| t == o);
+        hits.extend(os.iter().copied().filter(|&o| other(o)).map(|o| (c, 3, o)));
+    }
     for &(c, x) in recv_ty.iter().filter(|_| k.bare.is_none()) {
         if is_o(x) {
-            // Hit(c, 0) <- Query(o, m), Call(c, m), RecvTy(c, o), CallRecv(c, e), !Erased(e).
-            // Hit(c, 1) <- Query(o, m), Call(c, m), RecvTy(c, o), CallRecv(c, e), Erased(e).
+            // Hit(c, 0) <- Query(o, m), Call(c, m), RecvTy(c, o), CallRecv(c, e), !Erased(e),
+            //     !MixSuper(c).
+            // Hit(c, 1) <- Query(o, m), Call(c, m), RecvTy(c, o), CallRecv(c, e),
+            //     (Erased(e) or MixSuper(c)).
             if let Some(&e) = recv_of.get(&c) {
-                hits.push((c, if set(&erased, e) { 1 } else { 0 }, x));
+                hits.push((c, u8::from(set(&erased, e) || mix_super(c)), x));
             }
             // Hit(c, 0) <- Query(o, m), Call(c, m), RecvTy(c, o), CallBare(c).
             if call_bare.contains(&c) {
@@ -4028,10 +4234,17 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
         //     Sub(y, o), Defines(y, m).
         // Hit(c, 1) <- Flag(5), Query(o, m), Call(c, m), RecvTy(c, x), Sub(x, o), Virtual(x),
         //     Sub(y, x), Defines(y, m).
-        // Dart: a mixin applied on the way overrides the superclass's `m` (`class X extends O
-        // with M`): a mixin `x` has that the owner has not.
-        // Hit(c, 1) <- Flag(dart), Query(o, m), Call(c, m), RecvTy(c, x), Sub(x, o), Sub(x, y),
-        //     TraitDef(y), Defines(y, m), !Sub(o, y), (y != o).
+        // Dart: `x` runs the body `Runs` finds, following bodies only (a mixin applied later
+        // wins; an interface gives none); the owner's is reached only through the hierarchy
+        // when another runs or none is known.
+        // Runs(t, t) <- Flag(dart), Defines(t, m).
+        // Runs(t, y) <- Flag(dart), !Defines(t, m), Mixin(t, i, y), Defines(y, m),
+        //     !(Mixin(t, j, z), (j > i), Defines(z, m)).
+        // Runs(t, r) <- Flag(dart), !Defines(t, m), !(Mixin(t, _, y), Defines(y, m)), Base(t, b),
+        //     Runs(b, r).
+        // Runs(t, r) <- Flag(dart), !Defines(t, m), !Heritage(t, _, _), Super(t, s), Runs(s, r).
+        // Hit(c, 1) <- Flag(dart), Query(o, m), Call(c, m), RecvTy(c, x), Sub(x, o),
+        //     ((Runs(x, r), !Query(r, m)) or !Runs(x, _)).
         // C++: a qualified call (`X::m(`) never dispatches: it runs the body first up from `x`,
         // the owner's only when neither `x` nor a class on the way declares `m`.
         // Hit(c, 0) <- Flag(5), QualCall(c), Query(o, m), RecvTy(c, x), Sub(x, o),
@@ -4039,13 +4252,15 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
         let qual = k.f5 && k.qual_calls.contains(&c);
         if sub_o(x) && k.any != Some(x) {
             let middle = || {
-                (overriders.iter()).any(|&y| {
-                    let mixin = k.dart && set(&trait_def, y) && !o_sub(y);
-                    is_sub(x, y) && !is_o(y) && (mixin || os.iter().any(|&o| is_sub(y, o)))
-                })
+                (overriders.iter())
+                    .any(|&y| is_sub(x, y) && !is_o(y) && os.iter().any(|&o| is_sub(y, o)))
             };
             let below = || virt(x) && !on_super(c) && overriders.iter().any(|&y| is_sub(y, x));
-            let shadowed = defines_m(x) || cxx_like && middle();
+            let runs = || dart_runs(x, &inp.heritage, &supers, &defines_m, 0);
+            let shadowed = match k.dart {
+                true => runs().is_empty() || !runs().into_iter().all(is_o),
+                false => defines_m(x) || k.f5 && middle(),
+            };
             match qual {
                 true if shadowed => {}
                 true => hits.push((c, 0, x)),
@@ -4053,7 +4268,7 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
             }
         }
         // Hit(c, 1) <- Query(o, m), Call(c, m), RecvTy(c, tr), Sub(o, tr), Defines(tr, m),
-        //     (!Flag(4) or TraitDef(tr)), !SuperCall(c).
+        //     (!Flag(4) or TraitDef(tr)), (!SuperCall(c) or (MixSuper(c), !CallIn(c, o))).
         // C++: or `tr` inherits the `m` the owner overrides (`Other* o; o->m()`, `Sub : Other`).
         // Hit(c, 1) <- Flag(5), Query(o, m), Defines(o, m), Call(c, m), RecvTy(c, tr),
         //     Sub(o, tr), Sub(tr, a), Defines(a, m).
@@ -4062,7 +4277,7 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
         if o_sub(x)
             && (defines_m(x) || inherits())
             && (!k.f4 || set(&trait_def, x))
-            && !on_super(c)
+            && (!on_super(c) || mix_super(c) && !get(&call_in, c).any(is_o))
             && !qual
         {
             hits.push((c, 1, x));
@@ -4109,30 +4324,65 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
             false => from.iter().any(|d| k.fn_dirs.contains(d)).then_some(0),
         }
     };
+    // Hit(c, 3) <- Flag(dart), Query("", m), LexOpen(c).
     if k.bare.is_none() && o == k.empty && (fn_names.contains(&m) || any_def) {
         hits.extend((inp.call_bare.iter()).filter_map(|&c| dart_free(c).map(|l| (c, l, k.empty))));
+        hits.extend(k.lex_open.iter().map(|&c| (c, 3, k.empty)));
     }
     // C#/VB extension methods: the receiver is the extended (`this`) parameter.
+    // Dart: an instance member of the receiver's type (its own or a supertype's) wins over an
+    // extension's, which applies only where its library is imported: probably where the file
+    // imports a library no loaded file answers. Another extension's explicit application
+    // (`OrderX(o).m()`) is none of it.
+    // InstHas(t) <- Defines(t, m).
+    // InstHas(t) <- Sub(t, y), Defines(y, m).
+    // ExtName(t) <- ExtOf(t, _, _, _).
+    // Seen(c, d, 0) <- CallFile(c, fi), ExtSees(fi, d).
+    // Seen(c, d, 3) <- CallFile(c, fi), !ExtSees(fi, d), Open(fi).
+    // Hit(c, l) <- Flag(dart), Query(o, m), ExtOf(o, m, x, d), Call(c, m), RecvTy(c, t),
+    //     (t == x or Sub(t, x)), !InstHas(t), Seen(c, d, l).
+    // Hit(c, 3) <- Flag(dart), Query(o, m), ExtOf(o, m, x, d), !TypeDecl(x), Call(c, m),
+    //     RecvTy(c, t), !TypeDecl(t), (t != x), !ExtName(t), Seen(c, d, _).
+    let inst_has = |t: Id| defines_m(t) || get(&sub, t).any(defines_m);
+    let ext_names: HashSet<Id> = inp.ext_of.iter().map(|&(cls, ..)| cls).collect();
+    let seen = |c: Id, d: Id| -> Option<u8> {
+        let fi = get(&call_file_r, c).next()?;
+        match inp.ext_sees.contains(&(fi, d)) {
+            true => Some(0),
+            false => inp.dart_open.contains(&fi).then_some(3),
+        }
+    };
     if k.f3 {
-        for &(_, _, x) in inp
+        for &(_, _, x, d) in inp
             .ext_of
             .iter()
-            .filter(|&&(cls, mm, _)| cls == o && mm == m)
+            .filter(|&&(cls, mm, _, _)| cls == o && mm == m)
         {
             for &(c, t) in recv_ty.iter() {
-                // Hit(c, 0) <- Flag(3), Query(o, m), ExtOf(o, m, x), Call(c, m), RecvTy(c, x).
-                // Hit(c, 0) <- Flag(3), Query(o, m), ExtOf(o, m, x), Call(c, m), RecvTy(c, t),
+                if k.dart {
+                    let on = t == x || is_sub(t, x);
+                    let label = seen(c, d).filter(|_| !ext_names.contains(&t));
+                    if let Some(l) = label.filter(|_| on && !inst_has(t)) {
+                        hits.push((c, l, t));
+                    }
+                    if label.is_some() && !set(&type_decl, x) && !set(&type_decl, t) && t != x {
+                        hits.push((c, 3, t));
+                    }
+                    continue;
+                }
+                // Hit(c, 0) <- Flag(3), Query(o, m), ExtOf(o, m, x, _), Call(c, m), RecvTy(c, x).
+                // Hit(c, 0) <- Flag(3), Query(o, m), ExtOf(o, m, x, _), Call(c, m), RecvTy(c, t),
                 //     Sub(t, x).
                 if t == x || is_sub(t, x) {
                     hits.push((c, 0, t));
                 }
-                // Hit(c, 3) <- Flag(3), Query(o, m), ExtOf(o, m, x), !TypeDecl(x), Call(c, m),
+                // Hit(c, 3) <- Flag(3), Query(o, m), ExtOf(o, m, x, _), !TypeDecl(x), Call(c, m),
                 //     RecvTy(c, t), !TypeDecl(t), (t != x).
                 if !set(&type_decl, x) && !set(&type_decl, t) && t != x {
                     hits.push((c, 3, t));
                 }
             }
-            // Hit(c, 3) <- Flag(3), Query(o, m), ExtOf(o, m, x), !TypeDecl(x), Call(c, m),
+            // Hit(c, 3) <- Flag(3), Query(o, m), ExtOf(o, m, x, _), !TypeDecl(x), Call(c, m),
             //     CallRecv(c, _), !Typed(c).
             if !set(&type_decl, x) {
                 let untyped = inp.call_recv.iter().filter(|(c, _)| !typed.contains(c));
@@ -4192,14 +4442,14 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
     // An untyped receiver: listed only when no unrelated repository type defines the name.
     // Related(o, x) <- Query(o, _), Sub(o, x).
     // Related(o, x) <- Query(o, _), Sub(x, o).
-    // Ambiguous(m) <- Query(o, m), Defines(x, m), (x != o), !Related(o, x).
+    // Ambiguous(m) <- Query(o, m), Method(x, m, _, _), (x != o), !Related(o, x).
     // Hit(c, 2) <- Query(o, m), (!o.is_empty()), Call(c, m), CallRecv(c, e), !Typed(c),
     //     !Ambiguous(m), Open(e).
     // A value from outside is no repository type's, but may be an outside owner's (`Path`).
     // Foreign <- Flag(only), Query(o, _), !TypeDecl(o).
     // Open(e) <- !Ext(e).
     // Open(e) <- Foreign.
-    let ambiguous = defines.iter().any(|&(x, mm)| {
+    let ambiguous = inp.method.iter().any(|&(x, mm, _, _)| {
         let related = match k.go {
             true => go_related(x),
             false => o_sub(x) || sub_o(x),
@@ -4217,9 +4467,10 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
     }
     // Hit(c, 3) <- Hit(c, 0), Multi(c).    (the exact label needs one receiver type)
     // Hit(c, 3) <- Hit(c, 0), CallRecv(c, e), AliasTyped(e).
+    // Hit(c, 3) <- Hit(c, l), (l < 2), LexOpen(c).
     for h in hits.iter_mut() {
         let aliased = || recv_of.get(&h.0).is_some_and(|e| alias_typed.contains(e));
-        if h.1 == 0 && (multi.contains(&h.0) || aliased()) {
+        if h.1 == 0 && (multi.contains(&h.0) || aliased()) || h.1 < 2 && k.lex_open.contains(&h.0) {
             h.1 = 3;
         }
     }

@@ -5241,6 +5241,323 @@ void main() {
         ],
     },
     Case {
+        lang: "dart-gap-extension-scope",
+        files: &[
+            (
+                "a.dart",
+                r#"class Order {
+  void ship() { print('inst'); }
+  void pay() { print('pay'); }
+}
+extension OrderX on Order {
+  void ship() { print('extX'); }
+  void track() {
+    ship(); // own
+    pay(); // inst
+  }
+}
+extension ListX<T> on List<T> {
+  void ship() { print('list'); }
+}
+"#,
+            ),
+            (
+                "main.dart",
+                r#"import 'a.dart';
+void main() {
+  final o = Order();
+  o.ship();
+  OrderX(o).ship();
+  o.track();
+  [1].ship();
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Order.ship", "o.ship();", "exact: Order"),
+            Not("OrderX.ship", "o.ship();", ""),
+            Has("OrderX.ship", "ship(); // own", "exact: OrderX"),
+            Not("Order.ship", "ship(); // own", ""),
+            Has("Order.pay", "pay(); // inst", "exact: Order"),
+            Has("OrderX.ship", "OrderX(o).ship()", "exact: OrderX"),
+            Has("ListX.ship", "[1].ship()", "exact: List"),
+            Not("Order.ship", "[1].ship()", ""),
+        ],
+    },
+    Case {
+        lang: "dart-gap-extension-import",
+        files: &[
+            (
+                "order.dart",
+                r#"class Order {
+  void ship() { print('inst'); }
+}
+class Sub extends Order {}
+"#,
+            ),
+            (
+                "e1.dart",
+                r#"import 'order.dart';
+extension E1 on Order {
+  void label() { print('E1'); }
+  void ship() { print('E1ship'); }
+}
+"#,
+            ),
+            (
+                "e2.dart",
+                r#"import 'order.dart';
+extension E2 on Order {
+  void label() { print('E2'); }
+}
+"#,
+            ),
+            (
+                "main.dart",
+                r#"import 'order.dart';
+import 'e1.dart';
+void main() {
+  Order().label();
+  Sub().ship();
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("E1.label", "Order().label()", "exact"),
+            Not("E2.label", "Order().label()", ""),
+            Not("E1.ship", "Sub().ship()", ""),
+            Has("Order.ship", "Sub().ship()", "exact: Sub"),
+        ],
+    },
+    Case {
+        lang: "dart-gap-implements",
+        files: &[(
+            "main.dart",
+            r#"class Order {
+  void ship() { print('Order'); }
+}
+class P {
+  void ship() { print('P'); }
+}
+class Q extends P implements Order {}
+mixin MM {
+  void ship() { print('MM'); }
+}
+class R with MM implements Order {}
+void main() {
+  Q().ship();
+  R().ship();
+}
+"#,
+        )],
+        checks: &[
+            Not("Order.ship", "Q().ship()", "exact"),
+            Not("Order.ship", "R().ship()", "exact"),
+            Has("P.ship", "Q().ship()", "exact: Q"),
+            Has("MM.ship", "R().ship()", "exact: R"),
+        ],
+    },
+    Case {
+        lang: "dart-gap-lexical",
+        files: &[
+            (
+                "a.dart",
+                r#"class A {
+  void log() { print('A.log'); }
+}
+"#,
+            ),
+            (
+                "util.dart",
+                r#"void log() { print('top log'); }
+"#,
+            ),
+            (
+                "b.dart",
+                r#"import 'a.dart';
+import 'util.dart';
+void pay() { print('top pay'); }
+class Order {
+  void pay() { print('Order.pay'); }
+}
+class B extends A {
+  void run() { log(); }
+}
+extension BX on A {
+  void run2() { log(); }
+}
+extension OX on Order {
+  void t() { pay(); }
+}
+"#,
+            ),
+            (
+                "main.dart",
+                r#"import 'b.dart';
+void main() {
+  B().run();
+  B().run2();
+  Order().t();
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Not("A.log", "log();", ""),
+            Has("log", "void run() { log(); }", "exact: direct"),
+            Has("log", "void run2() { log(); }", "exact: direct"),
+            Not("Order.pay", "pay();", ""),
+            Has("pay", "void t() { pay(); }", "exact: direct"),
+        ],
+    },
+    Case {
+        lang: "dart-gap-mixin-super",
+        files: &[(
+            "main.dart",
+            r#"class Base {
+  void ship() { print('Base'); }
+}
+mixin M1 on Base {
+  void ship() { print('M1'); super.ship(); }
+}
+mixin M2 {
+  void ship() { print('M2'); }
+}
+class C extends Base with M1, M2 {}
+class D extends Base with M2, M1 {}
+void main() {
+  C().ship();
+  D().ship();
+}
+"#,
+        )],
+        checks: &[
+            Has("Base.ship", "super.ship()", "hierarchy: Base"),
+            Not("Base.ship", "super.ship()", "exact"),
+            Has("M2.ship", "super.ship()", "probable: M2"),
+            Not("M1.ship", "super.ship()", ""),
+            Has("M1.ship", "D().ship()", "exact: D"),
+            Not("M1.ship", "C().ship()", "exact"),
+            Has("M2.ship", "C().ship()", "exact: C"),
+            Not("M2.ship", "D().ship()", "exact"),
+        ],
+    },
+    Case {
+        lang: "dart-gap-part-of-name",
+        files: &[
+            (
+                "a.dart",
+                r#"class Order {
+  void ship() { print('a'); }
+}
+"#,
+            ),
+            (
+                "b.dart",
+                r#"class Order {
+  void ship() { print('b'); }
+}
+"#,
+            ),
+            (
+                "old.dart",
+                r#"library old;
+import 'a.dart';
+part 'oldpart.dart';
+void runOld() => inOld(Order());
+"#,
+            ),
+            (
+                "oldpart.dart",
+                r#"part of old;
+void inOld(Order o) { o.ship(); }
+"#,
+            ),
+            (
+                "main.dart",
+                r#"import 'old.dart';
+import 'b.dart';
+void main() {
+  runOld();
+  Order().ship();
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("a.Order.ship", "o.ship()", "exact: a.Order"),
+            Not("b.Order.ship", "o.ship()", ""),
+        ],
+    },
+    Case {
+        lang: "dart-gap-map-callback",
+        files: &[(
+            "main.dart",
+            r#"class Order {
+  void ship() { print('ship'); }
+}
+class Cart {
+  void ship() { print('cart'); }
+}
+void main() {
+  final Map<String, Order> byId = {'a': Order()};
+  byId.forEach((k, v) => v.ship());
+  final Map<Order, Cart> m2 = {Order(): Cart()};
+  m2.forEach((o, c) => o.ship());
+  m2.forEach((o, c) => c.ship());
+}
+"#,
+        )],
+        checks: &[
+            Has("Order.ship", "(k, v) => v.ship()", "exact: Order"),
+            Has("Order.ship", "(o, c) => o.ship()", "exact: Order"),
+            Has("Cart.ship", "(o, c) => c.ship()", "exact: Cart"),
+            Not("Cart.ship", "(o, c) => o.ship()", ""),
+            Not("Order.ship", "(o, c) => c.ship()", ""),
+        ],
+    },
+    Case {
+        lang: "dart-gap-generic-receivers",
+        files: &[(
+            "main.dart",
+            r#"class Order {
+  void ship() { print('ship'); }
+}
+class Cart {
+  void ship() { print('cart'); }
+}
+class Box<T> {
+  final T value;
+  Box(this.value);
+  T get() => value;
+}
+void main() {
+  Box<Order>(Order()).value.ship();
+  final b = Box<Order>(Order());
+  b.get().ship();
+  final List<Order> os = [Order()];
+  os.first.ship();
+  Object y = Order();
+  if (y is Order) {
+    y.ship();
+  }
+}
+"#,
+        )],
+        checks: &[
+            Has(
+                "Order.ship",
+                "Box<Order>(Order()).value.ship()",
+                "exact: Order",
+            ),
+            Has("Order.ship", "b.get().ship()", "exact: Order"),
+            Has("Order.ship", "os.first.ship()", "exact: Order"),
+            Has("Order.ship", "y.ship()", "exact: Order"),
+        ],
+    },
+    Case {
         lang: "kotlin-callable-reference",
         files: &[(
             "app.kt",

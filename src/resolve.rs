@@ -500,6 +500,9 @@ struct QuerySession {
     npm_dirs: HashMap<PathBuf, origin::NpmDir>,
     /// Go: the root's modules and package names, for the receiver rules' imports.
     go_tree: Option<origin::GoTree>,
+    /// Dart: the file a directive's URI names, by (directory, URI): a barrel's exports are
+    /// followed for every file importing it.
+    dart_uris: HashMap<(PathBuf, String), Option<PathBuf>>,
     /// Loaded types by case-folded name, with the homes of names several share.
     named_types: HashMap<String, twins::NamedTypes>,
     /// An owner query's files naming the owner, for the receiver rules.

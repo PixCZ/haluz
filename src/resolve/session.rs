@@ -86,6 +86,7 @@ impl QuerySession {
             own_heads: HashMap::new(),
             npm_dirs: HashMap::new(),
             go_tree: None,
+            dart_uris: HashMap::new(),
             named_types: HashMap::new(),
             rule_scan: None,
             rules_cut: false,
@@ -964,11 +965,14 @@ impl QuerySession {
 
     /// Dart: loads what the loaded files' libraries are made of and see, so their names can be
     /// pinned: a part's library, a library's parts, a file's imports, and the exports and parts
-    /// of each library loaded so (not its imports: it is read for its declarations only).
+    /// of each library loaded so (not its imports, unless it is a part's library: it is read
+    /// for its declarations only).
     /// Returns how many files it loaded; `seen` holds the files followed already.
     fn dart_closure(&mut self, seen: &mut HashSet<PathBuf>, loaded: usize) -> usize {
         let mut added = 0;
         let mut imports = true;
+        // A followed part's library: its imports are the part's too.
+        let mut part_libs: HashSet<PathBuf> = HashSet::new();
         loop {
             let todo: Vec<PathBuf> = (self.files.iter())
                 .filter(|(p, f)| f.lang == LangId::Dart && !seen.contains(*p))
@@ -976,16 +980,20 @@ impl QuerySession {
                 .collect();
             let mut want: Vec<PathBuf> = Vec::new();
             for p in todo {
+                let all = imports || part_libs.contains(&p);
                 let dirs: Vec<(String, String)> = (self.files.get(&p).into_iter())
                     .flat_map(|f| &f.imports)
-                    .filter(|i| imports || i.local_name.starts_with("*") && i.local_name != "*")
+                    .filter(|i| all || i.local_name.starts_with("*") && i.local_name != "*")
                     .map(|i| (i.local_name.clone(), i.module_path.clone()))
                     .collect();
-                for (_, uri) in dirs {
-                    want.extend(
-                        self.dart_uri(&p, &uri)
-                            .filter(|t| !t.as_os_str().is_empty()),
-                    );
+                for (local, uri) in dirs {
+                    let t = self.dart_uri(&p, &uri);
+                    if let Some(t) = t.filter(|t| !t.as_os_str().is_empty()) {
+                        if all && local == "*partof" {
+                            part_libs.insert(t.clone());
+                        }
+                        want.push(t);
+                    }
                 }
                 seen.insert(p);
             }
@@ -1014,16 +1022,24 @@ impl QuerySession {
             .flat_map(|f| &f.imports)
             .find(|i| i.local_name == "*partof")
             .map(|i| i.module_path.clone());
-        let lib = (part_of.and_then(|u| self.dart_uri(p, &u)))
-            .filter(|l| !l.as_os_str().is_empty())
-            .unwrap_or_else(|| p.to_path_buf());
-        let own = rules::DartLib {
+        let found = part_of.as_ref().map(|u| {
+            (self.dart_uri(p, u))
+                .filter(|l| !l.as_os_str().is_empty())
+                .or_else(|| self.dart_part_owner(p))
+        });
+        let lib = found.clone().flatten().unwrap_or_else(|| p.to_path_buf());
+        let lib_of = |file: PathBuf| rules::DartLib {
             prefix: String::new(),
-            file: Some(lib.clone()),
+            file: Some(file),
             show: None,
             hide: Vec::new(),
         };
-        let mut out = vec![own];
+        let mut out = vec![lib_of(lib.clone())];
+        // A part whose library is not loaded sees what it does undecided, as a library no
+        // loaded file answers.
+        if found.is_some_and(|f| f.is_none()) {
+            out.push(lib_of(PathBuf::new()));
+        }
         let specs: Vec<(String, String, String)> = (self.files.get(&lib).into_iter())
             .flat_map(|f| &f.imports)
             .filter(|i| i.local_name == "*" || !i.local_name.starts_with('*'))
@@ -1070,11 +1086,37 @@ impl QuerySession {
         (lib.to_string_lossy().into_owned(), out)
     }
 
+    /// Dart: the loaded library whose `part` directive names the part `p` (`part of old;` names
+    /// no file).
+    fn dart_part_owner(&mut self, p: &Path) -> Option<PathBuf> {
+        let parts: Vec<(PathBuf, String)> = (self.files.iter())
+            .filter(|(_, f)| f.lang == LangId::Dart)
+            .flat_map(|(q, f)| {
+                (f.imports.iter())
+                    .filter(|i| i.local_name == "*part")
+                    .map(|i| (q.clone(), i.module_path.clone()))
+            })
+            .collect();
+        (parts.into_iter())
+            .find(|(q, u)| self.dart_uri(q, u).as_deref() == Some(p))
+            .map(|(q, _)| q)
+    }
+
     /// Dart: the library file URI `uri` of a directive in `from` names: `None` outside the
     /// repository (`dart:`, another package's), the empty path for one of the repository no
     /// file answers (a generated `x.g.dart`). A `package:` URI names the `lib/` directory of
     /// the package whose `pubspec.yaml` has its name.
     fn dart_uri(&mut self, from: &Path, uri: &str) -> Option<PathBuf> {
+        let key = (from.parent()?.to_path_buf(), uri.to_string());
+        if let Some(t) = self.dart_uris.get(&key) {
+            return t.clone();
+        }
+        let t = self.dart_uri_read(from, uri);
+        self.dart_uris.insert(key, t.clone());
+        t
+    }
+
+    fn dart_uri_read(&mut self, from: &Path, uri: &str) -> Option<PathBuf> {
         let target = match uri.strip_prefix("package:") {
             Some(r) => {
                 let (name, rest) = r.split_once('/')?;
