@@ -772,7 +772,9 @@ impl QuerySession {
                     let calls: Vec<(usize, MatchedCall)> = (hits.into_iter())
                         .filter_map(|(path, ci, confidence, reason)| {
                             let f = self.files.get(&path)?;
-                            let call = f.calls.get(ci)?;
+                            // Go: a method value's index follows the calls'.
+                            let call = (f.calls.get(ci))
+                                .or_else(|| f.method_refs.get(ci.checked_sub(f.calls.len())?))?;
                             let c = MatchedCall {
                                 path: f.path.clone(),
                                 line: call.line,

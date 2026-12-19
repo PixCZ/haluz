@@ -10490,7 +10490,8 @@ func main() {
             Has("Repo.Save", "// deco", "hierarchy"),
         ],
     },
-    // B2: a type shadowing the owner's promoted method with a listed definition is its call.
+    // B2: a type shadowing the owner's promoted method runs its own: `l.Close()` is no call of
+    // `File.Close`, though the query lists `Logged.Close` (`go run` prints `Logged.Close`).
     Case {
         lang: "go-rules-listed-shadowing-def",
         files: &[
@@ -10516,9 +10517,294 @@ func use(l Logged, f *File) {
         ],
         checks: &[
             Def("File.Close", "Logged"),
-            Has("File.Close", "l.Close()", "exact: Logged"),
+            Not("File.Close", "l.Close()", ""),
+            Has("Logged.Close", "l.Close()", "exact: Logged"),
             Has("File.Close", "f.Close()", "exact: File"),
         ],
+    },
+    // Go spec coverage: a bare call of a local or of another package's unexported function.
+    Case {
+        lang: "go-spec-scope",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "main.go",
+                "package main\n\nimport \"example.com/m/one\"\n\nfunc helper() {}\n\n\
+                 func shadow() {\n\thelper := func() {}\n\thelper() // local\n}\n\n\
+                 func use() {\n\thelper() // pkg\n\t_ = min(3, 4)\n\tone.Small()\n}\n",
+            ),
+            (
+                "one/one.go",
+                "package one\n\nfunc min(a, b int) int { return a }\n\n\
+                 func Small() int { return min(1, 2) }\n",
+            ),
+        ],
+        checks: &[
+            Has("helper", "helper() // pkg", "exact"),
+            Not("helper", "helper() // local", ""),
+            Has("min", "min(1, 2)", "exact"),
+            Not("min", "min(3, 4)", ""),
+        ],
+    },
+    Case {
+        lang: "go-spec-function",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "main.go",
+                "package main\n\nfunc Fn() {}\n\nfunc funcs(Fn func()) {\n\tFn() // param\n}\n\n\
+                 func main() {\n\tFn() // pkg\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("Fn", "Fn() // pkg", "exact"),
+            Not("Fn", "Fn() // param", ""),
+        ],
+    },
+    Case {
+        lang: "go-spec-short-var",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "main.go",
+                "package main\n\ntype I interface{ M() }\n\ntype T struct{}\n\nfunc (T) M() {}\n\n\
+                 type F struct{}\n\nfunc (F) M() {}\n\nfunc shorts() {\n\tvar i I = F{}\n\
+                 \ti, n := T{}, 1\n\ti.M() // redeclared\n\t_ = n\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("I.M", "i.M() // redeclared", "exact"),
+            Has("T.M", "i.M() // redeclared", "hierarchy"),
+        ],
+    },
+    Case {
+        lang: "go-spec-selectors",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "main.go",
+                "package main\n\ntype T struct{}\n\nfunc (T) M() {}\n\ntype Outer struct{ T }\n\n\
+                 func (Outer) M() {}\n\nfunc sel(o Outer) {\n\to.M() // outer\n\
+                 \to.T.M() // inner\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("Outer.M", "o.M() // outer", "exact"),
+            Not("T.M", "o.M() // outer", ""),
+            Has("T.M", "o.T.M() // inner", "exact"),
+        ],
+    },
+    Case {
+        lang: "go-spec-build",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            ("main.go", "package main\n\nfunc main() {\n\tPlat()\n}\n"),
+            ("plat_linux.go", "package main\n\nfunc Plat() {}\n"),
+            (
+                "plat_ignore.go",
+                "//go:build ignore\n\npackage main\n\nfunc Plat() {}\n",
+            ),
+        ],
+        checks: &[
+            Has("plat_linux.go Plat", "Plat()", "exact"),
+            Not("plat_ignore.go Plat", "Plat()", ""),
+        ],
+    },
+    Case {
+        lang: "go-spec-type-switch",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "main.go",
+                "package main\n\ntype I interface{ M() }\n\ntype J interface{ N() }\n\n\
+                 type T struct{}\n\nfunc (T) M() {}\n\nfunc (T) N() {}\n\ntype U struct{}\n\n\
+                 func (U) M() {}\n\nfunc sw(i I, a any) {\n\tswitch v := i.(type) {\n\tcase T:\n\
+                 \t\tv.M() // one\n\tcase U, nil:\n\t\tv.M() // many\n\tdefault:\n\
+                 \t\tv.M() // dflt\n\t}\n\tswitch w := a.(type) {\n\tcase J:\n\
+                 \t\tw.N() // iface\n\t}\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("T.M", "v.M() // one", "exact"),
+            Not("U.M", "v.M() // one", ""),
+            Has("I.M", "v.M() // many", "exact"),
+            Has("U.M", "v.M() // many", "hierarchy"),
+            Has("I.M", "v.M() // dflt", "exact"),
+            Has("J.N", "w.N() // iface", "exact"),
+            Has("T.N", "w.N() // iface", "hierarchy"),
+        ],
+    },
+    Case {
+        lang: "go-spec-type-assert",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "main.go",
+                "package main\n\ntype I interface{ M() }\n\ntype J interface{ N() }\n\n\
+                 type T struct{}\n\nfunc (T) M() {}\n\nfunc (T) N() {}\n\ntype U struct{}\n\n\
+                 func (U) M() {}\n\nfunc as(i I, a any) {\n\ti.(T).M()\n\ta.(J).N()\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("T.M", "i.(T).M()", "exact"),
+            Not("I.M", "i.(T).M()", ""),
+            Not("U.M", "i.(T).M()", ""),
+            Has("J.N", "a.(J).N()", "exact"),
+            Has("T.N", "a.(J).N()", "hierarchy"),
+        ],
+    },
+    Case {
+        lang: "go-spec-select",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "main.go",
+                "package main\n\ntype T struct{}\n\nfunc (T) M() {}\n\ntype U struct{}\n\n\
+                 func (U) M() {}\n\nfunc sel() {\n\tch := make(chan U, 1)\n\tselect {\n\
+                 \tcase v := <-ch:\n\t\tv.M() // recv\n\t}\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("U.M", "v.M() // recv", "exact"),
+            Not("T.M", "v.M() // recv", ""),
+        ],
+    },
+    Case {
+        lang: "go-spec-var",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "main.go",
+                "package main\n\ntype T struct{}\n\nfunc (T) M() {}\n\ntype F struct{}\n\n\
+                 func (F) M() {}\n\nfunc vars() {\n\tvar a, b = T{}, F{}\n\tb.M() // second\n\
+                 \tvar u, v T\n\tv.M() // shared\n\t_, _ = a, u\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("F.M", "b.M() // second", "exact"),
+            Not("T.M", "b.M() // second", ""),
+            Has("T.M", "v.M() // shared", "exact"),
+            Not("F.M", "v.M() // shared", ""),
+        ],
+    },
+    Case {
+        lang: "go-spec-for-range",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.23\n"),
+            (
+                "main.go",
+                "package main\n\ntype T struct{}\n\nfunc (T) M() {}\n\ntype U struct{}\n\n\
+                 func (U) M() {}\n\nfunc raw(yield func(U) bool) { yield(U{}) }\n\n\
+                 func loops() {\n\tfor u := range raw {\n\t\tu.M() // ranged\n\t}\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("U.M", "u.M() // ranged", "exact"),
+            Not("T.M", "u.M() // ranged", ""),
+        ],
+    },
+    Case {
+        lang: "go-spec-append",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "main.go",
+                "package main\n\ntype T struct{}\n\nfunc (T) M() {}\n\ntype U struct{}\n\n\
+                 func (U) M() {}\n\nfunc b() {\n\txs := append([]T{}, T{})\n\txs[0].M()\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("T.M", "xs[0].M()", "exact"),
+            Not("U.M", "xs[0].M()", ""),
+        ],
+    },
+    Case {
+        lang: "go-spec-min-max",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "main.go",
+                "package main\n\ntype T struct{}\n\nfunc (T) M() {}\n\ntype D int\n\n\
+                 func (D) M() {}\n\nfunc b() {\n\tmin(D(1), D(2)).M()\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("D.M", "min(D(1), D(2)).M()", "exact"),
+            Not("T.M", "min(D(1), D(2)).M()", ""),
+        ],
+    },
+    Case {
+        lang: "go-spec-errors",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "main.go",
+                "package main\n\ntype MyErr struct{}\n\n\
+                 func (MyErr) Error() string { return \"e\" }\n\n\
+                 func fail() error { return MyErr{} }\n\nfunc errs() {\n\terr := fail()\n\
+                 \t_ = err.Error()\n\tvar e2 error = MyErr{}\n\t_ = e2.Error()\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("MyErr.Error", "err.Error()", "hierarchy"),
+            Has("MyErr.Error", "e2.Error()", "hierarchy"),
+        ],
+    },
+    Case {
+        lang: "go-spec-conversions",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "main.go",
+                "package main\n\ntype T struct{}\n\nfunc (T) M() {}\n\nfunc (*T) PM() {}\n\n\
+                 type U struct{}\n\nfunc (U) M() {}\n\nfunc conv(p *T) {\n\t(*T)(p).PM()\n\
+                 \tts := []U{{}}\n\t[1]U(ts)[0].M()\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("T.PM", "(*T)(p).PM()", "exact"),
+            Has("U.M", "[1]U(ts)[0].M()", "exact"),
+            Not("T.M", "[1]U(ts)[0].M()", ""),
+        ],
+    },
+    Case {
+        lang: "go-spec-func-literal",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "main.go",
+                "package main\n\ntype T struct{}\n\nfunc (T) M() {}\n\ntype U struct{}\n\n\
+                 func (U) M() {}\n\nfunc lit() {\n\tg := func() U { return U{} }\n\tg().M()\n}\n",
+            ),
+        ],
+        checks: &[Has("U.M", "g().M()", "exact"), Not("T.M", "g().M()", "")],
+    },
+    Case {
+        lang: "go-spec-method-value",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "main.go",
+                "package main\n\ntype I interface{ M() }\n\ntype U struct{}\n\nfunc (U) M() {}\n\n\
+                 func mv() {\n\tvar i I = U{}\n\tg := i.M\n\tg()\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("I.M", "g := i.M", "exact"),
+            Has("U.M", "g := i.M", "hierarchy"),
+        ],
+    },
+    Case {
+        lang: "go-spec-blank",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "main.go",
+                "package main\n\ntype I interface{ M() }\n\ntype T struct{}\n\nfunc (*T) M() {}\n\n\
+                 var _ I = (*T)(nil)\n",
+            ),
+        ],
+        checks: &[Has("T", "(*T)(nil)", "")],
     },
     // B1: another module of the root (go.work, `replace`) is the repository's.
     Case {

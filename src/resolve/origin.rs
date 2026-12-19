@@ -397,7 +397,7 @@ impl QuerySession {
 const GO_NAME_FILES: usize = 8;
 
 /// A Go file's `package` clause, `None` when a build constraint above it is `ignore`.
-fn go_package_clause(text: &str) -> Option<String> {
+pub(super) fn go_package_clause(text: &str) -> Option<String> {
     for l in text.lines().map(str::trim) {
         let expr = (l.strip_prefix("//go:build")).or_else(|| l.strip_prefix("// +build"));
         if expr.is_some_and(|e| e.trim() == "ignore") {

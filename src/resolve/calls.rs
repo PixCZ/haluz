@@ -211,7 +211,10 @@ impl QuerySession {
         // One pass per family: a C header's calls go with C++'s.
         let mut fams: Vec<LangId> = (self.files.values())
             .filter(|f| rules::decided(&langs, headers, f))
-            .filter(|f| f.calls.iter().any(|c| c.callee_name == symbol))
+            .filter(|f| {
+                let refs = f.method_refs.iter().filter(|_| f.lang == LangId::Go);
+                f.calls.iter().chain(refs).any(|c| c.callee_name == symbol)
+            })
             .map(|f| match f.lang {
                 LangId::C => LangId::Cpp,
                 l => l,
@@ -266,13 +269,9 @@ impl QuerySession {
         let home = self.prefer_path.clone().filter(|p| {
             owner.is_none() && (defs.iter()).any(|d| d.path == *p && d.def.owner_type.is_none())
         });
-        let listed: Vec<(PathBuf, String)> = (defs.iter())
-            .filter_map(|d| Some((d.path.clone(), d.def.owner_type.clone()?)))
-            .collect();
         let q = rules::Only {
             ctx: &[],
             def_files: &def_files,
-            listed: &listed,
             bare: owner.is_none().then_some((owners.as_slice(), free)),
             home: home.as_deref(),
             langs,
@@ -310,7 +309,9 @@ impl QuerySession {
             .filter(|f| rules::decided(langs, headers, f))
             .map(|f| f.calls.iter().filter(|c| c.callee_name == symbol).count())
             .sum::<usize>();
-        let listed = found.len();
+        let listed = (found.iter())
+            .filter(|(ci, c)| self.files.get(&c.path).is_some_and(|f| *ci < f.calls.len()))
+            .count();
         calls.extend(found.into_iter().map(|(_, c)| c));
         (named.saturating_sub(listed), unresolved)
     }
@@ -786,6 +787,10 @@ impl QuerySession {
             let Some(facts) = self.files.get(path) else {
                 continue;
             };
+            // The rules judge Go's method values with its calls.
+            if facts.lang == LangId::Go && self.rules_mode(LangId::Go) == RulesMode::Only {
+                continue;
+            }
             let ci = facts.lang.is_case_insensitive();
             if !facts
                 .method_refs

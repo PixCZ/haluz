@@ -229,6 +229,61 @@ fn walk(
                 }
             }
         }
+        // `switch v := x.(type)`: in a one-type case `v` has that type, in any other case (and
+        // a `case nil:`) `x`'s.
+        "type_switch_statement" => {
+            let alias = (node.child_by_field_name("alias"))
+                .and_then(|a| named(a).into_iter().next())
+                .filter(|a| node_text(*a, src) != "_");
+            if let (Some(sym_idx), Some(alias), Some(value)) =
+                (cur_sym, alias, node.child_by_field_name("value"))
+            {
+                for case in named(node) {
+                    let mut c = case.walk();
+                    let types: Vec<Node<'_>> =
+                        case.children_by_field_name("type", &mut c).collect();
+                    let source = match types.as_slice() {
+                        [t] if node_text(*t, src) != "nil" => {
+                            Some(TypeSource::Explicit(TypeRef::from_raw(node_text(*t, src))))
+                        }
+                        _ if matches!(case.kind(), "type_case" | "default_case") => {
+                            infer_expr_source(value, src, cur_recv_var)
+                        }
+                        _ => None,
+                    };
+                    if let Some(source) = source {
+                        facts.symbols[sym_idx].locals.push(LocalBinding {
+                            name: node_text(alias, src).to_string(),
+                            decl_byte: case.start_byte(),
+                            scope_span: node_span(case),
+                            source,
+                        });
+                    }
+                }
+            }
+        }
+        // `case v := <-ch:` declares `v`, the channel's element, in that case.
+        "communication_case" => {
+            let recv = (node.child_by_field_name("communication"))
+                .filter(|r| r.kind() == "receive_statement")
+                .filter(|r| r.children(&mut r.walk()).any(|c| c.kind() == ":="));
+            if let (Some(sym_idx), Some(r)) = (cur_sym, recv)
+                && let (Some(left), Some(right)) = (
+                    r.child_by_field_name("left"),
+                    r.child_by_field_name("right"),
+                )
+                && let Some(v) = named(left).into_iter().next()
+                && node_text(v, src) != "_"
+                && let Some(source) = infer_expr_source(right, src, cur_recv_var)
+            {
+                facts.symbols[sym_idx].locals.push(LocalBinding {
+                    name: node_text(v, src).to_string(),
+                    decl_byte: node.start_byte(),
+                    scope_span: node_span(node),
+                    source,
+                });
+            }
+        }
         "var_declaration" | "const_declaration" => match cur_sym {
             Some(sym_idx) if node.kind() == "var_declaration" => {
                 extract_var_decl(node, src, cur_recv_var, sym_idx, facts)
@@ -501,6 +556,14 @@ fn extract_short_var(
     }
 
     let scope_span = find_enclosing_scope(node);
+    // `i, n := T{}, 1` with `i` declared in the same block reuses `i`, typed as declared.
+    let locals = &facts.symbols[sym_idx].locals;
+    let redeclared: Vec<bool> = (lhs_names.iter())
+        .map(|n| (locals.iter()).any(|l| l.name == *n && l.scope_span == scope_span))
+        .collect();
+    let lhs_names: Vec<String> = (lhs_names.into_iter().zip(redeclared))
+        .map(|(n, r)| if r { "_".to_string() } else { n })
+        .collect();
     if !lhs_names.is_empty() && rhs_exprs.len() == 1 {
         // Multi-return `svc, err := NewUserService()` binds `svc` to the primary return type.
         if let Some(first_name) = lhs_names.first()
@@ -539,29 +602,10 @@ fn extract_var_decl(
     facts: &mut FileFacts,
 ) {
     let scope_span = find_enclosing_scope(node);
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        if child.kind() != "var_spec" {
-            continue;
-        }
-        let Some(name_node) = child.child_by_field_name("name") else {
-            continue;
-        };
-        let name = node_text(name_node, src).to_string();
-        let source = if let Some(ty) = child.child_by_field_name("type") {
-            TypeSource::Explicit(TypeRef::from_raw(node_text(ty, src)))
-        } else if let Some(val) = child.child_by_field_name("value") {
-            let expr = val.named_child(0).unwrap_or(val);
-            match infer_expr_source(expr, src, recv_var) {
-                Some(s) => s,
-                None => continue,
-            }
-        } else {
-            continue;
-        };
+    for (spec, name, source) in spec_bindings(node, src, recv_var) {
         facts.symbols[sym_idx].locals.push(LocalBinding {
             name,
-            decl_byte: child.start_byte(),
+            decl_byte: spec.start_byte(),
             scope_span,
             source,
         });
@@ -569,19 +613,37 @@ fn extract_var_decl(
 }
 
 /// Package-level `var` and `const` names with their type or value (`var Epoch = time.Unix(0,
-/// 0)`, `Tools Category = iota`): in scope in the whole package, so the file's whole span. A
-/// const spec with neither repeats the previous spec's (the spec's implicit repetition).
+/// 0)`, `Tools Category = iota`): in scope in the whole package, so the file's whole span.
 fn extract_package_vars(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
     let mut root = node;
     while let Some(p) = root.parent() {
         root = p;
     }
     let scope_span = node_span(root);
+    for (_, name, source) in spec_bindings(node, src, None) {
+        facts.top_locals.push(LocalBinding {
+            name,
+            decl_byte: 0,
+            scope_span,
+            source,
+        });
+    }
+}
+
+/// The names a `var` or `const` declaration binds, by spec, with their types: a spec's type is
+/// every name's, else each name has its own value's (`var a, b = x, y`) and a single value is
+/// the first name's (`var t, err = mk()`); a const spec with neither repeats the previous
+/// spec's (the spec's implicit repetition).
+fn spec_bindings<'t>(
+    node: Node<'t>,
+    src: &[u8],
+    recv_var: Option<&str>,
+) -> Vec<(Node<'t>, String, TypeSource)> {
     let specs = named(node).into_iter().flat_map(|c| match c.kind() {
         "var_spec_list" => named(c),
         _ => vec![c],
     });
-    let mut last: Option<TypeSource> = None;
+    let (mut out, mut last) = (Vec::new(), None::<TypeSource>);
     for spec in specs.filter(|s| matches!(s.kind(), "const_spec" | "var_spec")) {
         let mut c = spec.walk();
         let names: Vec<Node<'_>> = spec.children_by_field_name("name", &mut c).collect();
@@ -593,21 +655,18 @@ fn extract_package_vars(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
             last = ty.map(|t| TypeSource::Explicit(TypeRef::from_raw(node_text(t, src))));
         }
         for (i, n) in names.iter().enumerate() {
+            let own = names.len() == values.len() || i == 0 && values.len() == 1;
             let source = match (&last, values.get(i)) {
                 (Some(s), _) => Some(s.clone()),
-                (None, Some(v)) if names.len() == values.len() => infer_expr_source(*v, src, None),
+                (None, Some(v)) if own => infer_expr_source(*v, src, recv_var),
                 (None, _) => None,
             };
             if let Some(source) = source.filter(|_| node_text(*n, src) != "_") {
-                facts.top_locals.push(LocalBinding {
-                    name: node_text(*n, src).to_string(),
-                    decl_byte: 0,
-                    scope_span,
-                    source,
-                });
+                out.push((spec, node_text(*n, src).to_string(), source));
             }
         }
     }
+    out
 }
 
 fn value_ref(
@@ -704,9 +763,10 @@ fn extract_call(
     });
 }
 
-/// A call's callee: `Map[Order](xs)`'s explicit type arguments wrap it.
+/// A call's callee: `Map[Order](xs)`'s explicit type arguments wrap it, a conversion
+/// `(*T)(p)` the pointer type's parentheses.
 fn callee(func: Node<'_>) -> Node<'_> {
-    let func = unwrap_parens(func);
+    let func = unwrap_go_wrappers(func);
     match func.kind() {
         "index_expression" | "type_instantiation_expression" => func
             .child_by_field_name("operand")
@@ -714,6 +774,15 @@ fn callee(func: Node<'_>) -> Node<'_> {
             .map_or(func, unwrap_parens),
         _ => func,
     }
+}
+
+/// The first argument of `append(s, ..)`, `min(x, ..)`, `max(x, ..)`, whose type the call has.
+/// shortcut: a package function shadowing the built-in is read as the built-in too; check the
+/// file's declarations if one with another result type shows up.
+fn builtin_like_first<'t>(call: Node<'t>, func: Node<'t>, src: &[u8]) -> Option<Node<'t>> {
+    (func.kind() == "identifier" && matches!(node_text(func, src), "append" | "min" | "max"))
+        .then(|| call.child_by_field_name("arguments")?.named_child(0))
+        .flatten()
 }
 
 /// A composite literal's type with its package kept (`billing.Client`): which of same-named
@@ -744,9 +813,27 @@ fn infer_expr_source(node: Node<'_>, src: &[u8], recv_var: Option<&str>) -> Opti
         "type_assertion_expression" => node
             .child_by_field_name("type")
             .map(|t| TypeSource::Explicit(TypeRef::from_raw(node_text(t, src)))),
+        // `g := func() U {..}`: a call of `g` gives `U`.
+        "func_literal" => {
+            let params = node_text(node.child_by_field_name("parameters")?, src);
+            let result = node
+                .child_by_field_name("result")
+                .map_or("", |r| node_text(r, src));
+            Some(TypeSource::Explicit(TypeRef::from_raw(&format!(
+                "func{params} {result}"
+            ))))
+        }
+        // `[1]U(ts)`; `Map[Order](xs)` calls the generic function.
+        "type_conversion_expression" => match parse_receiver(node, src, recv_var)? {
+            ReceiverExpr::Cast(t) => Some(TypeSource::Explicit(TypeRef::from_raw(&t))),
+            r => Some(TypeSource::Receiver(r)),
+        },
         "call_expression" => {
             let func = callee(node.child_by_field_name("function")?);
             let arg_count = named_child_count(node.child_by_field_name("arguments"));
+            if let Some(first) = builtin_like_first(node, func, src) {
+                return infer_expr_source(first, src, recv_var);
+            }
             match func.kind() {
                 "selector_expression" => {
                     let method = node_text(func.child_by_field_name("field")?, src).to_string();
@@ -837,9 +924,30 @@ fn parse_receiver_uncached(
             .and_then(|o| parse_receiver(o, src, recv_var))
             .map(|b| ReceiverExpr::Element(Arc::new(b))),
         "slice_expression" => parse_receiver(node.child_by_field_name("operand")?, src, recv_var),
+        // `i.(T)` has type `T`.
+        "type_assertion_expression" => node
+            .child_by_field_name("type")
+            .map(|t| ReceiverExpr::Cast(node_text(t, src).to_string())),
+        // `[1]U(ts)` has the type converted to; `Map[Order](xs)` calls the generic function.
+        "type_conversion_expression" => {
+            let t = node.child_by_field_name("type")?;
+            let generic = (t.child_by_field_name("type"))
+                .filter(|n| t.kind() == "generic_type" && n.kind() == "type_identifier");
+            Some(match generic {
+                Some(n) => ReceiverExpr::CallChain {
+                    receiver: None,
+                    method: node_text(n, src).to_string(),
+                    arg_count: 1,
+                },
+                None => ReceiverExpr::Cast(node_text(t, src).to_string()),
+            })
+        }
         "call_expression" => {
             let func = callee(node.child_by_field_name("function")?);
             let arg_count = named_child_count(node.child_by_field_name("arguments"));
+            if let Some(first) = builtin_like_first(node, func, src) {
+                return parse_receiver(first, src, recv_var);
+            }
             match func.kind() {
                 "selector_expression" => {
                     let method = node_text(func.child_by_field_name("field")?, src).to_string();
