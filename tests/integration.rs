@@ -2392,6 +2392,70 @@ class Caller {
 }
 
 #[test]
+fn cli_rows_and_locations_only_snippets() {
+    let fx = TempFixture::new("cli_rows");
+    fx.write(
+        "Use.java",
+        "class Item { void run() {} }\nclass Box { Item getOnly() { return null; } }\nclass Use {\n    void go(Item i) {\n        i.run();\n        unknown().getOnly().run();\n    }\n}\n",
+    );
+    fx.write(
+        "src/test/java/ItemTest.java",
+        "class ItemTest {\n    void t(Item i) {\n        i.run();\n    }\n}\n",
+    );
+    let run = |args: &[&str]| {
+        let out = Command::new(haluz_bin())
+            .args(args)
+            .arg("--path")
+            .arg(fx.path())
+            .output()
+            .expect("run haluz");
+        assert!(out.status.success(), "{args:?} failed: {out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    // The rows alone, the tests' among them.
+    assert_eq!(
+        run(&["-q", "Item.run", "--rows"]),
+        "Use.java:5 in `Use.go` [exact: Item (param)]\n\
+         Use.java:6 in `Use.go` [probable: Item (inferred via getOnly())]\n\
+         src/test/java/ItemTest.java:3 in `ItemTest.t` [exact: Item (param)]\n"
+    );
+    assert_eq!(run(&["-q", "Use.go", "--rows"]), "");
+
+    // Locations only: a snippet under the probable row only; with source, under every row.
+    let exact = "- Use.java:5 in `Use.go` [exact: Item (param)]\n- Use.java:6";
+    let probable = "[probable: Item (inferred via getOnly())]\n  unknown().getOnly().run();\n";
+    let locations = run(&["-q", "Item.run", "--no-source"]);
+    assert!(
+        locations.contains(exact)
+            && locations.contains(probable)
+            && locations.ends_with("ItemTest.t` [exact: Item (param)]\n"),
+        "{locations}"
+    );
+    // A literal match's line is the answer.
+    let literal = run(&["-q", "\"getOnly().run\"", "--no-source"]);
+    assert!(
+        literal.contains("[exact: literal match]\n  unknown().getOnly().run();\n"),
+        "{literal}"
+    );
+    let full = run(&["-q", "Item.run"]);
+    assert!(
+        full.contains("[exact: Item (param)]\n  i.run();\n- Use.java:6")
+            && full.contains(probable)
+            && full.contains("ItemTest.t` [exact: Item (param)]\n  i.run();\n"),
+        "{full}"
+    );
+
+    let both = Command::new(haluz_bin())
+        .args(["-q", "Item.run", "--rows", "--json", "--path"])
+        .arg(fx.path())
+        .output()
+        .expect("run haluz");
+    assert_eq!(both.status.code(), Some(2));
+    assert!(both.stdout.is_empty());
+}
+
+#[test]
 fn type_usages_show_implementations_fields_params_locals_and_clean_source() {
     let fx = TempFixture::new("type_usages");
     fx.write(
@@ -3098,7 +3162,7 @@ fn test_html_file_outline() {
     assert!(
         outline.contains("template.html:3")
             && outline.contains("<gov-button")
-            && outline.contains("handleSave"),
+            && outline.contains("template binding `govClick`"),
         "HTML file outline missing components/bindings:\n{outline}"
     );
 }

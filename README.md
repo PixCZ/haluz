@@ -146,11 +146,14 @@ Query examples:
 ```sh
 haluz --query "UserService.save(User)" --path /path/to/repo
 haluz --query "UserService.save" --path . --no-source
+haluz --query "UserService.save" --path . --rows
 haluz --query "UserService.save(User)" --path /path/to/repo --json
 haluz impact UserService.save --path /path/to/repo --depth 3
 git diff | haluz impact --diff - --path /path/to/repo
 git diff | haluz impact --diff - --path /path/to/repo UserService.save
 ```
+
+Locations only (`--no-source`, `include_source: false`) print a call's source line only under `probable` and `unresolved` rows and under text matches. `--rows` prints just the rows of calls, usages, tests and matches, one per line, for `grep` and scripts.
 
 For scripts running many queries without per-query spawn overhead, start the sandboxed NDJSON stdin/stdout worker (`haluz json /path/to/repo`, optionally locked to `<ROOT>`) and send one `{"id":1,"query":"...","max_results":20,"include_source":false}` line per query.
 

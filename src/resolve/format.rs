@@ -179,9 +179,17 @@ impl ExploreResult {
             0
         };
 
+        // Locations only keep the line where the reader must judge the row (a guessed receiver)
+        // or where it is the answer (a literal match).
+        let snippet = |c: &CallResult| {
+            !source_first
+                && (self.include_source
+                    || matches!(c.confidence, "probable" | "unresolved")
+                    || c.reason == "literal match")
+        };
         if !self.calls.is_empty() {
             out.push_str(section_hdr);
-            write_calls(&mut out, &self.calls, !source_first);
+            write_calls(&mut out, &self.calls, snippet);
             if self.total_prod_calls > self.calls.len() {
                 let _ = writeln!(
                     out,
@@ -195,7 +203,7 @@ impl ExploreResult {
 
         if !self.test_calls.is_empty() {
             out.push_str("\n## Tests & examples\n");
-            write_calls(&mut out, &self.test_calls, !source_first);
+            write_calls(&mut out, &self.test_calls, snippet);
             if self.total_test_calls > self.test_calls.len() {
                 let _ = writeln!(
                     out,
@@ -332,6 +340,13 @@ impl ExploreResult {
 
         out
     }
+
+    /// `--rows`: the listed uses alone, one per line, for scripts that want only those.
+    pub fn format_rows(&self) -> String {
+        (self.calls.iter().chain(&self.test_calls))
+            .map(|c| c.row() + "\n")
+            .collect()
+    }
 }
 
 /// A definition's source as the text answer prints it.
@@ -363,16 +378,23 @@ fn share_lines(blocks: &[SourceBlock], budget: usize) -> Vec<usize> {
     shown
 }
 
-/// `- path:line in `f` [confidence: reason]`, then the snippet unless `snippets` is off.
-fn write_calls(out: &mut String, calls: &[CallResult], snippets: bool) {
-    for c in calls {
-        let tag = if c.confidence == "unresolved" {
+impl CallResult {
+    /// `path:line in `f` [confidence: reason]`, as the text answer and `--rows` list a use.
+    pub fn row(&self) -> String {
+        let tag = if self.confidence == "unresolved" {
             "[unresolved receiver]".to_string()
         } else {
-            format!("[{}: {}]", c.confidence, c.reason)
+            format!("[{}: {}]", self.confidence, self.reason)
         };
-        let _ = writeln!(out, "- {}:{} in `{}` {tag}", c.path, c.line, c.enclosing);
-        if snippets {
+        format!("{}:{} in `{}` {tag}", self.path, self.line, self.enclosing)
+    }
+}
+
+/// `- row`, then the snippet where `snippet` keeps it.
+fn write_calls(out: &mut String, calls: &[CallResult], snippet: impl Fn(&CallResult) -> bool) {
+    for c in calls {
+        let _ = writeln!(out, "- {}", c.row());
+        if snippet(c) {
             let _ = writeln!(out, "  {}", c.snippet);
         }
     }

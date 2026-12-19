@@ -215,7 +215,7 @@ fn print_help() {
          Usage:\n  \
            haluz [mcp [<ROOT>] | --mcp]                       Start sandboxed read-only MCP server\n  \
            haluz json [<ROOT>]                                 Start sandboxed NDJSON stdin/stdout API\n  \
-           haluz --query <QUERY> [--path <DIR>] [--max-results N] [--no-source] [--json]\n  \
+           haluz --query <QUERY> [--path <DIR>] [--max-results N] [--no-source] [--json] [--rows]\n  \
            haluz impact [<TARGET>...] [--path <DIR>] [--depth N] [--diff <FILE|->] [--json]\n  \
            haluz sandbox-check                                 Verify kernel read-only / no-net / no-exec sandbox\n\
          Any mode but sandbox-check: --exclude <GLOB> (repeatable) skips gitignore-style matches\n\
@@ -234,6 +234,7 @@ fn run_cli(args: &[String]) {
     let mut max_results = 20usize;
     let mut include_source = true;
     let mut json_mode = false;
+    let mut rows = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -256,6 +257,7 @@ fn run_cli(args: &[String]) {
             }
             "--no-source" => include_source = false,
             "--json" => json_mode = true,
+            "--rows" => rows = true,
             "--format" => {
                 i += 1;
                 if args.get(i).is_some_and(|v| v == "json") {
@@ -271,12 +273,16 @@ fn run_cli(args: &[String]) {
         eprintln!("error: --query requires a value");
         process::exit(2);
     };
+    if rows && json_mode {
+        eprintln!("error: --rows and --json exclude each other");
+        process::exit(2);
+    }
 
     let req = ExploreRequest {
         query,
         path,
         max_results: max_results.clamp(1, 200),
-        include_source,
+        include_source: include_source && !rows,
     };
     if is_impact_query(&req.query) {
         let res = run_impact_query(&req.query, &req.path, req.max_results, None);
@@ -302,6 +308,7 @@ fn run_cli(args: &[String]) {
         }
     } else {
         match explore_structured(&req) {
+            Ok(res) if rows => print!("{}", res.format_rows()),
             Ok(res) => print!("{}", res.format_text()),
             Err(err) => {
                 eprintln!("error: {err}");

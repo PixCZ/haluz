@@ -9,7 +9,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use haluz::resolve::{ExploreRequest, explore};
+use haluz::resolve::{ExploreRequest, explore_structured};
 
 /// `Has(query, snippet, tag)`: a listed call whose snippet contains `snippet` has `tag` in its
 /// `[...]` label. `Not(query, snippet, tag)`: no listed call matches both. `Def(query, text)`:
@@ -12074,16 +12074,6 @@ class B {
     },
 ];
 
-/// Listed calls as (`- path:line in `fn` [tag]`, snippet) pairs.
-fn entries(out: &str) -> Vec<(&str, &str)> {
-    let lines: Vec<&str> = out.lines().collect();
-    lines
-        .windows(2)
-        .filter(|w| w[0].starts_with("- ") && w[0].ends_with(']') && w[1].starts_with("  "))
-        .map(|w| (w[0], w[1].trim()))
-        .collect()
-}
-
 fn defs_section(out: &str) -> &str {
     let Some(start) = out.find("## Defs") else {
         return "";
@@ -12114,35 +12104,30 @@ fn same_scenario_resolves_in_every_language() {
         for check in case.checks {
             let (query, ok, what) = match check {
                 Has(q, snip, tag) | Not(q, snip, tag) => {
-                    let out = run(&dir, q);
-                    let hit = entries(&out)
-                        .iter()
-                        .any(|(head, s)| s.contains(snip) && head.contains(tag));
+                    let (out, uses) = run(&dir, q);
+                    let hit =
+                        (uses.iter()).any(|(row, s, _)| s.contains(snip) && row.contains(tag));
                     let want = matches!(check, Has(..));
                     let verb = if want { "missing" } else { "unexpected" };
                     (q, hit == want, (format!("{verb} `{snip}` [{tag}]"), out))
                 }
                 InTests(q, snip) => {
-                    let out = run(&dir, q);
-                    let ok = out.find("## Tests & examples").is_some_and(|at| {
-                        entries(&out[at..]).iter().any(|(_, s)| s.contains(snip))
-                    });
+                    let (out, uses) = run(&dir, q);
+                    let ok = (uses.iter()).any(|(_, s, test)| *test && s.contains(snip));
                     (q, ok, (format!("`{snip}` not listed as a test"), out))
                 }
                 Def(q, text) => {
-                    let out = run(&dir, q);
+                    let (out, _) = run(&dir, q);
                     let ok = defs_section(&out).contains(text);
                     (q, ok, (format!("def `{text}` missing"), out))
                 }
                 Out(q, text) | NoOut(q, text) => {
-                    let out = run(&dir, q);
+                    let (out, uses) = run(&dir, q);
+                    // Every use's snippet too: the text answer leaves out those of exact rows.
+                    let seen = out.contains(text) || uses.iter().any(|(_, s, _)| s.contains(text));
                     let want = matches!(check, Out(..));
                     let verb = if want { "missing" } else { "unexpected" };
-                    (
-                        q,
-                        out.contains(text) == want,
-                        (format!("{verb} `{text}`"), out),
-                    )
+                    (q, seen == want, (format!("{verb} `{text}`"), out))
                 }
             };
             if !ok {
@@ -12164,14 +12149,25 @@ fn same_scenario_resolves_in_every_language() {
     );
 }
 
-fn run(dir: &std::path::Path, query: &str) -> String {
-    explore(&ExploreRequest {
+/// The locations-only answer and its listed uses as (row, snippet, is a test) from the result
+/// itself: the text keeps a snippet only under rows the reader has to judge.
+fn run(dir: &std::path::Path, query: &str) -> (String, Vec<(String, String, bool)>) {
+    let res = explore_structured(&ExploreRequest {
         query: query.to_string(),
         path: dir.to_path_buf(),
         max_results: 50,
         include_source: false,
-    })
-    .unwrap_or_else(|e| format!("error: {e}"))
+    });
+    match res {
+        Ok(r) => {
+            let uses = (r.calls.iter().map(|c| (c, false)))
+                .chain(r.test_calls.iter().map(|c| (c, true)))
+                .map(|(c, test)| (c.row(), c.snippet.clone(), test))
+                .collect();
+            (r.format_text(), uses)
+        }
+        Err(e) => (format!("error: {e}"), Vec::new()),
+    }
 }
 
 fn indent(out: &str) -> String {
