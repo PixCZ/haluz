@@ -79,7 +79,18 @@ impl QuerySession {
                 // C#: an inherited method, or a `using static` class's (`Helpers.Make()` as
                 // `Make()`), when the class itself declares none of that name.
                 if facts.lang == LangId::CSharp && !call.callee_name.is_empty() {
-                    owner = self.nearest_declaring(&owner, &call.callee_name, facts);
+                    // §12.8.4: the type's own and inherited members come before those of the
+                    // class around it.
+                    // shortcut: a base class that is not loaded is not seen; the containing
+                    // class's method is then taken as exact.
+                    let inherited = self.nearest_declaring(inner, &call.callee_name, facts);
+                    owner = if self.declares_method(facts, &inherited, &call.callee_name)
+                        || owner == *inner
+                    {
+                        inherited
+                    } else {
+                        self.nearest_declaring(&owner, &call.callee_name, facts)
+                    };
                     if !self.declares_method(facts, &owner, &call.callee_name)
                         && let Some(class) = facts
                             .imports
@@ -111,10 +122,23 @@ impl QuerySession {
                     .map(|r| (r.base.clone(), t.clone()))
             }
             ReceiverExpr::Constructed(t) => {
-                let resolved = self.pinned_name(facts, t);
+                let resolved = self.pin(
+                    facts,
+                    t,
+                    resolve_import_alias(facts, t),
+                    written_at(facts, call.byte_offset),
+                );
                 Some((resolved, "new".to_string()))
             }
-            ReceiverExpr::Cast(t) => Some((self.pinned_name(facts, t), "cast".to_string())),
+            ReceiverExpr::Cast(t) => {
+                let resolved = self.pin(
+                    facts,
+                    t,
+                    resolve_import_alias(facts, t),
+                    written_at(facts, call.byte_offset),
+                );
+                Some((resolved, "cast".to_string()))
+            }
             ReceiverExpr::Field(base, field) => {
                 let (ty, _) =
                     self.resolve_receiver_type(file_path, facts, call, base, depth + 1)?;
@@ -615,7 +639,10 @@ impl QuerySession {
                 if eq_name(&param.name, name, ci)
                     && let Some(tr) = &param.type_ref
                 {
-                    return Some((self.pinned_type(facts, tr, None), "param".to_string()));
+                    return Some((
+                        self.pinned_type(facts, tr, written_at(facts, byte_offset)),
+                        "param".to_string(),
+                    ));
                 }
             }
         }
@@ -652,7 +679,10 @@ impl QuerySession {
                 .find(|p| eq_name(&p.name, name, ci))
                 .and_then(|p| p.type_ref.as_ref())
             {
-                return Some((self.pinned_type(facts, tr, None), "param".to_string()));
+                return Some((
+                    self.pinned_type(facts, tr, written_at(facts, byte_offset)),
+                    "param".to_string(),
+                ));
             }
             outer = enclosing_function(facts, o);
         }
@@ -810,12 +840,19 @@ impl QuerySession {
             return None;
         }
         match source {
-            TypeSource::Explicit(tr) | TypeSource::Promoted(tr) => {
-                Some((self.pinned_type(facts, tr, None), "local".to_string()))
-            }
-            TypeSource::Constructed(t) => {
-                Some((self.pinned_name(facts, t), "inferred new".to_string()))
-            }
+            TypeSource::Explicit(tr) | TypeSource::Promoted(tr) => Some((
+                self.pinned_type(facts, tr, written_at(facts, byte_offset)),
+                "local".to_string(),
+            )),
+            TypeSource::Constructed(t) => Some((
+                self.pin(
+                    facts,
+                    t,
+                    resolve_import_alias(facts, t),
+                    written_at(facts, byte_offset),
+                ),
+                "inferred new".to_string(),
+            )),
             TypeSource::CallReturn {
                 receiver,
                 method,
@@ -2091,9 +2128,11 @@ pub(super) fn enclosing_function(facts: &FileFacts, idx: usize) -> Option<usize>
         .map(|(i, _)| i)
 }
 
-/// Java: the classes lexically enclosing `inner` in this file, innermost first.
+/// Java, C#: the classes lexically enclosing `inner` in this file, innermost first.
+// shortcut: `inner` is found by name: of two same-named nested types in one file the first
+// one's outers are read.
 pub(super) fn lexical_outers(facts: &FileFacts, inner: &str) -> Vec<String> {
-    if facts.lang != LangId::Java {
+    if !matches!(facts.lang, LangId::Java | LangId::CSharp) {
         return Vec::new();
     }
     let Some(span) = facts.types.iter().find(|t| t.name == inner).map(|t| t.span) else {

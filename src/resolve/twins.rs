@@ -47,6 +47,12 @@ pub(super) fn pin_of(ty: &str) -> Option<&str> {
     type_package(ty)
 }
 
+/// The position a type name written in a method body is looked up from. C# only (§7.8.2 walks
+/// out of the types and namespaces around it); the other languages keep their reading without one.
+pub(super) fn written_at(facts: &FileFacts, at: usize) -> Option<usize> {
+    (facts.lang == LangId::CSharp).then_some(at)
+}
+
 /// A pin that names no home: undecided or a library.
 pub(super) fn is_marker(pin: &str) -> bool {
     pin == UNDECIDED || pin == LIBRARY
@@ -336,7 +342,41 @@ impl QuerySession {
         {
             return None;
         }
-        Some(self.home_at(path, code_lang(path, f.lang), at))
+        let lang = code_lang(path, f.lang);
+        if lang == LangId::CSharp {
+            return Some(self.cs_scope(f, at));
+        }
+        Some(self.home_at(path, lang, at))
+    }
+
+    /// C#: the namespace and the types around byte `at` of `f`'s file, dotted (`Ns.Outer`,
+    /// `global.Outer`): where a simple name written there is looked up from, innermost first
+    /// (§7.8.2), and the home of a type declared there (a nested type is not its namespace's twin).
+    fn cs_scope(&self, f: &FileFacts, at: usize) -> String {
+        let mut around: Vec<&TypeDef> = f
+            .types
+            .iter()
+            .filter(|t| t.span.start_byte < at && at < t.span.end_byte)
+            .collect();
+        around.sort_by_key(|t| t.span.start_byte);
+        let mut scope = self.home_at(&f.path, LangId::CSharp, at);
+        for t in around {
+            scope.push('.');
+            scope.push_str(&t.name);
+        }
+        scope
+    }
+
+    /// C#: the namespace a name of unknown position is read in: the file's only one (`GLOBAL`
+    /// when it declares none); `None` when it declares several. Counts lines as `namespace_at`
+    /// reads them.
+    fn cs_sole_namespace(&self, path: &Path) -> Option<String> {
+        let src = self.sources.get(path)?;
+        let n = src
+            .lines()
+            .filter(|l| l.trim_start().starts_with("namespace "))
+            .count();
+        (n < 2).then(|| self.home_at(path, LangId::CSharp, src.len()))
     }
 
     /// Where a type declared at byte `at` of `path` lives: its package or namespace where the
@@ -487,7 +527,9 @@ impl QuerySession {
             .filter(|(_, t)| eq_name(&t.name, local, ci))
             .filter_map(|(i, _)| self.type_home(&facts.path, i))
             .collect();
-        if !own.is_empty() {
+        // C# §7.8.2 decides by scope below: the file's own type counts only where the name is
+        // written inside its namespace or containing type.
+        if !own.is_empty() && lang != LangId::CSharp {
             if let Some(k) = one(own.clone()) {
                 return Some(k);
             }
@@ -549,9 +591,20 @@ impl QuerySession {
         }
         let src = self.sources.get(&facts.path).map_or("", String::as_str);
         {
-            // C# and Ruby resolve outward through the enclosing namespaces.
-            let here = self.home_at(&facts.path, lang, own_at);
-            let mut ns = here.as_str();
+            // C# and Ruby resolve outward through the enclosing namespaces, C# through the types
+            // around the name first. Without a position a C# name of a type the file declares
+            // is read in the file's only namespace; a file with several leaves it open.
+            // shortcut: a nested type inherited from a base class is not on this walk (the name
+            // stays undecided: probable), and `using` inside a namespace block ranks after the
+            // outer namespaces; walk the base types and rank per block if misses show up.
+            let here = match (lang, at) {
+                (LangId::CSharp, Some(a)) => Some(self.cs_scope(facts, a)),
+                // A name without a position may be text read from another file (a generic
+                // argument): only a type this file declares is placed by its namespace.
+                (LangId::CSharp, None) if !own.is_empty() => self.cs_sole_namespace(&facts.path),
+                _ => Some(self.home_at(&facts.path, lang, own_at)),
+            };
+            let mut ns = here.as_deref().unwrap_or_default();
             loop {
                 if let Some(k) = cands.iter().find(|k| *k == ns) {
                     return Some(k.clone());

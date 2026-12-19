@@ -13419,6 +13419,156 @@ namespace Util
         )],
         checks: &[Has("Statics.Ext", "// red", "exact: extension on Kind")],
     },
+    Case {
+        lang: "csharp-spec-nested-type-name",
+        files: &[
+            ("Dup.cs", "class Dup { public void M() {} }\n"),
+            (
+                "P.cs",
+                r#"class Outer
+{
+    class Dup { public void M() {} }
+    public void Nest()
+    {
+        new Dup().M(); // nested
+        new global::Dup().M(); // global
+        Dup d = new Dup();
+        d.M(); // local
+    }
+    void Par(Dup p) { p.M(); } // param
+}
+class Other
+{
+    public void Use() { new Dup().M(); } // outside
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Outer.Dup.M", "// nested", "exact"),
+            Not("Dup.cs Dup.M", "// nested", ""),
+            Has("Dup.cs Dup.M", "// global", "exact"),
+            Not("Outer.Dup.M", "// global", ""),
+            Has("Outer.Dup.M", "// local", "exact"),
+            Not("Dup.cs Dup.M", "// local", ""),
+            Has("Outer.Dup.M", "// param", "exact"),
+            Has("Dup.cs Dup.M", "// outside", "exact"),
+            Not("Outer.Dup.M", "// outside", ""),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-namespace-scopes",
+        files: &[(
+            "P.cs",
+            r#"namespace Alpha
+{
+    public class Widget { public void M() {} }
+}
+namespace Beta
+{
+    public class Widget { public void M() {} }
+}
+namespace Beta.Deep
+{
+    public class Widget { public void M() {} }
+    public class UsesInner { public void Run() { new Widget().M(); } } // deep
+}
+namespace Beta
+{
+    public class UsesParent { public void Run() { new Widget().M(); } } // beta
+    public class Typed { public void Run(Widget p) { Widget w = p; w.M(); p.M(); } } // typed
+}
+namespace Delta
+{
+    using Alpha;
+    public class Widget { public void M() {} }
+    public class UsesOwn { public void Run() { new Widget().M(); } } // delta
+}
+"#,
+        )],
+        checks: &[
+            Has("Beta.Widget.M", "// beta", "exact"),
+            Not("Alpha.Widget.M", "// beta", ""),
+            Not("Beta.Deep.Widget.M", "// beta", ""),
+            Has("Beta.Deep.Widget.M", "// deep", "exact"),
+            Not("Beta.Widget.M", "// deep", ""),
+            Has("Delta.Widget.M", "// delta", "exact"),
+            Not("Alpha.Widget.M", "// delta", ""),
+            Has("Beta.Widget.M", "// typed", "exact"),
+            Not("Alpha.Widget.M", "// typed", ""),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-namespace-other-file",
+        files: &[
+            (
+                "Alpha/Widget.cs",
+                "namespace Alpha\n{\n    public class Widget { public void M() {} }\n}\n",
+            ),
+            (
+                "Beta/Widget.cs",
+                "namespace Beta\n{\n    public class Widget { public void M() {} }\n}\n",
+            ),
+            ("Gadget.cs", "public class Gadget { public void M() {} }\n"),
+            (
+                "Alpha/Gadget.cs",
+                "namespace Alpha\n{\n    public class Gadget { public void M() {} }\n}\n",
+            ),
+            (
+                "Alpha/User.cs",
+                r#"namespace Alpha
+{
+    public class User
+    {
+        Widget _f = new Widget();
+        public void Go(Widget p)
+        {
+            new Widget().M(); // new
+            p.M(); // param
+            _f.M(); // field
+        }
+        void Use(Gadget g) { g.M(); } // inner
+    }
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Alpha.Widget.M", "// new", "exact"),
+            Not("Beta.Widget.M", "// new", ""),
+            Has("Alpha.Widget.M", "// param", "exact"),
+            Not("Beta.Widget.M", "// param", ""),
+            Has("Alpha.Widget.M", "// field", "exact"),
+            Has("Alpha.Gadget.M", "// inner", "exact"),
+            Not("Gadget.cs Gadget.M", "// inner", ""),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-nested-reaches-outer",
+        files: &[(
+            "P.cs",
+            r#"class Base { public void Inherited() {} }
+class Holder
+{
+    public static void Const() {}
+    public static void Inherited() {}
+    public class In : Base
+    {
+        public void Go()
+        {
+            Const(); // outer
+            Inherited(); // base
+        }
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Holder.Const", "// outer", "exact"),
+            Has("Base.Inherited", "// base", ""),
+            Not("Holder.Inherited", "// base", ""),
+        ],
+    },
 ];
 
 fn defs_section(out: &str) -> &str {
