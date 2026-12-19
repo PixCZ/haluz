@@ -226,11 +226,10 @@ impl QuerySession {
             out = (out.0 + f, out.1 + u);
         }
         // The files left unparsed may hold the calls the rules would list, though no file
-        // loaded calls the name.
-        let lang = defs
-            .iter()
-            .find_map(|d| self.files.get(&d.path).map(|f| f.lang));
-        if lang.is_some_and(|l| self.rules_mode(l) == RulesMode::Only) {
+        // loaded calls the name (a C++ method declared in a `.h` too).
+        let ruled = (defs.iter())
+            .any(|d| (self.files.get(&d.path)).is_some_and(|f| rules::decided(&langs, headers, f)));
+        if ruled {
             self.rules_cut |= self.rules_unjudged;
         }
         out

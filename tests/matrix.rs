@@ -1143,6 +1143,204 @@ const GAPS: &[Case] = &[
             "exact: Node",
         )],
     },
+    // C++ twins in nested namespaces of one innermost name: `a::util` and `b::util` are two.
+    Case {
+        lang: "cpp-rules-nested-namespace-twins",
+        files: &[
+            (
+                "a.h",
+                "#pragma once\nnamespace a { namespace util {\nclass Client { public: void send(int n) {} };\n} }\n",
+            ),
+            (
+                "b.h",
+                "#pragma once\nnamespace b { namespace util {\nclass Client { public: void send(int n) {} };\n} }\n",
+            ),
+            (
+                "main.cpp",
+                "#include \"a.h\"\n#include \"b.h\"\nvoid run(b::util::Client& x) {\n    x.send(1);\n}\n",
+            ),
+        ],
+        checks: &[
+            Not("a.util.Client.send", "x.send(1)", ""),
+            Has("b.util.Client.send", "x.send(1)", "exact"),
+        ],
+    },
+    // Only an `#if`'s first branch counts its braces; a prefixed character literal's brace is
+    // no brace: both namespace blocks close where they do.
+    Case {
+        lang: "cpp-rules-namespace-ends-past-else-branch-and-char-literal",
+        files: &[
+            (
+                "billing.h",
+                "#pragma once\nnamespace billing {\nclass Client { public: void send(int n) {} };\n}\n",
+            ),
+            (
+                "shipping.h",
+                "#pragma once\nnamespace shipping {\nclass Client { public: void send(int n) {} };\n}\n",
+            ),
+            (
+                "c.cpp",
+                "#include \"billing.h\"\n#include \"shipping.h\"\nnamespace shipping {\n#ifdef FAST\nvoid g() {\n#else\nvoid g(int) {\n#endif\n}\n}\nusing namespace billing;\nvoid f() { Client c; c.send(4); }\n",
+            ),
+            (
+                "d.cpp",
+                "#include \"billing.h\"\n#include \"shipping.h\"\nnamespace shipping {\nchar k = u8'}';\nint big = 1'000;\nvoid f() { Client c; c.send(5); }\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("billing.Client.send", "c.send(4)", "exact"),
+            Not("shipping.Client.send", "c.send(4)", ""),
+            Has(
+                "shipping.Client.send",
+                "c.send(5)",
+                "exact: shipping.Client",
+            ),
+        ],
+    },
+    // A smart pointer's or optional's own methods, called with `.`, are not the pointee's.
+    Case {
+        lang: "cpp-rules-smart-pointer-own-methods",
+        files: &[(
+            "m.cpp",
+            "#include <memory>\n#include <optional>\nclass Repo { public: void reset() {} Repo* get() { return this; } bool has_value() { return true; } };\nvoid f(std::unique_ptr<Repo> up, std::shared_ptr<Repo> sp, std::optional<Repo> op) {\n    up.reset();\n    up->reset();\n    sp.get();\n    op.has_value();\n    auto u2 = std::make_unique<Repo>();\n    u2.reset();\n}\n",
+        )],
+        checks: &[
+            Not("Repo.reset", "up.reset()", ""),
+            Has("Repo.reset", "up->reset()", "exact: Repo"),
+            Not("Repo.reset", "u2.reset()", ""),
+            Not("Repo.get", "sp.get()", ""),
+            Not("Repo.has_value", "op.has_value()", ""),
+        ],
+    },
+    // The enclosing namespace's type hides the file's own type of another namespace and the
+    // global one.
+    Case {
+        lang: "cpp-rules-enclosing-namespace-before-own-type",
+        files: &[
+            (
+                "billing.h",
+                "#pragma once\nnamespace billing {\nclass Client { public: void send(int n) {} };\n}\n",
+            ),
+            (
+                "g.h",
+                "#pragma once\nclass Client { public: void send(int n) {} };\n",
+            ),
+            (
+                "main.cpp",
+                "#include \"g.h\"\n#include \"billing.h\"\nnamespace billing { namespace detail {\nvoid f() {\n    Client c;\n    c.send(1);\n}\n} }\n",
+            ),
+            (
+                "own.cpp",
+                "#include \"billing.h\"\nnamespace shipping { class Client { public: void send(int n) {} }; }\nnamespace billing {\nvoid g() {\n    Client c;\n    c.send(2);\n}\n}\n",
+            ),
+        ],
+        checks: &[
+            Not("shipping.Client.send", "c.send(2)", ""),
+            Has("billing.Client.send", "c.send(2)", "exact"),
+            Not("global.Client.send", "c.send(1)", ""),
+            Has("billing.Client.send", "c.send(1)", "exact"),
+        ],
+    },
+    // An alias in a function body is meant there only; one in a namespace after a variable of
+    // its name is still the namespace's.
+    Case {
+        lang: "cpp-rules-alias-in-a-function-body",
+        files: &[
+            (
+                "t.hpp",
+                "#pragma once\nclass Repo { public: void save(int n) {} };\nclass Other { public: void save(int n) {} };\n",
+            ),
+            (
+                "n.cpp",
+                "#include \"t.hpp\"\nvoid z() { using Store = Other; Store s; s.save(5); }\n",
+            ),
+            (
+                "y.cpp",
+                "#include \"t.hpp\"\nnamespace a {\nusing Store = Repo;\nvoid w() { Store s; s.save(6); }\n}\n",
+            ),
+            (
+                "y2.cpp",
+                "#include \"t.hpp\"\nvoid w2() { using Store = Repo; Store s; s.save(7); }\n",
+            ),
+        ],
+        checks: &[
+            Has("Repo.save", "s.save(6)", "exact"),
+            Has("Repo.save", "s.save(7)", "exact"),
+            Not("Repo.save", "s.save(5)", ""),
+            Has("Other.save", "s.save(5)", "exact"),
+            Not("Other.save", "s.save(6)", ""),
+        ],
+    },
+    Case {
+        lang: "cpp-rules-alias-after-a-variable-of-its-name",
+        files: &[
+            (
+                "t.hpp",
+                "#pragma once\nclass Repo { public: void save(int n) {} };\nclass Other { public: void save(int n) {} };\n",
+            ),
+            (
+                "a.hpp",
+                "#pragma once\n#include \"t.hpp\"\nnamespace x { int Store; }\nusing Store = Repo;\n",
+            ),
+            (
+                "o.hpp",
+                "#pragma once\n#include \"t.hpp\"\nnamespace y { using Store = Other; } // Repo save\n",
+            ),
+            (
+                "m.cpp",
+                "#include \"a.hpp\"\nvoid g(Store& s) { s.save(1); }\n",
+            ),
+            (
+                "n.cpp",
+                "#include \"o.hpp\"\nnamespace y { void h(Store& s) { s.save(2); } }\n",
+            ),
+        ],
+        checks: &[
+            Has("Repo.save", "s.save(1)", "exact"),
+            Not("Repo.save", "s.save(2)", ""),
+        ],
+    },
+    // `is_final` is a name, not the `final` specifier: a non-virtual method binds statically.
+    Case {
+        lang: "cpp-rules-underscored-name-is-no-virt-specifier",
+        files: &[(
+            "a.cpp",
+            "class Base {\npublic:\n    void is_final(int n) {}\n};\nclass Mid : public Base {};\nclass Leaf : public Mid {\npublic:\n    void is_final(int n) {}\n};\nvoid use(Mid* m) {\n    m->is_final(2);\n}\n",
+        )],
+        checks: &[Has("Base.is_final", "m->is_final(2)", "exact: Mid")],
+    },
+    // A qualified call never dispatches: `Base::save(n)` is `Base`'s, no override's.
+    Case {
+        lang: "cpp-rules-qualified-call-does-not-dispatch",
+        files: &[(
+            "m.cpp",
+            "class Base { public: virtual void save(int n) {} };\nclass Derived : public Base { public: void save(int n) override { Base::save(n); } };\n",
+        )],
+        checks: &[
+            Not("Derived.save", "Base::save(n)", ""),
+            Has("Base.save", "Base::save(n)", "exact"),
+        ],
+    },
+    Case {
+        lang: "cpp-rules-qualified-crtp-base-call",
+        files: &[(
+            "m.cpp",
+            "template <typename D> class Base {\npublic:\n    void impl() {}\n};\nclass A : public Base<A> { public: void impl() {} };\nclass B : public Base<B> { public: void impl() {} };\nclass E : public A { public: void impl() { Base<A>::impl(); } };\n",
+        )],
+        checks: &[
+            Not("B.impl", "Base<A>::impl()", ""),
+            Has("Base.impl", "Base<A>::impl()", "exact"),
+        ],
+    },
+    // Only a `static_cast<..>(this)` right before the call is a CRTP call, not an earlier cast.
+    Case {
+        lang: "cpp-rules-crtp-call-needs-the-cast",
+        files: &[(
+            "m.cpp",
+            "struct Other { void impl() {} };\ntemplate <typename T> Other* foo(T* p) { return nullptr; }\ntemplate <typename D> class Base {\npublic:\n    int k(long x) { return static_cast<int>(x); }\n    void run() { foo<D>(this)->impl(); }\n};\nclass A : public Base<A> { public: void impl() {} };\n",
+        )],
+        checks: &[Not("A.impl", "foo<D>(this)->impl()", "exact")],
+    },
     Case {
         lang: "java-callback-param-of-functional-interface",
         files: &[

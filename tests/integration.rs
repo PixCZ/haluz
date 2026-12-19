@@ -8526,3 +8526,21 @@ fn rust_unparsed_callers_are_noted() {
     let out = run_explore(fx.path(), "Repo.save");
     assert!(out.contains("receiver rules stopped at a limit"), "{out}");
 }
+
+// The same for a C++ method declared in a `.h`, which is read as C.
+#[test]
+fn cpp_unparsed_callers_of_a_header_method_are_noted() {
+    let fx = TempFixture::new("cpp_unjudged");
+    fx.write(
+        "repo.h",
+        "class Repo {\npublic:\n    void save(int n);\n};\n",
+    );
+    for i in 0..330 {
+        fx.write(
+            &format!("u{i}.cpp"),
+            &format!("void f{i}(Thing* x) {{ x->save({i}); }}\n"),
+        );
+    }
+    let out = run_explore(fx.path(), "Repo.save");
+    assert!(out.contains("receiver rules stopped at a limit"), "{out}");
+}
