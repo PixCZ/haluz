@@ -79,7 +79,20 @@ fn walk(
                 node.child_by_field_name("name"),
                 node.child_by_field_name("type"),
             ) {
-                type_alias_import(facts, node_text(n, src), node_text(t, src));
+                // `type BsA = []*B` names the collection, not `B`: kept as a type the rules
+                // index and range as its collection (it has no methods of its own).
+                match t.kind() {
+                    "slice_type" | "array_type" | "map_type" | "channel_type" | "function_type" => {
+                        facts.types.push(TypeDef {
+                            name: node_text(n, src).to_string(),
+                            kind: TypeKind::TypeAlias,
+                            supertypes: Vec::new(),
+                            fields: Vec::new(),
+                            span: node_span(node),
+                        })
+                    }
+                    _ => type_alias_import(facts, node_text(n, src), node_text(t, src)),
+                }
             }
         }
         "type_spec" => {

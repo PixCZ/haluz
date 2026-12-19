@@ -388,6 +388,9 @@ struct Input {
     /// a literal); `EElem(e, b)`: an element of `b`; `EAlt(e, b)`: one of several values; Go
     /// `EKey(e, b)`: the first variable of `range b`.
     e_name: Vec<(Id, Id)>,
+    /// Go: `EPin(e, p)`: the type a name `EName(e, n)` means if it is one, pinned to its
+    /// home; `n` stays as written, the key its local, parameter or package is found by.
+    e_pin: HashMap<Id, Id>,
     e_field: Vec<(Id, Id, Id)>,
     e_call: Vec<(Id, Id, Id)>,
     e_call_free: Vec<(Id, Id)>,
@@ -485,11 +488,17 @@ struct Builder<'a> {
     go: bool,
     /// Dart in the rules-only mode.
     dart: bool,
+    /// Go: the type parameters of the function being loaded, which hide package types of their
+    /// names, each with the type a value of it is read as (see `go_tparams`).
+    tparams: Vec<(&'a str, &'a str)>,
 }
 
 impl<'a> Builder<'a> {
     /// A type text written in the file being loaded, its names pinned to their homes.
     fn t(&mut self, t: &'a str) -> Id {
+        if let Some(u) = go_tparam_subst(t, &self.tparams) {
+            return self.t_owned(u);
+        }
         match self.homes.and_then(|h| h.rewrite(self.fi, t, self.at)) {
             Some(r) => self.s.cow(Cow::Owned(r)),
             None => self.s.id(t),
@@ -506,6 +515,7 @@ impl<'a> Builder<'a> {
 
     /// A type text computed from the file being loaded, pinned.
     fn t_owned(&mut self, t: String) -> Id {
+        let t = go_tparam_subst(&t, &self.tparams).unwrap_or(t);
         let r = self.homes.and_then(|h| h.rewrite(self.fi, &t, self.at));
         self.s.cow(Cow::Owned(r.unwrap_or(t)))
     }
@@ -539,7 +549,14 @@ impl<'a> Builder<'a> {
             self.i.e_super.push(e);
         } else {
             self.at = at;
-            let n = self.t(n);
+            let p = self.t(n);
+            let n = match self.go {
+                true => self.s.id(n),
+                false => p,
+            };
+            if p != n {
+                self.i.e_pin.insert(e, p);
+            }
             self.i.e_name.push((e, n));
         }
         e
@@ -833,6 +850,10 @@ impl<'a> Builder<'a> {
         }
         for (i, s) in f.symbols.iter().enumerate() {
             let id = base + i as Id;
+            self.tparams = match self.go {
+                true => go_tparams(&s.signature),
+                false => Vec::new(),
+            };
             self.i.sym_top.push((id, top));
             self.at = s.span.start_byte;
             let raw = s.return_type.as_ref().map_or("", |t| t.raw.as_str());
@@ -895,8 +916,12 @@ impl<'a> Builder<'a> {
             for p in &s.params {
                 let n = self.s.id(&p.name);
                 self.i.param_name.push((id, n));
+                // Go's `xs ...T` is a `[]T` in the body (only Go's rule extractors mark one).
                 if let Some(t) = &p.type_ref {
-                    let t = self.t(&t.raw);
+                    let t = match p.is_variadic {
+                        true => self.t_owned(format!("[]{}", t.raw)),
+                        false => self.t(&t.raw),
+                    };
                     self.i.param.push((id, n, t));
                 }
             }
@@ -908,6 +933,7 @@ impl<'a> Builder<'a> {
                     .push((id, n, l.decl_byte, l.scope_span.end_byte, v));
             }
         }
+        self.tparams.clear();
     }
 }
 
@@ -2174,17 +2200,82 @@ fn go_ext_test(f: &FileFacts, src: &str) -> bool {
             .is_some_and(|n| n.trim().ends_with("_test"))
 }
 
-/// Go: the collection or function type a defined type is made of (`type Bs []*B`), which its
-/// values index and range as; none for a generic one (`type L[T any] []T`).
+/// Go: the collection or function type a defined type or alias is made of (`type Bs []*B`,
+/// `type BsA = []*B`), which its values index and range as; none for a generic one
+/// (`type L[T any] []T`, whose brackets a space follows, as gofmt writes it; `[2 * 2]*B`
+/// is an array).
 fn go_under<'s>(body: &'s str, name: &str) -> Option<&'s str> {
     let u = body.strip_prefix(name)?.trim();
-    let ok = match u.strip_prefix('[') {
-        Some(r) => !r.split(']').next().unwrap_or(r).contains([' ', ',']),
-        None => ["map[", "chan ", "<-chan ", "func("]
+    let u = u.strip_prefix('=').map_or(u, str::trim);
+    let ok = match u.starts_with('[') {
+        true => (closing(u, 0).and_then(|i| u.get(i + 1..)))
+            .is_some_and(|r| !r.is_empty() && !r.starts_with(char::is_whitespace)),
+        false => ["map[", "chan ", "<-chan ", "func("]
             .iter()
             .any(|p| u.starts_with(p)),
     };
     ok.then_some(u)
+}
+
+/// Go: the type parameters a function's signature declares (`func f[T Doer, K, V any]`) or
+/// its receiver names (`func (l *List[T])`), each with the type a value of it is read as: its
+/// constraint where that names a type (an interface: its implementers through the hierarchy),
+/// else `any`, no type.
+fn go_tparams(sig: &str) -> Vec<(&str, &str)> {
+    let Some(r) = sig.strip_prefix("func").map(str::trim_start) else {
+        return Vec::new();
+    };
+    let (part, receiver) = match r.starts_with('(') {
+        true => (r.get(1..closing(r, 0).unwrap_or(0)).unwrap_or(""), true),
+        false => (r, false),
+    };
+    let Some(open) = part
+        .find(['[', '('])
+        .filter(|&i| part[i..].starts_with('['))
+    else {
+        return Vec::new();
+    };
+    let inner = closing(part, open).and_then(|c| part.get(open + 1..c));
+    let (mut out, mut pending) = (Vec::new(), Vec::new());
+    for p in split_top_level(inner.unwrap_or(""), ',') {
+        let (n, c) = match p.trim().split_once(char::is_whitespace) {
+            Some((n, c)) if !receiver => (n, c.trim()),
+            _ => {
+                pending.push(p.trim());
+                continue;
+            }
+        };
+        let named = c
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.');
+        let c = match named && !matches!(c, "any" | "comparable") {
+            true => c,
+            false => "any",
+        };
+        out.extend(pending.drain(..).chain([n]).map(|n| (n, c)));
+    }
+    out.extend(pending.into_iter().map(|n| (n, "any")));
+    out
+}
+
+/// `t` with each type parameter of `tps` written in it replaced (a `pkg.T` is no parameter).
+fn go_tparam_subst(t: &str, tps: &[(&str, &str)]) -> Option<String> {
+    if tps.is_empty() {
+        return None;
+    }
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    let (mut out, mut last, mut at) = (String::new(), 0, 0);
+    while let Some(i) = t.get(at..).and_then(|r| r.find(ident)).map(|i| at + i) {
+        let j = (t[i..].find(|c: char| !ident(c))).map_or(t.len(), |j| i + j);
+        let rep = tps.iter().find(|(n, _)| *n == &t[i..j]).map(|(_, r)| r);
+        if let Some(r) = rep.filter(|_| !t[..i].ends_with('.')) {
+            out.push_str(&t[last..i]);
+            out.push_str(r);
+            last = j;
+        }
+        at = j;
+    }
+    (last > 0).then(|| out + &t[last..])
 }
 
 fn go_result(raw: &str) -> &str {
@@ -2372,6 +2463,7 @@ pub(super) fn callers<'a>(
         at: 0,
         go,
         dart,
+        tparams: Vec::new(),
     };
     let mut sites = Vec::new();
     let mut path_calls = HashSet::new();
@@ -3301,6 +3393,9 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
         true => set(&type_decl, n),
         false => f.type_name.contains(&n),
     };
+    // TyName(e, p) <- EPin(e, p).
+    // TyName(e, n) <- EName(e, n), !EPin(e, _).
+    let ty_name = |e: Id, n: Id| inp.e_pin.get(&e).copied().unwrap_or(n);
     let bare_name = |e: Id| !set(&has_local, e) && !set(&param_hit, e) && !set(&has_field, e);
     let pkg_ref: Relation<(Id, Id)> =
         Relation::from_iter((inp.pkg_ref.iter()).copied().filter(|&(e, _)| bare_name(e)));
@@ -3462,10 +3557,11 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
                 seeds.extend(get(&field_t, (ow, n)).map(|t| (e, t)));
             }
         }
-        // ExprType(e, n) <- Need(e), EName(e, n), !HasLocal(e), !ParamHit(e), !HasField(e),
-        //     (is_type_name(n)).
-        if bare_name(e) && is_type_name(n) {
-            seeds.push((e, n));
+        // ExprType(e, t) <- Need(e), EName(e, _), TyName(e, t), !HasLocal(e), !ParamHit(e),
+        //     !HasField(e), (is_type_name(t)).
+        let t = ty_name(e, n);
+        if bare_name(e) && is_type_name(t) {
+            seeds.push((e, t));
         }
     }
     for &(e, mm) in inp.e_call_free.iter().filter(|(e, _)| needed(e)) {
@@ -4160,10 +4256,13 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
     // A bare name (rules-only) lists every call of the name, as the hand-written matcher does.
     // Hit(c, 0) <- Bare, CallBare(c), CallFile(c, fi), !Elsewhere(fi).
     // Hit(c, 0) <- Bare, !Home, CallRecv(c, e), !BuiltinRecv(c), RecvTy(c, x), Own(x).
-    // Hit(c, 0) <- Bare, !Home, CallRecv(c, e), !BuiltinRecv(c), RecvTy(c, x), EName(e, n),
+    // Hit(c, 0) <- Bare, !Home, CallRecv(c, e), !BuiltinRecv(c), RecvTy(c, x), TyName(e, n),
     //     (is_type_name(n)), !HasLocal(e), !ParamHit(e), !HasField(e).   (`Repo::save()`)
     // Hit(c, 3) <- Bare, !Home, FreeDef, CallRecv(c, e), !BuiltinRecv(c), RecvTy(c, x), !Own(x).
-    // Hit(c, 0) <- Bare, !Home, !FreeDef, CallRecv(c, e), !BuiltinRecv(c), RecvTy(c, x), !Own(x).
+    // Hit(c, 0) <- Bare, !Home, !FreeDef, CallRecv(c, e), !BuiltinRecv(c), RecvTy(c, x), !Own(x),
+    //     (!Flag(go) or (let h = head(x), TypeDecl(h))).
+    // Hit(c, 3) <- Bare, Flag(go), !Home, CallRecv(c, e), !BuiltinRecv(c), RecvTy(c, x), !Own(x),
+    //     let h = head(x), !TypeDecl(h).
     // Hit(c, 2) <- Bare, !Home, CallRecv(c, _), !Typed(c).
     // Go: `pkg.F()` calls a package's function (an outside one: `errors.New`), no method.
     // GoPkg(e) <- Flag(go), (PkgRef(e, _) or PkgOut(e)).
@@ -4182,7 +4281,7 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
         let stat = |e: &Id| {
             names
                 .get(e)
-                .is_some_and(|n| bare_name(*e) && is_type_name(*n))
+                .is_some_and(|&n| bare_name(*e) && is_type_name(ty_name(*e, n)))
         };
         for &(c, e) in inp.call_recv.iter().filter(|_| !k.home) {
             if !typed.contains(&c) && !go_pkg(e) {
@@ -4201,6 +4300,11 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
             for x in get(&recv_ty, c) {
                 match () {
                     _ if own.contains(&x) || stat(&e) || implicit => hits.push((c, 0, x)),
+                    // Go: a type the repository does not declare (`types.Object`) has methods
+                    // of its own, which may be the call's.
+                    _ if k.go && !get(&f.head, x).any(|h| set(&type_decl, h)) => {
+                        hits.push((c, 3, x))
+                    }
                     _ => hits.push((c, if *free { 3 } else { 0 }, x)),
                 }
             }
@@ -4215,9 +4319,14 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
     // the owner satisfies (or, the owner an interface, `x` satisfies it, or the other way
     // round), or `x` satisfies the queried interface. A struct embedding an outside type named
     // like the owner (`io.Reader`) may promote a method of the name: probable.
-    // Picked(x, t) <- Depth(x, t, d), (Defines(t, m) or FieldName(t, m)),
-    //     !(Depth(x, u, e), (e < d), (Defines(u, m) or FieldName(u, m))).
+    // An embedded interface brings its whole method set at its own depth: the embedding tree
+    // goes on below structs only.
+    // Has(t) <- Defines(t, m) or FieldName(t, m) or (TraitDef(t), MethodSet(t, m)).
+    // Depth(x, x, 0).
+    // Depth(x, e, d + 1) <- Depth(x, t, d), !TraitDef(t), Embeds(t, e).
+    // Picked(x, t) <- Depth(x, t, d), Has(t), !(Depth(x, u, e), (e < d), Has(u)).
     // Ours(x, t) <- Query(o, m), (t == o or (Reach(x, o), (Reach(o, t) or Listed(t)))).
+    // Ours(x, t) <- Query(o, m), TraitDef(t), Reach(t, o).
     // Ifc(t) <- TraitDef(t), Query(o, m), (Sat(o, t) if !TraitDef(o) else Reach(o, t)).
     // Hit(c, l) <- Flag(go), Query(o, m), RecvTy(c, x), !TraitDef(x), Picked(x, t),
     //     !(Picked(x, u), u != t), Ours(x, t), (l = 1 if TraitDef(o) else 0).
@@ -4239,13 +4348,14 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
     let picked = |x: Id| -> Vec<Id> {
         let (mut seen, mut level) = (HashSet::from([x]), vec![x]);
         while !level.is_empty() {
-            let at: Vec<Id> = (level.iter().copied())
-                .filter(|&t| defines_m(t) || field_m(t))
-                .collect();
+            let has =
+                |t: Id| defines_m(t) || field_m(t) || set(&trait_def, t) && mset(t).contains(&m);
+            let at: Vec<Id> = level.iter().copied().filter(|&t| has(t)).collect();
             if !at.is_empty() {
                 return at;
             }
             level = (level.iter())
+                .filter(|&&t| !set(&trait_def, t))
                 .flat_map(|&t| get(&implements_r, t))
                 .filter(|&e| seen.insert(e))
                 .collect();
@@ -4271,9 +4381,11 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
             return (!shadowed).then_some(level);
         }
         if !x_iface {
+            // An embedded interface embedding the owner interface brings the owner's method.
             let ours = |t: Id| {
                 is_o(t)
                     || to_o && (k.listed.contains(&t) || os.iter().any(|&o| reach(o).contains(&t)))
+                    || set(&trait_def, t) && reach(t).iter().any(|&u| is_o(u))
             };
             match picked(x).as_slice() {
                 [t] if ours(*t) => return Some(level),

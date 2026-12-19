@@ -55,6 +55,8 @@ const GO_STD: &[&str] = &[
     "unicode",
     "unique",
     "unsafe",
+    "uuid",
+    "vendor",
     "weak",
 ];
 
@@ -897,18 +899,26 @@ impl QuerySession {
             .map(|i| (i.local_name.clone(), i.module_path.clone()))
             .collect();
         // `. "example.com/m/util"`, alone or in an import block; imports precede the first
-        // declaration, so a raw string's line further down is none.
+        // declaration, so a raw string's line further down is none. A block comment (a cgo
+        // preamble's `typedef`) declares nothing.
         let src = self.sources.get(p).map_or("", String::as_str);
         let decl = |l: &str| {
-            ["func", "var", "const", "type"]
-                .iter()
-                .any(|k| l.starts_with(k))
+            let w = l.split(|c: char| !c.is_alphanumeric() && c != '_').next();
+            matches!(w, Some("func" | "var" | "const" | "type"))
         };
         // `ship "example.com/x/ship-svc"`: written names, which win over the declared one even
         // when they equal the guess the facts hold for an unnamed import.
         let mut written: HashSet<(String, String)> = HashSet::new();
-        for l in src.lines().take_while(|l| !decl(l)) {
+        let mut comment = false;
+        for l in src.lines() {
             let l = l.trim_start();
+            if comment || l.starts_with("/*") {
+                comment = !l.contains("*/");
+                continue;
+            }
+            if decl(l) {
+                break;
+            }
             let l = l.strip_prefix("import").unwrap_or(l).trim_start();
             if let Some(r) = l.strip_prefix('.').map(str::trim_start)
                 && let Some(path) = r.strip_prefix('"').and_then(|r| r.split('"').next())
@@ -967,7 +977,7 @@ impl QuerySession {
                             && l == crate::lang::go::assumed_name(&path)
                             && !written.contains(&(l.clone(), path.clone()))
                     })
-                    .and_then(|d| self.go_package_name(d));
+                    .and_then(|d| self.go_package_name(d, &l));
                 (named.unwrap_or(l), d)
             })
             .collect()

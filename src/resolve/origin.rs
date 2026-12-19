@@ -20,11 +20,11 @@ pub(super) struct NpmDir {
     dart_package: Option<String>,
 }
 
-/// Go: the root's modules (directory, module path) and one non-test source file per package
-/// directory, with the package names read from them so far.
+/// Go: the root's modules (directory, module path) and the first non-test source files of each
+/// package directory, with the package names read from them so far.
 pub(super) struct GoTree {
     pub(super) mods: Vec<(PathBuf, String)>,
-    file_of: HashMap<PathBuf, PathBuf>,
+    file_of: HashMap<PathBuf, Vec<PathBuf>>,
     names: HashMap<PathBuf, Option<String>>,
 }
 
@@ -280,7 +280,7 @@ impl QuerySession {
     /// Go: every module of the root (a `go.mod` above a source file of `files`, the scan's
     /// walk) and a source file of each package directory, read once per query.
     pub(super) fn go_tree(&mut self, files: &[PathBuf]) -> GoTree {
-        let mut file_of: HashMap<PathBuf, PathBuf> = HashMap::new();
+        let mut file_of: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
         for p in files
             .iter()
             .filter(|p| p.extension().is_some_and(|x| x == "go"))
@@ -289,11 +289,15 @@ impl QuerySession {
                 .parent()
                 .filter(|_| !p.to_string_lossy().ends_with("_test.go"))
             {
-                file_of.entry(d.to_path_buf()).or_insert_with(|| p.clone());
+                let v = file_of.entry(d.to_path_buf()).or_default();
+                if v.len() < GO_NAME_FILES {
+                    v.push(p.clone());
+                }
             }
         }
-        let mut mods: Vec<(PathBuf, String)> =
-            file_of.values().filter_map(|p| self.go_module(p)).collect();
+        let mut mods: Vec<(PathBuf, String)> = (file_of.values())
+            .filter_map(|v| self.go_module(v.first()?))
+            .collect();
         mods.sort_unstable();
         mods.dedup();
         GoTree {
@@ -304,19 +308,29 @@ impl QuerySession {
     }
 
     /// Go: the package name the files of directory `dir` declare (`package shipping` in
-    /// `ship-svc/`), as far as the query's walk saw a source file there.
-    pub(super) fn go_package_name(&mut self, dir: &Path) -> Option<String> {
+    /// `ship-svc/`), as far as the query's walk saw a source file there. A file the build
+    /// ignores (`//go:build ignore`, often a generator's `package main`) declares none; of
+    /// files still disagreeing, most win, then the name `guess` the import path suggests.
+    pub(super) fn go_package_name(&mut self, dir: &Path, guess: &str) -> Option<String> {
         let tree = self.go_tree.as_mut()?;
         if let Some(n) = tree.names.get(dir) {
             return n.clone();
         }
-        let text = (tree.file_of.get(dir))
-            .and_then(|p| crate::vfs::read_file_capped(p, 1 << 16))
-            .map(|b| String::from_utf8_lossy(&b).into_owned());
-        let n = text.as_deref().and_then(|t| {
-            let n = t.lines().find_map(|l| l.strip_prefix("package "))?;
-            n.split_whitespace().next().map(str::to_string)
-        });
+        let mut votes: Vec<(String, usize)> = Vec::new();
+        for p in tree.file_of.get(dir).into_iter().flatten() {
+            let Some(b) = crate::vfs::read_file_capped(p, 1 << 16) else {
+                continue;
+            };
+            if let Some(n) = go_package_clause(&String::from_utf8_lossy(&b)) {
+                match votes.iter_mut().find(|(x, _)| *x == n) {
+                    Some((_, c)) => *c += 1,
+                    None => votes.push((n, 1)),
+                }
+            }
+        }
+        let n = (votes.into_iter())
+            .max_by_key(|(x, c)| (*c, x == guess))
+            .map(|(x, _)| x);
         tree.names.insert(dir.to_path_buf(), n.clone());
         n
     }
@@ -379,6 +393,23 @@ impl QuerySession {
 }
 
 /// The `[package]` name of a `Cargo.toml` text.
+/// How many non-test files of a Go package directory its name is read from.
+const GO_NAME_FILES: usize = 8;
+
+/// A Go file's `package` clause, `None` when a build constraint above it is `ignore`.
+fn go_package_clause(text: &str) -> Option<String> {
+    for l in text.lines().map(str::trim) {
+        let expr = (l.strip_prefix("//go:build")).or_else(|| l.strip_prefix("// +build"));
+        if expr.is_some_and(|e| e.trim() == "ignore") {
+            return None;
+        }
+        if let Some(n) = l.strip_prefix("package ") {
+            return n.split_whitespace().next().map(str::to_string);
+        }
+    }
+    None
+}
+
 fn cargo_package_name(text: &str) -> Option<String> {
     let at = text.find("[package]")?;
     text[at..]

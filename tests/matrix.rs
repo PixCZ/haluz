@@ -10374,6 +10374,355 @@ func main() {
             Not("billing/c.go Client.Send", "s.Send()", ""),
         ],
     },
+    // A variadic `xs ...Bs` is a `[]Bs` in the body: its element is a `Bs`.
+    Case {
+        lang: "go-rules-variadic-parameters",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "main.go",
+                r#"package main
+
+type B struct{}
+
+func (b *B) Do() {}
+
+type Bs []*B
+
+func (s Bs) Do() {}
+
+func f(xs ...Bs) {
+	xs[0].Do() // vari index
+	for _, x := range xs {
+		x.Do() // vari range
+	}
+	xs[0][0].Do() // vari elem elem
+}
+
+func g(bs ...*B) {
+	for _, b := range bs {
+		b.Do() // vari ptr
+	}
+}
+
+func main() { f(Bs{&B{}}); g(&B{}) }
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Bs.Do", "// vari index", "exact: Bs"),
+            Has("Bs.Do", "// vari range", "exact: Bs"),
+            Not("B.Do", "// vari index", ""),
+            Not("B.Do", "// vari range", ""),
+            Has("B.Do", "// vari elem elem", "exact: B"),
+            Has("B.Do", "// vari ptr", "exact: B"),
+        ],
+    },
+    // A file the build ignores (`//go:build ignore`, `package main`) does not name its directory's
+    // package.
+    Case {
+        lang: "go-rules-build-ignored-file-names-no-package",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "shipping/gen.go",
+                "//go:build ignore\n\npackage main\n\nfunc main() {}\n",
+            ),
+            (
+                "shipping/shipping.go",
+                r#"package shipping
+
+type Client struct{}
+
+func (c *Client) Send() {}
+
+func New() *Client { return &Client{} }
+"#,
+            ),
+            (
+                "main.go",
+                r#"package main
+
+import "example.com/m/shipping"
+
+type Client struct{}
+
+func (c *Client) Send() {}
+
+func main() {
+	a := shipping.New()
+	a.Send()               // via local
+	shipping.New().Send() // via chain
+	b := &Client{}
+	b.Send()
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("shipping/shipping.go Client.Send", "// via local", "exact"),
+            Has("shipping/shipping.go Client.Send", "// via chain", "exact"),
+            Not("shipping/shipping.go Client.Send", "b.Send()", ""),
+        ],
+    },
+    // An embedded interface brings its whole method set at its own depth, nested embedding
+    // included: `S.DoerXX` (depth 1) hides `S.Mid.Inner.Do` (depth 2); `go run` prints `Other`.
+    Case {
+        lang: "go-rules-embedded-interface-method-set-depth",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "main.go",
+                r#"package main
+
+import "fmt"
+
+type Inner struct{}
+
+func (Inner) Do() { fmt.Println("Inner") }
+
+type Other struct{}
+
+func (Other) Do() { fmt.Println("Other") }
+
+type Doer interface{ Do() }
+type DoerX interface{ Doer }
+type DoerXX interface{ DoerX }
+
+type Mid struct{ Inner }
+
+type S struct {
+	DoerXX
+	Mid
+}
+
+type D struct{ Mid }
+
+func main() {
+	s := S{DoerXX: Other{}}
+	s.Do() // nested ifc
+	var d D
+	d.Do() // promoted
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Not("Inner.Do", "// nested ifc", "exact"),
+            Has("Inner.Do", "// nested ifc", "hierarchy"),
+            Has("Doer.Do", "// nested ifc", "hierarchy"),
+            Has("Inner.Do", "// promoted", "exact: D"),
+        ],
+    },
+    // A local is found by its written name even where a type of its name in another, loaded
+    // package pins the name (x/tools `res, err := st.inlineCall(); res.old.Parent()`).
+    Case {
+        lang: "go-rules-local-named-like-another-package-type",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.23\n"),
+            (
+                "cursor/cursor.go",
+                "package cursor\n\ntype Cursor struct{}\n\nfunc (c Cursor) Parent() Cursor { return c }\n",
+            ),
+            (
+                "other/other.go",
+                r#"package other
+
+import "example.com/m/cursor"
+
+type res struct{ old int }
+
+func F(c cursor.Cursor) {
+	_ = res{}
+	c.Parent()
+}
+"#,
+            ),
+            (
+                "main.go",
+                r#"package main
+
+import "example.com/m/cursor"
+
+type result struct{ old cursor.Cursor }
+
+func run() (*result, error) { return &result{}, nil }
+
+func main() {
+	res, err := run()
+	if err != nil {
+		return
+	}
+	res.old.Parent() // local named like a type
+}
+"#,
+            ),
+        ],
+        checks: &[Has(
+            "Cursor.Parent",
+            "// local named like a type",
+            "exact: Cursor (field .old)",
+        )],
+    },
+    // An alias `type BsA = []*B` is the slice; an array length may be a spaced expression.
+    Case {
+        lang: "go-rules-alias-collections-and-array-lengths",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "main.go",
+                r#"package main
+
+type B struct{}
+
+func (b *B) Do() {}
+
+type BsA = []*B
+type Arr [2 * 2]*B
+
+func f(a BsA, ar Arr) {
+	for _, b := range a {
+		b.Do() // alias range
+	}
+	a[0].Do()  // alias index
+	ar[0].Do() // spaced array
+}
+
+func main() { f(BsA{&B{}}, Arr{}) }
+"#,
+            ),
+        ],
+        checks: &[
+            Has("B.Do", "// alias range", "exact: B"),
+            Has("B.Do", "// alias index", "exact: B"),
+            Has("B.Do", "// spaced array", "exact: B"),
+        ],
+    },
+    // A type parameter hides the package type of its name: a value of it is its constraint's.
+    Case {
+        lang: "go-rules-type-parameter-hides-a-type",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "main.go",
+                r#"package main
+
+type T struct{}
+
+func (t *T) Do() {}
+
+type Doer interface{ Do() }
+
+func first[T Doer](xs []T) {
+	xs[0].Do() // tp index
+	y := xs[0]
+	y.Do() // tp local
+}
+
+func one[T Doer](x T) {
+	x.Do() // tp param
+}
+
+func main() {
+	first([]*T{{}})
+	one(&T{})
+	var t T
+	t.Do() // struct
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Not("T.Do", "// tp index", "exact"),
+            Not("T.Do", "// tp local", "exact"),
+            Not("T.Do", "// tp param", "exact"),
+            Has("T.Do", "// tp param", "hierarchy"),
+            Has("Doer.Do", "// tp param", "exact: Doer"),
+            Has("T.Do", "// struct", "exact: T"),
+        ],
+    },
+    // A bare name's call on an outside type (`types.Object`) may be that type's method.
+    Case {
+        lang: "go-rules-bare-name-on-an-outside-type",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "main.go",
+                r#"package main
+
+import "go/types"
+
+type V struct{}
+
+func (V) Type() int { return 0 }
+
+func h(p types.Object, v V) {
+	_ = p.Type() // outside type
+	_ = v.Type() // own type
+}
+
+func main() { h(types.NewLabel(0, nil, "l"), V{}) }
+"#,
+            ),
+        ],
+        checks: &[
+            Not("Type", "// outside type", "exact"),
+            Has("Type", "// outside type", "probable"),
+            Has("Type", "// own type", "exact: V"),
+        ],
+    },
+    // A cgo preamble's `typedef` is no declaration: the dot import after it counts.
+    Case {
+        lang: "go-rules-cgo-preamble-before-a-dot-import",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "e/e.go",
+                "package e\n\ntype B struct{}\n\nfunc (b *B) Do() {}\n\nfunc New() *B { return &B{} }\n",
+            ),
+            (
+                "c/c.go",
+                r#"package c
+
+/*
+typedef int myint;
+*/
+import "C"
+
+import (
+	. "example.com/m/e"
+)
+
+func F() {
+	New().Do() // after cgo preamble
+}
+"#,
+            ),
+        ],
+        checks: &[Has("B.Do", "// after cgo preamble", "exact: B")],
+    },
+    // Without go.mod, `uuid` (Go 1.27) is a standard-library path, no directory of the root.
+    Case {
+        lang: "go-rules-gopath-standard-library-uuid",
+        files: &[
+            (
+                "uuid/u.go",
+                r#"package uuid
+
+type UUID [16]byte
+
+func (u UUID) Compare(v UUID) int { return 0 }
+
+func New() UUID { return UUID{} }
+"#,
+            ),
+            (
+                "cmd/main.go",
+                "package main\n\nimport \"uuid\"\n\nfunc main() {\n\tu := uuid.New()\n\t_ = u.Compare(u)\n}\n",
+            ),
+        ],
+        checks: &[Not("UUID.Compare", "u.Compare(u)", "exact")],
+    },
 ];
 
 const HIERARCHY: &[Case] = &[
