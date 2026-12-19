@@ -370,6 +370,23 @@ pub(super) fn cs_private(f: &FileFacts, s: &SymbolDef) -> bool {
         && !["public", "protected", "internal"].iter().any(|w| has(w))
 }
 
+/// Whether the method is declared `override` (also `sealed override`, `abstract override`);
+/// `None` when its head is not read (`void I.M()`, a name not followed by `(` or `<`).
+fn cs_overrides(s: &SymbolDef) -> Option<bool> {
+    let head = [format!(" {}(", s.name), format!(" {}<", s.name)]
+        .iter()
+        .find_map(|m| s.signature.split_once(m.as_str()))?
+        .0;
+    Some(head.split_whitespace().any(|w| w == "override"))
+}
+
+/// `void I.M()`: an explicit interface member; lookup on its class does not find it (§19.6.2).
+fn cs_explicit_member(s: &SymbolDef) -> bool {
+    [format!(".{}(", s.name), format!(".{}<", s.name)]
+        .iter()
+        .any(|m| s.signature.contains(m.as_str()))
+}
+
 impl QuerySession {
     /// The types of a call's arguments as written; `None` where the source does not say.
     fn cs_arg_types(&self, facts: &FileFacts, call: &CallSite) -> Vec<Option<String>> {
@@ -691,6 +708,120 @@ impl QuerySession {
             }
         }
         (!open).then_some(false)
+    }
+
+    /// C# §12.5, §12.6.4.2, §15.6.5: what a call on a receiver of type `recv` is to the methods
+    /// `own` that `owner` declares, `recv` being another type of `owner`'s hierarchy.
+    /// `Some(true)`: lookup starts at `recv`, no type from `recv` up to `owner` declares a method
+    /// that could take the call, so it binds to `owner`'s own: an inherited member.
+    /// `Some(false)`: `owner`'s method is not what runs. Down: a type from `recv` up to `owner`
+    /// declares a method that takes the call (it hides the inherited one, or overrides it and runs
+    /// in its place). Up: `recv` is a base class of `owner`, the call binds in `recv`, and `own`
+    /// holds no `override` (a method that hides or only shares the name is not reached).
+    /// `None`: not decided; the call stays a hierarchy row.
+    // shortcut: a member of another kind hiding the method (a delegate field of that name) and a
+    // hiding method less accessible than the hidden one are not seen. "No type declares one"
+    // trusts the query's file scan: `owner_candidates` loads every file that names the method and a
+    // hierarchy type, except for type names under three letters, a part of a type found in its
+    // last round, and a truncated scan; the first and the last are refused below.
+    // shortcut: every loaded C# symbol is read per call, as in `cs_instance_takes`; build a
+    // per-query table of the methods by owner if a large hierarchy shows up in query time.
+    pub(super) fn cs_inherited_binding(
+        &self,
+        facts: &FileFacts,
+        call: &CallSite,
+        recv: &str,
+        owner: &str,
+        own: &[&SymbolDef],
+    ) -> Option<bool> {
+        if own.is_empty() || recv == owner {
+            return None;
+        }
+        let kinds = |name: &str| -> Vec<TypeKind> {
+            self.files
+                .values()
+                .filter(|f| f.lang == LangId::CSharp)
+                .flat_map(|f| &f.types)
+                .filter(|t| t.name == name)
+                .map(|t| t.kind)
+                .collect()
+        };
+        let all = |ks: &[TypeKind], k: TypeKind| !ks.is_empty() && ks.iter().all(|x| *x == k);
+        let (rk, ok) = (kinds(recv), kinds(owner));
+        // Up: through a base class only an `override` runs. The call has to bind in the base
+        // (a receiver type inferred too wide has no such method: that row is kept).
+        if self.cs_subtype(owner, recv) == Some(true) {
+            let hidden = all(&rk, TypeKind::Class)
+                && own.iter().all(|s| cs_overrides(s) == Some(false))
+                && self.cs_instance_takes(facts, call, recv) == Some(true);
+            return hidden.then_some(false);
+        }
+        // Down, class under class or interface under interface. A class under an interface member
+        // is not judged (lookup on a class never reads its interfaces; owner decision pending).
+        let alike = (all(&rk, TypeKind::Class) && all(&ok, TypeKind::Class))
+            || (all(&rk, TypeKind::Interface) && all(&ok, TypeKind::Interface));
+        if !alike || self.cs_subtype(recv, owner) != Some(true) {
+            return None;
+        }
+        // The types from `recv` up to, not including, `owner`.
+        let mut between: Vec<String> = Vec::new();
+        let mut stack = vec![recv.to_string()];
+        while let Some(t) = stack.pop() {
+            if t == owner || between.contains(&t) || self.cs_subtype(&t, owner) != Some(true) {
+                continue;
+            }
+            for f in self.files.values().filter(|f| f.lang == LangId::CSharp) {
+                for td in f.types.iter().filter(|td| td.name == t) {
+                    stack.extend(td.supertypes.iter().map(|s| normalize_type_name(s)));
+                }
+            }
+            between.push(t);
+        }
+        let types = self.cs_arg_types(facts, call);
+        let mut open: Vec<&SymbolDef> = Vec::new();
+        for f in self.files.values().filter(|f| f.lang == LangId::CSharp) {
+            for s in &f.symbols {
+                let Some(o) = s.owner_type.as_deref() else {
+                    continue;
+                };
+                let found = s.kind == SymbolKind::Method
+                    && s.trait_name.is_none()
+                    && s.name == call.callee_name
+                    && between.iter().any(|b| b == o)
+                    && !cs_explicit_member(s)
+                    // §7.5: a private method is a candidate only inside its type.
+                    && !(cs_private(f, s) && call.enclosing_type.as_deref() != Some(o));
+                if !found {
+                    continue;
+                }
+                match self.cs_fit(call, s, &types) {
+                    Some(fit) if fit.sure => return Some(false),
+                    Some(_) => open.push(s),
+                    None => {}
+                }
+            }
+        }
+        if !open.is_empty() {
+            // Not every conversion is known. Still decided when each queried method the call could
+            // bind to is declared again below with the same parameters (an override, or a method
+            // hiding it): whichever it is, the one below runs.
+            let spelled = |s: &SymbolDef| -> Vec<(Option<String>, &'static str)> {
+                s.params
+                    .iter()
+                    .map(|p| (p.type_ref.as_ref().map(|t| squeeze(&t.raw)), p.mode))
+                    .collect()
+            };
+            let fitting: Vec<&&SymbolDef> = own
+                .iter()
+                .filter(|q| self.cs_fit(call, q, &types).is_some())
+                .collect();
+            let again = !fitting.is_empty()
+                && fitting
+                    .iter()
+                    .all(|q| open.iter().any(|c| spelled(c) == spelled(q)));
+            return again.then_some(false);
+        }
+        (self.truncated_files == 0 && between.iter().all(|t| t.len() >= 3)).then_some(true)
     }
 
     /// C# §12.8.12.4: which indexer of `owner` (its own or a loaded base's) the subscript of

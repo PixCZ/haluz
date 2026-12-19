@@ -14011,6 +14011,152 @@ class K
             Has("K.Take", "// value", "exact"),
         ],
     },
+    Case {
+        lang: "csharp-spec-inherited-member-lookup",
+        files: &[(
+            "P.cs",
+            r#"class Basis
+{
+    public void Hm() {}
+    public void Om() {}
+    public virtual void Vm() {}
+    public static void SBase() {}
+    public void Over(int x) {}
+    public virtual void Wm(Basis b) {}
+    public void Put(int n) {}
+}
+class Derived : Basis
+{
+    public new void Hm() {}
+    public override void Vm() {}
+    public void Over(object x) {}
+    public override void Wm(Basis b) {}
+    public void Put(string s) {}
+    public void Run()
+    {
+        Hm(); // bare-hides
+        base.Hm(); // base-hides
+        Om(); // bare-inherits
+        this.Om(); // this-inherits
+        this.Hm(); // this-hides
+        base.Vm(); // base-virt
+        Vm(); // bare-overrides
+    }
+}
+class Leaf : Derived { }
+class Item { }
+class Video : Item { public void SetVersion(int n) {} }
+class Finder { public Item Find(int id) { return null; } }
+class App
+{
+    static Basis Make() { return null; }
+    static void Main(Finder finder)
+    {
+        var d = new Derived();
+        d.Om(); // recv-inherits
+        d.Hm(); // recv-hides
+        Basis b = d;
+        b.Hm(); // upcast-hides
+        b.Vm(); // upcast-virt
+        Derived.SBase(); // static-inherits
+        d.Over(1); // derived-takes
+        new Leaf().Om(); // two-up
+        new Leaf().Hm(); // one-up
+        d.Wm(Make()); // same-params
+        d.Put(Lib.Get()); // open-arg
+        d.Put(1); // int-arg
+        var item = finder.Find(1);
+        item.SetVersion(2); // no-base-method
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has(
+                "Basis.Om",
+                "// recv-inherits",
+                "exact: inherited by Derived",
+            ),
+            Has("Basis.Om", "// two-up", "exact"),
+            Has("Basis.Om", "// this-inherits", "exact"),
+            Not("Basis.Hm", "// bare-hides", ""),
+            Not("Basis.Hm", "// this-hides", ""),
+            Not("Basis.Hm", "// recv-hides", ""),
+            Not("Basis.Hm", "// one-up", ""),
+            Has("Basis.Hm", "// base-hides", "exact"),
+            Has("Basis.Hm", "// upcast-hides", "exact"),
+            Has("Derived.Hm", "// bare-hides", "exact"),
+            Has("Derived.Hm", "// one-up", "exact"),
+            Not("Derived.Hm", "// upcast-hides", ""),
+            Not("Basis.Vm", "// bare-overrides", ""),
+            Has("Basis.Vm", "// base-virt", "exact"),
+            Has("Derived.Vm", "// upcast-virt", "hierarchy"),
+            Has("Basis.SBase", "// static-inherits", "exact"),
+            Not("Basis.Over(int)", "// derived-takes", ""),
+            Has("Derived.Over(object)", "// derived-takes", "exact"),
+            Not("Basis.Wm", "// same-params", ""),
+            Has("Derived.Wm", "// same-params", "exact"),
+            Has("Basis.Put", "// open-arg", "hierarchy"),
+            Has("Basis.Put", "// int-arg", "exact"),
+            Has("Video.SetVersion", "// no-base-method", "hierarchy"),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-override-receiver",
+        files: &[(
+            "P.cs",
+            r#"abstract class Shape
+{
+    public abstract void Draw();
+    public virtual void Name() {}
+    public void Render() { Draw(); } // render
+}
+class Circle : Shape
+{
+    public override void Draw() {}
+    public override void Name() {}
+}
+class Square : Shape { public override void Draw() {} }
+sealed class Leaf : Circle { public override void Name() {} }
+class Mid : Circle { public sealed override void Draw() {} }
+interface IBase { void BaseM(); }
+interface IDer : IBase { void DerM(); }
+class Impl : IDer { public void BaseM() {} public void DerM() {} }
+class App
+{
+    static void Main(IDer d, Impl impl, Leaf lf)
+    {
+        Shape s = new Circle();
+        s.Name(); // via-shape
+        new Circle().Name(); // on-circle
+        new Square().Name(); // on-square
+        lf.Name(); // on-leaf
+        new Mid().Draw(); // on-mid
+        d.BaseM(); // via-ider
+        impl.BaseM(); // on-impl
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Shape.Name", "// via-shape", "exact"),
+            Has("Circle.Name", "// via-shape", "hierarchy"),
+            Not("Shape.Name", "// on-circle", ""),
+            Has("Leaf.Name", "// on-circle", "hierarchy"),
+            Has("Shape.Name", "// on-square", "exact"),
+            Not("Shape.Name", "// on-leaf", ""),
+            Not("Circle.Name", "// on-leaf", ""),
+            Has("Leaf.Name", "// on-leaf", "exact"),
+            Not("Shape.Draw", "// on-mid", ""),
+            Not("Circle.Draw", "// on-mid", ""),
+            Has("Mid.Draw", "// on-mid", "exact"),
+            Has("Circle.Draw", "// render", "hierarchy"),
+            Has("Mid.Draw", "// render", "hierarchy"),
+            Has("IBase.BaseM", "// via-ider", "exact"),
+            Has("Impl.BaseM", "// via-ider", "hierarchy"),
+            Has("IBase.BaseM", "// on-impl", "hierarchy"),
+        ],
+    },
 ];
 
 fn defs_section(out: &str) -> &str {

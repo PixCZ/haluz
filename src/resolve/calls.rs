@@ -587,8 +587,41 @@ impl QuerySession {
                 if misfit {
                     return CallVerdict::Drop(false);
                 }
-                confidence = Confidence::Hierarchy;
-                format!("{resolved_base} via hierarchy ({how})")
+                // C# §12.5, §12.6.4.2, §15.6.5: the receiver's static type says which
+                // declaration the call binds to. Only for a receiver type that is sure, and not
+                // for a collection typed as its element.
+                let bound = if facts.lang == LangId::CSharp
+                    && confidence == Confidence::Exact
+                    && let Some(owner) = owner_type
+                    && !self.is_collection_receiver(
+                        facts,
+                        call.enclosing_symbol,
+                        call.enclosing_type.as_deref(),
+                        call.byte_offset,
+                        recv,
+                    ) {
+                    let own: Vec<&SymbolDef> = defs
+                        .iter()
+                        .map(|d| &d.def)
+                        .filter(|s| {
+                            s.kind == SymbolKind::Method
+                                && s.trait_name.is_none()
+                                && s.owner_type.as_deref() == Some(owner)
+                        })
+                        .collect();
+                    self.cs_inherited_binding(facts, call, &resolved_base, owner, &own)
+                } else {
+                    None
+                };
+                match bound {
+                    Some(false) => return CallVerdict::Drop(false),
+                    // The queried method itself, reached through a type that inherits it.
+                    Some(true) => format!("inherited by {resolved_base} ({how})"),
+                    None => {
+                        confidence = Confidence::Hierarchy;
+                        format!("{resolved_base} via hierarchy ({how})")
+                    }
+                }
             } else {
                 // `this object o` / `this T x` extend every type that has no own method
                 // of the name (instance methods win).
