@@ -10806,6 +10806,63 @@ func use(l Logged, f *File) {
         ],
         checks: &[Has("T", "(*T)(nil)", "")],
     },
+    // alias-1/2/3: a call through an alias of a declared type is exact.
+    Case {
+        lang: "go-spec-alias",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "lib/lib.go",
+                "package lib\n\ntype Q struct{}\n\nfunc (Q) M() {}\n",
+            ),
+            (
+                "main.go",
+                "package main\n\nimport \"example.com/m/lib\"\n\ntype T struct{}\n\nfunc (T) M() {}\n\n\
+                 type List[E any] struct{}\n\nfunc (l *List[E]) Push(e E) {}\n\n\
+                 type AT = T\n\ntype PT = *T\n\ntype LQ = lib.Q\n\ntype Lst[E any] = List[E]\n\n\
+                 func f() {\n\tvar a AT\n\ta.M() // alias-1\n\tvar p PT\n\tp.M() // alias-1p\n\
+                 \tvar q LQ\n\tq.M() // alias-2\n\tvar l Lst[int]\n\tl.Push(1) // alias-3\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("T.M", "a.M() // alias-1", "exact"),
+            Has("T.M", "p.M() // alias-1p", "exact"),
+            Has("Q.M", "q.M() // alias-2", "exact"),
+            Has("List.Push", "l.Push(1) // alias-3", "exact"),
+        ],
+    },
+    // typedef-2/3: a defined type over an interface keeps its methods, over a struct its fields.
+    Case {
+        lang: "go-spec-typedef",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "main.go",
+                "package main\n\ntype F struct{}\n\nfunc (F) M() {}\n\ntype T struct{ f F }\n\n\
+                 func (T) M() {}\n\ntype I interface{ M() }\n\ntype J I\n\ntype D2 T\n\n\
+                 func f() {\n\tvar j J = T{}\n\tj.M() // typedef-2\n\tvar d D2\n\td.f.M() // typedef-3\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("I.M", "j.M() // typedef-2", "exact"),
+            Has("T.M", "j.M() // typedef-2", "hierarchy"),
+            Has("F.M", "d.f.M() // typedef-3", "exact"),
+            Not("T.M", "d.f.M() // typedef-3", ""),
+        ],
+    },
+    // types-2: `(T)` denotes T.
+    Case {
+        lang: "go-spec-paren-type",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "main.go",
+                "package main\n\ntype T struct{}\n\nfunc (T) M() {}\n\n\
+                 func f() {\n\tvar p (T)\n\tp.M() // paren\n}\n",
+            ),
+        ],
+        checks: &[Has("T.M", "p.M() // paren", "exact")],
+    },
     // B1: another module of the root (go.work, `replace`) is the repository's.
     Case {
         lang: "go-rules-several-modules",

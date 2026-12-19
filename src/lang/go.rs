@@ -43,7 +43,43 @@ impl LanguageLayer for GoLayer {
             generics: crate::ir::Generics::default(),
         };
         walk(tree.root_node(), source, None, None, None, &mut facts);
+        defined_over_local(&mut facts, source);
         facts
+    }
+}
+
+/// `type J I` / `type D T` of a type this file declares: `J` keeps `I`'s methods, `D` the
+/// fields (and embedded types) of `T`.
+/// shortcut: a type declared in another file keeps no members here, move it into the rules if
+/// that shows up.
+fn defined_over_local(facts: &mut FileFacts, src: &[u8]) {
+    for i in 0..facts.types.len() {
+        let t = &facts.types[i];
+        let body = src.get(t.span.start_byte..t.span.end_byte);
+        let body = body.and_then(|b| std::str::from_utf8(b).ok()).unwrap_or("");
+        let words: Vec<&str> = body.split_whitespace().collect();
+        let [name, target] = words.as_slice() else {
+            continue;
+        };
+        if t.kind != TypeKind::TypeAlias || *name != t.name {
+            continue;
+        }
+        let Some(u) = facts.types.iter().find(|u| u.name == *target).cloned() else {
+            continue;
+        };
+        let t = &mut facts.types[i];
+        match u.kind {
+            TypeKind::Interface => {
+                t.kind = TypeKind::Interface;
+                // An alias, not a supertype: a call on `J` is a call of `I`'s method, not of a
+                // subtype's.
+                type_alias_import(facts, name, &u.name);
+            }
+            TypeKind::Struct => {
+                (t.kind, t.fields, t.supertypes) = (TypeKind::Struct, u.fields, u.supertypes)
+            }
+            _ => {}
+        }
     }
 }
 
@@ -652,7 +688,8 @@ fn spec_bindings<'t>(
             .unwrap_or_default();
         let ty = spec.child_by_field_name("type");
         if ty.is_some() || !values.is_empty() {
-            last = ty.map(|t| TypeSource::Explicit(TypeRef::from_raw(node_text(t, src))));
+            last = ty
+                .map(|t| TypeSource::Explicit(TypeRef::from_raw(node_text(unwrap_parens(t), src))));
         }
         for (i, n) in names.iter().enumerate() {
             let own = names.len() == values.len() || i == 0 && values.len() == 1;

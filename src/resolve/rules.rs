@@ -4619,8 +4619,10 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
             .filter(|(_, x)| set(&type_decl, *x))
             .collect();
         for w in decl.windows(2) {
-            if let [(c1, _), (c2, _)] = w
+            // Go: `type J I` names `I`'s type again, no other receiver type.
+            if let [(c1, x), (c2, y)] = w
                 && c1 == c2
+                && !(k.go && (get(&alias, *x).any(|a| a == *y) || get(&alias, *y).any(|a| a == *x)))
             {
                 multi.insert(*c1);
             }
@@ -4628,10 +4630,17 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
     }
     // Rules-only: a receiver typed through an alias or re-export the homes did not follow to
     // its declaration is the aliased type only probably.
-    // AliasTyped(e) <- Flag(only), ExprType(e, t), let h = head(t), Alias(h, _), !TypeDecl(h).
+    // AliasTyped(e) <- Flag(only), ExprType(e, t), let h = head(t), Alias(h, a), !TypeDecl(h),
+    //     !(Flag(go), TypeDecl(a)).
     let alias_typed: HashSet<Id> = match k.only {
         true => (expr_head.iter())
-            .filter(|&&(_, h)| get(&alias, h).next().is_some() && !set(&type_decl, h))
+            .filter(|&&(_, h)| {
+                // Go's `type A = T` of a declared `T` is followed to it.
+                let mut to = get(&alias, h).peekable();
+                to.peek().is_some()
+                    && !set(&type_decl, h)
+                    && !(k.go && to.any(|a| set(&type_decl, a)))
+            })
             .map(|&(e, _)| e)
             .collect(),
         false => HashSet::new(),
