@@ -178,9 +178,71 @@ impl QuerySession {
                         depth + 1,
                     )
                 {
+                    // C# §12.8.12.4: of several indexers the subscript's types pick one.
+                    // Undecided, or the picked one declares a type parameter (not substituted
+                    // here): the first indexer's type, but not sure (listed as probable).
+                    if facts.lang == LangId::CSharp
+                        && let Some((owner, _)) =
+                            self.resolve_receiver_type(file_path, facts, call, inner, depth + 1)
+                        && let Some(picked) =
+                            self.cs_indexer(facts, call, inner, &normalize_type_name(&owner))
+                    {
+                        let ty = match picked.filter(|raw| !is_type_param(raw)) {
+                            Some(raw) => self.pinned_type(facts, &TypeRef::from_raw(&raw), None),
+                            None => {
+                                self.blind_hits += 1;
+                                ret
+                            }
+                        };
+                        return Some((ty, "indexer".to_string()));
+                    }
                     return Some((ret, "indexer".to_string()));
                 }
                 self.resolve_receiver_type(file_path, facts, call, inner, depth + 1)
+            }
+            // C# §12.20, §12.17: the operand type the other one converts to. Read as: the same
+            // type, or the base of the two (no user conversion exists between a class and its
+            // base, §15.10.4). One operand without a known type: the other's, not sure (probable).
+            // shortcut: only the two types' own files are loaded; a base further up in a file
+            // that is not loaded leaves unrelated-looking types without an answer.
+            ReceiverExpr::Either(x, y) => {
+                // An operand is a value: a type name (`Uri.Http` read as a nested type) is not.
+                let mut operand = |r: &ReceiverExpr| {
+                    self.resolve_receiver_type(file_path, facts, call, r, depth + 1)
+                        .filter(|(_, how)| how != "static")
+                };
+                let a = operand(x);
+                let b = operand(y);
+                let (ty, _) = match (a, b) {
+                    (Some(a), Some(b)) => {
+                        let (na, nb) = (normalize_type_name(&a.0), normalize_type_name(&b.0));
+                        if na == nb {
+                            // Same-named twins disagree, as in `resolve_local`.
+                            if pin_of(&a.0).zip(pin_of(&b.0)).is_some_and(|(p, q)| p != q) {
+                                return None;
+                            }
+                            a
+                        } else {
+                            for t in [&na, &nb] {
+                                let files = self.files_for_type(t, facts);
+                                self.load_files_parallel(&files);
+                            }
+                            if self.cs_subtype(&na, &nb) == Some(true) {
+                                b
+                            } else if self.cs_subtype(&nb, &na) == Some(true) {
+                                a
+                            } else {
+                                return None;
+                            }
+                        }
+                    }
+                    (Some(t), None) | (None, Some(t)) => {
+                        self.blind_hits += 1;
+                        t
+                    }
+                    (None, None) => return None,
+                };
+                Some((ty, "either operand".to_string()))
             }
             ReceiverExpr::Implicit | ReceiverExpr::Sql | ReceiverExpr::Unknown => None,
             ReceiverExpr::Lookup {
@@ -2507,7 +2569,10 @@ pub(super) fn element_raw(raw: &str) -> Option<String> {
         return Some(v.to_string());
     }
     let raw = raw.trim();
-    if let Some(elem) = raw.strip_suffix("[]") {
+    // `T[]`, C# `T[,]`: one access with all the indices yields the element.
+    if let Some((elem, rank)) = raw.strip_suffix(']').and_then(|r| r.rsplit_once('['))
+        && rank.chars().all(|c| c == ',')
+    {
         return Some(elem.to_string());
     }
     TypeRef::from_raw(raw).unwrapped.as_ref()?;

@@ -404,7 +404,7 @@ impl QuerySession {
 
     /// Whether repo type `t` is `p` or derives from it; `None` when part of `t`'s ancestry is not
     /// loaded.
-    fn cs_subtype(&self, t: &str, p: &str) -> Option<bool> {
+    pub(super) fn cs_subtype(&self, t: &str, p: &str) -> Option<bool> {
         let (mut stack, mut seen, mut complete) = (vec![t.to_string()], HashSet::new(), true);
         while let Some(x) = stack.pop() {
             if x == p {
@@ -691,6 +691,66 @@ impl QuerySession {
             }
         }
         (!open).then_some(false)
+    }
+
+    /// C# §12.8.12.4: which indexer of `owner` (its own or a loaded base's) the subscript of
+    /// `recv[..]` picks, as the type that indexer declares. Outer `None`: `owner` has no two
+    /// indexers of different types, there is nothing to pick. Inner `None`: the subscript was
+    /// not found, or its types, as far as they are known, do not decide.
+    // shortcut: the subscript is the first `this` site on that receiver at or after `call` in
+    // the same method, so `(c ? p[1] : p["k"])` reads `[1]` for both operands; carry the
+    // subscript in `ReceiverExpr::Element` when that shows up.
+    pub(super) fn cs_indexer(
+        &self,
+        facts: &FileFacts,
+        call: &CallSite,
+        recv: &ReceiverExpr,
+        owner: &str,
+    ) -> Option<Option<String>> {
+        let defs: Vec<(&FileFacts, &SymbolDef)> = self
+            .files
+            .values()
+            .filter(|f| f.lang == LangId::CSharp)
+            .flat_map(|f| f.symbols.iter().map(move |s| (f, s)))
+            .filter(|(_, s)| {
+                s.kind == SymbolKind::Method
+                    && s.name == "this"
+                    && s.owner_type
+                        .as_deref()
+                        .is_some_and(|o| o == owner || self.cs_subtype(owner, o) == Some(true))
+            })
+            .collect();
+        let ty = |s: &SymbolDef| s.return_type.as_ref().map(|t| squeeze(&t.raw));
+        let first = ty(defs.first()?.1);
+        if defs.iter().all(|(_, s)| ty(s) == first) {
+            return None;
+        }
+        let Some(site) = facts
+            .calls
+            .iter()
+            .filter(|c| {
+                c.callee_name == "this"
+                    && c.enclosing_symbol == call.enclosing_symbol
+                    && c.byte_offset >= call.byte_offset
+                    && c.receiver.as_ref() == Some(recv)
+            })
+            .min_by_key(|c| c.byte_offset)
+        else {
+            return Some(None);
+        };
+        let picked = (0..defs.len()).find(|&i| {
+            let overloads: Vec<CsOverload> = defs
+                .iter()
+                .enumerate()
+                .map(|(j, (f, s))| CsOverload {
+                    def: (*s).clone(),
+                    queried: i == j,
+                    private: cs_private(f, s),
+                })
+                .collect();
+            self.cs_binds(facts, site, &overloads) == Some(true)
+        });
+        Some(picked.and_then(|i| defs[i].1.return_type.as_ref().map(|t| t.raw.clone())))
     }
 
     /// C# §12.8.10.3: the extension methods of the call's own namespace are tried before imported

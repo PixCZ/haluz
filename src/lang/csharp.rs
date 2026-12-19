@@ -599,23 +599,19 @@ fn walk(
                 extract_invocation(node, src, cur_type, cur_sym, facts);
             }
         }
-        // `obj[i]`: a call of the receiver type's indexer, queried as `Owner.this`.
+        // `obj[i]`, `obj?[i]`: a call of the receiver type's indexer, queried as `Owner.this`.
         // shortcut: receivers resolve through collections (`IList<Grid> gs; gs[0]` reads as
         // `Grid.this`), upgrade if repo element types with indexers show up as false positives.
-        "element_access_expression" => {
-            if let Some(receiver) = node
-                .child_by_field_name("expression")
-                .and_then(|e| parse_receiver(e, src))
+        "element_access_expression" | "conditional_access_expression" => {
+            if let Some((target, subscript)) = element_parts(node)
+                && let Some(receiver) = parse_receiver(target, src)
             {
                 facts.calls.push(CallSite {
                     type_args: 0,
                     ref_args: 0,
                     callee_name: "this".to_string(),
                     receiver: Some(receiver),
-                    args: node
-                        .child_by_field_name("subscript")
-                        .map(|a| parse_args(a, src))
-                        .unwrap_or_default(),
+                    args: subscript.map(|a| parse_args(a, src)).unwrap_or_default(),
                     enclosing_symbol: cur_sym,
                     enclosing_type: cur_type.map(str::to_string),
                     line: node.start_position().row + 1,
@@ -1125,6 +1121,12 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
                 None => None,
             }
         }
+        // `var u = m["k"]`, `var u = m?["k"]`: the element, as the receiver form reads it.
+        "element_access_expression" | "conditional_access_expression"
+            if element_parts(node).is_some() =>
+        {
+            parse_receiver(node, src).map(TypeSource::Receiver)
+        }
         "member_access_expression" | "conditional_access_expression" => {
             let (name, expr) = member_parts(node)?;
             Some(TypeSource::FieldAccess {
@@ -1136,10 +1138,18 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
         "cast_expression" | "as_expression" => {
             cast_type(node).map(|t| TypeSource::Explicit(TypeRef::from_raw(node_text(t, src))))
         }
-        "element_access_expression" => node
-            .child_by_field_name("expression")
-            .and_then(|e| parse_receiver(e, src))
-            .map(|r| TypeSource::Receiver(ReceiverExpr::Element(Arc::new(r)))),
+        // `new C1[2, 3]`, `new C1[] { a }`: an array of the written element type.
+        "array_creation_expression" => node
+            .child_by_field_name("type")
+            .map(|t| TypeSource::Constructed(array_type_text(t, src))),
+        "implicit_array_creation_expression" => {
+            implicit_array_type(node, src).map(TypeSource::Constructed)
+        }
+        // `var x = c ? a : b`, `var x = a ?? b`: see `either_operands`.
+        "conditional_expression" => parse_receiver(node, src).map(TypeSource::Receiver),
+        "binary_expression" if coalesce(node) => {
+            parse_receiver(node, src).map(TypeSource::Receiver)
+        }
         _ => parse_literal(node).map(TypeSource::Literal),
     }
 }
@@ -1161,6 +1171,12 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
         "object_creation_expression" => node
             .child_by_field_name("type")
             .map(|t| ReceiverExpr::Constructed(node_text(t, src).trim().to_string())),
+        // `arr[0].Save()`, `arr?[0].Save()`: the element type of the indexed collection.
+        "element_access_expression" | "conditional_access_expression"
+            if let Some((target, _)) = element_parts(node) =>
+        {
+            parse_receiver(target, src).map(|r| ReceiverExpr::Element(Arc::new(r)))
+        }
         "member_access_expression" | "conditional_access_expression" => {
             let mut names = Vec::new();
             let base = member_chain_base(node, src, &mut names);
@@ -1177,7 +1193,11 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
                     Some(ReceiverExpr::FieldChain(chain))
                 }
                 // A member without a base (`?.Child` binding) would parse itself again.
-                "member_access_expression" | "conditional_access_expression" => None,
+                "member_access_expression" | "conditional_access_expression"
+                    if element_parts(base).is_none() =>
+                {
+                    None
+                }
                 // `arr[0].Child`, `Get().Child`: the base resolves on its own, the fields follow.
                 _ => parse_receiver(base, src).map(|r| {
                     names
@@ -1233,9 +1253,17 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
         "cast_expression" | "as_expression" => {
             cast_type(node).map(|t| ReceiverExpr::Cast(normalize_type_name(node_text(t, src))))
         }
-        // `arr[0].Save()`: the element type of the indexed collection.
-        "element_access_expression" => parse_receiver(node.child_by_field_name("expression")?, src)
-            .map(|r| ReceiverExpr::Element(Arc::new(r))),
+        // `(c ? x : y).M()`, `(x ?? y).M()`: see `either_operands`.
+        "conditional_expression" => either_operands(
+            node.child_by_field_name("consequence")?,
+            node.child_by_field_name("alternative")?,
+            src,
+        ),
+        "binary_expression" if coalesce(node) => either_operands(
+            node.child_by_field_name("left")?,
+            node.child_by_field_name("right")?,
+            src,
+        ),
         // `5.Prim()`, `"s".OnObj()`: a literal receiver has its literal's type. `null` has none;
         // `uint`/`ulong` are left out: `BUILTIN_RECEIVER_TYPES` does not list them.
         _ => literal_suffix_type(node, src)
@@ -1247,6 +1275,36 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
             })
             .filter(|t| !matches!(*t, "uint" | "ulong"))
             .map(|t| ReceiverExpr::Constructed(t.to_string())),
+    }
+}
+
+/// `x ?? y`, not another binary operator.
+fn coalesce(node: Node<'_>) -> bool {
+    node.child_by_field_name("operator")
+        .is_some_and(|o| o.kind() == "??")
+}
+
+/// The value of `c ? x : y` and `x ?? y` as a receiver. An operand with no type of its own
+/// (`null`, `default`, `throw ..`, `new()`) takes the other's, so the other stands alone.
+fn either_operands(x: Node<'_>, y: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
+    let typeless = |n: Node<'_>| {
+        let n = unwrap_await_and_parens(n);
+        matches!(
+            n.kind(),
+            "null_literal" | "throw_expression" | "implicit_object_creation_expression"
+        ) || (n.kind() == "default_expression" && n.child_by_field_name("type").is_none())
+    };
+    match (typeless(x), typeless(y)) {
+        (true, true) => None,
+        // The lone operand still goes through `Either`, which refuses a type name as a value.
+        (true, false) | (false, true) => {
+            let r = Arc::new(parse_receiver(if typeless(x) { y } else { x }, src)?);
+            Some(ReceiverExpr::Either(r.clone(), r))
+        }
+        (false, false) => Some(ReceiverExpr::Either(
+            Arc::new(parse_receiver(x, src).unwrap_or(ReceiverExpr::Unknown)),
+            Arc::new(parse_receiver(y, src).unwrap_or(ReceiverExpr::Unknown)),
+        )),
     }
 }
 
@@ -1263,6 +1321,24 @@ fn member_chain_base<'t>(node: Node<'t>, src: &[u8], names: &mut Vec<String>) ->
             base
         }
         _ => node,
+    }
+}
+
+/// Target and subscript of `a[i]` or `a?[i]` (§12.8.12, §12.8.13); `None` for anything else,
+/// `a?.b` included.
+fn element_parts(node: Node<'_>) -> Option<(Node<'_>, Option<Node<'_>>)> {
+    match node.kind() {
+        "element_access_expression" => Some((
+            node.child_by_field_name("expression")?,
+            node.child_by_field_name("subscript"),
+        )),
+        "conditional_access_expression" => {
+            let binding = named(node)
+                .into_iter()
+                .find(|c| c.kind() == "element_binding_expression")?;
+            Some((node.child_by_field_name("condition")?, Some(binding)))
+        }
+        _ => None,
     }
 }
 
@@ -1369,6 +1445,33 @@ fn array_type_text(t: Node<'_>, src: &[u8]) -> String {
         }
         _ => written_type(t, src),
     }
+}
+
+/// `new[] { new C2(), new C2() }` -> `C2[]`: the best common type of the elements (§12.8.17.4).
+// shortcut: only when every element is `new T(..)` of one written type (`null` aside); any
+// other element needs the resolver, so the variable gets no binding, as before.
+fn implicit_array_type(node: Node<'_>, src: &[u8]) -> Option<String> {
+    let init = named(node)
+        .into_iter()
+        .find(|c| c.kind() == "initializer_expression")?;
+    let mut elem: Option<String> = None;
+    for e in named(init) {
+        let e = unwrap_parens(e);
+        if e.kind() == "null_literal" {
+            continue;
+        }
+        if e.kind() != "object_creation_expression" {
+            return None;
+        }
+        let t = node_text(e.child_by_field_name("type")?, src)
+            .trim()
+            .to_string();
+        if elem.as_ref().is_some_and(|x| *x != t) {
+            return None;
+        }
+        elem = Some(t);
+    }
+    elem.map(|t| format!("{t}[]"))
 }
 
 /// How many type arguments the call writes (`G<int, string>()`: 2).

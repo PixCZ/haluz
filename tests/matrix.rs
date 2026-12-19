@@ -13831,6 +13831,186 @@ class K
             Not("K.One(Action<int>)", "// noarg", ""),
         ],
     },
+    Case {
+        lang: "csharp-spec-indexer-overload",
+        files: &[(
+            "P.cs",
+            r#"using System;
+class C1 { public void M() {} }
+class C2 { public void M() {} }
+class Props
+{
+    public C2 this[int i] { get { return null; } }
+    public C1 this[string s] { get { return null; } }
+    public C1 this[int r, int c] { get { return null; } }
+}
+class Bag
+{
+    public C1 this[int i] { get { return null; } }
+    public C1 this[string s] { get { return null; } }
+}
+class K
+{
+    Props fp = new Props();
+    int Get() { return 1; }
+    public void Go(Props pq, Bag bag, string key, int n)
+    {
+        var pp = new Props();
+        pp[1].M(); // int
+        pp["k"].M(); // str
+        pp[key].M(); // strvar
+        pq[n].M(); // intvar
+        fp["k"].M(); // field
+        pp[1, 2].M(); // two
+        var u = pp["k"];
+        u.M(); // viavar
+        pp[Get()].M(); // call
+        bag[Get()].M(); // same
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("C2.M", "// int", "exact"),
+            Not("C1.M", "// int", ""),
+            Has("C1.M", "// str", "exact"),
+            Not("C2.M", "// str", ""),
+            Has("C1.M", "// strvar", "exact"),
+            Not("C2.M", "// strvar", ""),
+            Has("C2.M", "// intvar", "exact"),
+            Has("C1.M", "// field", "exact"),
+            Not("C2.M", "// field", ""),
+            Has("C1.M", "// two", "exact"),
+            Not("C2.M", "// two", ""),
+            Has("C1.M", "// viavar", "exact"),
+            Not("C2.M", "// viavar", ""),
+            Has("C2.M", "// call", "probable"),
+            Has("C1.M", "// same", "exact"),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-array-creation-element",
+        files: &[(
+            "P.cs",
+            r#"class C1 { public void M() {} }
+class C2 { public void M() {} }
+class K
+{
+    public void Go(C1 a)
+    {
+        var mat = new C1[1, 1];
+        mat[0, 0].M(); // multi
+        var row = new C2[3];
+        row[0].M(); // sized
+        var imp = new[] { new C2(), new C2() };
+        imp[0].M(); // implicit
+        foreach (var e in imp) e.M(); // each
+        var mix = new[] { new C1(), a };
+        mix[0].M(); // mixed
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("C1.M", "// multi", "exact"),
+            Not("C2.M", "// multi", ""),
+            Has("C2.M", "// sized", "exact"),
+            Has("C2.M", "// implicit", "exact"),
+            Not("C1.M", "// implicit", ""),
+            Has("C2.M", "// each", "exact"),
+            Not("C2.M", "// mixed", ""),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-null-conditional-element",
+        files: &[(
+            "P.cs",
+            r#"using System.Collections.Generic;
+class C1 { public void M() {} public C2 Child = new C2(); }
+class C2 { public void M() {} }
+class Props
+{
+    public C2 this[int i] { get { return null; } }
+    public C1 this[string s] { get { return null; } }
+}
+class K
+{
+    public void Go(List<C1> arr, Dictionary<string, C2> map, Props pp)
+    {
+        arr?[0].M(); // list
+        map?["k"].M(); // dict
+        arr?[0].Child.M(); // field
+        pp?["k"].M(); // indexer
+        var first = arr?[0];
+        first.M(); // viavar
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("C1.M", "// list", "exact"),
+            Not("C2.M", "// list", ""),
+            Has("C2.M", "// dict", "exact"),
+            Has("C2.M", "// field", "exact"),
+            Not("C1.M", "// field", ""),
+            Has("C1.M", "// indexer", "exact"),
+            Not("C2.M", "// indexer", ""),
+            Has("C1.M", "// viavar", "exact"),
+            Has("Props.this", "// indexer", "exact"),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-conditional-coalesce-type",
+        files: &[(
+            "P.cs",
+            r#"using System;
+class C1 { public void M() {} }
+class C2 { public void M() {} }
+class A { public virtual void N() {} }
+class B : A { public override void N() {} }
+class K
+{
+    C2 x;
+    public void Go(A a, B b, C1 maybe, bool c)
+    {
+        (maybe ?? new C1()).M(); // coalesce
+        (c ? new C1() : new C1()).M(); // same
+        (c ? b : a).N(); // base
+        (c ? a : b).N(); // flip
+        var y = c ? b : a;
+        y.N(); // condvar
+        var x = maybe ?? new C1();
+        x.M(); // shadow
+        (maybe ?? throw new Exception()).M(); // throws
+        (c ? null : maybe).M(); // nullside
+        (maybe ?? Lib.Fetch()).M(); // oneside
+        (c ? new C1() : new C2()).M(); // unrelated
+        var sc = c ? Lib.Name : null;
+        Take(sc); // value
+    }
+    void Take(string s) {}
+}
+"#,
+        )],
+        checks: &[
+            Has("C1.M", "// coalesce", "exact"),
+            Not("C2.M", "// coalesce", ""),
+            Has("C1.M", "// same", "exact"),
+            Has("A.N", "// base", "exact"),
+            Has("B.N", "// base", "hierarchy"),
+            Has("A.N", "// flip", "exact"),
+            Has("A.N", "// condvar", "exact"),
+            Has("B.N", "// condvar", "hierarchy"),
+            Has("C1.M", "// shadow", "exact"),
+            Not("C2.M", "// shadow", ""),
+            Has("C1.M", "// throws", "exact"),
+            Has("C1.M", "// nullside", "exact"),
+            Has("C1.M", "// oneside", "probable"),
+            Not("C1.M", "// unrelated", ""),
+            Not("C2.M", "// unrelated", ""),
+            Has("K.Take", "// value", "exact"),
+        ],
+    },
 ];
 
 fn defs_section(out: &str) -> &str {

@@ -676,6 +676,7 @@ pub fn parse_files_parallel(
                     .iter()
                     .any(|p| s.strip_prefix(p).is_some_and(is))
             };
+            let indexer = f.lang == LangId::CSharp;
             let inside: Vec<bool> = f
                 .symbols
                 .iter()
@@ -684,6 +685,8 @@ pub fn parse_files_parallel(
             f.calls.retain(|c| {
                 is(&c.callee_name)
                     || accessor(&c.callee_name)
+                    // C# `p[i]` sites: `cs_indexer` reads a subscript's types from them.
+                    || (indexer && c.callee_name == "this")
                     || c.enclosing_symbol
                         .is_some_and(|i| inside.get(i).copied().unwrap_or(false))
             });

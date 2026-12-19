@@ -797,7 +797,7 @@ impl PrimitiveType {
     }
 }
 
-#[derive(Debug, Clone, Hash)]
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub enum ReceiverExpr {
     This,
     Ident(String),
@@ -814,6 +814,9 @@ pub enum ReceiverExpr {
     Element(Arc<ReceiverExpr>),
     /// C# `arr[0].Child`, `Get().Child`: a field of a receiver that is not a plain name.
     Field(Arc<ReceiverExpr>, String),
+    /// C# `c ? x : y`, `x ?? y`: one of two expressions; its type is the operand type the other
+    /// one converts to (§12.20, §12.17).
+    Either(Arc<ReceiverExpr>, Arc<ReceiverExpr>),
     /// Swift `.basicAuth()`: an implicit member; its type comes from the call context.
     Implicit,
     /// `inject(UserService)`, `moduleRef.get(UserService)`, `inject<Store>(TOKEN)`: a dependency
