@@ -873,6 +873,9 @@ pub enum TypeSource {
     /// An assignment that may not run (`if (c) x = new B()`), with the binding's scope the
     /// block it surely ran in: past that block it is one more value the variable may hold.
     Branch(Box<TypeSource>),
+    /// Dart's `if (y is T)` of a typed `y`: `T` in the branch when it is a subtype of the type
+    /// `y` has before the test, else that type.
+    Promoted(TypeRef),
 }
 
 impl TypeSource {
@@ -994,8 +997,10 @@ pub fn is_zero(n: &usize) -> bool {
 
 impl FileFacts {
     /// Drops `Opaque` module-level bindings that hide nothing: only a typed binding of the same
-    /// name makes one matter, and closures can add thousands of them.
+    /// name makes one matter, and closures can add thousands of them. Dart keeps them: a
+    /// top-level variable hides an inherited member from a bare call.
     pub fn prune_opaque_top_locals(&mut self) {
+        let dart = self.lang == LangId::Dart;
         let typed: std::collections::HashSet<String> = self
             .top_locals
             .iter()
@@ -1003,7 +1008,7 @@ impl FileFacts {
             .map(|b| b.name.clone())
             .collect();
         self.top_locals
-            .retain(|b| !matches!(b.source, TypeSource::Opaque) || typed.contains(&b.name));
+            .retain(|b| dart || !matches!(b.source, TypeSource::Opaque) || typed.contains(&b.name));
         // Sorted by name so lookups bisect: a script can hold tens of thousands of callbacks.
         self.top_locals
             .sort_by(|a, b| a.name.cmp(&b.name).then(a.decl_byte.cmp(&b.decl_byte)));

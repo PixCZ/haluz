@@ -791,7 +791,7 @@ impl QuerySession {
             return None;
         }
         match source {
-            TypeSource::Explicit(tr) => {
+            TypeSource::Explicit(tr) | TypeSource::Promoted(tr) => {
                 Some((self.pinned_type(facts, tr, None), "local".to_string()))
             }
             TypeSource::Constructed(t) => {
@@ -1360,7 +1360,7 @@ impl QuerySession {
         };
         let sym = enclosing_sym.and_then(|i| facts.symbols.get(i));
         let declared = |this: &Self, b: &LocalBinding| match &b.source {
-            TypeSource::Explicit(tr) => Some(tr.raw.clone()),
+            TypeSource::Explicit(tr) | TypeSource::Promoted(tr) => Some(tr.raw.clone()),
             TypeSource::Constructed(t) => Some(t.clone()),
             // `var u = n[0]`; the declaration offset keeps the lookup finite.
             TypeSource::Receiver(r) => {

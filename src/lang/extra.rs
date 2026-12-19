@@ -891,7 +891,7 @@ fn walk_dart(
                     let Some(decl) = member.named_child(0) else {
                         continue;
                     };
-                    dart_fields(decl, src, &mut fields);
+                    dart_fields(decl, src, false, &mut fields);
                 }
             }
             facts.types.push(TypeDef {
@@ -929,14 +929,16 @@ fn walk_dart(
             dart_directive(node, src, facts);
             return;
         }
-        "top_level_variable_declaration" => {
+        // A top-level variable or getter, its type unknown too: it hides an inherited member
+        // from a bare call.
+        "top_level_variable_declaration" | "getter_declaration" if cur_type.is_none() => {
             let mut vars = Vec::new();
-            dart_fields(node, src, &mut vars);
+            dart_fields(node, src, true, &mut vars);
             for v in vars {
                 let source = match (v.type_ref, v.init) {
                     (Some(t), _) => TypeSource::Explicit(t),
                     (None, Some(s)) => s,
-                    (None, None) => continue,
+                    (None, None) => TypeSource::Opaque,
                 };
                 facts.top_locals.push(LocalBinding {
                     name: v.name,
@@ -954,10 +956,26 @@ fn walk_dart(
                 return;
             }
         }
+        // A local function is a local of unknown type: it hides a member of its name.
+        "local_function_declaration" => {
+            let n = (named(node)
+                .into_iter()
+                .find(|k| k.kind() == "function_signature"))
+            .and_then(|s| s.child_by_field_name("name"));
+            if let (Some(n), Some(sym)) = (n, cur_sym.and_then(|i| facts.symbols.get_mut(i))) {
+                sym.locals.push(LocalBinding {
+                    name: node_text(n, src).to_string(),
+                    decl_byte: node.start_byte(),
+                    scope_span: find_enclosing_scope(node),
+                    source: TypeSource::Opaque,
+                });
+            }
+        }
         "local_variable_declaration" => {
             if let Some(sym_idx) = cur_sym {
                 for ch in named(node) {
-                    // `Order? f = Order();`: the written type wins over the initializer.
+                    // `Order? f = Order();`: the written type wins over the initializer; with
+                    // neither known the local still hides a member of its name.
                     let declared = named(ch).into_iter().find(|t| t.kind() == "type");
                     if ch.kind() == "initialized_variable_declaration"
                         && let Some(n) = ch.child_by_field_name("name")
@@ -967,6 +985,7 @@ fn walk_dart(
                                 ch.child_by_field_name("value")
                                     .and_then(|val| dart_infer(val, src))
                             })
+                            .or(Some(TypeSource::Opaque))
                         && let Some(sym) = facts.symbols.get_mut(sym_idx)
                     {
                         sym.locals.push(LocalBinding {
@@ -1001,29 +1020,52 @@ fn walk_dart(
             }
         }
         // `if (y is T) ..`: a local or parameter `y` is a `T` in the branch (Dart promotes no
-        // public field).
+        // public field), unless the branch assigns `y`. A `y` of a written type is promoted
+        // only to a subtype of it (the rules decide); `is!` promotes the branch to nothing.
         "if_statement" => {
             let test = (node.child_by_field_name("condition"))
                 .filter(|c| c.kind() == "type_test_expression");
             let name = test
                 .and_then(|t| t.named_child(0))
                 .filter(|n| n.kind() == "identifier");
-            let ty = (test.and_then(|t| named(t).into_iter().find(|k| k.kind() == "type_test")))
-                .and_then(|t| named(t).into_iter().find(|k| k.kind() == "type"));
-            if let (Some(n), Some(ty), Some(then), Some(sym)) = (
-                name,
-                ty,
-                node.child_by_field_name("consequence"),
-                cur_sym.and_then(|i| facts.symbols.get_mut(i)),
-            ) {
-                let n = node_text(n, src);
-                if sym.params.iter().any(|p| p.name == n) || sym.locals.iter().any(|l| l.name == n)
-                {
+            let tt = test.and_then(|t| named(t).into_iter().find(|k| k.kind() == "type_test"));
+            let negated = tt.is_some_and(|t| {
+                (named(t).into_iter())
+                    .any(|k| k.kind() == "is_operator" && node_text(k, src) != "is")
+            });
+            let ty = tt.and_then(|t| named(t).into_iter().find(|k| k.kind() == "type"));
+            let then = node.child_by_field_name("consequence");
+            if let (Some(n), Some(ty), Some(then)) = (name.filter(|_| !negated), ty, then)
+                && let n = node_text(n, src)
+                && !dart_assigns(then, n, src)
+                && let Some(sym) = cur_sym.and_then(|i| facts.symbols.get_mut(i))
+            {
+                let at = then.start_byte();
+                // `None`: no such variable; `Some(None)`: one of no written type (`dynamic`).
+                let written: Option<Option<&str>> = (sym.locals.iter().rev())
+                    .find(|l| l.name == n && l.decl_byte < at && at <= l.scope_span.end_byte)
+                    .map(|l| match &l.source {
+                        TypeSource::Explicit(t) => Some(t.raw.as_str()),
+                        _ => Some(""),
+                    })
+                    .or_else(|| {
+                        (sym.params.iter().find(|p| p.name == n))
+                            .map(|p| p.type_ref.as_ref().map(|t| t.raw.as_str()))
+                    });
+                let t = TypeRef::from_raw(node_text(ty, src));
+                let source = match written {
+                    None => None,
+                    Some(None | Some("dynamic" | "Object" | "Object?")) => {
+                        Some(TypeSource::Explicit(t))
+                    }
+                    Some(Some(_)) => Some(TypeSource::Promoted(t)),
+                };
+                if let Some(source) = source {
                     sym.locals.push(LocalBinding {
                         name: n.to_string(),
-                        decl_byte: then.start_byte(),
+                        decl_byte: at,
                         scope_span: node_span(then),
-                        source: TypeSource::Explicit(TypeRef::from_raw(node_text(ty, src))),
+                        source,
                     });
                 }
             }
@@ -1081,8 +1123,8 @@ fn walk_dart(
 }
 
 /// The fields a class member `decl` declares into `out`: typed ones, untyped ones with their
-/// value, and getters (read like fields: `repo.current.save()`).
-fn dart_fields(decl: Node<'_>, src: &[u8], out: &mut Vec<FieldDef>) {
+/// value (with `untyped`, every one), and getters (read like fields: `repo.current.save()`).
+fn dart_fields(decl: Node<'_>, src: &[u8], untyped: bool, out: &mut Vec<FieldDef>) {
     if let Some(g) = dart_signature(decl).filter(|s| s.kind() == "getter_signature") {
         if let Some(name) = g.child_by_field_name("name") {
             out.push(FieldDef {
@@ -1110,7 +1152,7 @@ fn dart_fields(decl: Node<'_>, src: &[u8], out: &mut Vec<FieldDef>) {
             let init = (id.child_by_field_name("value"))
                 .filter(|_| type_ref.is_none())
                 .and_then(|v| dart_infer(v, src));
-            if type_ref.is_none() && init.is_none() {
+            if type_ref.is_none() && init.is_none() && !untyped {
                 continue;
             }
             out.push(FieldDef {
@@ -1123,13 +1165,24 @@ fn dart_fields(decl: Node<'_>, src: &[u8], out: &mut Vec<FieldDef>) {
     }
 }
 
+/// Whether code `node` assigns variable `n` (`n = ..`, `n ??= ..`).
+fn dart_assigns(node: Node<'_>, n: &str, src: &[u8]) -> bool {
+    let left = (node.kind() == "assignment_expression")
+        .then(|| node.child_by_field_name("left"))
+        .flatten();
+    left.is_some_and(|l| node_text(l, src) == n)
+        || named(node).into_iter().any(|c| dart_assigns(c, n, src))
+}
+
 /// The signature of a method, function or bodyless member declaration.
 fn dart_signature(node: Node<'_>) -> Option<Node<'_>> {
     let sig = match node.kind() {
         "declaration" => named(node)
             .into_iter()
             .find(|k| k.kind().ends_with("_signature"))?,
-        "method_declaration" | "function_declaration" => node.child_by_field_name("signature")?,
+        "method_declaration" | "function_declaration" | "getter_declaration" => {
+            node.child_by_field_name("signature")?
+        }
         _ => return None,
     };
     match sig.kind() {
@@ -1214,9 +1267,30 @@ fn dart_params(list: Node<'_>, src: &[u8], out: &mut Vec<ParamDef>) {
     }
 }
 
-/// A closure's parameters: a written type, else an element of the receiver of an iterating
-/// call (`xs.forEach((x) => ..)`), else the callee's declared callback parameter.
+/// A closure's parameters; an untyped one nothing types still hides outer names (a top-level
+/// getter `context`).
 fn dart_closure_params(lambda: Node<'_>, src: &[u8]) -> Vec<LocalBinding> {
+    let mut out = dart_closure_typed(lambda, src);
+    let mut params = Vec::new();
+    if let Some(pl) = lambda.child_by_field_name("parameters") {
+        dart_params(pl, src, &mut params);
+    }
+    for p in params {
+        if !out.iter().any(|l| l.name == p.name) {
+            out.push(LocalBinding {
+                name: p.name,
+                decl_byte: lambda.start_byte(),
+                scope_span: node_span(lambda),
+                source: TypeSource::Opaque,
+            });
+        }
+    }
+    out
+}
+
+/// A closure's typed parameters: a written type, else an element of the receiver of an iterating
+/// call (`xs.forEach((x) => ..)`), else the callee's declared callback parameter.
+fn dart_closure_typed(lambda: Node<'_>, src: &[u8]) -> Vec<LocalBinding> {
     let mut params = Vec::new();
     if let Some(pl) = lambda.child_by_field_name("parameters") {
         dart_params(pl, src, &mut params);
@@ -1491,7 +1565,7 @@ fn dart_cascade_call(
 
 /// `import 'u' as p show A hide B;`, `export 'u';`, `part 'u';`, `part of 'u';` as imports:
 /// `local_name` is the prefix, `*` (unprefixed), `*export`, `*part` or `*partof`;
-/// `original_name` `*`, `show:A,b` or `hide:A,b`; `module_path` the URI. A conditional import
+/// `original_name` `*` or its combinators in order (`show:A,b;hide:A`); `module_path` the URI. A conditional import
 /// (`import 'a.dart' if (dart.library.io) 'b.dart'`) is one import per URI.
 fn dart_directive(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
     let mut uris = Vec::new();
@@ -1509,7 +1583,7 @@ fn dart_directive(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
         _ => (node.child_by_field_name("alias"))
             .map_or("*".to_string(), |a| node_text(a, src).to_string()),
     };
-    let mut original_name = "*".to_string();
+    let mut combs = Vec::new();
     for c in named(node).into_iter().filter(|c| c.kind() == "combinator") {
         let ids: Vec<&str> = (named(c).into_iter())
             .filter(|i| i.kind() == "identifier")
@@ -1520,11 +1594,12 @@ fn dart_directive(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
         } else {
             "hide"
         };
-        // shortcut: only the first combinator is kept; `show A hide B` is rare.
-        if original_name == "*" {
-            original_name = format!("{kw}:{}", ids.join(","));
-        }
+        combs.push(format!("{kw}:{}", ids.join(",")));
     }
+    let original_name = match combs.is_empty() {
+        true => "*".to_string(),
+        false => combs.join(";"),
+    };
     // `part of old;` names its library, not its file: the session finds the file whose `part`
     // names this one.
     if uris.is_empty() && node.kind() == "part_of_directive" {

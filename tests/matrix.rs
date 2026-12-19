@@ -5557,6 +5557,304 @@ void main() {
             Has("Order.ship", "y.ship()", "exact: Order"),
         ],
     },
+    // `dart run`: Base.ship, Base._pack, Base.wrap: a name an import's combinators (all of
+    // them) leave out, or another library's private one, is no top-level function in scope.
+    Case {
+        lang: "dart-gap-import-combinators",
+        files: &[
+            (
+                "util.dart",
+                r#"void ship() => print('util.ship');
+void _pack() => print('util._pack');
+void touchUtil() => _pack();
+"#,
+            ),
+            (
+                "util2.dart",
+                r#"void wrap() => print('util2.wrap');
+void grab() => print('util2.grab');
+"#,
+            ),
+            (
+                "main.dart",
+                r#"import 'util.dart' hide ship;
+import 'util2.dart' show grab, wrap hide wrap;
+class Base {
+  void ship() => print('Base.ship');
+  void _pack() => print('Base._pack');
+  void wrap() => print('Base.wrap');
+}
+class Sub extends Base {
+  void a() { ship(); }
+  void b() { _pack(); }
+  void c() { wrap(); }
+}
+void main() {
+  Sub()..a()..b()..c();
+  touchUtil();
+  grab();
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Base.ship", "void a() { ship(); }", "exact: Sub"),
+            Has("Base._pack", "void b() { _pack(); }", "exact: Sub"),
+            Has("Base.wrap", "void c() { wrap(); }", "exact: Sub"),
+        ],
+    },
+    // `dart run`: Other.ship, Other.ship, Sub.ship, Sub.ship.
+    Case {
+        lang: "dart-gap-promotion",
+        files: &[(
+            "main.dart",
+            r#"class Base { void ship() => print('Base.ship'); }
+class Sub extends Base { @override void ship() => print('Sub.ship'); }
+class Other extends Base { @override void ship() => print('Other.ship'); }
+void neg(Base y) { if (y is! Sub) { y.ship(); } }
+void reassigned(Base y) { if (y is Sub) { y = Other(); y.ship(); } }
+void notSubtype(Sub y) { if (y is Base) { y.ship(); } }
+void promoted(Base y) { if (y is Sub) { y.ship(); } }
+void main() {
+  neg(Other());
+  reassigned(Sub());
+  notSubtype(Sub());
+  promoted(Sub());
+}
+"#,
+        )],
+        checks: &[
+            Not("Sub.ship", "is! Sub", "exact"),
+            Has("Other.ship", "is! Sub", "hierarchy"),
+            Not("Sub.ship", "y = Other()", "exact"),
+            Has("Other.ship", "y = Other()", "hierarchy"),
+            Has("Sub.ship", "y is Base", "exact: Sub"),
+            Not("Base.ship", "y is Base", "exact"),
+            Has("Sub.ship", "void promoted", "exact: Sub"),
+        ],
+    },
+    // `dart run`: OX.ship, Order.static ship.
+    Case {
+        lang: "dart-gap-static-member",
+        files: &[(
+            "main.dart",
+            r#"class Order { static void ship() => print('Order.static ship'); }
+extension OX on Order { void ship() => print('OX.ship'); }
+void main() {
+  Order().ship();
+  Order.ship();
+}
+"#,
+        )],
+        checks: &[
+            Has("OX.ship", "Order().ship()", "exact: Order"),
+            Not("OX.ship", "Order.ship()", ""),
+            Not("Order.ship", "Order().ship()", ""),
+            Has("Order.ship", "Order.ship()", "exact: Order"),
+        ],
+    },
+    // `dart run`: ReadX.read, Reader.read: `other.dart` does not import the extension.
+    Case {
+        lang: "dart-gap-extension-untyped",
+        files: &[
+            (
+                "ext.dart",
+                r#"extension ReadX on int { void read() => print('ReadX.read'); }
+"#,
+            ),
+            (
+                "other.dart",
+                r#"class Reader { void read() => print('Reader.read'); }
+get reader => Reader();
+void elsewhere() { reader.read(); }
+"#,
+            ),
+            (
+                "main.dart",
+                r#"import 'ext.dart';
+import 'other.dart';
+void main() {
+  final n = [1, 2].length;
+  n.read();
+  elsewhere();
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has(
+                "ReadX.read",
+                "n.read()",
+                "probable: int (extension on it, receiver type unknown)",
+            ),
+            Not("ReadX.read", "reader.read()", ""),
+        ],
+    },
+    // `dart run`: local pack, local wrap, arg load, util.grab getter, top var.
+    Case {
+        lang: "dart-gap-local-shadow",
+        files: &[
+            (
+                "util.dart",
+                r#"void Function() get grab => () => print('util.grab getter');
+"#,
+            ),
+            (
+                "main.dart",
+                r#"import 'util.dart';
+class Base {
+  void pack() => print('Base.pack');
+  void wrap() => print('Base.wrap');
+  void load() => print('Base.load');
+  void grab() => print('Base.grab');
+  void top() => print('Base.top');
+}
+final top = () => print('top var');
+class Sub extends Base {
+  void a() { void pack() => print('local pack'); pack(); }
+  void b() { final wrap = () => print('local wrap'); wrap(); }
+  void c(void Function() load) { load(); }
+  void d() { grab(); }
+  void e() { top(); }
+}
+void main() {
+  final s = Sub();
+  s.a();
+  s.b();
+  s.c(() => print('arg load'));
+  s.d();
+  s.e();
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Not("Base.pack", "void a()", ""),
+            Not("Base.wrap", "void b()", ""),
+            Not("Base.load", "void c(", ""),
+            Not("Base.grab", "void d()", ""),
+            Not("Base.top", "void e()", ""),
+        ],
+    },
+    // `dart run`: OtherX.ship (the hidden OrderX is no rival).
+    Case {
+        lang: "dart-gap-extension-hidden-rival",
+        files: &[
+            ("model.dart", "class Order {}\n"),
+            (
+                "ext.dart",
+                r#"import 'model.dart';
+extension OrderX on Order { void ship() => print('OrderX.ship'); }
+"#,
+            ),
+            (
+                "main.dart",
+                r#"import 'model.dart';
+import 'ext.dart' hide OrderX;
+extension OtherX on Order { void ship() => print('OtherX.ship'); }
+void hid(Order o) { o.ship(); }
+void main() => hid(Order());
+"#,
+            ),
+        ],
+        checks: &[
+            Has("OtherX.ship", "o.ship()", "exact: Order"),
+            Not("OrderX.ship", "o.ship()", ""),
+        ],
+    },
+    // `dart run`: ReadContext.read, ReadOther.read.
+    Case {
+        lang: "dart-gap-closure-param-shadow",
+        files: &[(
+            "main.dart",
+            r#"class Ctx {}
+class Other {}
+extension ReadContext on Ctx { void read() => print('ReadContext.read'); }
+extension ReadOther on Other { void read() => print('ReadOther.read'); }
+typedef Create = void Function(Other context);
+class P { P({required Create create}) { create(Other()); } }
+Ctx get context => Ctx();
+void main() { context.read();
+  P(create: (context) { context.read(); });
+}
+"#,
+        )],
+        checks: &[
+            Has(
+                "ReadContext.read",
+                "void main() { context.read();",
+                "exact: Ctx",
+            ),
+            Not("ReadContext.read", "create: (context)", ""),
+        ],
+    },
+    // `dart run`: OrderX.ship, BaseX.ship, BaseX.ship.
+    Case {
+        lang: "dart-gap-extension-specific",
+        files: &[
+            (
+                "model.dart",
+                r#"class Base {}
+class Order extends Base {}
+class Fancy extends Base {}
+"#,
+            ),
+            (
+                "ext.dart",
+                r#"import 'model.dart';
+extension BaseX on Base { void ship() => print('BaseX.ship'); }
+extension OrderX on Order { void ship() => print('OrderX.ship'); }
+"#,
+            ),
+            (
+                "main.dart",
+                r#"import 'model.dart';
+import 'ext.dart' as p;
+void main() {
+  final o = Order();
+  o.ship();
+  Base b = Fancy();
+  b.ship();
+  p.BaseX(o).ship();
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("OrderX.ship", "o.ship()", "exact: Order"),
+            Not("BaseX.ship", "o.ship()", ""),
+            Has("BaseX.ship", "b.ship()", "exact: Base"),
+            Has("BaseX.ship", "p.BaseX(o).ship()", "exact: BaseX"),
+        ],
+    },
+    // `dart run`: Base.ship, M.ship.
+    Case {
+        lang: "dart-gap-prefixed-supertype",
+        files: &[
+            (
+                "base.dart",
+                r#"class Base { void ship() => print('Base.ship'); }
+mixin M { void ship() => print('M.ship'); }
+"#,
+            ),
+            (
+                "main.dart",
+                r#"import 'base.dart' as p;
+class PSub extends p.Base {}
+class Mix extends p.Base with p.M {}
+void main() {
+  PSub().ship();
+  Mix().ship();
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Base.ship", "PSub().ship()", "exact: PSub"),
+            Has("M.ship", "Mix().ship()", "exact: Mix"),
+            Not("Base.ship", "Mix().ship()", "exact"),
+        ],
+    },
     Case {
         lang: "kotlin-callable-reference",
         files: &[(
