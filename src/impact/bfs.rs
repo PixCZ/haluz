@@ -1073,5 +1073,6 @@ pub(super) fn finalize_target_bfs(state: TargetBfsState, max_results: usize) -> 
         change_lines: Vec::new(),
         change_lines_omitted: 0,
         old: state.seed.old,
+        also: state.seed.also,
     }
 }

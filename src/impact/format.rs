@@ -471,10 +471,10 @@ impl ImpactResult {
             let _ = writeln!(out, "### Implementors and overriders");
             for i in &t.implementors {
                 shown_files.insert(&i.path);
-                let what = if i.constructor {
-                    "constructor of the implementor "
-                } else {
-                    ""
+                let what = match (i.constructor, i.built) {
+                    (true, _) => "constructor of the implementor ",
+                    (_, true) => "builds the implementor ",
+                    _ => "",
                 };
                 let _ = writeln!(out, "- {}:{} {what}`{}`", i.path, i.line, i.name);
             }

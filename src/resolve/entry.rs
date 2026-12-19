@@ -532,7 +532,12 @@ pub(super) fn explore_at_root_once(
             let safe_path = validate_path_within_root(&candidate, root)?;
             if crate::vfs::is_file(&safe_path) && for_path(&safe_path).is_some() {
                 let mut session = QuerySession::new(root.to_path_buf());
-                return session.explore_file_outline(&req.query, &safe_path, req.max_results);
+                return session.explore_file_outline(
+                    &req.query,
+                    &safe_path,
+                    req.max_results,
+                    req.include_source,
+                );
             }
         } else if trimmed_q.contains("..") {
             return Err(format!("access denied or file not found: `{trimmed_q}`"));

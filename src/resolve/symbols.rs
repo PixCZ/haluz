@@ -9,6 +9,7 @@ impl QuerySession {
         raw_query: &str,
         file_path: &Path,
         max_results: usize,
+        include_source: bool,
     ) -> Result<ExploreResult, String> {
         let paths = vec![file_path.to_path_buf()];
         self.load_files_parallel(&paths);
@@ -116,6 +117,9 @@ impl QuerySession {
             false,
             ResultKind::Calls,
         );
+        // The outline's defs carry no source; its rows keep their lines unless asked for
+        // locations only.
+        res.include_source = include_source;
         if nested_keys > 0 {
             res.scope_note = Some(format!(
                 "{nested_keys} deeper key(s) not listed; ask for one by its path (`a.b.c`)."

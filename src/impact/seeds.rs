@@ -646,14 +646,25 @@ pub(super) fn seed_file(
     };
     // Changed methods and functions: their index, definition and seed.
     let mut touched: Vec<(usize, &SymbolDef, usize)> = Vec::new();
-    // A changed signature's new and old parameter lists: a C++ method's declaration and its
-    // out-of-line definition changed alike read the same.
-    let params = |i: usize, sym: &SymbolDef| {
-        let old = declared_params(&label(At::Sym(i))?.old_head, &sym.name, facts.lang)?;
+    // A changed signature's new and old parameter lists, and what the site is: a declaration
+    // (`None`), a definition out of every type body (`Some(true)`) or in one. A C++ method's
+    // declaration and its out-of-line definition changed alike read the same.
+    type Params = ((String, String), Option<bool>);
+    let params = |i: usize, sym: &SymbolDef| -> Option<Params> {
+        let (old, _) = declared_params(&label(At::Sym(i))?.old_head, &sym.name, facts.lang)?;
         let text = src.get(sym.span.start_byte..sym.span.end_byte)?;
-        Some((declared_params(text, &sym.name, facts.lang)?, old))
+        let (new, body) = declared_params(text, &sym.name, facts.lang)?;
+        let span = sym.span;
+        let in_type = (facts.types.iter())
+            .any(|t| t.span.start_byte <= span.start_byte && span.end_byte <= t.span.end_byte);
+        Some(((new, old), body.then_some(!in_type)))
     };
-    let mut seed_params: HashMap<usize, (String, String)> = HashMap::new();
+    // One symbol written twice is a declaration and a definition out of every type body; two
+    // definitions are two functions (same-named owners in two namespaces or outer classes).
+    let pair = |a: &Params, b: &Params| {
+        a.0 == b.0 && a.1 != b.1 && a.1 != Some(false) && b.1 != Some(false)
+    };
+    let mut seed_params: HashMap<usize, Params> = HashMap::new();
 
     for (i, sym) in facts.symbols.iter().enumerate() {
         // Lombok's generated accessors sit on their field, whose target finds their calls. Rust
@@ -725,11 +736,17 @@ pub(super) fn seed_file(
                 !apart
                     || seeds[k].change == kind
                         && (!sig
-                            || my_params.is_some() && seed_params.get(&k) == my_params.as_ref())
+                            || (my_params.as_ref())
+                                .zip(seed_params.get(&k))
+                                .is_some_and(|(a, b)| pair(a, b)))
             });
         match same {
             Some(k) => {
                 let s = &mut seeds[k];
+                // The pair is whole: a third site is another function.
+                if seed_params.remove(&k).is_some() {
+                    s.also.push((sym.span.start_line, sym.span.end_line, old));
+                }
                 if change_rank(kind) < change_rank(s.change) {
                     s.change = kind;
                 }
@@ -784,6 +801,7 @@ pub(super) fn seed_file(
                 fallback: None,
                 overloads: None,
                 old,
+                also: Vec::new(),
                 compared: cmp.is_some_and(|c| c.types_changed.contains(&At::Type(t))),
                 overrode: false,
                 was_type: false,
@@ -832,6 +850,7 @@ pub(super) fn seed_file(
                     fallback: (change != Some(Change::Added)).then(|| Box::new(type_seed.clone())),
                     overloads: None,
                     old,
+                    also: Vec::new(),
                     compared: false,
                     overrode: false,
                     was_type: false,

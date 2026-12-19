@@ -277,6 +277,10 @@ fn run_cli(args: &[String]) {
         eprintln!("error: --rows and --json exclude each other");
         process::exit(2);
     }
+    if rows && is_impact_query(&query) {
+        eprintln!("error: --rows does not apply to impact");
+        process::exit(2);
+    }
 
     let req = ExploreRequest {
         query,
@@ -308,7 +312,12 @@ fn run_cli(args: &[String]) {
         }
     } else {
         match explore_structured(&req) {
-            Ok(res) if rows => print!("{}", res.format_rows()),
+            Ok(res) if rows => {
+                // stdout keeps the rows alone; a script still learns that more exist.
+                let (rows, notes) = res.format_rows();
+                print!("{rows}");
+                eprint!("{notes}");
+            }
             Ok(res) => print!("{}", res.format_text()),
             Err(err) => {
                 eprintln!("error: {err}");
@@ -398,6 +407,9 @@ fn run_impact_cli(args: &[String]) {
             include_source = false;
         } else if arg == "--json" {
             json_mode = true;
+        } else if arg == "--rows" {
+            eprintln!("error: --rows does not apply to impact");
+            process::exit(2);
         } else if arg == "--format" {
             i += 1;
             if args.get(i).is_some_and(|v| v == "json") {

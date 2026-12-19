@@ -11,10 +11,10 @@ impl ExploreResult {
             );
             return out;
         }
-        let (item_noun, item_plural, section_hdr) = match self.result_kind {
-            ResultKind::Calls => ("call", "calls", "\n## Calls\n"),
-            ResultKind::TypeUsages => ("usage", "usages", "\n## Usages\n"),
-            ResultKind::TextMatches => ("match", "matches", "\n## Matches\n"),
+        let (item_noun, section_hdr) = match self.result_kind {
+            ResultKind::Calls => ("call", "\n## Calls\n"),
+            ResultKind::TypeUsages => ("usage", "\n## Usages\n"),
+            ResultKind::TextMatches => ("match", "\n## Matches\n"),
         };
         if self.filtered_out > 0 {
             let filter_desc = match self.filtered_terms.as_slice() {
@@ -46,20 +46,6 @@ impl ExploreResult {
                 self.query, self.total_defs, self.total_calls
             );
         }
-        let is_multi_term = self.symbol.contains(' ');
-        let trunc_suffix = |terms: &[(String, usize)]| -> String {
-            if !is_multi_term || terms.is_empty() {
-                return String::new();
-            }
-            match terms {
-                [(sym, _)] => format!(": '{sym}'"),
-                _ => {
-                    let parts: Vec<String> =
-                        terms.iter().map(|(s, n)| format!("{n} '{s}'")).collect();
-                    format!(": {}", parts.join(", "))
-                }
-            }
-        };
         if let Some(note) = &self.scope_note {
             let _ = writeln!(out, "> Scope: {note}");
         }
@@ -113,7 +99,7 @@ impl ExploreResult {
                         "- ... ({} more defs truncated by max_results={}{})",
                         self.total_defs - shown,
                         self.max_results,
-                        trunc_suffix(&self.truncated_defs)
+                        self.trunc_suffix(&self.truncated_defs)
                     );
                 }
             } else if self.total_types > self.types.len() {
@@ -122,7 +108,7 @@ impl ExploreResult {
                     "- ... ({} more defs truncated by max_results={}{})",
                     self.total_types - self.types.len(),
                     self.max_results,
-                    trunc_suffix(&self.truncated_defs)
+                    self.trunc_suffix(&self.truncated_defs)
                 );
             }
         }
@@ -179,39 +165,25 @@ impl ExploreResult {
             0
         };
 
+        let notes = self.truncation_notes();
         // Locations only keep the line where the reader must judge the row (a guessed receiver)
-        // or where it is the answer (a literal match).
+        // or where it is the answer (a literal match, a configuration file's use of a key).
         let snippet = |c: &CallResult| {
             !source_first
                 && (self.include_source
                     || matches!(c.confidence, "probable" | "unresolved")
-                    || c.reason == "literal match")
+                    || matches!(c.reason.as_str(), "literal match" | "config reference"))
         };
         if !self.calls.is_empty() {
             out.push_str(section_hdr);
             write_calls(&mut out, &self.calls, snippet);
-            if self.total_prod_calls > self.calls.len() {
-                let _ = writeln!(
-                    out,
-                    "- ... ({} more {item_plural} truncated by max_results={}{})",
-                    self.total_prod_calls - self.calls.len(),
-                    self.max_results,
-                    trunc_suffix(&self.truncated_prod_calls)
-                );
-            }
+            out.push_str(&notes.0);
         }
 
         if !self.test_calls.is_empty() {
             out.push_str("\n## Tests & examples\n");
             write_calls(&mut out, &self.test_calls, snippet);
-            if self.total_test_calls > self.test_calls.len() {
-                let _ = writeln!(
-                    out,
-                    "- ... ({} more test {item_plural}{})",
-                    self.total_test_calls - self.test_calls.len(),
-                    trunc_suffix(&self.truncated_test_calls)
-                );
-            }
+            out.push_str(&notes.1);
         }
         if snippet_lines > 0 {
             out.push_str("- (call snippets left out for the source below)\n");
@@ -341,11 +313,56 @@ impl ExploreResult {
         out
     }
 
-    /// `--rows`: the listed uses alone, one per line, for scripts that want only those.
-    pub fn format_rows(&self) -> String {
-        (self.calls.iter().chain(&self.test_calls))
+    /// `--rows`: the listed uses alone, one per line, for scripts that want only those; and the
+    /// notes on rows left out, which the text answer prints after them.
+    pub fn format_rows(&self) -> (String, String) {
+        let rows = (self.calls.iter().chain(&self.test_calls))
             .map(|c| c.row() + "\n")
-            .collect()
+            .collect();
+        let (prod, test) = self.truncation_notes();
+        (rows, prod + &test)
+    }
+
+    /// A multi-term query's terms whose rows a cap left out.
+    fn trunc_suffix(&self, terms: &[(String, usize)]) -> String {
+        if !self.symbol.contains(' ') || terms.is_empty() {
+            return String::new();
+        }
+        match terms {
+            [(sym, _)] => format!(": '{sym}'"),
+            _ => {
+                let parts: Vec<String> = terms.iter().map(|(s, n)| format!("{n} '{s}'")).collect();
+                format!(": {}", parts.join(", "))
+            }
+        }
+    }
+
+    /// The lines saying how many production and test rows `max_results` left out.
+    fn truncation_notes(&self) -> (String, String) {
+        let plural = match self.result_kind {
+            ResultKind::Calls => "calls",
+            ResultKind::TypeUsages => "usages",
+            ResultKind::TextMatches => "matches",
+        };
+        let mut notes = (String::new(), String::new());
+        if self.total_prod_calls > self.calls.len() {
+            let _ = writeln!(
+                notes.0,
+                "- ... ({} more {plural} truncated by max_results={}{})",
+                self.total_prod_calls - self.calls.len(),
+                self.max_results,
+                self.trunc_suffix(&self.truncated_prod_calls)
+            );
+        }
+        if self.total_test_calls > self.test_calls.len() {
+            let _ = writeln!(
+                notes.1,
+                "- ... ({} more test {plural}{})",
+                self.total_test_calls - self.test_calls.len(),
+                self.trunc_suffix(&self.truncated_test_calls)
+            );
+        }
+        notes
     }
 }
 

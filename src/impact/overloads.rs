@@ -76,16 +76,39 @@ pub(super) fn declared_arities(text: &str, name: &str, vb: bool) -> Option<Vec<A
 }
 
 /// The parameter list of the first declaration of `name` in `text`, squeezed and without its
-/// default values: a C++ method's declaration and its out-of-line definition read alike.
-pub(super) fn declared_params(text: &str, name: &str, lang: LangId) -> Option<String> {
+/// default values, then the C++ qualifiers that make another overload (`const`, `volatile`,
+/// `&`, `&&`): a C++ method's declaration and its out-of-line definition read alike. With
+/// whether a body follows.
+pub(super) fn declared_params(text: &str, name: &str, lang: LangId) -> Option<(String, bool)> {
     // shortcut: parameters named differently in the two read as two lists (two targets);
     // compare the types alone if that turns up in real code.
-    let list = declared_lists(text, name, lang == LangId::VisualBasic)?;
-    let (parts, _) = split_top(list.first()?, &[','])?;
+    let list = *declared_lists(text, name, lang == LangId::VisualBasic)?.first()?;
+    let (parts, close) = split_top(list, &[','])?;
     let parts: Vec<&str> = (parts.iter())
         .map(|p| p.split_once('=').map_or(*p, |(p, _)| p))
         .collect();
-    Some(squeeze(&parts.join(","), lang))
+    let mut out = squeeze(&parts.join(","), lang);
+    let tail = &list[close + 1..];
+    let body = tail
+        .find('{')
+        .is_some_and(|b| tail.find(';').is_none_or(|s| b < s));
+    if lang == LangId::Cpp {
+        // `noexcept`, `override`, `final` and a trailing return type make no other overload.
+        let end = tail.find(['{', ';', '=', ':']).unwrap_or(tail.len());
+        let quals = &tail[..tail[..end].find("->").unwrap_or(end)];
+        for q in ["const", "volatile"] {
+            if quals.split(|c: char| !is_ident(c)).any(|w| w == q) {
+                out.push(' ');
+                out.push_str(q);
+            }
+        }
+        if quals.contains("&&") {
+            out.push_str(" &&");
+        } else if quals.contains('&') {
+            out.push_str(" &");
+        }
+    }
+    Some((out, body))
 }
 
 /// The text after the `(` of each declaration of `name` in `text`, as `declared_arities` reads
@@ -239,8 +262,18 @@ pub(super) fn constructs(line: &str, owner: &str) -> bool {
             // `Repo r;`: built by its default constructor.
             return true;
         }
+        // `new Repo;`, `new Repo[n]`.
+        if after.starts_with([';', ',', ')', '['])
+            && line[..at]
+                .trim_end()
+                .strip_suffix("new")
+                .is_some_and(|h| !h.ends_with(is_ident))
+        {
+            return true;
+        }
+        // `Repo r{}` builds one; only `Repo r()` declares a function.
         if let Some(inner) = after.strip_prefix('{') {
-            return brace_args(inner).is_some_and(|a| call(a, built));
+            return brace_args(inner).is_some_and(|a| call(a, false));
         }
         let args = after.strip_prefix('(').and_then(|inner| {
             let (parts, _) = split_top(inner, &[','])?;
@@ -418,6 +451,21 @@ mod tests {
         // An unclosed list (cut by `\0`) or an extension receiver cannot be judged.
         assert!(declared_arities("void f(int a,\n\0int b)", "f", false).is_none());
         assert!(declared_arities("static int F(this string s, int n)", "F", false).is_none());
+    }
+
+    #[test]
+    fn reads_cpp_builds() {
+        for line in [
+            "Sq* p = new Sq;",
+            "auto a = new Sq[3];",
+            "Sq s{};",
+            "f(new Sq);",
+        ] {
+            assert!(constructs(line, "Sq"), "{line}");
+        }
+        for line in ["Sq make();", "renew Sq;", "struct Sq;"] {
+            assert!(!constructs(line, "Sq"), "{line}");
+        }
     }
 
     #[test]

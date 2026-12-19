@@ -167,10 +167,12 @@ pub struct ImplementorRef {
     pub path: String,
     pub line: usize,
     pub name: String,
-    /// The line holds a constructor of `name`, a C++ implementor (where one is built), not the
-    /// type's declaration.
+    /// The line defines a constructor of `name`, a C++ implementor, not the type's declaration.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub constructor: bool,
+    /// The line builds a C++ implementor `name` (`Sq s;`, `new Sq()`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub built: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -220,6 +222,10 @@ pub struct TargetImpact {
     /// Where it was in the old file, whose removed lines are its own.
     #[serde(skip)]
     old: Option<OldSpan>,
+    /// The other site of the one symbol (a C++ out-of-line definition), whose new and old lines
+    /// are its own.
+    #[serde(skip)]
+    also: Vec<(usize, usize, Option<OldSpan>)>,
 }
 
 /// A target past `MAX_IMPACT_TARGETS`.
@@ -391,6 +397,7 @@ impl TargetSeed {
             fallback: None,
             overloads: None,
             old: None,
+            also: Vec::new(),
             compared: false,
             overrode: false,
             was_type: false,
@@ -414,6 +421,8 @@ struct TargetSeed {
     overloads: Option<Overloads>,
     /// Where it was in the old file.
     old: Option<OldSpan>,
+    /// See `TargetImpact::also`.
+    also: Vec<(usize, usize, Option<OldSpan>)>,
     /// A type whose own text or members the diff changed: a member's change it falls back for
     /// does not become its own.
     compared: bool,

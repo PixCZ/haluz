@@ -187,21 +187,22 @@ fn add_implementors(
             });
         }
     }
-    // C++: an implementor is listed by its constructors, where it is built.
+    // C++: an implementor is listed by its constructors and where it is built.
     if matches!(path_lang(rel), Some(LangId::Cpp | LangId::C)) {
+        let mut ctors: HashMap<String, HashSet<usize>> = HashMap::new();
         for c in std::mem::take(&mut impact.implementors) {
-            impact
-                .implementors
-                .extend(
-                    cpp_builds(root, &c.name)
-                        .into_iter()
-                        .map(|b| ImplementorRef {
-                            path: b.path,
-                            line: b.line,
-                            name: c.name.clone(),
-                            constructor: true,
-                        }),
-                );
+            for b in cpp_builds(root, &c.name) {
+                let own = (ctors.entry(b.path.clone()))
+                    .or_insert_with(|| ctor_lines(root, &b.path))
+                    .contains(&b.line);
+                impact.implementors.push(ImplementorRef {
+                    path: b.path,
+                    line: b.line,
+                    name: c.name.clone(),
+                    constructor: own,
+                    built: !own,
+                });
+            }
         }
     }
     sites
@@ -258,7 +259,10 @@ pub(super) fn attach_change_lines(
     }
     // Old spans by the diff's path: a target's (or an omitted one's) removed lines are its own.
     let mut old_in: HashMap<&str, Vec<LineSpan>> = HashMap::new();
-    let olds = (targets.iter().enumerate()).filter_map(|(i, t)| Some((t.old.as_ref()?, Some(i))));
+    let olds = (targets.iter().enumerate()).flat_map(|(i, t)| {
+        let also = t.also.iter().filter_map(|a| a.2.as_ref());
+        t.old.iter().chain(also).map(move |o| (o, Some(i)))
+    });
     for (o, i) in olds.chain(omitted.iter().filter_map(|o| Some((o.old.as_ref()?, None)))) {
         old_in.entry(&o.key).or_default().push((o.start, o.end, i));
     }
@@ -272,14 +276,16 @@ pub(super) fn attach_change_lines(
                 // An overload that is a target of its own owns its lines.
                 let starts: HashSet<usize> = (targets.iter())
                     .filter(|t| t.path.as_ref() == Some(rel))
-                    .filter_map(|t| t.start_line)
+                    .flat_map(|t| t.start_line.into_iter().chain(t.also.iter().map(|a| a.0)))
                     .collect();
                 // A target the diff did not change (a plain one named with it) owns no line.
                 for (i, t) in targets.iter().enumerate() {
                     if t.path.as_ref() != Some(rel) || t.change.is_none() {
                         continue;
                     }
-                    spans.extend(t.start_line.zip(t.end_line).map(|(a, b)| (a, b, Some(i))));
+                    let also = t.also.iter().map(|a| (a.0, a.1));
+                    let own = t.start_line.zip(t.end_line).into_iter().chain(also);
+                    spans.extend(own.map(|(a, b)| (a, b, Some(i))));
                     spans.extend(
                         symbols
                             .iter()

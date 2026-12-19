@@ -2456,6 +2456,52 @@ fn cli_rows_and_locations_only_snippets() {
 }
 
 #[test]
+fn cli_rows_truncation_impact_and_config_lines() {
+    let fx = TempFixture::new("cli_rows_more");
+    fx.write(
+        "Use.java",
+        "class Item { void run() {} }\nclass Use {\n    void go(Item i) {\n        i.run();\n        i.run();\n        i.run();\n    }\n}\n",
+    );
+    fx.write(
+        "application.yml",
+        "spring:\n  datasource:\n    url: jdbc:h2\napp:\n  db: ${spring.datasource.url}\n",
+    );
+    let run = |args: &[&str]| {
+        Command::new(haluz_bin())
+            .args(args)
+            .arg("--path")
+            .arg(fx.path())
+            .output()
+            .expect("run haluz")
+    };
+
+    // stdout keeps the rows alone; stderr says that more exist.
+    let out = run(&["-q", "Item.run", "--rows", "--max-results", "1"]);
+    assert!(out.status.success(), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(stdout, "Use.java:4 in `Use.go` [exact: Item (param)]\n");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("2 more calls truncated by max_results=1"),
+        "{stderr}"
+    );
+
+    // Impact has no rows-only form.
+    let out = run(&["-q", "impact Item.run", "--rows"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--rows"));
+
+    // A configuration file's use of a key keeps its line, as a literal match does.
+    let out = run(&["-q", "spring.datasource.url", "--no-source"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("[exact: config reference]\n  db: ${spring.datasource.url}\n"),
+        "{text}"
+    );
+}
+
+#[test]
 fn type_usages_show_implementations_fields_params_locals_and_clean_source() {
     let fx = TempFixture::new("type_usages");
     fx.write(
@@ -3162,7 +3208,7 @@ fn test_html_file_outline() {
     assert!(
         outline.contains("template.html:3")
             && outline.contains("<gov-button")
-            && outline.contains("template binding `govClick`"),
+            && outline.contains("handleSave"),
         "HTML file outline missing components/bindings:\n{outline}"
     );
 }

@@ -87,6 +87,7 @@ pub(super) fn implementors(
             line: c.line,
             name: c.enclosing.clone(),
             constructor: false,
+            built: false,
         });
     }
     (out, Vec::new())
@@ -205,6 +206,7 @@ pub(super) fn go_implementors(
                 line: b.line,
                 name: ty.clone(),
                 constructor: false,
+                built: false,
             })
             .collect();
         match (sites.is_empty(), built.types.iter().find(|t| t.name == ty)) {
@@ -214,6 +216,7 @@ pub(super) fn go_implementors(
                 line: t.start_line,
                 name: ty.clone(),
                 constructor: false,
+                built: false,
             }),
             (true, None) => {}
         }
@@ -256,6 +259,18 @@ pub(super) fn cpp_builds(root: &Path, name: &str) -> Vec<CallResult> {
         );
     }
     out
+}
+
+/// The lines where `rel` defines constructors: a row `cpp_builds` finds there is the constructor
+/// itself, not a place that builds its type.
+pub(super) fn ctor_lines(root: &Path, rel: &str) -> HashSet<usize> {
+    let file = root.join(rel);
+    let facts = crate::lang::read_source_utf8_or_cp1250(&file)
+        .and_then(|src| crate::lang::parse_file(&file, src.as_bytes()));
+    (facts.iter().flat_map(|f| &f.symbols))
+        .filter(|s| s.kind == SymbolKind::Constructor)
+        .map(|s| s.span.start_line)
+        .collect()
 }
 
 /// Whether type `owner` in `f` declares a field `name`.
@@ -570,6 +585,7 @@ pub(super) fn overriders(
                 line: d.start_line,
                 name: sub_of(d)?.1.clone(),
                 constructor: false,
+                built: false,
             })
         })
         .collect()

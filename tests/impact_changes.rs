@@ -1979,6 +1979,74 @@ fn a_cpp_declaration_and_its_definition_changed_alike_are_one_target() {
         .filter(|t| t.target == "Acc.add")
         .count();
     assert_eq!(adds, 2, "{text}");
+
+    // Same-named owners in two namespaces or outer classes have two methods, and a const
+    // overload is another function than the plain one: each declaration pairs with its own
+    // definition only.
+    let ns = |p: &str| {
+        format!(
+            "namespace a {{\nclass A {{\npublic:\n    int add({p}) {{ return x; }}\n}};\n}}\nnamespace b {{\nclass A {{\npublic:\n    int add({p}) {{ return x; }}\n}};\n}}\n"
+        )
+    };
+    let outer = |p: &str| {
+        format!(
+            "public class Outer {{\n    static class P {{\n        void put({p}) {{ }}\n    }}\n    static class Q {{\n        static class P {{\n            void put({p}) {{ }}\n        }}\n    }}\n}}\n"
+        )
+    };
+    let consts = |p: &str| {
+        format!(
+            "class A {{\npublic:\n    int add({p}) const;\n    int add({p});\n}};\nint A::add({p}) const {{ return x; }}\nint A::add({p}) {{ return x; }}\n"
+        )
+    };
+    let use_cpp = "#include \"acc.h\"\nint use(a::A& p) { return p.add(1); }\n";
+    let use_java = "public class Use {\n    void run(Outer.P p) { p.put(1); }\n}\n";
+    for (case, file, f, name, using, starts) in [
+        (
+            "cpp_two_namespaces",
+            "acc.h",
+            &ns as &dyn Fn(&str) -> String,
+            "A.add",
+            ("main.cpp", use_cpp),
+            vec![4, 10],
+        ),
+        (
+            "java_two_outers",
+            "Outer.java",
+            &outer,
+            "P.put",
+            ("Use.java", use_java),
+            vec![3, 7],
+        ),
+        (
+            "cpp_const_overload",
+            "acc.h",
+            &consts,
+            "A.add",
+            ("main.cpp", use_cpp),
+            vec![3, 4],
+        ),
+    ] {
+        let (old, new) = (f("int x"), f("int x, int y"));
+        let (res, _, text) = impact_sides(
+            case,
+            &[
+                (file, Some(&old), Some(&new)),
+                (using.0, Some(using.1), Some(using.1)),
+            ],
+            "impact diff:change.diff",
+        );
+        let adds: Vec<_> = (res.targets.iter()).filter(|t| t.target == name).collect();
+        let at: Vec<_> = adds.iter().filter_map(|t| t.start_line).collect();
+        assert_eq!(at, starts, "{case}: {text}");
+        if case == "cpp_const_overload" {
+            let new_lines = |t: &TargetImpact| -> Vec<usize> {
+                let added = t.change_lines.iter().filter(|l| l.op == "+");
+                added.map(|l| l.line).collect()
+            };
+            assert_eq!(new_lines(adds[0]), vec![3, 6], "{text}");
+            assert_eq!(new_lines(adds[1]), vec![4, 7], "{text}");
+        }
+    }
 }
 
 // B2: a removed free function lists the callers that reach it through its old module.
@@ -3531,15 +3599,34 @@ fn cpp_constructions_access_enum_class_and_pure_virtuals() {
         t.implementors.iter().any(|i| i.path == "src/sq.h"),
         "{text}"
     );
-    // Where the implementor is built is said to be its constructor, not a type.
+    // Where the implementor is built is said to build it, not to be a type or its constructor.
     assert!(
-        (t.implementors.iter()).any(|i| i.path == "src/main.cpp" && i.line == 4 && i.constructor),
+        (t.implementors.iter()).any(|i| i.path == "src/main.cpp" && i.line == 4 && i.built),
         "{text}"
     );
     assert!(
-        text.contains("- src/main.cpp:4 constructor of the implementor `Sq`"),
+        text.contains("- src/main.cpp:4 builds the implementor `Sq`"),
         "{text}"
     );
+    // The constructor's own definition is its constructor; `new Sq;` and `Sq s{};` build one.
+    let sq = "#include \"shape.h\"\n\nstruct Sq : Shape {\n    Sq() {}\n    double area() const override { return 1; }\n};\n";
+    let main = "#include \"sq.h\"\n\nvoid run() {\n    Sq* p = new Sq;\n    Sq s{};\n}\n";
+    let (_, _, text) = impact_sides(
+        "c_b4_ctor",
+        &[
+            ("src/shape.h", Some(&shape("")), Some(&shape("double k"))),
+            ("src/sq.h", Some(sq), Some(sq)),
+            ("src/main.cpp", Some(main), Some(main)),
+        ],
+        "impact diff:change.diff",
+    );
+    for row in [
+        "- src/sq.h:4 constructor of the implementor `Sq`",
+        "- src/main.cpp:4 builds the implementor `Sq`",
+        "- src/main.cpp:5 builds the implementor `Sq`",
+    ] {
+        assert!(text.contains(row), "{row}: {text}");
+    }
 }
 
 // B7: a struct literal through `Self` inside its own impl is listed when a field is added.
@@ -3951,7 +4038,7 @@ fn a_renamed_reexported_rust_struct_lists_its_use_lines() {
 // literal for a float, a pointer local or `&T{}` for a former interface, a nil check of a
 // retyped func field, a pointer-made receiver, a param made generic, an int variable for a float.
 #[test]
-fn go_calls_that_still_compile_are_listed() {
+fn go_changed_params_and_fields_list_every_call() {
     let lib = |hook: &str, recv: &str, scale: &str, store: &str, upper: &str, q: &str| {
         format!(
             "package lib\n\ntype Sink interface{{ Put(s string) }}\n\ntype Mem struct{{}}\n\nfunc (m *Mem) Put(s string) {{}}\n\ntype Hook struct {{\n\tOnDone {hook}\n}}\n\ntype Order struct{{ N int }}\n\nfunc (o {recv}) With(n int) int {{ return n }}\n\nfunc Scale(x {scale}) int {{ return 0 }}\n\nfunc Store(s {store}) {{}}\n\nfunc {upper} {{ return s }}\n\nfunc NewQ[T any](n {q}) []T {{ return nil }}\n"
@@ -4021,7 +4108,7 @@ fn a_removed_go_type_lists_its_mentions_in_signatures() {
 // whose removed key sits on a later row; a removed method beside a kept field lists only the
 // calls.
 #[test]
-fn rust_calls_that_still_compile_are_listed() {
+fn rust_changed_signatures_list_every_call() {
     let lib = |name: &str, tick: &str, extra: &str, len: &str| {
         format!(
             "pub struct Ledger {{\n    pub len: usize,\n}}\n\npub enum Ev {{\n    Tick({tick}),\n}}\n\npub struct Cfg {{\n    pub a: u32,\n{extra}}}\n\nimpl Ledger {{\n    pub fn account(&self, id: u32, name: {name}) {{}}\n    pub fn get(&self, id: u32{len}) {{}}\n{}}}\n",
