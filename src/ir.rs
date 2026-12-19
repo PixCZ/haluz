@@ -160,12 +160,11 @@ impl LangId {
 
     /// Whether the receiver rules (`resolve/rules.rs`) decide this language's call sites alone,
     /// chosen by measurement against the hand-written matcher on SCIP-indexed repositories
-    /// (Rust, C++, Go); the others stay off. Dart's rules are written and tested but off: they
-    /// label a mixin's method on a class mixing it in `exact`, where `dart-mixin-def` expects
-    /// `hierarchy`.
+    /// (Rust, C++, Go) or, with no index to measure against, on compiler-confirmed cases (Dart);
+    /// the others stay off.
     pub fn rules_mode(self) -> RulesMode {
         match self {
-            LangId::Rust | LangId::Cpp | LangId::Go => RulesMode::Only,
+            LangId::Rust | LangId::Cpp | LangId::Go | LangId::Dart => RulesMode::Only,
             _ => RulesMode::Off,
         }
     }

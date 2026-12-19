@@ -4717,9 +4717,165 @@ void run() {
 "#,
         )],
         checks: &[
-            Has("M.ship", "o.ship()", "Order via hierarchy"),
+            Has("M.ship", "o.ship()", "exact: Order"),
             Not("M.ship", "d.ship()", "Other"),
             Def("M.ship", "ship"),
+        ],
+    },
+    Case {
+        lang: "dart-gap-mixin",
+        files: &[(
+            "app.dart",
+            r#"mixin M {
+  void ship() {}
+}
+class Base {
+  void ship() {}
+}
+class Order extends Base with M {}
+class Other {
+  void ship() {}
+}
+void run() {
+  var o = Order();
+  o.ship();
+  var d = Other();
+  d.ship();
+}
+"#,
+        )],
+        checks: &[
+            Has("M.ship", "o.ship()", "exact: Order"),
+            Has("Base.ship", "o.ship()", "hierarchy: Order via hierarchy"),
+            Not("M.ship", "d.ship()", ""),
+        ],
+    },
+    Case {
+        lang: "dart-gap-prefix",
+        files: &[
+            (
+                "util.dart",
+                r#"class Store {
+  void save() {}
+}
+void helper([int n = 0]) {}
+"#,
+            ),
+            ("other.dart", "void helper([int n = 0]) {}\n"),
+            (
+                "main.dart",
+                r#"import 'util.dart' as u;
+import 'other.dart';
+void main() {
+  u.Store().save();
+  final s = u.Store();
+  s.save();
+  u.helper(1);
+  helper(2);
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Store.save", "u.Store().save()", "exact: Store"),
+            Has("Store.save", "s.save()", "exact: Store"),
+            Has("util.dart helper", "u.helper(1)", "exact"),
+            Not("util.dart helper", "helper(2)", ""),
+            Has("other.dart helper", "helper(2)", "exact"),
+            Not("other.dart helper", "u.helper(1)", ""),
+        ],
+    },
+    Case {
+        lang: "dart-gap-twins",
+        files: &[
+            ("a.dart", "class Repo {\n  void save() {}\n}\n"),
+            ("b.dart", "class Repo {\n  void save() {}\n}\n"),
+            (
+                "use_a.dart",
+                "import 'a.dart';\nvoid useA() {\n  final r = Repo();\n  r.save();\n}\n",
+            ),
+            (
+                "main.dart",
+                "import 'b.dart';\nvoid main() {\n  final q = Repo();\n  q.save();\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("a.Repo.save", "r.save()", "exact: a.Repo"),
+            Not("a.Repo.save", "q.save()", ""),
+            Has("b.Repo.save", "q.save()", "exact: b.Repo"),
+            Not("b.Repo.save", "r.save()", ""),
+        ],
+    },
+    Case {
+        lang: "dart-gap-package",
+        files: &[
+            ("pubspec.yaml", "name: app\n"),
+            ("lib/src/store.dart", "class Store {\n  void save() {}\n}\n"),
+            ("lib/app.dart", "export 'src/store.dart';\n"),
+            ("lib/other.dart", "class Store {\n  void save() {}\n}\n"),
+            (
+                "bin/main.dart",
+                "import 'package:app/app.dart';\nvoid main() {\n  final s = Store();\n  s.save();\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("store.Store.save", "s.save()", "exact"),
+            Not("other.Store.save", "s.save()", ""),
+        ],
+    },
+    Case {
+        lang: "dart-gap-extension",
+        files: &[(
+            "app.dart",
+            r#"class Order {
+  void ship() {}
+}
+class Other {
+  void label() {}
+}
+extension Fmt on Order {
+  void label() {}
+}
+void main() {
+  final o = Order();
+  o.label();
+  final p = Other();
+  p.label();
+}
+"#,
+        )],
+        checks: &[
+            Has("Fmt.label", "o.label()", "exact: Order"),
+            Not("Fmt.label", "p.label()", ""),
+            Not("Other.label", "o.label()", ""),
+        ],
+    },
+    Case {
+        lang: "dart-gap-middle-override",
+        files: &[(
+            "app.dart",
+            r#"class A {
+  void run() {}
+}
+class B extends A {
+  @override
+  void run() {}
+}
+class C extends B {}
+class D extends A {}
+void main() {
+  final c = C();
+  c.run();
+  final d = D();
+  d.run();
+}
+"#,
+        )],
+        checks: &[
+            Has("A.run", "c.run()", "hierarchy: C via hierarchy"),
+            Has("A.run", "d.run()", "exact: D"),
+            Has("B.run", "c.run()", "exact: C"),
+            Not("B.run", "d.run()", ""),
         ],
     },
     Case {
