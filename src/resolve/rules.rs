@@ -602,14 +602,21 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn load_file(&mut self, f: &'a FileFacts, base: Id, hot: &[bool], fi: Id) {
+    fn load_file(&mut self, f: &'a FileFacts, src: &str, base: Id, hot: &[bool], fi: Id) {
         let top = base + f.symbols.len() as Id;
         // Dart: a library (the file and its parts) is what Go's package directory is.
         let lib = (self.homes.filter(|_| self.dart))
             .and_then(|h| h.ctx.get(self.fi))
             .map(|c| c.lib.as_str());
         let dir = (f.path.parent().and_then(Path::to_str)).unwrap_or("");
-        let dir = self.s.id(lib.unwrap_or(dir));
+        // Go: an external test package is another package; no package lives in `_test/`.
+        let dir = match lib {
+            Some(l) => self.s.id(l),
+            None if self.go && go_ext_test(f, src) => {
+                self.s.cow(Cow::Owned(format!("{dir}/_test")))
+            }
+            None => self.s.id(dir),
+        };
         if self.go || self.dart {
             self.i.file_dir.push(dir);
         }
@@ -1123,6 +1130,7 @@ impl<'a> Homes<'a> {
     /// Pin(fi, n, n@_lib) <- Flag(go), DeclIn(_, n), PkgOf(fi, q, d), !DeclIn(fk, n), (dir(fk) == d).
     /// Pin(fi, n, n@_lib) <- Flag(go), Import(fi, q, p), OutsideModule(p).
     /// Pin(fi, n, n@_any) <- Flag(go), DeclIn(_, n), Import(fi, q, p), Undecided(p).
+    /// Pin(fi, n, n@_any) <- Flag(go), DeclIn(_, n), Written(fi, q.n), !PkgOf(fi, q, _).
     /// `PkgOf(fi, q, d)`: `q.n` names package directory `d` (an import), a bare `n` its own
     /// directory or a dot import's.
     fn pin_go(&self, fi: usize, tok: &str) -> Option<String> {
@@ -1149,9 +1157,10 @@ impl<'a> Homes<'a> {
             Some(q) => named(q),
             None => std::iter::once(f.path.parent()).chain(named(".")).collect(),
         };
-        // `x.T` with no import `x`: not a package's name.
+        // `x.T` with no import `x`: an import named otherwise than the facts tell, of any
+        // package.
         if dirs.is_empty() {
-            return None;
+            return Some(format!("{n}@{ANY}"));
         }
         // An undecided import (no go.mod tells its directory) may be any package, one outside
         // the repository too.
@@ -1661,17 +1670,19 @@ impl<'a> Homes<'a> {
     /// Elsewhere(fi) <- Home(h), (fi != h), Import(fi, m, _, p), ModuleFile(fi, p, _),
     ///     !ModuleFile(fi, p, h).
     fn elsewhere(&self, home: usize, m: &str) -> HashSet<usize> {
-        // Go: a bare call names its own package's function, or a dot import's.
-        // Elsewhere(fi) <- Flag(go), Home(h), (dir(fi) != dir(h)), !PkgOf(fi, ".", dir(h)).
+        // Go: a bare call names its own package's function, or a dot import's; an external
+        // test package (`package svc_test`) is another package of the directory.
+        // Elsewhere(fi) <- Flag(go), Home(h), (pkg(fi) != pkg(h)), !PkgOf(fi, ".", dir(h)).
         if self.go {
             let dir = |i: usize| self.files.get(i).and_then(|f| f.0.path.parent());
+            let ext = |i: usize| self.files.get(i).is_some_and(|f| go_ext_test(f.0, f.1));
             let hd = dir(home);
             let dotted = |i: usize| {
                 (self.ctx.get(i))
                     .is_some_and(|c| (c.pkgs.iter()).any(|(l, d)| l == "." && d.as_deref() == hd))
             };
             return (0..self.files.len())
-                .filter(|&i| dir(i) != hd && !dotted(i))
+                .filter(|&i| (dir(i) != hd || ext(i) != ext(home)) && !dotted(i))
                 .collect();
         }
         // Dart: a bare call names the function its library declares, else an unprefixed
@@ -2020,25 +2031,30 @@ fn go_embedded<'s>(body: &'s str, sup: &str) -> Option<&'s str> {
     })
 }
 
+/// Go: whether `f` is of an external test package (`package svc_test` beside `svc`).
+fn go_ext_test(f: &FileFacts, src: &str) -> bool {
+    f.path.to_string_lossy().ends_with("_test.go")
+        && (src.lines().find_map(|l| l.strip_prefix("package ")))
+            .is_some_and(|n| n.trim().ends_with("_test"))
+}
+
 fn go_result(raw: &str) -> &str {
     let t = raw.trim();
     let Some(inner) = t.strip_prefix('(').and_then(|r| r.strip_suffix(')')) else {
         return t;
     };
-    let first = split_top_level(inner, ',')
-        .into_iter()
-        .next()
-        .unwrap_or("")
-        .trim();
-    match first.split_once(' ') {
+    let parts = split_top_level(inner, ',');
+    // Results are all named or none; grouped names (`(x, y *T)`) share the type after the last.
+    let named = parts.iter().find_map(|&p| match p.trim().split_once(' ') {
         Some((n, ty))
             if !matches!(n, "chan" | "func" | "map" | "struct" | "interface")
                 && n.chars().all(|c| c.is_alphanumeric() || c == '_') =>
         {
-            ty.trim()
+            Some(ty.trim())
         }
-        _ => first,
-    }
+        _ => None,
+    });
+    named.unwrap_or_else(|| parts.first().map_or("", |p| p.trim()))
 }
 
 /// Go: whether the call at `at` is a composite literal `T{..}` (`pkg.T{`, `T[int]{`).
@@ -2147,6 +2163,8 @@ pub(super) struct Only<'a> {
     pub(super) def_files: &'a [(PathBuf, usize)],
     /// A bare name's query: its definitions' owners, and whether one is a free function.
     pub(super) bare: Option<(&'a [String], bool)>,
+    /// Go: the owner of each listed definition, with its file.
+    pub(super) listed: &'a [(PathBuf, String)],
     /// A free function's file the query named (`src/main.rs print_help`).
     pub(super) home: Option<&'a Path>,
     /// The languages whose call sites the rules decide, and whether C headers (see
@@ -2223,7 +2241,7 @@ pub(super) fn callers<'a>(
             }
         }
         b.fi = fi;
-        b.load_file(f, sym_base, &hot, fi as Id);
+        b.load_file(f, src, sym_base, &hot, fi as Id);
         for (ci, c) in f.calls.iter().enumerate().filter(|(_, c)| site(c)) {
             let id = sites.len() as Id;
             let top = sym_base + f.symbols.len() as Id;
@@ -2305,6 +2323,19 @@ pub(super) fn callers<'a>(
                 None => b.i.pkg_out.push(e),
             }
         }
+        // Go: a dot import's package is seen as the file's own is.
+        // Sees(fi, d) <- Flag(go), PkgOf(fi, ".", d), (d != "").
+        for (fi, c) in o.ctx.iter().enumerate().filter(|_| go) {
+            for d in (c.pkgs.iter())
+                .filter(|(l, _)| l == ".")
+                .filter_map(|(_, d)| d.as_deref())
+            {
+                if let Some(d) = d.to_str().filter(|d| !d.is_empty()) {
+                    let d = b.s.cow(Cow::Owned(d.to_string()));
+                    b.i.sees.push((fi as Id, d));
+                }
+            }
+        }
         // Sees(fi, d) <- Flag(dart), DartLib(fi, "", d).
         // Open(fi) <- Flag(dart), DartLib(fi, _, d), (Undecided(d) or !Loaded(d)).
         for (fi, c) in o.ctx.iter().enumerate().filter(|_| dart) {
@@ -2332,6 +2363,7 @@ pub(super) fn callers<'a>(
     let mut os = vec![o];
     let mut any = None;
     let mut lib_o = None;
+    let mut listed = HashSet::new();
     if let (Some(h), Some(only)) = (&homes, only)
         && !owner.is_empty()
     {
@@ -2366,6 +2398,10 @@ pub(super) fn callers<'a>(
         }
         any = Some(b.s.cow(Cow::Owned(format!("{owner}@{ANY}"))));
         lib_o = go.then(|| b.s.cow(Cow::Owned(format!("{owner}@{LIB}"))));
+        for (p, t) in only.listed.iter().filter(|_| go) {
+            let pinned = h.loaded(p).and_then(|fi| h.pin_go(fi, t));
+            listed.insert(b.s.cow(Cow::Owned(pinned.unwrap_or_else(|| t.clone()))));
+        }
     }
     os.sort_unstable();
     os.dedup();
@@ -2438,6 +2474,7 @@ pub(super) fn callers<'a>(
         qual_calls,
         dot_calls,
         bare: None,
+        listed,
         builtin,
         home: home.is_some(),
         elsewhere,
@@ -2687,6 +2724,8 @@ struct Consts {
     /// A bare name's query (rules-only): the names of its definitions' owners, and whether one
     /// definition is a free function.
     bare: Option<(HashSet<Id>, bool)>,
+    /// Go: `Listed(t)`, the listed definitions' owners as their files pin them.
+    listed: HashSet<Id>,
     /// Built-in receiver types (`str`, `String`) the repository declares no type of, so no
     /// repository method is called on them.
     builtin: HashSet<Id>,
@@ -3023,6 +3062,8 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
     // Go: a package's variable, named bare in any of its files or through the package's import.
     // PkgVal(e, v) <- Flag(go), EName(e, n), !HasLocal(e), !ParamHit(e), !PkgRef(e, _), EFile(e, fi),
     //     FileDir(fi, d), PkgVar(d, n, v).
+    // PkgVal(e, v) <- Flag(go), EName(e, n), !HasLocal(e), !ParamHit(e), !PkgRef(e, _), EFile(e, fi),
+    //     FileDir(fi, l), !PkgVar(l, n, _), Sees(fi, d), PkgVar(d, n, v).
     // PkgVal(e, v) <- Flag(go), EField(e, b, f), PkgRef(b, d), PkgVar(d, f, v).
     // Dart: a library's top-level variable, named bare in a file seeing the library or
     // through a prefix.
@@ -3033,18 +3074,22 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
     if k.go || k.dart {
         let vars: ByPair<Id> =
             Relation::from_iter(inp.pkg_var.iter().map(|&(d, n, v)| ((d, n), v)));
-        let dirs_of = |e: Id| -> Vec<Id> {
+        let dirs_of = |e: Id, n: Id| -> Vec<Id> {
             let Some(&fi) = inp.e_file.get(e as usize) else {
                 return Vec::new();
             };
+            let own = inp.file_dir.get(fi as usize).copied();
             match k.dart {
                 true => get(&sees, fi).collect(),
-                false => inp.file_dir.get(fi as usize).copied().into_iter().collect(),
+                false if own.is_some_and(|d| get(&vars, (d, n)).next().is_some()) => {
+                    own.into_iter().collect()
+                }
+                false => get(&sees, fi).collect(),
             }
         };
         for &(e, n) in inp.e_name.iter() {
             if bare_name(e) && get(&pkg_ref, e).next().is_none() {
-                for d in dirs_of(e) {
+                for d in dirs_of(e, n) {
                     pkg_val.extend(get(&vars, (d, n)).map(|v| (e, v)));
                 }
             }
@@ -3167,12 +3212,22 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
         }
     }
     for &(e, mm) in inp.e_call_free.iter().filter(|(e, _)| needed(e)) {
-        // Go: `f()` is its own package's function (or conversion).
+        // Go: `f()` is its own package's function (or conversion), else a dot import's.
         // ExprType(e, r) <- Flag(go), Need(e), ECallFree(e, m), EFile(e, fi), FileDir(fi, d),
         //     FnIn(d, m, r), (!r.is_empty()).
+        // ExprType(e, r) <- Flag(go), Need(e), ECallFree(e, m), EFile(e, fi), FileDir(fi, l),
+        //     !FnIn(l, m, _), Sees(fi, d), FnIn(d, m, r), (!r.is_empty()).
         if k.go {
-            let d = file_dir_of(e);
-            seeds.extend(d.into_iter().flat_map(|d| fn_in_ret(d, mm)).map(|r| (e, r)));
+            let own = file_dir_of(e).filter(|&d| get(&fn_in, (d, mm)).next().is_some());
+            let fi = inp
+                .e_file
+                .get(e as usize)
+                .copied()
+                .filter(|_| own.is_none());
+            let ds = own
+                .into_iter()
+                .chain(fi.into_iter().flat_map(|fi| get(&sees, fi)));
+            seeds.extend(ds.flat_map(|d| fn_in_ret(d, mm)).map(|r| (e, r)));
             continue;
         }
         // Dart: `f()`, `Foo()` is a function or class of a library the file sees; with none,
@@ -3835,31 +3890,86 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
             }
         }
     }
-    // Go: a receiver of type `x` reaches the queried method when `x` embeds the owner and no
-    // type on the way declares `m` (promoted: exact, through an interface hierarchy), when `x`
-    // is an interface the owner satisfies (or, the owner an interface, `x` satisfies it, or the
-    // other way round), or when `x` satisfies the queried interface; a struct that declares
-    // `m` itself shadows the promoted one. A struct embedding an outside type named like the
-    // owner (`io.Reader`) may promote a method of the name: probable.
-    // Hit(c, l) <- Flag(go), Query(o, m), RecvTy(c, x), Reach(x, o), !Defines(x, m),
-    //     !(Reach(x, y), Reach(y, o), Defines(y, m)), (l = 1 if TraitDef(o) or TraitDef(x) else 0).
-    // Hit(c, 1) <- Flag(go), Query(o, m), !TraitDef(o), RecvTy(c, x), TraitDef(x),
+    // Go: a struct receiver of type `x` runs the `m` at the shallowest depth of its embedding
+    // tree that declares `m` (a method or a field): the owner's own or promoted one (exact,
+    // through an interface hierarchy), or that of a listed definition shadowing it, a bare
+    // name's rule; an embedded interface the owner satisfies (hierarchy); two at that depth
+    // are ambiguous (a compile error: probable). An interface `x` embedding the owner reaches
+    // it unless a type on the way declares `m`. Else, reaching no owner, `x` is an interface
+    // the owner satisfies (or, the owner an interface, `x` satisfies it, or the other way
+    // round), or `x` satisfies the queried interface. A struct embedding an outside type named
+    // like the owner (`io.Reader`) may promote a method of the name: probable.
+    // Picked(x, t) <- Depth(x, t, d), (Defines(t, m) or FieldName(t, m)),
+    //     !(Depth(x, u, e), (e < d), (Defines(u, m) or FieldName(u, m))).
+    // Ours(x, t) <- Query(o, m), (t == o or (Reach(x, o), (Reach(o, t) or Listed(t)))).
+    // Ifc(t) <- TraitDef(t), Query(o, m), (Sat(o, t) if !TraitDef(o) else Reach(o, t)).
+    // Hit(c, l) <- Flag(go), Query(o, m), RecvTy(c, x), !TraitDef(x), Picked(x, t),
+    //     !(Picked(x, u), u != t), Ours(x, t), (l = 1 if TraitDef(o) else 0).
+    // Hit(c, 1) <- Flag(go), RecvTy(c, x), !TraitDef(x), Picked(x, t), !(Picked(x, u), u != t),
+    //     Ifc(t).
+    // Hit(c, 3) <- Flag(go), RecvTy(c, x), !TraitDef(x), Picked(x, t), Picked(x, u), (u != t),
+    //     (Ours(x, t) or Ifc(t)).
+    // Hit(c, l) <- Flag(go), Query(o, m), RecvTy(c, x), !TraitDef(x), Reach(x, o), !Picked(x, _),
+    //     (l = 1 if TraitDef(o) else 0).
+    // Hit(c, 1) <- Flag(go), Query(o, m), RecvTy(c, x), TraitDef(x), Reach(x, o), !Defines(x, m),
+    //     !(Reach(x, y), Reach(y, o), Defines(y, m)).
+    // Hit(c, 1) <- Flag(go), Query(o, m), !TraitDef(o), RecvTy(c, x), !Reach(x, o), TraitDef(x),
     //     MethodSet(x, m), Sat(o, x).
-    // Hit(c, 1) <- Flag(go), Query(o, m), TraitDef(o), RecvTy(c, x), TraitDef(x),
+    // Hit(c, 1) <- Flag(go), Query(o, m), TraitDef(o), RecvTy(c, x), !Reach(x, o), TraitDef(x),
     //     MethodSet(x, m), Reach(o, x).
-    // Hit(c, 1) <- Flag(go), Query(o, m), TraitDef(o), RecvTy(c, x), !TraitDef(x), MethodSet(x, m),
-    //     Sat(x, o).
+    // Hit(c, 1) <- Flag(go), Query(o, m), TraitDef(o), RecvTy(c, x), !Reach(x, o), !TraitDef(x),
+    //     MethodSet(x, m), Sat(x, o).
     // Hit(c, 3) <- Flag(go), Query(o, m), RecvTy(c, x), Reach(x, o@_lib), !MethodSet(x, m).
+    let picked = |x: Id| -> Vec<Id> {
+        let (mut seen, mut level) = (HashSet::from([x]), vec![x]);
+        while !level.is_empty() {
+            let at: Vec<Id> = (level.iter().copied())
+                .filter(|&t| defines_m(t) || field_m(t))
+                .collect();
+            if !at.is_empty() {
+                return at;
+            }
+            level = (level.iter())
+                .flat_map(|&t| get(&implements_r, t))
+                .filter(|&e| seen.insert(e))
+                .collect();
+        }
+        Vec::new()
+    };
+    let ifc = |t: Id| {
+        set(&trait_def, t)
+            && (os.iter()).any(|&o| match set(&trait_def, o) {
+                false => sat(o, t),
+                true => reach(o).contains(&t),
+            })
+    };
     let go_hit = |x: Id| -> Option<u8> {
         let rx = reach(x);
         let x_iface = set(&trait_def, x);
-        let shadowed = || {
-            defines_m(x)
+        let to_o = rx.iter().any(|&t| is_o(t));
+        let level = u8::from(o_iface || x_iface);
+        if x_iface && to_o {
+            let shadowed = defines_m(x)
                 || (rx.iter())
-                    .any(|&y| !is_o(y) && defines_m(y) && reach(y).iter().any(|&t| is_o(t)))
-        };
-        if rx.iter().any(|&t| is_o(t)) {
-            return (!shadowed()).then_some(u8::from(o_iface || x_iface));
+                    .any(|&y| !is_o(y) && defines_m(y) && reach(y).iter().any(|&t| is_o(t)));
+            return (!shadowed).then_some(level);
+        }
+        if !x_iface {
+            let ours = |t: Id| {
+                is_o(t)
+                    || to_o && (k.listed.contains(&t) || os.iter().any(|&o| reach(o).contains(&t)))
+            };
+            match picked(x).as_slice() {
+                [t] if ours(*t) => return Some(level),
+                [t] if ifc(*t) => return Some(1),
+                [] if to_o => return Some(level),
+                [_] => {}
+                ts if ts.iter().any(|&t| ours(t) || ifc(t)) => return Some(3),
+                _ => {}
+            }
+            if to_o {
+                return None;
+            }
         }
         let ms = mset(x);
         // Two interfaces relate by embedding only: identical method sets in two packages are
@@ -4321,6 +4431,7 @@ mod tests {
         let o = only.map(|_| Only {
             ctx: &ctx,
             def_files: &def_files,
+            listed: &[],
             bare,
             home: home.as_deref(),
             langs: &[LangId::Rust, LangId::Cpp],
@@ -5108,6 +5219,7 @@ mod tests {
         let o = Only {
             ctx: &ctx,
             def_files: &def_files,
+            listed: &[],
             bare: None,
             home: owner.is_empty().then(|| def_files[0].0.as_path()),
             langs: &[LangId::Go],
@@ -5355,6 +5467,7 @@ mod tests {
         let o = Only {
             ctx: &ctx,
             def_files: &def_files,
+            listed: &[],
             bare: None,
             home: owner.is_empty().then(|| def_files[0].0.as_path()),
             langs: &[LangId::Dart],

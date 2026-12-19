@@ -3,6 +3,61 @@
 
 use super::*;
 
+/// Go: the standard library's top-level packages, which a path without a go.mod to tell may
+/// name as a GOPATH-style tail of the root does (`net/http`, `http/`).
+const GO_STD: &[&str] = &[
+    "archive",
+    "bufio",
+    "builtin",
+    "bytes",
+    "cmp",
+    "compress",
+    "container",
+    "context",
+    "crypto",
+    "database",
+    "debug",
+    "embed",
+    "encoding",
+    "errors",
+    "expvar",
+    "flag",
+    "fmt",
+    "go",
+    "hash",
+    "html",
+    "image",
+    "index",
+    "internal",
+    "io",
+    "iter",
+    "log",
+    "maps",
+    "math",
+    "mime",
+    "net",
+    "os",
+    "path",
+    "plugin",
+    "reflect",
+    "regexp",
+    "runtime",
+    "slices",
+    "sort",
+    "strconv",
+    "strings",
+    "structs",
+    "sync",
+    "syscall",
+    "testing",
+    "text",
+    "time",
+    "unicode",
+    "unique",
+    "unsafe",
+    "weak",
+];
+
 impl QuerySession {
     pub(super) fn new(root: PathBuf) -> Self {
         Self {
@@ -30,6 +85,7 @@ impl QuerySession {
             holder_crates: HashMap::new(),
             own_heads: HashMap::new(),
             npm_dirs: HashMap::new(),
+            go_tree: None,
             named_types: HashMap::new(),
             rule_scan: None,
             rules_cut: false,
@@ -646,6 +702,10 @@ impl QuerySession {
         let root = self.root.clone();
         // The rounds' declaration scans read the family's files once.
         with_scan_cache(&root, &ex, || {
+            if lang == LangId::Go && self.go_tree.is_none() {
+                let files = cached_source_files(&root, &ex).unwrap_or_default();
+                self.go_tree = Some(self.go_tree(&files));
+            }
             if seeds.len() > MAX_RULE_FILES {
                 self.rules_cut = true;
                 seeds.truncate(MAX_RULE_FILES);
@@ -827,17 +887,23 @@ impl QuerySession {
     }
 
     /// Go: the package directory each import of the Go file `p` names, by its local name (`.`
-    /// for a dot import, which the facts leave out); `None` outside the module, the empty path
-    /// where nothing tells (see below).
+    /// for a dot import, which the facts leave out); `None` outside the root's modules, the
+    /// empty path where nothing tells (see below).
     fn go_packages(&mut self, p: &Path) -> Vec<(String, Option<PathBuf>)> {
         let module = self.go_module(p);
         let mut specs: Vec<(String, String)> = (self.files.get(p).into_iter())
             .flat_map(|f| &f.imports)
             .map(|i| (i.local_name.clone(), i.module_path.clone()))
             .collect();
-        // `. "example.com/m/util"`, alone or in an import block.
+        // `. "example.com/m/util"`, alone or in an import block; imports precede the first
+        // declaration, so a raw string's line further down is none.
         let src = self.sources.get(p).map_or("", String::as_str);
-        for l in src.lines() {
+        let decl = |l: &str| {
+            ["func", "var", "const", "type"]
+                .iter()
+                .any(|k| l.starts_with(k))
+        };
+        for l in src.lines().take_while(|l| !decl(l)) {
             let l = l.trim_start();
             let l = l.strip_prefix("import").unwrap_or(l).trim_start();
             if let Some(r) = l.strip_prefix('.').map(str::trim_start)
@@ -847,28 +913,53 @@ impl QuerySession {
             }
         }
         let root = self.root.clone();
+        let mods = self.go_tree.as_ref().map_or(&[][..], |t| t.mods.as_slice());
         let dir = |path: &str| -> Option<PathBuf> {
-            if let Some((d, m)) = &module {
-                return match path.strip_prefix(m.as_str()) {
-                    Some("") => Some(d.clone()),
-                    Some(r) => r.strip_prefix('/').map(|r| d.join(r)),
-                    None => None,
+            // The module whose path prefixes `path` the longest (a nested module's), among the
+            // root's go.mod files (a go.work or `replace` neighbour) and the file's own.
+            let under = |(d, m): &(PathBuf, String)| {
+                let r = path.strip_prefix(m.as_str())?;
+                let d = match r.strip_prefix('/') {
+                    Some(r) => d.join(r),
+                    None => r.is_empty().then(|| d.clone())?,
                 };
+                Some((m.len(), d))
+            };
+            let best = (mods.iter().chain(&module))
+                .filter_map(under)
+                .max_by_key(|(n, _)| *n);
+            if best.is_some() || module.is_some() {
+                return best.map(|(_, d)| d);
             }
-            // Without go.mod: a GOPATH-style tail that is a directory of the root; else a
-            // standard-library path (no dot in its first element) is outside, and any other is
-            // undecided, the empty path.
+            // Without go.mod: a standard-library path is outside (`net/http` beside a root's
+            // `http/`); else a GOPATH-style tail that is a directory of the root; else a path
+            // with no dot in its first element is outside, and any other is undecided, the
+            // empty path.
             let segs: Vec<&str> = path.split('/').collect();
+            let first = segs.first().copied().unwrap_or("");
+            if GO_STD.contains(&first) {
+                return None;
+            }
             (0..segs.len())
                 .map(|k| root.join(segs[k..].join("/")))
                 .find(|d| d.is_dir())
-                .or_else(|| {
-                    segs.first()
-                        .filter(|s| s.contains('.'))
-                        .map(|_| PathBuf::new())
-                })
+                .or_else(|| first.contains('.').then(PathBuf::new))
         };
-        specs.into_iter().map(|(l, path)| (l, dir(&path))).collect()
+        let dirs: Vec<(String, String, Option<PathBuf>)> = (specs.into_iter())
+            .map(|(l, path)| (l, path.clone(), dir(&path)))
+            .collect();
+        // A repository package is named by the clause its files declare (`ship-svc/` declares
+        // `shipping`), unless the import renames it.
+        (dirs.into_iter())
+            .map(|(l, path, d)| {
+                let named = (d.as_deref())
+                    .filter(|d| {
+                        !d.as_os_str().is_empty() && l == crate::lang::go::assumed_name(&path)
+                    })
+                    .and_then(|d| self.go_package_name(d));
+                (named.unwrap_or(l), d)
+            })
+            .collect()
     }
 
     /// Dart: loads what the loaded files' libraries are made of and see, so their names can be

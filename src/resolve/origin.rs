@@ -20,6 +20,14 @@ pub(super) struct NpmDir {
     dart_package: Option<String>,
 }
 
+/// Go: the root's modules (directory, module path) and one non-test source file per package
+/// directory, with the package names read from them so far.
+pub(super) struct GoTree {
+    pub(super) mods: Vec<(PathBuf, String)>,
+    file_of: HashMap<PathBuf, PathBuf>,
+    names: HashMap<PathBuf, Option<String>>,
+}
+
 impl QuerySession {
     /// `Some(true)` when `name` as `path`'s file uses it is a repo type (or nothing says
     /// otherwise), `Some(false)` when the file takes it from a library, `None` when it cannot
@@ -267,6 +275,50 @@ impl QuerySession {
             .map(Path::to_path_buf)
             .collect();
         (dirs.into_iter()).find_map(|d| self.npm_dir(&d).go_module.map(|m| (d, m)))
+    }
+
+    /// Go: every module of the root (a `go.mod` above a source file of `files`, the scan's
+    /// walk) and a source file of each package directory, read once per query.
+    pub(super) fn go_tree(&mut self, files: &[PathBuf]) -> GoTree {
+        let mut file_of: HashMap<PathBuf, PathBuf> = HashMap::new();
+        for p in files
+            .iter()
+            .filter(|p| p.extension().is_some_and(|x| x == "go"))
+        {
+            if let Some(d) = p
+                .parent()
+                .filter(|_| !p.to_string_lossy().ends_with("_test.go"))
+            {
+                file_of.entry(d.to_path_buf()).or_insert_with(|| p.clone());
+            }
+        }
+        let mut mods: Vec<(PathBuf, String)> =
+            file_of.values().filter_map(|p| self.go_module(p)).collect();
+        mods.sort_unstable();
+        mods.dedup();
+        GoTree {
+            mods,
+            file_of,
+            names: HashMap::new(),
+        }
+    }
+
+    /// Go: the package name the files of directory `dir` declare (`package shipping` in
+    /// `ship-svc/`), as far as the query's walk saw a source file there.
+    pub(super) fn go_package_name(&mut self, dir: &Path) -> Option<String> {
+        let tree = self.go_tree.as_mut()?;
+        if let Some(n) = tree.names.get(dir) {
+            return n.clone();
+        }
+        let text = (tree.file_of.get(dir))
+            .and_then(|p| crate::vfs::read_file_capped(p, 1 << 16))
+            .map(|b| String::from_utf8_lossy(&b).into_owned());
+        let n = text.as_deref().and_then(|t| {
+            let n = t.lines().find_map(|l| l.strip_prefix("package "))?;
+            n.split_whitespace().next().map(str::to_string)
+        });
+        tree.names.insert(dir.to_path_buf(), n.clone());
+        n
     }
 
     /// The package name the `pubspec.yaml` of directory `dir` declares.

@@ -19,8 +19,9 @@ use crate::lang::{
 };
 use crate::sandbox::validate_path_within_root;
 use crate::search::{
-    CandidateScan, filter_paths_matching, find_candidate_files, find_candidate_files_in,
-    is_non_prod_path, regex_escape, scan_owner_and_symbol, with_scan_cache, word_pattern,
+    CandidateScan, cached_source_files, filter_paths_matching, find_candidate_files,
+    find_candidate_files_in, is_non_prod_path, regex_escape, scan_owner_and_symbol,
+    with_scan_cache, word_pattern,
 };
 use crate::text::{has_word, is_ident, is_ident_dollar, line_of};
 
@@ -497,6 +498,8 @@ struct QuerySession {
     own_heads: HashMap<(PathBuf, String), bool>,
     /// Aliases and dependencies the npm config files of a directory declare.
     npm_dirs: HashMap<PathBuf, origin::NpmDir>,
+    /// Go: the root's modules and package names, for the receiver rules' imports.
+    go_tree: Option<origin::GoTree>,
     /// Loaded types by case-folded name, with the homes of names several share.
     named_types: HashMap<String, twins::NamedTypes>,
     /// An owner query's files naming the owner, for the receiver rules.

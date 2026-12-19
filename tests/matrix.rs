@@ -9561,6 +9561,293 @@ func run(s model.Saver, b model.Buf, o model.Outer, p []byte) {
             Has("Box.Get", "nb.Get()", "exact: Box (inferred via NewBox())"),
         ],
     },
+    // A1: an import is written by its package clause's name (`ship-svc/` declares
+    // `shipping`); a major-version path (`go-redis/v9`) by the name before it.
+    Case {
+        lang: "go-rules-package-name-not-last-segment",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "billing/c.go",
+                "package billing\n\ntype Client struct{}\n\nfunc (c *Client) Send() {}\n\nfunc (c *Client) Get(k string) {}\n",
+            ),
+            (
+                "ship-svc/c.go",
+                "package shipping\n\ntype Client struct{}\n\nfunc (c *Client) Send() {}\n",
+            ),
+            (
+                "main.go",
+                r#"package main
+
+import (
+	"example.com/m/billing"
+	"example.com/m/ship-svc"
+	"github.com/redis/go-redis/v9"
+)
+
+func main() {
+	b := &billing.Client{}
+	b.Send()
+	s := &shipping.Client{}
+	s.Send()
+	var rdb *redis.Client = redis.NewClient()
+	rdb.Get("k")
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("billing/c.go Client.Send", "b.Send()", "exact"),
+            Not("billing/c.go Client.Send", "s.Send()", "exact"),
+            Has("ship-svc/c.go Client.Send", "s.Send()", "exact"),
+            Not("ship-svc/c.go Client.Send", "b.Send()", ""),
+            Not("Client.Get", "rdb.Get(", "exact"),
+        ],
+    },
+    // A2: a range variable and a named result hide a package-level variable of their name.
+    Case {
+        lang: "go-rules-locals-hide-package-vars",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "main.go",
+                r#"package main
+
+type A struct{}
+
+func (a *A) Do() {}
+
+type B struct{}
+
+func (b *B) Do() {}
+
+var conn = &A{}
+
+func loop(ch chan *B) {
+	for conn := range ch {
+		conn.Do() // range
+	}
+}
+
+func open() (conn *B) {
+	conn = &B{}
+	conn.Do() // result
+	return
+}
+
+func keep() { conn.Do() }
+"#,
+            ),
+        ],
+        checks: &[
+            Not("A.Do", "// range", "exact"),
+            Not("A.Do", "// result", "exact"),
+            Has("B.Do", "// result", "exact: B"),
+            Has("A.Do", "func keep()", "exact: A"),
+        ],
+    },
+    // A3, B4: Go runs the `m` at the shallowest embedding depth; two there are ambiguous; an
+    // embedded interface the owner satisfies is reached through the hierarchy.
+    Case {
+        lang: "go-rules-embedding-depth",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "main.go",
+                r#"package main
+
+type Base struct{}
+
+func (b *Base) Save() {}
+
+type Mid struct{ *Base }
+
+type Other struct{}
+
+func (o *Other) Save() {}
+
+type Right struct{ *Other }
+
+type Top struct {
+	Mid
+	*Other
+}
+
+type Both struct {
+	Mid
+	Right
+}
+
+type Saver interface{ Save() }
+
+type Deco struct{ Saver }
+
+type Repo struct{}
+
+func (r *Repo) Load() {}
+
+func (r *Repo) Save() {}
+
+func main() {
+	t := Top{}
+	t.Save() // top
+	var b Both
+	b.Save() // both
+	d := Deco{&Repo{}}
+	d.Save() // deco
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Not("Base.Save", "// top", ""),
+            Has("Other.Save", "// top", "exact: Top"),
+            Has("Base.Save", "// both", "probable"),
+            Not("Base.Save", "// both", "exact"),
+            Has("Repo.Save", "// deco", "hierarchy"),
+        ],
+    },
+    // B2: a type shadowing the owner's promoted method with a listed definition is its call.
+    Case {
+        lang: "go-rules-listed-shadowing-def",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "main.go",
+                r#"package main
+
+type File struct{}
+
+func (f *File) Close() {}
+
+type Logged struct{ *File }
+
+func (l Logged) Close() {}
+
+func use(l Logged, f *File) {
+	l.Close()
+	f.Close()
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Def("File.Close", "Logged"),
+            Has("File.Close", "l.Close()", "exact: Logged"),
+            Has("File.Close", "f.Close()", "exact: File"),
+        ],
+    },
+    // B1: another module of the root (go.work, `replace`) is the repository's.
+    Case {
+        lang: "go-rules-several-modules",
+        files: &[
+            ("go.work", "go 1.22\n\nuse (\n\t./a\n\t./b\n)\n"),
+            (
+                "a/go.mod",
+                "module example.com/a\n\ngo 1.22\n\nrequire example.com/b v0.0.0\n\nreplace example.com/b => ../b\n",
+            ),
+            (
+                "a/main.go",
+                "package main\n\nimport \"example.com/b/store\"\n\nfunc main() {\n\te := store.Open()\n\te.Get()\n}\n",
+            ),
+            ("b/go.mod", "module example.com/b\n\ngo 1.22\n"),
+            (
+                "b/store/store.go",
+                "package store\n\ntype DB struct{}\n\nfunc (d *DB) Get() {}\n\nfunc Open() *DB { return &DB{} }\n",
+            ),
+        ],
+        checks: &[
+            Has("DB.Get", "e.Get()", "exact: DB"),
+            Has("Open", "store.Open()", "exact"),
+        ],
+    },
+    // B3: a dot import's functions and variables type their values.
+    Case {
+        lang: "go-rules-dot-import-values",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "svc/svc.go",
+                "package svc\n\ntype Client struct{}\n\nfunc (c *Client) Do() {}\n\nfunc New() (*Client, error) { return &Client{}, nil }\n\nvar Default = &Client{}\n",
+            ),
+            (
+                "main.go",
+                r#"package main
+
+import . "example.com/m/svc"
+
+func main() {
+	c, _ := New()
+	c.Do() // new
+	Default.Do()
+	go func() { c.Do() /* closure */ }()
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Client.Do", "// new", "exact: Client"),
+            Has("Client.Do", "Default.Do()", "exact: Client"),
+            Has("Client.Do", "/* closure */", "exact: Client"),
+        ],
+    },
+    // C1: without go.mod, a standard-library path is no directory of the root.
+    Case {
+        lang: "go-rules-gopath-standard-library",
+        files: &[
+            (
+                "http/client.go",
+                "package http\n\ntype Client struct{}\n\nfunc (c *Client) Do(r int) {}\n",
+            ),
+            (
+                "cmd/main.go",
+                "package main\n\nimport \"net/http\"\n\nfunc main() {\n\tc := &http.Client{}\n\tc.Do(nil)\n}\n",
+            ),
+        ],
+        checks: &[Not("Client.Do", "c.Do(nil)", "exact")],
+    },
+    // C2: grouped named results share their type; a raw string's `. "path"` line is no dot
+    // import; an external test package (`package svc_test`) calls its own function.
+    Case {
+        lang: "go-rules-results-raw-strings-test-packages",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "svc/svc.go",
+                "package svc\n\ntype DB struct{}\n\nfunc (d *DB) Get() {}\n\nfunc Open() (db, cache *DB) { return &DB{}, &DB{} }\n\nfunc helper() {}\n\nfunc Use() { helper() /* svc */ }\n",
+            ),
+            (
+                "svc/svc_ext_test.go",
+                "package svc_test\n\nimport \"testing\"\n\nfunc helper() {}\n\nfunc TestX(t *testing.T) { helper() /* ext */ }\n",
+            ),
+            (
+                "app/main.go",
+                r#"package main
+
+import "example.com/m/svc"
+
+var tmpl = `
+. "example.com/m/svc"
+`
+
+func helper() {}
+
+func Use() { helper() /* app */ }
+
+func main() {
+	d, _ := svc.Open()
+	d.Get()
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("DB.Get", "d.Get()", "exact: DB"),
+            Has("svc/svc.go helper", "/* svc */", "exact"),
+            Not("svc/svc.go helper", "/* ext */", ""),
+            Not("svc/svc.go helper", "/* app */", ""),
+        ],
+    },
 ];
 
 const HIERARCHY: &[Case] = &[

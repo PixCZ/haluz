@@ -63,7 +63,7 @@ fn walk(
                 let local = node
                     .child_by_field_name("name")
                     .map(|n| node_text(n, src).to_string())
-                    .unwrap_or_else(|| orig.clone());
+                    .unwrap_or_else(|| assumed_name(&path).to_string());
                 if local != "_" && local != "." {
                     facts.imports.push(Import {
                         local_name: local,
@@ -166,7 +166,7 @@ fn walk(
                 return_type,
                 signature: sig,
                 span: node_span(node),
-                locals: Vec::new(),
+                locals: body.map_or_else(Vec::new, |b| result_locals(node, b, src)),
             });
             if let Some(b) = body {
                 walk(
@@ -199,6 +199,10 @@ fn walk(
                     }
                 }
             }
+            if let (Some(sym_idx), Some(b)) = (cur_sym, node.child_by_field_name("body")) {
+                let rs = result_locals(node, b, src);
+                facts.symbols[sym_idx].locals.extend(rs);
+            }
         }
         "short_var_declaration" | "assignment_statement" => {
             if node.kind() == "short_var_declaration"
@@ -219,23 +223,34 @@ fn walk(
             Some(_) => {}
             None => extract_package_vars(node, src, facts),
         },
-        // `for _, v := range xs`: `v` is an element of `xs` (the value for maps).
+        // `for _, v := range xs`: `v` is an element of `xs` (the value for maps). A key, or a
+        // lone variable (a channel's element, a slice's index, a map's key), is left untyped:
+        // declared with `:=`, it still hides a package-level variable of its name.
         "range_clause" => {
             if let (Some(sym_idx), Some(left), Some(right), Some(stmt)) = (
                 cur_sym,
                 node.child_by_field_name("left"),
                 node.child_by_field_name("right"),
                 node.parent(),
-            ) && let Some(value) = left.named_child(1).filter(|v| v.kind() == "identifier")
-                && node_text(value, src) != "_"
-                && let Some(recv) = parse_receiver(right, src, cur_recv_var)
-            {
-                facts.symbols[sym_idx].locals.push(LocalBinding {
-                    name: node_text(value, src).to_string(),
-                    decl_byte: node.start_byte(),
-                    scope_span: node_span(stmt),
-                    source: TypeSource::ElementOf(recv),
-                });
+            ) {
+                let declares = node.children(&mut node.walk()).any(|c| c.kind() == ":=");
+                for (i, v) in named(left).into_iter().enumerate() {
+                    if v.kind() != "identifier" || node_text(v, src) == "_" {
+                        continue;
+                    }
+                    let elem = (i == 1)
+                        .then(|| parse_receiver(right, src, cur_recv_var))
+                        .flatten()
+                        .map(TypeSource::ElementOf);
+                    if let Some(source) = elem.or(declares.then_some(TypeSource::Opaque)) {
+                        facts.symbols[sym_idx].locals.push(LocalBinding {
+                            name: node_text(v, src).to_string(),
+                            decl_byte: node.start_byte(),
+                            scope_span: node_span(stmt),
+                            source,
+                        });
+                    }
+                }
             }
         }
         // `Map[Order](xs)` parses as a conversion to the generic type `Map[Order]`: a call of
@@ -300,6 +315,27 @@ fn walk(
     for child in node.named_children(&mut cursor) {
         walk(child, src, cur_type, cur_recv_var, cur_sym, facts);
     }
+}
+
+/// The package name an import of `path` is written by when its package clause is not read, as
+/// `goimports` assumes it: the last element without a `/vN` major version, a `go-` prefix or
+/// what follows the first non-identifier character (`go-redis/v9` and `yaml.v3`: `redis`,
+/// `yaml`).
+pub(crate) fn assumed_name(path: &str) -> &str {
+    let mut segs = path.rsplit('/');
+    let mut base = segs.next().unwrap_or(path);
+    let major = |s: &str| {
+        s.strip_prefix('v')
+            .is_some_and(|n| n.parse::<u32>().is_ok())
+    };
+    if major(base)
+        && let Some(dir) = segs.next()
+    {
+        base = dir;
+    }
+    let base = base.strip_prefix("go-").unwrap_or(base);
+    let end = (base.find(|c: char| !(c.is_alphanumeric() || c == '_'))).filter(|&e| e > 0);
+    &base[..end.unwrap_or(base.len())]
 }
 
 fn extract_struct_fields(
@@ -404,6 +440,26 @@ fn extract_params(params: Node<'_>, src: &[u8]) -> Vec<ParamDef> {
         }
     }
     out
+}
+
+/// Named results (`func open() (conn *B, err error)`) are the body's locals: they hide a
+/// package-level variable of their name.
+fn result_locals(f: Node<'_>, body: Node<'_>, src: &[u8]) -> Vec<LocalBinding> {
+    let results = f
+        .child_by_field_name("result")
+        .filter(|r| r.kind() == "parameter_list");
+    (results
+        .map(|r| extract_params(r, src))
+        .into_iter()
+        .flatten())
+    .filter(|p| !p.name.is_empty() && p.name != "_")
+    .map(|p| LocalBinding {
+        name: p.name,
+        decl_byte: body.start_byte(),
+        scope_span: node_span(body),
+        source: p.type_ref.map_or(TypeSource::Opaque, TypeSource::Explicit),
+    })
+    .collect()
 }
 
 fn extract_short_var(

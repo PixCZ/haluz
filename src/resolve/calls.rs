@@ -266,9 +266,13 @@ impl QuerySession {
         let home = self.prefer_path.clone().filter(|p| {
             owner.is_none() && (defs.iter()).any(|d| d.path == *p && d.def.owner_type.is_none())
         });
+        let listed: Vec<(PathBuf, String)> = (defs.iter())
+            .filter_map(|d| Some((d.path.clone(), d.def.owner_type.clone()?)))
+            .collect();
         let q = rules::Only {
             ctx: &[],
             def_files: &def_files,
+            listed: &listed,
             bare: owner.is_none().then_some((owners.as_slice(), free)),
             home: home.as_deref(),
             langs,
