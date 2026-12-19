@@ -223,9 +223,9 @@ fn walk(
             Some(_) => {}
             None => extract_package_vars(node, src, facts),
         },
-        // `for _, v := range xs`: `v` is an element of `xs` (the value for maps). A key, or a
-        // lone variable (a channel's element, a slice's index, a map's key), is left untyped:
-        // declared with `:=`, it still hides a package-level variable of its name.
+        // `for k, v := range xs`: `v` is an element of `xs` (the value for maps), `k` what the
+        // rules make of `xs`'s type (a map's key, a channel's element, an untyped index). Over
+        // `range 10` neither is typed: declared with `:=`, each still hides a package variable.
         "range_clause" => {
             if let (Some(sym_idx), Some(left), Some(right), Some(stmt)) = (
                 cur_sym,
@@ -238,10 +238,9 @@ fn walk(
                     if v.kind() != "identifier" || node_text(v, src) == "_" {
                         continue;
                     }
-                    let elem = (i == 1)
-                        .then(|| parse_receiver(right, src, cur_recv_var))
-                        .flatten()
-                        .map(TypeSource::ElementOf);
+                    let of = [TypeSource::KeyOf, TypeSource::ElementOf];
+                    let elem =
+                        (of.get(i)).and_then(|f| parse_receiver(right, src, cur_recv_var).map(f));
                     if let Some(source) = elem.or(declares.then_some(TypeSource::Opaque)) {
                         facts.symbols[sym_idx].locals.push(LocalBinding {
                             name: node_text(v, src).to_string(),
@@ -705,14 +704,19 @@ fn callee(func: Node<'_>) -> Node<'_> {
 }
 
 /// A composite literal's type with its package kept (`billing.Client`): which of same-named
-/// types of several packages it builds.
+/// types of several packages it builds. A collection's stays whole, for its key and element.
 fn literal_type(t: Node<'_>, src: &[u8]) -> String {
     let t = match t.kind() {
         "generic_type" => t.child_by_field_name("type").unwrap_or(t),
         _ => t,
     };
     match t.kind() {
-        "qualified_type" => node_text(t, src).to_string(),
+        "qualified_type"
+        | "slice_type"
+        | "array_type"
+        | "implicit_length_array_type"
+        | "map_type"
+        | "channel_type" => node_text(t, src).to_string(),
         _ => normalize_type_name(node_text(t, src)),
     }
 }
@@ -742,8 +746,8 @@ fn infer_expr_source(node: Node<'_>, src: &[u8], recv_var: Option<&str>) -> Opti
                         arg_count,
                     })
                 }
-                // `new(notify.Buffer)`: the type it allocates.
-                "identifier" if node_text(func, src) == "new" => node
+                // `new(notify.Buffer)`, `make(chan *B)`: the type it allocates.
+                "identifier" if matches!(node_text(func, src), "new" | "make") => node
                     .child_by_field_name("arguments")
                     .and_then(|a| a.named_child(0))
                     .map(|t| TypeSource::Constructed(literal_type(t, src))),
@@ -764,6 +768,9 @@ fn infer_expr_source(node: Node<'_>, src: &[u8], recv_var: Option<&str>) -> Opti
             })
         }
         "identifier" => Some(TypeSource::Alias(node_text(node, src).to_string())),
+        "index_expression" | "slice_expression" | "unary_expression" => {
+            parse_receiver(node, src, recv_var).map(TypeSource::Receiver)
+        }
         _ => parse_literal(node).map(TypeSource::Literal),
     }
 }
@@ -803,13 +810,20 @@ fn parse_receiver_uncached(
             .map(|t| ReceiverExpr::Constructed(literal_type(t, src))),
         "selector_expression" => {
             let mut chain = Vec::new();
-            collect_selector_chain(node, src, recv_var, &mut chain);
-            if chain.is_empty() {
-                None
-            } else {
-                Some(ReceiverExpr::FieldChain(chain))
+            if collect_selector_chain(node, src, recv_var, &mut chain) {
+                return Some(ReceiverExpr::FieldChain(chain));
             }
+            // `bs[0].inner`, `load().inner`: a field of a value that is not a name.
+            let base = parse_receiver(node.child_by_field_name("operand")?, src, recv_var)?;
+            let field = node_text(node.child_by_field_name("field")?, src).to_string();
+            Some(ReceiverExpr::Field(Arc::new(base), field))
         }
+        // `bs[i]`, `m[k]`, `<-ch`: an element or a map's value; `bs[1:]` is still the collection.
+        "index_expression" | "unary_expression" => node
+            .child_by_field_name("operand")
+            .and_then(|o| parse_receiver(o, src, recv_var))
+            .map(|b| ReceiverExpr::Element(Arc::new(b))),
+        "slice_expression" => parse_receiver(node.child_by_field_name("operand")?, src, recv_var),
         "call_expression" => {
             let func = callee(node.child_by_field_name("function")?);
             let arg_count = named_child_count(node.child_by_field_name("arguments"));
@@ -838,12 +852,13 @@ fn parse_receiver_uncached(
     }
 }
 
+/// `a.b.c` as its names; false when the chain does not start at a name.
 fn collect_selector_chain(
     node: Node<'_>,
     src: &[u8],
     recv_var: Option<&str>,
     out: &mut Vec<String>,
-) {
+) -> bool {
     let node = unwrap_go_wrappers(node);
     match node.kind() {
         "identifier" => {
@@ -853,16 +868,20 @@ fn collect_selector_chain(
             } else {
                 out.push(name.to_string());
             }
+            true
         }
         "selector_expression" => {
-            if let Some(op) = node.child_by_field_name("operand") {
-                collect_selector_chain(op, src, recv_var, out);
-            }
-            if let Some(field) = node.child_by_field_name("field") {
-                out.push(node_text(field, src).to_string());
-            }
+            let (Some(op), Some(field)) = (
+                node.child_by_field_name("operand"),
+                node.child_by_field_name("field"),
+            ) else {
+                return false;
+            };
+            let named = collect_selector_chain(op, src, recv_var, out);
+            out.push(node_text(field, src).to_string());
+            named
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -911,10 +930,12 @@ fn parse_args(args_node: Node<'_>, src: &[u8], recv_var: Option<&str>) -> Vec<Ar
     out
 }
 
+/// `(x)`, `&x`, `*x` as `x`; a receive `<-ch` is kept, it is the channel's element.
 fn unwrap_go_wrappers(mut node: Node<'_>) -> Node<'_> {
     loop {
         node = unwrap_parens(node);
         if node.kind() == "unary_expression"
+            && node.child_by_field_name("operator").map(|o| o.kind()) != Some("<-")
             && let Some(op) = node.child_by_field_name("operand")
         {
             node = op;

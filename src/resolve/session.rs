@@ -904,6 +904,9 @@ impl QuerySession {
                 .iter()
                 .any(|k| l.starts_with(k))
         };
+        // `ship "example.com/x/ship-svc"`: written names, which win over the declared one even
+        // when they equal the guess the facts hold for an unnamed import.
+        let mut written: HashSet<(String, String)> = HashSet::new();
         for l in src.lines().take_while(|l| !decl(l)) {
             let l = l.trim_start();
             let l = l.strip_prefix("import").unwrap_or(l).trim_start();
@@ -911,6 +914,11 @@ impl QuerySession {
                 && let Some(path) = r.strip_prefix('"').and_then(|r| r.split('"').next())
             {
                 specs.push((".".to_string(), path.to_string()));
+            } else if let Some((n, r)) = l.split_once(char::is_whitespace)
+                && let Some(path) = r.trim_start().strip_prefix('"')
+                && let Some(path) = path.split('"').next()
+            {
+                written.insert((n.to_string(), path.to_string()));
             }
         }
         let root = self.root.clone();
@@ -955,7 +963,9 @@ impl QuerySession {
             .map(|(l, path, d)| {
                 let named = (d.as_deref())
                     .filter(|d| {
-                        !d.as_os_str().is_empty() && l == crate::lang::go::assumed_name(&path)
+                        !d.as_os_str().is_empty()
+                            && l == crate::lang::go::assumed_name(&path)
+                            && !written.contains(&(l.clone(), path.clone()))
                     })
                     .and_then(|d| self.go_package_name(d));
                 (named.unwrap_or(l), d)

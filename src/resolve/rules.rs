@@ -222,22 +222,79 @@ fn peel(mut t: &str, cxx: bool) -> &str {
 
 fn head(t: &str, cxx: bool) -> &str {
     let p = peel(t, cxx);
-    if p.starts_with('[') || p.ends_with("[]") {
+    if p.starts_with('[') || p.ends_with("[]") || p.starts_with("chan ") || p.starts_with("<-chan ")
+    {
         return "";
     }
     base_name(p)
 }
 
-/// A type text's head, element type, type arguments and held value: the string functions'
-/// values.
-fn parts(t: &str, cxx: bool) -> (&str, Option<&str>, Vec<&str>, Option<&str>) {
+type Parts<'s> = (
+    &'s str,
+    Option<&'s str>,
+    Vec<&'s str>,
+    Option<&'s str>,
+    Option<&'s str>,
+);
+
+/// A type text's head, element type, type arguments, held value and Go range key: the string
+/// functions' values.
+fn parts(t: &str, cxx: bool) -> Parts<'_> {
     // A plain name, most strings of a run, is its own head and has no other part.
     if t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-        return (t, None, Vec::new(), None);
+        return (t, None, Vec::new(), None, None);
     }
     let p = peel(t, cxx);
     let args = (0..).map_while(|j| targ_raw(p, j)).collect();
-    (head(t, cxx), elem(t, cxx), args, held(t).filter(|_| !cxx))
+    let k = key(t).filter(|_| !cxx);
+    (
+        head(t, cxx),
+        elem(t, cxx),
+        args,
+        held(t).filter(|_| !cxx),
+        k,
+    )
+}
+
+/// The index of the bracket closing the one at `open` (`[` or `(`).
+fn closing(t: &str, open: usize) -> Option<usize> {
+    let (o, c) = match t.as_bytes().get(open)? {
+        b'[' => (b'[', b']'),
+        b'(' => (b'(', b')'),
+        _ => return None,
+    };
+    let mut depth = 0;
+    for (i, &b) in t.as_bytes().iter().enumerate().skip(open) {
+        depth += i32::from(b == o) - i32::from(b == c);
+        if depth == 0 {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Go: what the first variable of `for k := range x` holds for `x` of type `t`: a map's key, a
+/// channel's element, an iterator's first value. A slice's, array's or string's is an index.
+fn key(t: &str) -> Option<&str> {
+    let t = peel(t, false);
+    if t.starts_with("map[") {
+        return t.get(4..closing(t, 3)?).map(str::trim);
+    }
+    if t.starts_with("chan ") || t.starts_with("<-chan ") {
+        return elem(t, false);
+    }
+    // `iter.Seq[K]`, `iter.Seq2[K, V]` (pinned `Seq@_lib`).
+    if matches!(base_name(t).split('@').next(), Some("Seq" | "Seq2")) {
+        return targ_raw(t, 0);
+    }
+    // `func(yield func(K, V) bool)`: yield's first parameter, each maybe named.
+    let rest = t.strip_prefix("func(")?;
+    let open = rest.find("func(")? + 4;
+    let ident = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !ident(rest.get(..open - 4)?.trim()) {
+        return None;
+    }
+    Some(go_result(rest.get(open..=closing(rest, open)?)?)).filter(|p| !p.is_empty())
 }
 
 /// The value an `Option` or `Result` holds, which its closures take (`opt.map(|a| ..)`):
@@ -259,7 +316,18 @@ fn elem(t: &str, cxx: bool) -> Option<&str> {
         return Some(r);
     }
     if t.starts_with("map[") {
-        return t.find(']').and_then(|i| t.get(i + 1..));
+        return t.get(closing(t, 3)? + 1..);
+    }
+    if let Some(r) = t
+        .strip_prefix("chan ")
+        .or_else(|| t.strip_prefix("<-chan "))
+    {
+        return Some(r.trim());
+    }
+    // Go's `[N]T`; Rust's `[T]` and `[T; N]` close at the end.
+    let array = t.starts_with('[').then(|| closing(t, 0)).flatten();
+    if let Some(r) = array.and_then(|i| t.get(i + 1..)).filter(|r| !r.is_empty()) {
+        return Some(r);
     }
     match t.strip_prefix('[') {
         Some(r) => r.trim_end_matches(']').split(';').next().map(str::trim),
@@ -317,7 +385,8 @@ struct Input {
     e_super: Vec<Id>,
     /// `EName(e, n)`: a name; `EField(e, b, f)`: `b.f`; `ECall(e, b, m)`: `b.m()`;
     /// `ECallFree(e, m)`: `m()`; `ETy(e, t)`: a value of written type `t` (`new T`, a cast,
-    /// a literal); `EElem(e, b)`: an element of `b`; `EAlt(e, b)`: one of several values.
+    /// a literal); `EElem(e, b)`: an element of `b`; `EAlt(e, b)`: one of several values; Go
+    /// `EKey(e, b)`: the first variable of `range b`.
     e_name: Vec<(Id, Id)>,
     e_field: Vec<(Id, Id, Id)>,
     e_call: Vec<(Id, Id, Id)>,
@@ -325,6 +394,7 @@ struct Input {
     e_ty: Vec<(Id, Id)>,
     e_elem: Vec<(Id, Id)>,
     e_alt: Vec<(Id, Id)>,
+    e_key: Vec<(Id, Id)>,
     /// `EAt(e, s, at)`: the symbol and byte offset an expression is in.
     e_at: Vec<(Id, Id, usize)>,
     /// `Local(s, n, d, hi, v)`: a local `n` of symbol `s` declared at `d`, in scope until `hi`,
@@ -384,6 +454,8 @@ struct Input {
     pkg_ref: Vec<(Id, Id)>,
     pkg_out: Vec<Id>,
     go_new: HashSet<Id>,
+    /// Go: `Under(t, u)`: defined type `t` is made of collection or function type `u`.
+    under: Vec<(Id, Id)>,
     /// Dart: `Sees(fi, d)`: file `fi` sees library `d` unprefixed (its own among them);
     /// `Open(fi)`: one it sees is a repository URI no loaded file answers.
     sees: Vec<(Id, Id)>,
@@ -579,6 +651,12 @@ impl<'a> Builder<'a> {
                 let b = self.recv(r, s, at);
                 self.elem(b, s, at)
             }
+            TypeSource::KeyOf(r) => {
+                let b = self.recv(r, s, at);
+                let e = self.node(s, at);
+                self.i.e_key.push((e, b));
+                e
+            }
             TypeSource::Receiver(r) => self.recv(r, s, at),
             TypeSource::Branch(b) => self.source(b, s, at),
             TypeSource::CallbackParam {
@@ -667,6 +745,11 @@ impl<'a> Builder<'a> {
             for sup in t.supertypes.iter().filter(|_| !gone) {
                 let h = self.t_head(go_embedded(body, sup).unwrap_or(sup));
                 self.i.implements.push((tn, h));
+            }
+            // Under(t, u) <- Flag(go), TypeDef(t), written `type t u`, u a collection or function.
+            if let Some(u) = go_under(body, &t.name) {
+                let u = self.t(u);
+                self.i.under.push((tn, u));
             }
             if let Some(h) = self.homes.filter(|_| self.dart) {
                 let src = h.files.get(self.fi).map_or("", |x| x.1);
@@ -2091,6 +2174,19 @@ fn go_ext_test(f: &FileFacts, src: &str) -> bool {
             .is_some_and(|n| n.trim().ends_with("_test"))
 }
 
+/// Go: the collection or function type a defined type is made of (`type Bs []*B`), which its
+/// values index and range as; none for a generic one (`type L[T any] []T`).
+fn go_under<'s>(body: &'s str, name: &str) -> Option<&'s str> {
+    let u = body.strip_prefix(name)?.trim();
+    let ok = match u.strip_prefix('[') {
+        Some(r) => !r.split(']').next().unwrap_or(r).contains([' ', ',']),
+        None => ["map[", "chan ", "<-chan ", "func("]
+            .iter()
+            .any(|p| u.starts_with(p)),
+    };
+    ok.then_some(u)
+}
+
 fn go_result(raw: &str) -> &str {
     let t = raw.trim();
     let Some(inner) = t.strip_prefix('(').and_then(|r| r.strip_suffix(')')) else {
@@ -2903,8 +2999,8 @@ struct Funcs {
     head_pair: ByPair<()>,
     targ: Relation<((Id, usize), Id)>,
     elem: Relation<(Id, Id)>,
-    has_elem: Relation<Id>,
     held: Relation<(Id, Id)>,
+    key: Relation<(Id, Id)>,
     self_head: Relation<(Id, ())>,
     type_name: HashSet<Id>,
     /// C++: a smart pointer's or optional's own name (`unique_ptr<T>` gives `unique_ptr`),
@@ -2921,7 +3017,7 @@ impl Funcs {
             Vec::new(),
             HashSet::new(),
         );
-        let mut wrapper_v = Vec::new();
+        let (mut wrapper_v, mut key_v) = (Vec::new(), Vec::new());
         let mut i = 0;
         while let Some(t) = s.strs.get(i).cloned() {
             let id = i as Id;
@@ -2929,24 +3025,26 @@ impl Funcs {
                 .filter(|w| cxx && CXX_WRAPPERS.contains(w))
                 .map(str::to_string);
             // A borrowed text's parts borrow the facts too; an owned (pinned) one's are copied.
-            let (h, el, args, hv) = match t {
+            let (h, el, args, hv, kv) = match t {
                 Cow::Borrowed(b) => {
-                    let (h, el, args, hv) = parts(b, cxx);
+                    let (h, el, args, hv, kv) = parts(b, cxx);
                     (
                         Cow::Borrowed(h),
                         el.map(Cow::Borrowed),
                         args.into_iter().map(Cow::Borrowed).collect(),
                         hv.map(Cow::Borrowed),
+                        kv.map(Cow::Borrowed),
                     )
                 }
                 Cow::Owned(o) => {
-                    let (h, el, args, hv) = parts(&o, cxx);
+                    let (h, el, args, hv, kv) = parts(&o, cxx);
                     let own = |x: &str| Cow::Owned(x.to_string());
                     (
                         own(h),
                         el.map(own),
                         args.into_iter().map(own).collect::<Vec<_>>(),
                         hv.map(own),
+                        kv.map(own),
                     )
                 }
             };
@@ -2963,6 +3061,9 @@ impl Funcs {
             if let Some(hv) = hv {
                 held_v.push((id, s.cow(hv)));
             }
+            if let Some(kv) = kv {
+                key_v.push((id, s.cow(kv)));
+            }
             for (j, a) in args.into_iter().enumerate() {
                 targ_v.push(((id, j), s.cow(a)));
             }
@@ -2977,11 +3078,11 @@ impl Funcs {
                     .filter(|&&(_, h)| Some(h) == self_ty)
                     .map(|&(t, _)| (t, ())),
             ),
-            has_elem: Relation::from_iter(elem_v.iter().map(|&(t, _)| t)),
             head,
             targ: Relation::from_vec(targ_v),
             elem: Relation::from_vec(elem_v),
             held: Relation::from_vec(held_v),
+            key: Relation::from_vec(key_v),
             type_name,
             wrapper: Relation::from_vec(wrapper_v),
         }
@@ -3182,6 +3283,7 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
     // Need(b) <- Need(e), ECall(e, b, _).
     // Need(b) <- Need(e), ECb(e, b, _, _, _).
     // Need(b) <- Need(e), EElem(e, b).
+    // Need(b) <- Need(e), EKey(e, b).
     // Need(b) <- Need(e), EAlt(e, b).
     // Need(v) <- Need(e), Bound(e, v).
     // Need(v) <- Need(e), EField(e, _, f), FieldInit(_, f, v).
@@ -3273,6 +3375,7 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
             .chain(inp.e_call.iter().map(|&(e, b, _)| (e, b)))
             .chain(inp.e_cb.iter().map(|&(e, b, ..)| (e, b)))
             .chain(inp.e_elem.iter().copied())
+            .chain(inp.e_key.iter().copied())
             .chain(inp.e_alt.iter().copied())
             .chain(bound.iter().copied())
             .chain(pkg_val.iter().copied())
@@ -3475,6 +3578,12 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
             .filter(|(e, _)| needed(e))
             .map(|&(e, b)| (b, e)),
     );
+    let need_key: Relation<(Id, Id)> = Relation::from_iter(
+        inp.e_key
+            .iter()
+            .filter(|(e, _)| needed(e))
+            .map(|&(e, b)| (b, e)),
+    );
     let need_call: Relation<(Id, (Id, Id))> = Relation::from_iter(
         inp.e_call
             .iter()
@@ -3629,6 +3738,10 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
     let field_tp_at = it.variable::<((Id, usize), Id)>("field_type_param");
     let field_v_at = it.variable::<(Id, Id)>("field_value");
     let elem_at = it.variable::<(Id, Id)>("element_of_type");
+    let key_at = it.variable::<(Id, Id)>("key_of_type");
+    let (elem_h, key_h) = (it.variable("element_of_head"), it.variable("key_of_head"));
+    let (elem_u, key_u) = (it.variable("element_of_under"), it.variable("key_of_under"));
+    let under: Relation<(Id, Id)> = Relation::from_iter(inp.under.iter().copied());
     let elem_call_at = it.variable::<(Id, Id)>("element_call_of_type");
     let unheld_at = it.variable::<(Id, Id)>("element_of_unheld_type");
     let held_keys: Relation<Id> = Relation::from_iter(f.held.iter().map(|&(t, _)| t));
@@ -3689,11 +3802,20 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
             }
             false => et.from_join(&elem_at, &f.elem, |_, &e, &el| (e, el)),
         }
-        // Go's extractor records `[]*T{}` and `map[K]*T{}` literals as `T`.
-        // ExprType(e, t) <- Flag(2), Need(e), EElem(e, b), ExprType(b, t), (elem(t).is_none()).
-        if k.f2 {
-            et.from_antijoin(&elem_at, &f.has_elem, |&t, &e| (e, t));
-        }
+        // ExprType(e, kt) <- Flag(go), Need(e), EKey(e, b), ExprType(b, t), let Some(kt) = key(t).
+        key_at.from_join(&et, &need_key, |_, &t, &e| (t, e));
+        et.from_join(&key_at, &f.key, |_, &e, &kt| (e, kt));
+        // A defined collection type indexes and ranges as the type it is made of.
+        // ExprType(e, el) <- Flag(go), Need(e), EElem(e, b), ExprType(b, t), let h = head(t),
+        //     Under(h, u), let Some(el) = elem(u).
+        // ExprType(e, kt) <- Flag(go), Need(e), EKey(e, b), ExprType(b, t), let h = head(t),
+        //     Under(h, u), let Some(kt) = key(u).
+        elem_h.from_join(&elem_at, &f.head, |_, &e, &h| (h, e));
+        elem_u.from_join(&elem_h, &under, |_, &e, &u| (u, e));
+        et.from_join(&elem_u, &f.elem, |_, &e, &el| (e, el));
+        key_h.from_join(&key_at, &f.head, |_, &e, &h| (h, e));
+        key_u.from_join(&key_h, &under, |_, &e, &u| (u, e));
+        et.from_join(&key_u, &f.key, |_, &e, &kt| (e, kt));
         // ExprType(e, el) <- Need(e), ECall(e, b, m), ElemMethod(m), ExprType(b, t),
         //     let Some(el) = elem(t).
         elem_call_at.from_join(&et, &need_elem_call, |_, &t, &e| (t, e));
@@ -4508,10 +4630,13 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
                     .find(|x| x.0 == v)
                     .map(|x| How::Callback(x.2)))
                 .or_else(|| (inp.e_cb_free.iter().find(|x| x.0 == v)).map(|x| How::Callback(x.1)));
-                cb.or_else(|| inp.e_elem.iter().any(|x| x.0 == v).then_some(How::Element))
-                    .or_else(|| (inp.e_call.iter().find(|x| x.0 == v)).map(|x| How::Via(x.2)))
-                    .or_else(|| (inp.e_call_free.iter().find(|x| x.0 == v)).map(|x| How::Via(x.1)))
-                    .or_else(|| (inp.e_field.iter().find(|x| x.0 == v)).map(|x| How::Read(x.2)))
+                let elem = |x: &(Id, Id)| x.0 == v;
+                cb.or_else(|| {
+                    (inp.e_elem.iter().chain(&inp.e_key).any(elem)).then_some(How::Element)
+                })
+                .or_else(|| (inp.e_call.iter().find(|x| x.0 == v)).map(|x| How::Via(x.2)))
+                .or_else(|| (inp.e_call_free.iter().find(|x| x.0 == v)).map(|x| How::Via(x.1)))
+                .or_else(|| (inp.e_field.iter().find(|x| x.0 == v)).map(|x| How::Read(x.2)))
             };
             // A local bound to another name (`let r = Repo;`, `if let Some(x) = o`) takes that
             // name's label (`static`, `param`), as the matcher reads through the binding.
@@ -4549,7 +4674,7 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
         if let Some(&(_, mm)) = inp.e_call_free.iter().find(|(x, _)| *x == e) {
             return How::Via(mm);
         }
-        if inp.e_elem.iter().any(|(x, _)| *x == e) {
+        if inp.e_elem.iter().chain(&inp.e_key).any(|(x, _)| *x == e) {
             return How::Element;
         }
         if inp.e_ty.iter().any(|(x, _)| *x == e) {
@@ -4577,6 +4702,7 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
     // Ask(h, f) <- Need(e), EField(e, b, f), ExprType(b, t), let h = head(t), !Known(h, f).
     // Ask(h, f) <- Need(e), ECall(e, b, f), ExprType(b, t), let h = head(t), !Known(h, f).
     // Ask(h, "") <- Need(e), EElem(e, b), ExprType(b, t), let h = head(t).
+    // Ask(h, "") <- Need(e), EKey(e, b), ExprType(b, t), let h = head(t).
     // Ask(tr, f) <- Ask(t, f), Implements(t, tr).
     // Want(h) <- Ask(h, _).
     // Want(m) <- Need(e), ECallFree(e, m).
@@ -4586,7 +4712,7 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
         .chain(field_name.iter().map(|&(tf, ())| tf))
         .collect();
     let reads = (inp.e_field.iter().chain(inp.e_call.iter()).copied())
-        .chain(inp.e_elem.iter().map(|&(e, b)| (e, b, k.empty)))
+        .chain((inp.e_elem.iter().chain(&inp.e_key)).map(|&(e, b)| (e, b, k.empty)))
         .filter(|(e, _, _)| needed(e));
     let mut ask: Vec<(Id, Id)> = Vec::new();
     for (_, b, fl) in reads {

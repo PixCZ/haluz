@@ -853,7 +853,8 @@ impl QuerySession {
                 depth + 1,
             ),
             TypeSource::Literal(p) => Some((p.canonical_name().to_string(), "literal".to_string())),
-            TypeSource::Opaque => None,
+            // Only Go's rules type a range key.
+            TypeSource::Opaque | TypeSource::KeyOf(_) => None,
             TypeSource::Branch(inner) => self.resolve_type_source(
                 file_path,
                 facts,

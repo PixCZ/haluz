@@ -842,6 +842,9 @@ pub enum TypeSource {
     /// An element of a collection: a lambda parameter in `all.forEach(s -> ...)`, or the
     /// variable of `foreach (var s in all)` / `for (const s of all)`.
     ElementOf(ReceiverExpr),
+    /// Go's first range variable (`for k := range x`): a map's key, a channel's element, an
+    /// iterator's first value; a slice's, array's or string's index has no receiver type.
+    KeyOf(ReceiverExpr),
     /// The type of a receiver expression, for `var x = m["k"]`.
     Receiver(ReceiverExpr),
     /// A name that is bound here with a type we do not know (`a, o = load()`, `const { o } = x`):

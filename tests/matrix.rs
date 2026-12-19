@@ -10165,6 +10165,215 @@ func main() {
             Not("svc/svc.go helper", "/* app */", ""),
         ],
     },
+    // A lone or first range variable: a channel's element (as a receive is), a map's key, an
+    // iterator's first value; a slice's index and `range 2`'s integer are untyped yet hide the
+    // package's `i`.
+    Case {
+        lang: "go-rules-range-keys",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.23\n"),
+            (
+                "main.go",
+                r#"package main
+
+import "iter"
+
+type A struct{}
+
+func (a *A) Do() {}
+
+type B struct{}
+
+func (b *B) Do() {}
+
+var i = &A{}
+
+func ranges(in chan *B, m map[*B]*A, bs []*B, f func(yield func(*B, int) bool), s iter.Seq2[*B, *A]) {
+	ch := make(chan *B, 1)
+	r := <-ch
+	r.Do() // received
+	for c := range ch {
+		c.Do() // made chan
+	}
+	for c := range in {
+		c.Do() // chan param
+	}
+	for k := range m {
+		k.Do() // lone key
+	}
+	for k, v := range m {
+		k.Do() // first key
+		v.Do() // map value
+	}
+	for i := range bs {
+		bs[i].Do() // by index
+	}
+	for i := range 2 {
+		_ = i
+	}
+	for b := range f {
+		b.Do() // func iterator
+	}
+	for b, a := range s {
+		b.Do() // seq key
+		a.Do() // seq value
+	}
+	i.Do() // package var
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("B.Do", "// made chan", "exact: B"),
+            Has("B.Do", "// received", "exact: B"),
+            Not("A.Do", "// received", ""),
+            Has("B.Do", "// chan param", "exact: B"),
+            Has("B.Do", "// lone key", "exact: B"),
+            Has("B.Do", "// first key", "exact: B"),
+            Has("A.Do", "// map value", "exact: A"),
+            Has("B.Do", "// by index", "exact: B"),
+            Has("B.Do", "// func iterator", "exact: B"),
+            Has("B.Do", "// seq key", "exact: B"),
+            Has("A.Do", "// seq value", "exact: A"),
+            Has("A.Do", "// package var", "exact: A"),
+            Not("A.Do", "// made chan", ""),
+            Not("A.Do", "// lone key", ""),
+            Not("A.Do", "// first key", ""),
+            Not("A.Do", "// by index", ""),
+            Not("A.Do", "// func iterator", ""),
+            Not("A.Do", "// seq key", ""),
+            Not("B.Do", "// map value", ""),
+            Not("B.Do", "// seq value", ""),
+            Not("B.Do", "// package var", ""),
+        ],
+    },
+    // An index or slice expression is an element (a map's value) of its operand, however that
+    // is typed: a parameter, a field, a result, a package variable, a defined `type Bs []*B`.
+    // A generic `[]T`'s element stays untyped.
+    Case {
+        lang: "go-rules-index-receivers",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.23\n"),
+            (
+                "main.go",
+                r#"package main
+
+type A struct{}
+
+func (a *A) Do() {}
+
+type B struct{}
+
+func (b *B) Do() {}
+
+type Bs []*B
+
+type Holder struct {
+	items []*B
+	inner *A
+}
+
+var all = []*B{{}}
+
+func list() []*B { return []*B{{}} }
+
+func pick[T interface{ Do() }](xs []T) {
+	xs[0].Do() // generic
+}
+
+func index(bs []*B, arr [2]*B, grid [][]*B, m map[string]*B, h *Holder, named Bs, hs []*Holder) {
+	bs[0].Do()      // slice elem
+	arr[1].Do()     // array elem
+	grid[0][0].Do() // grid elem
+	m["k"].Do()     // map elem
+	v, ok := m["k"]
+	_ = ok
+	v.Do() // comma ok
+	x := bs[0]
+	x.Do()          // init elem
+	bs[1:][0].Do()  // resliced
+	h.items[0].Do() // field elem
+	list()[0].Do()  // result elem
+	all[0].Do()     // package elem
+	named[0].Do()   // named elem
+	for _, n := range named {
+		n.Do() // named range
+	}
+	hs[0].inner.Do() // elem field
+	lit := map[*B]int{{}: 1}
+	for k := range lit {
+		k.Do() // literal key
+	}
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("B.Do", "// slice elem", "exact: B"),
+            Has("B.Do", "// array elem", "exact: B"),
+            Has("B.Do", "// grid elem", "exact: B"),
+            Has("B.Do", "// map elem", "exact: B"),
+            Has("B.Do", "// comma ok", "exact: B"),
+            Has("B.Do", "// init elem", "exact: B"),
+            Has("B.Do", "// resliced", "exact: B"),
+            Has("B.Do", "// field elem", "exact: B"),
+            Has("B.Do", "// result elem", "exact: B"),
+            Has("B.Do", "// package elem", "exact: B"),
+            Has("B.Do", "// named elem", "exact: B"),
+            Has("B.Do", "// named range", "exact: B"),
+            Has("A.Do", "// elem field", "exact: A"),
+            Has("B.Do", "// literal key", "exact: B"),
+            Not("A.Do", "// slice elem", ""),
+            Not("A.Do", "// array elem", ""),
+            Not("A.Do", "// grid elem", ""),
+            Not("A.Do", "// comma ok", ""),
+            Not("A.Do", "// field elem", ""),
+            Not("A.Do", "// named range", ""),
+            Not("A.Do", "// literal key", ""),
+            Not("B.Do", "// elem field", ""),
+            Not("A.Do", "// generic", "exact"),
+            Not("B.Do", "// generic", ""),
+        ],
+    },
+    // An explicit import name wins even when it equals the guess from the path
+    // (`ship "…/ship-svc"` declaring `package shipping`).
+    Case {
+        lang: "go-rules-import-name-equal-to-guess",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "billing/c.go",
+                "package billing\n\ntype Client struct{}\n\nfunc (c *Client) Send() {}\n",
+            ),
+            (
+                "ship-svc/c.go",
+                "package shipping\n\ntype Client struct{}\n\nfunc (c *Client) Send() {}\n",
+            ),
+            (
+                "main.go",
+                r#"package main
+
+import (
+	"example.com/m/billing"
+	ship "example.com/m/ship-svc"
+)
+
+func main() {
+	b := &billing.Client{}
+	b.Send()
+	s := &ship.Client{}
+	s.Send()
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("ship-svc/c.go Client.Send", "s.Send()", "exact"),
+            Not("ship-svc/c.go Client.Send", "b.Send()", ""),
+            Has("billing/c.go Client.Send", "b.Send()", "exact"),
+            Not("billing/c.go Client.Send", "s.Send()", ""),
+        ],
+    },
 ];
 
 const HIERARCHY: &[Case] = &[
