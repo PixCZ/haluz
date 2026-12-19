@@ -13074,6 +13074,198 @@ class B {
             Has("BasePage.refresh", "refresh(2)", "GfDetailPage"),
         ],
     },
+    // C#: the call binds to the best of all overloads (§12.6.4), not to every one it can take.
+    Case {
+        lang: "csharp-spec-better-member",
+        files: &[(
+            "P.cs",
+            r#"class A {}
+class B : A {}
+class C : B {}
+class Ov
+{
+    public static void F(object o) {}
+    public static void F(A a) {}
+    public static void F(B b) {}
+}
+class Program
+{
+    static A Make() { return null; }
+    static void Main()
+    {
+        A a = new A(); B b = new B(); C c = new C();
+        Ov.F(a);
+        Ov.F(b);
+        Ov.F(c);
+        Ov.F("s");
+        A sb = new B();
+        Ov.F(sb);
+        Ov.F(null);
+        Ov.F(Make());
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Ov.F(A)", "Ov.F(a);", "exact"),
+            Not("Ov.F(object)", "Ov.F(a);", ""),
+            Not("Ov.F(B)", "Ov.F(a);", ""),
+            Has("Ov.F(B)", "Ov.F(b);", "exact"),
+            Not("Ov.F(A)", "Ov.F(b);", ""),
+            Has("Ov.F(B)", "Ov.F(c);", "exact"),
+            Not("Ov.F(A)", "Ov.F(c);", ""),
+            Not("Ov.F(object)", "Ov.F(c);", ""),
+            Has("Ov.F(object)", "Ov.F(\"s\");", "exact"),
+            Not("Ov.F(A)", "Ov.F(\"s\");", ""),
+            Has("Ov.F(A)", "Ov.F(sb);", "exact"),
+            Not("Ov.F(B)", "Ov.F(sb);", ""),
+            Has("Ov.F(B)", "Ov.F(null);", "exact"),
+            Not("Ov.F(A)", "Ov.F(null);", ""),
+            Not("Ov.F(object)", "Ov.F(null);", ""),
+            Has("Ov.F(A)", "Ov.F(Make());", "probable"),
+            Has("Ov.F(B)", "Ov.F(Make());", "probable"),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-better-numeric",
+        files: &[(
+            "P.cs",
+            r#"class Ov
+{
+    public static void L(int x) {}
+    public static void L(long x) {}
+    public static void L(double x) {}
+    public static void D(long x) {}
+    public static void D(double x) {}
+}
+class Program
+{
+    static void Main()
+    {
+        Ov.L(1);
+        Ov.L(1L);
+        Ov.L(1.0f);
+        Ov.D(1);
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Ov.L(int)", "Ov.L(1);", "exact"),
+            Not("Ov.L(long)", "Ov.L(1);", ""),
+            Not("Ov.L(double)", "Ov.L(1);", ""),
+            Has("Ov.L(long)", "Ov.L(1L);", "exact"),
+            Not("Ov.L(int)", "Ov.L(1L);", ""),
+            Has("Ov.L(double)", "Ov.L(1.0f);", "exact"),
+            Not("Ov.L(long)", "Ov.L(1.0f);", ""),
+            Has("Ov.D(long)", "Ov.D(1);", "exact"),
+            Not("Ov.D(double)", "Ov.D(1);", ""),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-params-form",
+        files: &[(
+            "P.cs",
+            r#"class Ov
+{
+    public static void Pa(int x) {}
+    public static void Pa(params int[] xs) {}
+    public static void Op(int x) {}
+    public static void Op(int x, int y = 0) {}
+    public static void Nm(int a, int b) {}
+    public static void Nm(int a, int c, int d = 0) {}
+}
+class Program
+{
+    static void Main()
+    {
+        Ov.Pa(1);
+        Ov.Pa(1, 2);
+        Ov.Op(1);
+        Ov.Nm(1, c: 2);
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Ov.Pa(int)", "Ov.Pa(1);", "exact"),
+            Not("Ov.Pa(int[])", "Ov.Pa(1);", ""),
+            Has("Ov.Pa(int[])", "Ov.Pa(1, 2);", "exact"),
+            Not("Ov.Pa(int)", "Ov.Pa(1, 2);", ""),
+            Has("Ov.Op(int)", "Ov.Op(1);", "exact"),
+            Not("Ov.Op(int, int)", "Ov.Op(1);", ""),
+            Has("Ov.Nm(int, int, int)", "Ov.Nm(1, c: 2);", "exact"),
+            Not("Ov.Nm(int, int)", "Ov.Nm(1, c: 2);", ""),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-generic-tie",
+        files: &[(
+            "P.cs",
+            r#"using System.Collections.Generic;
+class A {}
+class Ov
+{
+    public static void Gn<T>(T t) {}
+    public static void Gn(A a) {}
+    public static void Gs<T>(T t) {}
+    public static void Gs<T>(List<T> t) {}
+}
+class Program
+{
+    static void Main()
+    {
+        A a = new A();
+        Ov.Gn(a);
+        Ov.Gn(1);
+        Ov.Gs(new List<int>());
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Ov.Gn(A)", "Ov.Gn(a);", "exact"),
+            Not("Ov.Gn<T>(T)", "Ov.Gn(a);", ""),
+            Has("Ov.Gn<T>(T)", "Ov.Gn(1);", "exact"),
+            Not("Ov.Gn(A)", "Ov.Gn(1);", ""),
+            Has("Ov.Gs<T>(List<T>)", "Ov.Gs(new List<int>());", "exact"),
+            Not("Ov.Gs<T>(T)", "Ov.Gs(new List<int>());", ""),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-private-overload",
+        files: &[(
+            "P.cs",
+            r#"class Priv
+{
+    void M(int x) {}
+    public void M(object x) {}
+    public static void SelfCall(Priv p)
+    {
+        p.M(1); // inside
+    }
+}
+class Bs { public virtual void M(int x) {} public void M(string s) {} }
+class Dv : Bs { public override void M(int x) {} }
+class Program
+{
+    static void Main()
+    {
+        new Priv().M(1); // outside
+        Bs q = new Dv();
+        q.M(1); // ovr
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Priv.M(int)", "// inside", "exact"),
+            Not("Priv.M(object)", "// inside", ""),
+            Has("Priv.M(object)", "// outside", "exact"),
+            Not("Priv.M(int)", "// outside", ""),
+            Has("Bs.M(int)", "// ovr", "exact"),
+        ],
+    },
 ];
 
 fn defs_section(out: &str) -> &str {

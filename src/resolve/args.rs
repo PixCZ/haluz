@@ -1,6 +1,7 @@
 //! Arguments and arity: whether a call's arguments fit a definition's parameters.
 
 use super::*;
+use crate::ir::PrimitiveType;
 
 impl QuerySession {
     pub(super) fn match_call_args(
@@ -235,4 +236,422 @@ pub(super) fn types_compatible(actual: &str, expected: &str) -> bool {
         return ca == ce;
     }
     false
+}
+
+fn squeeze(s: &str) -> String {
+    s.split_whitespace().collect()
+}
+
+/// Whether the signature query `raw` spells `def`'s parameter types exactly as declared (`int[]`,
+/// `List<T>`), spaces aside.
+pub(super) fn cs_spells(raw: &str, def: &SymbolDef) -> bool {
+    let Some(args) = raw
+        .find('(')
+        .zip(raw.rfind(')'))
+        .and_then(|(o, c)| raw.get(o + 1..c))
+    else {
+        return false;
+    };
+    let want: Vec<String> = split_top_level(args, ',')
+        .into_iter()
+        .map(squeeze)
+        .filter(|s| !s.is_empty())
+        .collect();
+    want.len() == def.params.len()
+        && def
+            .params
+            .iter()
+            .zip(&want)
+            .all(|(p, w)| p.type_ref.as_ref().is_some_and(|t| squeeze(&t.raw) == *w))
+}
+
+/// One C# overload a signature query (`Ov.F(A)`) competes among.
+pub(super) struct CsOverload {
+    pub(super) def: SymbolDef,
+    /// The query names it.
+    pub(super) queried: bool,
+    /// Only code inside its own type may call it.
+    pub(super) private: bool,
+}
+
+/// How one overload takes a call: per argument the parameter type it lands in, whether that is
+/// the argument's own type (identity) and whether it is a bare type parameter.
+struct CsFit {
+    slots: Vec<(String, bool, bool)>,
+    /// No conversion was left unknown.
+    sure: bool,
+    generic: bool,
+    expanded: bool,
+    defaults: bool,
+}
+
+const CS_SIMPLE: [&str; 14] = [
+    "sbyte", "byte", "short", "ushort", "int", "uint", "long", "ulong", "char", "float", "double",
+    "decimal", "bool", "string",
+];
+
+/// A C# type name without `?` and `System.`, a framework name as its keyword.
+fn cs_name(t: &str) -> &str {
+    let t = t.strip_suffix('?').unwrap_or(t);
+    match t.strip_prefix("System.").unwrap_or(t) {
+        "SByte" => "sbyte",
+        "Byte" => "byte",
+        "Int16" => "short",
+        "UInt16" => "ushort",
+        "Int32" => "int",
+        "UInt32" => "uint",
+        "Int64" => "long",
+        "UInt64" => "ulong",
+        "Char" => "char",
+        "Single" => "float",
+        "Double" => "double",
+        "Decimal" => "decimal",
+        "Boolean" => "bool",
+        "String" => "string",
+        "Object" => "object",
+        t => t,
+    }
+}
+
+/// C# §10.2.3: the implicit numeric conversions.
+fn cs_widens(from: &str, to: &str) -> bool {
+    let to_any: &[&str] = match from {
+        "sbyte" => &["short", "int", "long", "float", "double", "decimal"],
+        "byte" => &[
+            "short", "ushort", "int", "uint", "long", "ulong", "float", "double", "decimal",
+        ],
+        "short" => &["int", "long", "float", "double", "decimal"],
+        "ushort" | "char" => &["int", "uint", "long", "ulong", "float", "double", "decimal"],
+        "int" => &["long", "float", "double", "decimal"],
+        "uint" => &["long", "ulong", "float", "double", "decimal"],
+        "long" | "ulong" => &["float", "double", "decimal"],
+        "float" => &["double"],
+        _ => &[],
+    };
+    to_any.contains(&to) || (from == "char" && to == "ushort")
+}
+
+/// The method's own type parameters, read from its signature (`Gn<T, U>(`).
+fn cs_tparams(def: &SymbolDef) -> Vec<&str> {
+    let open = format!("{}<", def.name);
+    let rest = def
+        .signature
+        .find(&open)
+        .and_then(|i| def.signature.get(i + open.len()..));
+    rest.and_then(|r| Some(r.get(..r.find('>')?)?.split(',').map(str::trim).collect()))
+        .unwrap_or_default()
+}
+
+/// C# §7.5.2: a class or struct member declared `private` or with no access modifier.
+pub(super) fn cs_private(f: &FileFacts, s: &SymbolDef) -> bool {
+    let head = s.signature.split('(').next().unwrap_or("");
+    let has = |w: &str| head.split_whitespace().any(|t| t == w);
+    let in_class = f.types.iter().any(|t| {
+        Some(t.name.as_str()) == s.owner_type.as_deref()
+            && matches!(t.kind, TypeKind::Class | TypeKind::Struct)
+    });
+    // An attribute or an explicit interface member (`void I.M()`) in the head: not judged.
+    in_class
+        && !head.contains(['[', '.'])
+        && !["public", "protected", "internal"].iter().any(|w| has(w))
+}
+
+impl QuerySession {
+    /// The types of a call's arguments as written; `None` where the source does not say.
+    fn cs_arg_types(&self, facts: &FileFacts, call: &CallSite) -> Vec<Option<String>> {
+        call.args
+            .iter()
+            .map(|a| {
+                let a = match a {
+                    ArgExpr::Named { value, .. } => value.as_ref(),
+                    a => a,
+                };
+                let t = match a {
+                    // An unsuffixed real literal is a `double`.
+                    ArgExpr::Literal(PrimitiveType::Float) => Some("double".to_string()),
+                    ArgExpr::Literal(p) => Some(p.canonical_name().to_string()),
+                    ArgExpr::Constructed(t) => Some(t.clone()),
+                    ArgExpr::Ident(n) => self.receiver_declared_type(
+                        facts,
+                        call.enclosing_symbol,
+                        call.enclosing_type.as_deref(),
+                        call.byte_offset,
+                        &ReceiverExpr::Ident(n.clone()),
+                    ),
+                    // shortcut: a call's result is not typed here; such a call stays listed as
+                    // probable. Type it when a real miss shows up.
+                    _ => None,
+                };
+                t.map(|t| squeeze(&t))
+                    .filter(|t| !matches!(t.as_str(), "var" | "dynamic"))
+            })
+            .collect()
+    }
+
+    /// Whether repo type `t` is `p` or derives from it; `None` when part of `t`'s ancestry is not
+    /// loaded.
+    fn cs_subtype(&self, t: &str, p: &str) -> Option<bool> {
+        let (mut stack, mut seen, mut complete) = (vec![t.to_string()], HashSet::new(), true);
+        while let Some(x) = stack.pop() {
+            if x == p {
+                return Some(true);
+            }
+            if !seen.insert(x.clone()) || seen.len() > 32 {
+                continue;
+            }
+            let mut found = false;
+            for td in self
+                .files
+                .values()
+                .flat_map(|f| &f.types)
+                .filter(|td| td.name == x)
+            {
+                found = true;
+                stack.extend(td.supertypes.iter().map(|s| normalize_type_name(s)));
+            }
+            complete &= found;
+        }
+        complete.then_some(false)
+    }
+
+    /// C# §10.2: whether a value of type `t` converts implicitly to `p` (both as written, no
+    /// spaces); `None`: not known here.
+    fn cs_converts(&self, t: &str, p: &str) -> Option<bool> {
+        let nullable = p.ends_with('?');
+        let (t, p) = (cs_name(t), cs_name(p));
+        let simple = |x: &str| CS_SIMPLE.contains(&x);
+        if t == p || matches!(p, "object" | "dynamic") {
+            return Some(true);
+        }
+        if t == "object" {
+            return Some(false);
+        }
+        if t == "null" {
+            return Some(nullable || p == "string" || !simple(p));
+        }
+        match (t.strip_suffix("[]"), p.strip_suffix("[]")) {
+            // Arrays are covariant for reference elements only.
+            (Some(a), Some(b)) => {
+                return if simple(cs_name(a)) || simple(cs_name(b)) {
+                    Some(false)
+                } else {
+                    self.cs_converts(a, b)
+                };
+            }
+            (None, Some(_)) => return Some(false),
+            (Some(_), None) => return if simple(p) { Some(false) } else { None },
+            (None, None) => {}
+        }
+        if simple(t) && simple(p) {
+            // A constant `int` also fits the smaller and unsigned types; its value is not read.
+            if t == "int" && matches!(p, "sbyte" | "byte" | "short" | "ushort" | "uint" | "ulong") {
+                return None;
+            }
+            return Some(cs_widens(t, p));
+        }
+        let (bt, bp) = (normalize_type_name(t), normalize_type_name(p));
+        let kind = |n: &str| {
+            self.files
+                .values()
+                .flat_map(|f| &f.types)
+                .find(|td| td.name == n)
+                .map(|td| td.kind)
+        };
+        // shortcut: a user-defined `implicit operator` is not followed; a type declared in a file
+        // that has one is unknown.
+        let converts = |n: &str| {
+            self.files.values().any(|f| {
+                f.types.iter().any(|td| td.name == n)
+                    && f.symbols
+                        .iter()
+                        .any(|s| s.signature.contains("implicit operator"))
+            })
+        };
+        if converts(&bt) || converts(&bp) {
+            return None;
+        }
+        if simple(t) || simple(p) {
+            // A simple type and a type of the repo do not convert; the constant `0` is any enum.
+            return match kind(if simple(t) { &bp } else { &bt }) {
+                Some(TypeKind::Enum) if t == "int" => None,
+                Some(_) => Some(false),
+                None => None,
+            };
+        }
+        // One generic type with other arguments: variance is not judged.
+        if bt == bp {
+            return None;
+        }
+        if self.cs_subtype(&bt, &bp) == Some(true) {
+            return Some(true);
+        }
+        if self.cs_subtype(&bp, &bt) == Some(true) {
+            return Some(false);
+        }
+        self.cs_subtype(&bt, &bp)
+    }
+
+    /// Whether an argument of type `t` fits parameter type `p` of a method with type parameters
+    /// `tps`, and whether `p` is then `t` itself.
+    fn cs_takes(&self, t: &str, p: &str, tps: &[&str]) -> (Option<bool>, bool) {
+        if p.split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(|w| tps.contains(&w))
+        {
+            // A type parameter is inferred as the argument's type (`T`, `List<T>` from a
+            // `List<int>`); `null` infers nothing.
+            let fits = t != "null"
+                && (tps.contains(&p)
+                    || (normalize_type_name(t) == normalize_type_name(p)
+                        && t.ends_with("[]") == p.ends_with("[]")));
+            return (fits.then_some(true), fits);
+        }
+        let ok = self.cs_converts(t, p);
+        (ok, ok == Some(true) && cs_name(t) == cs_name(p))
+    }
+
+    /// §12.6.4.2: how `def` is applicable to `call`; `None` when it is not.
+    fn cs_fit(&self, call: &CallSite, def: &SymbolDef, types: &[Option<String>]) -> Option<CsFit> {
+        let n = call.args.len();
+        if !arity_fits(def, n) {
+            return None;
+        }
+        let tps = cs_tparams(def);
+        let defaults = n < def.params.iter().filter(|p| !p.is_variadic).count();
+        let mut fit = CsFit {
+            slots: Vec::new(),
+            sure: true,
+            generic: !tps.is_empty(),
+            expanded: false,
+            defaults,
+        };
+        for (i, arg) in call.args.iter().enumerate() {
+            let param = match arg {
+                ArgExpr::Named { name, .. } => def.params.iter().find(|p| p.name == *name)?,
+                _ => def
+                    .params
+                    .get(i)
+                    .or_else(|| def.params.last().filter(|p| p.is_variadic))?,
+            };
+            let (Some(p), t) = (
+                param.type_ref.as_ref().map(|r| squeeze(&r.raw)),
+                types.get(i).and_then(|t| t.as_deref()),
+            ) else {
+                fit.sure = false;
+                fit.slots.push((String::new(), false, false));
+                continue;
+            };
+            // `params T[]` takes the array itself (normal form) or one element (expanded form).
+            let normal = !param.is_variadic
+                || (n == def.params.len()
+                    && t.is_some_and(|t| self.cs_takes(t, &p, &tps).0 == Some(true)));
+            let p = if normal {
+                p
+            } else {
+                fit.expanded = true;
+                p.strip_suffix("[]").unwrap_or(&p).to_string()
+            };
+            let (ok, same) = t.map_or((None, false), |t| self.cs_takes(t, &p, &tps));
+            match ok {
+                Some(false) => return None,
+                None => fit.sure = false,
+                Some(true) => {}
+            }
+            let bare = tps.contains(&p.as_str());
+            fit.slots.push((p, same, bare));
+        }
+        Some(fit)
+    }
+
+    /// §12.6.4.3: `d` is a better function member than `c`.
+    fn cs_better(&self, d: &CsFit, c: &CsFit) -> bool {
+        let mut won = false;
+        for ((dp, dsame, _), (cp, csame, _)) in d.slots.iter().zip(&c.slots) {
+            match (dsame, csame) {
+                (true, true) => {}
+                (true, false) => won = true,
+                (false, true) => return false,
+                (false, false) if dp == cp => {}
+                // §12.6.4.7: of two targets the one that converts to the other is better;
+                // anything else is not decided here.
+                (false, false) => match (self.cs_converts(dp, cp), self.cs_converts(cp, dp)) {
+                    (Some(true), Some(false)) => won = true,
+                    _ => return false,
+                },
+            }
+        }
+        if won {
+            return true;
+        }
+        // Equal parameter types: non-generic first, then the normal form, then no default used,
+        // then no bare type parameter.
+        for (dh, ch) in [
+            (d.generic, c.generic),
+            (d.expanded, c.expanded),
+            (d.defaults, c.defaults),
+        ] {
+            if dh != ch {
+                return ch;
+            }
+        }
+        let bare = |f: &CsFit, g: &CsFit| f.slots.iter().zip(&g.slots).any(|(a, b)| a.2 && !b.2);
+        bare(c, d) && !bare(d, c)
+    }
+
+    /// C# §12.6.4: whether `call` binds to an overload the signature query names rather than to
+    /// a rival; `None` when the argument types known here do not decide it (the call is listed as
+    /// probable).
+    pub(super) fn cs_binds(
+        &self,
+        facts: &FileFacts,
+        call: &CallSite,
+        overloads: &[CsOverload],
+    ) -> Option<bool> {
+        let types = self.cs_arg_types(facts, call);
+        // §7.5: a private overload is a candidate only inside its type, nested types included.
+        let reachable = |o: &&CsOverload| {
+            let owner = o.def.owner_type.as_deref();
+            !o.private
+                || call.enclosing_type.as_deref() == owner
+                || facts.types.iter().any(|t| {
+                    Some(t.name.as_str()) == owner
+                        && (t.span.start_byte..t.span.end_byte).contains(&call.byte_offset)
+                })
+        };
+        let fits: Vec<(bool, CsFit)> = overloads
+            .iter()
+            .filter(reachable)
+            .filter_map(|o| Some((o.queried, self.cs_fit(call, &o.def, &types)?)))
+            .collect();
+        // Which sides are present: (a queried overload, a rival).
+        let sides = |qs: &mut dyn Iterator<Item = bool>| {
+            qs.fold((false, false), |(q, r), x| (q || x, r || !x))
+        };
+        let decided = |s: (bool, bool)| match s {
+            (true, false) => Some(true),
+            (false, true) => Some(false),
+            _ => None,
+        };
+        match sides(&mut fits.iter().map(|f| f.0)) {
+            (true, true) => {}
+            // Only one side fits; nothing fitting means a conversion these rules do not know:
+            // keep the call, weak.
+            s => return decided(s),
+        }
+        // An overload that takes every argument as its own type, as written, cannot be beaten.
+        let perfect = |f: &CsFit| {
+            f.sure && !f.generic && !f.expanded && !f.defaults && f.slots.iter().all(|s| s.1)
+        };
+        if fits.iter().any(|(_, f)| perfect(f)) {
+            return decided(sides(
+                &mut fits.iter().filter(|(_, f)| perfect(f)).map(|f| f.0),
+            ));
+        }
+        if fits.iter().any(|(_, f)| !f.sure) {
+            return None;
+        }
+        let top = fits
+            .iter()
+            .filter(|(_, c)| !fits.iter().any(|(_, d)| self.cs_better(d, c)));
+        decided(sides(&mut top.map(|f| f.0)))
+    }
 }

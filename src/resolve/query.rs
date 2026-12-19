@@ -24,6 +24,18 @@ pub(super) fn parse_query(raw: &str) -> ParsedQuery {
 
     // Check for `Owner.method(Arg1, Arg2)` / `Owner::method(...)` / `method(Arg1)`
     if let Some((head, args_part)) = split_call_signature(trimmed) {
+        // `Ov.Gn<T>(T)`: a method's own type parameters are not part of its name.
+        let head = match head.rfind('<') {
+            Some(i)
+                if head.ends_with('>')
+                    && head[i + 1..head.len() - 1]
+                        .split(',')
+                        .all(|p| is_identifier(p.trim())) =>
+            {
+                &head[..i]
+            }
+            _ => head,
+        };
         let arg_types: Vec<String> = if args_part.trim().is_empty() {
             Vec::new()
         } else {

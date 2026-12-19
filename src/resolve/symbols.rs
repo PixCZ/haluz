@@ -197,6 +197,19 @@ impl QuerySession {
                 });
             }
         }
+        // C#: a signature that spells one overload's parameter types as written names that overload
+        // alone (`L(long)` beside `L(int)`, `Pa(int[])` beside `Pa(int)`); when none is spelled so,
+        // all stay.
+        if arg_types.is_some() {
+            let cs = |d: &MatchedDef| {
+                self.files
+                    .get(&d.path)
+                    .is_some_and(|f| f.lang == LangId::CSharp)
+            };
+            if defs.iter().any(|d| cs(d) && cs_spells(raw_query, &d.def)) {
+                defs.retain(|d| !cs(d) || cs_spells(raw_query, &d.def));
+            }
+        }
         // `Storage.Name`, `Color.Red`: a field, property, constant or enum member.
         let only_members = defs.iter().all(|d| d.def.kind == SymbolKind::Variable);
         // A bare `vlastniNazev` names a field when no method does. Only a compound name

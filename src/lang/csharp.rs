@@ -1302,7 +1302,11 @@ fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
                     ArgExpr::Unknown
                 }
             }
-            _ => parse_literal(arg).map_or(ArgExpr::Unknown, ArgExpr::Literal),
+            // `1L` has the type its suffix names, as `(long) x` has the cast's.
+            _ => match literal_suffix_type(arg, src) {
+                Some(t) => ArgExpr::Constructed(t.to_string()),
+                None => parse_literal(arg).map_or(ArgExpr::Unknown, ArgExpr::Literal),
+            },
         };
         out.push(match name {
             Some(name) => ArgExpr::Named {
@@ -1333,6 +1337,19 @@ fn unwrap_await_and_parens(mut node: Node<'_>) -> Node<'_> {
         break;
     }
     node
+}
+
+/// `1L`, `1.5f`, `1.5m`: the type the suffix gives the literal.
+fn literal_suffix_type(node: Node<'_>, src: &[u8]) -> Option<&'static str> {
+    let text = node_text(node, src).to_ascii_lowercase();
+    match node.kind() {
+        "integer_literal" if text.ends_with("ul") || text.ends_with("lu") => Some("ulong"),
+        "integer_literal" if text.ends_with('l') => Some("long"),
+        "integer_literal" if text.ends_with('u') => Some("uint"),
+        "real_literal" if text.ends_with('f') => Some("float"),
+        "real_literal" if text.ends_with('m') => Some("decimal"),
+        _ => None,
+    }
 }
 
 fn parse_literal(node: Node<'_>) -> Option<PrimitiveType> {

@@ -6,6 +6,7 @@ use super::*;
 struct CallScope<'a> {
     owner_type: Option<&'a str>,
     arg_types: Option<&'a [String]>,
+    overloads: &'a [CsOverload],
     defs: &'a [MatchedDef],
     exact_types: &'a HashSet<String>,
     hierarchy_types: &'a HashSet<String>,
@@ -106,9 +107,48 @@ impl QuerySession {
             }
         }
 
+        // C#: what a signature query (`Ov.F(A)`) competes among: every same-named method of the
+        // queried methods' types, in their files. Constructors and extension methods keep
+        // `match_call_args`.
+        // shortcut: overloads of a partial class in another file and inherited ones are not rivals;
+        // widen when a real miss shows up.
+        let cs = |p: &PathBuf| self.files.get(p).filter(|f| f.lang == LangId::CSharp);
+        let methods = defs.iter().all(|d| {
+            cs(&d.path).is_some() && d.def.kind == SymbolKind::Method && d.def.trait_name.is_none()
+        });
+        let overloads: Vec<CsOverload> = if arg_types.is_some() && !defs.is_empty() && methods {
+            let mut paths: Vec<&PathBuf> = defs.iter().map(|d| &d.path).collect();
+            paths.sort();
+            paths.dedup();
+            paths
+                .into_iter()
+                .filter_map(|p| Some((p, cs(p)?)))
+                .flat_map(|(p, f)| {
+                    f.symbols
+                        .iter()
+                        .enumerate()
+                        .filter(move |(_, s)| {
+                            s.kind == SymbolKind::Method
+                                && s.name == symbol
+                                && s.trait_name.is_none()
+                                && defs
+                                    .iter()
+                                    .any(|d| d.path == *p && d.def.owner_type == s.owner_type)
+                        })
+                        .map(move |(i, s)| CsOverload {
+                            def: s.clone(),
+                            queried: defs.iter().any(|d| d.path == *p && d.sym_idx == i),
+                            private: cs_private(f, s),
+                        })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let scope = CallScope {
             owner_type,
             arg_types,
+            overloads: &overloads,
             defs,
             exact_types,
             hierarchy_types,
@@ -329,6 +369,7 @@ impl QuerySession {
         let &CallScope {
             owner_type,
             arg_types,
+            overloads,
             defs,
             exact_types,
             hierarchy_types,
@@ -729,7 +770,14 @@ impl QuerySession {
             }
         };
 
-        if let Some(expected_args) = arg_types {
+        // C#: the signature names one overload; the call is its only if it is the best of them all.
+        if facts.lang == LangId::CSharp && !overloads.is_empty() {
+            match self.cs_binds(facts, call, overloads) {
+                Some(true) => {}
+                Some(false) => return CallVerdict::Drop(false),
+                None => confidence = confidence.max(Confidence::Probable),
+            }
+        } else if let Some(expected_args) = arg_types {
             let variadic = defs
                 .iter()
                 .any(|d| d.def.params.last().is_some_and(|p| p.is_variadic));
