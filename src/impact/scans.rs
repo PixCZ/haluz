@@ -86,6 +86,7 @@ pub(super) fn implementors(
             path: c.path.clone(),
             line: c.line,
             name: c.enclosing.clone(),
+            constructor: false,
         });
     }
     (out, Vec::new())
@@ -203,6 +204,7 @@ pub(super) fn go_implementors(
                 path: b.path.clone(),
                 line: b.line,
                 name: ty.clone(),
+                constructor: false,
             })
             .collect();
         match (sites.is_empty(), built.types.iter().find(|t| t.name == ty)) {
@@ -211,6 +213,7 @@ pub(super) fn go_implementors(
                 path: t.path.clone(),
                 line: t.start_line,
                 name: ty.clone(),
+                constructor: false,
             }),
             (true, None) => {}
         }
@@ -566,6 +569,7 @@ pub(super) fn overriders(
                 path: d.path.clone(),
                 line: d.start_line,
                 name: sub_of(d)?.1.clone(),
+                constructor: false,
             })
         })
         .collect()

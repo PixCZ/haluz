@@ -38,7 +38,7 @@ use diff::{
     old_side, pair_across, removed_in_hunks,
 };
 pub use diff::{ChangeLine, DiffDetail, parse_unified_diff};
-use overloads::{Arity, Overloads, arity_of, constructs, declared_arities};
+use overloads::{Arity, Overloads, arity_of, constructs, declared_arities, declared_params};
 
 pub const DEFAULT_DEPTH: usize = 2;
 pub const MAX_DEPTH: usize = 3;
@@ -167,6 +167,10 @@ pub struct ImplementorRef {
     pub path: String,
     pub line: usize,
     pub name: String,
+    /// The line holds a constructor of `name`, a C++ implementor (where one is built), not the
+    /// type's declaration.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub constructor: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -202,8 +206,9 @@ pub struct TargetImpact {
     /// Repository definitions the target's changed lines call: the contracts the change uses.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub callees: Vec<CalleeDef>,
-    /// For an added or changed abstract method: its owner's implementors; for a removed or
-    /// re-declared method: the overrides in direct subtypes.
+    /// For an added or changed abstract method: its owner's implementors (in C++, the lines with
+    /// their constructors, where they are built); for a removed or re-declared method: the
+    /// overrides in direct subtypes. One row per implementing type, at its override if it has one.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub implementors: Vec<ImplementorRef>,
     /// Diff only: the target's changed lines, in diff order, as many as its risk allows.
@@ -224,7 +229,7 @@ pub struct OmittedTarget {
     pub path: Option<String>,
     /// Its span: changed lines in it are not a shown target's.
     pub lines: Option<(usize, usize)>,
-    /// Removed or re-declared: its callers may break.
+    /// Removed or re-declared: named first.
     pub risky: bool,
     /// Where it was in the old file.
     old: Option<OldSpan>,

@@ -1744,11 +1744,13 @@ fn a_changed_interface_signature_lists_implementors_of_the_old_form() {
         "impact diff:change.diff",
     );
     let t = target(&res, "Shape.area", "signature").expect(&text);
-    // The class and its method overriding the old form.
+    // Its method overriding the old form, in place of its class line: one row per type.
     assert!(
         !t.implementors.is_empty() && t.implementors.iter().all(|i| i.path == "Square.java"),
         "{text}"
     );
+    let lines: Vec<usize> = t.implementors.iter().map(|i| i.line).collect();
+    assert_eq!(lines, [2], "{text}");
     assert!(text.contains("### Implementors and overriders"), "{text}");
 }
 
@@ -1922,6 +1924,61 @@ fn each_changed_overload_is_a_target_of_its_own() {
     assert_eq!(call.confidence, "probable", "{text}");
     let body = target(&res, "Mail.send", "body").expect(&text);
     assert!(body.direct_callers.is_empty(), "{text}");
+}
+
+// A C++ method's declaration and its out-of-line definition changed alike are one target with
+// exact callers; overloads given the same number of parameters stay apart.
+#[test]
+fn a_cpp_declaration_and_its_definition_changed_alike_are_one_target() {
+    // The declaration alone holds the default value.
+    let acc = |ps: &str, dflt: &str| {
+        format!(
+            "class Acc {{\npublic:\n    int add({ps}{dflt});\n}};\n\ninline int Acc::add({ps}) {{\n    return x;\n}}\n"
+        )
+    };
+    let main = "#include \"acc.h\"\nint use(Acc& a) { return a.add(1); }\nint use2(Acc& a) { return a.add(2); }\n";
+    let (res, _, text) = impact_sides(
+        "cpp_decl_def",
+        &[
+            (
+                "acc.h",
+                Some(&acc("int x", "")),
+                Some(&acc("int x, int y", " = 0")),
+            ),
+            ("main.cpp", Some(main), Some(main)),
+        ],
+        "impact diff:change.diff",
+    );
+    let adds: Vec<_> = (res.targets.iter())
+        .filter(|t| t.target == "Acc.add")
+        .collect();
+    assert_eq!(adds.len(), 1, "{text}");
+    assert_eq!(adds[0].change, Some("signature"), "{text}");
+    for line in [2, 3] {
+        let c = (adds[0].direct_callers.iter()).find(|c| c.line == line);
+        assert_eq!(c.map(|c| c.confidence), Some("exact"), "{text}");
+    }
+    let acc = |a: &str, b: &str| {
+        format!(
+            "class Acc {{\npublic:\n    int add({a}) {{ return 1; }}\n    int add({b}) {{ return 2; }}\n}};\n"
+        )
+    };
+    let (res, _, text) = impact_sides(
+        "cpp_overloads_apart",
+        &[
+            (
+                "acc.h",
+                Some(&acc("int x", "double x")),
+                Some(&acc("int x, int y", "double x, int y")),
+            ),
+            ("main.cpp", Some(main), Some(main)),
+        ],
+        "impact diff:change.diff",
+    );
+    let adds = (res.targets.iter())
+        .filter(|t| t.target == "Acc.add")
+        .count();
+    assert_eq!(adds, 2, "{text}");
 }
 
 // B2: a removed free function lists the callers that reach it through its old module.
@@ -2312,8 +2369,6 @@ fn semantics(lang: &str, change: &str, ctx: &str) -> Option<bool> {
     Some(takes_away && matches!(ctx, "unchanged" | "test" | "multiline"))
 }
 
-/// The cells where this tool knowingly differs from the language: (language, change,
-/// context, what it gives, why).
 /// A file's path, old and new text.
 type Sides = (String, Option<String>, Option<String>);
 
@@ -3461,17 +3516,28 @@ fn cpp_constructions_access_enum_class_and_pure_virtuals() {
     let shape =
         |ps: &str| format!("struct Shape {{\n    virtual double area({ps}) const = 0;\n}};\n");
     let sq = "#include \"shape.h\"\n\nstruct Sq : Shape {\n    double area() const override { return 1; }\n};\n";
+    let main = "#include \"sq.h\"\n\nvoid run() {\n    Sq s;\n}\n";
     let (res, _, text) = impact_sides(
         "c_b4_pure",
         &[
             ("src/shape.h", Some(&shape("")), Some(&shape("double k"))),
             ("src/sq.h", Some(sq), Some(sq)),
+            ("src/main.cpp", Some(main), Some(main)),
         ],
         "impact diff:change.diff",
     );
     let t = target(&res, "Shape.area", "signature").expect(&text);
     assert!(
         t.implementors.iter().any(|i| i.path == "src/sq.h"),
+        "{text}"
+    );
+    // Where the implementor is built is said to be its constructor, not a type.
+    assert!(
+        (t.implementors.iter()).any(|i| i.path == "src/main.cpp" && i.line == 4 && i.constructor),
+        "{text}"
+    );
+    assert!(
+        text.contains("- src/main.cpp:4 constructor of the implementor `Sq`"),
         "{text}"
     );
 }

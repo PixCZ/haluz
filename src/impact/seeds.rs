@@ -646,6 +646,14 @@ pub(super) fn seed_file(
     };
     // Changed methods and functions: their index, definition and seed.
     let mut touched: Vec<(usize, &SymbolDef, usize)> = Vec::new();
+    // A changed signature's new and old parameter lists: a C++ method's declaration and its
+    // out-of-line definition changed alike read the same.
+    let params = |i: usize, sym: &SymbolDef| {
+        let old = declared_params(&label(At::Sym(i))?.old_head, &sym.name, facts.lang)?;
+        let text = src.get(sym.span.start_byte..sym.span.end_byte)?;
+        Some((declared_params(text, &sym.name, facts.lang)?, old))
+    };
+    let mut seed_params: HashMap<usize, (String, String)> = HashMap::new();
 
     for (i, sym) in facts.symbols.iter().enumerate() {
         // Lombok's generated accessors sit on their field, whose target finds their calls. Rust
@@ -704,14 +712,21 @@ pub(super) fn seed_file(
         // Callers are found by name: a name's definitions changed alike share one target
         // (Pascal's declaration and its implementation, overloads with one change), the
         // riskiest change speaking for them where overloads are not told apart. In a language
-        // that tells them apart by their arguments, each overload with a changed signature or
-        // a different change is a target of its own, and the calls are split among them below.
-        // An added one is always apart.
+        // that tells them apart by their arguments, each overload with a differently changed
+        // signature or a different change is a target of its own, and the calls are split among
+        // them below. An added one is always apart.
         let slot = (qname.clone(), rel.clone(), kind == Some(Change::Added));
         let apart = facts.lang.overloaded();
+        let sig = kind == Some(Change::Signature);
+        let my_params = (apart && sig).then(|| params(i, sym)).flatten();
         let same = (symbol_seeds.get(&slot).into_iter().flatten())
             .copied()
-            .find(|&k| !apart || (seeds[k].change == kind && kind != Some(Change::Signature)));
+            .find(|&k| {
+                !apart
+                    || seeds[k].change == kind
+                        && (!sig
+                            || my_params.is_some() && seed_params.get(&k) == my_params.as_ref())
+            });
         match same {
             Some(k) => {
                 let s = &mut seeds[k];
@@ -728,6 +743,9 @@ pub(super) fn seed_file(
                     touched.push((i, sym, seeds.len()));
                 }
                 symbol_seeds.entry(slot).or_default().push(seeds.len());
+                if let Some(p) = my_params {
+                    seed_params.insert(seeds.len(), p);
+                }
                 seeds.push(TargetSeed {
                     query_name: qname,
                     kind: symbol_kind(

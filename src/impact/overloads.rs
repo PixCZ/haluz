@@ -70,6 +70,27 @@ pub(super) fn arity_of(src: &str, d: &SymbolDef, vb: bool) -> Option<Arity> {
 /// `vb`: Visual Basic, whose names match in any case and are declared by `Sub`, `Function`
 /// or `Property` right before them.
 pub(super) fn declared_arities(text: &str, name: &str, vb: bool) -> Option<Vec<Arity>> {
+    (declared_lists(text, name, vb)?.into_iter())
+        .map(parse_params)
+        .collect()
+}
+
+/// The parameter list of the first declaration of `name` in `text`, squeezed and without its
+/// default values: a C++ method's declaration and its out-of-line definition read alike.
+pub(super) fn declared_params(text: &str, name: &str, lang: LangId) -> Option<String> {
+    // shortcut: parameters named differently in the two read as two lists (two targets);
+    // compare the types alone if that turns up in real code.
+    let list = declared_lists(text, name, lang == LangId::VisualBasic)?;
+    let (parts, _) = split_top(list.first()?, &[','])?;
+    let parts: Vec<&str> = (parts.iter())
+        .map(|p| p.split_once('=').map_or(*p, |(p, _)| p))
+        .collect();
+    Some(squeeze(&parts.join(","), lang))
+}
+
+/// The text after the `(` of each declaration of `name` in `text`, as `declared_arities` reads
+/// them.
+fn declared_lists<'a>(text: &'a str, name: &str, vb: bool) -> Option<Vec<&'a str>> {
     let mut out = Vec::new();
     for at in word_hits(text, name, false, vb) {
         let after = &text[at + name.len()..];
@@ -100,7 +121,7 @@ pub(super) fn declared_arities(text: &str, name: &str, vb: bool) -> Option<Vec<A
             declares(head)
         };
         if declared {
-            out.push(parse_params(params)?);
+            out.push(params);
         }
     }
     Some(out)
@@ -182,81 +203,56 @@ fn parse_params(params: &str) -> Option<Arity> {
     Some(Arity { required, max })
 }
 
-fn words(s: &str) -> impl Iterator<Item = &str> {
-    s.split(|c: char| !is_ident_dollar(c))
-        .filter(|w| !w.is_empty())
-}
-
-/// Every use of `name` on `line`: its arguments when called (`f(a, b)`, `new F<T>(a)`, Kotlin's
-/// trailing lambda one more), `None` when not called or the arguments do not close there.
-fn call_args(line: &str, name: &str, lang: LangId) -> Vec<Option<Vec<String>>> {
-    let mut out = Vec::new();
-    for at in word_hits(line, name, true, lang.is_case_insensitive()) {
-        let mut after = line[at + name.len()..].trim_start();
+/// Whether `line` builds a C++ `owner` by its constructor (`User u(..)`, `Repo r{..}`,
+/// `make_unique<User>(..)`, `User(..)`).
+pub(super) fn constructs(line: &str, owner: &str) -> bool {
+    word_hits(line, owner, true, false).any(|at| {
+        let mut after = line[at + owner.len()..].trim_start();
         if let Some(rest) = after.strip_prefix('<')
             && let Some(close) = rest.find('>')
             && rest[close + 1..].trim_start().starts_with('(')
         {
             after = rest[close + 1..].trim_start();
-        } else if lang == LangId::Go
-            && after.starts_with('[')
-            && let Some((_, end)) = type_params(after)
-            && after[end..].starts_with('(')
-        {
-            // Go's type arguments: `New[int](..)`.
-            after = &after[end..];
         }
-        // C++ builds by a declared variable or a template argument: `User u(..)`, `T x{..}`,
+        // Built by a declared variable or a template argument: `User u(..)`, `T x{..}`,
         // `make_unique<T>(..)`; `User find(const std::string& name)` declares a function.
-        let cpp = lang.is_c_cpp();
         let mut built = false;
         // A declaration's parameter list is no call: `User(std::string name)`, `User make()`.
         let call = |a: Vec<String>, built: bool| {
-            let decl = a.iter().any(|a| declares_param(a)) || built && a.is_empty();
-            (!cpp || !decl).then_some(a)
+            !(a.iter().any(|a| declares_param(a)) || built && a.is_empty())
         };
-        if cpp {
-            let var = after
-                .find(|c: char| !is_ident_dollar(c))
-                .unwrap_or(after.len());
-            let rest = after[var..].trim_start();
-            if let Some(r) = after.strip_prefix('>')
-                && line[..at].ends_with('<')
-                && r.trim_start().starts_with('(')
-            {
-                after = r.trim_start();
-            } else if var > 0 && rest.starts_with(['(', '{']) {
-                (after, built) = (rest, true);
-            } else if var > 0
-                && rest.starts_with([';', ','])
-                && !line[..at].trim_end().ends_with(['(', ','])
-            {
-                // `Repo r;`: built by its default constructor.
-                out.push(Some(Vec::new()));
-                continue;
-            }
-            if let Some(inner) = after.strip_prefix('{') {
-                out.push(brace_args(inner).and_then(|a| call(a, built)));
-                continue;
-            }
+        let var = after
+            .find(|c: char| !is_ident_dollar(c))
+            .unwrap_or(after.len());
+        let rest = after[var..].trim_start();
+        if let Some(r) = after.strip_prefix('>')
+            && line[..at].ends_with('<')
+            && r.trim_start().starts_with('(')
+        {
+            after = r.trim_start();
+        } else if var > 0 && rest.starts_with(['(', '{']) {
+            (after, built) = (rest, true);
+        } else if var > 0
+            && rest.starts_with([';', ','])
+            && !line[..at].trim_end().ends_with(['(', ','])
+        {
+            // `Repo r;`: built by its default constructor.
+            return true;
+        }
+        if let Some(inner) = after.strip_prefix('{') {
+            return brace_args(inner).is_some_and(|a| call(a, built));
         }
         let args = after.strip_prefix('(').and_then(|inner| {
-            let (parts, end) = split_top(inner, &[','])?;
+            let (parts, _) = split_top(inner, &[','])?;
             let mut args: Vec<String> = parts.into_iter().map(|p| p.trim().to_string()).collect();
             // `f()` and a trailing comma (`f(\n    1,\n)`) leave one empty part.
             if args.last().is_some_and(String::is_empty) {
                 args.pop();
             }
-            if matches!(lang, LangId::Kotlin | LangId::Swift)
-                && inner[end + 1..].trim_start().starts_with('{')
-            {
-                args.push("{}".to_string());
-            }
             Some(args)
         });
-        out.push(args.and_then(|a| call(a, built)));
-    }
-    out
+        args.is_some_and(|a| call(a, built))
+    })
 }
 
 /// The arguments of a brace initializer (`{repo, 1}`, after its `{`).
@@ -287,14 +283,6 @@ fn declares_param(a: &str) -> bool {
             .filter(|w| !w.is_empty())
             .count()
             >= 2
-}
-
-/// Whether `line` builds a C++ `owner` by its constructor (`User u(..)`, `Repo r{..}`,
-/// `make_unique<User>(..)`, `User(..)`).
-pub(super) fn constructs(line: &str, owner: &str) -> bool {
-    call_args(line, owner, LangId::Cpp)
-        .iter()
-        .any(Option::is_some)
 }
 
 /// `text` (after an opening bracket) split at top-level `seps` up to its closing `)`, and the
@@ -396,26 +384,6 @@ pub(super) fn squeeze(text: &str, lang: LangId) -> String {
     } else {
         out
     }
-}
-
-/// The names of the type parameters `[T, U any]` that `text` opens with, and the length through
-/// its `]`.
-fn type_params(text: &str) -> Option<(Vec<String>, usize)> {
-    let mut depth = 0usize;
-    for (i, c) in text.char_indices() {
-        match c {
-            '[' => depth += 1,
-            ']' if depth == 1 => {
-                let names = (text[1..i].split(','))
-                    .filter_map(|p| words(p).next().map(str::to_string))
-                    .collect();
-                return Some((names, i + 1));
-            }
-            ']' => depth = depth.checked_sub(1)?,
-            _ => {}
-        }
-    }
-    None
 }
 
 #[cfg(test)]

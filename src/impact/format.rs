@@ -256,7 +256,7 @@ impl ImpactResult {
                 "\n## Omitted Targets ({ask}, up to {MAX_IMPACT_TARGETS} per query)"
             );
             let named = &self.omitted[..self.omitted.len().min(MAX_OMITTED_NAMES)];
-            // The removed and re-declared ones first: their callers may break.
+            // The removed and re-declared ones first: the riskiest changes.
             let (risky, rest): (Vec<_>, Vec<_>) = named.iter().partition(|o| o.risky);
             for (group, ts) in [(" (removed or re-declared)", risky), ("", rest)] {
                 for (path, ts) in by_file(ts, |o| o.path.as_deref().unwrap_or("(no file)")) {
@@ -471,7 +471,12 @@ impl ImpactResult {
             let _ = writeln!(out, "### Implementors and overriders");
             for i in &t.implementors {
                 shown_files.insert(&i.path);
-                let _ = writeln!(out, "- {}:{} `{}`", i.path, i.line, i.name);
+                let what = if i.constructor {
+                    "constructor of the implementor "
+                } else {
+                    ""
+                };
+                let _ = writeln!(out, "- {}:{} {what}`{}`", i.path, i.line, i.name);
             }
         }
 

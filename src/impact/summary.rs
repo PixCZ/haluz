@@ -102,7 +102,15 @@ pub(super) fn summarize_targets(
         {
             let subs = (subtypes.entry((at.to_string(), owner.to_string())))
                 .or_insert_with(|| direct_subtypes(root, at, owner));
-            for i in overriders(root, at, owner, method, subs) {
+            let found = overriders(root, at, owner, method, subs);
+            // One row per implementing type: its override, the line to edit, over its class
+            // (Go's rows are values converting to the interface, C++'s its constructors).
+            let class_row =
+                |o: &ImplementorRef| !o.constructor && path_lang(at) != Some(LangId::Go);
+            (impact.implementors).retain(|o| {
+                !class_row(o) || !(found.iter()).any(|i| (&i.path, &i.name) == (&o.path, &o.name))
+            });
+            for i in found {
                 if !(impact.implementors.iter()).any(|o| (&o.path, o.line) == (&i.path, i.line)) {
                     impact.implementors.push(i);
                 }
@@ -179,7 +187,7 @@ fn add_implementors(
             });
         }
     }
-    // A C++ class lacking a pure virtual method fails where it is built: listed there.
+    // C++: an implementor is listed by its constructors, where it is built.
     if matches!(path_lang(rel), Some(LangId::Cpp | LangId::C)) {
         for c in std::mem::take(&mut impact.implementors) {
             impact
@@ -191,6 +199,7 @@ fn add_implementors(
                             path: b.path,
                             line: b.line,
                             name: c.name.clone(),
+                            constructor: true,
                         }),
                 );
         }

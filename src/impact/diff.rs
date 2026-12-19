@@ -1681,7 +1681,7 @@ deleted file mode 100644
             }]
         );
         assert_eq!(notes, vec!["deleted file skipped: src/old.rs"]);
-        // The deleted file's definitions come from its old text: its callers break.
+        // The deleted file's definitions come from its old text, so their callers are listed.
         let d = detail(diff);
         assert_eq!(d.deleted, ["src/old.rs"]);
         let file = &d.files["src/old.rs"];
