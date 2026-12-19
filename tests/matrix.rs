@@ -8946,9 +8946,9 @@ func Run() {
             ),
         ],
         checks: &[
-            Has("Reader.Fetch", "i.st.Fetch(id)", "hierarchy"),
+            Has("Reader.Fetch", "i.st.Fetch(id)", "exact"),
             Has("Reader.Fetch", "pick(v).Fetch(1)", "unresolved"),
-            Has("Reader.Fetch", "c.Store.Fetch(id)", "hierarchy"),
+            Has("Reader.Fetch", "c.Store.Fetch(id)", "exact"),
         ],
     },
     Case {
@@ -8982,7 +8982,7 @@ func Run() {
             Not("rd/rd.go Reader.Read", "b.Read(p)", "[hierarchy:"),
             // `other.Store` embeds its own package's `Reader`, not `rd`'s.
             Not("rd/rd.go Reader.Read", "s.Read()", "[hierarchy:"),
-            Has("other/other.go Reader.Read", "s.Read()", "[hierarchy:"),
+            Has("other/other.go Reader.Read", "s.Read()", "[exact:"),
         ],
     },
     Case {
@@ -10863,6 +10863,91 @@ func use(l Logged, f *File) {
         ],
         checks: &[Has("T.M", "p.M() // paren", "exact")],
     },
+    // implementing-1, satisfying-1: a method of another signature does not satisfy the interface.
+    Case {
+        lang: "go-spec-signature",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "main.go",
+                "package main\n\ntype I interface{ M() }\n\ntype T struct{}\n\nfunc (T) M() {}\n\n\
+                 type Wrong struct{}\n\nfunc (Wrong) M(int) {}\n\n\
+                 func f(i I) {\n\ti.M() // sig-iface\n}\n\n\
+                 func g[P I](p P) {\n\tp.M() // sig-param\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("T.M", "i.M() // sig-iface", "hierarchy"),
+            Not("Wrong.M", "i.M() // sig-iface", ""),
+            Has("T.M", "p.M() // sig-param", "hierarchy"),
+            Not("Wrong.M", "p.M() // sig-param", ""),
+        ],
+    },
+    // general-iface-1: a constraint with type terms admits only types written over them.
+    Case {
+        lang: "go-spec-type-set",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "main.go",
+                "package main\n\ntype Num interface {\n\t~int | ~int64\n\tM()\n}\n\ntype D int\n\n\
+                 func (D) M() {}\n\ntype S struct{}\n\nfunc (S) M() {}\n\n\
+                 func g[P Num](p P) {\n\tp.M() // set\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("D.M", "p.M() // set", "hierarchy"),
+            Not("S.M", "p.M() // set", ""),
+        ],
+    },
+    // basic-2: an interface literal as a parameter type is an interface of its own.
+    Case {
+        lang: "go-spec-iface-literal",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "main.go",
+                "package main\n\ntype T struct{}\n\nfunc (T) M() {}\n\n\
+                 func f(x interface{ M() }) {\n\tx.M() // lit\n}\n",
+            ),
+        ],
+        checks: &[Has("T.M", "x.M() // lit", "hierarchy")],
+    },
+    // embedded-iface-1, selectors-4: a call through an outer interface, or a struct embedding
+    // one, is the embedded interface's method itself.
+    Case {
+        lang: "go-spec-embedded-iface",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "main.go",
+                "package main\n\ntype R interface{ Read() }\n\ntype RW interface {\n\tR\n\tWrite()\n}\n\n\
+                 type SI struct{ R }\n\ntype F struct{}\n\nfunc (F) Read() {}\n\nfunc (F) Write() {}\n\n\
+                 func f(rw RW, s SI) {\n\trw.Read() // outer\n\ts.Read() // strukt\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("R.Read", "rw.Read() // outer", "exact"),
+            Has("F.Read", "rw.Read() // outer", "hierarchy"),
+            Has("R.Read", "s.Read() // strukt", "exact"),
+        ],
+    },
+    // function-2: a call of a struct field of function type is no call of the package function.
+    Case {
+        lang: "go-spec-func-field",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "main.go",
+                "package main\n\nfunc Fn() {}\n\ntype H struct{ Fn func() }\n\n\
+                 func f(h H) {\n\th.Fn() // field\n\tFn() // free\n}\n",
+            ),
+        ],
+        checks: &[
+            Not("Fn", "h.Fn() // field", ""),
+            Has("Fn", "Fn() // free", "exact"),
+        ],
+    },
     // B1: another module of the root (go.work, `replace`) is the repository's.
     Case {
         lang: "go-rules-several-modules",
@@ -11319,7 +11404,7 @@ func main() {
         checks: &[
             Not("Inner.Do", "// nested ifc", "exact"),
             Has("Inner.Do", "// nested ifc", "hierarchy"),
-            Has("Doer.Do", "// nested ifc", "hierarchy"),
+            Has("Doer.Do", "// nested ifc", "exact"),
             Has("Inner.Do", "// promoted", "exact: D"),
         ],
     },

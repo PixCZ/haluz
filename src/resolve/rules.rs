@@ -22,8 +22,9 @@ use super::origin::go_package_clause;
 use super::twins::{GLOBAL, match_ns};
 use super::{Confidence, in_module, module_dir_name, removed_type};
 use crate::ir::{
-    CallSite, FileFacts, Import, LangId, RETURN_LOCAL, ReceiverExpr, SymbolDef, SymbolKind,
-    TypeDef, TypeKind, TypeSource, callback_param_type, normalize_type_name, split_top_level,
+    CallSite, FileFacts, Import, LangId, ParamDef, RETURN_LOCAL, ReceiverExpr, SymbolDef,
+    SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, callback_param_type, normalize_type_name,
+    split_top_level,
 };
 
 type Id = u32;
@@ -431,6 +432,10 @@ struct Input {
     sym_bound: Vec<(Id, Id, Id)>,
     /// `Method(o, m, r, s)`: `o` declares method `m` returning `r` (`""` when unwritten).
     method: Vec<(Id, Id, Id, Id)>,
+    /// Go `MethodSig(o, m, g)`: `o`'s method `m` takes parameter types and a result count `g`.
+    method_sig: Vec<(Id, Id, Id)>,
+    /// Pairs of `method_sig` signatures that `go_sigs_compatible` accepts (both ways).
+    sig_compat: HashSet<(Id, Id)>,
     /// C++ `VirtualDecl(o, m)`: `o` declares `m` `virtual`, `override` or `final`.
     virt: Vec<(Id, Id)>,
     /// `RetVal(m, s, v)`: unannotated function `m` (symbol `s`) returns value `v`.
@@ -473,6 +478,10 @@ struct Input {
     go_new: HashSet<Id>,
     /// Go: `Under(t, u)`: defined type `t` is made of collection or function type `u`.
     under: Vec<(Id, Id)>,
+    /// Go: `Core(t, u)`: defined type `t` is written over `u` (`int`, `struct`, `[]byte`);
+    /// `Term(i, u)`: the constraint interface `i` admits types whose core is `u`.
+    core: Vec<(Id, Id)>,
+    term: Vec<(Id, Id)>,
     /// Dart: `Sees(fi, d)`: file `fi` sees library `d` unprefixed (its own among them);
     /// `Open(fi)`: one it sees is a repository URI no loaded file answers.
     sees: Vec<(Id, Id)>,
@@ -795,6 +804,25 @@ impl<'a> Builder<'a> {
                 let h = self.t_head(written(sup));
                 self.i.implements.push((tn, h));
             }
+            // Core(t, u) <- Flag(go), TypeDef(t), written `type t u`.
+            // Term(i, u) <- Flag(go), TypeDef(i), an interface with the type element `~u | ..`.
+            if self.go && !body.is_empty() {
+                let core = go_core(body, &t.name);
+                if let Some(c) = core.filter(|_| t.kind != TypeKind::Interface) {
+                    self.i.core.push((tn, self.s.cow(Cow::Owned(c))));
+                }
+                for u in (t.supertypes.iter())
+                    .filter(|s| s.contains(['~', '|']) || GO_BASIC.contains(&s.as_str()))
+                    .flat_map(|s| s.split('|'))
+                {
+                    let u: String = u
+                        .trim()
+                        .trim_start_matches('~')
+                        .split_whitespace()
+                        .collect();
+                    self.i.term.push((tn, self.s.cow(Cow::Owned(u))));
+                }
+            }
             // Under(t, u) <- Flag(go), TypeDef(t), written `type t u`, u a collection or function.
             if let Some(u) = go_under(body, &t.name) {
                 let u = self.t(u);
@@ -903,6 +931,12 @@ impl<'a> Builder<'a> {
                     }
                     self.i.sym_owner.push((id, o));
                     self.i.method.push((o, name, ret, id));
+                    if self.go {
+                        let sig = go_method_sig(&s.params, raw_results(&s.return_type));
+                        self.i
+                            .method_sig
+                            .push((o, name, self.s.cow(Cow::Owned(sig))));
+                    }
                     let kw = |w: &str| {
                         (s.signature
                             .split(|c: char| !c.is_alphanumeric() && c != '_'))
@@ -2429,6 +2463,41 @@ fn go_under<'s>(body: &'s str, name: &str) -> Option<&'s str> {
     ok.then_some(u)
 }
 
+const GO_BASIC: &[&str] = &[
+    "int",
+    "int8",
+    "int16",
+    "int32",
+    "int64",
+    "uint",
+    "uint8",
+    "uint16",
+    "uint32",
+    "uint64",
+    "uintptr",
+    "float32",
+    "float64",
+    "complex64",
+    "complex128",
+    "string",
+    "bool",
+    "byte",
+    "rune",
+];
+
+/// Go: what `type name ..` is written over: `struct`, `interface`, a name (`int`, `pkg.T`) or a
+/// composite type without spaces (`[]byte`); none for a generic type, whose terms are open.
+fn go_core(body: &str, name: &str) -> Option<String> {
+    let u = body.strip_prefix(name)?.trim();
+    let u = u.strip_prefix('=').map_or(u, str::trim);
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
+    let end = u.find(|c: char| !word(c)).unwrap_or(u.len());
+    match &u[..end] {
+        "" => go_under(body, name).map(|c| c.split_whitespace().collect()),
+        w => Some(w.to_string()),
+    }
+}
+
 /// Go: the type parameters a function's signature declares (`func f[T Doer, K, V any]`) or
 /// its receiver names (`func (l *List[T])`), each with the type a value of it is read as: its
 /// constraint where that names a type (an interface: its implementers through the hierarchy),
@@ -2488,6 +2557,104 @@ fn go_tparam_subst(t: &str, tps: &[(&str, &str)]) -> Option<String> {
         at = j;
     }
     (last > 0).then(|| out + &t[last..])
+}
+
+fn raw_results(t: &Option<TypeRef>) -> &str {
+    t.as_ref().map_or("", |t| t.raw.as_str())
+}
+
+/// Go: what a method's signature must share with an interface's for it to satisfy it, the
+/// parameter types and the number of results.
+/// shortcut: result types are not compared (named results make the text differ), nor are type
+/// aliases (`byte`/`uint8`) in parameters; compare them if a wrong implementer shows up.
+/// A Go type reduced to its shape, see `go_sigs_compatible`.
+fn go_type_shape(t: &str) -> String {
+    const BUILTIN: &[&str] = &[
+        "bool",
+        "string",
+        "byte",
+        "rune",
+        "int",
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "uint",
+        "uint8",
+        "uint16",
+        "uint32",
+        "uint64",
+        "uintptr",
+        "float32",
+        "float64",
+        "complex64",
+        "complex128",
+        "error",
+        "any",
+        "func",
+        "map",
+        "chan",
+        "struct",
+        "interface",
+    ];
+    let mut out = String::new();
+    let mut word = String::new();
+    let flush = |w: &mut String, out: &mut String| {
+        if !w.is_empty() {
+            let last = w.rsplit('.').next().unwrap_or("");
+            // `_`: a qualified (so named) type; `?`: an unqualified name that may be a type
+            // parameter or the same type seen from its own package, so it matches anything.
+            out.push_str(if w.contains('.') {
+                "_"
+            } else if BUILTIN.contains(&last) {
+                last
+            } else {
+                "?"
+            });
+            w.clear();
+        }
+    };
+    for c in t.chars().filter(|c| !c.is_whitespace()) {
+        if c.is_alphanumeric() || c == '_' || c == '.' {
+            word.push(c);
+        } else {
+            flush(&mut word, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut word, &mut out);
+    out
+}
+
+fn go_method_sig(params: &[ParamDef], results: &str) -> String {
+    let ty = |p: &ParamDef| {
+        let t = p.type_ref.as_ref().map_or("", |t| t.raw.as_str());
+        let v = if p.is_variadic { "..." } else { "" };
+        format!("{v}{}", go_type_shape(t))
+    };
+    let r = results.trim();
+    let n = match r.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+        _ if r.is_empty() => 0,
+        Some(inner) => split_top_level(inner, ',').len(),
+        None => 1,
+    };
+    let ps: Vec<String> = params.iter().map(ty).collect();
+    format!("{};{n}", ps.join("|"))
+}
+
+/// Two shaped signatures may describe the same method: equal arity and, per parameter, equal
+/// shapes, where a `?` (unknown or unqualified name) on either side matches the rest.
+fn go_sigs_compatible(a: &str, b: &str) -> bool {
+    let (Some((pa, ra)), Some((pb, rb))) = (a.split_once(';'), b.split_once(';')) else {
+        return a == b;
+    };
+    let (xa, xb): (Vec<_>, Vec<_>) = (pa.split('|').collect(), pb.split('|').collect());
+    ra == rb
+        && xa.len() == xb.len()
+        && xa.iter().zip(&xb).all(|(x, y)| {
+            let strip = |t: &str| t.trim_start_matches(['*', '[', ']', '.']).to_string();
+            x == y || x.contains('?') || y.contains('?') || strip(x) == strip(y)
+        })
 }
 
 fn go_result(raw: &str) -> &str {
@@ -2806,6 +2973,17 @@ pub(super) fn callers<'a>(
         let (e, m, r) = (b.s.id("error"), b.s.id("Error"), b.s.id("string"));
         b.i.trait_def.push(e);
         b.i.method.push((e, m, r, sym_base));
+        let g = b.s.cow(Cow::Owned(go_method_sig(&[], "string")));
+        b.i.method_sig.push((e, m, g));
+        let gs: HashSet<Id> = b.i.method_sig.iter().map(|&(_, _, g)| g).collect();
+        for &x in &gs {
+            for &y in &gs {
+                let (sx, sy) = (&b.s.strs[x as usize], &b.s.strs[y as usize]);
+                if x == y || go_sigs_compatible(sx, sy) {
+                    b.i.sig_compat.insert((x, y));
+                }
+            }
+        }
     }
     // Go: which names are imports, of a package of the module (its directory) or outside it.
     // PkgRef(e, d) <- Flag(go), EName(e, n), EFile(e, fi), PkgOf(fi, n, d).
@@ -4538,6 +4716,8 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
     // Lacks(x, i) <- MethodSet(i, m), !MethodSet(x, m).
     // Sat(x, i) <- TraitDef(i), MethodSet(i, _), !Lacks(x, i).
     let implements_r: Relation<(Id, Id)> = Relation::from_iter(inp.implements.iter().copied());
+    let core: Relation<(Id, Id)> = Relation::from_iter(inp.core.iter().copied());
+    let term: Relation<(Id, Id)> = Relation::from_iter(inp.term.iter().copied());
     let reach = |x: Id| -> HashSet<Id> {
         let (mut seen, mut todo) = (HashSet::new(), vec![x]);
         while let Some(t) = todo.pop() {
@@ -4552,9 +4732,35 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
         }
         ms
     };
+    // A constraint with type terms admits the types written over one of them: a type written
+    // over another (a struct) is out. Types of unknown core stay in.
+    // shortcut: a type's core is one step (`type E D` is not followed) and a named term
+    // (`T1 | T2`) is not read; follow them if a wrong implementer shows up.
+    let in_type_set = |x: Id, i: Id| {
+        let mut terms = get(&term, i).peekable();
+        terms.peek().is_none() || {
+            let cores: Vec<Id> = get(&core, x).collect();
+            cores.is_empty() || terms.any(|u| cores.contains(&u))
+        }
+    };
+    // Sat compares the signatures too: `M(int)` does not satisfy `M()`.
+    let sigs = |x: Id| -> Vec<(Id, Id)> {
+        let owners: HashSet<Id> = reach(x).into_iter().chain([x]).collect();
+        (inp.method_sig.iter())
+            .filter(|(ow, _, _)| owners.contains(ow))
+            .map(|&(_, mm, g)| (mm, g))
+            .collect()
+    };
     let sat = |x: Id, i: Id| {
-        let need = mset(i);
-        set(&trait_def, i) && !need.is_empty() && need.is_subset(&mset(x))
+        let need = sigs(i);
+        let have = sigs(x);
+        set(&trait_def, i)
+            && !need.is_empty()
+            && need.iter().all(|&(nm, ng)| {
+                have.iter()
+                    .any(|&(hm, hg)| nm == hm && inp.sig_compat.contains(&(ng, hg)))
+            })
+            && in_type_set(x, i)
     };
     // Go: the owner's name in each package declaring it, as far as it has `m`, a method or a
     // field of function type, its own or promoted (a twin inheriting it through embedding too).
@@ -4575,7 +4781,6 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
     let sub_o = |x: Id| os.iter().any(|&o| is_sub(x, o));
     let o_sub = |x: Id| os.iter().any(|&o| is_sub(o, x));
     let o_defines = os.iter().any(|&o| defines_m(o));
-    let o_iface = os.iter().any(|&o| set(&trait_def, o));
     // Related(x) <- Flag(go), Query(o, _), (Reach(x, o) or Reach(o, x) or Sat(x, o) or Sat(o, x)).
     let go_related = |x: Id| {
         os.iter()
@@ -4697,6 +4902,9 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
                     _ if k.go && !get(&f.head, x).any(|h| set(&type_decl, h)) => {
                         hits.push((c, 3, x))
                     }
+                    // Go: a call of a field of function type is no call of the package function
+                    // of its name.
+                    _ if k.go && *free && !defines_m(x) && field_m(x) => {}
                     _ => hits.push((c, if *free { 3 } else { 0 }, x)),
                 }
             }
@@ -4721,15 +4929,14 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
     // Ours(x, t) <- Query(o, m), (t == o or (Reach(x, o), Reach(o, t))).
     // Ours(x, t) <- Query(o, m), TraitDef(t), Reach(t, o).
     // Ifc(t) <- TraitDef(t), Query(o, m), (Sat(o, t) if !TraitDef(o) else Reach(o, t)).
-    // Hit(c, l) <- Flag(go), Query(o, m), RecvTy(c, x), !TraitDef(x), Picked(x, t),
-    //     !(Picked(x, u), u != t), Ours(x, t), (l = 1 if TraitDef(o) else 0).
+    // Hit(c, 0) <- Flag(go), Query(o, m), RecvTy(c, x), !TraitDef(x), Picked(x, t),
+    //     !(Picked(x, u), u != t), Ours(x, t).    (the owner's method itself, even an interface's)
     // Hit(c, 1) <- Flag(go), RecvTy(c, x), !TraitDef(x), Picked(x, t), !(Picked(x, u), u != t),
     //     Ifc(t).
     // Hit(c, 3) <- Flag(go), RecvTy(c, x), !TraitDef(x), Picked(x, t), Picked(x, u), (u != t),
     //     (Ours(x, t) or Ifc(t)).
-    // Hit(c, l) <- Flag(go), Query(o, m), RecvTy(c, x), !TraitDef(x), Reach(x, o), !Picked(x, _),
-    //     (l = 1 if TraitDef(o) else 0).
-    // Hit(c, 1) <- Flag(go), Query(o, m), RecvTy(c, x), TraitDef(x), Reach(x, o), !Defines(x, m),
+    // Hit(c, 0) <- Flag(go), Query(o, m), RecvTy(c, x), !TraitDef(x), Reach(x, o), !Picked(x, _).
+    // Hit(c, 0) <- Flag(go), Query(o, m), RecvTy(c, x), TraitDef(x), Reach(x, o), !Defines(x, m),
     //     !(Reach(x, y), Reach(y, o), Defines(y, m)).
     // Hit(c, 1) <- Flag(go), Query(o, m), !TraitDef(o), RecvTy(c, x), !Reach(x, o), TraitDef(x),
     //     MethodSet(x, m), Sat(o, x).
@@ -4764,12 +4971,11 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
         let rx = reach(x);
         let x_iface = set(&trait_def, x);
         let to_o = rx.iter().any(|&t| is_o(t));
-        let level = u8::from(o_iface || x_iface);
         if x_iface && to_o {
             let shadowed = defines_m(x)
                 || (rx.iter())
                     .any(|&y| !is_o(y) && defines_m(y) && reach(y).iter().any(|&t| is_o(t)));
-            return (!shadowed).then_some(level);
+            return (!shadowed).then_some(0);
         }
         if !x_iface {
             // An embedded interface embedding the owner interface brings the owner's method.
@@ -4779,9 +4985,9 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
                     || set(&trait_def, t) && reach(t).iter().any(|&u| is_o(u))
             };
             match picked(x).as_slice() {
-                [t] if ours(*t) => return Some(level),
+                [t] if ours(*t) => return Some(0),
                 [t] if ifc(*t) => return Some(1),
-                [] if to_o => return Some(level),
+                [] if to_o => return Some(0),
                 [_] => {}
                 ts if ts.iter().any(|&t| ours(t) || ifc(t)) => return Some(3),
                 _ => {}

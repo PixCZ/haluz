@@ -83,6 +83,21 @@ fn defined_over_local(facts: &mut FileFacts, src: &[u8]) {
     }
 }
 
+/// An interface's method specs are definitions (so `Viewer.Close` has a def); the embedded
+/// types and type terms it returns act as supertypes (`io.Reader`).
+fn interface_members(ty: Node<'_>, src: &[u8], name: &str, facts: &mut FileFacts) -> Vec<String> {
+    let mut supertypes = Vec::new();
+    let mut cursor = ty.walk();
+    for child in ty.named_children(&mut cursor) {
+        match child.kind() {
+            "method_elem" => extract_interface_method(child, src, name, facts),
+            "type_elem" => supertypes.push(normalize_type_name(node_text(child, src))),
+            _ => {}
+        }
+    }
+    supertypes
+}
+
 fn walk(
     node: Node<'_>,
     src: &[u8],
@@ -131,6 +146,21 @@ fn walk(
                 }
             }
         }
+        // An interface literal (`x interface{ M() }`) is an unnamed interface type, known by its
+        // text as written.
+        "interface_type" => {
+            let name = node_text(node, src);
+            if !facts.types.iter().any(|t| t.name == name) {
+                let supertypes = interface_members(node, src, name, facts);
+                facts.types.push(TypeDef {
+                    name: name.to_string(),
+                    kind: TypeKind::Interface,
+                    supertypes,
+                    fields: Vec::new(),
+                    span: node_span(node),
+                });
+            }
+        }
         "type_spec" => {
             let Some(name_node) = node.child_by_field_name("name") else {
                 return;
@@ -152,19 +182,7 @@ fn walk(
                     (TypeKind::Struct, supertypes, fields)
                 }
                 "interface_type" => {
-                    let mut supertypes = Vec::new();
-                    let mut cursor = ty.walk();
-                    for child in ty.named_children(&mut cursor) {
-                        match child.kind() {
-                            // Method specs are definitions, so `Viewer.Close` has a def.
-                            "method_elem" => extract_interface_method(child, src, &name, facts),
-                            // Embedded `io.Reader` acts as a supertype.
-                            "type_elem" => {
-                                supertypes.push(normalize_type_name(node_text(child, src)))
-                            }
-                            _ => {}
-                        }
-                    }
+                    let supertypes = interface_members(ty, src, &name, facts);
                     (TypeKind::Interface, supertypes, Vec::new())
                 }
                 _ => (TypeKind::TypeAlias, Vec::new(), Vec::new()),
@@ -217,6 +235,12 @@ fn walk(
                 span: node_span(node),
                 locals: body.map_or_else(Vec::new, |b| result_locals(node, b, src)),
             });
+            // Only for the interface literals a signature writes.
+            for sig_part in ["parameters", "result"] {
+                if let Some(n) = node.child_by_field_name(sig_part) {
+                    walk(n, src, None, None, None, facts);
+                }
+            }
             if let Some(b) = body {
                 walk(
                     b,
