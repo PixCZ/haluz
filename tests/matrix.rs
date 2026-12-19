@@ -4775,6 +4775,118 @@ void run() {
         ],
     },
     Case {
+        lang: "dart-cascade",
+        files: &[(
+            "app.dart",
+            r#"class Order {
+  void ship() {}
+  void pack() {}
+}
+class Other {
+  void ship() {}
+}
+void main() {
+  Order()
+    ..pack()
+    ..ship();
+  final o = Other();
+  o.ship();
+}
+"#,
+        )],
+        checks: &[
+            Has("Order.ship", "..ship()", "exact: Order"),
+            Has("Order.pack", "..pack()", "exact: Order"),
+            Not("Order.ship", "o.ship()", ""),
+        ],
+    },
+    Case {
+        lang: "dart-named-constructor",
+        files: &[(
+            "app.dart",
+            r#"class Order {
+  final String id;
+  Order(this.id);
+  Order.fromJson(String s) : id = s;
+  factory Order.make() => Order('m');
+  void ship() {}
+}
+class Other {
+  void ship() {}
+}
+void main() {
+  final a = Order.fromJson('j');
+  a.ship();
+  var b = Order.make();
+  b.ship();
+  final c = Other();
+  c.ship();
+}
+"#,
+        )],
+        checks: &[
+            Has("Order.ship", "a.ship()", "exact: Order"),
+            Has("Order.ship", "b.ship()", "exact: Order"),
+            Not("Order.ship", "c.ship()", ""),
+            Has("Order.fromJson", "Order.fromJson('j')", "exact: Order"),
+        ],
+    },
+    Case {
+        lang: "dart-static",
+        files: &[(
+            "app.dart",
+            r#"class Store {
+  static Store create() => Store();
+  void save() {}
+}
+class Other {
+  static Other create() => Other();
+}
+void main() {
+  final s = Store.create();
+  s.save();
+  Other.create();
+}
+"#,
+        )],
+        checks: &[
+            Has("Store.create", "Store.create()", "exact: Store (static)"),
+            Not("Store.create", "Other.create()", ""),
+            Has("Store.save", "s.save()", "exact: Store"),
+        ],
+    },
+    Case {
+        lang: "dart-getter",
+        files: &[(
+            "app.dart",
+            r#"class Store {
+  void save() {}
+}
+class Other {
+  void save() {}
+}
+class Repo {
+  Store get store => Store();
+  Other other = Other();
+}
+void main() {
+  final r = Repo();
+  r.store.save();
+  r.other.save();
+}
+"#,
+        )],
+        checks: &[
+            Has(
+                "Store.save",
+                "r.store.save()",
+                "exact: Store (field .store)",
+            ),
+            Not("Store.save", "r.other.save()", ""),
+            Has("Other.save", "r.other.save()", "exact: Other"),
+        ],
+    },
+    Case {
         lang: "kotlin-callable-reference",
         files: &[(
             "app.kt",

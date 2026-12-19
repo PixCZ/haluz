@@ -16,6 +16,8 @@ pub(super) struct NpmDir {
     crate_name: Option<String>,
     /// `go.mod` module path.
     go_module: Option<String>,
+    /// `pubspec.yaml` package name.
+    dart_package: Option<String>,
 }
 
 impl QuerySession {
@@ -267,6 +269,11 @@ impl QuerySession {
         (dirs.into_iter()).find_map(|d| self.npm_dir(&d).go_module.map(|m| (d, m)))
     }
 
+    /// The package name the `pubspec.yaml` of directory `dir` declares.
+    pub(super) fn dart_package(&mut self, dir: &Path) -> Option<String> {
+        self.npm_dir(dir).dart_package
+    }
+
     fn npm_dir(&mut self, dir: &Path) -> NpmDir {
         if let Some(hit) = self.npm_dirs.get(dir) {
             return hit.clone();
@@ -294,6 +301,10 @@ impl QuerySession {
         out.go_module = read("go.mod").and_then(|t| {
             let m = t.lines().find_map(|l| l.trim().strip_prefix("module "))?;
             Some(m.trim().trim_matches('"').to_string())
+        });
+        out.dart_package = read("pubspec.yaml").and_then(|t| {
+            let n = t.lines().find_map(|l| l.strip_prefix("name:"))?;
+            Some(n.trim().trim_matches(['"', '\'']).to_string())
         });
         if let Some(text) = read("package.json") {
             for section in [

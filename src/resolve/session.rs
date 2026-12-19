@@ -654,7 +654,11 @@ impl QuerySession {
             let (mut asked, mut asked_alias) = (HashSet::new(), HashSet::new());
             let mut ctx_memo = HashMap::new();
             let mut loaded = seeds.len();
+            let mut dart_seen = HashSet::new();
             for round in 1.. {
+                if lang == LangId::Dart {
+                    loaded += self.dart_closure(&mut dart_seen, loaded);
+                }
                 let paths: Vec<PathBuf> = (self.files.iter())
                     .filter(|(_, f)| fam.contains(&f.lang))
                     .map(|(p, _)| p.clone())
@@ -753,7 +757,9 @@ impl QuerySession {
             .collect();
         let mut out = Vec::new();
         for p in paths {
-            let kept = memo.get(p).filter(|_| {
+            let dart = self.files.get(p).is_some_and(|f| f.lang == LangId::Dart);
+            // A Dart file's view is its library's imports and the exports they reach, read anew.
+            let kept = memo.get(p).filter(|_| !dart).filter(|_| {
                 (self.files.get(p))
                     .is_none_or(|f| !f.imports.iter().any(|i| new.contains(&i.original_name)))
             });
@@ -788,7 +794,7 @@ impl QuerySession {
                 .collect();
             crates.extend(self.crate_name(p));
             let go = self.files.get(p).is_some_and(|f| f.lang == LangId::Go);
-            let (key, pkgs) = match go {
+            let (key, mut pkgs) = match go {
                 // Shown as the package's name (`billing.Client`), as the matcher names homes.
                 true => (
                     (p.parent().and_then(Path::file_name))
@@ -797,11 +803,22 @@ impl QuerySession {
                 ),
                 false => (self.file_key(p), Vec::new()),
             };
+            let (lib, dart) = match dart {
+                true => self.dart_libraries(p),
+                false => (String::new(), Vec::new()),
+            };
+            // A prefix names its libraries as a Go import names its package's directory.
+            pkgs.extend(
+                (dart.iter().filter(|l| !l.prefix.is_empty()))
+                    .map(|l| (l.prefix.clone(), l.file.clone())),
+            );
             let c = rules::FileCtx {
                 key,
                 external,
                 crates,
                 pkgs,
+                lib,
+                dart,
             };
             memo.insert(p.clone(), c.clone());
             out.push(c);
@@ -854,6 +871,161 @@ impl QuerySession {
         specs.into_iter().map(|(l, path)| (l, dir(&path))).collect()
     }
 
+    /// Dart: loads what the loaded files' libraries are made of and see, so their names can be
+    /// pinned: a part's library, a library's parts, a file's imports, and the exports and parts
+    /// of each library loaded so (not its imports: it is read for its declarations only).
+    /// Returns how many files it loaded; `seen` holds the files followed already.
+    fn dart_closure(&mut self, seen: &mut HashSet<PathBuf>, loaded: usize) -> usize {
+        let mut added = 0;
+        let mut imports = true;
+        loop {
+            let todo: Vec<PathBuf> = (self.files.iter())
+                .filter(|(p, f)| f.lang == LangId::Dart && !seen.contains(*p))
+                .map(|(p, _)| p.clone())
+                .collect();
+            let mut want: Vec<PathBuf> = Vec::new();
+            for p in todo {
+                let dirs: Vec<(String, String)> = (self.files.get(&p).into_iter())
+                    .flat_map(|f| &f.imports)
+                    .filter(|i| imports || i.local_name.starts_with("*") && i.local_name != "*")
+                    .map(|i| (i.local_name.clone(), i.module_path.clone()))
+                    .collect();
+                for (_, uri) in dirs {
+                    want.extend(
+                        self.dart_uri(&p, &uri)
+                            .filter(|t| !t.as_os_str().is_empty()),
+                    );
+                }
+                seen.insert(p);
+            }
+            want.retain(|p| !self.files.contains_key(p));
+            want.sort_unstable();
+            want.dedup();
+            if want.is_empty() {
+                return added;
+            }
+            let room = MAX_RULE_FILES.saturating_sub(loaded + added);
+            if want.len() > room {
+                self.rules_cut = true;
+                want.truncate(room);
+            }
+            added += want.len();
+            self.load_files_parallel(&want);
+            imports = false;
+        }
+    }
+
+    /// Dart: the library of file `p` (its defining file's path) and the libraries it sees: its
+    /// own, unprefixed, then each import of the library's defining file with what that
+    /// library exports, the combinators on the way composed.
+    fn dart_libraries(&mut self, p: &Path) -> (String, Vec<rules::DartLib>) {
+        let part_of = (self.files.get(p).into_iter())
+            .flat_map(|f| &f.imports)
+            .find(|i| i.local_name == "*partof")
+            .map(|i| i.module_path.clone());
+        let lib = (part_of.and_then(|u| self.dart_uri(p, &u)))
+            .filter(|l| !l.as_os_str().is_empty())
+            .unwrap_or_else(|| p.to_path_buf());
+        let own = rules::DartLib {
+            prefix: String::new(),
+            file: Some(lib.clone()),
+            show: None,
+            hide: Vec::new(),
+        };
+        let mut out = vec![own];
+        let specs: Vec<(String, String, String)> = (self.files.get(&lib).into_iter())
+            .flat_map(|f| &f.imports)
+            .filter(|i| i.local_name == "*" || !i.local_name.starts_with('*'))
+            .map(|i| {
+                (
+                    i.local_name.clone(),
+                    i.original_name.clone(),
+                    i.module_path.clone(),
+                )
+            })
+            .collect();
+        for (local, comb, uri) in specs {
+            let prefix = if local == "*" { String::new() } else { local };
+            let (show, hide) = rules::dart_combinator(&comb);
+            let mut stack = vec![(self.dart_uri(&lib, &uri), show, hide)];
+            let mut visited: HashSet<PathBuf> = HashSet::new();
+            while let Some((file, show, hide)) = stack.pop() {
+                if let Some(f) = file.as_ref().filter(|f| visited.insert(f.to_path_buf())) {
+                    let exports: Vec<(String, String)> = (self.files.get(f).into_iter())
+                        .flat_map(|x| &x.imports)
+                        .filter(|i| i.local_name == "*export")
+                        .map(|i| (i.original_name.clone(), i.module_path.clone()))
+                        .collect();
+                    for (comb, uri) in exports {
+                        let (s2, h2) = rules::dart_combinator(&comb);
+                        let s = match (&show, s2) {
+                            (Some(a), Some(b)) => {
+                                Some(b.into_iter().filter(|n| a.contains(n)).collect())
+                            }
+                            (a, b) => a.clone().or(b),
+                        };
+                        let h = hide.iter().cloned().chain(h2).collect();
+                        stack.push((self.dart_uri(f, &uri), s, h));
+                    }
+                }
+                out.push(rules::DartLib {
+                    prefix: prefix.clone(),
+                    file,
+                    show,
+                    hide,
+                });
+            }
+        }
+        (lib.to_string_lossy().into_owned(), out)
+    }
+
+    /// Dart: the library file URI `uri` of a directive in `from` names: `None` outside the
+    /// repository (`dart:`, another package's), the empty path for one of the repository no
+    /// file answers (a generated `x.g.dart`). A `package:` URI names the `lib/` directory of
+    /// the package whose `pubspec.yaml` has its name.
+    fn dart_uri(&mut self, from: &Path, uri: &str) -> Option<PathBuf> {
+        let target = match uri.strip_prefix("package:") {
+            Some(r) => {
+                let (name, rest) = r.split_once('/')?;
+                self.dart_package_dir(from, name)?.join("lib").join(rest)
+            }
+            None if uri.contains(':') => return None,
+            None => from.parent()?.join(uri),
+        };
+        let mut t = PathBuf::new();
+        for c in target.components() {
+            match c {
+                std::path::Component::ParentDir => {
+                    t.pop();
+                }
+                std::path::Component::CurDir => {}
+                c => t.push(c),
+            }
+        }
+        if !t.starts_with(&self.root) {
+            return None;
+        }
+        Some(if t.is_file() { t } else { PathBuf::new() })
+    }
+
+    /// Dart: the directory of the repository's package `name`, as seen from `from`: an
+    /// ancestor's `pubspec.yaml` naming it, or one in an ancestor's `name/` or
+    /// `packages/name/` (a workspace's sibling package).
+    fn dart_package_dir(&mut self, from: &Path, name: &str) -> Option<PathBuf> {
+        let dirs: Vec<PathBuf> = (from.ancestors().skip(1))
+            .take_while(|d| d.starts_with(&self.root))
+            .map(Path::to_path_buf)
+            .collect();
+        for d in dirs {
+            for c in [d.clone(), d.join(name), d.join("packages").join(name)] {
+                if self.dart_package(&c).as_deref() == Some(name) {
+                    return Some(c);
+                }
+            }
+        }
+        None
+    }
+
     /// Files of extensions `ex` declaring any of `names`, or any of `aliases` as an alias: the
     /// literal word scan first, the declaration pattern over its hits.
     fn rule_declaring(
@@ -893,6 +1065,14 @@ impl QuerySession {
                 esc(names)
             );
             pat = format!("{pat}|{spec}");
+        }
+        // Dart: `mixin M`, `extension E on`, a top-level `Ret name(` and `final T name =`.
+        if ex.contains(&"dart") && !names.is_empty() {
+            let more = format!(
+                r"(?m-u)\b(?:mixin|extension)\s+(?:{0})\b|^[\w<>?,\s]*\b(?:{0})\s*[(=;]|^(?:final|var|const|late)\s+(?:[\w<>?,]+\s+)?(?:{0})\b",
+                esc(names)
+            );
+            pat = format!("{pat}|{more}");
         }
         filter_paths_matching(&scan.files, &pat, MAX_SCAN_FILES).unwrap_or_default()
     }

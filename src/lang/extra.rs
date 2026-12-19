@@ -1,16 +1,17 @@
 use std::path::Path;
+use std::sync::Arc;
 
 use tree_sitter::{Language, Node, Tree};
 
 use crate::ir::{
     ArgExpr, CallSite, FieldDef, FileFacts, Import, LangId, LocalBinding, ParamDef, PrimitiveType,
     ReceiverExpr, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
-    normalize_type_name,
+    normalize_type_name, split_top_level,
 };
 use crate::lang::{
-    LanguageLayer, compact_signature, element_lambda_locals_in, find_enclosing_scope, named,
-    named_child_count, node_span, node_text, reassign, type_alias_import, unwrap_parens,
-    written_type,
+    LanguageLayer, callback_param_locals, compact_signature, element_lambda_locals_in,
+    find_enclosing_scope, named, named_child_count, node_span, node_text, reassign,
+    type_alias_import, unwrap_parens, written_type,
 };
 use crate::text::is_ident;
 
@@ -71,6 +72,7 @@ impl LanguageLayer for DartLayer {
     fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
         let mut facts = empty_facts(path, LangId::Dart);
         walk_dart(tree.root_node(), source, None, None, &mut facts);
+        dart_lexical_calls(&mut facts, source);
         facts
     }
 }
@@ -796,6 +798,21 @@ fn swift_infer(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
 
 // --- Dart ---
 
+/// Iterable methods whose closure takes an element (`xs.forEach((x) => ..)`).
+const DART_ELEMENT_METHODS: &[&str] = &[
+    "forEach",
+    "map",
+    "where",
+    "any",
+    "every",
+    "firstWhere",
+    "lastWhere",
+    "singleWhere",
+    "expand",
+    "takeWhile",
+    "skipWhile",
+];
+
 fn walk_dart(
     node: Node<'_>,
     src: &[u8],
@@ -809,34 +826,57 @@ fn walk_dart(
                 return;
             };
             let tname = node_text(n, src).to_string();
-            let mut supertypes = Vec::new();
-            let mut c = node.walk();
-            for ch in node.named_children(&mut c) {
-                if matches!(ch.kind(), "superclass" | "interfaces") {
+            let mut types = Vec::new();
+            for ch in named(node) {
+                match ch.kind() {
                     // `extends A with M, N` / `implements I`: every named type is a supertype.
-                    let mut types = Vec::new();
-                    for sub in named(ch) {
-                        match sub.kind() {
-                            "type" => types.push(sub),
-                            "mixins" => {
-                                types.extend(named(sub).into_iter().filter(|t| t.kind() == "type"))
+                    "superclass" | "interfaces" => {
+                        for sub in named(ch) {
+                            match sub.kind() {
+                                "type" => types.push(sub),
+                                "mixins" => types
+                                    .extend(named(sub).into_iter().filter(|t| t.kind() == "type")),
+                                _ => {}
                             }
-                            _ => {}
                         }
                     }
-                    for t in types {
-                        let norm = normalize_type_name(node_text(t, src));
-                        if !norm.is_empty() && !supertypes.contains(&norm) {
-                            supertypes.push(norm);
-                        }
-                    }
+                    // `mixin M on T`: the classes it applies to are `T`s.
+                    "type" => types.push(ch),
+                    _ => {}
                 }
             }
-            // `final Storage store = ...;` / `Storage other;`: typed fields, for `this.store.x()`.
+            let mut supertypes = Vec::new();
+            for t in types {
+                let text = node_text(t, src);
+                let norm = normalize_type_name(text);
+                // `extends Repo<Foo>`: an inherited method returning `T` returns `Foo`.
+                let args = text
+                    .split_once('<')
+                    .and_then(|(_, r)| r.trim_end().strip_suffix('>'))
+                    .map(|a| {
+                        split_top_level(a, ',')
+                            .into_iter()
+                            .map(|s| s.trim().to_string())
+                    });
+                (facts.generics.supers).push((
+                    tname.clone(),
+                    norm.clone(),
+                    args.into_iter().flatten().collect(),
+                ));
+                if !norm.is_empty() && !supertypes.contains(&norm) {
+                    supertypes.push(norm);
+                }
+            }
+            if let Some(tp) = node.child_by_field_name("type_parameters") {
+                let ps = (named(tp).into_iter())
+                    .filter_map(|p| p.child_by_field_name("name"))
+                    .map(|p| node_text(p, src).to_string())
+                    .collect();
+                facts.generics.params.push((tname.clone(), ps));
+            }
             let mut fields = Vec::new();
             if let Some(body) = node.child_by_field_name("body") {
-                let mut bc = body.walk();
-                for member in body.named_children(&mut bc) {
+                for member in named(body) {
                     // Enum constants are static fields of the enum (`Color.red.paint()`).
                     if member.kind() == "enum_entry"
                         && let Some(en) = member.child_by_field_name("name")
@@ -849,31 +889,10 @@ fn walk_dart(
                         });
                         continue;
                     }
-                    let Some(decl) = member.named_child(0).filter(|d| d.kind() == "declaration")
-                    else {
+                    let Some(decl) = member.named_child(0) else {
                         continue;
                     };
-                    let mut dc = decl.walk();
-                    let kids: Vec<Node<'_>> = decl.named_children(&mut dc).collect();
-                    let Some(ty) = kids.iter().find(|k| k.kind() == "type") else {
-                        continue;
-                    };
-                    for list in kids
-                        .iter()
-                        .filter(|k| k.kind() == "initialized_identifier_list")
-                    {
-                        let mut lc = list.walk();
-                        for id in list.named_children(&mut lc) {
-                            if let Some(name) = id.child_by_field_name("name") {
-                                fields.push(FieldDef {
-                                    init: None,
-                                    name: node_text(name, src).to_string(),
-                                    type_ref: Some(TypeRef::from_raw(node_text(*ty, src))),
-                                    span: node_span(id),
-                                });
-                            }
-                        }
-                    }
+                    dart_fields(decl, src, &mut fields);
                 }
             }
             facts.types.push(TypeDef {
@@ -892,65 +911,53 @@ fn walk_dart(
             }
             return;
         }
-        "method_declaration" | "function_declaration" => {
-            if let Some(sig_outer) = node.child_by_field_name("signature") {
-                let fsig = if sig_outer.kind() == "function_signature" {
-                    sig_outer
-                } else {
-                    sig_outer.named_child(0).unwrap_or(sig_outer)
-                };
-                if let Some(n) = fsig.child_by_field_name("name") {
-                    let body = node.child_by_field_name("body");
-                    let sym_idx = facts.symbols.len();
-                    let mut params = Vec::new();
-                    if let Some(pl) = fsig.child_by_field_name("parameters") {
-                        let mut pc = pl.walk();
-                        for p in pl.named_children(&mut pc) {
-                            if p.kind() == "formal_parameter"
-                                && let Some(pn) = p.child_by_field_name("name")
-                            {
-                                let ptr = p
-                                    .named_child(0)
-                                    .filter(|c| c.kind() == "type")
-                                    .map(|t| TypeRef::from_raw(node_text(t, src)));
-                                params.push(ParamDef {
-                                    name: node_text(pn, src).to_string(),
-                                    type_ref: ptr,
-                                    is_variadic: false,
-                                    is_optional: false,
-                                });
-                            }
-                        }
-                    }
-                    let ret = fsig
-                        .child_by_field_name("return_type")
-                        .map(|t| TypeRef::from_raw(node_text(t, src)));
-                    facts.symbols.push(SymbolDef {
-                        name: node_text(n, src).to_string(),
-                        owner_type: cur_type.map(str::to_string),
-                        trait_name: None,
-                        kind: if cur_type.is_some() {
-                            SymbolKind::Method
-                        } else {
-                            SymbolKind::Function
-                        },
-                        params,
-                        return_type: ret,
-                        signature: compact_signature(src, node, body.map(|b| b.start_byte())),
-                        span: node_span(node),
-                        locals: Vec::new(),
-                    });
-                    if let Some(b) = body {
-                        walk_dart(b, src, cur_type, Some(sym_idx), facts);
-                    }
-                    return;
+        "extension_declaration" => {
+            // `extension E on T { .. }`: members of `T` that `E` declares (as C# extension
+            // methods are); a bare call in the body is on `this`, a `T`.
+            let on =
+                (node.child_by_field_name("class")).map(|t| normalize_type_name(node_text(t, src)));
+            let ext = (node.child_by_field_name("name")).map(|n| node_text(n, src).to_string());
+            if let (Some(on), Some(body)) = (on, node.child_by_field_name("body")) {
+                let from = facts.symbols.len();
+                walk_dart(body, src, Some(&on), None, facts);
+                for s in facts.symbols.iter_mut().skip(from) {
+                    s.trait_name = ext.clone();
                 }
+            }
+            return;
+        }
+        "import_specification" | "library_export" | "part_directive" | "part_of_directive" => {
+            dart_directive(node, src, facts);
+            return;
+        }
+        "top_level_variable_declaration" => {
+            let mut vars = Vec::new();
+            dart_fields(node, src, &mut vars);
+            for v in vars {
+                let source = match (v.type_ref, v.init) {
+                    (Some(t), _) => TypeSource::Explicit(t),
+                    (None, Some(s)) => s,
+                    (None, None) => continue,
+                };
+                facts.top_locals.push(LocalBinding {
+                    name: v.name,
+                    decl_byte: v.span.start_byte,
+                    scope_span: node_span(node.parent().unwrap_or(node)),
+                    source,
+                });
+            }
+        }
+        "method_declaration" | "function_declaration" | "declaration" => {
+            if let Some(sym_idx) = dart_symbol(node, src, cur_type, facts) {
+                for ch in named(node) {
+                    walk_dart(ch, src, cur_type, Some(sym_idx), facts);
+                }
+                return;
             }
         }
         "local_variable_declaration" => {
             if let Some(sym_idx) = cur_sym {
-                let mut c = node.walk();
-                for ch in node.named_children(&mut c) {
+                for ch in named(node) {
                     // `Order? f = Order();`: the written type wins over the initializer.
                     let declared = named(ch).into_iter().find(|t| t.kind() == "type");
                     if ch.kind() == "initialized_variable_declaration"
@@ -961,8 +968,9 @@ fn walk_dart(
                                 ch.child_by_field_name("value")
                                     .and_then(|val| dart_infer(val, src))
                             })
+                        && let Some(sym) = facts.symbols.get_mut(sym_idx)
                     {
-                        facts.symbols[sym_idx].locals.push(LocalBinding {
+                        sym.locals.push(LocalBinding {
                             name: node_text(n, src).to_string(),
                             decl_byte: ch.start_byte(),
                             scope_span: find_enclosing_scope(node),
@@ -972,6 +980,32 @@ fn walk_dart(
                 }
             }
         }
+        "for_statement" => {
+            // `for (final x in xs)`: an element of `xs`, unless a type is written.
+            if let (Some(i), Some(n), Some(v)) = (
+                cur_sym,
+                node.child_by_field_name("name"),
+                node.child_by_field_name("value"),
+            ) {
+                let source = match named(node).into_iter().find(|t| t.kind() == "type") {
+                    Some(t) => Some(TypeSource::Explicit(TypeRef::from_raw(node_text(t, src)))),
+                    None => dart_recv(v, src).map(TypeSource::ElementOf),
+                };
+                if let (Some(source), Some(sym)) = (source, facts.symbols.get_mut(i)) {
+                    sym.locals.push(LocalBinding {
+                        name: node_text(n, src).to_string(),
+                        decl_byte: n.start_byte(),
+                        scope_span: node_span(node),
+                        source,
+                    });
+                }
+            }
+        }
+        "function_expression" => {
+            if let Some(sym) = cur_sym.and_then(|i| facts.symbols.get_mut(i)) {
+                sym.locals.extend(dart_closure_params(node, src));
+            }
+        }
         "call_expression" => {
             if let Some(func) = dart_callee(node) {
                 if matches!(
@@ -979,75 +1013,484 @@ fn walk_dart(
                     "member_expression" | "null_aware_member_expression"
                 ) && let Some(prop) = func.child_by_field_name("property")
                 {
-                    let line = prop.start_position().row + 1;
-                    let recv = func
-                        .child_by_field_name("object")
-                        .and_then(|o| chain_receiver(o, src, "object", "property"));
                     facts.calls.push(CallSite {
                         callee_name: node_text(prop, src).to_string(),
-                        receiver: recv,
+                        receiver: dart_object(func, src),
                         args: node
                             .child_by_field_name("arguments")
                             .map(|a| ident_args(a, src))
                             .unwrap_or_default(),
                         enclosing_symbol: cur_sym,
                         enclosing_type: cur_type.map(str::to_string),
-                        line,
+                        line: prop.start_position().row + 1,
                         byte_offset: node.start_byte(),
                     });
                 } else if func.kind() == "identifier" {
-                    // Inside a class a bare `save()` is an implicit `this.save()`.
+                    // Inside a class a bare `save()` is an implicit `this.save()` (see
+                    // `dart_lexical_calls` for the top-level function it may mean instead).
                     let mut call = plain_call(func, src, cur_type, cur_sym, node);
                     call.receiver = cur_type.map(|_| ReceiverExpr::This);
                     facts.calls.push(call);
                 }
             }
         }
+        "cascade" => {
+            // `a..b()..c()`: every section is called on `a`; `..b().c()` calls `c` on `b()`.
+            let target = node.named_child(0).and_then(|t| dart_recv(t, src));
+            for sec in named(node)
+                .into_iter()
+                .filter(|s| s.kind() == "cascade_section")
+            {
+                for cc in named(sec) {
+                    dart_cascade_call(cc, target.clone(), src, cur_type, cur_sym, facts);
+                }
+            }
+        }
         _ => {}
     }
-    let mut c = node.walk();
-    for ch in node.named_children(&mut c) {
+    for ch in named(node) {
         walk_dart(ch, src, cur_type, cur_sym, facts);
     }
 }
 
-fn dart_infer(val: Node<'_>, src: &[u8]) -> Option<TypeSource> {
-    // `new Order()`.
-    if val.kind() == "new_expression"
-        && let Some(t) = val.child_by_field_name("type")
-    {
-        return Some(TypeSource::Constructed(written_type(t, src)));
-    }
-    // `Storage.create(5)`: the return type of a call on a receiver.
-    if val.kind() == "call_expression"
-        && let Some(f) = dart_callee(val)
-        && f.kind() == "member_expression"
-        && let (Some(obj), Some(prop)) = (
-            f.child_by_field_name("object"),
-            f.child_by_field_name("property"),
-        )
-    {
-        return Some(TypeSource::CallReturn {
-            receiver: chain_receiver(obj, src, "object", "property"),
-            method: node_text(prop, src).to_string(),
-            arg_count: named_child_count(val.child_by_field_name("arguments")),
-        });
-    }
-    if val.kind() == "call_expression"
-        && let Some(f) = dart_callee(val)
-        && f.kind() == "identifier"
-    {
-        let name = node_text(f, src);
-        if name.chars().next().is_some_and(|c| c.is_uppercase()) {
-            return Some(TypeSource::Constructed(name.to_string()));
+/// The fields a class member `decl` declares into `out`: typed ones, untyped ones with their
+/// value, and getters (read like fields: `repo.current.save()`).
+fn dart_fields(decl: Node<'_>, src: &[u8], out: &mut Vec<FieldDef>) {
+    if let Some(g) = dart_signature(decl).filter(|s| s.kind() == "getter_signature") {
+        if let Some(name) = g.child_by_field_name("name") {
+            out.push(FieldDef {
+                init: None,
+                name: node_text(name, src).to_string(),
+                type_ref: (g.child_by_field_name("return_type"))
+                    .map(|t| TypeRef::from_raw(node_text(t, src))),
+                span: node_span(decl),
+            });
         }
-        return Some(TypeSource::CallReturn {
-            receiver: None,
-            method: name.to_string(),
-            arg_count: named_child_count(val.child_by_field_name("arguments")),
+        return;
+    }
+    let kids = named(decl);
+    let ty = kids.iter().find(|k| k.kind() == "type");
+    // `final store = Storage();`, `static final s = Storage();`: typed by the value.
+    let lists = kids.iter().filter(|k| {
+        matches!(
+            k.kind(),
+            "initialized_identifier_list" | "static_final_declaration_list"
+        )
+    });
+    for id in lists.flat_map(|l| named(*l)) {
+        if let Some(name) = id.child_by_field_name("name") {
+            let type_ref = ty.map(|t| TypeRef::from_raw(node_text(*t, src)));
+            let init = (id.child_by_field_name("value"))
+                .filter(|_| type_ref.is_none())
+                .and_then(|v| dart_infer(v, src));
+            if type_ref.is_none() && init.is_none() {
+                continue;
+            }
+            out.push(FieldDef {
+                init,
+                name: node_text(name, src).to_string(),
+                type_ref,
+                span: node_span(id),
+            });
+        }
+    }
+}
+
+/// The signature of a method, function or bodyless member declaration.
+fn dart_signature(node: Node<'_>) -> Option<Node<'_>> {
+    let sig = match node.kind() {
+        "declaration" => named(node)
+            .into_iter()
+            .find(|k| k.kind().ends_with("_signature"))?,
+        "method_declaration" | "function_declaration" => node.child_by_field_name("signature")?,
+        _ => return None,
+    };
+    match sig.kind() {
+        "method_signature" => sig.named_child(0),
+        _ => Some(sig),
+    }
+}
+
+/// Records the symbol `node` declares (a function, method, getter, setter, constructor or an
+/// abstract member), returning its index.
+fn dart_symbol(
+    node: Node<'_>,
+    src: &[u8],
+    cur_type: Option<&str>,
+    facts: &mut FileFacts,
+) -> Option<usize> {
+    let fsig = dart_signature(node)?;
+    // `A.named(..)`, `factory A.make()`: a named constructor is named by its last identifier
+    // and returns its class; an unnamed one keeps the class's name.
+    let ctor = fsig.kind().contains("constructor_signature");
+    let mut nc = fsig.walk();
+    let names: Vec<Node<'_>> = (fsig.children_by_field_name("name", &mut nc))
+        .filter(|n| n.kind() == "identifier")
+        .collect();
+    let n = match (ctor, names.as_slice()) {
+        (true, [_, last, ..]) => *last,
+        _ => fsig.child_by_field_name("name")?,
+    };
+    let body = node.child_by_field_name("body");
+    let mut params = Vec::new();
+    if let Some(pl) = fsig.child_by_field_name("parameters") {
+        dart_params(pl, src, &mut params);
+    }
+    let return_type = match (ctor, cur_type) {
+        (true, Some(t)) => Some(TypeRef::from_raw(t)),
+        _ => {
+            (fsig.child_by_field_name("return_type")).map(|t| TypeRef::from_raw(node_text(t, src)))
+        }
+    };
+    let sym_idx = facts.symbols.len();
+    facts.symbols.push(SymbolDef {
+        name: node_text(n, src).to_string(),
+        owner_type: cur_type.map(str::to_string),
+        trait_name: None,
+        kind: if cur_type.is_some() {
+            SymbolKind::Method
+        } else {
+            SymbolKind::Function
+        },
+        params,
+        return_type,
+        signature: compact_signature(src, node, body.map(|b| b.start_byte())),
+        span: node_span(node),
+        locals: Vec::new(),
+    });
+    Some(sym_idx)
+}
+
+/// Typed and untyped parameters, the optional `[..]` and named `{..}` ones included; a
+/// `this.f` parameter is the field itself, left to the field.
+fn dart_params(list: Node<'_>, src: &[u8], out: &mut Vec<ParamDef>) {
+    for p in named(list) {
+        match p.kind() {
+            "formal_parameter" => {
+                // A closure's untyped `(o)` leaves its name unnamed.
+                let pn = (p.child_by_field_name("name"))
+                    .or_else(|| p.named_child(0).filter(|c| c.kind() == "identifier"));
+                let Some(pn) = pn else {
+                    continue;
+                };
+                out.push(ParamDef {
+                    name: node_text(pn, src).to_string(),
+                    type_ref: (p.named_child(0).filter(|c| c.kind() == "type"))
+                        .map(|t| TypeRef::from_raw(node_text(t, src))),
+                    is_variadic: false,
+                    is_optional: false,
+                });
+            }
+            "optional_formal_parameters" | "ERROR" => dart_params(p, src, out),
+            _ => {}
+        }
+    }
+}
+
+/// A closure's parameters: a written type, else an element of the receiver of an iterating
+/// call (`xs.forEach((x) => ..)`), else the callee's declared callback parameter.
+fn dart_closure_params(lambda: Node<'_>, src: &[u8]) -> Vec<LocalBinding> {
+    let mut params = Vec::new();
+    if let Some(pl) = lambda.child_by_field_name("parameters") {
+        dart_params(pl, src, &mut params);
+    }
+    let (mut typed, untyped): (Vec<ParamDef>, Vec<ParamDef>) =
+        params.into_iter().partition(|p| p.type_ref.is_some());
+    let mut out: Vec<LocalBinding> = (typed.drain(..))
+        .filter_map(|p| {
+            Some(LocalBinding {
+                name: p.name,
+                decl_byte: lambda.start_byte(),
+                scope_span: node_span(lambda),
+                source: TypeSource::Explicit(p.type_ref?),
+            })
+        })
+        .collect();
+    let names: Vec<String> = untyped.into_iter().map(|p| p.name).collect();
+    // The call the closure is an argument of.
+    let Some(args) = lambda.parent().filter(|a| a.kind() == "arguments") else {
+        return out;
+    };
+    let Some(call) = args.parent().filter(|c| c.kind() == "call_expression") else {
+        return out;
+    };
+    let arg_index = named(args)
+        .iter()
+        .position(|a| a.id() == lambda.id())
+        .unwrap_or(0);
+    let Some(func) = dart_callee(call) else {
+        return out;
+    };
+    let (receiver, method) = match func.kind() {
+        "member_expression" | "null_aware_member_expression" => (
+            dart_object(func, src),
+            func.child_by_field_name("property")
+                .map(|p| node_text(p, src)),
+        ),
+        "identifier" => (None, Some(node_text(func, src))),
+        _ => (None, None),
+    };
+    let Some(method) = method else {
+        return out;
+    };
+    match receiver.as_ref() {
+        Some(r) if DART_ELEMENT_METHODS.contains(&method) => {
+            out.extend(names.first().map(|p| LocalBinding {
+                name: p.clone(),
+                decl_byte: lambda.start_byte(),
+                scope_span: node_span(lambda),
+                source: TypeSource::ElementOf(r.clone()),
+            }));
+        }
+        _ => out.extend(callback_param_locals(
+            receiver.as_ref(),
+            method,
+            named_child_count(Some(args)),
+            arg_index,
+            lambda,
+            &names,
+        )),
+    }
+    out
+}
+
+/// The type source of a value.
+fn dart_infer(val: Node<'_>, src: &[u8]) -> Option<TypeSource> {
+    let val = unwrap_parens(val);
+    match val.kind() {
+        // `Order()..add(x)` is the order; `x!` is `x`.
+        "cascade" | "null_assertion_expression" => dart_infer(val.named_child(0)?, src),
+        // `await f()`: what the future completes with; the type functions see through
+        // `Future<T>` as a wrapper, so the operand's type is it.
+        "unary_expression" => {
+            let a = val
+                .named_child(0)
+                .filter(|a| a.kind() == "await_expression")?;
+            dart_recv(a.named_child(0)?, src).map(TypeSource::Receiver)
+        }
+        // `new Order()`, `const Order()`.
+        "new_expression" | "const_object_expression" => Some(TypeSource::Constructed(
+            written_type(val.child_by_field_name("type")?, src),
+        )),
+        "type_cast_expression" => {
+            let t = named(val).into_iter().find(|k| k.kind() == "type_cast")?;
+            let t = named(t).into_iter().find(|k| k.kind() == "type")?;
+            Some(TypeSource::Explicit(TypeRef::from_raw(node_text(t, src))))
+        }
+        "identifier" => Some(TypeSource::Alias(node_text(val, src).to_string())),
+        "member_expression" | "null_aware_member_expression" => Some(TypeSource::FieldAccess {
+            receiver: dart_object(val, src)?,
+            field: node_text(val.child_by_field_name("property")?, src).to_string(),
+        }),
+        "call_expression" => {
+            let f = dart_callee(val)?;
+            let arg_count = named_child_count(val.child_by_field_name("arguments"));
+            match f.kind() {
+                // `Storage.create(5)`, `Foo.named()`, `p.Foo()`: the return type of a call on a
+                // receiver.
+                "member_expression" | "null_aware_member_expression" => {
+                    Some(TypeSource::CallReturn {
+                        receiver: dart_object(f, src),
+                        method: node_text(f.child_by_field_name("property")?, src).to_string(),
+                        arg_count,
+                    })
+                }
+                "identifier" => {
+                    let name = node_text(f, src);
+                    if name.chars().next().is_some_and(|c| c.is_uppercase()) {
+                        return Some(TypeSource::Constructed(name.to_string()));
+                    }
+                    Some(TypeSource::CallReturn {
+                        receiver: None,
+                        method: name.to_string(),
+                        arg_count,
+                    })
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The receiver of member access `m` (`o.f`, `o?.f`): its object, `this` and `super` included.
+fn dart_object(m: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
+    match m.child_by_field_name("object") {
+        Some(o) => dart_recv(o, src),
+        // `this.f` and `super.f` leave the keyword unnamed.
+        None => match m.child(0).map(|k| k.kind()) {
+            Some("this") => Some(ReceiverExpr::This),
+            Some("super") => Some(ReceiverExpr::Ident("super".to_string())),
+            _ => None,
+        },
+    }
+}
+
+/// A call's receiver: a name chain, past `x!`, `(x)` and `await`, a cast, a construction, a
+/// call's result (`A.named().run()`) or an element (`m[k]`).
+fn dart_recv(n: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
+    let n = unwrap_parens(n);
+    match n.kind() {
+        "null_assertion_expression" | "cascade" => dart_recv(n.named_child(0)?, src),
+        // `await f`: as `f` (see `dart_infer`).
+        "unary_expression" => {
+            let a = n
+                .named_child(0)
+                .filter(|a| a.kind() == "await_expression")?;
+            dart_recv(a.named_child(0)?, src)
+        }
+        "type_cast_expression" => {
+            let t = named(n).into_iter().find(|k| k.kind() == "type_cast")?;
+            let t = named(t).into_iter().find(|k| k.kind() == "type")?;
+            Some(ReceiverExpr::Cast(normalize_type_name(node_text(t, src))))
+        }
+        "new_expression" | "const_object_expression" => Some(ReceiverExpr::Constructed(
+            written_type(n.child_by_field_name("type")?, src),
+        )),
+        "index_expression" => {
+            let b = dart_recv(n.child_by_field_name("object")?, src)?;
+            Some(ReceiverExpr::Element(Arc::new(b)))
+        }
+        "call_expression" => {
+            let f = dart_callee(n)?;
+            let arg_count = named_child_count(n.child_by_field_name("arguments"));
+            let (receiver, method) = match f.kind() {
+                "member_expression" | "null_aware_member_expression" => {
+                    (dart_object(f, src), f.child_by_field_name("property")?)
+                }
+                // `Foo().save()`: a construction.
+                "identifier" if node_text(f, src).starts_with(char::is_uppercase) => {
+                    return Some(ReceiverExpr::Constructed(node_text(f, src).to_string()));
+                }
+                "identifier" => (None, f),
+                _ => return None,
+            };
+            Some(ReceiverExpr::CallChain {
+                receiver: receiver.map(Arc::new),
+                method: node_text(method, src).to_string(),
+                arg_count,
+            })
+        }
+        "member_expression" | "null_aware_member_expression" => {
+            let b = dart_object(n, src)?;
+            let p = node_text(n.child_by_field_name("property")?, src).to_string();
+            Some(match b {
+                ReceiverExpr::This => ReceiverExpr::FieldChain(vec!["this".to_string(), p]),
+                ReceiverExpr::Ident(i) => ReceiverExpr::FieldChain(vec![i, p]),
+                ReceiverExpr::FieldChain(mut v) => {
+                    v.push(p);
+                    ReceiverExpr::FieldChain(v)
+                }
+                b => ReceiverExpr::Field(Arc::new(b), p),
+            })
+        }
+        "this" => Some(ReceiverExpr::This),
+        // `super.m()`: the keyword is the object, an unnamed node.
+        "super" => Some(ReceiverExpr::Ident("super".to_string())),
+        "identifier" => Some(ReceiverExpr::Ident(node_text(n, src).to_string())),
+        _ => None,
+    }
+}
+
+/// One cascade section's call on `target`, innermost first; returns the section's call as a
+/// receiver for the call written after it (`..e().f()`).
+fn dart_cascade_call(
+    cc: Node<'_>,
+    target: Option<ReceiverExpr>,
+    src: &[u8],
+    cur_type: Option<&str>,
+    cur_sym: Option<usize>,
+    facts: &mut FileFacts,
+) -> Option<ReceiverExpr> {
+    if cc.kind() != "cascade_call_expression" {
+        return None;
+    }
+    let (recv, prop) = match cc.child_by_field_name("function") {
+        Some(f) => {
+            let inner = f.child_by_field_name("object")?;
+            // `..b.c()`: `c` on the target's `b`.
+            let r = match inner.kind() {
+                "cascade_selector" => {
+                    let fld = node_text(inner.named_child(0)?, src).to_string();
+                    target.map(|t| match t {
+                        ReceiverExpr::Ident(i) => ReceiverExpr::FieldChain(vec![i, fld]),
+                        ReceiverExpr::FieldChain(mut v) => {
+                            v.push(fld);
+                            ReceiverExpr::FieldChain(v)
+                        }
+                        t => ReceiverExpr::Field(Arc::new(t), fld),
+                    })
+                }
+                _ => dart_cascade_call(inner, target, src, cur_type, cur_sym, facts),
+            };
+            (r, f.child_by_field_name("property")?)
+        }
+        None => (target, cc.child_by_field_name("property")?),
+    };
+    let args = cc.child_by_field_name("arguments");
+    let method = node_text(prop, src).to_string();
+    facts.calls.push(CallSite {
+        callee_name: method.clone(),
+        receiver: recv.clone(),
+        args: args.map(|a| ident_args(a, src)).unwrap_or_default(),
+        enclosing_symbol: cur_sym,
+        enclosing_type: cur_type.map(str::to_string),
+        line: prop.start_position().row + 1,
+        // At the `.` of `..b()`: a call on a value, not a bare one.
+        byte_offset: prop.start_byte().saturating_sub(1),
+    });
+    Some(ReceiverExpr::CallChain {
+        receiver: recv.map(Arc::new),
+        method,
+        arg_count: named_child_count(args),
+    })
+}
+
+/// `import 'u' as p show A hide B;`, `export 'u';`, `part 'u';`, `part of 'u';` as imports:
+/// `local_name` is the prefix, `*` (unprefixed), `*export`, `*part` or `*partof`;
+/// `original_name` `*`, `show:A,b` or `hide:A,b`; `module_path` the URI. A conditional import
+/// (`import 'a.dart' if (dart.library.io) 'b.dart'`) is one import per URI.
+fn dart_directive(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
+    let mut uris = Vec::new();
+    for k in named(node) {
+        match k.kind() {
+            "uri" => uris.push(k),
+            "configurable_uri" => uris.extend(named(k).into_iter().filter(|u| u.kind() == "uri")),
+            _ => {}
+        }
+    }
+    let local_name = match node.kind() {
+        "library_export" => "*export".to_string(),
+        "part_directive" => "*part".to_string(),
+        "part_of_directive" => "*partof".to_string(),
+        _ => (node.child_by_field_name("alias"))
+            .map_or("*".to_string(), |a| node_text(a, src).to_string()),
+    };
+    let mut original_name = "*".to_string();
+    for c in named(node).into_iter().filter(|c| c.kind() == "combinator") {
+        let ids: Vec<&str> = (named(c).into_iter())
+            .filter(|i| i.kind() == "identifier")
+            .map(|i| node_text(i, src))
+            .collect();
+        let kw = if node_text(c, src).starts_with("show") {
+            "show"
+        } else {
+            "hide"
+        };
+        // shortcut: only the first combinator is kept; `show A hide B` is rare.
+        if original_name == "*" {
+            original_name = format!("{kw}:{}", ids.join(","));
+        }
+    }
+    for uri in uris {
+        facts.imports.push(Import {
+            local_name: local_name.clone(),
+            original_name: original_name.clone(),
+            module_path: node_text(uri, src)
+                .trim_matches(|c| c == '\'' || c == '"')
+                .to_string(),
         });
     }
-    None
 }
 
 /// Callee of a call, past `(f)` and explicit type arguments (`f<T>()`, `o.read<T>()`).
@@ -1057,6 +1500,41 @@ fn dart_callee(call: Node<'_>) -> Option<Node<'_>> {
         return f.child_by_field_name("function").map(unwrap_parens);
     }
     Some(f)
+}
+
+/// Dart looks a bare name up lexically before it reads it as `this.m()`: inside a class that
+/// does not declare `m` itself, a top-level function `m` of the file is meant, not an inherited
+/// method.
+/// shortcut: only the file's own functions; those of the library's other parts and of imports
+/// hide an inherited member too.
+fn dart_lexical_calls(facts: &mut FileFacts, src: &[u8]) {
+    let top: Vec<&str> = (facts.symbols.iter())
+        .filter(|s| s.owner_type.is_none() && s.kind == SymbolKind::Function)
+        .map(|s| s.name.as_str())
+        .collect();
+    let declares = |t: &str, m: &str| {
+        (facts.symbols.iter()).any(|s| s.name == m && s.owner_type.as_deref() == Some(t))
+    };
+    let written_bare = |c: &CallSite| {
+        let at = c.byte_offset;
+        src.get(at..at + c.callee_name.len()) == Some(c.callee_name.as_bytes())
+    };
+    let free: Vec<usize> = (facts.calls.iter().enumerate())
+        .filter(|(_, c)| {
+            matches!(c.receiver, Some(ReceiverExpr::This))
+                && top.contains(&c.callee_name.as_str())
+                && written_bare(c)
+                && c.enclosing_type
+                    .as_deref()
+                    .is_some_and(|t| !declares(t, &c.callee_name))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    for i in free {
+        if let Some(c) = facts.calls.get_mut(i) {
+            c.receiver = None;
+        }
+    }
 }
 
 // --- Lua ---

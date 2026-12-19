@@ -385,6 +385,10 @@ struct Input {
     pkg_ref: Vec<(Id, Id)>,
     pkg_out: Vec<Id>,
     go_new: HashSet<Id>,
+    /// Dart: `Sees(fi, d)`: file `fi` sees library `d` unprefixed (its own among them);
+    /// `Open(fi)`: one it sees is a repository URI no loaded file answers.
+    sees: Vec<(Id, Id)>,
+    dart_open: HashSet<Id>,
 }
 
 /// Flattens receiver and type-source trees into expression facts.
@@ -403,6 +407,8 @@ struct Builder<'a> {
     at: usize,
     /// Go in the rules-only mode.
     go: bool,
+    /// Dart in the rules-only mode.
+    dart: bool,
 }
 
 impl<'a> Builder<'a> {
@@ -432,7 +438,7 @@ impl<'a> Builder<'a> {
         let e = self.next;
         self.next += 1;
         self.i.e_at.push((e, s, at));
-        if self.go {
+        if self.go || self.dart {
             self.i.e_file.push(self.fi as Id);
         }
         e
@@ -441,14 +447,19 @@ impl<'a> Builder<'a> {
     fn name(&mut self, n: &'a str, s: Id, at: usize) -> Id {
         let e = self.node(s, at);
         // C++'s one such keyword is `this`: a `self`, `base` or `parent` there is a value. Go has
-        // none; its extractor writes a method's receiver as `this`.
+        // none; its extractor writes a method's receiver as `this`. Dart's are `this`, `super`.
         let this = match (self.cxx, self.go) {
             (true, _) | (_, true) => n == "this",
+            _ if self.dart => n == "this",
             _ => matches!(n, "self" | "this" | "Self" | "Me" | "MyClass" | "static"),
+        };
+        let sup = match self.dart {
+            true => n == "super",
+            false => matches!(n, "super" | "base" | "MyBase" | "parent"),
         };
         if this {
             self.i.e_self.push(e);
-        } else if !self.cxx && !self.go && matches!(n, "super" | "base" | "MyBase" | "parent") {
+        } else if !self.cxx && !self.go && sup {
             self.i.e_super.push(e);
         } else {
             self.at = at;
@@ -596,9 +607,13 @@ impl<'a> Builder<'a> {
 
     fn load_file(&mut self, f: &'a FileFacts, base: Id, hot: &[bool], fi: Id) {
         let top = base + f.symbols.len() as Id;
+        // Dart: a library (the file and its parts) is what Go's package directory is.
+        let lib = (self.homes.filter(|_| self.dart))
+            .and_then(|h| h.ctx.get(self.fi))
+            .map(|c| c.lib.as_str());
         let dir = (f.path.parent().and_then(Path::to_str)).unwrap_or("");
-        let dir = self.s.id(dir);
-        if self.go {
+        let dir = self.s.id(lib.unwrap_or(dir));
+        if self.go || self.dart {
             self.i.file_dir.push(dir);
         }
         for l in &f.top_locals {
@@ -607,9 +622,9 @@ impl<'a> Builder<'a> {
             self.i
                 .local
                 .push((top, n, l.decl_byte, l.scope_span.end_byte, v));
-            // Go: a package's variables are seen by all its files.
+            // Go: a package's variables are seen by all its files (Dart: a library's).
             // PkgVar(d, n, v) <- Flag(go), FileDir(fi, d), TopLocal(fi, n, v).
-            if self.go {
+            if self.go || self.dart {
                 self.i.pkg_var.push((dir, n, v));
             }
         }
@@ -622,7 +637,8 @@ impl<'a> Builder<'a> {
             self.i.type_decl.push(tn);
             self.i.type_in.push((fi, tn));
             // FnIn(d, t, t) <- Flag(go), FileDir(fi, d), TypeDef(fi, t).    (a conversion `t(x)`)
-            if self.go {
+            // Dart: the unnamed constructor `T()`, `p.T()`.
+            if self.go || self.dart {
                 let raw = self.s.id(&t.name);
                 self.i.fn_in.push((dir, raw, tn));
             }
@@ -690,7 +706,8 @@ impl<'a> Builder<'a> {
             let (p, bd) = (self.s.id(p), self.t(bd));
             self.i.sym_bound.push((base + *i as Id, p, bd));
         }
-        for im in &f.imports {
+        // Dart: prefixes and visible libraries come with the file's context (`PkgRef`, `Sees`).
+        for im in f.imports.iter().filter(|_| !self.dart) {
             let l = self.s.id(&im.local_name);
             self.i.import_in.push((top, l));
             // C++: an alias sharing a declared type's name is meant only where the homes say.
@@ -733,7 +750,7 @@ impl<'a> Builder<'a> {
                     self.i.fn_def.push((name, ret));
                     self.i.fn_sym.push((name, id));
                     // FnIn(d, m, r) <- Flag(go), FileDir(fi, d), FnDef(fi, m, r).
-                    if self.go {
+                    if self.go || self.dart {
                         self.i.fn_in.push((dir, name, ret));
                     }
                 }
@@ -801,6 +818,17 @@ impl<'a> Builder<'a> {
 // `ModuleFile(fi, p, fj)`: module path `p` written in `fi` is file `fj` (`crate::`, `self::`,
 // `super::` from the crate root or the file's module; another crate's by its path's tail).
 
+/// Dart: a combinator `show:A,b` or `hide:A,b` (see `dart_directive`) as what it shows (all,
+/// or the names) and hides.
+pub(super) fn dart_combinator(c: &str) -> (Option<Vec<String>>, Vec<String>) {
+    let names = |l: &str| l.split(',').map(str::to_string).collect::<Vec<_>>();
+    match c.split_once(':') {
+        Some(("show", l)) => (Some(names(l)), Vec::new()),
+        Some(("hide", l)) => (None, names(l)),
+        _ => (None, Vec::new()),
+    }
+}
+
 /// Pin suffixes: a repository type's name taken from another crate, a twin nothing decides.
 const LIB: &str = "_lib";
 const ANY: &str = "_any";
@@ -817,6 +845,37 @@ pub(super) struct FileCtx {
     /// dot import); `None` for a package outside the module (the standard library, a
     /// dependency).
     pub(super) pkgs: Vec<(String, Option<PathBuf>)>,
+    /// Dart: the file's library (its defining file's path, a part's too) and the libraries it
+    /// sees.
+    pub(super) lib: String,
+    pub(super) dart: Vec<DartLib>,
+}
+
+/// Dart: a library a file sees, as an import brings it (or the file's own, prefix `""`): its
+/// prefix, its defining file (`None` outside the repository: `dart:`, another package's; the
+/// empty path for a URI of the repository no file answers), and what the `show` and `hide`
+/// combinators on the way keep.
+#[derive(Clone)]
+pub(super) struct DartLib {
+    pub(super) prefix: String,
+    pub(super) file: Option<PathBuf>,
+    pub(super) show: Option<Vec<String>>,
+    pub(super) hide: Vec<String>,
+}
+
+impl DartLib {
+    fn admits(&self, n: &str) -> bool {
+        self.show.as_ref().is_none_or(|s| s.iter().any(|x| x == n))
+            && !self.hide.iter().any(|x| x == n)
+    }
+
+    /// The library's key (`FileDir`), when the repository has it.
+    fn key(&self) -> Option<&str> {
+        self.file
+            .as_deref()
+            .and_then(Path::to_str)
+            .filter(|k| !k.is_empty())
+    }
 }
 
 /// The declarations (name, file) each (file, name) means.
@@ -855,6 +914,9 @@ pub(super) struct Homes<'a> {
     /// Go: a package is a directory; the loaded files of each.
     go: bool,
     by_dir: HashMap<&'a Path, Vec<usize>>,
+    /// Dart: the loaded files of each library, by its key.
+    dart: bool,
+    by_lib: HashMap<&'a str, Vec<usize>>,
 }
 
 impl<'a> Homes<'a> {
@@ -863,6 +925,7 @@ impl<'a> Homes<'a> {
         ctx: &'a [FileCtx],
         cxx: bool,
         go: bool,
+        dart: bool,
     ) -> Self {
         let mut decl = HashSet::new();
         let mut at: HashMap<&str, HashSet<usize>> = HashMap::new();
@@ -955,6 +1018,10 @@ impl<'a> Homes<'a> {
                 ds.len() > 1
             });
         }
+        let mut by_lib: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, c) in ctx.iter().enumerate().filter(|_| dart) {
+            by_lib.entry(c.lib.as_str()).or_default().push(i);
+        }
         let repo = at.keys().copied().collect();
         let by_path = (files.iter().enumerate())
             .map(|(i, (f, _))| (f.path.as_path(), i))
@@ -987,6 +1054,49 @@ impl<'a> Homes<'a> {
             aliases,
             go,
             by_dir,
+            dart,
+            by_lib,
+        }
+    }
+
+    /// Dart: what the type name `tok` (`T` or `p.T`) written in `fi` becomes. A name is the
+    /// declaration of a library the file sees with its prefix, as the combinators let it
+    /// through; a repository type's name no seen library declares is another library's.
+    /// Pin(fi, n, n@fk) <- Flag(dart), (Twin(n) or Wrapper(n)), Sees(fi, q, l), Admits(l, n),
+    ///     LibFile(l, fk), DeclIn(fk, n), (exactly one fk).
+    /// Pin(fi, n, n@_any) <- Flag(dart), DeclIn(_, n), Sees(fi, q, l), ..., (two or more fk).
+    /// Pin(fi, n, n@_any) <- Flag(dart), DeclIn(_, n), !Seen(fi, q, n), Sees(fi, q, l), Undecided(l).
+    /// Pin(fi, n, n@_lib) <- Flag(dart), DeclIn(_, n), !Seen(fi, q, n), !(Sees(fi, q, l), Undecided(l)).
+    /// Pin(fi, q.n, n@_lib) <- Flag(dart), !DeclIn(_, n), Sees(fi, q, _), !(Sees(fi, q, l), InRepo(l)).
+    fn pin_dart(&self, fi: usize, tok: &str) -> Option<String> {
+        let (q, n) = tok.rsplit_once('.').unwrap_or(("", tok));
+        let seen: Vec<&DartLib> = (self.ctx.get(fi)?.dart.iter())
+            .filter(|l| l.prefix == q)
+            .collect();
+        // `Color.red`: no prefix `Color`, a type's member.
+        if seen.is_empty() && !q.is_empty() {
+            return None;
+        }
+        if !self.repo.contains(n) {
+            let outside = !q.is_empty() && seen.iter().all(|l| l.file.is_none());
+            return outside.then(|| format!("{n}@{LIB}"));
+        }
+        let libs: Vec<&&DartLib> = seen.iter().filter(|l| l.admits(n)).collect();
+        let mut decl: Vec<usize> = (libs.iter())
+            .filter_map(|l| l.key())
+            .flat_map(|k| self.by_lib.get(k).into_iter().flatten())
+            .copied()
+            .filter(|&fk| self.decl.contains(&(fk, n)))
+            .collect();
+        decl.sort_unstable();
+        decl.dedup();
+        let undecided =
+            (libs.iter()).any(|l| l.file.as_deref().is_some_and(|p| p.as_os_str().is_empty()));
+        match decl.as_slice() {
+            [fk] if self.twins.contains(n) || WRAPPERS.contains(&n) => Some(format!("{n}@{fk}")),
+            [_] => None,
+            [] if !undecided => Some(format!("{n}@{LIB}")),
+            _ => Some(format!("{n}@{ANY}")),
         }
     }
 
@@ -1525,6 +1635,28 @@ impl<'a> Homes<'a> {
                 .filter(|&i| dir(i) != hd && !dotted(i))
                 .collect();
         }
+        // Dart: a bare call names the function its library declares, else an unprefixed
+        // import's, as the combinators let it through.
+        // Elsewhere(fi) <- Flag(dart), Home(h), (lib(fi) != lib(h)), FnIn(lib(fi), m).
+        // Elsewhere(fi) <- Flag(dart), Home(h), (lib(fi) != lib(h)), !(Sees(fi, lib(h)), Admits(m)).
+        if self.dart {
+            let lib = |i: usize| self.ctx.get(i).map(|c| c.lib.as_str());
+            let hl = lib(home);
+            let declares = |l: Option<&str>| {
+                (l.and_then(|l| self.by_lib.get(l)).into_iter().flatten()).any(|&j| {
+                    (self.files.get(j)).is_some_and(|f| {
+                        (f.0.symbols.iter()).any(|s| s.name == m && s.owner_type.is_none())
+                    })
+                })
+            };
+            let sees = |i: usize| {
+                (self.ctx.get(i).into_iter().flat_map(|c| &c.dart))
+                    .any(|l| l.prefix.is_empty() && l.key() == hl && l.admits(m))
+            };
+            return (0..self.files.len())
+                .filter(|&i| lib(i) != hl && (declares(lib(i)) || !sees(i)))
+                .collect();
+        }
         let own = |fi: usize, f: &FileFacts| {
             let free = |s: &crate::ir::SymbolDef| {
                 s.name == m && s.owner_type.is_none() && s.kind == SymbolKind::Function
@@ -1545,7 +1677,9 @@ impl<'a> Homes<'a> {
 
     /// Type text `t` written in `fi` with its names pinned; `None` when nothing changes.
     fn rewrite(&self, fi: usize, t: &str, pos: usize) -> Option<String> {
-        let is_tok = |c: char| c.is_alphanumeric() || c == '_' || c == ':' || self.go && c == '.';
+        let is_tok = |c: char| {
+            c.is_alphanumeric() || c == '_' || c == ':' || (self.go || self.dart) && c == '.'
+        };
         // Built only once a name changes: most texts pin nothing.
         let mut out: Option<String> = None;
         // `t[..copied]` is in `out`; `t[..at]` is scanned.
@@ -1560,6 +1694,7 @@ impl<'a> Homes<'a> {
             let last = tok.rsplit("::").next().unwrap_or(tok);
             let new = match tok.contains("::") {
                 _ if self.go => memo(&self.pinned, fi, tok, || self.pin_go(fi, tok)),
+                _ if self.dart => memo(&self.pinned, fi, tok, || self.pin_dart(fi, tok)),
                 _ if self.cxx && self.twins.contains(last) => self.pin_cxx(fi, tok, pos),
                 _ if self.cxx && self.aliases.contains_key(last) => self.alias_cxx(fi, tok, pos),
                 true => self.pin_path(fi, tok),
@@ -1849,6 +1984,7 @@ pub(super) fn family(l: LangId) -> (&'static [LangId], Flags) {
         trait_supers: l == Rust,
         cxx: matches!(l, C | Cpp),
         go: l == Go,
+        dart: l == Dart,
     };
     match l {
         TypeScript | JavaScript => (&[TypeScript, JavaScript], f(false, false, false)),
@@ -1861,6 +1997,7 @@ pub(super) fn family(l: LangId) -> (&'static [LangId], Flags) {
         Go => (&[Go], f(false, structural, false)),
         Python => (&[Python], f(false, false, false)),
         Rust => (&[Rust], f(false, false, false)),
+        Dart => (&[Dart], f(this, false, ext)),
         _ => (&[], f(false, false, false)),
     }
 }
@@ -1879,6 +2016,9 @@ pub(super) struct Flags {
     /// Go in the rules-only mode: packages are directories, embedding promotes methods
     /// without subtyping, interfaces are satisfied by method sets.
     go: bool,
+    /// Dart in the rules-only mode: libraries are files (with their parts), imported with or
+    /// without a prefix; every method is virtual; mixins apply over the superclass.
+    dart: bool,
 }
 
 /// Whether the rules decide the call sites of `f`: a file of `langs`, or with `headers` a C
@@ -1951,7 +2091,8 @@ pub(super) fn callers<'a>(
 ) -> Callers {
     let cxx = flags.cxx && only.is_some();
     let go = flags.go && only.is_some();
-    let homes = only.map(|o| Homes::new(files, o.ctx, cxx, go));
+    let dart = flags.dart && only.is_some();
+    let homes = only.map(|o| Homes::new(files, o.ctx, cxx, go, dart));
     let mut b = Builder {
         s: Strings::default(),
         i: Input::default(),
@@ -1962,6 +2103,7 @@ pub(super) fn callers<'a>(
         cxx,
         at: 0,
         go,
+        dart,
     };
     let mut sites = Vec::new();
     let mut path_calls = HashSet::new();
@@ -2028,14 +2170,17 @@ pub(super) fn callers<'a>(
     // Go: which names are imports, of a package of the module (its directory) or outside it.
     // PkgRef(e, d) <- Flag(go), EName(e, n), EFile(e, fi), PkgOf(fi, n, d).
     // PkgOut(e) <- Flag(go), EName(e, n), EFile(e, fi), Import(fi, n, p), OutsideModule(p).
-    if let Some(o) = only.filter(|_| go) {
+    // Dart: a prefix names each library its import reaches (`PkgOf(fi, p, d)`).
+    if let Some(o) = only.filter(|_| go || dart) {
         let named: Vec<(Id, Option<&Path>)> = (b.i.e_name.iter())
-            .filter_map(|&(e, n)| {
-                let fi = *b.i.e_file.get(e as usize)? as usize;
-                let n = b.s.strs.get(n as usize)?;
-                let pkgs = &o.ctx.get(fi)?.pkgs;
-                let (_, d) = pkgs.iter().find(|(l, _)| l == n)?;
-                Some((e, d.as_deref()))
+            .flat_map(|&(e, n)| {
+                let fi = b.i.e_file.get(e as usize).map(|&fi| fi as usize);
+                let n = b.s.strs.get(n as usize);
+                let pkgs = (fi.and_then(|fi| o.ctx.get(fi)).zip(n))
+                    .map(|(c, n)| (c.pkgs.iter()).filter(move |(l, _)| l == n.as_ref()));
+                pkgs.into_iter()
+                    .flatten()
+                    .map(move |(_, d)| (e, d.as_deref()))
             })
             .collect();
         // PkgRef(e, d) <- Flag(go), EName(e, n), EFile(e, fi), Undecided(fi, n), FileDir(_, d).
@@ -2055,6 +2200,27 @@ pub(super) fn callers<'a>(
                 None => b.i.pkg_out.push(e),
             }
         }
+        // Sees(fi, d) <- Flag(dart), DartLib(fi, "", d).
+        // Open(fi) <- Flag(dart), DartLib(fi, _, d), (Undecided(d) or !Loaded(d)).
+        for (fi, c) in o.ctx.iter().enumerate().filter(|_| dart) {
+            let by_lib = homes.as_ref().map(|h| &h.by_lib);
+            for l in &c.dart {
+                let key = l
+                    .key()
+                    .filter(|k| by_lib.is_some_and(|m| m.contains_key(k)));
+                match key {
+                    Some(k) if l.prefix.is_empty() => {
+                        let d = b.s.cow(Cow::Owned(k.to_string()));
+                        b.i.sees.push((fi as Id, d));
+                    }
+                    Some(_) => {}
+                    None if l.file.is_some() => {
+                        b.i.dart_open.insert(fi as Id);
+                    }
+                    None => {}
+                }
+            }
+        }
     }
     let (o, m) = (b.s.id(owner), b.s.id(name));
     // The queried owner as each of its definitions' files names it, and undecided.
@@ -2068,6 +2234,7 @@ pub(super) fn callers<'a>(
             let pin = |fi| match () {
                 _ if cxx => h.pin_cxx(fi, owner, *at),
                 _ if go => h.pin_go(fi, owner),
+                _ if dart => h.pin_dart(fi, owner),
                 _ => h.pin(fi, owner),
             };
             match h.loaded(p).and_then(pin) {
@@ -2168,15 +2335,22 @@ pub(super) fn callers<'a>(
         repo_mods,
         go,
         lib_o,
-        // The named file's directory, else the definitions' (one the diff removed too).
+        // The named file's directory, else the definitions' (one the diff removed too); Dart:
+        // their libraries, of the loaded ones.
         fn_dirs: (only.into_iter())
             .flat_map(|o| match o.home {
                 Some(h) => vec![h],
                 None => o.def_files.iter().map(|(p, _)| p.as_path()).collect(),
             })
-            .filter_map(|p| p.parent()?.to_str())
-            .map(|d| b.s.cow(Cow::Owned(d.to_string())))
+            .filter_map(|p| match dart {
+                true => (homes.as_ref()?.loaded(p))
+                    .and_then(|fi| only?.ctx.get(fi))
+                    .map(|c| c.lib.clone()),
+                false => p.parent()?.to_str().map(str::to_string),
+            })
+            .map(|d| b.s.cow(Cow::Owned(d)))
             .collect(),
+        dart,
     };
     let funcs = Funcs::new(&mut b.s, cxx);
     let mut consts = consts;
@@ -2192,7 +2366,9 @@ pub(super) fn callers<'a>(
             // Go: an undecided name of no twins is the repository's one, if any.
             // Super(n@_any, n) <- Flag(go), Undecided(n@_any), !Twin(n).
             let twin = homes.as_ref().is_some_and(|h| h.twins.contains(n));
-            if let Some(v) = (b.s.strs.iter().position(|t| t == n)).filter(|_| go && !twin) {
+            if let Some(v) =
+                (b.s.strs.iter().position(|t| t == n)).filter(|_| (go || dart) && !twin)
+            {
                 consts.undecided.push((a, v as Id));
             }
         }
@@ -2235,7 +2411,7 @@ pub(super) fn callers<'a>(
         let t = text(x);
         match t.split_once('@') {
             Some((n, h)) => match (h.parse::<usize>().ok()).and_then(|fk| only?.ctx.get(fk)) {
-                Some(_) if go && !homes.as_ref().is_some_and(|h| h.twins.contains(n)) => {
+                Some(_) if (go || dart) && !homes.as_ref().is_some_and(|h| h.twins.contains(n)) => {
                     n.to_string()
                 }
                 Some(c) => format!("{}.{n}", c.key),
@@ -2411,6 +2587,8 @@ struct Consts {
     go: bool,
     lib_o: Option<Id>,
     fn_dirs: Vec<Id>,
+    /// Dart in the rules-only mode (`fn_dirs` holds the function's libraries).
+    dart: bool,
 }
 
 /// The string functions as relations over every interned string, closed under themselves
@@ -2705,7 +2883,9 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
     let bare_name = |e: Id| !set(&has_local, e) && !set(&param_hit, e) && !set(&has_field, e);
     let pkg_ref: Relation<(Id, Id)> =
         Relation::from_iter((inp.pkg_ref.iter()).copied().filter(|&(e, _)| bare_name(e)));
-    let mod_path: Relation<Id> = match k.go {
+    // Dart: a module path is an import's prefix.
+    // ModPath(e) <- Flag(dart), PkgRef(e, _), !HasLocal(e), !ParamHit(e), !HasField(e).
+    let mod_path: Relation<Id> = match k.go || k.dart {
         true => Relation::from_iter(pkg_ref.iter().map(|&(e, _)| e)),
         false => Relation::from_iter(
             inp.e_name
@@ -2718,20 +2898,29 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
     // PkgVal(e, v) <- Flag(go), EName(e, n), !HasLocal(e), !ParamHit(e), !PkgRef(e, _), EFile(e, fi),
     //     FileDir(fi, d), PkgVar(d, n, v).
     // PkgVal(e, v) <- Flag(go), EField(e, b, f), PkgRef(b, d), PkgVar(d, f, v).
+    // Dart: a library's top-level variable, named bare in a file seeing the library or
+    // through a prefix.
+    // PkgVal(e, v) <- Flag(dart), EName(e, n), !HasLocal(e), !ParamHit(e), !HasField(e),
+    //     !PkgRef(e, _), EFile(e, fi), Sees(fi, d), PkgVar(d, n, v).
+    let sees: Relation<(Id, Id)> = Relation::from_iter(inp.sees.iter().copied());
     let mut pkg_val: Vec<(Id, Id)> = Vec::new();
-    if k.go {
+    if k.go || k.dart {
         let vars: ByPair<Id> =
             Relation::from_iter(inp.pkg_var.iter().map(|&(d, n, v)| ((d, n), v)));
-        let dir_of = |e: Id| {
-            let fi = inp.e_file.get(e as usize)?;
-            inp.file_dir.get(*fi as usize).copied()
+        let dirs_of = |e: Id| -> Vec<Id> {
+            let Some(&fi) = inp.e_file.get(e as usize) else {
+                return Vec::new();
+            };
+            match k.dart {
+                true => get(&sees, fi).collect(),
+                false => inp.file_dir.get(fi as usize).copied().into_iter().collect(),
+            }
         };
         for &(e, n) in inp.e_name.iter() {
-            if bare_name(e)
-                && get(&pkg_ref, e).next().is_none()
-                && let Some(d) = dir_of(e)
-            {
-                pkg_val.extend(get(&vars, (d, n)).map(|v| (e, v)));
+            if bare_name(e) && get(&pkg_ref, e).next().is_none() {
+                for d in dirs_of(e) {
+                    pkg_val.extend(get(&vars, (d, n)).map(|v| (e, v)));
+                }
             }
         }
         for &(e, b, fl) in inp.e_field.iter() {
@@ -2860,6 +3049,20 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
             seeds.extend(d.into_iter().flat_map(|d| fn_in_ret(d, mm)).map(|r| (e, r)));
             continue;
         }
+        // Dart: `f()`, `Foo()` is a function or class of a library the file sees; with none,
+        // any declaration of the name (a library no loaded file answers).
+        // ExprType(e, r) <- Flag(dart), Need(e), ECallFree(e, m), EFile(e, fi), Sees(fi, d),
+        //     FnIn(d, m, r), (!r.is_empty()).
+        if k.dart {
+            let fi = inp.e_file.get(e as usize).copied();
+            let rs: Vec<Id> = (fi.into_iter().flat_map(|fi| get(&sees, fi)))
+                .flat_map(|d| fn_in_ret(d, mm))
+                .collect();
+            if !rs.is_empty() {
+                seeds.extend(rs.into_iter().map(|r| (e, r)));
+                continue;
+            }
+        }
         // ExprType(e, r) <- Need(e), ECallFree(e, m), FnDef(m, r), (!r.is_empty()).
         seeds.extend(fn_ret(mm).map(|r| (e, r)));
         // `Foo()` constructs in Python, Kotlin, Swift, Scala.
@@ -2896,7 +3099,7 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
     // ExprType(e, r) <- Flag(go), Need(e), ECall(e, b, m), PkgRef(b, d), FnIn(d, m, r),
     //     (!r.is_empty()).
     for &(e, b, mm) in inp.e_call.iter().filter(|(e, _, _)| needed(e)) {
-        if k.go {
+        if k.go || k.dart {
             seeds.extend(
                 get(&pkg_ref, b)
                     .flat_map(|d| fn_in_ret(d, mm))
@@ -3247,7 +3450,7 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
     // Go: only an import of a package outside the module.
     // Ext(e) <- Flag(go), Need(e), PkgOut(e), !HasLocal(e), !ParamHit(e).
     for &(e, n) in inp.e_name.iter().filter(|(e, _)| needed(e)) {
-        let outside = match k.go {
+        let outside = match k.go || k.dart {
             true => inp.pkg_out.contains(&e),
             false => imported(e, n) && !set(&type_decl, n),
         };
@@ -3293,7 +3496,8 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
     // be its element; a repository type's (`Match<&Glob>`) has its own methods.
     // RecvTy(c, h) <- Flag(only), CallRecv(c, e), ExprType(e, t), !TypeDecl(head(t)),
     //     let Some(el) = elem(t), let h = head(el), (!h.is_empty()).
-    if k.only {
+    // Dart writes an element as one (`xs[i]`, `await f`, for-in): not so.
+    if k.only && !k.dart {
         let rt = Relation::from_join(&recv_by_e, &expr_type, |_, &c, &t| (t, c));
         let rt = Relation::from_iter(
             (rt.iter().copied()).filter(|&(t, _)| !get(&f.head, t).any(|h| set(&type_decl, h))),
@@ -3304,7 +3508,8 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
     }
     let call_in: Relation<(Id, Id)> = Relation::from_iter(inp.call_in.iter().copied());
     let defines_m = |t: Id| set(&defines, (t, m));
-    if k.f1 && o != k.empty {
+    // Dart: the extractor writes the implicit `this`; a bare call left is a function's.
+    if k.f1 && o != k.empty && !k.dart {
         // Implicit `this`: a bare call inside a class calls its own (or an inherited) method.
         // RecvTy(c, t) <- Flag(1), Query(o, m), (!o.is_empty()), Call(c, m), CallBare(c),
         //     CallIn(c, t), !QualCall(c).
@@ -3410,10 +3615,14 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
     // virtual (an `override` below `x` implies a virtual one above it); otherwise it binds to
     // the first declaration up from `x`.
     // Virtual(x) <- Flag(5), VirtualDecl(t, m), (t == x or Sub(x, t) or Sub(t, x)).
+    // Dart: every method is virtual.
+    // Virtual(x) <- Flag(dart).
     let virt = |x: Id| {
-        (inp.virt.iter()).any(|&(t, mm)| mm == m && (t == x || is_sub(x, t) || is_sub(t, x)))
+        k.dart
+            || (inp.virt.iter()).any(|&(t, mm)| mm == m && (t == x || is_sub(x, t) || is_sub(t, x)))
     };
-    let overriders: Vec<Id> = match k.f5 {
+    let cxx_like = k.f5 || k.dart;
+    let overriders: Vec<Id> = match cxx_like {
         true => (defines.iter())
             .filter(|&&(_, mm)| mm == m)
             .map(|&(y, _)| y)
@@ -3458,7 +3667,7 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
     let pkg_names: HashSet<Id> = (inp.pkg_out.iter().copied())
         .chain(pkg_ref.iter().map(|&(e, _)| e))
         .collect();
-    let go_pkg = |e: Id| k.go && pkg_names.contains(&e);
+    let go_pkg = |e: Id| (k.go || k.dart) && pkg_names.contains(&e);
     if let Some((own, free)) = &k.bare {
         let call_file: Relation<(Id, Id)> = Relation::from_iter(inp.call_file.iter().copied());
         for &c in &inp.call_bare {
@@ -3537,6 +3746,15 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
         let lib = k.lib_o.is_some_and(|l| rx.contains(&l));
         (lib && !ms.contains(&m)).then_some(3)
     };
+    // Dart: `super.m()` binds statically, to the first `m` up from the superclass: no override
+    // below it runs, nor the owner's when the superclass is above the owner.
+    // SuperCall(c) <- Flag(dart), CallRecv(c, e), ESuper(e).
+    let on_super = |c: Id| {
+        k.dart
+            && recv_of
+                .get(&c)
+                .is_some_and(|e| inp.e_super.binary_search(e).is_ok())
+    };
     for &(c, x) in recv_ty.iter().filter(|_| k.bare.is_none()) {
         if is_o(x) {
             // Hit(c, 0) <- Query(o, m), Call(c, m), RecvTy(c, o), CallRecv(c, e), !Erased(e).
@@ -3568,22 +3786,29 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
         //     Sub(y, o), Defines(y, m).
         // Hit(c, 1) <- Flag(5), Query(o, m), Call(c, m), RecvTy(c, x), Sub(x, o), Virtual(x),
         //     Sub(y, x), Defines(y, m).
+        // Dart: a mixin applied on the way overrides the superclass's `m` (`class X extends O
+        // with M`): a mixin `x` has that the owner has not.
+        // Hit(c, 1) <- Flag(dart), Query(o, m), Call(c, m), RecvTy(c, x), Sub(x, o), Sub(x, y),
+        //     TraitDef(y), Defines(y, m), !Sub(o, y), (y != o).
         if sub_o(x) && k.any != Some(x) {
             let middle = || {
-                (overriders.iter())
-                    .any(|&y| is_sub(x, y) && !is_o(y) && os.iter().any(|&o| is_sub(y, o)))
+                (overriders.iter()).any(|&y| {
+                    let mixin = k.dart && set(&trait_def, y) && !o_sub(y);
+                    is_sub(x, y) && !is_o(y) && (mixin || os.iter().any(|&o| is_sub(y, o)))
+                })
             };
-            let below = || virt(x) && overriders.iter().any(|&y| is_sub(y, x));
-            let hier = defines_m(x) || k.f5 && (middle() || below());
+            let below = || virt(x) && !on_super(c) && overriders.iter().any(|&y| is_sub(y, x));
+            let hier = defines_m(x) || cxx_like && (middle() || below());
             hits.push((c, u8::from(hier), x));
         }
         // Hit(c, 1) <- Query(o, m), Call(c, m), RecvTy(c, tr), Sub(o, tr), Defines(tr, m),
-        //     (!Flag(4) or TraitDef(tr)).
+        //     (!Flag(4) or TraitDef(tr)), !SuperCall(c).
         // C++: or `tr` inherits the `m` the owner overrides (`Other* o; o->m()`, `Sub : Other`).
         // Hit(c, 1) <- Flag(5), Query(o, m), Defines(o, m), Call(c, m), RecvTy(c, tr),
         //     Sub(o, tr), Sub(tr, a), Defines(a, m).
-        let inherits = || k.f5 && o_defines && overriders.iter().any(|&a| is_sub(x, a));
-        if o_sub(x) && (defines_m(x) || inherits()) && (!k.f4 || set(&trait_def, x)) {
+        let inherits = || cxx_like && o_defines && overriders.iter().any(|&a| is_sub(x, a));
+        if o_sub(x) && (defines_m(x) || inherits()) && (!k.f4 || set(&trait_def, x)) && !on_super(c)
+        {
             hits.push((c, 1, x));
         }
         // A value known only by its bound (`S: Store`) may be the queried implementor.
@@ -3603,8 +3828,33 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
     // Hit(c, 0) <- Flag(only), Query(o, m), (o.is_empty()), Call(c, m), CallBare(c),
     //     Defines(_, m).
     let any_def = k.only && defines.iter().any(|&(_, mm)| mm == m);
+    // Dart: the function of the file's own library, else of a library it sees; one it may see
+    // through a library no loaded file answers, probably.
+    // Hit(c, 0) <- Flag(dart), Query("", m), CallBare(c), CallFile(c, fi), FileDir(fi, l),
+    //     FnIn(l, m, _), FnDir(l).
+    // Hit(c, 0) <- Flag(dart), Query("", m), CallBare(c), CallFile(c, fi), FileDir(fi, l),
+    //     !FnIn(l, m, _), Sees(fi, d), FnIn(d, m, _), FnDir(d).
+    // Hit(c, 3) <- Flag(dart), Query("", m), CallBare(c), CallFile(c, fi), !(Sees(fi, d),
+    //     FnIn(d, m, _)), Open(fi).
+    let call_file_r: Relation<(Id, Id)> = Relation::from_iter(inp.call_file.iter().copied());
+    let dart_free = |c: Id| -> Option<u8> {
+        if !k.dart || k.fn_dirs.is_empty() {
+            return Some(0);
+        }
+        let fi = get(&call_file_r, c).next()?;
+        let has = |d: Id| get(&fn_in, (d, m)).next().is_some();
+        let own = inp.file_dir.get(fi as usize).copied().filter(|&l| has(l));
+        let mut from: Vec<Id> = own.into_iter().collect();
+        if from.is_empty() {
+            from = get(&sees, fi).filter(|&d| has(d)).collect();
+        }
+        match from.is_empty() {
+            true => inp.dart_open.contains(&fi).then_some(3),
+            false => from.iter().any(|d| k.fn_dirs.contains(d)).then_some(0),
+        }
+    };
     if k.bare.is_none() && o == k.empty && (fn_names.contains(&m) || any_def) {
-        hits.extend(inp.call_bare.iter().map(|&c| (c, 0, k.empty)));
+        hits.extend((inp.call_bare.iter()).filter_map(|&c| dart_free(c).map(|l| (c, l, k.empty))));
     }
     // C#/VB extension methods: the receiver is the extended (`this`) parameter.
     if k.f3 {
@@ -3649,7 +3899,7 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
     // Hit(c, 0) <- Flag(go), Query("", m), FnDir(d), CallRecv(c, e), PkgRef(e, d).
     // Hit(c, 0) <- Flag(go), Query("", m), !FnDir(_), CallRecv(c, e), PkgRef(e, d), FnIn(d, m, _).
     // Hit(c, 0) <- Flag(go), Query("", m), !FnDir(_), CallRecv(c, e), PkgRef(e, _), !FnIn(_, m, _).
-    if k.go && o == k.empty {
+    if (k.go || k.dart) && o == k.empty {
         let e_names: HashMap<Id, Id> = inp.e_name.iter().copied().collect();
         let fn_anywhere = fn_in.iter().any(|&((_, mm), _)| mm == m);
         for &(c, e) in &inp.call_recv {
@@ -3662,7 +3912,7 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
             }
         }
     }
-    if o == k.empty && fn_names.contains(&m) && !k.go {
+    if o == k.empty && fn_names.contains(&m) && !k.go && !k.dart {
         let e_names: HashMap<Id, Id> = inp.e_name.iter().copied().collect();
         let files: HashMap<Id, Id> = inp.call_file.iter().copied().collect();
         let named_mod = |c: Id, e: Id| match (files.get(&c), e_names.get(&e)) {
@@ -3850,7 +4100,7 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
         // Go: a package's value or function read through its import (`clock.Epoch`).
         // Want(f) <- Flag(go), Need(e), (EField(e, b, f) or ECall(e, b, f)), PkgRef(b, _).
         let pkg_reads = (inp.e_field.iter().chain(inp.e_call.iter()))
-            .filter(|(e, b, _)| k.go && needed(e) && get(&pkg_ref, *b).next().is_some())
+            .filter(|(e, b, _)| (k.go || k.dart) && needed(e) && get(&pkg_ref, *b).next().is_some())
             .map(|&(_, _, f)| f);
         let free = (inp.e_call_free.iter())
             .filter(|(e, _)| needed(e))
@@ -3907,6 +4157,8 @@ mod tests {
                 }),
                 crates: Vec::new(),
                 pkgs: Vec::new(),
+                lib: String::new(),
+                dart: Vec::new(),
             })
             .collect();
         // The definition: the first symbol of the name in the named file.
@@ -4674,6 +4926,8 @@ mod tests {
                         (i.local_name.clone(), d)
                     })
                     .collect(),
+                lib: String::new(),
+                dart: Vec::new(),
             })
             .collect();
         let at = (facts.iter().find(|f| f.path == path(def)))
@@ -4829,5 +5083,296 @@ mod tests {
                    func tick(ts []*Task) {\n\tfor _, t := range ts {\n\t\tt.Run(1)\n\t}\n}\n";
         let got = go_rows(&[("a/a.go", src)], "Task", "Run", "a/a.go");
         assert_eq!(lines(&got), [(9, Confidence::Exact)]);
+    }
+
+    /// Dart rows (file, line, label, reason) for `owner.name` defined in `def`; files at
+    /// `/x/lib/`, package `app`; libraries resolved as the session does (parts, exports and
+    /// combinators), a URI no file answers undecided.
+    fn dart_rows(
+        files: &[(&str, &str)],
+        owner: &str,
+        name: &str,
+        def: &str,
+    ) -> Vec<(String, usize, Confidence, String)> {
+        let path = |p: &str| PathBuf::from(format!("/x/lib/{p}"));
+        let facts: Vec<FileFacts> = (files.iter())
+            .filter_map(|(p, src)| crate::lang::parse_file(&path(p), src.as_bytes()))
+            .collect();
+        let pairs: Vec<(&FileFacts, &str)> =
+            facts.iter().zip(files).map(|(f, (_, s))| (f, *s)).collect();
+        let resolve = |from: &Path, uri: &str| -> Option<PathBuf> {
+            let p = match uri.strip_prefix("package:app/") {
+                Some(r) => path(r),
+                None if uri.contains(':') => return None,
+                None => from.parent()?.join(uri),
+            };
+            Some(match facts.iter().any(|f| f.path == p) {
+                true => p,
+                false => PathBuf::new(),
+            })
+        };
+        let imports = |p: &Path| -> Vec<crate::ir::Import> {
+            (facts.iter().find(|f| f.path == p)).map_or_else(Vec::new, |f| f.imports.clone())
+        };
+        let ctx: Vec<FileCtx> = (facts.iter())
+            .map(|f| {
+                let lib = (f.imports.iter().find(|i| i.local_name == "*partof"))
+                    .and_then(|i| resolve(&f.path, &i.module_path))
+                    .filter(|l| !l.as_os_str().is_empty())
+                    .unwrap_or_else(|| f.path.clone());
+                let mut dart = vec![DartLib {
+                    prefix: String::new(),
+                    file: Some(lib.clone()),
+                    show: None,
+                    hide: Vec::new(),
+                }];
+                for i in imports(&lib) {
+                    if i.local_name.starts_with('*') && i.local_name != "*" {
+                        continue;
+                    }
+                    let prefix = if i.local_name == "*" {
+                        String::new()
+                    } else {
+                        i.local_name
+                    };
+                    let (show, hide) = dart_combinator(&i.original_name);
+                    let mut stack = vec![(resolve(&lib, &i.module_path), show, hide)];
+                    while let Some((file, show, hide)) = stack.pop() {
+                        for e in file.iter().flat_map(|f| imports(f)) {
+                            if e.local_name != "*export" {
+                                continue;
+                            }
+                            let (s2, h2) = dart_combinator(&e.original_name);
+                            let s = match (&show, s2) {
+                                (Some(a), Some(b)) => {
+                                    Some(b.into_iter().filter(|n| a.contains(n)).collect())
+                                }
+                                (a, b) => a.clone().or(b),
+                            };
+                            let h = hide.iter().cloned().chain(h2).collect();
+                            let from = file.clone().unwrap_or_default();
+                            stack.push((resolve(&from, &e.module_path), s, h));
+                        }
+                        dart.push(DartLib {
+                            prefix: prefix.clone(),
+                            file,
+                            show,
+                            hide,
+                        });
+                    }
+                }
+                let pkgs = (dart.iter().filter(|l| !l.prefix.is_empty()))
+                    .map(|l| (l.prefix.clone(), l.file.clone()))
+                    .collect();
+                FileCtx {
+                    key: f
+                        .path
+                        .file_stem()
+                        .map_or(String::new(), |s| s.to_string_lossy().into_owned()),
+                    external: HashSet::new(),
+                    crates: Vec::new(),
+                    pkgs,
+                    lib: lib.to_string_lossy().into_owned(),
+                    dart,
+                }
+            })
+            .collect();
+        let at = (facts.iter().find(|f| f.path == path(def)))
+            .and_then(|f| f.symbols.iter().find(|s| s.name == name))
+            .map_or(0, |s| s.span.start_byte);
+        let def_files = vec![(path(def), at)];
+        let o = Only {
+            ctx: &ctx,
+            def_files: &def_files,
+            bare: None,
+            home: owner.is_empty().then(|| def_files[0].0.as_path()),
+            langs: &[LangId::Dart],
+            headers: false,
+            meant: None,
+        };
+        let (_, flags) = family(LangId::Dart);
+        let (hits, ..) = callers(&pairs, owner, name, flags, &HashSet::new(), Some(&o));
+        let mut out: Vec<_> = (hits.into_iter())
+            .filter_map(|(fi, ci, l, r)| {
+                let line = facts.get(fi)?.calls.get(ci)?.line;
+                Some((files.get(fi)?.0.to_string(), line, l, r))
+            })
+            .collect();
+        out.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+        out
+    }
+
+    fn file_lines(rows: &[(String, usize, Confidence, String)]) -> Vec<(&str, usize, Confidence)> {
+        rows.iter().map(|r| (r.0.as_str(), r.1, r.2)).collect()
+    }
+
+    const DART_A: &str = "class Repo {\n  void save() {}\n}\n";
+
+    #[test]
+    fn dart_twins_follow_imports_prefixes_exports_and_parts() {
+        let main = "import 'b.dart';\nimport 'a.dart' as pa;\nvoid run() {\n  Repo().save();\n  \
+                    pa.Repo().save();\n  final r = pa.Repo();\n  r.save();\n}\n";
+        // `hub.dart` hides a's `Repo`: b's is seen through it.
+        let hub = "export 'a.dart' hide Repo;\nexport 'b.dart';\n";
+        let via = "import 'package:app/hub.dart';\nvoid go(Repo r) {\n  r.save();\n}\n";
+        let lib = "import 'a.dart';\npart 'p.dart';\n";
+        let part = "part of 'lib.dart';\nvoid inPart() {\n  Repo().save();\n}\n";
+        let files = [
+            ("a.dart", DART_A),
+            ("b.dart", DART_A),
+            ("main.dart", main),
+            ("hub.dart", hub),
+            ("via.dart", via),
+            ("lib.dart", lib),
+            ("p.dart", part),
+        ];
+        let got = dart_rows(&files, "Repo", "save", "a.dart");
+        let want = [
+            ("main.dart", 5, Confidence::Exact),
+            ("main.dart", 7, Confidence::Exact),
+            ("p.dart", 3, Confidence::Exact),
+        ];
+        assert_eq!(file_lines(&got), want, "{got:?}");
+        let got = dart_rows(&files, "Repo", "save", "b.dart");
+        let want = [
+            ("main.dart", 4, Confidence::Exact),
+            ("via.dart", 3, Confidence::Exact),
+        ];
+        assert_eq!(file_lines(&got), want, "{got:?}");
+    }
+
+    #[test]
+    fn dart_mixins_and_middle_overrides_decide_hierarchy() {
+        let src = "mixin M {\n  void ship() {}\n}\nclass Base {\n  void ship() {}\n}\n\
+                   class Order extends Base with M {}\nclass Mid extends Base {\n  void ship() {}\n}\n\
+                   class Leaf extends Mid {}\nclass Plain extends Base {}\n\
+                   void run(Order o, Leaf l, Plain p) {\n  o.ship();\n  l.ship();\n  p.ship();\n}\n";
+        let files = [("app.dart", src)];
+        let got = dart_rows(&files, "M", "ship", "app.dart");
+        assert_eq!(lines(&got), [(14, Confidence::Exact)], "{got:?}");
+        let at = |o: &str| lines(&dart_rows(&files, o, "ship", "app.dart"));
+        // Base's `ship` runs on a Plain only; M's runs on an Order, Mid's on a Leaf.
+        let want = [
+            (14, Confidence::Hierarchy),
+            (15, Confidence::Hierarchy),
+            (16, Confidence::Exact),
+        ];
+        assert_eq!(at("Base"), want);
+        assert_eq!(at("Mid"), [(15, Confidence::Exact)]);
+    }
+
+    #[test]
+    fn dart_receivers_are_typed_from_syntax() {
+        let src = "class Order {\n  Order();\n  Order.named();\n  factory Order.make() => Order();\n  \
+                   static Order of() => Order();\n  void ship() {}\n  void pack() {}\n}\n\
+                   class Other {\n  void ship() {}\n}\nclass Repo {\n  Order get current => Order();\n  \
+                   late Order last;\n  Future<Order> load() async => Order();\n}\n\
+                   final top = Order();\n\
+                   void run(Repo r, List<Order> xs, Map<String, Order> m, Other x) async {\n  \
+                   final a = Order.named();\n  a.ship();\n  var b = Order.make();\n  b.ship();\n  \
+                   Order.of().ship();\n  r.current.ship();\n  r.last.ship();\n  \
+                   (await r.load()).ship();\n  for (final o in xs) {\n    o.ship();\n  }\n  \
+                   m['k']!.ship();\n  top.ship();\n  Order()\n    ..pack()\n    ..ship();\n  \
+                   const c = Order();\n  r.current?.ship();\n  x.ship();\n  xs.forEach((o) => o.ship());\n}\n";
+        let got = dart_rows(&[("app.dart", src)], "Order", "ship", "app.dart");
+        let want: Vec<(usize, Confidence)> = [20, 22, 23, 24, 25, 26, 28, 30, 31, 34, 36, 38]
+            .into_iter()
+            .map(|l| (l, Confidence::Exact))
+            .collect();
+        assert_eq!(lines(&got), want, "{got:?}");
+    }
+
+    #[test]
+    fn dart_bare_calls_mean_the_lexical_function_and_arity_filters_nothing() {
+        let src = "void log() {}\nclass Base {\n  void log() {}\n  void save() {}\n}\n\
+                   class Sub extends Base {\n  void go() {\n    log();\n    save(1, 2);\n  }\n}\n";
+        let files = [("app.dart", src)];
+        assert_eq!(lines(&dart_rows(&files, "Base", "log", "app.dart")), []);
+        assert_eq!(
+            lines(&dart_rows(&files, "", "log", "app.dart")),
+            [(8, Confidence::Exact)]
+        );
+        assert_eq!(
+            lines(&dart_rows(&files, "Base", "save", "app.dart")),
+            [(9, Confidence::Exact)]
+        );
+    }
+
+    #[test]
+    fn dart_functions_follow_prefixes_and_their_library() {
+        let util = "void helper() {}\nclass Store {\n  void save() {}\n}\n";
+        let other = "void helper() {}\n";
+        let main = "import 'util.dart' as u;\nimport 'other.dart';\nvoid run() {\n  u.helper();\n  \
+                    helper();\n  u.Store().save();\n}\n";
+        let files = [
+            ("util.dart", util),
+            ("other.dart", other),
+            ("main.dart", main),
+        ];
+        let got = dart_rows(&files, "", "helper", "util.dart");
+        assert_eq!(
+            file_lines(&got),
+            [("main.dart", 4, Confidence::Exact)],
+            "{got:?}"
+        );
+        let got = dart_rows(&files, "", "helper", "other.dart");
+        assert_eq!(
+            file_lines(&got),
+            [("main.dart", 5, Confidence::Exact)],
+            "{got:?}"
+        );
+        let got = dart_rows(&files, "Store", "save", "util.dart");
+        assert_eq!(
+            file_lines(&got),
+            [("main.dart", 6, Confidence::Exact)],
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn dart_unknown_receivers_and_extensions() {
+        let src = "class Order {\n  void ship() {}\n}\nextension Fmt on Order {\n  void label() {}\n}\n\
+                   void run(o, Order p) {\n  o.ship();\n  p.label();\n  'x'.label();\n}\n";
+        let files = [("app.dart", src)];
+        let got = dart_rows(&files, "Order", "ship", "app.dart");
+        assert_eq!(lines(&got), [(8, Confidence::Unresolved)], "{got:?}");
+        let got = dart_rows(&files, "Fmt", "label", "app.dart");
+        assert_eq!(lines(&got), [(9, Confidence::Exact)], "{got:?}");
+        // Another type defining the name keeps an unknown receiver out.
+        let two = format!("{src}class Other {{\n  void ship() {{}}\n}}\n");
+        assert_eq!(
+            lines(&dart_rows(
+                &[("app.dart", &two)],
+                "Order",
+                "ship",
+                "app.dart"
+            )),
+            []
+        );
+    }
+
+    #[test]
+    fn dart_super_calls_bind_statically_and_closures_take_written_function_types() {
+        let src = "class Base {\n  void save() {}\n}\nclass Mid extends Base {\n  void save() {\n    \
+                   super.save();\n  }\n}\nclass Leaf extends Mid {\n  void save() {\n    super.save();\n  \
+                   }\n}\nclass Other extends Base {\n  void go() {\n    super.save();\n  }\n}\n\
+                   void each(void Function(Mid m) f) {}\nvoid run() {\n  each((m) => m.save());\n}\n";
+        let files = [("app.dart", src)];
+        let at = |o: &str| lines(&dart_rows(&files, o, "save", "app.dart"));
+        // `super.save()` in Leaf runs Mid's, in Mid and Other Base's. `m` is a Mid: for Base a
+        // subtype overriding it, for Leaf a supertype it may be; for Mid exact (as in C++, a
+        // receiver of the owner's own type).
+        let want = [
+            (6, Confidence::Exact),
+            (11, Confidence::Hierarchy),
+            (16, Confidence::Exact),
+            (21, Confidence::Hierarchy),
+        ];
+        assert_eq!(at("Base"), want);
+        assert_eq!(
+            at("Mid"),
+            [(11, Confidence::Exact), (21, Confidence::Exact)]
+        );
+        assert_eq!(at("Leaf"), [(21, Confidence::Hierarchy)]);
     }
 }

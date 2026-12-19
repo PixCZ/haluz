@@ -160,7 +160,9 @@ impl LangId {
 
     /// Whether the receiver rules (`resolve/rules.rs`) decide this language's call sites alone,
     /// chosen by measurement against the hand-written matcher on SCIP-indexed repositories
-    /// (Rust, C++, Go); the others stay off.
+    /// (Rust, C++, Go); the others stay off. Dart's rules are written and tested but off: they
+    /// label a mixin's method on a class mixing it in `exact`, where `dart-mixin-def` expects
+    /// `hierarchy`.
     pub fn rules_mode(self) -> RulesMode {
         match self {
             LangId::Rust | LangId::Cpp | LangId::Go => RulesMode::Only,
@@ -583,6 +585,21 @@ pub fn callback_param_type(raw: &str, idx: usize) -> Option<TypeRef> {
                 .trim_start_matches("mut "),
         );
         return (!tr.base.is_empty()).then_some(tr);
+    }
+    // Dart `void Function(Order o)`, `bool Function(Order)`.
+    if let Some(rest) = s.split_once("Function(").map(|(_, r)| r) {
+        let close = rest.rfind(')')?;
+        let arg = split_top_level(rest.get(..close)?, ',')
+            .into_iter()
+            .nth(idx)?;
+        let arg = arg.trim();
+        // `Order o` names its parameter; `Order` alone does not.
+        let ty = match arg.rsplit_once(' ') {
+            Some((t, n)) if !t.trim_end().ends_with(',') && n.chars().all(is_ident_dollar) => t,
+            _ => arg,
+        };
+        let tr = TypeRef::from_raw(ty.trim());
+        return (!tr.base.is_empty() && !arg.starts_with(['{', '['])).then_some(tr);
     }
     if !s.starts_with('(') {
         let s = s.trim_end_matches('?');
