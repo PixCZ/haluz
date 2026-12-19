@@ -1,7 +1,7 @@
 //! Arguments and arity: whether a call's arguments fit a definition's parameters.
 
 use super::*;
-use crate::ir::PrimitiveType;
+use crate::ir::{PrimitiveType, cs_delegate_sig};
 
 impl QuerySession {
     pub(super) fn match_call_args(
@@ -147,7 +147,7 @@ impl QuerySession {
                 *arg_count,
                 0,
             ),
-            ArgExpr::Unknown => None,
+            ArgExpr::Lambda { .. } | ArgExpr::Unknown => None,
             ArgExpr::Named { value, .. } => self.resolve_arg_type(file_path, facts, call, value),
         }
     }
@@ -582,6 +582,25 @@ impl QuerySession {
                 fit.slots.push((String::new(), false, false));
                 continue;
             };
+            // §10.7: an anonymous function converts to a delegate type with as many parameters; a
+            // body that gives no value needs one without a result, a body that is a value needs
+            // one with a result. The value is not checked against that result, so such a fit is
+            // not sure.
+            let written = match arg {
+                ArgExpr::Named { value, .. } => value.as_ref(),
+                a => a,
+            };
+            if let ArgExpr::Lambda { params, value } = written
+                && let Some((ps, ret)) = cs_delegate_sig(&p)
+            {
+                if ps.len() != *params || value.is_some_and(|v| v != ret.is_some()) {
+                    return None;
+                }
+                let void = *value == Some(false);
+                fit.sure &= void;
+                fit.slots.push((p, void, false));
+                continue;
+            }
             // `params T[]` takes the array itself (normal form) or one element (expanded form).
             let normal = !param.is_variadic
                 || (n == def.params.len()

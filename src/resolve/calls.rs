@@ -107,43 +107,7 @@ impl QuerySession {
             }
         }
 
-        // C#: what a signature query (`Ov.F(A)`) competes among: every same-named method of the
-        // queried methods' types, in their files, and the extension methods of their static class.
-        // Constructors keep `match_call_args`.
-        // shortcut: overloads of a partial class in another file and inherited ones are not rivals;
-        // widen when a real miss shows up.
-        let cs = |p: &PathBuf| self.files.get(p).filter(|f| f.lang == LangId::CSharp);
-        let methods = defs
-            .iter()
-            .all(|d| cs(&d.path).is_some() && d.def.kind == SymbolKind::Method);
-        let overloads: Vec<CsOverload> = if arg_types.is_some() && !defs.is_empty() && methods {
-            let mut paths: Vec<&PathBuf> = defs.iter().map(|d| &d.path).collect();
-            paths.sort();
-            paths.dedup();
-            paths
-                .into_iter()
-                .filter_map(|p| Some((p, cs(p)?)))
-                .flat_map(|(p, f)| {
-                    f.symbols
-                        .iter()
-                        .enumerate()
-                        .filter(move |(_, s)| {
-                            s.kind == SymbolKind::Method
-                                && s.name == symbol
-                                && defs.iter().any(|d| {
-                                    d.path == *p && cs_declaring(&d.def) == cs_declaring(s)
-                                })
-                        })
-                        .map(move |(i, s)| CsOverload {
-                            def: s.clone(),
-                            queried: defs.iter().any(|d| d.path == *p && d.sym_idx == i),
-                            private: cs_private(f, s),
-                        })
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let overloads = self.cs_overloads(symbol, arg_types, defs);
         let scope = CallScope {
             owner_type,
             arg_types,
@@ -875,16 +839,65 @@ impl QuerySession {
     /// receiver resolves to a type that defines the method (or, without a receiver, where a
     /// free function of that name exists), so `foo(x.length)` never shows up as `length`.
     #[allow(clippy::too_many_arguments)]
+    /// C#: what a signature query (`Ov.F(A)`) competes among: every same-named method of the
+    /// queried methods' types, in their files, and the extension methods of their static class.
+    /// Constructors keep `match_call_args`.
+    /// shortcut: overloads of a partial class in another file and inherited ones are not rivals;
+    /// widen when a real miss shows up.
+    fn cs_overloads(
+        &self,
+        symbol: &str,
+        arg_types: Option<&[String]>,
+        defs: &[MatchedDef],
+    ) -> Vec<CsOverload> {
+        let cs = |p: &PathBuf| self.files.get(p).filter(|f| f.lang == LangId::CSharp);
+        let methods = defs
+            .iter()
+            .all(|d| cs(&d.path).is_some() && d.def.kind == SymbolKind::Method);
+        let overloads: Vec<CsOverload> = if arg_types.is_some() && !defs.is_empty() && methods {
+            let mut paths: Vec<&PathBuf> = defs.iter().map(|d| &d.path).collect();
+            paths.sort();
+            paths.dedup();
+            paths
+                .into_iter()
+                .filter_map(|p| Some((p, cs(p)?)))
+                .flat_map(|(p, f)| {
+                    f.symbols
+                        .iter()
+                        .enumerate()
+                        .filter(move |(_, s)| {
+                            s.kind == SymbolKind::Method
+                                && s.name == symbol
+                                && defs.iter().any(|d| {
+                                    d.path == *p && cs_declaring(&d.def) == cs_declaring(s)
+                                })
+                        })
+                        .map(move |(i, s)| CsOverload {
+                            def: s.clone(),
+                            queried: defs.iter().any(|d| d.path == *p && d.sym_idx == i),
+                            private: cs_private(f, s),
+                        })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        overloads
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn match_method_refs(
         &mut self,
         candidates: &[PathBuf],
         symbol: &str,
         owner_type: Option<&str>,
+        arg_types: Option<&[String]>,
         defs: &[MatchedDef],
         exact_types: &HashSet<String>,
         hierarchy_types: &HashSet<String>,
         calls: &mut Vec<MatchedCall>,
     ) {
+        let overloads = self.cs_overloads(symbol, arg_types, defs);
         let is_fn = |d: &&MatchedDef| d.def.kind != SymbolKind::Variable;
         // Pascal reads fields/properties exactly like it calls parameterless routines.
         let pascal_member = self.files.values().any(|f| {
@@ -1016,6 +1029,38 @@ impl QuerySession {
                         }) =>
                     {
                         Some((Confidence::Unresolved, "paren-less call".to_string()))
+                    }
+                    m => m,
+                };
+                // C# §10.8: a group converted to a delegate type is the overload that type's
+                // parameters pick, so a signature query lists it for that overload alone. Where
+                // the site does not write the type (an argument, `+=`), or an extension method
+                // competes (its receiver fills a parameter), the group may be any of the
+                // overloads: probable.
+                let matched = match matched {
+                    Some((conf, reason))
+                        if facts.lang == LangId::CSharp && overloads.iter().any(|o| !o.queried) =>
+                    {
+                        let params = match r.args.as_slice() {
+                            [ArgExpr::Constructed(t)]
+                                if overloads.iter().all(|o| o.def.trait_name.is_none()) =>
+                            {
+                                cs_group_params(&facts, t)
+                            }
+                            _ => None,
+                        };
+                        let verdict = params.and_then(|ps| {
+                            let call = CallSite {
+                                args: ps.into_iter().map(ArgExpr::Constructed).collect(),
+                                ..r.clone()
+                            };
+                            self.cs_binds(&facts, &call, &overloads)
+                        });
+                        match verdict {
+                            Some(true) => Some((conf, reason)),
+                            Some(false) => None,
+                            None => Some((conf.max(Confidence::Probable), reason)),
+                        }
                     }
                     m => m,
                 };
@@ -1350,4 +1395,21 @@ impl QuerySession {
         }
         Ok(target)
     }
+}
+
+/// Parameter types of the delegate type `raw` names: `Func<int, C1>`, `Action`, or a delegate
+/// this file declares (`fn_aliases`).
+// shortcut: a delegate declared in another file is not found; the group stays probable.
+fn cs_group_params(facts: &FileFacts, raw: &str) -> Option<Vec<String>> {
+    let name = normalize_type_name(raw);
+    let raw = (facts.fn_aliases.iter())
+        .find(|(n, _)| *n == name)
+        .map_or(raw, |(_, v)| v.as_str());
+    Some(
+        cs_delegate_sig(raw)?
+            .0
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+    )
 }

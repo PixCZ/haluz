@@ -651,6 +651,28 @@ pub fn callback_param_type(raw: &str, idx: usize) -> Option<TypeRef> {
     ok.then_some(tr)
 }
 
+/// C# `Action<A, B>` -> (`A`, `B`; no result), `Func<A, R>` -> (`A`; `R`), `Predicate<A>` ->
+/// (`A`; `bool`), `Expression<..>` of one: a delegate type's parameter types and its result,
+/// read from its name. `None`: any other type.
+pub fn cs_delegate_sig(raw: &str) -> Option<(Vec<&str>, Option<&str>)> {
+    let s = raw.trim().trim_end_matches('?');
+    let (head, args) = match s.split_once('<') {
+        Some((h, rest)) => (h, split_top_level(rest.strip_suffix('>')?, ',')),
+        None => (s, Vec::new()),
+    };
+    let args: Vec<&str> = args.into_iter().map(str::trim).collect();
+    match head.trim().rsplit('.').next()? {
+        "Expression" => cs_delegate_sig(args.first()?),
+        "Action" => Some((args, None)),
+        "Predicate" => Some((args, Some("bool"))),
+        "Func" => {
+            let (ret, params) = args.split_last()?;
+            Some((params.to_vec(), Some(*ret)))
+        }
+        _ => None,
+    }
+}
+
 fn split_top_level_pair(s: &str, sep: char) -> Option<(&str, &str)> {
     let mut depth = 0i32;
     for (idx, ch) in s.char_indices() {
@@ -823,6 +845,13 @@ pub enum ArgExpr {
         name: String,
         value: Box<ArgExpr>,
     },
+    /// C# `x => x.Id`, `() => { }`: an anonymous function. `params`: how many parameters it
+    /// writes. `value`: whether its body gives a value (`() => 1` yes, `() => { }` no); `None`
+    /// where the syntax does not say (`() => F()`: `F` may be `void`).
+    Lambda {
+        params: usize,
+        value: Option<bool>,
+    },
     Unknown,
 }
 
@@ -987,7 +1016,8 @@ pub struct FileFacts {
     /// belongs to no symbol: looked up when a call has no enclosing symbol.
     pub top_locals: Vec<LocalBinding>,
     /// `type Handler = (c: Context) => void`: alias name and function-type text, so a callback
-    /// parameter typed by the alias still gives its closure parameters a type.
+    /// parameter typed by the alias still gives its closure parameters a type. C#: a non-generic
+    /// `delegate` declaration, as the `Func<..>`/`Action<..>` of its shape.
     pub fn_aliases: Vec<(String, String)>,
     /// Type parameters and generic supertypes of this file's types (Java and C# so far); lets a
     /// return type `T` of an inherited method become `User` for `extends BaseService<User, Long>`.

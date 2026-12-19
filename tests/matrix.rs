@@ -13689,6 +13689,148 @@ class K
             Has("C1.M", "// group", ""),
         ],
     },
+    Case {
+        lang: "csharp-spec-method-group-target",
+        files: &[(
+            "P.cs",
+            r#"using System;
+class C1 {}
+class C2 {}
+delegate C1 Maker(int x);
+class Host
+{
+    public C1 Make(int x) { return null; }
+    public C2 Make(string x) { return null; }
+}
+class K
+{
+    public void Use(Func<int, C1> f) {}
+    public void Go()
+    {
+        var h = new Host();
+        Func<int, C1> a = h.Make; // func
+        Maker b = h.Make; // named
+        var c = new Maker(h.Make); // created
+        Func<string, C2> d = h.Make; // other
+        Use(h.Make); // passed
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Host.Make(int)", "// func", "exact"),
+            Not("Host.Make(string)", "// func", ""),
+            Has("Host.Make(int)", "// named", "exact"),
+            Not("Host.Make(string)", "// named", ""),
+            Has("Host.Make(int)", "// created", "exact"),
+            Not("Host.Make(string)", "// created", ""),
+            Has("Host.Make(string)", "// other", "exact"),
+            Not("Host.Make(int)", "// other", ""),
+            Has("Host.Make(int)", "// passed", "probable"),
+            Has("Host.Make(string)", "// passed", "probable"),
+            Has("Host.Make", "// passed", "exact"),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-delegate-invocation",
+        files: &[(
+            "P.cs",
+            r#"using System;
+class C1 { public void M() {} }
+class C2 { public void M() {} }
+class K
+{
+    static C2 MakeC2() { return null; }
+    public void Go(Func<C2> p)
+    {
+        Func<int, C1> f = n => null;
+        Func<C2> g = MakeC2;
+        f(1).M(); // one
+        g().M(); // two
+        p().M(); // param
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("C1.M", "// one", "exact"),
+            Not("C2.M", "// one", ""),
+            Has("C2.M", "// two", "exact"),
+            Not("C1.M", "// two", ""),
+            Has("C2.M", "// param", "exact"),
+            Not("C1.M", "// param", ""),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-lambda-target-params",
+        files: &[(
+            "P.cs",
+            r#"using System;
+class A { public int Cnt() { return 1; } }
+class B { public int Cnt() { return 2; } }
+delegate int Pick(B b);
+class K
+{
+    public Func<A, int> Made() { return x => x.Cnt(); } // returned
+    public void Go()
+    {
+        Func<A, int> f = x => x.Cnt(); // func
+        Func<A, B, int> g = (x, y) => y.Cnt(); // second
+        Pick p = b => b.Cnt(); // named
+        Action<A> h = (A z) => z.Cnt(); // typed
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("A.Cnt", "// func", "exact"),
+            Not("B.Cnt", "// func", ""),
+            Has("B.Cnt", "// second", "exact"),
+            Not("A.Cnt", "// second", ""),
+            Has("B.Cnt", "// named", "exact"),
+            Has("A.Cnt", "// returned", "exact"),
+            Has("A.Cnt", "// typed", "exact"),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-lambda-overload",
+        files: &[(
+            "P.cs",
+            r#"using System;
+class K
+{
+    public static void Act(Action a) {}
+    public static void Act(Func<int> f) {}
+    public static void One(Action<int> a) {}
+    public static void One(Action a) {}
+    static int F() { return 1; }
+    public void Go()
+    {
+        K.Act(() => 1); // value
+        K.Act(() => { }); // block
+        K.Act(() => { return 2; }); // returns
+        K.Act(() => F()); // call
+        K.One(x => { }); // onearg
+        K.One(() => { }); // noarg
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("K.Act(Func<int>)", "// value", "exact"),
+            Not("K.Act(Action)", "// value", ""),
+            Has("K.Act(Action)", "// block", "exact"),
+            Not("K.Act(Func<int>)", "// block", ""),
+            Has("K.Act(Func<int>)", "// returns", "exact"),
+            Not("K.Act(Action)", "// returns", ""),
+            Has("K.Act(Action)", "// call", "probable"),
+            Has("K.Act(Func<int>)", "// call", "probable"),
+            Has("K.One(Action<int>)", "// onearg", "exact"),
+            Not("K.One(Action)", "// onearg", ""),
+            Has("K.One(Action)", "// noarg", "exact"),
+            Not("K.One(Action<int>)", "// noarg", ""),
+        ],
+    },
 ];
 
 fn defs_section(out: &str) -> &str {

@@ -7,7 +7,7 @@ use tree_sitter::{Language, Node, Tree};
 use crate::ir::{
     ArgExpr, CallSite, FieldDef, FileFacts, Import, LangId, LocalBinding, ParamDef, PrimitiveType,
     ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
-    normalize_type_name, split_top_level,
+    cs_delegate_sig, normalize_type_name, split_top_level,
 };
 use crate::lang::{
     LanguageLayer, callback_param_locals, compact_signature, constructor_call,
@@ -152,6 +152,33 @@ fn walk(
                                 type_ref: p.type_ref,
                                 span: node_span(child),
                             });
+                        }
+                    }
+                    // `delegate C1 Maker(int x)`: recorded as the `Func<int, C1>` it is shaped
+                    // like, so what reads `Func`/`Action` reads a declared delegate too.
+                    // shortcut: a generic delegate is left out: its `T` would be read as a type.
+                    "parameter_list" if node.child_by_field_name("type_parameters").is_none() => {
+                        let types: Option<Vec<String>> = extract_params(child, src, &class_bounds)
+                            .into_iter()
+                            .map(|p| p.type_ref.map(|t| t.raw))
+                            .collect();
+                        if let Some(mut parts) = types {
+                            let head = match node
+                                .child_by_field_name("type")
+                                .map(|t| node_text(t, src).trim())
+                            {
+                                Some("void") | None => "Action",
+                                Some(ret) => {
+                                    parts.push(ret.to_string());
+                                    "Func"
+                                }
+                            };
+                            let text = if parts.is_empty() {
+                                head.to_string()
+                            } else {
+                                format!("{head}<{}>", parts.join(", "))
+                            };
+                            facts.fn_aliases.push((type_name.clone(), text));
                         }
                     }
                     _ => {}
@@ -299,7 +326,7 @@ fn walk(
                 .or_else(|| node.child_by_field_name("value"));
             let sig = compact_signature(src, node, body.map(|b| b.start_byte()));
             // A local function sees the enclosing method's parameters and earlier locals.
-            let locals = cur_sym
+            let mut locals: Vec<LocalBinding> = cur_sym
                 .and_then(|i| facts.symbols.get(i))
                 .map(|outer| {
                     let span = outer.span;
@@ -318,6 +345,17 @@ fn walk(
                         .collect()
                 })
                 .unwrap_or_default();
+            // A `Func<.., R>` parameter invoked (`make(1).M()`) gives `R`: see `invoked_local`.
+            let own = node_span(node);
+            locals.extend(params.iter().filter_map(|p| {
+                invoked_local(
+                    &p.name,
+                    &p.type_ref.as_ref()?.raw,
+                    own.start_byte,
+                    own,
+                    &sym_bounds,
+                )
+            }));
             let sym_idx = facts.symbols.len();
             facts.symbols.push(SymbolDef {
                 name,
@@ -406,6 +444,39 @@ fn walk(
                             source: TypeSource::Explicit(tr),
                         });
                     }
+                }
+            }
+            // `Func<A, int> f = x => x.Cnt()`, `return x => ..` of a method returning one: an
+            // untyped parameter has the type of the delegate's parameter in its place (§10.7.1),
+            // where the code writes the delegate type. `Func`/`Action` are read here, so a
+            // bounded `T` becomes its bound as a written parameter type does; a delegate this
+            // file declares is read by the resolver.
+            if let Some(sym_idx) = cur_sym
+                && node.kind() == "lambda_expression"
+                && let Some(t) = target_type(node, src)
+            {
+                let fn_type = node_text(t, src).trim().to_string();
+                let (scope_span, decl_byte) = (node_span(node), node.start_byte());
+                let known = cs_delegate_sig(&fn_type).map(|(ps, _)| ps);
+                for (index, name) in lambda_param_names(node, src).into_iter().enumerate() {
+                    let source = match &known {
+                        Some(ps) => match ps.get(index) {
+                            Some(p) => {
+                                TypeSource::Explicit(resolve_bounded_type_ref(p, type_bounds))
+                            }
+                            None => continue,
+                        },
+                        None => TypeSource::FnParam {
+                            fn_type: fn_type.clone(),
+                            index,
+                        },
+                    };
+                    facts.symbols[sym_idx].locals.push(LocalBinding {
+                        name,
+                        decl_byte,
+                        scope_span,
+                        source,
+                    });
                 }
             }
         }
@@ -796,12 +867,16 @@ fn extract_local(
             } else {
                 continue;
             };
+            let invoked = explicit_type.as_ref().and_then(|tr| {
+                invoked_local(&name, &tr.raw, sub.start_byte(), scope_span, type_bounds)
+            });
             facts.symbols[sym_idx].locals.push(LocalBinding {
                 name,
                 decl_byte: sub.start_byte(),
                 scope_span,
                 source,
             });
+            facts.symbols[sym_idx].locals.extend(invoked);
         }
     }
 }
@@ -844,7 +919,54 @@ fn value_ref(
         )),
         _ => None,
     };
-    facts.method_refs.extend(site);
+    // §10.8: the delegate type the group is converted to; `match_method_refs` reads it.
+    let target = group_target(v, src).map(ArgExpr::Constructed);
+    facts.method_refs.extend(site.map(|mut s| {
+        s.args.extend(target);
+        s
+    }));
+}
+
+/// The delegate type a method group is converted to, where the code writes it:
+/// `Func<int, C1> f = h.Make` (the declared type), `new Maker(h.Make)` (the created type).
+// shortcut: an argument of a call and an assignment (`x.Evt += h.Make`) need the callee's
+// parameter or the left side's type; the resolver lists those as probable under a signature.
+fn group_target(v: Node<'_>, src: &[u8]) -> Option<String> {
+    let p = v.parent()?;
+    let ty = match p.kind() {
+        "variable_declarator" => p.parent()?.child_by_field_name("type")?,
+        "argument" => {
+            let list = p.parent()?;
+            let made = list.parent().filter(|n| {
+                n.kind() == "object_creation_expression" && list.named_child_count() == 1
+            })?;
+            made.child_by_field_name("type")?
+        }
+        _ => return None,
+    };
+    let text = node_text(ty, src).trim();
+    (text != "var").then(|| text.to_string())
+}
+
+/// `Func<int, C1> f` invoked as `f(1)` gives a `C1` (§12.8.10.4): the binding `f()` that
+/// `resolve_call_return_type` looks up for a bare call, as TS records a local arrow function.
+// shortcut: a `Func` local or parameter only; a field, a property and a delegate type the repo
+// declares are not followed (the call's result stays untyped). Follow them in
+// `resolve_call_return_type` when misses show up.
+fn invoked_local(
+    name: &str,
+    ty: &str,
+    decl_byte: usize,
+    scope_span: Span,
+    bounds: &HashMap<String, String>,
+) -> Option<LocalBinding> {
+    let (_, ret) = cs_delegate_sig(ty)?;
+    Some(LocalBinding {
+        name: format!("{name}()"),
+        decl_byte,
+        scope_span,
+        source: TypeSource::Explicit(resolve_bounded_type_ref(ret?, bounds)),
+    })
 }
 
 fn extract_invocation(
@@ -1332,6 +1454,58 @@ fn lambda_param_names(lambda: Node<'_>, src: &[u8]) -> Vec<String> {
     }
 }
 
+/// Whether a lambda's body gives a value: `() => 1` yes, `() => { }` no. `None` where the
+/// syntax does not say: `async` (a `Task` result either way), an expression that is also a
+/// statement (`() => F()`: `F` may be `void`), a block that throws and returns no value (it
+/// converts to both kinds of delegate).
+fn lambda_value(lambda: Node<'_>, src: &[u8]) -> Option<bool> {
+    let mut c = lambda.walk();
+    if lambda
+        .children(&mut c)
+        .any(|k| node_text(k, src) == "async")
+    {
+        return None;
+    }
+    let body = lambda.child_by_field_name("body")?;
+    if body.kind() != "block" {
+        // §13.7: the expressions a statement may consist of.
+        let statement = matches!(
+            body.kind(),
+            "invocation_expression"
+                | "assignment_expression"
+                | "prefix_unary_expression"
+                | "postfix_unary_expression"
+                | "await_expression"
+                | "object_creation_expression"
+                | "implicit_object_creation_expression"
+                | "conditional_access_expression"
+                | "parenthesized_expression"
+                | "throw_expression"
+        );
+        return (!statement).then_some(true);
+    }
+    let (mut value, mut throws) = (false, false);
+    returns_in(body, &mut value, &mut throws);
+    match (value, throws) {
+        (true, _) => Some(true),
+        (false, false) => Some(false),
+        (false, true) => None,
+    }
+}
+
+/// Whether `node` writes a `return e;` (`value`) or a `throw` (`throws`), nested functions
+/// left out.
+fn returns_in(node: Node<'_>, value: &mut bool, throws: &mut bool) {
+    for c in named(node) {
+        match c.kind() {
+            "lambda_expression" | "anonymous_method_expression" | "local_function_statement" => {}
+            "return_statement" => *value |= c.named_child_count() > 0,
+            "throw_statement" | "throw_expression" => *throws = true,
+            _ => returns_in(c, value, throws),
+        }
+    }
+}
+
 fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
     let mut out = Vec::new();
     let mut cursor = args_node.walk();
@@ -1364,6 +1538,18 @@ fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
                 .child_by_field_name("type")
                 .map(|t| ArgExpr::Constructed(array_type_text(t, src)))
                 .unwrap_or(ArgExpr::Unknown),
+            // `() => 1`, `x => { .. }`: what its shape says picks the delegate overload (§10.7).
+            "lambda_expression" => ArgExpr::Lambda {
+                params: match arg.child_by_field_name("parameters") {
+                    Some(p) if p.kind() == "parameter_list" => named(p)
+                        .into_iter()
+                        .filter(|c| c.kind() == "parameter")
+                        .count(),
+                    Some(_) => 1,
+                    None => 0,
+                },
+                value: lambda_value(arg, src),
+            },
             "invocation_expression" => {
                 if let Some(func) = arg.child_by_field_name("function") {
                     let func = unwrap_parens(func);

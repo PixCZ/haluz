@@ -408,6 +408,7 @@ impl QuerySession {
             &candidates,
             symbol,
             owner_type,
+            arg_types,
             &defs,
             &exact_types,
             &hierarchy_types,
