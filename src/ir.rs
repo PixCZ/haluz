@@ -955,7 +955,13 @@ pub struct Generics {
     /// Rust: symbol index, a type parameter in scope there (its own or its `impl`'s), its first
     /// non-callable bound (read by the receiver rules, `resolve/rules.rs`).
     pub sym_bounds: Vec<(usize, String, String)>,
+    /// C/C++: each `using A = T;` / `typedef T A;`, class members included, for the rules.
+    pub aliases: Vec<TypeAlias>,
 }
+
+/// Name, aliased type, the declaration's byte, and in a block or a class body the bytes where
+/// it is meant.
+pub type TypeAlias = (String, String, usize, Option<(usize, usize)>);
 
 #[derive(Debug, Clone)]
 pub struct FileFacts {

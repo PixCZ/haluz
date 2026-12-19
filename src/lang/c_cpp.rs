@@ -98,23 +98,30 @@ fn walk(
             return;
         }
         // `using Alias = Order;`
-        "alias_declaration" if !in_class_body(node) => {
+        "alias_declaration" => {
             if let (Some(n), Some(t)) = (
                 node.child_by_field_name("name"),
                 node.child_by_field_name("type"),
             ) {
-                type_alias_import(facts, node_text(n, src), node_text(t, src));
+                type_alias(node, facts, node_text(n, src), node_text(t, src));
             }
         }
         // `typedef Order Alias;` (a typedef of a struct body names the struct instead).
-        "type_definition" if !in_class_body(node) => {
+        "type_definition" => {
             if let (Some(t), Some(d)) = (
                 node.child_by_field_name("type")
                     .filter(|t| t.kind() == "type_identifier"),
+                // `typedef Order* OrderPtr;` too: a pointer's methods are the type's.
                 node.child_by_field_name("declarator")
+                    .and_then(|mut d| {
+                        while d.kind() == "pointer_declarator" {
+                            d = d.child_by_field_name("declarator")?;
+                        }
+                        Some(d)
+                    })
                     .filter(|d| d.kind() == "type_identifier"),
             ) {
-                type_alias_import(facts, node_text(d, src), node_text(t, src));
+                type_alias(node, facts, node_text(d, src), node_text(t, src));
             }
         }
         "class_specifier" | "struct_specifier" | "union_specifier" | "enum_specifier" => {
@@ -355,14 +362,39 @@ fn unwrap_fn_declarator<'a>(
     }
 }
 
-/// Member aliases (`using value_type = T;` in a class) are scoped to the class, not the file.
-fn in_class_body(node: Node<'_>) -> bool {
-    let mut parent = node.parent();
-    // `template <class T> using Ptr = Item;` sits in a `template_declaration` first.
-    if parent.is_some_and(|p| p.kind() == "template_declaration") {
-        parent = parent.and_then(|p| p.parent());
+/// An alias `name` of `target` declared by `node`, with the bytes it is meant in: from it to its
+/// block's end, a whole class body, or (`None`) its namespace. A member alias
+/// (`using value_type = T;` in a class) is scoped to the class, so it makes no import.
+fn type_alias(node: Node<'_>, facts: &mut FileFacts, name: &str, target: &str) {
+    let mut up = node.parent();
+    while let Some(p) = up.filter(|p| {
+        !matches!(
+            p.kind(),
+            "compound_statement"
+                | "field_declaration_list"
+                | "declaration_list"
+                | "translation_unit"
+        )
+    }) {
+        up = p.parent();
     }
-    parent.is_some_and(|p| p.kind() == "field_declaration_list")
+    let scope = match up.map(|p| (p.kind(), p.start_byte(), p.end_byte())) {
+        Some(("compound_statement", _, e)) => Some((node.start_byte(), e)),
+        Some(("field_declaration_list", b, e)) => Some((b, e)),
+        _ => None,
+    };
+    let member = scope.is_some_and(|(b, _)| b < node.start_byte());
+    if !member {
+        type_alias_import(facts, name, target);
+    }
+    let (name, target) = (name.trim(), normalize_type_name(target));
+    if !name.is_empty() && !target.is_empty() && name != target {
+        let at = node.start_byte();
+        facts
+            .generics
+            .aliases
+            .push((name.to_string(), target, at, scope));
+    }
 }
 
 fn extract_declarator_ident(mut node: Node<'_>, src: &[u8]) -> String {
@@ -478,14 +510,27 @@ fn extract_call(
             let Some(field) = func.child_by_field_name("field") else {
                 return;
             };
-            let recv = func
-                .child_by_field_name("argument")
-                .and_then(|a| parse_receiver(a, src));
-            (
-                node_text(field, src).to_string(),
-                recv,
-                field.start_position().row + 1,
-            )
+            // `d->Base::f()` dispatches no more than `Base::f()`: it runs that class's `f`.
+            if let (Some(scope), Some(name)) = (
+                field.child_by_field_name("scope"),
+                field.child_by_field_name("name"),
+            ) {
+                let recv = path_receiver(scope, src);
+                (
+                    node_text(name, src).to_string(),
+                    recv,
+                    name.start_position().row + 1,
+                )
+            } else {
+                let recv = func
+                    .child_by_field_name("argument")
+                    .and_then(|a| parse_receiver(a, src));
+                (
+                    node_text(field, src).to_string(),
+                    recv,
+                    field.start_position().row + 1,
+                )
+            }
         }
         "qualified_identifier" => {
             let Some(name_node) = func.child_by_field_name("name") else {

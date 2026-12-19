@@ -1341,6 +1341,174 @@ const GAPS: &[Case] = &[
         )],
         checks: &[Not("A.impl", "foo<D>(this)->impl()", "exact")],
     },
+    // A namespace's twin declared only in a file this one does not include hides nothing.
+    Case {
+        lang: "cpp-rules-enclosing-namespace-twin-of-an-unseen-file",
+        files: &[
+            (
+                "main.cpp",
+                "struct Impl { void go(int n) {} };\nnamespace a {\nvoid f() { Impl i; i.go(1); }\n}\n",
+            ),
+            (
+                "other.cpp",
+                "namespace a { struct Impl { void go(int n) {} }; void o() { Impl i; i.go(2); } }\n",
+            ),
+        ],
+        checks: &[
+            Has("global.Impl.go", "i.go(1)", "exact"),
+            Not("a.Impl.go", "i.go(1)", ""),
+            Has("a.Impl.go", "i.go(2)", "exact"),
+        ],
+    },
+    // Each alias is the one declared where it is written, a class member's too.
+    Case {
+        lang: "cpp-rules-alias-is-its-own-declaration",
+        files: &[
+            (
+                "t.h",
+                "#pragma once\nstruct Repo { void save(int n) {} };\nstruct Store { void save(int n) {} };\n",
+            ),
+            (
+                "m.cpp",
+                "#include \"t.h\"\nvoid u0() { using T = Store; T t; t.save(1); }\nstruct Outer { using T = Repo; void in() { T t; t.save(2); } };\nvoid u1() { using T = Store; T t; t.save(3); }\n",
+            ),
+        ],
+        checks: &[
+            Has("Store.save", "t.save(1)", "exact"),
+            Not("Repo.save", "t.save(1)", ""),
+            Has("Repo.save", "t.save(2)", "exact"),
+            Not("Store.save", "t.save(2)", ""),
+            Has("Store.save", "t.save(3)", "exact"),
+            Not("Repo.save", "t.save(3)", ""),
+        ],
+    },
+    // A member alias is meant in its class and through it; an inner block's alias hides an
+    // outer one.
+    Case {
+        lang: "cpp-rules-class-member-alias-and-inner-block-alias",
+        files: &[
+            (
+                "t.h",
+                "#pragma once\nstruct Repo { void save(int n) {} };\nstruct Store { void save(int n) {} };\n",
+            ),
+            (
+                "m.cpp",
+                "#include \"t.h\"\nstruct O {\n    using S = Store;\n    void m() { S s; s.save(1); }\n    void n() { using S = Repo; S s; s.save(2); }\n};\nvoid q() { O::S s; s.save(3); }\nvoid blk() {\n    using T = Store;\n    { using T = Repo; T t; t.save(4); }\n    T u; u.save(5);\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("Store.save", "s.save(1)", "exact"),
+            Not("Repo.save", "s.save(1)", ""),
+            Has("Repo.save", "s.save(2)", "exact"),
+            Not("Store.save", "s.save(2)", ""),
+            Has("Store.save", "s.save(3)", "exact"),
+            Not("Repo.save", "s.save(3)", ""),
+            Has("Repo.save", "t.save(4)", "exact"),
+            Not("Store.save", "t.save(4)", ""),
+            Has("Store.save", "u.save(5)", "exact"),
+            Not("Repo.save", "u.save(5)", ""),
+        ],
+    },
+    // `util::Client` in `namespace a` is `a::util`'s; `::util::Client` the global `util`'s.
+    Case {
+        lang: "cpp-rules-qualified-name-from-the-enclosing-namespace",
+        files: &[
+            (
+                "g.h",
+                "#pragma once\nnamespace util { struct Client { void send(int n) {} }; }\n",
+            ),
+            (
+                "a.h",
+                "#pragma once\nnamespace a { namespace util { struct Client { void send(int n) {} }; } }\n",
+            ),
+            (
+                "main.cpp",
+                "#include \"g.h\"\n#include \"a.h\"\nnamespace a {\nvoid fa() { util::Client c; c.send(1); }\nvoid fb() { ::util::Client c; c.send(2); }\n}\nvoid g1() { util::Client c; c.send(3); }\n",
+            ),
+        ],
+        checks: &[
+            Has("a.h Client.send", "c.send(1)", "exact"),
+            Not("g.h Client.send", "c.send(1)", ""),
+            Has("g.h Client.send", "c.send(2)", "exact"),
+            Not("a.h Client.send", "c.send(2)", ""),
+            Has("g.h Client.send", "c.send(3)", "exact"),
+            Not("a.h Client.send", "c.send(3)", ""),
+        ],
+    },
+    // A `using namespace` and a namespace alias name the namespace from where they are written;
+    // a directive's names join the namespace around both.
+    Case {
+        lang: "cpp-rules-using-namespace-and-namespace-alias-from-where-written",
+        files: &[
+            (
+                "t.h",
+                "#pragma once\nstruct Client { void send(int n) {} };\nnamespace a { namespace util { struct Client { void send(int n) {} }; } }\nnamespace b { namespace util { struct Client { void send(int n) {} }; } }\n",
+            ),
+            (
+                "m.cpp",
+                "#include \"t.h\"\nnamespace a { using namespace util; void f() { Client c; c.send(1); } }\nnamespace b { void g() { using namespace util; Client c; c.send(2); } }\nnamespace ab = a::util;\nvoid h() { ab::Client c; c.send(3); }\nnamespace b { void k() { util::Client c; c.send(4); } }\n",
+            ),
+        ],
+        checks: &[
+            Has("a.util.Client.send", "c.send(1)", "exact"),
+            Not("global.Client.send", "c.send(1)", ""),
+            Has("b.util.Client.send", "c.send(2)", "exact"),
+            Not("global.Client.send", "c.send(2)", ""),
+            Has("a.util.Client.send", "c.send(3)", "exact"),
+            Has("b.util.Client.send", "c.send(4)", "exact"),
+            Not("a.util.Client.send", "c.send(4)", ""),
+        ],
+    },
+    // A class below `V` may inherit an override from another base: `v->f()` dispatches.
+    Case {
+        lang: "cpp-rules-override-in-a-sibling-base",
+        files: &[(
+            "m.cpp",
+            "struct M1 { virtual void f(int n) {} };\nstruct V : virtual M1 {};\nstruct W : virtual M1 { void f(int n) override {} };\nstruct VW : V, W {};\nvoid c4(V* v) { v->f(1); }\nstruct P : M1 {};\nvoid c5(P* p) { p->f(2); }\n",
+        )],
+        checks: &[
+            Has("M1.f", "v->f(1)", "hierarchy"),
+            Not("M1.f", "v->f(1)", "exact"),
+            Has("M1.f", "p->f(2)", "exact"),
+        ],
+    },
+    // `d->Base::f()` runs `Base::f`; `F::sender()->send()` is no qualified call.
+    Case {
+        lang: "cpp-rules-qualified-member-call-and-qualified-receiver",
+        files: &[(
+            "m.cpp",
+            "struct Base { virtual void f(int n) {} };\nstruct Derived : Base { void f(int n) override { this->Base::f(3); } };\nvoid q1(Derived* d) { d->Base::f(1); }\nvoid q2(Derived& d) { d.Derived::f(2); }\nstruct Q { virtual void send(int n) {} };\nstruct SQ : Q { void send(int n) override {} };\nstruct F { static Q* sender(); };\nvoid g() { F::sender()->send(4); }\n",
+        )],
+        checks: &[
+            Has("Base.f", "d->Base::f(1)", "exact"),
+            Not("Derived.f", "d->Base::f(1)", ""),
+            Has("Derived.f", "d.Derived::f(2)", "exact"),
+            Not("Base.f", "d.Derived::f(2)", ""),
+            Has("Base.f", "this->Base::f(3)", "exact"),
+            Not("Derived.f", "this->Base::f(3)", ""),
+            Has("Q.send", "sender()->send(4)", "unresolved"),
+        ],
+    },
+    // A `\` before CRLF continues a preprocessor line; `typedef Repo* RP` aliases `Repo`.
+    Case {
+        lang: "cpp-rules-crlf-line-continuation-and-pointer-typedef",
+        files: &[
+            (
+                "t.h",
+                "#pragma once\nnamespace a { struct Client { void send(int n) {} }; }\nnamespace b { struct Client { void send(int n) {} }; }\nstruct Repo { void save(int n) {} };\nstruct Store { void save(int n) {} };\n",
+            ),
+            (
+                "crlf.cpp",
+                "#include \"t.h\"\r\nnamespace b {\r\n#define Y \\\r\n }\r\nvoid k() { Client c; c.send(1); }\r\n}\r\ntypedef Repo* RP;\r\nvoid p(RP r) { r->save(2); }\r\n",
+            ),
+        ],
+        checks: &[
+            Has("b.Client.send", "c.send(1)", "exact"),
+            Not("a.Client.send", "c.send(1)", ""),
+            Has("Repo.save", "r->save(2)", "exact"),
+            Not("Store.save", "r->save(2)", ""),
+        ],
+    },
     Case {
         lang: "java-callback-param-of-functional-interface",
         files: &[
