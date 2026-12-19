@@ -704,6 +704,25 @@ impl QuerySession {
             return Some(found);
         }
 
+        // C# `using static Util.Kind;` (§14.5.4): a bare `Red` is that type's member, unless the repo declares a type of the name.
+        if facts.lang == LangId::CSharp
+            && !std::iter::once(facts)
+                .chain(self.files.values())
+                .any(|f| f.types.iter().any(|t| t.name == name))
+        {
+            let classes: Vec<String> = facts
+                .imports
+                .iter()
+                .filter(|i| i.module_path.starts_with(STATIC_USING))
+                .map(|i| i.original_name.clone())
+                .collect();
+            for class in classes {
+                if let Some(ty) = self.resolve_field_type(&class, name, file_path) {
+                    return Some((ty, format!("field .{name}")));
+                }
+            }
+        }
+
         // 4. Static/associated call on a type name (`UserService.save()` or `US.save()`), or SQL schema (`dbo.Proc`).
         let unaliased = resolve_import_alias(facts, name);
         if facts.lang == LangId::Sql {

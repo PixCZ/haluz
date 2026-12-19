@@ -265,7 +265,13 @@ pub(super) fn cs_spells(raw: &str, def: &SymbolDef) -> bool {
             .all(|(p, w)| p.type_ref.as_ref().is_some_and(|t| squeeze(&t.raw) == *w))
 }
 
+/// The class that declares a C# method: an extension method's static class, not the type it extends.
+pub(super) fn cs_declaring(s: &SymbolDef) -> Option<&str> {
+    s.trait_name.as_deref().or(s.owner_type.as_deref())
+}
+
 /// One C# overload a signature query (`Ov.F(A)`) competes among.
+#[derive(Clone)]
 pub(super) struct CsOverload {
     pub(super) def: SymbolDef,
     /// The query names it.
@@ -347,7 +353,7 @@ pub(super) fn cs_private(f: &FileFacts, s: &SymbolDef) -> bool {
     let head = s.signature.split('(').next().unwrap_or("");
     let has = |w: &str| head.split_whitespace().any(|t| t == w);
     let in_class = f.types.iter().any(|t| {
-        Some(t.name.as_str()) == s.owner_type.as_deref()
+        Some(t.name.as_str()) == cs_declaring(s)
             && matches!(t.kind, TypeKind::Class | TypeKind::Struct)
     });
     // An attribute or an explicit interface member (`void I.M()`) in the head: not judged.
@@ -597,6 +603,75 @@ impl QuerySession {
         bare(c, d) && !bare(d, c)
     }
 
+    /// C# §12.8.10.3: an extension method is tried only when no instance method takes the call.
+    /// Whether a method of `ty` or of a loaded base does; `None` when the argument types leave it open.
+    // shortcut: a base whose file is not loaded is not seen (the call stays as it was); load the
+    // hierarchy if misses show up.
+    pub(super) fn cs_instance_takes(
+        &self,
+        facts: &FileFacts,
+        call: &CallSite,
+        ty: &str,
+    ) -> Option<bool> {
+        let types = self.cs_arg_types(facts, call);
+        let mut open = false;
+        for f in self.files.values().filter(|f| f.lang == LangId::CSharp) {
+            for s in &f.symbols {
+                let Some(o) = s.owner_type.as_deref() else {
+                    continue;
+                };
+                let own = s.kind == SymbolKind::Method
+                    && s.trait_name.is_none()
+                    && s.name == call.callee_name
+                    && (o == ty || self.cs_subtype(ty, o) == Some(true));
+                // §7.5: a private method is a candidate only inside its type.
+                if !own || (cs_private(f, s) && call.enclosing_type.as_deref() != Some(o)) {
+                    continue;
+                }
+                match self.cs_fit(call, s, &types) {
+                    Some(fit) if fit.sure => return Some(true),
+                    Some(_) => open = true,
+                    None => {}
+                }
+            }
+        }
+        (!open).then_some(false)
+    }
+
+    /// C# §12.8.10.3: the extension methods of the call's own namespace are tried before imported
+    /// ones. Whether one of them takes a `ty` receiver there while no queried def is declared there.
+    // shortcut: namespaces as `namespace_at` reads them (the nearest `namespace` line above); outer
+    // enclosing namespaces and `using` inside a namespace block are not ranked.
+    pub(super) fn cs_nearer_extension(
+        &self,
+        path: &Path,
+        call: &CallSite,
+        ty: &str,
+        defs: &[MatchedDef],
+    ) -> bool {
+        let here = self.home_at(path, LangId::CSharp, call.byte_offset);
+        let home =
+            |p: &Path, s: &SymbolDef| self.owner_home(p, s.trait_name.as_deref()?, Some(&s.span));
+        if defs
+            .iter()
+            .any(|d| home(&d.path, &d.def).as_deref() == Some(here.as_str()))
+        {
+            return false;
+        }
+        self.files
+            .values()
+            .filter(|f| f.lang == LangId::CSharp)
+            .any(|f| {
+                f.symbols.iter().any(|s| {
+                    s.name == call.callee_name
+                        && s.owner_type.as_deref().is_some_and(|o| {
+                            o == ty || extends_any(o) || self.cs_subtype(ty, o) == Some(true)
+                        })
+                        && home(&f.path, s).as_deref() == Some(here.as_str())
+                })
+            })
+    }
+
     /// C# §12.6.4: whether `call` binds to an overload the signature query names rather than to
     /// a rival; `None` when the argument types known here do not decide it (the call is listed as
     /// probable).
@@ -609,7 +684,7 @@ impl QuerySession {
         let types = self.cs_arg_types(facts, call);
         // §7.5: a private overload is a candidate only inside its type, nested types included.
         let reachable = |o: &&CsOverload| {
-            let owner = o.def.owner_type.as_deref();
+            let owner = cs_declaring(&o.def);
             !o.private
                 || call.enclosing_type.as_deref() == owner
                 || facts.types.iter().any(|t| {

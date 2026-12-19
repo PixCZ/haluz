@@ -1079,7 +1079,17 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
         // `arr[0].Save()`: the element type of the indexed collection.
         "element_access_expression" => parse_receiver(node.child_by_field_name("expression")?, src)
             .map(|r| ReceiverExpr::Element(Arc::new(r))),
-        _ => None,
+        // `5.Prim()`, `"s".OnObj()`: a literal receiver has its literal's type. `null` has none;
+        // `uint`/`ulong` are left out: `BUILTIN_RECEIVER_TYPES` does not list them.
+        _ => literal_suffix_type(node, src)
+            .or_else(|| match parse_literal(node)? {
+                PrimitiveType::Null => None,
+                // An unsuffixed real literal is a `double`.
+                PrimitiveType::Float => Some("double"),
+                p => Some(p.canonical_name()),
+            })
+            .filter(|t| !matches!(*t, "uint" | "ulong"))
+            .map(|t| ReceiverExpr::Constructed(t.to_string())),
     }
 }
 

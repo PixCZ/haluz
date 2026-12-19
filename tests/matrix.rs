@@ -13266,6 +13266,159 @@ class Program
             Has("Bs.M(int)", "// ovr", "exact"),
         ],
     },
+    Case {
+        lang: "csharp-spec-ext-this-type",
+        files: &[(
+            "P.cs",
+            r#"class A {}
+class B : A {}
+class C : B {}
+static class Ext
+{
+    public static void Hi(this A a) {}
+    public static void Hi(this B b) {}
+}
+class Program
+{
+    static void Main()
+    {
+        var a = new A();
+        var b = new B();
+        var c = new C();
+        a.Hi(); // ha
+        b.Hi(); // hb
+        c.Hi(); // hc
+        Ext.Hi(a); // sa
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Ext.Hi(A)", "// ha", "exact"),
+            Not("Ext.Hi(B)", "// ha", ""),
+            Has("Ext.Hi(B)", "// hb", "exact"),
+            Not("Ext.Hi(A)", "// hb", ""),
+            Has("Ext.Hi(B)", "// hc", ""),
+            Not("Ext.Hi(A)", "// hc", ""),
+            Has("Ext.Hi(A)", "// sa", "exact"),
+            Not("Ext.Hi(B)", "// sa", ""),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-ext-instance-wins",
+        files: &[(
+            "P.cs",
+            r#"class A { public void Inst() {} public void Two(int x) {} void Hid() {} }
+class B : A {}
+static class Ext
+{
+    public static void Inst(this A a) {}
+    public static void Two(this A a) {}
+    public static void Hid(this A a) {}
+}
+class Program
+{
+    static void Main()
+    {
+        var a = new A();
+        var b = new B();
+        a.Inst(); // inst
+        b.Inst(); // binst
+        a.Two(); // two
+        a.Hid(); // hid
+    }
+}
+"#,
+        )],
+        checks: &[
+            Not("Ext.Inst", "// inst", ""),
+            Has("A.Inst", "// inst", "exact"),
+            Not("Ext.Inst", "// binst", ""),
+            Has("Ext.Two", "// two", "exact"),
+            Has("Ext.Hid", "// hid", "exact"),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-ext-nearest-namespace",
+        files: &[
+            (
+                "Far.cs",
+                r#"namespace Far
+{
+    public static class FarExt { public static void Near(this A a) {} }
+}
+"#,
+            ),
+            (
+                "P.cs",
+                r#"using Far;
+public class A {}
+namespace Other
+{
+    class User { public void Run() { new A().Near(); } } // far
+}
+namespace Scope
+{
+    static class NearExt { public static void Near(this A a) {} }
+    class Caller { public void Run() { new A().Near(); } } // near
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Not("FarExt.Near", "// near", ""),
+            Has("NearExt.Near", "// near", "exact"),
+            Has("FarExt.Near", "// far", "exact"),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-ext-literal-receiver",
+        files: &[(
+            "P.cs",
+            r#"static class Ext
+{
+    public static void Prim(this int x) {}
+    public static void OnObj(this object o) {}
+    public static void Str(this string s) {}
+}
+class Program
+{
+    static void Main()
+    {
+        5.Prim(); // prim
+        "s".OnObj(); // onobj
+        "s".Str(); // str
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Ext.Prim", "// prim", "exact: extension on int"),
+            Has("Ext.OnObj", "// onobj", "exact: extension on string"),
+            Has("Ext.Str", "// str", "exact"),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-using-static-member",
+        files: &[(
+            "P.cs",
+            r#"using static Util.Kind;
+class Program
+{
+    static void Main()
+    {
+        Red.Ext(); // red
+    }
+}
+namespace Util
+{
+    public enum Kind { Red, Green }
+    public static class Statics { public static void Ext(this Kind k) {} }
+}
+"#,
+        )],
+        checks: &[Has("Statics.Ext", "// red", "exact: extension on Kind")],
+    },
 ];
 
 fn defs_section(out: &str) -> &str {

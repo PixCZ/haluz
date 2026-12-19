@@ -342,7 +342,7 @@ impl QuerySession {
     /// Where a type declared at byte `at` of `path` lives: its package or namespace where the
     /// language has them (`GLOBAL` outside any: a partial class or reopened Ruby class spread
     /// over files stays one type), else the file.
-    fn home_at(&self, path: &Path, lang: LangId, at: usize) -> String {
+    pub(super) fn home_at(&self, path: &Path, lang: LangId, at: usize) -> String {
         match lang {
             LangId::Java
             | LangId::Kotlin

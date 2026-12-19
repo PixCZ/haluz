@@ -108,14 +108,14 @@ impl QuerySession {
         }
 
         // C#: what a signature query (`Ov.F(A)`) competes among: every same-named method of the
-        // queried methods' types, in their files. Constructors and extension methods keep
-        // `match_call_args`.
+        // queried methods' types, in their files, and the extension methods of their static class.
+        // Constructors keep `match_call_args`.
         // shortcut: overloads of a partial class in another file and inherited ones are not rivals;
         // widen when a real miss shows up.
         let cs = |p: &PathBuf| self.files.get(p).filter(|f| f.lang == LangId::CSharp);
-        let methods = defs.iter().all(|d| {
-            cs(&d.path).is_some() && d.def.kind == SymbolKind::Method && d.def.trait_name.is_none()
-        });
+        let methods = defs
+            .iter()
+            .all(|d| cs(&d.path).is_some() && d.def.kind == SymbolKind::Method);
         let overloads: Vec<CsOverload> = if arg_types.is_some() && !defs.is_empty() && methods {
             let mut paths: Vec<&PathBuf> = defs.iter().map(|d| &d.path).collect();
             paths.sort();
@@ -130,10 +130,9 @@ impl QuerySession {
                         .filter(move |(_, s)| {
                             s.kind == SymbolKind::Method
                                 && s.name == symbol
-                                && s.trait_name.is_none()
-                                && defs
-                                    .iter()
-                                    .any(|d| d.path == *p && d.def.owner_type == s.owner_type)
+                                && defs.iter().any(|d| {
+                                    d.path == *p && cs_declaring(&d.def) == cs_declaring(s)
+                                })
                         })
                         .map(move |(i, s)| CsOverload {
                             def: s.clone(),
@@ -421,6 +420,7 @@ impl QuerySession {
             }
         }
         let mut confidence = Confidence::Exact;
+        let mut recv_base: Option<String> = None;
 
         // The contextual type of `.name()` is unknown: keep it only if the owner defines it.
         let reason = if owner_type.is_some()
@@ -479,6 +479,7 @@ impl QuerySession {
                 confidence = Confidence::Probable;
             }
             let resolved_base = normalize_type_name(&resolved_ty);
+            recv_base = Some(resolved_base.clone());
             let pin = pin_of(&resolved_ty);
             // A library's type named like the repo's, pinned where it was written.
             if pin == Some(LIBRARY) {
@@ -624,34 +625,59 @@ impl QuerySession {
                 }
                 confidence = Confidence::Hierarchy;
                 format!("{resolved_base} via hierarchy ({how})")
-            } else if ext_types.iter().any(|e| eq_name(e, &resolved_base, ci))
+            } else {
                 // `this object o` / `this T x` extend every type that has no own method
                 // of the name (instance methods win).
-                || (ext_types.iter().any(|e| extends_any(e))
-                    && !self.declares_method(facts, &resolved_base, &call.callee_name))
-            {
-                format!("extension on {resolved_base} ({how})")
-            // An external receiver (`List`, `Type`) may implement the extended type; a
-            // repo type must name it as a direct supertype.
-            // shortcut: indirect subtypes and generic `this T` on repo types are missed;
-            // walk the hierarchy of the extended type if recall matters.
-            } else if !ext_types.is_empty()
-                && self
-                    .files
-                    .values()
-                    .flat_map(|f| &f.types)
-                    .find(|t| eq_name(&t.name, &resolved_base, ci))
-                    .is_none_or(|t| {
-                        t.supertypes.iter().any(|s| {
-                            let s = normalize_type_name(s);
-                            ext_types.iter().any(|e| eq_name(e, &s, ci))
-                        })
-                    })
-            {
-                confidence = Confidence::Probable;
-                format!("extension? {resolved_base} ({how})")
-            } else {
-                return CallVerdict::Drop(false);
+                let on = ext_types.iter().any(|e| eq_name(e, &resolved_base, ci))
+                    || (ext_types.iter().any(|e| extends_any(e))
+                        && !self.declares_method(facts, &resolved_base, &call.callee_name));
+                // An external receiver (`List`, `Type`) may implement the extended type; a
+                // repo type must name it as a direct supertype.
+                // shortcut: indirect subtypes and generic `this T` on repo types are missed;
+                // walk the hierarchy of the extended type if recall matters.
+                let maybe = !on
+                    && !ext_types.is_empty()
+                    && self
+                        .files
+                        .values()
+                        .flat_map(|f| &f.types)
+                        .find(|t| eq_name(&t.name, &resolved_base, ci))
+                        .is_none_or(|t| {
+                            t.supertypes.iter().any(|s| {
+                                let s = normalize_type_name(s);
+                                ext_types.iter().any(|e| eq_name(e, &s, ci))
+                            })
+                        });
+                if !on && !maybe {
+                    return CallVerdict::Drop(false);
+                }
+                // C# §12.8.10.3: an extension method is tried only when no instance method takes
+                // the call, and those of the call's own namespace before imported ones. A
+                // collection is typed as its element, whose methods are not the receiver's.
+                if facts.lang == LangId::CSharp
+                    && !self.is_collection_receiver(
+                        facts,
+                        call.enclosing_symbol,
+                        call.enclosing_type.as_deref(),
+                        call.byte_offset,
+                        recv,
+                    )
+                {
+                    match self.cs_instance_takes(facts, call, &resolved_base) {
+                        Some(true) => return CallVerdict::Drop(false),
+                        None => confidence = Confidence::Probable,
+                        Some(false) => {}
+                    }
+                    if self.cs_nearer_extension(path, call, &resolved_base, defs) {
+                        return CallVerdict::Drop(false);
+                    }
+                }
+                if on {
+                    format!("extension on {resolved_base} ({how})")
+                } else {
+                    confidence = Confidence::Probable;
+                    format!("extension? {resolved_base} ({how})")
+                }
             }
         } else {
             match &call.receiver {
@@ -772,7 +798,42 @@ impl QuerySession {
 
         // C#: the signature names one overload; the call is its only if it is the best of them all.
         if facts.lang == LangId::CSharp && !overloads.is_empty() {
-            match self.cs_binds(facts, call, overloads) {
+            // `a.Hi()` is `Ext.Hi(a)` (§12.8.10.3): the receiver fills the `this` parameter and only
+            // extension methods compete. A receiver naming their static class is the static form.
+            let exts: Vec<CsOverload> = match &call.receiver {
+                Some(_) => overloads
+                    .iter()
+                    .filter(|o| {
+                        (o.def.trait_name.as_deref())
+                            .is_some_and(|c| recv_base.as_deref() != Some(c))
+                    })
+                    .cloned()
+                    .collect(),
+                None => Vec::new(),
+            };
+            let verdict = if exts.is_empty() {
+                self.cs_binds(facts, call, overloads)
+            } else {
+                // A collection is typed as its element (`IQueryable<Item> q` -> `Item`): its own
+                // type is not known here.
+                let this = recv_base.clone().filter(|_| {
+                    !call.receiver.as_ref().is_some_and(|r| {
+                        self.is_collection_receiver(
+                            facts,
+                            call.enclosing_symbol,
+                            call.enclosing_type.as_deref(),
+                            call.byte_offset,
+                            r,
+                        )
+                    })
+                });
+                let mut shifted = call.clone();
+                shifted
+                    .args
+                    .insert(0, this.map_or(ArgExpr::Unknown, ArgExpr::Constructed));
+                self.cs_binds(facts, &shifted, &exts)
+            };
+            match verdict {
                 Some(true) => {}
                 Some(false) => return CallVerdict::Drop(false),
                 None => confidence = confidence.max(Confidence::Probable),
