@@ -262,6 +262,61 @@ pub(super) fn types_compatible(actual: &str, expected: &str) -> bool {
     false
 }
 
+/// The parameter list of `def` and what follows it, from its signature (`cs_tparams` finds it
+/// only for a generic method).
+fn cs_rest(def: &SymbolDef) -> &str {
+    let (tps, rest) = cs_tparams(def);
+    if !tps.is_empty() || !rest.is_empty() {
+        return rest;
+    }
+    let at = def.signature.find(&format!("{}(", def.name));
+    at.map_or("", |i| &def.signature[i + def.name.len()..])
+}
+
+/// How many leading parameters of the extension method `def` the call `receiver.name(..)` fills
+/// with its receiver: 1 for a `this` parameter reached by the instance form, else 0.
+fn cs_ext_shift(def: &SymbolDef, receiver: Option<&ReceiverExpr>) -> usize {
+    let Some(class) = def.trait_name.as_deref() else {
+        return 0;
+    };
+    let mut p = (cs_rest(def).trim_start().strip_prefix('(')).unwrap_or("");
+    p = p.trim_start();
+    while let Some((_, after)) = p.strip_prefix('[').and_then(|r| r.split_once(']')) {
+        p = after.trim_start();
+    }
+    let static_form = matches!(receiver, Some(ReceiverExpr::Ident(n)) if n == class);
+    usize::from(p.starts_with("this ") && !static_form)
+}
+
+/// Whether the first parameter of the extension method `def` takes a receiver whose type and
+/// bases are `walk` (`cs_ancestry`).
+fn cs_ext_takes(def: &SymbolDef, walk: &[String]) -> bool {
+    let (tps, _) = cs_tparams(def);
+    let Some(p0) = cs_first_param(def) else {
+        return false;
+    };
+    extends_any(&p0)
+        || walk.iter().filter(|w| cs_head(w) == cs_head(&p0)).any(|w| {
+            match cs_mentions(&p0, &tps) {
+                true => cs_bounds(&p0, w, &tps, false, &mut Vec::new()),
+                false => *w == p0 || !p0.contains('<'),
+            }
+        })
+}
+
+/// The type name of `t` without arguments; `[]` for any array.
+fn cs_head(t: &str) -> String {
+    match t.ends_with("[]") {
+        true => "[]".to_string(),
+        false => normalize_type_name(t),
+    }
+}
+
+/// The `CS_FRAMEWORK_TYPES` entry that names `name`.
+fn cs_table_entry(name: &str) -> Option<&'static CsFramework> {
+    CS_FRAMEWORK_TYPES.iter().find(|e| e.0.contains(&name))
+}
+
 fn squeeze(s: &str) -> String {
     s.split_whitespace().collect()
 }
@@ -459,6 +514,37 @@ fn cs_written_return(def: &SymbolDef, params: &[&str]) -> Option<String> {
 /// The parameter types as the signature writes them, without spaces, one per `def.params`: a
 /// constrained parameter's `type_ref` holds its bound, not `T`. `rest`: the signature from the
 /// parameter list on (`cs_tparams`). `None`: the list was cut or is not read.
+/// The type of one written parameter: `[NotNull] this T item = default` gives `T`.
+fn cs_param_type(p: &str) -> Option<String> {
+    let mut p = p.split(" = ").next().unwrap_or(p).trim();
+    while let Some((_, after)) = p.strip_prefix('[').and_then(|r| r.split_once(']')) {
+        p = after.trim_start();
+    }
+    let (ty, _name) = p.rsplit_once(' ')?;
+    Some(
+        ty.split_whitespace()
+            .filter(|w| {
+                !matches!(
+                    *w,
+                    "this" | "ref" | "out" | "in" | "params" | "scoped" | "readonly"
+                )
+            })
+            .collect::<String>(),
+    )
+}
+
+/// The first written parameter, also when the stored signature is cut short after it.
+fn cs_first_param(def: &SymbolDef) -> Option<String> {
+    if let Some(p) = cs_written_params(def, cs_rest(def)).and_then(|p| p.into_iter().next()) {
+        return Some(p);
+    }
+    let list = cs_rest(def).trim_start().strip_prefix('(')?;
+    let mut parts = split_top_level(list, ',').into_iter();
+    let first = parts.next()?;
+    // A first piece with no comma after it may itself be the cut one.
+    parts.next().and(cs_param_type(first))
+}
+
 fn cs_written_params(def: &SymbolDef, rest: &str) -> Option<Vec<String>> {
     let list = rest.trim_start().strip_prefix('(')?;
     let mut depth = 1;
@@ -473,24 +559,7 @@ fn cs_written_params(def: &SymbolDef, rest: &str) -> Option<Vec<String>> {
     let types: Vec<String> = split_top_level(&list[..end], ',')
         .into_iter()
         .filter(|p| !p.trim().is_empty())
-        .map(|p| {
-            // `[NotNull] this T item = default`: attributes, modifiers and the default go.
-            let mut p = p.split(" = ").next().unwrap_or(p).trim();
-            while let Some((_, after)) = p.strip_prefix('[').and_then(|r| r.split_once(']')) {
-                p = after.trim_start();
-            }
-            let (ty, _name) = p.rsplit_once(' ')?;
-            Some(
-                ty.split_whitespace()
-                    .filter(|w| {
-                        !matches!(
-                            *w,
-                            "this" | "ref" | "out" | "in" | "params" | "scoped" | "readonly"
-                        )
-                    })
-                    .collect::<String>(),
-            )
-        })
+        .map(cs_param_type)
         .collect::<Option<_>>()?;
     (types.len() == def.params.len()).then_some(types)
 }
@@ -799,6 +868,170 @@ impl QuerySession {
             }
         }
         verdict
+    }
+
+    /// The type `raw` and, breadth-first, its bases as written with their arguments (a repo
+    /// type's from `generics.supers`, a table type's from `CS_FRAMEWORK_TYPES`); the flag says
+    /// every visited name is a loaded C# type or a table entry.
+    pub(super) fn cs_ancestry(&self, raw: &str) -> (Vec<String>, bool) {
+        let cs = || self.files.values().filter(|f| f.lang == LangId::CSharp);
+        let mut seen = vec![squeeze(raw.trim().trim_end_matches('?'))];
+        let mut complete = true;
+        let mut i = 0;
+        while i < seen.len() && i < 16 {
+            let cur = seen[i].clone();
+            i += 1;
+            let name = cs_head(&cur);
+            let args: Vec<String> = match cur.strip_suffix("[]") {
+                Some(el) => vec![el.to_string()],
+                None => generic_args(&cur).into_iter().map(str::to_string).collect(),
+            };
+            let bases: Vec<String> = if cs().any(|f| f.types.iter().any(|t| t.name == name)) {
+                let params = (cs().flat_map(|f| &f.generics.params))
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, p)| p.clone())
+                    .unwrap_or_default();
+                let subst: Vec<(String, String)> = params.into_iter().zip(args).collect();
+                (cs().flat_map(|f| &f.generics.supers))
+                    .filter(|s| s.0 == name)
+                    .map(|(_, sup, sargs)| {
+                        let sargs: Vec<String> =
+                            sargs.iter().map(|a| apply_subst(a, &subst)).collect();
+                        match sargs.is_empty() {
+                            true => sup.clone(),
+                            false => format!("{sup}<{}>", sargs.join(",")),
+                        }
+                    })
+                    .collect()
+            } else if let Some((_, params, bases, _)) = cs_table_entry(&name) {
+                let subst: Vec<(String, String)> =
+                    params.iter().map(|p| p.to_string()).zip(args).collect();
+                bases.iter().map(|b| apply_subst(b, &subst)).collect()
+            } else {
+                complete = false;
+                continue;
+            };
+            for b in bases.iter().map(|b| squeeze(b)) {
+                if !seen.contains(&b) {
+                    seen.push(b);
+                }
+            }
+        }
+        let complete = complete && i >= seen.len();
+        (seen, complete)
+    }
+
+    /// `raw` seen as `base` (§12.6.3.10): its one instantiation of it, `None` when it has two.
+    pub(super) fn cs_view_as(&self, raw: &str, base: &str) -> Option<String> {
+        let mut views = (self.cs_ancestry(raw).0.into_iter()).filter(|e| cs_head(e) == base);
+        let first = views.next()?;
+        views.all(|v| v == first).then_some(first)
+    }
+
+    /// §12.20.4: the element of a repo type a query or `foreach` ranges over: the parameter type
+    /// of its own `Select` / `Where` delegate, else the argument of the one `IEnumerable<..>` it
+    /// implements. `None`: the fallback decides.
+    // shortcut: extension Select/Where of a source and the GetEnumerator pattern (§13.9.5) are
+    // not read.
+    pub(super) fn cs_query_element(&self, facts: &FileFacts, raw: &str) -> Option<String> {
+        let name = normalize_type_name(raw);
+        let cs = || self.files.values().filter(|f| f.lang == LangId::CSharp);
+        if !cs().any(|f| f.types.iter().any(|t| t.name == name)) {
+            return None;
+        }
+        let subst = self.generic_subst(facts, raw);
+        let mut found: Option<String> = None;
+        for s in cs().flat_map(|f| &f.symbols).filter(|s| {
+            s.kind == SymbolKind::Method
+                && s.trait_name.is_none()
+                && s.owner_type.as_deref() == Some(name.as_str())
+                && matches!(s.name.as_str(), "Select" | "Where")
+                && s.params.len() == 1
+        }) {
+            let (tps, _) = cs_tparams(s);
+            let Some(p) = cs_written_params(s, cs_rest(s)).and_then(|p| p.into_iter().next())
+            else {
+                continue;
+            };
+            let Some(first) = cs_delegate_sig(&p).and_then(|(ps, _)| ps.first().copied()) else {
+                continue;
+            };
+            if cs_mentions(first, &tps) {
+                continue;
+            }
+            let el = squeeze(&apply_subst(first, &subst));
+            if found.as_ref().is_some_and(|f| *f != el) {
+                return None;
+            }
+            found = Some(el);
+        }
+        found.or_else(|| {
+            let view = self.cs_view_as(raw, "IEnumerable")?;
+            generic_args(&view).first().map(|a| a.to_string())
+        })
+    }
+
+    /// C# §12.8.10.3 for a receiver of a framework type (`List<C1>`, `C1[]`, a repo type deriving
+    /// from one): what the queried extension methods are to the call. `None`: today's path
+    /// decides; `Some(None)`: not an extension call of the queried methods.
+    pub(super) fn cs_extension_on(
+        &self,
+        facts: &FileFacts,
+        call: &CallSite,
+        raw: &str,
+        defs: &[MatchedDef],
+    ) -> Option<Option<Confidence>> {
+        let (walk, complete) = self.cs_ancestry(raw);
+        let repo = |n: &str| {
+            (self.files.values())
+                .filter(|f| f.lang == LangId::CSharp)
+                .any(|f| f.types.iter().any(|t| t.name == n))
+        };
+        let table: Vec<&CsFramework> = walk
+            .iter()
+            .map(|e| cs_head(e))
+            .filter(|n| !repo(n))
+            .filter_map(|n| cs_table_entry(&n))
+            .collect();
+        if table.is_empty() {
+            return None;
+        }
+        let queried: Vec<&MatchedDef> = (defs.iter())
+            .filter(|d| d.def.trait_name.is_some())
+            .collect();
+        if queried.is_empty() {
+            return None;
+        }
+        let fits = |def: &SymbolDef| cs_ext_takes(def, &walk);
+        if !queried.iter().any(|d| fits(&d.def)) {
+            return complete.then_some(None);
+        }
+        let callee = call.callee_name.as_str();
+        let instance_named = CS_OBJECT_METHODS.contains(&callee)
+            || table.iter().any(|(_, _, _, ms)| ms.contains(&callee));
+        let linq = crate::lang::ELEMENT_LAMBDA_METHODS.contains(&callee)
+            || ELEMENT_PRESERVING_METHODS.contains(&callee);
+        let rival = (self.files.values().filter(|f| f.lang == LangId::CSharp)).any(|f| {
+            f.symbols.iter().enumerate().any(|(i, s)| {
+                s.trait_name.is_some()
+                    && s.name == callee
+                    && arity_fits(s, call.args.len() + 1)
+                    && !defs.iter().any(|d| d.path == f.path && d.sym_idx == i)
+                    && fits(s)
+            })
+        });
+        let mut label = match instance_named || linq || rival || !complete {
+            true => Confidence::Probable,
+            false => Confidence::Exact,
+        };
+        for n in walk.iter().map(|e| cs_head(e)).filter(|n| repo(n)) {
+            match self.cs_instance_takes(facts, call, &n) {
+                Some(true) => return Some(None),
+                None => label = Confidence::Probable,
+                Some(false) => {}
+            }
+        }
+        Some(Some(label))
     }
 
     /// `t` seen as its supertype `target`, with the arguments substituted along the way.
@@ -1484,7 +1717,81 @@ impl QuerySession {
                 return found;
             }
         }
-        None
+        // Only an extension method has the name.
+        match receiver {
+            Some(r) if facts.lang == LangId::CSharp && !matches!(r, ReceiverExpr::This) => self
+                .cs_extension_fold(
+                    facts,
+                    enclosing_sym,
+                    enclosing_type,
+                    byte_offset,
+                    r,
+                    method,
+                    arg_count,
+                    per_def,
+                ),
+            _ => None,
+        }
+    }
+
+    /// `cs_defs_fold` when no type of the walk declares `method`: the extension methods that
+    /// take the receiver (§12.8.10.3), or, for `Ext.M(xs, ..)`, those of the class `Ext`.
+    /// `None` where an instance method may exist (a framework type's, `System.Linq`).
+    // shortcut: an extension declared in a file no query term loads is not typed.
+    #[allow(clippy::too_many_arguments)]
+    fn cs_extension_fold(
+        &self,
+        facts: &FileFacts,
+        enclosing_sym: Option<usize>,
+        enclosing_type: Option<&str>,
+        byte_offset: usize,
+        recv: &ReceiverExpr,
+        method: &str,
+        arg_count: usize,
+        per_def: &PerDef,
+    ) -> Option<String> {
+        let methods = || {
+            std::iter::once(facts)
+                .chain(self.files.values().filter(|f| f.lang == LangId::CSharp))
+                .flat_map(|f| &f.symbols)
+                .filter(|s| {
+                    s.kind == SymbolKind::Method && s.trait_name.is_some() && s.name == method
+                })
+        };
+        let declared =
+            self.receiver_declared_type(facts, enclosing_sym, enclosing_type, byte_offset, recv);
+        let cands: Vec<&SymbolDef> = match (declared, recv) {
+            (Some(raw), _) => {
+                let (walk, complete) = self.cs_ancestry(&raw);
+                if !complete
+                    || CS_OBJECT_METHODS.contains(&method)
+                    || crate::lang::ELEMENT_LAMBDA_METHODS.contains(&method)
+                    || ELEMENT_PRESERVING_METHODS.contains(&method)
+                    || (walk.iter())
+                        .filter_map(|e| cs_table_entry(&cs_head(e)))
+                        .any(|t| t.3.contains(&method))
+                {
+                    return None;
+                }
+                methods()
+                    .filter(|s| cs_ext_shift(s, Some(recv)) == 1)
+                    .filter(|s| arity_fits(s, arg_count + 1) && cs_ext_takes(s, &walk))
+                    .collect()
+            }
+            (None, ReceiverExpr::Ident(n)) => methods()
+                .filter(|s| s.trait_name.as_deref() == Some(n) && arity_fits(s, arg_count))
+                .collect(),
+            _ => return None,
+        };
+        let mut found: Option<String> = None;
+        for def in cands {
+            let ty = per_def(def, &[], &[])?;
+            if found.as_ref().is_some_and(|f| squeeze(f) != squeeze(&ty)) {
+                return None;
+            }
+            found = Some(ty);
+        }
+        found
     }
 
     /// `cs_call_raw` for one method `def` of a type whose type parameters `type_params` have the
@@ -1620,13 +1927,36 @@ impl QuerySession {
                     s.locals.iter().any(|b| b.name == n) || s.params.iter().any(|p| p.name == n)
                 })
         };
+        // §12.8.10.3: `xs.Sel(f)` is `Sel(xs, f)`; the receiver is the first argument.
+        let shift = cs_ext_shift(def, site.receiver.as_ref());
+        if shift == 1
+            && let Some(p0) = params.first()
+        {
+            let bounded = (site.receiver.as_ref())
+                .and_then(|r| {
+                    self.receiver_declared_type(
+                        facts,
+                        site.enclosing_symbol,
+                        site.enclosing_type.as_deref(),
+                        site.byte_offset,
+                        r,
+                    )
+                })
+                .is_some_and(|raw| {
+                    let t = self.cs_view_as(&raw, &cs_head(p0)).unwrap_or(raw);
+                    cs_bounds(p0, &squeeze(&t), tps, false, &mut bounds)
+                });
+            if !bounded {
+                open.extend(named(p0));
+            }
+        }
         for (i, arg) in site.args.iter().enumerate() {
             let (arg, slot) = match arg {
                 ArgExpr::Named { name, value } => (
                     value.as_ref(),
                     def.params.iter().position(|p| p.name == *name),
                 ),
-                a => (a, Some(i)),
+                a => (a, Some(i + shift)),
             };
             // An argument a `params` array takes, or one past the list: not read.
             let Some(p) = slot
@@ -1646,7 +1976,12 @@ impl QuerySession {
                 // `null` has no type (§12.6.3.2).
                 (_, Some("null")) => {}
                 (_, Some(t)) => {
-                    if !cs_bounds(p, t, tps, false, &mut bounds) {
+                    // `List<C2>` for `IEnumerable<T>`: through the one view of it (§12.6.3.10).
+                    let bounded = cs_bounds(p, t, tps, false, &mut bounds)
+                        || p.contains('<')
+                            && (self.cs_view_as(t, &cs_head(p)))
+                                .is_some_and(|v| cs_bounds(p, &v, tps, false, &mut bounds));
+                    if !bounded {
                         open.extend(named(p));
                     }
                 }
@@ -1830,13 +2165,14 @@ impl QuerySession {
         let per_def = |def: &SymbolDef, type_params: &[&str], subst: &[(String, String)]| {
             let (tps, rest) = cs_tparams(def);
             // A lambda a `params` array takes is not read.
-            let param = def.params.get(arg_index).filter(|p| !p.is_variadic)?;
+            let slot = arg_index + cs_ext_shift(def, receiver);
+            let param = def.params.get(slot).filter(|p| !p.is_variadic)?;
             // The delegate type as the signature writes it; a method with no type parameters
             // of its own has no list `cs_tparams` finds, its parameter holds the type.
             let delegate = if tps.is_empty() {
                 squeeze(&param.type_ref.as_ref()?.raw)
             } else {
-                cs_written_params(def, rest)?.get(arg_index)?.clone()
+                cs_written_params(def, rest)?.get(slot)?.clone()
             };
             let (ps, _) = cs_delegate_sig(&delegate)?;
             let raw = *ps.get(param_index)?;

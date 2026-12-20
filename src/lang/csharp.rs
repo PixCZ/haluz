@@ -10,7 +10,7 @@ use crate::ir::{
     cs_delegate_sig, normalize_type_name, split_top_level,
 };
 use crate::lang::{
-    LanguageLayer, callback_param_locals, compact_signature, constructor_call,
+    LanguageLayer, callback_param_locals, compact_signature, compact_text, constructor_call,
     element_lambda_locals, find_enclosing_scope, memo_receiver, method_ref, named,
     named_child_count, node_span, node_text, project_element, receiver_link,
     resolve_bounded_type_ref, unwrap_parens, written_type,
@@ -367,10 +367,45 @@ fn walk(
                     .or_else(|| node.child_by_field_name("type"))
                     .map(|n| resolve_bounded_type_ref(node_text(referent(n), src), &sym_bounds))
             };
-            let params = node
+            let mut params = node
                 .child_by_field_name("parameters")
                 .map(|p| extract_params(p, src, &sym_bounds))
                 .unwrap_or_default();
+            // C# 14 `extension(Target t) { void Bump() {..} }`: a member is stored as the
+            // classic extension method the compiler lowers it to, `Bump(this Target t)`.
+            // shortcut: properties and operators of an extension block keep the class as owner.
+            let block = (node.kind() == "method_declaration")
+                .then(|| node.parent())
+                .flatten()
+                .filter(|b| b.kind() == "extension_body")
+                .and_then(|b| b.parent())
+                .filter(|d| d.kind() == "extension_declaration");
+            let recv = block.and_then(|d| {
+                named(d)
+                    .into_iter()
+                    .find(|c| c.kind() == "receiver_parameter")
+            });
+            let rtype = recv.and_then(|r| r.child_by_field_name("type"));
+            let is_static = named(node)
+                .iter()
+                .any(|c| c.kind() == "modifier" && node_text(*c, src).trim() == "static");
+            // The receiver is a parameter the body can read (`t.Own()`).
+            let receiver_param = recv
+                .zip(rtype)
+                .filter(|_| !is_static)
+                .and_then(|(r, t)| Some((r, r.child_by_field_name("name")?, t)));
+            if let Some((_, name, t)) = receiver_param {
+                params.insert(
+                    0,
+                    ParamDef {
+                        mode: "",
+                        name: node_text(name, src).to_string(),
+                        type_ref: Some(resolve_bounded_type_ref(node_text(t, src), &sym_bounds)),
+                        is_variadic: false,
+                        is_optional: false,
+                    },
+                );
+            }
             // Extension method `static Storage Touch(this Storage s)`: a member of `Storage`.
             let extended = node
                 .child_by_field_name("parameters")
@@ -382,13 +417,24 @@ fn walk(
                         .is_some_and(|r| r.starts_with(char::is_whitespace))
                 })
                 .and_then(|p| p.child_by_field_name("type"))
+                .or(rtype)
                 // `this T x where T : IFoo` extends `IFoo`.
                 .map(|t| resolve_bounded_type_ref(node_text(t, src), &sym_bounds).base);
             let body = node
                 .child_by_field_name("body")
                 .or_else(|| node.child_by_field_name("accessors"))
                 .or_else(|| node.child_by_field_name("value"));
-            let sig = compact_signature(src, node, body.map(|b| b.start_byte()));
+            let sig = match block {
+                Some(decl) => block_signature(
+                    src,
+                    node,
+                    body.map(|b| b.start_byte()),
+                    decl,
+                    receiver_param.map(|(r, _, _)| r),
+                    params.len() > usize::from(receiver_param.is_some()),
+                ),
+                None => compact_signature(src, node, body.map(|b| b.start_byte())),
+            };
             // A local function sees the enclosing method's parameters and earlier locals.
             let mut locals: Vec<LocalBinding> = cur_sym
                 .and_then(|i| facts.symbols.get(i))
@@ -565,6 +611,9 @@ fn walk(
                 }
             }
         }
+        // §12.20.3: the clauses are calls of `Where`, `Select`, .. on the source; the children
+        // are still walked below.
+        "query_expression" => query_sites(node, src, cur_type, cur_sym, facts),
         // `from x in repo.Query() ... select x.Total()`: `x` is an element, in the whole query.
         "from_clause" => {
             let ty = node.child_by_field_name("type");
@@ -1759,6 +1808,178 @@ fn conversion_sites(
             line: source.start_position().row + 1,
             byte_offset: source.start_byte(),
         });
+    }
+}
+
+/// The signature of a member of an extension block as the lowered classic method writes it:
+/// `this <receiver>` opens its parameter list (`receiver`: none for a static member), and the
+/// block's type parameters become the method's own.
+// shortcut: constraints of the extension declaration are not bounds of its members.
+fn block_signature(
+    src: &[u8],
+    node: Node<'_>,
+    body_start: Option<usize>,
+    decl: Node<'_>,
+    receiver: Option<Node<'_>>,
+    has_params: bool,
+) -> String {
+    let end = body_start
+        .filter(|&b| b > node.start_byte() && b <= node.end_byte())
+        .unwrap_or(node.end_byte());
+    let mut inserts: Vec<(usize, String)> = Vec::new();
+    if let (Some(r), Some(list)) = (receiver, node.child_by_field_name("parameters")) {
+        let sep = if has_params { ", " } else { "" };
+        inserts.push((
+            list.start_byte() + 1,
+            format!("this {}{sep}", node_text(r, src)),
+        ));
+    }
+    let block_tps = named(decl)
+        .into_iter()
+        .find(|c| c.kind() == "type_parameter_list")
+        .map(|l| {
+            node_text(l, src)
+                .trim()
+                .trim_matches(['<', '>'])
+                .to_string()
+        });
+    if let Some(tps) = block_tps {
+        match named(node)
+            .into_iter()
+            .find(|c| c.kind() == "type_parameter_list")
+        {
+            Some(own) => inserts.push((own.start_byte() + 1, format!("{tps}, "))),
+            None => {
+                if let Some(name) = node.child_by_field_name("name") {
+                    inserts.push((name.end_byte(), format!("<{tps}>")));
+                }
+            }
+        }
+    }
+    inserts.sort_by_key(|(at, _)| *at);
+    let (mut raw, mut from) = (String::new(), node.start_byte());
+    for (at, text) in inserts {
+        raw.push_str(std::str::from_utf8(src.get(from..at).unwrap_or(b"")).unwrap_or(""));
+        raw.push_str(&text);
+        from = at;
+    }
+    raw.push_str(std::str::from_utf8(src.get(from..end).unwrap_or(b"")).unwrap_or(""));
+    compact_text(&raw)
+}
+
+/// C# §12.20.3: `from x in e where f select x` is `e.Where(x => f)`: one call site per clause,
+/// each on the chain of the ones before; a degenerate `select x` after a `where` or `orderby`
+/// is dropped (§12.20.3.4).
+// shortcut: continuations (`into`) and transparent identifiers are not followed.
+fn query_sites(
+    node: Node<'_>,
+    src: &[u8],
+    cur_type: Option<&str>,
+    cur_sym: Option<usize>,
+    facts: &mut FileFacts,
+) {
+    let clauses = named(node);
+    let Some((first, rest)) = clauses
+        .split_first()
+        .filter(|(f, _)| f.kind() == "from_clause")
+    else {
+        return;
+    };
+    let range = (first.child_by_field_name("name")).map(|n| node_text(n, src));
+    let Some(mut cur) = named(*first).last().and_then(|e| parse_receiver(*e, src)) else {
+        return;
+    };
+    let kinds = |ks: &[&str]| rest.iter().any(|c| ks.contains(&c.kind()));
+    let plain = !kinds(&["let_clause", "from_clause", "join_clause"]);
+    let filtered = kinds(&["where_clause", "order_by_clause"]);
+    let mut site = |cur: &mut ReceiverExpr, clause: Node<'_>, method: &str, args: Vec<ArgExpr>| {
+        facts.calls.push(CallSite {
+            type_args: 0,
+            ref_args: 0,
+            callee_name: method.to_string(),
+            receiver: Some(cur.clone()),
+            enclosing_symbol: cur_sym,
+            enclosing_type: cur_type.map(str::to_string),
+            line: clause.start_position().row + 1,
+            byte_offset: clause.start_byte(),
+            args: args.clone(),
+        });
+        *cur = ReceiverExpr::CallChain {
+            receiver: Some(Arc::new(cur.clone())),
+            method: method.to_string(),
+            arg_count: args.len(),
+        };
+    };
+    for clause in rest {
+        let lambda = |at: Node<'_>| ArgExpr::Lambda {
+            params: 1,
+            value: Some(true),
+            at: at.start_byte(),
+            body: None,
+        };
+        let first_expr = named(*clause).into_iter().next();
+        match clause.kind() {
+            "where_clause" => site(&mut cur, *clause, "Where", vec![lambda(*clause)]),
+            "let_clause" => site(&mut cur, *clause, "Select", vec![lambda(*clause)]),
+            "from_clause" => site(
+                &mut cur,
+                *clause,
+                "SelectMany",
+                vec![lambda(*clause), lambda(*clause)],
+            ),
+            "join_clause" => {
+                let method = match named(*clause)
+                    .iter()
+                    .any(|c| c.kind() == "join_into_clause")
+                {
+                    true => "GroupJoin",
+                    false => "Join",
+                };
+                let args = vec![
+                    ArgExpr::Unknown,
+                    lambda(*clause),
+                    lambda(*clause),
+                    lambda(*clause),
+                ];
+                site(&mut cur, *clause, method, args)
+            }
+            "order_by_clause" => {
+                let mut kids = Vec::new();
+                let mut walker = clause.walk();
+                kids.extend(clause.children(&mut walker));
+                let mut first_key = true;
+                for (i, _) in kids.iter().enumerate().filter(|(_, k)| k.is_named()) {
+                    let desc = kids.get(i + 1).is_some_and(|n| n.kind() == "descending");
+                    let method = format!(
+                        "{}{}",
+                        if first_key { "OrderBy" } else { "ThenBy" },
+                        if desc { "Descending" } else { "" }
+                    );
+                    first_key = false;
+                    site(&mut cur, *clause, &method, vec![lambda(*clause)]);
+                }
+            }
+            "select_clause" => {
+                let degenerate = first_expr
+                    .is_some_and(|e| e.kind() == "identifier" && Some(node_text(e, src)) == range);
+                if !(degenerate && filtered && plain) {
+                    site(&mut cur, *clause, "Select", vec![lambda(*clause)]);
+                }
+            }
+            "group_clause" => {
+                let keys = named(*clause);
+                let by_range = keys
+                    .first()
+                    .is_some_and(|e| Some(node_text(*e, src)) == range);
+                let args = match by_range {
+                    true => vec![lambda(*clause)],
+                    false => vec![lambda(*clause), lambda(*clause)],
+                };
+                site(&mut cur, *clause, "GroupBy", args);
+            }
+            // An `into` continuation.
+            _ => break,
+        }
     }
 }
 

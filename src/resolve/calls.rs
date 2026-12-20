@@ -409,6 +409,59 @@ impl QuerySession {
             }
             confidence = Confidence::Probable;
             "implicit member".to_string()
+        // C# §12.3.3: a call on a `dynamic` receiver is bound at run time, to any method of the
+        // name that its arguments fit; never to an extension method (§12.8.10.3, CS1973).
+        // shortcut: members of a dynamic value (`d.X.M()`) are not followed.
+        } else if facts.lang == LangId::CSharp
+            && owner_type.is_some()
+            && let Some(recv) = &call.receiver
+            && self
+                .receiver_declared_type(
+                    facts,
+                    call.enclosing_symbol,
+                    call.enclosing_type.as_deref(),
+                    call.byte_offset,
+                    recv,
+                )
+                .is_some_and(|raw| raw.split_whitespace().collect::<String>() == "dynamic")
+        {
+            if defs.iter().all(|d| d.def.trait_name.is_some())
+                || !defs.iter().any(|d| arity_fits(&d.def, call.args.len()))
+            {
+                return CallVerdict::Drop(false);
+            }
+            confidence = Confidence::Probable;
+            "dynamic receiver".to_string()
+        // C# §12.8.10.3: a receiver of a framework type (`List<C1>`, `C1[]`) takes an extension
+        // method through the interfaces it converts to.
+        } else if facts.lang == LangId::CSharp
+            && !ext_types.is_empty()
+            && let Some(recv) = &call.receiver
+            && let Some(raw) = self.receiver_declared_type(
+                facts,
+                call.enclosing_symbol,
+                call.enclosing_type.as_deref(),
+                call.byte_offset,
+                recv,
+            )
+            && !is_type_param(&normalize_type_name(&raw))
+            && let Some(verdict) = self.cs_extension_on(facts, call, &raw, defs)
+        {
+            let Some(label) = verdict else {
+                return CallVerdict::Drop(false);
+            };
+            let base = normalize_type_name(&raw);
+            if self.cs_nearer_extension(path, call, &base, defs) {
+                return CallVerdict::Drop(false);
+            }
+            confidence = label;
+            let how = (self.resolve_receiver_type(path, facts, call, recv, 0))
+                .map_or_else(|| "declared".to_string(), |(_, h)| h);
+            recv_base = Some(base.clone());
+            match label {
+                Confidence::Exact => format!("extension on {base} ({how})"),
+                _ => format!("extension? {base} ({how})"),
+            }
         } else if !ext_types.is_empty()
             && let Some(recv) = &call.receiver
             && self

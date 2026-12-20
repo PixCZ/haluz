@@ -1137,6 +1137,11 @@ impl QuerySession {
                     if tr.unwrapped.is_some() {
                         return Some((self.pinned_type(facts, &tr, None), "element".to_string()));
                     }
+                    if facts.lang == LangId::CSharp
+                        && let Some(el) = self.cs_query_element(facts, &raw)
+                    {
+                        return Some((el, "element".to_string()));
+                    }
                 }
                 // Collections unwrap to their element (`List<Storage>` -> `Storage`).
                 let (ty, _) =

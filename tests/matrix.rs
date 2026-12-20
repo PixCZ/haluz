@@ -15262,6 +15262,254 @@ class Panel
             Def("Num.op_Addition(C1)", "operator +(C1 a, Num b)"),
         ],
     },
+    Case {
+        lang: "csharp-spec-extension-framework-receiver",
+        files: &[(
+            "P.cs",
+            r#"using System.Collections.Generic;
+public interface IRepoI { }
+public class C1 { }
+public class Bag : List<C1> { }
+public static class Ext
+{
+    public static void Seq<T>(this IEnumerable<T> xs) { }
+    public static void Find(this IEnumerable<C1> xs, string s) { }
+    public static void Ints(this IEnumerable<int> xs) { }
+}
+public static class ExtA { public static void Tag(this IRepoI r) { } }
+public static class ExtB { public static void Tag(this IEnumerable<C1> xs) { } }
+class Run
+{
+    List<C1> field;
+    void Go(List<C1> l, C1[] arr, Dictionary<string, C1> d, Bag bag, IEnumerable<C1> e, List<int> ints, string s)
+    {
+        l.Seq(); // l-seq
+        arr.Seq(); // arr-seq
+        d.Seq(); // d-seq
+        bag.Seq(); // bag-seq
+        e.Seq(); // e-seq
+        field.Seq(); // field-seq
+        s.Seq(); // s-seq
+        new List<int>().Seq(); // new-seq
+        l.Find("x"); // l-find
+        ints.Ints(); // ints
+        l.Tag(); // l-tag
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Ext.Seq", "// l-seq", "exact"),
+            Has("Ext.Seq", "// arr-seq", "exact"),
+            Has("Ext.Seq", "// d-seq", "exact"),
+            Has("Ext.Seq", "// bag-seq", "exact"),
+            Has("Ext.Seq", "// e-seq", "exact"),
+            Has("Ext.Seq", "// field-seq", "exact"),
+            Has("Ext.Seq", "// new-seq", "exact"),
+            Has("Ext.Seq", "// s-seq", "exact"),
+            Has("Ext.Find", "// l-find", "probable"),
+            Has("Ext.Ints", "// ints", "exact"),
+            Has("ExtB.Tag", "// l-tag", "exact"),
+            Not("ExtA.Tag", "// l-tag", ""),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-extension-queryable-ternary",
+        files: &[
+            (
+                "Ext.cs",
+                r#"using System.Linq;
+namespace App.Item;
+public class Row { }
+public static class FilterExt
+{
+    // A signature longer than the stored 120 characters is cut after the first parameters.
+    public static IQueryable<Row> Neither(
+        this IQueryable<Row> query,
+        System.Action<Row, Row> context,
+        System.Linq.Expressions.Expression<System.Func<Row, bool>> condition) => query;
+    public static IQueryable<Row> Either(this IQueryable<Row> query, int c) => query;
+}
+"#,
+            ),
+            (
+                "Repo.cs",
+                r#"using System.Linq;
+using Row = App.Item.Row;
+namespace App.Item;
+public class Repo
+{
+    IQueryable<Row> Translate(IQueryable<Row> baseQuery, bool cond, int x)
+    {
+        baseQuery = cond ? baseQuery.Either(x) : baseQuery.Neither(null, null); // tern
+        return baseQuery;
+    }
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("FilterExt.Neither", "// tern", "extension"),
+            Has("FilterExt.Either", "// tern", "extension"),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-extension-inference",
+        files: &[(
+            "P.cs",
+            r#"using System;
+using System.Collections.Generic;
+class C1 { public void M() {} }
+class C2 { public void M() {} public C1 Make() => null; }
+static class SeqExt
+{
+    public static IEnumerable<R> Sel<T, R>(this IEnumerable<T> xs, Func<T, R> f) => null;
+    public static T Head<T>(this IEnumerable<T> xs) => default;
+}
+static class G { public static T First1<T>(IEnumerable<T> xs) => default; }
+class Run
+{
+    void Go(List<C2> l, C1[] arr)
+    {
+        foreach (var r in l.Sel(x => x.Make())) r.M(); // sel
+        l.Head().M(); // head
+        arr.Head().M(); // arr-head
+        G.First1(l).M(); // first1
+        SeqExt.Head(l).M(); // static-form
+        l.Sel(x => { x.M(); return 1; }); // lam
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("C1.M", "// sel", "exact"),
+            Not("C2.M", "// sel", ""),
+            Has("C2.M", "// head", "exact"),
+            Has("C1.M", "// arr-head", "exact"),
+            Has("C2.M", "// first1", "exact"),
+            Has("C2.M", "// static-form", "exact"),
+            Has("C2.M", "// lam", "exact"),
+            Not("C1.M", "// lam", ""),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-query-pattern",
+        files: &[(
+            "P.cs",
+            r#"using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Linq;
+class C1 { public C2 Next() => null; }
+class C2 { public bool Ok() => true; public void M() {} }
+class Cust<T>
+{
+    public T V;
+    public Cust<T> Where(Func<T, bool> p) => this;
+    public Cust<R> Select<R>(Func<T, R> f) => null;
+}
+class Own : IEnumerable<C2>
+{
+    public IEnumerator<C2> GetEnumerator() => null;
+    IEnumerator IEnumerable.GetEnumerator() => null;
+}
+class Run
+{
+    void Go(Cust<C1> cu, List<C1> l, Own own)
+    {
+        var q = from c in cu where c.Next().Ok() select c; // q-where
+        var s = from c in cu select c.Next(); // q-select
+        var t = from c in l where c.Next().Ok() select c; // q-list
+        foreach (var o in own) o.M(); // own-foreach
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Cust.Where", "// q-where", "exact"),
+            Has("C2.Ok", "// q-where", "exact"),
+            Not("Cust.Select", "// q-where", ""),
+            Has("Cust.Select", "// q-select", "exact"),
+            Has("C1.Next", "// q-select", "exact"),
+            Not("Cust.Where", "// q-list", ""),
+            Has("C2.Ok", "// q-list", "exact"),
+            Has("C2.M", "// own-foreach", "exact"),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-extension-blocks",
+        files: &[(
+            "P.cs",
+            r#"using System.Collections.Generic;
+public class Target { public void Own() {} }
+public class Other { public void Bump() {} }
+public static class ExtBlock
+{
+    extension(Target t)
+    {
+        public void Bump() { t.Own(); } // own-in-block
+        public int Twice(int n) => n;
+        public static Target Make() => null;
+    }
+    extension<T>(List<T> xs)
+    {
+        public T Head2() => default;
+    }
+}
+class Run
+{
+    void Go(Target t, Other o, List<Target> ts)
+    {
+        t.Bump(); // ext-call
+        o.Bump(); // other-call
+        t.Twice(2); // ext-arg
+        Target.Make(); // ext-static
+        ts.Head2().Own(); // ext-generic
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("ExtBlock.Bump", "// ext-call", "exact"),
+            Not("ExtBlock.Bump", "// other-call", ""),
+            Has("ExtBlock.Twice", "// ext-arg", "exact"),
+            Has("ExtBlock.Make", "// ext-static", "exact"),
+            Has("Target.Own", "// own-in-block", "exact"),
+            Has("Target.Own", "// ext-generic", "exact"),
+            Has("Other.Bump", "// other-call", "exact"),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-dynamic-receiver",
+        files: &[(
+            "P.cs",
+            r#"class Dyn { public void DM(int x) {} public void DM(string x) {} }
+class Other { public void DM(int x) {} }
+class Run
+{
+    dynamic field;
+    void Go(dynamic p)
+    {
+        dynamic d = new Dyn();
+        d.DM(1); // dyn-local
+        p.DM(2); // dyn-param
+        field.DM(3); // dyn-field
+        var v = new Dyn();
+        v.DM(4); // static-typed
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Dyn.DM(int)", "// dyn-local", "probable"),
+            Has("Other.DM", "// dyn-local", "probable"),
+            Has("Dyn.DM(int)", "// dyn-param", "probable"),
+            Has("Dyn.DM(int)", "// dyn-field", "probable"),
+            Not("Dyn.DM(string)", "// dyn-local", "exact"),
+            Has("Dyn.DM(int)", "// static-typed", "exact"),
+            Not("Other.DM", "// static-typed", ""),
+        ],
+    },
 ];
 
 fn defs_section(out: &str) -> &str {

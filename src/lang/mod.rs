@@ -1283,7 +1283,11 @@ pub fn compact_signature(src: &[u8], node: Node<'_>, body_start_byte: Option<usi
     let end = body_start_byte
         .filter(|&b| b > start && b <= node.end_byte())
         .unwrap_or_else(|| node.end_byte());
-    let raw = std::str::from_utf8(src.get(start..end).unwrap_or(b"")).unwrap_or("");
+    compact_text(std::str::from_utf8(src.get(start..end).unwrap_or(b"")).unwrap_or(""))
+}
+
+/// `compact_signature` of text already cut out of the source.
+pub fn compact_text(raw: &str) -> String {
     let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     let trimmed = collapsed.trim_end_matches('{').trim();
     if trimmed.len() > 140 {
