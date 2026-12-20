@@ -3950,7 +3950,7 @@ class App {
         checks: &[
             Def("IFoo.Bar", "void IFoo.Bar(int n)"),
             Def("Handler", "type Handler"),
-            Def("Conn.operator", "operator +(Conn a, Conn b)"),
+            Def("Conn.op_Addition", "operator +(Conn a, Conn b)"),
             Has("Conn.Open", "c.Open(1)", "exact: Conn"),
             Has("Conn.Open", "d.Open(2)", "exact: Conn"),
             Has("Oops.Log", "e.Log(3)", "exact: Oops"),
@@ -14982,6 +14982,162 @@ class K
             Has("A.N", "// ref-prop", "exact"),
             Has("A.N", "// ref-indexer", "exact"),
             Has("A.N", "// ref-ro-local", "exact"),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-operator-names",
+        files: &[(
+            "Ops.cs",
+            r#"class C1 {}
+class C2 {}
+class Num
+{
+    public static Num operator +(Num a, Num b) => a;
+    public static Num operator -(Num a) => a;
+    public static Num operator -(Num a, Num b) => a;
+    public static bool operator true(Num a) => true;
+    public static bool operator false(Num a) => false;
+    public static implicit operator C2(Num n) => null;
+    public static explicit operator C1(Num n) => null;
+}
+"#,
+        )],
+        checks: &[
+            Def("Num.op_Addition", "operator +(Num a, Num b)"),
+            Def("Num.op_UnaryNegation", "operator -(Num a)"),
+            Def("Num.op_Subtraction", "operator -(Num a, Num b)"),
+            Def("Num.op_True", "operator true(Num a)"),
+            Def("Num.op_Implicit", "implicit operator C2(Num n)"),
+            Def("Num.op_Explicit", "explicit operator C1(Num n)"),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-operator-uses",
+        files: &[(
+            "P.cs",
+            r#"class C1 { public void M() {} }
+class Num
+{
+    public static Num operator +(Num a, Num b) => a;
+    public static Num operator -(Num a) => a;
+    public static bool operator ==(Num a, Num b) => true;
+    public static bool operator !=(Num a, Num b) => false;
+    public static Num operator ++(Num a) => a;
+    public void Ping() {}
+}
+class Other { public static Other operator +(Other a, Other b) => a; public void Ping() {} }
+class Panel
+{
+    void Run(Num x, Num y, Other o, string s, int i)
+    {
+        var sum = x + y; // bin
+        var neg = -x; // unary
+        bool eq = x == y; // eq
+        x++; // post
+        var o2 = o + o; // other
+        var t = s + "a"; // str
+        var k = i + 1; // int
+        if (x != null) { } // null-cmp
+        sum.Ping(); // sum-type
+        neg.Ping(); // neg-type
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Num.op_Addition", "// bin", "exact"),
+            Not("Num.op_Addition", "// other", ""),
+            Not("Num.op_Addition", "// str", ""),
+            Has("Num.op_UnaryNegation", "// unary", "exact"),
+            Has("Num.op_Equality", "// eq", "exact"),
+            Not("Num.op_Inequality", "// eq", ""),
+            Has("Num.op_Increment", "// post", "exact"),
+            Has("Num.op_Inequality", "// null-cmp", "exact"),
+            Has("Num.Ping", "// sum-type", "exact"),
+            Has("Num.Ping", "// neg-type", "exact"),
+            Not("Other.Ping", "// sum-type", ""),
+            Out("Panel.Run", "Num.op_Addition"),
+            NoOut("Panel.Run", "string.op_Addition"),
+            NoOut("Panel.Run", "int.op_Addition"),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-conversion-uses",
+        files: &[(
+            "P.cs",
+            r#"class C1 { public void M() {} }
+class C2 { public void M() {} }
+class Pt
+{
+    public static implicit operator C2(Pt p) => null;
+    public static explicit operator C1(Pt p) => null;
+}
+class Money { public static implicit operator Money(decimal d) => null; }
+class Res<T> { public static implicit operator Res<T>(T value) => null; }
+class Panel
+{
+    Money Make(decimal d) { return d; } // ret-conv
+    Res<C1> Wrap(C1 c) => c; // ret-generic
+    Res<C1> Same(Res<C1> r) { return r; } // ret-same
+    void Run(Pt pt, Money m, decimal d, object o)
+    {
+        C2 a = pt; // decl-imp
+        C1 b = (C1)pt; // cast-exp
+        C2 c = (C2)pt; // cast-imp
+        Money m2 = d; // decl-target
+        Money m3 = m; // decl-same
+        C1 e = (C1)o; // cast-object
+        a.M(); // a-type
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Pt.op_Implicit", "// decl-imp", "exact"),
+            Has("Pt.op_Explicit", "// cast-exp", "exact"),
+            Not("Pt.op_Implicit", "// cast-exp", ""),
+            Has("Pt.op_Implicit", "// cast-imp", "exact"),
+            Not("Pt.op_Explicit", "// cast-imp", ""),
+            Has("Money.op_Implicit", "// decl-target", "exact"),
+            Not("Money.op_Implicit", "// decl-same", ""),
+            Has("Money.op_Implicit", "// ret-conv", "exact"),
+            Has("Res.op_Implicit", "// ret-generic", "probable"),
+            Not("Res.op_Implicit", "// ret-same", ""),
+            Not("Pt.op_Explicit", "// cast-object", ""),
+            Has("C2.M", "// a-type", "exact"),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-operator-partial-signature",
+        files: &[(
+            "P.cs",
+            r#"class C1 {}
+class Num
+{
+    public static Num operator +(Num a, Num b) => a;
+    public static Num operator +(Num a, C1 b) => a;
+    public static Num operator +(C1 a, Num b) => b;
+}
+class Panel
+{
+    void Run(Num x, Num y, C1 c)
+    {
+        var p = x + y; // nn
+        var q = x + c; // nc
+        var r = c + x; // cn
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Num.op_Addition(C1)", "// nc", "exact"),
+            Has("Num.op_Addition(C1)", "// cn", "exact"),
+            Not("Num.op_Addition(C1)", "// nn", ""),
+            Has("Num.op_Addition(Num)", "// nn", "exact"),
+            Not("Num.op_Addition(Num)", "// nc", ""),
+            Has("Num.op_Addition(Num, C1)", "// nc", "exact"),
+            Not("Num.op_Addition(Num, C1)", "// cn", ""),
+            Def("Num.op_Addition(C1)", "operator +(C1 a, Num b)"),
         ],
     },
 ];

@@ -173,6 +173,26 @@ pub(super) fn arg_param_type(params: &[ParamDef], i: usize) -> Option<TypeRef> {
     Some(TypeRef::from_raw(raw.strip_suffix("[]").unwrap_or(raw)))
 }
 
+/// C# §15.10.3: `Owner.op_X(T)` names the binary operator of `Owner` by its OTHER operand: one
+/// parameter is the owner, the other fits `T`.
+pub(super) fn cs_operand_named(sym: &SymbolDef, expected: &[String]) -> bool {
+    let [exp] = expected else {
+        return false;
+    };
+    let Some(owner) = sym.owner_type.as_deref().map(normalize_type_name) else {
+        return false;
+    };
+    crate::lang::csharp::is_operator_name(&sym.name)
+        && sym.params.len() == 2
+        && (0..2).any(|i| {
+            let base = |j: usize| sym.params[j].type_ref.as_ref();
+            base(i).is_some_and(|t| normalize_type_name(&t.base) == owner)
+                && base(1 - i).is_some_and(|t| {
+                    types_compatible(t.effective_type(), exp) || types_compatible(&t.base, exp)
+                })
+        })
+}
+
 pub(super) fn def_matches_arg_types(sym: &SymbolDef, expected: &[String]) -> bool {
     let variadic = sym.params.last().is_some_and(|p| p.is_variadic);
     if variadic {

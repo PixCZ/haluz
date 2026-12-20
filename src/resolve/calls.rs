@@ -142,12 +142,21 @@ impl QuerySession {
             } else {
                 &[]
             };
+            let mut operator_uses: HashSet<usize> = HashSet::new();
             for call in &facts.calls {
                 if !wanted(&call.callee_name, ci) {
                     continue;
                 }
                 let (matched, overload_miss) =
                     match self.match_one_call(&scope, path, &facts, call, ext_types) {
+                        // `n1 + n2` has a site per operand: one row per use.
+                        CallVerdict::Keep(..)
+                            if facts.lang == LangId::CSharp
+                                && crate::lang::csharp::is_operator_name(&call.callee_name)
+                                && !operator_uses.insert(call.byte_offset) =>
+                        {
+                            continue;
+                        }
                         CallVerdict::Keep(matched, overload_miss) => (matched, overload_miss),
                         CallVerdict::Drop(unresolved) => {
                             filtered_out += 1;
@@ -342,6 +351,11 @@ impl QuerySession {
             ref home,
             ref elsewhere,
         } = scope;
+        if facts.lang == LangId::CSharp
+            && matches!(call.callee_name.as_str(), "op_Implicit" | "op_Explicit")
+        {
+            return self.cs_conversion(scope, path, facts, call);
+        }
         let ci = facts.lang.is_case_insensitive();
         let mut overload_miss = false;
         // C# overloads: a call no queried method can take binds to another overload
@@ -866,6 +880,108 @@ impl QuerySession {
                 .then_some(call.args.len()),
         };
         CallVerdict::Keep(matched, overload_miss)
+    }
+
+    /// C# §10.5.3-10.5.5: a conversion site (`receiver` = source `S`, the one argument = target
+    /// `T`) binds to the queried owner's `op_Implicit`/`op_Explicit` taking `S` and giving `T`.
+    // shortcut: bases of S/T declaring operators (§10.5.3), lifted `T?` conversions and "most
+    // specific" ranking among several fitting operators are not modelled.
+    fn cs_conversion(
+        &mut self,
+        scope: &CallScope,
+        path: &Path,
+        facts: &FileFacts,
+        call: &CallSite,
+    ) -> CallVerdict {
+        let (Some(owner), Some(recv), Some(ArgExpr::Constructed(target))) =
+            (scope.owner_type, call.receiver.as_ref(), call.args.first())
+        else {
+            return CallVerdict::Drop(false);
+        };
+        let target = normalize_type_name(target);
+        let source = match self.resolve_receiver_type(path, facts, call, recv, 0) {
+            Some((_, how)) if how == "static" => return CallVerdict::Drop(false),
+            Some((ty, _)) if pin_of(&ty) == Some(LIBRARY) => return CallVerdict::Drop(false),
+            Some((ty, _)) => Some(normalize_type_name(&ty)),
+            None => self
+                .receiver_declared_type(
+                    facts,
+                    call.enclosing_symbol,
+                    call.enclosing_type.as_deref(),
+                    call.byte_offset,
+                    recv,
+                )
+                .map(|raw| normalize_type_name(&raw)),
+        };
+        if self.is_collection_receiver(
+            facts,
+            call.enclosing_symbol,
+            call.enclosing_type.as_deref(),
+            call.byte_offset,
+            recv,
+        ) {
+            return CallVerdict::Drop(false);
+        }
+        // No conversion between a type and itself or its base.
+        if let Some(s) = &source {
+            for ty in [s, &target] {
+                let files = self.files_for_type(ty, facts);
+                self.load_files_parallel(&files);
+            }
+            if *s == target
+                || self.cs_subtype(s, &target) == Some(true)
+                || self.cs_subtype(&target, s) == Some(true)
+            {
+                return CallVerdict::Drop(false);
+            }
+        }
+        let mut best: Option<Confidence> = None;
+        for d in scope.defs.iter().filter(|d| {
+            d.def.name == call.callee_name && d.def.owner_type.as_deref() == Some(owner)
+        }) {
+            if d.def
+                .return_type
+                .as_ref()
+                .is_none_or(|r| normalize_type_name(&r.raw) != target)
+            {
+                continue;
+            }
+            let param = d
+                .def
+                .params
+                .first()
+                .and_then(|p| p.type_ref.as_ref())
+                .map(|t| normalize_type_name(&t.raw));
+            let conf = match (&source, &param) {
+                (Some(s), Some(p)) if s == p || self.cs_subtype(s, p) == Some(true) => {
+                    Confidence::Exact
+                }
+                (Some(_), Some(p)) if is_type_param(p) => Confidence::Probable,
+                (Some(_), _) => continue,
+                // Unsure is listed weakly, not dropped.
+                (None, _) => Confidence::Unresolved,
+            };
+            best = Some(best.map_or(conf, |b| b.min(conf)));
+        }
+        let Some(confidence) = best else {
+            return CallVerdict::Drop(false);
+        };
+        CallVerdict::Keep(
+            MatchedCall {
+                path: path.to_path_buf(),
+                line: call.line,
+                enclosing: enclosing_label(facts, call),
+                confidence,
+                reason: format!(
+                    "conversion {} -> {target}",
+                    source.as_deref().unwrap_or("?")
+                ),
+                snippet: self.call_snippet(path, call.byte_offset, call.line),
+                sort_rank: 0,
+                arity: None,
+            },
+            false,
+        )
     }
 
     /// Methods used as values (`r.Get(path, h.List)`, `this::save`): listed only where the

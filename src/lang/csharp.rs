@@ -328,13 +328,15 @@ fn walk(
         | "conversion_operator_declaration" => {
             let name = match node.child_by_field_name("name") {
                 Some(n) => node_text(n, src).to_string(),
-                // Nameless members are queried as `Owner.this` / `Owner.operator`.
+                // Nameless members: `Owner.this`; operators carry their metadata name
+                // (`op_Addition`), `operator` only when the table has none.
                 None => match node.kind() {
-                    "indexer_declaration" => "this",
-                    "operator_declaration" | "conversion_operator_declaration" => "operator",
+                    "indexer_declaration" => "this".to_string(),
+                    "operator_declaration" | "conversion_operator_declaration" => {
+                        declared_operator_name(node)
+                    }
                     _ => return,
-                }
-                .to_string(),
+                },
             };
             let sym_bounds = extract_csharp_type_bounds(node, src, type_bounds);
             let kind = if node.kind() == "constructor_declaration" {
@@ -720,6 +722,47 @@ fn walk(
             {
                 value_ref(*v, src, cur_type, cur_sym, facts);
             }
+            // `C2 a = pt;`: an implicit conversion of the initializer to the declared type.
+            if cur_sym.is_some()
+                && let Some(decl) = node.parent().filter(|p| p.kind() == "variable_declaration")
+                && let Some(ty) = decl.child_by_field_name("type")
+                && let Some(init) = declarator_init(node)
+            {
+                let ty = (ty.kind() != "implicit_type").then(|| written_type(ty, src));
+                conversion_sites(init, ty, &["op_Implicit"], src, cur_type, cur_sym, facts);
+            }
+        }
+        // `(C1)pt`: an explicit conversion, which may also run an implicit operator (§10.5.3).
+        "cast_expression" => {
+            if let (Some(ty), Some(value)) = (
+                node.child_by_field_name("type"),
+                node.child_by_field_name("value"),
+            ) {
+                let ty = Some(written_type(ty, src));
+                let names = ["op_Explicit", "op_Implicit"];
+                conversion_sites(value, ty, &names, src, cur_type, cur_sym, facts);
+            }
+        }
+        // `return pt;`, `=> pt`: an implicit conversion to the declared return type.
+        // shortcut: assignments, arguments and `foreach` variables are not conversion sites.
+        "return_statement" | "arrow_expression_clause" => {
+            if let Some(value) = named(node).last().copied()
+                && let Some(sym_idx) = cur_sym
+                && returns_of_symbol(node)
+            {
+                let sym = &facts.symbols[sym_idx];
+                let ty = sym.return_type.as_ref().map(|t| {
+                    let raw = t.raw.trim();
+                    let task = ["Task<", "ValueTask<"]
+                        .iter()
+                        .find_map(|p| raw.strip_prefix(p).and_then(|r| r.strip_suffix('>')));
+                    match task {
+                        Some(inner) if sym.signature.contains("async ") => inner.to_string(),
+                        _ => raw.to_string(),
+                    }
+                });
+                conversion_sites(value, ty, &["op_Implicit"], src, cur_type, cur_sym, facts);
+            }
         }
         "object_creation_expression" | "implicit_object_creation_expression" => {
             let args = named(node)
@@ -733,6 +776,34 @@ fn walk(
             facts
                 .calls
                 .extend(constructor_call(node, ty, args, src, cur_type, cur_sym));
+        }
+        // `a + b`, `-a`, `a++`: a call of the user operator of an operand's type (§12.4.4).
+        // shortcut: `+=` (event, or C# 14 `op_AdditionAssignment`) and `&&`/`||` give no site.
+        "binary_expression" | "prefix_unary_expression" | "postfix_unary_expression" => {
+            if let Some((name, token, operands)) = operator_use(node) {
+                let args: Vec<ArgExpr> = operands.iter().map(|o| parse_arg(*o, src)).collect();
+                for operand in operands {
+                    let operand = unwrap_await_and_parens(operand);
+                    if parse_literal(operand).is_some()
+                        || literal_suffix_type(operand, src).is_some()
+                    {
+                        continue;
+                    }
+                    if let Some(receiver) = parse_receiver(operand, src) {
+                        facts.calls.push(CallSite {
+                            type_args: 0,
+                            ref_args: 0,
+                            callee_name: name.to_string(),
+                            receiver: Some(receiver),
+                            args: args.clone(),
+                            enclosing_symbol: cur_sym,
+                            enclosing_type: cur_type.map(str::to_string),
+                            line: token.start_position().row + 1,
+                            byte_offset: token.start_byte(),
+                        });
+                    }
+                }
+            }
         }
         _ => {}
     }
@@ -1337,6 +1408,16 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
         "binary_expression" if coalesce(node) => {
             parse_receiver(node, src).map(TypeSource::Receiver)
         }
+        // `var sum = a + b`, `-a`, `a++`: the return type of the operator.
+        // shortcut: the type comes from the left operand's operator only (`1 + n` stays untyped).
+        "binary_expression" | "prefix_unary_expression" | "postfix_unary_expression" => {
+            let (method, _, operands) = operator_use(node)?;
+            Some(TypeSource::CallReturn {
+                receiver: parse_receiver(operands[0], src),
+                method: method.to_string(),
+                arg_count: operands.len(),
+            })
+        }
         // `(First: new C1(), Second: x)`: a tuple, written as its type (§8.3.11).
         // shortcut: an element is typed only where its expression writes the type (`new T()`,
         // a cast); any other is `var`, which the resolver reads as unknown, and a name inferred
@@ -1511,6 +1592,182 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
             .filter(|t| !matches!(*t, "uint" | "ulong"))
             .map(|t| ReceiverExpr::Constructed(t.to_string())),
     }
+}
+
+const OPERATORS: [(&str, usize, &str); 25] = [
+    ("+", 2, "op_Addition"),
+    ("-", 2, "op_Subtraction"),
+    ("*", 2, "op_Multiply"),
+    ("/", 2, "op_Division"),
+    ("%", 2, "op_Modulus"),
+    ("&", 2, "op_BitwiseAnd"),
+    ("|", 2, "op_BitwiseOr"),
+    ("^", 2, "op_ExclusiveOr"),
+    ("<<", 2, "op_LeftShift"),
+    (">>", 2, "op_RightShift"),
+    (">>>", 2, "op_UnsignedRightShift"),
+    ("==", 2, "op_Equality"),
+    ("!=", 2, "op_Inequality"),
+    ("<", 2, "op_LessThan"),
+    (">", 2, "op_GreaterThan"),
+    ("<=", 2, "op_LessThanOrEqual"),
+    (">=", 2, "op_GreaterThanOrEqual"),
+    ("+", 1, "op_UnaryPlus"),
+    ("-", 1, "op_UnaryNegation"),
+    ("!", 1, "op_LogicalNot"),
+    ("~", 1, "op_OnesComplement"),
+    ("++", 1, "op_Increment"),
+    ("--", 1, "op_Decrement"),
+    ("true", 1, "op_True"),
+    ("false", 1, "op_False"),
+];
+
+/// ECMA-335 metadata name of `operator <token>` with `params` parameters.
+pub fn operator_name(token: &str, params: usize) -> Option<&'static str> {
+    OPERATORS
+        .iter()
+        .find(|(t, n, _)| *t == token && *n == params)
+        .map(|(_, _, name)| *name)
+}
+
+/// `op_Implicit`, `op_Explicit` or a name of the operator table.
+pub fn is_operator_name(name: &str) -> bool {
+    matches!(name, "op_Implicit" | "op_Explicit") || OPERATORS.iter().any(|(_, _, n)| *n == name)
+}
+
+/// Symbol name of an operator or conversion declaration.
+// shortcut: `checked` operators (`op_CheckedAddition`) stay `operator`; uses never bind them.
+fn declared_operator_name(node: Node<'_>) -> String {
+    let mut cursor = node.walk();
+    let kinds: Vec<&str> = node.children(&mut cursor).map(|c| c.kind()).collect();
+    if kinds.contains(&"checked") {
+        return "operator".to_string();
+    }
+    if node.kind() == "conversion_operator_declaration" {
+        return if kinds.contains(&"implicit") {
+            "op_Implicit"
+        } else if kinds.contains(&"explicit") {
+            "op_Explicit"
+        } else {
+            "operator"
+        }
+        .to_string();
+    }
+    let params = node.child_by_field_name("parameters").map_or(0, |p| {
+        named(p).iter().filter(|c| c.kind() == "parameter").count()
+    });
+    node.child_by_field_name("operator")
+        .and_then(|o| operator_name(o.kind(), params))
+        .unwrap_or("operator")
+        .to_string()
+}
+
+/// Whether the return value of `node` (a `return` or `=> expr`) is the declared result of the
+/// current symbol: not a lambda's, a local function's or an accessor's.
+fn returns_of_symbol(node: Node<'_>) -> bool {
+    let mut up = node.parent();
+    while let Some(p) = up {
+        match p.kind() {
+            "method_declaration"
+            | "operator_declaration"
+            | "conversion_operator_declaration"
+            | "property_declaration"
+            | "indexer_declaration" => return true,
+            "lambda_expression"
+            | "anonymous_method_expression"
+            | "local_function_statement"
+            | "accessor_declaration" => return false,
+            _ => up = p.parent(),
+        }
+    }
+    false
+}
+
+/// A plain named type (`C2`, `Res<C1>`, `Ns.C2`), not an array, tuple, `T?`, pointer or keyword.
+fn plain_type(text: &str) -> bool {
+    !text.contains(['[', '(', '?', '*', '&'])
+        && !text.starts_with("ref ")
+        && !matches!(
+            text,
+            "var"
+                | "void"
+                | "dynamic"
+                | "object"
+                | "string"
+                | "bool"
+                | "byte"
+                | "sbyte"
+                | "char"
+                | "decimal"
+                | "double"
+                | "float"
+                | "int"
+                | "uint"
+                | "long"
+                | "ulong"
+                | "short"
+                | "ushort"
+        )
+}
+
+/// A call of each conversion operator `names` for converting `source` to the type `target`
+/// (§10.5): the site's receiver is the source, its one argument the target type.
+fn conversion_sites(
+    source: Node<'_>,
+    target: Option<String>,
+    names: &[&str],
+    src: &[u8],
+    cur_type: Option<&str>,
+    cur_sym: Option<usize>,
+    facts: &mut FileFacts,
+) {
+    let source = unwrap_await_and_parens(source);
+    let Some(target) = target
+        .map(|t| t.trim().to_string())
+        .filter(|t| plain_type(t))
+    else {
+        return;
+    };
+    let Some(receiver) = parse_receiver(source, src) else {
+        return;
+    };
+    for name in names {
+        facts.calls.push(CallSite {
+            type_args: 0,
+            ref_args: 0,
+            callee_name: (*name).to_string(),
+            receiver: Some(receiver.clone()),
+            args: vec![ArgExpr::Constructed(target.clone())],
+            enclosing_symbol: cur_sym,
+            enclosing_type: cur_type.map(str::to_string),
+            line: source.start_position().row + 1,
+            byte_offset: source.start_byte(),
+        });
+    }
+}
+
+/// The operator name, its token and its operands of a user-operator use (`a + b`, `-a`, `a++`).
+fn operator_use(node: Node<'_>) -> Option<(&'static str, Node<'_>, Vec<Node<'_>>)> {
+    let (token, operands) = match node.kind() {
+        "binary_expression" => (
+            node.child_by_field_name("operator")?,
+            vec![
+                node.child_by_field_name("left")?,
+                node.child_by_field_name("right")?,
+            ],
+        ),
+        "prefix_unary_expression" => (node.child(0)?, vec![node.named_child(0)?]),
+        // A postfix `!` is the null-forgiving operator.
+        _ => (
+            node.child(node.child_count().checked_sub(1)?)?,
+            vec![node.named_child(0)?],
+        ),
+    };
+    if node.kind() == "postfix_unary_expression" && !matches!(token.kind(), "++" | "--") {
+        return None;
+    }
+    let name = operator_name(token.kind(), operands.len())?;
+    Some((name, token, operands))
 }
 
 /// `x ?? y`, not another binary operator.
@@ -1991,82 +2248,7 @@ fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
         } else {
             child
         };
-        let arg = unwrap_await_and_parens(inner);
-        let parsed = match arg.kind() {
-            "identifier" => ArgExpr::Ident(node_text(arg, src).to_string()),
-            // `(IRequest<T>) x` has the cast type, as `new T()` has `T`.
-            "cast_expression" => arg
-                .child_by_field_name("type")
-                .map(|t| ArgExpr::Constructed(written_type(t, src)))
-                .unwrap_or(ArgExpr::Unknown),
-            // Type arguments kept: `First(new List<C1>())` infers `T` from them (§12.6.3.10).
-            "object_creation_expression" => arg
-                .child_by_field_name("type")
-                .map(|t| ArgExpr::Constructed(node_text(t, src).trim().to_string()))
-                .unwrap_or(ArgExpr::Unknown),
-            // `new int[n]`, `new C1[] { a }`: an array of the written element type.
-            "array_creation_expression" => arg
-                .child_by_field_name("type")
-                .map(|t| ArgExpr::Constructed(array_type_text(t, src)))
-                .unwrap_or(ArgExpr::Unknown),
-            // `() => 1`, `x => { .. }`: what its shape says picks the delegate overload (§10.7).
-            "lambda_expression" => ArgExpr::Lambda {
-                params: match arg.child_by_field_name("parameters") {
-                    Some(p) if p.kind() == "parameter_list" => named(p)
-                        .into_iter()
-                        .filter(|c| c.kind() == "parameter")
-                        .count(),
-                    Some(_) => 1,
-                    None => 0,
-                },
-                value: lambda_value(arg, src),
-                at: arg.start_byte(),
-                body: lambda_body(arg, src),
-            },
-            // `Inf.Conv`, `this.Handler`: a member read as a value; a method group where the
-            // parameter is a delegate (§12.6.3.15). `Inf.Conv<int>` and a longer chain: not read.
-            "member_access_expression"
-                if arg
-                    .child_by_field_name("name")
-                    .is_some_and(|n| n.kind() == "identifier") =>
-            {
-                match member_parts(arg) {
-                    Some((name, Some(expr))) if matches!(expr.kind(), "identifier" | "this") => {
-                        parse_receiver(expr, src).map_or(ArgExpr::Unknown, |r| ArgExpr::Member {
-                            receiver: Arc::new(r),
-                            name: node_text(name, src).to_string(),
-                        })
-                    }
-                    _ => ArgExpr::Unknown,
-                }
-            }
-            "invocation_expression" => {
-                if let Some(func) = arg.child_by_field_name("function") {
-                    let func = unwrap_parens(func);
-                    let arg_count = named_child_count(arg.child_by_field_name("arguments"));
-                    match member_parts(func) {
-                        Some((n, expr)) => ArgExpr::Call {
-                            receiver: expr.and_then(|e| parse_receiver(e, src)).map(Arc::new),
-                            method: node_text(n, src).to_string(),
-                            arg_count,
-                        },
-                        None if func.kind() == "identifier" => ArgExpr::Call {
-                            receiver: None,
-                            method: node_text(func, src).to_string(),
-                            arg_count,
-                        },
-                        None => ArgExpr::Unknown,
-                    }
-                } else {
-                    ArgExpr::Unknown
-                }
-            }
-            // `1L` has the type its suffix names, as `(long) x` has the cast's.
-            _ => match literal_suffix_type(arg, src) {
-                Some(t) => ArgExpr::Constructed(t.to_string()),
-                None => parse_literal(arg).map_or(ArgExpr::Unknown, ArgExpr::Literal),
-            },
-        };
+        let parsed = parse_arg(inner, src);
         out.push(match name {
             Some(name) => ArgExpr::Named {
                 name,
@@ -2076,6 +2258,86 @@ fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
         });
     }
     out
+}
+
+/// One argument or operand expression as the resolver reads it.
+fn parse_arg(inner: Node<'_>, src: &[u8]) -> ArgExpr {
+    let arg = unwrap_await_and_parens(inner);
+    match arg.kind() {
+        "identifier" => ArgExpr::Ident(node_text(arg, src).to_string()),
+        // `(IRequest<T>) x` has the cast type, as `new T()` has `T`.
+        "cast_expression" => arg
+            .child_by_field_name("type")
+            .map(|t| ArgExpr::Constructed(written_type(t, src)))
+            .unwrap_or(ArgExpr::Unknown),
+        // Type arguments kept: `First(new List<C1>())` infers `T` from them (§12.6.3.10).
+        "object_creation_expression" => arg
+            .child_by_field_name("type")
+            .map(|t| ArgExpr::Constructed(node_text(t, src).trim().to_string()))
+            .unwrap_or(ArgExpr::Unknown),
+        // `new int[n]`, `new C1[] { a }`: an array of the written element type.
+        "array_creation_expression" => arg
+            .child_by_field_name("type")
+            .map(|t| ArgExpr::Constructed(array_type_text(t, src)))
+            .unwrap_or(ArgExpr::Unknown),
+        // `() => 1`, `x => { .. }`: what its shape says picks the delegate overload (§10.7).
+        "lambda_expression" => ArgExpr::Lambda {
+            params: match arg.child_by_field_name("parameters") {
+                Some(p) if p.kind() == "parameter_list" => named(p)
+                    .into_iter()
+                    .filter(|c| c.kind() == "parameter")
+                    .count(),
+                Some(_) => 1,
+                None => 0,
+            },
+            value: lambda_value(arg, src),
+            at: arg.start_byte(),
+            body: lambda_body(arg, src),
+        },
+        // `Inf.Conv`, `this.Handler`: a member read as a value; a method group where the
+        // parameter is a delegate (§12.6.3.15). `Inf.Conv<int>` and a longer chain: not read.
+        "member_access_expression"
+            if arg
+                .child_by_field_name("name")
+                .is_some_and(|n| n.kind() == "identifier") =>
+        {
+            match member_parts(arg) {
+                Some((name, Some(expr))) if matches!(expr.kind(), "identifier" | "this") => {
+                    parse_receiver(expr, src).map_or(ArgExpr::Unknown, |r| ArgExpr::Member {
+                        receiver: Arc::new(r),
+                        name: node_text(name, src).to_string(),
+                    })
+                }
+                _ => ArgExpr::Unknown,
+            }
+        }
+        "invocation_expression" => {
+            if let Some(func) = arg.child_by_field_name("function") {
+                let func = unwrap_parens(func);
+                let arg_count = named_child_count(arg.child_by_field_name("arguments"));
+                match member_parts(func) {
+                    Some((n, expr)) => ArgExpr::Call {
+                        receiver: expr.and_then(|e| parse_receiver(e, src)).map(Arc::new),
+                        method: node_text(n, src).to_string(),
+                        arg_count,
+                    },
+                    None if func.kind() == "identifier" => ArgExpr::Call {
+                        receiver: None,
+                        method: node_text(func, src).to_string(),
+                        arg_count,
+                    },
+                    None => ArgExpr::Unknown,
+                }
+            } else {
+                ArgExpr::Unknown
+            }
+        }
+        // `1L` has the type its suffix names, as `(long) x` has the cast's.
+        _ => match literal_suffix_type(arg, src) {
+            Some(t) => ArgExpr::Constructed(t.to_string()),
+            None => parse_literal(arg).map_or(ArgExpr::Unknown, ArgExpr::Literal),
+        },
+    }
 }
 
 /// `ref A`, `ref readonly A`, `scoped ref A`: the referent type `A` (§9.7.1).

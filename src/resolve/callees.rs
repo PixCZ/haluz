@@ -768,6 +768,9 @@ impl QuerySession {
                 let mut pin: Option<String> = None;
                 // A library's type named like a repo type: its methods are not the repo's.
                 let mut library = false;
+                // A C# operator use is listed only where the operand's type declares it.
+                let operator_use = facts.lang == LangId::CSharp
+                    && crate::lang::csharp::is_operator_name(&call.callee_name);
                 let (tier, label) = match &call.receiver {
                     Some(recv) => {
                         if let Some((ty, _)) =
@@ -797,6 +800,9 @@ impl QuerySession {
                                         && s.owner_type.as_deref() == Some(ty.as_str())
                                 })
                             });
+                            if operator_use && !on_element {
+                                continue;
+                            }
                             let collection = (!on_element
                                 && self.is_collection_receiver(
                                     &facts,
@@ -859,6 +865,8 @@ impl QuerySession {
                                 owner = Some(normalize_type_name(&ty));
                             }
                             (tier, format!("{display_ty}.{}()", call.callee_name))
+                        } else if operator_use {
+                            continue;
                         } else {
                             (3, format!("?.{}()", call.callee_name))
                         }

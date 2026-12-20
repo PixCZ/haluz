@@ -1891,6 +1891,15 @@ impl QuerySession {
         if callback.is_some() && receiver.is_some() && target_owner.is_none() && module.is_none() {
             return None;
         }
+        // Nor is a C# operator's: `a + b` of an unknown `a` is not any loaded `op_Addition`'s.
+        if facts.lang == LangId::CSharp
+            && receiver.is_some()
+            && target_owner.is_none()
+            && module.is_none()
+            && crate::lang::csharp::is_operator_name(method)
+        {
+            return None;
+        }
         let lookup = |this: &Self, f: &FileFacts| match module.as_deref() {
             Some(m) if !in_module(&f.path, m) => None,
             _ if owner_pin

@@ -187,6 +187,7 @@ impl QuerySession {
                 }
                 if let Some(expected_args) = arg_types
                     && !def_matches_arg_types(sym, expected_args)
+                    && !(facts.lang == LangId::CSharp && cs_operand_named(sym, expected_args))
                 {
                     continue;
                 }
@@ -701,6 +702,28 @@ impl QuerySession {
                 self.load_files_parallel(&phase2);
                 symbol_candidates.extend(phase2);
             }
+        }
+        // A C# operator use (`a + b`) never spells `op_Addition`: only files naming the owner can
+        // hold it.
+        // shortcut: a use without the owner's name (`a.Total + b.Total`) is not searched.
+        let operator_def = crate::lang::csharp::is_operator_name(symbol)
+            && owner_parse_list.iter().any(|p| {
+                self.files.get(p).is_some_and(|f| {
+                    f.lang == LangId::CSharp
+                        && f.symbols.iter().any(|s| {
+                            s.name == symbol && s.owner_type.as_deref().is_some_and(|o| o == owner)
+                        })
+                })
+            });
+        if operator_def {
+            let dotnet: Vec<PathBuf> = scan
+                .owner_only
+                .iter()
+                .filter(|p| for_path(p).is_some_and(|l| l.id().is_cs_vb()))
+                .cloned()
+                .collect();
+            self.load_files_parallel(&dotnet);
+            symbol_candidates.extend(dotnet);
         }
         // Link companion Angular `.html` templates matching loaded `.ts` component files.
         if !scan.symbol_only.is_empty() {
