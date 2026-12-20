@@ -142,7 +142,21 @@ impl QuerySession {
             ReceiverExpr::Field(base, field) => {
                 let (ty, _) =
                     self.resolve_receiver_type(file_path, facts, call, base, depth + 1)?;
-                let ty = self.resolve_field_type(&ty, field, file_path)?;
+                let mut ty = self.resolve_field_type(&ty, field, file_path)?;
+                // `duo.Swap().First` of a `Duo<TRight, TLeft>`: the type argument, as the name
+                // and field-chain arms do.
+                if facts.lang == LangId::CSharp
+                    && is_type_param(&ty)
+                    && let Some(raw) = self.receiver_declared_type(
+                        facts,
+                        call.enclosing_symbol,
+                        call.enclosing_type.as_deref(),
+                        call.byte_offset,
+                        recv,
+                    )
+                {
+                    ty = self.pinned_type(facts, &TypeRef::from_raw(&raw), None);
+                }
                 Some((ty, format!("field .{field}")))
             }
             ReceiverExpr::Element(inner) => {
@@ -345,6 +359,24 @@ impl QuerySession {
                         return Some((class.clone(), format!("lookup {method}()")));
                     }
                     _ => {}
+                }
+                // C# `Build<Maker>()`: the written type arguments in the method's result type; a
+                // constrained `T` (held as its bound) and `Shelf<T>` too.
+                if facts.lang == LangId::CSharp
+                    && let Some(raw) = self.cs_call_raw(
+                        facts,
+                        call.enclosing_symbol,
+                        call.enclosing_type.as_deref(),
+                        call.byte_offset,
+                        receiver.as_deref(),
+                        method,
+                        *arg_count,
+                        Some(class),
+                    )
+                    && let ty = self.pinned_type(facts, &TypeRef::from_raw(&raw), None)
+                    && !ty.is_empty()
+                {
+                    return Some((ty, format!("lookup {method}<>()")));
                 }
                 let ret = self.resolve_call_return_type(
                     file_path,
@@ -1164,6 +1196,25 @@ impl QuerySession {
             None,
             depth,
         );
+        // C# §8.4.2, §12.6.3: a result type naming a type parameter, of the receiver's type or
+        // of the method itself (inferred from the arguments). No name test: a class may be
+        // called `A`.
+        if facts.lang == LangId::CSharp
+            && let Some(raw) = self.cs_call_raw(
+                facts,
+                enclosing_sym,
+                enclosing_type,
+                byte_offset,
+                receiver,
+                method,
+                arg_count,
+                None,
+            )
+            && let ty = self.pinned_type(facts, &TypeRef::from_raw(&raw), None)
+            && !ty.is_empty()
+        {
+            return Some(ty);
+        }
         let Some(recv) = receiver else {
             if ret.is_some() {
                 return ret;
@@ -1486,6 +1537,47 @@ impl QuerySession {
                         ))
                     });
             }
+            // C# `duo.Swap()`, `Inf.Id(a)`, `Build<Maker>()`: a call's result, its type
+            // parameters filled in.
+            ReceiverExpr::CallChain {
+                receiver,
+                method,
+                arg_count,
+            } if facts.lang == LangId::CSharp => {
+                return self.cs_call_raw(
+                    facts,
+                    enclosing_sym,
+                    enclosing_type,
+                    byte_offset,
+                    receiver.as_deref(),
+                    method,
+                    *arg_count,
+                    None,
+                );
+            }
+            ReceiverExpr::Lookup {
+                receiver,
+                method,
+                arg_count,
+                class,
+            } if facts.lang == LangId::CSharp => {
+                return self.cs_call_raw(
+                    facts,
+                    enclosing_sym,
+                    enclosing_type,
+                    byte_offset,
+                    receiver.as_deref(),
+                    method,
+                    *arg_count,
+                    Some(class),
+                );
+            }
+            // C# `duo.Swap().First`: a member of such a result.
+            ReceiverExpr::Field(base, field) if facts.lang == LangId::CSharp => {
+                return self
+                    .receiver_declared_type(facts, enclosing_sym, enclosing_type, byte_offset, base)
+                    .and_then(|raw| self.member_raw(facts, &raw, field));
+            }
             _ => return None,
         };
         let sym = enclosing_sym.and_then(|i| facts.symbols.get(i));
@@ -1495,6 +1587,25 @@ impl QuerySession {
             // `var u = n[0]`; the declaration offset keeps the lookup finite.
             TypeSource::Receiver(r) => {
                 this.receiver_declared_type(facts, enclosing_sym, enclosing_type, b.decl_byte, r)
+            }
+            // `var sw = duo.Swap()`, `var w = Inf.Id(x)`: a generic call's result.
+            TypeSource::CallReturn {
+                receiver,
+                method,
+                arg_count,
+            } if facts.lang == LangId::CSharp
+                && let Some(raw) = this.cs_call_raw(
+                    facts,
+                    enclosing_sym,
+                    enclosing_type,
+                    b.decl_byte,
+                    receiver.as_ref(),
+                    method,
+                    *arg_count,
+                    None,
+                ) =>
+            {
+                Some(raw)
             }
             // `var p = GetSutProvider()`: an own method's declared return type.
             TypeSource::CallReturn {

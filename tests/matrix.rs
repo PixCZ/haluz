@@ -14157,6 +14157,171 @@ class App
             Has("IBase.BaseM", "// on-impl", "hierarchy"),
         ],
     },
+    Case {
+        lang: "csharp-spec-generic-call-result",
+        files: &[(
+            "P.cs",
+            r#"using System;
+using System.Collections.Generic;
+class Animal { public void Walk() {} public void Hop() {} }
+class Bird : Animal { public void Fly() {} public new void Hop() {} }
+class Cart { public void Roll() {} }
+class Wheel { public void Spin() {} }
+class K { public void N() {} }
+interface IProd<out T> { T Get(); }
+class Crate<T>
+{
+    public T Item;
+    public T Get() { return Item; }
+    public Crate<R> Map<R>(R r) { return null; }
+}
+class Duo<TLeft, TRight>
+{
+    public TLeft First;
+    public TRight Second;
+    public Duo<TRight, TLeft> Swap() { return null; }
+}
+class Crtp<T> where T : Crtp<T>
+{
+    public T Self() { return (T)this; }
+    public void Own() {}
+}
+class Concrete : Crtp<Concrete> { public void Extra() {} }
+interface IMake<T> { }
+class Maker : IMake<Maker> { public void Ping() {} }
+static class Inf
+{
+    public static T Id<T>(T t) { return t; }
+    public static T Pick<T>(T a, T b) { return a; }
+    public static T Keep<T>(T t) where T : Animal { return t; }
+    public static T First<T>(List<T> xs) { return xs[0]; }
+    public static T Sum<T>(T[] xs) { return xs[0]; }
+    public static S Tap<S>(S s, Action<S> act) { return s; }
+    public static List<T> Many<T>(T t) { return null; }
+}
+static class App
+{
+    static T Build<T>() where T : IMake<T> { return default; }
+    static Animal Zoo() { return null; }
+    static void Main(IProd<K> pk, bool flag)
+    {
+        var a = new Animal(); var b = new Bird(); var k = new K();
+        Inf.Id(a).Walk(); // id-local
+        Inf.Id(new Cart()).Roll(); // id-new
+        Inf.Id(k).N(); // id-letter
+        pk.Get().N(); // iface-letter
+        Inf.Pick(b, a).Walk(); // pick-common
+        Inf.Pick(b, b).Fly(); // pick-same
+        Inf.Pick(Zoo(), b).Hop(); // open-arg
+        (flag ? Inf.Id(b) : Inf.Id(a)).Hop(); // either
+        Inf.Keep(b).Fly(); // keep-bound
+        var carts = new List<Cart>();
+        Inf.First(carts).Roll(); // first-list
+        Inf.Sum(new Wheel[2]).Spin(); // sum-array
+        Inf.Tap(new Cart(), c => { }).Roll(); // tap-result
+        var w = Inf.Id(new Wheel());
+        w.Spin(); // local-id
+        foreach (var m in Inf.Many(a)) m.Walk(); // many-element
+        var c1 = new Crate<Cart>();
+        c1.Map(new Wheel()).Get().Spin(); // map-get
+        var nested = new Crate<Crate<Cart>>();
+        nested.Get().Get().Roll(); // nested-get
+        var duo = new Duo<Cart, Wheel>();
+        duo.Swap().First.Spin(); // swap-first
+        duo.Swap().Second.Roll(); // swap-second
+        var sw = duo.Swap();
+        sw.First.Spin(); // local-swap
+        new Concrete().Self().Extra(); // crtp-extra
+        new Concrete().Self().Own(); // crtp-own
+        Build<Maker>().Ping(); // build-written
+        var mk = Build<Maker>();
+        mk.Ping(); // local-build
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Animal.Walk", "// id-local", "exact"),
+            Has("Cart.Roll", "// id-new", "exact"),
+            Has("K.N", "// id-letter", "exact"),
+            Has("K.N", "// iface-letter", "exact"),
+            Has("Animal.Walk", "// pick-common", "exact"),
+            Has("Bird.Fly", "// pick-same", "exact"),
+            Not("Bird.Hop", "// open-arg", ""),
+            Not("Bird.Hop", "// either", ""),
+            Has("Bird.Fly", "// keep-bound", "exact"),
+            Has("Cart.Roll", "// first-list", "exact"),
+            Has("Wheel.Spin", "// sum-array", "exact"),
+            Has("Cart.Roll", "// tap-result", "exact"),
+            Has("Wheel.Spin", "// local-id", "exact"),
+            Has("Animal.Walk", "// many-element", "exact"),
+            Has("Wheel.Spin", "// map-get", "exact"),
+            Has("Cart.Roll", "// nested-get", "exact"),
+            Has("Wheel.Spin", "// swap-first", "exact"),
+            Has("Cart.Roll", "// swap-second", "exact"),
+            Has("Wheel.Spin", "// local-swap", "exact"),
+            Has("Concrete.Extra", "// crtp-extra", "exact"),
+            Has("Crtp.Own", "// crtp-own", "exact"),
+            Has("Maker.Ping", "// build-written", "exact"),
+            Has("Maker.Ping", "// local-build", "exact"),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-generic-result-across-files",
+        files: &[
+            (
+                "Lib.cs",
+                r#"namespace Lib
+{
+    public class Shelf<T>
+    {
+        public T Item;
+        public T Get() { return Item; }
+        public Shelf<R> Map<R>(R r) { return null; }
+    }
+    public static class Tools
+    {
+        public static T Id<T>(T t) { return t; }
+        public static Shelf<T> Wrap<T>() { return null; }
+        public static T Load<T>(string key) where T : Part { return null; }
+    }
+    public class Part { public void Check() {} }
+    public class Cart : Part { public void Roll() {} }
+    public class Wheel : Part { public void Spin() {} }
+}
+"#,
+            ),
+            (
+                "P.cs",
+                r#"using Lib;
+class App
+{
+    Shelf<Cart> shelf;
+    void Run(Cart cart)
+    {
+        Tools.Id(cart).Roll(); // id-param
+        shelf.Map(new Wheel()).Get().Spin(); // field-map-get
+        Tools.Wrap<Cart>().Item.Roll(); // wrap-item
+        Tools.Wrap<Wheel>().Get().Spin(); // wrap-get
+        Tools.Load<Wheel>("w").Spin(); // load-written
+        Tools.Load<Cart>("c").Check(); // load-inherited
+        var part = Tools.Load<Cart>("c");
+        part.Roll(); // local-load
+    }
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Cart.Roll", "// id-param", "exact"),
+            Has("Wheel.Spin", "// field-map-get", "exact"),
+            Has("Cart.Roll", "// wrap-item", "exact"),
+            Has("Wheel.Spin", "// wrap-get", "exact"),
+            Has("Wheel.Spin", "// load-written", "exact"),
+            Has("Part.Check", "// load-inherited", "exact"),
+            Has("Cart.Roll", "// local-load", "exact"),
+        ],
+    },
 ];
 
 fn defs_section(out: &str) -> &str {

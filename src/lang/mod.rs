@@ -654,6 +654,47 @@ fn c_header_fallback(
     }
 }
 
+/// The names of the calls whose results the receiver `r` is made of.
+fn cs_chain_methods(r: &crate::ir::ReceiverExpr, out: &mut std::collections::HashSet<String>) {
+    use crate::ir::ReceiverExpr as R;
+    match r {
+        R::CallChain {
+            receiver, method, ..
+        }
+        | R::Lookup {
+            receiver, method, ..
+        } => {
+            out.insert(method.clone());
+            receiver.iter().for_each(|r| cs_chain_methods(r, out));
+        }
+        R::Element(r) | R::Field(r, _) => cs_chain_methods(r, out),
+        R::Either(a, b) => {
+            cs_chain_methods(a, out);
+            cs_chain_methods(b, out);
+        }
+        _ => {}
+    }
+}
+
+/// The same for a local's source (`var w = Id(x)`, `foreach (var m in Many(x))`).
+fn cs_source_methods(s: &crate::ir::TypeSource, out: &mut std::collections::HashSet<String>) {
+    use crate::ir::TypeSource as T;
+    match s {
+        T::CallReturn {
+            receiver, method, ..
+        } => {
+            out.insert(method.clone());
+            receiver.iter().for_each(|r| cs_chain_methods(r, out));
+        }
+        T::ElementOf(r) | T::Receiver(r) | T::FieldAccess { receiver: r, .. } => {
+            cs_chain_methods(r, out)
+        }
+        T::Branch(s) => cs_source_methods(s, out),
+        T::OneOf(v) => v.iter().for_each(|s| cs_source_methods(s, out)),
+        _ => {}
+    }
+}
+
 /// Reads and parses a batch of files in parallel using `std::thread::scope`,
 /// reusing one `tree_sitter::Parser` per worker thread with lock-free work stealing.
 /// With `focus`, only calls and method refs of that name, plus calls made inside symbols of
@@ -682,14 +723,34 @@ pub fn parse_files_parallel(
                 .iter()
                 .map(|s| is(&s.name) || s.owner_type.as_deref().is_some_and(is))
                 .collect();
-            f.calls.retain(|c| {
+            let wanted = |c: &crate::ir::CallSite| {
                 is(&c.callee_name)
                     || accessor(&c.callee_name)
                     // C# `p[i]` sites: `cs_indexer` reads a subscript's types from them.
                     || (indexer && c.callee_name == "this")
                     || c.enclosing_symbol
                         .is_some_and(|i| inside.get(i).copied().unwrap_or(false))
-            });
+            };
+            // C# `Inf.Id(a).N()`: `cs_infer` reads the arguments of the generic call the kept
+            // call's receiver is a result of, so those sites stay too.
+            let mut chain = std::collections::HashSet::new();
+            if indexer {
+                for c in f.calls.iter().filter(|c| wanted(c)) {
+                    c.receiver
+                        .iter()
+                        .for_each(|r| cs_chain_methods(r, &mut chain));
+                }
+                for l in f
+                    .symbols
+                    .iter()
+                    .flat_map(|s| &s.locals)
+                    .chain(&f.top_locals)
+                {
+                    cs_source_methods(&l.source, &mut chain);
+                }
+            }
+            f.calls
+                .retain(|c| wanted(c) || (indexer && chain.contains(c.callee_name.as_str())));
             f.method_refs.retain(|r| is(&r.callee_name));
         }
         item

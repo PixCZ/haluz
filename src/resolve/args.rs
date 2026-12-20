@@ -387,6 +387,104 @@ fn cs_explicit_member(s: &SymbolDef) -> bool {
         .any(|m| s.signature.contains(m.as_str()))
 }
 
+/// Whether `text` names one of `words` as a whole identifier.
+fn cs_mentions(text: &str, words: &[&str]) -> bool {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|w| words.contains(&w))
+}
+
+/// The result type as the signature writes it: `T` where `return_type` holds the bound of a
+/// constrained `T` (`T Build<T>() where T : IMake<T>`, `T Self()` in `Crtp<T> where T : ..`);
+/// any other type as `return_type` has it. `params`: the type parameters in scope.
+fn cs_written_return(def: &SymbolDef, params: &[&str]) -> Option<String> {
+    let word = [format!(" {}(", def.name), format!(" {}<", def.name)]
+        .iter()
+        .find_map(|m| def.signature.split_once(m.as_str()))
+        .and_then(|(head, _)| head.rsplit(' ').next())
+        .map(|w| w.trim_end_matches('?'));
+    match word {
+        Some(w) if params.contains(&w) => Some(w.to_string()),
+        _ => def.return_type.as_ref().map(|t| t.raw.clone()),
+    }
+}
+
+/// The parameter types as the signature writes them, without spaces, one per `def.params`: a
+/// constrained parameter's `type_ref` holds its bound, not `T`. `rest`: the signature from the
+/// parameter list on (`cs_tparams`). `None`: the list was cut or is not read.
+fn cs_written_params(def: &SymbolDef, rest: &str) -> Option<Vec<String>> {
+    let list = rest.trim_start().strip_prefix('(')?;
+    let mut depth = 1;
+    let end = list.char_indices().find_map(|(i, c)| {
+        match c {
+            '(' | '<' | '[' => depth += 1,
+            ')' | '>' | ']' => depth -= 1,
+            _ => {}
+        }
+        (depth == 0).then_some(i)
+    })?;
+    let types: Vec<String> = split_top_level(&list[..end], ',')
+        .into_iter()
+        .filter(|p| !p.trim().is_empty())
+        .map(|p| {
+            // `[NotNull] this T item = default`: attributes, modifiers and the default go.
+            let mut p = p.split(" = ").next().unwrap_or(p).trim();
+            while let Some((_, after)) = p.strip_prefix('[').and_then(|r| r.split_once(']')) {
+                p = after.trim_start();
+            }
+            let (ty, _name) = p.rsplit_once(' ')?;
+            Some(
+                ty.split_whitespace()
+                    .filter(|w| {
+                        !matches!(
+                            *w,
+                            "this" | "ref" | "out" | "in" | "params" | "scoped" | "readonly"
+                        )
+                    })
+                    .collect::<String>(),
+            )
+        })
+        .collect::<Option<_>>()?;
+    (types.len() == def.params.len()).then_some(types)
+}
+
+/// §12.6.3.9-10: the bounds the argument type `a` gives the type parameters `tps` named in the
+/// parameter type `p` (both without spaces), pushed as (parameter, type, exact). A type argument
+/// and an array element are read as exact (variance is not). `false`: `p` names a type parameter
+/// and the two types are not of one shape, so nothing is known.
+fn cs_bounds<'t>(
+    p: &str,
+    a: &str,
+    tps: &[&'t str],
+    exact: bool,
+    out: &mut Vec<(&'t str, String, bool)>,
+) -> bool {
+    if !cs_mentions(p, tps) {
+        return true;
+    }
+    // `T? x` takes a `Cart?` as `T x` takes a `Cart`.
+    let (p, a) = match p.strip_suffix('?') {
+        Some(p) => (p, a.strip_suffix('?').unwrap_or(a)),
+        None => (p, a),
+    };
+    if let Some(t) = tps.iter().find(|t| **t == p) {
+        out.push((*t, a.to_string(), exact));
+        return true;
+    }
+    if let (Some(pe), Some(ae)) = (p.strip_suffix("[]"), a.strip_suffix("[]")) {
+        return cs_bounds(pe, ae, tps, true, out);
+    }
+    let (pa, aa) = (generic_args(p), generic_args(a));
+    !pa.is_empty()
+        && pa.len() == aa.len()
+        && !p.ends_with(']')
+        && !a.ends_with(']')
+        && normalize_type_name(p) == normalize_type_name(a)
+        && pa
+            .iter()
+            .zip(&aa)
+            .all(|(x, y)| cs_bounds(x, y, tps, true, out))
+}
+
 impl QuerySession {
     /// The types of a call's arguments as written; `None` where the source does not say.
     fn cs_arg_types(&self, facts: &FileFacts, call: &CallSite) -> Vec<Option<String>> {
@@ -822,6 +920,346 @@ impl QuerySession {
             return again.then_some(false);
         }
         (self.truncated_files == 0 && between.iter().all(|t| t.len() >= 3)).then_some(true)
+    }
+
+    /// C# §8.4.2, §12.6.3: the type of the call `receiver.method(..)` as written, type arguments
+    /// kept, when the method's result type names a type parameter: one of the receiver's type,
+    /// replaced by that type's argument (`Crate<Cart>.Get()` is `Cart`, through base classes), or
+    /// one of the method's own, replaced by the written type argument (`written`: the text between
+    /// `<` and `>` at the call) or by the type inferred from the arguments (`Id(a)`).
+    /// `None`: the receiver's type is not written anywhere, no method or only an extension method
+    /// has the name, the result names no type parameter, or one is not fixed here; the caller then
+    /// resolves the call as before.
+    // shortcut: every loaded C# symbol is read per call, as in `cs_instance_takes`; build a
+    // per-query table of methods by owner if query time shows it.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn cs_call_raw(
+        &self,
+        facts: &FileFacts,
+        enclosing_sym: Option<usize>,
+        enclosing_type: Option<&str>,
+        byte_offset: usize,
+        receiver: Option<&ReceiverExpr>,
+        method: &str,
+        arg_count: usize,
+        written: Option<&str>,
+    ) -> Option<String> {
+        let files = || {
+            std::iter::once(facts).chain(self.files.values().filter(|f| f.lang == LangId::CSharp))
+        };
+        // Where lookup starts: the receiver's type as written; without a receiver the enclosing
+        // type, then the types around it (§12.8.4); a name that is no variable is a type (a
+        // static call).
+        let start: Vec<String> = match receiver {
+            None | Some(ReceiverExpr::This) => {
+                let own = enclosing_type?;
+                std::iter::once(own.to_string())
+                    .chain(lexical_outers(facts, own))
+                    .collect()
+            }
+            Some(r) => match self.receiver_declared_type(
+                facts,
+                enclosing_sym,
+                enclosing_type,
+                byte_offset,
+                r,
+            ) {
+                Some(raw) => vec![raw],
+                None => match r {
+                    ReceiverExpr::Ident(n)
+                        if files().flat_map(|f| &f.types).any(|t| t.name == *n) =>
+                    {
+                        vec![n.clone()]
+                    }
+                    _ => return None,
+                },
+            },
+        };
+        for first in start {
+            // The type, then its base types level by level; the first that has the method decides.
+            let (mut queue, mut at, mut seen) = (vec![first], 0, HashSet::new());
+            while at < queue.len() && at < 12 {
+                let raw = queue[at].clone();
+                at += 1;
+                let name = normalize_type_name(&raw);
+                if !seen.insert(name.clone()) {
+                    continue;
+                }
+                let subst = self.generic_subst(facts, &raw);
+                let defs: Vec<&SymbolDef> = files()
+                    .flat_map(|f| &f.symbols)
+                    .filter(|s| {
+                        s.kind == SymbolKind::Method
+                            && s.trait_name.is_none()
+                            && s.name == method
+                            && s.owner_type.as_deref() == Some(name.as_str())
+                            && arity_fits(s, arg_count)
+                            // §12.6.4.2: written type arguments pick the methods with that many.
+                            && written.is_none_or(|w| {
+                                cs_tparams(s).0.len() == split_top_level(w, ',').len()
+                            })
+                    })
+                    .collect();
+                if defs.is_empty() {
+                    // The base types, their arguments read through this type's: the same expression
+                    // as in `member_raw_in` (infer.rs 1900-1913).
+                    queue.extend(
+                        files()
+                            .flat_map(|f| &f.generics.supers)
+                            .filter(|(t, _, _)| *t == name)
+                            .map(|(_, sup, args)| {
+                                if args.is_empty() {
+                                    sup.clone()
+                                } else {
+                                    let args: Vec<String> =
+                                        args.iter().map(|a| apply_subst(a, &subst)).collect();
+                                    format!("{sup}<{}>", args.join(", "))
+                                }
+                            }),
+                    );
+                    continue;
+                }
+                let type_params: Vec<&str> = files()
+                    .flat_map(|f| &f.generics.params)
+                    .filter(|(t, _)| *t == name)
+                    .flat_map(|(_, ps)| ps.iter().map(String::as_str))
+                    .collect();
+                // Overloads of one arity (and same-named types): all of them have to give one type.
+                let mut found: Option<String> = None;
+                for def in defs {
+                    let ty = self.cs_result_raw(
+                        facts,
+                        enclosing_sym,
+                        byte_offset,
+                        receiver,
+                        arg_count,
+                        def,
+                        &type_params,
+                        &subst,
+                        written,
+                    )?;
+                    if found.as_ref().is_some_and(|f| squeeze(f) != squeeze(&ty)) {
+                        return None;
+                    }
+                    found = Some(ty);
+                }
+                return found;
+            }
+        }
+        None
+    }
+
+    /// `cs_call_raw` for one method `def` of a type whose type parameters `type_params` have the
+    /// arguments `subst`.
+    #[allow(clippy::too_many_arguments)]
+    fn cs_result_raw(
+        &self,
+        facts: &FileFacts,
+        enclosing_sym: Option<usize>,
+        byte_offset: usize,
+        receiver: Option<&ReceiverExpr>,
+        arg_count: usize,
+        def: &SymbolDef,
+        type_params: &[&str],
+        subst: &[(String, String)],
+        written: Option<&str>,
+    ) -> Option<String> {
+        let (tps, rest) = cs_tparams(def);
+        let scope: Vec<&str> = tps.iter().chain(type_params).copied().collect();
+        let ret = cs_written_return(def, &scope)?;
+        if !cs_mentions(&ret, &scope) {
+            return None;
+        }
+        // A type parameter of the type with no argument here (`this` in a generic class): the
+        // caller's own handling stays.
+        if type_params
+            .iter()
+            .any(|p| cs_mentions(&ret, &[*p]) && !subst.iter().any(|(s, _)| s == p))
+        {
+            return None;
+        }
+        let mut subst = subst.to_vec();
+        let needed: Vec<&str> = tps
+            .iter()
+            .copied()
+            .filter(|t| cs_mentions(&ret, &[*t]))
+            .collect();
+        if !needed.is_empty() {
+            let own: Vec<(String, String)> = match written {
+                Some(text) => tps
+                    .iter()
+                    .zip(split_top_level(text, ','))
+                    .map(|(t, a)| (t.to_string(), a.trim().to_string()))
+                    .collect(),
+                None => self.cs_infer(
+                    facts,
+                    enclosing_sym,
+                    byte_offset,
+                    receiver,
+                    arg_count,
+                    def,
+                    &tps,
+                    rest,
+                )?,
+            };
+            if needed.iter().any(|t| !own.iter().any(|(p, _)| p == t)) {
+                return None;
+            }
+            // The method's own parameters first: one named like the type's hides it.
+            subst.splice(0..0, own);
+        }
+        Some(apply_subst(&ret, &subst))
+    }
+
+    /// §12.6.3.2, §12.6.3.12: the type parameters `tps` of `def` that the arguments of the call
+    /// fix, with their types. Left out: one no argument bounds, one an argument of unknown type or
+    /// a lambda's result would bound, one whose bounds do not agree.
+    // shortcut: only the first phase, on the argument types `cs_arg_types` knows (a call's result
+    // and a method group are not typed there); `IEnumerable<T>` is not matched against a `List<X>`
+    // (the same generic type or an array only); an explicitly typed lambda parameter adds no bound.
+    // shortcut: the site is found by position, the arguments are not carried in the receiver. In
+    // `M(M(x, y), z)` the inner `M`, asked as an argument of the outer one, finds the outer site;
+    // harmless while `cs_arg_types` leaves a call argument untyped. Carry the arguments in
+    // `ReceiverExpr::CallChain` when a real miss shows up.
+    #[allow(clippy::too_many_arguments)]
+    fn cs_infer(
+        &self,
+        facts: &FileFacts,
+        enclosing_sym: Option<usize>,
+        byte_offset: usize,
+        receiver: Option<&ReceiverExpr>,
+        arg_count: usize,
+        def: &SymbolDef,
+        tps: &[&str],
+        rest: &str,
+    ) -> Option<Vec<(String, String)>> {
+        let sites = || {
+            facts.calls.iter().filter(|c| {
+                c.callee_name == def.name
+                    && c.type_args == 0
+                    && c.enclosing_symbol == enclosing_sym
+                    && c.args.len() == arg_count
+                    && match receiver {
+                        // A bare call's site has `this` for its receiver inside a type.
+                        None => matches!(c.receiver, None | Some(ReceiverExpr::This)),
+                        r => c.receiver.as_ref() == r,
+                    }
+            })
+        };
+        // The call's own site. A chain link starts where its chain starts. A local declared from
+        // this very call (`var w = Id(x)`, `foreach (var m in Many(x))`) is asked at its
+        // declaration, which the call follows. Anything else (an operand of `?:`, an argument, a
+        // parenthesized or awaited link) starts later, and a same-named call beside it could be
+        // taken for it: not inferred.
+        let locals = match enclosing_sym.and_then(|i| facts.symbols.get(i)) {
+            Some(s) => &s.locals,
+            None => &facts.top_locals,
+        };
+        let declared_here = locals.iter().any(|b| {
+            let source = match &b.source {
+                TypeSource::Branch(s) => s.as_ref(),
+                s => s,
+            };
+            b.decl_byte == byte_offset
+                && match source {
+                    TypeSource::CallReturn {
+                        receiver: r,
+                        method: m,
+                        arg_count: n,
+                    } => *m == def.name && *n == arg_count && r.as_ref() == receiver,
+                    TypeSource::ElementOf(ReceiverExpr::CallChain {
+                        receiver: r,
+                        method: m,
+                        arg_count: n,
+                    }) => *m == def.name && *n == arg_count && r.as_deref() == receiver,
+                    _ => false,
+                }
+        });
+        let site = sites().find(|c| c.byte_offset == byte_offset).or_else(|| {
+            declared_here
+                .then(|| {
+                    sites()
+                        .filter(|c| c.byte_offset > byte_offset)
+                        .min_by_key(|c| c.byte_offset)
+                })
+                .flatten()
+        })?;
+        let params = cs_written_params(def, rest)?;
+        let types = self.cs_arg_types(facts, site);
+        let named = |text: &str| -> Vec<&str> {
+            tps.iter()
+                .copied()
+                .filter(|t| cs_mentions(text, &[*t]))
+                .collect()
+        };
+        let (mut bounds, mut open): (Vec<(&str, String, bool)>, Vec<&str>) =
+            (Vec::new(), Vec::new());
+        for (i, arg) in site.args.iter().enumerate() {
+            let (arg, slot) = match arg {
+                ArgExpr::Named { name, value } => (
+                    value.as_ref(),
+                    def.params.iter().position(|p| p.name == *name),
+                ),
+                a => (a, Some(i)),
+            };
+            // An argument a `params` array takes, or one past the list: not read.
+            let Some(p) = slot
+                .filter(|&s| def.params.get(s).is_some_and(|d| !d.is_variadic))
+                .map(|s| params[s].as_str())
+            else {
+                open.extend(
+                    def.params
+                        .iter()
+                        .zip(&params)
+                        .filter(|(d, _)| d.is_variadic)
+                        .flat_map(|(_, p)| named(p)),
+                );
+                continue;
+            };
+            match (arg, types.get(i).and_then(|t| t.as_deref())) {
+                // `null` has no type (§12.6.3.2).
+                (_, Some("null")) => {}
+                (_, Some(t)) => {
+                    if !cs_bounds(p, t, tps, false, &mut bounds) {
+                        open.extend(named(p));
+                    }
+                }
+                // §12.6.3.2, §12.6.3.7: an anonymous function bounds nothing in the first phase;
+                // its body, which is not read, bounds the type parameters of the delegate's result.
+                (ArgExpr::Lambda { .. }, None) if cs_delegate_sig(p).is_some() => {
+                    let ret = cs_delegate_sig(p).and_then(|(_, ret)| ret);
+                    open.extend(ret.map(&named).unwrap_or_default());
+                }
+                (_, None) => open.extend(named(p)),
+            }
+        }
+        Some(
+            tps.iter()
+                .filter(|t| !open.contains(t))
+                .filter_map(|t| {
+                    let of: Vec<&(&str, String, bool)> =
+                        bounds.iter().filter(|b| b.0 == *t).collect();
+                    // §12.6.3.12: an exact bound is the type; else the bound every other converts to.
+                    let fixed = match of.iter().find(|b| b.2) {
+                        Some(e) => &e.1,
+                        None => {
+                            &of.iter()
+                                .find(|c| {
+                                    of.iter().all(|o| {
+                                        o.1 == c.1 || self.cs_converts(&o.1, &c.1) == Some(true)
+                                    })
+                                })?
+                                .1
+                        }
+                    };
+                    of.iter()
+                        .all(|o| {
+                            o.1 == *fixed || (!o.2 && self.cs_converts(&o.1, fixed) == Some(true))
+                        })
+                        .then(|| (t.to_string(), fixed.clone()))
+                })
+                .collect(),
+        )
     }
 
     /// C# §12.8.12.4: which indexer of `owner` (its own or a loaded base's) the subscript of
