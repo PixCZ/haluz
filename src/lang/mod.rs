@@ -734,6 +734,7 @@ pub fn parse_files_parallel(
             // C# `Inf.Id(a).N()`: `cs_infer` reads the arguments of the generic call the kept
             // call's receiver is a result of, so those sites stay too.
             let mut chain = std::collections::HashSet::new();
+            let mut lambdas = std::collections::HashSet::new();
             if indexer {
                 for c in f.calls.iter().filter(|c| wanted(c)) {
                     c.receiver
@@ -747,10 +748,27 @@ pub fn parse_files_parallel(
                     .chain(&f.top_locals)
                 {
                     cs_source_methods(&l.source, &mut chain);
+                    if matches!(
+                        l.source,
+                        crate::ir::TypeSource::CallbackParam {
+                            param_index: Some(_),
+                            ..
+                        }
+                    ) {
+                        lambdas.insert(l.decl_byte);
+                    }
                 }
             }
-            f.calls
-                .retain(|c| wanted(c) || (indexer && chain.contains(c.callee_name.as_str())));
+            // C# `Inf.Map(a, x => x.Cnt())`: `x` is typed from the other arguments of the call
+            // its lambda is passed to, so that site stays too.
+            let takes = |c: &crate::ir::CallSite| {
+                c.args.iter().any(
+                    |a| matches!(a, crate::ir::ArgExpr::Lambda { at, .. } if lambdas.contains(at)),
+                )
+            };
+            f.calls.retain(|c| {
+                wanted(c) || (indexer && (chain.contains(c.callee_name.as_str()) || takes(c)))
+            });
             f.method_refs.retain(|r| is(&r.callee_name));
         }
         item

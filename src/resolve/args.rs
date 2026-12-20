@@ -120,6 +120,10 @@ impl QuerySession {
     ) -> Option<String> {
         match arg {
             ArgExpr::Literal(p) => Some(p.canonical_name().to_string()),
+            // A C# `new List<C1>()` keeps its type arguments for `cs_arg_types`; here the name.
+            ArgExpr::Constructed(t) if facts.lang == LangId::CSharp && t.contains('<') => {
+                Some(self.pinned_name(facts, &normalize_type_name(t)))
+            }
             ArgExpr::Constructed(t) => Some(self.pinned_name(facts, t)),
             ArgExpr::Ident(name) => self
                 .resolve_ident_type(
@@ -147,7 +151,7 @@ impl QuerySession {
                 *arg_count,
                 0,
             ),
-            ArgExpr::Lambda { .. } | ArgExpr::Unknown => None,
+            ArgExpr::Lambda { .. } | ArgExpr::Member { .. } | ArgExpr::Unknown => None,
             ArgExpr::Named { value, .. } => self.resolve_arg_type(file_path, facts, call, value),
         }
     }
@@ -485,6 +489,83 @@ fn cs_bounds<'t>(
             .all(|(x, y)| cs_bounds(x, y, tps, true, out))
 }
 
+/// The site of the call `receiver.name(..)` with `arg_count` arguments, asked about at
+/// `byte_offset` in the method `enclosing_sym`.
+// shortcut: the site is found by position, the arguments are not carried in the receiver. In
+// `M(M(x, y), z)` the inner `M`, asked as an argument of the outer one, finds the outer site;
+// harmless while `cs_arg_types` leaves a call argument untyped. Carry the arguments in
+// `ReceiverExpr::CallChain` when a real miss shows up.
+fn cs_site<'f>(
+    facts: &'f FileFacts,
+    enclosing_sym: Option<usize>,
+    byte_offset: usize,
+    receiver: Option<&ReceiverExpr>,
+    arg_count: usize,
+    name: &str,
+) -> Option<&'f CallSite> {
+    let sites = || {
+        facts.calls.iter().filter(|c| {
+            c.callee_name == name
+                && c.type_args == 0
+                && c.enclosing_symbol == enclosing_sym
+                && c.args.len() == arg_count
+                && match receiver {
+                    // A bare call's site has `this` for its receiver inside a type.
+                    None => matches!(c.receiver, None | Some(ReceiverExpr::This)),
+                    r => c.receiver.as_ref() == r,
+                }
+        })
+    };
+    // The call's own site. A chain link starts where its chain starts. A local declared from
+    // this very call (`var w = Id(x)`, `foreach (var m in Many(x))`) is asked at its
+    // declaration, which the call follows. Anything else (an operand of `?:`, an argument, a
+    // parenthesized or awaited link) starts later, and a same-named call beside it could be
+    // taken for it: not inferred.
+    let locals = match enclosing_sym.and_then(|i| facts.symbols.get(i)) {
+        Some(s) => &s.locals,
+        None => &facts.top_locals,
+    };
+    let declared_here = locals.iter().any(|b| {
+        let source = match &b.source {
+            TypeSource::Branch(s) => s.as_ref(),
+            s => s,
+        };
+        b.decl_byte == byte_offset
+            && match source {
+                TypeSource::CallReturn {
+                    receiver: r,
+                    method: m,
+                    arg_count: n,
+                } => *m == name && *n == arg_count && r.as_ref() == receiver,
+                TypeSource::ElementOf(ReceiverExpr::CallChain {
+                    receiver: r,
+                    method: m,
+                    arg_count: n,
+                }) => *m == name && *n == arg_count && r.as_deref() == receiver,
+                _ => false,
+            }
+    });
+    sites().find(|c| c.byte_offset == byte_offset).or_else(|| {
+        declared_here
+            .then(|| {
+                sites()
+                    .filter(|c| c.byte_offset > byte_offset)
+                    .min_by_key(|c| c.byte_offset)
+            })
+            .flatten()
+    })
+}
+
+/// What `cs_defs_fold` asks of each method: the method, its type's parameters, their arguments.
+type PerDef<'a> = dyn Fn(&SymbolDef, &[&str], &[(String, String)]) -> Option<String> + 'a;
+
+thread_local! {
+    /// How many `cs_infer` calls are open inside one another. A call may name the variable it
+    /// declares (`var w = Id(w)`, `var w = Map(a, x => w.F())`: errors to the compiler, text to
+    /// this reader), and the question would come back without end.
+    static CS_INFER_DEPTH: Cell<u8> = const { Cell::new(0) };
+}
+
 impl QuerySession {
     /// The types of a call's arguments as written; `None` where the source does not say.
     fn cs_arg_types(&self, facts: &FileFacts, call: &CallSite) -> Vec<Option<String>> {
@@ -705,7 +786,7 @@ impl QuerySession {
                 ArgExpr::Named { value, .. } => value.as_ref(),
                 a => a,
             };
-            if let ArgExpr::Lambda { params, value } = written
+            if let ArgExpr::Lambda { params, value, .. } = written
                 && let Some((ps, ret)) = cs_delegate_sig(&p)
             {
                 if ps.len() != *params || value.is_some_and(|v| v != ret.is_some()) {
@@ -945,6 +1026,54 @@ impl QuerySession {
         arg_count: usize,
         written: Option<&str>,
     ) -> Option<String> {
+        let per_def = |def: &SymbolDef, type_params: &[&str], subst: &[(String, String)]| {
+            self.cs_result_raw(
+                facts,
+                enclosing_sym,
+                byte_offset,
+                receiver,
+                arg_count,
+                def,
+                type_params,
+                subst,
+                written,
+                false,
+            )
+        };
+        self.cs_defs_fold(
+            facts,
+            enclosing_sym,
+            enclosing_type,
+            byte_offset,
+            receiver,
+            method,
+            arg_count,
+            written,
+            &per_def,
+        )
+    }
+
+    /// C# member lookup (§12.5) for the call `receiver.method(..)`: the methods of that name
+    /// taking `arg_count` arguments that the receiver's type as written declares, else those of
+    /// the nearest base type that has one. `per_def` answers for each (the method, the type
+    /// parameters of its type, their arguments here); all of them have to give one answer.
+    /// `None`: the receiver's type is not written anywhere, no method or only an extension method
+    /// has the name, or `per_def` has no answer for one of them.
+    // shortcut: every loaded C# symbol is read per call, as in `cs_instance_takes`; build a
+    // per-query table of methods by owner if query time shows it.
+    #[allow(clippy::too_many_arguments)]
+    fn cs_defs_fold(
+        &self,
+        facts: &FileFacts,
+        enclosing_sym: Option<usize>,
+        enclosing_type: Option<&str>,
+        byte_offset: usize,
+        receiver: Option<&ReceiverExpr>,
+        method: &str,
+        arg_count: usize,
+        written: Option<&str>,
+        per_def: &PerDef,
+    ) -> Option<String> {
         let files = || {
             std::iter::once(facts).chain(self.files.values().filter(|f| f.lang == LangId::CSharp))
         };
@@ -1028,17 +1157,7 @@ impl QuerySession {
                 // Overloads of one arity (and same-named types): all of them have to give one type.
                 let mut found: Option<String> = None;
                 for def in defs {
-                    let ty = self.cs_result_raw(
-                        facts,
-                        enclosing_sym,
-                        byte_offset,
-                        receiver,
-                        arg_count,
-                        def,
-                        &type_params,
-                        &subst,
-                        written,
-                    )?;
+                    let ty = per_def(def, &type_params, &subst)?;
                     if found.as_ref().is_some_and(|f| squeeze(f) != squeeze(&ty)) {
                         return None;
                     }
@@ -1064,14 +1183,16 @@ impl QuerySession {
         type_params: &[&str],
         subst: &[(String, String)],
         written: Option<&str>,
+        plain: bool,
     ) -> Option<String> {
         let (tps, rest) = cs_tparams(def);
         let scope: Vec<&str> = tps.iter().chain(type_params).copied().collect();
         let ret = cs_written_return(def, &scope)?;
         if !cs_mentions(&ret, &scope) {
-            // §8.3.11: a tuple type has no name the caller could resolve as before; it is
-            // answered as written, for the code that reads its elements.
-            return cs_tuple_elems(&ret).is_some().then_some(ret);
+            // A plain type is answered only where asked for (`plain`): a caller of `cs_call_raw`
+            // resolves such a call as before. §8.3.11: a tuple type has no name that caller
+            // could resolve; it is answered as written, for the code that reads its elements.
+            return (plain || cs_tuple_elems(&ret).is_some()).then_some(ret);
         }
         // A type parameter of the type with no argument here (`this` in a generic class): the
         // caller's own handling stays.
@@ -1094,16 +1215,17 @@ impl QuerySession {
                     .zip(split_top_level(text, ','))
                     .map(|(t, a)| (t.to_string(), a.trim().to_string()))
                     .collect(),
-                None => self.cs_infer(
-                    facts,
-                    enclosing_sym,
-                    byte_offset,
-                    receiver,
-                    arg_count,
-                    def,
-                    &tps,
-                    rest,
-                )?,
+                None => {
+                    let site = cs_site(
+                        facts,
+                        enclosing_sym,
+                        byte_offset,
+                        receiver,
+                        arg_count,
+                        &def.name,
+                    )?;
+                    self.cs_infer(facts, site, def, &tps, rest, true)?
+                }
             };
             if needed.iter().any(|t| !own.iter().any(|(p, _)| p == t)) {
                 return None;
@@ -1114,79 +1236,45 @@ impl QuerySession {
         Some(apply_subst(&ret, &subst))
     }
 
-    /// §12.6.3.2, §12.6.3.12: the type parameters `tps` of `def` that the arguments of the call
-    /// fix, with their types. Left out: one no argument bounds, one an argument of unknown type or
-    /// a lambda's result would bound, one whose bounds do not agree.
-    // shortcut: only the first phase, on the argument types `cs_arg_types` knows (a call's result
-    // and a method group are not typed there); `IEnumerable<T>` is not matched against a `List<X>`
-    // (the same generic type or an array only); an explicitly typed lambda parameter adds no bound.
-    // shortcut: the site is found by position, the arguments are not carried in the receiver. In
-    // `M(M(x, y), z)` the inner `M`, asked as an argument of the outer one, finds the outer site;
-    // harmless while `cs_arg_types` leaves a call argument untyped. Carry the arguments in
-    // `ReceiverExpr::CallChain` when a real miss shows up.
-    #[allow(clippy::too_many_arguments)]
+    /// §12.6.3: the type parameters `tps` of `def` that the arguments at `site` fix, with their
+    /// types. First the bounds the argument types give (§12.6.3.2). Then, with `outputs`, the
+    /// bound the value of a lambda or the result of a method group gives the type parameters of
+    /// its delegate's result (§12.6.3.8, §12.6.3.14, §12.6.3.15). Without `outputs` (asked for a
+    /// lambda's own parameter, §12.6.3.7) such a type parameter is left out: it is fixed only
+    /// once that value is known. Left out as well: one no argument bounds, one an argument of
+    /// unknown type would bound, one whose bounds do not agree.
+    // shortcut: the argument types `cs_arg_types` knows (a call's result is not typed there);
+    // `IEnumerable<T>` is not matched against a `List<X>` (the same generic type or an array
+    // only); an explicitly typed lambda parameter adds no bound; a lambda's parameters are typed
+    // by the first phase alone, so one typed by another lambda's result stays untyped.
     fn cs_infer(
         &self,
         facts: &FileFacts,
-        enclosing_sym: Option<usize>,
-        byte_offset: usize,
-        receiver: Option<&ReceiverExpr>,
-        arg_count: usize,
+        site: &CallSite,
         def: &SymbolDef,
         tps: &[&str],
         rest: &str,
+        outputs: bool,
     ) -> Option<Vec<(String, String)>> {
-        let sites = || {
-            facts.calls.iter().filter(|c| {
-                c.callee_name == def.name
-                    && c.type_args == 0
-                    && c.enclosing_symbol == enclosing_sym
-                    && c.args.len() == arg_count
-                    && match receiver {
-                        // A bare call's site has `this` for its receiver inside a type.
-                        None => matches!(c.receiver, None | Some(ReceiverExpr::This)),
-                        r => c.receiver.as_ref() == r,
-                    }
-            })
-        };
-        // The call's own site. A chain link starts where its chain starts. A local declared from
-        // this very call (`var w = Id(x)`, `foreach (var m in Many(x))`) is asked at its
-        // declaration, which the call follows. Anything else (an operand of `?:`, an argument, a
-        // parenthesized or awaited link) starts later, and a same-named call beside it could be
-        // taken for it: not inferred.
-        let locals = match enclosing_sym.and_then(|i| facts.symbols.get(i)) {
-            Some(s) => &s.locals,
-            None => &facts.top_locals,
-        };
-        let declared_here = locals.iter().any(|b| {
-            let source = match &b.source {
-                TypeSource::Branch(s) => s.as_ref(),
-                s => s,
-            };
-            b.decl_byte == byte_offset
-                && match source {
-                    TypeSource::CallReturn {
-                        receiver: r,
-                        method: m,
-                        arg_count: n,
-                    } => *m == def.name && *n == arg_count && r.as_ref() == receiver,
-                    TypeSource::ElementOf(ReceiverExpr::CallChain {
-                        receiver: r,
-                        method: m,
-                        arg_count: n,
-                    }) => *m == def.name && *n == arg_count && r.as_deref() == receiver,
-                    _ => false,
-                }
-        });
-        let site = sites().find(|c| c.byte_offset == byte_offset).or_else(|| {
-            declared_here
-                .then(|| {
-                    sites()
-                        .filter(|c| c.byte_offset > byte_offset)
-                        .min_by_key(|c| c.byte_offset)
-                })
-                .flatten()
-        })?;
+        let depth = CS_INFER_DEPTH.get();
+        if depth >= 8 {
+            return None;
+        }
+        CS_INFER_DEPTH.set(depth + 1);
+        let found = self.cs_infer_args(facts, site, def, tps, rest, outputs);
+        CS_INFER_DEPTH.set(depth);
+        found
+    }
+
+    fn cs_infer_args(
+        &self,
+        facts: &FileFacts,
+        site: &CallSite,
+        def: &SymbolDef,
+        tps: &[&str],
+        rest: &str,
+        outputs: bool,
+    ) -> Option<Vec<(String, String)>> {
         let params = cs_written_params(def, rest)?;
         let types = self.cs_arg_types(facts, site);
         let named = |text: &str| -> Vec<&str> {
@@ -1197,6 +1285,16 @@ impl QuerySession {
         };
         let (mut bounds, mut open): (Vec<(&str, String, bool)>, Vec<&str>) =
             (Vec::new(), Vec::new());
+        // A bare name is a method group only where no variable of the method hides it.
+        // shortcut: the variables of the site's own method; one captured from an outer method
+        // by a local function is not seen.
+        let hidden = |n: &str| {
+            site.enclosing_symbol
+                .and_then(|i| facts.symbols.get(i))
+                .is_some_and(|s| {
+                    s.locals.iter().any(|b| b.name == n) || s.params.iter().any(|p| p.name == n)
+                })
+        };
         for (i, arg) in site.args.iter().enumerate() {
             let (arg, slot) = match arg {
                 ArgExpr::Named { name, value } => (
@@ -1227,13 +1325,86 @@ impl QuerySession {
                         open.extend(named(p));
                     }
                 }
-                // §12.6.3.2, §12.6.3.7: an anonymous function bounds nothing in the first phase;
-                // its body, which is not read, bounds the type parameters of the delegate's result.
-                (ArgExpr::Lambda { .. }, None) if cs_delegate_sig(p).is_some() => {
-                    let ret = cs_delegate_sig(p).and_then(|(_, ret)| ret);
-                    open.extend(ret.map(&named).unwrap_or_default());
+                (arg, None) => {
+                    let sig = cs_delegate_sig(p);
+                    let ret = sig.as_ref().and_then(|(_, ret)| *ret);
+                    let ret_tps = ret.map(&named).unwrap_or_default();
+                    // §12.6.3.8: the type, as written, of what the argument gives.
+                    let value = match (arg, &sig) {
+                        _ if !outputs || ret_tps.is_empty() => None,
+                        // §12.6.3.14: a lambda's value, read where its body starts, so its own
+                        // parameters are in scope.
+                        (
+                            ArgExpr::Lambda {
+                                body: Some((at, body)),
+                                ..
+                            },
+                            Some(_),
+                        ) => match body.as_ref() {
+                            ReceiverExpr::CallChain {
+                                receiver,
+                                method,
+                                arg_count,
+                            } => self.cs_value_call(
+                                facts,
+                                site,
+                                *at,
+                                receiver.as_deref(),
+                                method,
+                                *arg_count,
+                                false,
+                            ),
+                            b => self.receiver_declared_type(
+                                facts,
+                                site.enclosing_symbol,
+                                site.enclosing_type.as_deref(),
+                                *at,
+                                b,
+                            ),
+                        },
+                        // §12.6.3.15: the method a group converts to takes the delegate's
+                        // parameters.
+                        (ArgExpr::Member { receiver, name }, Some((ps, _))) => self.cs_value_call(
+                            facts,
+                            site,
+                            site.byte_offset,
+                            Some(receiver.as_ref()),
+                            name,
+                            ps.len(),
+                            true,
+                        ),
+                        (ArgExpr::Ident(name), Some((ps, _))) if !hidden(name) => self
+                            .cs_value_call(
+                                facts,
+                                site,
+                                site.byte_offset,
+                                None,
+                                name,
+                                ps.len(),
+                                true,
+                            ),
+                        _ => None,
+                    };
+                    let bound = match (value, ret) {
+                        (Some(v), Some(ret)) => {
+                            cs_bounds(ret, &squeeze(&v), tps, false, &mut bounds)
+                        }
+                        _ => false,
+                    };
+                    match arg {
+                        // §12.6.3.2, §12.6.3.7: an anonymous function bounds nothing in the first
+                        // phase; while its value is not known, the type parameters of the
+                        // delegate's result are not fixed.
+                        ArgExpr::Lambda { .. } if sig.is_some() => {
+                            if !bound {
+                                open.extend(ret_tps);
+                            }
+                        }
+                        // A method group bounds the delegate's result and nothing else.
+                        _ if bound => {}
+                        _ => open.extend(named(p)),
+                    }
                 }
-                (_, None) => open.extend(named(p)),
             }
         }
         Some(
@@ -1263,6 +1434,196 @@ impl QuerySession {
                 })
                 .collect(),
         )
+    }
+
+    /// The result type, as written, of the call `receiver.method(..)` with `arg_count` arguments
+    /// that a lambda's body makes at `at` (§12.6.3.14), or that converting a method group to a
+    /// delegate with that many parameters makes (`group`, §12.6.3.15): `cs_call_raw` that answers
+    /// a plain type too.
+    // shortcut: a group's method with type parameters of its own is not read (they would come
+    // from the delegate's parameter types); the group's overloads of that arity have to agree,
+    // the delegate's parameter types do not pick one.
+    #[allow(clippy::too_many_arguments)]
+    fn cs_value_call(
+        &self,
+        facts: &FileFacts,
+        site: &CallSite,
+        at: usize,
+        receiver: Option<&ReceiverExpr>,
+        method: &str,
+        arg_count: usize,
+        group: bool,
+    ) -> Option<String> {
+        let (sym, ty) = (site.enclosing_symbol, site.enclosing_type.as_deref());
+        let per_def = |def: &SymbolDef, type_params: &[&str], subst: &[(String, String)]| {
+            (!group || cs_tparams(def).0.is_empty()).then_some(())?;
+            self.cs_result_raw(
+                facts,
+                sym,
+                at,
+                receiver,
+                arg_count,
+                def,
+                type_params,
+                subst,
+                None,
+                true,
+            )
+        };
+        self.cs_defs_fold(
+            facts, sym, ty, at, receiver, method, arg_count, None, &per_def,
+        )
+        .filter(|raw| raw != "void")
+    }
+
+    /// C# §12.6.3.7: the type, as written, of parameter `param_index` of the lambda that starts
+    /// at `at` and is argument `arg_index` of `receiver.method(..)`: what the method's delegate
+    /// parameter declares there, a type parameter of the method replaced by what the other
+    /// arguments fix (`Inf.Map(a, x => ..)`: `S` is the type of `a`), one of the receiver's type
+    /// by that type's argument (`depot.Each(x => ..)` on a `Depot<Wheel>`). `None`: as in
+    /// `cs_defs_fold`, the delegate type is not read, or a type parameter is not fixed.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn cs_lambda_param_raw(
+        &self,
+        facts: &FileFacts,
+        enclosing_sym: Option<usize>,
+        enclosing_type: Option<&str>,
+        at: usize,
+        receiver: Option<&ReceiverExpr>,
+        method: &str,
+        arg_count: usize,
+        arg_index: usize,
+        param_index: usize,
+    ) -> Option<String> {
+        // The call the lambda is passed to, found by where the lambda starts.
+        let site = facts.calls.iter().find(|c| {
+            c.callee_name == method
+                && c.type_args == 0
+                && c.args.len() == arg_count
+                && matches!(c.args.get(arg_index), Some(ArgExpr::Lambda { at: a, .. }) if *a == at)
+        })?;
+        let per_def = |def: &SymbolDef, type_params: &[&str], subst: &[(String, String)]| {
+            let (tps, rest) = cs_tparams(def);
+            // A lambda a `params` array takes is not read.
+            let param = def.params.get(arg_index).filter(|p| !p.is_variadic)?;
+            // The delegate type as the signature writes it; a method with no type parameters
+            // of its own has no list `cs_tparams` finds, its parameter holds the type.
+            let delegate = if tps.is_empty() {
+                squeeze(&param.type_ref.as_ref()?.raw)
+            } else {
+                cs_written_params(def, rest)?.get(arg_index)?.clone()
+            };
+            let (ps, _) = cs_delegate_sig(&delegate)?;
+            let raw = *ps.get(param_index)?;
+            // A type parameter of the type with no argument here (`this` in a generic class).
+            if type_params.iter().any(|p| {
+                !tps.contains(p) && cs_mentions(raw, &[*p]) && !subst.iter().any(|(s, _)| s == p)
+            }) {
+                return None;
+            }
+            let mut subst = subst.to_vec();
+            let needed: Vec<&str> = tps
+                .iter()
+                .copied()
+                .filter(|t| cs_mentions(raw, &[*t]))
+                .collect();
+            if !needed.is_empty() {
+                // The first phase alone: see `cs_infer`.
+                let own = self.cs_infer(facts, site, def, &tps, rest, false)?;
+                if needed.iter().any(|t| !own.iter().any(|(p, _)| p == t)) {
+                    return None;
+                }
+                subst.splice(0..0, own);
+            }
+            Some(apply_subst(raw, &subst))
+        };
+        self.cs_defs_fold(
+            facts,
+            enclosing_sym,
+            enclosing_type,
+            at,
+            receiver,
+            method,
+            arg_count,
+            None,
+            &per_def,
+        )
+    }
+
+    /// C# §12.6.3.8: `cs_infer` reads a lambda's value and a method group from loaded files
+    /// only; this loads them, by resolving each such argument of the generic call
+    /// `receiver.method(..)` the usual way and dropping the answer.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn cs_load_values(
+        &mut self,
+        file_path: &Path,
+        facts: &FileFacts,
+        enclosing_sym: Option<usize>,
+        enclosing_type: Option<&str>,
+        byte_offset: usize,
+        receiver: Option<&ReceiverExpr>,
+        method: &str,
+        arg_count: usize,
+        depth: u8,
+    ) {
+        // Only a method with type parameters of its own infers from them.
+        let open = format!("{method}<");
+        let generic = std::iter::once(facts)
+            .chain(self.files.values())
+            .filter(|f| f.lang == LangId::CSharp)
+            .flat_map(|f| &f.symbols)
+            .any(|s| s.name == method && s.signature.contains(&open));
+        if !generic {
+            return;
+        }
+        let Some(site) = cs_site(
+            facts,
+            enclosing_sym,
+            byte_offset,
+            receiver,
+            arg_count,
+            method,
+        ) else {
+            return;
+        };
+        let values: Vec<(usize, ReceiverExpr)> = site
+            .args
+            .iter()
+            .filter_map(|a| match a {
+                ArgExpr::Lambda {
+                    body: Some((at, body)),
+                    ..
+                } => Some((*at, body.as_ref().clone())),
+                // A method group, read as a call of it: the walk loads the file of the type
+                // that declares it, whatever the number of arguments.
+                ArgExpr::Member { receiver, name } => Some((
+                    site.byte_offset,
+                    ReceiverExpr::CallChain {
+                        receiver: Some(receiver.clone()),
+                        method: name.clone(),
+                        arg_count: 0,
+                    },
+                )),
+                _ => None,
+            })
+            .collect();
+        let blind = self.blind_hits;
+        for (at, value) in values {
+            let here = CallSite {
+                type_args: 0,
+                ref_args: 0,
+                callee_name: String::new(),
+                receiver: None,
+                args: Vec::new(),
+                enclosing_symbol: enclosing_sym,
+                enclosing_type: enclosing_type.map(str::to_string),
+                line: 0,
+                byte_offset: at,
+            };
+            self.resolve_receiver_type(file_path, facts, &here, &value, depth + 1);
+        }
+        // The walk only loads files: what it guessed is not this call's answer.
+        self.blind_hits = blind;
     }
 
     /// C# §12.8.12.4: which indexer of `owner` (its own or a loaded base's) the subscript of

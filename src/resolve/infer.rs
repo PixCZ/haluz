@@ -1189,7 +1189,27 @@ impl QuerySession {
                     return (*elem != "var" && !ty.is_empty() && !is_type_param(&ty))
                         .then(|| (ty, "tuple element".to_string()));
                 }
-                let ty = match declared.or_else(moq) {
+                // C# §12.6.3.7: a lambda's parameter typed by a type parameter that the other
+                // arguments of the call, or the receiver's type arguments, fix. `declared` above
+                // has loaded the file the method is read from; `byte_offset` is the binding's
+                // declaration, the lambda's start, which the call is found by.
+                let lambda = || {
+                    let p = (*param_index).filter(|_| facts.lang == LangId::CSharp)?;
+                    let raw = self.cs_lambda_param_raw(
+                        facts,
+                        enclosing_sym,
+                        enclosing_type,
+                        byte_offset,
+                        receiver.as_ref(),
+                        method,
+                        *arg_count,
+                        *arg_index,
+                        p,
+                    )?;
+                    let ty = self.pinned_type(facts, &TypeRef::from_raw(&raw), None);
+                    (!ty.is_empty()).then_some(ty)
+                };
+                let ty = match declared.or_else(moq).or_else(lambda) {
                     Some(ty) => ty,
                     // No `Deconstruct` method: a positional record's own. Only for a type the
                     // source writes: a resolved name may stand for something else.
@@ -1258,6 +1278,19 @@ impl QuerySession {
             None,
             depth,
         );
+        if facts.lang == LangId::CSharp {
+            self.cs_load_values(
+                file_path,
+                facts,
+                enclosing_sym,
+                enclosing_type,
+                byte_offset,
+                receiver,
+                method,
+                arg_count,
+                depth,
+            );
+        }
         // C# §8.4.2, §12.6.3: a result type naming a type parameter, of the receiver's type or
         // of the method itself (inferred from the arguments). No name test: a class may be
         // called `A`.
@@ -1670,6 +1703,25 @@ impl QuerySession {
             {
                 Some(raw)
             }
+            // C# `Inf.Map(a, x => x.Make())`: a lambda's parameter, as the callee's delegate
+            // parameter declares it (§12.6.3.7).
+            TypeSource::CallbackParam {
+                receiver,
+                method,
+                arg_count,
+                arg_index,
+                param_index: Some(p),
+            } if facts.lang == LangId::CSharp => this.cs_lambda_param_raw(
+                facts,
+                enclosing_sym,
+                enclosing_type,
+                b.decl_byte,
+                receiver.as_ref(),
+                method,
+                *arg_count,
+                *arg_index,
+                *p,
+            ),
             // `var p = GetSutProvider()`: an own method's declared return type.
             TypeSource::CallReturn {
                 receiver: receiver @ (None | Some(ReceiverExpr::This)),

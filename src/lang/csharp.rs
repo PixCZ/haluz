@@ -1718,6 +1718,52 @@ fn lambda_value(lambda: Node<'_>, src: &[u8]) -> Option<bool> {
     }
 }
 
+/// The value of an expression-bodied lambda as a receiver expression, with the byte it starts
+/// at: `cs_infer` reads the delegate's result type from it (§12.6.3.14). Only the forms the
+/// receiver form holds as the expression itself: a name, `new T(..)`, a member chain on a name or
+/// `this`, and one call on such a value (or a bare call) that takes no lambda. `None`: a block
+/// body, an `async` lambda (its result is a task of the value), any other expression.
+// shortcut: a call on a call's result (`x.A().B()`) and a call taking a lambda are left out: the
+// receiver form reads `xs.Select(x => x.Child)` as the element's member, not as the sequence.
+fn lambda_body(lambda: Node<'_>, src: &[u8]) -> Option<(usize, Arc<ReceiverExpr>)> {
+    fn value(n: Node<'_>) -> bool {
+        match n.kind() {
+            "identifier" | "this" | "object_creation_expression" => true,
+            "member_access_expression" => n.child_by_field_name("expression").is_some_and(value),
+            _ => false,
+        }
+    }
+    let mut c = lambda.walk();
+    if lambda
+        .children(&mut c)
+        .any(|k| node_text(k, src) == "async")
+    {
+        return None;
+    }
+    let body = lambda.child_by_field_name("body")?;
+    let call = body.kind() == "invocation_expression"
+        && body.child_by_field_name("function").is_some_and(|f| {
+            f.kind() == "identifier"
+                || (f.kind() == "member_access_expression"
+                    && f.child_by_field_name("expression").is_some_and(value))
+        })
+        && body.child_by_field_name("arguments").is_some_and(|args| {
+            named(args).into_iter().all(|a| {
+                named(a).into_iter().all(|e| {
+                    !matches!(
+                        e.kind(),
+                        "lambda_expression" | "anonymous_method_expression"
+                    )
+                })
+            })
+        });
+    if !value(body) && !call {
+        return None;
+    }
+    let expr = parse_receiver(body, src)?;
+    (!matches!(expr, ReceiverExpr::Unknown)).then(|| (body.start_byte(), Arc::new(expr)))
+}
+
 /// Whether `node` writes a `return e;` (`value`) or a `throw` (`throws`), nested functions
 /// left out.
 fn returns_in(node: Node<'_>, value: &mut bool, throws: &mut bool) {
@@ -1754,9 +1800,10 @@ fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
                 .child_by_field_name("type")
                 .map(|t| ArgExpr::Constructed(written_type(t, src)))
                 .unwrap_or(ArgExpr::Unknown),
+            // Type arguments kept: `First(new List<C1>())` infers `T` from them (§12.6.3.10).
             "object_creation_expression" => arg
                 .child_by_field_name("type")
-                .map(|t| ArgExpr::Constructed(written_type(t, src)))
+                .map(|t| ArgExpr::Constructed(node_text(t, src).trim().to_string()))
                 .unwrap_or(ArgExpr::Unknown),
             // `new int[n]`, `new C1[] { a }`: an array of the written element type.
             "array_creation_expression" => arg
@@ -1774,7 +1821,26 @@ fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
                     None => 0,
                 },
                 value: lambda_value(arg, src),
+                at: arg.start_byte(),
+                body: lambda_body(arg, src),
             },
+            // `Inf.Conv`, `this.Handler`: a member read as a value; a method group where the
+            // parameter is a delegate (§12.6.3.15). `Inf.Conv<int>` and a longer chain: not read.
+            "member_access_expression"
+                if arg
+                    .child_by_field_name("name")
+                    .is_some_and(|n| n.kind() == "identifier") =>
+            {
+                match member_parts(arg) {
+                    Some((name, Some(expr))) if matches!(expr.kind(), "identifier" | "this") => {
+                        parse_receiver(expr, src).map_or(ArgExpr::Unknown, |r| ArgExpr::Member {
+                            receiver: Arc::new(r),
+                            name: node_text(name, src).to_string(),
+                        })
+                    }
+                    _ => ArgExpr::Unknown,
+                }
+            }
             "invocation_expression" => {
                 if let Some(func) = arg.child_by_field_name("function") {
                     let func = unwrap_parens(func);

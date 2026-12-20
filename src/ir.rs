@@ -850,10 +850,21 @@ pub enum ArgExpr {
     },
     /// C# `x => x.Id`, `() => { }`: an anonymous function. `params`: how many parameters it
     /// writes. `value`: whether its body gives a value (`() => 1` yes, `() => { }` no); `None`
-    /// where the syntax does not say (`() => F()`: `F` may be `void`).
+    /// where the syntax does not say (`() => F()`: `F` may be `void`). `at`: the byte it starts
+    /// at, the `decl_byte` of its parameters' bindings. `body`: an expression body that the
+    /// receiver form holds as the expression itself, with the byte it starts at (C#
+    /// `lambda_body`).
     Lambda {
         params: usize,
         value: Option<bool>,
+        at: usize,
+        body: Option<(usize, Arc<ReceiverExpr>)>,
+    },
+    /// C# `Inf.Conv`, `this.Handler` as an argument: a member read as a value; a method group
+    /// where the parameter is a delegate.
+    Member {
+        receiver: Arc<ReceiverExpr>,
+        name: String,
     },
     Unknown,
 }

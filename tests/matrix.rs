@@ -14498,6 +14498,219 @@ class App
             Not("Wheel.Tag", "// far-method", ""),
         ],
     },
+    Case {
+        lang: "csharp-spec-lambda-inference",
+        files: &[(
+            "P.cs",
+            r#"using System;
+using System.Collections.Generic;
+using System.Linq;
+class Cart { public Wheel Spare = new Wheel(); public void Roll() {} public void Tag() {} public Wheel Axle() { return new Wheel(); } }
+class Wheel { public void Spin() {} public void Tag() {} }
+class Van : Cart { public new void Tag() {} }
+class Lot { public List<Cart> Carts = new List<Cart>(); }
+static class Marks { public static void Tag(this IEnumerable<Wheel> ws) {} }
+static class Inf
+{
+    public static R Map<S, R>(S s, Func<S, R> f) { return f(s); }
+    public static void Apply<T>(T t, Action<T> act) { act(t); }
+    public static T Make<T>(Func<T> f) { return f(); }
+    public static T Head<T>(List<T> xs) { return xs[0]; }
+    public static List<R> Many<S, R>(S s, Func<S, R> f) { return new List<R> { f(s) }; }
+    public static R Pick<R>(R fallback, Func<R> f) { return f(); }
+    public static void Mix<S>(S s, Func<S> other, Action<S> act) { act(s); }
+    public static Wheel Conv(Cart c) { return new Wheel(); }
+    public static Wheel Two(Cart c) { return new Wheel(); }
+    public static Cart Two(Wheel w) { return new Cart(); }
+    public static void Take(List<Cart> xs) {}
+    public static void Take(List<Wheel> xs) {}
+}
+class Depot<T>
+{
+    public void Each(Action<T> act) {}
+    public R Turn<R>(Func<T, R> f) { return default; }
+}
+class Shop
+{
+    Wheel Local(Cart c) { return new Wheel(); }
+    void Run(Cart cart, Wheel wheel, Van van, Lot lot, Depot<Wheel> depot)
+    {
+        Inf.Apply(wheel, x => x.Tag()); // param-action
+        Inf.Apply(new Wheel(), x => x.Spin()); // param-new
+        Inf.Map(cart, x => x.Axle()); // param-func
+        depot.Each(x => x.Tag()); // param-class
+        Inf.Mix(van, () => cart, x => x.Tag()); // param-open
+        Inf.Map(cart, x => new Wheel()).Tag(); // out-new
+        Inf.Make(() => new Cart()).Tag(); // out-make
+        Inf.Map(cart, x => x.Axle()).Tag(); // out-call
+        Inf.Map(cart, x => x.Spare).Tag(); // out-field
+        Inf.Map(cart, x => x).Tag(); // out-param
+        Inf.Map(cart, x => wheel).Tag(); // out-outer
+        var w = Inf.Map(cart, x => new Wheel());
+        w.Tag(); // out-local
+        foreach (var m in Inf.Many(cart, x => new Wheel())) m.Tag(); // out-each
+        depot.Turn(x => new Cart()).Tag(); // out-class
+        Inf.Pick(van, () => cart).Tag(); // out-common
+        Inf.Map(lot, l => l.Carts.Select(c => c.Spare)).Tag(); // out-projection
+        Inf.Map(cart, Inf.Conv).Tag(); // group-static
+        Inf.Map(cart, Local).Tag(); // group-bare
+        Inf.Map(cart, Inf.Two).Tag(); // group-overloads
+        Inf.Head(new List<Wheel> { wheel }).Tag(); // new-generic
+        Inf.Head(new List<Cart>()).Tag(); // new-plain
+        Inf.Take(new List<Wheel>()); // take
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Wheel.Tag", "// param-action", "exact"),
+            Not("Cart.Tag", "// param-action", ""),
+            Has("Wheel.Spin", "// param-new", "exact"),
+            Has("Cart.Axle", "// param-func", "exact"),
+            Has("Wheel.Tag", "// param-class", "exact"),
+            Not("Cart.Tag", "// param-class", ""),
+            Not("Van.Tag", "// param-open", ""),
+            Has("Wheel.Tag", "// out-new", "exact"),
+            Not("Cart.Tag", "// out-new", ""),
+            Has("Cart.Tag", "// out-make", "exact"),
+            Not("Wheel.Tag", "// out-make", ""),
+            Has("Wheel.Tag", "// out-call", "exact"),
+            Not("Cart.Tag", "// out-call", ""),
+            Has("Wheel.Tag", "// out-field", "exact"),
+            Not("Cart.Tag", "// out-field", ""),
+            Has("Cart.Tag", "// out-param", "exact"),
+            Not("Wheel.Tag", "// out-param", ""),
+            Has("Wheel.Tag", "// out-outer", "exact"),
+            Not("Cart.Tag", "// out-outer", ""),
+            Has("Wheel.Tag", "// out-local", "exact"),
+            Not("Cart.Tag", "// out-local", ""),
+            Has("Wheel.Tag", "// out-each", "exact"),
+            Not("Cart.Tag", "// out-each", ""),
+            Has("Cart.Tag", "// out-class", "exact"),
+            Not("Wheel.Tag", "// out-class", ""),
+            Has("Cart.Tag", "// out-common", "exact"),
+            Not("Van.Tag", "// out-common", ""),
+            Has("Wheel.Tag", "// group-static", "exact"),
+            Not("Cart.Tag", "// group-static", ""),
+            Has("Wheel.Tag", "// group-bare", "exact"),
+            Not("Cart.Tag", "// group-bare", ""),
+            Not("Cart.Tag", "// group-overloads", ""),
+            Has("Wheel.Tag", "// new-generic", "exact"),
+            Not("Cart.Tag", "// new-generic", ""),
+            Has("Cart.Tag", "// new-plain", "exact"),
+            Not("Wheel.Tag", "// new-plain", ""),
+            Not("Wheel.Tag", "// out-projection", ""),
+            Has("Marks.Tag", "// out-projection", "probable"),
+            Has("Inf.Take(List<Wheel>)", "// take", "exact"),
+            Not("Inf.Take(List<Cart>)", "// take", ""),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-lambda-inference-across-files",
+        files: &[
+            (
+                "Parts.cs",
+                r#"namespace Lib
+{
+    public class Wheel { public void Tag() {} }
+    public class Bolt { public void Tag() {} }
+}
+"#,
+            ),
+            (
+                "Cart.cs",
+                r#"namespace Lib
+{
+    public class Cart
+    {
+        public Bolt Pin = new Bolt();
+        public Wheel Axle() { return new Wheel(); }
+    }
+}
+"#,
+            ),
+            (
+                "Inf.cs",
+                r#"using System;
+namespace Lib
+{
+    public static class Inf
+    {
+        public static R Map<S, R>(S s, Func<S, R> f) { return f(s); }
+        public static void Apply<T>(T t, Action<T> act) { act(t); }
+    }
+}
+"#,
+            ),
+            (
+                "Conv.cs",
+                r#"namespace Lib
+{
+    public static class Conv
+    {
+        public static Bolt ToBolt(Cart c) { return c.Pin; }
+    }
+}
+"#,
+            ),
+            (
+                "P.cs",
+                r#"using Lib;
+class App
+{
+    void Park(Wheel w, Bolt b) {}
+    void Run(Cart cart, Wheel wheel)
+    {
+        Inf.Apply(wheel, x => x.Tag()); // far-param
+        Inf.Map(cart, x => x.Axle()).Tag(); // far-call
+        Inf.Map(cart, x => x.Pin).Tag(); // far-field
+        Inf.Map(cart, Conv.ToBolt).Tag(); // far-group
+    }
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Wheel.Tag", "// far-param", "exact"),
+            Not("Bolt.Tag", "// far-param", ""),
+            Has("Wheel.Tag", "// far-call", "exact"),
+            Not("Bolt.Tag", "// far-call", ""),
+            Has("Bolt.Tag", "// far-field", "exact"),
+            Not("Wheel.Tag", "// far-field", ""),
+            Has("Bolt.Tag", "// far-group", "exact"),
+            Not("Wheel.Tag", "// far-group", ""),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-call-names-its-own-variable",
+        files: &[(
+            "P.cs",
+            r#"using System;
+class Wheel { public void Tag() {} }
+static class Inf
+{
+    public static T Id<T>(T t) { return t; }
+    public static R Map<S, R>(S s, Func<S, R> f) { return f(s); }
+}
+class App
+{
+    void Run(Wheel wheel)
+    {
+        var w = Inf.Id(w);
+        w.Tag(); // self-arg
+        var v = Inf.Map(wheel, x => v);
+        v.Tag(); // self-value
+        Inf.Id(wheel).Tag(); // sane
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Wheel.Tag", "// sane", "exact"),
+            Not("Wheel.Tag", "// self-arg", ""),
+            Not("Wheel.Tag", "// self-value", ""),
+        ],
+    },
 ];
 
 fn defs_section(out: &str) -> &str {
