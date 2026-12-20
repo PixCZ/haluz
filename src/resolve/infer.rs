@@ -52,7 +52,11 @@ impl QuerySession {
             }
         }
         let (cutoffs, blind_hits) = (self.depth_cutoffs, self.blind_hits);
-        let found = self.resolve_receiver_type_uncached(file_path, facts, call, recv, depth);
+        let found = self
+            .resolve_receiver_type_uncached(file_path, facts, call, recv, depth)
+            // C# §8.3.11: a member chain through a tuple's element, which that walk (it reads
+            // fields of named types) gives up on.
+            .or_else(|| self.cs_tuple_chain(facts, call, recv));
         let from = if self.depth_cutoffs == cutoffs {
             0
         } else {
@@ -373,6 +377,7 @@ impl QuerySession {
                         *arg_count,
                         Some(class),
                     )
+                    && cs_tuple_elems(&raw).is_none()
                     && let ty = self.pinned_type(facts, &TypeRef::from_raw(&raw), None)
                     && !ty.is_empty()
                 {
@@ -979,9 +984,31 @@ impl QuerySession {
                     line: 0,
                     byte_offset,
                 };
-                let (base_ty, _) =
-                    self.resolve_receiver_type(file_path, facts, &dummy_call, receiver, depth + 1)?;
-                let mut field_ty = self.resolve_field_type(&base_ty, field, file_path)?;
+                // C# §8.3.11: an element of a tuple, read from the tuple type as written when
+                // the member is not found as a field of a named type.
+                let element = |this: &Self| {
+                    (facts.lang == LangId::CSharp).then_some(())?;
+                    let raw = this.receiver_declared_type(
+                        facts,
+                        enclosing_sym,
+                        enclosing_type,
+                        byte_offset,
+                        receiver,
+                    )?;
+                    cs_tuple_elems(&raw)?;
+                    let elem = this.member_raw(facts, &raw, field)?;
+                    let ty = this.pinned_type(facts, &TypeRef::from_raw(&elem), None);
+                    (!ty.is_empty() && !is_type_param(&ty))
+                        .then(|| (ty, format!("inferred field .{field}")))
+                };
+                let Some((base_ty, _)) =
+                    self.resolve_receiver_type(file_path, facts, &dummy_call, receiver, depth + 1)
+                else {
+                    return element(self);
+                };
+                let Some(mut field_ty) = self.resolve_field_type(&base_ty, field, file_path) else {
+                    return element(self);
+                };
                 if is_type_param(&field_ty)
                     && let Some(raw) = self
                         .receiver_declared_type(
@@ -1132,7 +1159,42 @@ impl QuerySession {
                     let inner = raw.trim().strip_prefix("Mock<")?.strip_suffix('>')?;
                     Some(inner.trim().to_string())
                 };
-                let ty = declared.or_else(moq)?;
+                // C# §12.7: `var (a, b) = e` takes a tuple apart by its elements (no method
+                // runs, §8.3.11) and any other value by `e.Deconstruct(out a, out b)`, which a
+                // positional record declares without writing it. `written`: the type of `e` as
+                // the source writes it; `declared` above has loaded the files it is read from.
+                let written = receiver
+                    .as_ref()
+                    .filter(|_| {
+                        facts.lang == LangId::CSharp
+                            && method == "Deconstruct"
+                            && param_index.is_none()
+                    })
+                    .and_then(|r| {
+                        self.receiver_declared_type(
+                            facts,
+                            enclosing_sym,
+                            enclosing_type,
+                            byte_offset,
+                            r,
+                        )
+                    });
+                if let Some(raw) = &written
+                    && let Some(elems) = cs_tuple_elems(raw)
+                {
+                    let (elem, _) = elems
+                        .get(*arg_index)
+                        .filter(|_| elems.len() == *arg_count)?;
+                    let ty = self.pinned_type(facts, &TypeRef::from_raw(elem), None);
+                    return (*elem != "var" && !ty.is_empty() && !is_type_param(&ty))
+                        .then(|| (ty, "tuple element".to_string()));
+                }
+                let ty = match declared.or_else(moq) {
+                    Some(ty) => ty,
+                    // No `Deconstruct` method: a positional record's own. Only for a type the
+                    // source writes: a resolved name may stand for something else.
+                    None => self.cs_record_position(facts, &written?, *arg_count, *arg_index)?,
+                };
                 let via = if param_index.is_some() {
                     "callback"
                 } else {
@@ -1210,6 +1272,7 @@ impl QuerySession {
                 arg_count,
                 None,
             )
+            && cs_tuple_elems(&raw).is_none()
             && let ty = self.pinned_type(facts, &TypeRef::from_raw(&raw), None)
             && !ty.is_empty()
         {
@@ -1970,6 +2033,21 @@ impl QuerySession {
         member: &str,
         args: Option<usize>,
     ) -> Option<String> {
+        // C# §8.3.11: an element of a tuple, by its name or as `ItemN`; a tuple has no other
+        // member read here, and `var` is an element whose type is not written.
+        if facts.lang == LangId::CSharp
+            && let Some(elems) = cs_tuple_elems(owner_raw)
+        {
+            let nth = member
+                .strip_prefix("Item")
+                .and_then(|n| n.parse::<usize>().ok());
+            return elems
+                .iter()
+                .enumerate()
+                .find(|(i, (_, name))| *name == Some(member) || nth == Some(i + 1))
+                .map(|(_, (ty, _))| ty.to_string())
+                .filter(|ty| args.is_none() && ty != "var");
+        }
         let ci = facts.lang.is_case_insensitive();
         let mut queue = vec![owner_raw.to_string()];
         let mut seen = HashSet::new();
@@ -2024,6 +2102,95 @@ impl QuerySession {
             );
         }
         None
+    }
+
+    /// C# §8.3.11: the type of a member chain that reads an element of a tuple (`tp.Front`,
+    /// `Pair().Item2.Inner`), from the types as written. `None`: no link of the chain is a tuple.
+    fn cs_tuple_chain(
+        &self,
+        facts: &FileFacts,
+        call: &CallSite,
+        recv: &ReceiverExpr,
+    ) -> Option<(String, String)> {
+        if facts.lang != LangId::CSharp {
+            return None;
+        }
+        let declared = |r: &ReceiverExpr| {
+            self.receiver_declared_type(
+                facts,
+                call.enclosing_symbol,
+                call.enclosing_type.as_deref(),
+                call.byte_offset,
+                r,
+            )
+        };
+        // The values whose members the chain reads: every proper prefix of it.
+        let (prefixes, last): (Vec<ReceiverExpr>, &String) = match recv {
+            ReceiverExpr::FieldChain(parts) if parts.len() >= 2 => (
+                (1..parts.len())
+                    .map(|k| match k {
+                        1 => ReceiverExpr::Ident(parts[0].clone()),
+                        _ => ReceiverExpr::FieldChain(parts[..k].to_vec()),
+                    })
+                    .collect(),
+                parts.last()?,
+            ),
+            ReceiverExpr::Field(base, name) => (
+                std::iter::successors(Some(base.as_ref()), |b| match b {
+                    ReceiverExpr::Field(inner, _) => Some(inner.as_ref()),
+                    _ => None,
+                })
+                .cloned()
+                .collect(),
+                name,
+            ),
+            _ => return None,
+        };
+        prefixes
+            .iter()
+            .any(|p| declared(p).is_some_and(|raw| cs_tuple_elems(&raw).is_some()))
+            .then_some(())?;
+        let ty = self.pinned_type(facts, &TypeRef::from_raw(&declared(recv)?), None);
+        (!ty.is_empty() && !is_type_param(&ty)).then(|| (ty, format!("field .{last}")))
+    }
+
+    /// C# §12.7: the type of parameter `index` of the `Deconstruct` a positional record declares
+    /// without writing it, for a value of the written type `raw` taken apart into `count`
+    /// variables. `None`: the type has no `count` positional parameters, same-named types
+    /// disagree, or the parameter is typed by a type parameter.
+    // shortcut: a positional parameter is a leading field of the type, all of them carrying the
+    // parameter list's span (csharp.rs 147-155), so a class with a primary constructor answers
+    // as a record does (it has no such method, but then the code compiles only through an
+    // extension `Deconstruct`, which is asked first); a base record's shorter `Deconstruct`
+    // (`var (a, b) = emp` with `record Emp(x, y, z) : Person(..)`) is not followed.
+    fn cs_record_position(
+        &self,
+        facts: &FileFacts,
+        raw: &str,
+        count: usize,
+        index: usize,
+    ) -> Option<String> {
+        let name = normalize_type_name(raw);
+        let found: Vec<&str> = std::iter::once(facts)
+            .chain(self.files.values().filter(|f| f.lang == LangId::CSharp))
+            .flat_map(|f| &f.types)
+            .filter(|t| t.name == name)
+            .filter_map(|t| {
+                let span = t.fields.first()?.span;
+                let positional: Vec<&crate::ir::FieldDef> =
+                    t.fields.iter().take_while(|f| f.span == span).collect();
+                (positional.len() == count)
+                    .then(|| positional.get(index)?.type_ref.as_ref())
+                    .flatten()
+                    .map(|tr| tr.raw.as_str())
+            })
+            .collect();
+        let first = found.first()?;
+        if found.iter().any(|r| r != first) {
+            return None;
+        }
+        let ty = self.pinned_type(facts, &TypeRef::from_raw(first), None);
+        (!ty.is_empty() && !is_type_param(&ty)).then_some(ty)
     }
 
     pub(super) fn resolve_field_type(
@@ -2367,6 +2534,36 @@ pub(super) fn generic_args(raw: &str) -> Vec<&str> {
             .collect(),
         _ => Vec::new(),
     }
+}
+
+/// C# §8.3.11: the elements of a tuple type as written, as (type, name): `(Cart Front, Wheel)`
+/// gives `Cart`/`Front` and `Wheel`/no name. A nullable one and a `Task<..>`/`ValueTask<..>` of
+/// one too: code that reads its elements has unwrapped or awaited it. `None`: no tuple type.
+pub(super) fn cs_tuple_elems(raw: &str) -> Option<Vec<(&str, Option<&str>)>> {
+    let mut s = raw.trim().trim_end_matches('?').trim_end();
+    if let Some(inner) = ["Task<", "ValueTask<"]
+        .iter()
+        .find_map(|w| s.strip_prefix(*w))
+        .and_then(|r| r.strip_suffix('>'))
+    {
+        s = inner.trim().trim_end_matches('?').trim_end();
+    }
+    let parts = split_top_level(s.strip_prefix('(')?.strip_suffix(')')?, ',');
+    (parts.len() >= 2).then(|| {
+        parts
+            .into_iter()
+            .map(|p| {
+                let p = p.trim();
+                match p.rsplit_once(' ') {
+                    // `Cart Front`; `Dictionary<int, Cart>` has a space and no name.
+                    Some((ty, name)) if name.chars().all(|c| c.is_alphanumeric() || c == '_') => {
+                        (ty.trim_end(), Some(name))
+                    }
+                    _ => (p, None),
+                }
+            })
+            .collect()
+    })
 }
 
 /// Type parameters a method declares itself, read from its signature: `T Get<T>(..)` (C#, TS),

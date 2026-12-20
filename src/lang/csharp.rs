@@ -529,6 +529,8 @@ fn walk(
                 Some(t) if t.kind() != "implicit_type" && node_text(t, src) != "var" => Some(
                     TypeSource::Explicit(resolve_bounded_type_ref(node_text(t, src), type_bounds)),
                 ),
+                // `e is var v`, `e is { X: var v }`: see `var_pattern_source`.
+                _ if node.kind() == "declaration_pattern" => var_pattern_source(node, src),
                 _ => node
                     .child_by_field_name("right")
                     .and_then(|r| parse_receiver(r, src))
@@ -850,6 +852,14 @@ fn extract_local(
                 continue;
             }
             let Some(name_node) = sub.child_by_field_name("name") else {
+                // `var (a, b) = e;` (§12.7): the declarator holds a pattern, not a name.
+                if is_var
+                    && let [pattern, value] = named(sub)[..]
+                    && pattern.kind() == "tuple_pattern"
+                {
+                    let locals = deconstructed(pattern, value, sub.start_byte(), scope_span, src);
+                    facts.symbols[sym_idx].locals.extend(locals);
+                }
                 continue;
             };
             let name = node_text(name_node, src).to_string();
@@ -882,6 +892,94 @@ fn declarator_init(decl: Node<'_>) -> Option<Node<'_>> {
     let mut cursor = decl.walk();
     decl.named_children(&mut cursor)
         .find(|c| Some(c.id()) != name_id)
+}
+
+/// §12.7: the variables `var (a, b) = value` declares. A tuple literal gives each its element;
+/// any other value is read as `value.Deconstruct(out var a, out var b)`, the form the resolver
+/// types an `out var` from (a tuple type and a positional record answer there too).
+// shortcut: a nested pattern declares nothing; `(var a, var b) = e` and a `foreach` over tuples
+// are not read (the `foreach` arm reads a pair's `Key`/`Value`). Add them when a miss shows up.
+fn deconstructed(
+    pattern: Node<'_>,
+    value: Node<'_>,
+    decl_byte: usize,
+    scope_span: Span,
+    src: &[u8],
+) -> Vec<LocalBinding> {
+    let mut value = unwrap_await_and_parens(value);
+    // `await F().ConfigureAwait(false)`: the awaited task is `F()`.
+    if value.kind() == "invocation_expression"
+        && let Some((name, Some(task))) =
+            value.child_by_field_name("function").and_then(member_parts)
+        && node_text(name, src) == "ConfigureAwait"
+    {
+        value = unwrap_await_and_parens(task);
+    }
+    let targets = named(pattern);
+    let elements = (value.kind() == "tuple_expression").then(|| named(value));
+    let receiver = match elements {
+        Some(_) => None,
+        None => parse_receiver(value, src),
+    };
+    targets
+        .iter()
+        .enumerate()
+        // A discard and a nested pattern keep their place and declare nothing.
+        .filter(|(_, t)| t.kind() == "identifier" && node_text(**t, src) != "_")
+        .filter_map(|(i, t)| {
+            let source = match &elements {
+                // An `argument`: its expression is its last child (`name: e`).
+                Some(es) => infer_expr_source(*named(*es.get(i)?).last()?, src)?,
+                None => TypeSource::CallbackParam {
+                    receiver: Some(receiver.clone()?),
+                    method: "Deconstruct".to_string(),
+                    arg_count: targets.len(),
+                    arg_index: i,
+                    param_index: None,
+                },
+            };
+            Some(LocalBinding {
+                name: node_text(*t, src).to_string(),
+                decl_byte,
+                scope_span,
+                source,
+            })
+        })
+        .collect()
+}
+
+/// What the variable of a `var` pattern `node` is: the matched value (`e is var v`, §11.2.4) or
+/// a member of it (`e is { X: var v }`, `e is T { X: var v }`, §11.2.6).
+// shortcut: only directly under an `is`; a nested or positional subpattern, an extended name
+// (`{ A.B: var v }`) and a `switch` arm give no type.
+fn var_pattern_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
+    let parent = node.parent()?;
+    if parent.kind() == "is_pattern_expression" {
+        return infer_expr_source(parent.child_by_field_name("expression")?, src);
+    }
+    // `X: var v`: a `subpattern` of a property clause; its name comes first.
+    let [name, _] = named(parent)[..] else {
+        return None;
+    };
+    let clause = parent.parent()?;
+    let rec = clause.parent()?;
+    let is = rec.parent()?;
+    if parent.kind() != "subpattern"
+        || name.kind() != "identifier"
+        || clause.kind() != "property_pattern_clause"
+        || rec.kind() != "recursive_pattern"
+        || is.kind() != "is_pattern_expression"
+    {
+        return None;
+    }
+    let receiver = match rec.child_by_field_name("type") {
+        Some(t) => ReceiverExpr::Cast(normalize_type_name(node_text(t, src))),
+        None => parse_receiver(is.child_by_field_name("expression")?, src)?,
+    };
+    Some(TypeSource::FieldAccess {
+        receiver,
+        field: node_text(name, src).to_string(),
+    })
 }
 
 /// `out var x` / `o is Foo x` in an `if` condition outlive the `if`:
@@ -1149,6 +1247,30 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
         "conditional_expression" => parse_receiver(node, src).map(TypeSource::Receiver),
         "binary_expression" if coalesce(node) => {
             parse_receiver(node, src).map(TypeSource::Receiver)
+        }
+        // `(First: new C1(), Second: x)`: a tuple, written as its type (§8.3.11).
+        // shortcut: an element is typed only where its expression writes the type (`new T()`,
+        // a cast); any other is `var`, which the resolver reads as unknown, and a name inferred
+        // from the expression (`(a.X, b)`) is not read. Type the elements lazily on a real miss.
+        "tuple_expression" => {
+            let elems: Vec<String> = named(node)
+                .into_iter()
+                .map(|arg| {
+                    let ty = named(arg)
+                        .last()
+                        .and_then(|e| match infer_expr_source(*e, src)? {
+                            TypeSource::Constructed(t) => Some(t),
+                            TypeSource::Explicit(tr) => Some(tr.raw),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| "var".to_string());
+                    match arg.child_by_field_name("name") {
+                        Some(n) => format!("{ty} {}", node_text(n, src)),
+                        None => ty,
+                    }
+                })
+                .collect();
+            Some(TypeSource::Constructed(format!("({})", elems.join(", "))))
         }
         _ => parse_literal(node).map(TypeSource::Literal),
     }

@@ -14322,6 +14322,182 @@ class App
             Has("Cart.Roll", "// local-load", "exact"),
         ],
     },
+    Case {
+        lang: "csharp-spec-tuples-deconstruction",
+        files: &[(
+            "P.cs",
+            r#"using System;
+using System.Collections.Generic;
+using System.Threading.Tasks;
+class Cart { public void Roll() {} public void Tag() {} }
+class Wheel { public void Spin() {} public void Tag() {} }
+class Axle
+{
+    public Cart Left = new Cart();
+    public Wheel Right = new Wheel();
+    public void Deconstruct(out Cart left, out Wheel right) { left = Left; right = Right; }
+}
+record Person(Cart First, Wheel Second);
+record Emp(Wheel Spare, Cart Boss, Cart Extra) : Person(Boss, Spare);
+class Depot
+{
+    public (Cart Front, Wheel Back) Pair() { return (new Cart(), new Wheel()); }
+    public Task<(Cart Front, Wheel Back)> PairAsync() { return Task.FromResult(Pair()); }
+    public (Wheel, Cart) Mixed(int n) { return (new Wheel(), new Cart()); }
+    public (Cart, Wheel) Mixed(string s) { return (new Cart(), new Wheel()); }
+}
+class Shop
+{
+    (Cart Front, Wheel Back) stock;
+    (Wheel, Cart) Bare() { return (new Wheel(), new Cart()); }
+    async Task Run(Axle axle, Person p, Emp emp, Depot depot, (Cart Front, Wheel Back) tp, List<(Cart Front, Wheel Back)> all, object o, string key)
+    {
+        var t = (First: new Cart(), Second: new Wheel());
+        t.First.Roll(); // lit-named
+        t.Second.Tag(); // lit-second
+        t.Item2.Spin(); // lit-item
+        var (dx, dy) = axle;
+        dx.Roll(); // decon-first
+        dy.Tag(); // decon-second
+        var (f, s) = p;
+        f.Roll(); // record-first
+        s.Tag(); // record-second
+        var (e1, e2) = emp;
+        e1.Tag(); // record-base
+        var (b1, b2, b3) = emp;
+        b1.Tag(); // record-three
+        var (tx, ty) = (new Wheel(), new Cart());
+        tx.Tag(); // literal-first
+        ty.Roll(); // literal-second
+        var (m1, m2) = (axle, new Wheel());
+        m1.Left.Roll(); // literal-name
+        var (c1, w1) = tp;
+        w1.Tag(); // tuple-param
+        var (c2, w2) = depot.Pair();
+        c2.Tag(); // tuple-call
+        var (w3, c3) = Bare();
+        w3.Tag(); // tuple-own
+        var (c4, w4) = await depot.PairAsync().ConfigureAwait(false);
+        w4.Tag(); // tuple-await
+        var (c5, _) = all[0];
+        c5.Roll(); // tuple-element
+        var (x1, x2) = depot.Mixed(key);
+        x1.Tag(); // overloads
+        tp.Front.Roll(); // elem-param
+        tp.Item2.Spin(); // elem-item
+        stock.Back.Tag(); // elem-field
+        depot.Pair().Back.Spin(); // elem-call
+        Bare().Item2.Tag(); // elem-own
+        var n = depot.Pair();
+        n.Front.Tag(); // elem-local
+        var back = tp.Back;
+        back.Tag(); // elem-var
+        if (axle is var av) av.Left.Roll(); // var-pattern
+        if (axle is { Right: var rw }) rw.Tag(); // prop-var
+        if (o is Axle { Left: var lf }) lf.Tag(); // typed-prop-var
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Cart.Roll", "// lit-named", "exact"),
+            Has("Wheel.Tag", "// lit-second", "exact"),
+            Not("Cart.Tag", "// lit-second", ""),
+            Has("Wheel.Spin", "// lit-item", "exact"),
+            Has("Cart.Roll", "// decon-first", "exact"),
+            Has("Wheel.Tag", "// decon-second", "exact"),
+            Not("Cart.Tag", "// decon-second", ""),
+            Has("Cart.Roll", "// record-first", "exact"),
+            Has("Wheel.Tag", "// record-second", "exact"),
+            Not("Cart.Tag", "// record-second", ""),
+            Not("Wheel.Tag", "// record-base", ""),
+            Has("Wheel.Tag", "// record-three", "exact"),
+            Not("Cart.Tag", "// record-three", ""),
+            Has("Wheel.Tag", "// literal-first", "exact"),
+            Not("Cart.Tag", "// literal-first", ""),
+            Has("Cart.Roll", "// literal-second", "exact"),
+            Has("Cart.Roll", "// literal-name", "exact"),
+            Has("Wheel.Tag", "// tuple-param", "exact"),
+            Not("Cart.Tag", "// tuple-param", ""),
+            Has("Cart.Tag", "// tuple-call", "exact"),
+            Not("Wheel.Tag", "// tuple-call", ""),
+            Has("Wheel.Tag", "// tuple-own", "exact"),
+            Not("Cart.Tag", "// tuple-own", ""),
+            Has("Wheel.Tag", "// tuple-await", "exact"),
+            Not("Cart.Tag", "// tuple-await", ""),
+            Has("Cart.Roll", "// tuple-element", "exact"),
+            Not("Wheel.Tag", "// overloads", ""),
+            Has("Cart.Roll", "// elem-param", "exact"),
+            Has("Wheel.Spin", "// elem-item", "exact"),
+            Has("Wheel.Tag", "// elem-field", "exact"),
+            Not("Cart.Tag", "// elem-field", ""),
+            Has("Wheel.Spin", "// elem-call", "exact"),
+            Has("Cart.Tag", "// elem-own", "exact"),
+            Not("Wheel.Tag", "// elem-own", ""),
+            Has("Cart.Tag", "// elem-local", "exact"),
+            Not("Wheel.Tag", "// elem-local", ""),
+            Has("Wheel.Tag", "// elem-var", "exact"),
+            Not("Cart.Tag", "// elem-var", ""),
+            Has("Cart.Roll", "// var-pattern", "exact"),
+            Has("Wheel.Tag", "// prop-var", "exact"),
+            Not("Cart.Tag", "// prop-var", ""),
+            Has("Cart.Tag", "// typed-prop-var", "exact"),
+            Not("Wheel.Tag", "// typed-prop-var", ""),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-deconstruction-across-files",
+        files: &[
+            (
+                "Lib.cs",
+                r#"namespace Lib
+{
+    public class Cart { public void Tag() {} }
+    public class Wheel { public void Tag() {} }
+    public record Pallet(Cart Top, Wheel Base);
+    public class Hub
+    {
+        public void Deconstruct(out Wheel wheel, out Cart cart) { wheel = null; cart = null; }
+    }
+    public class Depot
+    {
+        public (Cart Front, Wheel Back) Pair() { return (null, null); }
+    }
+}
+"#,
+            ),
+            (
+                "P.cs",
+                r#"using Lib;
+class App
+{
+    Depot depot;
+    void Park(Cart c, Wheel w) {}
+    void Run(Pallet pallet, Hub hub)
+    {
+        var (c, w) = depot.Pair();
+        w.Tag(); // far-tuple
+        depot.Pair().Front.Tag(); // far-elem
+        var (top, bottom) = pallet;
+        bottom.Tag(); // far-record
+        var (hw, hc) = hub;
+        hc.Tag(); // far-method
+    }
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Wheel.Tag", "// far-tuple", "exact"),
+            Not("Cart.Tag", "// far-tuple", ""),
+            Has("Cart.Tag", "// far-elem", "exact"),
+            Not("Wheel.Tag", "// far-elem", ""),
+            Has("Wheel.Tag", "// far-record", "exact"),
+            Not("Cart.Tag", "// far-record", ""),
+            Has("Cart.Tag", "// far-method", "exact"),
+            Not("Wheel.Tag", "// far-method", ""),
+        ],
+    },
 ];
 
 fn defs_section(out: &str) -> &str {

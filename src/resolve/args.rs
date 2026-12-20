@@ -927,6 +927,7 @@ impl QuerySession {
     /// replaced by that type's argument (`Crate<Cart>.Get()` is `Cart`, through base classes), or
     /// one of the method's own, replaced by the written type argument (`written`: the text between
     /// `<` and `>` at the call) or by the type inferred from the arguments (`Id(a)`).
+    /// A result that is a tuple type is answered as written, for the code reading its elements.
     /// `None`: the receiver's type is not written anywhere, no method or only an extension method
     /// has the name, the result names no type parameter, or one is not fixed here; the caller then
     /// resolves the call as before.
@@ -1068,7 +1069,9 @@ impl QuerySession {
         let scope: Vec<&str> = tps.iter().chain(type_params).copied().collect();
         let ret = cs_written_return(def, &scope)?;
         if !cs_mentions(&ret, &scope) {
-            return None;
+            // §8.3.11: a tuple type has no name the caller could resolve as before; it is
+            // answered as written, for the code that reads its elements.
+            return cs_tuple_elems(&ret).is_some().then_some(ret);
         }
         // A type parameter of the type with no argument here (`this` in a generic class): the
         // caller's own handling stays.
