@@ -561,6 +561,7 @@ impl QuerySession {
         let mut down: Vec<String> = subs.into_iter().collect();
         up.sort();
         down.sort();
+        let mut below = down.clone();
         let usable = |ts: &[String]| -> Vec<String> {
             ts.iter()
                 .filter(|t| t.len() >= 3 && !IGNORED_UNIVERSAL_TYPES.contains(&t.as_str()))
@@ -668,7 +669,22 @@ impl QuerySession {
                 }
             }
             up = next_up;
+            below.extend(next_down.iter().cloned());
             down = next_down;
+        }
+
+        // C#: a base class's method may implement a derived class's interface (§19.6.5).
+        let ifaces = self.cs_mapped_interfaces(owner, symbol, &below);
+        if !ifaces.is_empty() {
+            if let Ok(found) =
+                filter_paths_matching(&scan.symbol_only, &alt_pat(&ifaces), MAX_SCAN_FILES)
+            {
+                self.load_files_parallel(&found);
+                symbol_candidates.extend(found);
+            }
+            for i in &ifaces {
+                hierarchy.extend(self.cs_declaring_ifaces(i, symbol));
+            }
         }
 
         // C# extension methods (`app.MapDefaultEndpoints()`) are called without naming their

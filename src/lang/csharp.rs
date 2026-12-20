@@ -181,6 +181,22 @@ fn walk(
                             .map(|n| node_text(n, src).to_string())
                             .collect();
                         facts.generics.params.push((type_name.clone(), names));
+                        let modes: Vec<&'static str> = named(child)
+                            .into_iter()
+                            .map(|p| {
+                                let mut c = p.walk();
+                                p.children(&mut c)
+                                    .find_map(|k| match k.kind() {
+                                        "in" => Some("in"),
+                                        "out" => Some("out"),
+                                        _ => None,
+                                    })
+                                    .unwrap_or("")
+                            })
+                            .collect();
+                        if modes.iter().any(|m| !m.is_empty()) {
+                            facts.generics.variance.push((type_name.clone(), modes));
+                        }
                     }
                     "base_list" => {
                         collect_base_list(child, src, &mut supertypes);

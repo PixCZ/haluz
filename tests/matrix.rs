@@ -14102,6 +14102,128 @@ class App
         ],
     },
     Case {
+        lang: "csharp-spec-interface-mapping",
+        files: &[(
+            "P.cs",
+            r#"interface IMap { void Mapped(); }
+interface IOwn { void Mapped(); }
+class MapBase { public void Mapped() {} }
+class MapDer : MapBase, IMap { }
+class MapOwn : MapBase, IMap { public new void Mapped() {} }
+class OwnDer : MapBase, IOwn { public new void Mapped() {} }
+class Panel
+{
+    void Run(IMap im, IOwn io, MapDer md, MapBase mb)
+    {
+        im.Mapped(); // via-iface
+        io.Mapped(); // via-own
+        md.Mapped(); // on-der
+        mb.Mapped(); // on-base
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("MapBase.Mapped", "// via-iface", "hierarchy"),
+            Has("MapOwn.Mapped", "// via-iface", "hierarchy"),
+            Has("IMap.Mapped", "// via-iface", "exact"),
+            Not("MapBase.Mapped", "// via-own", ""),
+            Has("MapBase.Mapped", "// on-der", "exact"),
+            Has("MapBase.Mapped", "// on-base", "exact"),
+            Not("IMap.Mapped", "// on-base", ""),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-object-virtual",
+        files: &[(
+            "P.cs",
+            r#"class A
+{
+    public override string ToString() { return "A"; }
+    public override int GetHashCode() { return 1; }
+    public override bool Equals(object o) { return false; }
+}
+class Plain { public new string ToString() { return "P"; } }
+class Panel
+{
+    void Run(object o, A a, System.Object so)
+    {
+        o.ToString(); // obj-tostring
+        o.GetHashCode(); // obj-hash
+        o.Equals(a); // obj-equals
+        so.ToString(); // sysobj
+        a.ToString(); // on-a
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("A.ToString", "// obj-tostring", "hierarchy"),
+            Not("A.ToString", "// obj-tostring", "exact"),
+            Has("A.GetHashCode", "// obj-hash", "hierarchy"),
+            Has("A.Equals", "// obj-equals", "hierarchy"),
+            Has("A.ToString", "// sysobj", "hierarchy"),
+            Not("Plain.ToString", "// obj-tostring", ""),
+            Has("A.ToString", "// on-a", "exact"),
+            Not("A.GetHashCode", "// obj-tostring", ""),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-variance",
+        files: &[(
+            "P.cs",
+            r#"class A { public void N() {} }
+class B : A { }
+class C1 { }
+interface IProd<out T> { T Get(); }
+interface ISink<in T> { void Put(T t); }
+interface IBox<T> { T Get(); }
+class Prod<T> : IProd<T> { public T Get() { return default; } }
+class Sink<T> : ISink<T> { public void Put(T t) {} }
+class Box<T> : IBox<T> { public T Get() { return default; } }
+static class Pick
+{
+    public static void One(IProd<A> x) {}
+    public static void One(IProd<object> x) {}
+    public static void Two(ISink<A> x) {}
+    public static void Two(ISink<B> x) {}
+    public static void Three(IBox<A> x) {}
+    public static void Three(IBox<object> x) {}
+    public static void Four(IProd<A> x) {}
+    public static void Four(IProd<C1> x) {}
+    public static void Five(IProd<int> x) {}
+    public static void Five(IProd<object> x) {}
+}
+class Panel
+{
+    void Run()
+    {
+        Pick.One(new Prod<B>()); // out-better
+        Pick.Two(new Sink<object>()); // in-better
+        Pick.Three(new Box<A>()); // invariant
+        Pick.Four(new Prod<C1>()); // unrelated-arg
+        Pick.Five(new Prod<int>()); // value-arg
+        IProd<A> pa = new Prod<B>();
+        pa.Get().N(); // variance-1
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Pick.One(IProd<A>)", "// out-better", "exact"),
+            Not("Pick.One(IProd<object>)", "// out-better", ""),
+            Has("Pick.Two(ISink<A>)", "// in-better", "exact"),
+            Not("Pick.Two(ISink<B>)", "// in-better", ""),
+            Has("Pick.Three(IBox<A>)", "// invariant", "exact"),
+            Not("Pick.Three(IBox<object>)", "// invariant", ""),
+            Has("Pick.Four(IProd<C1>)", "// unrelated-arg", "exact"),
+            Not("Pick.Four(IProd<A>)", "// unrelated-arg", ""),
+            Has("Pick.Five(IProd<int>)", "// value-arg", "exact"),
+            Not("Pick.Five(IProd<object>)", "// value-arg", ""),
+            Has("A.N", "// variance-1", "exact"),
+        ],
+    },
+    Case {
         lang: "csharp-spec-override-receiver",
         files: &[(
             "P.cs",

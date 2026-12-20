@@ -404,6 +404,30 @@ fn cs_overrides(s: &SymbolDef) -> Option<bool> {
     Some(head.split_whitespace().any(|w| w == "override"))
 }
 
+/// Whether `recv.callee(..)` on an `object` binds a virtual of `object` that `owner` overrides.
+// shortcut: an interface receiver and an unconstrained type parameter (also object's members)
+// are not listed; handle them if recall there matters.
+pub(super) fn cs_object_virtual(
+    recv: &str,
+    call: &CallSite,
+    owner: Option<&str>,
+    defs: &[MatchedDef],
+) -> bool {
+    let arity = match call.callee_name.as_str() {
+        "ToString" | "GetHashCode" => 0,
+        "Equals" => 1,
+        _ => return false,
+    };
+    cs_name(recv) == "object"
+        && call.args.len() == arity
+        && defs.iter().any(|d| {
+            d.def.owner_type.as_deref() == owner
+                && d.def.name == call.callee_name
+                && d.def.params.len() == arity
+                && cs_overrides(&d.def) == Some(true)
+        })
+}
+
 /// `void I.M()`: an explicit interface member; lookup on its class does not find it (§19.6.2).
 fn cs_explicit_member(s: &SymbolDef) -> bool {
     [format!(".{}(", s.name), format!(".{}<", s.name)]
@@ -718,6 +742,97 @@ impl QuerySession {
 
     /// C# §10.2: whether a value of type `t` converts implicitly to `p` (both as written, no
     /// spaces); `None`: not known here.
+    /// §19.2.3.3: one generic type with other arguments converts by each parameter's variance
+    /// (`out` same direction, `in` reversed, none identity; value-type arguments never vary).
+    fn cs_variant(&self, t: &str, p: &str) -> Option<bool> {
+        let (ta, pa) = (generic_args(t), generic_args(p));
+        if ta.is_empty() || ta.len() != pa.len() {
+            return None;
+        }
+        let bt = normalize_type_name(cs_name(t));
+        let cs = || self.files.values().filter(|f| f.lang == LangId::CSharp);
+        let modes: Vec<&str> = match cs()
+            .flat_map(|f| &f.generics.variance)
+            .find(|(n, _)| *n == bt)
+        {
+            Some((_, m)) => m.clone(),
+            None if cs().any(|f| f.generics.params.iter().any(|(n, _)| *n == bt)) => {
+                vec![""; ta.len()]
+            }
+            None => return None,
+        };
+        if modes.len() != ta.len() {
+            return None;
+        }
+        let kind = |n: &str| {
+            cs().flat_map(|f| &f.types)
+                .find(|td| td.name == normalize_type_name(n))
+                .map(|td| td.kind)
+        };
+        let known = |x: &str| {
+            let x = cs_name(x);
+            let x = x.trim_end_matches("[]");
+            CS_SIMPLE.contains(&x) || matches!(x, "object" | "dynamic") || kind(x).is_some()
+        };
+        let value = |x: &str| {
+            let x = cs_name(x);
+            (CS_SIMPLE.contains(&x) && x != "string")
+                || matches!(kind(x), Some(TypeKind::Struct | TypeKind::Enum))
+        };
+        let mut verdict = Some(true);
+        for ((a, b), mode) in ta.into_iter().zip(pa).zip(modes) {
+            let one = if cs_name(a) == cs_name(b) {
+                Some(true)
+            } else if !known(a) || !known(b) {
+                None
+            } else if mode.is_empty() || value(a) || value(b) {
+                Some(false)
+            } else if mode == "out" {
+                self.cs_converts(a, b)
+            } else {
+                self.cs_converts(b, a)
+            };
+            match one {
+                Some(false) => return Some(false),
+                Some(true) => {}
+                None => verdict = None,
+            }
+        }
+        verdict
+    }
+
+    /// `t` seen as its supertype `target`, with the arguments substituted along the way.
+    fn cs_super_inst(&self, t: &str, target: &str) -> Option<String> {
+        let cs = || self.files.values().filter(|f| f.lang == LangId::CSharp);
+        let mut queue: Vec<(String, Vec<String>)> = vec![(
+            normalize_type_name(t),
+            generic_args(t).into_iter().map(str::to_string).collect(),
+        )];
+        let mut seen = HashSet::new();
+        let mut steps = 0;
+        while !queue.is_empty() && steps < 24 {
+            steps += 1;
+            let (ty, args) = queue.remove(0);
+            if ty == target {
+                return (!args.is_empty()).then(|| format!("{target}<{}>", args.join(", ")));
+            }
+            if !seen.insert(ty.clone()) {
+                continue;
+            }
+            let params: Vec<String> = cs()
+                .flat_map(|f| &f.generics.params)
+                .find(|(n, _)| *n == ty)
+                .map(|(_, ps)| ps.clone())
+                .unwrap_or_default();
+            let subst: Vec<(String, String)> = params.into_iter().zip(args).collect();
+            for (_, sup, sargs) in cs().flat_map(|f| &f.generics.supers).filter(|s| s.0 == ty) {
+                let next = sargs.iter().map(|a| apply_subst(a, &subst)).collect();
+                queue.push((normalize_type_name(sup), next));
+            }
+        }
+        None
+    }
+
     fn cs_converts(&self, t: &str, p: &str) -> Option<bool> {
         let nullable = p.ends_with('?');
         let (t, p) = (cs_name(t), cs_name(p));
@@ -780,11 +895,16 @@ impl QuerySession {
                 None => None,
             };
         }
-        // One generic type with other arguments: variance is not judged.
         if bt == bp {
-            return None;
+            return self.cs_variant(t, p);
         }
         if self.cs_subtype(&bt, &bp) == Some(true) {
+            // `Prod<B>` to `IProd<A>`: the supertype's own arguments decide.
+            if !generic_args(p).is_empty() {
+                return self
+                    .cs_super_inst(t, &bp)
+                    .and_then(|i| self.cs_converts(&i, p));
+            }
             return Some(true);
         }
         if self.cs_subtype(&bp, &bt) == Some(true) {
@@ -997,6 +1117,107 @@ impl QuerySession {
     // last round, and a truncated scan; the first and the last are refused below.
     // shortcut: every loaded C# symbol is read per call, as in `cs_instance_takes`; build a
     // per-query table of the methods by owner if a large hierarchy shows up in query time.
+    /// Interfaces of classes below class `owner` that `owner`'s `symbol` may implement through
+    /// inheritance (§19.6.5): a descendant whose class chain declares no `symbol` maps its
+    /// interface member to `owner`'s.
+    pub(super) fn cs_mapped_interfaces(
+        &self,
+        owner: &str,
+        symbol: &str,
+        below: &[String],
+    ) -> Vec<String> {
+        let cs_types = || {
+            self.files
+                .values()
+                .filter(|f| f.lang == LangId::CSharp)
+                .flat_map(|f| &f.types)
+        };
+        let is_class = |n: &str| cs_types().any(|t| t.name == n && t.kind == TypeKind::Class);
+        let declares = |n: &str| {
+            self.files
+                .values()
+                .filter(|f| f.lang == LangId::CSharp)
+                .flat_map(|f| &f.symbols)
+                .any(|s| {
+                    s.kind == SymbolKind::Method
+                        && s.name == symbol
+                        && s.owner_type.as_deref() == Some(n)
+                })
+        };
+        if !is_class(owner) || !declares(owner) {
+            return Vec::new();
+        }
+        let mut out: Vec<String> = Vec::new();
+        for d in below.iter().filter(|d| is_class(d)) {
+            // The class chain from `d` up to, not including, `owner`.
+            let mut chain: Vec<String> = Vec::new();
+            let mut cur = d.clone();
+            while cur != owner && !chain.contains(&cur) {
+                chain.push(cur.clone());
+                let next = cs_types()
+                    .filter(|t| t.name == cur)
+                    .flat_map(|t| &t.supertypes)
+                    .map(|s| normalize_type_name(s))
+                    .find(|s| is_class(s));
+                match next {
+                    Some(n) => cur = n,
+                    None => break,
+                }
+            }
+            if cur != owner || chain.iter().any(|c| declares(c)) {
+                continue;
+            }
+            for t in cs_types().filter(|t| chain.contains(&t.name)) {
+                for s in t.supertypes.iter().map(|s| normalize_type_name(s)) {
+                    if s != owner
+                        && !chain.contains(&s)
+                        && !IGNORED_UNIVERSAL_TYPES.contains(&s.as_str())
+                    {
+                        out.push(s);
+                    }
+                }
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Interface `i` and its base interfaces declaring a method `symbol`.
+    // shortcut: a base interface whose file is not loaded is missed.
+    pub(super) fn cs_declaring_ifaces(&self, i: &str, symbol: &str) -> Vec<String> {
+        let (mut stack, mut seen, mut out) = (vec![i.to_string()], HashSet::new(), Vec::new());
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x.clone()) {
+                continue;
+            }
+            let is_iface = self
+                .files
+                .values()
+                .filter(|f| f.lang == LangId::CSharp)
+                .flat_map(|f| &f.types)
+                .filter(|t| t.name == x && t.kind == TypeKind::Interface)
+                .inspect(|t| stack.extend(t.supertypes.iter().map(|s| normalize_type_name(s))))
+                .count()
+                > 0;
+            let declares = is_iface
+                && self
+                    .files
+                    .values()
+                    .filter(|f| f.lang == LangId::CSharp)
+                    .flat_map(|f| &f.symbols)
+                    .any(|s| {
+                        s.kind == SymbolKind::Method
+                            && s.name == symbol
+                            && s.owner_type.as_deref() == Some(x.as_str())
+                    });
+            if declares {
+                out.push(x);
+            }
+        }
+        out
+    }
+
     pub(super) fn cs_inherited_binding(
         &self,
         facts: &FileFacts,

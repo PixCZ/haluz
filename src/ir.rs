@@ -1020,6 +1020,8 @@ pub struct Generics {
     /// C#: symbol index; a type parameter the method declares, or a parameter typed by one with two
     /// or more constraints (CS0412: the names never collide); its chased constraints, written order.
     pub cs_constraints: Vec<(usize, String, Vec<String>)>,
+    /// C#: `interface IProd<out T>`: type name and each type parameter's `out`, `in` or empty.
+    pub variance: Vec<(String, Vec<&'static str>)>,
 }
 
 /// Name, aliased type, the declaration's byte, and in a block or a class body the bytes where

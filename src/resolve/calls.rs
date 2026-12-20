@@ -636,6 +636,12 @@ impl QuerySession {
                         format!("{resolved_base} via hierarchy ({how})")
                     }
                 }
+            } else if facts.lang == LangId::CSharp
+                && cs_object_virtual(&resolved_base, call, owner_type, defs)
+            {
+                // §8.2.3: `o.ToString()` binds object's virtual; any repo override may run.
+                confidence = Confidence::Hierarchy;
+                format!("{resolved_base} via hierarchy ({how})")
             } else {
                 // `this object o` / `this T x` extend every type that has no own method
                 // of the name (instance methods win).
