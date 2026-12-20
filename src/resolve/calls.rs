@@ -328,6 +328,93 @@ impl QuerySession {
         (named.saturating_sub(listed), unresolved)
     }
 
+    /// TS "Union Types": a member access on `A | B` needs the member on every part, so a call
+    /// that compiles while one part declares it was narrowed to that part; several declaring
+    /// parts may each run. Returns the part the call binds to and whether that is sure.
+    // shortcut: callees (`collect_outgoing_callees`) still list the first part; upgrade with
+    // the impact pass.
+    fn ts_union_pick(
+        &mut self,
+        facts: &FileFacts,
+        call: &CallSite,
+        recv: &ReceiverExpr,
+        exact_types: &HashSet<String>,
+        hierarchy_types: &HashSet<String>,
+    ) -> Option<(String, bool)> {
+        let raw = self.receiver_declared_type(
+            facts,
+            call.enclosing_symbol,
+            call.enclosing_type.as_deref(),
+            call.byte_offset,
+            recv,
+        )?;
+        let parts = ts_union_members(&raw);
+        if parts.len() < 2 {
+            return None;
+        }
+        let bases: Vec<String> = parts.iter().map(|p| normalize_type_name(p)).collect();
+        for base in &bases {
+            let files = self.files_for_type(base, facts);
+            self.load_files_parallel(&files);
+        }
+        let owners: Vec<String> = std::iter::once(facts)
+            .chain(self.files.values())
+            .flat_map(|f| &f.symbols)
+            .filter(|s| s.name == call.callee_name)
+            .filter_map(|s| s.owner_type.clone())
+            .collect();
+        let types = || {
+            std::iter::once(facts)
+                .chain(self.files.values())
+                .flat_map(|f| &f.types)
+        };
+        // A class type whose whole supertype chain is declared in the repo has no hidden members.
+        let closed = |base: &str| {
+            let mut stack = vec![base.to_string()];
+            let mut seen: HashSet<String> = HashSet::new();
+            while let Some(t) = stack.pop() {
+                if !seen.insert(t.clone()) {
+                    continue;
+                }
+                if seen.len() > 8 {
+                    return false;
+                }
+                let Some(def) = types().find(|d| d.name == t && d.kind != TypeKind::TypeAlias)
+                else {
+                    return false;
+                };
+                stack.extend(def.supertypes.iter().map(|s| normalize_type_name(s)));
+            }
+            true
+        };
+        let mut declaring: Vec<&str> = Vec::new();
+        let mut unknown = false;
+        for base in &bases {
+            if owners
+                .iter()
+                .any(|o| o == base || self.is_subtype_of(base, o))
+            {
+                declaring.push(base);
+            } else if !closed(base) {
+                unknown = true;
+            }
+        }
+        if declaring.is_empty() {
+            return None;
+        }
+        let sure = declaring.len() == 1 && !unknown;
+        let pick = declaring
+            .iter()
+            .find(|b| set_contains(exact_types, b, false))
+            .or_else(|| {
+                declaring
+                    .iter()
+                    .find(|b| set_contains(hierarchy_types, b, false))
+            })
+            .unwrap_or(&declaring[0]);
+        Some(((*pick).to_string(), sure))
+    }
+
     /// Judges one call of the queried name: dropped, with whether its receiver stayed
     /// unresolved, or kept with whether no queried overload can take it.
     fn match_one_call(
@@ -399,6 +486,7 @@ impl QuerySession {
         }
         let mut confidence = Confidence::Exact;
         let mut recv_base: Option<String> = None;
+        let mut union_unsure = false;
 
         // The contextual type of `.name()` is unknown: keep it only if the owner defines it.
         let reason = if owner_type.is_some()
@@ -499,9 +587,20 @@ impl QuerySession {
             {
                 return CallVerdict::Drop(false);
             }
+            let union = if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript {
+                self.ts_union_pick(facts, call, recv, exact_types, hierarchy_types)
+            } else {
+                None
+            };
+            union_unsure = union.as_ref().is_some_and(|u| !u.1);
             let blind_hits = self.blind_hits;
-            let Some((resolved_ty, how)) = self.resolve_receiver_type(path, facts, call, recv, 0)
-            else {
+            let resolved = self.resolve_receiver_type(path, facts, call, recv, 0);
+            let Some((resolved_ty, how)) = (match union {
+                Some((pick, _)) => {
+                    Some((pick, resolved.map_or_else(|| "union".to_string(), |r| r.1)))
+                }
+                None => resolved,
+            }) else {
                 return CallVerdict::Drop(!overload_miss);
             };
             // The type came from every loaded `send()` agreeing on its return type; the
@@ -865,6 +964,10 @@ impl QuerySession {
                 None => "direct call".to_string(),
             }
         };
+        // Declared by several parts, or a part not seen to lack it: the call may bind to any.
+        if union_unsure {
+            confidence = confidence.max(Confidence::Probable);
+        }
 
         // C#: the signature names one overload; the call is its only if it is the best of them all.
         if facts.lang == LangId::CSharp && !overloads.is_empty() {

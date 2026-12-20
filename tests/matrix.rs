@@ -1012,6 +1012,64 @@ test "saves" {
 /// Go interface methods and package-qualified types, module constants in outlines, and
 /// queries by an import alias.
 const GAPS: &[Case] = &[
+    // Handbook "Narrowing > Assignments": an assignment narrows a union-declared variable.
+    Case {
+        lang: "ts-spec-assignment-narrowing",
+        files: &[(
+            "a.ts",
+            "class A { m(): void {} }\nclass B { m(): void {} }\nfunction make(): A | B { return new B(); }\nfunction run(c: boolean): void {\n  let x: A | B = new A();\n  x.m(); // a-init\n  x = new B();\n  x.m(); // a-assigned\n  if (c) {\n    x = new A();\n    x.m(); // a-branch\n  }\n  x.m(); // a-after\n  x = make();\n  x.m(); // a-reset\n  let w = new A();\n  w = new B();\n  w.m(); // a-plain\n}\nfunction param(p: A | B): void {\n  p = new B();\n  p.m(); // a-param\n}\n",
+        )],
+        checks: &[
+            Has("A.m", "// a-init", "exact: A"),
+            Not("B.m", "// a-init", ""),
+            Has("B.m", "// a-assigned", "exact: B"),
+            Not("A.m", "// a-assigned", ""),
+            Has("A.m", "// a-branch", "exact: A"),
+            Has("A.m", "// a-after", "probable: A"),
+            Has("B.m", "// a-after", "probable: B"),
+            Has("B.m", "// a-reset", "probable: B"),
+            Has("B.m", "// a-plain", "exact: B"),
+            Has("B.m", "// a-param", "exact: B"),
+            Not("A.m", "// a-param", ""),
+        ],
+    },
+    // Handbook "instanceof narrowing": the else branch of a declared union loses the tested class.
+    Case {
+        lang: "ts-spec-instanceof-else",
+        files: &[(
+            "n.ts",
+            "class A { m(): void {} }\nclass B { m(): void {} }\nclass D { m(): void {} }\nfunction inst(x: A | B): void {\n  if (x instanceof A) {\n    x.m(); // i-then\n  } else {\n    x.m(); // i-else\n  }\n}\nfunction three(y: A | B | D): void {\n  if (y instanceof A) {\n    y.m(); // i-three-then\n  } else {\n    y.m(); // i-three-else\n  }\n}\n",
+        )],
+        checks: &[
+            Has("A.m", "// i-then", "exact: A"),
+            Not("B.m", "// i-then", ""),
+            Has("B.m", "// i-else", "exact: B"),
+            Not("A.m", "// i-else", ""),
+            Has("B.m", "// i-three-else", "probable: B"),
+            Has("D.m", "// i-three-else", "probable: D"),
+            Not("A.m", "// i-three-else", ""),
+        ],
+    },
+    // TS "Union Types": a member on `A | B` needs it on every part, so a call that compiles
+    // while one part declares it was narrowed to that part; several declaring parts are probable.
+    Case {
+        lang: "ts-spec-union-receiver",
+        files: &[(
+            "u.ts",
+            "import { Foreign } from \"somelib\";\nclass A { m(): void {} onlyA(): void {} }\nclass B { m(): void {} onlyB(): void {} }\nclass C extends A {}\nfunction uni(v: A | B): void {\n  v.m(); // u-both\n}\nfunction inOp(x: A | B): void {\n  if (\"onlyA\" in x) {\n    x.onlyA(); // u-in-a\n  } else {\n    x.onlyB(); // u-in-b\n  }\n}\nfunction nul(p: A | undefined): void {\n  p?.m(); // u-null\n}\nfunction sub(s: B | C): void {\n  s.onlyA(); // u-sub\n}\nfunction lib(e: A | Foreign): void {\n  e.onlyA(); // u-lib\n}\nclass Holder {\n  item: A | B = new B();\n  run(): void {\n    this.item.onlyB(); // u-field\n  }\n}\n",
+        )],
+        checks: &[
+            Has("A.m", "// u-both", "probable: A"),
+            Has("B.m", "// u-both", "probable: B"),
+            Has("A.onlyA", "// u-in-a", "exact: A"),
+            Has("B.onlyB", "// u-in-b", "exact: B"),
+            Not("A.onlyA", "// u-in-b", ""),
+            Has("A.m", "// u-null", "exact: A"),
+            Has("A.onlyA", "// u-sub", "C"),
+            Has("A.onlyA", "// u-lib", "probable: A"),
+            Has("B.onlyB", "// u-field", "exact: B"),
+        ],
+    },
     // A bare free-function query: a typed value's call of the name is its type's method, listed
     // as probable; the module-qualified call is the function's.
     Case {

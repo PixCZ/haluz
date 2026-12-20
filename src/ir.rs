@@ -566,6 +566,52 @@ pub fn split_top_level(s: &str, sep: char) -> Vec<&str> {
     parts
 }
 
+/// The parts of a TS union type text that can own members; `null`, `undefined`, primitives
+/// and literal types are dropped. Fewer than 2 parts left means it is no union for a caller.
+// shortcut: object-type literals (`{`) are not split; upgrade when unions of literal types matter.
+pub fn ts_union_members(raw: &str) -> Vec<String> {
+    let mut text = raw.trim();
+    // `(A) | (B)` splits in two at top level, so only a pair wrapping everything is stripped.
+    while let Some(inner) = text.strip_prefix('(').and_then(|t| t.strip_suffix(')'))
+        && split_top_level(text, '|').len() == 1
+    {
+        text = inner.trim();
+    }
+    if text.contains('{') {
+        return vec![raw.to_string()];
+    }
+    const DROPPED: [&str; 12] = [
+        "null",
+        "undefined",
+        "void",
+        "never",
+        "string",
+        "number",
+        "boolean",
+        "bigint",
+        "symbol",
+        "object",
+        "true",
+        "false",
+    ];
+    split_top_level(text, '|')
+        .into_iter()
+        .map(|p| {
+            let p = p.trim();
+            p.strip_prefix('(')
+                .and_then(|t| t.strip_suffix(')'))
+                .map_or(p, str::trim)
+        })
+        .filter(|p| {
+            !p.is_empty()
+                && !DROPPED.contains(p)
+                && !p.starts_with(['"', '\'', '`', '-'])
+                && !p.starts_with(|c: char| c.is_ascii_digit())
+        })
+        .map(str::to_string)
+        .collect()
+}
+
 /// Type of parameter `idx` of a callback type: TS `(s: Storage, i: number) => void` or C#
 /// `Action<Storage, int>`, `Func<Storage, bool>`, `Expression<Func<Storage, bool>>` -> `Storage`.
 /// shortcut: Rust `impl Fn(&T)` needs one branch here once its extractor emits

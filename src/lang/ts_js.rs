@@ -6,14 +6,14 @@ use tree_sitter::{Language, Node, Tree};
 
 use crate::ir::{
     ArgExpr, CallSite, FieldDef, FileFacts, Import, LangId, LocalBinding, ParamDef, PrimitiveType,
-    RETURN_LOCAL, ReceiverExpr, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
-    normalize_type_name,
+    RETURN_LOCAL, ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef,
+    TypeSource, normalize_type_name, ts_union_members,
 };
 use crate::lang::web::{extract_angular_decorator, is_test_hook_attr};
 use crate::lang::{
-    LanguageLayer, body_returns, callback_param_locals, compact_signature, constructor_call,
-    element_lambda_locals, find_enclosing_scope, memo_receiver, method_ref, named,
-    named_child_count, node_span, node_text, project_element, reassign, receiver_link,
+    LanguageLayer, body_returns, branch_region, callback_param_locals, compact_signature,
+    constructor_call, element_lambda_locals, find_enclosing_scope, memo_receiver, method_ref,
+    named, named_child_count, node_span, node_text, project_element, reassign, receiver_link,
     resolve_bounded_type_ref, top_level_scope, unwrap_parens, written_type,
 };
 use crate::text::is_ident_dollar;
@@ -521,8 +521,13 @@ fn walk(
                 node.child_by_field_name("right"),
             ) && left.kind() == "identifier"
             {
-                let source = infer_expr_source(right, src).unwrap_or(TypeSource::Opaque);
-                reassign(facts, sym_idx, node, node_text(left, src), source);
+                let name = node_text(left, src);
+                if facts.lang != LangId::TypeScript
+                    || !narrow_union_assignment(facts, sym_idx, node, name, right, src)
+                {
+                    let source = infer_expr_source(right, src).unwrap_or(TypeSource::Opaque);
+                    reassign(facts, sym_idx, node, name, source);
+                }
             }
             // `this.store = new Storage()`, `this.svc = svc` (a typed parameter), `this.svc =
             // inject(Svc)`: an untyped field gets the assigned type. Other initializers are read
@@ -702,6 +707,28 @@ fn walk(
                     scope_span: node_span(then),
                     source: TypeSource::Explicit(TypeRef::from_raw(node_text(r, src))),
                 });
+                // Handbook "instanceof narrowing": the else branch of a declared union loses
+                // the tested class. shortcut: no early-return, `typeof` or `!(x instanceof A)`
+                // narrowing; upgrade if flow typing matters.
+                let (name, tested) = (node_text(l, src), node_text(r, src));
+                if facts.lang == LangId::TypeScript
+                    && let Some(alt) = node.child_by_field_name("alternative")
+                    && let Some((raw, _)) =
+                        ts_declared_union(&facts.symbols[sym_idx], name, bin.start_byte())
+                {
+                    let rest: Vec<String> = ts_union_members(&raw)
+                        .into_iter()
+                        .filter(|p| normalize_type_name(p) != tested)
+                        .collect();
+                    if !rest.is_empty() {
+                        facts.symbols[sym_idx].locals.push(LocalBinding {
+                            name: name.to_string(),
+                            decl_byte: alt.start_byte(),
+                            scope_span: node_span(alt),
+                            source: TypeSource::Explicit(TypeRef::from_raw(&rest.join(" | "))),
+                        });
+                    }
+                }
             }
         }
         "call_expression" => {
@@ -1338,13 +1365,77 @@ fn extract_var_decls(
                 scope_span,
                 source,
             };
+            // `let x: A | B = new A()`: the initializer narrows the declared union (Handbook
+            // "Narrowing > Assignments"); no other initializer kind does.
+            let narrowed = match (&binding.source, value) {
+                (TypeSource::Explicit(tr), Some(v)) if facts.lang == LangId::TypeScript => {
+                    union_part_constructed(&tr.raw, v, src).map(|c| LocalBinding {
+                        decl_byte: binding.decl_byte + 1,
+                        source: TypeSource::Constructed(c.raw),
+                        ..binding.clone()
+                    })
+                }
+                _ => None,
+            };
             // Module-level `const o = new Order()` belongs to no symbol.
-            match cur_sym {
-                Some(sym_idx) => facts.symbols[sym_idx].locals.push(binding),
-                None => facts.top_locals.push(binding),
-            }
+            let locals = match cur_sym {
+                Some(sym_idx) => &mut facts.symbols[sym_idx].locals,
+                None => &mut facts.top_locals,
+            };
+            locals.push(binding);
+            locals.extend(narrowed);
         }
     }
+}
+
+/// `new X()` in `value` when `X` is one of the parts of the declared union `raw`.
+fn union_part_constructed(raw: &str, value: Node<'_>, src: &[u8]) -> Option<TypeRef> {
+    let tr = constructed_type(value, src)?;
+    ts_union_members(raw)
+        .iter()
+        .any(|p| normalize_type_name(p) == tr.base)
+        .then_some(tr)
+}
+
+/// `x = new B()` on a variable declared with a union narrows it to `B`; any other value puts it
+/// back to the declared union. Returns whether it handled the assignment (else `reassign` runs).
+// shortcut: a use earlier in a loop body still sees the value from before the loop, the limit
+// `local_with_branches` documents; upgrade with flow typing.
+fn narrow_union_assignment(
+    facts: &mut FileFacts,
+    sym_idx: usize,
+    node: Node<'_>,
+    name: &str,
+    right: Node<'_>,
+    src: &[u8],
+) -> bool {
+    let Some((declared, scope)) =
+        ts_declared_union(&facts.symbols[sym_idx], name, node.start_byte())
+    else {
+        return false;
+    };
+    let source = match union_part_constructed(&declared, right, src) {
+        Some(c) => TypeSource::Constructed(c.raw),
+        None => TypeSource::Explicit(TypeRef::from_raw(&declared)),
+    };
+    let region = branch_region(node, Some(scope.start_byte));
+    let locals = &mut facts.symbols[sym_idx].locals;
+    locals.push(LocalBinding {
+        name: name.to_string(),
+        decl_byte: node.end_byte(),
+        scope_span: region.unwrap_or(scope),
+        source,
+    });
+    // Past a branch that may not have run, the variable is its declared union again.
+    if let Some(r) = region {
+        locals.push(LocalBinding {
+            name: name.to_string(),
+            decl_byte: r.end_byte,
+            scope_span: scope,
+            source: TypeSource::Explicit(TypeRef::from_raw(&declared)),
+        });
+    }
+    true
 }
 
 fn extract_call(
@@ -2005,4 +2096,28 @@ fn parse_literal(node: Node<'_>) -> Option<PrimitiveType> {
         "null" | "undefined" => Some(PrimitiveType::Null),
         _ => None,
     }
+}
+
+/// The union a variable is declared with at byte `at`, with that declaration's scope: the latest
+/// visible explicit local, else a parameter. Only a union of 2 or more parts counts.
+// shortcut: a then-branch narrowing (one class) is the latest Explicit binding there, so a union
+// assigned inside that branch is not narrowed again; upgrade if nested narrowing matters.
+fn ts_declared_union(sym: &SymbolDef, name: &str, at: usize) -> Option<(String, Span)> {
+    let local = sym
+        .locals
+        .iter()
+        .filter(|b| b.name == name && b.decl_byte < at && at <= b.scope_span.end_byte)
+        .filter_map(|b| match &b.source {
+            TypeSource::Explicit(tr) => Some((b.decl_byte, tr.raw.clone(), b.scope_span)),
+            _ => None,
+        })
+        .max_by_key(|(d, ..)| *d);
+    let (raw, span) = match local {
+        Some((_, raw, span)) => (raw, span),
+        None => {
+            let p = sym.params.iter().find(|p| p.name == name)?;
+            (p.type_ref.as_ref()?.raw.clone(), sym.span)
+        }
+    };
+    (ts_union_members(&raw).len() >= 2).then_some((raw, span))
 }
