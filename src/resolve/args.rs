@@ -624,6 +624,78 @@ impl QuerySession {
         complete.then_some(false)
     }
 
+    /// `Slot` written inside generic `Depot<TItem>`: `Depot<TItem>.Slot` (§15.3.9.7).
+    pub(super) fn cs_qualified_nested(&self, owner: &str, raw: &str) -> Option<String> {
+        if raw.contains(['.', '<']) {
+            return None;
+        }
+        let nested = self
+            .files
+            .values()
+            .filter(|f| f.lang == LangId::CSharp)
+            .any(|f| lexical_outers(f, raw).iter().any(|o| o == owner));
+        let ps = self
+            .files
+            .values()
+            .flat_map(|f| &f.generics.params)
+            .find(|(t, ps)| t == owner && !ps.is_empty())
+            .map(|(_, ps)| ps)?;
+        nested.then(|| format!("{owner}<{}>.{raw}", ps.join(", ")))
+    }
+
+    /// C# §15.2.5: the constraint of a type parameter whose members include `method`: a class
+    /// hides interfaces, else the one every other candidate derives from.
+    pub(super) fn cs_constraint_owner(
+        &mut self,
+        facts: &FileFacts,
+        cons: &[String],
+        method: &str,
+    ) -> Option<String> {
+        for c in cons {
+            let files = self.files_for_type(c, facts);
+            self.load_files_parallel(&files);
+        }
+        let types: Vec<&TypeDef> = std::iter::once(facts)
+            .chain(self.files.values().filter(|f| f.lang == LangId::CSharp))
+            .flat_map(|f| &f.types)
+            .collect();
+        let mut owners = Vec::new();
+        for c in cons {
+            if !types.iter().any(|t| t.name == *c) {
+                return None;
+            }
+            let has = std::iter::once(facts)
+                .chain(self.files.values().filter(|f| f.lang == LangId::CSharp))
+                .flat_map(|f| &f.symbols)
+                .any(|s| {
+                    s.name == method
+                        && s.kind == SymbolKind::Method
+                        && s.owner_type
+                            .as_deref()
+                            .is_some_and(|o| o == c || self.cs_subtype(c, o) == Some(true))
+                });
+            if has {
+                owners.push(c);
+            }
+        }
+        if let Some(c) = owners.iter().find(|c| {
+            types
+                .iter()
+                .any(|t| t.name == ***c && t.kind == TypeKind::Class)
+        }) {
+            return Some((**c).clone());
+        }
+        let left: Vec<&&String> = owners
+            .iter()
+            .filter(|d| {
+                !owners
+                    .iter()
+                    .any(|d2| d2 != *d && self.cs_subtype(d2, d) == Some(true))
+            })
+            .collect();
+        (left.len() == 1).then(|| (**left[0]).clone())
+    }
+
     /// C# §10.2: whether a value of type `t` converts implicitly to `p` (both as written, no
     /// spaces); `None`: not known here.
     fn cs_converts(&self, t: &str, p: &str) -> Option<bool> {
@@ -1149,9 +1221,14 @@ impl QuerySession {
                     );
                     continue;
                 }
+                // A nested type also sees the type parameters of the generic types around it.
+                let outers: Vec<String> = files()
+                    .filter(|f| f.types.iter().any(|t| t.name == name))
+                    .flat_map(|f| lexical_outers(f, &name))
+                    .collect();
                 let type_params: Vec<&str> = files()
                     .flat_map(|f| &f.generics.params)
-                    .filter(|(t, _)| *t == name)
+                    .filter(|(t, _)| *t == name || outers.contains(t))
                     .flat_map(|(_, ps)| ps.iter().map(String::as_str))
                     .collect();
                 // Overloads of one arity (and same-named types): all of them have to give one type.
@@ -1187,7 +1264,14 @@ impl QuerySession {
     ) -> Option<String> {
         let (tps, rest) = cs_tparams(def);
         let scope: Vec<&str> = tps.iter().chain(type_params).copied().collect();
-        let ret = cs_written_return(def, &scope)?;
+        let mut ret = cs_written_return(def, &scope)?;
+        if let Some(q) = def
+            .owner_type
+            .as_deref()
+            .and_then(|o| self.cs_qualified_nested(o, &ret))
+        {
+            ret = q;
+        }
         if !cs_mentions(&ret, &scope) {
             // A plain type is answered only where asked for (`plain`): a caller of `cs_call_raw`
             // resolves such a call as before. §8.3.11: a tuple type has no name that caller

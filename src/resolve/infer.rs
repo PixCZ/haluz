@@ -409,6 +409,19 @@ impl QuerySession {
                 if how == "super" && !call.callee_name.is_empty() {
                     return Some((self.nearest_declaring(&ty, &call.callee_name, facts), how));
                 }
+                if facts.lang == LangId::CSharp
+                    && matches!(how.as_str(), "param" | "static")
+                    && !call.callee_name.is_empty()
+                    && let Some(cons) = facts
+                        .generics
+                        .cs_constraints
+                        .iter()
+                        .find(|(i, n, _)| Some(*i) == call.enclosing_symbol && n == name)
+                        .map(|(_, _, c)| c.clone())
+                    && let Some(c) = self.cs_constraint_owner(facts, &cons, &call.callee_name)
+                {
+                    return Some((self.pinned_name(facts, &c), how));
+                }
                 // A field typed by a type parameter of a generic base (`T Sut` of `TestBase<T>`).
                 if is_type_param(&ty)
                     && let Some(raw) = self.receiver_declared_type(
@@ -458,6 +471,14 @@ impl QuerySession {
                 };
                 let mut declared: Option<(usize, String)> = None;
                 for (i, field) in parts.iter().enumerate().skip(1) {
+                    // §8.3.12: `.Value` of a `Gauge?` is the `Gauge`.
+                    if facts.lang == LangId::CSharp
+                        && field == "Value"
+                        && self.cs_nullable_struct(facts, call, &parts[..i], &cur_type)
+                    {
+                        how = "field .Value".to_string();
+                        continue;
+                    }
                     cur_type = match self.resolve_field_type(&cur_type, field, file_path) {
                         Some(t) => t,
                         // `Outer.Inner.m()`: a nested type named through its enclosing one
@@ -2036,6 +2057,23 @@ impl QuerySession {
     /// Type parameters of the generic type `raw` names paired with its arguments
     /// (`SutProvider<Cipher>` -> `[(TSut, Cipher)]`); empty when the type is not loaded.
     pub(super) fn generic_subst(&self, facts: &FileFacts, raw: &str) -> Vec<(String, String)> {
+        let parts = split_top_level(raw.trim(), '.');
+        // `Outer<X>.Inner<Y>`: each part binds its own parameters; the last hides outer ones.
+        if parts.len() > 1 && parts[..parts.len() - 1].iter().any(|p| p.contains('<')) {
+            let mut out: Vec<(String, String)> = Vec::new();
+            for part in parts.iter().rev() {
+                for (k, v) in self.generic_subst_part(facts, part) {
+                    if !out.iter().any(|(o, _)| *o == k) {
+                        out.push((k, v));
+                    }
+                }
+            }
+            return out;
+        }
+        self.generic_subst_part(facts, raw)
+    }
+
+    fn generic_subst_part(&self, facts: &FileFacts, raw: &str) -> Vec<(String, String)> {
         let args = generic_args(raw);
         if args.is_empty() {
             return Vec::new();
@@ -2136,7 +2174,10 @@ impl QuerySession {
                     .map(|tr| tr.raw.as_str()),
             };
             if let Some(tr) = found {
-                return Some(apply_subst(tr, &subst));
+                let qualified = (facts.lang == LangId::CSharp)
+                    .then(|| self.cs_qualified_nested(&name, tr))
+                    .flatten();
+                return Some(apply_subst(qualified.as_deref().unwrap_or(tr), &subst));
             }
             queue.extend(
                 files()
@@ -2154,6 +2195,32 @@ impl QuerySession {
             );
         }
         None
+    }
+
+    /// Whether the prefix is declared `T?` and `ty` is a loaded C# struct (`Nullable<T>`).
+    fn cs_nullable_struct(
+        &self,
+        facts: &FileFacts,
+        call: &CallSite,
+        prefix: &[String],
+        ty: &str,
+    ) -> bool {
+        let recv = match prefix {
+            [one] => ReceiverExpr::Ident(one.clone()),
+            _ => ReceiverExpr::FieldChain(prefix.to_vec()),
+        };
+        self.receiver_declared_type(
+            facts,
+            call.enclosing_symbol,
+            call.enclosing_type.as_deref(),
+            call.byte_offset,
+            &recv,
+        )
+        .is_some_and(|raw| raw.trim().ends_with('?'))
+            && std::iter::once(facts)
+                .chain(self.files.values().filter(|f| f.lang == LangId::CSharp))
+                .flat_map(|f| &f.types)
+                .any(|t| t.name == ty && t.kind == TypeKind::Struct)
     }
 
     /// C# §8.3.11: the type of a member chain that reads an element of a tuple (`tp.Front`,

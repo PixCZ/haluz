@@ -57,38 +57,81 @@ impl LanguageLayer for CSharpLayer {
     }
 }
 
-fn extract_csharp_type_bounds(
+/// Every constraint of each type parameter of `node`, written order, with a constraint that is
+/// itself a type parameter replaced by that parameter's constraints (`parent`: a class one).
+fn csharp_constraints(
     node: Node<'_>,
     src: &[u8],
     parent: &HashMap<String, String>,
-) -> HashMap<String, String> {
-    let mut bounds = parent.clone();
+) -> Vec<(String, Vec<String>)> {
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         if child.kind() != "type_parameter_constraints_clause" {
             continue;
         }
         let mut param_name = None;
-        let mut bound_type = None;
+        let mut list = Vec::new();
         let mut ccur = child.walk();
         for sub in child.named_children(&mut ccur) {
             if sub.kind() == "identifier" && param_name.is_none() {
                 param_name = Some(node_text(sub, src).trim().to_string());
             } else if sub.kind() == "type_parameter_constraint"
-                && bound_type.is_none()
                 && let Some(first) = sub.named_child(0)
                 && first.kind() != "constructor_constraint"
             {
                 let norm = normalize_type_name(node_text(first, src));
                 if !norm.is_empty()
-                    && !matches!(norm.as_str(), "class" | "struct" | "notnull" | "unmanaged")
+                    && !matches!(
+                        norm.as_str(),
+                        "class" | "struct" | "notnull" | "unmanaged" | "default"
+                    )
                 {
-                    bound_type = Some(norm);
+                    list.push(norm);
                 }
             }
         }
-        if let (Some(p), Some(b)) = (param_name, bound_type) {
-            bounds.insert(p, b);
+        if let Some(p) = param_name {
+            out.push((p, list));
+        }
+    }
+    // A cycle is a compile error: eight rounds bound it.
+    for _ in 0..8 {
+        let snapshot = out.clone();
+        let mut changed = false;
+        for (tp, list) in &mut out {
+            let mut next = Vec::new();
+            for c in list.iter() {
+                if c == tp {
+                    changed = true;
+                } else if let Some((_, l)) = snapshot.iter().find(|(k, _)| k == c) {
+                    next.extend(l.iter().filter(|x| *x != tp).cloned());
+                    changed = true;
+                } else if let Some(b) = parent.get(c) {
+                    next.push(b.clone());
+                    changed = true;
+                } else {
+                    next.push(c.clone());
+                }
+            }
+            *list = next;
+        }
+        if !changed {
+            break;
+        }
+    }
+    out
+}
+
+fn extract_csharp_type_bounds(
+    node: Node<'_>,
+    src: &[u8],
+    parent: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut bounds = parent.clone();
+    for (tp, list) in csharp_constraints(node, src, parent) {
+        if let Some(first) = list.into_iter().next() {
+            bounds.insert(tp, first);
         }
     }
     bounds
@@ -357,6 +400,27 @@ fn walk(
                 )
             }));
             let sym_idx = facts.symbols.len();
+            for (tp, list) in csharp_constraints(node, src, type_bounds) {
+                if list.is_empty() {
+                    continue;
+                }
+                if list.len() >= 2 {
+                    let written = node
+                        .child_by_field_name("parameters")
+                        .map(|p| extract_params(p, src, &HashMap::new()))
+                        .unwrap_or_default();
+                    for (w, p) in written.iter().zip(&params) {
+                        if w.type_ref.as_ref().is_some_and(|t| t.base == tp) {
+                            facts.generics.cs_constraints.push((
+                                sym_idx,
+                                p.name.clone(),
+                                list.clone(),
+                            ));
+                        }
+                    }
+                }
+                facts.generics.cs_constraints.push((sym_idx, tp, list));
+            }
             facts.symbols.push(SymbolDef {
                 name,
                 // `StorageExtensions.Touch` still finds it through the declaring class.

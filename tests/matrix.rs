@@ -14711,6 +14711,122 @@ class App
             Not("Wheel.Tag", "// self-value", ""),
         ],
     },
+    Case {
+        lang: "csharp-spec-type-parameter-constraints",
+        files: &[(
+            "P.cs",
+            r#"interface IRoll { void Roll(); }
+interface ISpin { void Spin(); }
+interface ITag { void Tag(); }
+interface IMake<TSelf> { static abstract TSelf Create(); }
+class Cart { public void Load() {} public void Tag() {} }
+class Van : Cart, IRoll, ISpin { public void Roll() {} public void Spin() {} }
+class Maker : IMake<Maker> { public static Maker Create() { return new Maker(); } }
+static class Yard
+{
+    static void Both<T>(T t) where T : Cart, IRoll
+    {
+        t.Roll(); // both-iface
+        t.Load(); // both-class
+    }
+    static void Three<T>(T t) where T : Cart, IRoll, ISpin { t.Spin(); } // both-third
+    static void Hide<T>(T t) where T : Cart, ITag { t.Tag(); } // both-hide
+    static void One<T, TSub>(TSub u) where TSub : T where T : Cart { u.Load(); } // chain-one
+    static void Two<T, TSub>(TSub u) where TSub : T where T : Cart, IRoll { u.Roll(); } // chain-two
+    static T Build<T>() where T : IMake<T> { return T.Create(); } // static-abstract
+}
+"#,
+        )],
+        checks: &[
+            Has("IRoll.Roll", "// both-iface", "exact"),
+            Has("Van.Roll", "// both-iface", "hierarchy"),
+            Has("Cart.Load", "// both-class", "exact"),
+            Has("ISpin.Spin", "// both-third", "exact"),
+            Has("Cart.Tag", "// both-hide", "exact"),
+            Not("ITag.Tag", "// both-hide", ""),
+            Has("Cart.Load", "// chain-one", "exact"),
+            Has("IRoll.Roll", "// chain-two", "exact"),
+            Has("IMake.Create", "// static-abstract", "exact"),
+            Has("Maker.Create", "// static-abstract", "hierarchy"),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-nested-generic",
+        files: &[(
+            "P.cs",
+            r#"class Cart { public void Tag() {} }
+class Wheel { public void Tag() {} }
+class Depot<TItem>
+{
+    public TItem Item;
+    public Slot Front;
+    public class Slot { public TItem Value; public TItem Get() { return Value; } public void Use() {} }
+    public Slot Make() { return new Slot { Value = Item }; }
+}
+class Shop
+{
+    void Run(Depot<Cart> carts, Depot<Wheel>.Slot slot)
+    {
+        var s = new Depot<Wheel>.Slot();
+        s.Value.Tag(); // nested-new
+        slot.Value.Tag(); // nested-param
+        slot.Get().Tag(); // nested-method
+        carts.Make().Value.Tag(); // nested-result
+        carts.Front.Value.Tag(); // nested-field
+        slot.Use(); // own-param
+        carts.Make().Use(); // own-result
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Wheel.Tag", "// nested-new", "exact"),
+            Not("Cart.Tag", "// nested-new", ""),
+            Has("Wheel.Tag", "// nested-param", "exact"),
+            Not("Cart.Tag", "// nested-param", ""),
+            Has("Wheel.Tag", "// nested-method", "exact"),
+            Has("Cart.Tag", "// nested-result", "exact"),
+            Not("Wheel.Tag", "// nested-result", ""),
+            Has("Cart.Tag", "// nested-field", "exact"),
+            Not("Wheel.Tag", "// nested-field", ""),
+            Has("Slot.Use", "// own-param", "exact"),
+            Not("Depot.Use", "// own-param", ""),
+            Has("Slot.Use", "// own-result", "exact"),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-nullable-struct",
+        files: &[(
+            "P.cs",
+            r#"class Probe { public void Read() {} }
+struct Gauge { public Probe Value; public void Read() {} }
+class Meter { public Probe Value; public void Read() {} }
+class Panel
+{
+    void Run(Gauge? g, Gauge plain, Meter? m)
+    {
+        g.Value.Read(); // nullable-param
+        Gauge? local = new Gauge();
+        local.Value.Read(); // nullable-local
+        plain.Value.Read(); // plain-struct
+        m.Value.Read(); // nullable-class
+        g?.Read(); // nullable-cond
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Gauge.Read", "// nullable-param", "exact"),
+            Not("Probe.Read", "// nullable-param", ""),
+            Has("Gauge.Read", "// nullable-local", "exact"),
+            Not("Probe.Read", "// nullable-local", ""),
+            Has("Probe.Read", "// plain-struct", "exact"),
+            Not("Gauge.Read", "// plain-struct", ""),
+            Has("Probe.Read", "// nullable-class", "exact"),
+            Not("Gauge.Read", "// nullable-class", ""),
+            Has("Gauge.Read", "// nullable-cond", "exact"),
+        ],
+    },
 ];
 
 fn defs_section(out: &str) -> &str {

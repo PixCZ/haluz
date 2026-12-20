@@ -441,6 +441,15 @@ pub fn normalize_type_name(raw: &str) -> String {
         s = rest.trim();
     }
 
+    // `Depot<Wheel>.Slot` is the nested type `Slot`, not `Depot`.
+    let dotted = split_top_level(s, '.');
+    if dotted.len() > 1
+        && let Some(last) = dotted.last()
+        && dotted[..dotted.len() - 1].iter().any(|p| p.contains('<'))
+    {
+        s = last.trim();
+    }
+
     // Strip generic arguments `<...>` or `[...]`
     if let Some(idx) = s.find(['<', '[']) {
         s = s[..idx].trim();
@@ -1008,6 +1017,9 @@ pub struct Generics {
     pub sym_bounds: Vec<(usize, String, String)>,
     /// C/C++: each `using A = T;` / `typedef T A;`, class members included, for the rules.
     pub aliases: Vec<TypeAlias>,
+    /// C#: symbol index; a type parameter the method declares, or a parameter typed by one with two
+    /// or more constraints (CS0412: the names never collide); its chased constraints, written order.
+    pub cs_constraints: Vec<(usize, String, Vec<String>)>,
 }
 
 /// Name, aliased type, the declaration's byte, and in a block or a class body the bytes where
