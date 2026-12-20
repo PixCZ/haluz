@@ -248,7 +248,10 @@ fn walk(
                         "property_declaration" | "event_declaration" => {
                             if let Some(pname) = member.child_by_field_name("name") {
                                 let type_ref = member.child_by_field_name("type").map(|t| {
-                                    resolve_bounded_type_ref(node_text(t, src), &class_bounds)
+                                    resolve_bounded_type_ref(
+                                        node_text(referent(t), src),
+                                        &class_bounds,
+                                    )
                                 });
                                 fields.push(FieldDef {
                                     init: None,
@@ -307,7 +310,7 @@ fn walk(
                 params: Vec::new(),
                 return_type: node
                     .child_by_field_name("type")
-                    .map(|t| resolve_bounded_type_ref(node_text(t, src), type_bounds)),
+                    .map(|t| resolve_bounded_type_ref(node_text(referent(t), src), type_bounds)),
                 signature: compact_signature(src, node, body_start),
                 span: node_span(node),
                 locals: Vec::new(),
@@ -344,7 +347,7 @@ fn walk(
             } else {
                 node.child_by_field_name("returns")
                     .or_else(|| node.child_by_field_name("type"))
-                    .map(|n| resolve_bounded_type_ref(node_text(n, src), &sym_bounds))
+                    .map(|n| resolve_bounded_type_ref(node_text(referent(n), src), &sym_bounds))
             };
             let params = node
                 .child_by_field_name("parameters")
@@ -649,7 +652,21 @@ fn walk(
                 }
             }
         }
-        "local_declaration_statement" | "using_statement" => {
+        // `let nx = c.Next()`: a range variable typed by its initializer, in the whole query.
+        "let_clause" => {
+            if let (Some(sym_idx), [name, value]) = (cur_sym, &named(node)[..])
+                && name.kind() == "identifier"
+                && let Some(source) = infer_expr_source(*value, src)
+            {
+                facts.symbols[sym_idx].locals.push(LocalBinding {
+                    name: node_text(*name, src).to_string(),
+                    decl_byte: node.start_byte(),
+                    scope_span: node_span(node.parent().unwrap_or(node)),
+                    source,
+                });
+            }
+        }
+        "local_declaration_statement" | "using_statement" | "for_statement" => {
             if let Some(sym_idx) = cur_sym {
                 extract_local(node, src, sym_idx, type_bounds, facts);
             }
@@ -897,13 +914,18 @@ fn extract_local(
     type_bounds: &HashMap<String, String>,
     facts: &mut FileFacts,
 ) {
-    let scope_span = find_enclosing_scope(node);
+    // A `for` initializer lives in the statement only (§13.9.4).
+    let scope_span = if node.kind() == "for_statement" {
+        node_span(node)
+    } else {
+        find_enclosing_scope(node)
+    };
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         if child.kind() != "variable_declaration" {
             continue;
         }
-        let type_node = child.child_by_field_name("type");
+        let type_node = child.child_by_field_name("type").map(referent);
         let is_var =
             type_node.is_some_and(|t| t.kind() == "implicit_type" || node_text(t, src) == "var");
         let explicit_type = type_node
@@ -1307,8 +1329,11 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
         "implicit_array_creation_expression" => {
             implicit_array_type(node, src).map(TypeSource::Constructed)
         }
-        // `var x = c ? a : b`, `var x = a ?? b`: see `either_operands`.
-        "conditional_expression" => parse_receiver(node, src).map(TypeSource::Receiver),
+        // `var x = c ? a : b`, `a ?? b`, `e with {..}`, `e switch {..}`: see `either_operands`
+        // and `switch_value`.
+        "conditional_expression" | "with_expression" | "switch_expression" => {
+            parse_receiver(node, src).map(TypeSource::Receiver)
+        }
         "binary_expression" if coalesce(node) => {
             parse_receiver(node, src).map(TypeSource::Receiver)
         }
@@ -1322,12 +1347,7 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
                 .map(|arg| {
                     let ty = named(arg)
                         .last()
-                        .and_then(|e| match infer_expr_source(*e, src)? {
-                            TypeSource::Constructed(t) => Some(t),
-                            TypeSource::Explicit(tr) => Some(tr.raw),
-                            _ => None,
-                        })
-                        .unwrap_or_else(|| "var".to_string());
+                        .map_or_else(|| "var".to_string(), |e| written_elem_type(*e, src));
                     match arg.child_by_field_name("name") {
                         Some(n) => format!("{ty} {}", node_text(n, src)),
                         None => ty,
@@ -1335,6 +1355,32 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
                 })
                 .collect();
             Some(TypeSource::Constructed(format!("({})", elems.join(", "))))
+        }
+        // `new { Who = new C1(), What = c.X }` (§12.8.17.7).
+        // shortcut: spelled as a tuple, so `.Item1` and tuple conversions also apply to it; give
+        // it its own spelling when an overload or `ItemN` read shows up.
+        "anonymous_object_creation_expression" => {
+            let mut cursor = node.walk();
+            let mut members = Vec::new();
+            for group in node
+                .children(&mut cursor)
+                .collect::<Vec<_>>()
+                .split(|c| c.kind() == ",")
+            {
+                let parts: Vec<Node<'_>> = group.iter().copied().filter(|c| c.is_named()).collect();
+                let (name, value) = match parts[..] {
+                    [n, v] if n.kind() == "identifier" => (node_text(n, src), v),
+                    [v] if v.kind() == "identifier" => (node_text(v, src), v),
+                    [v] if v.kind() == "member_access_expression" => {
+                        (node_text(v.child_by_field_name("name")?, src), v)
+                    }
+                    _ => continue,
+                };
+                members.push(format!("{} {name}", written_elem_type(value, src)));
+            }
+            // `cs_tuple_elems` needs two elements; `(C1 Only)` reads as a parenthesised type.
+            (members.len() >= 2)
+                .then(|| TypeSource::Constructed(format!("({})", members.join(", "))))
         }
         _ => parse_literal(node).map(TypeSource::Literal),
     }
@@ -1439,6 +1485,9 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
         "cast_expression" | "as_expression" => {
             cast_type(node).map(|t| ReceiverExpr::Cast(normalize_type_name(node_text(t, src))))
         }
+        // `e with { .. }` has the type of `e`; the initializers come after it.
+        "with_expression" => parse_receiver(node.named_child(0)?, src),
+        "switch_expression" => switch_value(node, src),
         // `(c ? x : y).M()`, `(x ?? y).M()`: see `either_operands`.
         "conditional_expression" => either_operands(
             node.child_by_field_name("consequence")?,
@@ -1473,13 +1522,6 @@ fn coalesce(node: Node<'_>) -> bool {
 /// The value of `c ? x : y` and `x ?? y` as a receiver. An operand with no type of its own
 /// (`null`, `default`, `throw ..`, `new()`) takes the other's, so the other stands alone.
 fn either_operands(x: Node<'_>, y: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
-    let typeless = |n: Node<'_>| {
-        let n = unwrap_await_and_parens(n);
-        matches!(
-            n.kind(),
-            "null_literal" | "throw_expression" | "implicit_object_creation_expression"
-        ) || (n.kind() == "default_expression" && n.child_by_field_name("type").is_none())
-    };
     match (typeless(x), typeless(y)) {
         (true, true) => None,
         // The lone operand still goes through `Either`, which refuses a type name as a value.
@@ -1492,6 +1534,99 @@ fn either_operands(x: Node<'_>, y: Node<'_>, src: &[u8]) -> Option<ReceiverExpr>
             Arc::new(parse_receiver(y, src).unwrap_or(ReceiverExpr::Unknown)),
         )),
     }
+}
+
+/// The type an expression writes (`new T()`, a cast), else `var`, which reads as unknown.
+fn written_elem_type(e: Node<'_>, src: &[u8]) -> String {
+    match infer_expr_source(e, src) {
+        Some(TypeSource::Constructed(t)) => t,
+        Some(TypeSource::Explicit(tr)) => tr.raw,
+        _ => "var".to_string(),
+    }
+}
+
+/// An expression with no type of its own: it takes the type of its siblings.
+fn typeless(n: Node<'_>) -> bool {
+    let n = unwrap_await_and_parens(n);
+    matches!(
+        n.kind(),
+        "null_literal" | "throw_expression" | "implicit_object_creation_expression"
+    ) || (n.kind() == "default_expression" && n.child_by_field_name("type").is_none())
+}
+
+/// A switch expression's type: the best common type of its typed arm values (§12.11), read
+/// as nested `Either`, which the resolver refuses for unrelated types.
+fn switch_value(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
+    let mut arms = named(node)
+        .into_iter()
+        .filter(|a| a.kind() == "switch_expression_arm")
+        .filter_map(|a| {
+            let value = *named(a).last()?;
+            (!typeless(value)).then(|| arm_value(a, value, src))
+        });
+    let first = arms.next()?;
+    Some(match arms.next() {
+        None => ReceiverExpr::Either(Arc::new(first.clone()), Arc::new(first)),
+        Some(second) => arms.fold(
+            ReceiverExpr::Either(Arc::new(first), Arc::new(second)),
+            |acc, r| ReceiverExpr::Either(Arc::new(acc), Arc::new(r)),
+        ),
+    })
+}
+
+/// An arm value as a receiver. A pattern variable lives only in its arm: `B s => s` is `B`,
+/// `H h => h.Inner` reads through `H`, any other use of one is unknown (a same-named field
+/// must not answer).
+fn arm_value(arm: Node<'_>, value: Node<'_>, src: &[u8]) -> ReceiverExpr {
+    fn declared(n: Node<'_>, src: &[u8], out: &mut Vec<String>) {
+        if matches!(
+            n.kind(),
+            "declaration_pattern"
+                | "recursive_pattern"
+                | "var_pattern"
+                | "parenthesized_variable_designation"
+        ) && let Some(d) = n.child_by_field_name("name")
+        {
+            out.push(node_text(d, src).to_string());
+        }
+        for c in named(n) {
+            declared(c, src, out);
+        }
+    }
+    fn mentions(n: Node<'_>, src: &[u8], names: &[String]) -> bool {
+        (n.kind() == "identifier" && names.iter().any(|d| d == node_text(n, src)))
+            || named(n).into_iter().any(|c| mentions(c, src, names))
+    }
+    let Some(pattern) = named(arm).into_iter().next() else {
+        return ReceiverExpr::Unknown;
+    };
+    let mut names = Vec::new();
+    declared(pattern, src, &mut names);
+    let typed = matches!(pattern.kind(), "declaration_pattern" | "recursive_pattern")
+        .then(|| {
+            Some((
+                pattern.child_by_field_name("type")?,
+                pattern.child_by_field_name("name")?,
+            ))
+        })
+        .flatten()
+        .filter(|(t, _)| t.kind() != "implicit_type" && node_text(*t, src) != "var");
+    if let Some((t, d)) = typed {
+        let base = ReceiverExpr::Cast(normalize_type_name(node_text(t, src)));
+        match parse_receiver(value, src) {
+            Some(ReceiverExpr::Ident(i)) if i == node_text(d, src) => return base,
+            Some(ReceiverExpr::FieldChain(parts)) if parts[0] == node_text(d, src) => {
+                return parts[1..]
+                    .iter()
+                    .fold(base, |r, f| ReceiverExpr::Field(Arc::new(r), f.clone()));
+            }
+            _ => {}
+        }
+    }
+    if mentions(value, src, &names) {
+        return ReceiverExpr::Unknown;
+    }
+    parse_receiver(value, src).unwrap_or(ReceiverExpr::Unknown)
 }
 
 /// The innermost non-member expression of `a.b.c`; the member names after it go to `names`.
@@ -1943,11 +2078,22 @@ fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
     out
 }
 
+/// `ref A`, `ref readonly A`, `scoped ref A`: the referent type `A` (§9.7.1).
+fn referent(mut t: Node<'_>) -> Node<'_> {
+    while matches!(t.kind(), "ref_type" | "scoped_type")
+        && let Some(inner) = t.child_by_field_name("type")
+    {
+        t = inner;
+    }
+    t
+}
+
 fn unwrap_await_and_parens(mut node: Node<'_>) -> Node<'_> {
     loop {
         node = unwrap_parens(node);
-        // `await x`, `x!` (null-forgiving): the operand's type.
+        // `await x`, `x!` (null-forgiving), `ref x`: the operand's type.
         if (node.kind() == "await_expression"
+            || node.kind() == "ref_expression"
             || (node.kind() == "postfix_unary_expression"
                 && node
                     .child(node.child_count().saturating_sub(1))

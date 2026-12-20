@@ -14827,6 +14827,163 @@ class Panel
             Has("Gauge.Read", "// nullable-cond", "exact"),
         ],
     },
+    Case {
+        lang: "csharp-spec-for-let-locals",
+        files: &[(
+            "P.cs",
+            r#"using System.Collections.Generic;
+using System.Linq;
+class C1 { public void M() {} public C2 Next() { return new C2(); } }
+class C2 { public void M() {} public bool Ok() { return true; } }
+class K
+{
+    C2 y;
+    void Run()
+    {
+        for (var i = new C1(); i != null; i = null) i.M(); // for-var
+        for (C1 j = new C1(); j != null; j = null) { j.M(); } // for-explicit
+        for (C1 y = new C1(); y != null; y = null) y.M(); // for-hides-field
+        y.M(); // after-for
+        var q = from c in new List<C1> { new C1() } let nx = c.Next() where nx.Ok() select nx; // let-call
+        var q2 = from c in new List<C1> { new C1() } let w = c select w.Next(); // let-alias
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("C1.M", "// for-var", "exact"),
+            Not("C2.M", "// for-var", ""),
+            Has("C1.M", "// for-explicit", "exact"),
+            Has("C1.M", "// for-hides-field", "exact"),
+            Not("C2.M", "// for-hides-field", ""),
+            Has("C2.M", "// after-for", "exact"),
+            Not("C1.M", "// after-for", ""),
+            Has("C2.Ok", "// let-call", "exact"),
+            Has("C1.Next", "// let-alias", "exact"),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-with-switch-type",
+        files: &[(
+            "P.cs",
+            r#"using System;
+class C1 { public void M() {} }
+class C2 { public void M() {} }
+record Person(C1 First, C2 Second);
+class A { public virtual void N() {} }
+class B : A { public override void N() {} public void OnlyB() {} }
+class Holder { public C1 Inner; }
+class K
+{
+    C2 s2;
+    void Run(Person p, object o, A a, B b, int n)
+    {
+        var q = p with { First = new C1() };
+        q.First.M(); // with-var
+        (p with { Second = new C2() }).Second.M(); // with-recv
+        var sw = o switch { B s1 => s1, _ => null };
+        sw.OnlyB(); // switch-pattern
+        var sm = o switch { Holder h => h.Inner, _ => null };
+        sm.M(); // switch-member
+        var sb = n switch { 0 => b, _ => a };
+        sb.N(); // switch-base
+        (n switch { 0 => new C1(), _ => throw new Exception() }).M(); // switch-throw
+        var su = n switch { 0 => new C1(), _ => new C2() };
+        su.M(); // switch-unrelated
+        var sv = o switch { var s2 => s2, _ => null };
+        sv.M(); // switch-var
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("C1.M", "// with-var", "exact"),
+            Not("C2.M", "// with-var", ""),
+            Has("C2.M", "// with-recv", "exact"),
+            Has("B.OnlyB", "// switch-pattern", "exact"),
+            Has("C1.M", "// switch-member", "exact"),
+            Has("A.N", "// switch-base", "exact"),
+            Has("B.N", "// switch-base", "hierarchy"),
+            Has("C1.M", "// switch-throw", "exact"),
+            Not("C1.M", "// switch-unrelated", ""),
+            Not("C2.M", "// switch-unrelated", ""),
+            Not("C2.M", "// switch-var", ""),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-anonymous-type",
+        files: &[(
+            "P.cs",
+            r#"class C1 { public void M() {} }
+class C2 { public void M() {} }
+class K
+{
+    void Run(C1 c)
+    {
+        var anon = new { Who = new C1(), What = new C2() };
+        anon.Who.M(); // anon-who
+        anon.What.M(); // anon-what
+        var proj = new { c, Other = new C2() };
+        proj.Other.M(); // anon-proj
+        var one = new { Only = new C1() };
+        one.Only.M(); // anon-one
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("C1.M", "// anon-who", "exact"),
+            Not("C2.M", "// anon-who", ""),
+            Has("C2.M", "// anon-what", "exact"),
+            Not("C1.M", "// anon-what", ""),
+            Has("C2.M", "// anon-proj", "exact"),
+            Not("C2.M", "// anon-one", ""),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-ref-return",
+        files: &[(
+            "P.cs",
+            r#"class A { public void N() {} }
+class Holder
+{
+    A[] arr = { new A() };
+    public ref A RefGet() { return ref arr[0]; }
+    public ref readonly A RoGet() { return ref arr[0]; }
+    public ref A Slot => ref arr[0];
+    public ref A this[int i] => ref arr[i];
+}
+class K
+{
+    void Run(Holder h)
+    {
+        h.RefGet().N(); // ref-call
+        h.RoGet().N(); // ref-readonly
+        ref A r = ref h.RefGet();
+        r.N(); // ref-local
+        ref var rv = ref h.RefGet();
+        rv.N(); // ref-var
+        var copy = h.RefGet();
+        copy.N(); // ref-copy
+        h.Slot.N(); // ref-prop
+        h[0].N(); // ref-indexer
+        ref readonly A ro = ref h.RoGet();
+        ro.N(); // ref-ro-local
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("A.N", "// ref-call", "exact"),
+            Has("A.N", "// ref-readonly", "exact"),
+            Has("A.N", "// ref-local", "exact"),
+            Has("A.N", "// ref-var", "exact"),
+            Has("A.N", "// ref-copy", "exact"),
+            Has("A.N", "// ref-prop", "exact"),
+            Has("A.N", "// ref-indexer", "exact"),
+            Has("A.N", "// ref-ro-local", "exact"),
+        ],
+    },
 ];
 
 fn defs_section(out: &str) -> &str {
