@@ -704,6 +704,18 @@ impl QuerySession {
         format!("{key}.{resolved}")
     }
 
+    /// `name` declared in `file`, pinned to that file's home when the repo has same-named types
+    /// (`lib.b.K`); the bare name otherwise.
+    pub(super) fn ts_pinned(&self, file: &Path, name: &str, from: &FileFacts) -> String {
+        match self.twin_homes(name, Some(from)) {
+            Some(homes) => homes
+                .into_iter()
+                .find(|h| self.in_home(file, name, None, h))
+                .map_or_else(|| name.to_string(), |h| format!("{h}.{name}")),
+            None => name.to_string(),
+        }
+    }
+
     /// The type `tr` of `facts`' file names, as [`qualified_type`] reads it, pinned.
     pub(super) fn pinned_type(&self, facts: &FileFacts, tr: &TypeRef, at: Option<usize>) -> String {
         self.pin(facts, &tr.raw, qualified_type(facts, tr), at)

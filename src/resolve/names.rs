@@ -475,6 +475,160 @@ impl QuerySession {
         files
     }
 
+    /// TS: where module `file` declares what it exports as `name` (`export * from`, `export { a
+    /// as b } from`, `export { default as X } from`, a local `export { a as b }`): file and name.
+    pub(super) fn ts_export_origin(
+        &mut self,
+        file: &Path,
+        name: &str,
+        depth: u8,
+    ) -> Option<(PathBuf, String)> {
+        if depth > 4 {
+            return None;
+        }
+        self.load_files_parallel(&[file.to_path_buf()]);
+        let facts = self.files.get(file)?;
+        if facts
+            .symbols
+            .iter()
+            .any(|s| s.name == name && s.owner_type.is_none())
+            || facts.types.iter().any(|t| t.name == name)
+        {
+            return Some((file.to_path_buf(), name.to_string()));
+        }
+        let lang = facts.lang;
+        let imports = facts.imports.clone();
+        let local = facts
+            .generics
+            .ts_exports
+            .iter()
+            .find(|(e, l)| e == name && l != name)
+            .map(|(_, l)| l.clone());
+        if let Some(local) = local {
+            return self.ts_export_origin(file, &local, depth + 1);
+        }
+        for imp in imports {
+            let next = if imp.local_name == name && imp.original_name != "*" {
+                imp.original_name.as_str()
+            } else if imp.local_name == "*" {
+                name
+            } else {
+                continue;
+            };
+            for f in self.imported_files(file, lang, &imp) {
+                if let Some(hit) = self.ts_export_origin(&f, next, depth + 1) {
+                    return Some(hit);
+                }
+            }
+        }
+        None
+    }
+
+    /// TS: the declaration (file, name) an import of `from` binds to, through re-exports.
+    pub(super) fn ts_import_origin(
+        &mut self,
+        from: &Path,
+        imp: &Import,
+    ) -> Option<(PathBuf, String)> {
+        if imp.original_name == "*" {
+            return None;
+        }
+        self.imported_files(from, LangId::TypeScript, imp)
+            .into_iter()
+            .find_map(|f| self.ts_export_origin(&f, &imp.original_name, 0))
+    }
+
+    /// TS: the declaration a receiver-less call of an imported name binds to.
+    pub(super) fn ts_bare_import_target(
+        &mut self,
+        path: &Path,
+        facts: &FileFacts,
+        call: &CallSite,
+    ) -> Option<(PathBuf, String)> {
+        if call.receiver.is_some() || code_lang(&facts.path, facts.lang) != LangId::TypeScript {
+            return None;
+        }
+        let imp = facts
+            .imports
+            .iter()
+            .find(|i| i.local_name == call.callee_name && i.original_name != "*")?
+            .clone();
+        self.ts_import_origin(path, &imp)
+    }
+
+    /// TS: local names of renamed imports in `path` that a receiver-less call uses and that bind
+    /// to a declaration called `symbol`. shortcut: a file that calls only the alias and never
+    /// spells the original name is not a candidate; upgrade by searching alias names.
+    pub(super) fn ts_import_aliases(
+        &mut self,
+        path: &Path,
+        symbol: &str,
+        candidates: &[PathBuf],
+    ) -> Vec<String> {
+        let Some(facts) = self.files.get(path).cloned() else {
+            return Vec::new();
+        };
+        if code_lang(&facts.path, facts.lang) != LangId::TypeScript {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for imp in &facts.imports {
+            if imp.local_name == symbol
+                || imp.original_name == "*"
+                || !facts
+                    .calls
+                    .iter()
+                    .any(|c| c.receiver.is_none() && c.callee_name == imp.local_name)
+            {
+                continue;
+            }
+            let near = imp.original_name == symbol
+                || self
+                    .imported_files(path, LangId::TypeScript, imp)
+                    .iter()
+                    .any(|f| candidates.contains(f));
+            if near
+                && self
+                    .ts_import_origin(path, imp)
+                    .is_some_and(|(_, n)| n == symbol)
+            {
+                out.push(imp.local_name.clone());
+            }
+        }
+        out
+    }
+
+    /// TS: the module files an imported name denotes when it is a namespace (`import * as b`,
+    /// `import { bns }` of `export * as bns from "./b"`); empty when it is not one.
+    pub(super) fn ts_namespace_files(
+        &mut self,
+        from: &Path,
+        imp: &Import,
+        depth: u8,
+    ) -> Vec<PathBuf> {
+        if depth > 4 {
+            return Vec::new();
+        }
+        let files = self.imported_files(from, LangId::TypeScript, imp);
+        if imp.original_name == "*" {
+            return files;
+        }
+        let mut out = Vec::new();
+        for f in files {
+            self.load_files_parallel(std::slice::from_ref(&f));
+            let inner = self.files.get(&f).and_then(|ff| {
+                ff.imports
+                    .iter()
+                    .find(|i| i.local_name == imp.original_name)
+                    .cloned()
+            });
+            if let Some(inner) = inner {
+                out.extend(self.ts_namespace_files(&f, &inner, depth + 1));
+            }
+        }
+        out
+    }
+
     /// Loads `candidates` and the files they take `symbol` from (`export * from './calc'`,
     /// `export { X } from`, a package `__init__.py` import); returns them all.
     pub(super) fn load_reexports(

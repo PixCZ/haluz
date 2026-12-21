@@ -179,14 +179,47 @@ fn walk(
             source,
         });
     }
+    // TS `export default X` / `export default class X`: `default` names the local declaration.
+    if facts.lang == LangId::TypeScript
+        && node.kind() == "export_statement"
+        && (0..node.child_count()).any(|i| node.child(i).is_some_and(|c| c.kind() == "default"))
+        && let Some(local) = node
+            .child_by_field_name("declaration")
+            .and_then(|d| d.child_by_field_name("name"))
+            .or_else(|| {
+                node.child_by_field_name("value")
+                    .filter(|v| v.kind() == "identifier")
+            })
+    {
+        facts
+            .generics
+            .ts_exports
+            .push(("default".to_string(), node_text(local, src).to_string()));
+    }
     match node.kind() {
         "import_statement" => {
-            extract_imports(node, src, &mut facts.imports);
+            extract_imports(
+                node,
+                src,
+                &mut facts.imports,
+                facts.lang == LangId::TypeScript,
+            );
             return;
         }
         // `export { Hono as HonoBase }`: importers see `HonoBase`, an alias of the local class.
         "export_specifier" => {
             let name = node.child_by_field_name("name").map(|n| node_text(n, src));
+            if facts.lang == LangId::TypeScript
+                && let Some(name) = name
+            {
+                let exported = node
+                    .child_by_field_name("alias")
+                    .map_or(name, |a| node_text(a, src));
+                facts
+                    .generics
+                    .ts_exports
+                    .push((exported.to_string(), name.to_string()));
+            }
             if let (Some(name), Some(alias)) = (name, node.child_by_field_name("alias"))
                 && name.starts_with(char::is_uppercase)
             {
@@ -202,7 +235,12 @@ fn walk(
         }
         // `export { RATE } from './calc'`, `export * from './calc'`: the module passes them on.
         "export_statement" if node.child_by_field_name("source").is_some() => {
-            extract_imports(node, src, &mut facts.imports);
+            extract_imports(
+                node,
+                src,
+                &mut facts.imports,
+                facts.lang == LangId::TypeScript,
+            );
             return;
         }
         "class_declaration"
@@ -740,6 +778,16 @@ fn walk(
             }
         }
         "call_expression" => {
+            // TS `(await import("./lib/b")).g()`: the receiver text names a namespace import.
+            if facts.lang == LangId::TypeScript
+                && let Some(module_path) = dynamic_import_path(node, src)
+            {
+                facts.imports.push(Import {
+                    local_name: node_text(node, src).to_string(),
+                    original_name: "*".to_string(),
+                    module_path,
+                });
+            }
             extract_call(node, src, cur_type, cur_sym, facts);
             // `xs.forEach(s => s.save())`: `s` is an element of `xs`. Other untyped callback
             // params take the callee's declared type: `withSink(0, s => s.write())`.
@@ -975,7 +1023,7 @@ fn value_ref(
     facts.method_refs.extend(site);
 }
 
-fn extract_imports(node: Node<'_>, src: &[u8], out: &mut Vec<Import>) {
+fn extract_imports(node: Node<'_>, src: &[u8], out: &mut Vec<Import>, ts: bool) {
     let module_path = node
         .child_by_field_name("source")
         .map(|s| node_text(s, src).trim_matches(&['"', '\''][..]).to_string())
@@ -984,7 +1032,7 @@ fn extract_imports(node: Node<'_>, src: &[u8], out: &mut Vec<Import>) {
     for child in node.named_children(&mut cursor) {
         match child.kind() {
             "import_clause" | "export_clause" | "namespace_export" => {
-                collect_import_clause(child, src, &module_path, out)
+                collect_import_clause(child, src, &module_path, out, ts)
             }
             _ => {}
         }
@@ -1000,6 +1048,20 @@ fn extract_imports(node: Node<'_>, src: &[u8], out: &mut Vec<Import>) {
             module_path,
         });
     }
+}
+
+/// `import("./lib/a")`: the literal module path of a dynamic import call.
+fn dynamic_import_path(node: Node<'_>, src: &[u8]) -> Option<String> {
+    if node.kind() != "call_expression" || node.child_by_field_name("function")?.kind() != "import"
+    {
+        return None;
+    }
+    let arg = node.child_by_field_name("arguments")?.named_child(0)?;
+    (arg.kind() == "string").then(|| {
+        node_text(arg, src)
+            .trim_matches(&['"', '\''][..])
+            .to_string()
+    })
 }
 
 /// `const { RATE, b: c } = require('./calc')`, `const calc = require('./calc')`.
@@ -1052,8 +1114,29 @@ fn extract_requires(node: Node<'_>, src: &[u8], out: &mut Vec<Import>) {
     }
 }
 
-fn collect_import_clause(node: Node<'_>, src: &[u8], module_path: &str, out: &mut Vec<Import>) {
+fn collect_import_clause(
+    node: Node<'_>,
+    src: &[u8],
+    module_path: &str,
+    out: &mut Vec<Import>,
+    ts: bool,
+) {
     match node.kind() {
+        // TS: a whole-module import is `original_name: "*"`, not a default-import shape.
+        "namespace_import" | "namespace_export" if ts => {
+            let mut cursor = node.walk();
+            let local = node
+                .named_children(&mut cursor)
+                .find(|c| matches!(c.kind(), "identifier" | "string"))
+                .map(|c| node_text(c, src).trim_matches(&['"', '\''][..]).to_string());
+            if let Some(local_name) = local {
+                out.push(Import {
+                    local_name,
+                    original_name: "*".to_string(),
+                    module_path: module_path.to_string(),
+                });
+            }
+        }
         "identifier" => {
             let name = node_text(node, src).to_string();
             out.push(Import {
@@ -1082,7 +1165,7 @@ fn collect_import_clause(node: Node<'_>, src: &[u8], module_path: &str, out: &mu
         _ => {
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
-                collect_import_clause(child, src, module_path, out);
+                collect_import_clause(child, src, module_path, out, ts);
             }
         }
     }
@@ -1238,6 +1321,23 @@ fn extract_var_decls(
             continue;
         };
         let value = child.child_by_field_name("value");
+
+        // TS `const m = await import("./lib/a")`: `m` is the module namespace (§13.3.10).
+        // shortcut: recorded module-wide, not scoped to its function; upgrade if two functions
+        // reuse the name for different modules.
+        if facts.lang == LangId::TypeScript
+            && name_node.kind() == "identifier"
+            && let Some(module_path) = value
+                .map(unwrap_await_and_parens)
+                .and_then(|v| dynamic_import_path(v, src))
+        {
+            facts.imports.push(Import {
+                local_name: node_text(name_node, src).to_string(),
+                original_name: "*".to_string(),
+                module_path,
+            });
+            continue;
+        }
 
         // Top-level or nested `const foo = (a: User) => ...` arrow function definitions.
         if let Some(val) = value
@@ -1704,6 +1804,8 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
                     method: node_text(func, src).to_string(),
                     arg_count,
                 }),
+                // `(await import("./lib/b")).g()`: the namespace, named by this very text.
+                "import" => Some(ReceiverExpr::Ident(node_text(node, src).to_string())),
                 _ => None,
             }
         }

@@ -124,10 +124,18 @@ impl QuerySession {
         // Files the receiver rules decide alone are not judged here.
         let (ruled, headers) = self.rules_scope(defs);
         for path in candidates {
+            let aliases = if owner_type.is_none() {
+                self.ts_import_aliases(path, symbol, candidates)
+            } else {
+                Vec::new()
+            };
+            let aliased = |c: &CallSite| c.receiver.is_none() && aliases.contains(&c.callee_name);
             let has_match = self.files.get(path).is_some_and(|f| {
                 let ci = f.lang.is_case_insensitive();
                 !rules::decided(&ruled, headers, f)
-                    && f.calls.iter().any(|c| wanted(&c.callee_name, ci))
+                    && f.calls
+                        .iter()
+                        .any(|c| wanted(&c.callee_name, ci) || aliased(c))
             });
             if !has_match {
                 continue;
@@ -144,7 +152,7 @@ impl QuerySession {
             };
             let mut operator_uses: HashSet<usize> = HashSet::new();
             for call in &facts.calls {
-                if !wanted(&call.callee_name, ci) {
+                if !wanted(&call.callee_name, ci) && !aliased(call) {
                     continue;
                 }
                 let (matched, overload_miss) =
@@ -488,6 +496,18 @@ impl QuerySession {
         let mut recv_base: Option<String> = None;
         let mut union_unsure = false;
 
+        // TS: a bare call in a query on a module's free functions (`dflt.named`) is theirs only
+        // through an import that binds to one of them (possibly renamed).
+        let ts_module_bare = owner_type.is_some()
+            && call.receiver.is_none()
+            && !defs.is_empty()
+            && defs.iter().all(|d| d.def.owner_type.is_none())
+            && names::code_lang(&facts.path, facts.lang) == LangId::TypeScript;
+        let ts_module_target = if ts_module_bare {
+            self.ts_bare_import_target(path, facts, call)
+        } else {
+            None
+        };
         // The contextual type of `.name()` is unknown: keep it only if the owner defines it.
         let reason = if owner_type.is_some()
             && matches!(call.receiver, Some(ReceiverExpr::Implicit))
@@ -564,6 +584,13 @@ impl QuerySession {
             && defs.iter().any(|d| d.def.kind == SymbolKind::Constructor)
         {
             "new".to_string()
+        } else if ts_module_bare {
+            match ts_module_target {
+                Some((p, n)) if defs.iter().any(|d| d.path == p && d.def.name == n) => {
+                    "import".to_string()
+                }
+                _ => return CallVerdict::Drop(false),
+            }
         } else if owner_type.is_some() {
             let Some(recv) = &call.receiver else {
                 return CallVerdict::Drop(false);
@@ -849,30 +876,60 @@ impl QuerySession {
                 }
             }
         } else {
+            // TS: a module receiver reaches `home` only through what that module exports.
+            let ts_imp = match (&call.receiver, home.as_deref()) {
+                (Some(ReceiverExpr::Ident(n)), Some(_))
+                    if owner_type.is_none()
+                        && names::code_lang(&facts.path, facts.lang) == LangId::TypeScript =>
+                {
+                    facts.imports.iter().find(|i| i.local_name == *n).cloned()
+                }
+                _ => None,
+            };
+            let ts_reach: Option<bool> = match (ts_imp, home.as_deref()) {
+                (Some(imp), Some(h)) => {
+                    let files = self.ts_namespace_files(path, &imp, 0);
+                    if files.is_empty() {
+                        None
+                    } else {
+                        Some(files.iter().any(|f| {
+                            self.ts_export_origin(f, &call.callee_name, 0)
+                                .is_some_and(|(p, _)| p == *h)
+                        }))
+                    }
+                }
+                _ => None,
+            };
+            // TS: `import { g as gee }` binds `gee()` to the declaration it exports.
+            let ts_renamed = self
+                .ts_bare_import_target(path, facts, call)
+                .filter(|(_, n)| *n != call.callee_name);
             match &call.receiver {
+                Some(_) if ts_reach == Some(false) => return CallVerdict::Drop(false),
                 // A free function named with its file is reached through a receiver
                 // only when that names its module (`util.save`, Go `st.Open`), not on
                 // a value (`this.users.save(u)`). Python `pkg.util.save`: its last part.
                 Some(recv)
-                    if home.as_deref().is_some_and(|h| {
-                        let name = match recv {
-                            ReceiverExpr::Ident(n) => Some(n),
-                            ReceiverExpr::FieldChain(c)
-                                if c.first().is_some_and(|f| f != "this") =>
-                            {
-                                c.last()
-                            }
-                            _ => None,
-                        };
-                        !name.is_some_and(|n| {
-                            in_module(h, n)
-                                || facts.imports.iter().any(|i| {
-                                    i.local_name == *n
-                                        && (i.original_name == "*"
-                                            || in_module(h, &module_dir_name(i)))
-                                })
-                        })
-                    }) =>
+                    if ts_reach.is_none()
+                        && home.as_deref().is_some_and(|h| {
+                            let name = match recv {
+                                ReceiverExpr::Ident(n) => Some(n),
+                                ReceiverExpr::FieldChain(c)
+                                    if c.first().is_some_and(|f| f != "this") =>
+                                {
+                                    c.last()
+                                }
+                                _ => None,
+                            };
+                            !name.is_some_and(|n| {
+                                in_module(h, n)
+                                    || facts.imports.iter().any(|i| {
+                                        i.local_name == *n
+                                            && (i.original_name == "*"
+                                                || in_module(h, &module_dir_name(i)))
+                                    })
+                            })
+                        }) =>
                 {
                     return CallVerdict::Drop(false);
                 }
@@ -942,6 +999,19 @@ impl QuerySession {
                 }) =>
                 {
                     "new".to_string()
+                }
+                None if ts_renamed.is_some() => {
+                    let kept = ts_renamed.as_ref().is_some_and(|(p, n)| {
+                        owner_type.is_none()
+                            && defs.iter().any(|d| {
+                                d.path == *p && d.def.name == *n && d.def.owner_type.is_none()
+                            })
+                            && home.as_ref().is_none_or(|h| h == p)
+                    });
+                    if !kept {
+                        return CallVerdict::Drop(false);
+                    }
+                    "import alias".to_string()
                 }
                 None if elsewhere.contains(path) => {
                     return CallVerdict::Drop(false);

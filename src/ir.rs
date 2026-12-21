@@ -1112,6 +1112,9 @@ pub struct Generics {
     pub cs_constraints: Vec<(usize, String, Vec<String>)>,
     /// C#: `interface IProd<out T>`: type name and each type parameter's `out`, `in` or empty.
     pub variance: Vec<(String, Vec<&'static str>)>,
+    /// TS: a name the module exports and the local declaration it names (`export { a as b }`:
+    /// (b, a); `export default X`, `export default class X`: (default, X)).
+    pub ts_exports: Vec<(String, String)>,
 }
 
 /// Name, aliased type, the declaration's byte, and in a block or a class body the bytes where

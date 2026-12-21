@@ -126,6 +126,23 @@ impl QuerySession {
                     .map(|r| (r.base.clone(), t.clone()))
             }
             ReceiverExpr::Constructed(t) => {
+                // TS: a re-exported or renamed class is the declaration the import binds to.
+                // shortcut: `Cast` and static receivers of such a class keep the one-import
+                // path; upgrade when needed.
+                if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript
+                    && let Some(imp) = facts
+                        .imports
+                        .iter()
+                        .find(|i| i.local_name == *t && i.original_name != "*")
+                        .cloned()
+                    && let Some((file, name)) = self.ts_import_origin(file_path, &imp)
+                    && (name != *t
+                        || !self
+                            .imported_files(file_path, LangId::TypeScript, &imp)
+                            .contains(&file))
+                {
+                    return Some((self.ts_pinned(&file, &name, facts), "new".to_string()));
+                }
                 let resolved = self.pin(
                     facts,
                     t,

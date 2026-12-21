@@ -1125,6 +1125,102 @@ const GAPS: &[Case] = &[
             Has("B.onlyB", "// u-field", "exact: B"),
         ],
     },
+    // TS "Modules": a module receiver reaches only what that module exports (`export *`,
+    // `export * as ns`), not every file in its directory.
+    Case {
+        lang: "ts-spec-module-barrel",
+        files: &[
+            (
+                "lib/a.ts",
+                "export function f(): void {}\nexport function g(): void {}\n",
+            ),
+            (
+                "lib/b.ts",
+                "export function f(): void {}\nexport function g(): void {}\n",
+            ),
+            (
+                "lib/index.ts",
+                "export * from \"./a\";\nexport * as bns from \"./b\";\n",
+            ),
+            (
+                "main.ts",
+                "import * as barrel from \"./lib\";\nimport { bns } from \"./lib\";\nbarrel.f(); // m-star\nbns.g(); // m-ns\n",
+            ),
+        ],
+        checks: &[
+            Has("lib/a.ts f", "// m-star", "exact"),
+            Not("lib/b.ts f", "// m-star", ""),
+            Has("lib/b.ts g", "// m-ns", "exact"),
+            Not("lib/a.ts g", "// m-ns", ""),
+        ],
+    },
+    // TS "Modules": a bare call through a renamed import binds to the declaration it exports.
+    Case {
+        lang: "ts-spec-module-alias",
+        files: &[
+            ("lib/a.ts", "export function g(): void {}\n"),
+            ("lib/b.ts", "export function g(): void {}\n"),
+            ("lib/index.ts", "export { g as bg } from \"./b\";\n"),
+            (
+                "d.ts",
+                "export default function (): void {}\nexport const named = (): void => {};\nexport { named as renamed };\n",
+            ),
+            (
+                "main.ts",
+                "import { g as gee } from \"./lib/a\";\nimport { bg } from \"./lib\";\nimport d, { named, renamed } from \"./d\";\nd();\ngee(); // m-alias\nbg(); // m-re\nnamed(); // m-named\nrenamed(); // m-renamed\n",
+            ),
+        ],
+        checks: &[
+            Has("lib/a.ts g", "// m-alias", "exact"),
+            Not("lib/b.ts g", "// m-alias", ""),
+            Has("lib/b.ts g", "// m-re", "exact"),
+            Not("lib/a.ts g", "// m-re", ""),
+            Has("d.named", "// m-named", "exact"),
+            Has("named", "// m-renamed", "exact"),
+        ],
+    },
+    // TS "Modules": `new X()` of a re-exported, renamed or default class is that declaration's.
+    Case {
+        lang: "ts-spec-module-reexport-class",
+        files: &[
+            (
+                "lib/a.ts",
+                "export class K { m(): void {} }\nexport default class Def { dm(): void {} }\n",
+            ),
+            ("lib/b.ts", "export class K { m(): void {} }\n"),
+            (
+                "lib/index.ts",
+                "export { K as BK } from \"./b\";\nexport { default as DefAgain } from \"./a\";\n",
+            ),
+            (
+                "main.ts",
+                "import { BK, DefAgain } from \"./lib\";\nnew BK().m(); // m-bk\nnew DefAgain().dm(); // m-def\n",
+            ),
+        ],
+        checks: &[
+            Has("lib/b.ts K.m", "// m-bk", "exact"),
+            Not("lib/a.ts K.m", "// m-bk", ""),
+            Has("Def.dm", "// m-def", "exact"),
+        ],
+    },
+    // TS "Modules": `await import("x")` is the module namespace, as `import * as m`.
+    Case {
+        lang: "ts-spec-module-dynamic-import",
+        files: &[
+            ("lib/a.ts", "export function f(): void {}\n"),
+            ("lib/b.ts", "export function f(): void {}\n"),
+            (
+                "main.ts",
+                "async function dyn(): Promise<void> {\n  const m = await import(\"./lib/a\");\n  m.f(); // m-dyn-local\n  (await import(\"./lib/b\")).f(); // m-dyn-inline\n}\ndyn();\n",
+            ),
+        ],
+        checks: &[
+            Has("lib/a.ts f", "// m-dyn-local", "exact"),
+            Not("lib/b.ts f", "// m-dyn-local", ""),
+            Has("lib/b.ts f", "// m-dyn-inline", "exact"),
+            Not("lib/a.ts f", "// m-dyn-inline", ""),
+        ],
+    },
     // A bare free-function query: a typed value's call of the name is its type's method, listed
     // as probable; the module-qualified call is the function's.
     Case {
