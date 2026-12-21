@@ -15855,10 +15855,62 @@ fn defs_section(out: &str) -> &str {
 
 static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
 
-#[test]
-fn same_scenario_resolves_in_every_language() {
+/// The group a case runs in: its `lang` up to the second `-` when that is a group (`csharp-spec`),
+/// else up to the first (`go`), else `other`; so every case runs in exactly one group.
+fn group(lang: &str) -> &'static str {
+    let mut parts = lang.split('-');
+    let one = parts.next().unwrap_or(lang);
+    let two = parts.next().map(|b| format!("{one}-{b}"));
+    let pick = |n: &str| GROUPS.iter().copied().find(|g| *g == n);
+    two.as_deref()
+        .and_then(pick)
+        .or_else(|| pick(one))
+        .unwrap_or(OTHER)
+}
+
+const OTHER: &str = "other";
+
+/// One `#[test]` per group so the harness runs them on all cores; `matrix_other` takes every
+/// case whose `lang` names no group.
+macro_rules! matrix_groups {
+    ($($test:ident => $group:literal,)*) => {
+        const GROUPS: &[&str] = &[$($group),*];
+        $(#[test] fn $test() { run_group($group); })*
+        #[test]
+        fn matrix_other() {
+            run_group(OTHER);
+        }
+    };
+}
+
+matrix_groups! {
+    matrix_csharp_spec => "csharp-spec",
+    matrix_csharp => "csharp",
+    matrix_go_spec => "go-spec",
+    matrix_go_rules => "go-rules",
+    matrix_go => "go",
+    matrix_cpp_rules => "cpp-rules",
+    matrix_cpp => "cpp",
+    matrix_java => "java",
+    matrix_dart => "dart",
+    matrix_rust => "rust",
+    matrix_ts => "ts",
+    matrix_typescript => "typescript",
+    matrix_python => "python",
+    matrix_vb => "vb",
+    matrix_pascal => "pascal",
+    matrix_swift => "swift",
+    matrix_scala => "scala",
+    matrix_ruby => "ruby",
+    matrix_php => "php",
+    matrix_kotlin => "kotlin",
+}
+
+fn run_group(name: &str) {
     let mut failures = Vec::new();
-    for case in CASES.iter().chain(HIERARCHY).chain(GAPS) {
+    let mut ran = 0;
+    for case in (CASES.iter().chain(HIERARCHY).chain(GAPS)).filter(|c| group(c.lang) == name) {
+        ran += 1;
         let dir: PathBuf = std::env::temp_dir().join(format!(
             "haluz_matrix_{}_{}_{}",
             case.lang,
@@ -15911,6 +15963,7 @@ fn same_scenario_resolves_in_every_language() {
         }
         let _ = fs::remove_dir_all(&dir);
     }
+    assert!(ran > 0, "matrix group {name} has no cases");
     assert!(
         failures.is_empty(),
         "{} matrix failure(s):\n\n{}",
