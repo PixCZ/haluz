@@ -1130,6 +1130,19 @@ pub struct Generics {
 /// it is meant.
 pub type TypeAlias = (String, String, usize, Option<(usize, usize)>);
 
+/// A type named where no field, parameter, local or call records it (Java `o instanceof T`,
+/// `T.class`, `permits T`): a usage of that type for `collect_type_usages`.
+#[derive(Debug, Clone)]
+pub struct TypeUse {
+    /// The type as written (`A`, `p.A`, `A[]`).
+    pub raw: String,
+    pub line: usize,
+    /// What the row names as its place: the enclosing symbol's `qualified_name`, else the type.
+    pub enclosing: String,
+    /// The row's reason: `instanceof`, `class literal`, `permits`.
+    pub reason: &'static str,
+}
+
 #[derive(Debug, Clone)]
 pub struct FileFacts {
     pub path: PathBuf,
@@ -1152,6 +1165,8 @@ pub struct FileFacts {
     /// Type parameters and generic supertypes of this file's types (Java and C# so far); lets a
     /// return type `T` of an inherited method become `User` for `extends BaseService<User, Long>`.
     pub generics: Generics,
+    /// Written type uses not recorded by a field, param, local or call (Java so far).
+    pub type_uses: Vec<TypeUse>,
 }
 
 impl SymbolDef {
@@ -1221,6 +1236,7 @@ impl FileFacts {
             top_locals: Vec::new(),
             fn_aliases: Vec::new(),
             generics: Generics::default(),
+            type_uses: Vec::new(),
         }
     }
 }

@@ -8,7 +8,7 @@ use tree_sitter::{Language, Node, Tree};
 use crate::ir::{
     ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LangId, LocalBinding, MOD_DEFAULT,
     MOD_NO_BODY, MOD_PRIVATE, MOD_PROTECTED, MOD_PUBLIC, MOD_STATIC, ParamDef, PrimitiveType,
-    ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
+    ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, TypeUse,
     normalize_type_name, split_top_level,
 };
 use crate::lang::{
@@ -267,6 +267,7 @@ impl LanguageLayer for JavaLayer {
             top_locals: Vec::new(),
             fn_aliases: Vec::new(),
             generics: crate::ir::Generics::default(),
+            type_uses: Vec::new(),
         };
         let empty_bounds = HashMap::new();
         walk(
@@ -404,6 +405,15 @@ fn walk(
                     "superclass" | "super_interfaces" | "extends_interfaces"
                 ) {
                     collect_type_names(child, src, &mut supertypes);
+                }
+            }
+            if let Some(permits) = node.child_by_field_name("permits") {
+                for list in named(permits) {
+                    if list.kind() == "type_list" {
+                        for t in named(list) {
+                            push_type_use(facts, t, src, None, Some(&type_name), "permits");
+                        }
+                    }
                 }
             }
 
@@ -670,6 +680,11 @@ fn walk(
         }
         // `for (Storage s : all)`, `try (Storage t = ...)`, `o instanceof Storage m`.
         "enhanced_for_statement" | "resource" | "instanceof_expression" => {
+            if node.kind() == "instanceof_expression"
+                && let Some(right) = node.child_by_field_name("right")
+            {
+                push_type_use(facts, right, src, cur_sym, cur_type, "instanceof");
+            }
             // `try (Scope s = ...) { }` closes `s` at its end: an implicit `s.close()`.
             if node.kind() == "resource"
                 && let Some(name) = node.child_by_field_name("name")
@@ -1142,6 +1157,11 @@ fn walk(
                 });
             }
         }
+        "class_literal" => {
+            if let Some(t) = node.named_child(0) {
+                push_type_use(facts, t, src, cur_sym, cur_type, "class literal");
+            }
+        }
         _ => {}
     }
 
@@ -1149,6 +1169,31 @@ fn walk(
     for child in node.named_children(&mut cursor) {
         walk(child, src, cur_type, cur_sym, type_bounds, facts);
     }
+}
+
+fn push_type_use(
+    facts: &mut FileFacts,
+    t: Node<'_>,
+    src: &[u8],
+    cur_sym: Option<usize>,
+    cur_type: Option<&str>,
+    reason: &'static str,
+) {
+    let raw = node_text(t, src).trim();
+    if raw.is_empty() {
+        return;
+    }
+    let enclosing = cur_sym
+        .and_then(|idx| facts.symbols.get(idx))
+        .map(|s| s.qualified_name())
+        .or_else(|| cur_type.map(str::to_string))
+        .unwrap_or_else(|| "<top-level>".to_string());
+    facts.type_uses.push(TypeUse {
+        raw: raw.to_string(),
+        line: t.start_position().row + 1,
+        enclosing,
+        reason,
+    });
 }
 
 fn collect_type_names(node: Node<'_>, src: &[u8], out: &mut Vec<String>) {

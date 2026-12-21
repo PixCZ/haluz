@@ -41,6 +41,7 @@ impl LanguageLayer for PythonLayer {
             top_locals: Vec::new(),
             fn_aliases: Vec::new(),
             generics: crate::ir::Generics::default(),
+            type_uses: Vec::new(),
         };
         walk(tree.root_node(), source, None, None, &mut facts);
         facts

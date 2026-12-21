@@ -190,6 +190,7 @@ fn empty_facts(path: &Path, lang: LangId) -> FileFacts {
         top_locals: Vec::new(),
         fn_aliases: Vec::new(),
         generics: crate::ir::Generics::default(),
+        type_uses: Vec::new(),
     }
 }
 

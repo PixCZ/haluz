@@ -1273,6 +1273,22 @@ class O {
             Has("Ann.value", "// j-ann", "exact: Ann"),
         ],
     },
+    Case {
+        lang: "java-spec-type-usages",
+        files: &[(
+            "T.java",
+            "class A {}\nclass B {}\nsealed interface Sh permits Ci, Re {}\nfinal class Ci implements Sh {}\nfinal class Re implements Sh {}\nclass U {\n  void use(Object o) {\n    if (o instanceof A) { } // u-inst\n    Class<?> k = A.class; // u-clit\n    Class<?> j = B.class; // u-other\n    String n = A.class.getName(); // u-clit-recv\n  }\n}\n",
+        )],
+        checks: &[
+            Has("A", "// u-inst", "exact: instanceof"),
+            Has("A", "// u-clit", "exact: class literal"),
+            Has("A", "// u-clit-recv", "class literal"),
+            Not("A", "// u-other", ""),
+            Has("Ci", "permits Ci", "exact: permits"),
+            Has("Re", "permits Ci", "exact: permits"),
+            Not("Sh", "permits Ci", ""),
+        ],
+    },
     // Handbook "Narrowing > Assignments": an assignment narrows a union-declared variable.
     Case {
         lang: "ts-spec-assignment-narrowing",

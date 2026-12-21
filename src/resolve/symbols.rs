@@ -1081,6 +1081,24 @@ impl QuerySession {
                     });
                 }
             }
+
+            // 5. Type names no other step records (Java `instanceof`, class literals, `permits`).
+            for u in &facts.type_uses {
+                if mentions(&TypeRef::from_raw(&u.raw), &local_names)
+                    && seen.insert((path.clone(), u.line))
+                {
+                    usages.push(MatchedCall {
+                        path: path.clone(),
+                        line: u.line,
+                        enclosing: u.enclosing.clone(),
+                        confidence: Confidence::Exact,
+                        reason: u.reason.to_string(),
+                        snippet: line_snippet_1based(src, u.line),
+                        sort_rank: 3,
+                        arity: None,
+                    });
+                }
+            }
         }
 
         usages.sort_by(|a, b| {

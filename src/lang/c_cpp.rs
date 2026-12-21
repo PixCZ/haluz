@@ -70,6 +70,7 @@ fn extract_c_cpp(lang: LangId, path: &Path, source: &[u8], tree: &Tree) -> FileF
         top_locals: Vec::new(),
         fn_aliases: Vec::new(),
         generics: crate::ir::Generics::default(),
+        type_uses: Vec::new(),
     };
     walk(tree.root_node(), source, None, None, &mut facts);
     facts

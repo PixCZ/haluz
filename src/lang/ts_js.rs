@@ -74,6 +74,7 @@ fn extract_ts_js(lang: LangId, path: &Path, source: &[u8], tree: &Tree) -> FileF
         top_locals: Vec::new(),
         fn_aliases: Vec::new(),
         generics: crate::ir::Generics::default(),
+        type_uses: Vec::new(),
     };
     let empty_bounds = HashMap::new();
     walk(

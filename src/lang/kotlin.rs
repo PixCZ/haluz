@@ -42,6 +42,7 @@ impl LanguageLayer for KotlinLayer {
             top_locals: Vec::new(),
             fn_aliases: Vec::new(),
             generics: crate::ir::Generics::default(),
+            type_uses: Vec::new(),
         };
         let empty_bounds = HashMap::new();
         let patched = if tree.root_node().has_error() {

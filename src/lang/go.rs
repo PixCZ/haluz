@@ -41,6 +41,7 @@ impl LanguageLayer for GoLayer {
             top_locals: Vec::new(),
             fn_aliases: Vec::new(),
             generics: crate::ir::Generics::default(),
+            type_uses: Vec::new(),
         };
         walk(tree.root_node(), source, None, None, None, &mut facts);
         defined_over_local(&mut facts, source);
