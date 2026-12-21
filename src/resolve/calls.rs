@@ -948,7 +948,7 @@ impl QuerySession {
                         })
                         .collect();
                     if facts.lang == LangId::Java {
-                        self.java_inherited_binding(call, &resolved_base, owner, &own)
+                        self.java_inherited_binding(call, &resolved_base, owner, &own, &how)
                     } else {
                         self.cs_inherited_binding(facts, call, &resolved_base, owner, &own)
                     }

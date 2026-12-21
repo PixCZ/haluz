@@ -1,6 +1,6 @@
 //! Supertypes and subtypes: inherited methods' return types and subtype checks.
 
-use crate::ir::MOD_PRIVATE;
+use crate::ir::{MOD_PRIVATE, MOD_STATIC};
 
 use super::*;
 
@@ -316,20 +316,24 @@ impl QuerySession {
         Some(!hidden)
     }
 
-    /// Java (JLS 8.4.8, 8.4.8.4, 6.6.1): a call on `recv` binds to `owner`'s method (`Some(true)`),
-    /// to another declaration (`Some(false)`), or may run either (`None`).
+    /// Java (JLS 8.4.8, 8.4.8.2, 8.4.8.4, 6.6.1, 15.12.4.1, 15.12.4.4): a call on `recv` binds to
+    /// `owner`'s method (`Some(true)`), to another declaration (`Some(false)`), or may run either
+    /// (`None`).
     pub(super) fn java_inherited_binding(
         &self,
         call: &CallSite,
         recv: &str,
         owner: &str,
         own: &[&SymbolDef],
+        how: &str,
     ) -> Option<bool> {
         if own.is_empty() || recv == owner {
             return None;
         }
         let java = |f: &FileFacts| f.lang == LangId::Java;
         let private = |s: &SymbolDef| s.decl.has(MOD_PRIVATE);
+        let stat = |s: &SymbolDef| s.decl.has(MOD_STATIC);
+        let nonvirtual = how == "super";
         let declared = |ty: &str| -> Vec<&SymbolDef> {
             self.named_members(&call.callee_name)
                 .filter(|(f, s)| {
@@ -341,8 +345,12 @@ impl QuerySession {
                 .map(|(_, s)| s)
                 .collect()
         };
-        // Up: a private method is not inherited, so nothing below overrides it (6.6.1).
+        // Up: a static method is never reached from a supertype (8.4.8.2, 15.12.4.1); a private
+        // method is not inherited, so nothing below overrides it (6.6.1).
         if self.is_subtype_of(owner, recv) {
+            if own.iter().all(|s| stat(s)) {
+                return Some(false);
+            }
             let mine = declared(recv);
             return (!mine.is_empty() && mine.iter().all(|s| private(s))).then_some(false);
         }
@@ -367,7 +375,12 @@ impl QuerySession {
             if !mine.is_empty() {
                 // Declared again below the owner: an override or an overload, either may run.
                 if self.is_subtype_of(&t, owner) {
-                    return None;
+                    let same = mine
+                        .iter()
+                        .any(|m| own.iter().any(|o| o.params.len() == m.params.len()));
+                    let hides = own.iter().all(|s| stat(s)) && mine.iter().all(|m| stat(m));
+                    // 8.4.8.2: a static of the same arity below hides it; 15.12.4.4: `super` never dispatches.
+                    return (same && (hides || nonvirtual)).then_some(false);
                 }
                 // 8.4.8.4: a class method of the same arity wins over the interface's default.
                 beaten |= owner_iface

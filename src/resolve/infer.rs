@@ -945,6 +945,23 @@ impl QuerySession {
                 .first()?;
             return Some((self.pinned_name(facts, sup), "super".to_string()));
         }
+        // Java `T.super.m()` (15.12.1): T is an interface, or a lexically enclosing class whose
+        // superclass is meant.
+        if facts.lang == LangId::Java
+            && let Some(t) = name.strip_suffix(".super")
+        {
+            let class = facts
+                .types
+                .iter()
+                .find(|td| td.name == t && td.kind == TypeKind::Class);
+            return match class {
+                Some(td) => Some((
+                    self.pinned_name(facts, td.supertypes.first()?),
+                    "super".into(),
+                )),
+                None => Some((self.pinned_name(facts, t), "super".into())),
+            };
+        }
 
         if let Some(sym_idx) = enclosing_sym
             && let Some(sym) = facts.symbols.get(sym_idx)

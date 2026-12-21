@@ -1192,6 +1192,22 @@ class O {
             Not("Q.pv", "// e-priv-up", ""),
         ],
     },
+    Case {
+        lang: "java-spec-static-members",
+        files: &[(
+            "S.java",
+            "class S {\n  static class C1 { void m() {} }\n  static class Sa { static void sm() {} }\n  static class Sb extends Sa { static void sm() {} }\n  static class Sc extends Sb {}\n  interface I { C1 K = new C1(); default void dm() {} }\n  interface JJ extends I { default void dm() {} }\n  static class Impl implements JJ {\n    public void dm() { JJ.super.dm(); } // f-super\n    void k() { K.m(); } // f-const-inh\n  }\n  static void run() {\n    Sb.sm(); // f-hide\n    Sc.sm(); // f-hide-inh\n    Sa a = new Sb();\n    a.sm(); // f-static-decl\n    I.K.m(); // f-const\n  }\n}\n",
+        )],
+        checks: &[
+            Not("Sa.sm", "// f-hide", ""),
+            Has("Sb.sm", "// f-hide-inh", "exact: inherited by Sc"),
+            Not("Sb.sm", "// f-static-decl", ""),
+            Not("I.dm", "// f-super", ""),
+            Has("JJ.dm", "// f-super", "exact: JJ (super)"),
+            Has("C1.m", "// f-const", "exact: C1"),
+            Has("C1.m", "// f-const-inh", "exact: C1"),
+        ],
+    },
     // Handbook "Narrowing > Assignments": an assignment narrows a union-declared variable.
     Case {
         lang: "ts-spec-assignment-narrowing",

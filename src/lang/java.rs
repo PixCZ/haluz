@@ -414,7 +414,7 @@ fn walk(
             if let Some(body) = node.child_by_field_name("body") {
                 let mut bcursor = body.walk();
                 for member in body.named_children(&mut bcursor) {
-                    if member.kind() == "field_declaration" {
+                    if matches!(member.kind(), "field_declaration" | "constant_declaration") {
                         extract_fields(member, src, &class_bounds, &mut fields);
                     }
                 }
@@ -940,6 +940,14 @@ fn walk(
                             Some(ReceiverExpr::Constructed(next_anon_name(
                                 cur_type.unwrap_or_default(),
                                 facts,
+                            )))
+                        } else if o.kind() != "super"
+                            && named(node).into_iter().any(|c| c.kind() == "super")
+                        {
+                            // `T.super.m()`: the grammar puts `super` beside `object`.
+                            Some(ReceiverExpr::Ident(format!(
+                                "{}.super",
+                                normalize_type_name(node_text(o, src))
                             )))
                         } else {
                             parse_receiver(o, src)
