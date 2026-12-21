@@ -725,6 +725,7 @@ pub fn parse_files_parallel(
                     .any(|p| s.strip_prefix(p).is_some_and(is))
             };
             let indexer = f.lang == LangId::CSharp;
+            let java = f.lang == LangId::Java;
             let ts = f.lang == LangId::TypeScript;
             let inside: Vec<bool> = f
                 .symbols
@@ -739,16 +740,18 @@ pub fn parse_files_parallel(
                     || c.enclosing_symbol
                         .is_some_and(|i| inside.get(i).copied().unwrap_or(false))
             };
-            // C# `Inf.Id(a).N()`: `cs_infer` reads the arguments of the generic call the kept
-            // call's receiver is a result of, so those sites stay too.
+            // C# `Inf.Id(a).N()` and Java `id(new C1()).m()`: `cs_infer` reads the arguments of
+            // the generic call the kept call's receiver is a result of, so those sites stay too.
             let mut chain = std::collections::HashSet::new();
             let mut lambdas = std::collections::HashSet::new();
-            if indexer {
+            if indexer || java {
                 for c in f.calls.iter().filter(|c| wanted(c)) {
                     c.receiver
                         .iter()
                         .for_each(|r| cs_chain_methods(r, &mut chain));
                 }
+            }
+            if indexer {
                 for l in f
                     .symbols
                     .iter()
@@ -798,7 +801,8 @@ pub fn parse_files_parallel(
             };
             f.calls.retain(|c| {
                 wanted(c)
-                    || (indexer && (chain.contains(c.callee_name.as_str()) || takes(c)))
+                    || ((indexer || java) && chain.contains(c.callee_name.as_str()))
+                    || (indexer && takes(c))
                     || (ts && ts_chain.contains(c.callee_name.as_str()))
             });
             f.method_refs.retain(|r| is(&r.callee_name));

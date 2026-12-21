@@ -428,6 +428,37 @@ impl QuerySession {
                 arg_count,
                 class,
             } => {
+                // Java JLS 15.12.2.1: written type arguments `<C2>`.
+                if facts.lang == LangId::Java
+                    && let Some(w) = class.strip_prefix('<').and_then(|c| c.strip_suffix('>'))
+                {
+                    if let Some(raw) = self.call_raw(
+                        facts,
+                        call.enclosing_symbol,
+                        call.enclosing_type.as_deref(),
+                        call.byte_offset,
+                        receiver.as_deref(),
+                        method,
+                        *arg_count,
+                        Some(w),
+                    ) && let ty = self.pinned_type(facts, &TypeRef::from_raw(&raw), None)
+                        && !ty.is_empty()
+                        && !is_type_param(&ty)
+                    {
+                        return Some((ty, format!("lookup {method}<>()")));
+                    }
+                    return self.resolve_receiver_type(
+                        file_path,
+                        facts,
+                        call,
+                        &ReceiverExpr::CallChain {
+                            receiver: receiver.clone(),
+                            method: method.clone(),
+                            arg_count: *arg_count,
+                        },
+                        depth + 1,
+                    );
+                }
                 let dotnet = facts.lang.is_cs_vb();
                 // C#/VB `Get<IRepo, int>`: the explicit type arguments.
                 let type_arg = |i: usize| {
@@ -526,7 +557,7 @@ impl QuerySession {
                 // C# `Build<Maker>()`: the written type arguments in the method's result type; a
                 // constrained `T` (held as its bound) and `Shelf<T>` too.
                 if facts.lang == LangId::CSharp
-                    && let Some(raw) = self.cs_call_raw(
+                    && let Some(raw) = self.call_raw(
                         facts,
                         call.enclosing_symbol,
                         call.enclosing_type.as_deref(),
@@ -568,7 +599,7 @@ impl QuerySession {
                 if how == "super" && !call.callee_name.is_empty() {
                     return Some((self.nearest_declaring(&ty, &call.callee_name, facts), how));
                 }
-                if facts.lang == LangId::CSharp
+                if matches!(facts.lang, LangId::CSharp | LangId::Java)
                     && matches!(how.as_str(), "param" | "static")
                     && !call.callee_name.is_empty()
                     && let Some(cons) = facts
@@ -1649,11 +1680,11 @@ impl QuerySession {
                 depth,
             );
         }
-        // C# §8.4.2, §12.6.3: a result type naming a type parameter, of the receiver's type or
-        // of the method itself (inferred from the arguments). No name test: a class may be
-        // called `A`.
-        if facts.lang == LangId::CSharp
-            && let Some(raw) = self.cs_call_raw(
+        // C# §8.4.2, §12.6.3; Java JLS 15.12.2.6: a result type naming a type parameter, of the
+        // receiver's type or of the method itself (inferred from the arguments). No name test for
+        // C#: a class may be called `A`.
+        if matches!(facts.lang, LangId::CSharp | LangId::Java)
+            && let Some(raw) = self.call_raw(
                 facts,
                 enclosing_sym,
                 enclosing_type,
@@ -1666,6 +1697,7 @@ impl QuerySession {
             && cs_tuple_elems(&raw).is_none()
             && let ty = self.pinned_type(facts, &TypeRef::from_raw(&raw), None)
             && !ty.is_empty()
+            && (facts.lang != LangId::Java || !is_type_param(&ty))
         {
             return Some(ty);
         }
@@ -2033,8 +2065,30 @@ impl QuerySession {
             }
             // `new List<Invoice> { inv }`: the type as written.
             ReceiverExpr::Constructed(t) if !t.starts_with('<') => return Some(t.clone()),
+            // Java JLS 15.12.2.1: written type arguments `<C2>`, passed to `call_raw`.
+            ReceiverExpr::Lookup {
+                receiver,
+                method,
+                arg_count,
+                class,
+            } if facts.lang == LangId::Java
+                && let Some(w) = class.strip_prefix('<').and_then(|c| c.strip_suffix('>')) =>
+            {
+                return self.call_raw(
+                    facts,
+                    enclosing_sym,
+                    enclosing_type,
+                    byte_offset,
+                    receiver.as_deref(),
+                    method,
+                    *arg_count,
+                    Some(w),
+                );
+            }
             // `client.fetch(Foo.class, n)` of `<T> Optional<T> fetch(Class<T>, String)`.
-            ReceiverExpr::Lookup { method, class, .. } if facts.lang == LangId::Java => {
+            ReceiverExpr::Lookup { method, class, .. }
+                if facts.lang == LangId::Java && !class.starts_with('<') =>
+            {
                 return std::iter::once(facts)
                     .chain(self.files.values())
                     .flat_map(|f| &f.symbols)
@@ -2047,6 +2101,25 @@ impl QuerySession {
                         ))
                     });
             }
+            // Java JLS 15.12.2.6: a call's result, its type parameters filled in.
+            ReceiverExpr::CallChain {
+                receiver,
+                method,
+                arg_count,
+            } if facts.lang == LangId::Java
+                && let Some(raw) = self.call_raw(
+                    facts,
+                    enclosing_sym,
+                    enclosing_type,
+                    byte_offset,
+                    receiver.as_deref(),
+                    method,
+                    *arg_count,
+                    None,
+                ) =>
+            {
+                return Some(raw);
+            }
             // C# `duo.Swap()`, `Inf.Id(a)`, `Build<Maker>()`: a call's result, its type
             // parameters filled in.
             ReceiverExpr::CallChain {
@@ -2054,7 +2127,7 @@ impl QuerySession {
                 method,
                 arg_count,
             } if facts.lang == LangId::CSharp => {
-                return self.cs_call_raw(
+                return self.call_raw(
                     facts,
                     enclosing_sym,
                     enclosing_type,
@@ -2071,7 +2144,7 @@ impl QuerySession {
                 arg_count,
                 class,
             } if facts.lang == LangId::CSharp => {
-                return self.cs_call_raw(
+                return self.call_raw(
                     facts,
                     enclosing_sym,
                     enclosing_type,
@@ -2132,7 +2205,7 @@ impl QuerySession {
                 method,
                 arg_count,
             } if facts.lang == LangId::CSharp
-                && let Some(raw) = this.cs_call_raw(
+                && let Some(raw) = this.call_raw(
                     facts,
                     enclosing_sym,
                     enclosing_type,

@@ -1208,6 +1208,24 @@ class O {
             Has("C1.m", "// f-const-inh", "exact: C1"),
         ],
     },
+    Case {
+        lang: "java-spec-generic-inference",
+        files: &[(
+            "G.java",
+            "class G {\n  static class C1 { void m() {} }\n  static class C2 { void m() {} }\n  static class Ab { void n() {} }\n  interface Jx { void jm(); }\n  static class AJ extends Ab implements Jx { public void jm() {} }\n  static class Box<T> {\n    T item;\n    Box(T t) { item = t; }\n    T get() { return item; }\n    <R> Box<R> map(R r) { return new Box<>(r); }\n  }\n  static <T> T id(T t) { return t; }\n  static <T extends Ab & Jx> void inter(T t) {\n    t.jm(); // g-inter\n    t.n(); // g-inter-n\n  }\n  static void run() {\n    id(new C1()).m(); // g-infer\n    G.<C2>id(new C2()).m(); // g-explicit\n    Box<C1> b1 = new Box<>(new C1());\n    b1.map(new C2()).get().m(); // g-map\n  }\n}\n",
+        )],
+        checks: &[
+            Has("C1.m", "// g-infer", "exact: C1"),
+            Not("C2.m", "// g-infer", ""),
+            Has("C2.m", "// g-map", "exact: C2"),
+            Not("C1.m", "// g-map", ""),
+            Has("C2.m", "// g-explicit", "exact: C2"),
+            Not("C1.m", "// g-explicit", ""),
+            Has("Jx.jm", "// g-inter", "exact: Jx"),
+            Has("AJ.jm", "// g-inter", "hierarchy"),
+            Has("Ab.n", "// g-inter-n", "exact: Ab"),
+        ],
+    },
     // Handbook "Narrowing > Assignments": an assignment narrows a union-declared variable.
     Case {
         lang: "ts-spec-assignment-narrowing",

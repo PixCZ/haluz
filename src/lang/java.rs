@@ -511,13 +511,47 @@ fn walk(
                     };
                 }
             }
+            let written = node
+                .child_by_field_name("parameters")
+                .map(|p| extract_params(p, src, &HashMap::new()))
+                .unwrap_or_default();
+            if let Some(tps) = node.child_by_field_name("type_parameters") {
+                for tp in named(tps)
+                    .into_iter()
+                    .filter(|t| t.kind() == "type_parameter")
+                {
+                    let Some(tp_name) = named(tp)
+                        .into_iter()
+                        .find(|c| matches!(c.kind(), "type_identifier" | "identifier"))
+                        .map(|c| node_text(c, src).trim().to_string())
+                    else {
+                        continue;
+                    };
+                    let list: Vec<String> = named(tp)
+                        .into_iter()
+                        .filter(|c| c.kind() == "type_bound")
+                        .flat_map(named)
+                        .map(|b| normalize_type_name(node_text(b, src)))
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if list.len() >= 2 {
+                        for (w, p) in written.iter().zip(&params) {
+                            if w.type_ref.as_ref().is_some_and(|t| t.base == tp_name) {
+                                facts.generics.cs_constraints.push((
+                                    sym_idx,
+                                    p.name.clone(),
+                                    list.clone(),
+                                ));
+                            }
+                        }
+                        facts.generics.cs_constraints.push((sym_idx, tp_name, list));
+                    }
+                }
+            }
             let decl = Decl {
                 modifiers,
                 type_params: decl_type_params(node.child_by_field_name("type_parameters"), src),
-                written_params: node
-                    .child_by_field_name("parameters")
-                    .map(|p| written_params(&extract_params(p, src, &HashMap::new())))
-                    .unwrap_or_default(),
+                written_params: written_params(&written),
                 written_return: None,
             };
             facts.symbols.push(SymbolDef {
@@ -1849,6 +1883,15 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
                 .map(Arc::new);
             let args = node.child_by_field_name("arguments");
             let arg_count = named_child_count(args);
+            // `Main.<C2>id(x)`: written type arguments, kept with their brackets.
+            if let Some(ta) = node.child_by_field_name("type_arguments") {
+                return Some(ReceiverExpr::Lookup {
+                    receiver,
+                    method,
+                    arg_count,
+                    class: node_text(ta, src).to_string(),
+                });
+            }
             // `fetch(key, Foo.class)`: a repo method `<T> T fetch(String, Class<T>)` returns a Foo;
             // the resolver checks the declaration.
             let mut literals = args

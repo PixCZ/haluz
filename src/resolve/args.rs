@@ -880,6 +880,10 @@ thread_local! {
     /// declares (`var w = Id(w)`, `var w = Map(a, x => w.F())`: errors to the compiler, text to
     /// this reader), and the question would come back without end.
     static CS_INFER_DEPTH: Cell<u8> = const { Cell::new(0) };
+    /// How many `call_raw` calls are open inside one another on a `CallChain` receiver: stops a
+    /// long chain (`b.attr().attr()...`) from overflowing the stack before `resolve_call_return_type`
+    /// falls back to the warmed memo.
+    static CALL_RAW_DEPTH: Cell<u8> = const { Cell::new(0) };
 }
 
 impl QuerySession {
@@ -972,7 +976,7 @@ impl QuerySession {
             self.load_files_parallel(&files);
         }
         let types: Vec<&TypeDef> = std::iter::once(facts)
-            .chain(self.files.values().filter(|f| f.lang == LangId::CSharp))
+            .chain(self.files.values().filter(|f| f.lang == facts.lang))
             .flat_map(|f| &f.types)
             .collect();
         let mut owners = Vec::new();
@@ -981,7 +985,7 @@ impl QuerySession {
                 return None;
             }
             let has = std::iter::once(facts)
-                .chain(self.files.values().filter(|f| f.lang == LangId::CSharp))
+                .chain(self.files.values().filter(|f| f.lang == facts.lang))
                 .flat_map(|f| &f.symbols)
                 .any(|s| {
                     s.name == method
@@ -1728,11 +1732,12 @@ impl QuerySession {
         (self.truncated_files == 0 && between.iter().all(|t| t.len() >= 3)).then_some(true)
     }
 
-    /// C# §8.4.2, §12.6.3: the type of the call `receiver.method(..)` as written, type arguments
-    /// kept, when the method's result type names a type parameter: one of the receiver's type,
-    /// replaced by that type's argument (`Crate<Cart>.Get()` is `Cart`, through base classes), or
-    /// one of the method's own, replaced by the written type argument (`written`: the text between
-    /// `<` and `>` at the call) or by the type inferred from the arguments (`Id(a)`).
+    /// C# §8.4.2, §12.6.3; Java JLS 15.12.2.6 (through this same code): the type of the call
+    /// `receiver.method(..)` as written, type arguments kept, when the method's result type names
+    /// a type parameter: one of the receiver's type, replaced by that type's argument
+    /// (`Crate<Cart>.Get()` is `Cart`, through base classes), or one of the method's own,
+    /// replaced by the written type argument (`written`: the text between `<` and `>` at the call)
+    /// or by the type inferred from the arguments (`Id(a)`).
     /// A result that is a tuple type is answered as written, for the code reading its elements.
     /// `None`: the receiver's type is not written anywhere, no method or only an extension method
     /// has the name, the result names no type parameter, or one is not fixed here; the caller then
@@ -1740,7 +1745,7 @@ impl QuerySession {
     // shortcut: every loaded C# symbol is read per call, as in `cs_instance_takes`; build a
     // per-query table of methods by owner if query time shows it.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn cs_call_raw(
+    pub(super) fn call_raw(
         &self,
         facts: &FileFacts,
         enclosing_sym: Option<usize>,
@@ -1765,7 +1770,12 @@ impl QuerySession {
                 false,
             )
         };
-        self.defs_fold(
+        let depth = CALL_RAW_DEPTH.get();
+        if depth >= 12 {
+            return None;
+        }
+        CALL_RAW_DEPTH.set(depth + 1);
+        let found = self.defs_fold(
             facts,
             enclosing_sym,
             enclosing_type,
@@ -1775,7 +1785,9 @@ impl QuerySession {
             arg_count,
             written,
             &per_def,
-        )
+        );
+        CALL_RAW_DEPTH.set(depth);
+        found
     }
 
     /// Member lookup for the call `receiver.method(..)` (C# §12.8.7; Java JLS 15.12.1 and
@@ -1980,7 +1992,7 @@ impl QuerySession {
         found
     }
 
-    /// `cs_call_raw` for one method `def` of a type whose type parameters `type_params` have the
+    /// `call_raw` for one method `def` of a type whose type parameters `type_params` have the
     /// arguments `subst`.
     #[allow(clippy::too_many_arguments)]
     fn cs_result_raw(
@@ -2007,7 +2019,7 @@ impl QuerySession {
             ret = q;
         }
         if !cs_mentions(&ret, &scope) {
-            // A plain type is answered only where asked for (`plain`): a caller of `cs_call_raw`
+            // A plain type is answered only where asked for (`plain`): a caller of `call_raw`
             // resolves such a call as before. §8.3.11: a tuple type has no name that caller
             // could resolve; it is answered as written, for the code that reads its elements.
             return (plain || cs_tuple_elems(&ret).is_some()).then_some(ret);
@@ -2519,7 +2531,7 @@ impl QuerySession {
 
     /// The result type, as written, of the call `receiver.method(..)` with `arg_count` arguments
     /// that a lambda's body makes at `at` (§12.6.3.14), or that converting a method group to a
-    /// delegate with that many parameters makes (`group`, §12.6.3.15): `cs_call_raw` that answers
+    /// delegate with that many parameters makes (`group`, §12.6.3.15): `call_raw` that answers
     /// a plain type too.
     // shortcut: a group's method with type parameters of its own is not read (they would come
     // from the delegate's parameter types); the group's overloads of that arity have to agree,
