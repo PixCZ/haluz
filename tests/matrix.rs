@@ -1013,6 +1013,21 @@ test "saves" {
 /// queries by an import alias.
 const GAPS: &[Case] = &[
     Case {
+        lang: "java-spec-lambdas",
+        files: &[(
+            "L.java",
+            "class L {\n  static class C1 { void m() {} }\n  static class C2 { void m() {} }\n  static class Pa { void m() {} }\n  interface Cons<T> { void acc(T t); }\n  static void run(Cons<C1> k) { k.acc(new C1()); }\n  static <T> void each(T t, Cons<T> k) { k.acc(t); }\n  void go() {\n    Runnable r1 = new C1()::m; // i-mref\n    Cons<Pa> l3 = (var z) -> z.m(); // i-var\n    Cons<C2> l1 = y -> y.m(); // i-local\n    run(c -> c.m()); // i-arg\n    each(new C2(), c -> c.m()); // i-infer\n  }\n}\n",
+        )],
+        checks: &[
+            Has("C1.m", "// i-mref", "exact: method ref: C1"),
+            Has("Pa.m", "// i-var", "exact: Pa"),
+            Has("C2.m", "// i-local", "exact: C2"),
+            Has("C1.m", "// i-arg", "exact: C1"),
+            Has("C2.m", "// i-infer", "exact: C2"),
+            Not("C1.m", "// i-infer", ""),
+        ],
+    },
+    Case {
         lang: "java-spec-simple-names",
         files: &[
             (

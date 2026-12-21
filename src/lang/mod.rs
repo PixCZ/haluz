@@ -749,6 +749,19 @@ pub fn parse_files_parallel(
                     c.receiver
                         .iter()
                         .for_each(|r| cs_chain_methods(r, &mut chain));
+                    // Java `run(c -> c.m())`: `lambda_param_raw` reads the call site whose
+                    // lambda binds `c`, so keep it when `c.m()` is wanted.
+                    if java && let Some(crate::ir::ReceiverExpr::Ident(n)) = &c.receiver {
+                        let locals = match c.enclosing_symbol.and_then(|i| f.symbols.get(i)) {
+                            Some(s) => s.locals.as_slice(),
+                            None => f.top_locals.as_slice(),
+                        };
+                        for l in locals.iter().filter(|l| l.name == *n) {
+                            if let crate::ir::TypeSource::CallbackParam { method, .. } = &l.source {
+                                chain.insert(method.clone());
+                            }
+                        }
+                    }
                 }
             }
             if indexer {

@@ -587,6 +587,7 @@ fn walk(
                 for p in extract_params(params_node, src, type_bounds) {
                     if !p.name.is_empty()
                         && let Some(tr) = p.type_ref
+                        && tr.raw.trim() != "var"
                     {
                         facts.symbols[sym_idx].locals.push(LocalBinding {
                             name: p.name,
@@ -729,6 +730,22 @@ fn walk(
                                 arg.trim(),
                                 type_bounds,
                             )),
+                        });
+                    }
+                } else if let Some(lambda) = lambda
+                    && !ty.trim().is_empty()
+                    && ty.trim() != "var"
+                {
+                    let fn_type = ty.trim().to_string();
+                    for (i, p) in lambda_param_names(lambda, src).into_iter().enumerate() {
+                        facts.symbols[sym_idx].locals.push(LocalBinding {
+                            name: p,
+                            decl_byte: lambda.start_byte(),
+                            scope_span: node_span(lambda),
+                            source: TypeSource::FnParam {
+                                fn_type: fn_type.clone(),
+                                index: i,
+                            },
                         });
                     }
                 }
@@ -2017,7 +2034,12 @@ fn method_ref_receiver(first: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
         _ if qualified_type.is_some() => {
             Some(ReceiverExpr::Ident(node_text(first, src).to_string()))
         }
-        "identifier" | "field_access" | "method_invocation" => parse_receiver(first, src),
+        "identifier"
+        | "field_access"
+        | "method_invocation"
+        | "object_creation_expression"
+        | "parenthesized_expression"
+        | "cast_expression" => parse_receiver(first, src),
         _ => Some(ReceiverExpr::Ident(normalize_type_name(node_text(
             first, src,
         )))),
@@ -2228,12 +2250,22 @@ fn static_import_owner(callee: &str, facts: &FileFacts) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Untyped lambda parameters: `s -> ...`, `(a, b) -> ...`.
+/// Untyped or `var` lambda parameters: `s -> ...`, `(a, b) -> ...`, `(var a) -> ...`.
 fn lambda_param_names(lambda: Node<'_>, src: &[u8]) -> Vec<String> {
     match lambda.child_by_field_name("parameters") {
         Some(p) if p.kind() == "identifier" => vec![node_text(p, src).to_string()],
         Some(p) if p.kind() == "inferred_parameters" => named(p)
             .into_iter()
+            .map(|n| node_text(n, src).to_string())
+            .collect(),
+        Some(p) if p.kind() == "formal_parameters" => named(p)
+            .into_iter()
+            .filter(|c| {
+                c.kind() == "formal_parameter"
+                    && c.child_by_field_name("type")
+                        .is_none_or(|t| node_text(t, src).trim() == "var")
+            })
+            .filter_map(|c| c.child_by_field_name("name"))
             .map(|n| node_text(n, src).to_string())
             .collect(),
         _ => Vec::new(),

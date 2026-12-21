@@ -1351,10 +1351,20 @@ impl QuerySession {
                 found
             }
             TypeSource::FnParam { fn_type, index } => {
-                // shortcut: only aliases the file itself declares are followed.
-                let ci = facts.lang.is_case_insensitive();
-                let tr = callback_param_via_aliases(facts, fn_type, *index, ci, 0)?;
-                Some((self.pinned_type(facts, &tr, None), "param".to_string()))
+                if facts.lang == LangId::Java {
+                    let base = normalize_type_name(fn_type);
+                    self.load_files_parallel(&self.files_for_type(&base, facts));
+                    let raw = self.java_sam_param(facts, fn_type, *index, false)?;
+                    Some((
+                        self.pinned_type(facts, &TypeRef::from_raw(&raw), None),
+                        "param".to_string(),
+                    ))
+                } else {
+                    // shortcut: only aliases the file itself declares are followed.
+                    let ci = facts.lang.is_case_insensitive();
+                    let tr = callback_param_via_aliases(facts, fn_type, *index, ci, 0)?;
+                    Some((self.pinned_type(facts, &tr, None), "param".to_string()))
+                }
             }
             TypeSource::Receiver(receiver) => {
                 let dummy_call = CallSite {
@@ -1499,8 +1509,9 @@ impl QuerySession {
                 // has loaded the file the method is read from; `byte_offset` is the binding's
                 // declaration, the lambda's start, which the call is found by.
                 let lambda = || {
-                    let p = (*param_index).filter(|_| facts.lang == LangId::CSharp)?;
-                    let raw = self.cs_lambda_param_raw(
+                    let p = (*param_index)
+                        .filter(|_| matches!(facts.lang, LangId::CSharp | LangId::Java))?;
+                    let raw = self.lambda_param_raw(
                         facts,
                         enclosing_sym,
                         enclosing_type,
@@ -2226,7 +2237,7 @@ impl QuerySession {
                 arg_count,
                 arg_index,
                 param_index: Some(p),
-            } if facts.lang == LangId::CSharp => this.cs_lambda_param_raw(
+            } if facts.lang == LangId::CSharp => this.lambda_param_raw(
                 facts,
                 enclosing_sym,
                 enclosing_type,
