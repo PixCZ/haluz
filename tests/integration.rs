@@ -831,6 +831,8 @@ public class UserService {
     assert_eq!(tools[0]["name"], "code_explore");
     assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
     assert_eq!(tools[0]["annotations"]["openWorldHint"], false);
+    assert_eq!(tools[0]["_meta"]["antigravity/alwaysLoad"], true);
+    assert_eq!(tools[0]["_meta"]["anthropic/alwaysLoad"], true);
     let desc = tools[0]["description"].as_str().expect("tool description");
     assert!(
         desc.contains("before grep/read")

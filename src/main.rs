@@ -911,6 +911,10 @@ fn handle_request(
                             "title": "Explore Codebase",
                             "readOnlyHint": true,
                             "openWorldHint": false
+                        },
+                        "_meta": {
+                            "antigravity/alwaysLoad": true,
+                            "anthropic/alwaysLoad": true
                         }
                     }
                 ]
