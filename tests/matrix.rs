@@ -1226,6 +1226,21 @@ class O {
             Has("Ab.n", "// g-inter-n", "exact: Ab"),
         ],
     },
+    Case {
+        lang: "java-spec-expression-types",
+        files: &[(
+            "H.java",
+            "class H {\n  static class C1 { void m() {} }\n  static class C2 { void m() {} }\n  static class Pa { void m() {} }\n  static class Pb extends Pa { void m() {} }\n  static class Res implements AutoCloseable {\n    void use() {}\n    public void close() {}\n  }\n  static void run(boolean flag, int k) throws Exception {\n    (flag ? new Pb() : new Pa()).m(); // h-cond\n    C1 y;\n    (y = new C1()).m(); // h-assign\n    var r = switch (k) { case 1 -> new C2(); default -> { yield new C2(); } };\n    r.m(); // h-switch\n    new C2[] {new C2()}[0].m(); // h-array\n    try (var res = new Res()) { res.use(); } // h-twr\n  }\n}\n",
+        )],
+        checks: &[
+            Has("Pa.m", "// h-cond", "exact: Pa"),
+            Has("Pb.m", "// h-cond", "hierarchy"),
+            Has("C1.m", "// h-assign", "exact: C1"),
+            Has("C2.m", "// h-array", "exact: C2"),
+            Has("C2.m", "// h-switch", "exact: C2"),
+            Has("Res.use", "// h-twr", "exact: Res"),
+        ],
+    },
     // Handbook "Narrowing > Assignments": an assignment narrows a union-declared variable.
     Case {
         lang: "ts-spec-assignment-narrowing",

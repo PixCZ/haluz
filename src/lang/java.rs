@@ -624,6 +624,20 @@ fn walk(
                 })
                 .map(|t| node_text(t, src).trim())
                 .filter(|t| *t != "var");
+            let resource_scope = || {
+                // The loop / try statement, resources included.
+                let mut scope = node;
+                while let Some(p) = scope.parent() {
+                    scope = p;
+                    if matches!(
+                        p.kind(),
+                        "enhanced_for_statement" | "try_with_resources_statement"
+                    ) {
+                        break;
+                    }
+                }
+                node_span(scope)
+            };
             if let (Some(sym_idx), Some(ty), Some(name)) =
                 (cur_sym, ty, node.child_by_field_name("name"))
             {
@@ -636,27 +650,28 @@ fn walk(
                         pattern_scopes(node, src),
                     );
                 } else {
-                    let scope_span = {
-                        // The loop / try statement, resources included.
-                        let mut scope = node;
-                        while let Some(p) = scope.parent() {
-                            scope = p;
-                            if matches!(
-                                p.kind(),
-                                "enhanced_for_statement" | "try_with_resources_statement"
-                            ) {
-                                break;
-                            }
-                        }
-                        node_span(scope)
-                    };
                     facts.symbols[sym_idx].locals.push(LocalBinding {
                         name: node_text(name, src).to_string(),
                         decl_byte: node.start_byte(),
-                        scope_span,
+                        scope_span: resource_scope(),
                         source: TypeSource::Explicit(resolve_bounded_type_ref(ty, type_bounds)),
                     });
                 }
+            } else if node.kind() == "resource"
+                && let (Some(sym_idx), Some(name), Some(value)) = (
+                    cur_sym,
+                    node.child_by_field_name("name"),
+                    node.child_by_field_name("value"),
+                )
+                && let Some(source) = infer_expr_source(value, src)
+            {
+                // `try (var r = ...)`
+                facts.symbols[sym_idx].locals.push(LocalBinding {
+                    name: node_text(name, src).to_string(),
+                    decl_byte: node.start_byte(),
+                    scope_span: resource_scope(),
+                    source,
+                });
             } else if node.kind() == "enhanced_for_statement"
                 && let (Some(sym_idx), Some(name), Some(value)) = (
                     cur_sym,
@@ -1798,10 +1813,46 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
                 branch("alternative"),
             ))
         }
+        // 15.28.1: a switch expression's type is the type its results share.
+        "switch_expression" => {
+            let mut results = Vec::new();
+            switch_results(node.child_by_field_name("body")?, &mut results);
+            results
+                .into_iter()
+                .map(|r| infer_expr_source(r, src).unwrap_or(TypeSource::Opaque))
+                .reduce(TypeSource::either)
+        }
         "cast_expression" => node
             .child_by_field_name("type")
             .map(|t| TypeSource::Explicit(TypeRef::from_raw(node_text(t, src)))),
         _ => parse_literal(node).map(TypeSource::Literal),
+    }
+}
+
+fn switch_results<'t>(n: Node<'t>, out: &mut Vec<Node<'t>>) {
+    let mut cursor = n.walk();
+    for child in n.named_children(&mut cursor) {
+        match child.kind() {
+            "switch_rule" => {
+                let mut rc = child.walk();
+                for part in child.named_children(&mut rc) {
+                    if part.kind() == "expression_statement" {
+                        if let Some(expr) = part.named_child(0) {
+                            out.push(expr);
+                        }
+                    } else if part.kind() == "block" {
+                        switch_results(part, out);
+                    }
+                }
+            }
+            "yield_statement" => {
+                if let Some(expr) = child.named_child(0) {
+                    out.push(expr);
+                }
+            }
+            "switch_expression" | "lambda_expression" | "class_body" => {}
+            _ => switch_results(child, out),
+        }
     }
 }
 
@@ -1820,7 +1871,43 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
             .child_by_field_name("type")
             .map(|t| ReceiverExpr::Cast(normalize_type_name(node_text(t, src)))),
         // `arr[0].save()`: arrays unwrap to their element type.
-        "array_access" => parse_receiver(node.child_by_field_name("array")?, src),
+        // 15.10.3: one index into a one-dimension `new T[] {..}` yields `T`; reject multi-dim.
+        "array_access" => {
+            let arr = unwrap_parens(node.child_by_field_name("array")?);
+            if arr.kind() == "array_creation_expression" {
+                let mut cursor = arr.walk();
+                let dims: usize = arr
+                    .children_by_field_name("dimensions", &mut cursor)
+                    .map(|d| {
+                        if d.kind() == "dimensions" {
+                            node_text(d, src).matches('[').count()
+                        } else {
+                            1
+                        }
+                    })
+                    .sum();
+                if dims != 1 {
+                    return None;
+                }
+                return arr
+                    .child_by_field_name("type")
+                    .map(|t| ReceiverExpr::Constructed(written_type(t, src)));
+            }
+            parse_receiver(arr, src)
+        }
+        // 15.25: a reference conditional has the type its operands share.
+        "ternary_expression" => Some(ReceiverExpr::Either(
+            Arc::new(parse_receiver(
+                node.child_by_field_name("consequence")?,
+                src,
+            )?),
+            Arc::new(parse_receiver(
+                node.child_by_field_name("alternative")?,
+                src,
+            )?),
+        )),
+        // 15.26: `(y = e).m()` has the variable's type.
+        "assignment_expression" => parse_receiver(node.child_by_field_name("left")?, src),
         "identifier" => Some(ReceiverExpr::Ident(node_text(node, src).to_string())),
         "super" => Some(ReceiverExpr::Ident("super".to_string())),
         // `"[0]".repeat(n)`, `Foo.class.getName()`: library types, never the enclosing class.
