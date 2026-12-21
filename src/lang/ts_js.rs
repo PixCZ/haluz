@@ -705,11 +705,37 @@ fn walk(
                         );
                     }
                 } else {
-                    // `for (const [k, o] of m)`: names of unknown type.
+                    // TS `for (const [k, v] of m)`: each non-rest slot reads position `i` of the
+                    // iterated value (ECMA-262 §14.7.5.7; `Map` yields `[K, V]` entries).
+                    let slots: Vec<(String, TypeSource)> = if facts.lang == LangId::TypeScript
+                        && is_of
+                        && left.kind() == "array_pattern"
+                        && let Some(recv) = parse_receiver(right, src)
+                    {
+                        array_slots(left, src)
+                            .into_iter()
+                            .filter(|(_, _, is_rest)| !is_rest)
+                            .map(|(i, name, _)| {
+                                (
+                                    name,
+                                    TypeSource::Receiver(ReceiverExpr::Field(
+                                        Arc::new(ReceiverExpr::Element(Arc::new(recv.clone()))),
+                                        i.to_string(),
+                                    )),
+                                )
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                     let mut names = Vec::new();
                     pattern_names(left, src, &mut names);
                     for name in names {
-                        push(name, TypeSource::Opaque);
+                        let source = slots
+                            .iter()
+                            .find(|(n, _)| *n == name)
+                            .map_or(TypeSource::Opaque, |(_, s)| s.clone());
+                        push(name, source);
                     }
                 }
             }
@@ -1311,7 +1337,19 @@ fn extract_var_decls(
     type_bounds: &HashMap<String, String>,
     facts: &mut FileFacts,
 ) {
-    let scope_span = if cur_sym.is_none() {
+    // ECMA-262 §14.3.2: `var` declarations belong to the enclosing function or script, not a block.
+    let scope_span = if facts.lang == LangId::TypeScript && node.kind() == "variable_declaration" {
+        match cur_sym {
+            Some(i) => facts.symbols[i].span,
+            None => {
+                let mut root = node;
+                while let Some(p) = root.parent() {
+                    root = p;
+                }
+                node_span(root)
+            }
+        }
+    } else if cur_sym.is_none() {
         top_level_scope(node)
     } else {
         find_enclosing_scope(node)
@@ -1392,24 +1430,97 @@ fn extract_var_decls(
         // `const { o } = load()` / `const [a, o] = xs`: bound names of unknown type, which hide a
         // same-named module-level variable.
         if matches!(name_node.kind(), "object_pattern" | "array_pattern") {
-            // `const { scene } = this.app`: a field of the destructured value.
             let from = value.and_then(|v| parse_receiver(v, src));
-            let read = destructured_names(name_node, src);
+            let ts = facts.lang == LangId::TypeScript;
+            let computed: Vec<(String, TypeSource)> = match (ts, name_node.kind(), value) {
+                // ECMA-262 §8.6.2: object literal destructuring reads each property by key.
+                (true, "object_pattern", Some(val)) if val.kind() == "object" => {
+                    let members = named(val);
+                    destructured_names(name_node, src)
+                        .into_iter()
+                        .map(|(key, name)| {
+                            let src_type = members
+                                .iter()
+                                .find_map(|m| match m.kind() {
+                                    "pair"
+                                        if m.child_by_field_name("key")
+                                            .is_some_and(|k| node_text(k, src) == key) =>
+                                    {
+                                        m.child_by_field_name("value")
+                                            .and_then(|v| infer_expr_source(v, src))
+                                    }
+                                    "shorthand_property_identifier"
+                                        if node_text(*m, src) == key =>
+                                    {
+                                        Some(TypeSource::Alias(key.clone()))
+                                    }
+                                    _ => None,
+                                })
+                                .unwrap_or(TypeSource::Opaque);
+                            (name, src_type)
+                        })
+                        .collect()
+                }
+                // Array literal destructuring reads each element by position.
+                // shortcut: a rest of a literal array is typed as its first remaining element,
+                // as `parse_receiver` reads a literal array; upgrade when arrays get an element
+                // source.
+                (true, "array_pattern", Some(val)) if val.kind() == "array" => {
+                    let elems = named(val);
+                    array_slots(name_node, src)
+                        .into_iter()
+                        .map(|(pos, name, _)| {
+                            let src_type = elems
+                                .get(pos)
+                                .and_then(|e| infer_expr_source(*e, src))
+                                .unwrap_or(TypeSource::Opaque);
+                            (name, src_type)
+                        })
+                        .collect()
+                }
+                // Tuple or other array destructuring reads position `i` as a field receiver.
+                (true, "array_pattern", _) if let Some(ref r) = from => array_slots(name_node, src)
+                    .into_iter()
+                    .map(|(pos, name, is_rest)| {
+                        let src_type = if is_rest {
+                            TypeSource::Opaque
+                        } else {
+                            TypeSource::Receiver(ReceiverExpr::Field(
+                                Arc::new(r.clone()),
+                                pos.to_string(),
+                            ))
+                        };
+                        (name, src_type)
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            // `const { scene } = this.app`: a field of the destructured value.
+            let read = if computed.is_empty() {
+                destructured_names(name_node, src)
+            } else {
+                Vec::new()
+            };
             let mut names = Vec::new();
             pattern_names(name_node, src, &mut names);
             for name in names {
-                let field = read
+                let source = if let Some((_, s)) = computed.iter().find(|(n, _)| *n == name) {
+                    s.clone()
+                } else if let Some(field) = read
                     .iter()
                     .find(|(_, n)| *n == name)
-                    .map(|(k, _)| k.clone());
+                    .map(|(k, _)| k.clone())
+                    && let Some(ref r) = from
+                {
+                    TypeSource::FieldAccess {
+                        receiver: r.clone(),
+                        field,
+                    }
+                } else {
+                    TypeSource::Opaque
+                };
                 let binding = LocalBinding {
-                    source: match (&from, field) {
-                        (Some(r), Some(field)) => TypeSource::FieldAccess {
-                            receiver: r.clone(),
-                            field,
-                        },
-                        _ => TypeSource::Opaque,
-                    },
+                    source,
                     name,
                     decl_byte: child.start_byte(),
                     scope_span,
@@ -1747,8 +1858,20 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
         "satisfies_expression" | "non_null_expression" => node
             .named_child(0)
             .and_then(|inner| parse_receiver(inner, src)),
-        // `xs[0].m()`: the element type of the indexed collection.
-        "subscript_expression" => parse_receiver(node.child_by_field_name("object")?, src),
+        // `xs[0].m()`: digit index keeps the position for tuples; other indices read the collection.
+        "subscript_expression" => {
+            let obj = parse_receiver(node.child_by_field_name("object")?, src)?;
+            if let Some(idx) = node
+                .child_by_field_name("index")
+                .filter(|n| n.kind() == "number")
+                .map(|n| node_text(n, src))
+                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            {
+                Some(ReceiverExpr::Field(Arc::new(obj), idx.to_string()))
+            } else {
+                Some(obj)
+            }
+        }
         // `[new Other()].forEach(o => o.save())`: a literal array, read as its first element.
         "array" => parse_receiver(node.named_child(0)?, src),
         "this" => Some(ReceiverExpr::This),
@@ -1994,6 +2117,26 @@ fn destructured_param_locals(
         let Some(ty) = ann.named_child(0) else {
             continue;
         };
+        if pat.kind() == "array_pattern" && ty.kind() == "tuple_type" {
+            let elems = named(ty);
+            for (pos, name, is_rest) in array_slots(pat, src) {
+                if is_rest {
+                    continue;
+                }
+                if let Some(elem) = elems.get(pos) {
+                    let elem_ty = elem.child_by_field_name("type").unwrap_or(*elem);
+                    out.push(LocalBinding {
+                        name,
+                        decl_byte,
+                        scope_span,
+                        source: TypeSource::Explicit(TypeRef::from_raw(strip_type_colon(
+                            node_text(elem_ty, src),
+                        ))),
+                    });
+                }
+            }
+            continue;
+        }
         let members = (ty.kind() == "object_type").then(|| named(ty));
         for (key, name) in destructured_names(pat, src) {
             let source = match &members {
@@ -2030,6 +2173,32 @@ fn destructured_param_locals(
 }
 
 /// `{ a, b: c }` -> `(a, a)`, `(b, c)`: the property read and the name it binds, one level deep.
+/// Binding slots of an `array_pattern`: `(position, name, is_rest)` with holes counted by `,`
+/// tokens (ECMA-262 §8.6.2). Nested patterns are skipped.
+fn array_slots(pat: Node<'_>, src: &[u8]) -> Vec<(usize, String, bool)> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let mut cursor = pat.walk();
+    for c in pat.children(&mut cursor) {
+        match c.kind() {
+            "," => pos += 1,
+            "identifier" => out.push((pos, node_text(c, src).to_string(), false)),
+            "assignment_pattern" => {
+                if let Some(id) = c.named_child(0).filter(|n| n.kind() == "identifier") {
+                    out.push((pos, node_text(id, src).to_string(), false));
+                }
+            }
+            "rest_pattern" => {
+                if let Some(id) = c.named_child(0).filter(|n| n.kind() == "identifier") {
+                    out.push((pos, node_text(id, src).to_string(), true));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 fn destructured_names(pat: Node<'_>, src: &[u8]) -> Vec<(String, String)> {
     if pat.kind() != "object_pattern" {
         return Vec::new();

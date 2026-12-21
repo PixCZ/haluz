@@ -160,6 +160,27 @@ impl QuerySession {
                 );
                 Some((resolved, "cast".to_string()))
             }
+            // TS/JS digit subscript (`xs[0]`): try tuple element type; fallback keeps arrays and JS
+            // as they were (reading `xs[0]` as `xs`).
+            ReceiverExpr::Field(base, field)
+                if facts.lang.is_ts_js()
+                    && !field.is_empty()
+                    && field.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                if let Some(raw) = self.receiver_declared_type(
+                    facts,
+                    call.enclosing_symbol,
+                    call.enclosing_type.as_deref(),
+                    call.byte_offset,
+                    recv,
+                ) {
+                    return Some((
+                        self.pinned_type(facts, &TypeRef::from_raw(&raw), None),
+                        "tuple element".to_string(),
+                    ));
+                }
+                self.resolve_receiver_type(file_path, facts, call, base, depth + 1)
+            }
             ReceiverExpr::Field(base, field) => {
                 let (ty, _) =
                     self.resolve_receiver_type(file_path, facts, call, base, depth + 1)?;
@@ -1717,6 +1738,34 @@ impl QuerySession {
                     .receiver_declared_type(facts, enclosing_sym, enclosing_type, byte_offset, base)
                     .and_then(|raw| self.member_raw(facts, &raw, field));
             }
+            // TS `tup[0]` or destructured element from a tuple / iterated `Map` entry.
+            ReceiverExpr::Field(base, i)
+                if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript
+                    && !i.is_empty()
+                    && i.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                let idx = i.parse::<usize>().ok()?;
+                let raw = match base.as_ref() {
+                    ReceiverExpr::Element(inner) => self
+                        .receiver_declared_type(
+                            facts,
+                            enclosing_sym,
+                            enclosing_type,
+                            byte_offset,
+                            inner,
+                        )
+                        .and_then(|r| ts_iterated_raw(&r))?,
+                    _ => self.receiver_declared_type(
+                        facts,
+                        enclosing_sym,
+                        enclosing_type,
+                        byte_offset,
+                        base,
+                    )?,
+                };
+                let raw = self.ts_expand_alias(facts, &raw).unwrap_or(raw);
+                return ts_tuple_element(&raw, idx);
+            }
             _ => return None,
         };
         let sym = enclosing_sym.and_then(|i| facts.symbols.get(i));
@@ -3192,6 +3241,47 @@ pub(super) fn element_raw(raw: &str) -> Option<String> {
     split_top_level(inner, ',')
         .first()
         .map(|a| a.trim().to_string())
+}
+
+/// Type yielded by iterating `raw` with `for ... of`: a `Map<K, V>` yields `[K, V]` entries;
+/// arrays and other collections yield their element type (ECMA-262 §14.7.5).
+pub(super) fn ts_iterated_raw(raw: &str) -> Option<String> {
+    if map_value(raw).is_some() {
+        let trimmed = raw.trim().trim_end_matches('?');
+        let (_, args) = trimmed.split_once('<')?;
+        let inner = args.strip_suffix('>')?;
+        if let [k, v] = split_top_level(inner, ',').as_slice() {
+            return Some(format!("[{}, {}]", k.trim(), v.trim()));
+        }
+    }
+    element_raw(raw)
+}
+
+/// Element type at position `i` of a TypeScript tuple (Handbook "Object Types > Tuple Types").
+pub(super) fn ts_tuple_element(raw: &str, i: usize) -> Option<String> {
+    let s = raw.trim();
+    let s = s.strip_prefix("readonly ").map_or(s, str::trim_start);
+    let inner = s.strip_prefix('[')?.strip_suffix(']')?;
+    let part = split_top_level(inner, ',').into_iter().nth(i)?;
+    let part = part.trim();
+    if part.is_empty() || part.starts_with("...") {
+        return None;
+    }
+    // Strip optional label `first: A` or `first?: A`.
+    let ty = match part.split_once(':') {
+        Some((label, ty))
+            if {
+                let l = label.trim().strip_suffix('?').unwrap_or(label.trim());
+                !l.is_empty()
+                    && l.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+            } =>
+        {
+            ty.trim()
+        }
+        _ => part,
+    };
+    Some(ty.to_string())
 }
 
 /// The generic argument a type parameter stands for in `raw` (`Repo<Storage, Long>`): values

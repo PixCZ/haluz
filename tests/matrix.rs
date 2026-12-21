@@ -1274,6 +1274,64 @@ const GAPS: &[Case] = &[
             Has("B.b", "// s-and-b", "exact"),
         ],
     },
+    // TS `var` declarations are function-scoped, not block-scoped (ECMA-262 §14.3.2).
+    Case {
+        lang: "ts-spec-var-scope",
+        files: &[(
+            "v.ts",
+            "class A { a(): void {} }\nclass B { b(): void {} }\nfunction f(): void {\n  if (Math.random() > 0.5) { var v = new A(); }\n  v.a(); // v-if\n  try { var w = new B(); } finally { }\n  w.b(); // v-try\n}\n",
+        )],
+        checks: &[
+            Has("A.a", "// v-if", "exact"),
+            Has("B.b", "// v-try", "exact"),
+        ],
+    },
+    // TS tuple indexing returns the element type at that position (Handbook "Tuple Types").
+    Case {
+        lang: "ts-spec-tuple-index",
+        files: &[(
+            "t.ts",
+            "class A { a(): void {} }\nclass B { b(): void {} }\nconst tup: [A, B] = [new A(), new B()];\ntup[0].a(); // t-0\ntup[1].b(); // t-1\ntup[1].a(); // t-wrong\nconst arr: A[] = [new A()];\narr[0].a(); // t-arr\n",
+        )],
+        checks: &[
+            Has("A.a", "// t-0", "exact"),
+            Has("B.b", "// t-1", "exact"),
+            Not("A.a", "// t-wrong", "exact"),
+            Has("A.a", "// t-arr", "exact"),
+        ],
+    },
+    // TS object/array/tuple destructuring (ECMA-262 §8.6.2).
+    Case {
+        lang: "ts-spec-destructure",
+        files: &[(
+            "d.ts",
+            "class A { a(): void {} }\nclass B { b(): void {} }\nfunction tp([x, y]: [A, B]): void { x.a(); /* d-px */ y.b(); /* d-py */ }\nconst { oa, ob: rn } = { oa: new A(), ob: new B() };\noa.a(); // d-oa\nrn.b(); // d-rn\nrn.a(); // d-rn-wrong\nconst [a0, ...ar] = [new A(), new A()];\na0.a(); // d-a0\nar[0].a(); // d-rest\nconst tup: [A, B] = [new A(), new B()];\nconst [t0, t1] = tup;\nt1.b(); // d-t1\nt1.a(); // d-t1-wrong\n",
+        )],
+        checks: &[
+            Has("A.a", "d-px", "exact"),
+            Has("B.b", "d-py", "exact"),
+            Has("A.a", "// d-oa", "exact"),
+            Has("B.b", "// d-rn", "exact"),
+            Not("A.a", "// d-rn-wrong", "exact"),
+            Has("A.a", "// d-a0", "exact"),
+            Has("A.a", "// d-rest", "exact"),
+            Has("B.b", "// d-t1", "exact"),
+            Not("A.a", "// d-t1-wrong", "exact"),
+        ],
+    },
+    // TS `for ... of` array pattern destructuring over `Map` entries and tuple arrays (§14.7.5.7).
+    Case {
+        lang: "ts-spec-for-of-pattern",
+        files: &[(
+            "f.ts",
+            "class A { a(): void {} }\nclass B { b(): void {} }\nconst m = new Map<string, A>();\nfor (const [k, v] of m) { v.a(); /* f-map */ }\nconst ps: [A, B][] = [];\nfor (const [p, q] of ps) {\n  q.b(); // f-pair\n  q.a(); // f-wrong\n}\n",
+        )],
+        checks: &[
+            Has("A.a", "f-map", "exact"),
+            Has("B.b", "f-pair", "exact"),
+            Not("A.a", "f-wrong", "exact"),
+        ],
+    },
     // A bare free-function query: a typed value's call of the name is its type's method, listed
     // as probable; the module-qualified call is the function's.
     Case {
@@ -7602,7 +7660,8 @@ function real() {
             Not("Order.save", "// in-a", "Order"),
             Not("Order.save", "// in-b", "Order"),
             Not("Order.save", "// in-c", "Order"),
-            Not("Order.save", "// in-d", "Order"),
+            // `Map<string, Order>` destructuring binds `o: Order` per TypeScript semantics.
+            Has("Order.save", "// in-d", "Order"),
         ],
     },
     Case {
