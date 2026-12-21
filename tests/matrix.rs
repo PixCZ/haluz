@@ -1369,6 +1369,40 @@ const GAPS: &[Case] = &[
             Has("B.b", "// dc-explicit", "exact"),
         ],
     },
+    Case {
+        lang: "ts-spec-callback-own",
+        files: &[(
+            "cb2.ts",
+            "class A { a(): void {} }\nclass Dog { name(): string { return \"\"; } }\nclass Box<T> {\n  constructor(private item: T) {}\n  map<U>(f: (t: T) => U): Box<U> { return new Box(f(this.item)); }\n}\nconst list: A[] = [new A()];\nlist.map((x: A) => { x.a(); return 1; }); // cb2-typed\nlist.forEach(y => y.a()); // cb2-elem\nconst bx = new Box<Dog>(new Dog());\nbx.map(z => z.name()); // cb2-own\n",
+        )],
+        checks: &[
+            Has("A.a", "// cb2-typed", "exact"),
+            Has("A.a", "// cb2-elem", "exact"),
+            Has("Dog.name", "// cb2-own", "exact"),
+        ],
+    },
+    Case {
+        lang: "ts-spec-this",
+        files: &[(
+            "th.ts",
+            "class A { a(): void {} }\nclass Base { chain(): this { return this; } }\nclass Derived extends Base { only(): void {} }\nfunction withThis(this: A): void {\n  this.a(); // th-param\n}\nconst d = new Derived();\nd.chain().only(); // th-type\n",
+        )],
+        checks: &[
+            Has("A.a", "// th-param", "exact"),
+            Has("Derived.only", "// th-type", "exact"),
+        ],
+    },
+    Case {
+        lang: "ts-spec-bind",
+        files: &[(
+            "bd.ts",
+            "class A { a(): void {} }\nfunction withThis(this: A, n: number): void {}\nconst bound = withThis.bind(new A());\nbound(1); // bd-call\nfunction inst<T>(x: T): T { return x; }\nconst instStr = inst<string>; // bd-inst\n",
+        )],
+        checks: &[
+            Has("withThis", "// bd-call", "probable"),
+            Has("inst", "// bd-inst", ""),
+        ],
+    },
     // A bare free-function query: a typed value's call of the name is its type's method, listed
     // as probable; the module-qualified call is the function's.
     Case {

@@ -77,6 +77,15 @@ impl QuerySession {
     ) -> Option<(String, String)> {
         match recv {
             ReceiverExpr::This => {
+                // TS Handbook "Declaring `this` in a Function": the declared `this` type wins.
+                if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript
+                    && let Some(sym) = call.enclosing_symbol.and_then(|i| facts.symbols.get(i))
+                    && let Some(first) = sym.params.first()
+                    && first.name == "this"
+                    && let Some(tr) = &first.type_ref
+                {
+                    return Some((self.pinned_type(facts, tr, None), "this param".to_string()));
+                }
                 let inner = call.enclosing_type.as_ref()?;
                 let mut owner = outer_declaring(facts, inner, &call.callee_name)
                     .unwrap_or_else(|| inner.clone());
@@ -1274,6 +1283,73 @@ impl QuerySession {
                     (!ty.is_empty()).then_some(ty)
                 };
                 let ts = names::code_lang(&facts.path, facts.lang) == LangId::TypeScript;
+                let mut declared = declared;
+                if ts && let Some(p) = *param_index {
+                    let is_coll = receiver.as_ref().is_some_and(|r| {
+                        self.is_collection_receiver(
+                            facts,
+                            enclosing_sym,
+                            enclosing_type,
+                            byte_offset,
+                            r,
+                        )
+                    });
+                    // A repo generic whose name collides with a stdlib wrapper (e.g. `Box<T>`)
+                    // keeps its own method's callback signature over element unwrapping.
+                    let own_declared = declared.is_some()
+                        && receiver.as_ref().is_some_and(|r| {
+                            self.receiver_declared_type(
+                                facts,
+                                enclosing_sym,
+                                enclosing_type,
+                                byte_offset,
+                                r,
+                            )
+                            .is_some_and(|raw| {
+                                let base = normalize_type_name(&raw);
+                                std::iter::once(facts).chain(self.files.values()).any(|f| {
+                                    f.symbols.iter().any(|s| {
+                                        s.owner_type.as_deref() == Some(base.as_str())
+                                            && s.name == *method
+                                    })
+                                })
+                            })
+                        });
+                    if (is_coll && !own_declared) || declared.is_none() {
+                        let take = if crate::lang::COMPARATOR_METHODS.contains(&method.as_str()) {
+                            2
+                        } else {
+                            1
+                        };
+                        if p < take
+                            && crate::lang::ELEMENT_LAMBDA_METHODS.contains(&method.as_str())
+                            && let Some(r) = receiver.as_ref()
+                        {
+                            return self.resolve_type_source(
+                                file_path,
+                                facts,
+                                enclosing_sym,
+                                enclosing_type,
+                                byte_offset,
+                                &TypeSource::ElementOf(r.clone()),
+                                depth + 1,
+                            );
+                        }
+                    } else if let Some(decl_t) = declared.as_deref()
+                        && is_type_param(decl_t)
+                        && let Some(r) = receiver.as_ref()
+                        && let Some(raw) = self.receiver_declared_type(
+                            facts,
+                            enclosing_sym,
+                            enclosing_type,
+                            byte_offset,
+                            r,
+                        )
+                        && let Some(sub) = self.type_arg_of(facts, &raw, decl_t)
+                    {
+                        declared = Some(sub);
+                    }
+                }
                 let declared = declared.filter(|t| !ts || !is_type_param(t));
                 let ts_lambda = || {
                     let p = (*param_index).filter(|_| ts)?;
@@ -3480,9 +3556,11 @@ pub(super) fn find_return_type_in_facts(
             }
             _ => sess.pinned_type(facts, &ret, Some(sym.span.start_byte)),
         };
+        let ts_cb =
+            callback.is_some() && names::code_lang(&facts.path, facts.lang) == LangId::TypeScript;
         if resolved.is_empty()
             || resolved == "void"
-            || ((callback.is_some() || this_t) && is_type_param(&resolved))
+            || (((callback.is_some() && !ts_cb) || this_t) && is_type_param(&resolved))
         {
             continue;
         }

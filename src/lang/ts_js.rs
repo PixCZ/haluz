@@ -862,25 +862,51 @@ fn walk(
                     .enumerate()
                     .filter(|(_, a)| matches!(a.kind(), "arrow_function" | "function_expression"))
                 {
+                    let mut typed_locals = Vec::new();
                     let params: Vec<String> = match lambda.child_by_field_name("parameter") {
                         Some(p) => vec![node_text(p, src).to_string()],
-                        None => lambda
-                            .child_by_field_name("parameters")
-                            .map(|p| extract_params(p, src, type_bounds))
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|p| {
-                                if p.type_ref.is_some() {
-                                    String::new()
-                                } else {
-                                    p.name
+                        None => {
+                            let extracted = lambda
+                                .child_by_field_name("parameters")
+                                .map(|p| extract_params(p, src, type_bounds))
+                                .unwrap_or_default();
+                            for p in &extracted {
+                                if let Some(tr) = &p.type_ref
+                                    && p.name
+                                        .chars()
+                                        .next()
+                                        .is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$')
+                                    && p.name
+                                        .chars()
+                                        .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+                                {
+                                    typed_locals.push(LocalBinding {
+                                        name: p.name.clone(),
+                                        decl_byte: lambda.start_byte(),
+                                        scope_span: node_span(lambda),
+                                        source: TypeSource::Explicit(tr.clone()),
+                                    });
                                 }
-                            })
-                            .collect(),
+                            }
+                            extracted
+                                .into_iter()
+                                .map(|p| {
+                                    if p.type_ref.is_some() {
+                                        String::new()
+                                    } else {
+                                        p.name
+                                    }
+                                })
+                                .collect()
+                        }
                     };
-                    let mut locals = recv.as_ref().map_or_else(Vec::new, |r| {
-                        element_lambda_locals(method, r, lambda, &params)
-                    });
+                    let mut locals = if facts.lang == LangId::TypeScript {
+                        Vec::new()
+                    } else {
+                        recv.as_ref().map_or_else(Vec::new, |r| {
+                            element_lambda_locals(method, r, lambda, &params)
+                        })
+                    };
                     if locals.is_empty() {
                         locals = callback_param_locals(
                             recv.as_ref(),
@@ -891,6 +917,7 @@ fn walk(
                             &params,
                         );
                     }
+                    locals.extend(typed_locals);
                     // A module-level `app.get('/', (c) => ..)` has no enclosing symbol.
                     match cur_sym {
                         Some(sym_idx) => facts.symbols[sym_idx].locals.extend(locals),
@@ -1058,6 +1085,19 @@ fn value_ref(
     cur_sym: Option<usize>,
     facts: &mut FileFacts,
 ) {
+    // TS 4.7 instantiation expression: `inst<string>` is a function reference.
+    let (v, allow_ident) =
+        if facts.lang == LangId::TypeScript && v.kind() == "instantiation_expression" {
+            match v
+                .child_by_field_name("function")
+                .or_else(|| v.named_child(0))
+            {
+                Some(f) => (f, true),
+                None => (v, allow_ident),
+            }
+        } else {
+            (v, allow_ident)
+        };
     let site = match v.kind() {
         "member_expression" => v.child_by_field_name("property").map(|name| {
             let receiver = v

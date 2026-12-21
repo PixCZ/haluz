@@ -1572,7 +1572,7 @@ pub(crate) const ELEMENT_LAMBDA_METHODS: &[&str] = &[
 ];
 
 /// Comparators get two elements (`sort((a, b) => ...)`).
-const COMPARATOR_METHODS: &[&str] = &["sort", "sorted", "toSorted", "min", "max"];
+pub(crate) const COMPARATOR_METHODS: &[&str] = &["sort", "sorted", "toSorted", "min", "max"];
 
 /// Bindings for the untyped `params` of `lambda` passed to `receiver.method(...)`: they are
 /// elements of the receiver's collection (see [`ELEMENT_LAMBDA_METHODS`]).

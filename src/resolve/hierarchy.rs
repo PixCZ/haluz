@@ -35,13 +35,27 @@ impl QuerySession {
                 continue;
             }
             let supers = |this: &Self| -> Vec<(String, Vec<String>)> {
-                this.files
+                let mut out: Vec<(String, Vec<String>)> = this
+                    .files
                     .values()
                     .chain(std::iter::once(hint))
                     .flat_map(|f| f.generics.supers.iter())
                     .filter(|(t, _, _)| *t == ty)
                     .map(|(_, s, a)| (s.clone(), a.clone()))
-                    .collect()
+                    .collect();
+                // TypeScript populates `types[].supertypes` rather than `generics.supers`.
+                if names::code_lang(&hint.path, hint.lang) == LangId::TypeScript {
+                    for f in this.files.values().chain(std::iter::once(hint)) {
+                        for t in f.types.iter().filter(|t| t.name == ty) {
+                            for s in &t.supertypes {
+                                if !out.iter().any(|(existing, _)| existing == s) {
+                                    out.push((s.clone(), Vec::new()));
+                                }
+                            }
+                        }
+                    }
+                }
+                out
             };
             let mut sups = supers(self);
             if sups.is_empty() {
@@ -68,10 +82,14 @@ impl QuerySession {
                     .find(|(t, _)| *t == sup)
                     .map(|(_, ps)| ps.clone())
                     .unwrap_or_default();
-                let sub: Vec<(String, String)> = params
+                let mut sub: Vec<(String, String)> = params
                     .into_iter()
                     .zip(args.iter().map(|a| apply_subst(a, &subst)))
                     .collect();
+                // TS Handbook "Classes > `this` Types": an inherited `this` return is the receiver.
+                if names::code_lang(&hint.path, hint.lang) == LangId::TypeScript {
+                    sub.push(("this".to_string(), owner.to_string()));
+                }
                 for f in self.files.values() {
                     if let Some(ret) = find_return_type_in_facts(
                         self,

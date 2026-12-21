@@ -4,6 +4,7 @@ use super::*;
 
 /// What every call of the queried name is judged against.
 struct CallScope<'a> {
+    symbol: &'a str,
     owner_type: Option<&'a str>,
     arg_types: Option<&'a [String]>,
     overloads: &'a [CsOverload],
@@ -109,6 +110,7 @@ impl QuerySession {
 
         let overloads = self.cs_overloads(symbol, arg_types, defs);
         let scope = CallScope {
+            symbol,
             owner_type,
             arg_types,
             overloads: &overloads,
@@ -129,7 +131,36 @@ impl QuerySession {
             } else {
                 Vec::new()
             };
-            let aliased = |c: &CallSite| c.receiver.is_none() && aliases.contains(&c.callee_name);
+            // ECMA-262 §20.2.3.2: locals initialized from `<symbol>.bind(...)` in TS files.
+            let bound: Vec<String> = if owner_type.is_none() {
+                self.files
+                    .get(path)
+                    .filter(|f| names::code_lang(&f.path, f.lang) == LangId::TypeScript)
+                    .map(|f| {
+                        f.top_locals
+                            .iter()
+                            .chain(f.symbols.iter().flat_map(|s| s.locals.iter()))
+                            .filter(|b| {
+                                matches!(
+                                    &b.source,
+                                    TypeSource::CallReturn {
+                                        receiver: Some(ReceiverExpr::Ident(n)),
+                                        method,
+                                        ..
+                                    } if method == "bind" && n == symbol
+                                )
+                            })
+                            .map(|b| b.name.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let aliased = |c: &CallSite| {
+                c.receiver.is_none()
+                    && (aliases.contains(&c.callee_name) || bound.contains(&c.callee_name))
+            };
             let has_match = self.files.get(path).is_some_and(|f| {
                 let ci = f.lang.is_case_insensitive();
                 !rules::decided(&ruled, headers, f)
@@ -447,6 +478,7 @@ impl QuerySession {
         ext_types: &[&str],
     ) -> CallVerdict {
         let &CallScope {
+            symbol,
             owner_type,
             arg_types,
             overloads,
@@ -943,6 +975,41 @@ impl QuerySession {
             let ts_renamed = self
                 .ts_bare_import_target(path, facts, call)
                 .filter(|(_, n)| *n != call.callee_name);
+            // ECMA-262 §20.2.3.2: a `.bind()` result calls its target; which function a bound
+            // value calls is data flow, hence `probable`.
+            let ts_bound: Option<String> = (owner_type.is_none()
+                && call.receiver.is_none()
+                && names::code_lang(&facts.path, facts.lang) == LangId::TypeScript)
+                .then(|| {
+                    let local = call
+                        .enclosing_symbol
+                        .and_then(|i| facts.symbols.get(i))
+                        .and_then(|s| {
+                            find_visible_local(
+                                &s.locals,
+                                &call.callee_name,
+                                call.byte_offset,
+                                false,
+                            )
+                        })
+                        .or_else(|| {
+                            find_visible_local(
+                                &facts.top_locals,
+                                &call.callee_name,
+                                call.byte_offset,
+                                false,
+                            )
+                        })?;
+                    match &local.source {
+                        TypeSource::CallReturn {
+                            receiver: Some(ReceiverExpr::Ident(n)),
+                            method,
+                            ..
+                        } if method == "bind" && n == symbol => Some(n.clone()),
+                        _ => None,
+                    }
+                })
+                .flatten();
             match &call.receiver {
                 Some(_) if ts_reach == Some(false) => return CallVerdict::Drop(false),
                 // A free function named with its file is reached through a receiver
@@ -1051,6 +1118,28 @@ impl QuerySession {
                         return CallVerdict::Drop(false);
                     }
                     "import alias".to_string()
+                }
+                None if ts_bound.is_some() => {
+                    let kept = ts_bound.as_deref().is_some_and(|n| {
+                        defs.iter().any(|d| {
+                            d.def.owner_type.is_none()
+                                && d.def.name == n
+                                && home.as_ref().is_none_or(|h| *h == d.path)
+                                && (d.path == *path
+                                    || facts
+                                        .imports
+                                        .iter()
+                                        .find(|i| i.local_name == n && i.original_name != "*")
+                                        .cloned()
+                                        .and_then(|imp| self.ts_import_origin(path, &imp))
+                                        .is_some_and(|(p, orig)| p == d.path && orig == n))
+                        })
+                    });
+                    if !kept {
+                        return CallVerdict::Drop(false);
+                    }
+                    confidence = Confidence::Probable;
+                    "bound by .bind()".to_string()
                 }
                 None if elsewhere.contains(path) => {
                     return CallVerdict::Drop(false);
