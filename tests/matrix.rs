@@ -1403,6 +1403,44 @@ const GAPS: &[Case] = &[
             Has("inst", "// bd-inst", ""),
         ],
     },
+    Case {
+        lang: "ts-spec-callable-values",
+        files: &[(
+            "cv.ts",
+            "declare function ghost(): any;\nclass A { a(): void {} }\nclass B { b(): void {} }\ninterface Maker { (x: number): A; }\ninterface Builder { new (): B; }\ntype FnType = (n: number) => B;\ninterface Ops { stop: () => B; }\nconst mk: Maker = ghost();\nconst Bld: Builder = ghost();\nconst ft: FnType = ghost();\nconst ops: Ops = ghost();\nmk(1).a(); // cv-call\nnew Bld().b(); // cv-new\nft(1).b(); // cv-fn\nops.stop().b(); // cv-prop\n",
+        )],
+        checks: &[
+            Has("A.a", "// cv-call", "exact"),
+            Has("B.b", "// cv-new", "exact"),
+            Has("B.b", "// cv-fn", "exact"),
+            Has("B.b", "// cv-prop", "exact"),
+        ],
+    },
+    Case {
+        lang: "ts-spec-overload-result",
+        files: &[(
+            "ov.ts",
+            "class A { a(): void {} }\nclass B { b(): void {} }\nfunction over(x: string): A;\nfunction over(x: number): B;\nfunction over(x: string | number): A | B { return new A(); }\nover(\"s\").a(); // ov-s\nover(1).b(); // ov-n\nover(1).a(); // ov-wrong\n",
+        )],
+        checks: &[
+            Has("A.a", "// ov-s", "exact"),
+            Has("B.b", "// ov-n", "exact"),
+            Not("A.a", "// ov-wrong", "exact"),
+        ],
+    },
+    Case {
+        lang: "ts-spec-computed-types",
+        files: &[(
+            "ct.ts",
+            "declare function ghost(): any;\nclass A { a(): void {} }\nclass B { b(): void {} }\ntype Wrap<T> = { [K in keyof T]: T[K] };\nconst wr: Wrap<A> = ghost();\nwr.a(); // ct-map\ntype Elem<T> = T extends (infer U)[] ? U : T;\nconst el: Elem<A[]> = ghost();\nel.a(); // ct-cond\nconst po: Partial<A> = ghost();\npo.a?.(); // ct-partial\nconst pb: Partial<B> = ghost();\npb.a?.(); // ct-other\n",
+        )],
+        checks: &[
+            Has("A.a", "// ct-map", "probable"),
+            Has("A.a", "// ct-cond", "probable"),
+            Has("A.a", "// ct-partial", "probable"),
+            Not("A.a", "// ct-other", ""),
+        ],
+    },
     // A bare free-function query: a typed value's call of the name is its type's method, listed
     // as probable; the module-qualified call is the function's.
     Case {

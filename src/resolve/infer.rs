@@ -138,19 +138,65 @@ impl QuerySession {
                 // TS: a re-exported or renamed class is the declaration the import binds to.
                 // shortcut: `Cast` and static receivers of such a class keep the one-import
                 // path; upgrade when needed.
-                if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript
-                    && let Some(imp) = facts
+                if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript {
+                    if let Some(imp) = facts
                         .imports
                         .iter()
                         .find(|i| i.local_name == *t && i.original_name != "*")
                         .cloned()
-                    && let Some((file, name)) = self.ts_import_origin(file_path, &imp)
-                    && (name != *t
-                        || !self
-                            .imported_files(file_path, LangId::TypeScript, &imp)
-                            .contains(&file))
-                {
-                    return Some((self.ts_pinned(&file, &name, facts), "new".to_string()));
+                        && let Some((file, name)) = self.ts_import_origin(file_path, &imp)
+                        && (name != *t
+                            || !self
+                                .imported_files(file_path, LangId::TypeScript, &imp)
+                                .contains(&file))
+                    {
+                        return Some((self.ts_pinned(&file, &name, facts), "new".to_string()));
+                    }
+                    let has_type = facts.types.iter().any(|td| td.name == *t)
+                        || self.named_type_defs(t).iter().any(|(_, td)| td.name == *t);
+                    if !has_type
+                        && let Some(raw) = self.receiver_declared_type(
+                            facts,
+                            call.enclosing_symbol,
+                            call.enclosing_type.as_deref(),
+                            call.byte_offset,
+                            &ReceiverExpr::Ident(t.clone()),
+                        )
+                    {
+                        let base = normalize_type_name(&raw);
+                        let fn_raw = facts
+                            .fn_aliases
+                            .iter()
+                            .find(|(n, _)| n == &base)
+                            .map_or(raw.as_str(), |(_, v)| v.as_str());
+                        let found = if fn_raw.trim_start().starts_with("new")
+                            && fn_raw.trim_start().get(3..).is_some_and(|r| {
+                                r.starts_with(|c: char| c.is_whitespace() || c == '(' || c == '<')
+                            }) {
+                            ts_fn_result(fn_raw)
+                                .map(|r| self.pinned_type(facts, &TypeRef::from_raw(&r), None))
+                        } else if !base.is_empty() {
+                            self.resolve_declared_return_type(
+                                file_path,
+                                facts,
+                                call.enclosing_symbol,
+                                call.enclosing_type.as_deref(),
+                                call.byte_offset,
+                                Some(&ReceiverExpr::Cast(base)),
+                                "new",
+                                0,
+                                None,
+                                depth + 1,
+                            )
+                        } else {
+                            None
+                        };
+                        if let Some(res) = found
+                            && !res.is_empty()
+                        {
+                            return Some((res, "construct signature".to_string()));
+                        }
+                    }
                 }
                 let resolved = self.pin(
                     facts,
@@ -1468,20 +1514,65 @@ impl QuerySession {
         {
             return Some(ty);
         }
-        // TS: a free generic function call's result with type parameters bound from written type
-        // arguments or inferred from call arguments. No `is_type_param` filter: a class may be `A`.
-        if receiver.is_none()
-            && names::code_lang(&facts.path, facts.lang) == LangId::TypeScript
-            && let Some(raw) =
+        // TS: an overloaded free function's first matching signature, or a free generic function
+        // call's result with type parameters bound from written type arguments or inferred from
+        // call arguments. No `is_type_param` filter: a class may be `A` or `B`.
+        if receiver.is_none() && names::code_lang(&facts.path, facts.lang) == LangId::TypeScript {
+            if let Some(raw) =
+                self.ts_overload_raw(facts, enclosing_sym, byte_offset, method, arg_count)
+                && let ty = self.pinned_type(facts, &TypeRef::from_raw(&raw), None)
+                && !ty.is_empty()
+            {
+                return Some(ty);
+            }
+            if let Some(raw) =
                 self.ts_call_raw(facts, enclosing_sym, byte_offset, method, arg_count)
-            && let ty = self.pinned_type(facts, &TypeRef::from_raw(&raw), None)
-            && !ty.is_empty()
-        {
-            return Some(ty);
+                && let ty = self.pinned_type(facts, &TypeRef::from_raw(&raw), None)
+                && !ty.is_empty()
+            {
+                return Some(ty);
+            }
         }
         let Some(recv) = receiver else {
             if ret.is_some() {
                 return ret;
+            }
+            if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript
+                && let Some(raw) = self.receiver_declared_type(
+                    facts,
+                    enclosing_sym,
+                    enclosing_type,
+                    byte_offset,
+                    &ReceiverExpr::Ident(method.to_string()),
+                )
+            {
+                let base = normalize_type_name(&raw);
+                let fn_raw = facts
+                    .fn_aliases
+                    .iter()
+                    .find(|(n, _)| n == &base)
+                    .map_or(raw.as_str(), |(_, v)| v.as_str());
+                if let Some(r) = ts_fn_result(fn_raw) {
+                    let ty = self.pinned_type(facts, &TypeRef::from_raw(&r), None);
+                    if !ty.is_empty() {
+                        return Some(ty);
+                    }
+                } else if !base.is_empty()
+                    && let Some(ty) = self.resolve_declared_return_type(
+                        file_path,
+                        facts,
+                        enclosing_sym,
+                        enclosing_type,
+                        byte_offset,
+                        Some(&ReceiverExpr::Cast(base.clone())),
+                        &base,
+                        arg_count,
+                        None,
+                        depth + 1,
+                    )
+                {
+                    return Some(ty);
+                }
             }
             // `const make = () => new Repo(); make().save()`: a local arrow's return.
             let factory = enclosing_sym
@@ -2201,22 +2292,32 @@ impl QuerySession {
         // the interface's own-named members.
         if found.is_none()
             && let Some(owner) = target_owner.as_deref()
-            && let Some(ty) = self.resolve_field_type(owner, method, file_path)
-            && let ty = normalize_type_name(&ty)
-            && ty != method
         {
-            found = self.resolve_declared_return_type(
-                file_path,
-                facts,
-                enclosing_sym,
-                enclosing_type,
-                byte_offset,
-                Some(&ReceiverExpr::Cast(ty.clone())),
-                &ty,
-                arg_count,
-                callback,
-                depth + 1,
-            );
+            if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript
+                && let Some(raw) = self.member_raw(facts, owner, method)
+                && let Some(r) = ts_fn_result(&raw)
+            {
+                let res = self.pinned_type(facts, &TypeRef::from_raw(&r), None);
+                found = (!res.is_empty()).then_some(res);
+            }
+            if found.is_none()
+                && let Some(ty) = self.resolve_field_type(owner, method, file_path)
+                && let ty = normalize_type_name(&ty)
+                && ty != method
+            {
+                found = self.resolve_declared_return_type(
+                    file_path,
+                    facts,
+                    enclosing_sym,
+                    enclosing_type,
+                    byte_offset,
+                    Some(&ReceiverExpr::Cast(ty.clone())),
+                    &ty,
+                    arg_count,
+                    callback,
+                    depth + 1,
+                );
+            }
         }
         self.return_type_cache.insert(cache_key, found.clone());
         found
@@ -2832,6 +2933,67 @@ impl QuerySession {
         }
         (changed && cur.trim() != orig).then(|| cur.trim().to_string())
     }
+}
+
+/// Result type of a TS function/constructor type expression: `(..) => R`, `<T>(..) => R`,
+/// `new (..) => R`, optionally wrapped in parentheses.
+fn ts_fn_result(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    while let Some(inner) = strip_outer_parens(s) {
+        s = inner.trim();
+    }
+    if let Some(rest) = s
+        .strip_prefix("new")
+        .filter(|r| r.starts_with(|c: char| c.is_whitespace() || c == '(' || c == '<'))
+    {
+        s = rest.trim_start();
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let skip_balanced = |i: &mut usize, open: u8, close: u8| -> bool {
+        if bytes.get(*i) != Some(&open) {
+            return false;
+        }
+        let mut depth: usize = 0;
+        let mut angle: usize = 0;
+        let mut bracket: usize = 0;
+        let mut brace: usize = 0;
+        while *i < bytes.len() {
+            let b = bytes[*i];
+            match b {
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                b'<' => angle += 1,
+                b'>' if *i == 0 || bytes[*i - 1] != b'=' => angle = angle.saturating_sub(1),
+                b'[' => bracket += 1,
+                b']' => bracket = bracket.saturating_sub(1),
+                b'{' => brace += 1,
+                b'}' => brace = brace.saturating_sub(1),
+                _ => {}
+            }
+            *i += 1;
+            if b == close && depth == 0 && angle == 0 && bracket == 0 && brace == 0 {
+                return true;
+            }
+        }
+        false
+    };
+    if bytes.get(i) == Some(&b'<') {
+        if !skip_balanced(&mut i, b'<', b'>') {
+            return None;
+        }
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+    }
+    if !skip_balanced(&mut i, b'(', b')') {
+        return None;
+    }
+    while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+        i += 1;
+    }
+    let ret = s.get(i..)?.strip_prefix("=>")?.trim();
+    (!ret.is_empty()).then(|| ret.to_string())
 }
 
 fn strip_outer_parens(s: &str) -> Option<&str> {

@@ -260,10 +260,21 @@ fn walk(
                     value.kind(),
                     "function_type" | "generic_type" | "type_identifier" | "union_type"
                 ) || (facts.lang == LangId::TypeScript
-                    && matches!(
+                    && (matches!(
                         value.kind(),
-                        "intersection_type" | "type_query" | "lookup_type" | "parenthesized_type"
-                    )))
+                        "intersection_type"
+                            | "type_query"
+                            | "lookup_type"
+                            | "parenthesized_type"
+                            | "conditional_type"
+                    ) || (value.kind() == "object_type"
+                        && named(value).into_iter().any(|c| {
+                            c.kind() == "mapped_type_clause"
+                                || (c.kind() == "index_signature"
+                                    && named(c)
+                                        .into_iter()
+                                        .any(|g| g.kind() == "mapped_type_clause"))
+                        })))))
             {
                 facts
                     .fn_aliases
@@ -436,7 +447,8 @@ fn walk(
         | "function_signature"
         | "method_signature"
         | "abstract_method_signature"
-        | "call_signature" => {
+        | "call_signature"
+        | "construct_signature" => {
             // `interface Handler { (path: string, h: H): void }`: a call of a value of the
             // interface, named after it.
             let name = match node.child_by_field_name("name") {
@@ -445,6 +457,12 @@ fn walk(
                     Some(t) => t,
                     None => return,
                 },
+                None if node.kind() == "construct_signature"
+                    && facts.lang == LangId::TypeScript
+                    && cur_type.is_some() =>
+                {
+                    "new"
+                }
                 None => return,
             }
             .to_string();
@@ -465,7 +483,12 @@ fn walk(
             let return_type = if kind == SymbolKind::Constructor {
                 cur_type.map(TypeRef::from_raw)
             } else {
-                node.child_by_field_name("return_type").map(|t| {
+                let field = if node.kind() == "construct_signature" {
+                    "type"
+                } else {
+                    "return_type"
+                };
+                node.child_by_field_name(field).map(|t| {
                     resolve_bounded_type_ref(strip_type_colon(node_text(t, src)), &sym_bounds)
                 })
             };

@@ -1913,6 +1913,80 @@ impl QuerySession {
         )
     }
 
+    /// TS Handbook "Function Overloads": for an overloaded free function, return the first
+    /// signature's return type raw whose parameters all accept the call's arguments.
+    pub(super) fn ts_overload_raw(
+        &self,
+        facts: &FileFacts,
+        enclosing_sym: Option<usize>,
+        byte_offset: usize,
+        method: &str,
+        arg_count: usize,
+    ) -> Option<String> {
+        fn collect<'f>(f: &'f FileFacts, method: &str, arg_count: usize) -> Vec<&'f SymbolDef> {
+            if names::code_lang(&f.path, f.lang) != LangId::TypeScript {
+                return Vec::new();
+            }
+            let mut v: Vec<&SymbolDef> = f
+                .symbols
+                .iter()
+                .filter(|s| {
+                    s.owner_type.is_none() && s.name == method && s.params.len() == arg_count
+                })
+                .collect();
+            v.sort_by_key(|s| s.span.start_byte);
+            v
+        }
+        let mut sigs = collect(facts, method, arg_count);
+        if sigs.is_empty()
+            && let Some((f, _)) = self.named_members(method).find(|(f, s)| {
+                names::code_lang(&f.path, f.lang) == LangId::TypeScript
+                    && s.owner_type.is_none()
+                    && s.name == method
+                    && s.params.len() == arg_count
+            })
+        {
+            sigs = collect(f, method, arg_count);
+        }
+        if sigs.len() < 2 {
+            return None;
+        }
+        let first_ret = sigs.first()?.return_type.as_ref()?.raw.as_str();
+        if sigs
+            .iter()
+            .all(|s| s.return_type.as_ref().map(|r| r.raw.as_str()) == Some(first_ret))
+        {
+            return None;
+        }
+        let site = cs_site(facts, enclosing_sym, byte_offset, None, arg_count, method)?;
+        for sig in sigs {
+            let mut saw_unknown = false;
+            let mut rejected = false;
+            for (param, arg) in sig.params.iter().zip(site.args.iter()) {
+                let Some(pr) = param.type_ref.as_ref() else {
+                    saw_unknown = true;
+                    continue;
+                };
+                match ts_accepts(&pr.raw, arg) {
+                    Some(true) => {}
+                    Some(false) => {
+                        rejected = true;
+                        break;
+                    }
+                    None => saw_unknown = true,
+                }
+            }
+            if rejected {
+                continue;
+            }
+            if saw_unknown {
+                return None;
+            }
+            return sig.return_type.as_ref().map(|r| r.raw.clone());
+        }
+        None
+    }
+
     /// TS §4.15.2 / Handbook "Generics": a free generic function call's result type with its own
     /// type parameters filled from written type arguments or inferred from argument types.
     pub(super) fn ts_call_raw(
@@ -2556,5 +2630,46 @@ impl QuerySession {
             .iter()
             .filter(|(_, c)| !fits.iter().any(|(_, d)| self.cs_better(d, c)));
         decided(sides(&mut top.map(|f| f.0)))
+    }
+}
+
+/// Whether `arg` is accepted by TS parameter type `param_raw`: `None` when unknown.
+fn ts_accepts(param_raw: &str, arg: &ArgExpr) -> Option<bool> {
+    let raw = param_raw.trim();
+    match arg {
+        ArgExpr::Literal(PrimitiveType::Null) => Some(true),
+        ArgExpr::Literal(lit) => {
+            let ok = split_top_level(raw, '|').into_iter().any(|part| {
+                let p = part.trim().trim_matches(|c| c == '(' || c == ')').trim();
+                match lit {
+                    PrimitiveType::String => {
+                        p == "string"
+                            || (p.len() >= 2
+                                && ((p.starts_with('"') && p.ends_with('"'))
+                                    || (p.starts_with('\'') && p.ends_with('\''))
+                                    || (p.starts_with('`') && p.ends_with('`'))))
+                    }
+                    PrimitiveType::Int | PrimitiveType::Float => p == "number",
+                    PrimitiveType::Bool => p == "boolean",
+                    _ => false,
+                }
+            });
+            match lit {
+                PrimitiveType::String
+                | PrimitiveType::Int
+                | PrimitiveType::Float
+                | PrimitiveType::Bool => Some(ok),
+                _ => None,
+            }
+        }
+        ArgExpr::Constructed(t) => {
+            let base = normalize_type_name(raw);
+            let is_prim = matches!(
+                base.as_str(),
+                "string" | "number" | "boolean" | "bigint" | "symbol"
+            );
+            Some(base == *t || !is_prim)
+        }
+        _ => None,
     }
 }

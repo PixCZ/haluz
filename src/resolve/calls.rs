@@ -372,6 +372,65 @@ impl QuerySession {
     /// while one part declares it was narrowed to that part; on `A & B` it binds to the declaring
     /// part; several declaring parts may each run. Returns the part the call binds to and whether
     /// that is sure.
+    /// Handbook "Mapped Types", "Conditional Types": when a receiver's declared type is a mapped,
+    /// conditional, or library mapped utility type, a named type it is built from may supply the
+    /// queried member (`probable`).
+    // shortcut: the type-level computation is not evaluated; any named type in it may supply the
+    // member.
+    fn ts_computed_pick(
+        &self,
+        facts: &FileFacts,
+        call: &CallSite,
+        recv: &ReceiverExpr,
+        owner: &str,
+    ) -> Option<(String, bool)> {
+        let is_lib_mapped = |s: &str| {
+            let base = normalize_type_name(s);
+            matches!(
+                base.as_str(),
+                "Partial" | "Readonly" | "Required" | "Pick" | "Omit" | "NonNullable"
+            ) && s.contains('<')
+        };
+        let raw = self.receiver_declared_type(
+            facts,
+            call.enclosing_symbol,
+            call.enclosing_type.as_deref(),
+            call.byte_offset,
+            recv,
+        )?;
+        let text = if is_lib_mapped(&raw) {
+            raw
+        } else {
+            let name = normalize_type_name(&raw);
+            let (_, value) = facts.fn_aliases.iter().find(|(n, _)| *n == name)?;
+            let v = value.trim();
+            let is_cond = v.contains(" extends ") && split_top_level(v, '?').len() > 1;
+            let is_mapped = v.starts_with('{') && v.contains(" in ");
+            if !(is_cond || is_mapped || is_lib_mapped(v)) {
+                return None;
+            }
+            let args = raw_type_args(&raw);
+            let params = facts
+                .generics
+                .params
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, ps)| ps.as_slice())
+                .unwrap_or(&[]);
+            let subst: Vec<(String, String)> = params
+                .iter()
+                .zip(args.iter())
+                .map(|(p, a)| (p.clone(), a.clone()))
+                .collect();
+            if subst.is_empty() {
+                v.to_string()
+            } else {
+                apply_subst(v, &subst)
+            }
+        };
+        whole_ident_outside_infer(&text, owner).then(|| (owner.to_string(), false))
+    }
+
     // shortcut: callees (`collect_outgoing_callees`) still list the first part, and parts are not
     // expanded one by one; upgrade with the impact pass / if nested aliases matter.
     fn ts_union_pick(
@@ -667,11 +726,26 @@ impl QuerySession {
             union_unsure = union.as_ref().is_some_and(|u| !u.1);
             let blind_hits = self.blind_hits;
             let resolved = self.resolve_receiver_type(path, facts, call, recv, 0);
+            let computed = || {
+                if names::code_lang(&facts.path, facts.lang) != LangId::TypeScript {
+                    return None;
+                }
+                let owner = owner_type?;
+                let (pick, sure) = self.ts_computed_pick(facts, call, recv, owner)?;
+                Some((pick, sure))
+            };
             let Some((resolved_ty, how)) = (match union {
                 Some((pick, _)) => {
                     Some((pick, resolved.map_or_else(|| "union".to_string(), |r| r.1)))
                 }
-                None => resolved,
+                None => computed()
+                    .map(|(pick, sure)| {
+                        if !sure {
+                            union_unsure = true;
+                        }
+                        (pick, "computed type".to_string())
+                    })
+                    .or(resolved),
             }) else {
                 return CallVerdict::Drop(!overload_miss);
             };
@@ -1904,6 +1978,48 @@ impl QuerySession {
         }
         Ok(target)
     }
+}
+
+/// Written generic arguments of `raw` (`Wrap<A, B>` -> `["A", "B"]`).
+fn raw_type_args(raw: &str) -> Vec<String> {
+    let Some(start) = raw.find('<') else {
+        return Vec::new();
+    };
+    let Some(end) = raw.rfind('>') else {
+        return Vec::new();
+    };
+    if end <= start {
+        return Vec::new();
+    }
+    split_top_level(&raw[start + 1..end], ',')
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .collect()
+}
+
+/// Whether `target` appears in `text` as a whole identifier, excluding immediately after `infer `.
+fn whole_ident_outside_infer(text: &str, target: &str) -> bool {
+    if target.is_empty() {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let mut from = 0;
+    while let Some(rel) = text[from..].find(target) {
+        let i = from + rel;
+        let end = i + target.len();
+        let before_ok = i == 0 || !is_id(bytes[i - 1]);
+        let after_ok = end == bytes.len() || !is_id(bytes[end]);
+        let after_infer = text[..i]
+            .trim_end()
+            .strip_suffix("infer")
+            .is_some_and(|pre| pre.is_empty() || !is_id(pre.as_bytes()[pre.len() - 1]));
+        if before_ok && after_ok && !after_infer {
+            return true;
+        }
+        from = i + target.len().max(1);
+    }
+    false
 }
 
 /// Parameter types of the delegate type `raw` names: `Func<int, C1>`, `Action`, or a delegate
