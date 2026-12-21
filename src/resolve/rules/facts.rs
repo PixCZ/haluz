@@ -195,6 +195,8 @@ pub(super) struct Builder<'a> {
     pub(super) go: bool,
     /// Dart in the rules-only mode.
     pub(super) dart: bool,
+    /// Rust: trait-only supertypes and enum variant / tuple-struct fields.
+    pub(super) trait_supers: bool,
     /// Go: the type parameters of the function being loaded, which hide package types of their
     /// names, each with the type a value of it is read as (see `go_tparams`).
     pub(super) tparams: Vec<(&'a str, &'a str)>,
@@ -585,6 +587,17 @@ impl<'a> Builder<'a> {
         for (i, p, bd) in &f.generics.sym_bounds {
             let (p, bd) = (self.s.id(p), self.t(bd));
             self.i.sym_bound.push((base + *i as Id, p, bd));
+        }
+        // Rust: enum variant and tuple-struct fields (`Variant.field`, `Variant.i`, `i`), kept
+        // out of `TypeDef.fields` so symbol lookup and impact diffs never see synthetic keys.
+        // Field(t, f, ty) <- Flag(trait_supers), VariantField(t, f, ty).
+        if self.trait_supers {
+            for (t, field_key, ty) in &f.generics.variant_fields {
+                let tn = self.t(t);
+                let fk = self.s.id(field_key);
+                let ty = self.t(ty);
+                self.i.field.push((tn, fk, ty));
+            }
         }
         // Dart: prefixes and visible libraries come with the file's context (`PkgRef`, `Sees`).
         for im in f.imports.iter().filter(|_| !self.dart) {

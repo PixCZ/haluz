@@ -171,6 +171,7 @@ pub(super) fn callers<'a>(
         at: 0,
         go,
         dart,
+        trait_supers: flags.trait_supers,
         tparams: Vec::new(),
     };
     let mut sites = Vec::new();

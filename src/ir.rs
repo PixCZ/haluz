@@ -1061,6 +1061,9 @@ pub struct Generics {
     /// Rust: symbol index, a type parameter in scope there (its own or its `impl`'s), its first
     /// non-callable bound (read by the receiver rules, `resolve/rules.rs`).
     pub sym_bounds: Vec<(usize, String, String)>,
+    /// Rust: enum variant and tuple-struct fields (`(owner, field_key, type_raw)`), where
+    /// `field_key` is `"Variant.field"`, `"Variant.0"`, or `"0"` (read by `resolve/rules/`).
+    pub variant_fields: Vec<(String, String, String)>,
     /// C/C++: each `using A = T;` / `typedef T A;`, class members included, for the rules.
     pub aliases: Vec<TypeAlias>,
     /// C#: symbol index; a type parameter the method declares, or a parameter typed by one with two

@@ -9347,6 +9347,109 @@ fn run() {
         ],
     },
     Case {
+        lang: "rust-spec-match-patterns",
+        files: &[(
+            "src/lib.rs",
+            r#"pub struct Order(pub u32);
+impl Order {
+    pub fn total(&self) -> u32 { self.0 }
+    pub fn bump(&mut self) {}
+}
+pub struct Invoice;
+impl Invoice {
+    pub fn total(&self) -> u32 { 0 }
+}
+pub enum Event {
+    Created { order: Order },
+    Paid(Order, Invoice),
+    Refund(Invoice),
+}
+pub struct Pair {
+    pub order: Order,
+    pub invoice: Invoice,
+}
+impl Event {
+    fn self_match(&self) {
+        match self {
+            Self::Created { order } => {
+                order.total(); // p-self-variant
+            }
+            _ => {}
+        }
+    }
+}
+fn handle(ev: Event) {
+    match ev {
+        Event::Created { order } => {
+            order.total(); // p-struct
+        }
+        Event::Paid(o, inv) => {
+            inv.total(); // p-tuple-struct
+            o.total(); // p-tuple-first
+        }
+        Event::Refund(i) => {
+            let _ = i;
+        }
+    }
+}
+fn by_ref(ev: &Event) -> u32 {
+    if let Event::Created { order: o } = ev {
+        o.total(); // p-default-binding
+    }
+    match ev {
+        Event::Created { order: x } | Event::Paid(x, _) => x.total(), // p-or-order
+        Event::Refund(r) => r.total(), // p-or-refund
+    }
+}
+fn extra(ev: Event) {
+    let whole @ Order(_) = Order(9);
+    whole.total(); // p-at
+    if let Some(Pair { invoice: inv, .. }) = Some(Pair { order: Order(1), invoice: Invoice }) {
+        inv.total(); // p-nested
+    }
+    let Pair { order: ref mut om, ref invoice } = Pair { order: Order(2), invoice: Invoice };
+    om.bump(); // p-binding-mut
+    invoice.total(); // p-binding-ref
+    let Some(found) = Some(Invoice) else { return };
+    found.total(); // p-let-else
+    if let Event::Paid(o, inv) = ev {
+        let _ = (o, inv);
+    } else {
+        let inv = Order(0);
+        inv.total(); // p-else-scope
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Order.total", "// p-struct", "exact"),
+            Not("Invoice.total", "// p-struct", ""),
+            Has("Invoice.total", "// p-tuple-struct", "exact"),
+            Not("Order.total", "// p-tuple-struct", ""),
+            Has("Order.total", "// p-tuple-first", "exact"),
+            Not("Invoice.total", "// p-tuple-first", ""),
+            Has("Order.total", "// p-default-binding", "exact"),
+            Not("Invoice.total", "// p-default-binding", ""),
+            Has("Order.total", "// p-or-order", "exact"),
+            Not("Invoice.total", "// p-or-order", ""),
+            Has("Invoice.total", "// p-or-refund", "exact"),
+            Not("Order.total", "// p-or-refund", ""),
+            Has("Order.total", "// p-at", "exact"),
+            Not("Invoice.total", "// p-at", ""),
+            Has("Invoice.total", "// p-nested", "exact"),
+            Not("Order.total", "// p-nested", ""),
+            Has("Order.total", "// p-self-variant", "exact"),
+            Not("Invoice.total", "// p-self-variant", ""),
+            Has("Order.bump", "// p-binding-mut", "exact"),
+            Has("Invoice.total", "// p-binding-ref", "exact"),
+            Not("Order.total", "// p-binding-ref", ""),
+            Has("Invoice.total", "// p-let-else", "exact"),
+            Not("Order.total", "// p-let-else", ""),
+            Has("Order.total", "// p-else-scope", "exact"),
+            Not("Invoice.total", "// p-else-scope", ""),
+        ],
+    },
+    Case {
         lang: "rust-rules-closure-bound",
         files: &[(
             "src/lib.rs",
@@ -9407,9 +9510,9 @@ fn run(t: Txn) {
             ),
         ],
         checks: &[
-            // The extractor records no pattern bindings: listed, never claimed exact.
-            Has("Amount.cents", "amount.cents()", "unresolved receiver"),
-            Not("Amount.cents", "amount.cents()", "exact"),
+            // Pattern binding resolves `Txn::Withdraw(_, amount)` to `Amount` even when another
+            // file imports a module named `amount`.
+            Has("Amount.cents", "amount.cents()", "exact: Amount"),
         ],
     },
     Case {

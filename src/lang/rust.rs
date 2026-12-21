@@ -135,18 +135,38 @@ fn walk(
                             });
                         }
                     }
+                } else if body.kind() == "ordered_field_declaration_list" {
+                    push_variant_fields(
+                        body,
+                        src,
+                        &name,
+                        None,
+                        &bounds,
+                        &mut facts.generics.variant_fields,
+                    );
                 } else if kind == TypeKind::Enum {
                     let mut bcur = body.walk();
                     for v in body.named_children(&mut bcur) {
                         if v.kind() == "enum_variant"
                             && let Some(vn) = v.child_by_field_name("name")
                         {
+                            let vname = node_text(vn, src);
                             fields.push(FieldDef {
                                 init: None,
-                                name: node_text(vn, src).to_string(),
+                                name: vname.to_string(),
                                 type_ref: None,
                                 span: node_span(v),
                             });
+                            if let Some(vbody) = v.child_by_field_name("body") {
+                                push_variant_fields(
+                                    vbody,
+                                    src,
+                                    &name,
+                                    Some(vname),
+                                    &bounds,
+                                    &mut facts.generics.variant_fields,
+                                );
+                            }
                         }
                     }
                 } else if kind == TypeKind::Trait {
@@ -289,7 +309,7 @@ fn walk(
         }
         "let_declaration" => {
             if let Some(sym_idx) = cur_sym {
-                extract_let(node, src, sym_idx, facts);
+                extract_let(node, src, cur_type, sym_idx, facts);
             }
         }
         // `found = Some(it)`: what the variable holds from here, or may hold past a branch.
@@ -328,63 +348,77 @@ fn walk(
                 }
             }
         }
-        // `if let Some(h) = hunk` / `while let Some(mut h) = h_opt.take()`: `h` is what the
-        // option holds, which resolving `hunk` (an `Option<HunkState>`) already unwraps to.
         "let_condition" => {
             if let (Some(sym_idx), Some(pat), Some(value)) = (
                 cur_sym,
                 node.child_by_field_name("pattern"),
                 node.child_by_field_name("value"),
-            ) && pat.kind() == "tuple_struct_pattern"
-                && pat
-                    .child_by_field_name("type")
-                    .is_some_and(|t| matches!(node_text(t, src), "Some" | "Ok"))
-                && pat.named_child_count() == 2
-                && let Some(mut bound) = pat.named_child(1)
-            {
-                while matches!(bound.kind(), "ref_pattern" | "mut_pattern") {
-                    let mut cursor = bound.walk();
-                    let Some(inner) = bound.named_children(&mut cursor).last() else {
-                        break;
+            ) {
+                let value = unwrap_option_adapters(value, src);
+                let source = infer_expr_source(value, src);
+                let mut bindings = Vec::new();
+                bind_pattern(
+                    pat,
+                    source,
+                    cur_type,
+                    src,
+                    &facts.imports,
+                    false,
+                    &mut bindings,
+                );
+                if !bindings.is_empty() {
+                    let scope = match node.parent() {
+                        Some(p) if p.kind() == "if_expression" => {
+                            p.child_by_field_name("consequence").unwrap_or(p)
+                        }
+                        Some(p) if p.kind() == "let_chain" => p.parent().unwrap_or(p),
+                        Some(p) => p,
+                        None => node,
                     };
-                    bound = inner;
+                    let decl_byte = node.start_byte();
+                    let scope_span = node_span(scope);
+                    for (name, source) in bindings {
+                        facts.symbols[sym_idx].locals.push(LocalBinding {
+                            name,
+                            decl_byte,
+                            scope_span,
+                            source,
+                        });
+                    }
                 }
-                // Adapters that keep the option: `take()`, `as_mut()`, `as_deref()`, ...
-                let mut value = unwrap_rust_wrappers(value);
-                while value.kind() == "call_expression"
-                    && let Some(func) = value.child_by_field_name("function")
-                    && func.kind() == "field_expression"
-                    && func.child_by_field_name("field").is_some_and(|f| {
-                        matches!(
-                            node_text(f, src),
-                            "take"
-                                | "as_ref"
-                                | "as_mut"
-                                | "as_deref"
-                                | "as_deref_mut"
-                                | "cloned"
-                                | "copied"
-                                | "clone"
-                        )
-                    })
-                    && let Some(inner) = func.child_by_field_name("value")
-                {
-                    value = unwrap_rust_wrappers(inner);
-                }
-                if bound.kind() == "identifier"
-                    && let Some(recv) = parse_receiver(value, src)
-                {
-                    let scope = node
-                        .parent()
-                        .filter(|p| p.kind() == "let_chain")
-                        .and_then(|p| p.parent())
-                        .or_else(|| node.parent())
-                        .unwrap_or(node);
+            }
+        }
+        "match_arm" => {
+            if let Some(sym_idx) = cur_sym
+                && let Some(mp) = node.child_by_field_name("pattern")
+                && let Some(pat) = mp.named_child(0)
+                && !matches!(pat.kind(), "let_condition" | "let_chain")
+            {
+                let scrutinee = node
+                    .parent()
+                    .filter(|p| p.kind() == "match_block")
+                    .and_then(|p| p.parent())
+                    .filter(|p| p.kind() == "match_expression")
+                    .and_then(|p| p.child_by_field_name("value"))
+                    .and_then(|v| infer_expr_source(v, src));
+                let mut bindings = Vec::new();
+                bind_pattern(
+                    pat,
+                    scrutinee,
+                    cur_type,
+                    src,
+                    &facts.imports,
+                    true,
+                    &mut bindings,
+                );
+                let decl_byte = node.start_byte();
+                let scope_span = node_span(node);
+                for (name, source) in bindings {
                     facts.symbols[sym_idx].locals.push(LocalBinding {
-                        name: node_text(bound, src).to_string(),
-                        decl_byte: node.start_byte(),
-                        scope_span: node_span(scope),
-                        source: TypeSource::Receiver(recv),
+                        name,
+                        decl_byte,
+                        scope_span,
+                        source,
                     });
                 }
             }
@@ -593,32 +627,400 @@ fn extract_params(params: Node<'_>, src: &[u8]) -> Vec<ParamDef> {
     out
 }
 
-fn extract_let(node: Node<'_>, src: &[u8], sym_idx: usize, facts: &mut FileFacts) {
+/// Records struct-variant (`Variant.field`), tuple-variant (`Variant.0`), and tuple-struct (`0`)
+/// field types in `variant_fields` for pattern binding in the rules solver.
+fn push_variant_fields(
+    body: Node<'_>,
+    src: &[u8],
+    owner: &str,
+    variant: Option<&str>,
+    bounds: &HashMap<String, String>,
+    out: &mut Vec<(String, String, String)>,
+) {
+    let key = |f: String| match variant {
+        Some(v) => format!("{v}.{f}"),
+        None => f,
+    };
+    let mut cursor = body.walk();
+    match body.kind() {
+        "field_declaration_list" => {
+            for f in body.named_children(&mut cursor) {
+                if f.kind() == "field_declaration"
+                    && let (Some(fn_node), Some(ft_node)) =
+                        (f.child_by_field_name("name"), f.child_by_field_name("type"))
+                {
+                    let ty = bounded_type(node_text(ft_node, src), bounds).raw;
+                    out.push((
+                        owner.to_string(),
+                        key(node_text(fn_node, src).to_string()),
+                        ty,
+                    ));
+                }
+            }
+        }
+        "ordered_field_declaration_list" => {
+            for (i, ft_node) in body.children_by_field_name("type", &mut cursor).enumerate() {
+                let ty = bounded_type(node_text(ft_node, src), bounds).raw;
+                out.push((owner.to_string(), key(i.to_string()), ty));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Peels option/reference adapters that keep the held value (`take()`, `as_ref()`, ...).
+fn unwrap_option_adapters<'a>(value: Node<'a>, src: &[u8]) -> Node<'a> {
+    let mut value = unwrap_rust_wrappers(value);
+    while value.kind() == "call_expression"
+        && let Some(func) = value.child_by_field_name("function")
+        && func.kind() == "field_expression"
+        && func.child_by_field_name("field").is_some_and(|f| {
+            matches!(
+                node_text(f, src),
+                "take"
+                    | "as_ref"
+                    | "as_mut"
+                    | "as_deref"
+                    | "as_deref_mut"
+                    | "cloned"
+                    | "copied"
+                    | "clone"
+            )
+        })
+        && let Some(inner) = func.child_by_field_name("value")
+    {
+        value = unwrap_rust_wrappers(inner);
+    }
+    value
+}
+
+fn push_binding(out: &mut Vec<(String, TypeSource)>, name: &str, src: TypeSource) {
+    if name.is_empty() || name == "_" {
+        return;
+    }
+    if let Some((_, existing)) = out.iter_mut().find(|(n, _)| n == name) {
+        let prev = std::mem::replace(existing, TypeSource::Opaque);
+        *existing = TypeSource::either(prev, src);
+    } else {
+        out.push((name.to_string(), src));
+    }
+}
+
+/// Resolves a pattern's type node to `(owner_type, optional_variant_name)`.
+/// - `Event::Created` -> `("Event", Some("Created"))`
+/// - `crate::m::Pair` -> `("Pair", None)`
+/// - `Self::Created` -> `(cur_type, Some("Created"))`
+/// - `Paid` imported via `use Event::Paid;` -> `("Event", Some("Paid"))`
+fn resolve_pattern_type(
+    ty_node: Node<'_>,
+    src: &[u8],
+    cur_type: Option<&str>,
+    imports: &[Import],
+) -> Option<(String, Option<String>)> {
+    let ty_node = if ty_node.kind() == "generic_type" {
+        ty_node.child_by_field_name("type")?
+    } else {
+        ty_node
+    };
+    match ty_node.kind() {
+        "scoped_identifier" | "scoped_type_identifier" => {
+            let name = node_text(ty_node.child_by_field_name("name")?, src);
+            let path = ty_node.child_by_field_name("path")?;
+            let path_norm = normalize_type_name(node_text(path, src));
+            if path_norm == "Self" {
+                let owner = cur_type?.to_string();
+                return Some((owner, Some(name.to_string())));
+            }
+            if path_norm.starts_with(|c: char| c.is_ascii_uppercase()) {
+                Some((path_norm, Some(name.to_string())))
+            } else {
+                Some((name.to_string(), None))
+            }
+        }
+        "identifier" | "type_identifier" => {
+            let name = node_text(ty_node, src);
+            if name == "Self" {
+                return Some((cur_type?.to_string(), None));
+            }
+            if let Some(imp) = imports.iter().find(|i| i.local_name == name)
+                && let Some((parent, var)) = imp.module_path.rsplit_once("::")
+            {
+                let enum_name = normalize_type_name(parent);
+                if enum_name.starts_with(|c: char| c.is_ascii_uppercase()) {
+                    return Some((enum_name, Some(var.to_string())));
+                }
+            }
+            Some((name.to_string(), None))
+        }
+        _ => None,
+    }
+}
+
+/// Type implied by a concrete struct/enum pattern itself (fallback for `@` patterns).
+fn pattern_self_source(
+    pat: Node<'_>,
+    cur_type: Option<&str>,
+    src: &[u8],
+    imports: &[Import],
+) -> Option<TypeSource> {
+    match pat.kind() {
+        "struct_pattern" | "tuple_struct_pattern" => {
+            let ty_node = pat.child_by_field_name("type")?;
+            let base = node_text(ty_node, src);
+            if matches!(
+                base.rsplit("::").next().unwrap_or(base),
+                "Some" | "Ok" | "Err"
+            ) {
+                return None;
+            }
+            let (owner, _) = resolve_pattern_type(ty_node, src, cur_type, imports)?;
+            Some(TypeSource::Constructed(owner))
+        }
+        _ => None,
+    }
+}
+
+fn source_to_recv(s: &TypeSource) -> Option<ReceiverExpr> {
+    match s {
+        TypeSource::Alias(n) => Some(ReceiverExpr::Ident(n.clone())),
+        TypeSource::Receiver(r) => Some(r.clone()),
+        TypeSource::FieldAccess { receiver, field } => Some(ReceiverExpr::Field(
+            Arc::new(receiver.clone()),
+            field.clone(),
+        )),
+        TypeSource::CallReturn {
+            receiver,
+            method,
+            arg_count,
+        } => Some(ReceiverExpr::CallChain {
+            receiver: receiver.clone().map(Arc::new),
+            method: method.clone(),
+            arg_count: *arg_count,
+        }),
+        _ => None,
+    }
+}
+
+/// Recursively collects `(name, source)` bindings from a Rust pattern node.
+/// `require_held`: in `match` arms, `Some(x)`/`Ok(x)` read the scrutinee via `ElementOf`
+/// (`held()` in the solver) so a non-`Option`/`Result` scrutinee does not type `x`.
+fn bind_pattern(
+    pat: Node<'_>,
+    incoming: Option<TypeSource>,
+    cur_type: Option<&str>,
+    src: &[u8],
+    imports: &[Import],
+    require_held: bool,
+    out: &mut Vec<(String, TypeSource)>,
+) {
+    match pat.kind() {
+        "reference_pattern" | "ref_pattern" | "mut_pattern" | "parenthesized_pattern" => {
+            let mut cursor = pat.walk();
+            if let Some(inner) = pat
+                .named_children(&mut cursor)
+                .filter(|c| c.kind() != "mutable_specifier")
+                .last()
+            {
+                bind_pattern(inner, incoming, cur_type, src, imports, require_held, out);
+            }
+        }
+        "identifier" => {
+            let name = node_text(pat, src);
+            if name != "_"
+                && name != "None"
+                && let Some(s) = incoming
+            {
+                push_binding(out, name, s);
+            }
+        }
+        "or_pattern" => {
+            let mut cursor = pat.walk();
+            for child in pat.named_children(&mut cursor) {
+                bind_pattern(
+                    child,
+                    incoming.clone(),
+                    cur_type,
+                    src,
+                    imports,
+                    require_held,
+                    out,
+                );
+            }
+        }
+        "captured_pattern" => {
+            let mut cursor = pat.walk();
+            let children: Vec<Node<'_>> = pat.named_children(&mut cursor).collect();
+            if let [bind_pat, inner_pat] = children.as_slice() {
+                let whole_src = incoming
+                    .clone()
+                    .or_else(|| pattern_self_source(*inner_pat, cur_type, src, imports));
+                bind_pattern(
+                    *bind_pat,
+                    whole_src,
+                    cur_type,
+                    src,
+                    imports,
+                    require_held,
+                    out,
+                );
+                bind_pattern(
+                    *inner_pat,
+                    incoming,
+                    cur_type,
+                    src,
+                    imports,
+                    require_held,
+                    out,
+                );
+            }
+        }
+        "struct_pattern" => {
+            let Some(ty_node) = pat.child_by_field_name("type") else {
+                return;
+            };
+            let Some((owner, variant)) = resolve_pattern_type(ty_node, src, cur_type, imports)
+            else {
+                return;
+            };
+            let mut cursor = pat.walk();
+            for child in pat.named_children(&mut cursor) {
+                if child.kind() != "field_pattern" {
+                    continue;
+                }
+                let Some(name_node) = child.child_by_field_name("name") else {
+                    continue;
+                };
+                let fname = node_text(name_node, src);
+                let field = match &variant {
+                    Some(v) => format!("{v}.{fname}"),
+                    None => fname.to_string(),
+                };
+                let fsrc = TypeSource::FieldAccess {
+                    receiver: ReceiverExpr::Constructed(owner.clone()),
+                    field,
+                };
+                match child.child_by_field_name("pattern") {
+                    Some(sub) => {
+                        bind_pattern(sub, Some(fsrc), cur_type, src, imports, require_held, out)
+                    }
+                    None => push_binding(out, fname, fsrc),
+                }
+            }
+        }
+        "tuple_struct_pattern" => {
+            let Some(ty_node) = pat.child_by_field_name("type") else {
+                return;
+            };
+            let ty_name = match ty_node.kind() {
+                "generic_type" => ty_node
+                    .child_by_field_name("type")
+                    .map_or("", |t| node_text(t, src)),
+                _ => node_text(ty_node, src),
+            };
+            let base = ty_name.rsplit("::").next().unwrap_or(ty_name);
+            // `Some(p)` / `Ok(p)` peel the wrapper and keep the incoming source.
+            // `Err(e)` holds the error type, not the unwrapped `Ok` type.
+            if matches!(base, "Some" | "Ok") {
+                let inner = match (require_held, incoming.as_ref().and_then(source_to_recv)) {
+                    (true, Some(r)) => Some(TypeSource::ElementOf(r)),
+                    _ => incoming,
+                };
+                let mut cursor = pat.walk();
+                for child in pat.named_children(&mut cursor) {
+                    if child.id() != ty_node.id() {
+                        bind_pattern(
+                            child,
+                            inner.clone(),
+                            cur_type,
+                            src,
+                            imports,
+                            require_held,
+                            out,
+                        );
+                    }
+                }
+                return;
+            }
+            if base == "Err" {
+                return;
+            }
+            let Some((owner, variant)) = resolve_pattern_type(ty_node, src, cur_type, imports)
+            else {
+                return;
+            };
+            // Use `children` (not `named_children`): wildcard `_` is an unnamed node in
+            // tree-sitter-rust, so skipping it shifts subsequent positional indices.
+            let mut cursor = pat.walk();
+            for (i, child) in pat
+                .children(&mut cursor)
+                .filter(|c| {
+                    c.id() != ty_node.id()
+                        && ((c.is_named() && !matches!(c.kind(), "line_comment" | "block_comment"))
+                            || c.kind() == "_")
+                })
+                .enumerate()
+            {
+                if child.kind() == "remaining_field_pattern" {
+                    // shortcut: patterns after `..` in tuple structs/variants are not indexed from the end.
+                    break;
+                }
+                if child.kind() == "_" {
+                    continue;
+                }
+                let field = match &variant {
+                    Some(v) => format!("{v}.{i}"),
+                    None => i.to_string(),
+                };
+                let fsrc = TypeSource::FieldAccess {
+                    receiver: ReceiverExpr::Constructed(owner.clone()),
+                    field,
+                };
+                bind_pattern(child, Some(fsrc), cur_type, src, imports, require_held, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_let(
+    node: Node<'_>,
+    src: &[u8],
+    cur_type: Option<&str>,
+    sym_idx: usize,
+    facts: &mut FileFacts,
+) {
     let Some(pat) = node.child_by_field_name("pattern") else {
         return;
     };
-    let pat_text = node_text(pat, src).trim().trim_start_matches("mut ").trim();
-    if pat_text.is_empty() || pat_text.contains('(') || pat_text.contains('{') {
+    let source = if let Some(ty) = node.child_by_field_name("type") {
+        Some(TypeSource::Explicit(TypeRef::from_raw(node_text(ty, src))))
+    } else {
+        node.child_by_field_name("value")
+            .and_then(|val| infer_expr_source(val, src))
+    };
+    let mut bindings = Vec::new();
+    bind_pattern(
+        pat,
+        source,
+        cur_type,
+        src,
+        &facts.imports,
+        false,
+        &mut bindings,
+    );
+    if bindings.is_empty() {
         return;
     }
     let scope_span = find_enclosing_scope(node);
-    let source = if let Some(ty) = node.child_by_field_name("type") {
-        TypeSource::Explicit(TypeRef::from_raw(node_text(ty, src)))
-    } else if let Some(val) = node.child_by_field_name("value") {
-        match infer_expr_source(val, src) {
-            Some(s) => s,
-            None => return,
-        }
-    } else {
-        return;
-    };
-
-    facts.symbols[sym_idx].locals.push(LocalBinding {
-        name: pat_text.to_string(),
-        decl_byte: node.start_byte(),
-        scope_span,
-        source,
-    });
+    let decl_byte = node.start_byte();
+    for (name, source) in bindings {
+        facts.symbols[sym_idx].locals.push(LocalBinding {
+            name,
+            decl_byte,
+            scope_span,
+            source,
+        });
+    }
 }
 
 fn extract_call(
