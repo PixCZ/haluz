@@ -552,6 +552,13 @@ impl QuerySession {
                     {
                         return Some((class.clone(), format!("lookup {method}()")));
                     }
+                    // `AnnotatedElement.getAnnotation(Class<A>)` returns an `A`.
+                    None if java
+                        && *arg_count == 1
+                        && matches!(method.as_str(), "getAnnotation" | "getDeclaredAnnotation") =>
+                    {
+                        return Some((class.clone(), format!("lookup {method}()")));
+                    }
                     _ => {}
                 }
                 // C# `Build<Maker>()`: the written type arguments in the method's result type; a
@@ -1642,6 +1649,36 @@ impl QuerySession {
         arg_count: usize,
         depth: u8,
     ) -> Option<String> {
+        // JLS 8.9.3: an enum's implicit `values()` and `valueOf(String)` return the enum.
+        if facts.lang == LangId::Java
+            && matches!((method, arg_count), ("valueOf", 1) | ("values", 0))
+            && let Some(r) = receiver
+        {
+            let dummy = CallSite {
+                type_args: Vec::new(),
+                ref_args: 0,
+                callee_name: String::new(),
+                receiver: None,
+                args: Vec::new(),
+                enclosing_symbol: enclosing_sym,
+                enclosing_type: enclosing_type.map(str::to_string),
+                line: 0,
+                byte_offset,
+            };
+            if let Some((ty, _)) =
+                self.resolve_receiver_type(file_path, facts, &dummy, r, depth + 1)
+                && self.named_type_defs(&ty).iter().any(|(f, t)| {
+                    f.lang == LangId::Java && t.name == ty && t.kind == TypeKind::Enum
+                })
+                && !self.named_members(method).any(|(f, s)| {
+                    f.lang == LangId::Java
+                        && s.name == method
+                        && s.owner_type.as_deref() == Some(ty.as_str())
+                })
+            {
+                return Some(ty);
+            }
+        }
         // C# `Get(1)`, `this.Get(1)`, `base.Get(1)` in a `Repo<Customer>`: the own or inherited
         // method, the base's type arguments filled in, not a same-named one of another class.
         if matches!(

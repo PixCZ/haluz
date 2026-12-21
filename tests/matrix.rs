@@ -1256,6 +1256,23 @@ class O {
             Has("Res.use", "// h-twr", "exact: Res"),
         ],
     },
+    Case {
+        lang: "java-spec-implicit-members",
+        files: &[(
+            "R.java",
+            "import java.lang.annotation.Retention;\nimport java.lang.annotation.RetentionPolicy;\n\nclass R {\n  static class C1 { void m() {} }\n  enum Op {\n    ADD(\"+\") { int ap(int x) { return x; } }, // j-enum-ctor\n    MUL(\"*\"); // j-enum-ctor2\n    Op(String s) {}\n    int ap(int x) { return x; }\n  }\n  record Pt(C1 c, int k) {\n    Pt { } // j-compact\n  }\n  @Retention(RetentionPolicy.RUNTIME)\n  @interface Ann { String value() default \"\"; }\n  @Ann(\"v\") static class T1 {}\n  static void run() {\n    Op.valueOf(\"MUL\").ap(1); // j-valueof\n    Op.values()[0].ap(1); // j-values\n    Pt p = new Pt(new C1(), 3); // j-new-pt\n    p.c().m(); // j-accessor\n    T1.class.getAnnotation(Ann.class).value(); // j-ann\n  }\n}\n",
+        )],
+        checks: &[
+            Has("Op.Op", "// j-enum-ctor", "exact"),
+            Has("Op.Op", "// j-enum-ctor2", "exact"),
+            Has("Op.ap", "// j-valueof", "exact: Op"),
+            Has("Op.ap", "// j-values", "exact: Op"),
+            Has("C1.m", "// j-accessor", "exact: C1"),
+            Def("Pt.Pt", "R.java:13"),
+            Has("Pt.Pt", "// j-new-pt", "exact"),
+            Has("Ann.value", "// j-ann", "exact: Ann"),
+        ],
+    },
     // Handbook "Narrowing > Assignments": an assignment narrows a union-declared variable.
     Case {
         lang: "ts-spec-assignment-narrowing",

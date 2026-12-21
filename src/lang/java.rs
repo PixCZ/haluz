@@ -432,6 +432,21 @@ fn walk(
                                 span: node_span(c),
                             });
                         }
+                        // 8.9.1: a constant runs the enum's constructor.
+                        facts.calls.push(CallSite {
+                            type_args: Vec::new(),
+                            ref_args: 0,
+                            callee_name: type_name.clone(),
+                            receiver: None,
+                            args: c
+                                .child_by_field_name("arguments")
+                                .map(|a| parse_args(a, src))
+                                .unwrap_or_default(),
+                            enclosing_symbol: None,
+                            enclosing_type: Some(type_name.clone()),
+                            line: c.start_position().row + 1,
+                            byte_offset: c.start_byte(),
+                        });
                     }
                 }
                 // Record components act as fields too.
@@ -454,6 +469,53 @@ fn walk(
                 fields,
                 span: node_span(node),
             });
+            // 8.10.3: each component without an explicit accessor gets one.
+            if node.kind() == "record_declaration"
+                && let Some(params) = node.child_by_field_name("parameters")
+            {
+                let explicit: Vec<&str> = node
+                    .child_by_field_name("body")
+                    .into_iter()
+                    .flat_map(named)
+                    .filter(|m| {
+                        m.kind() == "method_declaration"
+                            && named_child_count(m.child_by_field_name("parameters")) == 0
+                    })
+                    .filter_map(|m| m.child_by_field_name("name"))
+                    .map(|n| node_text(n, src))
+                    .collect();
+                for fp in named(params)
+                    .into_iter()
+                    .filter(|c| c.kind() == "formal_parameter")
+                {
+                    let (Some(name_node), Some(type_node)) = (
+                        fp.child_by_field_name("name"),
+                        fp.child_by_field_name("type"),
+                    ) else {
+                        continue;
+                    };
+                    let name = node_text(name_node, src);
+                    if explicit.contains(&name) {
+                        continue;
+                    }
+                    let ty = node_text(type_node, src).trim();
+                    facts.symbols.push(SymbolDef {
+                        name: name.to_string(),
+                        owner_type: Some(type_name.clone()),
+                        trait_name: None,
+                        kind: SymbolKind::Method,
+                        params: Vec::new(),
+                        return_type: Some(resolve_bounded_type_ref(ty, &class_bounds)),
+                        signature: format!("{ty} {name}()"),
+                        span: node_span(fp),
+                        locals: Vec::new(),
+                        decl: Decl {
+                            modifiers: MOD_PUBLIC,
+                            ..Default::default()
+                        },
+                    });
+                }
+            }
 
             // Annotations of the type itself (`@Marker(value = "x") class A`).
             for child in named(node).into_iter().filter(|c| c.kind() == "modifiers") {
@@ -473,13 +535,17 @@ fn walk(
         // Annotation elements (`String[] alternate() default {};`) are bodiless methods.
         "method_declaration"
         | "constructor_declaration"
+        | "compact_constructor_declaration"
         | "annotation_type_element_declaration" => {
             let Some(name_node) = node.child_by_field_name("name") else {
                 return;
             };
             let name = node_text(name_node, src).to_string();
             let sym_bounds = extract_java_type_bounds(node, src, type_bounds);
-            let kind = if node.kind() == "constructor_declaration" {
+            let kind = if matches!(
+                node.kind(),
+                "constructor_declaration" | "compact_constructor_declaration"
+            ) {
                 SymbolKind::Constructor
             } else {
                 SymbolKind::Method
@@ -490,8 +556,12 @@ fn walk(
                 node.child_by_field_name("type")
                     .map(|n| resolve_bounded_type_ref(node_text(n, src), &sym_bounds))
             };
-            let params = node
-                .child_by_field_name("parameters")
+            let params_node = node.child_by_field_name("parameters").or_else(|| {
+                (node.kind() == "compact_constructor_declaration")
+                    .then(|| node.parent()?.parent()?.child_by_field_name("parameters"))
+                    .flatten()
+            });
+            let params = params_node
                 .map(|p| extract_params(p, src, &sym_bounds))
                 .unwrap_or_default();
             let body = node.child_by_field_name("body");
@@ -511,8 +581,7 @@ fn walk(
                     };
                 }
             }
-            let written = node
-                .child_by_field_name("parameters")
+            let written = params_node
                 .map(|p| extract_params(p, src, &HashMap::new()))
                 .unwrap_or_default();
             if let Some(tps) = node.child_by_field_name("type_parameters") {
