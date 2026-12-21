@@ -564,11 +564,14 @@ impl QuerySession {
         up.sort();
         down.sort();
         let mut below = down.clone();
-        let usable = |ts: &[String]| -> Vec<String> {
+        let known = |ts: &[String]| -> Vec<String> {
             ts.iter()
-                .filter(|t| t.len() >= 3 && !IGNORED_UNIVERSAL_TYPES.contains(&t.as_str()))
+                .filter(|t| !IGNORED_UNIVERSAL_TYPES.contains(&t.as_str()))
                 .cloned()
                 .collect()
+        };
+        let usable = |ts: &[String]| -> Vec<String> {
+            ts.iter().filter(|t| t.len() >= 3).cloned().collect()
         };
         let alt_pat = |ts: &[String]| {
             let alts: Vec<String> = ts.iter().map(|t| word_pattern(t)).collect();
@@ -593,14 +596,17 @@ impl QuerySession {
             }
         }
         for round in 0..4 {
-            let up_tokens = usable(&up);
-            let down_tokens = usable(&down);
-            if up_tokens.is_empty() && down_tokens.is_empty() {
+            let up_known = known(&up);
+            let down_known = known(&down);
+            if up_known.is_empty() && down_known.is_empty() {
                 break;
             }
+            let up_tokens = usable(&up_known);
+            let down_tokens = usable(&down_known);
             let mut all_tokens = up_tokens.clone();
             all_tokens.extend(down_tokens.iter().cloned());
             if !scan.symbol_only.is_empty()
+                && !all_tokens.is_empty()
                 && let Ok(phase2) =
                     filter_paths_matching(&scan.symbol_only, &alt_pat(&all_tokens), MAX_SCAN_FILES)
             {
@@ -639,6 +645,13 @@ impl QuerySession {
             let mut next_down: Vec<String> = Vec::new();
             for facts in self.files.values() {
                 let ci = facts.lang.is_case_insensitive();
+                // Matching loaded declarations needs no length floor; other languages keep it
+                // until their spec maps are re-run.
+                let (ups, downs) = if facts.lang == LangId::Java {
+                    (&up_known, &down_known)
+                } else {
+                    (&up_tokens, &down_tokens)
+                };
                 for td in &facts.types {
                     if IGNORED_UNIVERSAL_TYPES.contains(&td.name.as_str()) {
                         continue;
@@ -646,12 +659,12 @@ impl QuerySession {
                     if td
                         .supertypes
                         .iter()
-                        .any(|s| down_tokens.iter().any(|ft| eq_name(s, ft, ci)))
+                        .any(|s| downs.iter().any(|ft| eq_name(s, ft, ci)))
                         && !set_contains(&seen_types, &td.name, ci)
                     {
                         next_down.push(td.name.clone());
                     }
-                    if up_tokens.iter().any(|ft| eq_name(&td.name, ft, ci)) {
+                    if ups.iter().any(|ft| eq_name(&td.name, ft, ci)) {
                         for sup in &td.supertypes {
                             if !IGNORED_UNIVERSAL_TYPES.contains(&sup.as_str())
                                 && !set_contains(&seen_types, sup, ci)

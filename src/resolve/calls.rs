@@ -925,10 +925,10 @@ impl QuerySession {
                 if misfit {
                     return CallVerdict::Drop(false);
                 }
-                // C# §12.5, §12.6.4.2, §15.6.5: the receiver's static type says which
-                // declaration the call binds to. Only for a receiver type that is sure, and not
-                // for a collection typed as its element.
-                let bound = if facts.lang == LangId::CSharp
+                // C# §12.5, §12.6.4.2, §15.6.5 / Java JLS 8.4.8, 8.4.8.4, 6.6.1: the receiver's
+                // static type says which declaration the call binds to. Only for a receiver type
+                // that is sure, and not for a collection typed as its element.
+                let bound = if matches!(facts.lang, LangId::CSharp | LangId::Java)
                     && confidence == Confidence::Exact
                     && let Some(owner) = owner_type
                     && !self.is_collection_receiver(
@@ -947,7 +947,11 @@ impl QuerySession {
                                 && s.owner_type.as_deref() == Some(owner)
                         })
                         .collect();
-                    self.cs_inherited_binding(facts, call, &resolved_base, owner, &own)
+                    if facts.lang == LangId::Java {
+                        self.java_inherited_binding(call, &resolved_base, owner, &own)
+                    } else {
+                        self.cs_inherited_binding(facts, call, &resolved_base, owner, &own)
+                    }
                 } else if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript
                     && confidence == Confidence::Exact
                     && let Some(owner) = owner_type

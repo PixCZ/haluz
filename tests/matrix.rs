@@ -1174,6 +1174,24 @@ class O {
             Has("Helper.hm", "// c-implicit", "exact: Helper"),
         ],
     },
+    Case {
+        lang: "java-spec-inherited-members",
+        files: &[(
+            "E.java",
+            "class E {\n  static class A { void inh() {} void m() {} }\n  static class B extends A { void m() {} }\n  static class C extends B {}\n  interface I { void im(); }\n  interface J extends I { void jm(); }\n  interface DI { default void dm() {} }\n  static class K implements DI {}\n  static class CW { public void dm() {} }\n  static class CX extends CW implements DI {}\n  static class P {\n    private void pv() {}\n    void callPv() { pv(); } // e-priv-up\n  }\n  static class Q extends P { void pv() {} }\n  static void run(J j) {\n    B b = new B();\n    b.inh(); // e-inh1\n    new C().inh(); // e-inh2\n    b.m(); // e-over\n    j.im(); // e-iface\n    new K().dm(); // e-default\n    new CX().dm(); // e-classwins\n    Q q = new Q();\n    q.pv(); // e-priv-down\n  }\n}\n",
+        )],
+        checks: &[
+            Has("A.inh", "// e-inh1", "exact: inherited by B"),
+            Has("A.inh", "// e-inh2", "exact: inherited by C"),
+            Has("A.m", "// e-over", "hierarchy"),
+            Has("I.im", "// e-iface", "exact: inherited by J"),
+            Has("DI.dm", "// e-default", "exact: inherited by K"),
+            Not("DI.dm", "// e-classwins", ""),
+            Has("CW.dm", "// e-classwins", "exact: inherited by CX"),
+            Not("P.pv", "// e-priv-down", ""),
+            Not("Q.pv", "// e-priv-up", ""),
+        ],
+    },
     // Handbook "Narrowing > Assignments": an assignment narrows a union-declared variable.
     Case {
         lang: "ts-spec-assignment-narrowing",
