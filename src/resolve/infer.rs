@@ -89,14 +89,47 @@ impl QuerySession {
                 let inner = call.enclosing_type.as_ref()?;
                 let mut owner = outer_declaring(facts, inner, &call.callee_name)
                     .unwrap_or_else(|| inner.clone());
-                // C#: an inherited method, or a `using static` class's (`Helpers.Make()` as
-                // `Make()`), when the class itself declares none of that name.
-                if facts.lang == LangId::CSharp && !call.callee_name.is_empty() {
-                    // §12.8.4: the type's own and inherited members come before those of the
-                    // class around it.
+                // C#, Java (JLS 15.12.1): an inherited method, or a `using static` /
+                // `import static` class's (`Helpers.Make()` as `Make()`), when the class itself
+                // declares none of that name.
+                if matches!(facts.lang, LangId::CSharp | LangId::Java)
+                    && !call.callee_name.is_empty()
+                {
+                    // C# §12.8.4, Java JLS 15.12.1: the type's own and inherited members come
+                    // before those of the class around it.
                     // shortcut: a base class that is not loaded is not seen; the containing
                     // class's method is then taken as exact.
-                    let inherited = self.nearest_declaring(inner, &call.callee_name, facts);
+                    let mut inherited = self.nearest_declaring(inner, &call.callee_name, facts);
+                    // Java: when two nested classes in this file share a simple name,
+                    // `nearest_declaring` sees the first one; pick the enclosing `TypeDef`.
+                    if facts.lang == LangId::Java
+                        && !self.declares_method(facts, &inherited, &call.callee_name)
+                        && let Some(sup) = facts
+                            .types
+                            .iter()
+                            .filter(|t| {
+                                t.name == *inner
+                                    && t.kind == TypeKind::Class
+                                    && t.span.start_byte <= call.byte_offset
+                                    && call.byte_offset <= t.span.end_byte
+                            })
+                            .min_by_key(|t| t.span.end_byte - t.span.start_byte)
+                            .and_then(|t| t.supertypes.first())
+                            .filter(|b| {
+                                !std::iter::once(facts)
+                                    .flat_map(|f| &f.types)
+                                    .chain(self.named_type_defs(b).into_iter().map(|(_, t)| t))
+                                    .any(|t| {
+                                        eq_name(&t.name, b, false) && t.kind == TypeKind::Interface
+                                    })
+                            })
+                            .cloned()
+                    {
+                        let found = self.nearest_declaring(&sup, &call.callee_name, facts);
+                        if self.declares_method(facts, &found, &call.callee_name) {
+                            inherited = found;
+                        }
+                    }
                     owner = if self.declares_method(facts, &inherited, &call.callee_name)
                         || owner == *inner
                     {

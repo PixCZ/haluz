@@ -342,6 +342,8 @@ fn walk(
 ) {
     match node.kind() {
         "import_declaration" => {
+            let mut cursor = node.walk();
+            let is_static = node.children(&mut cursor).any(|k| k.kind() == "static");
             let text = node_text(node, src)
                 .trim_start_matches("import")
                 .trim()
@@ -349,7 +351,20 @@ fn walk(
                 .trim()
                 .trim_end_matches(';')
                 .trim();
-            if !text.is_empty() && !text.ends_with(".*") {
+            if let Some(owner_path) = is_static.then(|| text.strip_suffix(".*")).flatten() {
+                if !owner_path.is_empty() {
+                    let short = owner_path
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or(owner_path)
+                        .to_string();
+                    facts.imports.push(Import {
+                        local_name: short.clone(),
+                        original_name: short,
+                        module_path: format!("{}{owner_path}", crate::lang::csharp::STATIC_USING),
+                    });
+                }
+            } else if !text.is_empty() && !text.ends_with(".*") {
                 let short = text.rsplit('.').next().unwrap_or(text).to_string();
                 facts.imports.push(Import {
                     local_name: short.clone(),
@@ -857,17 +872,7 @@ fn walk(
             // `new SpanExporter() { ... }`: its methods belong to `Outer$1`, a subtype of
             // `SpanExporter`, and not to the enclosing class.
             if let Some(body) = named(node).into_iter().find(|c| c.kind() == "class_body") {
-                let outer = cur_type.unwrap_or_default();
-                let prefix = format!("{outer}$");
-                let anon = format!(
-                    "{prefix}{}",
-                    facts
-                        .types
-                        .iter()
-                        .filter(|t| t.name.starts_with(&prefix))
-                        .count()
-                        + 1
-                );
+                let anon = next_anon_name(cur_type.unwrap_or_default(), facts);
                 let base = ty.map(|t| normalize_type_name(node_text(t, src)));
                 let mut fields = Vec::new();
                 for member in named(body)
@@ -900,8 +905,25 @@ fn walk(
                 let callee = node_text(name_node, src).to_string();
                 let object = node.child_by_field_name("object");
                 let receiver = object
-                    .and_then(|o| parse_receiver(o, src))
-                    .or_else(|| static_import_owner(&callee, facts).map(ReceiverExpr::Ident))
+                    .and_then(|o| {
+                        let inner = unwrap_parens(o);
+                        if inner.kind() == "object_creation_expression"
+                            && named(inner).into_iter().any(|c| c.kind() == "class_body")
+                        {
+                            Some(ReceiverExpr::Constructed(next_anon_name(
+                                cur_type.unwrap_or_default(),
+                                facts,
+                            )))
+                        } else {
+                            parse_receiver(o, src)
+                        }
+                    })
+                    .or_else(|| {
+                        (!declared_around(node, &callee, src))
+                            .then(|| static_import_owner(&callee, facts))
+                            .flatten()
+                            .map(ReceiverExpr::Ident)
+                    })
                     .or_else(|| cur_type.map(|_| ReceiverExpr::This));
                 if let (Some(sym_idx), Some(recv), Some(args)) =
                     (cur_sym, &receiver, node.child_by_field_name("arguments"))
@@ -1996,6 +2018,39 @@ fn typed_factory<'a>(node: Node<'a>, src: &[u8]) -> Option<Factory<'a>> {
             | "completedFuture"
     );
     wraps.then_some(Factory::Wrap(first))
+}
+
+/// The name `walk` gives the next anonymous class body in `outer`: `Outer$1`, `Outer$2`, ..
+fn next_anon_name(outer: &str, facts: &FileFacts) -> String {
+    let prefix = format!("{outer}$");
+    format!(
+        "{prefix}{}",
+        facts
+            .types
+            .iter()
+            .filter(|t| t.name.starts_with(&prefix))
+            .count()
+            + 1
+    )
+}
+
+/// JLS 15.12.1: a method `name` declared by a class around `node` shadows a static import.
+// shortcut: inherited members are not seen here (the resolver's `This` lookup has them only
+// when no static import named the call); upgrade if `import static` of an inherited name shows up.
+fn declared_around(node: Node<'_>, name: &str, src: &[u8]) -> bool {
+    std::iter::successors(node.parent(), |p| p.parent())
+        .filter(|p| {
+            matches!(
+                p.kind(),
+                "class_body" | "interface_body" | "enum_body_declarations"
+            )
+        })
+        .flat_map(named)
+        .any(|m| {
+            m.kind() == "method_declaration"
+                && m.child_by_field_name("name")
+                    .is_some_and(|n| node_text(n, src) == name)
+        })
 }
 
 /// `helper(1)` brought in by `import static app.Util.helper;` is a static call on `Util`.

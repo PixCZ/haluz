@@ -78,6 +78,12 @@ impl QuerySession {
             LangId::Java | LangId::Kotlin | LangId::Scala | LangId::Php => {
                 let sep = if lang == LangId::Php { '\\' } else { '.' };
                 let text = module.trim_start_matches("import ").trim();
+                let text = if lang == LangId::Java {
+                    text.strip_prefix(crate::lang::csharp::STATIC_USING)
+                        .unwrap_or(text)
+                } else {
+                    text
+                };
                 // Scala `import a.b.{Logger, X}`: the package before the selector.
                 let pkg = match text.split_once(".{") {
                     Some((pkg, _)) => pkg,

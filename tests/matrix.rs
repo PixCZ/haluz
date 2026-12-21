@@ -1013,6 +1013,41 @@ test "saves" {
 /// queries by an import alias.
 const GAPS: &[Case] = &[
     Case {
+        lang: "java-spec-simple-names",
+        files: &[
+            (
+                "lib/Lib.java",
+                "package lib;\npublic class Lib {\n  public static void sf() {}\n  public static void sg() {}\n}\n",
+            ),
+            (
+                "app/One.java",
+                "package app;\nimport static lib.Lib.sf;\nclass One {\n  static void sf(int x) {}\n  void run() { sf(1); } // b-shadow\n}\n",
+            ),
+            (
+                "app/All.java",
+                "package app;\nimport static lib.Lib.*;\nclass All {\n  void run() { sg(); } // b-demand\n}\n",
+            ),
+            (
+                "app/N.java",
+                "package app;\nclass N {\n  static class Base { void hm() {} }\n  static class Thread { void start() {} }\n  void hm() {}\n  static void n() {}\n  class Inner extends Base {\n    void t() { hm(); } // b-inherited\n  }\n  void anon() {\n    new Base() { void x() { hm(); } }; // b-anon\n    new Base() { void x() { n(); } }; // b-anon-outer\n    new Base() { void hm() {} }.hm(); // b-anon-recv\n    new Thread().start(); // b-member\n    java.lang.Thread real = new java.lang.Thread(() -> {});\n    real.start(); // b-fqn\n  }\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("Base.hm", "// b-inherited", "exact: Base"),
+            Not("N.hm", "// b-inherited", ""),
+            Has("Base.hm", "// b-anon", "exact: Base"),
+            Not("N.hm", "// b-anon", ""),
+            Has("N.n", "// b-anon-outer", "exact: N"),
+            Has("One.sf", "// b-shadow", "exact: One"),
+            Not("Lib.sf", "// b-shadow", ""),
+            Has("Lib.sg", "// b-demand", "exact: Lib"),
+            Has("Base.hm", "// b-anon-recv", "hierarchy"),
+            Not("Base.hm", "// b-anon-recv", "exact"),
+            Has("Thread.start", "// b-member", "exact: Thread"),
+            Not("Thread.start", "// b-fqn", ""),
+        ],
+    },
+    Case {
         lang: "java-spec-pattern-records",
         files: &[(
             "R.java",

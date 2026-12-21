@@ -724,6 +724,20 @@ impl QuerySession {
         if resolved.is_empty() || !resolved.chars().all(is_ident_dollar) {
             return resolved;
         }
+        // JLS 6.5.5.2: `java.lang.Thread` is the type of package `java.lang`; a repo type of the
+        // same simple name declared elsewhere (a member type `Main.Thread`) is not it.
+        if names::code_lang(&facts.path, facts.lang) == LangId::Java
+            && let (Some(q), _) = written_parts(facts, raw, &resolved)
+            && q.starts_with(|c: char| c.is_ascii_lowercase())
+            && let Some(e) = self.named_types.get(&fold_case(&resolved))
+            && !e.entries.is_empty()
+            && e.entries.iter().all(|(p, j, _, _)| {
+                self.type_home(p, *j)
+                    .is_none_or(|h| q != h && !q.starts_with(&format!("{h}.")))
+            })
+        {
+            return format!("{LIBRARY}.{resolved}");
+        }
         let Some(cands) = self.twin_homes(&resolved, Some(facts)) else {
             return resolved;
         };
