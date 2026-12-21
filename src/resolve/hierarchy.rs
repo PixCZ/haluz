@@ -56,7 +56,7 @@ impl QuerySession {
                 let files = self.files_for_type(&sup, hint);
                 self.load_files_parallel(&files);
                 let defines = |f: &FileFacts| f.types.iter().any(|t| t.name == sup);
-                let in_project = self.files.values().any(defines) || defines(hint);
+                let in_project = !self.files_declaring(&sup).is_empty() || defines(hint);
                 // The library's own generic only when the project has no type of that name.
                 if !in_project && let Some(ret) = library_return_type(&sup, &args, method, &subst) {
                     return Some(self.pinned_type(hint, &TypeRef::from_raw(&ret), None));
@@ -97,8 +97,8 @@ impl QuerySession {
     pub(super) fn declares_method(&self, hint: &FileFacts, ty: &str, method: &str) -> bool {
         let ci = hint.lang.is_case_insensitive();
         std::iter::once(hint)
-            .chain(self.files.values())
             .flat_map(|f| &f.symbols)
+            .chain(self.named_members(method).map(|(_, s)| s))
             .any(|s| {
                 eq_name(&s.name, method, ci)
                     && s.owner_type.as_deref().is_some_and(|o| eq_name(o, ty, ci))
@@ -126,14 +126,14 @@ impl QuerySession {
             }
             // A class's first supertype is its base class unless it is an interface.
             let base = std::iter::once(hint)
-                .chain(self.files.values())
                 .flat_map(|f| &f.types)
+                .chain(self.named_type_defs(&ty).into_iter().map(|(_, t)| t))
                 .find(|t| eq_name(&t.name, &ty, ci) && t.kind == TypeKind::Class)
                 .and_then(|t| t.supertypes.first())
                 .filter(|b| {
                     !std::iter::once(hint)
-                        .chain(self.files.values())
                         .flat_map(|f| &f.types)
+                        .chain(self.named_type_defs(b).into_iter().map(|(_, t)| t))
                         .any(|t| eq_name(&t.name, b, ci) && t.kind == TypeKind::Interface)
                 })
                 .cloned();
@@ -178,7 +178,7 @@ impl QuerySession {
             if !seen.insert(t.clone()) || seen.len() > 32 {
                 continue;
             }
-            for td in self.files.values().flat_map(|f| f.types.iter()) {
+            for (_, td) in self.named_type_defs(&t) {
                 if td.name == t {
                     stack.extend(td.supertypes.iter().map(|s| normalize_type_name(s)));
                 }

@@ -506,6 +506,9 @@ struct QuerySession {
     dart_uris: HashMap<(PathBuf, String), Option<PathBuf>>,
     /// Loaded types by case-folded name, with the homes of names several share.
     named_types: HashMap<String, twins::NamedTypes>,
+    /// Loaded symbols by case-folded name: (file, index into its `symbols`), sorted, so a lookup
+    /// reads only the files that declare the name, in `files` order.
+    members: HashMap<String, Vec<(PathBuf, usize)>>,
     /// An owner query's files naming the owner, for the receiver rules.
     rule_scan: Option<Vec<PathBuf>>,
     /// The receiver rules stopped at `MAX_RULE_ROUNDS` or `MAX_RULE_FILES`.

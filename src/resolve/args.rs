@@ -583,7 +583,7 @@ fn cs_site<'f>(
     })
 }
 
-/// What `cs_defs_fold` asks of each method: the method, its type's parameters, their arguments.
+/// What `defs_fold` asks of each method: the method, its type's parameters, their arguments.
 type PerDef<'a> = dyn Fn(&SymbolDef, &[&str], &[(String, String)]) -> Option<String> + 'a;
 
 thread_local! {
@@ -1217,24 +1217,25 @@ impl QuerySession {
     ) -> Option<bool> {
         let types = self.cs_arg_types(facts, call);
         let mut open = false;
-        for f in self.files.values().filter(|f| f.lang == LangId::CSharp) {
-            for s in &f.symbols {
-                let Some(o) = s.owner_type.as_deref() else {
-                    continue;
-                };
-                let own = s.kind == SymbolKind::Method
-                    && s.trait_name.is_none()
-                    && s.name == call.callee_name
-                    && (o == ty || self.cs_subtype(ty, o) == Some(true));
-                // §7.5: a private method is a candidate only inside its type.
-                if !own || (cs_private(f, s) && call.enclosing_type.as_deref() != Some(o)) {
-                    continue;
-                }
-                match self.cs_fit(call, s, &types) {
-                    Some(fit) if fit.sure => return Some(true),
-                    Some(_) => open = true,
-                    None => {}
-                }
+        for (f, s) in self
+            .named_members(&call.callee_name)
+            .filter(|(f, _)| f.lang == LangId::CSharp)
+        {
+            let Some(o) = s.owner_type.as_deref() else {
+                continue;
+            };
+            let own = s.kind == SymbolKind::Method
+                && s.trait_name.is_none()
+                && s.name == call.callee_name
+                && (o == ty || self.cs_subtype(ty, o) == Some(true));
+            // §7.5: a private method is a candidate only inside its type.
+            if !own || (cs_private(f, s) && call.enclosing_type.as_deref() != Some(o)) {
+                continue;
+            }
+            match self.cs_fit(call, s, &types) {
+                Some(fit) if fit.sure => return Some(true),
+                Some(_) => open = true,
+                None => {}
             }
         }
         (!open).then_some(false)
@@ -1369,12 +1370,9 @@ impl QuerySession {
             return None;
         }
         let kinds = |name: &str| -> Vec<TypeKind> {
-            self.files
-                .values()
-                .filter(|f| f.lang == LangId::CSharp)
-                .flat_map(|f| &f.types)
-                .filter(|t| t.name == name)
-                .map(|t| t.kind)
+            (self.named_type_defs(name).into_iter())
+                .filter(|(f, t)| f.lang == LangId::CSharp && t.name == name)
+                .map(|(_, t)| t.kind)
                 .collect()
         };
         let all = |ks: &[TypeKind], k: TypeKind| !ks.is_empty() && ks.iter().all(|x| *x == k);
@@ -1401,8 +1399,8 @@ impl QuerySession {
             if t == owner || between.contains(&t) || self.cs_subtype(&t, owner) != Some(true) {
                 continue;
             }
-            for f in self.files.values().filter(|f| f.lang == LangId::CSharp) {
-                for td in f.types.iter().filter(|td| td.name == t) {
+            for (f, td) in self.named_type_defs(&t) {
+                if f.lang == LangId::CSharp && td.name == t {
                     stack.extend(td.supertypes.iter().map(|s| normalize_type_name(s)));
                 }
             }
@@ -1410,26 +1408,27 @@ impl QuerySession {
         }
         let types = self.cs_arg_types(facts, call);
         let mut open: Vec<&SymbolDef> = Vec::new();
-        for f in self.files.values().filter(|f| f.lang == LangId::CSharp) {
-            for s in &f.symbols {
-                let Some(o) = s.owner_type.as_deref() else {
-                    continue;
-                };
-                let found = s.kind == SymbolKind::Method
-                    && s.trait_name.is_none()
-                    && s.name == call.callee_name
-                    && between.iter().any(|b| b == o)
-                    && !s.decl.has(MOD_EXPLICIT)
-                    // §7.5: a private method is a candidate only inside its type.
-                    && !(cs_private(f, s) && call.enclosing_type.as_deref() != Some(o));
-                if !found {
-                    continue;
-                }
-                match self.cs_fit(call, s, &types) {
-                    Some(fit) if fit.sure => return Some(false),
-                    Some(_) => open.push(s),
-                    None => {}
-                }
+        for (f, s) in self
+            .named_members(&call.callee_name)
+            .filter(|(f, _)| f.lang == LangId::CSharp)
+        {
+            let Some(o) = s.owner_type.as_deref() else {
+                continue;
+            };
+            let found = s.kind == SymbolKind::Method
+                && s.trait_name.is_none()
+                && s.name == call.callee_name
+                && between.iter().any(|b| b == o)
+                && !s.decl.has(MOD_EXPLICIT)
+                // §7.5: a private method is a candidate only inside its type.
+                && !(cs_private(f, s) && call.enclosing_type.as_deref() != Some(o));
+            if !found {
+                continue;
+            }
+            match self.cs_fit(call, s, &types) {
+                Some(fit) if fit.sure => return Some(false),
+                Some(_) => open.push(s),
+                None => {}
             }
         }
         if !open.is_empty() {
@@ -1492,7 +1491,7 @@ impl QuerySession {
                 false,
             )
         };
-        self.cs_defs_fold(
+        self.defs_fold(
             facts,
             enclosing_sym,
             enclosing_type,
@@ -1505,16 +1504,15 @@ impl QuerySession {
         )
     }
 
-    /// C# member lookup (§12.5) for the call `receiver.method(..)`: the methods of that name
-    /// taking `arg_count` arguments that the receiver's type as written declares, else those of
-    /// the nearest base type that has one. `per_def` answers for each (the method, the type
+    /// Member lookup for the call `receiver.method(..)` (C# §12.8.7; Java JLS 15.12.1 and
+    /// TypeScript use it through this same function): the methods of that name taking
+    /// `arg_count` arguments that the receiver's type as written declares, else those of the
+    /// nearest base type that has one. `per_def` answers for each (the method, the type
     /// parameters of its type, their arguments here); all of them have to give one answer.
     /// `None`: the receiver's type is not written anywhere, no method or only an extension method
     /// has the name, or `per_def` has no answer for one of them.
-    // shortcut: every loaded C# symbol is read per call, as in `cs_instance_takes`; build a
-    // per-query table of methods by owner if query time shows it.
     #[allow(clippy::too_many_arguments)]
-    fn cs_defs_fold(
+    fn defs_fold(
         &self,
         facts: &FileFacts,
         enclosing_sym: Option<usize>,
@@ -1526,9 +1524,8 @@ impl QuerySession {
         written: Option<&str>,
         per_def: &PerDef,
     ) -> Option<String> {
-        let files = || {
-            std::iter::once(facts).chain(self.files.values().filter(|f| f.lang == LangId::CSharp))
-        };
+        let files =
+            || std::iter::once(facts).chain(self.files.values().filter(|f| f.lang == facts.lang));
         // Where lookup starts: the receiver's type as written; without a receiver the enclosing
         // type, then the types around it (§12.8.4); a name that is no variable is a type (a
         // static call).
@@ -1549,7 +1546,11 @@ impl QuerySession {
                 Some(raw) => vec![raw],
                 None => match r {
                     ReceiverExpr::Ident(n)
-                        if files().flat_map(|f| &f.types).any(|t| t.name == *n) =>
+                        if std::iter::once(facts)
+                            .flat_map(|f| &f.types)
+                            .any(|t| t.name == *n)
+                            || (self.named_type_defs(n).into_iter())
+                                .any(|(f, t)| f.lang == facts.lang && t.name == *n) =>
                     {
                         vec![n.clone()]
                     }
@@ -1568,8 +1569,13 @@ impl QuerySession {
                     continue;
                 }
                 let subst = self.generic_subst(facts, &raw);
-                let defs: Vec<&SymbolDef> = files()
+                let defs: Vec<&SymbolDef> = std::iter::once(facts)
                     .flat_map(|f| &f.symbols)
+                    .chain(
+                        (self.named_members(method))
+                            .filter(|(f, _)| f.lang == facts.lang)
+                            .map(|(_, s)| s),
+                    )
                     .filter(|s| {
                         s.kind == SymbolKind::Method
                             && s.trait_name.is_none()
@@ -1640,7 +1646,7 @@ impl QuerySession {
         }
     }
 
-    /// `cs_defs_fold` when no type of the walk declares `method`: the extension methods that
+    /// `defs_fold` when no type of the walk declares `method`: the extension methods that
     /// take the receiver (§12.8.10.3), or, for `Ext.M(xs, ..)`, those of the class `Ext`.
     /// `None` where an instance method may exist (a framework type's, `System.Linq`).
     // shortcut: an extension declared in a file no query term loads is not typed.
@@ -2034,7 +2040,7 @@ impl QuerySession {
                 true,
             )
         };
-        self.cs_defs_fold(
+        self.defs_fold(
             facts, sym, ty, at, receiver, method, arg_count, None, &per_def,
         )
         .filter(|raw| raw != "void")
@@ -2045,7 +2051,7 @@ impl QuerySession {
     /// parameter declares there, a type parameter of the method replaced by what the other
     /// arguments fix (`Inf.Map(a, x => ..)`: `S` is the type of `a`), one of the receiver's type
     /// by that type's argument (`depot.Each(x => ..)` on a `Depot<Wheel>`). `None`: as in
-    /// `cs_defs_fold`, the delegate type is not read, or a type parameter is not fixed.
+    /// `defs_fold`, the delegate type is not read, or a type parameter is not fixed.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn cs_lambda_param_raw(
         &self,
@@ -2102,7 +2108,7 @@ impl QuerySession {
             }
             Some(apply_subst(raw, &subst))
         };
-        self.cs_defs_fold(
+        self.defs_fold(
             facts,
             enclosing_sym,
             enclosing_type,

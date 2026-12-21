@@ -170,8 +170,20 @@ fn written_parts(facts: &FileFacts, raw: &str, name: &str) -> (Option<String>, S
 }
 
 impl QuerySession {
-    /// Records the types of a just loaded file by name (and the homes of the shared names).
+    /// Records the types and members of a just loaded file by name (and the homes of the shared
+    /// type names).
     pub(super) fn index_types(&mut self, path: &Path) {
+        let Some(f) = self.files.get(path) else {
+            return;
+        };
+        let keys: Vec<String> = f.symbols.iter().map(|s| fold_case(&s.name)).collect();
+        for (i, key) in keys.into_iter().enumerate() {
+            let at = self.members.entry(key).or_default();
+            let hit = (path.to_path_buf(), i);
+            if let Err(pos) = at.binary_search(&hit) {
+                at.insert(pos, hit);
+            }
+        }
         let Some(f) = self.files.get(path) else {
             return;
         };
@@ -212,6 +224,39 @@ impl QuerySession {
             homes.dedup();
             e.homes = homes;
         }
+    }
+
+    /// The loaded files' symbols named `name` (case-folded match; callers keep their own exact or
+    /// `eq_name` filter), in `files` order: what `self.files.values().flat_map(|f| &f.symbols)`
+    /// yields for that name, without reading the other files.
+    pub(super) fn named_members<'a>(
+        &'a self,
+        name: &str,
+    ) -> impl Iterator<Item = (&'a FileFacts, &'a SymbolDef)> + 'a {
+        let hits = self
+            .members
+            .get(&fold_case(name))
+            .map_or(&[][..], Vec::as_slice);
+        hits.iter().filter_map(|(p, i)| {
+            let f = self.files.get(p)?;
+            Some((f, f.symbols.get(*i)?))
+        })
+    }
+
+    /// The loaded types named `name` (case-folded match; callers keep their filter), in `files`
+    /// order then declaration order, from `named_types`.
+    pub(super) fn named_type_defs(&self, name: &str) -> Vec<(&FileFacts, &TypeDef)> {
+        let mut at: Vec<(&PathBuf, usize)> = (self.named_types.get(&fold_case(name)))
+            .map(|e| e.entries.iter().map(|(p, j, _, _)| (p, *j)).collect())
+            .unwrap_or_default();
+        at.sort();
+        at.dedup();
+        at.into_iter()
+            .filter_map(|(p, j)| {
+                let f = self.files.get(p)?;
+                Some((f, f.types.get(j)?))
+            })
+            .collect()
     }
 
     /// The loaded files declaring a type named exactly `name`, from the index rather than a
@@ -682,5 +727,38 @@ impl QuerySession {
         named.peek().is_none()
             || self.in_package(&f.path, pin)
             || named.any(|(i, _)| self.type_home(&f.path, i).is_some_and(|h| h == pin))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_index_matches_a_scan() {
+        let root = std::env::temp_dir().join(format!("haluz-twins-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (a, b) = (root.join("a/One.cs"), root.join("b/Two.cs"));
+        for (p, src) in [
+            (&a, "class A { void Save() {} void save() {} }"),
+            (&b, "class B : A { void Save() {} }"),
+        ] {
+            let _ = std::fs::create_dir_all(p.parent().unwrap_or(&root));
+            let _ = std::fs::write(p, src);
+        }
+        let mut s = QuerySession::new(root.clone());
+        s.load_files_parallel(&[a, b]);
+        let got: Vec<_> = (s.named_members("Save"))
+            .map(|(f, d)| (f.path.clone(), d.span))
+            .collect();
+        let want: Vec<_> = (s.files.values())
+            .flat_map(|f| f.symbols.iter().map(move |d| (f, d)))
+            .filter(|(_, d)| fold_case(&d.name) == "save")
+            .map(|(f, d)| (f.path.clone(), d.span))
+            .collect();
+        assert_eq!(got.len(), 3);
+        assert_eq!(got, want);
+        assert_eq!(s.named_type_defs("A").len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
