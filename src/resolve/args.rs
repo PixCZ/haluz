@@ -36,22 +36,7 @@ impl QuerySession {
                 idx
             };
             let exp = &expected[exp_idx];
-            // A declared `Set<String> all` passes the set, not the `String` it holds.
-            let wrapper = match arg {
-                ArgExpr::Ident(n) => self
-                    .receiver_declared_type(
-                        facts,
-                        call.enclosing_symbol,
-                        call.enclosing_type.as_deref(),
-                        call.byte_offset,
-                        &ReceiverExpr::Ident(n.clone()),
-                    )
-                    .map(|raw| TypeRef::from_raw(&raw))
-                    .filter(|t| t.unwrapped.is_some())
-                    .map(|t| t.base),
-                _ => None,
-            };
-            match wrapper.or_else(|| self.resolve_arg_type(file_path, facts, call, arg)) {
+            match self.java_arg_type(file_path, facts, call, arg) {
                 Some(actual) => {
                     if !types_compatible(&actual, exp) {
                         if self.is_subtype_of(&actual, exp) {
@@ -60,6 +45,10 @@ impl QuerySession {
                         } else if self.is_unrelated_unknown(&actual, exp) {
                             // A type outside the repo: its supertypes are not known.
                             all_known = false;
+                        } else if facts.lang == LangId::Java
+                            && self.java_conv(&actual, exp, true) == Some(true)
+                        {
+                            // JLS 5.3 loose invocation conversion (boxing, unboxing, widening).
                         } else {
                             return None;
                         }
@@ -75,6 +64,182 @@ impl QuerySession {
         } else {
             Confidence::Probable
         })
+    }
+
+    fn java_arg_type(
+        &mut self,
+        file_path: &Path,
+        facts: &FileFacts,
+        call: &CallSite,
+        arg: &ArgExpr,
+    ) -> Option<String> {
+        // A declared `Set<String> all` passes the set, not the `String` it holds.
+        let wrapper = match arg {
+            ArgExpr::Ident(n) => self
+                .receiver_declared_type(
+                    facts,
+                    call.enclosing_symbol,
+                    call.enclosing_type.as_deref(),
+                    call.byte_offset,
+                    &ReceiverExpr::Ident(n.clone()),
+                )
+                .map(|raw| TypeRef::from_raw(&raw))
+                .filter(|t| t.unwrapped.is_some())
+                .map(|t| t.base),
+            _ => None,
+        };
+        wrapper.or_else(|| self.resolve_arg_type(file_path, facts, call, arg))
+    }
+
+    /// JLS 5.3: whether a Java value of type `actual` converts to parameter type `param` in a
+    /// strict (`loose == false`: identity, primitive widening, widening reference) or loose (also
+    /// boxing, unboxing) invocation context. `None`: a type the repo does not declare.
+    pub(super) fn java_conv(&self, actual: &str, param: &str, loose: bool) -> Option<bool> {
+        if squeeze(param).ends_with(']') {
+            return None;
+        }
+        // `resolve_arg_type` returns `PrimitiveType::canonical_name`: `string` -> `String`,
+        // `bool` -> `boolean`; a floating literal reads `float` (the extractor does not tell
+        // `1.0` from `1.0f`).
+        let norm = |s: &str| match normalize_type_name(s).as_str() {
+            "string" => "String".to_string(),
+            "bool" => "boolean".to_string(),
+            other => other.to_string(),
+        };
+        let a = norm(actual);
+        let p = norm(param);
+        let a = a.as_str();
+        let p = p.as_str();
+        if a == p {
+            return Some(true);
+        }
+        if is_type_param(p)
+            && !self
+                .files
+                .values()
+                .any(|f| f.types.iter().any(|td| td.name == p))
+        {
+            return Some(loose || !is_java_primitive(a));
+        }
+        if a == "null" {
+            return Some(!is_java_primitive(p));
+        }
+        match (is_java_primitive(a), is_java_primitive(p)) {
+            (true, true) => Some(java_widens(a, p)),
+            (true, false) => Some(
+                loose
+                    && java_boxed(a).is_some_and(|b| {
+                        b == p
+                            || matches!(p, "Object" | "Serializable" | "Comparable")
+                            || (p == "Number" && a != "boolean" && a != "char")
+                    }),
+            ),
+            (false, true) => Some(loose && java_unboxed(a).is_some_and(|u| java_widens(u, p))),
+            (false, false) => {
+                if p == "Object" || self.is_subtype_of(a, p) {
+                    Some(true)
+                } else if self.is_unrelated_unknown(a, p) {
+                    None
+                } else {
+                    Some(false)
+                }
+            }
+        }
+    }
+
+    /// JLS 15.12.2: the overload a Java call binds to: `Some(true)` a queried one, `Some(false)`
+    /// another, `None` undecided.
+    // shortcut: a variadic method is not tried in phases 1-2 (an array argument for `T...`);
+    // inherited overloads are not collected.
+    pub(super) fn java_binds(
+        &mut self,
+        path: &Path,
+        facts: &FileFacts,
+        call: &CallSite,
+        overloads: &[CsOverload],
+    ) -> Option<bool> {
+        let mut args = Vec::with_capacity(call.args.len());
+        for arg in &call.args {
+            if matches!(arg, ArgExpr::Named { .. }) {
+                return None;
+            }
+            args.push(self.java_arg_type(path, facts, call, arg)?);
+        }
+        fn param_raw(def: &SymbolDef, idx: usize, varargs: bool) -> Option<&str> {
+            let p = if varargs && idx >= def.params.len() {
+                def.params.last()?
+            } else {
+                def.params.get(idx)?
+            };
+            p.type_ref.as_ref().map(|t| t.raw.as_str())
+        }
+        let is_varargs = |def: &SymbolDef| def.params.last().is_some_and(|p| p.is_variadic);
+        for phase in 1..=3 {
+            let var_phase = phase == 3;
+            let loose = phase >= 2;
+            let mut applicable: Vec<&CsOverload> = Vec::new();
+            for o in overloads {
+                let var = is_varargs(&o.def);
+                if var != var_phase {
+                    continue;
+                }
+                let arity_ok = if var_phase {
+                    !o.def.params.is_empty() && args.len() + 1 >= o.def.params.len()
+                } else {
+                    o.def.params.len() == args.len()
+                };
+                if !arity_ok {
+                    continue;
+                }
+                let mut ok = true;
+                for (i, a) in args.iter().enumerate() {
+                    let p = param_raw(&o.def, i, var_phase)?;
+                    match self.java_conv(a, p, loose) {
+                        Some(true) => {}
+                        Some(false) => {
+                            ok = false;
+                            break;
+                        }
+                        None => return None,
+                    }
+                }
+                if ok {
+                    applicable.push(o);
+                }
+            }
+            if applicable.is_empty() {
+                continue;
+            }
+            let more_specific = |m1: &CsOverload, m2: &CsOverload| -> bool {
+                if args.is_empty() {
+                    return false;
+                }
+                let fits = |a: &CsOverload, b: &CsOverload| {
+                    (0..args.len()).all(|i| {
+                        let (Some(pa), Some(pb)) = (
+                            param_raw(&a.def, i, var_phase),
+                            param_raw(&b.def, i, var_phase),
+                        ) else {
+                            return false;
+                        };
+                        self.java_conv(pa, pb, false) == Some(true)
+                    })
+                };
+                fits(m1, m2) && !fits(m2, m1)
+            };
+            let top = applicable
+                .iter()
+                .filter(|m| !applicable.iter().any(|other| more_specific(other, m)));
+            let (q, r) = top.fold((false, false), |(q, r), o| {
+                (q || o.queried, r || !o.queried)
+            });
+            return match (q, r) {
+                (true, false) => Some(true),
+                (false, true) => Some(false),
+                _ => None,
+            };
+        }
+        None
     }
 
     /// Whether C# method `def` can take `call`: its arity fits and no argument of known type
@@ -250,6 +415,57 @@ pub(super) fn cs_param_accepts(param: &ParamDef, actual: &str) -> bool {
     }
 }
 
+const JAVA_BOX: &[(&str, &str)] = &[
+    ("byte", "Byte"),
+    ("short", "Short"),
+    ("char", "Character"),
+    ("int", "Integer"),
+    ("long", "Long"),
+    ("float", "Float"),
+    ("double", "Double"),
+    ("boolean", "Boolean"),
+];
+
+/// Whether `t` is a Java primitive type (JLS 4.2).
+fn is_java_primitive(t: &str) -> bool {
+    JAVA_BOX.iter().any(|(p, _)| *p == t)
+}
+
+/// Boxed reference type of a Java primitive (JLS 5.1.7).
+fn java_boxed(prim: &str) -> Option<&'static str> {
+    JAVA_BOX
+        .iter()
+        .find_map(|(p, b)| (*p == prim).then_some(*b))
+}
+
+/// Primitive type unboxed from a Java wrapper class (JLS 5.1.8).
+fn java_unboxed(boxed: &str) -> Option<&'static str> {
+    JAVA_BOX
+        .iter()
+        .find_map(|(p, b)| (*b == boxed).then_some(*p))
+}
+
+/// JLS 5.1.2: whether primitive `from` is `to` or widens to `to`.
+fn java_widens(from: &str, to: &str) -> bool {
+    if from == to {
+        return true;
+    }
+    let rank = |t: &str| match t {
+        "byte" => Some(0),
+        "short" => Some(1),
+        "int" => Some(2),
+        "long" => Some(3),
+        "float" => Some(4),
+        "double" => Some(5),
+        _ => None,
+    };
+    match (from, rank(to)) {
+        ("char", Some(r)) => r >= 2,
+        (f, Some(tr)) => rank(f).is_some_and(|fr| fr < tr),
+        _ => false,
+    }
+}
+
 pub(super) fn types_compatible(actual: &str, expected: &str) -> bool {
     let a = normalize_type_name(actual);
     let e = normalize_type_name(expected);
@@ -309,9 +525,9 @@ fn squeeze(s: &str) -> String {
 }
 
 /// Whether the signature query `raw` spells `def` exactly as declared: its parameter types with
-/// their passing mode (`int[]`, `List<T>`, `ref int`) and the number of its type parameters
-/// (§7.6), spaces aside.
-pub(super) fn cs_spells(raw: &str, def: &SymbolDef) -> bool {
+/// their passing mode (`int[]`, `List<T>`, `ref int`, Java `int...`) and the number of its type
+/// parameters (C# §7.6, JLS 8.4.2), spaces aside.
+pub(super) fn spells(raw: &str, def: &SymbolDef, lang: LangId) -> bool {
     let Some((head, args)) = raw
         .find('(')
         .zip(raw.rfind(')'))
@@ -330,7 +546,14 @@ pub(super) fn cs_spells(raw: &str, def: &SymbolDef) -> bool {
     arity == def.decl.type_params.len()
         && want.len() == def.params.len()
         && def.params.iter().zip(&want).all(|(p, w)| {
-            (p.type_ref.as_ref()).is_some_and(|t| squeeze(&format!("{}{}", p.mode, t.raw)) == *w)
+            (p.type_ref.as_ref()).is_some_and(|t| {
+                let dots = if lang == LangId::Java && p.is_variadic {
+                    "..."
+                } else {
+                    ""
+                };
+                squeeze(&format!("{}{}{}", p.mode, t.raw, dots)) == *w
+            })
         })
 }
 

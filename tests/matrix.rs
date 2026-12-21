@@ -1102,6 +1102,51 @@ const GAPS: &[Case] = &[
             Has("C1.t", "// a-after-while", "exact: C1"),
         ],
     },
+    Case {
+        lang: "java-spec-overload-phases",
+        files: &[(
+            "O.java",
+            r##"class A { }
+class B extends A { }
+class O {
+  O(int x) {}
+  O(int... xs) {}
+  static void st(long a) {}
+  static void st(Integer a) {}
+  static void vr(int... a) {}
+  static void vr(Object a) {}
+  static void ms(A a) {}
+  static void ms(B b) {}
+  void run() {
+    new O(1); // d-ctor-one
+    new O(1, 2); // d-ctor-two
+    st(1); // d-strict
+    vr(1); // d-loose
+    vr(1, 2); // d-varargs
+    A a = new B();
+    ms(a); // d-declared
+    ms(null); // d-null
+  }
+}
+"##,
+        )],
+        checks: &[
+            Def("O.O(int...)", "O(int... xs)"),
+            Not("O.O(int)", "// d-ctor-two", ""),
+            Has("O.O(int...)", "// d-ctor-two", "exact"),
+            Has("O.vr(Object)", "// d-loose", "exact"),
+            Has("O.O(int)", "// d-ctor-one", "exact"),
+            Not("O.O(int...)", "// d-ctor-one", ""),
+            Has("O.st(long)", "// d-strict", "exact"),
+            Not("O.st(Integer)", "// d-strict", ""),
+            Not("O.vr(int...)", "// d-loose", ""),
+            Has("O.vr(int...)", "// d-varargs", "exact"),
+            Has("O.ms(A)", "// d-declared", "exact"),
+            Not("O.ms(B)", "// d-declared", ""),
+            Has("O.ms(B)", "// d-null", "exact"),
+            Not("O.ms(A)", "// d-null", ""),
+        ],
+    },
     // Handbook "Narrowing > Assignments": an assignment narrows a union-declared variable.
     Case {
         lang: "ts-spec-assignment-narrowing",

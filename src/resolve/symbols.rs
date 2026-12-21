@@ -198,17 +198,18 @@ impl QuerySession {
                 });
             }
         }
-        // C#: a signature that spells one overload's parameter types as written names that overload
-        // alone (`L(long)` beside `L(int)`, `Pa(int[])` beside `Pa(int)`); when none is spelled so,
-        // all stay.
+        // C# and Java: a signature that spells one overload's parameter types as written names that
+        // overload alone (`L(long)` beside `L(int)`, `Pa(int[])` beside `Pa(int)`, `P2(int...)`
+        // beside `P2(int)`); when none is spelled so, all stay.
         if arg_types.is_some() {
-            let cs = |d: &MatchedDef| {
-                self.files
-                    .get(&d.path)
-                    .is_some_and(|f| f.lang == LangId::CSharp)
-            };
-            if defs.iter().any(|d| cs(d) && cs_spells(raw_query, &d.def)) {
-                defs.retain(|d| !cs(d) || cs_spells(raw_query, &d.def));
+            for lang in [LangId::CSharp, LangId::Java] {
+                let of = |d: &MatchedDef| self.files.get(&d.path).is_some_and(|f| f.lang == lang);
+                if defs
+                    .iter()
+                    .any(|d| of(d) && spells(raw_query, &d.def, lang))
+                {
+                    defs.retain(|d| !of(d) || spells(raw_query, &d.def, lang));
+                }
             }
         }
         // `Storage.Name`, `Color.Red`: a field, property, constant or enum member.

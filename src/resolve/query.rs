@@ -45,7 +45,7 @@ pub(super) fn parse_query(raw: &str) -> ParsedQuery {
                 .map(|s| {
                     let s = s.trim().trim_end_matches("...");
                     // C# `R(ref int)`, `O(out int)`: the passing mode is not the type;
-                    // `cs_spells` reads it.
+                    // `spells` reads it.
                     let s = ["ref ", "out ", "in "]
                         .iter()
                         .find_map(|m| s.strip_prefix(m))

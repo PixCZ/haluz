@@ -108,7 +108,12 @@ impl QuerySession {
             }
         }
 
-        let overloads = self.cs_overloads(symbol, arg_types, defs);
+        let java = self.cs_overloads(LangId::Java, symbol, arg_types, defs);
+        let overloads = if !java.is_empty() {
+            java
+        } else {
+            self.cs_overloads(LangId::CSharp, symbol, arg_types, defs)
+        };
         let scope = CallScope {
             symbol,
             owner_type,
@@ -1293,6 +1298,13 @@ impl QuerySession {
                     if arg_conf > confidence {
                         confidence = arg_conf;
                     }
+                    if facts.lang == LangId::Java && overloads.len() >= 2 {
+                        match self.java_binds(path, facts, call, overloads) {
+                            Some(false) => return CallVerdict::Drop(false),
+                            None => confidence = confidence.max(Confidence::Probable),
+                            Some(true) => {}
+                        }
+                    }
                 }
                 None => {
                     return CallVerdict::Drop(false);
@@ -1422,43 +1434,49 @@ impl QuerySession {
     /// receiver resolves to a type that defines the method (or, without a receiver, where a
     /// free function of that name exists), so `foo(x.length)` never shows up as `length`.
     #[allow(clippy::too_many_arguments)]
-    /// C#: what a signature query (`Ov.F(A)`) competes among: every same-named method of the
-    /// queried methods' types, in their files, and the extension methods of their static class.
-    /// Constructors keep `match_call_args`.
+    /// C# and Java: what a signature query (`Ov.F(A)`) competes among: every same-named method
+    /// (and, for Java, constructor) of the queried symbols' types, in their files, and C#
+    /// extension methods of their static class.
     /// shortcut: overloads of a partial class in another file and inherited ones are not rivals;
     /// widen when a real miss shows up.
     fn cs_overloads(
         &self,
+        lang: LangId,
         symbol: &str,
         arg_types: Option<&[String]>,
         defs: &[MatchedDef],
     ) -> Vec<CsOverload> {
-        let cs = |p: &PathBuf| self.files.get(p).filter(|f| f.lang == LangId::CSharp);
-        let methods = defs
+        let of = |p: &PathBuf| self.files.get(p).filter(|f| f.lang == lang);
+        let admissible = |k: SymbolKind| {
+            k == SymbolKind::Method || (lang == LangId::Java && k == SymbolKind::Constructor)
+        };
+        let same_kind = defs
             .iter()
-            .all(|d| cs(&d.path).is_some() && d.def.kind == SymbolKind::Method);
-        let overloads: Vec<CsOverload> = if arg_types.is_some() && !defs.is_empty() && methods {
+            .all(|d| of(&d.path).is_some() && admissible(d.def.kind));
+        let overloads: Vec<CsOverload> = if arg_types.is_some() && !defs.is_empty() && same_kind {
             let mut paths: Vec<&PathBuf> = defs.iter().map(|d| &d.path).collect();
             paths.sort();
             paths.dedup();
             paths
                 .into_iter()
-                .filter_map(|p| Some((p, cs(p)?)))
+                .filter_map(|p| Some((p, of(p)?)))
                 .flat_map(|(p, f)| {
                     f.symbols
                         .iter()
                         .enumerate()
                         .filter(move |(_, s)| {
-                            s.kind == SymbolKind::Method
+                            admissible(s.kind)
                                 && s.name == symbol
                                 && defs.iter().any(|d| {
-                                    d.path == *p && cs_declaring(&d.def) == cs_declaring(s)
+                                    d.path == *p
+                                        && d.def.kind == s.kind
+                                        && cs_declaring(&d.def) == cs_declaring(s)
                                 })
                         })
                         .map(move |(i, s)| CsOverload {
                             def: s.clone(),
                             queried: defs.iter().any(|d| d.path == *p && d.sym_idx == i),
-                            private: cs_private(f, s),
+                            private: lang == LangId::CSharp && cs_private(f, s),
                         })
                 })
                 .collect()
@@ -1480,7 +1498,7 @@ impl QuerySession {
         hierarchy_types: &HashSet<String>,
         calls: &mut Vec<MatchedCall>,
     ) {
-        let overloads = self.cs_overloads(symbol, arg_types, defs);
+        let overloads = self.cs_overloads(LangId::CSharp, symbol, arg_types, defs);
         let is_fn = |d: &&MatchedDef| d.def.kind != SymbolKind::Variable;
         // Pascal reads fields/properties exactly like it calls parameterless routines.
         let pascal_member = self.files.values().any(|f| {
