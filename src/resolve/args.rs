@@ -458,6 +458,71 @@ pub(super) fn cs_object_virtual(
 }
 
 /// Whether `text` names one of `words` as a whole identifier.
+fn ts_array_elem(raw: &str) -> Option<&str> {
+    let s = raw.trim();
+    if let Some(el) = s.strip_suffix("[]") {
+        return Some(el.trim());
+    }
+    for prefix in ["Array<", "ReadonlyArray<"] {
+        if let Some(inner) = s.strip_prefix(prefix).and_then(|r| r.strip_suffix('>')) {
+            let mut depth = 0usize;
+            for ch in inner.chars() {
+                match ch {
+                    '<' => depth += 1,
+                    '>' => {
+                        depth = depth.checked_sub(1)?;
+                    }
+                    _ => {}
+                }
+            }
+            if depth == 0 {
+                return Some(inner.trim());
+            }
+        }
+    }
+    None
+}
+
+fn ts_record_bind(subst: &mut Vec<(String, Option<String>)>, tp: &str, ty: &str) {
+    if let Some((_, existing)) = subst.iter_mut().find(|(p, _)| p == tp) {
+        if existing.as_deref() != Some(ty) {
+            *existing = None;
+        }
+    } else {
+        subst.push((tp.to_string(), Some(ty.to_string())));
+    }
+}
+
+fn ts_bind(
+    param_raw: &str,
+    arg_type: Option<&str>,
+    ctor_arg: Option<&str>,
+    tps: &[&str],
+    subst: &mut Vec<(String, Option<String>)>,
+) {
+    let param = param_raw.trim();
+    if tps.contains(&param) {
+        if let Some(ty) = arg_type {
+            ts_record_bind(subst, param, ty);
+        }
+    } else if let Some(p_elem) = ts_array_elem(param)
+        && tps.contains(&p_elem)
+    {
+        if let Some(a_elem) = arg_type.and_then(ts_array_elem) {
+            ts_record_bind(subst, p_elem, a_elem);
+        }
+    } else if let Some((head, tail)) = param.rsplit_once("=>")
+        && head
+            .trim()
+            .strip_prefix("new")
+            .is_some_and(|r| r.trim_start().starts_with('('))
+        && let Some(tp) = tps.iter().find(|t| **t == tail.trim())
+        && let Some(name) = ctor_arg
+    {
+        ts_record_bind(subst, tp, name);
+    }
+}
+
 fn cs_mentions(text: &str, words: &[&str]) -> bool {
     text.split(|c: char| !c.is_alphanumeric() && c != '_')
         .any(|w| words.contains(&w))
@@ -533,7 +598,8 @@ fn cs_site<'f>(
     let sites = || {
         facts.calls.iter().filter(|c| {
             c.callee_name == name
-                && c.type_args.is_empty()
+                // C# reads written type arguments through `written`; other languages off the site.
+                && (facts.lang != LangId::CSharp || c.type_args.is_empty())
                 && c.enclosing_symbol == enclosing_sym
                 && c.args.len() == arg_count
                 && match receiver {
@@ -1763,6 +1829,165 @@ impl QuerySession {
             subst.splice(0..0, own);
         }
         Some(apply_subst(&ret, &subst))
+    }
+
+    fn ts_generic_def<'a>(&'a self, facts: &'a FileFacts, method: &str) -> Option<&'a SymbolDef> {
+        let mut defs = std::iter::once(facts)
+            .flat_map(|f| f.symbols.iter().map(move |s| (f, s)))
+            .chain(self.named_members(method))
+            .filter(|(f, s)| {
+                names::code_lang(&f.path, f.lang) == LangId::TypeScript
+                    && s.name == method
+                    && s.owner_type.is_none()
+            });
+        let (def_facts, def) = defs.next()?;
+        if defs.any(|(f, s)| {
+            f.path != def_facts.path
+                || s.span.start_byte != def.span.start_byte
+                || s.span.end_byte != def.span.end_byte
+        }) {
+            return None;
+        }
+        Some(def)
+    }
+
+    fn ts_bind_site(
+        &self,
+        facts: &FileFacts,
+        enclosing_sym: Option<usize>,
+        site: &CallSite,
+        def: &SymbolDef,
+        tps: &[&str],
+        skip: Option<usize>,
+    ) -> Option<Vec<(String, String)>> {
+        if !site.type_args.is_empty() {
+            if site.type_args.len() != tps.len() {
+                return None;
+            }
+            return Some(
+                tps.iter()
+                    .zip(&site.type_args)
+                    .map(|(t, a)| ((*t).to_string(), a.clone()))
+                    .collect(),
+            );
+        }
+        let mut subst: Vec<(String, Option<String>)> = Vec::new();
+        for (i, (param_raw, arg)) in def.decl.written_params.iter().zip(&site.args).enumerate() {
+            if skip == Some(i) {
+                continue;
+            }
+            let arg_type = match arg {
+                ArgExpr::Constructed(t) => Some(t.clone()),
+                ArgExpr::Ident(n) => self.receiver_declared_type(
+                    facts,
+                    enclosing_sym,
+                    None,
+                    site.byte_offset,
+                    &ReceiverExpr::Ident(n.clone()),
+                ),
+                _ => None,
+            };
+            let ctor_arg = match arg {
+                ArgExpr::Ident(n) => {
+                    let sym = enclosing_sym.and_then(|i| facts.symbols.get(i));
+                    let local_or_param =
+                        sym.is_some_and(|s| {
+                            s.params.iter().any(|p| p.name == *n)
+                                || find_visible_local(&s.locals, n, site.byte_offset, false)
+                                    .is_some()
+                        }) || find_visible_local(&facts.top_locals, n, site.byte_offset, false)
+                            .is_some();
+                    let is_type = facts.types.iter().any(|t| t.name == *n)
+                        || !self.named_type_defs(n).is_empty();
+                    (!local_or_param && is_type).then_some(n.as_str())
+                }
+                _ => None,
+            };
+            ts_bind(param_raw, arg_type.as_deref(), ctor_arg, tps, &mut subst);
+        }
+        Some(
+            subst
+                .into_iter()
+                .filter_map(|(p, v)| v.map(|ty| (p, ty)))
+                .collect(),
+        )
+    }
+
+    /// TS §4.15.2 / Handbook "Generics": a free generic function call's result type with its own
+    /// type parameters filled from written type arguments or inferred from argument types.
+    pub(super) fn ts_call_raw(
+        &self,
+        facts: &FileFacts,
+        enclosing_sym: Option<usize>,
+        byte_offset: usize,
+        method: &str,
+        arg_count: usize,
+    ) -> Option<String> {
+        let def = self.ts_generic_def(facts, method)?;
+        let tps: Vec<&str> = def.decl.type_params.iter().map(|t| t.0.as_str()).collect();
+        if tps.is_empty() {
+            return None;
+        }
+        let ret = def.return_type.as_ref()?.raw.as_str();
+        if !cs_mentions(ret, &tps) {
+            return None;
+        }
+        let site = cs_site(facts, enclosing_sym, byte_offset, None, arg_count, method)?;
+        let resolved = self.ts_bind_site(facts, enclosing_sym, site, def, &tps, None)?;
+        if tps
+            .iter()
+            .any(|t| cs_mentions(ret, &[*t]) && !resolved.iter().any(|(p, _)| p == t))
+        {
+            return None;
+        }
+        Some(apply_subst(ret, &resolved))
+    }
+
+    /// TS §4.15.2: a callback parameter typed by a type parameter of the free generic function
+    /// it is passed to, bound from the call's written type arguments or its other arguments.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn ts_lambda_param_raw(
+        &self,
+        facts: &FileFacts,
+        enclosing_sym: Option<usize>,
+        byte_offset: usize,
+        receiver: Option<&ReceiverExpr>,
+        method: &str,
+        arg_count: usize,
+        arg_index: usize,
+        param_index: usize,
+    ) -> Option<String> {
+        if receiver.is_some() {
+            return None;
+        }
+        let def = self.ts_generic_def(facts, method)?;
+        let tps: Vec<&str> = def.decl.type_params.iter().map(|t| t.0.as_str()).collect();
+        if tps.is_empty() {
+            return None;
+        }
+        let raw = def.decl.written_params.get(arg_index)?;
+        let cb = callback_param_type(raw, param_index)?.raw;
+        if !tps.contains(&cb.as_str()) {
+            return None;
+        }
+        // shortcut: the nearest preceding call of that name; a same-named call inside an earlier
+        // argument could be taken for it.
+        let site = facts
+            .calls
+            .iter()
+            .filter(|c| {
+                c.callee_name == method
+                    && matches!(c.receiver, None | Some(ReceiverExpr::This))
+                    && c.args.len() == arg_count
+                    && c.enclosing_symbol == enclosing_sym
+                    && c.byte_offset < byte_offset
+            })
+            .max_by_key(|c| c.byte_offset)?;
+        let resolved = self.ts_bind_site(facts, enclosing_sym, site, def, &tps, Some(arg_index))?;
+        resolved
+            .into_iter()
+            .find(|(p, _)| p == &cb)
+            .map(|(_, ty)| ty)
     }
 
     /// §12.6.3: the type parameters `tps` of `def` that the arguments at `site` fix, with their

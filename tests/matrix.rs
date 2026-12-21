@@ -1332,6 +1332,43 @@ const GAPS: &[Case] = &[
             Not("A.a", "f-wrong", "exact"),
         ],
     },
+    Case {
+        lang: "ts-spec-generic-call",
+        files: &[(
+            "g.ts",
+            "class A { a(): void {} }\nclass B { b(): void {} }\nclass C extends A { c(): void {} }\nfunction id<T>(x: T): T { return x; }\nfunction first<T>(xs: T[]): T { return xs[0]; }\nfunction create<T>(c: new () => T): T { return new c(); }\nid(new A()).a(); // g-infer\nid<B>(new B()).b(); // g-explicit\nfirst([new C()]).c(); // g-array\ncreate(A).a(); // g-class\nconst w = id(new B());\nw.b(); // g-local\n",
+        )],
+        checks: &[
+            Has("A.a", "// g-infer", "exact"),
+            Has("B.b", "// g-explicit", "exact"),
+            Has("C.c", "// g-array", "exact"),
+            Has("A.a", "// g-class", "exact"),
+            Has("B.b", "// g-local", "exact"),
+        ],
+    },
+    Case {
+        lang: "ts-spec-callback-infer",
+        files: &[(
+            "cb.ts",
+            "class A { a(): void {} m(): void {} }\nclass B { m(): void {} }\nfunction compose<T, U>(x: T, f: (t: T) => U): U { return f(x); }\ncompose(new A(), x => x.a()); // cb-a\ncompose(new B(), (x) => x.m()); // cb-b\n",
+        )],
+        checks: &[
+            Has("A.a", "// cb-a", "exact"),
+            Has("B.m", "// cb-b", "exact"),
+            Not("A.m", "// cb-b", "exact"),
+        ],
+    },
+    Case {
+        lang: "ts-spec-generic-default",
+        files: &[(
+            "dc.ts",
+            "class A { a(): void {} }\nclass B { b(): void {} }\ninterface W<T = A> { value: T; }\nconst w1: W = { value: new A() };\nw1.value.a(); // dc-default\nconst w2: W<B> = { value: new B() };\nw2.value.b(); // dc-explicit\n",
+        )],
+        checks: &[
+            Has("A.a", "// dc-default", "exact"),
+            Has("B.b", "// dc-explicit", "exact"),
+        ],
+    },
     // A bare free-function query: a typed value's call of the name is its type's method, listed
     // as probable; the module-qualified call is the function's.
     Case {

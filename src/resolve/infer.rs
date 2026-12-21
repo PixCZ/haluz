@@ -1273,7 +1273,24 @@ impl QuerySession {
                     let ty = self.pinned_type(facts, &TypeRef::from_raw(&raw), None);
                     (!ty.is_empty()).then_some(ty)
                 };
-                let ty = match declared.or_else(moq).or_else(lambda) {
+                let ts = names::code_lang(&facts.path, facts.lang) == LangId::TypeScript;
+                let declared = declared.filter(|t| !ts || !is_type_param(t));
+                let ts_lambda = || {
+                    let p = (*param_index).filter(|_| ts)?;
+                    let raw = self.ts_lambda_param_raw(
+                        facts,
+                        enclosing_sym,
+                        byte_offset,
+                        receiver.as_ref(),
+                        method,
+                        *arg_count,
+                        *arg_index,
+                        p,
+                    )?;
+                    let ty = self.pinned_type(facts, &TypeRef::from_raw(&raw), None);
+                    (!ty.is_empty()).then_some(ty)
+                };
+                let ty = match declared.or_else(moq).or_else(lambda).or_else(ts_lambda) {
                     Some(ty) => ty,
                     // No `Deconstruct` method: a positional record's own. Only for a type the
                     // source writes: a resolved name may stand for something else.
@@ -1370,6 +1387,17 @@ impl QuerySession {
                 None,
             )
             && cs_tuple_elems(&raw).is_none()
+            && let ty = self.pinned_type(facts, &TypeRef::from_raw(&raw), None)
+            && !ty.is_empty()
+        {
+            return Some(ty);
+        }
+        // TS: a free generic function call's result with type parameters bound from written type
+        // arguments or inferred from call arguments. No `is_type_param` filter: a class may be `A`.
+        if receiver.is_none()
+            && names::code_lang(&facts.path, facts.lang) == LangId::TypeScript
+            && let Some(raw) =
+                self.ts_call_raw(facts, enclosing_sym, byte_offset, method, arg_count)
             && let ty = self.pinned_type(facts, &TypeRef::from_raw(&raw), None)
             && !ty.is_empty()
         {
@@ -2155,21 +2183,45 @@ impl QuerySession {
 
     fn generic_subst_part(&self, facts: &FileFacts, raw: &str) -> Vec<(String, String)> {
         let args = generic_args(raw);
-        if args.is_empty() {
+        let ts = names::code_lang(&facts.path, facts.lang) == LangId::TypeScript;
+        if !ts && args.is_empty() {
             return Vec::new();
         }
         let name = normalize_type_name(raw);
-        std::iter::once(facts)
-            .chain(self.files.values())
+        if !ts {
+            return std::iter::once(facts)
+                .chain(self.files.values())
+                .flat_map(|f| &f.generics.params)
+                .find(|(t, ps)| *t == name && ps.len() == args.len())
+                .map(|(_, ps)| {
+                    ps.iter()
+                        .cloned()
+                        .zip(args.iter().map(|a| a.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
+        let all_files = || std::iter::once(facts).chain(self.files.values());
+        let Some((_, ps)) = all_files()
             .flat_map(|f| &f.generics.params)
-            .find(|(t, ps)| *t == name && ps.len() == args.len())
-            .map(|(_, ps)| {
-                ps.iter()
-                    .cloned()
-                    .zip(args.iter().map(|a| a.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default()
+            .find(|(t, ps)| *t == name && args.len() <= ps.len())
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(ps.len());
+        for (i, p) in ps.iter().enumerate() {
+            if let Some(a) = args.get(i) {
+                out.push((p.clone(), (*a).to_string()));
+            } else if let Some((_, _, def)) = all_files()
+                .flat_map(|f| &f.generics.ts_defaults)
+                .find(|(t, tp, _)| *t == name && tp == p)
+            {
+                out.push((p.clone(), def.clone()));
+            } else {
+                return Vec::new();
+            }
+        }
+        out
     }
 
     /// The argument `raw` (`Repo<Storage, Long>`) gives type parameter `t`: by position when the

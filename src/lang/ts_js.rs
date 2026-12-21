@@ -277,14 +277,32 @@ fn walk(
             };
 
             // `class Svc<T>`: positions of its parameters, for `Svc<Logger>`'s `dep: T`.
-            let params: Vec<String> = node
+            let tps = node
                 .child_by_field_name("type_parameters")
                 .map(named)
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|p| p.child_by_field_name("name"))
-                .map(|n| node_text(n, src).to_string())
-                .collect();
+                .unwrap_or_default();
+            let mut params = Vec::new();
+            for p in tps {
+                let Some(n) = p.child_by_field_name("name") else {
+                    continue;
+                };
+                let pname = node_text(n, src).to_string();
+                if facts.lang == LangId::TypeScript
+                    && let Some(val) = p.child_by_field_name("value")
+                {
+                    let def = if val.kind() == "default_type" {
+                        val.named_child(0).unwrap_or(val)
+                    } else {
+                        val
+                    };
+                    facts.generics.ts_defaults.push((
+                        type_name.clone(),
+                        pname.clone(),
+                        node_text(def, src).to_string(),
+                    ));
+                }
+                params.push(pname);
+            }
             if !params.is_empty() {
                 facts.generics.params.push((type_name.clone(), params));
             }
@@ -1016,7 +1034,7 @@ fn walk(
         "new_expression" => {
             let args = node
                 .child_by_field_name("arguments")
-                .map(|a| parse_args(a, src))
+                .map(|a| parse_args(a, src, facts.lang == LangId::TypeScript))
                 .unwrap_or_default();
             let ty = node.child_by_field_name("constructor");
             facts
@@ -1712,7 +1730,7 @@ fn extract_call(
 
     let args = node
         .child_by_field_name("arguments")
-        .map(|a| parse_args(a, src))
+        .map(|a| parse_args(a, src, facts.lang == LangId::TypeScript))
         .unwrap_or_default();
 
     facts.calls.push(CallSite {
@@ -1971,7 +1989,7 @@ fn collect_member_chain(node: Node<'_>, src: &[u8], out: &mut Vec<String>) {
     }
 }
 
-fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
+fn parse_args(args_node: Node<'_>, src: &[u8], ts: bool) -> Vec<ArgExpr> {
     let mut out = Vec::new();
     let mut cursor = args_node.walk();
     for child in args_node.named_children(&mut cursor) {
@@ -1982,6 +2000,14 @@ fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
                 .child_by_field_name("constructor")
                 .map(|c| ArgExpr::Constructed(written_type(c, src)))
                 .unwrap_or(ArgExpr::Unknown),
+            "array" if ts => arg
+                .named_child(0)
+                .map(unwrap_await_and_parens)
+                .filter(|e| e.kind() == "new_expression")
+                .and_then(|e| e.child_by_field_name("constructor"))
+                .map_or(ArgExpr::Unknown, |c| {
+                    ArgExpr::Constructed(format!("Array<{}>", written_type(c, src)))
+                }),
             "call_expression" => {
                 if let Some(func) = arg.child_by_field_name("function") {
                     let func = call_function(func);

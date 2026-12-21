@@ -719,6 +719,7 @@ pub fn parse_files_parallel(
                     .any(|p| s.strip_prefix(p).is_some_and(is))
             };
             let indexer = f.lang == LangId::CSharp;
+            let ts = f.lang == LangId::TypeScript;
             let inside: Vec<bool> = f
                 .symbols
                 .iter()
@@ -760,6 +761,28 @@ pub fn parse_files_parallel(
                     }
                 }
             }
+            // TS: the sites a kept call's receiver is the result of, or whose callback binds it
+            // (04e B/C read their arguments).
+            let mut ts_chain = std::collections::HashSet::new();
+            if ts {
+                for c in f.calls.iter().filter(|c| wanted(c)) {
+                    c.receiver
+                        .iter()
+                        .for_each(|r| cs_chain_methods(r, &mut ts_chain));
+                    if let Some(crate::ir::ReceiverExpr::Ident(n)) = &c.receiver {
+                        let locals = match c.enclosing_symbol.and_then(|i| f.symbols.get(i)) {
+                            Some(s) => s.locals.as_slice(),
+                            None => f.top_locals.as_slice(),
+                        };
+                        for l in locals.iter().filter(|l| l.name == *n) {
+                            cs_source_methods(&l.source, &mut ts_chain);
+                            if let crate::ir::TypeSource::CallbackParam { method, .. } = &l.source {
+                                ts_chain.insert(method.clone());
+                            }
+                        }
+                    }
+                }
+            }
             // C# `Inf.Map(a, x => x.Cnt())`: `x` is typed from the other arguments of the call
             // its lambda is passed to, so that site stays too.
             let takes = |c: &crate::ir::CallSite| {
@@ -768,7 +791,9 @@ pub fn parse_files_parallel(
                 )
             };
             f.calls.retain(|c| {
-                wanted(c) || (indexer && (chain.contains(c.callee_name.as_str()) || takes(c)))
+                wanted(c)
+                    || (indexer && (chain.contains(c.callee_name.as_str()) || takes(c)))
+                    || (ts && ts_chain.contains(c.callee_name.as_str()))
             });
             f.method_refs.retain(|r| is(&r.callee_name));
         }
