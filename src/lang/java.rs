@@ -17,6 +17,228 @@ use crate::lang::{
     resolve_bounded_type_ref, unwrap_parens, written_type,
 };
 
+/// Binds `name` in each of `spans`; `decl_byte` sits one byte before a span because visibility
+/// is `decl_byte < use <= end` and a call's offset is its start byte.
+fn push_scoped(facts: &mut FileFacts, sym_idx: usize, name: &str, ty: TypeRef, spans: Vec<Span>) {
+    for span in spans {
+        facts.symbols[sym_idx].locals.push(LocalBinding {
+            name: name.to_string(),
+            decl_byte: span.start_byte.saturating_sub(1),
+            scope_span: span,
+            source: TypeSource::Explicit(ty.clone()),
+        });
+    }
+}
+
+/// JLS 6.3.2.1: the rest of the block after `stmt`.
+fn rest_of_block(stmt: Node<'_>, src: &[u8]) -> Option<Span> {
+    let parent = stmt.parent()?;
+    if parent.kind() == "labeled_statement" {
+        // JLS 6.3.2.7: a `break` out of the label ends the introduction.
+        let label = node_text(parent.named_child(0)?, src);
+        return rest_of_block(parent, src).filter(|_| !breaks_out(parent, Some(label), src));
+    }
+    matches!(
+        parent.kind(),
+        "block" | "constructor_body" | "switch_block_statement_group"
+    )
+    .then(|| Span {
+        start_byte: stmt.end_byte(),
+        start_line: stmt.end_position().row + 1,
+        end_byte: parent.end_byte(),
+        end_line: parent.end_position().row + 1,
+    })
+}
+
+/// True when a `break` inside `target` leaves it: `break label`, or a plain `break` whose
+/// nearest breakable ancestor is `target`. Reachability is ignored (that only narrows scope).
+fn breaks_out(target: Node<'_>, label: Option<&str>, src: &[u8]) -> bool {
+    let mut stack = vec![target];
+    while let Some(n) = stack.pop() {
+        let mut c = n.walk();
+        for child in n.children(&mut c) {
+            match child.kind() {
+                "lambda_expression" | "class_body" | "enum_body" | "interface_body" => {}
+                "break_statement" => {
+                    let hit = match child.named_child(0) {
+                        Some(id) => label == Some(node_text(id, src)),
+                        None => {
+                            let mut up = child.parent();
+                            while let Some(u) = up {
+                                if matches!(
+                                    u.kind(),
+                                    "while_statement"
+                                        | "do_statement"
+                                        | "for_statement"
+                                        | "enhanced_for_statement"
+                                        | "switch_expression"
+                                ) {
+                                    break;
+                                }
+                                up = u.parent();
+                            }
+                            up.is_some_and(|u| u.id() == target.id())
+                        }
+                    };
+                    if hit {
+                        return true;
+                    }
+                }
+                _ => stack.push(child),
+            }
+        }
+    }
+    false
+}
+
+/// JLS 14.22, the forms that occur in guard clauses.
+// shortcut: switch statements and `try` with resources count as completing normally;
+// upgrade if a guard clause ends in one.
+fn cannot_complete(stmt: Node<'_>, src: &[u8]) -> bool {
+    let field = |f: &str| stmt.child_by_field_name(f);
+    match stmt.kind() {
+        "return_statement" | "throw_statement" | "break_statement" | "continue_statement"
+        | "yield_statement" => true,
+        "block" => {
+            let mut c = stmt.walk();
+            let last = stmt
+                .named_children(&mut c)
+                .filter(|n| !matches!(n.kind(), "line_comment" | "block_comment"))
+                .last();
+            last.is_some_and(|n| cannot_complete(n, src))
+        }
+        "if_statement" => match (field("consequence"), field("alternative")) {
+            (Some(c), Some(a)) => cannot_complete(c, src) && cannot_complete(a, src),
+            _ => false,
+        },
+        "try_statement" => {
+            let mut c = stmt.walk();
+            let children: Vec<_> = stmt.named_children(&mut c).collect();
+            let fin = children.iter().find(|n| n.kind() == "finally_clause");
+            if fin.is_some_and(|f| f.named_child(0).is_some_and(|b| cannot_complete(b, src))) {
+                return true;
+            }
+            field("body").is_some_and(|b| cannot_complete(b, src))
+                && children
+                    .iter()
+                    .filter(|n| n.kind() == "catch_clause")
+                    .all(|cc| {
+                        cc.child_by_field_name("body")
+                            .is_some_and(|b| cannot_complete(b, src))
+                    })
+        }
+        "synchronized_statement" => field("body").is_some_and(|b| cannot_complete(b, src)),
+        "labeled_statement" => {
+            let label = stmt.named_child(0).map(|n| node_text(n, src));
+            stmt.named_child(1).is_some_and(|s| cannot_complete(s, src))
+                && !breaks_out(stmt, label, src)
+        }
+        "while_statement" | "do_statement" => {
+            let cond = field("condition").map(|c| node_text(c, src));
+            cond.is_some_and(|c| c.split_whitespace().collect::<String>() == "(true)")
+                && !breaks_out(stmt, None, src)
+        }
+        "for_statement" => field("condition").is_none() && !breaks_out(stmt, None, src),
+        _ => false,
+    }
+}
+
+/// JLS 6.3.1-6.3.2: a pattern variable is in scope where its test is known true (or known false
+/// under `!`).
+fn pattern_scopes(node: Node<'_>, src: &[u8]) -> Vec<Span> {
+    let mut spans = Vec::new();
+    let mut cur = node;
+    let mut when_true = true;
+    while let Some(p) = cur.parent() {
+        let is = |field: &str| {
+            p.child_by_field_name(field)
+                .is_some_and(|n| n.id() == cur.id())
+        };
+        let field_span = |field: &str| p.child_by_field_name(field).map(node_span);
+        match p.kind() {
+            "parenthesized_expression" => {}
+            "unary_expression" => {
+                if p.child_by_field_name("operator").map(|o| o.kind()) != Some("!") {
+                    break;
+                }
+                when_true = !when_true;
+            }
+            "binary_expression" => {
+                let op = p.child_by_field_name("operator").map(|o| o.kind());
+                // `a && b` extends a true test into `b`; `a || b` extends a false test.
+                let extends = match op {
+                    Some("&&") => when_true,
+                    Some("||") => !when_true,
+                    _ => break,
+                };
+                if is("left") {
+                    if !extends {
+                        break;
+                    }
+                    spans.extend(field_span("right"));
+                } else if !extends {
+                    break;
+                }
+            }
+            // JLS 6.3.3: a variable a guard introduces reaches the rest of the rule.
+            "guard" => {
+                if when_true && let Some(rule) = p.parent().and_then(|l| l.parent()) {
+                    spans.push(Span {
+                        start_byte: p.end_byte(),
+                        start_line: p.end_position().row + 1,
+                        end_byte: rule.end_byte(),
+                        end_line: rule.end_position().row + 1,
+                    });
+                }
+                break;
+            }
+            "ternary_expression" if is("condition") => {
+                spans.extend(field_span(if when_true {
+                    "consequence"
+                } else {
+                    "alternative"
+                }));
+                break;
+            }
+            "if_statement" if is("condition") => {
+                let (taken, other) = if when_true {
+                    ("consequence", "alternative")
+                } else {
+                    ("alternative", "consequence")
+                };
+                spans.extend(field_span(taken));
+                // The branch that cannot complete leaves the variable in the rest of the block.
+                if p.child_by_field_name(other)
+                    .is_some_and(|o| cannot_complete(o, src))
+                {
+                    spans.extend(rest_of_block(p, src));
+                }
+                break;
+            }
+            "while_statement" | "for_statement" | "do_statement" if is("condition") => {
+                if when_true && p.kind() != "do_statement" {
+                    if p.kind() == "while_statement" {
+                        spans.extend(field_span("body"));
+                    } else {
+                        spans.push(Span {
+                            start_byte: cur.end_byte(),
+                            start_line: cur.end_position().row + 1,
+                            end_byte: p.end_byte(),
+                            end_line: p.end_position().row + 1,
+                        });
+                    }
+                } else if !when_true && !breaks_out(p, None, src) {
+                    spans.extend(rest_of_block(p, src));
+                }
+                break;
+            }
+            _ => break,
+        }
+        cur = p;
+    }
+    spans
+}
+
 pub struct JavaLayer;
 
 impl LanguageLayer for JavaLayer {
@@ -331,28 +553,36 @@ fn walk(
             if let (Some(sym_idx), Some(ty), Some(name)) =
                 (cur_sym, ty, node.child_by_field_name("name"))
             {
-                let scope_span = if node.kind() == "instanceof_expression" {
-                    find_enclosing_scope(node)
+                if node.kind() == "instanceof_expression" {
+                    push_scoped(
+                        facts,
+                        sym_idx,
+                        node_text(name, src),
+                        resolve_bounded_type_ref(ty, type_bounds),
+                        pattern_scopes(node, src),
+                    );
                 } else {
-                    // The loop / try statement, resources included.
-                    let mut scope = node;
-                    while let Some(p) = scope.parent() {
-                        scope = p;
-                        if matches!(
-                            p.kind(),
-                            "enhanced_for_statement" | "try_with_resources_statement"
-                        ) {
-                            break;
+                    let scope_span = {
+                        // The loop / try statement, resources included.
+                        let mut scope = node;
+                        while let Some(p) = scope.parent() {
+                            scope = p;
+                            if matches!(
+                                p.kind(),
+                                "enhanced_for_statement" | "try_with_resources_statement"
+                            ) {
+                                break;
+                            }
                         }
-                    }
-                    node_span(scope)
-                };
-                facts.symbols[sym_idx].locals.push(LocalBinding {
-                    name: node_text(name, src).to_string(),
-                    decl_byte: node.start_byte(),
-                    scope_span,
-                    source: TypeSource::Explicit(resolve_bounded_type_ref(ty, type_bounds)),
-                });
+                        node_span(scope)
+                    };
+                    facts.symbols[sym_idx].locals.push(LocalBinding {
+                        name: node_text(name, src).to_string(),
+                        decl_byte: node.start_byte(),
+                        scope_span,
+                        source: TypeSource::Explicit(resolve_bounded_type_ref(ty, type_bounds)),
+                    });
+                }
             } else if node.kind() == "enhanced_for_statement"
                 && let (Some(sym_idx), Some(name), Some(value)) = (
                     cur_sym,
@@ -435,6 +665,42 @@ fn walk(
                         type_bounds,
                     )),
                 });
+            }
+        }
+        // `case Pt(C1 p, int k)`, `o instanceof Pt(C1 q, int k)`: a component binding.
+        // shortcut: `var` components are skipped (their type is the record component's);
+        // upgrade with the record accessor types.
+        "record_pattern_component" => {
+            let parts = named(node);
+            if let (Some(sym_idx), Some(&ty), Some(&name)) = (cur_sym, parts.first(), parts.last())
+                && name.kind() == "identifier"
+                && parts.len() == 2
+                && node_text(ty, src).trim() != "var"
+            {
+                let owner = std::iter::successors(node.parent(), |p| p.parent()).find(|p| {
+                    !matches!(
+                        p.kind(),
+                        "record_pattern_body" | "record_pattern" | "pattern"
+                    )
+                });
+                let ty_ref = resolve_bounded_type_ref(node_text(ty, src).trim(), type_bounds);
+                let name = node_text(name, src);
+                match owner {
+                    Some(o) if o.kind() == "instanceof_expression" => {
+                        push_scoped(facts, sym_idx, name, ty_ref, pattern_scopes(o, src));
+                    }
+                    Some(o) if o.kind() == "switch_label" => {
+                        if let Some(arm) = o.parent() {
+                            facts.symbols[sym_idx].locals.push(LocalBinding {
+                                name: name.to_string(),
+                                decl_byte: node.start_byte(),
+                                scope_span: node_span(arm),
+                                source: TypeSource::Explicit(ty_ref),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         // `Storage::save`, `this::save`, `s::save`; `Storage::new` constructs.

@@ -1012,6 +1012,61 @@ test "saves" {
 /// Go interface methods and package-qualified types, module constants in outlines, and
 /// queries by an import alias.
 const GAPS: &[Case] = &[
+    Case {
+        lang: "java-spec-pattern-records",
+        files: &[(
+            "R.java",
+            "class C1 { boolean t() { return true; } }\nclass C2 { boolean t() { return true; } }\nrecord Pt(C1 a, int k) {}\nclass R {\n  static C2 p = new C2();\n  void guard(Object o) {\n    switch (o) {\n      case Pt(C1 p, int k) when p.t() -> { } // c-record-guard\n      case Pt(C1 p, int k) -> p.t(); // c-record-body\n      default -> p.t(); // c-default\n    }\n    if (o instanceof Pt(C1 q, int k) && q.t()) { } // c-record-inst\n    switch (o) {\n      case C2 c when o instanceof Pt(C1 x, int k) -> x.t(); // c-guard-inst\n      default -> { }\n    }\n  }\n}\n",
+        )],
+        checks: &[
+            Has("C1.t", "// c-record-guard", "exact: C1"),
+            Not("C2.t", "// c-record-guard", ""),
+            Has("C1.t", "// c-record-body", "exact: C1"),
+            Has("C2.t", "// c-default", "exact: C2"),
+            Has("C1.t", "// c-record-inst", "exact: C1"),
+            Has("C1.t", "// c-guard-inst", "exact: C1"),
+        ],
+    },
+    Case {
+        lang: "java-spec-pattern-statements",
+        files: &[(
+            "Q.java",
+            "class C1 { boolean t() { return true; } }\nclass C2 { boolean t() { return true; } }\nclass Q {\n  static C2 p = new C2();\n  Q(Object o) {\n    if (!(o instanceof C1 p)) return;\n    p.t(); // b-ctor\n  }\n  void early(Object o) {\n    if (!(o instanceof C1 p)) {\n      throw new IllegalStateException();\n    }\n    p.t(); // b-after-throw\n  }\n  void block(Object o) {\n    { if (!(o instanceof C1 p)) return; p.t(); } // b-in-block\n    p.t(); // b-after-block\n  }\n  void label(Object o) {\n    lbl: { if (!(o instanceof C1 p)) break lbl; p.t(); } // b-label\n  }\n  void elseExit(Object o) {\n    if (o instanceof C1 p) { } else { return; }\n    p.t(); // b-else-exit\n  }\n  void completes(Object o) {\n    if (!(o instanceof C1 p)) { System.out.println(); }\n    p.t(); // b-completes\n  }\n  void loopBreak(Object o) {\n    while (!(o instanceof C1 p)) { if (o == null) break; o = new C1(); }\n    p.t(); // b-while-break\n  }\n  void tryExit(Object o) {\n    if (!(o instanceof C1 p)) { try { return; } finally { } }\n    p.t(); // b-try\n  }\n}\n",
+        )],
+        checks: &[
+            Has("C1.t", "// b-ctor", "exact: C1"),
+            Has("C1.t", "// b-after-throw", "exact: C1"),
+            Has("C1.t", "// b-in-block", "exact: C1"),
+            Not("C2.t", "// b-in-block", ""),
+            Has("C2.t", "// b-after-block", "exact: C2"),
+            Has("C1.t", "// b-label", "exact: C1"),
+            Has("C1.t", "// b-else-exit", "exact: C1"),
+            Has("C2.t", "// b-completes", "exact: C2"),
+            Has("C2.t", "// b-while-break", "exact: C2"),
+            Not("C1.t", "// b-while-break", ""),
+            Has("C1.t", "// b-try", "exact: C1"),
+        ],
+    },
+    Case {
+        lang: "java-spec-pattern-branches",
+        files: &[(
+            "P.java",
+            "class C1 { boolean t() { return true; } }\nclass C2 { boolean t() { return true; } }\nclass P {\n  static C2 p = new C2();\n  void inst(Object o) {\n    if (o instanceof C1 p) p.t(); // a-then\n    else p.t(); // a-else\n  }\n  void cond(Object o) {\n    boolean b = o instanceof C1 p ? false : p.t(); // a-cond-false\n    boolean c = !(o instanceof C1 p) ? p.t() : false; // a-not-true\n    boolean d = !(o instanceof C1 p) || p.t(); // a-or\n    boolean e = o instanceof C1 p && p.t(); // a-and\n  }\n  void loops(Object o) {\n    for (int i = 0; o instanceof C1 p && i < 1; i++) { p.t(); } // a-for-body\n    p.t(); // a-after-for\n    while (!(o instanceof C1 p)) { o = new C1(); }\n    p.t(); // a-after-while\n  }\n}\n",
+        )],
+        checks: &[
+            Has("C1.t", "// a-then", "exact: C1"),
+            Has("C2.t", "// a-else", "exact: C2"),
+            Not("C1.t", "// a-else", ""),
+            Has("C2.t", "// a-cond-false", "exact: C2"),
+            Has("C2.t", "// a-not-true", "exact: C2"),
+            Not("C1.t", "// a-not-true", ""),
+            Has("C1.t", "// a-or", "exact: C1"),
+            Has("C1.t", "// a-and", "exact: C1"),
+            Has("C1.t", "// a-for-body", "exact: C1"),
+            Has("C2.t", "// a-after-for", "exact: C2"),
+            Has("C1.t", "// a-after-while", "exact: C1"),
+        ],
+    },
     // Handbook "Narrowing > Assignments": an assignment narrows a union-declared variable.
     Case {
         lang: "ts-spec-assignment-narrowing",
