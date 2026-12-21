@@ -1,0 +1,933 @@
+//! Datalog input relations, string interner, fact `Builder`, `Consts`, and `Funcs`.
+
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+use datafrog::Relation;
+
+use super::dart::{dart_heritage, dart_written};
+use super::go::{
+    GO_BASIC, go_call_args, go_core, go_embedded, go_method_sig, go_pkg, go_result,
+    go_tparam_subst, go_tparams, go_under, raw_results,
+};
+use super::homes::{Homes, readded};
+use super::types::{CXX_WRAPPERS, base_name, elem, head, key, parts, sole_targ};
+use crate::ir::{
+    FileFacts, RETURN_LOCAL, ReceiverExpr, SymbolKind, TypeKind, TypeSource, callback_param_type,
+};
+use crate::resolve::removed_type;
+
+pub(super) type Id = u32;
+/// A relation keyed by a pair of interned strings, ready to join on it.
+pub(super) type ByPair<V> = Relation<((Id, Id), V)>;
+
+/// Strings of one run, and what the rules' string functions give for each. A type text pinned
+/// to its home (see [`pins`]) is a new string; every other one borrows the facts.
+#[derive(Default)]
+pub(super) struct Strings<'a> {
+    pub(super) ids: HashMap<Cow<'a, str>, Id>,
+    pub(super) strs: Vec<Cow<'a, str>>,
+}
+
+impl<'a> Strings<'a> {
+    pub(super) fn id(&mut self, s: &'a str) -> Id {
+        self.cow(Cow::Borrowed(s))
+    }
+
+    pub(super) fn cow(&mut self, s: Cow<'a, str>) -> Id {
+        if let Some(&i) = self.ids.get(s.as_ref()) {
+            return i;
+        }
+        let i = self.strs.len() as Id;
+        self.strs.push(s.clone());
+        self.ids.insert(s, i);
+        i
+    }
+}
+
+/// The input relations: the facts of every loaded file of the query's language family.
+#[derive(Default)]
+pub(super) struct Input {
+    /// `CallRecv(c, e)`: call `c` (named like the query) has receiver expression `e`.
+    pub(super) call_recv: Vec<(Id, Id)>,
+    /// `CallBare(c)`: call `c` has no receiver.
+    pub(super) call_bare: Vec<Id>,
+    /// `CallIn(c, t)`: call `c` is inside type `t`.
+    pub(super) call_in: Vec<(Id, Id)>,
+    /// C++ `CrtpCall(c)`: `static_cast<D*>(this)->m()`; `CrtpOf(b, d)`: `d` derives from
+    /// `b<d>`.
+    pub(super) crtp_call: Vec<Id>,
+    pub(super) crtp_of: Vec<(Id, Id)>,
+    /// `CallFile(c, fi)`, `TypeIn(fi, t)`: the file of a call, the types a file declares.
+    pub(super) call_file: Vec<(Id, Id)>,
+    pub(super) type_in: Vec<(Id, Id)>,
+    /// `ESelf(e)`, `ESuper(e)`: `self`/`this`, `super`/`base`.
+    pub(super) e_self: Vec<Id>,
+    pub(super) e_super: Vec<Id>,
+    /// `EName(e, n)`: a name; `EField(e, b, f)`: `b.f`; `ECall(e, b, m)`: `b.m()`;
+    /// `ECallFree(e, m)`: `m()`; `ETy(e, t)`: a value of written type `t` (`new T`, a cast,
+    /// a literal); `EElem(e, b)`: an element of `b`; `EAlt(e, b)`: one of several values; Go
+    /// `EKey(e, b)`: the first variable of `range b`.
+    pub(super) e_name: Vec<(Id, Id)>,
+    /// Go: `EPin(e, p)`: the type a name `EName(e, n)` means if it is one, pinned to its
+    /// home; `n` stays as written, the key its local, parameter or package is found by.
+    pub(super) e_pin: HashMap<Id, Id>,
+    pub(super) e_field: Vec<(Id, Id, Id)>,
+    pub(super) e_call: Vec<(Id, Id, Id)>,
+    /// Go `ECallVal(e, v)`: `ECallFree(e, m)`'s name `m` as a value `v`.
+    pub(super) e_call_val: Vec<(Id, Id)>,
+    /// Go `ERef(c)`: site `c` is a method value, no call.
+    pub(super) ref_site: HashSet<Id>,
+    pub(super) e_call_free: Vec<(Id, Id)>,
+    pub(super) e_ty: Vec<(Id, Id)>,
+    pub(super) e_elem: Vec<(Id, Id)>,
+    pub(super) e_alt: Vec<(Id, Id)>,
+    pub(super) e_key: Vec<(Id, Id)>,
+    /// `EAt(e, s, at)`: the symbol and byte offset an expression is in.
+    pub(super) e_at: Vec<(Id, Id, usize)>,
+    /// `Local(s, n, d, hi, v)`: a local `n` of symbol `s` declared at `d`, in scope until `hi`,
+    /// bound to value `v` (a file's top-level scope is a symbol too, see `SymTop`).
+    pub(super) local: Vec<(Id, Id, usize, usize, Id)>,
+    /// `Param(s, n, t)`: a typed parameter; `ParamName(s, n)`: any parameter.
+    pub(super) param: Vec<(Id, Id, Id)>,
+    pub(super) param_name: Vec<(Id, Id)>,
+    /// `ExtOf(cls, m, x, d)`: static class `cls` (in package or library `d`) declares extension
+    /// method `m` of type `x`; Dart: `ExtSym(s)`, symbol `s` is an extension's member.
+    pub(super) ext_of: Vec<(Id, Id, Id, Id)>,
+    pub(super) ext_sym: HashSet<Id>,
+    /// `SymOwner(s, o)`: symbol `s` is a member of `o`; `SymTop(s, t)`: `t` is its file's top
+    /// level; `SymBound(s, p, b)`: type parameter `p` is bounded by `b` in `s`.
+    pub(super) sym_owner: Vec<(Id, Id)>,
+    pub(super) sym_top: Vec<(Id, Id)>,
+    pub(super) sym_bound: Vec<(Id, Id, Id)>,
+    /// `Method(o, m, r, s)`: `o` declares method `m` returning `r` (`""` when unwritten).
+    pub(super) method: Vec<(Id, Id, Id, Id)>,
+    /// Go `MethodSig(o, m, g)`: `o`'s method `m` takes parameter types and a result count `g`.
+    pub(super) method_sig: Vec<(Id, Id, Id)>,
+    /// Pairs of `method_sig` signatures that `go_sigs_compatible` accepts (both ways).
+    pub(super) sig_compat: HashSet<(Id, Id)>,
+    /// C++ `VirtualDecl(o, m)`: `o` declares `m` `virtual`, `override` or `final`.
+    pub(super) virt: Vec<(Id, Id)>,
+    /// `RetVal(m, s, v)`: unannotated function `m` (symbol `s`) returns value `v`.
+    pub(super) ret_val: Vec<(Id, Id, Id)>,
+    /// `FnDef(m, r)`: a free function and its return type.
+    pub(super) fn_def: Vec<(Id, Id)>,
+    /// `TypeDecl(t)`, `Implements(t, s)`, `TraitDef(t)`: declared types, supertypes, interfaces.
+    pub(super) type_decl: Vec<Id>,
+    pub(super) implements: Vec<(Id, Id)>,
+    /// `SuperArg(t, s, i, a)`: `t` extends `s<.., a (i-th), ..>`; `TypeParam(t, i, p)`.
+    pub(super) super_arg: Vec<(Id, Id, usize, Id)>,
+    pub(super) type_param: Vec<(Id, usize, Id)>,
+    /// `Field(o, f, t)`: a typed field; `FieldInit(o, f, v)`: an untyped one's initial value.
+    pub(super) field: Vec<(Id, Id, Id)>,
+    pub(super) field_init: Vec<(Id, Id, Id)>,
+    /// `Alias(a, t)`: `type a = t`, `use t as a`; `ImportIn(t, n)`: a name imported in the file
+    /// whose top level is `t`.
+    pub(super) alias: Vec<(Id, Id)>,
+    pub(super) import_in: Vec<(Id, Id)>,
+    pub(super) trait_def: Vec<Id>,
+    /// Rules-only: `ECbFree(e, m, i, j)`: parameter `j` of the closure passed as argument `i`
+    /// of `m()`; `ECb(e, b, m, i, j)`: the same of `b.m()`; `CbArg(s, i, j, t)`: function `s`
+    /// takes a callback as parameter `i` whose parameter `j` is `t`; `FnSym(m, s)`.
+    pub(super) e_cb_free: Vec<(Id, Id, usize, usize)>,
+    pub(super) e_cb: Vec<(Id, Id, Id, usize, usize)>,
+    pub(super) cb_arg: Vec<(Id, usize, usize, Id)>,
+    pub(super) fn_sym: Vec<(Id, Id)>,
+    /// Go: `EFile(e)` the file of each expression (by id), `FileDir(fi)` each file's package
+    /// directory; `PkgVar(d, n, v)`: package `d` declares variable `n` bound to value `v`;
+    /// `FnIn(d, m, r)`: package `d` declares function `m` returning `r`, or type `m` (`r` the
+    /// type, a conversion `m(x)`); `PkgRef(e, d)`: name `e` is an import of package `d`;
+    /// `PkgOut(e)`: an import of a package outside the module; `GoNew(c)`: call `c` is a
+    /// composite literal `T{..}`.
+    pub(super) e_file: Vec<Id>,
+    pub(super) file_dir: Vec<Id>,
+    pub(super) pkg_var: Vec<(Id, Id, Id)>,
+    pub(super) fn_in: Vec<(Id, Id, Id)>,
+    /// Go: `GenRet(d, m, i, k)`: function `m` of package `d` returns its type parameter, which
+    /// parameter `i` binds as itself (k 0), as its element (1) or as its key (2);
+    /// `EArg(e, i, x)`: the call `e` has argument `i` = `x`.
+    pub(super) gen_ret: Vec<(Id, Id, usize, u8)>,
+    pub(super) e_arg: Vec<(Id, usize, Id)>,
+    pub(super) pkg_ref: Vec<(Id, Id)>,
+    pub(super) pkg_out: Vec<Id>,
+    pub(super) go_new: HashSet<Id>,
+    /// Go: `Under(t, u)`: defined type `t` is made of collection or function type `u`.
+    pub(super) under: Vec<(Id, Id)>,
+    /// Go: `Core(t, u)`: defined type `t` is written over `u` (`int`, `struct`, `[]byte`);
+    /// `Term(i, u)`: the constraint interface `i` admits types whose core is `u`.
+    pub(super) core: Vec<(Id, Id)>,
+    pub(super) term: Vec<(Id, Id)>,
+    /// Dart: `Sees(fi, d)`: file `fi` sees library `d` unprefixed (its own among them);
+    /// `Open(fi)`: one it sees is a repository URI no loaded file answers.
+    pub(super) sees: Vec<(Id, Id)>,
+    /// Dart: `SeesName(fi, d)`, file `fi` sees the queried name bare in library `d`: imported
+    /// unprefixed as its combinators let the name through, and the file's own library if the
+    /// name is `_`-private.
+    pub(super) sees_name: HashSet<(Id, Id)>,
+    pub(super) dart_open: HashSet<Id>,
+    /// Dart: `Static(s)`, a `static` member; `Promote(e, t, p)`, `if (y is t)` binds `y` to `e`
+    /// where `p` is `y` before the test.
+    pub(super) static_sym: HashSet<Id>,
+    pub(super) promote: Vec<(Id, Id, Id)>,
+    /// Dart: `ExtSees(fi, d)`, file `fi` imports library `d` (with a prefix or not) as the
+    /// combinators let the queried extension through; `Heritage(t, bases, mixins)`, the types
+    /// whose bodies `t` inherits: its superclass (a mixin's `on` types) and its mixins in order.
+    pub(super) ext_sees: HashSet<(Id, Id, Id)>,
+    pub(super) heritage: HashMap<Id, (Vec<Id>, Vec<Id>)>,
+}
+
+/// Flattens receiver and type-source trees into expression facts.
+pub(super) struct Builder<'a> {
+    pub(super) s: Strings<'a>,
+    pub(super) i: Input,
+    pub(super) next: Id,
+    /// The rules-only mode's homes, to pin the type names of file `fi` being loaded.
+    pub(super) homes: Option<&'a Homes<'a>>,
+    pub(super) fi: usize,
+    /// How each typed-value node was written: `new`, `cast`, `literal`.
+    pub(super) how_ty: HashMap<Id, &'static str>,
+    /// C++ in the rules-only mode (`Flag(5)`); `at`: where the type texts being read are
+    /// written, the namespace that decides a twin's name.
+    pub(super) cxx: bool,
+    pub(super) at: usize,
+    /// Go in the rules-only mode.
+    pub(super) go: bool,
+    /// Dart in the rules-only mode.
+    pub(super) dart: bool,
+    /// Go: the type parameters of the function being loaded, which hide package types of their
+    /// names, each with the type a value of it is read as (see `go_tparams`).
+    pub(super) tparams: Vec<(&'a str, &'a str)>,
+}
+
+impl<'a> Builder<'a> {
+    /// A type text written in the file being loaded, its names pinned to their homes.
+    pub(super) fn t(&mut self, t: &'a str) -> Id {
+        if let Some(u) = go_tparam_subst(t, &self.tparams) {
+            return self.t_owned(u);
+        }
+        match self.homes.and_then(|h| h.rewrite(self.fi, t, self.at)) {
+            Some(r) => self.s.cow(Cow::Owned(r)),
+            None => self.s.id(t),
+        }
+    }
+
+    /// The head of a supertype text written in the file being loaded, pinned.
+    fn t_head(&mut self, t: &'a str) -> Id {
+        match self.homes.and_then(|h| h.rewrite(self.fi, t, self.at)) {
+            Some(r) => self.s.cow(Cow::Owned(head(&r, self.cxx).to_string())),
+            None => self.s.id(head(t, self.cxx)),
+        }
+    }
+
+    /// A type text computed from the file being loaded, pinned.
+    fn t_owned(&mut self, t: String) -> Id {
+        let t = go_tparam_subst(&t, &self.tparams).unwrap_or(t);
+        let r = self.homes.and_then(|h| h.rewrite(self.fi, &t, self.at));
+        self.s.cow(Cow::Owned(r.unwrap_or(t)))
+    }
+
+    pub(super) fn node(&mut self, s: Id, at: usize) -> Id {
+        let e = self.next;
+        self.next += 1;
+        self.i.e_at.push((e, s, at));
+        if self.go || self.dart {
+            self.i.e_file.push(self.fi as Id);
+        }
+        e
+    }
+
+    fn name(&mut self, n: &'a str, s: Id, at: usize) -> Id {
+        let e = self.node(s, at);
+        // C++'s one such keyword is `this`: a `self`, `base` or `parent` there is a value. Go has
+        // none; its extractor writes a method's receiver as `this`. Dart's are `this`, `super`.
+        let this = match (self.cxx, self.go) {
+            (true, _) | (_, true) => n == "this",
+            _ if self.dart => n == "this",
+            _ => matches!(n, "self" | "this" | "Self" | "Me" | "MyClass" | "static"),
+        };
+        let sup = match self.dart {
+            true => n == "super",
+            false => matches!(n, "super" | "base" | "MyBase" | "parent"),
+        };
+        if this {
+            self.i.e_self.push(e);
+        } else if !self.cxx && !self.go && sup {
+            self.i.e_super.push(e);
+        } else {
+            self.at = at;
+            let p = self.t(n);
+            let n = match self.go {
+                true => self.s.id(n),
+                false => p,
+            };
+            if p != n {
+                self.i.e_pin.insert(e, p);
+            }
+            self.i.e_name.push((e, n));
+        }
+        e
+    }
+
+    pub(super) fn ty(&mut self, t: &'a str, s: Id, at: usize) -> Id {
+        let e = self.node(s, at);
+        self.at = at;
+        let t = self.t(t);
+        self.i.e_ty.push((e, t));
+        e
+    }
+
+    fn field(&mut self, b: Id, f: &'a str, s: Id, at: usize) -> Id {
+        let e = self.node(s, at);
+        let f = self.s.id(f);
+        self.i.e_field.push((e, b, f));
+        e
+    }
+
+    fn elem(&mut self, b: Id, s: Id, at: usize) -> Id {
+        let e = self.node(s, at);
+        self.i.e_elem.push((e, b));
+        e
+    }
+
+    fn call(&mut self, recv: Option<&'a ReceiverExpr>, m: &'a str, s: Id, at: usize) -> Id {
+        // C++: `std::make_unique<T>()` makes the smart pointer of its type argument.
+        // ExprType(e, unique_ptr<T>) <- Flag(5), ECall(e, _, make_unique<T>).
+        let made = (m.strip_prefix("make_unique<").map(|t| ("unique_ptr", t)))
+            .or_else(|| m.strip_prefix("make_shared<").map(|t| ("shared_ptr", t)));
+        if self.cxx
+            && let Some((ptr, t)) = made
+        {
+            let e = self.node(s, at);
+            self.at = at;
+            let t = self.t_owned(format!("{ptr}<{t}"));
+            self.i.e_ty.push((e, t));
+            return e;
+        }
+        let b = recv.map(|r| self.recv(r, s, at));
+        // Go: `g()` may call a variable `g` of function type.
+        let v = (self.go && b.is_none()).then(|| self.name(m, s, at));
+        let e = self.node(s, at);
+        let (name, m) = (m, self.s.id(m));
+        match b {
+            Some(b) => self.i.e_call.push((e, b, m)),
+            None => self.i.e_call_free.push((e, m)),
+        }
+        self.i.e_call_val.extend(v.map(|v| (e, v)));
+        // EArg(e, i, x) <- Flag(go), the call e's argument i is the name or literal x.
+        // shortcut: an argument that is a call or another expression is not read; the result
+        // must be exactly a type parameter (not `[]P`, `*P`); follow them when a real miss shows up.
+        if self.go
+            && let Some((_, src)) = self.homes.and_then(|h| h.files.get(self.fi))
+        {
+            for (i, a) in go_call_args(src, recv, name, at).into_iter().enumerate() {
+                let x = match a {
+                    Some((false, n)) => self.name(n, s, at),
+                    Some((true, t)) => self.ty(t, s, at),
+                    None => continue,
+                };
+                self.i.e_arg.push((e, i, x));
+            }
+        }
+        e
+    }
+
+    pub(super) fn recv(&mut self, r: &'a ReceiverExpr, s: Id, at: usize) -> Id {
+        match r {
+            ReceiverExpr::This => self.name("this", s, at),
+            ReceiverExpr::Ident(n) => self.name(n, s, at),
+            ReceiverExpr::FieldChain(v) => {
+                let mut e = self.name(v.first().map_or("", String::as_str), s, at);
+                for f in v.iter().skip(1) {
+                    e = self.field(e, f, s, at);
+                }
+                e
+            }
+            ReceiverExpr::Constructed(t) | ReceiverExpr::Lookup { class: t, .. } => {
+                let e = self.ty(t, s, at);
+                self.how_ty.insert(e, "new");
+                e
+            }
+            ReceiverExpr::Cast(t) => {
+                let e = self.ty(t, s, at);
+                self.how_ty.insert(e, "cast");
+                e
+            }
+            ReceiverExpr::CallChain {
+                receiver, method, ..
+            } => self.call(receiver.as_deref(), method, s, at),
+            ReceiverExpr::Element(b) => {
+                let b = self.recv(b, s, at);
+                self.elem(b, s, at)
+            }
+            ReceiverExpr::Field(b, f) => {
+                let b = self.recv(b, s, at);
+                self.field(b, f, s, at)
+            }
+            _ => self.node(s, at),
+        }
+    }
+
+    fn source(&mut self, src: &'a TypeSource, s: Id, at: usize) -> Id {
+        match src {
+            TypeSource::Explicit(t) => self.ty(&t.raw, s, at),
+            TypeSource::Constructed(t) => {
+                let e = self.ty(t, s, at);
+                self.how_ty.insert(e, "inferred new");
+                e
+            }
+            TypeSource::Literal(p) => {
+                let e = self.ty(p.canonical_name(), s, at);
+                self.how_ty.insert(e, "literal");
+                e
+            }
+            TypeSource::CallReturn {
+                receiver, method, ..
+            } => self.call(receiver.as_ref(), method, s, at),
+            TypeSource::FieldAccess { receiver, field } => {
+                let b = self.recv(receiver, s, at);
+                self.field(b, field, s, at)
+            }
+            TypeSource::Alias(n) => self.name(n, s, at),
+            TypeSource::ElementOf(r) => {
+                let b = self.recv(r, s, at);
+                self.elem(b, s, at)
+            }
+            TypeSource::KeyOf(r) => {
+                let b = self.recv(r, s, at);
+                let e = self.node(s, at);
+                self.i.e_key.push((e, b));
+                e
+            }
+            TypeSource::Receiver(r) => self.recv(r, s, at),
+            TypeSource::Branch(b) => self.source(b, s, at),
+            TypeSource::CallbackParam {
+                receiver,
+                method,
+                arg_index,
+                param_index: Some(j),
+                ..
+            } if self.homes.is_some() => {
+                let b = receiver.as_ref().map(|r| self.recv(r, s, at));
+                let e = self.node(s, at);
+                let m = self.s.id(method);
+                match b {
+                    Some(b) => self.i.e_cb.push((e, b, m, *arg_index, *j)),
+                    None => self.i.e_cb_free.push((e, m, *arg_index, *j)),
+                }
+                e
+            }
+            TypeSource::OneOf(v) => {
+                let e = self.node(s, at);
+                for x in v {
+                    let x = self.source(x, s, at);
+                    self.i.e_alt.push((e, x));
+                }
+                e
+            }
+            _ => self.node(s, at),
+        }
+    }
+
+    pub(super) fn load_file(
+        &mut self,
+        f: &'a FileFacts,
+        src: &str,
+        base: Id,
+        hot: &[bool],
+        fi: Id,
+    ) {
+        let top = base + f.symbols.len() as Id;
+        // Dart: a library (the file and its parts) is what Go's package directory is.
+        let lib = (self.homes.filter(|_| self.dart))
+            .and_then(|h| h.ctx.get(self.fi))
+            .map(|c| c.lib.as_str());
+        let dir = (f.path.parent().and_then(Path::to_str)).unwrap_or("");
+        // Go: an external test package is another package; no package lives in `_test/`.
+        let dir = match lib {
+            Some(l) => self.s.id(l),
+            None if self.go => self.s.cow(go_pkg(f, src)),
+            None => self.s.id(dir),
+        };
+        if self.go || self.dart {
+            self.i.file_dir.push(dir);
+        }
+        for l in &f.top_locals {
+            let v = self.source(&l.source, top, l.decl_byte);
+            let n = self.s.id(&l.name);
+            self.i
+                .local
+                .push((top, n, l.decl_byte, l.scope_span.end_byte, v));
+            // Go: a package's variables are seen by all its files (Dart: a library's).
+            // PkgVar(d, n, v) <- Flag(go), FileDir(fi, d), TopLocal(fi, n, v).
+            if self.go || self.dart {
+                self.i.pkg_var.push((dir, n, v));
+            }
+        }
+        for t in &f.types {
+            self.at = t.span.start_byte;
+            let tn = self.t(&t.name);
+            if matches!(t.kind, TypeKind::Trait | TypeKind::Interface) {
+                self.i.trait_def.push(tn);
+            }
+            self.i.type_decl.push(tn);
+            self.i.type_in.push((fi, tn));
+            // FnIn(d, t, t) <- Flag(go), FileDir(fi, d), TypeDef(fi, t).    (a conversion `t(x)`)
+            // Dart: the unnamed constructor `T()`, `p.T()`.
+            if self.go || self.dart {
+                let raw = self.s.id(&t.name);
+                self.i.fn_in.push((dir, raw, tn));
+            }
+            // Rules-only: a type the diff removed (impact) is kept for its members, no longer
+            // as its supertypes' subtype. Only the entry put back is: a live type a removed
+            // field merged into keeps its `impl`s.
+            // Implements(t, s) <- TypeIn(fi, t), Super(t, s), !(Flag(only), Removed(fi, t)).
+            let gone = self.homes.is_some() && readded(t) && removed_type(&f.path, &t.name);
+            // Go: an embedded `resource.Titled` keeps the package the extractor's name drops.
+            // Implements(t, q.s) <- Flag(go), Super(t, s), written `q.s` as a field of t.
+            let body = (self.homes.filter(|_| self.go))
+                .and_then(|h| h.files.get(self.fi))
+                .and_then(|x| x.1.get(t.span.start_byte..t.span.end_byte))
+                .unwrap_or("");
+            // Dart: `extends p.Base` keeps the import prefix the extractor's name drops.
+            let dart_head = (self.homes.filter(|_| self.dart))
+                .and_then(|h| h.files.get(self.fi))
+                .and_then(|x| x.1.get(t.span.start_byte..t.span.end_byte))
+                .and_then(|s| s.split(['{', ';']).next())
+                .unwrap_or("");
+            let written = |sup: &'a str| {
+                (go_embedded(body, sup).or_else(|| dart_written(dart_head, sup))).unwrap_or(sup)
+            };
+            for sup in t.supertypes.iter().filter(|_| !gone) {
+                let h = self.t_head(written(sup));
+                self.i.implements.push((tn, h));
+            }
+            // Core(t, u) <- Flag(go), TypeDef(t), written `type t u`.
+            // Term(i, u) <- Flag(go), TypeDef(i), an interface with the type element `~u | ..`.
+            if self.go && !body.is_empty() {
+                let core = go_core(body, &t.name);
+                if let Some(c) = core.filter(|_| t.kind != TypeKind::Interface) {
+                    self.i.core.push((tn, self.s.cow(Cow::Owned(c))));
+                }
+                for u in (t.supertypes.iter())
+                    .filter(|s| s.contains(['~', '|']) || GO_BASIC.contains(&s.as_str()))
+                    .flat_map(|s| s.split('|'))
+                {
+                    let u: String = u
+                        .trim()
+                        .trim_start_matches('~')
+                        .split_whitespace()
+                        .collect();
+                    self.i.term.push((tn, self.s.cow(Cow::Owned(u))));
+                }
+            }
+            // Under(t, u) <- Flag(go), TypeDef(t), written `type t u`, u a collection or function.
+            if let Some(u) = go_under(body, &t.name) {
+                let u = self.t(u);
+                self.i.under.push((tn, u));
+            }
+            if self.homes.is_some() && self.dart {
+                let (bases, mixins) = dart_heritage(dart_head);
+                let mut ids = |v: Vec<String>| -> Vec<Id> {
+                    (v.iter())
+                        .filter_map(|n| t.supertypes.iter().find(|s| *s == n))
+                        .map(|s| self.t_head(written(s)))
+                        .collect()
+                };
+                let her = (ids(bases), ids(mixins));
+                self.i.heritage.insert(tn, her);
+            }
+            if self.cxx {
+                let src = self
+                    .homes
+                    .and_then(|h| h.files.get(self.fi))
+                    .map_or("", |x| x.1);
+                let body = src.get(t.span.start_byte..t.span.end_byte).unwrap_or("");
+                // CrtpOf(b, t) <- Flag(5), TypeDef(t), Super(t, b), written `b<t>`.
+                let bases = body.split('{').next().unwrap_or("");
+                for sup in &t.supertypes {
+                    let args = bases
+                        .split(&format!("{sup}<"))
+                        .nth(1)
+                        .and_then(|r| r.split('>').next());
+                    let last = |a: &str| a.trim().rsplit("::").next().unwrap_or("").to_string();
+                    if args.is_some_and(|a| last(a.split(',').next().unwrap_or("")) == t.name) {
+                        let b = self.t_head(sup);
+                        self.i.crtp_of.push((b, tn));
+                    }
+                }
+            }
+            for fd in &t.fields {
+                let name = self.s.id(&fd.name);
+                if let Some(tr) = &fd.type_ref {
+                    let ty = self.t(&tr.raw);
+                    self.i.field.push((tn, name, ty));
+                } else if let Some(init) = &fd.init {
+                    let v = self.source(init, top, fd.span.start_byte);
+                    self.i.field_init.push((tn, name, v));
+                }
+            }
+        }
+        for (t, sup, args) in &f.generics.supers {
+            let (t, sup) = (self.t(t), self.t_head(sup));
+            for (i, a) in args.iter().enumerate() {
+                let a = self.t(a);
+                self.i.super_arg.push((t, sup, i, a));
+            }
+        }
+        for (t, ps) in &f.generics.params {
+            let t = self.t(t);
+            for (i, p) in ps.iter().enumerate() {
+                let p = self.s.id(p);
+                self.i.type_param.push((t, i, p));
+            }
+        }
+        for (i, p, bd) in &f.generics.sym_bounds {
+            let (p, bd) = (self.s.id(p), self.t(bd));
+            self.i.sym_bound.push((base + *i as Id, p, bd));
+        }
+        // Dart: prefixes and visible libraries come with the file's context (`PkgRef`, `Sees`).
+        for im in f.imports.iter().filter(|_| !self.dart) {
+            let l = self.s.id(&im.local_name);
+            self.i.import_in.push((top, l));
+            // C++: an alias sharing a declared type's name is meant only where the homes say.
+            let declared = || {
+                self.homes
+                    .is_some_and(|h| h.repo.contains(im.local_name.as_str()))
+            };
+            if im.local_name != im.original_name
+                && im.local_name != "*"
+                && !(self.cxx && declared())
+            {
+                let o = self.s.id(&im.original_name);
+                self.i.alias.push((l, o));
+            }
+        }
+        for (i, s) in f.symbols.iter().enumerate() {
+            let id = base + i as Id;
+            self.tparams = match self.go {
+                true => go_tparams(&s.signature),
+                false => Vec::new(),
+            };
+            self.i.sym_top.push((id, top));
+            self.at = s.span.start_byte;
+            let raw = s.return_type.as_ref().map_or("", |t| t.raw.as_str());
+            let ret = self.t(if self.go { go_result(raw) } else { raw });
+            let name = self.s.id(&s.name);
+            match &s.owner_type {
+                Some(o) => {
+                    let o = self.t(o);
+                    if let Some(cls) = &s.trait_name {
+                        let cls = self.s.id(cls);
+                        self.i.ext_of.push((cls, name, o, dir));
+                        // FnIn(d, x, x) <- Flag(dart), FileDir(fi, d), ExtOf(x, _, _, d).
+                        //     (an explicit application `p.X(o)`)
+                        if self.dart {
+                            self.i.ext_sym.insert(id);
+                            self.i.fn_in.push((dir, cls, cls));
+                        }
+                    }
+                    self.i.sym_owner.push((id, o));
+                    self.i.method.push((o, name, ret, id));
+                    if self.go {
+                        let sig = go_method_sig(&s.params, raw_results(&s.return_type));
+                        self.i
+                            .method_sig
+                            .push((o, name, self.s.cow(Cow::Owned(sig))));
+                    }
+                    let kw = |w: &str| {
+                        (s.signature
+                            .split(|c: char| !c.is_alphanumeric() && c != '_'))
+                        .any(|x| x == w)
+                    };
+                    if self.cxx && (kw("virtual") || kw("override") || kw("final")) {
+                        self.i.virt.push((o, name));
+                    }
+                    if self.dart && kw("static") {
+                        self.i.static_sym.insert(id);
+                    }
+                }
+                None if s.kind != SymbolKind::Variable => {
+                    self.i.fn_def.push((name, ret));
+                    self.i.fn_sym.push((name, id));
+                    // FnIn(d, m, r) <- Flag(go), FileDir(fi, d), FnDef(fi, m, r).
+                    if self.go || self.dart {
+                        self.i.fn_in.push((dir, name, ret));
+                    }
+                    // GenRet(d, m, i, k) <- Flag(go), FileDir(fi, d), FnDef(fi, m, r), r a type
+                    //     parameter, i the first parameter binding it as itself, element or key.
+                    if self.go && self.tparams.iter().any(|&(n, _)| n == go_result(raw)) {
+                        let res = go_result(raw);
+                        let bind = s
+                            .params
+                            .iter()
+                            .map_while(|p| p.type_ref.as_ref().map(|t| t.raw.trim()))
+                            .take_while(|pt| !pt.starts_with("..."))
+                            .enumerate()
+                            .find_map(|(i, pt)| {
+                                let kind = if pt == res {
+                                    0
+                                } else if elem(pt, false) == Some(res) || sole_targ(pt) == Some(res)
+                                {
+                                    1
+                                } else if key(pt) == Some(res) {
+                                    2
+                                } else {
+                                    return None;
+                                };
+                                Some((i, kind))
+                            });
+                        if let Some((i, kind)) = bind {
+                            self.i.gen_ret.push((dir, name, i, kind));
+                        }
+                    }
+                    // Go: a function as a value, of its function type; only one taking a
+                    // function is ranged over (`for u := range raw` of `raw(yield func(U) bool)`).
+                    // PkgVar(d, m, v) <- Flag(go), FileDir(fi, d), FnDef(fi, m, _), (one parameter
+                    //     of function type), v = a value of the function's type.
+                    if let [p] = s.params.as_slice()
+                        && let Some(pt) = p.type_ref.as_ref().filter(|t| t.raw.starts_with("func("))
+                        && self.go
+                    {
+                        let e = self.node(top, s.span.start_byte);
+                        let t = self.t_owned(format!("func({}) {raw}", pt.raw));
+                        self.i.e_ty.push((e, t));
+                        self.i.pkg_var.push((dir, name, e));
+                    }
+                }
+                None => {}
+            }
+            // Callback parameters' types, which closures passed to the function take.
+            if self.homes.is_some() {
+                for (i, p) in s.params.iter().enumerate() {
+                    let raw = p.type_ref.as_ref().map_or("", |t| t.raw.as_str());
+                    for j in 0.. {
+                        let Some(t) = callback_param_type(raw, j) else {
+                            break;
+                        };
+                        let t = self.t_owned(t.raw);
+                        self.i.cb_arg.push((id, i, j, t));
+                    }
+                }
+            }
+            if s.return_type.is_none()
+                && let Some(l) = s.locals.iter().find(|l| l.name == RETURN_LOCAL)
+            {
+                let v = self.source(&l.source, id, l.decl_byte);
+                self.i.ret_val.push((name, id, v));
+            }
+            if !hot.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            self.at = s.span.start_byte;
+            for p in &s.params {
+                let n = self.s.id(&p.name);
+                self.i.param_name.push((id, n));
+                // Go's `xs ...T` is a `[]T` in the body (only Go's rule extractors mark one).
+                if let Some(t) = &p.type_ref {
+                    let t = match p.is_variadic {
+                        true => self.t_owned(format!("[]{}", t.raw)),
+                        false => self.t(&t.raw),
+                    };
+                    self.i.param.push((id, n, t));
+                }
+            }
+            for l in s.locals.iter().filter(|l| l.name != RETURN_LOCAL) {
+                // Promote(e, t, p) <- Flag(dart), Local(s, n, d, _, e), written `if (n is t)`,
+                //     EName(p, n), EAt(p, s, d).    (`p` is `n` before the test)
+                let v = match &l.source {
+                    TypeSource::Promoted(t) => {
+                        let e = self.node(id, l.decl_byte);
+                        self.at = l.decl_byte;
+                        let t = self.t(&t.raw);
+                        let p = self.name(&l.name, id, l.decl_byte);
+                        self.i.promote.push((e, t, p));
+                        e
+                    }
+                    src => self.source(src, id, l.decl_byte),
+                };
+                let n = self.s.id(&l.name);
+                self.i
+                    .local
+                    .push((id, n, l.decl_byte, l.scope_span.end_byte, v));
+            }
+        }
+        self.tparams.clear();
+    }
+}
+
+pub(super) struct Consts {
+    pub(super) o: Id,
+    /// The queried owner's names: `o` and its pinned forms (rules-only mode).
+    pub(super) os: Vec<Id>,
+    /// `Owner@_any`: the owner's name where a file does not say which twin it means.
+    pub(super) any: Option<Id>,
+    /// `Undecided(a, v)`: `Name@_any` may be any twin `Name@home`.
+    pub(super) undecided: Vec<(Id, Id)>,
+    pub(super) m: Id,
+    pub(super) empty: Id,
+    pub(super) passthrough: HashSet<Id>,
+    pub(super) elem_methods: HashSet<Id>,
+    pub(super) implicit_this: bool,
+    pub(super) structural: bool,
+    pub(super) extensions: bool,
+    pub(super) trait_supers: bool,
+    /// C++ in the rules-only mode (see [`Flags`]).
+    pub(super) cxx: bool,
+    /// The rules decide every call of the name (pins, reasons, unique receiver types).
+    pub(super) only: bool,
+    /// Calls written through a path (`util::save(`).
+    pub(super) path_calls: HashSet<Id>,
+    /// Calls written after `::` (`util::save(`, `::save(`, `Repo::save(`).
+    pub(super) qual_calls: HashSet<Id>,
+    /// C++: calls written after `.`, on the value itself (`p.reset(`), not on what it points
+    /// to (`p->reset(`).
+    pub(super) dot_calls: HashSet<Id>,
+    /// A bare name's query (rules-only): the names of its definitions' owners, and whether one
+    /// definition is a free function.
+    pub(super) bare: Option<(HashSet<Id>, bool)>,
+    /// Built-in receiver types (`str`, `String`) the repository declares no type of, so no
+    /// repository method is called on them.
+    pub(super) builtin: HashSet<Id>,
+    /// `HomeMod(fi, n)`: in file `fi`, the name `n` names the home's module.
+    pub(super) home_mods: HashSet<(Id, Id)>,
+    /// `RepoModule(fi, n)`: in file `fi`, the name `n` names a module of the repository.
+    pub(super) repo_mods: HashSet<(Id, Id)>,
+    /// The query named the free function's file; `Elsewhere(fi)`: files calling their own.
+    pub(super) home: bool,
+    pub(super) elsewhere: HashSet<Id>,
+    /// Go in the rules-only mode; the owner's name pinned outside (`Reader@_lib`); the
+    /// package directory of the query's named file.
+    pub(super) go: bool,
+    pub(super) lib_o: Option<Id>,
+    pub(super) fn_dirs: Vec<Id>,
+    /// Dart in the rules-only mode (`fn_dirs` holds the function's libraries); `LexOpen(c)`.
+    pub(super) dart: bool,
+    pub(super) lex_open: HashSet<Id>,
+    /// Dart: a collection's element getters; the map methods whose closure takes a key and a
+    /// value.
+    pub(super) elem_fields: HashSet<Id>,
+    pub(super) pair_methods: HashSet<Id>,
+}
+
+/// The string functions as relations over every interned string, closed under themselves
+/// (`elem(elem(t))`, `head(targ(t, i))`).
+pub(super) struct Funcs {
+    pub(super) head: Relation<(Id, Id)>,
+    pub(super) head_pair: ByPair<()>,
+    pub(super) targ: Relation<((Id, usize), Id)>,
+    pub(super) elem: Relation<(Id, Id)>,
+    pub(super) held: Relation<(Id, Id)>,
+    pub(super) key: Relation<(Id, Id)>,
+    /// Go: `ret(t)`, what a call of a value of function type `t` gives.
+    pub(super) ret: Relation<(Id, Id)>,
+    pub(super) self_head: Relation<(Id, ())>,
+    pub(super) type_name: HashSet<Id>,
+    /// C++: a smart pointer's or optional's own name (`unique_ptr<T>` gives `unique_ptr`),
+    /// which `head` sees through to `T`.
+    pub(super) wrapper: Relation<(Id, Id)>,
+}
+
+impl Funcs {
+    pub(super) fn new(s: &mut Strings, cxx: bool) -> Self {
+        let (mut head_v, mut targ_v, mut elem_v, mut held_v, mut type_name) = (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            HashSet::new(),
+        );
+        let (mut wrapper_v, mut key_v, mut ret_v) = (Vec::new(), Vec::new(), Vec::new());
+        let mut i = 0;
+        while let Some(t) = s.strs.get(i).cloned() {
+            let id = i as Id;
+            let w = Some(base_name(&t))
+                .filter(|w| cxx && CXX_WRAPPERS.contains(w))
+                .map(str::to_string);
+            // A borrowed text's parts borrow the facts too; an owned (pinned) one's are copied.
+            let (h, el, args, hv, kv, rv) = match t {
+                Cow::Borrowed(b) => {
+                    let (h, el, args, hv, kv, rv) = parts(b, cxx);
+                    (
+                        Cow::Borrowed(h),
+                        el.map(Cow::Borrowed),
+                        args.into_iter().map(Cow::Borrowed).collect(),
+                        hv.map(Cow::Borrowed),
+                        kv.map(Cow::Borrowed),
+                        rv.map(Cow::Borrowed),
+                    )
+                }
+                Cow::Owned(o) => {
+                    let (h, el, args, hv, kv, rv) = parts(&o, cxx);
+                    let own = |x: &str| Cow::Owned(x.to_string());
+                    (
+                        own(h),
+                        el.map(own),
+                        args.into_iter().map(own).collect::<Vec<_>>(),
+                        hv.map(own),
+                        kv.map(own),
+                        rv.map(own),
+                    )
+                }
+            };
+            if h.starts_with(|c: char| c.is_ascii_uppercase()) {
+                type_name.insert(id);
+            }
+            if let Some(w) = w {
+                wrapper_v.push((id, s.cow(Cow::Owned(w))));
+            }
+            head_v.push((id, s.cow(h)));
+            if let Some(el) = el {
+                elem_v.push((id, s.cow(el)));
+            }
+            if let Some(hv) = hv {
+                held_v.push((id, s.cow(hv)));
+            }
+            if let Some(kv) = kv {
+                key_v.push((id, s.cow(kv)));
+            }
+            if let Some(rv) = rv {
+                ret_v.push((id, s.cow(rv)));
+            }
+            for (j, a) in args.into_iter().enumerate() {
+                targ_v.push(((id, j), s.cow(a)));
+            }
+            i += 1;
+        }
+        let self_ty = s.ids.get("Self").copied();
+        let head = Relation::from_vec(head_v);
+        Self {
+            head_pair: Relation::from_iter(head.iter().map(|&(t, h)| ((t, h), ()))),
+            self_head: Relation::from_iter(
+                head.iter()
+                    .filter(|&&(_, h)| Some(h) == self_ty)
+                    .map(|&(t, _)| (t, ())),
+            ),
+            head,
+            targ: Relation::from_vec(targ_v),
+            elem: Relation::from_vec(elem_v),
+            held: Relation::from_vec(held_v),
+            key: Relation::from_vec(key_v),
+            ret: Relation::from_vec(ret_v),
+            type_name,
+            wrapper: Relation::from_vec(wrapper_v),
+        }
+    }
+}
+
+pub(super) fn set<T: Ord + Copy>(r: &Relation<T>, x: T) -> bool {
+    r.binary_search(&x).is_ok()
+}
+
+/// The values of key `k` in a relation sorted by key.
+pub(super) fn get<K: Ord + Copy, V: Ord + Copy>(
+    r: &Relation<(K, V)>,
+    k: K,
+) -> impl Iterator<Item = V> + '_ {
+    let from = r.partition_point(|(x, _)| *x < k);
+    r.get(from..)
+        .unwrap_or(&[])
+        .iter()
+        .take_while(move |(x, _)| *x == k)
+        .map(|&(_, v)| v)
+}

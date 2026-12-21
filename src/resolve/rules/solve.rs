@@ -1,0 +1,1867 @@
+//! Stratified Datalog fixpoint solver over `datafrog` relations.
+
+use std::collections::{HashMap, HashSet};
+
+use datafrog::{Iteration, Relation};
+
+use super::How;
+use super::Ruled;
+use super::dart::dart_runs;
+use super::facts::{ByPair, Consts, Funcs, Id, Input, get, set};
+
+/// Runs the program to its fixpoint, stratum by stratum: each negated relation is complete
+/// before a rule reads its complement. Returns each call's strongest label and the `Want` names.
+pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, usize) {
+    let (o, m) = (k.o, k.m);
+    let e_at: HashMap<Id, (Id, usize)> = inp.e_at.iter().map(|&(e, s, at)| (e, (s, at))).collect();
+    let sym_owner = Relation::from_iter(inp.sym_owner.iter().copied());
+    let owner_of = |s: Id| get(&sym_owner, s);
+    // `EName(e, n), EAt(e, s, at)` keyed by `(s, n)`.
+    let name_at: ByPair<(Id, usize)> = Relation::from_iter(
+        inp.e_name
+            .iter()
+            .filter_map(|&(e, n)| e_at.get(&e).map(|&(s, at)| ((s, n), (e, at)))),
+    );
+    let local_by_sn: ByPair<(usize, usize, Id)> = Relation::from_iter(
+        inp.local
+            .iter()
+            .map(|&(s, n, d, hi, v)| ((s, n), (d, hi, v))),
+    );
+
+    // ---- Scope: which local binding a name means.
+    // Vis(e, d, v) <- EName(e, n), EAt(e, s, at), Local(s, n, d, hi, v), (d < at && at <= hi).
+    let vis1 = Relation::from_join(&name_at, &local_by_sn, |_, &(e, at), &(d, hi, v)| {
+        (e, d, v, at, hi)
+    });
+    // Vis(e, d, v) <- EName(e, n), EAt(e, s, at), SymTop(s, t), Local(t, n, d, hi, v),
+    //     (d < at && at <= hi).
+    let name_at_s: Relation<(Id, (Id, Id, usize))> =
+        Relation::from_iter(name_at.iter().map(|&((s, n), (e, at))| (s, (n, e, at))));
+    let sym_top = Relation::from_iter(inp.sym_top.iter().copied());
+    let name_at_top: ByPair<(Id, usize)> =
+        Relation::from_join(&name_at_s, &sym_top, |_, &(n, e, at), &t| ((t, n), (e, at)));
+    let vis2 = Relation::from_join(&name_at_top, &local_by_sn, |_, &(e, at), &(d, hi, v)| {
+        (e, d, v, at, hi)
+    });
+    let vis: Relation<(Id, usize, Id)> = Relation::from_iter(
+        vis1.iter()
+            .chain(vis2.iter())
+            .filter(|&&(_, d, _, at, hi)| d < at && at <= hi)
+            .map(|&(e, d, v, _, _)| (e, d, v)),
+    );
+    // Hidden(e, d) <- Vis(e, d, _), Vis(e, d2, _), (d2 > d).
+    let vis_by_e: Relation<(Id, usize)> = Relation::from_iter(vis.iter().map(|&(e, d, _)| (e, d)));
+    let hidden: Relation<(Id, usize)> = Relation::from_iter(
+        Relation::from_join(&vis_by_e, &vis_by_e, |&e, &d, &d2| (e, d, d2))
+            .iter()
+            .filter(|&&(_, d, d2)| d2 > d)
+            .map(|&(e, d, _)| (e, d)),
+    );
+    // Bound(e, v) <- Vis(e, d, v), !Hidden(e, d).
+    let vis_by_ed: Relation<((Id, usize), Id)> =
+        Relation::from_iter(vis.iter().map(|&(e, d, v)| ((e, d), v)));
+    // (Filtered by hand: datafrog 2.0.1's `Relation::from_antijoin` reads only a relation's
+    // "recent" tuples, which are always empty, and so returns nothing.)
+    let bound: Relation<(Id, Id)> = Relation::from_iter(
+        vis_by_ed
+            .iter()
+            .filter(|&&(ed, _)| !set(&hidden, ed))
+            .map(|&((e, _), v)| (e, v)),
+    );
+    // HasLocal(e) <- Vis(e, _, _).
+    let has_local: Relation<Id> = Relation::from_iter(vis.iter().map(|&(e, _, _)| e));
+    // ParamHit(e) <- EName(e, n), EAt(e, s, _), ParamName(s, n).
+    let param_name: ByPair<()> = Relation::from_iter(inp.param_name.iter().map(|&p| (p, ())));
+    let param_hit: Relation<Id> = Relation::from_join(&name_at, &param_name, |_, &(e, _), _| e);
+
+    // ---- Hierarchy: declared supertypes and, with structural interfaces (Go), every interface
+    // whose methods the queried owner all defines.
+    // Defines(o, m) <- Method(o, m, _, s), !ExtSym(s), !Static(s).    (an extension's member is
+    //     no override; a static one no instance member)
+    let defines: Relation<(Id, Id)> = Relation::from_iter(
+        (inp.method.iter())
+            .filter(|&&(_, _, _, s)| !inp.ext_sym.contains(&s) && !inp.static_sym.contains(&s))
+            .map(|&(o, m, _, _)| (o, m)),
+    );
+    let trait_def: Relation<Id> = Relation::from_iter(inp.trait_def.iter().copied());
+    let mut supers: Vec<(Id, Id)> = Vec::new();
+    // Super(t, s) <- Implements(t, s).
+    supers.extend(inp.implements.iter().copied());
+    if k.structural {
+        // Lacks(o, i) <- Flag(2), Query(o, _), TraitDef(i), Method(i, m, _, _), !Defines(o, m).
+        let lacks: Relation<Id> = Relation::from_iter(
+            inp.method
+                .iter()
+                .filter(|&&(i, mm, _, _)| set(&trait_def, i) && !set(&defines, (o, mm)))
+                .map(|&(i, _, _, _)| i),
+        );
+        // Super(o, i) <- Flag(2), Query(o, _), (!o.is_empty()), TraitDef(i), Method(i, _, _, _),
+        //     !Lacks(o, i), (o != i).
+        if o != k.empty {
+            supers.extend(
+                inp.method
+                    .iter()
+                    .map(|&(i, _, _, _)| i)
+                    .filter(|&i| set(&trait_def, i) && !set(&lacks, i) && o != i)
+                    .map(|i| (o, i)),
+            );
+        }
+    }
+    // An undecided twin has the members of every twin of its name.
+    // Super(a, v) <- Undecided(a, v).
+    supers.extend(k.undecided.iter().copied());
+    let supers = Relation::from_vec(supers);
+    // Sub(t, s) <- Super(t, s).
+    // Sub(t, s) <- Sub(t, x), Super(x, s).
+    // (`sub_rev` holds `(s, t)`, keyed by the supertype the next step extends.)
+    let sub: Relation<(Id, Id)> = {
+        let mut it = Iteration::new();
+        let sub_rev = it.variable::<(Id, Id)>("sub_rev");
+        sub_rev.extend(supers.iter().map(|&(t, s)| (s, t)));
+        while it.changed() {
+            sub_rev.from_join(&sub_rev, &supers, |_, &t, &s| (s, t));
+        }
+        Relation::from_iter(sub_rev.complete().iter().map(|&(s, t)| (t, s)))
+    };
+    let sub_by_s: Relation<(Id, Id)> = Relation::from_iter(sub.iter().map(|&(t, s)| (s, t)));
+    // FieldT(o, f, t) <- Field(o, f, t).
+    // FieldT(o, f, t) <- Sub(o, s), Field(s, f, t).
+    let field_by_o: Relation<(Id, (Id, Id))> =
+        Relation::from_iter(inp.field.iter().map(|&(o, fl, t)| (o, (fl, t))));
+    let field_t: ByPair<Id> = Relation::from_iter(
+        field_by_o.iter().map(|&(o, (fl, t))| ((o, fl), t)).chain(
+            Relation::from_join(&sub_by_s, &field_by_o, |_, &o, &(fl, t)| ((o, fl), t))
+                .iter()
+                .copied(),
+        ),
+    );
+    // FieldV(o, f, v) <- FieldInit(o, f, v).
+    // FieldV(o, f, v) <- Sub(o, s), FieldInit(s, f, v).
+    let init_by_o: Relation<(Id, (Id, Id))> =
+        Relation::from_iter(inp.field_init.iter().map(|&(o, fl, v)| (o, (fl, v))));
+    let field_v: ByPair<Id> = Relation::from_iter(
+        init_by_o.iter().map(|&(o, (fl, v))| ((o, fl), v)).chain(
+            Relation::from_join(&sub_by_s, &init_by_o, |_, &o, &(fl, v)| ((o, fl), v))
+                .iter()
+                .copied(),
+        ),
+    );
+    // FieldName(o, f) <- FieldT(o, f, _).
+    // FieldName(o, f) <- FieldV(o, f, _).
+    let field_name: ByPair<()> = Relation::from_iter(
+        field_t
+            .iter()
+            .chain(field_v.iter())
+            .map(|&(of, _)| (of, ())),
+    );
+    // HasField(e) <- Flag(1), EName(e, n), !HasLocal(e), !ParamHit(e), EAt(e, s, _),
+    //     SymOwner(s, o), FieldName(o, n).
+    let has_field: Relation<Id> = if k.implicit_this {
+        let by_s: Relation<(Id, (Id, Id))> =
+            Relation::from_iter(name_at.iter().map(|&((s, n), (e, _))| (s, (n, e))));
+        let by_on = Relation::from_join(&by_s, &sym_owner, |_, &(n, e), &ow| ((ow, n), e));
+        Relation::from_iter(
+            Relation::from_join(&by_on, &field_name, |_, &e, _| e)
+                .iter()
+                .copied()
+                .filter(|&e| !set(&has_local, e) && !set(&param_hit, e)),
+        )
+    } else {
+        Relation::from_vec(Vec::new())
+    };
+    // MethodOf(o, m, r, s) <- Method(o, m, r, s).
+    // MethodOf(t, m, r, s) <- Sub(t, tr), Method(tr, m, r, s).    (inherited and default methods)
+    let method_by_o: Relation<(Id, (Id, Id, Id))> =
+        Relation::from_iter(inp.method.iter().map(|&(ow, mm, r, s)| (ow, (mm, r, s))));
+    // Rules-only: an impl's own method overrides the trait's default.
+    // MethodOf(t, m, r, s) <- Flag(only), Sub(t, tr), Method(tr, m, r, s), !Defines(t, m).
+    let method_of: Relation<(Id, Id, Id, Id)> = Relation::from_iter(
+        inp.method.iter().copied().chain(
+            Relation::from_join(&sub_by_s, &method_by_o, |_, &t, &(mm, r, s)| (t, mm, r, s))
+                .iter()
+                .copied()
+                .filter(|&(t, mm, _, _)| !k.only || !set(&defines, (t, mm))),
+        ),
+    );
+
+    // ---- Demand (magic set): type only the receivers of calls named like the query.
+    // Need(e) <- Query(_, m), Call(c, m), CallRecv(c, e).    (every listed call is named `m`)
+    // Need(b) <- Need(e), EField(e, b, _).
+    // Need(b) <- Need(e), ECall(e, b, _).
+    // Need(b) <- Need(e), ECb(e, b, _, _, _).
+    // Need(b) <- Need(e), EElem(e, b).
+    // Need(b) <- Need(e), EKey(e, b).
+    // Need(b) <- Need(e), EAlt(e, b).
+    // Need(p) <- Need(e), Promote(e, _, p).
+    // Need(v) <- Need(e), Bound(e, v).
+    // Need(v) <- Need(e), EField(e, _, f), FieldInit(_, f, v).
+    // Need(v) <- Need(e), EName(e, n), FieldInit(_, n, v).
+    // Need(v) <- Need(e), ECall(e, _, m), RetVal(m, _, v).
+    // Need(v) <- Need(e), ECallFree(e, m), RetVal(m, _, v).
+    // Need(v) <- Flag(go), Need(e), ECallVal(e, v).
+    // `util::is_cross()`: a lowercase name that is no local, parameter or field is a module path.
+    // ModPath(e) <- EName(e, n), !HasLocal(e), !ParamHit(e), !HasField(e), (!is_type_name(n)).
+    // Go: a type name is a declared type's (a package's variables are capitalised too), a
+    // module path an import of the module's package.
+    // TypeName(n) <- Flag(go), TypeDecl(n).
+    // ModPath(e) <- Flag(go), PkgRef(e, _), !HasLocal(e), !ParamHit(e).
+    let type_decl: Relation<Id> = Relation::from_iter(inp.type_decl.iter().copied());
+    let is_type_name = |n: Id| match k.go {
+        true => set(&type_decl, n),
+        false => f.type_name.contains(&n),
+    };
+    // TyName(e, p) <- EPin(e, p).
+    // TyName(e, n) <- EName(e, n), !EPin(e, _).
+    let ty_name = |e: Id, n: Id| inp.e_pin.get(&e).copied().unwrap_or(n);
+    let bare_name = |e: Id| !set(&has_local, e) && !set(&param_hit, e) && !set(&has_field, e);
+    let pkg_ref: Relation<(Id, Id)> =
+        Relation::from_iter((inp.pkg_ref.iter()).copied().filter(|&(e, _)| bare_name(e)));
+    // Dart: a module path is an import's prefix.
+    // ModPath(e) <- Flag(dart), PkgRef(e, _), !HasLocal(e), !ParamHit(e), !HasField(e).
+    let mod_path: Relation<Id> = match k.go || k.dart {
+        true => Relation::from_iter(pkg_ref.iter().map(|&(e, _)| e)),
+        false => Relation::from_iter(
+            inp.e_name
+                .iter()
+                .filter(|&&(e, n)| bare_name(e) && !is_type_name(n))
+                .map(|&(e, _)| e),
+        ),
+    };
+    // Go: a package's variable, named bare in any of its files or through the package's import.
+    // PkgVal(e, v) <- Flag(go), EName(e, n), !HasLocal(e), !ParamHit(e), !PkgRef(e, _), EFile(e, fi),
+    //     FileDir(fi, d), PkgVar(d, n, v).
+    // PkgVal(e, v) <- Flag(go), EName(e, n), !HasLocal(e), !ParamHit(e), !PkgRef(e, _), EFile(e, fi),
+    //     FileDir(fi, l), !PkgVar(l, n, _), Sees(fi, d), PkgVar(d, n, v).
+    // PkgVal(e, v) <- Flag(go), EField(e, b, f), PkgRef(b, d), PkgVar(d, f, v).
+    // Dart: a library's top-level variable, named bare in a file seeing the library or
+    // through a prefix.
+    // PkgVal(e, v) <- Flag(dart), EName(e, n), !HasLocal(e), !ParamHit(e), !HasField(e),
+    //     !PkgRef(e, _), EFile(e, fi), Sees(fi, d), PkgVar(d, n, v).
+    let sees: Relation<(Id, Id)> = Relation::from_iter(inp.sees.iter().copied());
+    let mut pkg_val: Vec<(Id, Id)> = Vec::new();
+    if k.go || k.dart {
+        let vars: ByPair<Id> =
+            Relation::from_iter(inp.pkg_var.iter().map(|&(d, n, v)| ((d, n), v)));
+        let dirs_of = |e: Id, n: Id| -> Vec<Id> {
+            let Some(&fi) = inp.e_file.get(e as usize) else {
+                return Vec::new();
+            };
+            let own = inp.file_dir.get(fi as usize).copied();
+            match k.dart {
+                true => get(&sees, fi).collect(),
+                false if own.is_some_and(|d| get(&vars, (d, n)).next().is_some()) => {
+                    own.into_iter().collect()
+                }
+                false => get(&sees, fi).collect(),
+            }
+        };
+        for &(e, n) in inp.e_name.iter() {
+            if bare_name(e) && get(&pkg_ref, e).next().is_none() {
+                for d in dirs_of(e, n) {
+                    pkg_val.extend(get(&vars, (d, n)).map(|v| (e, v)));
+                }
+            }
+        }
+        for &(e, b, fl) in inp.e_field.iter() {
+            for d in get(&pkg_ref, b) {
+                pkg_val.extend(get(&vars, (d, fl)).map(|v| (e, v)));
+            }
+        }
+    }
+    let init_by_f: Relation<(Id, Id)> =
+        Relation::from_iter(inp.field_init.iter().map(|&(_, fl, v)| (fl, v)));
+    let ret_by_m: Relation<(Id, Id)> =
+        Relation::from_iter(inp.ret_val.iter().map(|&(mm, _, v)| (mm, v)));
+    let field_by_f: Relation<(Id, Id)> =
+        Relation::from_iter(inp.e_field.iter().map(|&(e, _, fl)| (fl, e)));
+    let name_by_n: Relation<(Id, Id)> =
+        Relation::from_iter(inp.e_name.iter().map(|&(e, n)| (n, e)));
+    let call_by_m: Relation<(Id, Id)> =
+        Relation::from_iter(inp.e_call.iter().map(|&(e, _, mm)| (mm, e)));
+    let free_by_m: Relation<(Id, Id)> =
+        Relation::from_iter(inp.e_call_free.iter().map(|&(e, mm)| (mm, e)));
+    let step: Relation<(Id, Id)> = Relation::from_iter(
+        inp.e_field
+            .iter()
+            .map(|&(e, b, _)| (e, b))
+            .chain(inp.e_call.iter().map(|&(e, b, _)| (e, b)))
+            .chain(inp.e_cb.iter().map(|&(e, b, ..)| (e, b)))
+            .chain(inp.e_elem.iter().copied())
+            .chain(inp.e_key.iter().copied())
+            .chain(inp.e_call_val.iter().copied())
+            .chain(inp.e_alt.iter().copied())
+            .chain(inp.e_arg.iter().map(|&(e, _, x)| (e, x)))
+            .chain(inp.promote.iter().map(|&(e, _, p)| (e, p)))
+            .chain(bound.iter().copied())
+            .chain(pkg_val.iter().copied())
+            .chain(
+                Relation::from_join(&field_by_f, &init_by_f, |_, &e, &v| (e, v))
+                    .iter()
+                    .copied(),
+            )
+            .chain(
+                Relation::from_join(&name_by_n, &init_by_f, |_, &e, &v| (e, v))
+                    .iter()
+                    .copied(),
+            )
+            .chain(
+                Relation::from_join(&call_by_m, &ret_by_m, |_, &e, &v| (e, v))
+                    .iter()
+                    .copied(),
+            )
+            .chain(
+                Relation::from_join(&free_by_m, &ret_by_m, |_, &e, &v| (e, v))
+                    .iter()
+                    .copied(),
+            ),
+    );
+    let need: Relation<Id> = {
+        let mut it = Iteration::new();
+        let need = it.variable::<(Id, ())>("need");
+        need.extend(inp.call_recv.iter().map(|&(_, e)| (e, ())));
+        while it.changed() {
+            need.from_join(&need, &step, |_, _, &b| (b, ()));
+        }
+        Relation::from_iter(need.complete().iter().map(|&(e, ())| e))
+    };
+    let needed = |e: &Id| set(&need, *e);
+
+    // ---- Expression types.
+    let param_by_sn: ByPair<Id> =
+        Relation::from_iter(inp.param.iter().map(|&(s, n, t)| ((s, n), t)));
+    let fn_def: Relation<(Id, Id)> = Relation::from_iter(inp.fn_def.iter().copied());
+    let fn_ret = |mm: Id| get(&fn_def, mm).filter(|&r| r != k.empty);
+    // Go: a function or conversion of one package, the call's own or an import's.
+    let fn_in: ByPair<Id> = Relation::from_iter(inp.fn_in.iter().map(|&(d, mm, r)| ((d, mm), r)));
+    let gen_ret: Relation<((Id, Id), (usize, u8))> =
+        Relation::from_iter(inp.gen_ret.iter().map(|&(d, mm, i, kd)| ((d, mm), (i, kd))));
+    let e_arg: Relation<((Id, usize), Id)> =
+        Relation::from_iter(inp.e_arg.iter().map(|&(e, i, x)| ((e, i), x)));
+    // (kind, argument, call) of each generic call whose result is its argument's type, read
+    // as itself, element or key.
+    let mut bind: Vec<(u8, Id, Id)> = Vec::new();
+    let fn_in_ret = |d: Id, mm: Id| get(&fn_in, (d, mm)).filter(|&r| r != k.empty);
+    let file_dir_of = |e: Id| {
+        let fi = inp.e_file.get(e as usize)?;
+        inp.file_dir.get(*fi as usize).copied()
+    };
+    let mut seeds: Vec<(Id, Id)> = Vec::new();
+    for &(e, t) in inp.e_ty.iter().filter(|(e, _)| needed(e)) {
+        // ExprType(e, t) <- Need(e), ETy(e, t), (head(t) != "Self").
+        if !set(&f.self_head, (t, ())) {
+            seeds.push((e, t));
+        // ExprType(e, t) <- Need(e), ETy(e, x), (head(x) == "Self"), EAt(e, s, _), SymOwner(s, t).
+        } else if let Some(&(s, _)) = e_at.get(&e) {
+            seeds.extend(owner_of(s).map(|t| (e, t)));
+        }
+    }
+    // ExprType(e, t) <- Need(e), ESelf(e), EAt(e, s, _), SymOwner(s, t).
+    for &e in inp.e_self.iter().filter(|e| needed(e)) {
+        if let Some(&(s, _)) = e_at.get(&e) {
+            seeds.extend(owner_of(s).map(|t| (e, t)));
+        }
+    }
+    // ExprType(e, t) <- Need(e), ESuper(e), EAt(e, s, _), SymOwner(s, o), Super(o, t).
+    for &e in inp.e_super.iter().filter(|e| needed(e)) {
+        if let Some(&(s, _)) = e_at.get(&e) {
+            for ow in owner_of(s) {
+                seeds.extend(get(&supers, ow).map(|t| (e, t)));
+            }
+        }
+    }
+    for &(e, n) in inp.e_name.iter().filter(|(e, _)| needed(e)) {
+        let Some(&(s, _)) = e_at.get(&e) else {
+            continue;
+        };
+        // ExprType(e, t) <- Need(e), EName(e, n), !HasLocal(e), EAt(e, s, _), Param(s, n, t).
+        if !set(&has_local, e) {
+            seeds.extend(get(&param_by_sn, (s, n)).map(|t| (e, t)));
+        }
+        // ExprType(e, t) <- Need(e), HasField(e), EName(e, n), EAt(e, s, _), SymOwner(s, o),
+        //     FieldT(o, n, t).
+        if set(&has_field, e) {
+            for ow in owner_of(s) {
+                seeds.extend(get(&field_t, (ow, n)).map(|t| (e, t)));
+            }
+        }
+        // ExprType(e, t) <- Need(e), EName(e, _), TyName(e, t), !HasLocal(e), !ParamHit(e),
+        //     !HasField(e), (is_type_name(t)).
+        let t = ty_name(e, n);
+        if bare_name(e) && is_type_name(t) {
+            seeds.push((e, t));
+        }
+    }
+    // Go: `g()` of a local or parameter `g` calls its value (below), no function.
+    // ValCall(e) <- Flag(go), ECallVal(e, v), (HasLocal(v) or ParamHit(v)).
+    let val_call: HashSet<Id> = (inp.e_call_val.iter())
+        .filter(|&&(_, v)| set(&has_local, v) || set(&param_hit, v))
+        .map(|&(e, _)| e)
+        .collect();
+    for &(e, mm) in inp.e_call_free.iter().filter(|(e, _)| needed(e)) {
+        // Go: `f()` is its own package's function (or conversion), else a dot import's.
+        // ExprType(e, r) <- Flag(go), Need(e), ECallFree(e, m), !ValCall(e), EFile(e, fi),
+        //     FileDir(fi, d), FnIn(d, m, r), (!r.is_empty()).
+        // ExprType(e, r) <- Flag(go), Need(e), ECallFree(e, m), !ValCall(e), EFile(e, fi),
+        //     FileDir(fi, l), !FnIn(l, m, _), Sees(fi, d), FnIn(d, m, r), (!r.is_empty()).
+        if k.go {
+            if val_call.contains(&e) {
+                continue;
+            }
+            let own = file_dir_of(e).filter(|&d| get(&fn_in, (d, mm)).next().is_some());
+            let fi = inp
+                .e_file
+                .get(e as usize)
+                .copied()
+                .filter(|_| own.is_none());
+            let ds = own
+                .into_iter()
+                .chain(fi.into_iter().flat_map(|fi| get(&sees, fi)));
+            let ds: Vec<Id> = ds.collect();
+            seeds.extend(ds.iter().flat_map(|&d| fn_in_ret(d, mm)).map(|r| (e, r)));
+            // Bind(e, x, k) <- Flag(go), Need(e), ECallFree(e, m), (its package d as for FnIn),
+            //     GenRet(d, m, i, k), EArg(e, i, x).
+            for &d in &ds {
+                for (i, kd) in get(&gen_ret, (d, mm)) {
+                    bind.extend(get(&e_arg, (e, i)).map(|x| (kd, x, e)));
+                }
+            }
+            continue;
+        }
+        // Dart: `f()`, `Foo()` is a function or class of a library the file sees; with none,
+        // any declaration of the name (a library no loaded file answers).
+        // ExprType(e, r) <- Flag(dart), Need(e), ECallFree(e, m), EFile(e, fi), Sees(fi, d),
+        //     FnIn(d, m, r), (!r.is_empty()).
+        if k.dart {
+            let fi = inp.e_file.get(e as usize).copied();
+            let rs: Vec<Id> = (fi.into_iter().flat_map(|fi| get(&sees, fi)))
+                .flat_map(|d| fn_in_ret(d, mm))
+                .collect();
+            if !rs.is_empty() {
+                seeds.extend(rs.into_iter().map(|r| (e, r)));
+                continue;
+            }
+        }
+        // ExprType(e, r) <- Need(e), ECallFree(e, m), FnDef(m, r), (!r.is_empty()).
+        seeds.extend(fn_ret(mm).map(|r| (e, r)));
+        // `Foo()` constructs in Python, Kotlin, Swift, Scala.
+        // ExprType(e, m) <- Need(e), ECallFree(e, m), TypeDecl(m).
+        if set(&type_decl, mm) {
+            seeds.push((e, mm));
+        }
+        // C++: a bare call in a method is `this->m()`, the class's own or inherited method.
+        // ExprType(e, r) <- Flag(5), Need(e), ECallFree(e, m), EAt(e, s, _), SymOwner(s, o),
+        //     MethodOf(o, m, r, _), (!r.is_empty()).
+        if k.cxx
+            && let Some(&(s, _)) = e_at.get(&e)
+        {
+            for ow in owner_of(s) {
+                let rs = (method_of.iter())
+                    .filter(|&&(t, m2, r, _)| t == ow && m2 == mm && r != k.empty);
+                seeds.extend(rs.map(|&(_, _, r, _)| (e, r)));
+            }
+        }
+    }
+    // A closure's parameter typed by the callee's callback parameter (`F: Fn(&Order)`).
+    // ExprType(e, t) <- Need(e), ECbFree(e, m, i, j), FnSym(m, s), CbArg(s, i, j, t).
+    let fn_sym: Relation<(Id, Id)> = Relation::from_iter(inp.fn_sym.iter().copied());
+    let cb_arg: Relation<((Id, usize, usize), Id)> =
+        Relation::from_iter(inp.cb_arg.iter().map(|&(s, i, j, t)| ((s, i, j), t)));
+    for &(e, mm, i, j) in inp.e_cb_free.iter().filter(|(e, ..)| needed(e)) {
+        for s in get(&fn_sym, mm) {
+            seeds.extend(get(&cb_arg, (s, i, j)).map(|t| (e, t)));
+        }
+    }
+    // `service.New()`, `utils.load()`: a function called through a module or package name.
+    // ExprType(e, r) <- Need(e), ECall(e, b, m), ModPath(b), FnDef(m, r), (!r.is_empty()).
+    // Go: `pkg.New()`, `pkg.T(x)`: the function or conversion of the imported package.
+    // ExprType(e, r) <- Flag(go), Need(e), ECall(e, b, m), PkgRef(b, d), FnIn(d, m, r),
+    //     (!r.is_empty()).
+    for &(e, b, mm) in inp.e_call.iter().filter(|(e, _, _)| needed(e)) {
+        if k.go || k.dart {
+            seeds.extend(
+                get(&pkg_ref, b)
+                    .flat_map(|d| fn_in_ret(d, mm))
+                    .map(|r| (e, r)),
+            );
+            // Bind(e, x, k) <- Flag(go), Need(e), ECall(e, b, m), PkgRef(b, d), GenRet(d, m, i, k),
+            //     EArg(e, i, x).
+            for d in get(&pkg_ref, b).filter(|_| k.go) {
+                for (i, kd) in get(&gen_ret, (d, mm)) {
+                    bind.extend(get(&e_arg, (e, i)).map(|x| (kd, x, e)));
+                }
+            }
+        } else if set(&mod_path, b) {
+            seeds.extend(fn_ret(mm).map(|r| (e, r)));
+        }
+    }
+
+    // Static join inputs of the recursive rules, keyed by the expression whose type they read.
+    let need_bound: Relation<(Id, Id)> = Relation::from_iter(
+        bound
+            .iter()
+            .filter(|(e, _)| needed(e))
+            .map(|&(e, v)| (v, e)),
+    );
+    let need_pkg_val: Relation<(Id, Id)> = Relation::from_iter(
+        (pkg_val.iter())
+            .filter(|(e, _)| needed(e))
+            .map(|&(e, v)| (v, e)),
+    );
+    let need_call_val: Relation<(Id, Id)> = Relation::from_iter(
+        (inp.e_call_val.iter())
+            .filter(|(e, _)| needed(e))
+            .map(|&(e, v)| (v, e)),
+    );
+    let need_alt: Relation<(Id, Id)> = Relation::from_iter(
+        inp.e_alt
+            .iter()
+            .filter(|(e, _)| needed(e))
+            .map(|&(e, x)| (x, e))
+            .chain(bind.iter().filter(|b| b.0 == 0).map(|&(_, x, e)| (x, e))),
+    );
+    let need_promote: Relation<(Id, (Id, Id))> = Relation::from_iter(
+        (inp.promote.iter())
+            .filter(|(e, _, _)| needed(e))
+            .map(|&(e, t, p)| (p, (e, t))),
+    );
+    let need_field: Relation<(Id, (Id, Id))> = Relation::from_iter(
+        inp.e_field
+            .iter()
+            .filter(|(e, _, _)| needed(e))
+            .map(|&(e, b, fl)| (b, (e, fl))),
+    );
+    let need_elem: Relation<(Id, Id)> = Relation::from_iter(
+        inp.e_elem
+            .iter()
+            .filter(|(e, _)| needed(e))
+            .map(|&(e, b)| (b, e))
+            .chain(bind.iter().filter(|b| b.0 == 1).map(|&(_, x, e)| (x, e))),
+    );
+    let need_key: Relation<(Id, Id)> = Relation::from_iter(
+        inp.e_key
+            .iter()
+            .filter(|(e, _)| needed(e))
+            .map(|&(e, b)| (b, e))
+            .chain(bind.iter().filter(|b| b.0 == 2).map(|&(_, x, e)| (x, e))),
+    );
+    let need_call: Relation<(Id, (Id, Id))> = Relation::from_iter(
+        inp.e_call
+            .iter()
+            .filter(|(e, _, _)| needed(e))
+            .map(|&(e, b, mm)| (b, (e, mm))),
+    );
+    let need_call_e: Relation<(Id, Id)> =
+        Relation::from_iter(need_call.iter().map(|&(b, (e, _))| (b, e)));
+    let need_elem_call: Relation<(Id, Id)> = Relation::from_iter(
+        need_call
+            .iter()
+            .filter(|(_, (_, mm))| k.elem_methods.contains(mm))
+            .map(|&(b, (e, _))| (b, e)),
+    );
+    let need_pass: Relation<(Id, Id)> = Relation::from_iter(
+        need_call
+            .iter()
+            .filter(|(_, (_, mm))| k.passthrough.contains(mm))
+            .map(|&(b, (e, _))| (b, e)),
+    );
+    // `ECallFree(e, m), RetVal(m, s, v), !SymOwner(s, _)`, keyed by `v`.
+    let owned: HashSet<Id> = sym_owner.iter().map(|&(s, _)| s).collect();
+    let free_ret: Relation<(Id, Id)> = Relation::from_iter(
+        inp.ret_val
+            .iter()
+            .filter(|(_, s, _)| !owned.contains(s))
+            .map(|&(mm, _, v)| (mm, v)),
+    );
+    let need_free_ret: Relation<(Id, Id)> = Relation::from_iter(
+        Relation::from_join(
+            &Relation::from_iter(
+                inp.e_call_free
+                    .iter()
+                    .filter(|(e, _)| needed(e))
+                    .map(|&(e, mm)| (mm, e)),
+            ),
+            &free_ret,
+            |_, &e, &v| (v, e),
+        )
+        .iter()
+        .copied(),
+    );
+    // `HasField(e), EName(e, n), EAt(e, s, _), SymOwner(s, o), FieldV(o, n, v)`, keyed by `v`.
+    let mut need_field_v: Vec<(Id, Id)> = Vec::new();
+    for &(e, n) in inp
+        .e_name
+        .iter()
+        .filter(|(e, _)| needed(e) && set(&has_field, *e))
+    {
+        if let Some(&(s, _)) = e_at.get(&e) {
+            for ow in owner_of(s) {
+                need_field_v.extend(get(&field_v, (ow, n)).map(|v| (v, e)));
+            }
+        }
+    }
+    let need_field_v = Relation::from_vec(need_field_v);
+    let field_direct: ByPair<Id> =
+        Relation::from_iter(inp.field.iter().map(|&(h, fl, ft)| ((h, fl), ft)));
+    // `Field(h, f, ft), TypeParam(h, i, p), (head(ft) == p)`: the field's type is parameter `i`.
+    let type_param_by_t: Relation<(Id, (usize, Id))> =
+        Relation::from_iter(inp.type_param.iter().map(|&(t, i, p)| (t, (i, p))));
+    let field_tp: ByPair<usize> = Relation::from_iter(
+        Relation::from_join(
+            &Relation::from_iter(field_direct.iter().map(|&((h, fl), ft)| (h, (fl, ft)))),
+            &type_param_by_t,
+            |&h, &(fl, ft), &(i, p)| ((ft, p), (h, fl, i)),
+        )
+        .iter()
+        .filter(|&&(fp, _)| set(&f.head_pair, (fp, ())))
+        .map(|&(_, (h, fl, i))| ((h, fl), i)),
+    );
+    // Method returns with a non-empty return type, and those without one but a returned value.
+    let method_ret: ByPair<(Id, Id)> = Relation::from_iter(
+        method_of
+            .iter()
+            .filter(|&&(_, _, r, _)| r != k.empty)
+            .map(|&(h, mm, r, s)| ((h, mm), (r, s))),
+    );
+    let ret_val_by_ms: ByPair<Id> =
+        Relation::from_iter(inp.ret_val.iter().map(|&(mm, s, v)| ((mm, s), v)));
+    let method_ret_val: ByPair<Id> = Relation::from_join(
+        &Relation::from_iter(
+            method_of
+                .iter()
+                .filter(|&&(_, _, r, _)| r == k.empty)
+                .map(|&(h, mm, _, s)| ((mm, s), h)),
+        ),
+        &ret_val_by_ms,
+        |&(mm, _), &h, &v| ((h, mm), v),
+    );
+    // `SymOwner(s, d), TypeParam(d, i, p), (head(r) == p)` for each method's `(r, s)`.
+    let rs: Relation<(Id, Id)> = Relation::from_iter(method_ret.iter().map(|&(_, (r, s))| (s, r)));
+    let rs_d = Relation::from_join(&rs, &sym_owner, |&s, &r, &d| (d, (r, s)));
+    let ret_tp: ByPair<(Id, usize)> = Relation::from_iter(
+        Relation::from_join(&rs_d, &type_param_by_t, |&d, &(r, s), &(i, p)| {
+            ((r, p), (s, d, i))
+        })
+        .iter()
+        .filter(|&&(rp, _)| set(&f.head_pair, (rp, ())))
+        .map(|&((r, _), (s, d, i))| ((r, s), (d, i))),
+    );
+    // `p = head(r), SymBound(s, p, b)` for each method's `(r, s)`.
+    let bound_by_sp: ByPair<Id> =
+        Relation::from_iter(inp.sym_bound.iter().map(|&(s, p, b)| ((s, p), b)));
+    let rs_p = Relation::from_join(
+        &Relation::from_iter(rs.iter().map(|&(s, r)| (r, s))),
+        &f.head,
+        |&r, &s, &p| ((s, p), r),
+    );
+    let ret_bound: ByPair<Id> =
+        Relation::from_join(&rs_p, &bound_by_sp, |&(s, _), &r, &b| ((r, s), b));
+    let super_arg: Relation<((Id, Id, usize), Id)> =
+        Relation::from_iter(inp.super_arg.iter().map(|&(t, s, i, a)| ((t, s, i), a)));
+    let alias: Relation<(Id, Id)> = Relation::from_iter(inp.alias.iter().copied());
+
+    let need_cb: Relation<(Id, (Id, Id, usize, usize))> = Relation::from_iter(
+        (inp.e_cb.iter())
+            .filter(|(e, ..)| needed(e))
+            .map(|&(e, b, mm, i, j)| (b, (e, mm, i, j))),
+    );
+    let method_sym: ByPair<Id> =
+        Relation::from_iter(method_of.iter().map(|&(h, mm, _, s)| ((h, mm), s)));
+    let self_heads: Relation<Id> = Relation::from_iter(f.self_head.iter().map(|&(t, ())| t));
+    // Dart: types of a declared type, whose members are its own; outside ones of two type
+    // arguments (a map's key and value).
+    let declared_t: Relation<Id> = Relation::from_iter(
+        (f.head.iter())
+            .filter(|&&(_, h)| set(&type_decl, h))
+            .map(|&(t, _)| t),
+    );
+    let pairs: Relation<(Id, ())> = Relation::from_iter(
+        (f.targ.iter())
+            .filter(|&&((t, i), _)| i == 1 && !set(&declared_t, t))
+            .filter(|&&((t, _), _)| get(&f.targ, (t, 2)).next().is_none())
+            .map(|&((t, _), _)| (t, ())),
+    );
+    let need_elem_field: Relation<(Id, Id)> = Relation::from_iter(
+        (inp.e_field.iter())
+            .filter(|&&(e, _, fl)| k.dart && needed(&e) && k.elem_fields.contains(&fl))
+            .map(|&(e, b, _)| (b, e)),
+    );
+    let need_cb_pair: Relation<(Id, (Id, usize))> = Relation::from_iter(
+        (inp.e_cb.iter())
+            .filter(|&&(e, _, mm, ..)| k.dart && needed(&e) && k.pair_methods.contains(&mm))
+            .map(|&(e, b, _, _, j)| (b, (e, j))),
+    );
+    let mut it = Iteration::new();
+    let et = it.variable::<(Id, Id)>("expr_type");
+    let et_by_t = it.variable::<(Id, Id)>("expr_type_by_type");
+    let field_at = it.variable::<(Id, (Id, Id))>("field_of_type");
+    let field_at_h = it.variable::<((Id, Id), (Id, Id))>("field_of_head");
+    let field_tp_at = it.variable::<((Id, usize), Id)>("field_type_param");
+    let field_v_at = it.variable::<(Id, Id)>("field_value");
+    let elem_at = it.variable::<(Id, Id)>("element_of_type");
+    let key_at = it.variable::<(Id, Id)>("key_of_type");
+    let call_val_at = it.variable::<(Id, Id)>("call_of_value_type");
+    let (elem_h, key_h) = (it.variable("element_of_head"), it.variable("key_of_head"));
+    let (elem_u, key_u) = (it.variable("element_of_under"), it.variable("key_of_under"));
+    let under: Relation<(Id, Id)> = Relation::from_iter(inp.under.iter().copied());
+    let elem_call_at = it.variable::<(Id, Id)>("element_call_of_type");
+    let unheld_at = it.variable::<(Id, Id)>("element_of_unheld_type");
+    let held_keys: Relation<Id> = Relation::from_iter(f.held.iter().map(|&(t, _)| t));
+    let call_at = it.variable::<(Id, (Id, Id))>("call_on_type");
+    let call_at_h = it.variable::<((Id, Id), (Id, Id))>("call_on_head");
+    let ret_val_at = it.variable::<(Id, Id)>("returned_value");
+    let ret_of = it.variable::<((Id, Id), (Id, Id))>("ret_of");
+    let ret_of_r = it.variable::<(Id, (Id, Id))>("ret_of_by_return");
+    let ret_tp_at = it.variable::<((Id, Id), (Id, usize))>("ret_type_param");
+    let ret_tp_t = it.variable::<(Id, (Id, Id, usize))>("ret_type_param_by_type");
+    let ret_tp_arg = it.variable::<((Id, usize), Id)>("ret_type_arg");
+    let ret_super_arg = it.variable::<((Id, Id, usize), Id)>("ret_super_arg");
+    let alias_at = it.variable::<(Id, Id)>("alias_of_head");
+    let erased = it.variable::<(Id, ())>("erased");
+    let cb_at = it.variable::<(Id, (Id, Id, usize, usize))>("callback_on_type");
+    let cb_at_h = it.variable::<((Id, Id), (Id, usize, usize))>("callback_on_head");
+    let cb_sym = it.variable::<((Id, usize, usize), Id)>("callback_of_method");
+    let elem_field_at = it.variable::<(Id, Id)>("element_getter_of_type");
+    let elem_field_out = it.variable::<(Id, Id)>("element_getter_of_outside_type");
+    let pair_at = it.variable::<(Id, (Id, usize))>("pair_callback_on_type");
+    let pair_arg = it.variable::<((Id, usize), Id)>("pair_callback_type_arg");
+    et.extend(seeds);
+    while it.changed() {
+        // ExprType(e, t) <- Need(e), Bound(e, v), ExprType(v, t).
+        et.from_join(&et, &need_bound, |_, &t, &e| (e, t));
+        // ExprType(e, t) <- Need(e), HasField(e), EName(e, n), EAt(e, s, _), SymOwner(s, o),
+        //     FieldV(o, n, v), ExprType(v, t).
+        et.from_join(&et, &need_field_v, |_, &t, &e| (e, t));
+        // ExprType(e, t) <- Need(e), EAlt(e, x), ExprType(x, t).
+        et.from_join(&et, &need_alt, |_, &t, &e| (e, t));
+        // Dart promotes only to a subtype; else, or undecided, the variable keeps its type.
+        // ExprType(e, t) <- Need(e), Promote(e, t, p), ExprType(p, d),
+        //     (head(t) == head(d) or Sub(head(t), head(d))).
+        // ExprType(e, d) <- Need(e), Promote(e, t, p), ExprType(p, d), !(head(t) == head(d) or
+        //     Sub(head(t), head(d))).
+        et.from_join(&et, &need_promote, |_, &d, &(e, t)| {
+            let (ht, hd) = (get(&f.head, t).next(), get(&f.head, d).next());
+            let promotes = ht.zip(hd).is_some_and(|(a, b)| a == b || set(&sub, (a, b)));
+            (e, if promotes { t } else { d })
+        });
+        // ExprType(e, t) <- Flag(go), Need(e), PkgVal(e, v), ExprType(v, t).
+        et.from_join(&et, &need_pkg_val, |_, &t, &e| (e, t));
+        // ExprType(e, r) <- Flag(go), Need(e), ECallVal(e, v), ExprType(v, t),
+        //     let Some(r) = ret(t).
+        call_val_at.from_join(&et, &need_call_val, |_, &t, &e| (t, e));
+        et.from_join(&call_val_at, &f.ret, |_, &e, &r| (e, r));
+        // Fields of a typed receiver, by the head of its type:
+        field_at.from_join(&et, &need_field, |_, &t, &(e, fl)| (t, (e, fl)));
+        field_at_h.from_join(&field_at, &f.head, |&t, &(e, fl), &h| ((h, fl), (e, t)));
+        // ExprType(e, ft) <- Need(e), EField(e, b, f), ExprType(b, t), let h = head(t),
+        //     FieldT(h, f, ft).
+        et.from_join(&field_at_h, &field_t, |_, &(e, _), &ft| (e, ft));
+        // A field typed by a type parameter takes the receiver's argument (`SutProvider<T>.Sut`).
+        // ExprType(e, a) <- Need(e), EField(e, b, f), ExprType(b, t), let h = head(t),
+        //     Field(h, f, ft), TypeParam(h, i, p), (head(ft) == p), let Some(a) = targ(t, i).
+        field_tp_at.from_join(&field_at_h, &field_tp, |_, &(e, t), &i| ((t, i), e));
+        et.from_join(&field_tp_at, &f.targ, |_, &e, &a| (e, a));
+        // ExprType(e, ft) <- Need(e), EField(e, b, f), ExprType(b, t), let h = head(t),
+        //     FieldV(h, f, v), ExprType(v, ft).
+        field_v_at.from_join(&field_at_h, &field_v, |_, &(e, _), &v| (v, e));
+        et.from_join(&field_v_at, &et, |_, &e, &ft| (e, ft));
+        // ExprType(e, el) <- Need(e), EElem(e, b), ExprType(b, t), let Some(el) = elem(t),
+        //     (!Flag(only) or held(t).is_none()).
+        // Rules-only: a closure of an `Option` or `Result` takes the value it holds.
+        // ExprType(e, v) <- Flag(only), Need(e), EElem(e, b), ExprType(b, t), let Some(v) = held(t).
+        elem_at.from_join(&et, &need_elem, |_, &t, &e| (t, e));
+        match k.only {
+            true => {
+                unheld_at.from_antijoin(&elem_at, &held_keys, |&t, &e| (t, e));
+                et.from_join(&unheld_at, &f.elem, |_, &e, &el| (e, el));
+                et.from_join(&elem_at, &f.held, |_, &e, &v| (e, v));
+            }
+            false => et.from_join(&elem_at, &f.elem, |_, &e, &el| (e, el)),
+        }
+        // ExprType(e, kt) <- Flag(go), Need(e), EKey(e, b), ExprType(b, t), let Some(kt) = key(t).
+        key_at.from_join(&et, &need_key, |_, &t, &e| (t, e));
+        et.from_join(&key_at, &f.key, |_, &e, &kt| (e, kt));
+        // A defined collection type indexes and ranges as the type it is made of.
+        // ExprType(e, el) <- Flag(go), Need(e), EElem(e, b), ExprType(b, t), let h = head(t),
+        //     Under(h, u), let Some(el) = elem(u).
+        // ExprType(e, kt) <- Flag(go), Need(e), EKey(e, b), ExprType(b, t), let h = head(t),
+        //     Under(h, u), let Some(kt) = key(u).
+        elem_h.from_join(&elem_at, &f.head, |_, &e, &h| (h, e));
+        elem_u.from_join(&elem_h, &under, |_, &e, &u| (u, e));
+        et.from_join(&elem_u, &f.elem, |_, &e, &el| (e, el));
+        key_h.from_join(&key_at, &f.head, |_, &e, &h| (h, e));
+        key_u.from_join(&key_h, &under, |_, &e, &u| (u, e));
+        et.from_join(&key_u, &f.key, |_, &e, &kt| (e, kt));
+        // ExprType(e, el) <- Need(e), ECall(e, b, m), ElemMethod(m), ExprType(b, t),
+        //     let Some(el) = elem(t).
+        elem_call_at.from_join(&et, &need_elem_call, |_, &t, &e| (t, e));
+        et.from_join(&elem_call_at, &f.elem, |_, &e, &el| (e, el));
+        // ExprType(e, t) <- Need(e), ECall(e, b, m), Passthrough(m), ExprType(b, t).
+        et.from_join(&et, &need_pass, |_, &t, &e| (e, t));
+        // ExprType(e, t) <- Need(e), ECallFree(e, m), RetVal(m, s, v), !SymOwner(s, _),
+        //     ExprType(v, t).
+        et.from_join(&et, &need_free_ret, |_, &t, &e| (e, t));
+        // Method returns: `Self` is the receiver, a type parameter the receiver's argument for it
+        // (or the subtype's argument for an inherited method), else the parameter's bound.
+        // RetOf(e, t, r, s) <- Need(e), ECall(e, b, m), ExprType(b, t), let h = head(t),
+        //     MethodOf(h, m, r, s), (!r.is_empty()).
+        call_at.from_join(&et, &need_call, |_, &t, &(e, mm)| (t, (e, mm)));
+        call_at_h.from_join(&call_at, &f.head, |&t, &(e, mm), &h| ((h, mm), (e, t)));
+        ret_of.from_join(&call_at_h, &method_ret, |_, &(e, t), &(r, s)| {
+            ((r, s), (e, t))
+        });
+        ret_of_r.from_map(&ret_of, |&((r, _), (e, t))| (r, (e, t)));
+        // ExprType(e, r) <- RetOf(e, _, r, _), (head(r) != "Self").
+        et.from_antijoin(&ret_of_r, &self_heads, |&r, &(e, _)| (e, r));
+        // ExprType(e, t) <- RetOf(e, t, r, _), (head(r) == "Self").
+        et.from_join(&ret_of_r, &f.self_head, |_, &(e, t), _| (e, t));
+        // ExprType(e, a) <- RetOf(e, t, r, s), SymOwner(s, d), TypeParam(d, i, p),
+        //     (head(r) == p), (head(t) == d), let Some(a) = targ(t, i).
+        ret_tp_at.from_join(&ret_of, &ret_tp, |_, &(e, t), &(d, i)| ((t, d), (e, i)));
+        ret_tp_arg.from_join(&ret_tp_at, &f.head_pair, |&(t, _), &(e, i), _| ((t, i), e));
+        et.from_join(&ret_tp_arg, &f.targ, |_, &e, &a| (e, a));
+        // ExprType(e, a) <- RetOf(e, t, r, s), SymOwner(s, d), TypeParam(d, i, p),
+        //     (head(r) == p), let h = head(t), SuperArg(h, d, i, a).
+        ret_tp_t.from_map(&ret_tp_at, |&((t, d), (e, i))| (t, (e, d, i)));
+        ret_super_arg.from_join(&ret_tp_t, &f.head, |_, &(e, d, i), &h| ((h, d, i), e));
+        et.from_join(&ret_super_arg, &super_arg, |_, &e, &a| (e, a));
+        // ExprType(e, b) <- RetOf(e, _, r, s), let p = head(r), SymBound(s, p, b).
+        et.from_join(&ret_of, &ret_bound, |_, &(e, _), &b| (e, b));
+        // ExprType(e, rt) <- Need(e), ECall(e, b, m), ExprType(b, t), let h = head(t),
+        //     MethodOf(h, m, r, s), (r.is_empty()), RetVal(m, s, v), ExprType(v, rt).
+        ret_val_at.from_join(&call_at_h, &method_ret_val, |_, &(e, _), &v| (v, e));
+        et.from_join(&ret_val_at, &et, |_, &e, &rt| (e, rt));
+        // Typed only by a bound: the concrete type was lost, the call dispatches through the trait.
+        // Erased(e) <- RetOf(e, _, r, s), let p = head(r), SymBound(s, p, _).
+        erased.from_join(&ret_of, &ret_bound, |_, &(e, _), _| (e, ()));
+        // Erased(e) <- Need(e), Bound(e, v), Erased(v).
+        erased.from_join(&erased, &need_bound, |_, _, &e| (e, ()));
+        // Erased(e) <- Need(e), ECall(e, b, _), Erased(b).
+        erased.from_join(&erased, &need_call_e, |_, _, &e| (e, ()));
+        // Erased(e) <- Need(e), EField(e, b, _), Erased(b).
+        erased.from_join(&erased, &need_field, |_, _, &(e, _)| (e, ()));
+        // ExprType(e, t) <- Need(e), ECb(e, b, m, i, j), ExprType(b, bt), let h = head(bt),
+        //     MethodOf(h, m, _, s), CbArg(s, i, j, t).
+        cb_at.from_join(&et, &need_cb, |_, &t, &x| (t, x));
+        cb_at_h.from_join(&cb_at, &f.head, |_, &(e, mm, i, j), &h| {
+            ((h, mm), (e, i, j))
+        });
+        cb_sym.from_join(&cb_at_h, &method_sym, |_, &(e, i, j), &s| ((s, i, j), e));
+        et.from_join(&cb_sym, &cb_arg, |_, &e, &t| (e, t));
+        // Dart: `xs.first` (`.last`, `.single`) of an outside collection is an element.
+        // ExprType(e, el) <- Flag(dart), Need(e), EField(e, b, f), ElemField(f), ExprType(b, t),
+        //     !TypeDecl(head(t)), let Some(el) = elem(t).
+        elem_field_at.from_join(&et, &need_elem_field, |_, &t, &e| (t, e));
+        elem_field_out.from_antijoin(&elem_field_at, &declared_t, |&t, &e| (t, e));
+        et.from_join(&elem_field_out, &f.elem, |_, &e, &el| (e, el));
+        // Dart: `m.forEach((k, v) => ..)` on an outside type of two type arguments takes them.
+        // ExprType(e, a) <- Flag(dart), Need(e), ECb(e, b, m, _, j), PairMethod(m),
+        //     ExprType(b, t), !TypeDecl(head(t)), (targ(t, 1).is_some()), (targ(t, 2).is_none()),
+        //     let Some(a) = targ(t, j).
+        pair_at.from_join(&et, &need_cb_pair, |_, &t, &x| (t, x));
+        pair_arg.from_join(&pair_at, &pairs, |&t, &(e, j), _| ((t, j), e));
+        et.from_join(&pair_arg, &f.targ, |_, &e, &a| (e, a));
+        // `type A = B` and `use x::B as A` (re-exports included), chained.
+        // ExprType(e, a) <- ExprType(e, t), let h = head(t), Alias(h, a).
+        et_by_t.from_map(&et, |&(e, t)| (t, e));
+        alias_at.from_join(&et_by_t, &f.head, |_, &e, &h| (h, e));
+        et.from_join(&alias_at, &alias, |_, &e, &a| (e, a));
+    }
+    let expr_type: Relation<(Id, Id)> = et.complete();
+    let erased: Relation<Id> = Relation::from_iter(erased.complete().iter().map(|&(e, ())| e));
+    // `ExprType(e, t), h = head(t)`.
+    let expr_head: Relation<(Id, Id)> = Relation::from_join(
+        &Relation::from_iter(expr_type.iter().map(|&(e, t)| (t, e))),
+        &f.head,
+        |_, &e, &h| (e, h),
+    );
+
+    // ---- Receivers from outside: a receiver reached through a function or type the repository
+    // does not declare has a type from outside, so it is no candidate for an untyped call.
+    // LocalName(s, n) <- Local(s, n, _, _, _).
+    let local_name: HashSet<(Id, Id)> = inp.local.iter().map(|&(s, n, ..)| (s, n)).collect();
+    let param_names: HashSet<(Id, Id)> = inp.param_name.iter().copied().collect();
+    let fn_names: HashSet<Id> = fn_def.iter().map(|&(mm, _)| mm).collect();
+    // Rules-only: a name is imported by its own file; otherwise by any.
+    // Imported(e, n) <- EName(e, n), EAt(e, s, _), SymTop(s, t), ImportIn(t, n).
+    // Imported(e, n) <- EName(e, n), EAt(e, t, _), ImportIn(t, n).
+    // Imported(e, n) <- !Flag(only), EName(e, n), ImportIn(_, n).
+    let import_in: HashSet<(Id, Id)> = inp.import_in.iter().copied().collect();
+    let import_any: HashSet<Id> = inp.import_in.iter().map(|&(_, n)| n).collect();
+    let imported = |e: Id, n: Id| match k.only {
+        false => import_any.contains(&n),
+        true => e_at.get(&e).is_some_and(|&(s, _)| {
+            let top = get(&sym_top, s).next().unwrap_or(s);
+            import_in.contains(&(top, n))
+        }),
+    };
+    let undeclared_head = |b: Id| get(&expr_head, b).any(|h| !set(&type_decl, h));
+    let mut ext_seed: Vec<(Id, ())> = Vec::new();
+    // Ext(e) <- !Flag(only), Need(e), ECallFree(e, m), EAt(e, s, _), !LocalName(s, m),
+    //     !ParamName(s, m), !FnDef(m, _), !TypeDecl(m).
+    // (Rules-only: an unknown function's value is of unknown type, as the hand-written matcher
+    // has it: listed when no other type defines the name.)
+    let free_ext = inp.e_call_free.iter().filter(|_| !k.only);
+    for &(e, mm) in free_ext.filter(|(e, _)| needed(e)) {
+        if let Some(&(s, _)) = e_at.get(&e)
+            && !local_name.contains(&(s, mm))
+            && !param_names.contains(&(s, mm))
+            && !fn_names.contains(&mm)
+            && !set(&type_decl, mm)
+        {
+            ext_seed.push((e, ()));
+        }
+    }
+    // Ext(e) <- Need(e), ECall(e, b, _), ExprType(b, t), let h = head(t), !TypeDecl(h).
+    for &(e, b, _) in inp.e_call.iter().filter(|(e, _, _)| needed(e)) {
+        if undeclared_head(b) {
+            ext_seed.push((e, ()));
+        }
+    }
+    // Ext(e) <- Need(e), EName(e, n), !HasLocal(e), !ParamHit(e), !HasField(e), Imported(e, n),
+    //     !TypeDecl(n).
+    // Go: only an import of a package outside the module.
+    // Ext(e) <- Flag(go), Need(e), PkgOut(e), !HasLocal(e), !ParamHit(e).
+    for &(e, n) in inp.e_name.iter().filter(|(e, _)| needed(e)) {
+        let outside = match k.go || k.dart {
+            true => inp.pkg_out.contains(&e),
+            false => imported(e, n) && !set(&type_decl, n),
+        };
+        if bare_name(e) && outside {
+            ext_seed.push((e, ()));
+        }
+    }
+    // Ext(e) <- Need(e), EField(e, b, _), ExprType(b, t), let h = head(t), !TypeDecl(h).
+    for &(e, b, _) in inp.e_field.iter().filter(|(e, _, _)| needed(e)) {
+        if undeclared_head(b) {
+            ext_seed.push((e, ()));
+        }
+    }
+    let ext: Relation<Id> = {
+        let mut it = Iteration::new();
+        let ext = it.variable::<(Id, ())>("ext");
+        ext.extend(ext_seed);
+        while it.changed() {
+            // Ext(e) <- Need(e), ECall(e, b, _), Ext(b).
+            ext.from_join(&ext, &need_call_e, |_, _, &e| (e, ()));
+            // Ext(e) <- Need(e), EField(e, b, _), Ext(b).
+            ext.from_join(&ext, &need_field, |_, _, &(e, _)| (e, ()));
+            // Ext(e) <- Need(e), Bound(e, v), Ext(v).
+            ext.from_join(&ext, &need_bound, |_, _, &e| (e, ()));
+            // Ext(e) <- Flag(go), Need(e), PkgVal(e, v), Ext(v).    (`var Epoch = time.Unix(0, 0)`)
+            ext.from_join(&ext, &need_pkg_val, |_, _, &e| (e, ()));
+        }
+        Relation::from_iter(ext.complete().iter().map(|&(e, ())| e))
+    };
+
+    // ---- The receiver type of each call.
+    // RecvTy(c, h) <- Query(_, m), Call(c, m), CallRecv(c, e), ExprType(e, t), let h = head(t),
+    //     (!h.is_empty()), !(DotCall(c), Wrapper(t, _)).
+    // C++: `p.reset()` on a smart pointer or optional calls its own method, a library type's.
+    // RecvTy(c, w) <- Flag(5), DotCall(c), CallRecv(c, e), ExprType(e, t), Wrapper(t, w).
+    let recv_by_e: Relation<(Id, Id)> =
+        Relation::from_iter(inp.call_recv.iter().map(|&(c, e)| (e, c)));
+    let recv_t = Relation::from_join(&recv_by_e, &expr_type, |_, &c, &t| (t, c));
+    let mut recv_ty: Vec<(Id, Id)> = Vec::new();
+    for &(t, c) in recv_t.iter() {
+        match get(&f.wrapper, t)
+            .next()
+            .filter(|_| k.dot_calls.contains(&c))
+        {
+            Some(w) => recv_ty.push((c, w)),
+            None => recv_ty.extend(get(&f.head, t).filter(|&h| h != k.empty).map(|h| (c, h))),
+        }
+    }
+    // Rust facts drop `v[i]` (`let g = &self.globs[i]`): a receiver typed as a collection may
+    // be its element; a repository type's (`Match<&Glob>`) has its own methods.
+    // RecvTy(c, h) <- Flag(only), CallRecv(c, e), ExprType(e, t), !TypeDecl(head(t)),
+    //     let Some(el) = elem(t), let h = head(el), (!h.is_empty()).
+    // Dart writes an element as one (`xs[i]`, `await f`, for-in): not so.
+    if k.only && !k.dart {
+        let rt = Relation::from_iter(
+            (recv_t.iter().copied()).filter(|&(t, _)| !get(&f.head, t).any(|h| set(&type_decl, h))),
+        );
+        let re = Relation::from_join(&rt, &f.elem, |_, &c, &el| (el, c));
+        let rh = Relation::from_join(&re, &f.head, |_, &c, &h| (c, h));
+        recv_ty.extend(rh.iter().copied().filter(|&(_, h)| h != k.empty));
+    }
+    let call_in: Relation<(Id, Id)> = Relation::from_iter(inp.call_in.iter().copied());
+    let defines_m = |t: Id| set(&defines, (t, m));
+    // Dart: the extractor writes the implicit `this`; a bare call left is a function's.
+    if k.implicit_this && o != k.empty && !k.dart {
+        // Implicit `this`: a bare call inside a class calls its own (or an inherited) method.
+        // RecvTy(c, t) <- Flag(1), Query(o, m), (!o.is_empty()), Call(c, m), CallBare(c),
+        //     CallIn(c, t), !QualCall(c).
+        // ... or, when that type has no such method, an outer type of the same file that does.
+        // InnerHas(c) <- CallBare(c), Call(c, m), CallIn(c, t), MethodOf(t, m, _, _).
+        // RecvTy(c, t) <- Flag(1), Query(o, m), (!o.is_empty()), Call(c, m), CallBare(c),
+        //     !InnerHas(c), CallFile(c, fi), TypeIn(fi, t), Defines(t, m).
+        let method_of_m: HashSet<Id> = method_of
+            .iter()
+            .filter(|&&(_, mm, _, _)| mm == m)
+            .map(|&(t, ..)| t)
+            .collect();
+        let type_in: Relation<(Id, Id)> = Relation::from_iter(inp.type_in.iter().copied());
+        let call_file: Relation<(Id, Id)> = Relation::from_iter(inp.call_file.iter().copied());
+        for &c in inp.call_bare.iter().filter(|c| !k.qual_calls.contains(c)) {
+            let ins: Vec<Id> = get(&call_in, c).collect();
+            recv_ty.extend(ins.iter().map(|&t| (c, t)));
+            if ins.iter().any(|t| method_of_m.contains(t)) {
+                continue;
+            }
+            for fi in get(&call_file, c) {
+                let types = get(&type_in, fi).filter(|&t| defines_m(t));
+                recv_ty.extend(types.map(|t| (c, t)));
+            }
+        }
+    }
+    // C++ CRTP: the template calls each class that derives from it with itself.
+    // RecvTy(c, d) <- Flag(5), CrtpCall(c), CallIn(c, b), CrtpOf(b, d).
+    let crtp_of: Relation<(Id, Id)> = Relation::from_iter(inp.crtp_of.iter().copied());
+    let mut crtp_open = Vec::new();
+    for &c in inp.crtp_call.iter().filter(|_| k.cxx) {
+        let ds: Vec<Id> = get(&call_in, c).flat_map(|b| get(&crtp_of, b)).collect();
+        if ds.is_empty() {
+            crtp_open.push(c);
+        }
+        recv_ty.extend(ds.into_iter().map(|d| (c, d)));
+    }
+    let recv_ty = Relation::from_vec(recv_ty);
+    // Typed(c) <- RecvTy(c, _).
+    let typed: HashSet<Id> = recv_ty.iter().map(|&(c, _)| c).collect();
+
+    // ---- Hits: 0 exact, 1 hierarchy, 2 unresolved, 3 probable; each with the receiver's head.
+    // `Query(o, m)` holds for every name of the queried owner (`k.os`: pinned in the rules-only
+    // mode); `Undecided(u)` for the owner's name a file leaves undecided among its twins.
+    let mut hits: Vec<(Id, u8, Id)> = Vec::new();
+    let recv_of: HashMap<Id, Id> = inp.call_recv.iter().copied().collect();
+    let call_bare: HashSet<Id> = inp.call_bare.iter().copied().collect();
+    // ---- Go: embedding promotes the embedded type's methods and fields without making a
+    // subtype; an interface is satisfied by a method set (the methods a type declares and those
+    // its embedded fields promote), as far as the loaded declarations tell.
+    // Embeds(t, e) <- Flag(go), Implements(t, e).
+    // Reach(t, e) <- Embeds(t, e).
+    // Reach(t, e) <- Reach(t, x), Embeds(x, e).
+    // MethodSet(t, m) <- Defines(t, m).
+    // MethodSet(t, m) <- Reach(t, e), Defines(e, m).
+    // Lacks(x, i) <- MethodSet(i, m), !MethodSet(x, m).
+    // Sat(x, i) <- TraitDef(i), MethodSet(i, _), !Lacks(x, i).
+    let implements_r: Relation<(Id, Id)> = Relation::from_iter(inp.implements.iter().copied());
+    let core: Relation<(Id, Id)> = Relation::from_iter(inp.core.iter().copied());
+    let term: Relation<(Id, Id)> = Relation::from_iter(inp.term.iter().copied());
+    let reach = |x: Id| -> HashSet<Id> {
+        let (mut seen, mut todo) = (HashSet::new(), vec![x]);
+        while let Some(t) = todo.pop() {
+            todo.extend(get(&implements_r, t).filter(|&e| e != x && seen.insert(e)));
+        }
+        seen
+    };
+    let mset = |x: Id| -> HashSet<Id> {
+        let mut ms: HashSet<Id> = get(&defines, x).collect();
+        for e in reach(x) {
+            ms.extend(get(&defines, e));
+        }
+        ms
+    };
+    // A constraint with type terms admits the types written over one of them: a type written
+    // over another (a struct) is out. Types of unknown core stay in.
+    // shortcut: a type's core is one step (`type E D` is not followed) and a named term
+    // (`T1 | T2`) is not read; follow them if a wrong implementer shows up.
+    let in_type_set = |x: Id, i: Id| {
+        let mut terms = get(&term, i).peekable();
+        terms.peek().is_none() || {
+            let cores: Vec<Id> = get(&core, x).collect();
+            cores.is_empty() || terms.any(|u| cores.contains(&u))
+        }
+    };
+    // Sat compares the signatures too: `M(int)` does not satisfy `M()`.
+    let sigs = |x: Id| -> Vec<(Id, Id)> {
+        let owners: HashSet<Id> = reach(x).into_iter().chain([x]).collect();
+        (inp.method_sig.iter())
+            .filter(|(ow, _, _)| owners.contains(ow))
+            .map(|&(_, mm, g)| (mm, g))
+            .collect()
+    };
+    let sat = |x: Id, i: Id| {
+        let need = sigs(i);
+        let have = sigs(x);
+        set(&trait_def, i)
+            && !need.is_empty()
+            && need.iter().all(|&(nm, ng)| {
+                have.iter()
+                    .any(|&(hm, hg)| nm == hm && inp.sig_compat.contains(&(ng, hg)))
+            })
+            && in_type_set(x, i)
+    };
+    // Go: the owner's name in each package declaring it, as far as it has `m`, a method or a
+    // field of function type, its own or promoted (a twin inheriting it through embedding too).
+    // Query(n@k, m) <- Flag(go), Twin(n), Decl(k, n), (MethodSet(n@k, m) or FieldName(n@k, m)).
+    let field_m = |x: Id| get(&field_name, (x, m)).next().is_some();
+    let os: Vec<Id> = (k.os.iter().copied())
+        .filter(|&x| {
+            !k.go
+                || x == o
+                || mset(x).contains(&m)
+                || field_m(x)
+                || reach(x).into_iter().any(field_m)
+        })
+        .collect();
+    let os = &os;
+    let is_sub = |t: Id, s: Id| set(&sub, (t, s));
+    let is_o = |x: Id| os.contains(&x);
+    let sub_o = |x: Id| os.iter().any(|&o| is_sub(x, o));
+    let o_sub = |x: Id| os.iter().any(|&o| is_sub(o, x));
+    let o_defines = os.iter().any(|&o| defines_m(o));
+    // Related(x) <- Flag(go), Query(o, _), (Reach(x, o) or Reach(o, x) or Sat(x, o) or Sat(o, x)).
+    let go_related = |x: Id| {
+        os.iter()
+            .any(|&o| reach(x).contains(&o) || reach(o).contains(&x) || sat(x, o) || sat(o, x))
+    };
+    // C++: a call of `m` on `x` dispatches when a declaration of `m` in `x`'s hierarchy is
+    // virtual (an `override` below `x` implies a virtual one above it); otherwise it binds to
+    // the first declaration up from `x`.
+    // Virtual(x) <- Flag(5), VirtualDecl(t, m), (t == x or Sub(x, t) or Sub(t, x)).
+    // Dart: every method is virtual.
+    // Virtual(x) <- Flag(dart).
+    let virt = |x: Id| {
+        k.dart
+            || (inp.virt.iter()).any(|&(t, mm)| mm == m && (t == x || is_sub(x, t) || is_sub(t, x)))
+    };
+    let cxx_like = k.cxx || k.dart;
+    let overriders: Vec<Id> = match cxx_like {
+        true => (defines.iter())
+            .filter(|&&(_, mm)| mm == m)
+            .map(|&(y, _)| y)
+            .collect(),
+        false => Vec::new(),
+    };
+    // C++: a class below `x` may inherit an override from another of its bases (`VW : V, W`,
+    // `W` overriding `M1::f`), which a call through `x` reaches.
+    // Sibling(x) <- Flag(5), Sub(z, x), Sub(z, y), Defines(y, m), !Query(y, m), Sub(y, b),
+    //     (b == x or Sub(x, b)), Defines(b, m).
+    let ov = &overriders;
+    let sibling: HashSet<Id> = (sub.iter())
+        .filter(|&&(_, y)| k.cxx && ov.contains(&y) && !is_o(y))
+        .flat_map(|&(z, y)| {
+            let over = move |x: Id| ov.iter().any(|&b| (b == x || is_sub(x, b)) && is_sub(y, b));
+            get(&sub, z).filter(move |&x| x != y && over(x))
+        })
+        .collect();
+    // Rules-only: a receiver typed several ways is the owner only probably.
+    // Multi(c) <- Flag(only), RecvTy(c, x), RecvTy(c, y), (x != y), TypeDecl(x), TypeDecl(y).
+    let mut multi: HashSet<Id> = HashSet::new();
+    if k.only {
+        let decl: Vec<&(Id, Id)> = (recv_ty.iter())
+            .filter(|(_, x)| set(&type_decl, *x))
+            .collect();
+        for w in decl.windows(2) {
+            // Go: `type J I` names `I`'s type again, no other receiver type.
+            if let [(c1, x), (c2, y)] = w
+                && c1 == c2
+                && !(k.go && (get(&alias, *x).any(|a| a == *y) || get(&alias, *y).any(|a| a == *x)))
+            {
+                multi.insert(*c1);
+            }
+        }
+    }
+    // Rules-only: a receiver typed through an alias or re-export the homes did not follow to
+    // its declaration is the aliased type only probably.
+    // AliasTyped(e) <- Flag(only), ExprType(e, t), let h = head(t), Alias(h, a), !TypeDecl(h),
+    //     !(Flag(go), TypeDecl(a)).
+    let alias_typed: HashSet<Id> = match k.only {
+        true => (expr_head.iter())
+            .filter(|&&(_, h)| {
+                // Go's `type A = T` of a declared `T` is followed to it.
+                let mut to = get(&alias, h).peekable();
+                to.peek().is_some()
+                    && !set(&type_decl, h)
+                    && !(k.go && to.any(|a| set(&type_decl, a)))
+            })
+            .map(|&(e, _)| e)
+            .collect(),
+        false => HashSet::new(),
+    };
+    // A bare name (rules-only) lists every call of the name, as the hand-written matcher does.
+    // Hit(c, 0) <- Bare, CallBare(c), CallFile(c, fi), !Elsewhere(fi).
+    // Hit(c, 0) <- Bare, !Home, CallRecv(c, e), !BuiltinRecv(c), RecvTy(c, x), Own(x).
+    // Hit(c, 0) <- Bare, !Home, CallRecv(c, e), !BuiltinRecv(c), RecvTy(c, x), TyName(e, n),
+    //     (is_type_name(n)), !HasLocal(e), !ParamHit(e), !HasField(e).   (`Repo::save()`)
+    // Hit(c, 3) <- Bare, !Home, FreeDef, CallRecv(c, e), !BuiltinRecv(c), RecvTy(c, x), !Own(x).
+    // Hit(c, 0) <- Bare, !Home, !FreeDef, CallRecv(c, e), !BuiltinRecv(c), RecvTy(c, x), !Own(x),
+    //     (!Flag(go) or (let h = head(x), TypeDecl(h))).
+    // Hit(c, 3) <- Bare, Flag(go), !Home, CallRecv(c, e), !BuiltinRecv(c), RecvTy(c, x), !Own(x),
+    //     let h = head(x), !TypeDecl(h).
+    // Hit(c, 2) <- Bare, !Home, CallRecv(c, _), !Typed(c).
+    // Go: `pkg.F()` calls a package's function (an outside one: `errors.New`), no method.
+    // GoPkg(e) <- Flag(go), (PkgRef(e, _) or PkgOut(e)).
+    let pkg_names: HashSet<Id> = (inp.pkg_out.iter().copied())
+        .chain(pkg_ref.iter().map(|&(e, _)| e))
+        .collect();
+    let go_pkg = |e: Id| (k.go || k.dart) && pkg_names.contains(&e);
+    if let Some((own, free)) = &k.bare {
+        let call_file: Relation<(Id, Id)> = Relation::from_iter(inp.call_file.iter().copied());
+        for &c in &inp.call_bare {
+            if !get(&call_file, c).any(|fi| k.elsewhere.contains(&fi)) {
+                hits.push((c, 0, k.empty));
+            }
+        }
+        let names: HashMap<Id, Id> = inp.e_name.iter().copied().collect();
+        let stat = |e: &Id| {
+            names
+                .get(e)
+                .is_some_and(|&n| bare_name(*e) && is_type_name(ty_name(*e, n)))
+        };
+        for &(c, e) in inp.call_recv.iter().filter(|_| !k.home) {
+            if !typed.contains(&c) && !go_pkg(e) {
+                hits.push((c, 2, k.empty));
+            }
+            // A built-in's call (`String::new()`, an element of a `Vec<u8>`) is no call of a
+            // repository definition, as the matcher has it.
+            // BuiltinRecv(c) <- RecvTy(c, x), Builtin(x), !Own(x).
+            if get(&recv_ty, c).any(|x| k.builtin.contains(&x) && !own.contains(&x)) {
+                continue;
+            }
+            // `save(1)` read as `this->save(1)` in a class without `save` is the free function,
+            // for sure, as the hand-written matcher has it.
+            // Hit(c, 0) <- Bare, Flag(1), !Home, CallRecv(c, e), ESelf(e), RecvTy(c, x).
+            let implicit = k.implicit_this && inp.e_self.binary_search(&e).is_ok();
+            for x in get(&recv_ty, c) {
+                match () {
+                    _ if own.contains(&x) || stat(&e) || implicit => hits.push((c, 0, x)),
+                    // Go: a type the repository does not declare (`types.Object`) has methods
+                    // of its own, which may be the call's.
+                    _ if k.go && !get(&f.head, x).any(|h| set(&type_decl, h)) => {
+                        hits.push((c, 3, x))
+                    }
+                    // Go: a call of a field of function type is no call of the package function
+                    // of its name.
+                    _ if k.go && *free && !defines_m(x) && field_m(x) => {}
+                    _ => hits.push((c, if *free { 3 } else { 0 }, x)),
+                }
+            }
+        }
+    }
+    // Go: a struct receiver of type `x` runs the `m` at the shallowest depth of its embedding
+    // tree that declares `m` (a method or a field): the owner's own or promoted one (exact,
+    // through an interface hierarchy); an embedded interface the owner satisfies (hierarchy),
+    // not a type shadowing the owner's method on the way; two at that depth
+    // are ambiguous (a compile error: probable). An interface `x` embedding the owner reaches
+    // it unless a type on the way declares `m`. Else, reaching no owner, `x` is an interface
+    // the owner satisfies (or, the owner an interface, `x` satisfies it, or the other way
+    // round); a struct `x` satisfying the queried interface runs its own method, never the
+    // interface's (`i.(T).M()`). A struct embedding an outside type named
+    // like the owner (`io.Reader`) may promote a method of the name: probable.
+    // An embedded interface brings its whole method set at its own depth: the embedding tree
+    // goes on below structs only.
+    // Has(t) <- Defines(t, m) or FieldName(t, m) or (TraitDef(t), MethodSet(t, m)).
+    // Depth(x, x, 0).
+    // Depth(x, e, d + 1) <- Depth(x, t, d), !TraitDef(t), Embeds(t, e).
+    // Picked(x, t) <- Depth(x, t, d), Has(t), !(Depth(x, u, e), (e < d), Has(u)).
+    // Ours(x, t) <- Query(o, m), (t == o or (Reach(x, o), Reach(o, t))).
+    // Ours(x, t) <- Query(o, m), TraitDef(t), Reach(t, o).
+    // Ifc(t) <- TraitDef(t), Query(o, m), (Sat(o, t) if !TraitDef(o) else Reach(o, t)).
+    // Hit(c, 0) <- Flag(go), Query(o, m), RecvTy(c, x), !TraitDef(x), Picked(x, t),
+    //     !(Picked(x, u), u != t), Ours(x, t).    (the owner's method itself, even an interface's)
+    // Hit(c, 1) <- Flag(go), RecvTy(c, x), !TraitDef(x), Picked(x, t), !(Picked(x, u), u != t),
+    //     Ifc(t).
+    // Hit(c, 3) <- Flag(go), RecvTy(c, x), !TraitDef(x), Picked(x, t), Picked(x, u), (u != t),
+    //     (Ours(x, t) or Ifc(t)).
+    // Hit(c, 0) <- Flag(go), Query(o, m), RecvTy(c, x), !TraitDef(x), Reach(x, o), !Picked(x, _).
+    // Hit(c, 0) <- Flag(go), Query(o, m), RecvTy(c, x), TraitDef(x), Reach(x, o), !Defines(x, m),
+    //     !(Reach(x, y), Reach(y, o), Defines(y, m)).
+    // Hit(c, 1) <- Flag(go), Query(o, m), !TraitDef(o), RecvTy(c, x), !Reach(x, o), TraitDef(x),
+    //     MethodSet(x, m), Sat(o, x).
+    // Hit(c, 1) <- Flag(go), Query(o, m), TraitDef(o), RecvTy(c, x), !Reach(x, o), TraitDef(x),
+    //     MethodSet(x, m), Reach(o, x).
+    // Hit(c, 3) <- Flag(go), Query(o, m), RecvTy(c, x), Reach(x, o@_lib), !MethodSet(x, m).
+    let picked = |x: Id| -> Vec<Id> {
+        let (mut seen, mut level) = (HashSet::from([x]), vec![x]);
+        while !level.is_empty() {
+            let has =
+                |t: Id| defines_m(t) || field_m(t) || set(&trait_def, t) && mset(t).contains(&m);
+            let at: Vec<Id> = level.iter().copied().filter(|&t| has(t)).collect();
+            if !at.is_empty() {
+                return at;
+            }
+            level = (level.iter())
+                .filter(|&&t| !set(&trait_def, t))
+                .flat_map(|&t| get(&implements_r, t))
+                .filter(|&e| seen.insert(e))
+                .collect();
+        }
+        Vec::new()
+    };
+    let ifc = |t: Id| {
+        set(&trait_def, t)
+            && (os.iter()).any(|&o| match set(&trait_def, o) {
+                false => sat(o, t),
+                true => reach(o).contains(&t),
+            })
+    };
+    let go_hit = |x: Id| -> Option<u8> {
+        let rx = reach(x);
+        let x_iface = set(&trait_def, x);
+        let to_o = rx.iter().any(|&t| is_o(t));
+        if x_iface && to_o {
+            let shadowed = defines_m(x)
+                || (rx.iter())
+                    .any(|&y| !is_o(y) && defines_m(y) && reach(y).iter().any(|&t| is_o(t)));
+            return (!shadowed).then_some(0);
+        }
+        if !x_iface {
+            // An embedded interface embedding the owner interface brings the owner's method.
+            let ours = |t: Id| {
+                is_o(t)
+                    || to_o && os.iter().any(|&o| reach(o).contains(&t))
+                    || set(&trait_def, t) && reach(t).iter().any(|&u| is_o(u))
+            };
+            match picked(x).as_slice() {
+                [t] if ours(*t) => return Some(0),
+                [t] if ifc(*t) => return Some(1),
+                [] if to_o => return Some(0),
+                [_] => {}
+                ts if ts.iter().any(|&t| ours(t) || ifc(t)) => return Some(3),
+                _ => {}
+            }
+            if to_o {
+                return None;
+            }
+        }
+        let ms = mset(x);
+        // Two interfaces relate by embedding only: identical method sets in two packages are
+        // still two interfaces, and neither names the other's implementers.
+        let through = || {
+            os.iter().any(|&o| match (set(&trait_def, o), x_iface) {
+                (false, true) => sat(o, x),
+                (true, true) => reach(o).contains(&x),
+                // A concrete receiver runs its own method, never the queried interface's.
+                (_, false) => false,
+            })
+        };
+        if ms.contains(&m) && through() {
+            return Some(1);
+        }
+        let lib = k.lib_o.is_some_and(|l| rx.contains(&l));
+        (lib && !ms.contains(&m)).then_some(3)
+    };
+    // Dart: `super.m()` binds statically, to the first `m` up from the superclass: no override
+    // below it runs, nor the owner's when the superclass is above the owner.
+    // SuperCall(c) <- Flag(dart), CallRecv(c, e), ESuper(e).
+    let on_super = |c: Id| {
+        k.dart
+            && recv_of
+                .get(&c)
+                .is_some_and(|e| inp.e_super.binary_search(e).is_ok())
+    };
+    // ... but in a mixin `super` is whatever precedes the mixin where it is applied: the `on`
+    // type's `m` or an override of it (a class or an `on` mixin below the type) through the
+    // hierarchy, another mixin's probably.
+    // MixSuper(c) <- SuperCall(c), CallIn(c, t), TraitDef(t).
+    // Hit(c, 3) <- MixSuper(c), CallIn(c, t), Query(o, m), TraitDef(o), Defines(o, m), (o != t).
+    let mix_super = |c: Id| on_super(c) && get(&call_in, c).any(|t| set(&trait_def, t));
+    for &(c, _) in inp.call_recv.iter().filter(|&&(c, _)| mix_super(c)) {
+        let other = |o: Id| set(&trait_def, o) && defines_m(o) && !get(&call_in, c).any(|t| t == o);
+        hits.extend(os.iter().copied().filter(|&o| other(o)).map(|o| (c, 3, o)));
+    }
+    for &(c, x) in recv_ty.iter().filter(|_| k.bare.is_none()) {
+        if is_o(x) {
+            // Hit(c, 0) <- Query(o, m), Call(c, m), RecvTy(c, o), CallRecv(c, e), !Erased(e),
+            //     !MixSuper(c).
+            // Hit(c, 1) <- Query(o, m), Call(c, m), RecvTy(c, o), CallRecv(c, e),
+            //     (Erased(e) or MixSuper(c)).
+            // Rust: a value typed by a trait (a bound, impl Trait, dyn, Self in the trait)
+            // dispatches.
+            // Hit(c, 1) <- Flag(4), Query(o, m), Call(c, m), RecvTy(c, o), TraitDef(o).
+            if let Some(&e) = recv_of.get(&c) {
+                let dispatch = k.trait_supers && set(&trait_def, x);
+                hits.push((c, u8::from(set(&erased, e) || mix_super(c) || dispatch), x));
+            }
+            // Hit(c, 0) <- Query(o, m), Call(c, m), RecvTy(c, o), CallBare(c).
+            if call_bare.contains(&c) {
+                hits.push((c, 0, x));
+            }
+        }
+        // Hit(c, 3) <- Flag(only), Undecided(u), Call(c, m), RecvTy(c, u).
+        if k.any == Some(x) {
+            hits.push((c, 3, x));
+        }
+        if k.go {
+            if !is_o(x) && k.any != Some(x) {
+                hits.extend(go_hit(x).map(|l| (c, l, x)));
+            }
+            continue;
+        }
+        // Hit(c, 0) <- Query(o, m), Call(c, m), RecvTy(c, x), Sub(x, o), !Defines(x, m).
+        // Hit(c, 1) <- Query(o, m), Call(c, m), RecvTy(c, x), Sub(x, o), Defines(x, m).
+        // C++: `x`'s call runs the method of the first class up from `x` that declares `m` (a
+        // middle one's too is the owner's only through the hierarchy) or, `m` virtual, an
+        // override below `x`.
+        // Hit(c, 1) <- Flag(5), Query(o, m), Call(c, m), RecvTy(c, x), Sub(x, o), Sub(x, y),
+        //     Sub(y, o), Defines(y, m).
+        // Hit(c, 1) <- Flag(5), Query(o, m), Call(c, m), RecvTy(c, x), Sub(x, o), Virtual(x),
+        //     (Sub(y, x), Defines(y, m)) or Sibling(x).
+        // Dart: `x` runs the body `Runs` finds, following bodies only (a mixin applied later
+        // wins; an interface gives none); the owner's is reached only through the hierarchy
+        // when another runs or none is known.
+        // Runs(t, t) <- Flag(dart), Defines(t, m).
+        // Runs(t, y) <- Flag(dart), !Defines(t, m), Mixin(t, i, y), Defines(y, m),
+        //     !(Mixin(t, j, z), (j > i), Defines(z, m)).
+        // Runs(t, r) <- Flag(dart), !Defines(t, m), !(Mixin(t, _, y), Defines(y, m)), Base(t, b),
+        //     Runs(b, r).
+        // Runs(t, r) <- Flag(dart), !Defines(t, m), !Heritage(t, _, _), Super(t, s), Runs(s, r).
+        // Hit(c, 1) <- Flag(dart), Query(o, m), Call(c, m), RecvTy(c, x), Sub(x, o),
+        //     ((Runs(x, r), !Query(r, m)) or !Runs(x, _)).
+        // C++: a qualified call (`X::m(`) never dispatches: it runs the body first up from `x`,
+        // the owner's only when neither `x` nor a class on the way declares `m`.
+        // Hit(c, 0) <- Flag(5), QualCall(c), Query(o, m), RecvTy(c, x), Sub(x, o),
+        //     !Defines(x, m), !(Sub(x, y), Sub(y, o), Defines(y, m)).
+        let qual = k.cxx && k.qual_calls.contains(&c);
+        if sub_o(x) && k.any != Some(x) {
+            let middle = || {
+                (overriders.iter())
+                    .any(|&y| is_sub(x, y) && !is_o(y) && os.iter().any(|&o| is_sub(y, o)))
+            };
+            let below = || {
+                virt(x)
+                    && !on_super(c)
+                    && (overriders.iter().any(|&y| is_sub(y, x)) || sibling.contains(&x))
+            };
+            let runs = || dart_runs(x, &inp.heritage, &supers, &defines_m, 0);
+            let shadowed = match k.dart {
+                true => runs().is_empty() || !runs().into_iter().all(is_o),
+                false => defines_m(x) || k.cxx && middle(),
+            };
+            match qual {
+                true if shadowed => {}
+                true => hits.push((c, 0, x)),
+                false => hits.push((c, u8::from(shadowed || cxx_like && below()), x)),
+            }
+        }
+        // Hit(c, 1) <- Query(o, m), Call(c, m), RecvTy(c, tr), Sub(o, tr), Defines(tr, m),
+        //     (!Flag(4) or TraitDef(tr)), (!SuperCall(c) or (MixSuper(c), !CallIn(c, o))).
+        // C++: or `tr` inherits the `m` the owner overrides (`Other* o; o->m()`, `Sub : Other`).
+        // Hit(c, 1) <- Flag(5), Query(o, m), Defines(o, m), Call(c, m), RecvTy(c, tr),
+        //     Sub(o, tr), Sub(tr, a), Defines(a, m).
+        // ... but for a qualified call, which never reaches an override below `tr`: !QualCall(c).
+        let inherits = || cxx_like && o_defines && overriders.iter().any(|&a| is_sub(x, a));
+        if o_sub(x)
+            && (defines_m(x) || inherits())
+            && (!k.trait_supers || set(&trait_def, x))
+            && (!on_super(c) || mix_super(c) && !get(&call_in, c).any(is_o))
+            && !qual
+        {
+            hits.push((c, 1, x));
+        }
+        // A value known only by its bound (`S: Store`) may be the queried implementor.
+        // Hit(c, 3) <- Query(o, m), Call(c, m), RecvTy(c, tr), TraitDef(tr), Sub(o, tr),
+        //     Defines(o, m), !Defines(tr, m).
+        if set(&trait_def, x) && o_sub(x) && o_defines && !defines_m(x) {
+            hits.push((c, 3, x));
+        }
+    }
+    // ... and, with no such class known, any class that defines `m` only probably.
+    // Hit(c, 3) <- Flag(5), Query(o, m), Defines(o, m), CrtpCall(c), !RecvTy(c, _).
+    if o_defines {
+        hits.extend(crtp_open.iter().map(|&c| (c, 3, o)));
+    }
+    // Hit(c, 0) <- Query(o, m), (o.is_empty()), Call(c, m), CallBare(c), FnDef(m, _).
+    // Rules-only: a function nested in a method is declared with the method's owner.
+    // Hit(c, 0) <- Flag(only), Query(o, m), (o.is_empty()), Call(c, m), CallBare(c),
+    //     Defines(_, m).
+    let any_def = k.only && defines.iter().any(|&(_, mm)| mm == m);
+    // Dart: the function of the file's own library, else of a library it sees; one it may see
+    // through a library no loaded file answers, probably.
+    // Hit(c, 0) <- Flag(dart), Query("", m), CallBare(c), CallFile(c, fi), FileDir(fi, l),
+    //     FnIn(l, m, _), FnDir(l).
+    // Hit(c, 0) <- Flag(dart), Query("", m), CallBare(c), CallFile(c, fi), FileDir(fi, l),
+    //     !FnIn(l, m, _), SeesName(fi, d), FnIn(d, m, _), FnDir(d).
+    // Hit(c, 3) <- Flag(dart), Query("", m), CallBare(c), CallFile(c, fi), !(SeesName(fi, d),
+    //     FnIn(d, m, _)), Open(fi).
+    let call_file_r: Relation<(Id, Id)> = Relation::from_iter(inp.call_file.iter().copied());
+    let dart_free = |c: Id| -> Option<u8> {
+        if !k.dart || k.fn_dirs.is_empty() {
+            return Some(0);
+        }
+        let fi = get(&call_file_r, c).next()?;
+        let has = |d: Id| get(&fn_in, (d, m)).next().is_some();
+        let own = inp.file_dir.get(fi as usize).copied().filter(|&l| has(l));
+        let mut from: Vec<Id> = own.into_iter().collect();
+        if from.is_empty() {
+            from = get(&sees, fi)
+                .filter(|&d| has(d) && inp.sees_name.contains(&(fi, d)))
+                .collect();
+        }
+        match from.is_empty() {
+            true => inp.dart_open.contains(&fi).then_some(3),
+            false => from.iter().any(|d| k.fn_dirs.contains(d)).then_some(0),
+        }
+    };
+    // Hit(c, 3) <- Flag(dart), Query("", m), LexOpen(c).
+    if k.bare.is_none() && o == k.empty && (fn_names.contains(&m) || any_def) {
+        hits.extend((inp.call_bare.iter()).filter_map(|&c| dart_free(c).map(|l| (c, l, k.empty))));
+        hits.extend(k.lex_open.iter().map(|&c| (c, 3, k.empty)));
+    }
+    // C#/VB extension methods: the receiver is the extended (`this`) parameter.
+    // Dart: an instance member of the receiver's type (its own or a supertype's) wins over an
+    // extension's, which applies only where its library is imported: probably where the file
+    // imports a library no loaded file answers. Another extension's explicit application
+    // (`OrderX(o).m()`) is none of it.
+    // InstHas(t) <- Defines(t, m).
+    // InstHas(t) <- Sub(t, y), Defines(y, m).
+    // ExtName(t) <- ExtOf(t, _, _, _).
+    // Seen(c, d, x, 0) <- CallFile(c, fi), ExtSees(fi, d, x).
+    // Seen(c, d, x, 3) <- CallFile(c, fi), !ExtSees(fi, d, x), Open(fi).
+    // Of the applicable extensions the one of the most specific on-type wins; two equally
+    // specific ones are ambiguous. Neither applies to a class's name (`Order.m()`, static).
+    // Rival(c, t, y, l) <- ExtOf(r, m, y, d2), (r != o), RecvTy(c, t), (t == y or Sub(t, y)),
+    //     Seen(c, d2, r, l).
+    // Beaten(c, t) <- ExtOf(o, m, x, _), Rival(c, t, y, 0), (y != x), Sub(y, x).
+    // Tied(c, t) <- ExtOf(o, m, x, _), Rival(c, t, y, _), !(y != x, Sub(x, y)).
+    // Hit(c, l) <- Flag(dart), Query(o, m), ExtOf(o, m, x, d), Call(c, m), RecvTy(c, t),
+    //     (t == x or Sub(t, x)), !InstHas(t), Seen(c, d, o, l0), CallRecv(c, e), !TypeRef(e),
+    //     !Beaten(c, t), (l = 3 if Tied(c, t) else l0).
+    // Hit(c, 3) <- Flag(dart), Query(o, m), ExtOf(o, m, x, d), !TypeDecl(x), Call(c, m),
+    //     RecvTy(c, t), !TypeDecl(t), (t != x), !ExtName(t), Seen(c, d, o, _).
+    // TypeRef(e) <- EName(e, n), TyName(e, t), (is_type_name(t)), !HasLocal(e), !ParamHit(e),
+    //     !HasField(e).
+    let name_of: HashMap<Id, Id> = inp.e_name.iter().copied().collect();
+    let type_ref =
+        |e: Id| (name_of.get(&e)).is_some_and(|&n| bare_name(e) && is_type_name(ty_name(e, n)));
+    let inst_has = |t: Id| defines_m(t) || get(&sub, t).any(defines_m);
+    let ext_names: HashSet<Id> = inp.ext_of.iter().map(|&(cls, ..)| cls).collect();
+    let seen = |c: Id, d: Id, x: Id| -> Option<u8> {
+        let fi = get(&call_file_r, c).next()?;
+        match inp.ext_sees.contains(&(fi, d, x)) {
+            true => Some(0),
+            false => inp.dart_open.contains(&fi).then_some(3),
+        }
+    };
+    let rivals = |c: Id, t: Id| {
+        (inp.ext_of.iter())
+            .filter(move |&&(r, mm, y, _)| r != o && mm == m && (t == y || is_sub(t, y)))
+            .filter_map(move |&(r, _, y, d)| seen(c, d, r).map(|l| (y, l)))
+    };
+    // Untyped receivers an extension's member is listed for: their reason names no inference.
+    let mut ext_open: HashSet<(Id, Id)> = HashSet::new();
+    if k.extensions {
+        for &(_, _, x, d) in inp
+            .ext_of
+            .iter()
+            .filter(|&&(cls, mm, _, _)| cls == o && mm == m)
+        {
+            for &(c, t) in recv_ty.iter() {
+                if k.dart {
+                    let on = t == x || is_sub(t, x);
+                    let static_call = recv_of.get(&c).is_some_and(|&e| type_ref(e));
+                    let label = seen(c, d, o).filter(|_| !ext_names.contains(&t) && !static_call);
+                    let mut won = label.filter(|_| on && !inst_has(t));
+                    for (y, l) in rivals(c, t) {
+                        if won.is_none() {
+                            break;
+                        }
+                        match (y != x && is_sub(y, x), y != x && is_sub(x, y)) {
+                            (true, _) if l == 0 => won = None,
+                            (_, false) => won = won.map(|_| 3),
+                            _ => {}
+                        }
+                    }
+                    if let Some(l) = won {
+                        hits.push((c, l, t));
+                    }
+                    if label.is_some() && !set(&type_decl, x) && !set(&type_decl, t) && t != x {
+                        hits.push((c, 3, t));
+                    }
+                    continue;
+                }
+                // Hit(c, 0) <- Flag(3), Query(o, m), ExtOf(o, m, x, _), Call(c, m), RecvTy(c, x).
+                // Hit(c, 0) <- Flag(3), Query(o, m), ExtOf(o, m, x, _), Call(c, m), RecvTy(c, t),
+                //     Sub(t, x).
+                if t == x || is_sub(t, x) {
+                    hits.push((c, 0, t));
+                }
+                // Hit(c, 3) <- Flag(3), Query(o, m), ExtOf(o, m, x, _), !TypeDecl(x), Call(c, m),
+                //     RecvTy(c, t), !TypeDecl(t), (t != x).
+                if !set(&type_decl, x) && !set(&type_decl, t) && t != x {
+                    hits.push((c, 3, t));
+                }
+            }
+            // Hit(c, 3) <- Flag(3), Query(o, m), ExtOf(o, m, x, _), !TypeDecl(x), Call(c, m),
+            //     CallRecv(c, _), !Typed(c).
+            // Dart: ... where the extension may apply: Seen(c, d, o, _), CallRecv(c, e), !TypeRef(e).
+            if !set(&type_decl, x) {
+                let untyped = (inp.call_recv.iter())
+                    .filter(|(c, e)| !typed.contains(c) && (!k.dart || !type_ref(*e)))
+                    .filter(|&&(c, _)| !k.dart || seen(c, d, o).is_some());
+                for &(c, _) in untyped {
+                    hits.push((c, 3, x));
+                    if k.dart {
+                        ext_open.insert((c, x));
+                    }
+                }
+            }
+        }
+    }
+    // Hit(c, 0) <- Query(o, m), (o.is_empty()), Call(c, m), CallRecv(c, e), ModPath(e),
+    //     FnDef(m, _), (!Flag(only) or PathCall(c)).
+    // Rules-only: a module path the extractor left unparsed (inside a macro's arguments).
+    // Hit(c, 0) <- Flag(only), Query(o, m), (o.is_empty()), Call(c, m), CallRecv(c, _),
+    //     PathCall(c), !Typed(c), FnDef(m, _).
+    // Rules-only, a named path is one of a repository module (`CallFile(c, fi), EName(e, n),
+    // RepoModule(fi, n)`), with a home the home's (`HomeMod(fi, n)`); the hit's head is the
+    // module's name, shown as the matcher shows it (`util (static)`).
+    // Go: `pkg.F()` calls the function of the imported package (with a named file, its own).
+    // The function's package is its named file's directory, else its definitions' (a file the
+    // diff removed too: impact), else any package declaring it; with no definition anywhere
+    // (impact's removed one), any repository package's.
+    // Hit(c, 0) <- Flag(go), Query("", m), FnDir(d), CallRecv(c, e), PkgRef(e, d).
+    // Hit(c, 0) <- Flag(go), Query("", m), !FnDir(_), CallRecv(c, e), PkgRef(e, d), FnIn(d, m, _).
+    // Hit(c, 0) <- Flag(go), Query("", m), !FnDir(_), CallRecv(c, e), PkgRef(e, _), !FnIn(_, m, _).
+    if (k.go || k.dart) && o == k.empty {
+        let e_names: HashMap<Id, Id> = inp.e_name.iter().copied().collect();
+        let fn_anywhere = fn_in.iter().any(|&((_, mm), _)| mm == m);
+        for &(c, e) in &inp.call_recv {
+            let pkg = get(&pkg_ref, e).find(|&d| match k.fn_dirs.is_empty() {
+                false => k.fn_dirs.contains(&d),
+                true => get(&fn_in, (d, m)).next().is_some() || !fn_anywhere,
+            });
+            if pkg.is_some() {
+                hits.push((c, 0, e_names.get(&e).copied().unwrap_or(k.empty)));
+            }
+        }
+    }
+    if o == k.empty && fn_names.contains(&m) && !k.go && !k.dart {
+        let e_names: HashMap<Id, Id> = inp.e_name.iter().copied().collect();
+        let files: HashMap<Id, Id> = inp.call_file.iter().copied().collect();
+        let named_mod = |c: Id, e: Id| match (files.get(&c), e_names.get(&e)) {
+            (Some(&fi), Some(&n)) => {
+                set(&mod_path, e)
+                    && k.repo_mods.contains(&(fi, n))
+                    && (!k.home || k.home_mods.contains(&(fi, n)))
+            }
+            _ => !k.home && !typed.contains(&c),
+        };
+        let modp = (inp.call_recv.iter()).filter(|&&(c, e)| match k.only {
+            true => k.path_calls.contains(&c) && named_mod(c, e),
+            false => set(&mod_path, e),
+        });
+        let shown = |e: Id| match k.only {
+            true => e_names.get(&e).copied().unwrap_or(k.empty),
+            false => k.empty,
+        };
+        hits.extend(modp.map(|&(c, e)| (c, 0, shown(e))));
+    }
+    // An untyped receiver: listed only when no unrelated repository type defines the name.
+    // Related(o, x) <- Query(o, _), Sub(o, x).
+    // Related(o, x) <- Query(o, _), Sub(x, o).
+    // Ambiguous(m) <- Query(o, m), Method(x, m, _, _), (x != o), !Related(o, x).
+    // Hit(c, 2) <- Query(o, m), (!o.is_empty()), Call(c, m), CallRecv(c, e), !Typed(c),
+    //     !Ambiguous(m), Open(e).
+    // A value from outside is no repository type's, but may be an outside owner's (`Path`).
+    // Foreign <- Flag(only), Query(o, _), !TypeDecl(o).
+    // Open(e) <- !Ext(e).
+    // Open(e) <- Foreign.
+    let ambiguous = inp.method.iter().any(|&(x, mm, _, _)| {
+        let related = match k.go {
+            true => go_related(x),
+            false => o_sub(x) || sub_o(x),
+        };
+        mm == m && !is_o(x) && Some(x) != k.any && !related
+    });
+    let foreign = k.only && !os.iter().any(|&x| set(&type_decl, x));
+    let open = |e: Id| (foreign || !set(&ext, e)) && !go_pkg(e);
+    if o != k.empty && !ambiguous {
+        let untyped = inp
+            .call_recv
+            .iter()
+            .filter(|(c, e)| !typed.contains(c) && open(*e));
+        hits.extend(untyped.map(|&(c, _)| (c, 2, k.empty)));
+    }
+    // Dart: a static member is called through its class's name only (in the class, bare).
+    // StaticQ <- Flag(dart), Query(o, m), Method(o, m, _, s), !ExtSym(s), Static(s),
+    //     !(Method(o, m, _, s2), !ExtSym(s2), !Static(s2)).
+    // ClassRef(e) <- ESelf(e).
+    // ClassRef(e) <- EName(e, n), TyName(e, t), (is_type_name(t)), !HasLocal(e), !ParamHit(e),
+    //     !HasField(e).
+    // Drop Hit(c, _) <- StaticQ, CallRecv(c, e), !ClassRef(e).
+    let own_syms = || {
+        (inp.method.iter())
+            .filter(|&&(x, mm, _, s)| mm == m && is_o(x) && !inp.ext_sym.contains(&s))
+            .map(|&(.., s)| s)
+    };
+    if k.dart && own_syms().next().is_some() && own_syms().all(|s| inp.static_sym.contains(&s)) {
+        let class_ref = |e: &Id| inp.e_self.binary_search(e).is_ok() || type_ref(*e);
+        hits.retain(|h| recv_of.get(&h.0).is_none_or(class_ref));
+    }
+    // Hit(c, 3) <- Hit(c, 0), Multi(c).    (the exact label needs one receiver type)
+    // Hit(c, 3) <- Hit(c, 0), CallRecv(c, e), AliasTyped(e).
+    // Hit(c, 3) <- Hit(c, l), (l < 2), LexOpen(c).
+    for h in hits.iter_mut() {
+        let aliased = || recv_of.get(&h.0).is_some_and(|e| alias_typed.contains(e));
+        if h.1 == 0 && (multi.contains(&h.0) || aliased()) || h.1 < 2 && k.lex_open.contains(&h.0) {
+            h.1 = 3;
+        }
+    }
+    hits.sort_unstable_by_key(|&(c, l, _)| (c, l));
+    let mut best: Vec<(Id, u8, Id)> = Vec::new();
+    for h in hits {
+        if best.last().is_none_or(|b| b.0 != h.0) {
+            best.push(h);
+        }
+    }
+    // Go: a method value names a method of its receiver's type, or a package's function;
+    // `foo(x.Name)` of an untyped `x`, or of a type with a field `Name`, reads a field.
+    // Drop Hit(c, 2) <- Flag(go), ERef(c).
+    // Drop Hit(c, _) <- Flag(go), ERef(c), CallRecv(c, e), !GoPkg(e), RecvTy(c, x),
+    //     !MethodSet(x, m).
+    best.retain(|&(c, l, x)| {
+        let pkg = || recv_of.get(&c).is_some_and(|&e| go_pkg(e));
+        !inp.ref_site.contains(&c) || l != 2 && (x == k.empty || pkg() || mset(x).contains(&m))
+    });
+    // Calls of the name left out with a receiver of unknown type (not from outside).
+    // Unlisted(c) <- CallRecv(c, e), !ERef(c), !Typed(c), Open(e), !Hit(c, _).
+    let listed: HashSet<Id> = best.iter().map(|b| b.0).collect();
+    let unresolved = (inp.call_recv.iter())
+        .filter(|(c, e)| !typed.contains(c) && open(*e) && !listed.contains(c))
+        .filter(|(c, _)| !inp.ref_site.contains(c))
+        .count();
+    let how = |c: Id| -> How {
+        let Some(&e) = recv_of.get(&c) else {
+            return How::Other;
+        };
+        if inp.e_self.binary_search(&e).is_ok() {
+            return How::This;
+        }
+        if inp.e_super.binary_search(&e).is_ok() {
+            return How::Super;
+        }
+        let e_name = |e: Id| inp.e_name.iter().find(|(x, _)| *x == e).map(|x| x.1);
+        if let Some(mut n) = e_name(e) {
+            // A local as the hand-written matcher labels it, by the value it is bound to: the
+            // callee's callback parameter, an element, a call's result, a field read.
+            let of_value = |v: Id| {
+                let cb = (inp
+                    .e_cb
+                    .iter()
+                    .find(|x| x.0 == v)
+                    .map(|x| How::Callback(x.2)))
+                .or_else(|| (inp.e_cb_free.iter().find(|x| x.0 == v)).map(|x| How::Callback(x.1)));
+                let elem = |x: &(Id, Id)| x.0 == v;
+                cb.or_else(|| {
+                    (inp.e_elem.iter().chain(&inp.e_key).any(elem)).then_some(How::Element)
+                })
+                .or_else(|| (inp.e_call.iter().find(|x| x.0 == v)).map(|x| How::Via(x.2)))
+                .or_else(|| (inp.e_call_free.iter().find(|x| x.0 == v)).map(|x| How::Via(x.1)))
+                .or_else(|| (inp.e_field.iter().find(|x| x.0 == v)).map(|x| How::Read(x.2)))
+            };
+            // A local bound to another name (`let r = Repo;`, `if let Some(x) = o`) takes that
+            // name's label (`static`, `param`), as the matcher reads through the binding.
+            let (mut e, mut first) = (e, None);
+            for _ in 0..8 {
+                let h = match () {
+                    _ if let Some(h) = get(&bound, e).find_map(of_value) => h,
+                    _ if let Some(v) = get(&bound, e).next() => {
+                        if let Some(vn) = e_name(v) {
+                            first.get_or_insert(v);
+                            (e, n) = (v, vn);
+                            continue;
+                        }
+                        How::Bound(v)
+                    }
+                    _ if set(&has_local, e) => How::Local,
+                    _ if set(&param_hit, e) => How::Param,
+                    _ if set(&has_field, e) => How::Field,
+                    _ if is_type_name(n) || set(&mod_path, e) => How::Static,
+                    _ => How::Other,
+                };
+                return match (h, first) {
+                    (How::Other, Some(v)) => How::Bound(v),
+                    (h, _) => h,
+                };
+            }
+            return first.map_or(How::Other, How::Bound);
+        }
+        if let Some(&(_, _, fl)) = inp.e_field.iter().find(|(x, _, _)| *x == e) {
+            return How::FieldOf(fl);
+        }
+        if let Some(&(_, _, mm)) = inp.e_call.iter().find(|(x, _, _)| *x == e) {
+            return How::Via(mm);
+        }
+        if let Some(&(_, mm)) = inp.e_call_free.iter().find(|(x, _)| *x == e) {
+            return How::Via(mm);
+        }
+        if inp.e_elem.iter().chain(&inp.e_key).any(|(x, _)| *x == e) {
+            return How::Element;
+        }
+        if inp.e_ty.iter().any(|(x, _)| *x == e) {
+            return How::Ty(e);
+        }
+        How::Other
+    };
+    let best: Vec<Ruled> = match k.only {
+        true => best
+            .into_iter()
+            .map(|(c, l, x)| match ext_open.contains(&(c, x)) && l == 3 {
+                true => (c, l, x, How::ExtOn),
+                false => (c, l, x, how(c)),
+            })
+            .collect(),
+        false => best
+            .into_iter()
+            .map(|(c, l, x)| (c, l, x, How::Other))
+            .collect(),
+    };
+
+    // ---- Names whose declarations the rules looked up: the next round loads their files.
+    // A base's type is looked up for the member read on it, until a loaded type declares it
+    // (an element has no name: its base's type is looked up). A receiver's own type matters
+    // only as an alias the loaded files do not declare (`use x::Engine as Motor`).
+    // Known(t, f) <- MethodOf(t, f, _, _).
+    // Known(t, f) <- FieldName(t, f).
+    // Ask(h, f) <- Need(e), EField(e, b, f), ExprType(b, t), let h = head(t), !Known(h, f).
+    // Ask(h, f) <- Need(e), ECall(e, b, f), ExprType(b, t), let h = head(t), !Known(h, f).
+    // Ask(h, "") <- Need(e), EElem(e, b), ExprType(b, t), let h = head(t).
+    // Ask(h, "") <- Need(e), EKey(e, b), ExprType(b, t), let h = head(t).
+    // Ask(tr, f) <- Ask(t, f), Implements(t, tr).
+    // Want(h) <- Ask(h, _).
+    // Want(m) <- Need(e), ECallFree(e, m).
+    // Want(m) <- Query(_, m), Hit(_, 2).    (an untyped call counts while no other type has `m`)
+    // AliasWant(h) <- CallRecv(_, e), ExprType(e, t), let h = head(t), !TypeDecl(h).
+    let known: HashSet<(Id, Id)> = (method_of.iter().map(|&(t, mm, _, _)| (t, mm)))
+        .chain(field_name.iter().map(|&(tf, ())| tf))
+        .collect();
+    let reads = (inp.e_field.iter().chain(inp.e_call.iter()).copied())
+        .chain((inp.e_elem.iter().chain(&inp.e_key)).map(|&(e, b)| (e, b, k.empty)))
+        .filter(|(e, _, _)| needed(e));
+    let mut ask: Vec<(Id, Id)> = Vec::new();
+    for (_, b, fl) in reads {
+        ask.extend(
+            get(&expr_head, b)
+                .filter(|&h| !known.contains(&(h, fl)))
+                .map(|h| (h, fl)),
+        );
+    }
+    let implements: Relation<(Id, Id)> = Relation::from_iter(inp.implements.iter().copied());
+    let wants: Relation<Id> = {
+        let mut it = Iteration::new();
+        let ask_v = it.variable::<(Id, Id)>("ask");
+        ask_v.extend(ask);
+        while it.changed() {
+            ask_v.from_join(&ask_v, &implements, |_, &fl, &tr| (tr, fl));
+        }
+        // Go: a package's value or function read through its import (`clock.Epoch`).
+        // Want(f) <- Flag(go), Need(e), (EField(e, b, f) or ECall(e, b, f)), PkgRef(b, _).
+        let pkg_reads = (inp.e_field.iter().chain(inp.e_call.iter()))
+            .filter(|(e, b, _)| (k.go || k.dart) && needed(e) && get(&pkg_ref, *b).next().is_some())
+            .map(|&(_, _, f)| f);
+        let free = (inp.e_call_free.iter())
+            .filter(|(e, _)| needed(e))
+            .map(|&(_, mm)| mm)
+            .chain(pkg_reads)
+            .chain(best.iter().any(|&(_, l, _, _)| l == 2).then_some(m));
+        Relation::from_iter(ask_v.complete().iter().map(|&(h, _)| h).chain(free))
+    };
+    let aliases = (inp.call_recv.iter())
+        .flat_map(|&(_, e)| get(&expr_head, e))
+        .filter(|&h| !set(&type_decl, h))
+        .collect();
+    (best, wants.iter().copied().collect(), aliases, unresolved)
+}
