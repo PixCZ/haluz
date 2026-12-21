@@ -285,7 +285,7 @@ impl QuerySession {
                 // The context `resolve_declared_return_type` gives the inner receiver, so the
                 // memo answers its request and the inner chain is resolved once.
                 let inner_call = CallSite {
-                    type_args: 0,
+                    type_args: Vec::new(),
                     ref_args: 0,
                     callee_name: method.clone(),
                     receiver: None,
@@ -995,7 +995,7 @@ impl QuerySession {
             }
             TypeSource::FieldAccess { receiver, field } => {
                 let dummy_call = CallSite {
-                    type_args: 0,
+                    type_args: Vec::new(),
                     ref_args: 0,
                     callee_name: String::new(),
                     receiver: None,
@@ -1096,7 +1096,7 @@ impl QuerySession {
             }
             TypeSource::Receiver(receiver) => {
                 let dummy_call = CallSite {
-                    type_args: 0,
+                    type_args: Vec::new(),
                     ref_args: 0,
                     callee_name: String::new(),
                     receiver: None,
@@ -1110,7 +1110,7 @@ impl QuerySession {
             }
             TypeSource::ElementOf(receiver) => {
                 let dummy_call = CallSite {
-                    type_args: 0,
+                    type_args: Vec::new(),
                     ref_args: 0,
                     callee_name: String::new(),
                     receiver: None,
@@ -1394,7 +1394,7 @@ impl QuerySession {
                     )) =>
             {
                 let dummy = CallSite {
-                    type_args: 0,
+                    type_args: Vec::new(),
                     ref_args: 0,
                     callee_name: method.to_string(),
                     receiver: None,
@@ -1420,7 +1420,7 @@ impl QuerySession {
             }
             None => {
                 let dummy = CallSite {
-                    type_args: 0,
+                    type_args: Vec::new(),
                     ref_args: 0,
                     callee_name: method.to_string(),
                     receiver: None,
@@ -1846,7 +1846,7 @@ impl QuerySession {
         let mut owner_pin: Option<String> = None;
         let target_owner = if let Some(recv) = receiver {
             let dummy = CallSite {
-                type_args: 0,
+                type_args: Vec::new(),
                 ref_args: 0,
                 callee_name: method.to_string(),
                 receiver: None,
@@ -2702,6 +2702,9 @@ pub(super) fn cs_tuple_elems(raw: &str) -> Option<Vec<(&str, Option<&str>)>> {
 /// Type parameters a method declares itself, read from its signature: `T Get<T>(..)` (C#, TS),
 /// `<T> T get(..)` (Java), `fun <T> get(..)` (Kotlin), `Get(Of T)(..)` (VB).
 pub(super) fn own_type_params(sym: &SymbolDef) -> Vec<String> {
+    if !sym.decl.type_params.is_empty() {
+        return sym.decl.type_params.iter().map(|t| t.0.clone()).collect();
+    }
     let sig = sym.signature.as_str();
     let name = sym.name.as_str();
     let Some(at) = sig
@@ -2760,9 +2763,8 @@ pub(super) fn own_type_params(sym: &SymbolDef) -> Vec<String> {
 /// The type parameter `T` a Java method fixes through a `Class<T>` parameter.
 pub(super) fn class_param(sym: &SymbolDef) -> Option<String> {
     own_type_params(sym).into_iter().find(|t| {
-        [format!("Class<{t}>"), format!("Class<? extends {t}>")]
-            .iter()
-            .any(|c| sym.signature.contains(c))
+        let (plain, bound) = (format!("Class<{t}>"), format!("Class<?extends{t}>"));
+        (sym.decl.written_params.iter()).any(|w| *w == plain || *w == bound)
     })
 }
 
@@ -2895,7 +2897,7 @@ pub(super) fn receiver_spine<'r>(
     recv: &'r ReceiverExpr,
 ) -> Vec<(CallSite, &'r ReceiverExpr)> {
     let mut ctx = CallSite {
-        type_args: 0,
+        type_args: Vec::new(),
         ref_args: 0,
         callee_name: call.callee_name.clone(),
         receiver: None,

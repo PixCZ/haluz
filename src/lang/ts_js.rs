@@ -5,16 +5,17 @@ use std::sync::Arc;
 use tree_sitter::{Language, Node, Tree};
 
 use crate::ir::{
-    ArgExpr, CallSite, FieldDef, FileFacts, Import, LangId, LocalBinding, ParamDef, PrimitiveType,
-    RETURN_LOCAL, ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef,
-    TypeSource, normalize_type_name, ts_union_members,
+    ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LangId, LocalBinding, ParamDef,
+    PrimitiveType, RETURN_LOCAL, ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef, TypeKind,
+    TypeRef, TypeSource, normalize_type_name, ts_union_members,
 };
 use crate::lang::web::{extract_angular_decorator, is_test_hook_attr};
 use crate::lang::{
     LanguageLayer, body_returns, branch_region, callback_param_locals, compact_signature,
-    constructor_call, element_lambda_locals, find_enclosing_scope, memo_receiver, method_ref,
-    named, named_child_count, node_span, node_text, project_element, reassign, receiver_link,
-    resolve_bounded_type_ref, top_level_scope, unwrap_parens, written_type,
+    constructor_call, decl_type_params, element_lambda_locals, find_enclosing_scope, memo_receiver,
+    method_ref, named, named_child_count, node_span, node_text, project_element, reassign,
+    receiver_link, resolve_bounded_type_ref, top_level_scope, unwrap_parens, written_params,
+    written_type, written_type_args,
 };
 use crate::text::is_ident_dollar;
 
@@ -414,6 +415,11 @@ fn walk(
                 .unwrap_or_default();
             let body = node.child_by_field_name("body");
             let sig = compact_signature(src, node, body.map(|b| b.start_byte()));
+            let decl = Decl {
+                type_params: decl_type_params(node.child_by_field_name("type_parameters"), src),
+                written_params: written_ts_params(node, src),
+                ..Decl::default()
+            };
             let sym_idx = facts.symbols.len();
             let mut locals = node
                 .child_by_field_name("parameters")
@@ -431,6 +437,7 @@ fn walk(
                 signature: sig,
                 span: node_span(node),
                 locals,
+                decl,
             });
             if let Some(b) = body {
                 walk(b, src, cur_type, Some(sym_idx), &sym_bounds, facts);
@@ -482,6 +489,7 @@ fn walk(
                 return_type,
                 signature: compact_signature(src, node, body.map(|b| b.start_byte())),
                 span: node_span(node),
+                decl: Default::default(),
             });
             walk(val, src, cur_type, Some(idx), &fn_bounds, facts);
             return;
@@ -866,11 +874,11 @@ fn walk(
                     return_type: None,
                     signature: compact_signature(src, node, body_start),
                     span: node_span(node),
-                    // A nested `it` sees what its `describe` declared above it.
                     locals: cur_sym
                         .and_then(|i| facts.symbols.get(i))
                         .map(|s| s.locals.clone())
                         .unwrap_or_default(),
+                    decl: Default::default(),
                 });
                 if let Some(a) = args {
                     walk(a, src, cur_type, Some(idx), type_bounds, facts);
@@ -922,6 +930,7 @@ fn walk(
                         signature: node_text(attr, src).to_string(),
                         span: node_span(attr),
                         locals: Vec::new(),
+                        decl: Default::default(),
                     });
                 }
             }
@@ -1268,6 +1277,7 @@ fn extract_var_decls(
                 signature: sig,
                 span: node_span(node),
                 locals,
+                decl: Default::default(),
             });
             if let Some(b) = body {
                 walk(b, src, cur_type, Some(idx), &arrow_bounds, facts);
@@ -1477,7 +1487,7 @@ fn extract_call(
         .unwrap_or_default();
 
     facts.calls.push(CallSite {
-        type_args: 0,
+        type_args: written_type_args(node.child_by_field_name("type_arguments"), src),
         ref_args: 0,
         callee_name,
         receiver,
@@ -1487,6 +1497,13 @@ fn extract_call(
         line,
         byte_offset: node.start_byte(),
     });
+}
+
+/// The written parameter types of a function-like node, bounds not substituted.
+fn written_ts_params(node: Node<'_>, src: &[u8]) -> Vec<String> {
+    node.child_by_field_name("parameters")
+        .map(|p| written_params(&extract_params(p, src, &HashMap::new())))
+        .unwrap_or_default()
 }
 
 fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {

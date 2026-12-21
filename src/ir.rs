@@ -1033,6 +1033,46 @@ pub struct SymbolDef {
     pub signature: String,
     pub span: Span,
     pub locals: Vec<LocalBinding>,
+    pub decl: Decl,
+}
+
+/// What a declaration writes that `signature` (cut at 140 characters) may lose: read off the
+/// tree by the extractor. C#, Java and TypeScript fill it; other languages keep the default.
+#[derive(Debug, Clone, Default)]
+pub struct Decl {
+    /// `MOD_*` bits, as written (an access modifier left out sets none).
+    pub modifiers: u16,
+    /// The method's own type parameters in written order, each with its bound as written
+    /// without spaces (Java `T extends A`, TS `T extends {..}`: the text after `extends`).
+    /// C# keeps its `where` constraints in `Generics::cs_constraints`: `None` there.
+    pub type_params: Vec<(String, Option<String>)>,
+    /// Each parameter's type as written without spaces, one per `SymbolDef::params` (a
+    /// constrained `T` stays `T`; `ParamDef::type_ref` holds its bound). Empty: not read.
+    pub written_params: Vec<String>,
+    /// C#: the result type as written (`T` where `return_type` holds its bound).
+    pub written_return: Option<String>,
+}
+
+pub const MOD_PUBLIC: u16 = 1;
+pub const MOD_PROTECTED: u16 = 1 << 1;
+pub const MOD_INTERNAL: u16 = 1 << 2;
+pub const MOD_PRIVATE: u16 = 1 << 3;
+pub const MOD_STATIC: u16 = 1 << 4;
+pub const MOD_OVERRIDE: u16 = 1 << 5;
+/// Java: an interface `default` method.
+pub const MOD_DEFAULT: u16 = 1 << 6;
+/// Java: declared without a body (`abstract`, an interface method, `native`).
+pub const MOD_NO_BODY: u16 = 1 << 7;
+/// C#: an explicit interface member (`void I.M()`).
+pub const MOD_EXPLICIT: u16 = 1 << 8;
+/// C#: the first parameter is the receiver (`this T x`, or an instance member of an
+/// `extension(T x)` block).
+pub const MOD_RECEIVER: u16 = 1 << 9;
+
+impl Decl {
+    pub fn has(&self, m: u16) -> bool {
+        self.modifiers & m != 0
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1044,8 +1084,9 @@ pub struct CallSite {
     pub enclosing_type: Option<String>,
     pub line: usize,
     pub byte_offset: usize,
-    /// Type arguments written at the call (C# `G<int, string>()`: 2); 0 when none are.
-    pub type_args: usize,
+    /// Type arguments written at the call, each without spaces (C# `G<int, string>()`, Java
+    /// `o.<T>m()`, TS `f<T>()`); empty when none are.
+    pub type_args: Vec<String>,
     /// Bit `i`: argument `i` is written `ref x` or `out x` (C#).
     pub ref_args: u32,
 }

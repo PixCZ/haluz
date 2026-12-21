@@ -236,6 +236,7 @@ fn walk(
                 signature: sig,
                 span: node_span(node),
                 locals: Vec::new(),
+                decl: Default::default(),
             });
             if let Some(b) = body {
                 walk(b, src, owner_clone.as_deref(), Some(sym_idx), facts);
@@ -316,6 +317,7 @@ fn extract_field_or_proto(
             signature: compact_signature(src, member, None),
             span: node_span(member),
             locals: Vec::new(),
+            decl: Default::default(),
         });
     } else if !type_str.is_empty() {
         let name = extract_declarator_ident(decl, src);
@@ -560,7 +562,7 @@ fn extract_call(
         .unwrap_or_default();
 
     facts.calls.push(CallSite {
-        type_args: 0,
+        type_args: Vec::new(),
         ref_args: 0,
         callee_name,
         receiver,

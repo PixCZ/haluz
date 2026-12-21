@@ -135,6 +135,7 @@ fn walk(
                 signature: sig,
                 span: node_span(node),
                 locals: Vec::new(),
+                decl: Default::default(),
             });
             if let Some(local) = node.child_by_field_name("local") {
                 extract_vars(local, src, find_enclosing_scope(node), sym_idx, facts);
@@ -258,6 +259,7 @@ fn collect_pascal_class(
                         signature: compact_signature(src, child, None),
                         span: node_span(child),
                         locals: Vec::new(),
+                        decl: Default::default(),
                     });
                 }
             }
@@ -354,7 +356,7 @@ fn extract_call(
         .unwrap_or_default();
 
     facts.calls.push(CallSite {
-        type_args: 0,
+        type_args: Vec::new(),
         ref_args: 0,
         callee_name,
         receiver,
@@ -402,7 +404,7 @@ fn bare_call(
 ) -> Option<CallSite> {
     let (callee_name, receiver, line) = callee(node, src, cur_type)?;
     Some(CallSite {
-        type_args: 0,
+        type_args: Vec::new(),
         ref_args: 0,
         callee_name,
         receiver,

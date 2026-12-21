@@ -281,6 +281,7 @@ fn walk(
                 signature: sig,
                 span: node_span(node),
                 locals: Vec::new(),
+                decl: Default::default(),
             });
             if let Some(b) = body {
                 walk(b, src, cur_type, cur_trait, Some(sym_idx), facts);
@@ -434,7 +435,7 @@ fn walk(
                 (node.child_by_field_name("path")).and_then(|p| path_receiver(p, src)),
             ) {
                 facts.calls.push(CallSite {
-                    type_args: 0,
+                    type_args: Vec::new(),
                     ref_args: 0,
                     callee_name: node_text(name, src).to_string(),
                     receiver: Some(recv),
@@ -457,7 +458,7 @@ fn walk(
                 });
             if let (Some(g), None) = (globs.next(), globs.next()) {
                 facts.calls.push(CallSite {
-                    type_args: 0,
+                    type_args: Vec::new(),
                     ref_args: 0,
                     callee_name: node_text(node, src).to_string(),
                     receiver: Some(ReceiverExpr::Ident(g.module_path.clone())),
@@ -1105,7 +1106,7 @@ fn extract_call(
         .unwrap_or_default();
 
     facts.calls.push(CallSite {
-        type_args: 0,
+        type_args: Vec::new(),
         ref_args: 0,
         callee_name,
         receiver,
@@ -1303,6 +1304,7 @@ fn macro_closure_params(
                 signature: compact_signature(src, inv, end),
                 span: node_span(tt),
                 locals: Vec::new(),
+                decl: Default::default(),
             });
             facts.symbols.len() - 1
         }
@@ -1369,7 +1371,7 @@ fn extract_macro_calls(
                 let receiver = parse_macro_receiver(&children, k, src);
                 let args = parse_macro_args(*child, src);
                 facts.calls.push(CallSite {
-                    type_args: 0,
+                    type_args: Vec::new(),
                     ref_args: 0,
                     callee_name: callee.to_string(),
                     receiver,

@@ -6,15 +6,16 @@ use std::sync::Arc;
 use tree_sitter::{Language, Node, Tree};
 
 use crate::ir::{
-    ArgExpr, CallSite, FieldDef, FileFacts, Import, LangId, LocalBinding, ParamDef, PrimitiveType,
+    ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LangId, LocalBinding, MOD_DEFAULT,
+    MOD_NO_BODY, MOD_PRIVATE, MOD_PROTECTED, MOD_PUBLIC, MOD_STATIC, ParamDef, PrimitiveType,
     ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
     normalize_type_name, split_top_level,
 };
 use crate::lang::{
-    LanguageLayer, callback_param_locals, compact_signature, constructor_call,
+    LanguageLayer, callback_param_locals, compact_signature, constructor_call, decl_type_params,
     element_lambda_locals, find_enclosing_scope, memo_receiver, method_ref, named,
     named_child_count, node_span, node_text, project_element, receiver_link,
-    resolve_bounded_type_ref, unwrap_parens, written_type,
+    resolve_bounded_type_ref, unwrap_parens, written_params, written_type, written_type_args,
 };
 
 /// Binds `name` in each of `spans`; `decl_byte` sits one byte before a span because visibility
@@ -481,6 +482,29 @@ fn walk(
             let body = node.child_by_field_name("body");
             let sig = compact_signature(src, node, body.map(|b| b.start_byte()));
             let sym_idx = facts.symbols.len();
+            let mut modifiers = if body.is_none() { MOD_NO_BODY } else { 0 };
+            for m in named(node).into_iter().filter(|c| c.kind() == "modifiers") {
+                let mut c = m.walk();
+                for k in m.children(&mut c) {
+                    modifiers |= match k.kind() {
+                        "public" => MOD_PUBLIC,
+                        "protected" => MOD_PROTECTED,
+                        "private" => MOD_PRIVATE,
+                        "static" => MOD_STATIC,
+                        "default" => MOD_DEFAULT,
+                        _ => 0,
+                    };
+                }
+            }
+            let decl = Decl {
+                modifiers,
+                type_params: decl_type_params(node.child_by_field_name("type_parameters"), src),
+                written_params: node
+                    .child_by_field_name("parameters")
+                    .map(|p| written_params(&extract_params(p, src, &HashMap::new())))
+                    .unwrap_or_default(),
+                written_return: None,
+            };
             facts.symbols.push(SymbolDef {
                 name,
                 owner_type: cur_type.map(str::to_string),
@@ -491,6 +515,7 @@ fn walk(
                 signature: sig,
                 span: node_span(node),
                 locals: Vec::new(),
+                decl,
             });
             // Annotations on the method and its parameters (`@GetMapping(value = "/x")`).
             for child in named(node).into_iter().filter(|c| c.kind() == "modifiers") {
@@ -531,7 +556,7 @@ fn walk(
                 && let Some(name) = node.child_by_field_name("name")
             {
                 facts.calls.push(CallSite {
-                    type_args: 0,
+                    type_args: Vec::new(),
                     ref_args: 0,
                     callee_name: "close".to_string(),
                     receiver: Some(ReceiverExpr::Ident(node_text(name, src).to_string())),
@@ -807,7 +832,7 @@ fn walk(
                     };
                 for (callee_name, at) in keys {
                     facts.calls.push(CallSite {
-                        type_args: 0,
+                        type_args: Vec::new(),
                         ref_args: 0,
                         callee_name,
                         receiver: Some(owner.clone()),
@@ -913,7 +938,7 @@ fn walk(
                     .unwrap_or_default();
                 let line = name_node.start_position().row + 1;
                 facts.calls.push(CallSite {
-                    type_args: 0,
+                    type_args: written_type_args(node.child_by_field_name("type_arguments"), src),
                     ref_args: 0,
                     callee_name: callee,
                     receiver,
@@ -1026,6 +1051,7 @@ fn lombok_symbol(
         signature: format!("{sig} // lombok"),
         span,
         locals: Vec::new(),
+        decl: Default::default(),
     }
 }
 
@@ -1217,6 +1243,7 @@ fn lombok_members(
                 signature: format!("private static final {log_ty} log // lombok"),
                 span,
                 locals: Vec::new(),
+                decl: Default::default(),
             });
         }
     }

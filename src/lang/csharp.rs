@@ -5,15 +5,16 @@ use std::sync::Arc;
 use tree_sitter::{Language, Node, Tree};
 
 use crate::ir::{
-    ArgExpr, CallSite, FieldDef, FileFacts, Import, LangId, LocalBinding, ParamDef, PrimitiveType,
-    ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
-    cs_delegate_sig, normalize_type_name, split_top_level,
+    ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LangId, LocalBinding, MOD_EXPLICIT,
+    MOD_INTERNAL, MOD_OVERRIDE, MOD_PRIVATE, MOD_PROTECTED, MOD_PUBLIC, MOD_RECEIVER, MOD_STATIC,
+    ParamDef, PrimitiveType, ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef,
+    TypeSource, cs_delegate_sig, normalize_type_name, split_top_level,
 };
 use crate::lang::{
     LanguageLayer, callback_param_locals, compact_signature, compact_text, constructor_call,
     element_lambda_locals, find_enclosing_scope, memo_receiver, method_ref, named,
-    named_child_count, node_span, node_text, project_element, receiver_link,
-    resolve_bounded_type_ref, unwrap_parens, written_type,
+    named_child_count, no_ws, node_span, node_text, project_element, receiver_link,
+    resolve_bounded_type_ref, unwrap_parens, written_params, written_type,
 };
 
 pub struct CSharpLayer;
@@ -330,6 +331,7 @@ fn walk(
                 signature: compact_signature(src, node, body_start),
                 span: node_span(node),
                 locals: Vec::new(),
+                decl: Default::default(),
             });
             for child in named(node) {
                 walk(child, src, cur_type, Some(sym_idx), type_bounds, facts);
@@ -467,15 +469,16 @@ fn walk(
                 )
             }));
             let sym_idx = facts.symbols.len();
+            let written = node
+                .child_by_field_name("parameters")
+                .map(|p| extract_params(p, src, &HashMap::new()))
+                .unwrap_or_default();
+            let decl = method_decl(node, src, block, rtype, receiver_param.is_some(), &written);
             for (tp, list) in csharp_constraints(node, src, type_bounds) {
                 if list.is_empty() {
                     continue;
                 }
                 if list.len() >= 2 {
-                    let written = node
-                        .child_by_field_name("parameters")
-                        .map(|p| extract_params(p, src, &HashMap::new()))
-                        .unwrap_or_default();
                     for (w, p) in written.iter().zip(&params) {
                         if w.type_ref.as_ref().is_some_and(|t| t.base == tp) {
                             facts.generics.cs_constraints.push((
@@ -499,6 +502,7 @@ fn walk(
                 signature: sig,
                 span: node_span(node),
                 locals,
+                decl,
             });
             // `: base(n)` / `: this(n)`: a call of the base or own constructor.
             if let Some(init) = named(node)
@@ -551,6 +555,7 @@ fn walk(
                         signature: "top-level statements".to_string(),
                         span: node_span(node.parent().unwrap_or(node)),
                         locals: Vec::new(),
+                        decl: Default::default(),
                     });
                     facts.symbols.len() - 1
                 }
@@ -757,7 +762,7 @@ fn walk(
                 && let Some(receiver) = parse_receiver(target, src)
             {
                 facts.calls.push(CallSite {
-                    type_args: 0,
+                    type_args: Vec::new(),
                     ref_args: 0,
                     callee_name: "this".to_string(),
                     receiver: Some(receiver),
@@ -856,7 +861,7 @@ fn walk(
                     }
                     if let Some(receiver) = parse_receiver(operand, src) {
                         facts.calls.push(CallSite {
-                            type_args: 0,
+                            type_args: Vec::new(),
                             ref_args: 0,
                             callee_name: name.to_string(),
                             receiver: Some(receiver),
@@ -1398,7 +1403,7 @@ fn extract_invocation(
         .unwrap_or_default();
 
     facts.calls.push(CallSite {
-        type_args: type_arg_count(func, src),
+        type_args: written_type_args(func, src),
         ref_args: node
             .child_by_field_name("arguments")
             .map_or(0, ref_arg_mask),
@@ -1798,7 +1803,7 @@ fn conversion_sites(
     };
     for name in names {
         facts.calls.push(CallSite {
-            type_args: 0,
+            type_args: Vec::new(),
             ref_args: 0,
             callee_name: (*name).to_string(),
             receiver: Some(receiver.clone()),
@@ -1808,6 +1813,99 @@ fn conversion_sites(
             line: source.start_position().row + 1,
             byte_offset: source.start_byte(),
         });
+    }
+}
+
+fn cs_type_param_names(list: Node<'_>, src: &[u8]) -> Vec<(String, Option<String>)> {
+    named(list)
+        .into_iter()
+        .filter(|c| c.kind() == "type_parameter")
+        .filter_map(|tp| {
+            let name = tp
+                .child_by_field_name("name")
+                .or_else(|| named(tp).into_iter().rfind(|c| c.kind() == "identifier"))?;
+            Some((node_text(name, src).trim().to_string(), None))
+        })
+        .collect()
+}
+
+/// What the method `node` writes: modifiers, own type parameters (an extension block's first),
+/// written parameter and result types.
+fn method_decl(
+    node: Node<'_>,
+    src: &[u8],
+    block: Option<Node<'_>>,
+    rtype: Option<Node<'_>>,
+    has_receiver_param: bool,
+    written: &[ParamDef],
+) -> Decl {
+    let mut modifiers = 0;
+    for m in named(node).into_iter().filter(|c| c.kind() == "modifier") {
+        modifiers |= match node_text(m, src).trim() {
+            "public" => MOD_PUBLIC,
+            "protected" => MOD_PROTECTED,
+            "internal" => MOD_INTERNAL,
+            "private" => MOD_PRIVATE,
+            "static" => MOD_STATIC,
+            "override" => MOD_OVERRIDE,
+            _ => 0,
+        };
+    }
+    if named(node)
+        .iter()
+        .any(|c| c.kind() == "explicit_interface_specifier")
+    {
+        modifiers |= MOD_EXPLICIT;
+    }
+    // The first parameter, after its attribute lists, starts with `this`.
+    let this_param = node
+        .child_by_field_name("parameters")
+        .and_then(|p| named(p).into_iter().find(|c| c.kind() == "parameter"))
+        .is_some_and(|p| {
+            let mut t = node_text(p, src).trim_start();
+            while t.starts_with('[') {
+                let mut depth = 0;
+                let end = t.char_indices().find(|&(_, c)| {
+                    depth += i32::from(c == '[') - i32::from(c == ']');
+                    depth == 0
+                });
+                t = end.map_or("", |(i, _)| t[i + 1..].trim_start());
+            }
+            t.strip_prefix("this")
+                .is_some_and(|r| r.starts_with(char::is_whitespace))
+        });
+    if this_param || has_receiver_param {
+        modifiers |= MOD_RECEIVER;
+    }
+    fn list_of(n: Node<'_>) -> Option<Node<'_>> {
+        named(n)
+            .into_iter()
+            .find(|c| c.kind() == "type_parameter_list")
+    }
+    let type_params = block
+        .and_then(list_of)
+        .into_iter()
+        .chain(list_of(node))
+        .flat_map(|l| cs_type_param_names(l, src))
+        .collect();
+    let mut written_params = written_params(written);
+    if has_receiver_param && let Some(t) = rtype {
+        written_params.insert(0, no_ws(node_text(t, src)));
+    }
+    let written_return = node
+        .child_by_field_name("returns")
+        .or_else(|| node.child_by_field_name("type"))
+        .map(|n| {
+            let t = node_text(n, src).trim();
+            let t = t.strip_prefix("ref ").map_or(t, str::trim_start);
+            let t = t.strip_prefix("readonly ").map_or(t, str::trim_start);
+            no_ws(t)
+        });
+    Decl {
+        modifiers,
+        type_params,
+        written_params,
+        written_return,
     }
 }
 
@@ -1894,7 +1992,7 @@ fn query_sites(
     let filtered = kinds(&["where_clause", "order_by_clause"]);
     let mut site = |cur: &mut ReceiverExpr, clause: Node<'_>, method: &str, args: Vec<ArgExpr>| {
         facts.calls.push(CallSite {
-            type_args: 0,
+            type_args: Vec::new(),
             ref_args: 0,
             callee_name: method.to_string(),
             receiver: Some(cur.clone()),
@@ -2290,8 +2388,10 @@ fn implicit_array_type(node: Node<'_>, src: &[u8]) -> Option<String> {
 }
 
 /// How many type arguments the call writes (`G<int, string>()`: 2).
-fn type_arg_count(func: Node<'_>, src: &[u8]) -> usize {
-    type_args(func, src).map_or(0, |a| split_top_level(&a, ',').len())
+fn written_type_args(func: Node<'_>, src: &[u8]) -> Vec<String> {
+    type_args(func, src).map_or_else(Vec::new, |a| {
+        split_top_level(&a, ',').iter().map(|t| no_ws(t)).collect()
+    })
 }
 
 /// Bit `i`: argument `i` is written `ref x` or `out x` (anonymous `ref`/`out` tokens of the

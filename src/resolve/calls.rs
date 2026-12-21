@@ -1589,7 +1589,7 @@ impl QuerySession {
                     r => r,
                 };
                 sites.push(CallSite {
-                    type_args: 0,
+                    type_args: Vec::new(),
                     ref_args: 0,
                     callee_name: symbol.to_string(),
                     receiver: Some(receiver),

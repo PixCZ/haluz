@@ -1,7 +1,10 @@
 //! Arguments and arity: whether a call's arguments fit a definition's parameters.
 
 use super::*;
-use crate::ir::{PrimitiveType, cs_delegate_sig};
+use crate::ir::{
+    MOD_EXPLICIT, MOD_INTERNAL, MOD_OVERRIDE, MOD_PROTECTED, MOD_PUBLIC, MOD_RECEIVER,
+    PrimitiveType, cs_delegate_sig,
+};
 
 impl QuerySession {
     pub(super) fn match_call_args(
@@ -262,37 +265,21 @@ pub(super) fn types_compatible(actual: &str, expected: &str) -> bool {
     false
 }
 
-/// The parameter list of `def` and what follows it, from its signature (`cs_tparams` finds it
-/// only for a generic method).
-fn cs_rest(def: &SymbolDef) -> &str {
-    let (tps, rest) = cs_tparams(def);
-    if !tps.is_empty() || !rest.is_empty() {
-        return rest;
-    }
-    let at = def.signature.find(&format!("{}(", def.name));
-    at.map_or("", |i| &def.signature[i + def.name.len()..])
-}
-
 /// How many leading parameters of the extension method `def` the call `receiver.name(..)` fills
 /// with its receiver: 1 for a `this` parameter reached by the instance form, else 0.
 fn cs_ext_shift(def: &SymbolDef, receiver: Option<&ReceiverExpr>) -> usize {
     let Some(class) = def.trait_name.as_deref() else {
         return 0;
     };
-    let mut p = (cs_rest(def).trim_start().strip_prefix('(')).unwrap_or("");
-    p = p.trim_start();
-    while let Some((_, after)) = p.strip_prefix('[').and_then(|r| r.split_once(']')) {
-        p = after.trim_start();
-    }
     let static_form = matches!(receiver, Some(ReceiverExpr::Ident(n)) if n == class);
-    usize::from(p.starts_with("this ") && !static_form)
+    usize::from(def.decl.has(MOD_RECEIVER) && !static_form)
 }
 
 /// Whether the first parameter of the extension method `def` takes a receiver whose type and
 /// bases are `walk` (`cs_ancestry`).
 fn cs_ext_takes(def: &SymbolDef, walk: &[String]) -> bool {
-    let (tps, _) = cs_tparams(def);
-    let Some(p0) = cs_first_param(def) else {
+    let tps = cs_tps(def);
+    let Some(p0) = cs_written(def).and_then(|w| w.first().cloned()) else {
         return false;
     };
     extends_any(&p0)
@@ -340,7 +327,7 @@ pub(super) fn cs_spells(raw: &str, def: &SymbolDef) -> bool {
         .map(squeeze)
         .filter(|s| !s.is_empty())
         .collect();
-    (def.signature.ends_with("...") || arity == cs_tparams(def).0.len())
+    arity == def.decl.type_params.len()
         && want.len() == def.params.len()
         && def.params.iter().zip(&want).all(|(p, w)| {
             (p.type_ref.as_ref()).is_some_and(|t| squeeze(&format!("{}{}", p.mode, t.raw)) == *w)
@@ -419,44 +406,31 @@ fn cs_widens(from: &str, to: &str) -> bool {
     to_any.contains(&to) || (from == "char" && to == "ushort")
 }
 
-/// The method's own type parameters and what follows them, read from its signature
-/// (`Gn<T, U>(T a) where T : I` -> `T`, `U` and `(T a) where T : I`). Takes the occurrence of
-/// `Name<..>` that the parameter list follows (`Maybe<T> Maybe<T>(T v)` has two).
-fn cs_tparams(def: &SymbolDef) -> (Vec<&str>, &str) {
-    let open = format!("{}<", def.name);
-    def.signature
-        .match_indices(&open)
-        .find_map(|(i, _)| {
-            let (list, rest) = def.signature.get(i + open.len()..)?.split_once('>')?;
-            rest.trim_start()
-                .starts_with('(')
-                .then(|| (list.split(',').map(str::trim).collect(), rest))
-        })
-        .unwrap_or_default()
+/// The method's own type parameters as written (an extension block's first).
+fn cs_tps(def: &SymbolDef) -> Vec<&str> {
+    def.decl.type_params.iter().map(|t| t.0.as_str()).collect()
+}
+
+/// The parameter types as written, without spaces, one per `def.params`: a constrained
+/// parameter's `type_ref` holds its bound, not `T`. `None`: the field is not filled.
+fn cs_written(def: &SymbolDef) -> Option<&[String]> {
+    (def.decl.written_params.len() == def.params.len()).then_some(&def.decl.written_params[..])
 }
 
 /// C# §7.5.2: a class or struct member declared `private` or with no access modifier.
 pub(super) fn cs_private(f: &FileFacts, s: &SymbolDef) -> bool {
-    let head = s.signature.split('(').next().unwrap_or("");
-    let has = |w: &str| head.split_whitespace().any(|t| t == w);
     let in_class = f.types.iter().any(|t| {
         Some(t.name.as_str()) == cs_declaring(s)
             && matches!(t.kind, TypeKind::Class | TypeKind::Struct)
     });
-    // An attribute or an explicit interface member (`void I.M()`) in the head: not judged.
-    in_class
-        && !head.contains(['[', '.'])
-        && !["public", "protected", "internal"].iter().any(|w| has(w))
+    // An explicit interface member (`void I.M()`) is not judged.
+    in_class && !s.decl.has(MOD_EXPLICIT) && !s.decl.has(MOD_PUBLIC | MOD_PROTECTED | MOD_INTERNAL)
 }
 
 /// Whether the method is declared `override` (also `sealed override`, `abstract override`);
-/// `None` when its head is not read (`void I.M()`, a name not followed by `(` or `<`).
+/// `None` for an explicit interface member (`void I.M()`).
 fn cs_overrides(s: &SymbolDef) -> Option<bool> {
-    let head = [format!(" {}(", s.name), format!(" {}<", s.name)]
-        .iter()
-        .find_map(|m| s.signature.split_once(m.as_str()))?
-        .0;
-    Some(head.split_whitespace().any(|w| w == "override"))
+    (!s.decl.has(MOD_EXPLICIT)).then(|| s.decl.has(MOD_OVERRIDE))
 }
 
 /// Whether `recv.callee(..)` on an `object` binds a virtual of `object` that `owner` overrides.
@@ -483,13 +457,6 @@ pub(super) fn cs_object_virtual(
         })
 }
 
-/// `void I.M()`: an explicit interface member; lookup on its class does not find it (§19.6.2).
-fn cs_explicit_member(s: &SymbolDef) -> bool {
-    [format!(".{}(", s.name), format!(".{}<", s.name)]
-        .iter()
-        .any(|m| s.signature.contains(m.as_str()))
-}
-
 /// Whether `text` names one of `words` as a whole identifier.
 fn cs_mentions(text: &str, words: &[&str]) -> bool {
     text.split(|c: char| !c.is_alphanumeric() && c != '_')
@@ -500,68 +467,15 @@ fn cs_mentions(text: &str, words: &[&str]) -> bool {
 /// constrained `T` (`T Build<T>() where T : IMake<T>`, `T Self()` in `Crtp<T> where T : ..`);
 /// any other type as `return_type` has it. `params`: the type parameters in scope.
 fn cs_written_return(def: &SymbolDef, params: &[&str]) -> Option<String> {
-    let word = [format!(" {}(", def.name), format!(" {}<", def.name)]
-        .iter()
-        .find_map(|m| def.signature.split_once(m.as_str()))
-        .and_then(|(head, _)| head.rsplit(' ').next())
+    let word = def
+        .decl
+        .written_return
+        .as_deref()
         .map(|w| w.trim_end_matches('?'));
     match word {
         Some(w) if params.contains(&w) => Some(w.to_string()),
         _ => def.return_type.as_ref().map(|t| t.raw.clone()),
     }
-}
-
-/// The parameter types as the signature writes them, without spaces, one per `def.params`: a
-/// constrained parameter's `type_ref` holds its bound, not `T`. `rest`: the signature from the
-/// parameter list on (`cs_tparams`). `None`: the list was cut or is not read.
-/// The type of one written parameter: `[NotNull] this T item = default` gives `T`.
-fn cs_param_type(p: &str) -> Option<String> {
-    let mut p = p.split(" = ").next().unwrap_or(p).trim();
-    while let Some((_, after)) = p.strip_prefix('[').and_then(|r| r.split_once(']')) {
-        p = after.trim_start();
-    }
-    let (ty, _name) = p.rsplit_once(' ')?;
-    Some(
-        ty.split_whitespace()
-            .filter(|w| {
-                !matches!(
-                    *w,
-                    "this" | "ref" | "out" | "in" | "params" | "scoped" | "readonly"
-                )
-            })
-            .collect::<String>(),
-    )
-}
-
-/// The first written parameter, also when the stored signature is cut short after it.
-fn cs_first_param(def: &SymbolDef) -> Option<String> {
-    if let Some(p) = cs_written_params(def, cs_rest(def)).and_then(|p| p.into_iter().next()) {
-        return Some(p);
-    }
-    let list = cs_rest(def).trim_start().strip_prefix('(')?;
-    let mut parts = split_top_level(list, ',').into_iter();
-    let first = parts.next()?;
-    // A first piece with no comma after it may itself be the cut one.
-    parts.next().and(cs_param_type(first))
-}
-
-fn cs_written_params(def: &SymbolDef, rest: &str) -> Option<Vec<String>> {
-    let list = rest.trim_start().strip_prefix('(')?;
-    let mut depth = 1;
-    let end = list.char_indices().find_map(|(i, c)| {
-        match c {
-            '(' | '<' | '[' => depth += 1,
-            ')' | '>' | ']' => depth -= 1,
-            _ => {}
-        }
-        (depth == 0).then_some(i)
-    })?;
-    let types: Vec<String> = split_top_level(&list[..end], ',')
-        .into_iter()
-        .filter(|p| !p.trim().is_empty())
-        .map(cs_param_type)
-        .collect::<Option<_>>()?;
-    (types.len() == def.params.len()).then_some(types)
 }
 
 /// §12.6.3.9-10: the bounds the argument type `a` gives the type parameters `tps` named in the
@@ -619,7 +533,7 @@ fn cs_site<'f>(
     let sites = || {
         facts.calls.iter().filter(|c| {
             c.callee_name == name
-                && c.type_args == 0
+                && c.type_args.is_empty()
                 && c.enclosing_symbol == enclosing_sym
                 && c.args.len() == arg_count
                 && match receiver {
@@ -948,9 +862,8 @@ impl QuerySession {
                 && matches!(s.name.as_str(), "Select" | "Where")
                 && s.params.len() == 1
         }) {
-            let (tps, _) = cs_tparams(s);
-            let Some(p) = cs_written_params(s, cs_rest(s)).and_then(|p| p.into_iter().next())
-            else {
+            let tps = cs_tps(s);
+            let Some(p) = cs_written(s).and_then(|w| w.first().cloned()) else {
                 continue;
             };
             let Some(first) = cs_delegate_sig(&p).and_then(|(ps, _)| ps.first().copied()) else {
@@ -1112,9 +1025,7 @@ impl QuerySession {
         let converts = |n: &str| {
             self.files.values().any(|f| {
                 f.types.iter().any(|td| td.name == n)
-                    && f.symbols
-                        .iter()
-                        .any(|s| s.signature.contains("implicit operator"))
+                    && f.symbols.iter().any(|s| s.name == "op_Implicit")
             })
         };
         if converts(&bt) || converts(&bp) {
@@ -1170,24 +1081,19 @@ impl QuerySession {
         if !arity_fits(def, n) {
             return None;
         }
-        let (tps, rest) = cs_tparams(def);
+        let tps = cs_tps(def);
         // §12.6.4.2: written type arguments pick the methods with that many type parameters.
         // Without them every type parameter is inferred (§12.6.3), so the parameter list has to
-        // mention it. A signature `compact_signature` cut (`...`) is not judged. The list is read
-        // from the signature: a constrained parameter's `type_ref` is its bound, not `T`.
-        if !def.signature.ends_with("...") {
-            let list = rest.split(" where ").next().unwrap_or(rest);
-            let inferable = |tp: &&str| {
-                list.split(|c: char| !c.is_alphanumeric() && c != '_')
-                    .any(|w| w == *tp)
-            };
-            let fits = match call.type_args {
-                0 => tps.iter().all(inferable),
-                n => n == tps.len(),
-            };
-            if !fits {
-                return None;
-            }
+        // mention it. The written types are read: a constrained parameter's `type_ref` is its
+        // bound, not `T`.
+        let written = cs_written(def).unwrap_or_default();
+        let inferable = |tp: &&str| written.iter().any(|w| cs_mentions(w, &[*tp]));
+        let fits = match call.type_args.len() {
+            0 => tps.iter().all(inferable),
+            n => n == tps.len(),
+        };
+        if !fits {
+            return None;
         }
         let defaults = n < def.params.iter().filter(|p| !p.is_variadic).count();
         let mut fit = CsFit {
@@ -1513,7 +1419,7 @@ impl QuerySession {
                     && s.trait_name.is_none()
                     && s.name == call.callee_name
                     && between.iter().any(|b| b == o)
-                    && !cs_explicit_member(s)
+                    && !s.decl.has(MOD_EXPLICIT)
                     // §7.5: a private method is a candidate only inside its type.
                     && !(cs_private(f, s) && call.enclosing_type.as_deref() != Some(o));
                 if !found {
@@ -1672,7 +1578,7 @@ impl QuerySession {
                             && arity_fits(s, arg_count)
                             // §12.6.4.2: written type arguments pick the methods with that many.
                             && written.is_none_or(|w| {
-                                cs_tparams(s).0.len() == split_top_level(w, ',').len()
+                                s.decl.type_params.len() == split_top_level(w, ',').len()
                             })
                     })
                     .collect();
@@ -1810,7 +1716,7 @@ impl QuerySession {
         written: Option<&str>,
         plain: bool,
     ) -> Option<String> {
-        let (tps, rest) = cs_tparams(def);
+        let tps = cs_tps(def);
         let scope: Vec<&str> = tps.iter().chain(type_params).copied().collect();
         let mut ret = cs_written_return(def, &scope)?;
         if let Some(q) = def
@@ -1856,7 +1762,7 @@ impl QuerySession {
                         arg_count,
                         &def.name,
                     )?;
-                    self.cs_infer(facts, site, def, &tps, rest, true)?
+                    self.cs_infer(facts, site, def, &tps, true)?
                 }
             };
             if needed.iter().any(|t| !own.iter().any(|(p, _)| p == t)) {
@@ -1885,7 +1791,6 @@ impl QuerySession {
         site: &CallSite,
         def: &SymbolDef,
         tps: &[&str],
-        rest: &str,
         outputs: bool,
     ) -> Option<Vec<(String, String)>> {
         let depth = CS_INFER_DEPTH.get();
@@ -1893,7 +1798,7 @@ impl QuerySession {
             return None;
         }
         CS_INFER_DEPTH.set(depth + 1);
-        let found = self.cs_infer_args(facts, site, def, tps, rest, outputs);
+        let found = self.cs_infer_args(facts, site, def, tps, outputs);
         CS_INFER_DEPTH.set(depth);
         found
     }
@@ -1904,10 +1809,9 @@ impl QuerySession {
         site: &CallSite,
         def: &SymbolDef,
         tps: &[&str],
-        rest: &str,
         outputs: bool,
     ) -> Option<Vec<(String, String)>> {
-        let params = cs_written_params(def, rest)?;
+        let params = cs_written(def)?.to_vec();
         let types = self.cs_arg_types(facts, site);
         let named = |text: &str| -> Vec<&str> {
             tps.iter()
@@ -2116,7 +2020,7 @@ impl QuerySession {
     ) -> Option<String> {
         let (sym, ty) = (site.enclosing_symbol, site.enclosing_type.as_deref());
         let per_def = |def: &SymbolDef, type_params: &[&str], subst: &[(String, String)]| {
-            (!group || cs_tparams(def).0.is_empty()).then_some(())?;
+            (!group || def.decl.type_params.is_empty()).then_some(())?;
             self.cs_result_raw(
                 facts,
                 sym,
@@ -2158,21 +2062,21 @@ impl QuerySession {
         // The call the lambda is passed to, found by where the lambda starts.
         let site = facts.calls.iter().find(|c| {
             c.callee_name == method
-                && c.type_args == 0
+                && c.type_args.is_empty()
                 && c.args.len() == arg_count
                 && matches!(c.args.get(arg_index), Some(ArgExpr::Lambda { at: a, .. }) if *a == at)
         })?;
         let per_def = |def: &SymbolDef, type_params: &[&str], subst: &[(String, String)]| {
-            let (tps, rest) = cs_tparams(def);
+            let tps = cs_tps(def);
             // A lambda a `params` array takes is not read.
             let slot = arg_index + cs_ext_shift(def, receiver);
             let param = def.params.get(slot).filter(|p| !p.is_variadic)?;
-            // The delegate type as the signature writes it; a method with no type parameters
-            // of its own has no list `cs_tparams` finds, its parameter holds the type.
+            // The delegate type as written; with no type parameters of its own the parameter
+            // holds it (a class-level constrained `T` makes the two differ: deliberate).
             let delegate = if tps.is_empty() {
                 squeeze(&param.type_ref.as_ref()?.raw)
             } else {
-                cs_written_params(def, rest)?.get(slot)?.clone()
+                cs_written(def)?.get(slot)?.clone()
             };
             let (ps, _) = cs_delegate_sig(&delegate)?;
             let raw = *ps.get(param_index)?;
@@ -2190,7 +2094,7 @@ impl QuerySession {
                 .collect();
             if !needed.is_empty() {
                 // The first phase alone: see `cs_infer`.
-                let own = self.cs_infer(facts, site, def, &tps, rest, false)?;
+                let own = self.cs_infer(facts, site, def, &tps, false)?;
                 if needed.iter().any(|t| !own.iter().any(|(p, _)| p == t)) {
                     return None;
                 }
@@ -2228,12 +2132,11 @@ impl QuerySession {
         depth: u8,
     ) {
         // Only a method with type parameters of its own infers from them.
-        let open = format!("{method}<");
         let generic = std::iter::once(facts)
             .chain(self.files.values())
             .filter(|f| f.lang == LangId::CSharp)
             .flat_map(|f| &f.symbols)
-            .any(|s| s.name == method && s.signature.contains(&open));
+            .any(|s| s.name == method && !s.decl.type_params.is_empty());
         if !generic {
             return;
         }
@@ -2271,7 +2174,7 @@ impl QuerySession {
         let blind = self.blind_hits;
         for (at, value) in values {
             let here = CallSite {
-                type_args: 0,
+                type_args: Vec::new(),
                 ref_args: 0,
                 callee_name: String::new(),
                 receiver: None,

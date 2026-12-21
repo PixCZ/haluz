@@ -389,7 +389,7 @@ impl QuerySession {
             }
             let innermost = held_at(u.at).and_then(|(_, inner)| *inner);
             let site = CallSite {
-                type_args: 0,
+                type_args: Vec::new(),
                 ref_args: 0,
                 callee_name: symbol.to_string(),
                 receiver: None,

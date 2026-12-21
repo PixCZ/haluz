@@ -25,8 +25,8 @@ use std::sync::{Arc, Mutex};
 use tree_sitter::{Language, Node, Tree};
 
 use crate::ir::{
-    ArgExpr, CallSite, FileFacts, Import, LangId, LocalBinding, ReceiverExpr, Span, SymbolDef,
-    SymbolKind, TypeRef, TypeSource, normalize_type_name,
+    ArgExpr, CallSite, FileFacts, Import, LangId, LocalBinding, ParamDef, ReceiverExpr, Span,
+    SymbolDef, SymbolKind, TypeRef, TypeSource, normalize_type_name,
 };
 use crate::search::MAX_FILE_BYTES;
 
@@ -185,6 +185,7 @@ fn collect_top_level_var(lang: LangId, node: Node<'_>, src: &[u8], out: &mut Vec
             signature: format!("{keyword}{}", compact_signature(src, decl, None)),
             span,
             locals: Vec::new(),
+            decl: Default::default(),
         });
     };
     match (lang, node.kind()) {
@@ -1278,6 +1279,60 @@ pub fn line_from_byte(src: &str, byte_offset: usize) -> usize {
         .count()
 }
 
+/// `text` with all whitespace removed.
+pub fn no_ws(text: &str) -> String {
+    text.split_whitespace().collect()
+}
+
+/// Each parameter's type as written without spaces (`""` when it has none); call it on
+/// `extract_params(.., &HashMap::new())` so bounds are not substituted.
+pub fn written_params(params: &[ParamDef]) -> Vec<String> {
+    params
+        .iter()
+        .map(|p| {
+            p.type_ref
+                .as_ref()
+                .map_or_else(String::new, |t| no_ws(&t.raw))
+        })
+        .collect()
+}
+
+/// The own type parameters of a Java/TypeScript declaration with their bounds as written.
+pub fn decl_type_params(list: Option<Node<'_>>, src: &[u8]) -> Vec<(String, Option<String>)> {
+    let Some(list) = list else {
+        return Vec::new();
+    };
+    named(list)
+        .into_iter()
+        .filter(|tp| tp.kind() == "type_parameter")
+        .filter_map(|tp| {
+            let name = tp.child_by_field_name("name").or_else(|| {
+                named(tp)
+                    .into_iter()
+                    .find(|c| matches!(c.kind(), "type_identifier" | "identifier"))
+            })?;
+            let bound = tp
+                .child_by_field_name("constraint")
+                .or_else(|| named(tp).into_iter().find(|c| c.kind() == "type_bound"))
+                .map(|b| {
+                    let t = node_text(b, src).trim();
+                    no_ws(t.strip_prefix("extends").unwrap_or(t))
+                });
+            Some((node_text(name, src).to_string(), bound))
+        })
+        .collect()
+}
+
+/// The written type arguments of a Java/TypeScript call (`type_arguments` node), no spaces.
+pub fn written_type_args(list: Option<Node<'_>>, src: &[u8]) -> Vec<String> {
+    list.map_or_else(Vec::new, |l| {
+        named(l)
+            .into_iter()
+            .map(|t| no_ws(node_text(t, src)))
+            .collect()
+    })
+}
+
 pub fn compact_signature(src: &[u8], node: Node<'_>, body_start_byte: Option<usize>) -> String {
     let start = node.start_byte();
     let end = body_start_byte
@@ -1347,7 +1402,7 @@ pub fn constructor_call(
         return None;
     }
     Some(CallSite {
-        type_args: 0,
+        type_args: Vec::new(),
         ref_args: 0,
         callee_name: name,
         receiver: None,
@@ -1369,7 +1424,7 @@ pub fn method_ref(
     cur_sym: Option<usize>,
 ) -> CallSite {
     CallSite {
-        type_args: 0,
+        type_args: Vec::new(),
         ref_args: 0,
         callee_name: node_text(name, src).to_string(),
         receiver,

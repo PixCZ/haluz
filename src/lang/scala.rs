@@ -228,6 +228,7 @@ fn walk(
                 signature: sig,
                 span: node_span(node),
                 locals: Vec::new(),
+                decl: Default::default(),
             });
             if let Some(b) = body {
                 walk(b, src, cur_type, Some(sym_idx), facts);
@@ -337,7 +338,7 @@ fn extract_call(
         .map(|a| parse_args(a, src))
         .unwrap_or_default();
     facts.calls.push(CallSite {
-        type_args: 0,
+        type_args: Vec::new(),
         ref_args: 0,
         callee_name,
         receiver,

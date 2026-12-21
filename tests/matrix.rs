@@ -15646,6 +15646,41 @@ class Run
         ],
     },
     Case {
+        lang: "csharp-spec-decl-long-attribute",
+        files: &[(
+            "Ext.cs",
+            r#"using System.Collections.Generic;
+using System.Linq;
+namespace App;
+public class Row { public int Id; }
+public static class RowExt
+{
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Microsoft.Design", "CA1062:ValidateArgumentsOfPublicMethods", Justification = "checked by the caller")]
+    public static IQueryable<Row> Neither(this IQueryable<Row> query, int c) => query;
+    public static IQueryable<Row> Either(this IQueryable<Row> query, int c) => query;
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Microsoft.Design", "CA1062:ValidateArgumentsOfPublicMethods", Justification = "checked by the caller")]
+    public static T Pick<T>(this IEnumerable<T> xs, int c) => default;
+}
+public class Other { public static IQueryable<Row> Neither(IQueryable<Row> q, int c) => q; }
+public class Repo
+{
+    void Run(IQueryable<Row> q, List<Row> rows)
+    {
+        q.Neither(1); // n-long
+        q.Either(1); // e-short
+        rows.Pick(2).Id.ToString(); // p-long
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("RowExt.Neither", "// n-long", "extension"),
+            Has("RowExt.Either", "// e-short", "exact: extension"),
+            Has("RowExt.Pick", "// p-long", "extension"),
+            Not("Other.Neither", "// n-long", ""),
+        ],
+    },
+    Case {
         lang: "csharp-spec-extension-queryable-ternary",
         files: &[
             (

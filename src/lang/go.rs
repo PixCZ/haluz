@@ -246,6 +246,7 @@ fn walk(
                 signature: sig,
                 span: node_span(node),
                 locals: body.map_or_else(Vec::new, |b| result_locals(node, b, src)),
+                decl: Default::default(),
             });
             // Only for the interface literals a signature writes.
             for sig_part in ["type_parameters", "parameters", "result"] {
@@ -402,7 +403,7 @@ fn walk(
                 .filter(|n| n.kind() == "type_identifier")
             {
                 facts.calls.push(CallSite {
-                    type_args: 0,
+                    type_args: Vec::new(),
                     ref_args: 0,
                     callee_name: node_text(name, src).to_string(),
                     receiver: None,
@@ -794,6 +795,7 @@ fn extract_interface_method(node: Node<'_>, src: &[u8], owner: &str, facts: &mut
         signature: compact_signature(src, node, None),
         span: node_span(node),
         locals: Vec::new(),
+        decl: Default::default(),
     });
 }
 
@@ -837,7 +839,7 @@ fn extract_call(
         .unwrap_or_default();
 
     facts.calls.push(CallSite {
-        type_args: 0,
+        type_args: Vec::new(),
         ref_args: 0,
         callee_name,
         receiver,

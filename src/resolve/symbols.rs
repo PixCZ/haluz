@@ -262,6 +262,7 @@ impl QuerySession {
                             signature,
                             span: f.span,
                             locals: Vec::new(),
+                            decl: Default::default(),
                         },
                     });
                 }

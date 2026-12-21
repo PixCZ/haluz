@@ -252,6 +252,7 @@ fn walk_ruby(
                 signature: compact_signature(src, node, body.map(|b| b.start_byte())),
                 span: node_span(node),
                 locals: Vec::new(),
+                decl: Default::default(),
             });
             if let Some(b) = body {
                 walk_ruby(b, src, cur_type, Some(sym_idx), facts);
@@ -365,7 +366,7 @@ fn walk_ruby(
             if let Some(m) = node.child_by_field_name("method") {
                 let line = m.start_position().row + 1;
                 facts.calls.push(CallSite {
-                    type_args: 0,
+                    type_args: Vec::new(),
                     ref_args: 0,
                     callee_name: node_text(m, src).to_string(),
                     // An unrecognised receiver (`list[0].save`) stays unknown instead of `self`.
@@ -450,6 +451,7 @@ fn walk_ruby(
                         signature: compact_signature(src, node, Some(block.start_byte())),
                         span: node_span(node),
                         locals: Vec::new(),
+                        decl: Default::default(),
                     });
                     let mut c = node.walk();
                     for child in node.named_children(&mut c) {
@@ -494,6 +496,7 @@ fn walk_ruby(
                                 signature: compact_signature(src, node, None),
                                 span: node_span(node),
                                 locals: Vec::new(),
+                                decl: Default::default(),
                             });
                         }
                     }
@@ -662,6 +665,7 @@ fn walk_swift(
                 signature: compact_signature(src, node, body.map(|b| b.start_byte())),
                 span: node_span(node),
                 locals: Vec::new(),
+                decl: Default::default(),
             });
             if let Some(b) = body {
                 walk_swift(b, src, cur_type, Some(sym_idx), facts);
@@ -699,7 +703,7 @@ fn walk_swift(
                 let line = suf.start_position().row + 1;
                 let recv = chain_receiver(obj, src, "target", "suffix");
                 facts.calls.push(CallSite {
-                    type_args: 0,
+                    type_args: Vec::new(),
                     ref_args: 0,
                     callee_name: callee,
                     receiver: recv,
@@ -1088,7 +1092,7 @@ fn walk_dart(
                 ) && let Some(prop) = func.child_by_field_name("property")
                 {
                     facts.calls.push(CallSite {
-                        type_args: 0,
+                        type_args: Vec::new(),
                         ref_args: 0,
                         callee_name: node_text(prop, src).to_string(),
                         receiver: dart_object(func, src),
@@ -1244,6 +1248,7 @@ fn dart_symbol(
         signature: compact_signature(src, node, body.map(|b| b.start_byte())),
         span: node_span(node),
         locals: Vec::new(),
+        decl: Default::default(),
     });
     Some(sym_idx)
 }
@@ -1555,7 +1560,7 @@ fn dart_cascade_call(
     let args = cc.child_by_field_name("arguments");
     let method = node_text(prop, src).to_string();
     facts.calls.push(CallSite {
-        type_args: 0,
+        type_args: Vec::new(),
         ref_args: 0,
         callee_name: method.clone(),
         receiver: recv.clone(),
@@ -1710,6 +1715,7 @@ fn walk_lua(
                     signature: compact_signature(src, stmt, body.map(|b| b.start_byte())),
                     span: node_span(stmt),
                     locals: Vec::new(),
+                    decl: Default::default(),
                 });
                 if let Some(b) = body {
                     walk_lua(b, src, owner_clone.as_deref(), Some(sym_idx), facts);
@@ -1764,7 +1770,7 @@ fn walk_lua(
             {
                 let line = meth.start_position().row + 1;
                 facts.calls.push(CallSite {
-                    type_args: 0,
+                    type_args: Vec::new(),
                     ref_args: 0,
                     callee_name: node_text(meth, src).to_string(),
                     receiver: chain_receiver(tbl, src, "table", "field"),
@@ -1883,6 +1889,7 @@ fn walk_elixir(
                         signature: compact_signature(src, node, do_block.map(|b| b.start_byte())),
                         span: node_span(node),
                         locals: Vec::new(),
+                        decl: Default::default(),
                     });
                     if let Some(g) = guard {
                         walk_elixir(g, src, cur_type, Some(sym_idx), facts);
@@ -1964,7 +1971,7 @@ fn walk_elixir(
                 ) {
                     let line = right.start_position().row + 1;
                     facts.calls.push(CallSite {
-                        type_args: 0,
+                        type_args: Vec::new(),
                         ref_args: 0,
                         callee_name: node_text(right, src).to_string(),
                         receiver: Some(ReceiverExpr::Ident(normalize_type_name(node_text(
@@ -2105,6 +2112,7 @@ fn walk_zig(
                 signature: compact_signature(src, node, Some(block.start_byte())),
                 span: node_span(node),
                 locals: Vec::new(),
+                decl: Default::default(),
             });
             walk_zig(block, src, cur_type, Some(sym_idx), facts);
             return;
@@ -2160,6 +2168,7 @@ fn walk_zig(
                 signature: compact_signature(src, node, body.map(|b| b.start_byte())),
                 span: node_span(node),
                 locals: Vec::new(),
+                decl: Default::default(),
             });
             if let Some(b) = body {
                 walk_zig(b, src, cur_type, Some(sym_idx), facts);
@@ -2177,7 +2186,7 @@ fn walk_zig(
                 let line = mem.start_position().row + 1;
                 let recv = chain_receiver(obj, src, "object", "member");
                 facts.calls.push(CallSite {
-                    type_args: 0,
+                    type_args: Vec::new(),
                     ref_args: 0,
                     callee_name: node_text(mem, src).to_string(),
                     receiver: recv,
@@ -2251,7 +2260,7 @@ fn plain_call(
     call: Node<'_>,
 ) -> CallSite {
     CallSite {
-        type_args: 0,
+        type_args: Vec::new(),
         ref_args: 0,
         callee_name: node_text(callee, src).to_string(),
         receiver: None,
@@ -2307,6 +2316,7 @@ fn walk_bash(node: Node<'_>, src: &[u8], cur_sym: Option<usize>, facts: &mut Fil
                     signature: compact_signature(src, node, body.map(|b| b.start_byte())),
                     span: node_span(node),
                     locals: Vec::new(),
+                    decl: Default::default(),
                 });
             }
         }
@@ -2358,6 +2368,7 @@ fn walk_markdown(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
                     .to_string(),
                 span,
                 locals: Vec::new(),
+                decl: Default::default(),
             });
         }
         return;
@@ -2447,6 +2458,7 @@ fn walk_proto(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
                                     signature: compact_signature(src, member, None),
                                     span: node_span(member),
                                     locals: Vec::new(),
+                                    decl: Default::default(),
                                 });
                             }
                         }
