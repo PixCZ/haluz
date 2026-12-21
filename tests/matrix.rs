@@ -1540,6 +1540,14 @@ const GAPS: &[Case] = &[
             Has("Base.#r", "// ap-priv", "exact"),
         ],
     },
+    Case {
+        lang: "ts-spec-global-augmentation",
+        files: &[(
+            "g.ts",
+            "export {};\ndeclare global {\n  interface String { shout(): void; }\n}\nString.prototype.shout = function () {};\n\"x\".shout(); // ga-lit\n",
+        )],
+        checks: &[Has("String.shout", "// ga-lit", "exact")],
+    },
     // A bare free-function query: a typed value's call of the name is its type's method, listed
     // as probable; the module-qualified call is the function's.
     Case {

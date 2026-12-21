@@ -1947,9 +1947,18 @@ fn extract_call(
             let Some(prop) = func.child_by_field_name("property") else {
                 return;
             };
-            let recv = func
-                .child_by_field_name("object")
-                .and_then(|o| parse_receiver(o, src));
+            let recv = func.child_by_field_name("object").and_then(|o| {
+                if facts.lang == LangId::TypeScript
+                    && matches!(
+                        unwrap_await_and_parens(o).kind(),
+                        "string" | "template_string"
+                    )
+                {
+                    Some(ReceiverExpr::Cast("String".to_string()))
+                } else {
+                    parse_receiver(o, src)
+                }
+            });
             (
                 node_text(prop, src).to_string(),
                 recv,
