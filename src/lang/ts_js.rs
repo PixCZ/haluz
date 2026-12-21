@@ -552,7 +552,10 @@ fn walk(
                 .child_by_field_name("return_type")
                 .map(|t| resolve_bounded_type_ref(strip_type_colon(node_text(t, src)), &fn_bounds))
                 .or_else(|| body.and_then(|b| constructed_type(b, src)));
-            let owner = cur_type.filter(|_| node.kind() != "pair");
+            let owner = cur_type.filter(|_| {
+                node.kind() != "pair"
+                    || (facts.lang == LangId::TypeScript && is_direct_const_object_member(node))
+            });
             let idx = facts.symbols.len();
             facts.symbols.push(SymbolDef {
                 name: node_text(name_node, src)
@@ -711,7 +714,12 @@ fn walk(
                     let is_fn_def = d
                         .child_by_field_name("value")
                         .is_some_and(|v| v.kind() == "arrow_function");
-                    if !is_fn_def {
+                    if is_fn_def {
+                        continue;
+                    }
+                    if let Some((name, obj)) = ts_const_object_literal(node, d, src, facts.lang) {
+                        walk_const_object(obj, &name, src, cur_type, type_bounds, facts);
+                    } else {
                         walk(d, src, cur_type, cur_sym, type_bounds, facts);
                     }
                 }
@@ -1410,6 +1418,96 @@ fn pattern_names(node: Node<'_>, src: &[u8], out: &mut Vec<String>) {
     }
 }
 
+fn unwrap_satisfies_and_parens(mut node: Node<'_>) -> Node<'_> {
+    while matches!(
+        node.kind(),
+        "parenthesized_expression" | "satisfies_expression"
+    ) {
+        let Some(inner) = node.named_child(0) else {
+            break;
+        };
+        node = inner;
+    }
+    node
+}
+
+fn is_const_object_fn_member(member: Node<'_>) -> bool {
+    member.kind() == "method_definition"
+        || (member.kind() == "pair"
+            && member
+                .child_by_field_name("value")
+                .is_some_and(|v| matches!(v.kind(), "arrow_function" | "function_expression")))
+}
+
+fn ts_const_object_literal<'a>(
+    decl_list: Node<'a>,
+    declarator: Node<'a>,
+    src: &[u8],
+    lang: LangId,
+) -> Option<(String, Node<'a>)> {
+    if lang != LangId::TypeScript
+        || decl_list.kind() != "lexical_declaration"
+        || !decl_list.child(0).is_some_and(|k| k.kind() == "const")
+        || declarator.child_by_field_name("type").is_some()
+    {
+        return None;
+    }
+    let name = declarator
+        .child_by_field_name("name")
+        .filter(|n| n.kind() == "identifier")?;
+    let obj = unwrap_satisfies_and_parens(declarator.child_by_field_name("value")?);
+    if obj.kind() != "object" {
+        return None;
+    }
+    let mut c = obj.walk();
+    let has_fn = obj.named_children(&mut c).any(is_const_object_fn_member);
+    has_fn.then(|| (node_text(name, src).to_string(), obj))
+}
+
+fn is_direct_const_object_member(pair: Node<'_>) -> bool {
+    let Some(obj) = pair.parent().filter(|p| p.kind() == "object") else {
+        return false;
+    };
+    let mut p = obj.parent();
+    while let Some(n) = p {
+        if matches!(
+            n.kind(),
+            "parenthesized_expression" | "satisfies_expression"
+        ) {
+            p = n.parent();
+        } else {
+            break;
+        }
+    }
+    let Some(decl) = p.filter(|n| n.kind() == "variable_declarator") else {
+        return false;
+    };
+    decl.parent().is_some_and(|l| {
+        l.kind() == "lexical_declaration" && l.child(0).is_some_and(|k| k.kind() == "const")
+    }) && decl.child_by_field_name("type").is_none()
+        && decl
+            .child_by_field_name("name")
+            .is_some_and(|n| n.kind() == "identifier")
+}
+
+fn walk_const_object(
+    obj: Node<'_>,
+    name: &str,
+    src: &[u8],
+    outer_type: Option<&str>,
+    type_bounds: &HashMap<String, String>,
+    facts: &mut FileFacts,
+) {
+    let mut c = obj.walk();
+    for member in obj.named_children(&mut c) {
+        if is_const_object_fn_member(member) {
+            walk(member, src, Some(name), None, type_bounds, facts);
+        } else {
+            walk(member, src, outer_type, None, type_bounds, facts);
+        }
+    }
+}
+
 fn extract_var_decls(
     node: Node<'_>,
     src: &[u8],
@@ -1649,7 +1747,23 @@ fn extract_var_decls(
         }
         if name_node.kind() == "identifier" {
             let name = node_text(name_node, src).to_string();
-            let source = if let Some(ann) = child.child_by_field_name("type") {
+            let const_obj = if cur_sym.is_none() {
+                ts_const_object_literal(node, child, src, facts.lang)
+            } else {
+                None
+            };
+            let source = if let Some((_, obj)) = const_obj {
+                // A `const` object literal with function members: a value with members, named by
+                // its binding.
+                facts.types.push(TypeDef {
+                    name: name.clone(),
+                    kind: TypeKind::Class,
+                    supertypes: Vec::new(),
+                    fields: Vec::new(),
+                    span: node_span(obj),
+                });
+                TypeSource::Constructed(name.clone())
+            } else if let Some(ann) = child.child_by_field_name("type") {
                 TypeSource::Explicit(resolve_bounded_type_ref(
                     strip_type_colon(node_text(ann, src)),
                     type_bounds,
@@ -1939,18 +2053,24 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
         "satisfies_expression" | "non_null_expression" => node
             .named_child(0)
             .and_then(|inner| parse_receiver(inner, src)),
-        // `xs[0].m()`: digit index keeps the position for tuples; other indices read the collection.
+        // `xs[0].m()`: digit index keeps the position for tuples; string literal keeps quoted key
+        // for index signatures / properties; other indices read the collection.
         "subscript_expression" => {
             let obj = parse_receiver(node.child_by_field_name("object")?, src)?;
-            if let Some(idx) = node
-                .child_by_field_name("index")
-                .filter(|n| n.kind() == "number")
-                .map(|n| node_text(n, src))
-                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-            {
-                Some(ReceiverExpr::Field(Arc::new(obj), idx.to_string()))
-            } else {
-                Some(obj)
+            match node.child_by_field_name("index") {
+                Some(idx) if idx.kind() == "number" => {
+                    let s = node_text(idx, src);
+                    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+                        Some(ReceiverExpr::Field(Arc::new(obj), s.to_string()))
+                    } else {
+                        Some(obj)
+                    }
+                }
+                Some(idx) if idx.kind() == "string" => Some(ReceiverExpr::Field(
+                    Arc::new(obj),
+                    node_text(idx, src).to_string(),
+                )),
+                _ => Some(obj),
             }
         }
         // `[new Other()].forEach(o => o.save())`: a literal array, read as its first element.

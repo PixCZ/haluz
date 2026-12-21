@@ -236,6 +236,39 @@ impl QuerySession {
                 }
                 self.resolve_receiver_type(file_path, facts, call, base, depth + 1)
             }
+            // TS/JS string-literal subscript (`rec["k"]`): try index signature, else property `k`;
+            // fallback keeps JS and unresolved lookups reading `x["k"]` as `x`.
+            ReceiverExpr::Field(base, field)
+                if facts.lang.is_ts_js() && (field.starts_with('"') || field.starts_with('\'')) =>
+            {
+                if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript {
+                    if let Some(raw) = self.receiver_declared_type(
+                        facts,
+                        call.enclosing_symbol,
+                        call.enclosing_type.as_deref(),
+                        call.byte_offset,
+                        base,
+                    ) && let Some(v) = ts_index_value(&raw)
+                    {
+                        return Some((
+                            self.pinned_type(facts, &TypeRef::from_raw(&v), None),
+                            "index signature".to_string(),
+                        ));
+                    }
+                    let key = field
+                        .strip_prefix('"')
+                        .and_then(|s| s.strip_suffix('"'))
+                        .or_else(|| field.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                        .unwrap_or(field);
+                    if let Some((ty, _)) =
+                        self.resolve_receiver_type(file_path, facts, call, base, depth + 1)
+                        && let Some(ft) = self.resolve_field_type(&ty, key, file_path)
+                    {
+                        return Some((ft, format!("field .{key}")));
+                    }
+                }
+                self.resolve_receiver_type(file_path, facts, call, base, depth + 1)
+            }
             ReceiverExpr::Field(base, field) => {
                 let (ty, _) =
                     self.resolve_receiver_type(file_path, facts, call, base, depth + 1)?;
@@ -587,6 +620,24 @@ impl QuerySession {
                                 field.clone(),
                                 Some(call.byte_offset),
                             );
+                            continue;
+                        }
+                        None if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript => {
+                            let prefix = if i == 1 {
+                                ReceiverExpr::Ident(parts[0].clone())
+                            } else {
+                                ReceiverExpr::FieldChain(parts[..i].to_vec())
+                            };
+                            let raw = self.receiver_declared_type(
+                                facts,
+                                call.enclosing_symbol,
+                                call.enclosing_type.as_deref(),
+                                call.byte_offset,
+                                &prefix,
+                            )?;
+                            let v = ts_index_value(&raw)?;
+                            cur_type = self.pinned_type(facts, &TypeRef::from_raw(&v), None);
+                            how = "index signature".to_string();
                             continue;
                         }
                         None => return None,
@@ -1202,6 +1253,23 @@ impl QuerySession {
                 self.resolve_receiver_type(file_path, facts, &dummy_call, receiver, depth + 1)
             }
             TypeSource::ElementOf(receiver) => {
+                if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript
+                    && let ReceiverExpr::CallChain {
+                        receiver: None,
+                        method,
+                        ..
+                    } = receiver
+                    && let Some(def) = self.ts_generic_def(facts, method)
+                    && let Some(raw) = def.return_type.as_ref().map(|t| t.raw.as_str())
+                    && let Some(elem) = ts_iter_elem(raw)
+                    && !elem.is_empty()
+                    && !def.decl.type_params.iter().any(|(tp, _)| tp == &elem)
+                {
+                    let ty = self.pinned_type(facts, &TypeRef::from_raw(&elem), None);
+                    if !ty.is_empty() {
+                        return Some((ty, "element".to_string()));
+                    }
+                }
                 let dummy_call = CallSite {
                     type_args: Vec::new(),
                     ref_args: 0,
@@ -2132,12 +2200,16 @@ impl QuerySession {
             // elsewhere.
             module = match (&ty, recv) {
                 // `ship.New()` of `import ship ".../shipping"` resolved through its alias.
+                // In TS only namespace imports (`original_name == "*"`) name a module; named value
+                // imports (e.g. an imported `const` object literal) keep `target_owner`.
                 (Some(t), _) if lowercase(t) => facts
                     .imports
                     .iter()
                     .find(|i| {
-                        i.local_name == *t
-                            || matches!(recv, ReceiverExpr::Ident(n) if i.local_name == *n)
+                        (names::code_lang(&facts.path, facts.lang) != LangId::TypeScript
+                            || i.original_name == "*")
+                            && (i.local_name == *t
+                                || matches!(recv, ReceiverExpr::Ident(n) if i.local_name == *n))
                     })
                     .map(module_dir_name),
                 (None, ReceiverExpr::Ident(n))
@@ -3531,6 +3603,74 @@ pub(super) fn element_raw(raw: &str) -> Option<String> {
     split_top_level(inner, ',')
         .first()
         .map(|a| a.trim().to_string())
+}
+
+/// Value type of a TypeScript `Record<K, V>` or single-index-signature object type literal
+/// (`{ [key: string]: V }`, optionally `readonly`).
+pub(super) fn ts_index_value(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if normalize_type_name(s) == "Record" {
+        let inner = s.get(s.find('<')? + 1..s.rfind('>')?)?;
+        let args = split_top_level(inner, ',');
+        if args.len() == 2 {
+            let v = args[1].trim();
+            return (!v.is_empty()).then(|| v.to_string());
+        }
+        return None;
+    }
+    let body = s.strip_prefix('{')?.strip_suffix('}')?.trim();
+    let body = body
+        .strip_suffix(';')
+        .or_else(|| body.strip_suffix(','))
+        .unwrap_or(body)
+        .trim();
+    let body = body.strip_prefix("readonly ").map_or(body, str::trim_start);
+    let rest = body.strip_prefix('[')?;
+    let (head, val) = rest.split_once(']')?;
+    if !head.contains(':') {
+        return None;
+    }
+    let val = val.trim_start().strip_prefix(':')?.trim();
+    if val.is_empty()
+        || split_top_level(val, ';').len() != 1
+        || split_top_level(val, ',').len() != 1
+    {
+        return None;
+    }
+    Some(val.to_string())
+}
+
+/// Element type yielded by iterating a TypeScript iterable or generator annotation.
+pub(super) fn ts_iter_elem(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if let Some(elem) = s.strip_suffix("[]") {
+        let elem = elem.trim();
+        let elem = elem.strip_prefix("readonly ").map_or(elem, str::trim_start);
+        return (!elem.is_empty()).then(|| elem.to_string());
+    }
+    let base = normalize_type_name(s);
+    if !matches!(
+        base.as_str(),
+        "Generator"
+            | "AsyncGenerator"
+            | "Iterator"
+            | "AsyncIterator"
+            | "IterableIterator"
+            | "AsyncIterableIterator"
+            | "Iterable"
+            | "AsyncIterable"
+            | "Set"
+            | "ReadonlySet"
+            | "Array"
+            | "ReadonlyArray"
+    ) {
+        return None;
+    }
+    let inner = s.get(s.find('<')? + 1..s.rfind('>')?)?;
+    split_top_level(inner, ',')
+        .first()
+        .map(|a| a.trim().to_string())
+        .filter(|a| !a.is_empty())
 }
 
 /// Type yielded by iterating `raw` with `for ... of`: a `Map<K, V>` yields `[K, V]` entries;

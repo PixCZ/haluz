@@ -1831,7 +1831,11 @@ impl QuerySession {
         Some(apply_subst(&ret, &subst))
     }
 
-    fn ts_generic_def<'a>(&'a self, facts: &'a FileFacts, method: &str) -> Option<&'a SymbolDef> {
+    pub(super) fn ts_generic_def<'a>(
+        &'a self,
+        facts: &'a FileFacts,
+        method: &str,
+    ) -> Option<&'a SymbolDef> {
         let mut defs = std::iter::once(facts)
             .flat_map(|f| f.symbols.iter().map(move |s| (f, s)))
             .chain(self.named_members(method))

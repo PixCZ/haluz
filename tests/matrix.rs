@@ -1441,6 +1441,56 @@ const GAPS: &[Case] = &[
             Not("A.a", "// ct-other", ""),
         ],
     },
+    Case {
+        lang: "ts-spec-generator-iter",
+        files: &[(
+            "gi.ts",
+            "class A { a(): void {} }\nfunction* gen(): Generator<A> { yield new A(); }\nfor (const g of gen()) { g.a(); } // gi-gen\nasync function* ag(): AsyncGenerator<A> { yield new A(); }\nasync function use(): Promise<void> {\n  for await (const x of ag()) { x.a(); } // gi-async\n}\n",
+        )],
+        checks: &[
+            Has("A.a", "// gi-gen", "exact"),
+            Has("A.a", "// gi-async", "exact"),
+        ],
+    },
+    Case {
+        lang: "ts-spec-index-signature",
+        files: &[(
+            "ix.ts",
+            "class A { a(): void {} }\nclass B { b(): void {} }\nconst rec: Record<string, A> = { k: new A() };\nrec[\"k\"].a(); // ix-rec\nconst dict: { [key: string]: B } = { k: new B() };\ndict.k.b(); // ix-dict\ndict.k.a(); // ix-wrong\n",
+        )],
+        checks: &[
+            Has("A.a", "// ix-rec", "exact"),
+            Has("B.b", "// ix-dict", "exact"),
+            Not("A.a", "// ix-wrong", "exact"),
+        ],
+    },
+    Case {
+        lang: "ts-spec-object-literal",
+        files: &[(
+            "ob.ts",
+            "const obj = {\n  om(): void {},\n  oarrow: (): void => {},\n  child: { deep(): void {} },\n};\nobj.om(); // ob-m\nobj.oarrow(); // ob-a\nobj.child.deep(); // ob-n\nconst sat = { s() {} } satisfies { s(): void };\nsat.s(); // ob-s\nconst plain = { x: 1 };\n",
+        )],
+        checks: &[
+            Has("obj.om", "// ob-m", "exact"),
+            Has("obj.oarrow", "// ob-a", "exact"),
+            Has("sat.s", "// ob-s", "exact"),
+            NoOut("plain", "class"),
+        ],
+    },
+    Case {
+        lang: "ts-spec-const-object-import",
+        files: &[
+            (
+                "m.ts",
+                "export class X { m(): void {} }\nexport const mod = { make: () => new X() };\n",
+            ),
+            (
+                "u.ts",
+                "import { mod } from \"./m\";\nconst x = mod.make();\nx.m(); // ob-imp\n",
+            ),
+        ],
+        checks: &[Has("X.m", "// ob-imp", "exact")],
+    },
     // A bare free-function query: a typed value's call of the name is its type's method, listed
     // as probable; the module-qualified call is the function's.
     Case {
@@ -3961,7 +4011,7 @@ export function Injectable() { return (t: any) => t; }
             Def("Scene.getElements", "getElements"),
             Def("perform", "perform"),
             Has("Injectable", "@Injectable()", "in `Svc`"),
-            Has("helper", "helper(2)", "in `perform`"),
+            Has("helper", "helper(2)", "in `actions.perform`"),
         ],
     },
     Case {
