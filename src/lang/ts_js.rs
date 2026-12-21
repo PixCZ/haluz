@@ -1475,6 +1475,20 @@ fn extract_var_decls(
                 scope_span,
                 source,
             };
+            if facts.lang == LangId::TypeScript
+                && node.child(0).is_some_and(|k| k.kind() == "const")
+                && let Some(new) = value
+                    .map(unwrap_await_and_parens)
+                    .filter(|v| v.kind() == "new_expression")
+                && let Some(ctor) = new
+                    .child_by_field_name("constructor")
+                    .filter(|c| c.kind() == "identifier")
+            {
+                facts
+                    .generics
+                    .ts_const_new
+                    .push((binding.decl_byte, node_text(ctor, src).to_string()));
+            }
             // `let x: A | B = new A()`: the initializer narrows the declared union (Handbook
             // "Narrowing > Assignments"); no other initializer kind does.
             let narrowed = match (&binding.source, value) {

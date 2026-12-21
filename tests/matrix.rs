@@ -1221,6 +1221,29 @@ const GAPS: &[Case] = &[
             Not("lib/a.ts f", "// m-dyn-inline", ""),
         ],
     },
+    // TS "Classes > Inheritance": a member lookup finds the nearest declaration from the
+    // receiver's type upward.
+    Case {
+        lang: "ts-spec-nearest-declaration",
+        files: &[(
+            "c.ts",
+            "interface IA { ia(): void; }\ninterface IB extends IA { ib(): void; }\nclass Base { m(): void {} n(): void {} k(): void {} static s(): void {} }\nclass Derived extends Base { override n(): void {} m(): void {} }\nclass Other extends Base { static s(): void {} }\nfunction mix<T extends new (...a: any[]) => {}>(B: T) { return class extends B { st(): void {} }; }\nclass Mixed extends mix(Base) {}\nfunction run(x: IB, d: Derived): void {\n  d.n(); // c-override\n  d.k(); // c-inherit\n  Derived.s(); // c-static-inherit\n  Other.s(); // c-static-own\n  new Mixed().m(); // c-mixin\n  x.ia(); // c-iface\n}\nclass Side extends Base { m(): void {} }\nconst bb: Base = new Derived();\nbb.m(); // c-virtual\n",
+        )],
+        checks: &[
+            Not("Base.n", "// c-override", ""),
+            Has("Derived.n", "// c-override", "exact"),
+            Has("Base.k", "// c-inherit", "exact"),
+            Has("Derived.k", "// c-inherit", "hierarchy"),
+            Has("Derived.k", "// c-inherit", "inherited from Base"),
+            Has("Base.s", "// c-static-inherit", "exact"),
+            Not("Base.s", "// c-static-own", ""),
+            Has("Base.m", "// c-mixin", "exact"),
+            Has("IA.ia", "// c-iface", "exact"),
+            Has("Base.m", "// c-virtual", "exact"),
+            Has("Derived.m", "// c-virtual", "hierarchy"),
+            Not("Side.m", "// c-virtual", ""),
+        ],
+    },
     // A bare free-function query: a typed value's call of the name is its type's method, listed
     // as probable; the module-qualified call is the function's.
     Case {

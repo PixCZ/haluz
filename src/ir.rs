@@ -1115,6 +1115,9 @@ pub struct Generics {
     /// TS: a name the module exports and the local declaration it names (`export { a as b }`:
     /// (b, a); `export default X`, `export default class X`: (default, X)).
     pub ts_exports: Vec<(String, String)>,
+    /// TS: a `const` declarator's byte (`LocalBinding::decl_byte`) and the class `X` of its
+    /// `new X(..)` initializer.
+    pub ts_const_new: Vec<(usize, String)>,
 }
 
 /// Name, aliased type, the declaration's byte, and in a block or a class body the bytes where

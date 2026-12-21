@@ -725,7 +725,28 @@ impl QuerySession {
                 } else {
                     &resolved_base
                 };
-                format!("{shown} ({how})")
+                // the queried owner declares no such member: the call reaches the inherited
+                // declaration, which the reason names.
+                if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript
+                    && let Some(o) = owner_type
+                    && !defs.is_empty()
+                    && !defs.iter().any(|d| {
+                        d.def
+                            .owner_type
+                            .as_deref()
+                            .is_some_and(|x| eq_name(x, o, ci))
+                            || d.def
+                                .trait_name
+                                .as_deref()
+                                .is_some_and(|x| eq_name(x, o, ci))
+                    })
+                    && let Some(from) = defs.first().and_then(|d| d.def.owner_type.as_deref())
+                {
+                    confidence = Confidence::Hierarchy;
+                    format!("{shown} ({how}), inherited from {from}")
+                } else {
+                    format!("{shown} ({how})")
+                }
             } else if set_contains(hierarchy_types, &resolved_base, ci) {
                 // `super.m()` in the queried type calls its base's `m`, not its own.
                 if how == "super"
@@ -803,6 +824,11 @@ impl QuerySession {
                         })
                         .collect();
                     self.cs_inherited_binding(facts, call, &resolved_base, owner, &own)
+                } else if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript
+                    && confidence == Confidence::Exact
+                    && let Some(owner) = owner_type
+                {
+                    self.ts_inherited_binding(path, facts, call, recv, &resolved_base, owner)
                 } else {
                     None
                 };

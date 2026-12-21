@@ -1369,14 +1369,9 @@ impl QuerySession {
         if own.is_empty() || recv == owner {
             return None;
         }
-        let kinds = |name: &str| -> Vec<TypeKind> {
-            (self.named_type_defs(name).into_iter())
-                .filter(|(f, t)| f.lang == LangId::CSharp && t.name == name)
-                .map(|(_, t)| t.kind)
-                .collect()
-        };
+        let cs = |f: &FileFacts| f.lang == LangId::CSharp;
         let all = |ks: &[TypeKind], k: TypeKind| !ks.is_empty() && ks.iter().all(|x| *x == k);
-        let (rk, ok) = (kinds(recv), kinds(owner));
+        let (rk, ok) = (self.type_kinds(&cs, recv), self.type_kinds(&cs, owner));
         // Up: through a base class only an `override` runs. The call has to bind in the base
         // (a receiver type inferred too wide has no such method: that row is kept).
         if self.cs_subtype(owner, recv) == Some(true) {
@@ -1393,19 +1388,9 @@ impl QuerySession {
             return None;
         }
         // The types from `recv` up to, not including, `owner`.
-        let mut between: Vec<String> = Vec::new();
-        let mut stack = vec![recv.to_string()];
-        while let Some(t) = stack.pop() {
-            if t == owner || between.contains(&t) || self.cs_subtype(&t, owner) != Some(true) {
-                continue;
-            }
-            for (f, td) in self.named_type_defs(&t) {
-                if f.lang == LangId::CSharp && td.name == t {
-                    stack.extend(td.supertypes.iter().map(|s| normalize_type_name(s)));
-                }
-            }
-            between.push(t);
-        }
+        let between = self.types_between(&cs, recv, owner, &|t| {
+            self.cs_subtype(t, owner) == Some(true)
+        });
         let types = self.cs_arg_types(facts, call);
         let mut open: Vec<&SymbolDef> = Vec::new();
         for (f, s) in self
