@@ -256,10 +256,14 @@ fn walk(
             // as are aliases of aliases (`type H = Handler<E> | Middleware<E>`) that lead to one.
             if node.kind() == "type_alias_declaration"
                 && let Some(value) = node.child_by_field_name("value")
-                && matches!(
+                && (matches!(
                     value.kind(),
                     "function_type" | "generic_type" | "type_identifier" | "union_type"
-                )
+                ) || (facts.lang == LangId::TypeScript
+                    && matches!(
+                        value.kind(),
+                        "intersection_type" | "type_query" | "lookup_type" | "parenthesized_type"
+                    )))
             {
                 facts
                     .fn_aliases

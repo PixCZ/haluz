@@ -718,6 +718,16 @@ impl QuerySession {
 
     /// The type `tr` of `facts`' file names, as [`qualified_type`] reads it, pinned.
     pub(super) fn pinned_type(&self, facts: &FileFacts, tr: &TypeRef, at: Option<usize>) -> String {
+        if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript
+            && let Some(x) = self.ts_expand_alias(facts, &tr.raw)
+            && split_top_level(&x, '|').len() == 1
+            && split_top_level(&x, '&').len() == 1
+            && !x.contains(['(', '{'])
+            && !x.contains("=>")
+        {
+            let xtr = TypeRef::from_raw(&x);
+            return self.pin(facts, &xtr.raw, qualified_type(facts, &xtr), at);
+        }
         self.pin(facts, &tr.raw, qualified_type(facts, tr), at)
     }
 

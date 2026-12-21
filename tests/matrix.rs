@@ -1244,6 +1244,36 @@ const GAPS: &[Case] = &[
             Not("Side.m", "// c-virtual", ""),
         ],
     },
+    // TS type aliases, `typeof v`, and indexed access types.
+    Case {
+        lang: "ts-spec-type-alias-expand",
+        files: &[(
+            "t.ts",
+            "class A { a(): void {} }\nclass B { b(): void {} }\ntype A1 = A;\ntype A2 = A1;\ninterface H { inner: A; list: B[]; }\ntype Inner = H[\"inner\"];\ntype Item = H[\"list\"][number];\nconst inst = new A();\ntype Inst = typeof inst;\nfunction f(x: A2, y: Inner, z: Item, w: Inst): void {\n  x.a(); // t-alias\n  y.a(); // t-index\n  z.b(); // t-elem\n  w.a(); // t-typeof\n}\n",
+        )],
+        checks: &[
+            Has("A.a", "// t-alias", "exact"),
+            Has("A.a", "// t-index", "exact"),
+            Has("B.b", "// t-elem", "exact"),
+            Has("A.a", "// t-typeof", "exact"),
+        ],
+    },
+    // TS union through an alias and intersections.
+    Case {
+        lang: "ts-spec-union-alias",
+        files: &[(
+            "s.ts",
+            "interface Circle { kind: \"circle\"; r(): void; }\ninterface Square { kind: \"square\"; s(): void; }\ntype Shape = Circle | Square;\nclass A { a(): void {} }\nclass B { b(): void {} }\ntype AB = A & B;\nfunction disc(s: Shape): void {\n  if (s.kind === \"circle\") {\n    s.r(); // s-circle\n  } else {\n    s.s(); // s-square\n  }\n}\nfunction inter(v: AB): void {\n  v.a(); // s-and-a\n  v.b(); // s-and-b\n}\n",
+        )],
+        checks: &[
+            Has("Circle.r", "// s-circle", "exact"),
+            Not("Square.s", "// s-circle", ""),
+            Has("Square.s", "// s-square", "exact"),
+            Has("A.a", "// s-and-a", "exact"),
+            Not("B.b", "// s-and-a", ""),
+            Has("B.b", "// s-and-b", "exact"),
+        ],
+    },
     // A bare free-function query: a typed value's call of the name is its type's method, listed
     // as probable; the module-qualified call is the function's.
     Case {

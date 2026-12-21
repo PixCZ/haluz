@@ -2521,6 +2521,158 @@ impl QuerySession {
         self.field_type_cache.insert(cache_key, found.clone());
         found
     }
+
+    /// TS type alias, `typeof v`, and indexed access lookup (Handbook "Everyday Types > Type
+    /// Aliases", "Typeof Type Operator", "Indexed Access Types").
+    // shortcut: aliases in files not loaded yet and generic aliases (`type Box<T> = Foo<T>`,
+    // arguments not substituted) are not followed; upgrade by loading `files_for_type`.
+    pub(super) fn ts_expand_alias(&self, facts: &FileFacts, raw: &str) -> Option<String> {
+        self.ts_expand_alias_at(facts, raw, 0)
+    }
+
+    fn ts_expand_alias_at(&self, facts: &FileFacts, raw: &str, depth: u8) -> Option<String> {
+        let orig = raw.trim();
+        let mut cur = orig.to_string();
+        let mut changed = false;
+        let mut d = depth;
+        while d < 8 {
+            d += 1;
+            let t = cur.trim();
+            if let Some(inner) = strip_outer_parens(t) {
+                cur = inner.to_string();
+                changed = true;
+                continue;
+            }
+            if !t.is_empty() && t.chars().all(is_ident_dollar) && normalize_type_name(t) == t {
+                let alias = facts
+                    .fn_aliases
+                    .iter()
+                    .chain(
+                        self.files
+                            .iter()
+                            .filter(|(p, f)| names::code_lang(p, f.lang) == LangId::TypeScript)
+                            .flat_map(|(_, f)| f.fn_aliases.iter()),
+                    )
+                    .find(|(n, _)| n == t)
+                    .map(|(_, v)| v.clone());
+                if let Some(v) = alias {
+                    if v.trim() == t {
+                        break;
+                    }
+                    cur = v;
+                    changed = true;
+                    continue;
+                }
+                break;
+            }
+            if let Some(v) = t.strip_prefix("typeof ").map(str::trim)
+                && !v.is_empty()
+                && v.chars().all(is_ident_dollar)
+            {
+                let next = facts
+                    .top_locals
+                    .iter()
+                    .filter(|b| b.name == v)
+                    .max_by_key(|b| b.decl_byte)
+                    .and_then(|b| match &b.source {
+                        TypeSource::Constructed(c) => Some(c.clone()),
+                        TypeSource::Explicit(tr) => Some(tr.raw.clone()),
+                        _ => None,
+                    });
+                match next {
+                    Some(val) => {
+                        cur = val;
+                        changed = true;
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            if let Some(base) = t.strip_suffix("[number]").map(str::trim) {
+                let expanded = self
+                    .ts_expand_alias_at(facts, base, d)
+                    .unwrap_or_else(|| base.to_string());
+                let eb = expanded.trim();
+                let elem = eb.strip_suffix("[]").or_else(|| {
+                    eb.strip_prefix("ReadonlyArray<")
+                        .or_else(|| eb.strip_prefix("Array<"))
+                        .and_then(|s| s.strip_suffix('>'))
+                });
+                match elem {
+                    Some(e) if !e.trim().is_empty() => {
+                        cur = e.trim().to_string();
+                        changed = true;
+                        continue;
+                    }
+                    _ => break,
+                }
+            }
+            if let Some((base, raw_key)) = t.strip_suffix(']').and_then(|s| s.rsplit_once('['))
+                && let Some(key) = raw_key
+                    .trim()
+                    .strip_prefix('"')
+                    .and_then(|k| k.strip_suffix('"'))
+                    .or_else(|| {
+                        raw_key
+                            .trim()
+                            .strip_prefix('\'')
+                            .and_then(|k| k.strip_suffix('\''))
+                    })
+                && !key.is_empty()
+                && !key.contains(['"', '\''])
+            {
+                let expanded = self
+                    .ts_expand_alias_at(facts, base.trim(), d)
+                    .unwrap_or_else(|| base.trim().to_string());
+                let owner = normalize_type_name(&expanded);
+                let field_ty = facts
+                    .types
+                    .iter()
+                    .chain(
+                        self.files
+                            .iter()
+                            .filter(|(p, f)| names::code_lang(p, f.lang) == LangId::TypeScript)
+                            .flat_map(|(_, f)| f.types.iter()),
+                    )
+                    .filter(|td| td.name == owner)
+                    .find_map(|td| {
+                        td.fields
+                            .iter()
+                            .find(|f| f.name == key)
+                            .and_then(|f| f.type_ref.as_ref())
+                    })
+                    .map(|tr| tr.raw.clone());
+                match field_ty {
+                    Some(ft) => {
+                        cur = ft;
+                        changed = true;
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            break;
+        }
+        (changed && cur.trim() != orig).then(|| cur.trim().to_string())
+    }
+}
+
+fn strip_outer_parens(s: &str) -> Option<&str> {
+    let inner = s.strip_prefix('(')?.strip_suffix(')')?;
+    let mut depth = 1i32;
+    for (i, ch) in s.char_indices().skip(1) {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return (i == s.len() - 1).then_some(inner.trim());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 pub(super) fn find_visible_local<'a>(

@@ -336,11 +336,13 @@ impl QuerySession {
         (named.saturating_sub(listed), unresolved)
     }
 
-    /// TS "Union Types": a member access on `A | B` needs the member on every part, so a call
-    /// that compiles while one part declares it was narrowed to that part; several declaring
-    /// parts may each run. Returns the part the call binds to and whether that is sure.
-    // shortcut: callees (`collect_outgoing_callees`) still list the first part; upgrade with
-    // the impact pass.
+    /// TS "Union Types" / "Intersection Types": a union or intersection, also through `type X = ..`
+    /// aliases. A member access on `A | B` needs the member on every part, so a call that compiles
+    /// while one part declares it was narrowed to that part; on `A & B` it binds to the declaring
+    /// part; several declaring parts may each run. Returns the part the call binds to and whether
+    /// that is sure.
+    // shortcut: callees (`collect_outgoing_callees`) still list the first part, and parts are not
+    // expanded one by one; upgrade with the impact pass / if nested aliases matter.
     fn ts_union_pick(
         &mut self,
         facts: &FileFacts,
@@ -356,7 +358,18 @@ impl QuerySession {
             call.byte_offset,
             recv,
         )?;
-        let parts = ts_union_members(&raw);
+        let raw = self.ts_expand_alias(facts, &raw).unwrap_or(raw);
+        let and_parts = split_top_level(&raw, '&');
+        let parts = if and_parts.len() > 1 {
+            and_parts
+                .into_iter()
+                .map(str::trim)
+                .filter(|p| !p.is_empty() && !p.contains('{'))
+                .map(str::to_string)
+                .collect()
+        } else {
+            ts_union_members(&raw)
+        };
         if parts.len() < 2 {
             return None;
         }
