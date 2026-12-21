@@ -614,22 +614,53 @@ impl QuerySession {
                 if parts.is_empty() {
                     return None;
                 }
+                let mut start = 0;
                 let (mut cur_type, mut how) = if parts[0] == "this" {
                     let t = call.enclosing_type.as_ref()?.clone();
                     (t, "this".to_string())
+                } else if let Some(found) = self.resolve_ident_type(
+                    file_path,
+                    facts,
+                    call.enclosing_symbol,
+                    call.enclosing_type.as_deref(),
+                    call.byte_offset,
+                    &parts[0],
+                    depth,
+                ) {
+                    found
+                } else if facts.lang == LangId::Java
+                    && parts[0].starts_with(|c: char| c.is_lowercase())
+                {
+                    // JLS 6.5.2: an ambiguous name that is no variable or type in scope is a
+                    // package; `pkg.Type` names the type of that package.
+                    let k = parts.iter().skip(1).position(|p| starts_uppercase(p))? + 1;
+                    let pkg = parts[..k].join(".");
+                    let ty = &parts[k];
+                    let files = self.files_for_type(ty, facts);
+                    self.load_files_parallel(&files);
+                    let in_pkg = self.named_type_defs(ty).into_iter().any(|(f, td)| {
+                        f.lang == LangId::Java
+                            && td.name == *ty
+                            && self.home_at(&f.path, LangId::Java, td.span.start_byte) == pkg
+                    });
+                    if !in_pkg {
+                        return None;
+                    }
+                    start = k;
+                    (
+                        self.pin(
+                            facts,
+                            &parts[..=k].join("."),
+                            ty.clone(),
+                            Some(call.byte_offset),
+                        ),
+                        "static".to_string(),
+                    )
                 } else {
-                    self.resolve_ident_type(
-                        file_path,
-                        facts,
-                        call.enclosing_symbol,
-                        call.enclosing_type.as_deref(),
-                        call.byte_offset,
-                        &parts[0],
-                        depth,
-                    )?
+                    return None;
                 };
                 let mut declared: Option<(usize, String)> = None;
-                for (i, field) in parts.iter().enumerate().skip(1) {
+                for (i, field) in parts.iter().enumerate().skip(start + 1) {
                     // §8.3.12: `.Value` of a `Gauge?` is the `Gauge`.
                     if facts.lang == LangId::CSharp
                         && field == "Value"

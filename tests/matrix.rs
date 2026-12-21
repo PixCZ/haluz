@@ -1147,6 +1147,33 @@ class O {
             Not("O.ms(A)", "// d-null", ""),
         ],
     },
+    Case {
+        lang: "java-spec-qualified-names",
+        files: &[
+            (
+                "util/Util.java",
+                "package util;\npublic class Util { public static void f() {} }\n",
+            ),
+            (
+                "util/deep/Deep.java",
+                "package util.deep;\npublic class Deep {\n  public static void g() {}\n  public static class Nest { public static void k() {} }\n}\n",
+            ),
+            (
+                "Q.java",
+                "class Q {\n  void run() {\n    util.Util.f(); // c-pkg\n    util.deep.Deep.g(); // c-qpkg\n    util.deep.Deep.Nest.k(); // c-nest\n  }\n}\n",
+            ),
+            (
+                "Imp.java",
+                "Helper h = new Helper();\nclass Helper { void hm() {} }\nvoid main() {\n  h.hm(); // c-implicit\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("Util.f", "// c-pkg", "exact: Util"),
+            Has("Deep.g", "// c-qpkg", "exact: Deep"),
+            Has("Nest.k", "// c-nest", "exact: Nest"),
+            Has("Helper.hm", "// c-implicit", "exact: Helper"),
+        ],
+    },
     // Handbook "Narrowing > Assignments": an assignment narrows a union-declared variable.
     Case {
         lang: "ts-spec-assignment-narrowing",

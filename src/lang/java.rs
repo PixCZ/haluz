@@ -683,6 +683,33 @@ fn walk(
                         });
                     }
                 }
+            } else if let Some(prog) = node.parent().filter(|p| p.kind() == "program") {
+                // JLS 7.3, 8.1.8: a top-level declaration of an implicitly declared class is its
+                // field.
+                let ty = node
+                    .child_by_field_name("type")
+                    .map(|t| node_text(t, src).trim())
+                    .unwrap_or("");
+                if !ty.is_empty() && ty != "var" {
+                    let scope_span = node_span(prog);
+                    let mut cursor = node.walk();
+                    for child in node.named_children(&mut cursor) {
+                        if child.kind() != "variable_declarator" {
+                            continue;
+                        }
+                        if let Some(name_node) = child.child_by_field_name("name") {
+                            facts.top_locals.push(LocalBinding {
+                                name: node_text(name_node, src).to_string(),
+                                decl_byte: 0,
+                                scope_span,
+                                source: TypeSource::Explicit(resolve_bounded_type_ref(
+                                    ty,
+                                    type_bounds,
+                                )),
+                            });
+                        }
+                    }
+                }
             }
         }
         // `case Circle c -> c.area()`: the binding lives in its own arm, so arms binding the
