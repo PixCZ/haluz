@@ -9231,6 +9231,122 @@ fn run(d: Dog, c: Cat) {
         ],
     },
     Case {
+        lang: "rust-spec-trait-dispatch",
+        files: &[(
+            "src/lib.rs",
+            r#"pub trait Shape {
+    fn area(&self) -> f64;
+    fn describe(&self) {
+        self.area(); // d-self
+    }
+}
+pub struct Circle;
+pub struct Square;
+impl Shape for Circle {
+    fn area(&self) -> f64 { 1.0 }
+}
+impl Shape for Square {
+    fn area(&self) -> f64 { 2.0 }
+    fn describe(&self) {}
+}
+pub struct Order;
+impl Order {
+    pub fn area(&self) -> f64 { 3.0 }
+}
+fn bound<T: Shape>(x: &T) { x.area(); } // d-bound
+fn clause<T>(x: &T) where T: Shape { x.area(); } // d-where
+fn obj(x: &dyn Shape) { x.area(); } // d-dyn
+fn boxed(x: Box<dyn Shape>) { x.area(); } // d-box
+fn arg(x: impl Shape) { x.area(); } // d-impl
+fn make() -> impl Shape { Circle }
+fn shadow<Order: Shape>(o: Order) { o.area(); } // d-shadow
+fn run() {
+    make().area(); // d-ret
+    let b: Box<dyn Shape> = Box::new(Square);
+    b.area(); // d-let-box
+    let r: &dyn Shape = &Circle;
+    r.area(); // d-let-ref
+    Shape::area(&Circle); // d-path
+    Circle.area(); // d-concrete
+    Circle.describe(); // d-default
+    Order.area(); // d-inherent
+}
+"#,
+        )],
+        checks: &[
+            Has(
+                "Shape.area",
+                "// d-self",
+                "hierarchy: Shape via hierarchy (this/self)",
+            ),
+            Has(
+                "Shape.area",
+                "// d-bound",
+                "hierarchy: Shape via hierarchy (param)",
+            ),
+            Has(
+                "Shape.area",
+                "// d-where",
+                "hierarchy: Shape via hierarchy (param)",
+            ),
+            Has(
+                "Shape.area",
+                "// d-dyn",
+                "hierarchy: Shape via hierarchy (param)",
+            ),
+            Has(
+                "Shape.area",
+                "// d-box",
+                "hierarchy: Shape via hierarchy (param)",
+            ),
+            Has(
+                "Shape.area",
+                "// d-impl",
+                "hierarchy: Shape via hierarchy (param)",
+            ),
+            Has(
+                "Shape.area",
+                "// d-shadow",
+                "hierarchy: Shape via hierarchy (param)",
+            ),
+            Has(
+                "Shape.area",
+                "// d-ret",
+                "hierarchy: Shape via hierarchy (inferred via make())",
+            ),
+            Has(
+                "Shape.area",
+                "// d-let-box",
+                "hierarchy: Shape via hierarchy (local)",
+            ),
+            Has(
+                "Shape.area",
+                "// d-let-ref",
+                "hierarchy: Shape via hierarchy (local)",
+            ),
+            Has(
+                "Shape.area",
+                "// d-path",
+                "hierarchy: Shape via hierarchy (static)",
+            ),
+            Not("Shape.area", "// d-bound", "exact"),
+            Has(
+                "Shape.area",
+                "// d-concrete",
+                "hierarchy: Circle via hierarchy (static)",
+            ),
+            Has("Circle.area", "// d-concrete", "exact: Circle (static)"),
+            Has(
+                "Circle.area",
+                "// d-bound",
+                "hierarchy: Shape via hierarchy (param)",
+            ),
+            Has("Shape.describe", "// d-default", "exact: Circle (static)"),
+            Has("Order.area", "// d-inherent", "exact: Order"),
+            Not("Order.area", "// d-dyn", ""),
+        ],
+    },
+    Case {
         lang: "rust-rules-closure-bound",
         files: &[(
             "src/lib.rs",

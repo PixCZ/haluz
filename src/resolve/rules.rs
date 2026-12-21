@@ -5196,8 +5196,12 @@ fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, u
             //     !MixSuper(c).
             // Hit(c, 1) <- Query(o, m), Call(c, m), RecvTy(c, o), CallRecv(c, e),
             //     (Erased(e) or MixSuper(c)).
+            // Rust: a value typed by a trait (a bound, impl Trait, dyn, Self in the trait)
+            // dispatches.
+            // Hit(c, 1) <- Flag(4), Query(o, m), Call(c, m), RecvTy(c, o), TraitDef(o).
             if let Some(&e) = recv_of.get(&c) {
-                hits.push((c, u8::from(set(&erased, e) || mix_super(c)), x));
+                let dispatch = k.f4 && set(&trait_def, x);
+                hits.push((c, u8::from(set(&erased, e) || mix_super(c) || dispatch), x));
             }
             // Hit(c, 0) <- Query(o, m), Call(c, m), RecvTy(c, o), CallBare(c).
             if call_bare.contains(&c) {
