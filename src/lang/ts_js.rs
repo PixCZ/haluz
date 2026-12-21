@@ -196,6 +196,23 @@ fn walk(
             .ts_exports
             .push(("default".to_string(), node_text(local, src).to_string()));
     }
+    // TS `declare module "./m" { .. }`: record the specifier and block byte range.
+    if facts.lang == LangId::TypeScript
+        && node.kind() == "module"
+        && let Some(name) = node
+            .child_by_field_name("name")
+            .filter(|n| n.kind() == "string")
+        && let Some(body) = node.child_by_field_name("body")
+    {
+        let spec = node_text(name, src)
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'')
+            .to_string();
+        facts
+            .generics
+            .ts_augments
+            .push((spec, body.start_byte(), body.end_byte()));
+    }
     match node.kind() {
         "import_statement" => {
             extract_imports(
@@ -391,7 +408,7 @@ fn walk(
                             });
                         }
                         // `get self(): Storage`: read like a field.
-                        "method_definition" if is_getter(member) => {
+                        "method_definition" if is_accessor(member, "get") => {
                             if let Some(n) = member.child_by_field_name("name") {
                                 fields.push(FieldDef {
                                     // `get log() { return this.s.get(); }`: typed by its return.
@@ -469,8 +486,10 @@ fn walk(
             let sym_bounds = extract_ts_type_bounds(node, src, type_bounds);
             let kind = if name == "constructor" {
                 SymbolKind::Constructor
-            } else if is_getter(node) {
-                // A getter is read like a field (see the type's `fields`).
+            } else if is_accessor(node, "get")
+                || (facts.lang == LangId::TypeScript && is_accessor(node, "set"))
+            {
+                // A getter (or TS setter) is read like a field (see the type's `fields`).
                 SymbolKind::Variable
             } else if matches!(
                 node.kind(),
@@ -590,6 +609,7 @@ fn walk(
                 .filter(|c| c.kind().contains("class"))
                 .and_then(|c| c.child_by_field_name("name"))
                 .map(|n| node_text(n, src).to_string());
+            bare_decorator_call(node, src, name.as_deref(), cur_sym, facts);
             if let Some(class) = name.as_deref() {
                 extract_angular_decorator(node, src, class, facts);
             }
@@ -597,6 +617,9 @@ fn walk(
                 walk(child, src, name.as_deref(), cur_sym, type_bounds, facts);
             }
             return;
+        }
+        "decorator" => {
+            bare_decorator_call(node, src, cur_type, cur_sym, facts);
         }
         "assignment_expression" => {
             if let Some(left) = node.child_by_field_name("left")
@@ -1883,6 +1906,42 @@ fn extract_call(
         return;
     };
     let func = call_function(func);
+    if facts.lang == LangId::TypeScript && func.kind() == "super" {
+        let base = std::iter::successors(node.parent(), |n| n.parent())
+            .find(|n| {
+                matches!(
+                    n.kind(),
+                    "class_declaration" | "abstract_class_declaration" | "class"
+                )
+            })
+            .and_then(|c| {
+                named(c)
+                    .into_iter()
+                    .find(|ch| ch.kind() == "class_heritage")
+            })
+            .and_then(|h| {
+                named(h)
+                    .into_iter()
+                    .find(|ch| ch.kind() == "extends_clause")
+            })
+            .and_then(|e| e.child_by_field_name("value"))
+            .filter(|v| matches!(v.kind(), "identifier" | "member_expression"));
+        if let Some(value) = base {
+            let args = node
+                .child_by_field_name("arguments")
+                .map(|a| parse_args(a, src, true))
+                .unwrap_or_default();
+            facts.calls.extend(constructor_call(
+                node,
+                Some(value),
+                args,
+                src,
+                cur_type,
+                cur_sym,
+            ));
+        }
+        return;
+    }
     let (callee_name, receiver, line) = match func.kind() {
         "member_expression" => {
             let Some(prop) = func.child_by_field_name("property") else {
@@ -1920,6 +1979,45 @@ fn extract_call(
         enclosing_type: cur_type.map(str::to_string),
         line,
         byte_offset: node.start_byte(),
+    });
+}
+
+fn bare_decorator_call(
+    node: Node<'_>,
+    src: &[u8],
+    cur_type: Option<&str>,
+    cur_sym: Option<usize>,
+    facts: &mut FileFacts,
+) {
+    if facts.lang != LangId::TypeScript {
+        return;
+    }
+    let Some(child) = node.named_child(0) else {
+        return;
+    };
+    let (callee_name, receiver) = match child.kind() {
+        "identifier" => (node_text(child, src).to_string(), None),
+        "member_expression" => {
+            let Some(prop) = child.child_by_field_name("property") else {
+                return;
+            };
+            let recv = child
+                .child_by_field_name("object")
+                .and_then(|o| parse_receiver(o, src));
+            (node_text(prop, src).to_string(), recv)
+        }
+        _ => return,
+    };
+    facts.calls.push(CallSite {
+        type_args: Vec::new(),
+        ref_args: 0,
+        callee_name,
+        receiver,
+        args: Vec::new(),
+        enclosing_symbol: cur_sym,
+        enclosing_type: cur_type.map(str::to_string),
+        line: child.start_position().row + 1,
+        byte_offset: child.start_byte(),
     });
 }
 
@@ -2440,13 +2538,13 @@ fn destructured_names(pat: Node<'_>, src: &[u8]) -> Vec<(String, String)> {
 }
 
 /// The created type with its type arguments: `new Emitter<[Held]>()` -> `Emitter<[Held]>`.
-/// `get log()`, `private get log()`: the `get` keyword may follow modifiers.
-fn is_getter(method: Node<'_>) -> bool {
+/// `get log()`, `private set log(v)`: the `get`/`set` keyword may follow modifiers.
+fn is_accessor(method: Node<'_>, kw: &str) -> bool {
     let mut c = method.walk();
     method
         .children(&mut c)
         .take_while(|k| k.kind() != "property_identifier")
-        .any(|k| k.kind() == "get")
+        .any(|k| k.kind() == kw)
 }
 
 /// `const h: Handler = (c) => ..`: the untyped parameters, typed by the variable's annotation.

@@ -25,8 +25,8 @@ use std::sync::{Arc, Mutex};
 use tree_sitter::{Language, Node, Tree};
 
 use crate::ir::{
-    ArgExpr, CallSite, FileFacts, Import, LangId, LocalBinding, ParamDef, ReceiverExpr, Span,
-    SymbolDef, SymbolKind, TypeRef, TypeSource, normalize_type_name,
+    ArgExpr, CallSite, FileFacts, Import, LangId, LocalBinding, MOD_NAMESPACE, ParamDef,
+    ReceiverExpr, Span, SymbolDef, SymbolKind, TypeRef, TypeSource, normalize_type_name,
 };
 use crate::search::MAX_FILE_BYTES;
 
@@ -244,8 +244,11 @@ fn collect_top_level_var(lang: LangId, node: Node<'_>, src: &[u8], out: &mut Vec
                 .filter(|n| n.kind() == "identifier")
             {
                 push(name, node, "");
-                if let (Some(last), Some(b)) = (out.last_mut(), body) {
-                    last.signature = compact_signature(src, node, Some(b.start_byte()));
+                if let Some(last) = out.last_mut() {
+                    last.decl.modifiers |= MOD_NAMESPACE;
+                    if let Some(b) = body {
+                        last.signature = compact_signature(src, node, Some(b.start_byte()));
+                    }
                 }
             }
             for child in body.map(named).unwrap_or_default() {
@@ -354,8 +357,11 @@ fn collect_top_level_var(lang: LangId, node: Node<'_>, src: &[u8], out: &mut Vec
             let body = node.child_by_field_name("body");
             if let Some(name) = node.child_by_field_name("name") {
                 push(name, node, "");
-                if let (Some(last), Some(b)) = (out.last_mut(), body) {
-                    last.signature = compact_signature(src, node, Some(b.start_byte()));
+                if let Some(last) = out.last_mut() {
+                    last.decl.modifiers |= MOD_NAMESPACE;
+                    if let Some(b) = body {
+                        last.signature = compact_signature(src, node, Some(b.start_byte()));
+                    }
                 }
             }
             for child in body.map(named).unwrap_or_default() {

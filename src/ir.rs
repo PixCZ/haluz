@@ -1068,6 +1068,8 @@ pub const MOD_EXPLICIT: u16 = 1 << 8;
 /// C#: the first parameter is the receiver (`this T x`, or an instance member of an
 /// `extension(T x)` block).
 pub const MOD_RECEIVER: u16 = 1 << 9;
+/// TypeScript: a `namespace`/`module` block (a symbol, not a type).
+pub const MOD_NAMESPACE: u16 = 1 << 10;
 
 impl Decl {
     pub fn has(&self, m: u16) -> bool {
@@ -1120,6 +1122,8 @@ pub struct Generics {
     pub ts_const_new: Vec<(usize, String)>,
     /// TS: `interface Wrapper<T = A>`: type name, type parameter, default type as written.
     pub ts_defaults: Vec<(String, String, String)>,
+    /// TS: `declare module "./m" { .. }`: the specifier and the block's start and end byte.
+    pub ts_augments: Vec<(String, usize, usize)>,
 }
 
 /// Name, aliased type, the declaration's byte, and in a block or a class body the bytes where

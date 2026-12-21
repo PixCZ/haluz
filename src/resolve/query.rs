@@ -178,7 +178,10 @@ fn split_qualified_name(s: &str) -> Option<(String, String)> {
             let l = normalize_type_name(left);
             let r = right.trim();
             // Only the member may end in `?`/`!` (`Foo.valid?`); `user!.save` is not an owner.
-            if is_identifier(&l) && !l.ends_with(['?', '!']) && is_identifier(r) {
+            // TS/JS private fields keep their leading `#` (`Base.#r`).
+            let valid_member =
+                is_identifier(r) || (sep == "." && r.strip_prefix('#').is_some_and(is_identifier));
+            if is_identifier(&l) && !l.ends_with(['?', '!']) && valid_member {
                 return Some((l, r.to_string()));
             }
         }

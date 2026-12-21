@@ -1030,6 +1030,12 @@ impl QuerySession {
                 .iter()
                 .any(|i| eq_name(&i.local_name, name, ci))
             || starts_uppercase(&unaliased)
+            || (names::code_lang(&facts.path, facts.lang) == LangId::TypeScript
+                && facts.symbols.iter().any(|s| {
+                    s.owner_type.is_none()
+                        && s.decl.has(MOD_NAMESPACE)
+                        && eq_name(&s.name, name, ci)
+                }))
         {
             let pinned = self.pin(facts, name, unaliased, Some(byte_offset));
             return Some((pinned, "static".to_string()));
@@ -3761,6 +3767,25 @@ pub(super) fn qualified_type(facts: &FileFacts, tr: &TypeRef) -> String {
         .map_or(base, |imp| format!("{}.{effective}", module_dir_name(imp)))
 }
 
+/// TypeScript namespaces are symbols, not types, so their members carry no owner.
+fn ts_namespace_at<'a>(facts: &'a FileFacts, span: &Span) -> Option<&'a str> {
+    if names::code_lang(&facts.path, facts.lang) != LangId::TypeScript {
+        return None;
+    }
+    facts
+        .symbols
+        .iter()
+        .filter(|s| {
+            s.owner_type.is_none()
+                && s.decl.has(MOD_NAMESPACE)
+                && s.span.start_byte <= span.start_byte
+                && span.end_byte <= s.span.end_byte
+                && (s.span.start_byte, s.span.end_byte) != (span.start_byte, span.end_byte)
+        })
+        .min_by_key(|s| s.span.end_byte.saturating_sub(s.span.start_byte))
+        .map(|s| s.name.as_str())
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "one lookup shared by the callers, each flag a distinct mode"
@@ -3795,11 +3820,16 @@ pub(super) fn find_return_type_in_facts(
                 .is_some_and(|t| owner_type.is_none_or(|o| !eq_name(t, o, ci)));
         let this_t = ext && sym.owner_type.as_deref().is_some_and(extends_any);
         let mut loose = false;
+        let in_ts_ns = owner_type.is_some_and(|owner| {
+            sym.owner_type.is_none()
+                && ts_namespace_at(facts, &sym.span).is_some_and(|ns| eq_name(ns, owner, ci))
+        });
         if let Some(owner) = owner_type
             && !sym
                 .owner_type
                 .as_deref()
                 .is_some_and(|o| eq_name(o, owner, ci))
+            && !in_ts_ns
         {
             // `this T` extends every type; a delegate parameter's type may come from an
             // extension of the receiver's interface (`ServiceCollection` -> `IServiceCollection`).

@@ -391,7 +391,37 @@ impl QuerySession {
         if lang == LangId::CSharp {
             return Some(self.cs_scope(f, at));
         }
+        if lang == LangId::TypeScript
+            && let Some(home) = self.ts_augmented_home(f, at)
+        {
+            return Some(home);
+        }
         Some(self.home_at(path, lang, at))
+    }
+
+    /// TypeScript: the home of a declaration inside `declare module "./m" { .. }`.
+    // shortcut: relative specifiers only, `./dir` is not read as `dir/index.ts`.
+    fn ts_augmented_home(&self, f: &FileFacts, at: usize) -> Option<String> {
+        let (spec, _, _) = f
+            .generics
+            .ts_augments
+            .iter()
+            .find(|(spec, start, end)| *start <= at && at < *end && spec.starts_with('.'))?;
+        let mut target = f.path.parent()?.to_path_buf();
+        for comp in Path::new(spec).components() {
+            match comp {
+                std::path::Component::ParentDir => {
+                    target.pop();
+                }
+                std::path::Component::CurDir => {}
+                std::path::Component::Normal(part) => target.push(part),
+                _ => return None,
+            }
+        }
+        let mut name = target.file_name()?.to_os_string();
+        name.push(".ts");
+        target.set_file_name(name);
+        Some(self.file_key(&target))
     }
 
     /// C#: the namespace and the types around byte `at` of `f`'s file, dotted (`Ns.Outer`,

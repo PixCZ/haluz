@@ -8,9 +8,9 @@ use std::sync::Arc;
 use serde::Serialize;
 
 use crate::ir::{
-    ArgExpr, CallSite, FileFacts, Import, LangId, LocalBinding, ParamDef, RETURN_LOCAL,
-    ReceiverExpr, RulesMode, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
-    callback_param_type, canonical_primitive_name, cs_delegate_sig, dictionary_args,
+    ArgExpr, CallSite, FileFacts, Import, LangId, LocalBinding, MOD_NAMESPACE, ParamDef,
+    RETURN_LOCAL, ReceiverExpr, RulesMode, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef,
+    TypeSource, callback_param_type, canonical_primitive_name, cs_delegate_sig, dictionary_args,
     eq_ignore_case, is_zero, normalize_type_name, split_top_level, ts_union_members,
 };
 use crate::lang::{

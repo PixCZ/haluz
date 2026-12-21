@@ -1491,6 +1491,55 @@ const GAPS: &[Case] = &[
         ],
         checks: &[Has("X.m", "// ob-imp", "exact")],
     },
+    Case {
+        lang: "ts-spec-namespace-merge",
+        files: &[(
+            "ns.ts",
+            "class Album { label(): void {} }\nnamespace Album { export function build(): Album { return new Album(); } }\nAlbum.build().label(); // nm-chain\nfunction tag(): string { return \"\"; }\nnamespace tag { export function suffix(): void {} }\ntag.suffix(); // nm-fn\n",
+        )],
+        checks: &[
+            Has("Album.label", "// nm-chain", "exact"),
+            Has("tag.suffix", "// nm-fn", "exact"),
+        ],
+    },
+    Case {
+        lang: "ts-spec-module-augmentation",
+        files: &[
+            ("aug.ts", "export class Target { base(): void {} }\n"),
+            (
+                "main.ts",
+                "import { Target } from \"./aug\";\ndeclare module \"./aug\" {\n  interface Target { extra(): void; }\n}\nTarget.prototype.extra = function () {};\nnew Target().base(); // ma-base\nnew Target().extra(); // ma-extra\n",
+            ),
+        ],
+        checks: &[
+            Has("Target.base", "// ma-base", "exact"),
+            Has("Target.extra", "// ma-extra", "exact"),
+        ],
+    },
+    Case {
+        lang: "ts-spec-super-decorator",
+        files: &[(
+            "sd.ts",
+            "function logged(target: unknown, ctx: unknown) { return target; }\nclass Base { constructor(t: string) {} }\nclass Derived extends Base {\n  constructor() { super(\"d\"); } // sd-super\n  @logged run(): void {} // sd-deco\n}\nconst plain = new Derived(); // sd-new\n",
+        )],
+        checks: &[
+            Has("Base", "// sd-super", "exact"),
+            Has("logged", "// sd-deco", "exact"),
+            Not("Base", "// sd-new", ""),
+        ],
+    },
+    Case {
+        lang: "ts-spec-accessor-private",
+        files: &[(
+            "ap.ts",
+            "class Base {\n  get g(): number { return 1; }\n  set g(v: number) {}\n  #r(): void {}\n  use(): void { this.#r(); } // ap-priv\n}\nclass Derived extends Base {}\nconst d = new Derived();\nconst g1 = d.g; // ap-read\nd.g = 2; // ap-write\n",
+        )],
+        checks: &[
+            Has("Base.g", "// ap-read", ""),
+            Has("Base.g", "// ap-write", ""),
+            Has("Base.#r", "// ap-priv", "exact"),
+        ],
+    },
     // A bare free-function query: a typed value's call of the name is its type's method, listed
     // as probable; the module-qualified call is the function's.
     Case {
