@@ -2066,6 +2066,28 @@ Val.check(); // n-qualified
         ],
     },
     Case {
+        lang: "java-implicit-class",
+        files: &[
+            (
+                "App.java",
+                "class Helper {\n  void run() {}\n}\n\nvoid run() {}\n\nvoid main() {\n  run(); // i-bare\n  this.run(); // i-this\n  new Helper().run(); // i-helper\n}\n",
+            ),
+            (
+                "Frag.java",
+                "void run() {}\n\nvoid other() {\n  run(); // i-frag\n}\n",
+            ),
+        ],
+        checks: &[
+            Def("App.run", "void run()"),
+            Has("App.run", "// i-bare", "exact"),
+            Has("App.run", "// i-this", "exact"),
+            Not("App.run", "// i-helper", ""),
+            Has("Helper.run", "// i-helper", "exact"),
+            Not("Helper.run", "// i-bare", ""),
+            Not("Frag.run", "// i-frag", "exact"),
+        ],
+    },
+    Case {
         lang: "typescript-overload-class-args",
         files: &[(
             "ov.ts",

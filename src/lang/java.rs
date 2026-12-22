@@ -333,6 +333,19 @@ fn extract_java_type_bounds(
     bounds
 }
 
+/// JLS 8.1.8: the class a file without a package declares implicitly, by a `main` method outside
+/// any class; `javac` names it after the file.
+fn implicit_class(program: Node<'_>, src: &[u8], path: &Path) -> Option<String> {
+    let top = named(program);
+    let main = top.iter().any(|n| {
+        n.kind() == "method_declaration"
+            && (n.child_by_field_name("name")).is_some_and(|m| node_text(m, src) == "main")
+    });
+    (main && !top.iter().any(|n| n.kind() == "package_declaration"))
+        .then(|| path.file_stem()?.to_str().map(str::to_string))
+        .flatten()
+}
+
 fn walk(
     node: Node<'_>,
     src: &[u8],
@@ -342,6 +355,13 @@ fn walk(
     facts: &mut FileFacts,
 ) {
     match node.kind() {
+        "program" => {
+            let implicit = implicit_class(node, src, &facts.path);
+            for child in named(node) {
+                walk(child, src, implicit.as_deref(), cur_sym, type_bounds, facts);
+            }
+            return;
+        }
         "import_declaration" => {
             let mut cursor = node.walk();
             let is_static = node.children(&mut cursor).any(|k| k.kind() == "static");
