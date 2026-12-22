@@ -2171,6 +2171,239 @@ Val.check(); // n-qualified
             Not("Frag.run", "// i-frag", "exact"),
         ],
     },
+    // tsc: the overload of a method is chosen by the shape of its rest tuple, and gives each
+    // callback its parameter; a callback's parameter may be named as what it is passed to.
+    Case {
+        lang: "ts-rest-tuple-callbacks",
+        files: &[(
+            "app.ts",
+            r#"export class Ctx { text(s: string): void {} }
+export class Other { text(s: string): void {} }
+type H = (c: Ctx) => void;
+type P = (p: Other) => void;
+interface Get {
+  (path: string, ...handlers: [H, H]): void;
+  (path: number, only: P): void;
+}
+export class App { get!: Get; each(f: (app: Ctx) => void): void {} }
+const app = new App();
+app.get('/', (c) => { c.text('a') }, (d) => {
+  d.text('b'); // rt-second
+});
+app.get(1, (c) => {
+  c.text('c'); // rt-other
+});
+app.each((app) => {
+  app.text('d'); // rt-shadow
+});
+"#,
+        )],
+        checks: &[
+            Has("Ctx.text", "// rt-second", "exact"),
+            Has("Other.text", "// rt-other", "exact"),
+            Not("Ctx.text", "// rt-other", ""),
+            Has("Ctx.text", "// rt-shadow", "exact"),
+            Not("Other.text", "// rt-shadow", ""),
+        ],
+    },
+    // tsc: what a module passes on under its specifier, however the use takes it.
+    Case {
+        lang: "ts-module-members",
+        files: &[
+            (
+                "m.js",
+                "class M { go() {} }\nfunction f() {}\nmodule.exports = { M, f };\n",
+            ),
+            (
+                "one.js",
+                "\nconst M = require('./m').M;\nconst f = require('./m').f;\nnew M().go(); // mm-member\nf(); // mm-fn\n",
+            ),
+            ("app.ts", "export class Shell { open(): void {} }\n"),
+            (
+                "noise.ts",
+                "export class Noise { open(): void {} go(): void {} }\n",
+            ),
+            (
+                "win.ts",
+                "import { Shell } from './app';\ndeclare global { interface Window { shell: InstanceType<typeof Shell> } }\nwindow.shell.open(); // mm-global\n",
+            ),
+            (
+                "lazy.ts",
+                "const load = () => import('./app');\nexport async function k() {\n  const m = await load();\n  new m.Shell().open(); // mm-lazy\n}\n",
+            ),
+            (
+                "packages/core/package.json",
+                "{ \"name\": \"@x/core\", \"main\": \"src/index.ts\" }\n",
+            ),
+            (
+                "packages/core/src/index.ts",
+                "export class Core { run(): void {} }\n",
+            ),
+            (
+                "packages/ui/package.json",
+                "{ \"name\": \"@x/ui\", \"dependencies\": { \"@x/core\": \"*\" } }\n",
+            ),
+            (
+                "packages/ui/src/index.ts",
+                "export { Core } from '@x/core';\n",
+            ),
+            (
+                "packages/ui/src/run.ts",
+                "export class Fake { run(): void {} }\n",
+            ),
+            (
+                "packages/ui/src/use.ts",
+                "import { Core } from './index';\nnew Core().run(); // mm-package\n",
+            ),
+        ],
+        checks: &[
+            Has("M.go", "// mm-member", "exact"),
+            Not("Noise.go", "// mm-member", ""),
+            Has("f", "// mm-fn", "exact"),
+            Has("Shell.open", "// mm-global", "exact"),
+            Not("Noise.open", "// mm-global", ""),
+            Has("Shell.open", "// mm-lazy", "exact"),
+            Has("Core.run", "// mm-package", "exact"),
+            Not("Fake.run", "// mm-package", ""),
+        ],
+    },
+    // JavaScript's constructor function; a method an object type writes inside a field's.
+    Case {
+        lang: "ts-made-by-function",
+        files: &[
+            (
+                "view.js",
+                "exports = module.exports = View;\nfunction View(name) { this.name = name; }\nView.prototype.render = function render() {};\n",
+            ),
+            (
+                "use.js",
+                "const View = require('./view');\nfunction k() {\n  const v = new View('a'); // mf-new\n  v.render(); // mf-call\n}\n",
+            ),
+            (
+                "nest.ts",
+                "export interface Box { inner: { shut(a: string): void } }\nexport class Door { shut(): void {} }\nexport function k(b: Box) {\n  b.inner.shut('x'); // mf-nested\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("View", "// mf-new", "exact"),
+            Has("View.render", "// mf-call", "exact"),
+            Not("Door.shut", "// mf-nested", ""),
+        ],
+    },
+    // `declare class`-less names are a library's: an owner of the repository's that shares only
+    // the method's name is not called on a URL or a readonly array.
+    Case {
+        lang: "ts-library-values",
+        files: &[(
+            "lib.ts",
+            r#"export class Bag { includes(x: string): boolean { return true } }
+export function toString(x: number): string { return '' }
+export class Ctx { names: readonly string[] = []; }
+export function k(u: URL, c: Ctx) {
+  u.toString(); // lv-url
+  c.names.includes('a'); // lv-array
+  toString(1); // lv-bare
+}
+"#,
+        )],
+        checks: &[
+            Not("toString", "// lv-url", ""),
+            Not("Bag.includes", "// lv-array", ""),
+            Has("toString", "// lv-bare", "exact"),
+        ],
+    },
+    // tsc: a class expression is a type with members, named by what holds or returns it.
+    Case {
+        lang: "ts-class-expression",
+        files: &[(
+            "ce.ts",
+            r#"export const Held = class { ping(): void {} };
+export class Other { ping(): void {} stamp(): void {} }
+export class Base { m(): void {} }
+type Ctor = new (...a: any[]) => {};
+export function Mixed<T extends Ctor>(B: T) {
+  return class extends B { stamp(): void {} };
+}
+export class Sub extends Mixed(Base) {}
+export function k() {
+  new Held().ping(); // ce-held
+  new Sub().stamp(); // ce-mixed
+  new Sub().m(); // ce-base
+}
+"#,
+        )],
+        checks: &[
+            Has("Held.ping", "// ce-held", "exact"),
+            Not("Other.ping", "// ce-held", ""),
+            Has("Mixed.stamp", "// ce-mixed", "exact"),
+            Not("Other.stamp", "// ce-mixed", ""),
+            Has("Base.m", "// ce-base", "exact"),
+        ],
+    },
+    // Renamed and whole-module exports: the use names a different word than the declaration.
+    Case {
+        lang: "ts-module-value",
+        files: &[
+            (
+                "store.js",
+                "class Store { get() {} }\nmodule.exports = Store;\n",
+            ),
+            (
+                "bag.js",
+                "class Bag { get() {} }\nmodule.exports = { Sack: Bag };\n",
+            ),
+            ("eq.ts", "class Eq { get(): void {} }\nexport = Eq;\n"),
+            (
+                "ren.ts",
+                "class Inner { get(): void {} }\nexport { Inner as Outer };\n",
+            ),
+            (
+                "use.js",
+                "const S = require('./store');\nconst { Sack } = require('./bag');\nnew S().get(); // mv-whole\nnew Sack().get(); // mv-named\n",
+            ),
+            (
+                "use.ts",
+                "import Q = require('./eq');\nimport { Outer } from './ren';\nnew Q().get(); // mv-equals\nnew Outer().get(); // mv-renamed\n",
+            ),
+        ],
+        checks: &[
+            Has("Store.get", "// mv-whole", "exact"),
+            Not("Bag.get", "// mv-whole", ""),
+            Has("Bag.get", "// mv-named", "exact"),
+            Not("Store.get", "// mv-named", ""),
+            Has("Eq.get", "// mv-equals", "exact"),
+            Has("Inner.get", "// mv-renamed", "exact"),
+            Not("Eq.get", "// mv-renamed", ""),
+        ],
+    },
+    Case {
+        lang: "ts-tuple-array-and-mapped",
+        files: &[(
+            "tm.ts",
+            r#"export class A { go(): void {} }
+export class B { go(): void {} }
+export type Row = [A, B][];
+export type ByKey = { [k: string]: B };
+export function k(rows: Row, by: ByKey, m: Map<string, B>) {
+  rows[0][0].go(); // tm-first
+  for (const [x, y] of rows) {
+    y.go(); // tm-loop
+  }
+  by["k"].go(); // tm-key
+  for (const [, v] of m) v.go(); // tm-map
+}
+"#,
+        )],
+        checks: &[
+            Has("A.go", "// tm-first", "exact"),
+            Not("B.go", "// tm-first", ""),
+            Has("B.go", "// tm-loop", "exact"),
+            Not("A.go", "// tm-loop", ""),
+            Has("B.go", "// tm-key", "exact"),
+            Has("B.go", "// tm-map", "exact"),
+            Not("A.go", "// tm-map", ""),
+        ],
+    },
     Case {
         lang: "typescript-overload-class-args",
         files: &[(
@@ -2182,8 +2415,8 @@ Val.check(); // n-qualified
             Has("RS.run", "// t8-lit", "exact"),
             Has("RA.run", "// t8-sub", "exact"),
             Not("RB.run", "// t8-first", ""),
-            Has("RA.run", "// t8-second", "probable"),
-            Has("RB.run", "// t8-second", "probable"),
+            Not("RA.run", "// t8-second", ""),
+            Has("RB.run", "// t8-second", "exact"),
             Not("RS.run", "// t8-second", ""),
         ],
     },
@@ -16684,10 +16917,10 @@ export function k() {
 "#,
         )],
         checks: &[
-            Has("RA.run", "// impl-bare", "probable"),
-            Has("RB.run", "// impl-bare", "probable"),
-            Has("RA.run", "// impl-typed", "probable"),
-            Has("RB.run", "// impl-typed", "probable"),
+            Not("RA.run", "// impl-bare", ""),
+            Has("RB.run", "// impl-bare", "exact"),
+            Not("RA.run", "// impl-typed", ""),
+            Has("RB.run", "// impl-typed", "exact"),
         ],
     },
     Case {

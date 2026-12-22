@@ -244,7 +244,7 @@ impl QuerySession {
 
     /// What the configs above `path` say of a bare module specifier: `Some(true)` for a tsconfig
     /// `paths` alias or a workspace package, `Some(false)` for a registry package.
-    fn npm_declares(&mut self, path: &Path, module: &str) -> Option<bool> {
+    pub(super) fn npm_declares(&mut self, path: &Path, module: &str) -> Option<bool> {
         let mut dirs: Vec<PathBuf> = path
             .ancestors()
             .skip(1)
@@ -401,6 +401,27 @@ impl QuerySession {
         self.npm_dir(dir).dart_package
     }
 
+    /// The `package.json` name in a directory.
+    pub(super) fn npm_package_of(&mut self, dir: &Path) -> Option<String> {
+        self.npm_dir(dir).npm_package
+    }
+
+    /// What a tsconfig `paths` key above `path` leaves of a specifier: `storage` of
+    /// `@lib/storage` for the key `@lib/*`.
+    pub(super) fn npm_alias_rest(&mut self, path: &Path, module: &str) -> Option<String> {
+        let dirs: Vec<PathBuf> = (path.ancestors().skip(1))
+            .take_while(|d| d.starts_with(&self.root))
+            .map(Path::to_path_buf)
+            .collect();
+        dirs.iter().find_map(|d| {
+            (self.npm_dir(d).aliases.iter()).find_map(|key| match key.strip_suffix('*') {
+                Some("") => None,
+                Some(p) => module.strip_prefix(p).map(str::to_string),
+                None => (module == key).then(|| module.trim_start_matches(['@', '~', '#']).into()),
+            })
+        })
+    }
+
     fn npm_dir(&mut self, dir: &Path) -> NpmDir {
         if let Some(hit) = self.npm_dirs.get(dir) {
             return hit.clone();
@@ -484,7 +505,7 @@ fn cargo_package_name(text: &str) -> Option<String> {
 }
 
 /// `@scope/pkg/sub` -> `@scope/pkg`, `lodash/fp` -> `lodash`.
-fn npm_package_name(module: &str) -> String {
+pub(super) fn npm_package_name(module: &str) -> String {
     let mut segs = module.split('/');
     match (segs.next(), segs.next()) {
         (Some(scope), Some(pkg)) if scope.starts_with('@') => format!("{scope}/{pkg}"),

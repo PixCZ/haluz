@@ -204,17 +204,6 @@ impl QuerySession {
         (calls, filtered_out, unresolved_out)
     }
 
-    /// The receiver rules' mode in `lang`: by [`LangId::rules_mode`], or in development builds
-    /// off with `HALUZ_RULES=off`, on for TypeScript and JavaScript with `HALUZ_RULES=ts`.
-    pub(super) fn rules_mode(&self, lang: LangId) -> RulesMode {
-        let dev = cfg!(debug_assertions).then(|| std::env::var("HALUZ_RULES").unwrap_or_default());
-        match dev.as_deref() {
-            Some("off") => RulesMode::Off,
-            Some("ts") if lang.is_ts_js() => RulesMode::Only,
-            _ => lang.rules_mode(),
-        }
-    }
-
     /// Whose call sites the receiver rules decide for a query of `defs`: the loaded rules-only
     /// languages, and whether C headers too. A `.h` is often C++, so a query of C++ definitions
     /// (in a C++ file, or methods) has the rules decide its headers like any C++ file; one of C
@@ -227,13 +216,12 @@ impl QuerySession {
         let cpp = (kinds.iter()).any(|&(l, owned)| l == LangId::Cpp || owned);
         let c = !cpp && !kinds.is_empty();
         let mut langs: Vec<LangId> = (self.files.values())
-            .map(|f| f.lang)
-            .filter(|&l| self.rules_mode(l) == RulesMode::Only && !(c && l == LangId::Cpp))
+            .map(|f| names::code_lang(&f.path, f.lang))
+            .filter(|&l| l.rules_mode() == RulesMode::Only && !(c && l == LangId::Cpp))
             .collect();
         langs.sort_unstable_by_key(|l| *l as u8);
         langs.dedup();
-        let headers = cpp && self.rules_mode(LangId::Cpp) == RulesMode::Only;
-        (langs, headers)
+        (langs, cpp)
     }
 
     /// Lists the calls of `owner.symbol` in the files the receiver rules decide alone
@@ -258,8 +246,9 @@ impl QuerySession {
                 (f.calls.iter().chain(refs))
                     .any(|c| c.callee_name == symbol || rules::aliased_call(f, c, symbol))
             })
-            .map(|f| match f.lang {
+            .map(|f| match names::code_lang(&f.path, f.lang) {
                 LangId::C => LangId::Cpp,
+                LangId::JavaScript => LangId::TypeScript,
                 l => l,
             })
             .collect();
@@ -1423,9 +1412,7 @@ impl QuerySession {
             };
             // The rules judge Go's method values with its calls.
             // Rust's method refs are implied calls (`for`), judged by the rules too.
-            if facts.lang == LangId::Rust
-                || facts.lang == LangId::Go && self.rules_mode(LangId::Go) == RulesMode::Only
-            {
+            if matches!(facts.lang, LangId::Rust | LangId::Go) {
                 continue;
             }
             let ci = facts.lang.is_case_insensitive();

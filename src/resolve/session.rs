@@ -65,7 +65,7 @@ const GO_STD: &[&str] = &[
 type PinMemo = HashMap<(usize, Option<(usize, bool)>, String), Option<String>>;
 
 /// A call the rules answer: its file and index among its calls, the label and the reason.
-type RuleRow = (PathBuf, usize, Confidence, String);
+pub(super) type RuleRow = (PathBuf, usize, Confidence, String);
 
 /// A type text of the rules without its homes: `Map<Id@a.b, Node@a>` is `Map<Id, Node>`.
 fn unpinned(t: &str) -> String {
@@ -116,6 +116,8 @@ impl QuerySession {
             holder_crates: HashMap::new(),
             own_heads: HashMap::new(),
             npm_dirs: HashMap::new(),
+            ts_binds: HashMap::new(),
+            ts_packages: None,
             go_tree: None,
             dart_uris: HashMap::new(),
             named_types: HashMap::new(),
@@ -669,9 +671,9 @@ impl QuerySession {
 
 /// Most rounds of declaration loading the receiver rules run before answering with what they
 /// have; each round loads the files declaring the names the previous one looked up.
-const MAX_RULE_ROUNDS: usize = 8;
+pub(super) const MAX_RULE_ROUNDS: usize = 8;
 /// Most files the rules' rounds load in all (the owner's declarations come first).
-const MAX_RULE_FILES: usize = 2_000;
+pub(super) const MAX_RULE_FILES: usize = 2_000;
 
 /// `struct A`, `type A =`, `fn a`, `use x::B as A`, and impls for `A` (`impl<T> A<T>`,
 /// `impl X for A`); `as_trait` also `impl A for X`, the implementors of a trait `A`.
@@ -751,6 +753,9 @@ impl QuerySession {
         lang: LangId,
         only: rules::Only<'_>,
     ) -> (Vec<RuleRow>, usize) {
+        if lang.is_ts_js() {
+            return self.ts_rows(owner, symbol, only);
+        }
         let (fam, flags) = rules::family(lang);
         let ex: Vec<&'static str> = crate::lang::all_languages()
             .iter()
@@ -1408,7 +1413,7 @@ impl QuerySession {
 
     /// Files of extensions `ex` declaring any of `names`, or any of `aliases` as an alias: the
     /// literal word scan first, the declaration pattern over its hits.
-    fn rule_declaring(
+    pub(super) fn rule_declaring(
         &mut self,
         names: &[String],
         aliases: &[String],

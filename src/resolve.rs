@@ -33,6 +33,7 @@ mod format;
 mod hierarchy;
 mod infer;
 mod modes;
+mod modules;
 mod names;
 mod origin;
 mod query;
@@ -506,6 +507,10 @@ struct QuerySession {
     own_heads: HashMap<(PathBuf, String), bool>,
     /// Aliases and dependencies the npm config files of a directory declare.
     npm_dirs: HashMap<PathBuf, origin::NpmDir>,
+    /// TS/JS: what each import read so far binds.
+    ts_binds: rules::ts::Binds,
+    /// TS/JS: the repository's own packages by name.
+    ts_packages: Option<HashMap<String, PathBuf>>,
     /// Go: the root's modules and package names, for the receiver rules' imports.
     go_tree: Option<origin::GoTree>,
     /// Dart: the file a directive's URI names, by (directory, URI): a barrel's exports are

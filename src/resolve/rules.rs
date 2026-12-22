@@ -18,6 +18,7 @@ mod homes;
 mod rust;
 mod solve;
 mod terms;
+pub(super) mod ts;
 mod types;
 
 #[cfg(test)]
@@ -37,6 +38,7 @@ use crate::ir::{
     ArgExpr, CallSite, FileFacts, LangId, ReceiverExpr, RustImplied, SymbolDef, TypeDef, TypeKind,
 };
 use crate::lang::csharp::STATIC_USING;
+use crate::resolve::names::code_lang;
 use crate::resolve::tables;
 use crate::resolve::twins::match_ns;
 use crate::resolve::{Confidence, in_module, module_dir_name};
@@ -117,7 +119,7 @@ pub(super) fn is_wrapper(name: &str) -> bool {
 /// header (`.h`, parsed as C++).
 pub(super) fn decided(langs: &[LangId], headers: bool, f: &FileFacts) -> bool {
     let h = || (f.path.extension()).is_some_and(|x| x.eq_ignore_ascii_case("h"));
-    langs.contains(&f.lang) || headers && f.lang == LangId::C && h()
+    langs.contains(&code_lang(&f.path, f.lang)) || headers && f.lang == LangId::C && h()
 }
 
 /// A call the rules found: file index, call index, label, reason.
@@ -231,8 +233,10 @@ enum By {
 
 /// A bare call of an `as` alias of `name`, written in a file that imports it.
 pub(super) fn aliased_call(f: &FileFacts, c: &CallSite, name: &str) -> bool {
-    f.lang == LangId::Rust
-        && c.receiver.is_none()
+    if f.lang != LangId::Rust {
+        return code_lang(&f.path, f.lang).is_ts_js() && ts::may_alias(f, c, name);
+    }
+    c.receiver.is_none()
         && f.imports.iter().any(|i| {
             i.local_name == c.callee_name
                 && i.original_name == name

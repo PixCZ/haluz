@@ -684,7 +684,11 @@ fn chain_methods(r: &crate::ir::ReceiverExpr, out: &mut std::collections::HashSe
 }
 
 /// The same for a local's source (`var w = Id(x)`, `foreach (var m in Many(x))`).
-fn source_methods(s: &crate::ir::TypeSource, out: &mut std::collections::HashSet<String>) {
+fn source_methods(
+    s: &crate::ir::TypeSource,
+    ts: bool,
+    out: &mut std::collections::HashSet<String>,
+) {
     use crate::ir::TypeSource as T;
     match s {
         T::CallReturn {
@@ -696,8 +700,18 @@ fn source_methods(s: &crate::ir::TypeSource, out: &mut std::collections::HashSet
         T::ElementOf(r) | T::Receiver(r) | T::FieldAccess { receiver: r, .. } => {
             chain_methods(r, out)
         }
-        T::Branch(s) => source_methods(s, out),
-        T::OneOf(v) => v.iter().for_each(|s| source_methods(s, out)),
+        T::Branch(s) => source_methods(s, ts, out),
+        T::OneOf(v) => v.iter().for_each(|s| source_methods(s, ts, out)),
+        // C# finds the call by the lambda it passes (`takes`).
+        T::CallbackParam {
+            receiver,
+            method,
+            param_index: Some(_),
+            ..
+        } if ts => {
+            out.insert(method.clone());
+            receiver.iter().for_each(|r| chain_methods(r, out));
+        }
         _ => {}
     }
 }
@@ -752,17 +766,12 @@ pub fn parse_files_parallel(
             if follows {
                 for c in f.calls.iter().filter(|c| wanted(c)) {
                     c.receiver.iter().for_each(|r| chain_methods(r, &mut chain));
-                    if (java || ts)
-                        && let Some(crate::ir::ReceiverExpr::Ident(n)) = &c.receiver
-                    {
+                    if java && let Some(crate::ir::ReceiverExpr::Ident(n)) = &c.receiver {
                         let locals = match c.enclosing_symbol.and_then(|i| f.symbols.get(i)) {
                             Some(s) => s.locals.as_slice(),
                             None => f.top_locals.as_slice(),
                         };
                         for l in locals.iter().filter(|l| l.name == *n) {
-                            if ts {
-                                source_methods(&l.source, &mut chain);
-                            }
                             if let crate::ir::TypeSource::CallbackParam { method, .. } = &l.source {
                                 chain.insert(method.clone());
                             }
@@ -770,24 +779,31 @@ pub fn parse_files_parallel(
                     }
                 }
             }
-            if indexer {
+            if indexer || ts {
                 for l in f
                     .symbols
                     .iter()
                     .flat_map(|s| &s.locals)
                     .chain(&f.top_locals)
                 {
-                    source_methods(&l.source, &mut chain);
-                    if matches!(
-                        l.source,
-                        crate::ir::TypeSource::CallbackParam {
-                            param_index: Some(_),
-                            ..
-                        }
-                    ) {
+                    source_methods(&l.source, ts, &mut chain);
+                    if indexer
+                        && matches!(
+                            l.source,
+                            crate::ir::TypeSource::CallbackParam {
+                                param_index: Some(_),
+                                ..
+                            }
+                        )
+                    {
                         lambdas.insert(l.decl_byte);
                     }
                 }
+            }
+            if ts {
+                (f.types.iter().flat_map(|t| &t.fields))
+                    .filter_map(|x| x.init.as_ref())
+                    .for_each(|i| source_methods(i, ts, &mut chain));
             }
             // C# `Inf.Map(a, x => x.Cnt())`: `x` is typed from the other arguments of the call
             // its lambda is passed to, so that site stays too.

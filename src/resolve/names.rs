@@ -6,7 +6,7 @@
 use tree_sitter::Node;
 
 use super::*;
-use crate::ir::MOD_PUBLIC;
+use crate::ir::{MOD_PUBLIC, MODULE_VALUE};
 use crate::lang::ts_js::TS_NAMESPACE;
 
 /// Languages whose module-level names are matched here.
@@ -477,6 +477,20 @@ impl QuerySession {
         files
     }
 
+    /// The files `name` comes from by `export .. from '..'`: a package of the workspace too.
+    fn reexported_files(
+        &mut self,
+        file: &Path,
+        lang: LangId,
+        imp: &Import,
+        name: &str,
+    ) -> Vec<PathBuf> {
+        match imp.module_path.starts_with(['.', '/']) {
+            true => self.imported_files(file, lang, imp),
+            false => self.ts_package(file, &imp.module_path, name).0,
+        }
+    }
+
     /// TS: where module `file` declares what it exports as `name` (`export * from`, `export { a
     /// as b } from`, `export { default as X } from`, a local `export { a as b }`): file and name.
     pub(super) fn ts_export_origin(
@@ -515,21 +529,50 @@ impl QuerySession {
         if let Some(local) = local {
             return self.ts_export_origin(file, &local, depth + 1);
         }
+        // `export * from './b'` passes on what the text of `./b` names, or another `export *` there
+        // does: a barrel's other modules need no parsing.
+        let stars: Vec<PathBuf> = (imports.iter())
+            .filter(|i| i.local_name == "*")
+            .flat_map(|i| self.reexported_files(file, lang, i, name))
+            .collect();
+        let may = format!(r"(?-u){}|\bexport\s*\*", regex_escape(name));
+        let named: HashSet<PathBuf> = (filter_paths_matching(&stars, &may, stars.len()))
+            .map_or_else(
+                |_| stars.iter().cloned().collect(),
+                |v| v.into_iter().collect(),
+            );
         for imp in imports {
-            let next = if imp.local_name == name && imp.original_name != "*" {
+            // `export * as ns from './b'`: the module itself, under this name.
+            if imp.local_name == name && imp.original_name == "*" {
+                return Some((file.to_path_buf(), name.to_string()));
+            }
+            let next = if imp.local_name == name {
                 imp.original_name.as_str()
             } else if imp.local_name == "*" {
                 name
             } else {
                 continue;
             };
-            for f in self.imported_files(file, lang, &imp) {
+            for f in self.reexported_files(file, lang, &imp, next) {
+                if imp.local_name == "*" && !named.contains(&f) {
+                    continue;
+                }
                 if let Some(hit) = self.ts_export_origin(&f, next, depth + 1) {
                     return Some(hit);
                 }
             }
         }
-        // shortcut: an export form the extractor does not record (`export =`, a destructured
+        // `export default new Api()`, and `import x from './m'` of a CommonJS module.
+        if name == "default" {
+            let facts = self.files.get(file)?;
+            let mut names = ["default", MODULE_VALUE].into_iter();
+            let own = names.find(|n| facts.top_locals.iter().any(|b| b.name == *n));
+            // A Vue or Svelte file is the component of its name.
+            let stem = file.file_stem()?.to_str()?;
+            let own = own.or_else(|| (facts.lang == LangId::Html).then_some(stem))?;
+            return Some((file.to_path_buf(), own.to_string()));
+        }
+        // shortcut: an export form the extractor does not record (a destructured
         // `export const`, a global script): the own declaration is taken.
         declares.then(|| (file.to_path_buf(), name.to_string()))
     }

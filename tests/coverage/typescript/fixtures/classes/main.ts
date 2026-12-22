@@ -105,7 +105,7 @@ function Timestamped<TBase extends Ctor>(B: TBase) {
   return class extends B { stamp(): void { h("Timestamped.stamp"); } };
 }
 class Stamped extends Timestamped(Base) {}
-new Stamped().stamp(); // @ cls-mixin Timestamped.stamp=probable
+new Stamped().stamp(); // @ cls-mixin Timestamped.stamp=exact
 new Stamped().m(); // @ cls-mixin Base.m=exact
 
 // constructor-only parameter property is a field

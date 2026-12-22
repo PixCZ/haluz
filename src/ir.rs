@@ -160,8 +160,8 @@ impl LangId {
 
     /// Whether the receiver rules (`resolve/rules.rs`) decide this language's call sites alone,
     /// chosen by measurement against the hand-written matcher on SCIP-indexed repositories
-    /// (Rust, C++, Go, Java, C#) or, with no index to measure against, on compiler-confirmed cases
-    /// (Dart); the others stay off.
+    /// (Rust, C++, Go, Java, C#, TypeScript) or, with no index to measure against, on
+    /// compiler-confirmed cases (Dart); the others stay off.
     pub fn rules_mode(self) -> RulesMode {
         match self {
             LangId::Rust
@@ -169,7 +169,9 @@ impl LangId {
             | LangId::Go
             | LangId::Dart
             | LangId::Java
-            | LangId::CSharp => RulesMode::Only,
+            | LangId::CSharp
+            | LangId::TypeScript
+            | LangId::JavaScript => RulesMode::Only,
             _ => RulesMode::Off,
         }
     }
@@ -1037,6 +1039,9 @@ impl TypeSource {
     }
 }
 
+/// The top-level binding of what a module as a whole is: `export = X`, `module.exports = X`.
+pub const MODULE_VALUE: &str = "=";
+
 /// The local an extractor records an unannotated function's returned expression under: a
 /// keyword, so no variable can shadow or be shadowed by it.
 pub const RETURN_LOCAL: &str = "return";
@@ -1091,7 +1096,8 @@ pub const MOD_OVERRIDE: u16 = 1 << 5;
 pub const MOD_DEFAULT: u16 = 1 << 6;
 /// C#: `virtual` or `abstract` (a bit no C# declaration needs for [`MOD_DEFAULT`]).
 pub const MOD_VIRTUAL: u16 = MOD_DEFAULT;
-/// Java: declared without a body (`abstract`, an interface method, `native`).
+/// Java, TypeScript: declared without a body (`abstract`, an interface method, `native`, an
+/// overload).
 pub const MOD_NO_BODY: u16 = 1 << 7;
 /// C#: an explicit interface member (`void I.M()`).
 pub const MOD_EXPLICIT: u16 = 1 << 8;
@@ -1158,13 +1164,22 @@ pub struct Generics {
     /// TS: a name the module exports and the local declaration it names (`export { a as b }`:
     /// (b, a); `export default X`, `export default class X`: (default, X)).
     pub ts_exports: Vec<(String, String)>,
+    /// TS/JS: the imported names whose `Import` repeats the local name, with what they bind:
+    /// `default`, or `*` for the module itself (`x = require('./m')`, JS `import * as x`).
+    pub ts_whole: Vec<(String, &'static str)>,
     /// TS: a `const` declarator's byte (`LocalBinding::decl_byte`) and the class `X` of its
     /// `new X(..)` initializer.
     pub ts_const_new: Vec<(usize, String)>,
     /// TS: `interface Wrapper<T = A>`: type name, type parameter, default type as written.
     pub ts_defaults: Vec<(String, String, String)>,
-    /// TS: `declare module "./m" { .. }`: the specifier and the block's start and end byte.
+    /// TS: `declare module "./m" { .. }`: the specifier and the block's start and end byte;
+    /// `declare global { .. }`: the specifier is `global`.
     pub ts_augments: Vec<(String, usize, usize)>,
+    /// TS/JS: the byte a type's declaration starts at and one type or expression of its `extends`
+    /// / `implements` clauses as written (`Store<T, string>`, `ns.I2`, `Timestamped(Base)`).
+    pub ts_heritage: Vec<(usize, String)>,
+    /// TS: the byte a type's declaration starts at, a type parameter, its bound and its default.
+    pub ts_params: Vec<(usize, String, Option<String>, Option<String>)>,
     /// Rust: the byte span of each inline `mod m { .. }` item of the file.
     pub rust_mods: Vec<(usize, usize)>,
     /// Rust: each import's index in `FileFacts::imports` and the byte its `use` starts at.
