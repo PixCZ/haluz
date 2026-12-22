@@ -49,7 +49,7 @@ Core invariants:
 | `src/impact.rs`        | Blast-radius analysis (transitive callers, tests); `impact/diff.rs` = diff parse |
 | `src/sandbox.rs`       | macOS Seatbelt & Linux Landlock sandboxes + `run_sandbox_self_check`             |
 | `src/bin/haluz-setup/` | Separate installer binary (`install`, `setup`, `uninstall`)                      |
-| `tests/`               | `integration.rs` (end-to-end), `matrix.rs` (per-language `GAPS` cases)           |
+| `tests/`               | `integration.rs`, `matrix.rs` (`GAPS`), `coverage.rs` (spec maps in `coverage/`) |
 | `scripts/`             | `check.sh` (gate), `prune-target.sh`; releasing: `packaging/RELEASING.md`        |
 
 ## Working Mode: Write Less Code
@@ -90,6 +90,8 @@ Follow Ponytail minimalism:
 - Markdown tables: pad cells with spaces so columns align in plain text.
 - Extractor/resolver fixes: add a `Case` to `GAPS` in `tests/matrix.rs` (`Def`/`Has`/`Not`
   checks on query output) and confirm it fails without the fix.
+- Spec coverage: `tests/coverage/<lang>/cells.json` records each answer in `got`; when an answer
+  changes on purpose, update `got` and the README table. A new gap needs a reason.
 - Quality measurement (optional, local, not committed): a SCIP-index and text-oracle harness
   scores defs and call recall/precision per language on pinned public repos; scripts and the
   devlog live in `.claude/local/` (git-excluded), clones and indexes in `.claude/tmp/scip-eval/`.

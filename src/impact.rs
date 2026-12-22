@@ -97,6 +97,11 @@ const GENERIC_BARE_NAMES: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImpactInput {
     Symbol(String),
+    /// `file Symbol`: the symbol as defined in that file.
+    FileSymbol {
+        path: String,
+        name: String,
+    },
     File {
         path: String,
         ranges: Option<Vec<(usize, usize)>>,
@@ -816,6 +821,44 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn impact_query_reads_signatures_and_file_scoped_symbols_like_explore() {
+        let dir = std::env::temp_dir().join(format!("haluz-impact-forms-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("one.go"), "package one\nfunc Run() {}\n").unwrap();
+        let parse = |q: &str| parse_impact_query(q, &dir, None).unwrap().inputs;
+        assert_eq!(
+            parse("impact Ov.Nm(int, int) G<T, U>()"),
+            vec![
+                ImpactInput::Symbol("Ov.Nm(int, int)".to_string()),
+                ImpactInput::Symbol("G<T, U>()".to_string()),
+            ]
+        );
+        let scoped = |name: &str| ImpactInput::FileSymbol {
+            path: "one.go".to_string(),
+            name: name.to_string(),
+        };
+        assert_eq!(parse("impact one.go Run"), vec![scoped("Run")]);
+        assert_eq!(
+            parse("impact one.go Run Stop"),
+            vec![scoped("Run"), scoped("Stop")]
+        );
+        // A file alone, or with a range, stays a file target.
+        let file = |ranges| ImpactInput::File {
+            path: "one.go".to_string(),
+            ranges,
+        };
+        assert_eq!(parse("impact one.go"), vec![file(None)]);
+        assert_eq!(
+            parse("impact one.go:1-2 Run"),
+            vec![
+                file(Some(vec![(1, 2)])),
+                ImpactInput::Symbol("Run".to_string())
+            ]
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

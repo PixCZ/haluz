@@ -10225,6 +10225,42 @@ pub fn go(x: &dyn Other) {
         checks: &[Not("Debug.n", "// z-call", "")],
     },
     Case {
+        lang: "rust-std-trait-impl-edge",
+        files: &[(
+            "src/lib.rs",
+            r#"pub struct Error;
+impl Error {
+    pub fn from_x() {}
+}
+pub struct CmdError;
+impl std::error::Error for CmdError {}
+impl CmdError {
+    pub fn from_x() {}
+}
+pub fn go() {
+    CmdError::from_x(); // z-call
+}
+"#,
+        )],
+        checks: &[Not("Error.from_x", "// z-call", "")],
+    },
+    Case {
+        lang: "rust-repo-trait-impl-edge",
+        files: &[(
+            "src/lib.rs",
+            r#"pub trait Shape {
+    fn area(&self) {}
+}
+pub struct Sq;
+impl Shape for Sq {}
+pub fn go(s: &dyn Shape) {
+    s.area(); // z-call
+}
+"#,
+        )],
+        checks: &[Has("Shape.area", "// z-call", "")],
+    },
+    Case {
         lang: "rust-spec-ufcs-call",
         files: &[(
             "src/lib.rs",
@@ -11001,7 +11037,7 @@ pub fn run(held: Invoice) {
             Has("Order.total", "// m-rep", "exact"),
             Has("Invoice.total", "// m-rep", "exact"),
             Not("Unused.total", "// m-rep", ""),
-            Def("gen_one", "fn gen_one()"),
+            Def("gen_one", "make_fn!(gen_one)"),
             Has("gen_one", "// m-call", "exact"),
         ],
     },
@@ -14210,6 +14246,339 @@ pub fn f(r: Runner, m: M) {
             Not("Output.total", "// method-proj", "exact"),
             Has("Order.total", "// free-proj", "exact: Order"),
             Not("Output.total", "// free-proj", ""),
+        ],
+    },
+    Case {
+        lang: "rust-review-macro-rules-pick",
+        files: &[(
+            "src/lib.rs",
+            r#"pub struct Out;
+impl Out {
+    pub fn flush(&self) {}
+    pub fn write(&self, _v: u32) {}
+    pub fn save(&self) {}
+    pub fn load(&self) {}
+    pub fn total(&self) {}
+}
+macro_rules! emit {
+    ($w:expr, flush) => { $w.flush() };
+    ($w:expr, $v:expr $(,)?) => { $w.write($v) };
+}
+macro_rules! arrow {
+    ($a:expr => $b:expr) => { $a.load() };
+    ($a:expr) => { $a.save() }; // arrow-body
+}
+pub fn lit(out: Out) {
+    emit!(out, flush); // l-literal
+    emit!(out, 1); // l-value
+    arrow!(out); // l-unread
+}
+pub mod m1 {
+    macro_rules! go { ($r:expr) => { $r.save() }; }
+    pub fn run(r: super::Out) { go!(r); } // l-m1
+}
+pub mod m2 {
+    macro_rules! go { ($r:expr) => { $r.load() }; }
+    pub fn run(r: super::Out) {
+        go!(r); // l-m2
+        other::go!(r); // l-foreign
+    }
+}
+macro_rules! total_of {
+    ($o:expr) => { $o.total() }; // l-body
+}
+pub fn twice(a: Out, b: Out) {
+    total_of!(a);
+    total_of!(b);
+}
+macro_rules! getter {
+    ($n:ident) => { pub fn $n(&self) -> u32 { 0 } };
+}
+pub struct Other;
+impl Other {
+    getter!(size); // l-getter
+}
+pub fn sized(o: Other) {
+    o.size(); // l-size
+}
+"#,
+        )],
+        checks: &[
+            Has("Out.flush", "// l-literal", "exact"),
+            Not("Out.write", "// l-literal", ""),
+            Has("Out.write", "// l-value", "exact"),
+            Not("Out.save", "// l-unread", "exact"),
+            Has("Out.save", "// arrow-body", "probable"),
+            Has("Out.save", "// l-m1", "exact"),
+            Not("Out.save", "// l-m2", ""),
+            Has("Out.load", "// l-m2", "exact"),
+            Not("Out.load", "// l-foreign", ""),
+            Has("Out.total", "// l-body", "probable"),
+            Def("Other.size", "getter!(size)"),
+            Has("Other.size", "// l-size", "exact"),
+        ],
+    },
+    Case {
+        lang: "rust-review-generic-later-use",
+        files: &[(
+            "src/lib.rs",
+            r#"use std::fmt::Debug;
+pub struct Order(pub u32);
+impl Default for Order {
+    fn default() -> Order { Order(0) }
+}
+impl Order {
+    pub fn total(&self) -> u32 { self.0 }
+}
+pub struct Bill;
+impl Bill {
+    pub fn total(&self) -> u32 { 0 }
+}
+fn show<T: Debug>(_t: &T) {}
+fn sink<T>(_t: T) {}
+fn any(_t: &impl Debug) {}
+fn take(_o: &Order) {}
+pub fn later() {
+    let a = Default::default(); // g-bound
+    show(&a);
+    let b = Default::default(); // g-param
+    sink(b);
+    let c = Default::default(); // g-impl
+    any(&c);
+    let d = Default::default(); // g-concrete
+    take(&d);
+}
+pub fn branches(flag: bool, o: Option<Order>) -> u32 {
+    let a = if flag { Order(2) } else { return 0 };
+    a.total(); // d-return
+    let b = match o {
+        Some(_) => Order(1),
+        None => panic!("no"),
+    };
+    b.total(); // d-panic
+    let c = if flag { Order(3) } else { unreachable!() };
+    c.total() // d-unreachable
+}
+"#,
+        )],
+        checks: &[
+            Has("Order.default", "// g-bound", "probable"),
+            Has("Order.default", "// g-param", "probable"),
+            Has("Order.default", "// g-impl", "probable"),
+            Has("Order.default", "// g-concrete", "exact"),
+            Has("Order.total", "// d-return", "exact"),
+            Has("Order.total", "// d-panic", "exact"),
+            Has("Order.total", "// d-unreachable", "exact"),
+            Not("Bill.total", "// d-return", ""),
+        ],
+    },
+    Case {
+        lang: "rust-review-pointer-clone",
+        files: &[(
+            "src/lib.rs",
+            r#"use std::rc::Rc;
+use std::sync::Arc;
+pub struct Order(pub u32);
+impl Clone for Order {
+    fn clone(&self) -> Order { Order(self.0) }
+}
+impl Order {
+    pub fn total(&self) -> u32 { self.0 }
+}
+pub struct Shop { pub best: Arc<Order> }
+pub fn built(o: Order, p: Order) {
+    let shared = Rc::new(o);
+    let s2 = shared.clone(); // rc-new
+    let s3 = s2.clone(); // rc-again
+    s3.total(); // rc-total
+    let b = Box::new(p);
+    let _b2 = b.clone(); // box-new
+}
+pub fn written(x: Rc<Order>, y: &Arc<Order>, z: Box<Order>, o: &Order, s: Shop) {
+    let _a = x.clone(); // rc-param
+    let _b = y.clone(); // arc-param
+    let _e = s.best.clone(); // arc-field
+    let _c = z.clone(); // box-param
+    let _d = o.clone(); // ref-param
+    x.clone().total(); // rc-chain
+}
+"#,
+        )],
+        checks: &[
+            Not("Order.clone", "// rc-new", ""),
+            Not("Order.clone", "// rc-again", ""),
+            Has("Order.total", "// rc-total", "exact"),
+            Has("Order.clone", "// box-new", "exact"),
+            Not("Order.clone", "// rc-param", ""),
+            Not("Order.clone", "// arc-param", ""),
+            Not("Order.clone", "// arc-field", ""),
+            Has("Order.clone", "// box-param", "exact"),
+            Has("Order.clone", "// ref-param", "exact"),
+            Has("Order.total", "// rc-chain", "exact"),
+        ],
+    },
+    Case {
+        lang: "rust-review-deref-guesses",
+        files: &[(
+            "src/lib.rs",
+            r#"use std::ops::{Deref, Index};
+pub struct Order(pub u32);
+impl Order {
+    pub fn total(&self) -> u32 { self.0 }
+    pub fn len(&self) -> usize { 0 }
+    pub fn id(&self) -> u32 { 0 }
+}
+pub struct Handle(pub Order);
+impl Handle {
+    pub fn id(&self) -> u32 { 1 }
+}
+impl Deref for Handle {
+    type Target = Order;
+    fn deref(&self) -> &Order { &self.0 }
+}
+pub trait Describe {
+    fn describe(&self) -> u32;
+}
+impl<T> Describe for T {
+    fn describe(&self) -> u32 { 0 }
+}
+pub struct Other;
+impl Other {
+    pub fn describe(&self) -> u32 { 9 }
+}
+pub struct Hold(pub Other);
+impl Deref for Hold {
+    type Target = Other;
+    fn deref(&self) -> &Other { &self.0 }
+}
+pub struct Grid(pub Vec<Order>);
+impl Grid {
+    pub fn total(&self) -> u32 { 0 }
+}
+impl Index<usize> for Grid {
+    type Output = Order;
+    fn index(&self, i: usize) -> &Order { &self.0[i] }
+}
+pub fn guesses(hold: Hold, hs: Vec<Handle>, h: Handle, g: Grid) {
+    hold.describe(); // h-blanket
+    hs.len(); // h-vec-len
+    hs[0].total(); // h-idx-total
+    hs[0].len(); // h-idx-len
+    hs[1..].len(); // h-range-len
+    h.total(); // h-total
+    g[0].total(); // j-index
+}
+pub fn takes(_o: &Order) {}
+pub fn coerce(h: Handle) {
+    takes(&h); // h-coerce
+    let takes = |_: &Handle| {};
+    takes(&h); // h-closure
+}
+pub fn star(w: Handle) -> u32 {
+    (*w).id() // d-star
+}
+"#,
+        )],
+        checks: &[
+            Has("Other.describe", "// h-blanket", "probable"),
+            Has("Describe.describe", "// h-blanket", "probable"),
+            Has("Order.len", "// h-vec-len", "probable"),
+            Has("Order.total", "// h-idx-total", "exact"),
+            Has("Handle.deref", "// h-idx-total", "exact"),
+            Has("Order.len", "// h-idx-len", "exact"),
+            Has("Order.len", "// h-range-len", "probable"),
+            Has("Order.total", "// h-total", "exact"),
+            Not("Grid.total", "// j-index", ""),
+            Has("Order.total", "// j-index", "exact"),
+            Has("Handle.deref", "// h-coerce", "exact"),
+            Not("Handle.deref", "// h-closure", ""),
+            Has("Order.id", "// d-star", "exact"),
+            NoOut("star", "Handle.id()"),
+        ],
+    },
+    Case {
+        lang: "rust-review-try-parse-assert",
+        files: &[(
+            "src/lib.rs",
+            r#"use std::io;
+use std::str::FromStr;
+#[derive(Debug)]
+pub enum Error { Io(io::Error), Empty }
+impl From<io::Error> for Error {
+    fn from(e: io::Error) -> Error { Error::Io(e) }
+}
+fn read() -> Result<String, io::Error> { Ok(String::new()) }
+fn io_only() -> Result<String, io::Error> {
+    let s = read()?; // k-io
+    Ok(s)
+}
+fn mixed(s: Option<String>) -> Result<String, Error> {
+    read()?; // k-real
+    check("a")?; // k-same
+    s.clone().ok_or(Error::Empty)?; // k-ok-val
+    s.clone().ok_or_else(|| Error::Empty)?; // k-ok-or-else
+    read().map_err(Error::Io)?; // k-map-err
+    std::fs::read_to_string("a")?; // k-std
+    Ok(String::new())
+}
+fn check(_s: &str) -> Result<(), Error> { Ok(()) }
+pub struct Store;
+impl Store {
+    fn load(&self) -> Result<(), Error> {
+        self.open()?; // k-self-same
+        self.raw()?; // k-self-real
+        Ok(())
+    }
+    fn open(&self) -> Result<(), Error> { Ok(()) }
+    fn raw(&self) -> Result<(), io::Error> { Ok(()) }
+}
+#[derive(Default)]
+pub struct Token;
+impl FromStr for Token {
+    type Err = Error;
+    fn from_str(_s: &str) -> Result<Token, Error> { Ok(Token) }
+}
+impl PartialEq for Token {
+    fn eq(&self, _o: &Token) -> bool { true }
+}
+pub struct Parser;
+impl Parser {
+    pub fn parse<T: Default>(&self) -> T { T::default() }
+}
+pub fn parses(p: Parser, s: &str, t: String) {
+    p.parse::<Token>(); // p-own
+    let _a = s.parse::<Token>(); // p-str
+    let _b = t.parse::<Token>(); // p-string
+    let _c = "x".parse::<Token>(); // p-lit
+    let _d: Token = p.parse(); // p-let
+}
+#[test]
+fn same() {
+    let (a, b) = (Token, Token);
+    let c = Token;
+    assert_eq!(c, b); // a-eq
+    assert_ne!(c, a, "x"); // a-ne
+}
+"#,
+        )],
+        checks: &[
+            Not("Error.from", "// k-io", ""),
+            Has("Error.from", "// k-real", "probable"),
+            Not("Error.from", "// k-same", ""),
+            Not("Error.from", "// k-ok-val", ""),
+            Not("Error.from", "// k-ok-or-else", ""),
+            Not("Error.from", "// k-map-err", ""),
+            Has("Error.from", "// k-std", "probable"),
+            Not("Error.from", "// k-self-same", ""),
+            Has("Error.from", "// k-self-real", "probable"),
+            Has("Token.from_str", "// p-own", "probable"),
+            Not("Token.from_str", "// p-own", "exact"),
+            Has("Token.from_str", "// p-str", "exact"),
+            Has("Token.from_str", "// p-string", "exact"),
+            Has("Token.from_str", "// p-lit", "exact"),
+            Not("Token.from_str", "// p-let", "exact"),
+            Has("Token.eq", "// a-eq", "exact"),
+            Has("Token.eq", "// a-ne", "exact"),
         ],
     },
     Case {

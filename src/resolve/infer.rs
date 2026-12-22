@@ -76,6 +76,8 @@ impl QuerySession {
         depth: u8,
     ) -> Option<(String, String)> {
         match recv {
+            // `*w` of an owned value is what its `deref` gives, not `w`'s type.
+            ReceiverExpr::Star(_, at) if facts.generics.rust_star.contains(&(*at, true)) => None,
             ReceiverExpr::RustCall { call: inner, .. } | ReceiverExpr::Star(inner, _) => {
                 self.resolve_receiver_type_uncached(file_path, facts, call, inner, depth)
             }

@@ -541,7 +541,18 @@ impl QuerySession {
         }
         self.load_files_parallel(&owner_parse_list);
         // Rust: a file may call `symbol` without writing it or the owner's name.
-        if let Some(p) = rust_implied_pattern(symbol) {
+        // Only a trait impl's method is called so (`impl Add for Money`).
+        let trait_method = || {
+            (owner_parse_list.iter().filter_map(|p| self.files.get(p)))
+                .filter(|f| f.lang == LangId::Rust)
+                .flat_map(|f| &f.symbols)
+                .any(|s| {
+                    s.name == symbol
+                        && s.trait_name.is_some()
+                        && s.owner_type.as_deref() == Some(owner)
+                })
+        };
+        if let Some(p) = rust_implied_pattern(symbol).filter(|_| trait_method()) {
             let files = find_candidate_files(&self.root, p, &["rs"], MAX_SYMBOL_ONLY_PARSE)?;
             self.note_truncated(files.total_matched.saturating_sub(files.files.len()));
             self.load_files_parallel(&files.files);

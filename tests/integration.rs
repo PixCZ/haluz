@@ -8656,3 +8656,29 @@ fn cpp_unparsed_callers_of_a_header_method_are_noted() {
     let out = run_explore(fx.path(), "Repo.save");
     assert!(out.contains("receiver rules stopped at a limit"), "{out}");
 }
+
+// Only a trait impl's `add` is called by `a + b`: another owner's query reads no `.rs` file for it.
+#[test]
+fn implied_rust_calls_are_searched_for_trait_impls_only() {
+    let fx = TempFixture::new("implied_gate");
+    fx.write(
+        "Cart.java",
+        "class Cart { void add(int n) {} void run(Cart c) { c.add(1); } }\n",
+    );
+    fx.write(
+        "src/money.rs",
+        "pub struct Money;\nimpl std::ops::Add for Money {\n    type Output = Money;\n    fn add(self, _o: Money) -> Money { self }\n}\npub struct Bag;\nimpl Bag { pub fn add(&self) {} }\n",
+    );
+    for i in 0..310 {
+        fx.write(
+            &format!("src/f{i}.rs"),
+            &format!("pub fn f{i}(a: i32) -> i32 {{ a + 1 }}\n"),
+        );
+    }
+    for q in ["Cart.add", "Bag.add"] {
+        let out = run_explore(fx.path(), q);
+        assert!(!out.contains("additional matching file(s)"), "{out}");
+    }
+    let out = run_explore(fx.path(), "Money.add");
+    assert!(out.contains("additional matching file(s)"), "{out}");
+}

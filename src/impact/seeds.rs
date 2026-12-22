@@ -5,7 +5,7 @@ use super::*;
 
 /// The request's inputs checked against the root, with notes on the paths skipped.
 pub(super) struct ResolvedInputs {
-    pub(super) symbols: Vec<String>,
+    pub(super) symbols: Vec<(String, Option<String>)>,
     pub(super) files: Vec<ResolvedFileInput>,
     pub(super) changed_files: Vec<String>,
     pub(super) changed_file_set: HashSet<String>,
@@ -18,7 +18,7 @@ pub(super) fn resolve_inputs(
     ceiling: Option<&Path>,
     notes: &mut Vec<String>,
 ) -> ResolvedInputs {
-    let mut symbol_inputs: Vec<String> = Vec::new();
+    let mut symbol_inputs: Vec<(String, Option<String>)> = Vec::new();
     let mut file_inputs: Vec<ResolvedFileInput> = Vec::new();
     let mut changed_files: Vec<String> = Vec::new();
     let mut changed_file_set: HashSet<String> = HashSet::new();
@@ -26,7 +26,10 @@ pub(super) fn resolve_inputs(
     let mut missing_paths: Vec<&str> = Vec::new();
     for inp in &req.inputs {
         match inp {
-            ImpactInput::Symbol(s) => symbol_inputs.push(s.clone()),
+            ImpactInput::Symbol(s) => symbol_inputs.push((s.clone(), None)),
+            ImpactInput::FileSymbol { path, name } => {
+                symbol_inputs.push((name.clone(), Some(path.clone())));
+            }
             // A deleted file is part of the diff: callers elsewhere are outside it.
             ImpactInput::Diff(d) => changed_file_set.extend(d.deleted.iter().cloned()),
             ImpactInput::Focus { .. } => {}
@@ -179,7 +182,7 @@ pub(super) struct SeedSet {
 pub(super) fn build_seeds(
     files: &[ResolvedFileInput],
     details: &[&DiffDetail],
-    symbols: Vec<String>,
+    symbols: Vec<(String, Option<String>)>,
     notes: &mut Vec<String>,
 ) -> SeedSet {
     const SEED_PARSE_BATCH: usize = 64;
@@ -343,9 +346,12 @@ pub(super) fn build_seeds(
             }
         }
     }
-    for sym in symbols {
-        if set.seen_seeds.insert((sym.clone(), None)) {
-            set.seeds.push(TargetSeed::symbol(sym));
+    for (sym, file) in symbols {
+        if set.seen_seeds.insert((sym.clone(), file.clone())) {
+            set.seeds.push(TargetSeed {
+                rel_path: file,
+                ..TargetSeed::symbol(sym)
+            });
         }
     }
     set

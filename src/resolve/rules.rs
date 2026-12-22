@@ -279,6 +279,19 @@ pub(super) fn callers<'a>(
                 *h = true;
             }
         }
+        // A parameter or local variable `n` in scope at the call.
+        let is_local = |c: &CallSite, n: &str| {
+            (c.enclosing_symbol.and_then(|i| f.symbols.get(i))).is_some_and(|s| {
+                let at = c.byte_offset;
+                s.params.iter().any(|p| p.name == n)
+                    || (s.locals.iter()).any(|l| {
+                        l.name == n
+                            && l.decl_byte < at
+                            && l.scope_span.start_byte <= at
+                            && at <= l.scope_span.end_byte
+                    })
+            })
+        };
         b.fi = fi;
         b.load_file(f, src, sym_base, &hot, fi as Id);
         for (ci, c) in f
@@ -308,6 +321,7 @@ pub(super) fn callers<'a>(
                         false => {
                             let mem = b.s.id(&r.member);
                             match r.arg {
+                                Some(_) if is_local(c, &r.member) => {}
                                 Some(i) => b.i.coerce.push((id, mem, i)),
                                 None => b.i.deref_use.push((id, mem, r.call, mutable)),
                             }
@@ -353,17 +367,7 @@ pub(super) fn callers<'a>(
             let bare = lexical
                 || c.receiver.is_none()
                     && (src.get(c.byte_offset..)).is_some_and(|r| r.starts_with(name));
-            let local = (c.enclosing_symbol.and_then(|i| f.symbols.get(i))).is_some_and(|s| {
-                let at = c.byte_offset;
-                s.params.iter().any(|p| p.name == name)
-                    || (s.locals.iter()).any(|l| {
-                        l.name == name
-                            && l.decl_byte < at
-                            && l.scope_span.start_byte <= at
-                            && at <= l.scope_span.end_byte
-                    })
-            });
-            if (dart || go || rust) && bare && local {
+            if (dart || go || rust) && bare && is_local(c, name) {
                 sites.push((fi, ci));
                 continue;
             }
@@ -805,6 +809,7 @@ pub(super) fn callers<'a>(
                     .iter()
                     .any(|l| l.contains(&t.as_ref()))
             }),
+        own_clone: flags.trait_supers && name == "clone",
         implicit_this: flags.implicit_this,
         structural: flags.structural,
         extensions: flags.extensions,
@@ -881,11 +886,16 @@ pub(super) fn callers<'a>(
         });
     }
     // Rust: a trait's supertype is a trait of the repository; a std `Debug` is not a `struct Debug`.
+    // Nor does `impl std::error::Error for E` name a repo `struct Error`: an edge targets a trait.
     // Implements(t, s) <- Flag(4), TraitDef(t), TraitDef(s).
+    // Implements(t, s) <- Flag(4), TypeDecl(s), !TraitDef(s).   (dropped)
     if rust {
         let traits: HashSet<Id> = b.i.trait_def.iter().copied().collect();
-        b.i.implements
-            .retain(|(t, s)| !traits.contains(t) || traits.contains(s));
+        let types: HashSet<Id> = b.i.type_decl.iter().copied().collect();
+        b.i.implements.retain(|(t, s)| {
+            (!traits.contains(t) || traits.contains(s))
+                && (traits.contains(s) || !types.contains(s))
+        });
     }
     let (hits, wants, aliases, unresolved) = solve(&b.i, &funcs, &consts);
     let label = |l: u8| match l {

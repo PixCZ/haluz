@@ -24,6 +24,18 @@ SQL inside string literals (JDBC, `@Query`, Python, Go, TypeScript and more) cou
 
 Configuration files (YAML, JSON, XML, TOML, `.properties`) are searched by key, so `server.port` finds its definition and `@Value("${server.port}")`, and `UserMapper.selectById` also finds its `<select id>` in the mapper XML.
 
+For five languages, every rule of the language specification that decides what a name or call binds to has a compiler-checked example, and `cargo test` reruns them all. The Go, C#, Java and Rust counts also include some rules beyond the specification text, such as build and module layout.
+
+| Language   | Rules | Accounted for |
+| ---------- | ----- | ------------- |
+| Go         | 157   | 157           |
+| C#         | 192   | 188           |
+| TypeScript | 157   | 152           |
+| Java       | 147   | 147           |
+| Rust       | 113   | 109           |
+
+*Accounted for* means haluz gives the expected answer, which for a few rules is on purpose a weaker label than `exact`, or that the rule is declared out of scope (6 in all). Rules and known gaps are listed in [`tests/coverage`](tests/coverage).
+
 ## Install
 
 Two ways, both register haluz in your AI clients for you:

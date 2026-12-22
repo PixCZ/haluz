@@ -1,0 +1,3 @@
+package libr
+
+func Greet() {}

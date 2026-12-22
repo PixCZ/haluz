@@ -548,6 +548,11 @@ pub fn dictionary_args(raw: &str) -> Option<(&str, &str)> {
 }
 
 pub fn split_top_level(s: &str, sep: char) -> Vec<&str> {
+    split_top_level_by(s, |c| c == sep)
+}
+
+/// Like `split_top_level`, at every char `is_sep` accepts outside `()`, `<>` and `[]`.
+pub fn split_top_level_by(s: &str, is_sep: impl Fn(char) -> bool) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut depth = 0i32;
     let mut start = 0usize;
@@ -555,7 +560,7 @@ pub fn split_top_level(s: &str, sep: char) -> Vec<&str> {
         match ch {
             '<' | '(' | '[' => depth += 1,
             '>' | ')' | ']' => depth = (depth - 1).max(0),
-            c if c == sep && depth == 0 => {
+            c if depth == 0 && is_sep(c) => {
                 parts.push(&s[start..idx]);
                 start = idx + ch.len_utf8();
             }
@@ -1156,6 +1161,12 @@ pub struct Generics {
     pub rust_implied: Vec<RustImplied>,
     /// Rust: the byte of a `*x` whose operand is no reference; `true`: an owned value.
     pub rust_star: Vec<(usize, bool)>,
+    /// Rust: `decl_byte` of each `let` whose value is an `Rc` / `Arc` (typed as what it points
+    /// to): `x.clone()` is the pointer's own.
+    pub rust_rc: Vec<usize>,
+    /// Rust: symbol indices of the methods of an `impl<T> Tr for T` (not of `&T`, which only
+    /// forwards): any type may have them.
+    pub rust_for_all: Vec<usize>,
     /// Rust: a fn (symbol index; methods: only the return text is dropped) returning `P::N` or `<P as Tr>::N` of its type parameter
     /// `P`, alone or in one `Option<..>` / `Result<.., _>`: the first parameter written `P`,
     /// `&P` or `&mut P`, and `N`.

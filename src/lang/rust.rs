@@ -47,7 +47,16 @@ impl LanguageLayer for RustLayer {
             generics: crate::ir::Generics::default(),
             type_uses: Vec::new(),
         };
-        walk(tree.root_node(), source, None, None, None, &mut facts);
+        walk(
+            tree.root_node(),
+            source,
+            None,
+            None,
+            None,
+            &mut facts,
+            &mut Vec::new(),
+        );
+        drop_identity_tries(&mut facts);
         expected_pass(tree.root_node(), source, &mut facts);
         expand_macros(tree.root_node(), source, &mut facts);
         facts
@@ -91,13 +100,15 @@ fn rust_item_is_module_level(node: Node<'_>) -> bool {
     }
 }
 
-fn walk(
-    node: Node<'_>,
+/// `up`: the nodes the walk came through, nearest last (`Node::parent()` walks down from the root).
+fn walk<'t>(
+    node: Node<'t>,
     src: &[u8],
     cur_type: Option<&str>,
     cur_trait: Option<&str>,
     cur_sym: Option<usize>,
     facts: &mut FileFacts,
+    up: &mut Vec<Node<'t>>,
 ) {
     match node.kind() {
         "use_declaration" => {
@@ -230,7 +241,7 @@ fn walk(
                                 span: node_span(member),
                             });
                         }
-                        walk(member, src, Some(&name), Some(&name), None, facts);
+                        walk(member, src, Some(&name), Some(&name), None, facts, up);
                     }
                 }
             }
@@ -295,6 +306,7 @@ fn walk(
                         trait_name.as_deref(),
                         None,
                         facts,
+                        up,
                     );
                 }
                 // `Option<Self::Item>` in this impl's signatures is `Option<Order>`.
@@ -365,6 +377,9 @@ fn walk(
             if specialised_impl(node, src) {
                 facts.generics.rust_spec.push(sym_idx);
             }
+            if for_all(node, src) {
+                facts.generics.rust_for_all.push(sym_idx);
+            }
             for (p, b) in bounds.iter().filter(|(_, b)| !b.starts_with("Fn")) {
                 (facts.generics.sym_bounds).push((sym_idx, p.clone(), b.clone()));
             }
@@ -385,7 +400,9 @@ fn walk(
                 },
             });
             if let Some(b) = body {
-                walk(b, src, cur_type, cur_trait, Some(sym_idx), facts);
+                up.push(node);
+                walk(b, src, cur_type, cur_trait, Some(sym_idx), facts, up);
+                up.pop();
             }
             return;
         }
@@ -437,29 +454,15 @@ fn walk(
                 // The loop variable is declared at the `for` byte, so `for o in o.items()` still
                 // reads the outer `o`; both implied calls sit there too.
                 let (at, line) = (node.start_byte(), node.start_position().row + 1);
-                let site = |callee: &str, receiver| CallSite {
-                    callee_name: callee.to_string(),
-                    receiver: Some(receiver),
-                    args: Vec::new(),
-                    enclosing_symbol: cur_sym,
-                    enclosing_type: cur_type.map(str::to_string),
-                    line,
-                    byte_offset: at,
-                    type_args: Vec::new(),
-                    ref_args: 0,
-                };
                 let next_recv = ReceiverExpr::CallChain {
                     receiver: Some(Arc::new(recv.clone())),
                     method: "into_iter".to_string(),
                     arg_count: 0,
                 };
-                push_implied(
-                    facts,
-                    site("into_iter", recv.clone()),
-                    "IntoIterator",
-                    false,
-                );
-                push_implied(facts, site("next", next_recv), "Iterator", false);
+                let (scope, pos) = ((cur_sym, cur_type), (at, line));
+                let into = ("into_iter", recv.clone());
+                push_implied(facts, scope, pos, into, "IntoIterator", false);
+                push_implied(facts, scope, pos, ("next", next_recv), "Iterator", false);
                 let pat = if pat.kind() == "reference_pattern" {
                     pat.named_child(0).unwrap_or(pat)
                 } else {
@@ -560,7 +563,7 @@ fn walk(
             }
         }
         "call_expression" => {
-            extract_call(node, src, cur_type, cur_sym, facts);
+            extract_call(node, src, cur_type, cur_sym, facts, up);
         }
         // `Genre::History` read or matched, `Event::Borrowed(d)`, `Event::Returned { .. }`: a use
         // of the variant (a call of a tuple one is the call's).
@@ -605,12 +608,12 @@ fn walk(
                 });
             }
         }
-        "field_expression" if !is_callee(node) => {
+        "field_expression" if !is_callee(node, up) => {
             if let (Some(field), Some(recv)) = (
                 node.child_by_field_name("field"),
                 (node.child_by_field_name("value")).and_then(|v| parse_receiver(v, src)),
             ) {
-                let (mutated, callee) = deref_place(node);
+                let (mutated, callee) = deref_place(node, up);
                 let kinds: &[(&str, bool)] = match (mutated, callee) {
                     (true, _) => &[("deref_mut", false)],
                     // `w.name.len()`: the method decides and may be std's.
@@ -637,7 +640,7 @@ fn walk(
         // `l[i]`: no `return`, `a[b[0]]` holds two. The `]` places it: `a[0][1]` starts twice.
         "index_expression" => {
             if let Some(recv) = node.named_child(0).and_then(|c| parse_receiver(c, src)) {
-                let (mutated, callee) = deref_place(node);
+                let (mutated, callee) = deref_place(node, up);
                 let kinds: &[(&str, &str, bool)] = match (mutated, callee) {
                     (true, _) => &[("index_mut", "IndexMut", false)],
                     // `l[0].push(..)`: the method decides and may be std's.
@@ -645,18 +648,9 @@ fn walk(
                     _ => &[("index", "Index", false)],
                 };
                 for &(callee, via, weak) in kinds {
-                    let site = CallSite {
-                        callee_name: callee.to_string(),
-                        receiver: Some(recv.clone()),
-                        args: Vec::new(),
-                        enclosing_symbol: cur_sym,
-                        enclosing_type: cur_type.map(str::to_string),
-                        line: node.start_position().row + 1,
-                        byte_offset: node.end_byte() - 1,
-                        type_args: Vec::new(),
-                        ref_args: 0,
-                    };
-                    push_implied(facts, site, via, weak);
+                    let at = (node.end_byte() - 1, node.start_position().row + 1);
+                    let site = (callee, recv.clone());
+                    push_implied(facts, (cur_sym, cur_type), at, site, via, weak);
                 }
             }
         }
@@ -675,7 +669,7 @@ fn walk(
                 let owned = star_operand(x, src, cur_sym, facts);
                 if let (Some(owned), Some(recv)) = (owned, parse_receiver(x, src)) {
                     facts.generics.rust_star.push((node.start_byte(), owned));
-                    let name = if deref_place(node).0 {
+                    let name = if deref_place(node, up).0 {
                         "deref_mut"
                     } else {
                         "deref"
@@ -693,9 +687,14 @@ fn walk(
                 (node.child(node.child_count().saturating_sub(1)), cur_sym)
                 && let Some(e) = result_error_type(facts.symbols.get(sym))
                 && !in_closure(node)
+                && !std_name(&e, &facts.imports)
+                && let Some(x) = node.named_child(0)
+                && let Some(callee) = try_operand(x, src, &e)
             {
                 let at = (q.start_byte(), q.start_position().row + 1);
-                conversion_site(facts, (cur_sym, cur_type), at, &e, ("from", "From", true));
+                let e = normalize_type_name(&e);
+                let r = conversion_site(facts, (cur_sym, cur_type), at, &e, ("from", "From", true));
+                r.member = callee;
             }
         }
         "mod_item" if node.child_by_field_name("body").is_some() => {
@@ -711,6 +710,20 @@ fn walk(
                     if mac.is_some_and(|m| FORMAT_MACROS.contains(&m)) {
                         format_sites(child, src, (cur_sym, cur_type), facts);
                     }
+                    // `assert_eq!(a, b)` runs `a == b`.
+                    // shortcut: other operators in a macro's tokens (`assert!(a == b)`,
+                    // `println!("{}", a + b)`) and arguments that are no plain path give no site.
+                    if mac.is_some_and(|m| ASSERT_EQ_MACROS.contains(&m)) {
+                        let raw = node_text(child, src);
+                        let inner = raw.get(1..raw.len().saturating_sub(1)).unwrap_or("");
+                        if let Some(&(_, a)) = split_macro_args(inner).first()
+                            && let Some(receiver) = macro_arg_receiver(a, false)
+                        {
+                            let at = (child.start_byte(), child.start_position().row + 1);
+                            let scope = (cur_sym, cur_type);
+                            push_implied(facts, scope, at, ("eq", receiver), "PartialEq", false);
+                        }
+                    }
                     extract_macro_calls(child, src, cur_type, cur_sym, facts);
                 }
             }
@@ -724,9 +737,11 @@ fn walk(
         return;
     }
     let mut cursor = node.walk();
+    up.push(node);
     for child in node.named_children(&mut cursor) {
-        walk(child, src, cur_type, cur_trait, cur_sym, facts);
+        walk(child, src, cur_type, cur_trait, cur_sym, facts, up);
     }
+    up.pop();
 }
 
 /// Whether path `node` names an enum variant as a value or pattern (`Mode::Fast`, or a bare
@@ -1332,6 +1347,9 @@ fn extract_let(
     // The binding is visible only after its statement, not in its own initializer.
     scope_span.start_byte = node.end_byte();
     let decl_byte = node.start_byte();
+    if (node.child_by_field_name("value")).is_some_and(|v| is_rc(v, src, Some(sym_idx), facts)) {
+        facts.generics.rust_rc.push(decl_byte);
+    }
     for (name, source) in bindings {
         facts.symbols[sym_idx].locals.push(LocalBinding {
             name,
@@ -1367,12 +1385,24 @@ fn proj_ret<'a>(ret: &'a str, tps: &[String]) -> Option<(&'a str, &'a str)> {
 /// only the rules read, so callee lists and token search never see it.
 fn push_implied<'f>(
     facts: &'f mut FileFacts,
-    site: CallSite,
+    (cur_sym, cur_type): (Option<usize>, Option<&str>),
+    (byte_offset, line): (usize, usize),
+    (callee, receiver): (&str, ReceiverExpr),
     via: &str,
     weak: bool,
 ) -> &'f mut RustImplied {
-    let (at, callee) = (site.byte_offset, site.callee_name.clone());
-    facts.method_refs.push(site);
+    let (at, callee) = (byte_offset, callee.to_string());
+    facts.method_refs.push(CallSite {
+        callee_name: callee.clone(),
+        receiver: Some(receiver),
+        args: Vec::new(),
+        enclosing_symbol: cur_sym,
+        enclosing_type: cur_type.map(str::to_string),
+        line,
+        byte_offset,
+        type_args: Vec::new(),
+        ref_args: 0,
+    });
     let list = &mut facts.generics.rust_implied;
     let n = list.len();
     list.push(RustImplied {
@@ -1399,23 +1429,13 @@ fn push_deref(
     kinds: &[(&str, bool)],
 ) {
     for &(callee, weak) in kinds {
-        let site = CallSite {
-            callee_name: callee.to_string(),
-            receiver: Some(recv.clone()),
-            args: Vec::new(),
-            enclosing_symbol: cur_sym,
-            enclosing_type: cur_type.map(str::to_string),
-            line,
-            byte_offset: at,
-            type_args: Vec::new(),
-            ref_args: 0,
-        };
         let via = if callee == "deref" {
             "Deref"
         } else {
             "DerefMut"
         };
-        let r = push_implied(facts, site, via, weak);
+        let site = (callee, recv.clone());
+        let r = push_implied(facts, (cur_sym, cur_type), (at, line), site, via, weak);
         r.member = member.to_string();
         r.call = call;
     }
@@ -1481,24 +1501,14 @@ fn push_operator(
     let Some(recv) = operand_receiver(operand, src) else {
         return;
     };
-    let site = CallSite {
-        callee_name: method.to_string(),
-        receiver: Some(recv),
-        args: Vec::new(),
-        enclosing_symbol: cur_sym,
-        enclosing_type: cur_type.map(str::to_string),
-        line: op.start_position().row + 1,
-        byte_offset: op.start_byte(),
-        type_args: Vec::new(),
-        ref_args: 0,
-    };
-    push_implied(facts, site, via, weak);
+    let at = (op.start_byte(), op.start_position().row + 1);
+    push_implied(facts, (cur_sym, cur_type), at, (method, recv), via, weak);
 }
 
 /// Whether `node` is the `function` of a call (`x.m` in `x.m()`), parentheses off.
-fn is_callee(node: Node<'_>) -> bool {
+fn is_callee(node: Node<'_>, up: &[Node<'_>]) -> bool {
     let mut cur = node;
-    while let Some(p) = cur.parent() {
+    for &p in up.iter().rev() {
         match p.kind() {
             "parenthesized_expression" => cur = p,
             "call_expression" => return p.child_by_field_name("function") == Some(cur),
@@ -1510,9 +1520,9 @@ fn is_callee(node: Node<'_>) -> bool {
 
 /// Where the value `node` sits: `(a place that is written or borrowed mutably, the climbed
 /// expression is the receiver of a method call)`. The climb passes parentheses, `.f` and `[i]`.
-fn deref_place(node: Node<'_>) -> (bool, bool) {
+fn deref_place(node: Node<'_>, up: &[Node<'_>]) -> (bool, bool) {
     let mut cur = node;
-    while let Some(p) = cur.parent() {
+    for (i, &p) in up.iter().enumerate().rev() {
         let held = match p.kind() {
             "parenthesized_expression" => true,
             "field_expression" => p.child_by_field_name("value") == Some(cur),
@@ -1532,12 +1542,52 @@ fn deref_place(node: Node<'_>) -> (bool, bool) {
             };
             return (mutated, false);
         }
-        if p.kind() == "field_expression" && is_callee(p) {
+        if p.kind() == "field_expression" && is_callee(p, &up[..i]) {
             return (false, true);
         }
         cur = p;
     }
     (false, false)
+}
+
+/// The local variable `name` means at byte `at` of `sym`.
+fn local_at<'f>(sym: &'f SymbolDef, name: &str, at: usize) -> Option<&'f LocalBinding> {
+    sym.locals.iter().rev().find(|l| {
+        l.name == name
+            && l.decl_byte < at
+            && l.scope_span.start_byte <= at
+            && at <= l.scope_span.end_byte
+    })
+}
+
+/// Whether `node` is an `Rc` / `Arc` we type as its pointee: `Rc::new(x)`, `Rc::clone(&r)`,
+/// `r.clone()` or `r` of such a local `r`. (A written `Rc<T>` is the rules' `own_clone`.)
+fn is_rc(node: Node<'_>, src: &[u8], sym: Option<usize>, facts: &FileFacts) -> bool {
+    let node = unwrap_parens(node);
+    let func = match node.kind() {
+        "identifier" => {
+            return (sym.and_then(|i| facts.symbols.get(i)))
+                .and_then(|s| local_at(s, node_text(node, src), node.start_byte()))
+                .is_some_and(|l| facts.generics.rust_rc.contains(&l.decl_byte));
+        }
+        "call_expression" => node.child_by_field_name("function"),
+        _ => None,
+    };
+    let part = |f: &str| func.and_then(|n| n.child_by_field_name(f));
+    match func.map(|f| f.kind()) {
+        Some("field_expression") => {
+            part("field").is_some_and(|n| node_text(n, src) == "clone")
+                && part("value").is_some_and(|v| is_rc(v, src, sym, facts))
+        }
+        Some("scoped_identifier") => {
+            part("name").is_some_and(|n| matches!(node_text(n, src), "new" | "clone"))
+                && part("path").is_some_and(|p| {
+                    let p = normalize_type_name(node_text(path_type(p).0, src));
+                    matches!(p.as_str(), "Rc" | "Arc")
+                })
+        }
+        _ => false,
+    }
 }
 
 /// What `*x` dereferences, read from the binding of `x`: `None` a reference, `Some(true)` an
@@ -1569,13 +1619,7 @@ fn star_operand(
     let Some(sym) = cur_sym.and_then(|i| facts.symbols.get(i)) else {
         return Some(false);
     };
-    let local = sym.locals.iter().rev().find(|l| {
-        l.name == name
-            && l.decl_byte < at
-            && l.scope_span.start_byte <= at
-            && at <= l.scope_span.end_byte
-    });
-    match local {
+    match local_at(sym, name, at) {
         Some(l) => match &l.source {
             TypeSource::Constructed(_) => Some(true),
             TypeSource::Explicit(t) => of_type(&t.raw),
@@ -1599,6 +1643,7 @@ fn extract_call(
     cur_type: Option<&str>,
     cur_sym: Option<usize>,
     facts: &mut FileFacts,
+    up: &[Node<'_>],
 ) {
     let Some(func) = node.child_by_field_name("function") else {
         return;
@@ -1609,14 +1654,16 @@ fn extract_call(
             let Some(field) = func.child_by_field_name("field") else {
                 return;
             };
-            let recv = func
-                .child_by_field_name("value")
-                .and_then(|v| parse_receiver(v, src));
-            (
-                node_text(field, src).to_string(),
-                recv,
-                field.start_position().row + 1,
-            )
+            let value = func.child_by_field_name("value");
+            let method = node_text(field, src);
+            let recv = match value {
+                // `rc.clone()` is the pointer's own `clone`, not the pointee's.
+                Some(v) if method == "clone" && is_rc(v, src, cur_sym, facts) => {
+                    Some(ReceiverExpr::Ident("Rc".to_string()))
+                }
+                _ => value.and_then(|v| parse_receiver(v, src)),
+            };
+            (method.to_string(), recv, field.start_position().row + 1)
         }
         "scoped_identifier" => {
             let Some(name_node) = func.child_by_field_name("name") else {
@@ -1628,11 +1675,7 @@ fn extract_call(
             let path = func.child_by_field_name("path");
             let bound = path.filter(|p| p.kind() == "identifier").and_then(|p| {
                 let t = node_text(p, src);
-                let mut up = node.parent();
-                while let Some(u) = up.filter(|u| u.kind() != "function_item") {
-                    up = u.parent();
-                }
-                let f = up?;
+                let f = *up.iter().rev().find(|u| u.kind() == "function_item")?;
                 // `where Money: From<T>` bounds a type, not a parameter.
                 let outer = (f.parent())
                     .filter(|p| p.kind() == "declaration_list")
@@ -1748,18 +1791,9 @@ fn extract_call(
         && func.kind() == "field_expression"
         && RUST_ITER_ADAPTERS.contains(&callee_name.as_str())
     {
-        let site = CallSite {
-            callee_name: "next".to_string(),
-            receiver: Some(recv.clone()),
-            args: Vec::new(),
-            enclosing_symbol: cur_sym,
-            enclosing_type: cur_type.map(str::to_string),
-            line: field.start_position().row + 1,
-            byte_offset: field.start_byte(),
-            type_args: Vec::new(),
-            ref_args: 0,
-        };
-        push_implied(facts, site, "Iterator", true);
+        let at = (field.start_byte(), field.start_position().row + 1);
+        let site = ("next", recv.clone());
+        push_implied(facts, (cur_sym, cur_type), at, site, "Iterator", true);
     }
 
     // `f(&x)`: the argument may be coerced to the parameter's type through `Deref`.
@@ -1783,18 +1817,8 @@ fn extract_call(
                 true => ("deref_mut", "DerefMut"),
                 false => ("deref", "Deref"),
             };
-            let site = CallSite {
-                callee_name: callee.to_string(),
-                receiver: Some(recv),
-                args: Vec::new(),
-                enclosing_symbol: cur_sym,
-                enclosing_type: cur_type.map(str::to_string),
-                line: a.start_position().row + 1,
-                byte_offset: a.start_byte(),
-                type_args: Vec::new(),
-                ref_args: 0,
-            };
-            let r = push_implied(facts, site, via, false);
+            let at = (a.start_byte(), a.start_position().row + 1);
+            let r = push_implied(facts, (cur_sym, cur_type), at, (callee, recv), via, false);
             r.member = callee_name.clone();
             r.arg = Some(i);
         }
@@ -1822,18 +1846,9 @@ fn extract_call(
         let Some(recv) = rust_path_receiver(path, src) else {
             continue;
         };
-        let site = CallSite {
-            callee_name: node_text(name, src).to_string(),
-            receiver: Some(recv),
-            args: Vec::new(),
-            enclosing_symbol: cur_sym,
-            enclosing_type: cur_type.map(str::to_string),
-            line: a.start_position().row + 1,
-            byte_offset: a.start_byte(),
-            type_args: Vec::new(),
-            ref_args: 0,
-        };
-        push_implied(facts, site, "", true);
+        let at = (a.start_byte(), a.start_position().row + 1);
+        let site = (node_text(name, src), recv);
+        push_implied(facts, (cur_sym, cur_type), at, site, "", true);
     }
 
     // `x.to_string()` runs `Display::fmt`.
@@ -1844,18 +1859,9 @@ fn extract_call(
             .child_by_field_name("arguments")
             .is_some_and(|a| a.named_child_count() == 0)
     {
-        let site = CallSite {
-            callee_name: "fmt".to_string(),
-            receiver: Some(recv.clone()),
-            args: Vec::new(),
-            enclosing_symbol: cur_sym,
-            enclosing_type: cur_type.map(str::to_string),
-            line: field.start_position().row + 1,
-            byte_offset: field.start_byte(),
-            type_args: Vec::new(),
-            ref_args: 0,
-        };
-        push_implied(facts, site, "Display", false);
+        let at = (field.start_byte(), field.start_position().row + 1);
+        let site = ("fmt", recv.clone());
+        push_implied(facts, (cur_sym, cur_type), at, site, "Display", false);
     }
 
     // `s.parse::<T>()` runs `T::from_str`.
@@ -1865,12 +1871,13 @@ fn extract_call(
         && t.starts_with(|c: char| c.is_ascii_uppercase())
     {
         let at = (field.start_byte(), field.start_position().row + 1);
+        let weak = !is_str(func, src, cur_sym, facts);
         conversion_site(
             facts,
             (cur_sym, cur_type),
             at,
             t,
-            ("from_str", "FromStr", false),
+            ("from_str", "FromStr", weak),
         );
     }
 
@@ -1887,18 +1894,15 @@ fn extract_call(
         && arg.kind() != "reference_expression"
         && let Some(owned) = star_operand(*arg, src, cur_sym, facts)
     {
-        let site = CallSite {
-            callee_name: "drop".to_string(),
-            receiver: Some(recv),
-            args: Vec::new(),
-            enclosing_symbol: cur_sym,
-            enclosing_type: cur_type.map(str::to_string),
-            line: arg.start_position().row + 1,
-            byte_offset: arg.start_byte(),
-            type_args: Vec::new(),
-            ref_args: 0,
-        };
-        push_implied(facts, site, "Drop", !owned);
+        let at = (arg.start_byte(), arg.start_position().row + 1);
+        push_implied(
+            facts,
+            (cur_sym, cur_type),
+            at,
+            ("drop", recv),
+            "Drop",
+            !owned,
+        );
     }
 
     // `x.m()` may go through `deref` / `deref_mut`; the rules pick the one `m`'s self mode wants.
@@ -1993,6 +1997,18 @@ fn specialised_impl(func: Node<'_>, src: &[u8]) -> bool {
     args.named_children(&mut cur)
         .filter(|a| a.kind() != "lifetime")
         .any(|a| !params.iter().any(|(n, _)| n == node_text(a, src)))
+}
+
+/// Whether `func` sits in an `impl<T> Tr for T`.
+fn for_all(func: Node<'_>, src: &[u8]) -> bool {
+    (func.parent().and_then(|p| p.parent()))
+        .filter(|p| p.kind() == "impl_item" && p.child_by_field_name("trait").is_some())
+        .and_then(|p| {
+            let ps = decl_type_params(p.child_by_field_name("type_parameters"), src);
+            let t = node_text(p.child_by_field_name("type")?, src);
+            Some(ps.iter().any(|(n, _)| n == t))
+        })
+        .unwrap_or(false)
 }
 
 /// `MOD_BLANKET` when `func` sits in an `impl<S> .. for &S`: its owner is a type parameter.
@@ -2265,6 +2281,14 @@ fn extract_macro_calls(
     }
 }
 
+/// Macros that compare their first two arguments with `==`.
+const ASSERT_EQ_MACROS: &[&str] = &[
+    "assert_eq",
+    "assert_ne",
+    "debug_assert_eq",
+    "debug_assert_ne",
+];
+
 const FORMAT_MACROS: &[&str] = &[
     "format",
     "print",
@@ -2380,23 +2404,19 @@ fn format_sites(
             _ => "Display",
         };
         if let Some(recv) = operand.and_then(format_operand) {
-            let site = CallSite {
-                callee_name: "fmt".to_string(),
-                receiver: Some(recv),
-                args: Vec::new(),
-                enclosing_symbol: cur_sym,
-                enclosing_type: cur_type.map(str::to_string),
-                line,
-                byte_offset: body_at + i,
-                type_args: Vec::new(),
-                ref_args: 0,
-            };
-            sites.push((site, via));
+            sites.push((body_at + i, recv, via));
         }
         i += end + 1;
     }
-    for (site, via) in sites {
-        push_implied(facts, site, via, false);
+    for (at, recv, via) in sites {
+        push_implied(
+            facts,
+            (cur_sym, cur_type),
+            (at, line),
+            ("fmt", recv),
+            via,
+            false,
+        );
     }
 }
 
@@ -2548,12 +2568,31 @@ fn classify_macro_arg(raw: &str) -> ArgExpr {
 
 /// A same-file `macro_rules!` rule reduced to what the resolver needs.
 struct MacroRule {
-    /// Variables before the repetition, then the repeated one (`rep`).
+    /// The comma pieces before the repetition (a variable `$x`, or literal text), then the
+    /// repeated variable (`rep`).
     lead: Vec<String>,
     rep: Option<String>,
+    /// Every variable is an `expr`: an argument that is none is an error, not the next rule's.
+    exprs: bool,
     calls: Vec<BodyCall>,
     /// Variables written after `fn` in the body.
     fns: Vec<String>,
+}
+
+impl MacroRule {
+    fn fits(&self, args: &[&str]) -> bool {
+        let n = self.lead.len();
+        (args.len() == n || self.rep.is_some() && args.len() > n)
+            && (self.lead.iter().zip(args)).all(|(l, a)| l.starts_with('$') || l == a)
+    }
+}
+
+/// A `macro_rules!` definition: where it is written, the end of its block or module, and its
+/// rules (`None`: one of them has a matcher we do not read).
+struct MacroDef {
+    at: usize,
+    end: usize,
+    rules: Vec<Option<MacroRule>>,
 }
 
 /// A call in a macro body on a variable (`$o.m()`, `$t::m()`, `<$t>::m()`).
@@ -2567,31 +2606,60 @@ struct BodyCall {
     repeated: bool,
 }
 
-fn macro_rule(rule: Node<'_>, src: &[u8]) -> Option<MacroRule> {
-    let (left, right) = (
-        rule.child_by_field_name("left")?,
-        rule.child_by_field_name("right")?,
-    );
-    let (mut lead, mut rep) = (Vec::new(), None);
-    let mut stack = vec![(left, false)];
-    while let Some((n, in_rep)) = stack.pop() {
-        if n.kind() == "token_binding_pattern" {
-            let name = node_text(n.child_by_field_name("name")?, src).to_string();
-            if !in_rep {
-                lead.push(name);
-            } else if rep.replace(name).is_some() {
-                return None; // shortcut: one repetition with one variable; others give no site.
+/// `(lead, rep, exprs)` of a matcher; `None`: a piece that mixes a variable with other tokens
+/// (`$k:expr => $v:expr`, `mut $x:ident`), or more than one repeated variable.
+fn macro_matcher(left: Node<'_>, src: &[u8]) -> Option<(Vec<String>, Option<String>, bool)> {
+    let (mut lead, mut rep, mut exprs) = (Vec::new(), None, true);
+    let mut piece: Option<String> = None;
+    let mut c = left.walk();
+    let kids: Vec<_> = left.children(&mut c).collect();
+    for &k in kids.get(1..kids.len().saturating_sub(1))? {
+        match k.kind() {
+            "token_repetition_pattern" => {
+                let (mut vars, mut other, mut stack) = (Vec::new(), false, vec![k]);
+                while let Some(n) = stack.pop() {
+                    if n.kind() == "token_binding_pattern" {
+                        vars.push(n);
+                    } else if n.child_count() == 0 {
+                        other |= !matches!(
+                            node_text(n, src),
+                            "$" | "(" | ")" | "," | "*" | "+" | "?" | "$("
+                        );
+                    } else {
+                        let mut c = n.walk();
+                        stack.extend(n.children(&mut c));
+                    }
+                }
+                match vars[..] {
+                    _ if other => return None,
+                    [] => {}
+                    [v] if rep.is_none() => {
+                        rep = Some(node_text(v.child_by_field_name("name")?, src).to_string());
+                        exprs &= v
+                            .child_by_field_name("type")
+                            .is_some_and(|t| node_text(t, src) == "expr");
+                    }
+                    _ => return None,
+                }
             }
-            continue;
+            "," => lead.extend(piece.take()),
+            _ if rep.is_some() || piece.is_some() => return None,
+            "token_binding_pattern" => {
+                piece = Some(node_text(k.child_by_field_name("name")?, src).to_string());
+                exprs &= k
+                    .child_by_field_name("type")
+                    .is_some_and(|t| node_text(t, src) == "expr");
+            }
+            _ => piece = Some(node_text(k, src).to_string()),
         }
-        let rep_here = n.kind() == "token_repetition_pattern";
-        if rep_here && in_rep {
-            return None;
-        }
-        let mut c = n.walk();
-        let kids: Vec<_> = n.children(&mut c).collect();
-        stack.extend(kids.into_iter().rev().map(|k| (k, in_rep || rep_here)));
     }
+    lead.extend(piece);
+    Some((lead, rep, exprs))
+}
+
+fn macro_rule(rule: Node<'_>, src: &[u8]) -> Option<MacroRule> {
+    let right = rule.child_by_field_name("right")?;
+    let (lead, rep, exprs) = macro_matcher(rule.child_by_field_name("left")?, src)?;
     let mut toks: Vec<(&str, usize, bool, usize)> = Vec::new();
     let mut stack = vec![(right, false)];
     while let Some((n, in_rep)) = stack.pop() {
@@ -2648,6 +2716,7 @@ fn macro_rule(rule: Node<'_>, src: &[u8]) -> Option<MacroRule> {
     Some(MacroRule {
         lead,
         rep,
+        exprs,
         calls,
         fns,
     })
@@ -2692,133 +2761,167 @@ fn expand_macros(root: Node<'_>, src: &[u8], facts: &mut FileFacts) {
     if !src.windows(12).any(|w| w == b"macro_rules!") {
         return;
     }
-    let mut rules: HashMap<String, Vec<MacroRule>> = HashMap::new();
+    let mut defs: HashMap<&str, Vec<MacroDef>> = HashMap::new();
     let mut invs = Vec::new();
-    let mut stack = vec![root];
-    while let Some(n) = stack.pop() {
+    // Each node with the end of the block, module or impl around it and the impl it is in.
+    let mut stack = vec![(root, root.end_byte(), None)];
+    while let Some((n, end, imp)) = stack.pop() {
         match n.kind() {
             "macro_definition" => {
                 let Some(name) = n.child_by_field_name("name") else {
                     continue;
                 };
                 let mut c = n.walk();
-                let rs: Vec<MacroRule> = n
+                let rules = n
                     .children(&mut c)
                     .filter(|k| k.kind() == "macro_rule")
-                    .filter_map(|k| macro_rule(k, src))
+                    .map(|k| macro_rule(k, src))
                     .collect();
-                rules
-                    .entry(node_text(name, src).to_string())
-                    .or_default()
-                    .extend(rs);
+                let at = n.start_byte();
+                (defs.entry(node_text(name, src)).or_default()).push(MacroDef { at, end, rules });
                 continue;
             }
-            "macro_invocation" => invs.push(n),
+            "macro_invocation" => invs.push((n, imp)),
             _ => {}
         }
+        let end = match n.kind() {
+            "block" | "declaration_list" => n.end_byte(),
+            _ => end,
+        };
+        let imp = match n.kind() {
+            "impl_item" => Some(n),
+            "block" => None,
+            _ => imp,
+        };
         let mut c = n.walk();
         let kids: Vec<_> = n.children(&mut c).collect();
-        stack.extend(kids.into_iter().rev());
+        stack.extend(kids.into_iter().rev().map(|k| (k, end, imp)));
     }
-    invs.reverse();
     let nsyms = facts.symbols.len();
-    for inv in invs {
+    let mut body_sites = std::collections::HashSet::new();
+    for (inv, imp) in invs {
         let (Some(mac), Some(tt)) = (inv.child_by_field_name("macro"), {
             let mut c = inv.walk();
             inv.children(&mut c).find(|k| k.kind() == "token_tree")
         }) else {
             continue;
         };
-        let Some(rs) = rules.get(node_text(mac, src).rsplit("::").next().unwrap_or("")) else {
+        // Textual scope: the last definition before the call whose block or module holds it.
+        // Else an exported one (`#[macro_export]`, `#[macro_use]`) may be meant: a guess.
+        let mac = node_text(mac, src);
+        let own = ["crate::", "self::", "super::"];
+        let name = own.iter().find_map(|p| mac.strip_prefix(p)).unwrap_or(mac);
+        let Some(ds) = defs.get(name) else {
             continue;
         };
+        let here = inv.start_byte();
+        let seen = (ds.iter().filter(|_| name == mac))
+            .filter(|d| d.at < here && here < d.end)
+            .max_by_key(|d| d.at);
+        let ds: Vec<&MacroDef> = seen.map_or_else(|| ds.iter().collect(), |d| vec![d]);
         let raw = node_text(tt, src).trim();
         let inner = raw.get(1..raw.len().saturating_sub(1)).unwrap_or("").trim();
         let args: Vec<&str> = split_macro_args(inner)
             .into_iter()
             .map(|(_, a)| a.trim())
             .collect();
-        let Some(rule) = rs.iter().find(|r| match r.rep {
-            Some(_) => args.len() >= r.lead.len(),
-            None => args.len() == r.lead.len(),
-        }) else {
-            continue;
-        };
-        let at = inv.start_byte();
-        let sym = (0..nsyms)
-            .filter(|&i| {
-                let s = facts.symbols[i].span;
-                s.start_byte <= at && at < s.end_byte
-            })
-            .min_by_key(|&i| facts.symbols[i].span.end_byte - facts.symbols[i].span.start_byte);
-        let owner = sym.and_then(|i| facts.symbols[i].owner_type.clone());
-        let arg_of = |v: &str| -> Vec<&str> {
-            if let Some(i) = rule.lead.iter().position(|l| l == v) {
-                args.get(i).copied().into_iter().collect()
-            } else if rule.rep.as_deref() == Some(v) {
-                args[rule.lead.len()..].to_vec()
-            } else {
-                Vec::new()
-            }
-        };
-        for bc in &rule.calls {
-            let (v, repeated) = (&bc.var, &bc.repeated);
-            let given = arg_of(v);
-            // A repeated variable is only read inside its repetition.
-            if rule.rep.as_deref() == Some(v) && !repeated || given.len() > 1 && !repeated {
-                continue;
-            }
-            for a in given {
-                let Some(receiver) = macro_arg_receiver(a, bc.on_type) else {
-                    continue;
-                };
-                let mut site = CallSite {
-                    type_args: Vec::new(),
-                    ref_args: 0,
-                    callee_name: bc.method.clone(),
-                    receiver: Some(receiver.clone()),
-                    args: Vec::new(),
-                    enclosing_symbol: sym,
-                    enclosing_type: owner.clone(),
-                    line: inv.start_position().row + 1,
-                    byte_offset: at,
-                };
-                facts.calls.push(site.clone());
-                // The body site shows (and is found at) the body line, so a parameter passed on
-                // is typed here: the invocation's scope is not reachable from there.
-                let declared = sym.and_then(|i| {
-                    facts.symbols[i]
-                        .params
-                        .iter()
-                        .find(|p| p.name == a.trim())?
-                        .type_ref
-                        .clone()
-                });
-                if let Some(t) = declared {
-                    site.receiver = Some(ReceiverExpr::Ident(t.base));
-                }
-                (site.line, site.byte_offset) = (bc.line, bc.byte);
-                push_implied(facts, site, "", true);
-            }
+        let all = || ds.iter().flat_map(|d| &d.rules);
+        let mut fits: Vec<&MacroRule> = all().flatten().filter(|r| r.fits(&args)).collect();
+        // The first rule that matches is expanded; which one that is may stay open.
+        let sure = seen.is_some()
+            && all().all(Option::is_some)
+            && (fits.len() == 1 || fits.first().is_some_and(|r| r.exprs));
+        if sure {
+            fits.truncate(1);
         }
-        for v in &rule.fns {
-            if let [name] = arg_of(v)[..]
-                && !name.is_empty()
-                && name.chars().all(is_ident)
-            {
-                // shortcut: parameters, return type and body calls of a generated fn are not read.
-                facts.symbols.push(SymbolDef {
-                    name: name.to_string(),
-                    owner_type: None,
-                    trait_name: None,
-                    kind: SymbolKind::Function,
-                    params: Vec::new(),
-                    return_type: None,
-                    signature: format!("fn {name}()"),
-                    span: node_span(inv),
-                    locals: Vec::new(),
-                    decl: Decl::default(),
-                });
+        for rule in fits {
+            let at = inv.start_byte();
+            let sym = (0..nsyms)
+                .filter(|&i| {
+                    let s = facts.symbols[i].span;
+                    s.start_byte <= at && at < s.end_byte
+                })
+                .min_by_key(|&i| facts.symbols[i].span.end_byte - facts.symbols[i].span.start_byte);
+            let owner = sym.and_then(|i| facts.symbols[i].owner_type.clone());
+            let arg_of = |v: &str| -> Vec<&str> {
+                if let Some(i) = rule.lead.iter().position(|l| l == v) {
+                    args.get(i).copied().into_iter().collect()
+                } else if rule.rep.as_deref() == Some(v) {
+                    args[rule.lead.len()..].to_vec()
+                } else {
+                    Vec::new()
+                }
+            };
+            for bc in &rule.calls {
+                let (v, repeated) = (&bc.var, &bc.repeated);
+                let given = arg_of(v);
+                // A repeated variable is only read inside its repetition.
+                if rule.rep.as_deref() == Some(v) && !repeated || given.len() > 1 && !repeated {
+                    continue;
+                }
+                for a in given {
+                    let Some(receiver) = macro_arg_receiver(a, bc.on_type) else {
+                        continue;
+                    };
+                    if sure {
+                        facts.calls.push(CallSite {
+                            type_args: Vec::new(),
+                            ref_args: 0,
+                            callee_name: bc.method.clone(),
+                            receiver: Some(receiver.clone()),
+                            args: Vec::new(),
+                            enclosing_symbol: sym,
+                            enclosing_type: owner.clone(),
+                            line: inv.start_position().row + 1,
+                            byte_offset: at,
+                        });
+                    }
+                    // The body site shows (and is found at) the body line, so a parameter passed on
+                    // is typed here: the invocation's scope is not reachable from there.
+                    let declared = sym.and_then(|i| {
+                        facts.symbols[i]
+                            .params
+                            .iter()
+                            .find(|p| p.name == a.trim())?
+                            .type_ref
+                            .clone()
+                    });
+                    let receiver = declared.map_or(receiver, |t| ReceiverExpr::Ident(t.base));
+                    // The body is not written in the invoking function: no enclosing symbol.
+                    if body_sites.insert((bc.byte, Some(receiver.clone()), owner.clone())) {
+                        let site = (bc.method.as_str(), receiver);
+                        let scope = (None, owner.as_deref());
+                        push_implied(facts, scope, (bc.byte, bc.line), site, "", true);
+                    }
+                }
+            }
+            for v in &rule.fns {
+                if let [name] = arg_of(v)[..]
+                    && !name.is_empty()
+                    && name.chars().all(is_ident)
+                {
+                    // shortcut: parameters, return type and body calls of a generated fn are not read.
+                    let named = |f: &str| {
+                        let t = imp?.child_by_field_name(f)?;
+                        Some(normalize_type_name(node_text(t, src)))
+                    };
+                    let owner_type = named("type");
+                    facts.symbols.push(SymbolDef {
+                        name: name.to_string(),
+                        kind: match owner_type {
+                            Some(_) => SymbolKind::Method,
+                            None => SymbolKind::Function,
+                        },
+                        owner_type,
+                        trait_name: named("trait"),
+                        params: Vec::new(),
+                        return_type: None,
+                        signature: compact_signature(src, inv, None),
+                        span: node_span(inv),
+                        locals: Vec::new(),
+                        decl: Decl::default(),
+                    });
+                }
             }
         }
     }
@@ -2838,8 +2941,14 @@ fn only_type_arg(raw: &str) -> Option<&str> {
 /// and the solver sees an `Explicit` collection and a `T::default()` receiver.
 fn expected_pass(root: Node<'_>, src: &[u8], facts: &mut FileFacts) {
     // The call walk only matters for these two shapes; skipping it keeps other files cheap.
-    let has = |needle: &[u8]| src.windows(needle.len()).any(|w| w == needle);
-    let calls = has(b"Default::default") || has(b"From::from") || has(b".into()") || has(b".parse");
+    let has = |sp: crate::ir::Span| {
+        let text = (src.get(sp.start_byte..sp.end_byte)).and_then(|b| std::str::from_utf8(b).ok());
+        text.is_some_and(|t| {
+            ["Default::default", "From::from", ".into()", ".parse"]
+                .iter()
+                .any(|n| t.contains(n))
+        })
+    };
     let has_coll = |s: &SymbolDef| {
         s.locals.iter().any(|b| {
             matches!(&b.source, TypeSource::Constructed(r) if STD_COLLECTIONS.contains(&r.as_str()))
@@ -2847,6 +2956,7 @@ fn expected_pass(root: Node<'_>, src: &[u8], facts: &mut FileFacts) {
     };
     for si in 0..facts.symbols.len() {
         let sp = facts.symbols[si].span;
+        let calls = has(sp);
         if !calls && !has_coll(&facts.symbols[si]) {
             continue;
         }
@@ -2946,8 +3056,90 @@ fn result_error_type(sym: Option<&SymbolDef>) -> Option<String> {
     let [_, e] = split_top_level(inner, ',')[..] else {
         return None;
     };
-    let e = normalize_type_name(e);
-    e.starts_with(|c: char| c.is_ascii_uppercase()).then_some(e)
+    let last = normalize_type_name(e);
+    (last.starts_with(|c: char| c.is_ascii_uppercase())).then(|| e.trim().to_string())
+}
+
+/// Whether path `p` (`io::Error`, `Error`) names something of std, by its root or its import.
+fn std_name(p: &str, imports: &[Import]) -> bool {
+    let std = |m: &str| matches!(m.split("::").next(), Some("std" | "core" | "alloc"));
+    let root = p.split("::").next().unwrap_or(p);
+    std(p) || (imports.iter()).any(|i| i.local_name == root && std(&i.module_path))
+}
+
+/// The operand `x` of `x?` in a function failing with `e`: `None` when it already fails with
+/// `e` (`.ok_or(E::A)?`, `.map_err(E::B)?`: no conversion of the user's runs), else the function
+/// it calls (`f`, `self.f`; empty: another), which [`drop_identity_tries`] looks up.
+fn try_operand(x: Node<'_>, src: &[u8], e: &str) -> Option<String> {
+    let x = unwrap_parens(x);
+    let Some(func) = (x.child_by_field_name("function")).filter(|_| x.kind() == "call_expression")
+    else {
+        return Some(String::new());
+    };
+    match func.kind() {
+        "identifier" => return Some(node_text(func, src).to_string()),
+        "field_expression" => {}
+        _ => return Some(String::new()),
+    }
+    let text = |f: &str| {
+        func.child_by_field_name(f)
+            .map_or("", |n| node_text(n, src))
+    };
+    let method = text("field");
+    if text("value") == "self" {
+        return Some(format!("self.{method}"));
+    }
+    if matches!(method, "ok_or" | "ok_or_else" | "map_err")
+        && let Some(a) = x
+            .child_by_field_name("arguments")
+            .and_then(|a| a.named_child(0))
+    {
+        let a = match a.kind() {
+            "closure_expression" => a.child_by_field_name("body").unwrap_or(a),
+            _ => a,
+        };
+        let made = node_text(a, src).strip_prefix(normalize_type_name(e).as_str());
+        if made.is_some_and(|r| r.starts_with(['(', ':', ' ', '{'])) {
+            return None;
+        }
+    }
+    Some(String::new())
+}
+
+/// `f()?` where `f`, of this file, fails with the caller's own error type: `From<T> for T` runs,
+/// not the user's impl. After the walk, when every function of the file is known.
+fn drop_identity_tries(facts: &mut FileFacts) {
+    let error = |i: Option<usize>| result_error_type(i.and_then(|i| facts.symbols.get(i)));
+    let mut dead = std::collections::HashSet::new();
+    for r in facts.generics.rust_implied.iter() {
+        if r.callee != "from" || r.member.is_empty() {
+            continue;
+        }
+        let Some(site) =
+            (facts.method_refs.iter()).find(|c| c.byte_offset == r.at && c.callee_name == "from")
+        else {
+            continue;
+        };
+        let (own, name) = match r.member.strip_prefix("self.") {
+            Some(n) => (site.enclosing_type.as_deref(), n),
+            None => (None, r.member.as_str()),
+        };
+        let mut fns = (0..facts.symbols.len()).filter(|&i| {
+            facts.symbols[i].name == name && facts.symbols[i].owner_type.as_deref() == own
+        });
+        let f = fns.next().filter(|_| fns.next().is_none());
+        if f.is_some() && error(f) == error(site.enclosing_symbol) {
+            dead.insert(r.at);
+        }
+    }
+    let live = |callee: &str, at: usize| callee != "from" || !dead.contains(&at);
+    facts
+        .method_refs
+        .retain(|c| live(&c.callee_name, c.byte_offset));
+    facts
+        .generics
+        .rust_implied
+        .retain(|r| live(&r.callee, r.at));
 }
 
 /// Whether `node` sits in a closure of its function (its `?` returns from the closure).
@@ -2963,25 +3155,22 @@ fn in_closure(node: Node<'_>) -> bool {
 }
 
 /// A call std makes on type `t` (`T::from(..)`, `T::from_str(..)`): method, trait, guess.
-fn conversion_site(
-    facts: &mut FileFacts,
+fn conversion_site<'f>(
+    facts: &'f mut FileFacts,
     (cur_sym, cur_type): (Option<usize>, Option<&str>),
     (byte_offset, line): (usize, usize),
     t: &str,
     (method, via, weak): (&str, &str, bool),
-) {
-    let site = CallSite {
-        callee_name: method.to_string(),
-        receiver: Some(ReceiverExpr::Ident(t.to_string())),
-        args: Vec::new(),
-        enclosing_symbol: cur_sym,
-        enclosing_type: cur_type.map(str::to_string),
-        line,
-        byte_offset,
-        type_args: Vec::new(),
-        ref_args: 0,
-    };
-    push_implied(facts, site, via, weak);
+) -> &'f mut RustImplied {
+    let site = (method, ReceiverExpr::Ident(t.to_string()));
+    push_implied(
+        facts,
+        (cur_sym, cur_type),
+        (byte_offset, line),
+        site,
+        via,
+        weak,
+    )
 }
 
 /// The type a value is expected to have: the annotation of the `let` it initialises, or the
@@ -2998,13 +3187,7 @@ fn expected_type(node: Node<'_>, src: &[u8], facts: &FileFacts) -> Option<String
             let name = parent.parent()?.child_by_field_name("function")?;
             let name = (name.kind() == "identifier").then(|| node_text(name, src))?;
             let i = named(parent).iter().position(|a| a.id() == node.id())?;
-            let mut fns = facts.symbols.iter().filter(|s| {
-                s.name == name && s.owner_type.is_none() && matches!(s.kind, SymbolKind::Function)
-            });
-            let f = fns.next().filter(|_| fns.next().is_none())?;
-            Some(normalize_type_name(
-                &f.params.get(i)?.type_ref.as_ref()?.raw,
-            ))
+            free_param_type(name, i, facts)
         }
         _ => None,
     }
@@ -3064,6 +3247,7 @@ fn conversion_target(call: Node<'_>, si: usize, src: &[u8], facts: &mut FileFact
         };
         (t, "from_str", "FromStr")
     };
+    let weak = name == "parse" && !is_str(f, src, Some(si), facts);
     let Some(t) = t.filter(|t| t.starts_with(|c: char| c.is_ascii_uppercase())) else {
         return;
     };
@@ -3078,8 +3262,34 @@ fn conversion_target(call: Node<'_>, si: usize, src: &[u8], facts: &mut FileFact
         (Some(si), cur_type.as_deref()),
         at,
         &t,
-        (method, via, false),
+        (method, via, weak),
     );
+}
+
+/// Whether the receiver of method access `func` is written as a string: a literal, or a
+/// parameter or local typed `str` / `String` (another type may have its own `parse`).
+fn is_str(func: Node<'_>, src: &[u8], sym: Option<usize>, facts: &FileFacts) -> bool {
+    let Some(x) = func.child_by_field_name("value").map(unwrap_parens) else {
+        return false;
+    };
+    let named = |t: &TypeRef| matches!(normalize_type_name(&t.raw).as_str(), "str" | "String");
+    match x.kind() {
+        "string_literal" | "raw_string_literal" => true,
+        "identifier" => (sym.and_then(|i| facts.symbols.get(i))).is_some_and(|s| {
+            let n = node_text(x, src);
+            match local_at(s, n, x.start_byte()) {
+                Some(l) => match &l.source {
+                    TypeSource::Explicit(t) => named(t),
+                    TypeSource::Literal(p) => matches!(p, PrimitiveType::String),
+                    _ => false,
+                },
+                None => {
+                    (s.params.iter()).any(|p| p.name == n && p.type_ref.as_ref().is_some_and(named))
+                }
+            }
+        }),
+        _ => false,
+    }
 }
 
 /// `Default::default()` / `From::from(x)` read as `T::default()` where the let annotation or the
@@ -3171,12 +3381,19 @@ fn later_param_type(x: &str, after: usize, si: usize, facts: &FileFacts) -> Opti
             .position(|a| matches!(a, ArgExpr::Ident(n) if n == x))?;
         ok.then_some((c.callee_name.as_str(), i))
     })?;
+    free_param_type(name, i, facts)
+}
+
+/// The type of parameter `i` of the one free function `name` of this file; a generic function's
+/// is not known here (its parameter reads as the bound: `t: &T` with `T: Debug` is `Debug`).
+fn free_param_type(name: &str, i: usize, facts: &FileFacts) -> Option<String> {
     let mut fns = facts.symbols.iter().filter(|s| {
         s.name == name && s.owner_type.is_none() && matches!(s.kind, SymbolKind::Function)
     });
     let f = fns.next().filter(|_| fns.next().is_none())?;
-    let t = f.params.get(i)?.type_ref.as_ref()?;
-    Some(normalize_type_name(&t.raw))
+    let t = &f.params.get(i)?.type_ref.as_ref()?.raw;
+    let open = !f.decl.type_params.is_empty() || t.contains("impl ");
+    (!open).then(|| normalize_type_name(t))
 }
 
 /// The types of the values an `if` / `match` expression may give, pushed to `out`. `false`: a
@@ -3184,11 +3401,13 @@ fn later_param_type(x: &str, after: usize, si: usize, facts: &FileFacts) -> Opti
 // shortcut: branches are typed by infer_expr_source only; a branch that is a block of
 // statements ending in a call is typed as that call, not by flow.
 fn branch_sources(node: Node<'_>, src: &[u8], out: &mut Vec<TypeSource>) -> bool {
-    let diverges = |e: Node<'_>| {
-        matches!(
-            e.kind(),
-            "return_expression" | "break_expression" | "continue_expression"
-        )
+    let diverges = |e: Node<'_>| match e.kind() {
+        "return_expression" | "break_expression" | "continue_expression" => true,
+        "macro_invocation" => e.child_by_field_name("macro").is_some_and(|m| {
+            let m = node_text(m, src).rsplit("::").next();
+            m.is_some_and(|m| ["panic", "unreachable", "todo", "unimplemented"].contains(&m))
+        }),
+        _ => false,
     };
     let leaf = |e: Node<'_>, out: &mut Vec<TypeSource>| match e.kind() {
         _ if diverges(e) => true,
@@ -3209,6 +3428,7 @@ fn branch_sources(node: Node<'_>, src: &[u8], out: &mut Vec<TypeSource>) -> bool
                 return false;
             }
             match last.kind() {
+                _ if diverges(last) => true,
                 "if_expression" | "match_expression" => branch_sources(last, src, out),
                 _ => infer_expr_source(last, src).map(|s| out.push(s)).is_some(),
             }
@@ -3496,6 +3716,14 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
     let Some(_link) = receiver_link() else {
         return Some(ReceiverExpr::Unknown);
     };
+    let node = unwrap_parens(node);
+    // `v[i]` is an element of `v`, `v[a..b]` a slice of it.
+    if node.kind() == "index_expression"
+        && let (Some(base), Some(i)) = (node.named_child(0), node.named_child(1))
+        && i.kind() != "range_expression"
+    {
+        return Some(ReceiverExpr::Element(Arc::new(parse_receiver(base, src)?)));
+    }
     let node = unwrap_rust_wrappers(node);
     match node.kind() {
         "self" => Some(ReceiverExpr::This),
