@@ -268,7 +268,8 @@ impl QuerySession {
         let mut fams: Vec<LangId> = (self.files.values())
             .filter(|f| rules::decided(&langs, headers, f))
             .filter(|f| {
-                let refs = f.method_refs.iter().filter(|_| f.lang == LangId::Go);
+                let refs =
+                    (f.method_refs.iter()).filter(|_| matches!(f.lang, LangId::Go | LangId::Rust));
                 (f.calls.iter().chain(refs))
                     .any(|c| c.callee_name == symbol || rules::aliased_call(f, c, symbol))
             })
@@ -1537,7 +1538,10 @@ impl QuerySession {
                 continue;
             };
             // The rules judge Go's method values with its calls.
-            if facts.lang == LangId::Go && self.rules_mode(LangId::Go) == RulesMode::Only {
+            // Rust's method refs are implied calls (`for`), judged by the rules too.
+            if facts.lang == LangId::Rust
+                || facts.lang == LangId::Go && self.rules_mode(LangId::Go) == RulesMode::Only
+            {
                 continue;
             }
             let ci = facts.lang.is_case_insensitive();

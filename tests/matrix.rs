@@ -10507,6 +10507,86 @@ pub fn run(h: Holder) {
         ],
     },
     Case {
+        lang: "rust-spec-assoc-for",
+        files: &[(
+            "src/lib.rs",
+            r#"pub struct Order(pub u32);
+impl Order { pub fn total(&self) -> u32 { self.0 } }
+pub struct Invoice;
+impl Invoice { pub fn total(&self) -> u32 { 0 } }
+pub struct OrderIter(pub u32);
+impl Iterator for OrderIter {
+    type Item = Order;
+    fn next(&mut self) -> Option<Self::Item> { None }
+}
+pub struct Orders(pub u32);
+impl IntoIterator for Orders {
+    type Item = Order;
+    type IntoIter = OrderIter;
+    fn into_iter(self) -> OrderIter { OrderIter(self.0) }
+}
+pub trait Make {
+    type Output;
+    fn make(&self) -> Self::Output;
+}
+pub struct OrderMaker;
+impl Make for OrderMaker {
+    type Output = Order;
+    fn make(&self) -> Order { Order(7) }
+}
+pub struct InvoiceMaker;
+impl Make for InvoiceMaker {
+    type Output = Invoice;
+    fn make(&self) -> Self::Output { Invoice }
+}
+pub fn via_bound<M: Make<Output = Order>>(m: &M) -> u32 {
+    m.make().total() // g-proj
+}
+pub fn out<M: Make>(m: &M) -> M::Output { m.make() }
+pub fn proj<I: Iterator>(mut i: I) -> Option<<I as Iterator>::Item> {
+    i.next() // g-bound
+}
+pub fn run(mut it: OrderIter, iters: Vec<OrderIter>, s: &str) {
+    let o = it.next().unwrap();
+    o.total(); // g-item
+    InvoiceMaker.make().total(); // g-self-out
+    for o in Orders(2) { // g-for
+        o.total(); // g-for-elem
+    }
+    for _i in iters {} // g-vec
+    for _c in s.chars() {} // g-untyped
+    out(&InvoiceMaker).total(); // g-out
+    proj(OrderIter(1)).unwrap().total(); // g-qproj
+    OrderIter(2).map(|o| o.total()).count(); // g-map
+}
+"#,
+        )],
+        checks: &[
+            Has("Order.total", "// g-item", "exact"),
+            Not("Invoice.total", "// g-item", ""),
+            Has("Invoice.total", "// g-self-out", "exact"),
+            Has("Order.total", "// g-proj", "exact"),
+            Not("Invoice.total", "// g-proj", ""),
+            Has("OrderIter.next", "let o = it.next()", "exact"),
+            Has("Orders.into_iter", "// g-for", "exact"),
+            Has("OrderIter.next", "// g-for", "exact"),
+            Has("Order.total", "// g-for-elem", "exact"),
+            Not("Invoice.total", "// g-for-elem", ""),
+            Not("OrderIter.next", "// g-vec", ""),
+            Not("OrderIter.next", "// g-untyped", ""),
+            Has("Order.total", "// g-map", "exact"),
+            Has("OrderIter.next", "// g-map", "probable"),
+            Not("Invoice.total", "// g-map", ""),
+            Not("OrderIter.next", "// g-map", "exact"),
+            Has("Invoice.total", "// g-out", "exact"),
+            Not("Order.total", "// g-out", ""),
+            Has("Order.total", "// g-qproj", "exact"),
+            Not("Invoice.total", "// g-qproj", ""),
+            Has("OrderIter.next", "// g-bound", "hierarchy"),
+            Not("OrderIter.next", "// g-bound", "exact"),
+        ],
+    },
+    Case {
         lang: "rust-rules-closure-bound",
         files: &[(
             "src/lib.rs",

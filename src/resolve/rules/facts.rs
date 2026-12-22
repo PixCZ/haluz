@@ -12,7 +12,9 @@ use super::go::{
     go_tparam_subst, go_tparams, go_under, raw_results,
 };
 use super::homes::{Homes, readded};
-use super::types::{CXX_WRAPPERS, base_name, elem, head, key, parts, sole_targ, tuple_elem};
+use super::types::{
+    CXX_WRAPPERS, assoc_arg, base_name, elem, head, key, parts, self_proj, sole_targ, tuple_elem,
+};
 use crate::ir::{
     FileFacts, MOD_BLANKET, MOD_CFG, MOD_NO_BODY, MOD_SELF, MOD_SELF_MUT, MOD_SELF_REF,
     RETURN_LOCAL, ReceiverExpr, SymbolKind, TypeKind, TypeSource, callback_param_type,
@@ -105,6 +107,17 @@ pub(super) struct Input {
     pub(super) sym_owner: Vec<(Id, Id)>,
     pub(super) sym_top: Vec<(Id, Id)>,
     pub(super) sym_bound: Vec<(Id, Id, Id)>,
+    /// Rust: `AssocTy(x, tr, n, t)`: `impl Tr for X { type N = T; }`.
+    pub(super) assoc_ty: Vec<(Id, Id, Id, Id)>,
+    /// Rust: `ItemTy(x, t, it)`: `x`'s `Iterator::Item` (`it`) or `IntoIterator::Item` (not `it`).
+    pub(super) item_ty: Vec<(Id, Id, bool)>,
+    /// Rust: `RustProj(m, i, n)`: fn `m` returns `P::n` of its type parameter `P`, which its
+    /// parameter `i` binds.
+    pub(super) rust_proj: Vec<(Id, usize, Id)>,
+    /// Rust: `Implied(c, g)`: the site is a call the source does not write, through trait `g`
+    /// (empty: any method); `Weak(c)`: a guess.
+    pub(super) implied: HashMap<Id, Id>,
+    pub(super) weak: HashSet<Id>,
     /// `Method(o, m, r, s)`: `o` declares method `m` returning `r` (`""` when unwritten).
     pub(super) method: Vec<(Id, Id, Id, Id)>,
     /// Go `MethodSig(o, m, g)`: `o`'s method `m` takes parameter types and a result count `g`.
@@ -375,6 +388,17 @@ impl<'a> Builder<'a> {
             ReceiverExpr::CallChain {
                 receiver, method, ..
             } => self.call(receiver.as_deref(), method, s, at),
+            // EArg(e, i, a) <- Flag(4), the call e's argument i is a readable value a.
+            ReceiverExpr::RustCall { call, args } => {
+                let e = self.recv(call, s, at);
+                for (i, a) in args.iter().enumerate() {
+                    if let Some(a) = a {
+                        let a = self.recv(a, s, at);
+                        self.i.e_arg.push((e, i, a));
+                    }
+                }
+                e
+            }
             ReceiverExpr::Element(b) => {
                 let b = self.recv(b, s, at);
                 self.elem(b, s, at)
@@ -616,6 +640,18 @@ impl<'a> Builder<'a> {
                 self.i.field.push((tn, fk, ty));
             }
         }
+        // AssocTy(x, tr, n, t) <- Flag(trait_supers), RustAssoc(x, tr, n, t).
+        if self.trait_supers {
+            for (x, tr, n, t) in &f.generics.rust_assoc {
+                let item = n == "Item" && matches!(tr.as_str(), "Iterator" | "IntoIterator");
+                let iter = tr == "Iterator";
+                let (x, tr, n, t) = (self.t(x), self.s.id(tr), self.s.id(n), self.t(t));
+                self.i.assoc_ty.push((x, tr, n, t));
+                if item {
+                    self.i.item_ty.push((x, t, iter));
+                }
+            }
+        }
         // Dart: prefixes and visible libraries come with the file's context (`PkgRef`, `Sees`).
         for im in f.imports.iter().filter(|_| !self.dart) {
             let l = self.s.id(&im.local_name);
@@ -641,9 +677,20 @@ impl<'a> Builder<'a> {
             };
             self.i.sym_top.push((id, top));
             self.at = s.span.start_byte;
-            let raw = s.return_type.as_ref().map_or("", |t| t.raw.as_str());
+            // Rust: `fn f<P: Tr>(a: P) -> P::N` has no return type of its own (`head` would read
+            // a repository type named `N`); `RustProj` types its calls.
+            let proj =
+                (f.generics.rust_proj.iter().filter(|_| self.trait_supers)).find(|p| p.0 == i);
+            let raw = match &s.return_type {
+                Some(t) if proj.is_none() => t.raw.as_str(),
+                _ => "",
+            };
             let ret = self.t(if self.go { go_result(raw) } else { raw });
             let name = self.s.id(&s.name);
+            if let Some((_, Some(pi), n)) = proj {
+                let n = self.s.id(n);
+                self.i.rust_proj.push((name, *pi, n));
+            }
             match &s.owner_type {
                 Some(o) => {
                     let o = self.t(o);
@@ -880,6 +927,10 @@ pub(super) struct Funcs {
     /// Go: `ret(t)`, what a call of a value of function type `t` gives.
     pub(super) ret: Relation<(Id, Id)>,
     pub(super) self_head: Relation<(Id, ())>,
+    /// Rust: `Assoc(t, n, x)`: type `t` has the argument `n = x` (`Make<Output = Order>`).
+    pub(super) assoc: Relation<((Id, Id), Id)>,
+    /// Rust: `SelfProj(t, n)`: `t` is `Self::n` or `<Self as ..>::n`.
+    pub(super) self_proj: Relation<(Id, Id)>,
     pub(super) type_name: HashSet<Id>,
     /// C++: a smart pointer's or optional's own name (`unique_ptr<T>` gives `unique_ptr`),
     /// which `head` sees through to `T`.
@@ -897,6 +948,7 @@ impl Funcs {
         );
         let (mut wrapper_v, mut key_v, mut ret_v) = (Vec::new(), Vec::new(), Vec::new());
         let mut tuple_v = Vec::new();
+        let (mut assoc_v, mut self_proj_v) = (Vec::new(), Vec::new());
         let mut i = 0;
         while let Some(t) = s.strs.get(i).cloned() {
             let id = i as Id;
@@ -911,6 +963,9 @@ impl Funcs {
                         tuple_v.push(((id, s.cow(Cow::Owned(f))), s.cow(Cow::Owned(e))));
                     }
                 }
+            }
+            if !cxx && let Some(n) = self_proj(&t) {
+                self_proj_v.push((id, s.cow(Cow::Owned(n.to_string()))));
             }
             // A borrowed text's parts borrow the facts too; an owned (pinned) one's are copied.
             let (h, el, args, hv, kv, rv) = match t {
@@ -958,6 +1013,10 @@ impl Funcs {
                 ret_v.push((id, s.cow(rv)));
             }
             for (j, a) in args.into_iter().enumerate() {
+                if let Some((n, x)) = assoc_arg(&a).filter(|_| !cxx) {
+                    let (n, x) = (n.to_string(), x.to_string());
+                    assoc_v.push(((id, s.cow(Cow::Owned(n))), s.cow(Cow::Owned(x))));
+                }
                 targ_v.push(((id, j), s.cow(a)));
             }
             i += 1;
@@ -972,6 +1031,8 @@ impl Funcs {
                     .map(|&(t, _)| (t, ())),
             ),
             head,
+            assoc: Relation::from_vec(assoc_v),
+            self_proj: Relation::from_vec(self_proj_v),
             targ: Relation::from_vec(targ_v),
             tuple: Relation::from_vec(tuple_v),
             elem: Relation::from_vec(elem_v),

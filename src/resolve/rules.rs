@@ -33,7 +33,9 @@ use self::homes::{ANY, LIB};
 use self::rust::{mod_at, mod_imports};
 use self::solve::solve;
 use self::types::{ELEM_METHODS, PASSTHROUGH};
-use crate::ir::{ArgExpr, CallSite, FileFacts, LangId, ReceiverExpr, SymbolDef, TypeKind};
+use crate::ir::{
+    ArgExpr, CallSite, FileFacts, LangId, ReceiverExpr, RustImplied, SymbolDef, TypeKind,
+};
 use crate::resolve::twins::match_ns;
 use crate::resolve::{Confidence, in_module, module_dir_name};
 
@@ -213,7 +215,15 @@ pub(super) fn callers<'a>(
         };
         // Go: a method value (`f := t.M`, `r.Get(p, h.List)`) is judged as a call of it; its
         // index follows the calls'.
-        let refs = f.method_refs.iter().filter(|_| go);
+        // Rust: an implied call (`for` loop) is a method ref the source does not write.
+        let refs = f
+            .method_refs
+            .iter()
+            .filter(|_| go || rust && !owner.is_empty());
+        let implied: HashMap<usize, &RustImplied> = (f.generics.rust_implied.iter())
+            .filter(|r| r.callee == name)
+            .map(|r| (r.at, r))
+            .collect();
         let mut hot = vec![false; f.symbols.len()];
         for c in f.calls.iter().chain(refs.clone()).filter(site) {
             if let Some(h) = c.enclosing_symbol.and_then(|i| hot.get_mut(i)) {
@@ -230,7 +240,16 @@ pub(super) fn callers<'a>(
             .filter(|(_, c)| site(c))
         {
             let id = sites.len() as Id;
-            if ci >= f.calls.len() {
+            let imp = (ci >= f.calls.len() && rust)
+                .then(|| implied.get(&c.byte_offset))
+                .flatten();
+            if let Some(r) = imp {
+                // Implied(c, g) <- Flag(4), (an implied site of trait g); Weak(c) <- (a guess).
+                b.i.implied.insert(id, b.s.id(&r.via));
+                if r.weak {
+                    b.i.weak.insert(id);
+                }
+            } else if ci >= f.calls.len() {
                 b.i.ref_site.insert(id);
             }
             let top = sym_base + f.symbols.len() as Id;
@@ -315,6 +334,10 @@ pub(super) fn callers<'a>(
                     }
                 }
                 None => b.i.call_bare.push(id),
+            }
+            if imp.is_some() {
+                sites.push((fi, ci));
+                continue;
             }
             if path_call(src, c.byte_offset, c.callee_name.as_str()) {
                 path_calls.insert(id);

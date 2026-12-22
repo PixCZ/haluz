@@ -529,6 +529,14 @@ fn is_local_import(module_path: &str) -> bool {
         || m.starts_with('.')
 }
 
+/// Rust: the methods a source calls without writing them, each with the text that implies it.
+const RUST_IMPLIED: &[(&str, &str)] = &[("into_iter", r"(?-u)\bfor\b"), ("next", r"(?-u)\bfor\b")];
+
+/// Rust: what a file shows when it may call `ident` without writing it (`for` loops).
+pub(crate) fn rust_implied_pattern(ident: &str) -> Option<&'static str> {
+    RUST_IMPLIED.iter().find(|r| r.0 == ident).map(|r| r.1)
+}
+
 pub(crate) fn ident_boundary_pattern(ident: &str) -> String {
     let base = word_pattern(ident);
     // `try (Scope s = ..) { }` closes `s` without writing `close`, so such a file is a candidate.

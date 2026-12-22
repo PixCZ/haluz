@@ -2,6 +2,7 @@
 
 use super::go::go_result;
 use crate::ir::split_top_level;
+use crate::text::is_ident;
 
 pub(super) const WRAPPERS: &[&str] = &[
     "Option",
@@ -262,6 +263,25 @@ pub(super) fn tuple_elem(t: &str, i: usize) -> Option<&str> {
     }
     let e = split_top_level(t.get(1..t.len() - 1)?, ',').get(i)?.trim();
     (!e.is_empty() && e != "_").then_some(e)
+}
+
+/// Rust: a type argument written `N = X` (a bound's associated type) gives `(N, X)`.
+pub(super) fn assoc_arg(a: &str) -> Option<(&str, &str)> {
+    let (n, x) = a.split_once('=')?;
+    let (n, x) = (n.trim(), x.trim());
+    (!n.is_empty() && n.chars().all(is_ident) && !x.is_empty() && !x.starts_with(['=', '>']))
+        .then_some((n, x))
+}
+
+/// Rust: `t`, without `&` / `&mut `, is exactly `Self::N` or `<Self as ..>::N`: `N`.
+pub(super) fn self_proj(t: &str) -> Option<&str> {
+    let t = t.trim().trim_start_matches('&').trim_start();
+    let t = t.strip_prefix("mut ").unwrap_or(t).trim();
+    let n = match t.strip_prefix("Self::") {
+        Some(n) => n,
+        None => t.strip_prefix("<Self as ")?.split_once(">::")?.1,
+    };
+    (!n.is_empty() && n.chars().all(is_ident)).then_some(n)
 }
 
 /// The index of the bracket closing the one at `open` (`[` or `(`).

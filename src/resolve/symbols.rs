@@ -534,6 +534,12 @@ impl QuerySession {
             }
         }
         self.load_files_parallel(&owner_parse_list);
+        // Rust: a file may call `symbol` without writing it or the owner's name.
+        if let Some(p) = rust_implied_pattern(symbol) {
+            let files = find_candidate_files(&self.root, p, &["rs"], MAX_SYMBOL_ONLY_PARSE)?;
+            self.note_truncated(files.total_matched.saturating_sub(files.files.len()));
+            self.load_files_parallel(&files.files);
+        }
 
         let (exact, supers, subs, extra_tokens) =
             collect_owner_context(&owner_parse_list, &self.files, owner, symbol);

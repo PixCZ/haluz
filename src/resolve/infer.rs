@@ -76,6 +76,9 @@ impl QuerySession {
         depth: u8,
     ) -> Option<(String, String)> {
         match recv {
+            ReceiverExpr::RustCall { call: inner, .. } => {
+                self.resolve_receiver_type_uncached(file_path, facts, call, inner, depth)
+            }
             ReceiverExpr::This => {
                 // TS Handbook "Declaring `this` in a Function": the declared `this` type wins.
                 if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript

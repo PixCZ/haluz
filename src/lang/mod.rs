@@ -802,6 +802,7 @@ pub fn parse_files_parallel(
                     || (indexer && takes(c))
             });
             f.method_refs.retain(|r| is(&r.callee_name));
+            f.generics.rust_implied.retain(|r| is(&r.callee));
         }
         item
     };

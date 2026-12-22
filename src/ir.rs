@@ -863,6 +863,12 @@ pub enum ReceiverExpr {
         method: String,
         arg_count: usize,
     },
+    /// Rust: a call in a receiver chain with its argument values (`None`: not readable);
+    /// `call` is the `CallChain`.
+    RustCall {
+        call: Arc<ReceiverExpr>,
+        args: Vec<Option<ReceiverExpr>>,
+    },
     /// `((Storage) o).save()`, `(o as Storage).Save()`: the cast's target type.
     Cast(String),
     /// C# `m["k"].Save()`, `arr[0].Save()`: a dictionary's value or a collection's element.
@@ -1139,6 +1145,25 @@ pub struct Generics {
     pub rust_mods: Vec<(usize, usize)>,
     /// Rust: each import's index in `FileFacts::imports` and the byte its `use` starts at.
     pub rust_use_at: Vec<(usize, usize)>,
+    /// Rust: `impl Tr for X { type N = T; }`: X, Tr, N, T.
+    pub rust_assoc: Vec<(String, String, String, String)>,
+    /// Rust: the calls the source does not write (see [`RustImplied`]).
+    pub rust_implied: Vec<RustImplied>,
+    /// Rust: a free fn (symbol index) returning `P::N` or `<P as Tr>::N` of its type parameter
+    /// `P`, alone or in one `Option<..>` / `Result<.., _>`: the first parameter written `P`,
+    /// `&P` or `&mut P`, and `N`.
+    pub rust_proj: Vec<(usize, Option<usize>, String)>,
+}
+
+/// Rust: a call the source does not write: the entry of `FileFacts::method_refs` with this byte
+/// offset and callee; `via` the trait it goes through (`Iterator`, `Add`; empty: any method),
+/// `weak` a guess (listed `probable`).
+#[derive(Debug, Clone, Default)]
+pub struct RustImplied {
+    pub at: usize,
+    pub callee: String,
+    pub via: String,
+    pub weak: bool,
 }
 
 /// Name, aliased type, the declaration's byte, and in a block or a class body the bytes where

@@ -92,6 +92,17 @@ fn tuple_elem_reads_top_level_elements() {
     assert_eq!(tuple_elem("Vec<A>", 0), None);
 }
 
+#[test]
+fn assoc_arg_and_self_proj_read_associated_types() {
+    use super::types::{assoc_arg, self_proj};
+    assert_eq!(assoc_arg("Output = Order"), Some(("Output", "Order")));
+    assert_eq!(assoc_arg("Order"), None);
+    assert_eq!(self_proj("Self::Item"), Some("Item"));
+    assert_eq!(self_proj("&<Self as Tr>::Out"), Some("Out"));
+    assert_eq!(self_proj("Option<Self::Item>"), None);
+    assert_eq!(self_proj("fmt::Result"), None);
+}
+
 const REPO: &str = "pub struct Repo;\nimpl Repo { pub fn save(&self) {} }\n";
 
 #[test]

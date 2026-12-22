@@ -7,7 +7,7 @@ use tree_sitter::{Language, Node, Tree};
 use crate::ir::{
     ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LangId, LocalBinding, MOD_BLANKET,
     MOD_CFG, MOD_NO_BODY, MOD_SELF, MOD_SELF_MUT, MOD_SELF_REF, ParamDef, PrimitiveType,
-    ReceiverExpr, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
+    ReceiverExpr, RustImplied, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
     normalize_type_name, split_top_level,
 };
 use crate::lang::{
@@ -50,6 +50,31 @@ impl LanguageLayer for RustLayer {
         walk(tree.root_node(), source, None, None, None, &mut facts);
         facts
     }
+}
+
+/// `text` with `Self::N` and `<Self as Tr>::N` (whole words) replaced by the impl's `type N = T`.
+fn subst_assoc(text: &str, tr: &str, assoc: &[(String, String)]) -> String {
+    let is_id = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    let mut out = text.to_string();
+    for (n, t) in assoc {
+        for pat in [format!("<Self as {tr}>::{n}"), format!("Self::{n}")] {
+            let mut res = String::new();
+            let mut last = 0;
+            for (i, _) in out.match_indices(&pat) {
+                let before = out[..i].chars().next_back();
+                let after = out[i + pat.len()..].chars().next();
+                if i < last || is_id(after) || before == Some(':') || is_id(before) {
+                    continue;
+                }
+                res.push_str(&out[last..i]);
+                res.push_str(t);
+                last = i + pat.len();
+            }
+            res.push_str(&out[last..]);
+            out = res;
+        }
+    }
+    out
 }
 
 /// Aliases in an `impl`/trait body or a function body are scoped; only file or `mod` level counts.
@@ -242,8 +267,25 @@ fn walk(
             }
 
             if let Some(body) = node.child_by_field_name("body") {
+                let from = facts.symbols.len();
+                let mut assoc: Vec<(String, String)> = Vec::new();
                 let mut bcur = body.walk();
                 for member in body.named_children(&mut bcur) {
+                    if let (Some(tr), "type_item") = (&trait_name, member.kind())
+                        && let (Some(n), Some(t)) = (
+                            member.child_by_field_name("name"),
+                            member.child_by_field_name("type"),
+                        )
+                    {
+                        let (n, t) = (node_text(n, src).to_string(), written_type(t, src));
+                        (facts.generics.rust_assoc).push((
+                            target_type.clone(),
+                            tr.clone(),
+                            n.clone(),
+                            t.clone(),
+                        ));
+                        assoc.push((n, t));
+                    }
                     walk(
                         member,
                         src,
@@ -252,6 +294,22 @@ fn walk(
                         None,
                         facts,
                     );
+                }
+                // `Option<Self::Item>` in this impl's signatures is `Option<Order>`.
+                if let (Some(tr), false) = (&trait_name, assoc.is_empty()) {
+                    for s in &mut facts.symbols[from..] {
+                        let fix = |t: &mut TypeRef| {
+                            let new = subst_assoc(&t.raw, tr, &assoc);
+                            if new != t.raw {
+                                *t = TypeRef::from_raw(&new);
+                            }
+                        };
+                        s.return_type.iter_mut().for_each(fix);
+                        s.params
+                            .iter_mut()
+                            .filter_map(|p| p.type_ref.as_mut())
+                            .for_each(fix);
+                    }
                 }
             }
             return;
@@ -273,6 +331,24 @@ fn walk(
                 .child_by_field_name("parameters")
                 .map(|p| extract_params(p, src))
                 .unwrap_or_default();
+            // Read before `bounded_type` rewrites `i: I` to its bound.
+            if cur_type.is_none() {
+                let tps: Vec<String> =
+                    decl_type_params(node.child_by_field_name("type_parameters"), src)
+                        .into_iter()
+                        .map(|(n, _)| n)
+                        .collect();
+                let ret = node.child_by_field_name("return_type");
+                if let Some((p, n)) = ret.and_then(|r| proj_ret(node_text(r, src), &tps)) {
+                    let at = params.iter().position(|a| {
+                        a.type_ref.as_ref().is_some_and(|t| {
+                            let t = t.raw.trim().trim_start_matches('&').trim_start();
+                            t.strip_prefix("mut ").unwrap_or(t).trim() == p
+                        })
+                    });
+                    (facts.generics.rust_proj).push((facts.symbols.len(), at, n.to_string()));
+                }
+            }
             // `f: F` with `F: Fn(&Order)`: the parameter's type is the callable bound.
             for p in &mut params {
                 if let Some(t) = &p.type_ref {
@@ -353,20 +429,49 @@ fn walk(
                 cur_sym,
                 node.child_by_field_name("pattern"),
                 node.child_by_field_name("value"),
-            ) {
+            ) && let Some(recv) = parse_receiver(value, src)
+            {
+                // The loop variable is declared at the `for` byte, so `for o in o.items()` still
+                // reads the outer `o`; both implied calls sit there too.
+                let (at, line) = (node.start_byte(), node.start_position().row + 1);
+                let site = |callee: &str, receiver| CallSite {
+                    callee_name: callee.to_string(),
+                    receiver: Some(receiver),
+                    args: Vec::new(),
+                    enclosing_symbol: cur_sym,
+                    enclosing_type: cur_type.map(str::to_string),
+                    line,
+                    byte_offset: at,
+                    type_args: Vec::new(),
+                    ref_args: 0,
+                };
+                let next_recv = ReceiverExpr::CallChain {
+                    receiver: Some(Arc::new(recv.clone())),
+                    method: "into_iter".to_string(),
+                    arg_count: 0,
+                };
+                push_implied(
+                    facts,
+                    site("into_iter", recv.clone()),
+                    "IntoIterator",
+                    false,
+                );
+                push_implied(facts, site("next", next_recv), "Iterator", false);
                 let pat = if pat.kind() == "reference_pattern" {
                     pat.named_child(0).unwrap_or(pat)
                 } else {
                     pat
                 };
-                if pat.kind() == "identifier"
-                    && let Some(recv) = parse_receiver(value, src)
-                {
+                let mut bound = Vec::new();
+                let incoming = Some(TypeSource::ElementOf(recv));
+                let imports = &facts.imports;
+                bind_pattern(pat, incoming, cur_type, src, imports, false, &mut bound);
+                for (name, source) in bound {
                     facts.symbols[sym_idx].locals.push(LocalBinding {
-                        name: node_text(pat, src).to_string(),
-                        decl_byte: node.start_byte(),
+                        name,
+                        decl_byte: at,
                         scope_span: node_span(node),
-                        source: TypeSource::ElementOf(recv),
+                        source,
                     });
                 }
             }
@@ -1128,6 +1233,48 @@ fn extract_let(
     }
 }
 
+/// `P::N` or `<P as Tr>::N` of a type parameter `P` in `tps`, alone or in one `Option<..>` /
+/// `Result<.., _>`: `(P, N)`.
+fn proj_ret<'a>(ret: &'a str, tps: &[String]) -> Option<(&'a str, &'a str)> {
+    let mut t = ret.trim();
+    for w in ["Option<", "Result<"] {
+        if let Some(inner) = t.strip_prefix(w).and_then(|r| r.strip_suffix('>')) {
+            t = split_top_level(inner, ',').first()?.trim();
+            break;
+        }
+    }
+    let (p, n) = match t.strip_prefix('<') {
+        Some(q) => {
+            let (p, rest) = q.split_once(" as ")?;
+            (p.trim(), rest.split_once(">::")?.1)
+        }
+        None => t.split_once("::")?,
+    };
+    let ident = |s: &str| !s.is_empty() && s.chars().all(is_ident);
+    (tps.iter().any(|x| x == p) && ident(n)).then_some((p, n))
+}
+
+/// Records a call the source does not write (`for` loops, operators): onto `method_refs`, which
+/// only the rules read, so callee lists and token search never see it.
+fn push_implied<'f>(
+    facts: &'f mut FileFacts,
+    site: CallSite,
+    via: &str,
+    weak: bool,
+) -> &'f mut RustImplied {
+    let (at, callee) = (site.byte_offset, site.callee_name.clone());
+    facts.method_refs.push(site);
+    let list = &mut facts.generics.rust_implied;
+    let n = list.len();
+    list.push(RustImplied {
+        at,
+        callee,
+        via: via.to_string(),
+        weak,
+    });
+    &mut list[n]
+}
+
 fn extract_call(
     node: Node<'_>,
     src: &[u8],
@@ -1277,6 +1424,26 @@ fn extract_call(
         .map(|a| parse_args(a, src))
         .unwrap_or_default();
 
+    // An adapter pulls items through its receiver's `next`; the name alone does not say the
+    // receiver is an iterator (`Option::map`, `Ord::max`), so the site is a guess.
+    if let (Some(recv), Some(field)) = (&receiver, func.child_by_field_name("field"))
+        && func.kind() == "field_expression"
+        && RUST_ITER_ADAPTERS.contains(&callee_name.as_str())
+    {
+        let site = CallSite {
+            callee_name: "next".to_string(),
+            receiver: Some(recv.clone()),
+            args: Vec::new(),
+            enclosing_symbol: cur_sym,
+            enclosing_type: cur_type.map(str::to_string),
+            line: field.start_position().row + 1,
+            byte_offset: field.start_byte(),
+            type_args: Vec::new(),
+            ref_args: 0,
+        };
+        push_implied(facts, site, "Iterator", true);
+    }
+
     facts.calls.push(CallSite {
         type_args,
         ref_args: 0,
@@ -1293,6 +1460,32 @@ fn extract_call(
 fn is_element_method(method: &str) -> bool {
     RUST_ITER_METHODS.contains(&method) || ELEMENT_LAMBDA_METHODS.contains(&method)
 }
+
+/// `Iterator` methods that pull items through `next`.
+const RUST_ITER_ADAPTERS: &[&str] = &[
+    "map",
+    "filter",
+    "filter_map",
+    "for_each",
+    "count",
+    "collect",
+    "fold",
+    "any",
+    "all",
+    "find",
+    "find_map",
+    "position",
+    "last",
+    "nth",
+    "sum",
+    "max",
+    "min",
+    "take_while",
+    "skip_while",
+    "inspect",
+    "zip",
+    "enumerate",
+];
 
 /// Iterator adapters whose closure takes the collection's elements.
 const RUST_ITER_METHODS: &[&str] = &[
@@ -2012,11 +2205,24 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
                 "identifier" if tuple_ctor(node_text(func, src)) => {
                     Some(ReceiverExpr::Constructed(node_text(func, src).to_string()))
                 }
-                "identifier" => Some(ReceiverExpr::CallChain {
-                    receiver: None,
-                    method: node_text(func, src).to_string(),
-                    arg_count,
-                }),
+                "identifier" => {
+                    let call = ReceiverExpr::CallChain {
+                        receiver: None,
+                        method: node_text(func, src).to_string(),
+                        arg_count,
+                    };
+                    // shortcut: `m::f(a)` and `x.f(a)` chains keep no argument values.
+                    let Some(args) = node.child_by_field_name("arguments").map(named) else {
+                        return Some(call);
+                    };
+                    if args.is_empty() {
+                        return Some(call);
+                    }
+                    Some(ReceiverExpr::RustCall {
+                        call: Arc::new(call),
+                        args: args.into_iter().map(|a| parse_receiver(a, src)).collect(),
+                    })
+                }
                 _ => None,
             }
         }

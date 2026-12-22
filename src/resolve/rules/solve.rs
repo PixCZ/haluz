@@ -341,6 +341,7 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     // (kind, argument, call) of each generic call whose result is its argument's type, read
     // as itself, element or key.
     let mut bind: Vec<(u8, Id, Id)> = Vec::new();
+    let mut proj_arg: Vec<(Id, (Id, Id))> = Vec::new();
     let fn_in_ret = |d: Id, mm: Id| get(&fn_in, (d, mm)).filter(|&r| r != k.empty);
     let file_dir_of = |e: Id| {
         let fi = inp.e_file.get(e as usize)?;
@@ -444,6 +445,13 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
         }
         // ExprType(e, r) <- Need(e), ECallFree(e, m), FnDef(m, r), (!r.is_empty()).
         seeds.extend(fn_ret(mm).map(|r| (e, r)));
+        // Rust: `f(a)` returning `P::N` with `P` bound by argument `i` is `a`'s type's `N`; an
+        // `Option<P::N>` too (shortcut: `.unwrap()` passes it through, a bare use is typed as well).
+        // ExprType(e, x) <- Flag(4), Need(e), ECallFree(e, m), RustProj(m, i, n), EArg(e, i, a),
+        //     ExprType(a, t), AssocTy(head(t), _, n, x).
+        for &(_, i, n) in inp.rust_proj.iter().filter(|p| p.0 == mm && k.trait_supers) {
+            proj_arg.extend(get(&e_arg, (e, i)).map(|a| (a, (e, n))));
+        }
         // `Foo()` constructs in Python, Kotlin, Swift, Scala.
         // ExprType(e, m) <- Need(e), ECallFree(e, m), TypeDecl(m).
         if set(&type_decl, mm) {
@@ -667,7 +675,21 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     );
     let method_sym: ByPair<Id> =
         Relation::from_iter(method_of.iter().map(|&(h, mm, _, s)| ((h, mm), s)));
-    let self_heads: Relation<Id> = Relation::from_iter(f.self_head.iter().map(|&(t, ())| t));
+    // Rust: `Self::N` is no type of its own (`head` would read a repository type named `N`).
+    let self_heads: Relation<Id> = Relation::from_iter(
+        (f.self_head.iter().map(|&(t, ())| t)).chain(f.self_proj.iter().map(|&(t, _)| t)),
+    );
+    // Rust: a type's `Iterator::Item`, else its `IntoIterator::Item`.
+    let item_of: Relation<(Id, Id)> = Relation::from_iter(
+        (inp.item_ty.iter())
+            .filter(|&&(x, _, iter)| iter || !inp.item_ty.iter().any(|&(y, _, i2)| y == x && i2))
+            .map(|&(x, t, _)| (x, t)),
+    );
+    let elem_keys: Relation<Id> = Relation::from_iter(f.elem.iter().map(|&(t, _)| t));
+    let pass_m: Relation<(Id, ())> = Relation::from_iter(k.passthrough.iter().map(|&m| (m, ())));
+    let ret_keys: Relation<(Id, Id)> = Relation::from_iter(method_ret.iter().map(|&(key, _)| key));
+    let assoc_ty: Relation<((Id, Id), Id)> =
+        Relation::from_iter(inp.assoc_ty.iter().map(|&(x, _, n, t)| ((x, n), t)));
     // Dart: types of a declared type, whose members are its own; outside ones of two type
     // arguments (a map's key and value).
     let declared_t: Relation<Id> = Relation::from_iter(
@@ -713,6 +735,15 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     let ret_val_at = it.variable::<(Id, Id)>("returned_value");
     let ret_of = it.variable::<((Id, Id), (Id, Id))>("ret_of");
     let ret_of_r = it.variable::<(Id, (Id, Id))>("ret_of_by_return");
+    let proj_arg = Relation::from_vec(proj_arg);
+    let proj_arg_t = it.variable::<(Id, (Id, Id))>("rust_proj_arg_type");
+    let proj_arg_h = it.variable::<((Id, Id), Id)>("rust_proj_arg_head");
+    let no_elem_at = it.variable::<(Id, Id)>("item_of_type");
+    let item_h = it.variable::<(Id, Id)>("item_of_head");
+    let pass_own = it.variable::<(Id, (Id, Id))>("passthrough_without_own_method");
+    let proj_at = it.variable::<(Id, (Id, Id))>("self_proj_receiver");
+    let proj_t = it.variable::<((Id, Id), Id)>("self_proj_by_type");
+    let proj_h = it.variable::<((Id, Id), Id)>("self_proj_by_head");
     let ret_tp_at = it.variable::<((Id, Id), (Id, usize))>("ret_type_param");
     let ret_tp_t = it.variable::<(Id, (Id, Id, usize))>("ret_type_param_by_type");
     let ret_tp_arg = it.variable::<((Id, usize), Id)>("ret_type_arg");
@@ -785,6 +816,16 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
             }
             false => et.from_join(&elem_at, &f.elem, |_, &e, &el| (e, el)),
         }
+        // Rust: an element of a type with an `Iterator` / `IntoIterator` impl is its `Item`.
+        // ExprType(e, it) <- Flag(4), Need(e), EElem(e, b), ExprType(b, t), !Elem(t, _),
+        //     AssocTy(head(t), "Iterator", "Item", it).
+        // ExprType(e, it) <- Flag(4), Need(e), EElem(e, b), ExprType(b, t), !Elem(t, _),
+        //     !AssocTy(head(t), "Iterator", "Item", _), AssocTy(head(t), "IntoIterator", "Item", it).
+        if k.trait_supers {
+            no_elem_at.from_antijoin(&elem_at, &elem_keys, |&t, &e| (t, e));
+            item_h.from_join(&no_elem_at, &f.head, |_, &e, &h| (h, e));
+            et.from_join(&item_h, &item_of, |_, &e, &it| (e, it));
+        }
         // ExprType(e, kt) <- Flag(go), Need(e), EKey(e, b), ExprType(b, t), let Some(kt) = key(t).
         key_at.from_join(&et, &need_key, |_, &t, &e| (t, e));
         et.from_join(&key_at, &f.key, |_, &e, &kt| (e, kt));
@@ -804,7 +845,16 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
         elem_call_at.from_join(&et, &need_elem_call, |_, &t, &e| (t, e));
         et.from_join(&elem_call_at, &f.elem, |_, &e, &el| (e, el));
         // ExprType(e, t) <- Need(e), ECall(e, b, m), Passthrough(m), ExprType(b, t).
-        et.from_join(&et, &need_pass, |_, &t, &e| (e, t));
+        // A type's own method wins over the passthrough guess (Rust: `Orders.into_iter`).
+        // ExprType(e, t) <- Need(e), ECall(e, b, m), Passthrough(m), ExprType(b, t),
+        //     !(Flag(4), MethodOf(head(t), m, r, _), (!r.is_empty())).
+        match k.trait_supers {
+            true => {
+                pass_own.from_antijoin(&call_at_h, &ret_keys, |&(_, mm), &(e, t)| (mm, (e, t)));
+                et.from_join(&pass_own, &pass_m, |_, &(e, t), _| (e, t));
+            }
+            false => et.from_join(&et, &need_pass, |_, &t, &e| (e, t)),
+        }
         // ExprType(e, t) <- Need(e), ECallFree(e, m), RetVal(m, s, v), !SymOwner(s, _),
         //     ExprType(v, t).
         et.from_join(&et, &need_free_ret, |_, &t, &e| (e, t));
@@ -822,6 +872,20 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
         et.from_antijoin(&ret_of_r, &self_heads, |&r, &(e, _)| (e, r));
         // ExprType(e, t) <- RetOf(e, t, r, _), (head(r) == "Self").
         et.from_join(&ret_of_r, &f.self_head, |_, &(e, t), _| (e, t));
+        // Rust: `Self::N` is the receiver's `N`: a bound's `Tr<N = X>`, else its impl's `type N`.
+        // ExprType(e, x) <- Flag(trait_supers), RetOf(e, t, r, _), SelfProj(r, n), Assoc(t, n, x).
+        // ExprType(e, x) <- Flag(trait_supers), RetOf(e, t, r, _), SelfProj(r, n),
+        //     AssocTy(head(t), _, n, x).
+        if k.trait_supers {
+            proj_arg_t.from_join(&et, &proj_arg, |_, &t, &(e, n)| (t, (e, n)));
+            proj_arg_h.from_join(&proj_arg_t, &f.head, |_, &(e, n), &h| ((h, n), e));
+            et.from_join(&proj_arg_h, &assoc_ty, |_, &e, &x| (e, x));
+            proj_at.from_join(&ret_of_r, &f.self_proj, |_, &(e, t), &n| (t, (e, n)));
+            proj_t.from_map(&proj_at, |&(t, (e, n))| ((t, n), e));
+            et.from_join(&proj_t, &f.assoc, |_, &e, &x| (e, x));
+            proj_h.from_join(&proj_at, &f.head, |_, &(e, n), &h| ((h, n), e));
+            et.from_join(&proj_h, &assoc_ty, |_, &e, &x| (e, x));
+        }
         // ExprType(e, a) <- RetOf(e, t, r, s), SymOwner(s, d), TypeParam(d, i, p),
         //     (head(r) == p), (head(t) == d), let Some(a) = targ(t, i).
         ret_tp_at.from_join(&ret_of, &ret_tp, |_, &(e, t), &(d, i)| ((t, d), (e, i)));
@@ -986,7 +1050,10 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     // Dart writes an element as one (`xs[i]`, `await f`, for-in): not so.
     if k.only && !k.dart {
         let rt = Relation::from_iter(
-            (recv_t.iter().copied()).filter(|&(t, _)| !get(&f.head, t).any(|h| set(&type_decl, h))),
+            (recv_t.iter().copied())
+                .filter(|&(t, _)| !get(&f.head, t).any(|h| set(&type_decl, h)))
+                // Rust: an implied site's receiver is written out.
+                .filter(|&(_, c)| !k.trait_supers || !inp.implied.contains_key(&c)),
         );
         let re = Relation::from_join(&rt, &f.elem, |_, &c, &el| (el, c));
         let rh = Relation::from_join(&re, &f.head, |_, &c, &h| (c, h));
@@ -1556,10 +1623,11 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
         }
         // Rust: a value or `T::f()` typed by a trait the repository does not declare is any of
         // its implementors: only probably.
-        // Hit(c, 3) <- Flag(4), Query(o, m), Call(c, m), RecvTy(c, x), !TypeDecl(x), Sub(o, x),
-        //     Defines(o, m).
+        // A value typed by it dispatches through it (label 1); a call written after `::` keeps 3.
+        // Hit(c, 1) <- Flag(4), Query(o, m), Call(c, m), RecvTy(c, x), !TypeDecl(x), Sub(o, x),
+        //     Defines(o, m), !QualCall(c).
         if k.trait_supers && !set(&type_decl, x) && o_sub(x) && o_defines {
-            hits.push((c, 3, x));
+            hits.push((c, if k.qual_calls.contains(&c) { 3 } else { 1 }, x));
         }
     }
     // ... and, with no such class known, any class that defines `m` only probably.
@@ -1773,10 +1841,9 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     let foreign = k.only && !os.iter().any(|&x| set(&type_decl, x));
     let open = |e: Id| (foreign || !set(&ext, e)) && !go_pkg(e);
     if o != k.empty && !ambiguous {
-        let untyped = inp
-            .call_recv
-            .iter()
-            .filter(|(c, e)| !typed.contains(c) && open(*e));
+        // no Hit(c, 2) <- Flag(4), Implied(c, _).
+        let untyped = (inp.call_recv.iter())
+            .filter(|(c, e)| !typed.contains(c) && open(*e) && !inp.implied.contains_key(c));
         hits.extend(untyped.map(|&(c, _)| (c, 2, k.empty)));
     }
     // Dart: a static member is called through its class's name only (in the class, bare).
@@ -1795,12 +1862,33 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
         let class_ref = |e: &Id| inp.e_self.binary_search(e).is_ok() || type_ref(*e);
         hits.retain(|h| recv_of.get(&h.0).is_none_or(class_ref));
     }
+    // Rust: an implied call runs a trait impl's method only (`a + b`: `Add::add`).
+    // Drop Hit(c, _) <- Flag(4), Implied(c, g), (g != ""), Query(o, m), !ExtOf(g, m, o, _).
+    let impls: HashSet<Id> = (inp.ext_of.iter())
+        .filter(|&&(_, mm, t, _)| mm == m && is_o(t))
+        .map(|&(tr, ..)| tr)
+        .collect();
+    hits.retain(|h| {
+        inp.implied
+            .get(&h.0)
+            .is_none_or(|g| *g == k.empty || impls.contains(g))
+    });
+    // `Option<Money> == None` runs no `Money::eq`: a held type's implied site is a guess.
+    let held_site: HashSet<Id> = (recv_t.iter())
+        .filter(|&&(t, c)| inp.implied.contains_key(&c) && get(&f.held, t).next().is_some())
+        .map(|&(_, c)| c)
+        .collect();
     // Hit(c, 3) <- Hit(c, 0), Multi(c).    (the exact label needs one receiver type)
+    // Hit(c, 3) <- Flag(4), Hit(c, l), (l < 2), Weak(c).
+    // Hit(c, 3) <- Flag(4), Hit(c, l), (l < 2), Implied(c, _), CallRecv(c, e), ExprType(e, t), Held(t).
     // Hit(c, 3) <- Hit(c, 0), CallRecv(c, e), AliasTyped(e).
     // Hit(c, 3) <- Hit(c, l), (l < 2), LexOpen(c).
     for h in hits.iter_mut() {
         let aliased = || recv_of.get(&h.0).is_some_and(|e| alias_typed.contains(e));
-        if h.1 == 0 && (multi.contains(&h.0) || aliased()) || h.1 < 2 && k.lex_open.contains(&h.0) {
+        let guess = || k.trait_supers && (inp.weak.contains(&h.0) || held_site.contains(&h.0));
+        if h.1 == 0 && (multi.contains(&h.0) || aliased())
+            || h.1 < 2 && (k.lex_open.contains(&h.0) || guess())
+        {
             h.1 = 3;
         }
     }
@@ -1825,7 +1913,7 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     let listed: HashSet<Id> = best.iter().map(|b| b.0).collect();
     let unresolved = (inp.call_recv.iter())
         .filter(|(c, e)| !typed.contains(c) && open(*e) && !listed.contains(c))
-        .filter(|(c, _)| !inp.ref_site.contains(c))
+        .filter(|(c, _)| !inp.ref_site.contains(c) && !inp.implied.contains_key(c))
         .count();
     let how = |c: Id| -> How {
         let Some(&e) = recv_of.get(&c) else {
