@@ -10872,6 +10872,98 @@ pub fn run(a: Money, b: Money, mut l: Ledger, v: Vec<Counter>, o: Option<Money>)
         ],
     },
     Case {
+        lang: "rust-spec-std-calls",
+        files: &[(
+            "src/lib.rs",
+            r#"use std::fmt;
+use std::str::FromStr;
+pub struct Cents(pub i64);
+pub struct Euros(pub i64);
+pub struct Money(pub i64);
+impl From<Cents> for Money {
+    fn from(c: Cents) -> Money { Money(c.0) }
+}
+impl From<Euros> for Money {
+    fn from(e: Euros) -> Money { Money(e.0) }
+}
+pub struct MyErr;
+impl From<std::num::ParseIntError> for MyErr {
+    fn from(_: std::num::ParseIntError) -> MyErr { MyErr }
+}
+pub struct Guard(pub u8);
+impl Drop for Guard {
+    fn drop(&mut self) {}
+}
+pub struct Order;
+impl Order {
+    pub fn bump(&self) {}
+}
+impl fmt::Display for Order {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "o") }
+}
+#[derive(Debug)]
+pub struct Plain;
+impl fmt::Display for Plain {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "p") }
+}
+pub struct Port(pub u16);
+impl FromStr for Port {
+    type Err = ();
+    fn from_str(_: &str) -> Result<Port, ()> { Ok(Port(1)) }
+}
+pub struct Host;
+impl FromStr for Host {
+    type Err = ();
+    fn from_str(_: &str) -> Result<Host, ()> { Ok(Host) }
+}
+fn pay(_: Money) {}
+pub fn parse(s: &str) -> Result<i32, MyErr> {
+    let n = s.parse::<i32>()?; // s-try
+    Ok(n)
+}
+pub fn by_ref(r: &Guard) {
+    drop(r); // s-drop-ref
+}
+pub fn run(orders: Vec<Order>) {
+    let _m: Money = Cents(3).into(); // s-into
+    pay(Euros(4).into()); // s-into-arg
+    let g = Guard(1);
+    drop(g); // s-drop
+    let order = Order;
+    let plain = Plain;
+    let _a = format!("{}", order); // s-display
+    let _b = order.to_string(); // s-to-string
+    let _c = format!("{:?}", plain); // s-debug-plain
+    let _d = format!("{order} {p}", p = plain); // s-named
+    let _p: Port = "80".parse().unwrap(); // s-parse-let
+    let _q = "81".parse::<Port>().unwrap(); // s-parse-turbofish
+    let _h = "x".parse::<Host>(); // s-parse-host
+    orders.iter().for_each(Order::bump); // s-path
+}
+"#,
+        )],
+        checks: &[
+            Has("Guard.drop", "// s-drop", "exact"),
+            Not("Guard.drop", "// s-drop-ref", ""),
+            Has("Order.fmt", "// s-display", "exact"),
+            Has("Order.fmt", "// s-to-string", "exact"),
+            Not("Plain.fmt", "// s-debug-plain", ""),
+            Has("Order.fmt", "// s-named", "exact"),
+            Has("Plain.fmt", "// s-named", "exact"),
+            Not("Plain.fmt", "// s-display", ""),
+            Has("Money.from", "// s-into", "exact"),
+            Has("Money.from", "// s-into-arg", "exact"),
+            Has("MyErr.from", "// s-try", "probable"),
+            Not("MyErr.from", "// s-try", "exact"),
+            Has("Port.from_str", "// s-parse-let", "exact"),
+            Not("Host.from_str", "// s-parse-let", ""),
+            Has("Port.from_str", "// s-parse-turbofish", "exact"),
+            Has("Host.from_str", "// s-parse-host", "exact"),
+            Has("Order.bump", "// s-path", "probable"),
+            Not("Order.bump", "// s-path", "exact"),
+        ],
+    },
+    Case {
         lang: "rust-rules-closure-bound",
         files: &[(
             "src/lib.rs",

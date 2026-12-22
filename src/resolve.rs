@@ -566,6 +566,9 @@ const RUST_IMPLIED: &[(&str, &str)] = &[
     ("index_mut", r"(?-u)\["),
     ("neg", r"(?-u)-"),
     ("not", r"(?-u)!"),
+    ("fmt", r"(?-u)\{[A-Za-z0-9_]*(:[^}]*)?\}|to_string"),
+    ("from", r"(?-u)\binto\b|\?"),
+    ("from_str", r"(?-u)\bparse\b"),
 ];
 // shortcut: such a query parses up to MAX_SYMBOL_ONLY_PARSE `.rs` files; restrict to files
 // naming the owner if evidence shows more than 3x a plain query.
