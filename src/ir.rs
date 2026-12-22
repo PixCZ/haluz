@@ -179,7 +179,10 @@ impl LangId {
     /// Whether every question for a type (a callee's receiver, an argument) goes to the rules
     /// too, not only the callers'.
     pub fn typed_by_rules(self) -> bool {
-        matches!(self, LangId::Java | LangId::CSharp)
+        matches!(
+            self,
+            LangId::Java | LangId::CSharp | LangId::TypeScript | LangId::JavaScript
+        )
     }
 
     /// Languages where a file's own free function shadows same-named ones elsewhere. Not C/C++

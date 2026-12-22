@@ -939,8 +939,11 @@ impl QuerySession {
     /// Types the receivers of the sites among `asks` in the languages the rules type
     /// ([`LangId::typed_by_rules`]), in one run for each.
     pub(super) fn type_by_rules(&mut self, asks: Vec<rules::Ask>) {
-        for lang in [LangId::Java, LangId::CSharp] {
-            let of = |(p, _): &&rules::Ask| self.files.get(p).is_some_and(|f| f.lang == lang);
+        for lang in [LangId::Java, LangId::CSharp, LangId::TypeScript] {
+            let of = |(p, _): &&rules::Ask| {
+                let l = self.files.get(p).map(|f| names::code_lang(p, f.lang));
+                l == Some(lang) || lang.is_ts_js() && l.is_some_and(LangId::is_ts_js)
+            };
             let own = asks.iter().filter(of).cloned().collect();
             self.type_family(lang, own);
         }
@@ -961,6 +964,11 @@ impl QuerySession {
             }
         }
         if new.is_empty() {
+            return;
+        }
+        if lang.is_ts_js() {
+            let types = self.ts_types(&new);
+            self.rule_types.extend(keys.into_iter().zip(types));
             return;
         }
         let only = rules::Only {

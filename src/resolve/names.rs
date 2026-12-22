@@ -35,6 +35,11 @@ pub(super) fn code_lang(path: &Path, lang: LangId) -> LangId {
     }
 }
 
+/// Whether the receiver rules type every expression of a file.
+pub(super) fn typed(f: &FileFacts) -> bool {
+    code_lang(&f.path, f.lang).typed_by_rules()
+}
+
 /// Leaves that name a value (`variable_name` is Bash's `$MAX`, `name` PHP's).
 const VALUE_KINDS: &[&str] = &[
     "identifier",

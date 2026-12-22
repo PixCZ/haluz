@@ -6,6 +6,7 @@
 //! What another file declares arrives in rounds: a name bound by an import or by no declaration
 //! in sight is a [`Need`]; the session loads its declaration and the rules run again.
 
+mod ask;
 mod judge;
 mod lib;
 mod text;
@@ -15,6 +16,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+pub(in crate::resolve) use self::ask::{Answer, Place, types};
 pub(in crate::resolve) use self::judge::{Settled, callers, may_alias};
 use self::text::{Env, Member, Scope, Sig, Ty, close, ident, merged, parse, split, subst, union};
 use crate::ir::{

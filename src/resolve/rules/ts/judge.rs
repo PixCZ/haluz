@@ -50,7 +50,7 @@ enum Verdict {
 }
 
 /// How a bare name is bound where it is called.
-enum Bind {
+pub(super) enum Bind {
     Local,
     External,
     Import,
@@ -245,7 +245,8 @@ impl<'a> Ts<'a> {
         }
     }
 
-    fn judge(&mut self, q: &Query<'_>, fi: usize, c: &'a CallSite, src: &str) -> Verdict {
+    /// Where a call stands; remembers the type it belongs to when it is written outside of one.
+    pub(super) fn stands(&mut self, fi: usize, c: &'a CallSite) -> At {
         let at = At {
             f: fi,
             byte: c.byte_offset,
@@ -255,6 +256,12 @@ impl<'a> Ts<'a> {
         self.outside = (c.enclosing_type.as_deref())
             .filter(|_| c.enclosing_symbol.is_none() && !f.types.iter().any(around))
             .map(|t| (at, t));
+        at
+    }
+
+    fn judge(&mut self, q: &Query<'_>, fi: usize, c: &'a CallSite, src: &str) -> Verdict {
+        let at = self.stands(fi, c);
+        let f = self.facts(fi);
         let Some(recv) = &c.receiver else {
             let made = src.get(c.byte_offset..).unwrap_or("");
             let word =
@@ -709,7 +716,7 @@ impl<'a> Ts<'a> {
             })
     }
 
-    fn bound(&mut self, name: &str, at: At) -> Bind {
+    pub(super) fn bound(&mut self, name: &str, at: At) -> Bind {
         let f = self.facts(at.f);
         let local = self.around(at.f, at.byte).iter().any(|s| {
             let s = &f.symbols[*s];

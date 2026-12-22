@@ -11,7 +11,7 @@ impl QuerySession {
         recv: &ReceiverExpr,
         depth: u8,
     ) -> Option<(String, String)> {
-        if facts.lang.typed_by_rules() {
+        if names::typed(facts) {
             return self.rule_type(facts, call, recv);
         }
         if self.too_deep(depth) {

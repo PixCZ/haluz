@@ -829,7 +829,7 @@ impl QuerySession {
                             if operator_use && !on_element {
                                 continue;
                             }
-                            let asked = facts.lang.typed_by_rules() && !on_element;
+                            let asked = names::typed(&facts) && !on_element;
                             let value =
                                 asked.then(|| self.rule_type(&facts, &value_site(call), recv));
                             let value = value.flatten().map(|(raw, _)| match pin_of(&raw) {

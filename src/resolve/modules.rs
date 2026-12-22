@@ -18,20 +18,12 @@ impl QuerySession {
         symbol: &str,
         only: rules::Only<'_>,
     ) -> (Vec<RuleRow>, usize) {
-        let root = self.root.clone();
-        if !scan_cached(&root, &EXTS) {
-            // The old one goes first: each puts back the cache it replaced.
-            self.scan_cache = None;
-            self.scan_cache = Some(open_scan_cache(&root, &EXTS));
-        }
+        self.ts_scan();
         let mut asked: HashSet<String> = HashSet::new();
         let mut settled = ts::Settled::default();
         let first = self.files.len();
         for round in 1.. {
-            let facts: Vec<(&FileFacts, &str)> = (self.files.iter())
-                .filter(|(p, f)| names::code_lang(p, f.lang).is_ts_js())
-                .map(|(p, f)| (f, self.sources.get(p).map_or("", String::as_str)))
-                .collect();
+            let facts = self.ts_facts();
             let found = ts::callers(
                 &facts,
                 &self.ts_binds,
@@ -43,15 +35,68 @@ impl QuerySession {
             );
             let full = round >= MAX_RULE_ROUNDS || self.files.len() - first >= MAX_RULE_FILES;
             if found.needs.is_empty() || full {
-                self.rules_cut |= !found.needs.is_empty();
                 let rows = (found.hits.into_iter())
                     .filter_map(|(fi, ci, l, r)| Some((facts.get(fi)?.0.path.clone(), ci, l, r)))
                     .collect();
+                self.rules_cut |= !found.needs.is_empty();
                 return (rows, found.unresolved);
             }
             self.ts_load(found.needs, &mut asked);
         }
         (Vec::new(), 0)
+    }
+
+    /// The declaration scans of all rounds read the files once.
+    fn ts_scan(&mut self) {
+        let root = self.root.clone();
+        if !scan_cached(&root, &EXTS) {
+            // The old one goes first: each puts back the cache it replaced.
+            self.scan_cache = None;
+            self.scan_cache = Some(open_scan_cache(&root, &EXTS));
+        }
+    }
+
+    fn ts_facts(&self) -> Vec<(&FileFacts, &str)> {
+        (self.files.iter())
+            .filter(|(p, f)| names::code_lang(p, f.lang).is_ts_js())
+            .map(|(p, f)| (f, self.sources.get(p).map_or("", String::as_str)))
+            .collect()
+    }
+
+    /// The types of the receivers of `asks`, as `rule_type` gives them: (type, how).
+    pub(super) fn ts_types(&mut self, asks: &[rules::Ask]) -> Vec<Option<(String, String)>> {
+        self.ts_scan();
+        let mut asked: HashSet<String> = HashSet::new();
+        let mut done = vec![None; asks.len()];
+        let first = self.files.len();
+        for round in 1.. {
+            let facts = self.ts_facts();
+            let (found, needs) = ts::types(&facts, &self.ts_binds, &asked, asks, &mut done);
+            let full = round >= MAX_RULE_ROUNDS || self.files.len() - first >= MAX_RULE_FILES;
+            if needs.is_empty() || full {
+                return (asks.iter().zip(found))
+                    .map(|((p, _), a)| Some(self.ts_typed(p, a?)))
+                    .collect();
+            }
+            self.ts_load(needs, &mut asked);
+        }
+        Vec::new()
+    }
+
+    /// A type's text, with its home when the repository has several types of the name.
+    fn ts_typed(&self, from: &Path, a: ts::Answer) -> (String, String) {
+        let home = match &a.place {
+            ts::Place::Library => Some(twins::LIBRARY.to_string()),
+            ts::Place::Type(p, i) => self
+                .twin_homes(&a.name, self.files.get(from))
+                .and_then(|_| self.type_home(p, *i)),
+            ts::Place::Unknown => None,
+        };
+        let ty = match home {
+            Some(h) => format!("{h}.{}{}", a.name, a.args),
+            None => format!("{}{}", a.name, a.args),
+        };
+        (ty, a.how)
     }
 
     fn ts_load(&mut self, needs: HashSet<Need>, asked: &mut HashSet<String>) {
