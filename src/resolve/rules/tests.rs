@@ -1050,10 +1050,9 @@ fn dart_rows(
             None if uri.contains(':') => return None,
             None => from.parent()?.join(uri),
         };
-        Some(match facts.iter().any(|f| f.path == p) {
-            true => p,
-            false => PathBuf::new(),
-        })
+        // The file's own spelling: `join` puts a `\` in on Windows, and keys compare as text.
+        let file = facts.iter().find(|f| f.path == p);
+        Some(file.map_or_else(PathBuf::new, |f| f.path.clone()))
     };
     let imports = |p: &Path| -> Vec<crate::ir::Import> {
         (facts.iter().find(|f| f.path == p)).map_or_else(Vec::new, |f| f.imports.clone())

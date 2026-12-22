@@ -76,7 +76,7 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Test
-        run: cargo test
+        run: cargo test --no-fail-fast
 
       - name: Release build
         run: cargo build --release --locked
