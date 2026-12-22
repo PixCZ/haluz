@@ -180,6 +180,9 @@ impl QuerySession {
                         || set_contains(&exact_types, sym_owner, ci)
                         || set_contains(&hierarchy_types, sym_owner, ci)
                         || (sym.owner_type.is_none()
+                            && ts_namespace_at(facts, &sym.span)
+                                .is_some_and(|n| eq_name(n, owner, ci)))
+                        || (sym.owner_type.is_none()
                             && owner_module.as_deref().is_some_and(|m| in_module(path, m)));
                     if !matches_owner {
                         continue;

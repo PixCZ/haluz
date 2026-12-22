@@ -1,6 +1,7 @@
 //! Matching the calls, method references and field accesses of a symbol in candidate files.
 
 use super::*;
+use crate::lang::ts_js::TS_NAMESPACE;
 
 /// What every call of the queried name is judged against.
 struct CallScope<'a> {
@@ -131,7 +132,9 @@ impl QuerySession {
         // Files the receiver rules decide alone are not judged here.
         let (ruled, headers) = self.rules_scope(defs);
         for path in candidates {
-            let aliases = if owner_type.is_none() {
+            let aliases = if owner_type.is_none()
+                || !defs.is_empty() && defs.iter().all(|d| d.def.owner_type.is_none())
+            {
                 self.ts_import_aliases(path, symbol, candidates)
             } else {
                 Vec::new()
@@ -629,7 +632,15 @@ impl QuerySession {
             && defs.iter().all(|d| d.def.owner_type.is_none())
             && names::code_lang(&facts.path, facts.lang) == LangId::TypeScript;
         let ts_module_target = if ts_module_bare {
-            self.ts_bare_import_target(path, facts, call)
+            // `import Check = N.check`: only the member of the queried namespace.
+            let elsewhere = (facts.imports.iter())
+                .find(|i| i.local_name == call.callee_name)
+                .and_then(|i| i.module_path.strip_prefix(TS_NAMESPACE))
+                .is_some_and(|ns| ns.rsplit('.').next() != owner_type);
+            match elsewhere {
+                true => None,
+                false => self.ts_bare_import_target(path, facts, call),
+            }
         } else {
             None
         };
@@ -709,6 +720,12 @@ impl QuerySession {
             && defs.iter().any(|d| d.def.kind == SymbolKind::Constructor)
         {
             "new".to_string()
+        } else if ts_module_bare && let Some(m) = names::ts_scope_member(facts, call) {
+            if !(defs.iter()).any(|d| d.path == *path && d.def.span.start_byte == m.span.start_byte)
+            {
+                return CallVerdict::Drop(false);
+            }
+            "namespace member".to_string()
         } else if ts_module_bare {
             match ts_module_target {
                 Some((p, n)) if defs.iter().any(|d| d.path == p && d.def.name == n) => {

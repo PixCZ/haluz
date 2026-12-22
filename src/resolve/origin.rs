@@ -4,6 +4,7 @@
 
 use super::names::code_lang;
 use super::*;
+use crate::lang::ts_js::TS_NAMESPACE;
 
 /// What the `tsconfig*.json`, `package.json` and `Cargo.toml` files of one directory declare.
 #[derive(Default, Clone)]
@@ -70,6 +71,9 @@ impl QuerySession {
         let Some(imp) = imp else {
             return Some(true);
         };
+        if imp.module_path.starts_with(TS_NAMESPACE) {
+            return Some(true);
+        }
         let module = imp.module_path.trim_matches(['"', '\'', '`']).to_string();
         match lang {
             LangId::TypeScript | LangId::JavaScript => {

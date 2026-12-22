@@ -6,6 +6,8 @@
 use tree_sitter::Node;
 
 use super::*;
+use crate::ir::MOD_PUBLIC;
+use crate::lang::ts_js::TS_NAMESPACE;
 
 /// Languages whose module-level names are matched here.
 fn covered(lang: LangId) -> bool {
@@ -541,6 +543,11 @@ impl QuerySession {
         if imp.original_name == "*" {
             return None;
         }
+        if let Some(ns) = imp.module_path.strip_prefix(TS_NAMESPACE) {
+            let chain: Vec<&str> = ns.split('.').collect();
+            return ts_namespace_member(self.files.get(from)?, &chain, &imp.original_name, None)
+                .map(|s| (from.to_path_buf(), s.name.clone()));
+        }
         self.imported_files(from, LangId::TypeScript, imp)
             .into_iter()
             .find_map(|f| self.ts_export_origin(&f, &imp.original_name, 0))
@@ -1059,4 +1066,63 @@ fn role(node: Node<'_>) -> Role {
         _ if kind.contains("update") => Role::Write,
         _ => Role::Read,
     }
+}
+
+/// The symbols around `byte`, outermost first: namespaces, or the functions and other bodies.
+fn symbols_around(facts: &FileFacts, byte: usize, namespaces: bool) -> Vec<&SymbolDef> {
+    let mut out: Vec<&SymbolDef> = (facts.symbols.iter())
+        .filter(|s| {
+            s.decl.has(MOD_NAMESPACE) == namespaces
+                && s.span.start_byte < byte
+                && byte < s.span.end_byte
+        })
+        .collect();
+    out.sort_by_key(|s| s.span.start_byte);
+    out
+}
+
+/// TS: the function `name` of the namespace with the path `chain` in `facts`: any one of the block
+/// that starts at `block`, else an exported one of the blocks merged with it.
+fn ts_namespace_member<'a>(
+    facts: &'a FileFacts,
+    chain: &[&str],
+    name: &str,
+    block: Option<usize>,
+) -> Option<&'a SymbolDef> {
+    let members: Vec<(&SymbolDef, Option<usize>)> = (facts.symbols.iter())
+        .filter(|s| s.name == name && s.kind == SymbolKind::Function && s.owner_type.is_none())
+        .filter(|s| symbols_around(facts, s.span.start_byte, false).is_empty())
+        .filter_map(|s| {
+            let around = symbols_around(facts, s.span.start_byte, true);
+            (around.iter().map(|n| n.name.as_str()))
+                .eq(chain.iter().copied())
+                .then(|| (s, around.last().map(|n| n.span.start_byte)))
+        })
+        .collect();
+    (members.iter().find(|(_, b)| *b == block))
+        .or_else(|| members.iter().find(|(s, _)| s.decl.has(MOD_PUBLIC)))
+        .map(|(s, _)| *s)
+}
+
+/// TS: the member of an enclosing namespace that the bare call names, innermost first; `None`
+/// where a local or a nested function hides it, or outside any namespace.
+pub(super) fn ts_scope_member<'a>(facts: &'a FileFacts, call: &CallSite) -> Option<&'a SymbolDef> {
+    let (name, at) = (&call.callee_name, call.byte_offset);
+    let hidden = symbols_around(facts, at, false).iter().any(|f| {
+        find_visible_local(&f.locals, name, at, false).is_some()
+            || f.params.iter().any(|p| p.name == *name)
+            || (facts.symbols.iter()).any(|s| {
+                s.name == *name
+                    && f.span.start_byte < s.span.start_byte
+                    && s.span.end_byte < f.span.end_byte
+            })
+    });
+    if hidden {
+        return None;
+    }
+    let around = symbols_around(facts, at, true);
+    (1..=around.len()).rev().find_map(|n| {
+        let chain: Vec<&str> = around[..n].iter().map(|s| s.name.as_str()).collect();
+        ts_namespace_member(facts, &chain, name, Some(around[n - 1].span.start_byte))
+    })
 }

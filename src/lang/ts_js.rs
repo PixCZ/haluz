@@ -5,9 +5,9 @@ use std::sync::Arc;
 use tree_sitter::{Language, Node, Tree};
 
 use crate::ir::{
-    ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LangId, LocalBinding, ParamDef,
-    PrimitiveType, RETURN_LOCAL, ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef, TypeKind,
-    TypeRef, TypeSource, normalize_type_name, ts_union_members,
+    ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LangId, LocalBinding, MOD_PUBLIC,
+    ParamDef, PrimitiveType, RETURN_LOCAL, ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef,
+    TypeKind, TypeRef, TypeSource, normalize_type_name, ts_union_members,
 };
 use crate::lang::web::{extract_angular_decorator, is_test_hook_attr};
 use crate::lang::{
@@ -61,6 +61,9 @@ impl LanguageLayer for JavaScriptLayer {
         extract_ts_js(LangId::JavaScript, path, source, tree)
     }
 }
+
+/// Marks an [`Import`] made by `import X = N.m`: the rest of `module_path` is the namespace `N`.
+pub const TS_NAMESPACE: &str = "namespace ";
 
 fn extract_ts_js(lang: LangId, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
     let mut facts = FileFacts {
@@ -254,6 +257,22 @@ fn walk(
                 &mut facts.imports,
                 facts.lang == LangId::TypeScript,
             );
+            return;
+        }
+        // `import X = N.Inner`: an alias of a namespace member, bound like an import.
+        "import_alias" if facts.lang == LangId::TypeScript => {
+            if let [local, target] = named(node)[..]
+                && let (Some(of), Some(name)) = (
+                    target.child_by_field_name("object"),
+                    target.child_by_field_name("property"),
+                )
+            {
+                facts.imports.push(Import {
+                    local_name: node_text(local, src).to_string(),
+                    original_name: node_text(name, src).to_string(),
+                    module_path: format!("{TS_NAMESPACE}{}", node_text(of, src)),
+                });
+            }
             return;
         }
         // `export { Hono as HonoBase }`: importers see `HonoBase`, an alias of the local class.
@@ -551,6 +570,7 @@ fn walk(
             let body = node.child_by_field_name("body");
             let sig = compact_signature(src, node, body.map(|b| b.start_byte()));
             let decl = Decl {
+                modifiers: exported(node),
                 type_params: decl_type_params(node.child_by_field_name("type_parameters"), src),
                 written_params: written_ts_params(node, src),
                 ..Decl::default()
@@ -1564,6 +1584,17 @@ fn walk_const_object(
     }
 }
 
+/// `MOD_PUBLIC` for a declaration under `export`.
+fn exported(node: Node<'_>) -> u16 {
+    match node
+        .parent()
+        .is_some_and(|p| p.kind() == "export_statement")
+    {
+        true => MOD_PUBLIC,
+        false => 0,
+    }
+}
+
 fn extract_var_decls(
     node: Node<'_>,
     src: &[u8],
@@ -1654,7 +1685,10 @@ fn extract_var_decls(
                 signature: sig,
                 span: node_span(node),
                 locals,
-                decl: Default::default(),
+                decl: Decl {
+                    modifiers: exported(node),
+                    ..Decl::default()
+                },
             });
             if let Some(b) = body {
                 walk(b, src, cur_type, Some(idx), &arrow_bounds, facts);
@@ -1777,6 +1811,15 @@ fn extract_var_decls(
                 .map(|p| extract_params(p, src, type_bounds))
                 .unwrap_or_default();
             let mut locals = typed_arrow_params(child, val, &params, src);
+            // The variable itself hides an outer function of its name.
+            if facts.lang == LangId::TypeScript && name_node.kind() == "identifier" {
+                locals.push(LocalBinding {
+                    name: node_text(name_node, src).to_string(),
+                    decl_byte: child.start_byte(),
+                    scope_span,
+                    source: TypeSource::Opaque,
+                });
+            }
             let body = val.child_by_field_name("body");
             let ret = match val.child_by_field_name("return_type") {
                 Some(t) => Some((
@@ -1827,6 +1870,10 @@ fn extract_var_decls(
             } else if let Some(val) = value {
                 match infer_expr_source(val, src) {
                     Some(s) => s,
+                    // Of unknown type, it still hides an outer name.
+                    None if facts.lang == LangId::TypeScript && cur_sym.is_some() => {
+                        TypeSource::Opaque
+                    }
                     None => continue,
                 }
             } else if cur_sym.is_some() {

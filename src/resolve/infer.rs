@@ -4035,7 +4035,7 @@ pub(super) fn qualified_type(facts: &FileFacts, tr: &TypeRef) -> String {
 }
 
 /// TypeScript namespaces are symbols, not types, so their members carry no owner.
-fn ts_namespace_at<'a>(facts: &'a FileFacts, span: &Span) -> Option<&'a str> {
+pub(super) fn ts_namespace_at<'a>(facts: &'a FileFacts, span: &Span) -> Option<&'a str> {
     if names::code_lang(&facts.path, facts.lang) != LangId::TypeScript {
         return None;
     }

@@ -2020,6 +2020,52 @@ class O {
         ],
     },
     Case {
+        lang: "typescript-namespace-members",
+        files: &[(
+            "ns.ts",
+            r#"namespace Val {
+  export function check(): void {}
+  function hidden(): void {}
+  export function user(): void { hidden(); } // n-private
+  export namespace Inner { export function deep(): void { check(); } } // n-outer
+  export const arrow = (): void => {};
+  export function callArrow(): void { arrow(); } // n-arrow
+  export function param(check: () => void): void { check(); } // n-param
+  export function local(): void { const check: () => void = () => {}; check(); } // n-local
+  export function nested(): void { function check() {} check(); } // n-nested
+}
+namespace Val { export function more(): void { check(); } } // n-merged
+namespace Val { export function blind(): void { hidden(); } } // n-unexported
+namespace Other { export function check(): void {} export function go(): void { check(); } } // n-other
+import Check = Val.check;
+import Inner = Val.Inner;
+Check(); // n-alias
+import Arrow = Val.arrow;
+Arrow(); // n-arrow-alias
+Inner.deep(); // n-same-name
+Val.check(); // n-qualified
+"#,
+        )],
+        checks: &[
+            Def("Val.hidden", "function hidden()"),
+            Has("Val.hidden", "// n-private", "exact"),
+            Not("Val.hidden", "// n-unexported", "exact"),
+            Has("Val.arrow", "// n-arrow", "exact"),
+            Has("Val.arrow", "// n-arrow-alias", "exact"),
+            Has("Val.check", "// n-outer", "exact"),
+            Has("Val.check", "// n-merged", "exact"),
+            Has("Val.check", "// n-alias", "exact"),
+            Has("Val.check", "// n-qualified", "exact"),
+            Not("Val.check", "// n-param", "exact"),
+            Not("Val.check", "// n-local", "exact"),
+            Not("Val.check", "// n-nested", "exact"),
+            Not("Val.check", "// n-other", ""),
+            Has("Other.check", "// n-other", "exact"),
+            Not("Other.check", "// n-alias", ""),
+            Has("Inner.deep", "// n-same-name", "exact"),
+        ],
+    },
+    Case {
         lang: "typescript-overload-class-args",
         files: &[(
             "ov.ts",
