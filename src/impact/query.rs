@@ -1,6 +1,7 @@
 //! Impact query parsing: the `impact ...` text, line ranges, diff files and focus targets.
 
 use super::*;
+use crate::ir::split_top_level_by;
 
 pub fn is_impact_query(query: &str) -> bool {
     let trimmed = query.trim();
@@ -63,7 +64,9 @@ pub fn parse_impact_query(
     let mut inputs: Vec<ImpactInput> = Vec::new();
     let mut targets: Vec<ImpactInput> = Vec::new();
     let mut from_diff = false;
-    for tok in rest.split_whitespace() {
+    // Spaces inside `()`/`<>` stay in a token: `Ov.Nm(int, int)`, `G<T, U>()`.
+    let toks = split_top_level_by(rest, char::is_whitespace).into_iter();
+    for tok in toks.filter(|t| !t.is_empty()) {
         // Before the flag and range checks: `diff:C:\x.diff` would read as a range.
         if let Some(raw) = tok.strip_prefix("diff:") {
             if raw.is_empty() {
@@ -98,7 +101,26 @@ pub fn parse_impact_query(
                 "unexpected flag `{tok}` in impact query\n{IMPACT_USAGE_HINT}"
             ));
         }
-        targets.push(target_input(tok, root)?);
+        let input = target_input(tok, root)?;
+        // `file Symbol...`, as `code_explore` reads it: the symbols are that file's.
+        if let ImpactInput::Symbol(name) = &input {
+            let file = match targets.last() {
+                Some(ImpactInput::File { path, ranges: None }) => Some(path.clone()),
+                Some(ImpactInput::FileSymbol { path, .. }) => Some(path.clone()),
+                _ => None,
+            };
+            if let Some(path) = file {
+                if matches!(targets.last(), Some(ImpactInput::File { .. })) {
+                    targets.pop();
+                }
+                targets.push(ImpactInput::FileSymbol {
+                    path,
+                    name: name.clone(),
+                });
+                continue;
+            }
+        }
+        targets.push(input);
     }
 
     if from_diff {
@@ -250,7 +272,9 @@ pub(super) fn target_input(tok: &str, root: &Path) -> Result<ImpactInput, String
 /// Given with a diff, a target singles out the diff's targets it names or overlaps.
 pub(super) fn focus_input(input: ImpactInput) -> ImpactInput {
     match input {
-        ImpactInput::Symbol(name) => ImpactInput::Focus { name, ranges: None },
+        ImpactInput::Symbol(name) | ImpactInput::FileSymbol { name, .. } => {
+            ImpactInput::Focus { name, ranges: None }
+        }
         ImpactInput::File { path, ranges } => ImpactInput::Focus { name: path, ranges },
         other => other,
     }
