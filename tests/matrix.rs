@@ -1012,6 +1012,25 @@ test "saves" {
 /// Go interface methods and package-qualified types, module constants in outlines, and
 /// queries by an import alias.
 const GAPS: &[Case] = &[
+    // `x = require('pkg')` is not the repository's `format`; a relative module still is.
+    Case {
+        lang: "js-package-receiver",
+        files: &[
+            (
+                "lib/mine.js",
+                "function format(x) { return x; }\nexports.format = format;\n",
+            ),
+            (
+                "use.js",
+                "var ct = require('content-type');\nimport pkg from 'some-pkg';\nvar mine = require('./lib/mine');\nfunction a(x) {\n  ct.format(x); // p-require\n  pkg.format(x); // p-import\n  mine.format(x); // p-local\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("format", "// p-require", "probable"),
+            Has("format", "// p-import", "probable"),
+            Has("format", "// p-local", "exact"),
+        ],
+    },
     Case {
         lang: "rust-spec-blanket-param",
         files: &[(
