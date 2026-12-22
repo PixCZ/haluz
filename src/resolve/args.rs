@@ -45,12 +45,17 @@ impl QuerySession {
                         } else if self.is_unrelated_unknown(&actual, exp) {
                             // A type outside the repo: its supertypes are not known.
                             all_known = false;
-                        } else if facts.lang == LangId::Java
-                            && self.java_conv(&actual, exp, true) == Some(true)
-                        {
-                            // JLS 5.3 loose invocation conversion (boxing, unboxing, widening).
-                        } else {
+                        } else if facts.lang != LangId::Java {
                             return None;
+                        } else {
+                            match self.java_conv(&actual, exp, true) {
+                                // JLS 5.3 loose invocation conversion (boxing, unboxing,
+                                // widening).
+                                Some(true) => {}
+                                // A JDK supertype the repo cannot show: listed `probable`.
+                                None if !squeeze(exp).ends_with(']') => all_known = false,
+                                _ => return None,
+                            }
                         }
                     }
                 }
@@ -113,12 +118,7 @@ impl QuerySession {
         if a == p {
             return Some(true);
         }
-        if is_type_param(p)
-            && !self
-                .files
-                .values()
-                .any(|f| f.types.iter().any(|td| td.name == p))
-        {
+        if is_type_param(p) && self.files_declaring(p).is_empty() {
             return Some(loose || !is_java_primitive(a));
         }
         if a == "null" {
@@ -138,7 +138,13 @@ impl QuerySession {
             (false, false) => {
                 if p == "Object" || self.is_subtype_of(a, p) {
                     Some(true)
-                } else if self.is_unrelated_unknown(a, p) {
+                } else if let Some((_, sups)) = JAVA_SUPERS.iter().find(|(n, _)| *n == a)
+                    && self.files_declaring(a).is_empty()
+                {
+                    Some(sups.contains(&p))
+                } else if self.is_unrelated_unknown(a, p)
+                    || (JAVA_OPEN.contains(&p) && self.files_declaring(a).is_empty())
+                {
                     None
                 } else {
                     Some(false)
@@ -414,6 +420,136 @@ pub(super) fn cs_param_accepts(param: &ParamDef, actual: &str) -> bool {
         }
     }
 }
+
+/// The JDK value classes `is_unrelated_unknown` treats as known, with ALL their supertypes but
+/// `Object` (JLS 4.10.2; java.lang, java.math, java.time, java.util).
+const JAVA_SUPERS: &[(&str, &[&str])] = &[
+    (
+        "String",
+        &[
+            "CharSequence",
+            "Comparable",
+            "Serializable",
+            "Constable",
+            "ConstantDesc",
+        ],
+    ),
+    (
+        "Integer",
+        &[
+            "Number",
+            "Comparable",
+            "Serializable",
+            "Constable",
+            "ConstantDesc",
+        ],
+    ),
+    (
+        "Long",
+        &[
+            "Number",
+            "Comparable",
+            "Serializable",
+            "Constable",
+            "ConstantDesc",
+        ],
+    ),
+    (
+        "Float",
+        &[
+            "Number",
+            "Comparable",
+            "Serializable",
+            "Constable",
+            "ConstantDesc",
+        ],
+    ),
+    (
+        "Double",
+        &[
+            "Number",
+            "Comparable",
+            "Serializable",
+            "Constable",
+            "ConstantDesc",
+        ],
+    ),
+    (
+        "Short",
+        &["Number", "Comparable", "Serializable", "Constable"],
+    ),
+    (
+        "Byte",
+        &["Number", "Comparable", "Serializable", "Constable"],
+    ),
+    ("Boolean", &["Comparable", "Serializable", "Constable"]),
+    ("Character", &["Comparable", "Serializable", "Constable"]),
+    ("Number", &["Serializable"]),
+    ("BigDecimal", &["Number", "Comparable", "Serializable"]),
+    ("BigInteger", &["Number", "Comparable", "Serializable"]),
+    ("Date", &["Comparable", "Serializable", "Cloneable"]),
+    (
+        "LocalDate",
+        &[
+            "Temporal",
+            "TemporalAccessor",
+            "TemporalAdjuster",
+            "ChronoLocalDate",
+            "Comparable",
+            "Serializable",
+        ],
+    ),
+    (
+        "LocalDateTime",
+        &[
+            "Temporal",
+            "TemporalAccessor",
+            "TemporalAdjuster",
+            "ChronoLocalDateTime",
+            "Comparable",
+            "Serializable",
+        ],
+    ),
+    (
+        "Instant",
+        &[
+            "Temporal",
+            "TemporalAccessor",
+            "TemporalAdjuster",
+            "Comparable",
+            "Serializable",
+        ],
+    ),
+    ("UUID", &["Comparable", "Serializable"]),
+    (
+        "Class",
+        &[
+            "Type",
+            "AnnotatedElement",
+            "GenericDeclaration",
+            "Serializable",
+            "Constable",
+            "TypeDescriptor",
+            "OfField",
+        ],
+    ),
+    ("List", &["Collection", "Iterable", "SequencedCollection"]),
+    ("Set", &["Collection", "Iterable"]),
+    ("Collection", &["Iterable"]),
+    ("Map", &[]),
+    ("Optional", &[]),
+];
+/// The non-final ones: a JDK class the repo does not declare may extend them.
+const JAVA_OPEN: [&str; 8] = [
+    "Number",
+    "BigDecimal",
+    "BigInteger",
+    "Date",
+    "List",
+    "Set",
+    "Collection",
+    "Map",
+];
 
 const JAVA_BOX: &[(&str, &str)] = &[
     ("byte", "Byte"),
@@ -1771,6 +1907,8 @@ impl QuerySession {
             )
         };
         let depth = CALL_RAW_DEPTH.get();
+        // shortcut: a fluent chain deeper than 12 generic calls is not typed (its call is
+        // counted as filtered); raise with the stack budget if real code needs it.
         if depth >= 12 {
             return None;
         }

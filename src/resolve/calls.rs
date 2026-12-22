@@ -1439,10 +1439,11 @@ impl QuerySession {
     /// free function of that name exists), so `foo(x.length)` never shows up as `length`.
     #[allow(clippy::too_many_arguments)]
     /// C# and Java: what a signature query (`Ov.F(A)`) competes among: every same-named method
-    /// (and, for Java, constructor) of the queried symbols' types, in their files, and C#
-    /// extension methods of their static class.
-    /// shortcut: overloads of a partial class in another file and inherited ones are not rivals;
-    /// widen when a real miss shows up.
+    /// (and, for Java, constructor) of the queried symbols' type, in its files (also another
+    /// `partial` part), for Java the non-private methods of ancestors it does not override, and
+    /// C# extension methods of their static class.
+    // shortcut: a type's parts and ancestors count only when their files are loaded; C#
+    // inherited overloads are not rivals (§12.6.4.2 removes base methods when a derived one applies).
     fn cs_overloads(
         &self,
         lang: LangId,
@@ -1450,44 +1451,60 @@ impl QuerySession {
         arg_types: Option<&[String]>,
         defs: &[MatchedDef],
     ) -> Vec<CsOverload> {
-        let of = |p: &PathBuf| self.files.get(p).filter(|f| f.lang == lang);
         let admissible = |k: SymbolKind| {
             k == SymbolKind::Method || (lang == LangId::Java && k == SymbolKind::Constructor)
         };
-        let same_kind = defs
-            .iter()
-            .all(|d| of(&d.path).is_some() && admissible(d.def.kind));
-        let overloads: Vec<CsOverload> = if arg_types.is_some() && !defs.is_empty() && same_kind {
-            let mut paths: Vec<&PathBuf> = defs.iter().map(|d| &d.path).collect();
-            paths.sort();
-            paths.dedup();
-            paths
-                .into_iter()
-                .filter_map(|p| Some((p, of(p)?)))
-                .flat_map(|(p, f)| {
-                    f.symbols
-                        .iter()
-                        .enumerate()
-                        .filter(move |(_, s)| {
-                            admissible(s.kind)
-                                && s.name == symbol
-                                && defs.iter().any(|d| {
-                                    d.path == *p
-                                        && d.def.kind == s.kind
-                                        && cs_declaring(&d.def) == cs_declaring(s)
-                                })
-                        })
-                        .map(move |(i, s)| CsOverload {
-                            def: s.clone(),
-                            queried: defs.iter().any(|d| d.path == *p && d.sym_idx == i),
-                            private: lang == LangId::CSharp && cs_private(f, s),
-                        })
-                })
-                .collect()
-        } else {
-            Vec::new()
+        let same_kind = defs.iter().all(|d| {
+            self.files.get(&d.path).is_some_and(|f| f.lang == lang) && admissible(d.def.kind)
+        });
+        if arg_types.is_none() || defs.is_empty() || !same_kind {
+            return Vec::new();
+        }
+        let members = || {
+            self.named_members(symbol)
+                .filter(|(f, s)| f.lang == lang && admissible(s.kind) && s.name == symbol)
         };
-        overloads
+        let make = |f: &FileFacts, s: &SymbolDef| CsOverload {
+            def: s.clone(),
+            queried: defs
+                .iter()
+                .any(|d| d.path == f.path && d.def.span == s.span),
+            private: lang == LangId::CSharp && cs_private(f, s),
+        };
+        let mut own: Vec<(&FileFacts, &SymbolDef)> = members()
+            .filter(|(f, s)| {
+                defs.iter().any(|d| {
+                    d.def.kind == s.kind
+                        && cs_declaring(&d.def) == cs_declaring(s)
+                        && (d.path == f.path
+                            || cs_declaring(s).is_some_and(|o| {
+                                let (h1, h2) = (
+                                    self.owner_home(&d.path, o, Some(&d.def.span)),
+                                    self.owner_home(&f.path, o, Some(&s.span)),
+                                );
+                                h1.is_some() && h1 == h2
+                            }))
+                })
+            })
+            .collect();
+        let mut inherited = Vec::new();
+        let owner = cs_declaring(&defs[0].def);
+        if lang == LangId::Java
+            && let Some(o) = owner
+            && defs.iter().all(|d| cs_declaring(&d.def) == Some(o))
+        {
+            inherited = members()
+                .filter(|(_, s)| {
+                    s.kind == SymbolKind::Method
+                        && !s.decl.has(crate::ir::MOD_PRIVATE)
+                        && cs_declaring(s).is_some_and(|a| a != o && self.is_subtype_of(o, a))
+                        // An override or hiding method is the candidate, not the base one.
+                        && !own.iter().any(|(_, w)| w.decl.written_params == s.decl.written_params)
+                })
+                .collect();
+        }
+        own.extend(inherited);
+        own.into_iter().map(|(f, s)| make(f, s)).collect()
     }
 
     #[allow(clippy::too_many_arguments)]

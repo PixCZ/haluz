@@ -11137,6 +11137,144 @@ public class Report {
             Not("Strings.join(String, String...)", "Strings.join(all)", ""),
         ],
     },
+    Case {
+        lang: "java-overload-jdk-supers",
+        files: &[(
+            "Ov.java",
+            r##"package p;
+
+import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.stream.Stream;
+
+class Ov {
+    void m(CharSequence s) {}
+    void m(Object o) {}
+    void n(Number x) {}
+    void n(Object o) {}
+    void l(List<String> xs) {}
+    void l(Object o) {}
+    void k(String s) {}
+    void k(Foo f) {}
+    void st(List<String> xs) {}
+    void st(Stream<String> xs) {}
+    void cmp(Comparable<String> c) {}
+    void cmp(Foo f) {}
+
+    void use(String s, Integer i, ArrayList<String> al, BigDecimal bd, List<String> li) {
+        m(s); // m-var
+        m("lit"); // m-lit
+        n(i); // n-boxed
+        n(3); // n-int
+        n(bd); // n-big
+        l(al); // l-arraylist
+        k(s); // k-string
+        st(li); // st-list
+        cmp(s); // cmp-string
+    }
+}
+class Foo {}
+"##,
+        )],
+        checks: &[
+            Has("Ov.m(CharSequence)", "// m-var", "exact"),
+            Has("Ov.m(CharSequence)", "// m-lit", "exact"),
+            Not("Ov.m(Object)", "// m-var", ""),
+            Not("Ov.m(Object)", "// m-lit", ""),
+            Has("Ov.n(Number)", "// n-boxed", "exact"),
+            Not("Ov.n(Object)", "// n-boxed", ""),
+            Has("Ov.n(Number)", "// n-big", "exact"),
+            Not("Ov.n(Object)", "// n-big", ""),
+            Has("Ov.cmp(Comparable)", "// cmp-string", "exact"),
+            Has("Ov.l(List)", "// l-arraylist", "probable"),
+            Has("Ov.l(Object)", "// l-arraylist", "probable"),
+            Not("Ov.l(Object)", "// l-arraylist", "exact"),
+            Has("Ov.n(Number)", "// n-int", "exact"),
+            Has("Ov.k(String)", "// k-string", "exact"),
+            Not("Ov.k(Foo)", "// k-string", ""),
+            Has("Ov.st(List)", "// st-list", "exact"),
+            Not("Ov.st(Stream)", "// st-list", ""),
+            Not("Ov.cmp(Foo)", "// cmp-string", ""),
+        ],
+    },
+    Case {
+        lang: "java-overload-inherited-rival",
+        files: &[(
+            "A.java",
+            r##"package p;
+
+class Base {
+    void m(String s) {}
+    void k(Object o) {}
+}
+class Sub extends Base {
+    void m(Object o) {}
+    void m(Integer i) {}
+    @Override void k(Object o) {}
+    void k(Integer i) {}
+    void use(Sub b) {
+        b.m("x"); // inh-string
+        b.m(1); // own-int
+        b.k("x"); // ovr-object
+    }
+}
+"##,
+        )],
+        checks: &[
+            Not("Sub.m(Object)", "// inh-string", ""),
+            Has("Base.m(String)", "// inh-string", ""),
+            Has("Sub.m(Integer)", "// own-int", "exact"),
+            Has("Sub.k(Object)", "// ovr-object", "exact"),
+            Not("Sub.k(Integer)", "// ovr-object", ""),
+        ],
+    },
+    Case {
+        lang: "csharp-overload-partial-parts",
+        files: &[
+            (
+                "P1.cs",
+                r##"namespace N {
+public partial class Svc {
+    public void M(object o) {}
+    public void M(int i) {}
+    public void Use() {
+        M("x"); // part-string
+        M(1); // part-int
+    }
+}
+}
+namespace A {
+public class Twn {
+    public void M(object o) {}
+    public void Use() { M("x"); } // twin-own
+}
+}
+"##,
+            ),
+            (
+                "P2.cs",
+                r##"namespace N {
+public partial class Svc {
+    public void M(string s) {}
+}
+}
+namespace B {
+public class Twn {
+    public void M(string s) {}
+}
+}
+"##,
+            ),
+        ],
+        checks: &[
+            Not("Svc.M(object)", "// part-string", ""),
+            Has("Svc.M(string)", "// part-string", "exact"),
+            Has("Svc.M(int)", "// part-int", "exact"),
+            Has("Twn.M(object)", "// twin-own", "exact"),
+            Not("Twn.M(string)", "// twin-own", ""),
+        ],
+    },
     // A path into another workspace crate names that crate's root, not every `lib.rs` loaded.
     Case {
         lang: "rust-rules-other-crate-root",
