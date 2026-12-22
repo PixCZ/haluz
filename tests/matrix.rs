@@ -2312,6 +2312,22 @@ export function k(u: URL, c: Ctx) {
             Has("toString", "// lv-bare", "exact"),
         ],
     },
+    // A field that holds an imported function, called from the class's external template.
+    Case {
+        lang: "angular-field-function",
+        files: &[
+            (
+                "text.ts",
+                "export function translate(a: string): string { return a; }\n",
+            ),
+            (
+                "tag/tag.component.ts",
+                "import { Component } from '@angular/core';\nimport { translate } from '../text';\n@Component({ selector: 'app-tag', templateUrl: './tag.html' })\nexport class TagComponent {\n  protected readonly translate = translate;\n}\n",
+            ),
+            ("tag/tag.html", "<b data-test=\"b\">{{ translate(name) }}</b>\n"),
+        ],
+        checks: &[Has("translate", "{{ translate(name) }}", "exact")],
+    },
     // tsc: a class expression is a type with members, named by what holds or returns it.
     Case {
         lang: "ts-class-expression",

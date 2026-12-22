@@ -469,7 +469,9 @@ impl<'a> Ts<'a> {
         {
             return Verdict::Hit(Confidence::Exact, format!("{o} ({how})"));
         }
-        let hit = m.syms.iter().any(|s| q.syms.contains(s));
+        let hit = m.syms.iter().any(|s| q.syms.contains(s))
+            // `translate = translate;`: a field that holds the queried function.
+            || matches!(self.norm(&m.ty), Ty::Fun(f, s, _) if q.free && self.same(q, (f, s)));
         let name = |s: &Self, d: usize| s.decls[d].name.to_string();
         let Some(d) = d else {
             let label = match (t, m.decl) {
