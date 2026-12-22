@@ -1,5 +1,6 @@
-//! Receiver-typing rules as Datalog, evaluated with `datafrog`: an add-on to the hand-written
-//! call matching (`calls.rs`), switched per language by [`LangId::rules_mode`].
+//! Receiver-typing rules as Datalog, evaluated with `datafrog`: they decide every caller of the
+//! languages [`LangId::rules_mode`] names; `calls.rs` matches the calls of the others by hand.
+//! C# (`terms.rs`) and TypeScript/JavaScript (`ts.rs`) evaluate theirs expression by expression.
 //!
 //! The facts are the extractors' `FileFacts`, flattened into relations over ids: strings are
 //! interned per run, receiver and type-source trees become expression nodes (`E*` relations).
