@@ -2024,15 +2024,22 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     // Hit(c, 0) <- Flag(java), Query(o, m), RecvTy(c, x), First(x, o).
     // Hit(c, 1) <- Flag(java), Query(o, m), RecvTy(c, x), First(x, f), !NonVirt(f), !NonVirt(o),
     //     !SuperCall(c), (Sub(o, x) or Sub(f, o)).
+    // An owner declaring no `m` means the one it inherits: a call on a type above it that binds
+    // to that same declaration is listed too, static or through the owner's (or a subtype's)
+    // `super`.
+    // Hit(c, 1) <- Flag(java), Query(o, m), !Method(o, m, _, _), RecvTy(c, x), Sub(o, x),
+    //     First(x, f), First(o, f), !(SuperCall(c), !(CallIn(c, t), (t == o or Sub(t, o)))).
     let declares_for = |c: Id, t: Id| {
         let argc = inp.call_argc.get(&c);
         (inp.method.iter()).any(|&(ow, mm, _, s)| ow == t && mm == m && takes(s, argc))
     };
+    // NonVirt(t) <- Method(t, m, _, _), !(Method(t, m, _, s), !StaticSym(s), !PrivateSym(s)).
     let non_virt = |t: Id| {
-        let mut syms = (inp.method.iter())
-            .filter(|&&(ow, mm, _, _)| ow == t && mm == m)
-            .map(|&(.., s)| s);
-        syms.all(|s| inp.static_sym.contains(&s) || inp.private_sym.contains(&s))
+        let bound = |s: Id| inp.static_sym.contains(&s) || inp.private_sym.contains(&s);
+        defines_m(t)
+            && (inp.method.iter())
+                .filter(|&&(ow, mm, _, _)| ow == t && mm == m)
+                .all(|&(.., s)| bound(s))
     };
     let java_first = |c: Id, x: Id| -> Vec<Id> {
         let declares = |t: Id| declares_for(c, t);
@@ -2063,7 +2070,14 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
         }
         let virt = |t: &Id| !non_virt(*t);
         let related = o_sub(x) || first.iter().any(|&t| os.iter().any(|&o| is_sub(t, o)));
-        (related && first.iter().all(virt) && os.iter().any(virt) && !on_super(c)).then_some(1)
+        let runs = related && first.iter().all(virt) && os.iter().any(virt) && !on_super(c);
+        let elsewhere = on_super(c) && !get(&call_in, c).any(|t| is_o(t) || sub_o(t));
+        let inherits = |o: Id| {
+            !(defines_m(o) || elsewhere)
+                && is_sub(o, x)
+                && java_first(c, o).iter().any(|t| first.contains(t))
+        };
+        (runs || os.iter().any(|&o| inherits(o))).then_some(1)
     };
     // Java: an overload of the same arity that a supertype of the receiver's type declares,
     // written with other parameter types than the type's own: the arguments' types pick one

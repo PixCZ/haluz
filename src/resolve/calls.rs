@@ -314,6 +314,13 @@ impl QuerySession {
         meant: Option<&str>,
     ) -> (usize, usize) {
         self.rules_cut |= self.rules_unjudged;
+        // Java `X.X` with no written constructor: the query is answered as the type's.
+        if lang == LangId::Java
+            && owner == Some(symbol)
+            && !(defs.iter()).any(|d| d.def.kind == SymbolKind::Constructor)
+        {
+            return (0, 0);
+        }
         // Java: the owner's name is pinned where its own definitions are; an inherited one's
         // file (a supertype's) may mean another type by that name.
         let own = |d: &&MatchedDef| {

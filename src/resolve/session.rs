@@ -60,6 +60,9 @@ const GO_STD: &[&str] = &[
     "weak",
 ];
 
+/// The pin of each type name by file, start of the innermost type around it, and name.
+type PinMemo = HashMap<(usize, Option<usize>, String), Option<String>>;
+
 impl QuerySession {
     pub(super) fn new(root: PathBuf) -> Self {
         Self {
@@ -740,12 +743,28 @@ impl QuerySession {
                     })
                     .collect();
                 // Java: a type name's home is the session's, as `twins.rs` decides it.
+                let pins: RefCell<PinMemo> = RefCell::default();
                 let pin = |fi: usize, tok: &str, at: usize| {
                     // A name the file imports from a package outside the repository.
                     if ctx.get(fi).is_some_and(|c| c.external.contains(tok)) {
                         return Some(format!("{tok}@{}", rules::LIB));
                     }
-                    self.rule_pin(facts.get(fi)?.0, tok, at)
+                    // The answer depends on `at` only by the innermost type around it.
+                    let f = facts.get(fi)?.0;
+                    let around = (f.types.iter())
+                        .filter(|t| t.span.start_byte <= at && at < t.span.end_byte)
+                        .map(|t| t.span.start_byte)
+                        .max();
+                    let key = (fi, around, tok.to_string());
+                    let hit = (pins.try_borrow().ok()).and_then(|m| m.get(&key).cloned());
+                    if let Some(hit) = hit {
+                        return hit;
+                    }
+                    let out = self.rule_pin(f, tok, at);
+                    if let Ok(mut m) = pins.try_borrow_mut() {
+                        m.insert(key, out.clone());
+                    }
+                    out
                 };
                 let o = rules::Only {
                     ctx: &ctx,

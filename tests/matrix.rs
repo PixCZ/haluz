@@ -15672,6 +15672,71 @@ interface Users { java.util.Optional<User> findById(long id); }
             Has("Address.format", "a.format()", "exact"),
         ],
     },
+    // JLS 8.4.8: a class declaring no `meta` means the inherited one, which a call on any type
+    // above it may run; a sibling's own calls never reach the class.
+    Case {
+        lang: "java-inherited-member-of-the-owner",
+        files: &[(
+            "A.java",
+            r#"interface Op { String meta(); }
+interface Ext extends Op { }
+abstract class AbsExt implements Ext {
+  public String meta() { return ""; }
+  static int mk() { return 1; }
+}
+class Cat extends AbsExt {
+  String own() { return meta() + "own"; }
+  String up() { return super.meta() + "up"; }
+}
+class Post extends AbsExt {
+  String own() { return this.meta() + "sibling"; }
+  String up() { return super.meta() + "sibling up"; }
+}
+class Use {
+  void a(Op op) { op.meta(); }
+  void b(Ext ext) { ext.meta(); }
+  void c(AbsExt abs) { abs.meta(); }
+  void d(Cat cat) { cat.meta(); }
+  void e(Post post) { post.meta(); }
+  void f() { AbsExt.mk(); }
+}
+"#,
+        )],
+        checks: &[
+            Has("Cat.meta", "meta() + \"own\"", "exact"),
+            Has("Cat.meta", "super.meta() + \"up\"", "hierarchy"),
+            Has("Cat.meta", "op.meta()", "hierarchy"),
+            Has("Cat.meta", "ext.meta()", "hierarchy"),
+            Has("Cat.meta", "abs.meta()", "hierarchy"),
+            Has("Cat.meta", "cat.meta()", "exact"),
+            Not("Cat.meta", "this.meta()", ""),
+            Not("Cat.meta", "sibling up", ""),
+            Not("Cat.meta", "post.meta()", ""),
+            Has("Cat.mk", "AbsExt.mk()", "hierarchy"),
+        ],
+    },
+    // `new Pet(1)` in `Ctl` is no call of a member `Ctl.Pet`; `Dto.Dto` of a record with no
+    // written constructor is answered as the type, with every use of it.
+    Case {
+        lang: "java-new-is-no-member-call",
+        files: &[(
+            "A.java",
+            r#"record Dto(int a) { }
+class Pet { Pet(int a) { } }
+class Ctl {
+  Pet make() { return new Pet(1); }
+  Dto dto() { return new Dto(2); }
+  boolean is(Object o) { return o instanceof Dto; }
+}
+"#,
+        )],
+        checks: &[
+            Has("Pet.Pet", "new Pet(1)", "exact"),
+            Not("Ctl.Pet", "new Pet(1)", ""),
+            Has("Dto.Dto", "new Dto(2)", "exact"),
+            Has("Dto.Dto", "o instanceof Dto", "exact"),
+        ],
+    },
     Case {
         lang: "csharp-query-syntax-select-first-and-moq",
         files: &[(

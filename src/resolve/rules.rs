@@ -374,10 +374,13 @@ pub(super) fn callers<'a>(
             // Java: `new T(..)`, `super(..)`, `this(..)`: a receiver-less call named like the
             // queried owner constructs the type the name means at the site.
             // CallRecv(c, e), ETy(e, t), New(c) <- Flag(java), Query(o, o), CallName(c, o), !Recv(c).
-            if java && c.receiver.is_none() && name == owner {
-                let e = b.ty(&c.callee_name, s, c.byte_offset);
-                b.i.call_recv.push((id, e));
-                b.i.go_new.insert(id);
+            // Any other `new T(..)` is no call of a member `T`.
+            if java && c.receiver.is_none() && !owner.is_empty() {
+                if name == owner {
+                    let e = b.ty(&c.callee_name, s, c.byte_offset);
+                    b.i.call_recv.push((id, e));
+                    b.i.go_new.insert(id);
+                }
                 sites.push((fi, ci));
                 continue;
             }
