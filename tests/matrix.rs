@@ -19152,70 +19152,94 @@ matrix_groups! {
     matrix_kotlin => "kotlin",
 }
 
+/// Runs a group's cases on a few threads: one long group (`rust`) would set the suite's time.
 fn run_group(name: &str) {
-    let mut failures = Vec::new();
-    let mut ran = 0;
-    for case in (CASES.iter().chain(HIERARCHY).chain(GAPS)).filter(|c| group(c.lang) == name) {
-        ran += 1;
-        let dir: PathBuf = std::env::temp_dir().join(format!(
-            "haluz_matrix_{}_{}_{}",
-            case.lang,
-            std::process::id(),
-            NEXT_ID.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        for (rel, content) in case.files {
-            let full = dir.join(rel);
-            fs::create_dir_all(full.parent().expect("fixture parent")).expect("create dir");
-            fs::write(full, content).expect("write fixture");
-        }
-        for check in case.checks {
-            let (query, ok, what) = match check {
-                Has(q, snip, tag) | Not(q, snip, tag) => {
-                    let (out, uses) = run(&dir, q);
-                    let hit =
-                        (uses.iter()).any(|(row, s, _)| s.contains(snip) && row.contains(tag));
-                    let want = matches!(check, Has(..));
-                    let verb = if want { "missing" } else { "unexpected" };
-                    (q, hit == want, (format!("{verb} `{snip}` [{tag}]"), out))
-                }
-                InTests(q, snip) => {
-                    let (out, uses) = run(&dir, q);
-                    let ok = (uses.iter()).any(|(_, s, test)| *test && s.contains(snip));
-                    (q, ok, (format!("`{snip}` not listed as a test"), out))
-                }
-                Def(q, text) => {
-                    let (out, _) = run(&dir, q);
-                    let ok = defs_section(&out).contains(text);
-                    (q, ok, (format!("def `{text}` missing"), out))
-                }
-                Out(q, text) | NoOut(q, text) => {
-                    let (out, uses) = run(&dir, q);
-                    // Every use's snippet too: the text answer leaves out those of exact rows.
-                    let seen = out.contains(text) || uses.iter().any(|(_, s, _)| s.contains(text));
-                    let want = matches!(check, Out(..));
-                    let verb = if want { "missing" } else { "unexpected" };
-                    (q, seen == want, (format!("{verb} `{text}`"), out))
-                }
+    let cases: Vec<&Case> = (CASES.iter().chain(HIERARCHY).chain(GAPS))
+        .filter(|c| group(c.lang) == name)
+        .collect();
+    assert!(!cases.is_empty(), "matrix group {name} has no cases");
+    let next = AtomicUsize::new(0);
+    let worker = || {
+        let mut out = Vec::new();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(case) = cases.get(i) else {
+                return out;
             };
-            if !ok {
-                failures.push(format!(
-                    "[{}] `{query}`: {}\n{}",
-                    case.lang,
-                    what.0,
-                    indent(&what.1)
-                ));
-            }
+            out.push((i, run_case(case)));
         }
-        let _ = fs::remove_dir_all(&dir);
-    }
-    assert!(ran > 0, "matrix group {name} has no cases");
+    };
+    let mut results: Vec<(usize, Vec<String>)> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..4).map(|_| s.spawn(worker)).collect();
+        (workers.into_iter())
+            .flat_map(|w| w.join().expect("matrix worker"))
+            .collect()
+    });
+    results.sort_by_key(|r| r.0);
+    assert_eq!(results.len(), cases.len());
+    let failures: Vec<String> = results.into_iter().flat_map(|r| r.1).collect();
     assert!(
         failures.is_empty(),
         "{} matrix failure(s):\n\n{}",
         failures.len(),
         failures.join("\n")
     );
+}
+
+/// The failed checks of one case.
+fn run_case(case: &Case) -> Vec<String> {
+    let mut failures = Vec::new();
+    let dir: PathBuf = std::env::temp_dir().join(format!(
+        "haluz_matrix_{}_{}_{}",
+        case.lang,
+        std::process::id(),
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    for (rel, content) in case.files {
+        let full = dir.join(rel);
+        fs::create_dir_all(full.parent().expect("fixture parent")).expect("create dir");
+        fs::write(full, content).expect("write fixture");
+    }
+    for check in case.checks {
+        let (query, ok, what) = match check {
+            Has(q, snip, tag) | Not(q, snip, tag) => {
+                let (out, uses) = run(&dir, q);
+                let hit = (uses.iter()).any(|(row, s, _)| s.contains(snip) && row.contains(tag));
+                let want = matches!(check, Has(..));
+                let verb = if want { "missing" } else { "unexpected" };
+                (q, hit == want, (format!("{verb} `{snip}` [{tag}]"), out))
+            }
+            InTests(q, snip) => {
+                let (out, uses) = run(&dir, q);
+                let ok = (uses.iter()).any(|(_, s, test)| *test && s.contains(snip));
+                (q, ok, (format!("`{snip}` not listed as a test"), out))
+            }
+            Def(q, text) => {
+                let (out, _) = run(&dir, q);
+                let ok = defs_section(&out).contains(text);
+                (q, ok, (format!("def `{text}` missing"), out))
+            }
+            Out(q, text) | NoOut(q, text) => {
+                let (out, uses) = run(&dir, q);
+                // Every use's snippet too: the text answer leaves out those of exact rows.
+                let seen = out.contains(text) || uses.iter().any(|(_, s, _)| s.contains(text));
+                let want = matches!(check, Out(..));
+                let verb = if want { "missing" } else { "unexpected" };
+                (q, seen == want, (format!("{verb} `{text}`"), out))
+            }
+        };
+        if !ok {
+            failures.push(format!(
+                "[{}] `{query}`: {}\n{}",
+                case.lang,
+                what.0,
+                indent(&what.1)
+            ));
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+    failures
 }
 
 /// The locations-only answer and its listed uses as (row, snippet, is a test) from the result
