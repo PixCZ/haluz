@@ -919,9 +919,19 @@ fn extract_using(node: Node<'_>, src: &[u8], out: &mut Vec<Import>) {
 /// Module path prefix of a `using static` import.
 pub const STATIC_USING: &str = "static ";
 
+/// The type node of one `base_list` entry: `Person(Name)` (a record's base with its
+/// constructor arguments) is `Person`; a class's argument list is no entry.
+fn base_type_node(child: Node<'_>) -> Option<Node<'_>> {
+    match child.kind() {
+        "argument_list" => None,
+        "primary_constructor_base_type" => child.child_by_field_name("type"),
+        _ => Some(child),
+    }
+}
+
 fn collect_base_list(node: Node<'_>, src: &[u8], out: &mut Vec<String>) {
     let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
+    for child in node.named_children(&mut cursor).filter_map(base_type_node) {
         let norm = normalize_type_name(node_text(child, src));
         if !norm.is_empty() && !out.contains(&norm) {
             out.push(norm);
@@ -933,13 +943,8 @@ fn collect_base_list(node: Node<'_>, src: &[u8], out: &mut Vec<String>) {
 /// `BaseService<T>` typed `T` read as `User` (see `FileFacts::generics`).
 fn record_generic_supers(node: Node<'_>, src: &[u8], type_name: &str, facts: &mut FileFacts) {
     for child in named(node) {
-        let ty = match child.kind() {
-            "argument_list" => continue,
-            "primary_constructor_base_type" => match child.child_by_field_name("type") {
-                Some(t) => t,
-                None => continue,
-            },
-            _ => child,
+        let Some(ty) = base_type_node(child) else {
+            continue;
         };
         let text = node_text(ty, src).trim();
         let args = text

@@ -16759,6 +16759,36 @@ class Run
             Not("Other.DM", "// static-typed", ""),
         ],
     },
+    Case {
+        lang: "csharp-base-with-arguments",
+        files: &[(
+            "V.cs",
+            r#"namespace N {
+record Person3(string Name) { public virtual void Hi() {} }
+record Emp3(string Name) : Person3(Name);
+class Person5(string n) { public void Hi5() {} }
+class Emp5(string n) : Person5(n), System.IDisposable { public void Dispose() {} }
+class Other { public void Hi() {} }
+class Use3 {
+    void F(Emp3 e, Emp5 g, Other o) {
+        e.Hi(); // rec-base
+        g.Hi5(); // cls-base
+        o.Hi(); // other
+    }
+}
+}
+"#,
+        )],
+        checks: &[
+            Has("Person3.Hi", "// rec-base", "inherited by Emp3"),
+            Def("Emp3", "Emp3 : Person3`"),
+            NoOut("Emp3", "Person3(Name)"),
+            NoOut("Emp5", "Person5, n"),
+            Has("Person5.Hi5", "// cls-base", "inherited by Emp5"),
+            Not("Person3.Hi", "// other", ""),
+            Has("Other.Hi", "// other", "exact"),
+        ],
+    },
 ];
 
 fn defs_section(out: &str) -> &str {
