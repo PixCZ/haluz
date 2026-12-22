@@ -11001,7 +11001,7 @@ pub fn run(held: Invoice) {
             Has("Order.total", "// m-rep", "exact"),
             Has("Invoice.total", "// m-rep", "exact"),
             Not("Unused.total", "// m-rep", ""),
-            Def("gen_one", "fn gen_one()"),
+            Def("gen_one", "make_fn!(gen_one)"),
             Has("gen_one", "// m-call", "exact"),
         ],
     },
@@ -14210,6 +14210,130 @@ pub fn f(r: Runner, m: M) {
             Not("Output.total", "// method-proj", "exact"),
             Has("Order.total", "// free-proj", "exact: Order"),
             Not("Output.total", "// free-proj", ""),
+        ],
+    },
+    Case {
+        lang: "rust-review-macro-rules-pick",
+        files: &[(
+            "src/lib.rs",
+            r#"pub struct Out;
+impl Out {
+    pub fn flush(&self) {}
+    pub fn write(&self, _v: u32) {}
+    pub fn save(&self) {}
+    pub fn load(&self) {}
+    pub fn total(&self) {}
+}
+macro_rules! emit {
+    ($w:expr, flush) => { $w.flush() };
+    ($w:expr, $v:expr $(,)?) => { $w.write($v) };
+}
+macro_rules! arrow {
+    ($a:expr => $b:expr) => { $a.load() };
+    ($a:expr) => { $a.save() }; // arrow-body
+}
+pub fn lit(out: Out) {
+    emit!(out, flush); // l-literal
+    emit!(out, 1); // l-value
+    arrow!(out); // l-unread
+}
+pub mod m1 {
+    macro_rules! go { ($r:expr) => { $r.save() }; }
+    pub fn run(r: super::Out) { go!(r); } // l-m1
+}
+pub mod m2 {
+    macro_rules! go { ($r:expr) => { $r.load() }; }
+    pub fn run(r: super::Out) {
+        go!(r); // l-m2
+        other::go!(r); // l-foreign
+    }
+}
+macro_rules! total_of {
+    ($o:expr) => { $o.total() }; // l-body
+}
+pub fn twice(a: Out, b: Out) {
+    total_of!(a);
+    total_of!(b);
+}
+macro_rules! getter {
+    ($n:ident) => { pub fn $n(&self) -> u32 { 0 } };
+}
+pub struct Other;
+impl Other {
+    getter!(size); // l-getter
+}
+pub fn sized(o: Other) {
+    o.size(); // l-size
+}
+"#,
+        )],
+        checks: &[
+            Has("Out.flush", "// l-literal", "exact"),
+            Not("Out.write", "// l-literal", ""),
+            Has("Out.write", "// l-value", "exact"),
+            Not("Out.save", "// l-unread", "exact"),
+            Has("Out.save", "// arrow-body", "probable"),
+            Has("Out.save", "// l-m1", "exact"),
+            Not("Out.save", "// l-m2", ""),
+            Has("Out.load", "// l-m2", "exact"),
+            Not("Out.load", "// l-foreign", ""),
+            Has("Out.total", "// l-body", "probable"),
+            Def("Other.size", "getter!(size)"),
+            Has("Other.size", "// l-size", "exact"),
+        ],
+    },
+    Case {
+        lang: "rust-review-generic-later-use",
+        files: &[(
+            "src/lib.rs",
+            r#"use std::fmt::Debug;
+pub struct Order(pub u32);
+impl Default for Order {
+    fn default() -> Order { Order(0) }
+}
+impl Order {
+    pub fn total(&self) -> u32 { self.0 }
+}
+pub struct Bill;
+impl Bill {
+    pub fn total(&self) -> u32 { 0 }
+}
+fn show<T: Debug>(_t: &T) {}
+fn sink<T>(_t: T) {}
+fn any(_t: &impl Debug) {}
+fn take(_o: &Order) {}
+pub fn later() {
+    let a = Default::default(); // g-bound
+    show(&a);
+    let b = Default::default(); // g-param
+    sink(b);
+    let c = Default::default(); // g-impl
+    any(&c);
+    let d = Default::default(); // g-concrete
+    take(&d);
+}
+pub fn branches(flag: bool, o: Option<Order>) -> u32 {
+    let a = if flag { Order(2) } else { return 0 };
+    a.total(); // d-return
+    let b = match o {
+        Some(_) => Order(1),
+        None => panic!("no"),
+    };
+    b.total(); // d-panic
+    let c = if flag { Order(3) } else { unreachable!() };
+    c.total() // d-unreachable
+}
+"#,
+        )],
+        checks: &[
+            Has("Order.default", "// g-bound", "probable"),
+            Has("Order.default", "// g-param", "probable"),
+            Has("Order.default", "// g-impl", "probable"),
+            Has("Order.default", "// g-concrete", "exact"),
+            Has("Order.total", "// d-return", "exact"),
+            Has("Order.total", "// d-panic", "exact"),
+            Has("Order.total", "// d-unreachable", "exact"),
+            Not("Bill.total", "// d-return", ""),
         ],
     },
     Case {

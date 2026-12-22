@@ -2548,12 +2548,31 @@ fn classify_macro_arg(raw: &str) -> ArgExpr {
 
 /// A same-file `macro_rules!` rule reduced to what the resolver needs.
 struct MacroRule {
-    /// Variables before the repetition, then the repeated one (`rep`).
+    /// The comma pieces before the repetition (a variable `$x`, or literal text), then the
+    /// repeated variable (`rep`).
     lead: Vec<String>,
     rep: Option<String>,
+    /// Every variable is an `expr`: an argument that is none is an error, not the next rule's.
+    exprs: bool,
     calls: Vec<BodyCall>,
     /// Variables written after `fn` in the body.
     fns: Vec<String>,
+}
+
+impl MacroRule {
+    fn fits(&self, args: &[&str]) -> bool {
+        let n = self.lead.len();
+        (args.len() == n || self.rep.is_some() && args.len() > n)
+            && (self.lead.iter().zip(args)).all(|(l, a)| l.starts_with('$') || l == a)
+    }
+}
+
+/// A `macro_rules!` definition: where it is written, the end of its block or module, and its
+/// rules (`None`: one of them has a matcher we do not read).
+struct MacroDef {
+    at: usize,
+    end: usize,
+    rules: Vec<Option<MacroRule>>,
 }
 
 /// A call in a macro body on a variable (`$o.m()`, `$t::m()`, `<$t>::m()`).
@@ -2567,31 +2586,60 @@ struct BodyCall {
     repeated: bool,
 }
 
-fn macro_rule(rule: Node<'_>, src: &[u8]) -> Option<MacroRule> {
-    let (left, right) = (
-        rule.child_by_field_name("left")?,
-        rule.child_by_field_name("right")?,
-    );
-    let (mut lead, mut rep) = (Vec::new(), None);
-    let mut stack = vec![(left, false)];
-    while let Some((n, in_rep)) = stack.pop() {
-        if n.kind() == "token_binding_pattern" {
-            let name = node_text(n.child_by_field_name("name")?, src).to_string();
-            if !in_rep {
-                lead.push(name);
-            } else if rep.replace(name).is_some() {
-                return None; // shortcut: one repetition with one variable; others give no site.
+/// `(lead, rep, exprs)` of a matcher; `None`: a piece that mixes a variable with other tokens
+/// (`$k:expr => $v:expr`, `mut $x:ident`), or more than one repeated variable.
+fn macro_matcher(left: Node<'_>, src: &[u8]) -> Option<(Vec<String>, Option<String>, bool)> {
+    let (mut lead, mut rep, mut exprs) = (Vec::new(), None, true);
+    let mut piece: Option<String> = None;
+    let mut c = left.walk();
+    let kids: Vec<_> = left.children(&mut c).collect();
+    for &k in kids.get(1..kids.len().saturating_sub(1))? {
+        match k.kind() {
+            "token_repetition_pattern" => {
+                let (mut vars, mut other, mut stack) = (Vec::new(), false, vec![k]);
+                while let Some(n) = stack.pop() {
+                    if n.kind() == "token_binding_pattern" {
+                        vars.push(n);
+                    } else if n.child_count() == 0 {
+                        other |= !matches!(
+                            node_text(n, src),
+                            "$" | "(" | ")" | "," | "*" | "+" | "?" | "$("
+                        );
+                    } else {
+                        let mut c = n.walk();
+                        stack.extend(n.children(&mut c));
+                    }
+                }
+                match vars[..] {
+                    _ if other => return None,
+                    [] => {}
+                    [v] if rep.is_none() => {
+                        rep = Some(node_text(v.child_by_field_name("name")?, src).to_string());
+                        exprs &= v
+                            .child_by_field_name("type")
+                            .is_some_and(|t| node_text(t, src) == "expr");
+                    }
+                    _ => return None,
+                }
             }
-            continue;
+            "," => lead.extend(piece.take()),
+            _ if rep.is_some() || piece.is_some() => return None,
+            "token_binding_pattern" => {
+                piece = Some(node_text(k.child_by_field_name("name")?, src).to_string());
+                exprs &= k
+                    .child_by_field_name("type")
+                    .is_some_and(|t| node_text(t, src) == "expr");
+            }
+            _ => piece = Some(node_text(k, src).to_string()),
         }
-        let rep_here = n.kind() == "token_repetition_pattern";
-        if rep_here && in_rep {
-            return None;
-        }
-        let mut c = n.walk();
-        let kids: Vec<_> = n.children(&mut c).collect();
-        stack.extend(kids.into_iter().rev().map(|k| (k, in_rep || rep_here)));
     }
+    lead.extend(piece);
+    Some((lead, rep, exprs))
+}
+
+fn macro_rule(rule: Node<'_>, src: &[u8]) -> Option<MacroRule> {
+    let right = rule.child_by_field_name("right")?;
+    let (lead, rep, exprs) = macro_matcher(rule.child_by_field_name("left")?, src)?;
     let mut toks: Vec<(&str, usize, bool, usize)> = Vec::new();
     let mut stack = vec![(right, false)];
     while let Some((n, in_rep)) = stack.pop() {
@@ -2648,6 +2696,7 @@ fn macro_rule(rule: Node<'_>, src: &[u8]) -> Option<MacroRule> {
     Some(MacroRule {
         lead,
         rep,
+        exprs,
         calls,
         fns,
     })
@@ -2692,133 +2741,169 @@ fn expand_macros(root: Node<'_>, src: &[u8], facts: &mut FileFacts) {
     if !src.windows(12).any(|w| w == b"macro_rules!") {
         return;
     }
-    let mut rules: HashMap<String, Vec<MacroRule>> = HashMap::new();
+    let mut defs: HashMap<&str, Vec<MacroDef>> = HashMap::new();
     let mut invs = Vec::new();
-    let mut stack = vec![root];
-    while let Some(n) = stack.pop() {
+    // Each node with the end of the block, module or impl around it and the impl it is in.
+    let mut stack = vec![(root, root.end_byte(), None)];
+    while let Some((n, end, imp)) = stack.pop() {
         match n.kind() {
             "macro_definition" => {
                 let Some(name) = n.child_by_field_name("name") else {
                     continue;
                 };
                 let mut c = n.walk();
-                let rs: Vec<MacroRule> = n
+                let rules = n
                     .children(&mut c)
                     .filter(|k| k.kind() == "macro_rule")
-                    .filter_map(|k| macro_rule(k, src))
+                    .map(|k| macro_rule(k, src))
                     .collect();
-                rules
-                    .entry(node_text(name, src).to_string())
-                    .or_default()
-                    .extend(rs);
+                let at = n.start_byte();
+                (defs.entry(node_text(name, src)).or_default()).push(MacroDef { at, end, rules });
                 continue;
             }
-            "macro_invocation" => invs.push(n),
+            "macro_invocation" => invs.push((n, imp)),
             _ => {}
         }
+        let end = match n.kind() {
+            "block" | "declaration_list" => n.end_byte(),
+            _ => end,
+        };
+        let imp = match n.kind() {
+            "impl_item" => Some(n),
+            "block" => None,
+            _ => imp,
+        };
         let mut c = n.walk();
         let kids: Vec<_> = n.children(&mut c).collect();
-        stack.extend(kids.into_iter().rev());
+        stack.extend(kids.into_iter().rev().map(|k| (k, end, imp)));
     }
-    invs.reverse();
     let nsyms = facts.symbols.len();
-    for inv in invs {
+    let mut body_sites = std::collections::HashSet::new();
+    for (inv, imp) in invs {
         let (Some(mac), Some(tt)) = (inv.child_by_field_name("macro"), {
             let mut c = inv.walk();
             inv.children(&mut c).find(|k| k.kind() == "token_tree")
         }) else {
             continue;
         };
-        let Some(rs) = rules.get(node_text(mac, src).rsplit("::").next().unwrap_or("")) else {
+        // Textual scope: the last definition before the call whose block or module holds it.
+        // Else an exported one (`#[macro_export]`, `#[macro_use]`) may be meant: a guess.
+        let mac = node_text(mac, src);
+        let own = ["crate::", "self::", "super::"];
+        let name = own.iter().find_map(|p| mac.strip_prefix(p)).unwrap_or(mac);
+        let Some(ds) = defs.get(name) else {
             continue;
         };
+        let here = inv.start_byte();
+        let seen = (ds.iter().filter(|_| name == mac))
+            .filter(|d| d.at < here && here < d.end)
+            .max_by_key(|d| d.at);
+        let ds: Vec<&MacroDef> = seen.map_or_else(|| ds.iter().collect(), |d| vec![d]);
         let raw = node_text(tt, src).trim();
         let inner = raw.get(1..raw.len().saturating_sub(1)).unwrap_or("").trim();
         let args: Vec<&str> = split_macro_args(inner)
             .into_iter()
             .map(|(_, a)| a.trim())
             .collect();
-        let Some(rule) = rs.iter().find(|r| match r.rep {
-            Some(_) => args.len() >= r.lead.len(),
-            None => args.len() == r.lead.len(),
-        }) else {
-            continue;
-        };
-        let at = inv.start_byte();
-        let sym = (0..nsyms)
-            .filter(|&i| {
-                let s = facts.symbols[i].span;
-                s.start_byte <= at && at < s.end_byte
-            })
-            .min_by_key(|&i| facts.symbols[i].span.end_byte - facts.symbols[i].span.start_byte);
-        let owner = sym.and_then(|i| facts.symbols[i].owner_type.clone());
-        let arg_of = |v: &str| -> Vec<&str> {
-            if let Some(i) = rule.lead.iter().position(|l| l == v) {
-                args.get(i).copied().into_iter().collect()
-            } else if rule.rep.as_deref() == Some(v) {
-                args[rule.lead.len()..].to_vec()
-            } else {
-                Vec::new()
-            }
-        };
-        for bc in &rule.calls {
-            let (v, repeated) = (&bc.var, &bc.repeated);
-            let given = arg_of(v);
-            // A repeated variable is only read inside its repetition.
-            if rule.rep.as_deref() == Some(v) && !repeated || given.len() > 1 && !repeated {
-                continue;
-            }
-            for a in given {
-                let Some(receiver) = macro_arg_receiver(a, bc.on_type) else {
-                    continue;
-                };
-                let mut site = CallSite {
-                    type_args: Vec::new(),
-                    ref_args: 0,
-                    callee_name: bc.method.clone(),
-                    receiver: Some(receiver.clone()),
-                    args: Vec::new(),
-                    enclosing_symbol: sym,
-                    enclosing_type: owner.clone(),
-                    line: inv.start_position().row + 1,
-                    byte_offset: at,
-                };
-                facts.calls.push(site.clone());
-                // The body site shows (and is found at) the body line, so a parameter passed on
-                // is typed here: the invocation's scope is not reachable from there.
-                let declared = sym.and_then(|i| {
-                    facts.symbols[i]
-                        .params
-                        .iter()
-                        .find(|p| p.name == a.trim())?
-                        .type_ref
-                        .clone()
-                });
-                if let Some(t) = declared {
-                    site.receiver = Some(ReceiverExpr::Ident(t.base));
-                }
-                (site.line, site.byte_offset) = (bc.line, bc.byte);
-                push_implied(facts, site, "", true);
-            }
+        let all = || ds.iter().flat_map(|d| &d.rules);
+        let mut fits: Vec<&MacroRule> = all().flatten().filter(|r| r.fits(&args)).collect();
+        // The first rule that matches is expanded; which one that is may stay open.
+        let sure = seen.is_some()
+            && all().all(Option::is_some)
+            && (fits.len() == 1 || fits.first().is_some_and(|r| r.exprs));
+        if sure {
+            fits.truncate(1);
         }
-        for v in &rule.fns {
-            if let [name] = arg_of(v)[..]
-                && !name.is_empty()
-                && name.chars().all(is_ident)
-            {
-                // shortcut: parameters, return type and body calls of a generated fn are not read.
-                facts.symbols.push(SymbolDef {
-                    name: name.to_string(),
-                    owner_type: None,
-                    trait_name: None,
-                    kind: SymbolKind::Function,
-                    params: Vec::new(),
-                    return_type: None,
-                    signature: format!("fn {name}()"),
-                    span: node_span(inv),
-                    locals: Vec::new(),
-                    decl: Decl::default(),
-                });
+        for rule in fits {
+            let at = inv.start_byte();
+            let sym = (0..nsyms)
+                .filter(|&i| {
+                    let s = facts.symbols[i].span;
+                    s.start_byte <= at && at < s.end_byte
+                })
+                .min_by_key(|&i| facts.symbols[i].span.end_byte - facts.symbols[i].span.start_byte);
+            let owner = sym.and_then(|i| facts.symbols[i].owner_type.clone());
+            let arg_of = |v: &str| -> Vec<&str> {
+                if let Some(i) = rule.lead.iter().position(|l| l == v) {
+                    args.get(i).copied().into_iter().collect()
+                } else if rule.rep.as_deref() == Some(v) {
+                    args[rule.lead.len()..].to_vec()
+                } else {
+                    Vec::new()
+                }
+            };
+            for bc in &rule.calls {
+                let (v, repeated) = (&bc.var, &bc.repeated);
+                let given = arg_of(v);
+                // A repeated variable is only read inside its repetition.
+                if rule.rep.as_deref() == Some(v) && !repeated || given.len() > 1 && !repeated {
+                    continue;
+                }
+                for a in given {
+                    let Some(receiver) = macro_arg_receiver(a, bc.on_type) else {
+                        continue;
+                    };
+                    let mut site = CallSite {
+                        type_args: Vec::new(),
+                        ref_args: 0,
+                        callee_name: bc.method.clone(),
+                        receiver: Some(receiver.clone()),
+                        args: Vec::new(),
+                        enclosing_symbol: sym,
+                        enclosing_type: owner.clone(),
+                        line: inv.start_position().row + 1,
+                        byte_offset: at,
+                    };
+                    if sure {
+                        facts.calls.push(site.clone());
+                    }
+                    // The body site shows (and is found at) the body line, so a parameter passed on
+                    // is typed here: the invocation's scope is not reachable from there.
+                    let declared = sym.and_then(|i| {
+                        facts.symbols[i]
+                            .params
+                            .iter()
+                            .find(|p| p.name == a.trim())?
+                            .type_ref
+                            .clone()
+                    });
+                    if let Some(t) = declared {
+                        site.receiver = Some(ReceiverExpr::Ident(t.base));
+                    }
+                    (site.line, site.byte_offset) = (bc.line, bc.byte);
+                    site.enclosing_symbol = None; // the body is not written in the invoking function
+                    if body_sites.insert((bc.byte, site.receiver.clone(), owner.clone())) {
+                        push_implied(facts, site, "", true);
+                    }
+                }
+            }
+            for v in &rule.fns {
+                if let [name] = arg_of(v)[..]
+                    && !name.is_empty()
+                    && name.chars().all(is_ident)
+                {
+                    // shortcut: parameters, return type and body calls of a generated fn are not read.
+                    let named = |f: &str| {
+                        let t = imp?.child_by_field_name(f)?;
+                        Some(normalize_type_name(node_text(t, src)))
+                    };
+                    let owner_type = named("type");
+                    facts.symbols.push(SymbolDef {
+                        name: name.to_string(),
+                        kind: match owner_type {
+                            Some(_) => SymbolKind::Method,
+                            None => SymbolKind::Function,
+                        },
+                        owner_type,
+                        trait_name: named("trait"),
+                        params: Vec::new(),
+                        return_type: None,
+                        signature: compact_signature(src, inv, None),
+                        span: node_span(inv),
+                        locals: Vec::new(),
+                        decl: Decl::default(),
+                    });
+                }
             }
         }
     }
@@ -2998,13 +3083,7 @@ fn expected_type(node: Node<'_>, src: &[u8], facts: &FileFacts) -> Option<String
             let name = parent.parent()?.child_by_field_name("function")?;
             let name = (name.kind() == "identifier").then(|| node_text(name, src))?;
             let i = named(parent).iter().position(|a| a.id() == node.id())?;
-            let mut fns = facts.symbols.iter().filter(|s| {
-                s.name == name && s.owner_type.is_none() && matches!(s.kind, SymbolKind::Function)
-            });
-            let f = fns.next().filter(|_| fns.next().is_none())?;
-            Some(normalize_type_name(
-                &f.params.get(i)?.type_ref.as_ref()?.raw,
-            ))
+            free_param_type(name, i, facts)
         }
         _ => None,
     }
@@ -3171,12 +3250,19 @@ fn later_param_type(x: &str, after: usize, si: usize, facts: &FileFacts) -> Opti
             .position(|a| matches!(a, ArgExpr::Ident(n) if n == x))?;
         ok.then_some((c.callee_name.as_str(), i))
     })?;
+    free_param_type(name, i, facts)
+}
+
+/// The type of parameter `i` of the one free function `name` of this file; a generic function's
+/// is not known here (its parameter reads as the bound: `t: &T` with `T: Debug` is `Debug`).
+fn free_param_type(name: &str, i: usize, facts: &FileFacts) -> Option<String> {
     let mut fns = facts.symbols.iter().filter(|s| {
         s.name == name && s.owner_type.is_none() && matches!(s.kind, SymbolKind::Function)
     });
     let f = fns.next().filter(|_| fns.next().is_none())?;
-    let t = f.params.get(i)?.type_ref.as_ref()?;
-    Some(normalize_type_name(&t.raw))
+    let t = &f.params.get(i)?.type_ref.as_ref()?.raw;
+    let open = !f.decl.type_params.is_empty() || t.contains("impl ");
+    (!open).then(|| normalize_type_name(t))
 }
 
 /// The types of the values an `if` / `match` expression may give, pushed to `out`. `false`: a
@@ -3184,11 +3270,13 @@ fn later_param_type(x: &str, after: usize, si: usize, facts: &FileFacts) -> Opti
 // shortcut: branches are typed by infer_expr_source only; a branch that is a block of
 // statements ending in a call is typed as that call, not by flow.
 fn branch_sources(node: Node<'_>, src: &[u8], out: &mut Vec<TypeSource>) -> bool {
-    let diverges = |e: Node<'_>| {
-        matches!(
-            e.kind(),
-            "return_expression" | "break_expression" | "continue_expression"
-        )
+    let diverges = |e: Node<'_>| match e.kind() {
+        "return_expression" | "break_expression" | "continue_expression" => true,
+        "macro_invocation" => e.child_by_field_name("macro").is_some_and(|m| {
+            let m = node_text(m, src).rsplit("::").next();
+            m.is_some_and(|m| ["panic", "unreachable", "todo", "unimplemented"].contains(&m))
+        }),
+        _ => false,
     };
     let leaf = |e: Node<'_>, out: &mut Vec<TypeSource>| match e.kind() {
         _ if diverges(e) => true,
@@ -3209,6 +3297,7 @@ fn branch_sources(node: Node<'_>, src: &[u8], out: &mut Vec<TypeSource>) -> bool
                 return false;
             }
             match last.kind() {
+                _ if diverges(last) => true,
                 "if_expression" | "match_expression" => branch_sources(last, src, out),
                 _ => infer_expr_source(last, src).map(|s| out.push(s)).is_some(),
             }
