@@ -691,6 +691,7 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
             .filter(|&&(x, _, iter)| iter || !inp.item_ty.iter().any(|&(y, _, i2)| y == x && i2))
             .map(|&(x, t, _)| (x, t)),
     );
+    let index_of: Relation<(Id, Id)> = Relation::from_iter(inp.index_ty.iter().copied());
     let elem_keys: Relation<Id> = Relation::from_iter(f.elem.iter().map(|&(t, _)| t));
     let pass_m: Relation<(Id, ())> = Relation::from_iter(k.passthrough.iter().map(|&m| (m, ())));
     let ret_keys: Relation<(Id, Id)> = Relation::from_iter(method_ret.iter().map(|&(key, _)| key));
@@ -831,6 +832,10 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
             no_elem_at.from_antijoin(&elem_at, &elem_keys, |&t, &e| (t, e));
             item_h.from_join(&no_elem_at, &f.head, |_, &e, &h| (h, e));
             et.from_join(&item_h, &item_of, |_, &e, &it| (e, it));
+            // Rust: `l[i]` of a type with an `Index` impl is its `Output`.
+            // ExprType(e, o) <- Flag(4), Need(e), EElem(e, b), ExprType(b, t), !Elem(t, _),
+            //     AssocTy(head(t), "Index", "Output", o).
+            et.from_join(&item_h, &index_of, |_, &e, &o| (e, o));
         }
         // ExprType(e, kt) <- Flag(go), Need(e), EKey(e, b), ExprType(b, t), let Some(kt) = key(t).
         key_at.from_join(&et, &need_key, |_, &t, &e| (t, e));

@@ -615,6 +615,54 @@ fn walk(
                 push_deref(facts, (cur_sym, cur_type), at, &recv, member, false, kinds);
             }
         }
+        "binary_expression" | "compound_assignment_expr" => {
+            if let (Some(op), Some(left)) = (
+                node.child_by_field_name("operator"),
+                node.child_by_field_name("left"),
+            ) {
+                let token = node_text(op, src);
+                for &(_, method, via, weak) in RUST_OPS.iter().filter(|r| r.0 == token) {
+                    let spec = (method, via, weak);
+                    push_operator(facts, (cur_sym, cur_type), op, left, spec, src);
+                }
+            }
+        }
+        // `l[i]`: no `return`, `a[b[0]]` holds two. The `]` places it: `a[0][1]` starts twice.
+        "index_expression" => {
+            if let Some(recv) = node.named_child(0).and_then(|c| parse_receiver(c, src)) {
+                let (mutated, callee) = deref_place(node);
+                let kinds: &[(&str, &str, bool)] = match (mutated, callee) {
+                    (true, _) => &[("index_mut", "IndexMut", false)],
+                    // `l[0].push(..)`: the method decides and may be std's.
+                    (_, true) => &[("index", "Index", true), ("index_mut", "IndexMut", true)],
+                    _ => &[("index", "Index", false)],
+                };
+                for &(callee, via, weak) in kinds {
+                    let site = CallSite {
+                        callee_name: callee.to_string(),
+                        receiver: Some(recv.clone()),
+                        args: Vec::new(),
+                        enclosing_symbol: cur_sym,
+                        enclosing_type: cur_type.map(str::to_string),
+                        line: node.start_position().row + 1,
+                        byte_offset: node.end_byte() - 1,
+                        type_args: Vec::new(),
+                        ref_args: 0,
+                    };
+                    push_implied(facts, site, via, weak);
+                }
+            }
+        }
+        "unary_expression" if node.child(0).is_some_and(|c| matches!(c.kind(), "-" | "!")) => {
+            if let (Some(op), Some(x)) = (node.child(0), node.named_child(0)) {
+                let (method, via) = if op.kind() == "-" {
+                    ("neg", "Neg")
+                } else {
+                    ("not", "Not")
+                };
+                push_operator(facts, (cur_sym, cur_type), op, x, (method, via, false), src);
+            }
+        }
         "unary_expression" if node.child(0).is_some_and(|c| c.kind() == "*") => {
             if let Some(x) = node.named_child(0) {
                 let owned = star_operand(x, src, cur_sym, facts);
@@ -1344,6 +1392,80 @@ fn push_deref(
         r.member = member.to_string();
         r.call = call;
     }
+}
+
+/// Operator token, method, trait, and whether the site is a guess: the provided `ne` / `lt`
+/// call `eq` / `partial_cmp` unless the impl overrides them. `&&` and `||` call nothing.
+const RUST_OPS: &[(&str, &str, &str, bool)] = &[
+    ("+", "add", "Add", false),
+    ("-", "sub", "Sub", false),
+    ("*", "mul", "Mul", false),
+    ("/", "div", "Div", false),
+    ("%", "rem", "Rem", false),
+    ("&", "bitand", "BitAnd", false),
+    ("|", "bitor", "BitOr", false),
+    ("^", "bitxor", "BitXor", false),
+    ("<<", "shl", "Shl", false),
+    (">>", "shr", "Shr", false),
+    ("==", "eq", "PartialEq", false),
+    ("+=", "add_assign", "AddAssign", false),
+    ("-=", "sub_assign", "SubAssign", false),
+    ("*=", "mul_assign", "MulAssign", false),
+    ("/=", "div_assign", "DivAssign", false),
+    ("%=", "rem_assign", "RemAssign", false),
+    ("&=", "bitand_assign", "BitAndAssign", false),
+    ("|=", "bitor_assign", "BitOrAssign", false),
+    ("^=", "bitxor_assign", "BitXorAssign", false),
+    ("<<=", "shl_assign", "ShlAssign", false),
+    (">>=", "shr_assign", "ShrAssign", false),
+    ("!=", "ne", "PartialEq", false),
+    ("!=", "eq", "PartialEq", true),
+    ("<", "lt", "PartialOrd", false),
+    ("<", "partial_cmp", "PartialOrd", true),
+    ("<=", "le", "PartialOrd", false),
+    ("<=", "partial_cmp", "PartialOrd", true),
+    (">", "gt", "PartialOrd", false),
+    (">", "partial_cmp", "PartialOrd", true),
+    (">=", "ge", "PartialOrd", false),
+    (">=", "partial_cmp", "PartialOrd", true),
+];
+
+/// The receiver of an operator site: `v[0] + x` is the element's `add`, not the collection's.
+fn operand_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
+    let node = unwrap_parens(node);
+    if node.kind() == "index_expression" {
+        let inner = parse_receiver(node.named_child(0)?, src)?;
+        return Some(ReceiverExpr::Element(Arc::new(inner)));
+    }
+    parse_receiver(node, src)
+}
+
+/// One implied operator call on the left operand, placed at the operator token (in `a + b + c`
+/// both expressions start at `a`).
+// shortcut: the impl is not picked by the right operand (Add<i64> vs Add<Money>).
+fn push_operator(
+    facts: &mut FileFacts,
+    (cur_sym, cur_type): (Option<usize>, Option<&str>),
+    op: Node<'_>,
+    operand: Node<'_>,
+    (method, via, weak): (&str, &str, bool),
+    src: &[u8],
+) {
+    let Some(recv) = operand_receiver(operand, src) else {
+        return;
+    };
+    let site = CallSite {
+        callee_name: method.to_string(),
+        receiver: Some(recv),
+        args: Vec::new(),
+        enclosing_symbol: cur_sym,
+        enclosing_type: cur_type.map(str::to_string),
+        line: op.start_position().row + 1,
+        byte_offset: op.start_byte(),
+        type_args: Vec::new(),
+        ref_args: 0,
+    };
+    push_implied(facts, site, via, weak);
 }
 
 /// Whether `node` is the `function` of a call (`x.m` in `x.m()`), parentheses off.

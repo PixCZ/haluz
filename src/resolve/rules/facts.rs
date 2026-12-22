@@ -111,6 +111,8 @@ pub(super) struct Input {
     pub(super) assoc_ty: Vec<(Id, Id, Id, Id)>,
     /// Rust: `ItemTy(x, t, it)`: `x`'s `Iterator::Item` (`it`) or `IntoIterator::Item` (not `it`).
     pub(super) item_ty: Vec<(Id, Id, bool)>,
+    /// Rust: `IndexTy(x, t)`: `impl Index<..> for X { type Output = T; }`.
+    pub(super) index_ty: Vec<(Id, Id)>,
     /// Rust: `RustProj(m, i, n)`: fn `m` returns `P::n` of its type parameter `P`, which its
     /// parameter `i` binds.
     pub(super) rust_proj: Vec<(Id, usize, Id)>,
@@ -681,6 +683,7 @@ impl<'a> Builder<'a> {
         if self.trait_supers {
             for (x, tr, n, t) in &f.generics.rust_assoc {
                 let item = n == "Item" && matches!(tr.as_str(), "Iterator" | "IntoIterator");
+                let index = tr == "Index" && n == "Output";
                 let iter = tr == "Iterator";
                 let deref = tr == "Deref" && n == "Target";
                 let (x, tr, n, t) = (self.t(x), self.s.id(tr), self.s.id(n), self.t(t));
@@ -690,6 +693,9 @@ impl<'a> Builder<'a> {
                 }
                 if item {
                     self.i.item_ty.push((x, t, iter));
+                }
+                if index {
+                    self.i.index_ty.push((x, t));
                 }
             }
         }

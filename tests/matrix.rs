@@ -10786,6 +10786,92 @@ pub fn run(flag: bool, n: u32) {
         ],
     },
     Case {
+        lang: "rust-spec-operators",
+        files: &[(
+            "src/lib.rs",
+            r#"use std::cmp::Ordering;
+use std::ops::{Add, AddAssign, Index, IndexMut, Neg, Not};
+#[derive(Clone, Copy)]
+pub struct Money(pub i64);
+pub struct Ledger(pub Vec<Money>);
+pub struct Flag(pub bool);
+pub struct Counter(pub u32);
+impl Add for Money {
+    type Output = Money;
+    fn add(self, o: Money) -> Money { Money(self.0 + o.0) }
+}
+impl AddAssign for Money {
+    fn add_assign(&mut self, o: Money) { self.0 += o.0 }
+}
+impl Neg for Money {
+    type Output = Money;
+    fn neg(self) -> Money { Money(-self.0) }
+}
+impl Not for Flag {
+    type Output = Flag;
+    fn not(self) -> Flag { Flag(!self.0) }
+}
+impl PartialEq for Money {
+    fn eq(&self, o: &Money) -> bool { self.0 == o.0 }
+}
+impl PartialOrd for Money {
+    fn partial_cmp(&self, o: &Money) -> Option<Ordering> { self.0.partial_cmp(&o.0) }
+}
+impl Index<usize> for Ledger {
+    type Output = Money;
+    fn index(&self, i: usize) -> &Money { &self.0[i] }
+}
+impl IndexMut<usize> for Ledger {
+    fn index_mut(&mut self, i: usize) -> &mut Money { &mut self.0[i] }
+}
+impl Counter {
+    pub fn index(&self) -> u32 { self.0 }
+}
+pub fn run(a: Money, b: Money, mut l: Ledger, v: Vec<Counter>, o: Option<Money>) {
+    let _s = a + b; // o-add
+    let _t = a + b + a; // o-chain
+    let mut c = a;
+    c += b; // o-assign
+    let _n = -a; // o-neg
+    let _f = !Flag(true); // o-not
+    let _e = a == b; // o-eq
+    let _g = a != b; // o-ne
+    let _o = a < b; // o-lt
+    let _q = o == Some(b); // o-opt
+    let _i = l[0]; // o-read
+    l[1] = a; // o-index-mut
+    l[0] += b; // o-index-add
+    let _w = v[0].index(); // o-vec
+    let _x = &v[1]; // o-vec2
+    let _p = v.len() + 1; // o-prim
+}
+"#,
+        )],
+        checks: &[
+            Has("Money.add", "// o-add", "exact"),
+            Has("Money.add", "// o-chain", "exact"),
+            Has("Money.add_assign", "// o-assign", "exact"),
+            Not("Money.add", "// o-assign", ""),
+            Has("Money.neg", "// o-neg", "exact"),
+            Has("Flag.not", "// o-not", "exact"),
+            Has("Money.eq", "// o-eq", "exact"),
+            Has("Money.eq", "// o-ne", "probable"),
+            Not("Money.eq", "// o-ne", "exact"),
+            Has("Money.partial_cmp", "// o-lt", "probable"),
+            Has("Money.eq", "// o-opt", "probable"),
+            Not("Money.eq", "// o-opt", "exact"),
+            Not("Money.add", "// o-prim", ""),
+            Has("Ledger.index", "// o-read", "exact"),
+            Not("Ledger.index_mut", "// o-read", ""),
+            Has("Ledger.index_mut", "// o-index-mut", "exact"),
+            Not("Ledger.index", "// o-index-mut", ""),
+            Has("Ledger.index_mut", "// o-index-add", "exact"),
+            Has("Money.add_assign", "// o-index-add", "exact"),
+            Has("Counter.index", "// o-vec", "exact"),
+            Not("Counter.index", "// o-vec2", ""),
+        ],
+    },
+    Case {
         lang: "rust-rules-closure-bound",
         files: &[(
             "src/lib.rs",

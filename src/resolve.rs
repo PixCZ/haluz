@@ -535,7 +535,42 @@ const RUST_IMPLIED: &[(&str, &str)] = &[
     ("next", r"(?-u)\bfor\b"),
     ("deref", r"(?-u)[.*&]"),
     ("deref_mut", r"(?-u)[.*&]"),
+    ("add", OP_ARITH),
+    ("sub", OP_ARITH),
+    ("mul", OP_ARITH),
+    ("div", OP_ARITH),
+    ("rem", OP_ARITH),
+    ("bitand", OP_ARITH),
+    ("bitor", OP_ARITH),
+    ("bitxor", OP_ARITH),
+    ("shl", OP_ARITH),
+    ("shr", OP_ARITH),
+    ("add_assign", OP_ARITH),
+    ("sub_assign", OP_ARITH),
+    ("mul_assign", OP_ARITH),
+    ("div_assign", OP_ARITH),
+    ("rem_assign", OP_ARITH),
+    ("bitand_assign", OP_ARITH),
+    ("bitor_assign", OP_ARITH),
+    ("bitxor_assign", OP_ARITH),
+    ("shl_assign", OP_ARITH),
+    ("shr_assign", OP_ARITH),
+    ("eq", OP_CMP),
+    ("ne", OP_CMP),
+    ("lt", OP_CMP),
+    ("le", OP_CMP),
+    ("gt", OP_CMP),
+    ("ge", OP_CMP),
+    ("partial_cmp", OP_CMP),
+    ("index", r"(?-u)\["),
+    ("index_mut", r"(?-u)\["),
+    ("neg", r"(?-u)-"),
+    ("not", r"(?-u)!"),
 ];
+// shortcut: such a query parses up to MAX_SYMBOL_ONLY_PARSE `.rs` files; restrict to files
+// naming the owner if evidence shows more than 3x a plain query.
+const OP_ARITH: &str = r"(?-u)[-+*/%&|^<>]";
+const OP_CMP: &str = r"(?-u)[=!<>]=|[<>]";
 
 /// Rust: what a file shows when it may call `ident` without writing it (`for` loops).
 pub(crate) fn rust_implied_pattern(ident: &str) -> Option<&'static str> {
