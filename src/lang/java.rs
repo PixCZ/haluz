@@ -651,7 +651,9 @@ fn walk(
                 modifiers,
                 type_params: decl_type_params(node.child_by_field_name("type_parameters"), src),
                 written_params: written_params(&written),
-                written_return: None,
+                written_return: (node.child_by_field_name("type"))
+                    .map(|t| node_text(t, src).to_string())
+                    .filter(|t| return_type.as_ref().is_some_and(|r| r.raw != *t)),
             };
             facts.symbols.push(SymbolDef {
                 name,

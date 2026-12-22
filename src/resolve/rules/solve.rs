@@ -1046,6 +1046,11 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
             }
             false => et.from_join(&elem_at, &f.elem, |_, &e, &el| (e, el)),
         }
+        // Java: a lambda of a wrapper takes the value it holds, itself generic or not.
+        // ExprType(e, v) <- Flag(java), Need(e), EElem(e, b), ExprType(b, t), Wrapped(t, v).
+        if k.java {
+            et.from_join(&elem_at, &f.wrapped, |_, &e, &v| (e, v));
+        }
         // Java: the facts write a lambda's parameter as an element of what the lambda is
         // mapped over; of a wrapper's value (`Optional<User>` reads as `User`) it is the value.
         // ExprType(e, t) <- Flag(java), Need(e), EElem(e, b), ExprType(b, t), !Elem(t, _).
@@ -1662,6 +1667,8 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     // supertype (JLS 15.25: one operand's type, when the other's is its subtype).
     // Drop RecvTy(c, x) <- Flag(java), RecvTy(c, y), MethodOf(y, m, _, _), !MethodOf(x, m, _, _).
     // Drop RecvTy(c, x) <- Flag(java), CallRecv(c, e), Either(e), RecvTy(c, y), Sub(x, y).
+    // Of a bound and the type argument within it, the argument is the receiver's type.
+    // Drop RecvTy(c, x) <- Flag(java), CallRecv(c, e), !Either(e), RecvTy(c, y), Sub(y, x).
     if k.java {
         recv_ty.sort_unstable();
         recv_ty.dedup();
@@ -1670,7 +1677,7 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
         recv_ty.retain(|&(c, x)| {
             let either = recv_of.get(&c).is_some_and(|e| inp.either.contains(e));
             (has_m.contains(&x) || !of(c).any(|y| has_m.contains(&y)))
-                && !(either && of(c).any(|y| set(&sub, (x, y))))
+                && !of(c).any(|y| set(&sub, if either { (x, y) } else { (y, x) }))
         });
     }
     let recv_ty = Relation::from_vec(recv_ty);
@@ -2111,7 +2118,7 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
         let elsewhere = on_super(c) && !get(&call_in, c).any(|t| is_o(t) || sub_o(t));
         let inherits = |o: Id| {
             !(defines_m(o) || elsewhere)
-                && is_sub(o, x)
+                && (is_sub(o, x) || is_sub(x, o))
                 && java_first(c, o).iter().any(|t| first.contains(t))
         };
         (runs || os.iter().any(|&o| inherits(o))).then_some(1)

@@ -329,11 +329,16 @@ impl QuerySession {
         let mut def_files: Vec<(PathBuf, usize)> = (defs.iter().filter(own))
             .map(|d| (d.path.clone(), d.def.span.start_byte))
             .collect();
-        // Java: an owner that only inherits the member: where the type itself is declared.
-        if lang == LangId::Java && def_files.is_empty() {
+        // Java: an owner (or its twin) that only inherits the member: where the type itself is
+        // declared. (Of one package's twins the declaring one is meant: `Finder.Query`.)
+        if owner.is_some() && !(defs.iter()).all(|d| own(&d)) {
+            let known: Vec<Option<String>> = (def_files.iter())
+                .map(|(p, b)| Some(self.home_at(p, lang, *b)))
+                .collect();
             let mut at: Vec<(PathBuf, usize, bool)> = (self.files.iter())
                 .flat_map(|(p, f)| f.types.iter().enumerate().map(move |(j, t)| (p, j, t)))
                 .filter(|(_, _, t)| Some(t.name.as_str()) == owner)
+                .filter(|(p, j, _)| !known.contains(&self.type_home(p, *j)))
                 .map(|(p, j, t)| {
                     let named = meant.is_some() && self.type_home(p, j).as_deref() == meant;
                     (p.clone(), t.span.start_byte, named)

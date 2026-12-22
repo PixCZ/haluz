@@ -632,7 +632,20 @@ impl QuerySession {
                     return Some(k);
                 }
             }
-            return match_ns(q, cands);
+            // Java (JLS 6.5.5.2): the qualifier `ListOptions` of `ListOptions.Builder` is itself a
+            // type name; its member is declared in its package.
+            let outer = || {
+                let e =
+                    (self.named_types.get(&fold_case(head))).filter(|_| lang == LangId::Java)?;
+                let home = match self.twin_homes(head, Some(facts)) {
+                    Some(c) => self.decide_home(facts, None, head, head, &c, at),
+                    None => one((e.entries.iter())
+                        .filter_map(|(p, j, ..)| self.type_home(p, *j))
+                        .collect()),
+                };
+                home.filter(in_cands)
+            };
+            return match_ns(q, cands).or_else(outer);
         }
         let own_at = at.unwrap_or(0);
         let own: Vec<String> = facts

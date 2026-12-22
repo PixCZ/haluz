@@ -15755,10 +15755,15 @@ class Use {
   void d(Cat cat) { cat.meta(); }
   void e(Post post) { post.meta(); }
   void f() { AbsExt.mk(); }
+  void g(Lynx lynx, Own own) { lynx.meta(); own.meta(); }
 }
+class Lynx extends Cat { }
+class Own extends Cat { public String meta() { return "o"; } }
 "#,
         )],
         checks: &[
+            Has("Cat.meta", "lynx.meta()", "hierarchy"),
+            Has("Cat.meta", "own.meta()", "hierarchy"),
             Has("Cat.meta", "meta() + \"own\"", "exact"),
             Has("Cat.meta", "super.meta() + \"up\"", "hierarchy"),
             Has("Cat.meta", "op.meta()", "hierarchy"),
@@ -15804,6 +15809,117 @@ class Mid extends Base { public void go() { } }
         ],
     },
     Case {
+        lang: "java-inherited-member-below-the-owner",
+        files: &[(
+            "A.java",
+            r#"class BaseE { Integer id; public Integer getId() { return id; } }
+class Named extends BaseE { }
+class Pet extends Named { }
+class Vet extends BaseE { }
+class Use { void a(Pet pet) { pet.getId(); } }
+class Use2 { void b(Vet vet) { vet.getId(); } }
+"#,
+        )],
+        checks: &[
+            Has("Named.getId", "pet.getId()", "hierarchy"),
+            Not("Named.getId", "b(Vet vet) { vet.getId(); }", ""),
+            Has("BaseE.getId", "pet.getId()", "exact"),
+        ],
+    },
+    // `Mono<Page<Item>>` holds a page, `Optional<List<Item>>` a list; a loop reads its items.
+    Case {
+        lang: "java-lambda-on-a-wrapped-generic",
+        files: &[(
+            "A.java",
+            r#"import java.util.List;
+import java.util.Optional;
+import reactor.core.publisher.Mono;
+class Page<T> { boolean hasNext() { return false; } }
+class Item { void hit() { } }
+class Use {
+  Mono<Page<Item>> list(int i) { return null; }
+  Optional<List<Item>> items() { return null; }
+  Mono<Void> a() { return list(1).flatMap(page -> Mono.empty().then(page.hasNext() ? a() : null)); }
+  void b(Optional<Page<Item>> o) { o.map(p -> p.hasNext()); }
+  void c() { for (Item it : items().get()) { it.hit(); } }
+  void d() { for (Item x : items().get()) { x.hit(); } items().get().forEach(y -> y.hit()); }
+  void e() { items().map(l -> l.get(0)).ifPresent(z -> z.hit()); }
+}
+"#,
+        )],
+        checks: &[
+            Has("Page.hasNext", "page.hasNext()", "exact"),
+            Has("Page.hasNext", "p.hasNext()", "exact"),
+            Has("Item.hit", "it.hit()", "exact"),
+            Has("Item.hit", "y.hit()", "exact"),
+            Has("Item.hit", "z.hit()", "exact"),
+        ],
+    },
+    // A fluent method returning `T extends Base<T>` returns the subclass.
+    Case {
+        lang: "java-self-type-parameter",
+        files: &[(
+            "A.java",
+            r#"class Base<T extends Base<T>> { public T no(String k) { return null; } }
+class Kid extends Base<Kid> {
+  public Done end() { return null; }
+  public Kid only(String k) { return this; }
+}
+class Own extends Base<Own> { public Own no(String k) { return this; } }
+class Done { void ok() { } }
+class Use {
+  void u(Kid k) { k.no("x").no("y").only("z").end().ok(); }
+  void v(Own o) { o.no("own").no("own2"); }
+}
+"#,
+        )],
+        checks: &[
+            Has("Done.ok", "end().ok()", "exact"),
+            Has("Kid.only", "only(\"z\")", "exact"),
+            Has("Base.no", "no(\"y\")", "exact"),
+            Has("Own.no", "no(\"own2\")", "exact"),
+        ],
+    },
+    // The supertype's qualifier tells `LabelSelector.Builder` from the class extending it.
+    Case {
+        lang: "java-extends-a-type-of-its-own-name",
+        files: &[
+            (
+                "a/LabelSelector.java",
+                r#"package a;
+public class LabelSelector {
+  public static class Builder<T extends Builder<T>> { public T notExists(String k) { return null; } }
+}
+"#,
+            ),
+            (
+                "b/ListOptions.java",
+                r#"package b;
+import a.LabelSelector;
+public class ListOptions {
+  public static OptBuilder make() { return null; }
+  public static class OptBuilder {
+    public Builder labelSelector() { return null; }
+    public ListOptions build() { return null; }
+  }
+  @Deprecated(since = "{1}")
+  public static class Builder extends LabelSelector.Builder<Builder> { public OptBuilder end() { return null; } }
+}
+class Use {
+  void u() { ListOptions.make().labelSelector().notExists("x").end().build(); }
+  void v(ListOptions.Builder p) { p.notExists("y"); }
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Builder.notExists", "notExists(\"x\")", "exact"),
+            Has("Builder.notExists", "notExists(\"y\")", "exact"),
+            Has("a.Builder.notExists", "notExists(\"y\")", "exact"),
+            Has("OptBuilder.build", "end().build()", "exact"),
+        ],
+    },
+    Case {
         lang: "java-inherited-member-of-a-twin",
         files: &[
             (
@@ -15815,8 +15931,18 @@ class Use { void d(Cat cat) { cat.meta(); } }
 "#,
             ),
             ("q/Cat.java", "package q;\nclass Cat { void other() { } }\n"),
+            (
+                "q/Dog.java",
+                "package q;\nclass Dog { String meta() { return other(); } String other() { return \"\"; } }\n",
+            ),
+            (
+                "p/Dog.java",
+                "package p;\nclass Dog extends AbsExt { String own() { return meta() + \"dog\"; } }\n",
+            ),
         ],
         checks: &[
+            // One twin declares the member, the other inherits it.
+            Has("Dog.meta", "meta() + \"dog\"", "exact"),
             Has("Cat.meta", "cat.meta()", "exact"),
             Has("Cat.meta", "meta() + \"own\"", "exact"),
             Has("p.Cat.meta", "cat.meta()", "exact"),

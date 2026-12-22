@@ -1068,7 +1068,7 @@ pub struct Decl {
     /// Each parameter's type as written without spaces, one per `SymbolDef::params` (a
     /// constrained `T` stays `T`; `ParamDef::type_ref` holds its bound). Empty: not read.
     pub written_params: Vec<String>,
-    /// C#: the result type as written (`T` where `return_type` holds its bound).
+    /// C#, Java: the result type as written (`T` where `return_type` holds its bound).
     pub written_return: Option<String>,
 }
 

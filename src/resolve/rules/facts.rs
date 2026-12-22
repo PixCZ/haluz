@@ -23,6 +23,25 @@ use crate::ir::{
 };
 use crate::resolve::removed_type;
 
+/// Java: supertype `sup` as the header of type `name`, whose text is `body`, writes it with a
+/// qualifier (`Outer.Base`), if it does; type arguments and record components are no supertypes.
+fn java_written<'s>(body: &'s str, name: &str, sup: &str) -> Option<&'s str> {
+    let at = (["class ", "interface ", "record ", "enum "].iter())
+        .filter_map(|k| Some(body.find(&format!("{k}{name}"))? + k.len() + name.len()))
+        .min()?;
+    let head = body.get(at..)?.split('{').next()?;
+    let mut depth = 0i32;
+    head.split_inclusive(['<', '>', '(', ')']).find_map(|seg| {
+        let outside = depth == 0;
+        depth += match seg.chars().last() {
+            Some('<' | '(') => 1,
+            Some('>' | ')') => -1,
+            _ => 0,
+        };
+        outside.then(|| dart_written(seg, sup)).flatten()
+    })
+}
+
 pub(super) type Id = u32;
 /// A relation keyed by a pair of interned strings, ready to join on it.
 pub(super) type ByPair<V> = Relation<((Id, Id), V)>;
@@ -306,6 +325,13 @@ impl<'a> Builder<'a> {
     }
 
     /// The head of a supertype text written in the file being loaded, pinned.
+    /// The source text of type `t` of the file being loaded.
+    fn type_text(&self, t: &TypeDef) -> &'a str {
+        (self.homes.and_then(|h| h.files.get(self.fi)))
+            .and_then(|x| x.1.get(t.span.start_byte..t.span.end_byte))
+            .unwrap_or("")
+    }
+
     fn t_head(&mut self, t: &'a str) -> Id {
         match self.homes.and_then(|h| h.rewrite(self.fi, t, self.at)) {
             Some(r) => self.s.cow(Cow::Owned(head(&r, self.cxx).to_string())),
@@ -960,18 +986,18 @@ impl<'a> Builder<'a> {
             let gone = self.homes.is_some() && readded(t) && removed_type(&f.path, &t.name);
             // Go: an embedded `resource.Titled` keeps the package the extractor's name drops.
             // Implements(t, q.s) <- Flag(go), Super(t, s), written `q.s` as a field of t.
-            let body = (self.homes.filter(|_| self.go))
-                .and_then(|h| h.files.get(self.fi))
-                .and_then(|x| x.1.get(t.span.start_byte..t.span.end_byte))
-                .unwrap_or("");
+            let body = if self.go { self.type_text(t) } else { "" };
             // Dart: `extends p.Base` keeps the import prefix the extractor's name drops.
-            let dart_head = (self.homes.filter(|_| self.dart))
-                .and_then(|h| h.files.get(self.fi))
-                .and_then(|x| x.1.get(t.span.start_byte..t.span.end_byte))
+            let dart_head = (self.dart.then(|| self.type_text(t)))
                 .and_then(|s| s.split(['{', ';']).next())
                 .unwrap_or("");
+            // Java: so does `extends LabelSelector.Builder`.
+            let java_body = if self.java { self.type_text(t) } else { "" };
             let written = |sup: &'a str| {
-                (go_embedded(body, sup).or_else(|| dart_written(dart_head, sup))).unwrap_or(sup)
+                (go_embedded(body, sup))
+                    .or_else(|| dart_written(dart_head, sup))
+                    .or_else(|| java_written(java_body, &t.name, sup))
+                    .unwrap_or(sup)
             };
             for sup in t.supertypes.iter().filter(|_| !gone) {
                 let h = self.t_head(written(sup));
@@ -1013,11 +1039,7 @@ impl<'a> Builder<'a> {
                 self.i.heritage.insert(tn, her);
             }
             if self.cxx {
-                let src = self
-                    .homes
-                    .and_then(|h| h.files.get(self.fi))
-                    .map_or("", |x| x.1);
-                let body = src.get(t.span.start_byte..t.span.end_byte).unwrap_or("");
+                let body = self.type_text(t);
                 // CrtpOf(b, t) <- Flag(5), TypeDef(t), Super(t, b), written `b<t>`.
                 let bases = body.split('{').next().unwrap_or("");
                 for sup in &t.supertypes {
@@ -1053,6 +1075,12 @@ impl<'a> Builder<'a> {
             }
         }
         for (t, sup, args) in &f.generics.supers {
+            // Java: named as the type's header writes it, and pinned there.
+            let td = (f.types.iter()).find(|x| self.java && x.name == *t);
+            let sup = td.map_or(sup.as_str(), |x| {
+                self.at = x.span.start_byte;
+                java_written(self.type_text(x), t, sup).unwrap_or(sup)
+            });
             let (t, sup) = (self.t(t), self.t_head(sup));
             for (i, a) in args.iter().enumerate() {
                 let a = self.t(a);
@@ -1184,6 +1212,12 @@ impl<'a> Builder<'a> {
                     }
                     self.i.sym_owner.push((id, o));
                     self.i.method.push((o, name, ret, id));
+                    // Java: `T self()` of `Base<T extends Base<T>>` returns the bound, and what
+                    // the receiver's type binds `T` to.
+                    if let Some(w) = (s.decl.written_return.as_deref()).filter(|_| self.java) {
+                        let w = self.t(w);
+                        self.i.method.push((o, name, w, id));
+                    }
                     // Java: a bare `run(c -> ..)` names a method (`ECbFree` reads `FnSym`).
                     if self.java {
                         self.i.fn_sym.push((name, id));
