@@ -445,6 +445,12 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
         }
         // ExprType(e, r) <- Need(e), ECallFree(e, m), FnDef(m, r), (!r.is_empty()).
         seeds.extend(fn_ret(mm).map(|r| (e, r)));
+        // Rust: `f::<A>()` returning its `i`-th type parameter is an `A`.
+        // ExprType(e, a) <- Flag(4), Need(e), ECallFree(e, m), FnRetParam(m, i), ETyArg(e, i, a).
+        for &(_, i) in inp.fn_ret_param.iter().filter(|p| p.0 == mm) {
+            let hits = inp.e_targ.iter().filter(|x| x.0 == e && x.1 == i);
+            seeds.extend(hits.map(|x| (e, x.2)));
+        }
         // Rust: `f(a)` returning `P::N` with `P` bound by argument `i` is `a`'s type's `N`; an
         // `Option<P::N>` too (shortcut: `.unwrap()` passes it through, a bare use is typed as well).
         // ExprType(e, x) <- Flag(4), Need(e), ECallFree(e, m), RustProj(m, i, n), EArg(e, i, a),
@@ -1047,13 +1053,22 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     // be its element; a repository type's (`Match<&Glob>`) has its own methods.
     // RecvTy(c, h) <- Flag(only), CallRecv(c, e), ExprType(e, t), !TypeDecl(head(t)),
     //     let Some(el) = elem(t), let h = head(el), (!h.is_empty()).
-    // Dart writes an element as one (`xs[i]`, `await f`, for-in): not so.
+    // Dart writes an element as one (`xs[i]`, `await f`, for-in): not so. Rust: a type name
+    // (`Vec::<Order>::new()`) is no value to index.
+    // RecvTy(c, h) <- Flag(only), CallRecv(c, e), !(Flag(4), TypeRef(e)), ExprType(e, t), ...
+    let recv_of: HashMap<Id, Id> = inp.call_recv.iter().copied().collect();
+    let name_of: HashMap<Id, Id> = inp.e_name.iter().copied().collect();
+    let type_ref =
+        |e: Id| (name_of.get(&e)).is_some_and(|&n| bare_name(e) && is_type_name(ty_name(e, n)));
     if k.only && !k.dart {
         let rt = Relation::from_iter(
             (recv_t.iter().copied())
                 .filter(|&(t, _)| !get(&f.head, t).any(|h| set(&type_decl, h)))
                 // Rust: an implied site's receiver is written out.
-                .filter(|&(_, c)| !k.trait_supers || !inp.implied.contains_key(&c)),
+                .filter(|&(_, c)| !k.trait_supers || !inp.implied.contains_key(&c))
+                .filter(|&(_, c)| {
+                    !k.trait_supers || !recv_of.get(&c).is_some_and(|&e| type_ref(e))
+                }),
         );
         let re = Relation::from_join(&rt, &f.elem, |_, &c, &el| (el, c));
         let rh = Relation::from_join(&re, &f.head, |_, &c, &h| (c, h));
@@ -1184,7 +1199,6 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     // `Query(o, m)` holds for every name of the queried owner (`k.os`: pinned in the rules-only
     // mode); `Undecided(u)` for the owner's name a file leaves undecided among its twins.
     let mut hits: Vec<(Id, u8, Id)> = Vec::new();
-    let recv_of: HashMap<Id, Id> = inp.call_recv.iter().copied().collect();
     let call_bare: HashSet<Id> = inp.call_bare.iter().copied().collect();
     // ---- Go: embedding promotes the embedded type's methods and fields without making a
     // subtype; an interface is satisfied by a method set (the methods a type declares and those
@@ -1740,9 +1754,6 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     //     RecvTy(c, t), !TypeDecl(t), (t != x), !ExtName(t), Seen(c, d, o, _).
     // TypeRef(e) <- EName(e, n), TyName(e, t), (is_type_name(t)), !HasLocal(e), !ParamHit(e),
     //     !HasField(e).
-    let name_of: HashMap<Id, Id> = inp.e_name.iter().copied().collect();
-    let type_ref =
-        |e: Id| (name_of.get(&e)).is_some_and(|&n| bare_name(e) && is_type_name(ty_name(e, n)));
     let inst_has = |t: Id| defines_m(t) || get(&sub, t).any(defines_m);
     let ext_names: HashSet<Id> = inp.ext_of.iter().map(|&(cls, ..)| cls).collect();
     let seen = |c: Id, d: Id, x: Id| -> Option<u8> {

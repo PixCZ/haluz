@@ -114,6 +114,10 @@ pub(super) struct Input {
     /// Rust: `RustProj(m, i, n)`: fn `m` returns `P::n` of its type parameter `P`, which its
     /// parameter `i` binds.
     pub(super) rust_proj: Vec<(Id, usize, Id)>,
+    /// Rust: `ETyArg(e, i, t)`: the call `e` is written with type argument `i`; `FnRetParam(m, i)`:
+    /// fn `m` returns its type parameter `i`.
+    pub(super) e_targ: Vec<(Id, usize, Id)>,
+    pub(super) fn_ret_param: Vec<(Id, usize)>,
     /// Rust: `Implied(c, g)`: the site is a call the source does not write, through trait `g`
     /// (empty: any method); `Weak(c)`: a guess.
     pub(super) implied: HashMap<Id, Id>,
@@ -405,8 +409,18 @@ impl<'a> Builder<'a> {
                 receiver, method, ..
             } => self.call(receiver.as_deref(), method, s, at),
             // EArg(e, i, a) <- Flag(4), the call e's argument i is a readable value a.
-            ReceiverExpr::RustCall { call, args } => {
+            ReceiverExpr::RustCall {
+                call,
+                args,
+                type_args,
+            } => {
                 let e = self.recv(call, s, at);
+                // ETyArg(e, i, t) <- Flag(4), the call e is written with type argument i.
+                for (i, a) in type_args.iter().enumerate() {
+                    self.at = at;
+                    let t = self.t(a);
+                    self.i.e_targ.push((e, i, t));
+                }
                 for (i, a) in args.iter().enumerate() {
                     if let Some(a) = a {
                         let a = self.recv(a, s, at);
@@ -782,6 +796,17 @@ impl<'a> Builder<'a> {
                     }
                 }
                 None if s.kind != SymbolKind::Variable => {
+                    // `T` is no type: `f::<A>()` is typed by FnRetParam, not by a head `T`.
+                    let tp = (s.decl.type_params.iter())
+                        .position(|(n, _)| n == raw.trim())
+                        .filter(|_| self.trait_supers);
+                    let ret = match tp {
+                        Some(i) => {
+                            self.i.fn_ret_param.push((name, i));
+                            self.t("")
+                        }
+                        None => ret,
+                    };
                     self.i.fn_def.push((name, ret));
                     // CfgFn(m) <- Flag(4), FnDef(m, _), the def carries #[cfg].
                     if self.trait_supers && s.decl.has(MOD_CFG) {

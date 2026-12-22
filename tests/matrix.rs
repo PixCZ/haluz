@@ -10701,6 +10701,91 @@ pub fn main2() {
         ],
     },
     Case {
+        lang: "rust-spec-inference",
+        files: &[(
+            "src/lib.rs",
+            r#"pub struct Order(pub u32);
+impl Order {
+    pub fn new() -> Order { Order(0) }
+    pub fn total(&self) -> u32 { self.0 }
+}
+impl Default for Order {
+    fn default() -> Order { Order(1) }
+}
+pub struct Invoice;
+impl Invoice {
+    pub fn total(&self) -> u32 { 0 }
+}
+impl Default for Invoice {
+    fn default() -> Invoice { Invoice }
+}
+pub struct Cents(pub u32);
+impl From<Cents> for Order {
+    fn from(c: Cents) -> Order { Order(c.0) }
+}
+impl From<Cents> for Invoice {
+    fn from(_: Cents) -> Invoice { Invoice }
+}
+pub struct Boxed<T>(pub T);
+impl<T> Boxed<T> {
+    pub fn get(&self) -> &T { &self.0 }
+}
+fn use_order(_: &Order) {}
+fn make<T: Default>() -> T { T::default() }
+pub fn build() -> Vec<Order> {
+    let mut out = Vec::new();
+    out.push(Default::default()); // i-ret
+    out
+}
+pub fn run(flag: bool, n: u32) {
+    let mut v = Vec::new();
+    v.push(Order(1));
+    v[0].total(); // i-push
+    let x = Default::default(); // i-later
+    use_order(&x);
+    x.total(); // i-later-use
+    let _y: Invoice = Default::default(); // i-annot
+    let _f: Order = From::from(Cents(2)); // i-from
+    let o2 = if flag { Order(2) } else { Order(3) };
+    o2.total(); // i-if
+    let o3 = match n { 0 => Order(4), _ => Order(5) };
+    o3.total(); // i-match
+    make::<Invoice>().total(); // i-turbofish-1
+    make::<Order>().total(); // i-turbofish-2
+    Boxed::<Invoice>::get(&Boxed(Invoice)).total(); // i-path-targs
+    let _e = Vec::<Order>::new(); // i-vec-targs
+    let o4 = if flag { Order(6) } else { return; };
+    o4.total(); // i-diverge
+}
+"#,
+        )],
+        checks: &[
+            Has("Order.default", "// i-ret", "exact"),
+            Not("Invoice.default", "// i-ret", ""),
+            Has("Order.total", "// i-push", "exact"),
+            Not("Invoice.total", "// i-push", ""),
+            Has("Invoice.default", "// i-annot", "exact"),
+            Not("Order.default", "// i-annot", ""),
+            Has("Order.from", "// i-from", "exact"),
+            Not("Invoice.from", "// i-from", ""),
+            Has("Order.default", "// i-later", "exact"),
+            Not("Invoice.default", "// i-later", ""),
+            Has("Order.total", "// i-later-use", "exact"),
+            Not("Invoice.total", "// i-later-use", ""),
+            Has("Order.total", "// i-if", "exact"),
+            Not("Invoice.total", "// i-if", ""),
+            Has("Order.total", "// i-match", "exact"),
+            Has("Order.total", "// i-diverge", "exact"),
+            Has("Invoice.total", "// i-turbofish-1", "exact"),
+            Not("Order.total", "// i-turbofish-1", ""),
+            Has("Order.total", "// i-turbofish-2", "exact"),
+            Has("Boxed.get", "// i-path-targs", "exact"),
+            Has("Invoice.total", "// i-path-targs", "exact"),
+            Not("Order.total", "// i-path-targs", ""),
+            Not("Order.new", "// i-vec-targs", ""),
+        ],
+    },
+    Case {
         lang: "rust-rules-closure-bound",
         files: &[(
             "src/lib.rs",

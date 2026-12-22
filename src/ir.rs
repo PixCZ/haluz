@@ -868,6 +868,8 @@ pub enum ReceiverExpr {
     RustCall {
         call: Arc<ReceiverExpr>,
         args: Vec<Option<ReceiverExpr>>,
+        /// `f::<A>()`: the written type arguments.
+        type_args: Vec<String>,
     },
     /// `((Storage) o).save()`, `(o as Storage).Save()`: the cast's target type.
     Cast(String),

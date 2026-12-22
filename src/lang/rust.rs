@@ -48,6 +48,7 @@ impl LanguageLayer for RustLayer {
             type_uses: Vec::new(),
         };
         walk(tree.root_node(), source, None, None, None, &mut facts);
+        expected_pass(tree.root_node(), source, &mut facts);
         facts
     }
 }
@@ -2131,9 +2132,278 @@ fn classify_macro_arg(raw: &str) -> ArgExpr {
     }
 }
 
+const STD_COLLECTIONS: &[&str] = &["Vec", "VecDeque", "BinaryHeap", "HashSet", "BTreeSet"];
+
+/// `raw`'s type argument between the outer `<` `>`, when there is exactly one.
+fn only_type_arg(raw: &str) -> Option<&str> {
+    let inner = raw.get(raw.find('<')? + 1..raw.rfind('>')?)?;
+    let args = split_top_level(inner, ',');
+    (args.len() == 1).then(|| args[0].trim())
+}
+
+/// Element types of `Vec::new()` bindings and the expected type of `Default::default()` /
+/// `From::from(x)`: sibling nodes of one function decide both, so the extractor settles them
+/// and the solver sees an `Explicit` collection and a `T::default()` receiver.
+fn expected_pass(root: Node<'_>, src: &[u8], facts: &mut FileFacts) {
+    // The call walk only matters for these two shapes; skipping it keeps other files cheap.
+    let has = |needle: &[u8]| src.windows(needle.len()).any(|w| w == needle);
+    let calls = has(b"Default::default") || has(b"From::from");
+    let has_coll = |s: &SymbolDef| {
+        s.locals.iter().any(|b| {
+            matches!(&b.source, TypeSource::Constructed(r) if STD_COLLECTIONS.contains(&r.as_str()))
+        })
+    };
+    for si in 0..facts.symbols.len() {
+        let sp = facts.symbols[si].span;
+        if !calls && !has_coll(&facts.symbols[si]) {
+            continue;
+        }
+        // The def's span starts at its `function_item`; a smaller node at that byte is no fn.
+        let Some(n) = root
+            .descendant_for_byte_range(sp.start_byte, sp.end_byte)
+            .filter(|n| n.kind() == "function_item" && n.start_byte() == sp.start_byte)
+        else {
+            continue;
+        };
+        let Some(body) = n.child_by_field_name("body") else {
+            continue;
+        };
+        collection_elements(body, si, src, facts);
+        let mut inner = if calls { vec![body] } else { Vec::new() };
+        while let Some(m) = inner.pop() {
+            if m.kind() == "function_item" {
+                continue;
+            }
+            if m.kind() == "call_expression" {
+                default_target(m, si, src, facts);
+            }
+            let mut c = m.walk();
+            inner.extend(m.children(&mut c));
+        }
+    }
+}
+
+// shortcut: only unparameterised std collections, the element read from the return type or the
+// first push of a constructed value; a pushed variable or call is not typed.
+fn collection_elements(body: Node<'_>, si: usize, src: &[u8], facts: &mut FileFacts) {
+    let returned = {
+        let mut c = body.walk();
+        let last = (body.named_children(&mut c))
+            .filter(|k| !k.kind().contains("comment"))
+            .last();
+        last.filter(|l| l.kind() == "identifier")
+            .map(|l| node_text(l, src).to_string())
+    };
+    let ret = (facts.symbols[si].return_type.as_ref()).map(|r| r.raw.clone());
+    for li in 0..facts.symbols[si].locals.len() {
+        let b = &facts.symbols[si].locals[li];
+        let TypeSource::Constructed(raw) = &b.source else {
+            continue;
+        };
+        if !STD_COLLECTIONS.contains(&raw.as_str()) {
+            continue;
+        }
+        let from_ret = ret
+            .as_deref()
+            .filter(|r| r.split('<').next().map(str::trim) == Some(raw.as_str()))
+            .filter(|_| returned.as_deref() == Some(b.name.as_str()))
+            .and_then(only_type_arg)
+            .map(str::to_string);
+        let adds: &[&str] = match raw.as_str() {
+            "HashSet" | "BTreeSet" => &["insert"],
+            _ => &["push", "push_back", "push_front"],
+        };
+        let t = from_ret.or_else(|| {
+            facts.calls.iter().find_map(|c| {
+                let hit = c.enclosing_symbol == Some(si)
+                    && c.byte_offset > b.decl_byte
+                    && adds.contains(&c.callee_name.as_str())
+                    && matches!(&c.receiver, Some(ReceiverExpr::Ident(n)) if *n == b.name);
+                match (hit, c.args.last()) {
+                    (true, Some(ArgExpr::Constructed(t))) => Some(t.clone()),
+                    _ => None,
+                }
+            })
+        });
+        if let Some(t) = t {
+            let source = TypeSource::Explicit(TypeRef::from_raw(&format!("{raw}<{t}>")));
+            facts.symbols[si].locals[li].source = source;
+        }
+    }
+}
+
+/// `Default::default()` / `From::from(x)` read as `T::default()` where the let annotation or the
+/// collection it is pushed into names `T`; without a `T` the site stays as it is.
+fn default_target(call: Node<'_>, si: usize, src: &[u8], facts: &mut FileFacts) {
+    let Some(f) =
+        (call.child_by_field_name("function")).filter(|f| f.kind() == "scoped_identifier")
+    else {
+        return;
+    };
+    let path = f.child_by_field_name("path").map(|p| node_text(p, src));
+    let name = f.child_by_field_name("name").map(|p| node_text(p, src));
+    if !matches!(
+        (path, name),
+        (Some("Default"), Some("default")) | (Some("From"), Some("from"))
+    ) {
+        return;
+    }
+    let Some(parent) = call.parent() else {
+        return;
+    };
+    let mut bind = None;
+    let t = match parent.kind() {
+        "let_declaration" if parent.child_by_field_name("type").is_none() => {
+            let pat = parent.child_by_field_name("pattern");
+            let x = pat
+                .filter(|p| p.kind() == "identifier")
+                .map(|p| node_text(p, src));
+            bind = x.map(|x| (x, parent.start_byte()));
+            x.and_then(|x| later_param_type(x, parent.end_byte(), si, facts))
+        }
+        "let_declaration" => (parent.child_by_field_name("value"))
+            .filter(|v| v.id() == call.id())
+            .and_then(|_| parent.child_by_field_name("type"))
+            .map(|ty| normalize_type_name(node_text(ty, src))),
+        "arguments" => (parent.parent())
+            .and_then(|c| c.child_by_field_name("function"))
+            .filter(|f| f.kind() == "field_expression")
+            .and_then(|f| {
+                let field = node_text(f.child_by_field_name("field")?, src);
+                let v = (f.child_by_field_name("value")).filter(|v| v.kind() == "identifier")?;
+                if !["push", "push_back", "push_front", "insert"].contains(&field) {
+                    return None;
+                }
+                let n = node_text(v, src);
+                let b = (facts.symbols[si].locals.iter())
+                    .filter(|b| b.name == n && b.decl_byte < call.start_byte())
+                    .max_by_key(|b| b.decl_byte)?;
+                match &b.source {
+                    TypeSource::Explicit(r) => only_type_arg(&r.raw).map(normalize_type_name),
+                    _ => None,
+                }
+            }),
+        _ => None,
+    };
+    // A type parameter or a primitive has no `default` listed in the code.
+    let generic = |t: &str| {
+        !t.starts_with(|c: char| c.is_ascii_uppercase())
+            || (facts.symbols[si].decl.type_params.iter()).any(|(p, _)| p == t)
+    };
+    let Some(t) = t.filter(|t| !generic(t)) else {
+        return;
+    };
+    let at = call.start_byte();
+    for c in facts.calls.iter_mut() {
+        if c.byte_offset == at && c.enclosing_symbol == Some(si) {
+            c.receiver = Some(ReceiverExpr::Ident(t.clone()));
+        }
+    }
+    // Only the binding made by this very `let` takes the type (its value is this call).
+    if let Some((x, at)) = bind {
+        for b in facts.symbols[si].locals.iter_mut() {
+            if b.name == x && b.decl_byte == at {
+                b.source = TypeSource::Explicit(TypeRef::from_raw(&t));
+            }
+        }
+    }
+}
+
+/// The type of the parameter that the first later free call `f(.., &x, ..)` passes `x` to.
+// shortcut: the callee is declared in this file; a function of another file leaves the value
+// untyped (06h D's `FnParam` could carry it).
+fn later_param_type(x: &str, after: usize, si: usize, facts: &FileFacts) -> Option<String> {
+    let (name, i) = facts.calls.iter().find_map(|c| {
+        let ok = c.enclosing_symbol == Some(si) && c.receiver.is_none() && c.byte_offset > after;
+        let i = c
+            .args
+            .iter()
+            .position(|a| matches!(a, ArgExpr::Ident(n) if n == x))?;
+        ok.then_some((c.callee_name.as_str(), i))
+    })?;
+    let mut fns = facts.symbols.iter().filter(|s| {
+        s.name == name && s.owner_type.is_none() && matches!(s.kind, SymbolKind::Function)
+    });
+    let f = fns.next().filter(|_| fns.next().is_none())?;
+    let t = f.params.get(i)?.type_ref.as_ref()?;
+    Some(normalize_type_name(&t.raw))
+}
+
+/// The types of the values an `if` / `match` expression may give, pushed to `out`. `false`: a
+/// branch has no value we can type (or an `if` has no `else`), so the whole is untyped.
+// shortcut: branches are typed by infer_expr_source only; a branch that is a block of
+// statements ending in a call is typed as that call, not by flow.
+fn branch_sources(node: Node<'_>, src: &[u8], out: &mut Vec<TypeSource>) -> bool {
+    let diverges = |e: Node<'_>| {
+        matches!(
+            e.kind(),
+            "return_expression" | "break_expression" | "continue_expression"
+        )
+    };
+    let leaf = |e: Node<'_>, out: &mut Vec<TypeSource>| match e.kind() {
+        _ if diverges(e) => true,
+        "if_expression" | "match_expression" => branch_sources(e, src, out),
+        "block" => {
+            let mut c = e.walk();
+            let last = (e.named_children(&mut c))
+                .filter(|k| !k.kind().contains("comment"))
+                .last();
+            let Some(last) = last else { return false };
+            if last.kind() == "expression_statement" {
+                // A trailing `return;` / `break;` diverges; any other `x;` gives no value.
+                return last.named_child(0).is_some_and(diverges);
+            }
+            if matches!(last.kind(), "let_declaration" | "empty_statement")
+                || last.kind().ends_with("_item")
+            {
+                return false;
+            }
+            match last.kind() {
+                "if_expression" | "match_expression" => branch_sources(last, src, out),
+                _ => infer_expr_source(last, src).map(|s| out.push(s)).is_some(),
+            }
+        }
+        _ => infer_expr_source(e, src).map(|s| out.push(s)).is_some(),
+    };
+    match node.kind() {
+        "if_expression" => {
+            let Some(alt) = node.child_by_field_name("alternative") else {
+                return false;
+            };
+            let Some(cons) = node.child_by_field_name("consequence") else {
+                return false;
+            };
+            alt.named_child(0)
+                .is_some_and(|a| leaf(cons, out) && leaf(a, out))
+        }
+        "match_expression" => {
+            let Some(body) = node.child_by_field_name("body") else {
+                return false;
+            };
+            let mut c = body.walk();
+            let arms: Vec<_> = (body.named_children(&mut c))
+                .filter(|a| a.kind() == "match_arm")
+                .collect();
+            !arms.is_empty()
+                && arms
+                    .iter()
+                    .all(|a| (a.child_by_field_name("value")).is_some_and(|v| leaf(v, out)))
+        }
+        _ => false,
+    }
+}
+
 fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
     let node = unwrap_rust_wrappers(node);
     match node.kind() {
+        "if_expression" | "match_expression" => {
+            let mut all = Vec::new();
+            if !branch_sources(node, src, &mut all) {
+                return None;
+            }
+            let first = all.pop()?;
+            Some(all.into_iter().fold(first, |a, b| TypeSource::either(b, a)))
+        }
         "struct_expression" => node
             .child_by_field_name("name")
             .map(|n| TypeSource::Constructed(written_type(n, src))),
@@ -2402,7 +2672,8 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
             }
         }
         "call_expression" => {
-            let (func, _) = callee(unwrap_parens(node.child_by_field_name("function")?), src);
+            let (func, type_args) =
+                callee(unwrap_parens(node.child_by_field_name("function")?), src);
             let arg_count = named_child_count(node.child_by_field_name("arguments"));
             match func.kind() {
                 "field_expression" => {
@@ -2448,12 +2719,13 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
                     let Some(args) = node.child_by_field_name("arguments").map(named) else {
                         return Some(call);
                     };
-                    if args.is_empty() {
+                    if args.is_empty() && type_args.is_empty() {
                         return Some(call);
                     }
                     Some(ReceiverExpr::RustCall {
                         call: Arc::new(call),
                         args: args.into_iter().map(|a| parse_receiver(a, src)).collect(),
+                        type_args,
                     })
                 }
                 _ => None,
@@ -2660,8 +2932,16 @@ fn path_type(p: Node<'_>) -> (Node<'_>, Option<Node<'_>>) {
     }
 }
 
+/// `Boxed::<Invoice>::get`: the type path keeps its arguments, so `get`'s `&T` is an `Invoice`.
 fn rust_path_receiver(p: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
-    path_receiver(path_type(p).0, src)
+    let (ty, args) = path_type(p);
+    match (path_receiver(ty, src), args) {
+        (Some(ReceiverExpr::Ident(t)), Some(a)) => Some(ReceiverExpr::Ident(format!(
+            "{t}<{}>",
+            written_type_args(Some(a), src).join(",")
+        ))),
+        (r, _) => r,
+    }
 }
 
 /// The type rustc picks for an unconstrained literal, or its written suffix.
