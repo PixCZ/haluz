@@ -286,6 +286,15 @@ pub(super) fn callers<'a>(
                 Some(r) => {
                     let e = b.recv(r, s, c.byte_offset);
                     b.i.call_recv.push((id, e));
+                    // Ufcs(e, a) <- Flag(4), CallRecv(c, e), FirstArg(c, a). `solve` tells a
+                    // path `Label::name(o)` from a method call `s.name(o)` (both `Ident`).
+                    if rust
+                        && let (ReceiverExpr::Ident(_), Some(ArgExpr::Ident(a))) =
+                            (r, c.args.first())
+                    {
+                        let a = b.name(a, s, c.byte_offset);
+                        b.i.ufcs.push((e, a));
+                    }
                     if lexical && !declared {
                         lex.push((id, fi as Id));
                     }
@@ -675,6 +684,13 @@ pub(super) fn callers<'a>(
                 .collect();
             (own, free)
         });
+    }
+    // Rust: a trait's supertype is a trait of the repository; a std `Debug` is not a `struct Debug`.
+    // Implements(t, s) <- Flag(4), TraitDef(t), TraitDef(s).
+    if rust {
+        let traits: HashSet<Id> = b.i.trait_def.iter().copied().collect();
+        b.i.implements
+            .retain(|(t, s)| !traits.contains(t) || traits.contains(s));
     }
     let (hits, wants, aliases, unresolved) = solve(&b.i, &funcs, &consts);
     let label = |l: u8| match l {

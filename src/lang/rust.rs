@@ -109,8 +109,21 @@ fn walk(
                 "trait_item" => TypeKind::Trait,
                 _ => TypeKind::Struct,
             };
+            // shortcut: a `where Self: Tr` clause is not read; add it when a set shows one.
+            let supertypes: Vec<String> = match (kind, node.child_by_field_name("bounds")) {
+                (TypeKind::Trait, Some(b)) => (named(b).into_iter())
+                    .filter(|c| {
+                        !matches!(
+                            c.kind(),
+                            "lifetime" | "removed_trait_bound" | "higher_ranked_trait_bound"
+                        ) && !node_text(*c, src).starts_with('?')
+                    })
+                    .map(|c| normalize_type_name(node_text(c, src)))
+                    .collect(),
+                _ => Vec::new(),
+            };
             let mut fields = Vec::new();
-            let bounds = type_param_bounds(node, src);
+            let bounds = type_param_bounds(node, src, false);
             // `struct Ledger<S: Store>`: `S` of a `Ledger<MemoryStore>` is `MemoryStore`.
             if let Some(tp) = node.child_by_field_name("type_parameters") {
                 let names: Vec<String> = (named(tp).into_iter())
@@ -197,7 +210,7 @@ fn walk(
             facts.types.push(TypeDef {
                 name,
                 kind,
-                supertypes: Vec::new(),
+                supertypes,
                 fields,
                 span: node_span(node),
             });
@@ -255,7 +268,7 @@ fn walk(
             } else {
                 SymbolKind::Function
             };
-            let bounds = type_param_bounds(node, src);
+            let bounds = type_param_bounds(node, src, false);
             let mut params = node
                 .child_by_field_name("parameters")
                 .map(|p| extract_params(p, src))
@@ -1069,9 +1082,42 @@ fn extract_call(
             let Some(name_node) = func.child_by_field_name("name") else {
                 return;
             };
-            let recv = func
-                .child_by_field_name("path")
-                .and_then(|p| rust_path_receiver(p, src));
+            // shortcut: `<T as Tr>::f()` and a bound written in a `where` of an outer impl only
+            // are read through type_param_bounds; a bound with arguments (`Into<String>`) keeps
+            // them in its text.
+            let path = func.child_by_field_name("path");
+            let bound = path.filter(|p| p.kind() == "identifier").and_then(|p| {
+                let t = node_text(p, src);
+                let mut up = node.parent();
+                while let Some(u) = up.filter(|u| u.kind() != "function_item") {
+                    up = u.parent();
+                }
+                let f = up?;
+                // `where Money: From<T>` bounds a type, not a parameter.
+                let outer = (f.parent())
+                    .filter(|p| p.kind() == "declaration_list")
+                    .and_then(|p| p.parent());
+                let declared = [Some(f), outer].into_iter().flatten().any(|n| {
+                    (n.child_by_field_name("type_parameters")).is_some_and(|tp| {
+                        named(tp).into_iter().any(|c| {
+                            c.child_by_field_name("name")
+                                .is_some_and(|n| node_text(n, src) == t)
+                        })
+                    })
+                });
+                if !declared {
+                    return None;
+                }
+                let mut b = type_param_bounds(f, src, false);
+                if !b.contains_key(t) {
+                    b = type_param_bounds(f, src, true);
+                }
+                b.remove(t)
+            });
+            let recv = match bound {
+                Some(b) => Some(ReceiverExpr::Constructed(b)),
+                None => path.and_then(|p| rust_path_receiver(p, src)),
+            };
             (
                 node_text(name_node, src).to_string(),
                 recv,
@@ -1164,13 +1210,13 @@ fn blanket_bit(func: Node<'_>, owner: Option<&str>, src: &[u8]) -> u16 {
 /// `fn each<F: Fn(&Order)>(..)` / `where F: Fn(&Order)`: callable bounds by type parameter name;
 /// `S: Store + Clone`: the first bound that is not a std marker (`S` is used as a `Store`).
 /// Those of the item `func` and of the `impl`/`trait` around it.
-fn type_param_bounds(func: Node<'_>, src: &[u8]) -> HashMap<String, String> {
+fn type_param_bounds(func: Node<'_>, src: &[u8], markers: bool) -> HashMap<String, String> {
     let mut out = func
         .parent()
         .filter(|p| p.kind() == "declaration_list")
         .and_then(|p| p.parent())
         .filter(|p| matches!(p.kind(), "impl_item" | "trait_item"))
-        .map(|p| type_param_bounds(p, src))
+        .map(|p| type_param_bounds(p, src, markers))
         .unwrap_or_default();
     let mut add = |name: Option<Node<'_>>, bounds: Option<Node<'_>>| {
         if let (Some(n), Some(b)) = (name, bounds) {
@@ -1187,22 +1233,23 @@ fn type_param_bounds(func: Node<'_>, src: &[u8]) -> HashMap<String, String> {
                     .find(|b| {
                         !b.starts_with(['\'', '?'])
                             && !b.starts_with("Fn")
-                            && !matches!(
-                                *b,
-                                "Send"
-                                    | "Sync"
-                                    | "Sized"
-                                    | "Unpin"
-                                    | "Copy"
-                                    | "Clone"
-                                    | "Debug"
-                                    | "Default"
-                                    | "PartialEq"
-                                    | "Eq"
-                                    | "Hash"
-                                    | "PartialOrd"
-                                    | "Ord"
-                            )
+                            && (markers
+                                || !matches!(
+                                    *b,
+                                    "Send"
+                                        | "Sync"
+                                        | "Sized"
+                                        | "Unpin"
+                                        | "Copy"
+                                        | "Clone"
+                                        | "Debug"
+                                        | "Default"
+                                        | "PartialEq"
+                                        | "Eq"
+                                        | "Hash"
+                                        | "PartialOrd"
+                                        | "Ord"
+                                ))
                     })
             };
             if let Some(bound) = bound.filter(|b| !b.is_empty()) {

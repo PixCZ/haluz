@@ -10097,6 +10097,147 @@ fn run(d: Dog, c: Cat) {
         ],
     },
     Case {
+        lang: "rust-spec-supertraits",
+        files: &[(
+            "src/lib.rs",
+            r#"pub trait Shape {
+    fn area(&self) -> f64;
+}
+pub trait Named: Shape {
+    fn name(&self) -> String {
+        String::new()
+    }
+}
+pub trait Solid: Shape {
+    fn volume(&self) -> f64 {
+        self.area() // s-self
+    }
+}
+pub struct Circle;
+pub struct Square;
+impl Shape for Circle {
+    fn area(&self) -> f64 {
+        1.0
+    }
+}
+impl Shape for Square {
+    fn area(&self) -> f64 {
+        2.0
+    }
+}
+impl Named for Circle {}
+pub fn bound<T: Named>(x: &T) -> f64 {
+    x.area() // s-bound
+}
+"#,
+        )],
+        checks: &[
+            Has("Shape.area", "// s-bound", "hierarchy"),
+            Has("Square.area", "// s-bound", "probable"),
+            Has("Shape.area", "// s-self", "hierarchy"),
+            Has("Square.area", "// s-self", "probable"),
+            Has("Circle.area", "// s-bound", "probable"),
+            Not("Shape.area", "// s-bound", "exact"),
+        ],
+    },
+    Case {
+        lang: "rust-spec-std-supertrait",
+        files: &[(
+            "src/lib.rs",
+            r#"pub trait Flag: Debug {
+    fn n(&self) {}
+}
+pub struct Debug;
+impl Flag for Debug {}
+pub fn go(x: &dyn Other) {
+    x.n(); // z-call
+}
+"#,
+        )],
+        checks: &[Not("Debug.n", "// z-call", "")],
+    },
+    Case {
+        lang: "rust-spec-ufcs-call",
+        files: &[(
+            "src/lib.rs",
+            r#"pub trait Label {
+    fn name(&self) {}
+}
+pub trait Tag {
+    fn name(&self) {}
+}
+pub struct Order;
+impl Label for Order {
+    fn name(&self) {}
+}
+impl Tag for Order {
+    fn name(&self) {}
+}
+pub fn run(o: &Order) {
+    Label::name(o); // u-trait
+    <Order as Tag>::name(o); // u-qself
+}
+pub fn local() {
+    let o = Order;
+    Tag::name(&o); // u-ref
+}
+pub fn method(s: &dyn Label, o: &Order) {
+    s.name(o); // u-method
+}
+"#,
+        )],
+        checks: &[
+            Has("Order.name", "// u-trait", "exact: Order"),
+            Has("Order.name", "// u-ref", "exact: Order"),
+            Has("Order.name", "// u-qself", "exact: Order"),
+            Has("Label.name", "// u-trait", "hierarchy"),
+            Has("Tag.name", "// u-ref", "hierarchy"),
+            Not("Tag.name", "// u-trait", "exact"),
+            Not("Order.name", "// u-method", "exact"),
+        ],
+    },
+    Case {
+        lang: "rust-spec-bound-assoc-fn",
+        files: &[(
+            "src/lib.rs",
+            r#"pub struct Order(pub u32);
+pub struct Invoice;
+impl Default for Order {
+    fn default() -> Order {
+        Order(2)
+    }
+}
+impl Default for Invoice {
+    fn default() -> Invoice {
+        Invoice
+    }
+}
+pub trait Mk {
+    fn mk() -> Self;
+}
+impl Mk for Order {
+    fn mk() -> Order {
+        Order(1)
+    }
+}
+pub fn make<T: Default>() -> T {
+    T::default() // a-std
+}
+pub fn make2<T: Mk>() -> T {
+    T::mk() // a-repo
+}
+"#,
+        )],
+        checks: &[
+            Has("Order.default", "// a-std", "probable"),
+            Has("Invoice.default", "// a-std", "probable"),
+            Has("Mk.mk", "// a-repo", "hierarchy"),
+            Has("Order.mk", "// a-repo", "hierarchy"),
+            Not("Order.default", "// a-std", "exact"),
+            Not("Order.default", "// a-repo", ""),
+        ],
+    },
+    Case {
         lang: "rust-spec-trait-dispatch",
         files: &[(
             "src/lib.rs",
@@ -10193,7 +10334,7 @@ fn run() {
             Has(
                 "Shape.area",
                 "// d-path",
-                "hierarchy: Shape via hierarchy (static)",
+                "hierarchy: Circle via hierarchy (static)",
             ),
             Not("Shape.area", "// d-bound", "exact"),
             Has(

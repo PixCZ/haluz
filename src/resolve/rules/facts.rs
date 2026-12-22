@@ -74,6 +74,9 @@ pub(super) struct Input {
     /// Go: `EPin(e, p)`: the type a name `EName(e, n)` means if it is one, pinned to its
     /// home; `n` stays as written, the key its local, parameter or package is found by.
     pub(super) e_pin: HashMap<Id, Id>,
+    /// `Ufcs(e, a)`: the receiver expression `e` of a Rust call `x.m(..)` or `P::m(x, ..)` and the
+    /// name `a` of its first argument.
+    pub(super) ufcs: Vec<(Id, Id)>,
     pub(super) e_field: Vec<(Id, Id, Id)>,
     pub(super) e_call: Vec<(Id, Id, Id)>,
     /// Go `ECallVal(e, v)`: `ECallFree(e, m)`'s name `m` as a value `v`.
@@ -253,7 +256,7 @@ impl<'a> Builder<'a> {
         e
     }
 
-    fn name(&mut self, n: &'a str, s: Id, at: usize) -> Id {
+    pub(super) fn name(&mut self, n: &'a str, s: Id, at: usize) -> Id {
         let e = self.node(s, at);
         // C++'s one such keyword is `this`: a `self`, `base` or `parent` there is a value. Go has
         // none; its extractor writes a method's receiver as `this`. Dart's are `this`, `super`.

@@ -291,6 +291,7 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
             .chain(inp.e_call_val.iter().copied())
             .chain(inp.e_alt.iter().copied())
             .chain(inp.e_arg.iter().map(|&(e, _, x)| (e, x)))
+            .chain(inp.ufcs.iter().copied())
             .chain(inp.promote.iter().map(|&(e, _, p)| (e, p)))
             .chain(bound.iter().copied())
             .chain(pkg_val.iter().copied())
@@ -1025,6 +1026,37 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
         }
         recv_ty.extend(ds.into_iter().map(|d| (c, d)));
     }
+    // Rust: `Tr::m(x, ..)` with `Tr` a trait NAME (not a value: `s.name(o)` with `s: &dyn Tr`
+    // passes `o` as an argument) runs `x.m(..)` through `Tr`: x's type REPLACES the trait as
+    // receiver type (beside it, `Multi` would make every hit `probable`).
+    // RecvTy(c, h) <- Flag(4), CallRecv(c, e), Ufcs(e, a), TypeRef(e), RecvTy(c, tr), TraitDef(tr),
+    //     ExprType(a, t), let h = head(t), (!h.is_empty()).
+    // !RecvTy(c, tr) <- (same body).
+    // The trait is named, so no inherent method or overriding impl hides it: !Hidden(c).
+    let mut ufcs_call: HashSet<Id> = HashSet::new();
+    if k.trait_supers {
+        let names: HashMap<Id, Id> = inp.e_name.iter().copied().collect();
+        for &(e, a) in inp.ufcs.iter() {
+            let is_path = names
+                .get(&e)
+                .is_some_and(|&n| bare_name(e) && is_type_name(ty_name(e, n)));
+            let heads: Vec<Id> = get(&expr_type, a)
+                .flat_map(|t| get(&f.head, t))
+                .filter(|&h| h != k.empty)
+                .collect();
+            if !is_path || heads.is_empty() {
+                continue;
+            }
+            for c in get(&recv_by_e, e) {
+                let before = recv_ty.len();
+                recv_ty.retain(|&(rc, tr)| rc != c || !set(&trait_def, tr));
+                if recv_ty.len() != before {
+                    ufcs_call.insert(c);
+                    recv_ty.extend(heads.iter().map(|&h| (c, h)));
+                }
+            }
+        }
+    }
     let recv_ty = Relation::from_vec(recv_ty);
     // Typed(c) <- RecvTy(c, _).
     let typed: HashSet<Id> = recv_ty.iter().map(|&(c, _)| c).collect();
@@ -1377,6 +1409,7 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
         .collect();
     let hidden = |c: Id, x: Id| {
         k.trait_supers
+            && !ufcs_call.contains(&c)
             && os.iter().any(|&o| {
                 set(&trait_def, o)
                     && (!set(&trait_def, x)
@@ -1475,7 +1508,9 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
             let runs = || dart_runs(x, &inp.heritage, &supers, &defines_m, 0);
             let shadowed = match k.dart {
                 true => runs().is_empty() || !runs().into_iter().all(is_o),
-                false => defines_m(x) || k.cxx && middle(),
+                // Rust: a value typed by a trait dispatches: Hit(c, 1) <- Flag(4), Query(o, m),
+                // Call(c, m), RecvTy(c, x), Sub(x, o), TraitDef(x).
+                false => defines_m(x) || k.cxx && middle() || k.trait_supers && set(&trait_def, x),
             };
             // Rust: a trait's method on a concrete type needs the trait in scope.
             // no Hit(c, _, x) <- Unseen(c), RecvTy(c, x), !TraitDef(x), Sub(x, o).
@@ -1505,7 +1540,18 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
         // A value known only by its bound (`S: Store`) may be the queried implementor.
         // Hit(c, 3) <- Query(o, m), Call(c, m), RecvTy(c, tr), TraitDef(tr), Sub(o, tr),
         //     Defines(o, m), !Defines(tr, m).
-        if set(&trait_def, x) && o_sub(x) && o_defines && !defines_m(x) {
+        // Rust: or an implementor of a supertrait of `x` (`T: Named` has all of `Shape`'s methods).
+        // Hit(c, 3) <- Flag(4), Query(o, m), Call(c, m), RecvTy(c, x), TraitDef(x), Sub(x, s),
+        //     Sub(o, s), Defines(o, m), !Defines(x, m).
+        let o_sub_x = o_sub(x) || k.trait_supers && get(&sub, x).any(o_sub);
+        if set(&trait_def, x) && o_sub_x && o_defines && !defines_m(x) {
+            hits.push((c, 3, x));
+        }
+        // Rust: a value or `T::f()` typed by a trait the repository does not declare is any of
+        // its implementors: only probably.
+        // Hit(c, 3) <- Flag(4), Query(o, m), Call(c, m), RecvTy(c, x), !TypeDecl(x), Sub(o, x),
+        //     Defines(o, m).
+        if k.trait_supers && !set(&type_decl, x) && o_sub(x) && o_defines {
             hits.push((c, 3, x));
         }
     }
