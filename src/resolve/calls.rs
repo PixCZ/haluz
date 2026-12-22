@@ -476,15 +476,16 @@ impl QuerySession {
             self.load_files_parallel(&files);
         }
         let owners: Vec<String> = std::iter::once(facts)
-            .chain(self.files.values())
             .flat_map(|f| &f.symbols)
+            .chain(self.named_members(&call.callee_name).map(|(_, s)| s))
             .filter(|s| s.name == call.callee_name)
             .filter_map(|s| s.owner_type.clone())
             .collect();
-        let types = || {
+        let types = |name: &str| {
             std::iter::once(facts)
-                .chain(self.files.values())
                 .flat_map(|f| &f.types)
+                .chain(self.named_type_defs(name).into_iter().map(|(_, t)| t))
+                .collect::<Vec<_>>()
         };
         // A class type whose whole supertype chain is declared in the repo has no hidden members.
         let closed = |base: &str| {
@@ -497,7 +498,8 @@ impl QuerySession {
                 if seen.len() > 8 {
                     return false;
                 }
-                let Some(def) = types().find(|d| d.name == t && d.kind != TypeKind::TypeAlias)
+                let Some(def) =
+                    (types(&t).into_iter()).find(|d| d.name == t && d.kind != TypeKind::TypeAlias)
                 else {
                     return false;
                 };

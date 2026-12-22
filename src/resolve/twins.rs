@@ -187,6 +187,15 @@ impl QuerySession {
         let Some(f) = self.files.get(path) else {
             return;
         };
+        for (alias, _) in &f.fn_aliases {
+            let at = self.fn_alias_files.entry(alias.clone()).or_default();
+            if let Err(pos) = at.binary_search_by(|p| p.as_path().cmp(path)) {
+                at.insert(pos, path.to_path_buf());
+            }
+        }
+        let Some(f) = self.files.get(path) else {
+            return;
+        };
         let fam = family(path, f.lang);
         let names: Vec<String> = f.types.iter().map(|t| fold_case(&t.name)).collect();
         for (i, name) in names.into_iter().enumerate() {
@@ -257,6 +266,17 @@ impl QuerySession {
                 Some((f, f.types.get(j)?))
             })
             .collect()
+    }
+
+    /// The loaded `lang` files declaring a type named exactly `name`, each once, in path order:
+    /// where that type's `generics` entries live.
+    pub(super) fn declaring_facts(&self, name: &str, lang: LangId) -> Vec<&FileFacts> {
+        let mut out: Vec<&FileFacts> = (self.named_type_defs(name).into_iter())
+            .filter(|(f, t)| f.lang == lang && t.name == name)
+            .map(|(f, _)| f)
+            .collect();
+        out.dedup_by_key(|f| &f.path);
+        out
     }
 
     /// The loaded files declaring a type named exactly `name`, from the index rather than a
@@ -804,16 +824,21 @@ mod tests {
     fn session_index_matches_a_scan() {
         let root = std::env::temp_dir().join(format!("haluz-twins-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let (a, b) = (root.join("a/One.cs"), root.join("b/Two.cs"));
+        let (a, b, c) = (
+            root.join("a/One.cs"),
+            root.join("b/Two.cs"),
+            root.join("c/h.ts"),
+        );
         for (p, src) in [
             (&a, "class A { void Save() {} void save() {} }"),
             (&b, "class B : A { void Save() {} }"),
+            (&c, "type Handler = (a: number) => void;"),
         ] {
             let _ = std::fs::create_dir_all(p.parent().unwrap_or(&root));
             let _ = std::fs::write(p, src);
         }
         let mut s = QuerySession::new(root.clone());
-        s.load_files_parallel(&[a, b]);
+        s.load_files_parallel(&[a, b, c]);
         let got: Vec<_> = (s.named_members("Save"))
             .map(|(f, d)| (f.path.clone(), d.span))
             .collect();
@@ -825,6 +850,19 @@ mod tests {
         assert_eq!(got.len(), 3);
         assert_eq!(got, want);
         assert_eq!(s.named_type_defs("A").len(), 1);
+        for t in ["Save", "Handler", "Missing"] {
+            let scan = (s.files.iter())
+                .filter(|(p, f)| names::code_lang(p, f.lang) == LangId::TypeScript)
+                .flat_map(|(_, f)| f.fn_aliases.iter())
+                .find(|(n, _)| n == t);
+            let indexed = (s.fn_alias_files.get(t).into_iter().flatten())
+                .filter_map(|p| s.files.get(p).map(|f| (p, f)))
+                .filter(|(p, f)| names::code_lang(p, f.lang) == LangId::TypeScript)
+                .flat_map(|(_, f)| f.fn_aliases.iter())
+                .find(|(n, _)| n == t);
+            assert_eq!(scan, indexed);
+            assert_eq!(scan.is_some(), t == "Handler");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

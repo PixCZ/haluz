@@ -509,6 +509,8 @@ struct QuerySession {
     /// Loaded symbols by case-folded name: (file, index into its `symbols`), sorted, so a lookup
     /// reads only the files that declare the name, in `files` order.
     members: HashMap<String, Vec<(PathBuf, usize)>>,
+    /// Files whose `fn_aliases` has an alias name as written, sorted by path, each once.
+    fn_alias_files: HashMap<String, Vec<PathBuf>>,
     /// An owner query's files naming the owner, for the receiver rules.
     rule_scan: Option<Vec<PathBuf>>,
     /// The receiver rules stopped at `MAX_RULE_ROUNDS` or `MAX_RULE_FILES`.

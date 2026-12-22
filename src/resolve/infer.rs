@@ -2846,8 +2846,12 @@ impl QuerySession {
         )
         .is_some_and(|raw| raw.trim().ends_with('?'))
             && std::iter::once(facts)
-                .chain(self.files.values().filter(|f| f.lang == LangId::CSharp))
                 .flat_map(|f| &f.types)
+                .chain(
+                    (self.named_type_defs(ty).into_iter())
+                        .filter(|(f, _)| f.lang == LangId::CSharp)
+                        .map(|(_, t)| t),
+                )
                 .any(|t| t.name == ty && t.kind == TypeKind::Struct)
     }
 
@@ -2919,8 +2923,12 @@ impl QuerySession {
     ) -> Option<String> {
         let name = normalize_type_name(raw);
         let found: Vec<&str> = std::iter::once(facts)
-            .chain(self.files.values().filter(|f| f.lang == LangId::CSharp))
             .flat_map(|f| &f.types)
+            .chain(
+                (self.named_type_defs(&name).into_iter())
+                    .filter(|(f, _)| f.lang == LangId::CSharp)
+                    .map(|(_, t)| t),
+            )
             .filter(|t| t.name == name)
             .filter_map(|t| {
                 let span = t.fields.first()?.span;
@@ -3145,8 +3153,8 @@ impl QuerySession {
                     .fn_aliases
                     .iter()
                     .chain(
-                        self.files
-                            .iter()
+                        (self.fn_alias_files.get(t).into_iter().flatten())
+                            .filter_map(|p| self.files.get(p).map(|f| (p, f)))
                             .filter(|(p, f)| names::code_lang(p, f.lang) == LangId::TypeScript)
                             .flat_map(|(_, f)| f.fn_aliases.iter()),
                     )

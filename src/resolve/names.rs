@@ -593,12 +593,13 @@ impl QuerySession {
         symbol: &str,
         candidates: &[PathBuf],
     ) -> Vec<String> {
-        let Some(facts) = self.files.get(path).cloned() else {
+        let Some(f) = self.files.get(path) else {
             return Vec::new();
         };
-        if code_lang(&facts.path, facts.lang) != LangId::TypeScript {
+        if code_lang(&f.path, f.lang) != LangId::TypeScript {
             return Vec::new();
         }
+        let facts = f.clone();
         let mut out = Vec::new();
         for imp in &facts.imports {
             if imp.local_name == symbol

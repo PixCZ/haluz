@@ -1162,24 +1162,26 @@ impl QuerySession {
             return None;
         }
         let bt = normalize_type_name(cs_name(t));
-        let cs = || self.files.values().filter(|f| f.lang == LangId::CSharp);
-        let modes: Vec<&str> = match cs()
-            .flat_map(|f| &f.generics.variance)
-            .find(|(n, _)| *n == bt)
-        {
-            Some((_, m)) => m.clone(),
-            None if cs().any(|f| f.generics.params.iter().any(|(n, _)| *n == bt)) => {
-                vec![""; ta.len()]
-            }
-            None => return None,
-        };
+        let homes = self.declaring_facts(&bt, LangId::CSharp);
+        let modes: Vec<&str> =
+            match (homes.iter().flat_map(|f| &f.generics.variance)).find(|(n, _)| *n == bt) {
+                Some((_, m)) => m.clone(),
+                None if homes
+                    .iter()
+                    .any(|f| f.generics.params.iter().any(|(n, _)| *n == bt)) =>
+                {
+                    vec![""; ta.len()]
+                }
+                None => return None,
+            };
         if modes.len() != ta.len() {
             return None;
         }
         let kind = |n: &str| {
-            cs().flat_map(|f| &f.types)
-                .find(|td| td.name == normalize_type_name(n))
-                .map(|td| td.kind)
+            let n = normalize_type_name(n);
+            (self.named_type_defs(&n).into_iter())
+                .find(|(f, td)| f.lang == LangId::CSharp && td.name == n)
+                .map(|(_, td)| td.kind)
         };
         let known = |x: &str| {
             let x = cs_name(x);
@@ -1217,7 +1219,6 @@ impl QuerySession {
     /// type's from `generics.supers`, a table type's from `CS_FRAMEWORK_TYPES`); the flag says
     /// every visited name is a loaded C# type or a table entry.
     pub(super) fn cs_ancestry(&self, raw: &str) -> (Vec<String>, bool) {
-        let cs = || self.files.values().filter(|f| f.lang == LangId::CSharp);
         let mut seen = vec![squeeze(raw.trim().trim_end_matches('?'))];
         let mut complete = true;
         let mut i = 0;
@@ -1229,13 +1230,14 @@ impl QuerySession {
                 Some(el) => vec![el.to_string()],
                 None => generic_args(&cur).into_iter().map(str::to_string).collect(),
             };
-            let bases: Vec<String> = if cs().any(|f| f.types.iter().any(|t| t.name == name)) {
-                let params = (cs().flat_map(|f| &f.generics.params))
+            let homes = self.declaring_facts(&name, LangId::CSharp);
+            let bases: Vec<String> = if !homes.is_empty() {
+                let params = (homes.iter().flat_map(|f| &f.generics.params))
                     .find(|(n, _)| *n == name)
                     .map(|(_, p)| p.clone())
                     .unwrap_or_default();
                 let subst: Vec<(String, String)> = params.into_iter().zip(args).collect();
-                (cs().flat_map(|f| &f.generics.supers))
+                (homes.iter().flat_map(|f| &f.generics.supers))
                     .filter(|s| s.0 == name)
                     .map(|(_, sup, sargs)| {
                         let sargs: Vec<String> =
@@ -1278,19 +1280,26 @@ impl QuerySession {
     // not read.
     pub(super) fn cs_query_element(&self, facts: &FileFacts, raw: &str) -> Option<String> {
         let name = normalize_type_name(raw);
-        let cs = || self.files.values().filter(|f| f.lang == LangId::CSharp);
-        if !cs().any(|f| f.types.iter().any(|t| t.name == name)) {
+        if self.declaring_facts(&name, LangId::CSharp).is_empty() {
             return None;
         }
         let subst = self.generic_subst(facts, raw);
         let mut found: Option<String> = None;
-        for s in cs().flat_map(|f| &f.symbols).filter(|s| {
-            s.kind == SymbolKind::Method
-                && s.trait_name.is_none()
-                && s.owner_type.as_deref() == Some(name.as_str())
-                && matches!(s.name.as_str(), "Select" | "Where")
-                && s.params.len() == 1
-        }) {
+        // Either name may come first: a differing element returns `None` whichever is seen first.
+        let by_name = self
+            .named_members("Select")
+            .chain(self.named_members("Where"));
+        for s in by_name
+            .filter(|(f, _)| f.lang == LangId::CSharp)
+            .map(|(_, s)| s)
+            .filter(|s| {
+                s.kind == SymbolKind::Method
+                    && s.trait_name.is_none()
+                    && s.owner_type.as_deref() == Some(name.as_str())
+                    && matches!(s.name.as_str(), "Select" | "Where")
+                    && s.params.len() == 1
+            })
+        {
             let tps = cs_tps(s);
             let Some(p) = cs_written(s).and_then(|w| w.first().cloned()) else {
                 continue;
@@ -1324,11 +1333,7 @@ impl QuerySession {
         defs: &[MatchedDef],
     ) -> Option<Option<Confidence>> {
         let (walk, complete) = self.cs_ancestry(raw);
-        let repo = |n: &str| {
-            (self.files.values())
-                .filter(|f| f.lang == LangId::CSharp)
-                .any(|f| f.types.iter().any(|t| t.name == n))
-        };
+        let repo = |n: &str| !self.declaring_facts(n, LangId::CSharp).is_empty();
         let table: Vec<&CsFramework> = walk
             .iter()
             .map(|e| cs_head(e))
@@ -1353,14 +1358,15 @@ impl QuerySession {
             || table.iter().any(|(_, _, _, ms)| ms.contains(&callee));
         let linq = crate::lang::ELEMENT_LAMBDA_METHODS.contains(&callee)
             || ELEMENT_PRESERVING_METHODS.contains(&callee);
-        let rival = (self.files.values().filter(|f| f.lang == LangId::CSharp)).any(|f| {
-            f.symbols.iter().enumerate().any(|(i, s)| {
-                s.trait_name.is_some()
-                    && s.name == callee
-                    && arity_fits(s, call.args.len() + 1)
-                    && !defs.iter().any(|d| d.path == f.path && d.sym_idx == i)
-                    && fits(s)
-            })
+        let rival = self.named_members(callee).any(|(f, s)| {
+            f.lang == LangId::CSharp
+                && s.trait_name.is_some()
+                && s.name == callee
+                && arity_fits(s, call.args.len() + 1)
+                && !defs.iter().any(|d| {
+                    d.path == f.path && f.symbols.get(d.sym_idx).is_some_and(|x| std::ptr::eq(x, s))
+                })
+                && fits(s)
         });
         let mut label = match instance_named || linq || rival || !complete {
             true => Confidence::Probable,
@@ -1378,7 +1384,6 @@ impl QuerySession {
 
     /// `t` seen as its supertype `target`, with the arguments substituted along the way.
     fn cs_super_inst(&self, t: &str, target: &str) -> Option<String> {
-        let cs = || self.files.values().filter(|f| f.lang == LangId::CSharp);
         let mut queue: Vec<(String, Vec<String>)> = vec![(
             normalize_type_name(t),
             generic_args(t).into_iter().map(str::to_string).collect(),
@@ -1394,13 +1399,15 @@ impl QuerySession {
             if !seen.insert(ty.clone()) {
                 continue;
             }
-            let params: Vec<String> = cs()
-                .flat_map(|f| &f.generics.params)
+            let homes = self.declaring_facts(&ty, LangId::CSharp);
+            let params: Vec<String> = (homes.iter().flat_map(|f| &f.generics.params))
                 .find(|(n, _)| *n == ty)
                 .map(|(_, ps)| ps.clone())
                 .unwrap_or_default();
             let subst: Vec<(String, String)> = params.into_iter().zip(args).collect();
-            for (_, sup, sargs) in cs().flat_map(|f| &f.generics.supers).filter(|s| s.0 == ty) {
+            for (_, sup, sargs) in
+                (homes.iter().flat_map(|f| &f.generics.supers)).filter(|s| s.0 == ty)
+            {
                 let next = sargs.iter().map(|a| apply_subst(a, &subst)).collect();
                 queue.push((normalize_type_name(sup), next));
             }
@@ -1443,19 +1450,15 @@ impl QuerySession {
         }
         let (bt, bp) = (normalize_type_name(t), normalize_type_name(p));
         let kind = |n: &str| {
-            self.files
-                .values()
-                .flat_map(|f| &f.types)
-                .find(|td| td.name == n)
-                .map(|td| td.kind)
+            (self.named_type_defs(n).into_iter())
+                .find(|(_, td)| td.name == n)
+                .map(|(_, td)| td.kind)
         };
         // shortcut: a user-defined `implicit operator` is not followed; a type declared in a file
         // that has one is unknown.
         let converts = |n: &str| {
-            self.files.values().any(|f| {
-                f.types.iter().any(|td| td.name == n)
-                    && f.symbols.iter().any(|s| s.name == "op_Implicit")
-            })
+            self.named_members("op_Implicit")
+                .any(|(f, s)| s.name == "op_Implicit" && f.types.iter().any(|td| td.name == n))
         };
         if converts(&bt) || converts(&bp) {
             return None;
@@ -2032,8 +2035,9 @@ impl QuerySession {
                     continue;
                 }
                 // A nested type also sees the type parameters of the generic types around it.
-                let outers: Vec<String> = files()
+                let outers: Vec<String> = std::iter::once(facts)
                     .filter(|f| f.types.iter().any(|t| t.name == name))
+                    .chain(self.declaring_facts(&name, facts.lang))
                     .flat_map(|f| lexical_outers(f, &name))
                     .collect();
                 let type_params: Vec<&str> = files()
@@ -2088,8 +2092,12 @@ impl QuerySession {
     ) -> Option<String> {
         let methods = || {
             std::iter::once(facts)
-                .chain(self.files.values().filter(|f| f.lang == LangId::CSharp))
                 .flat_map(|f| &f.symbols)
+                .chain(
+                    (self.named_members(method))
+                        .filter(|(f, _)| f.lang == LangId::CSharp)
+                        .map(|(_, s)| s),
+                )
                 .filter(|s| {
                     s.kind == SymbolKind::Method && s.trait_name.is_some() && s.name == method
                 })
@@ -2898,9 +2906,13 @@ impl QuerySession {
     ) {
         // Only a method with type parameters of its own infers from them.
         let generic = std::iter::once(facts)
-            .chain(self.files.values())
             .filter(|f| f.lang == LangId::CSharp)
             .flat_map(|f| &f.symbols)
+            .chain(
+                (self.named_members(method))
+                    .filter(|(f, _)| f.lang == LangId::CSharp)
+                    .map(|(_, s)| s),
+            )
             .any(|s| s.name == method && !s.decl.type_params.is_empty());
         if !generic {
             return;
@@ -2970,10 +2982,8 @@ impl QuerySession {
         owner: &str,
     ) -> Option<Option<String>> {
         let defs: Vec<(&FileFacts, &SymbolDef)> = self
-            .files
-            .values()
-            .filter(|f| f.lang == LangId::CSharp)
-            .flat_map(|f| f.symbols.iter().map(move |s| (f, s)))
+            .named_members("this")
+            .filter(|(f, _)| f.lang == LangId::CSharp)
             .filter(|(_, s)| {
                 s.kind == SymbolKind::Method
                     && s.name == "this"

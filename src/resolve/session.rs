@@ -91,6 +91,7 @@ impl QuerySession {
             dart_uris: HashMap::new(),
             named_types: HashMap::new(),
             members: HashMap::new(),
+            fn_alias_files: HashMap::new(),
             rule_scan: None,
             rules_cut: false,
             rules_unjudged: false,
@@ -252,6 +253,7 @@ impl QuerySession {
             self.sources.clear();
             self.named_types.clear();
             self.members.clear();
+            self.fn_alias_files.clear();
             self.receiver_memo.clear();
             self.inferred_returns.clear();
         }
