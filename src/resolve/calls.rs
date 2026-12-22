@@ -1223,7 +1223,8 @@ impl QuerySession {
                         });
                         let implicit = matches!(recv, ReceiverExpr::This)
                             && super::callees::implicit_this(facts.lang);
-                        if !matches!(how.as_str(), "static" | "global")
+                        if (!matches!(how.as_str(), "static" | "global")
+                            || self.ts_external_binding(path, facts, recv))
                             && facts.lang != LangId::Kotlin
                             && !own
                             && !implicit

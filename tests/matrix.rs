@@ -1012,6 +1012,25 @@ test "saves" {
 /// Go interface methods and package-qualified types, module constants in outlines, and
 /// queries by an import alias.
 const GAPS: &[Case] = &[
+    // `x = require('pkg')` is not the repository's `format`; a relative module still is.
+    Case {
+        lang: "js-package-receiver",
+        files: &[
+            (
+                "lib/mine.js",
+                "function format(x) { return x; }\nexports.format = format;\n",
+            ),
+            (
+                "use.js",
+                "var ct = require('content-type');\nimport pkg from 'some-pkg';\nvar mine = require('./lib/mine');\nfunction a(x) {\n  ct.format(x); // p-require\n  pkg.format(x); // p-import\n  mine.format(x); // p-local\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("format", "// p-require", "probable"),
+            Has("format", "// p-import", "probable"),
+            Has("format", "// p-local", "exact"),
+        ],
+    },
     Case {
         lang: "rust-spec-blanket-param",
         files: &[(
@@ -2188,6 +2207,43 @@ Val.check(); // n-qualified
             "doc.First()->Next()->ToUnknown()",
             "exact: Node",
         )],
+    },
+    // A call on an overload set: `exact` when every overload returns the one type (const and
+    // non-const pairs), `probable` for each type when they differ.
+    Case {
+        lang: "cpp-rules-call-on-an-overload-set",
+        files: &[(
+            "main.cpp",
+            r#"struct A { void go(int) {} };
+struct B { void go(int) {} };
+struct Node {
+    const A* first() const { return 0; }
+    A* first() { return 0; }
+    A* pick(const char*) { return 0; }
+    B* pick(int) { return 0; }
+    A* turn() { return 0; }
+    B* turn() const { return 0; }
+};
+struct Sub : Node { B* first() { return 0; } };
+void chained() { Node n; n.first()->go(1); }
+void nested(Node* n) { n->first()->go(2); }
+void by_argument(Node n) { n.pick(1)->go(3); }
+void by_receiver(const Node& n) { n.turn()->go(4); }
+void hidden(Sub s) { s.first()->go(5); }
+"#,
+        )],
+        checks: &[
+            Has("A.go", "go(1)", "exact: A"),
+            Has("A.go", "go(2)", "exact: A"),
+            Not("B.go", "go(1)", "B"),
+            Not("B.go", "go(2)", "B"),
+            Has("B.go", "go(3)", "probable: B"),
+            Not("A.go", "go(3)", "exact"),
+            Has("B.go", "go(4)", "probable: B"),
+            Not("A.go", "go(4)", "exact"),
+            Has("B.go", "go(5)", "exact: B"),
+            Not("A.go", "go(5)", "A"),
+        ],
     },
     // C++ twins in nested namespaces of one innermost name: `a::util` and `b::util` are two.
     Case {

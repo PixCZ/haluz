@@ -535,6 +535,30 @@ impl QuerySession {
     }
 
     /// TS: the declaration (file, name) an import of `from` binds to, through re-exports.
+    /// TS/JS: `x` in `x.f()` is bound to a package the repository does not hold
+    /// (`x = require('content-type')`), so a free function `f` of the repository is only a guess.
+    pub(super) fn ts_external_binding(
+        &mut self,
+        path: &Path,
+        facts: &FileFacts,
+        recv: &ReceiverExpr,
+    ) -> bool {
+        let lang = code_lang(&facts.path, facts.lang);
+        let ReceiverExpr::Ident(name) = recv else {
+            return false;
+        };
+        let Some(imp) = (facts.imports.iter())
+            .find(|i| i.local_name == *name && lang.is_ts_js())
+            .filter(|i| !i.module_path.starts_with(['.', '/']))
+            .filter(|i| !i.module_path.starts_with(TS_NAMESPACE))
+            .cloned()
+        else {
+            return false;
+        };
+        self.imported_files(path, LangId::TypeScript, &imp)
+            .is_empty()
+    }
+
     pub(super) fn ts_import_origin(
         &mut self,
         from: &Path,
