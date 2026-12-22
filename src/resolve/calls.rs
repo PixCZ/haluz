@@ -1438,10 +1438,6 @@ impl QuerySession {
         )
     }
 
-    /// Methods used as values (`r.Get(path, h.List)`, `this::save`): listed only where the
-    /// receiver resolves to a type that defines the method (or, without a receiver, where a
-    /// free function of that name exists), so `foo(x.length)` never shows up as `length`.
-    #[allow(clippy::too_many_arguments)]
     /// C# and Java: what a signature query (`Ov.F(A)`) competes among: every same-named method
     /// (and, for Java, constructor) of the queried symbols' type, in its files (also another
     /// `partial` part), for Java the non-private methods of ancestors it does not override, and
@@ -1511,6 +1507,9 @@ impl QuerySession {
         own.into_iter().map(|(f, s)| make(f, s)).collect()
     }
 
+    /// Methods used as values (`r.Get(path, h.List)`, `this::save`): listed only where the
+    /// receiver resolves to a type that defines the method (or, without a receiver, where a
+    /// free function of that name exists), so `foo(x.length)` never shows up as `length`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn match_method_refs(
         &mut self,
