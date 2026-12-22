@@ -1031,6 +1031,71 @@ const GAPS: &[Case] = &[
             Has("format", "// p-local", "exact"),
         ],
     },
+    // A bare specifier can name the repository's own module: a tsconfig alias, a bundler's
+    // `~/`, a `baseUrl` path, a workspace package by plain version. A declared dependency, a
+    // package of a similar name and a single imported value stay guesses.
+    Case {
+        lang: "ts-aliased-module-receiver",
+        files: &[
+            (
+                "tsconfig.json",
+                "{\"compilerOptions\": {\"paths\": {\"*\": [\"types/*\"], \"@lib/*\": [\"src/util/*\"], \"re\": [\"src/re\"]}}}",
+            ),
+            (
+                "package.json",
+                "{\"author\": {\"name\": \"x\"}, \"name\": \"root\", \"dependencies\": {\"util\": \"1\", \"re-dom\": \"1\"}}",
+            ),
+            (
+                "packages/core/package.json",
+                "{\"author\": {\"name\": \"x\"}, \"name\": \"@acme/core\"}",
+            ),
+            (
+                "packages/web/package.json",
+                "{\"name\": \"@acme/web\", \"dependencies\": {\"@acme/core\": \"^1.0.0\"}}",
+            ),
+            (
+                "packages/core/src/index.ts",
+                "export function weigh(a: string) { return a; }\n",
+            ),
+            (
+                "packages/web/src/main.ts",
+                "import * as core from '@acme/core';\nimport { client } from '@acme/core';\nexport const w = core.weigh('a'); // am-package\nexport const v = client.weigh('a'); // am-value\n",
+            ),
+            (
+                "src/util/text.ts",
+                "export function shape(a: string) { return a; }\n",
+            ),
+            (
+                "src/app/a.ts",
+                "import * as lib from '@lib/text';\nimport * as tilde from '~/util/text';\nimport * as based from 'util/text';\nimport * as other from '@util/text';\nimport * as at from '@/util/text';\nexport const a = lib.shape('a'); // am-paths\nexport const b = tilde.shape('a'); // am-tilde\nexport const c = based.shape('a'); // am-dependency\nexport const d = other.shape('a'); // am-scope\nexport const e = at.shape('a'); // am-at\n",
+            ),
+            (
+                "src/other/b.ts",
+                "import * as based from 'app/kit';\nimport * as esm from 'app/kit/cut.js';\nimport * as dom from 're-dom';\nexport const g = based.kitted('a'); // am-base-url\nexport const h = based.chop('a'); // am-barrel\nexport const i = esm.chop('a'); // am-esm\nexport const j = dom.chop('a'); // am-prefix\n",
+            ),
+            (
+                "src/app/kit/index.ts",
+                "export * from './cut';\nexport function kitted(a: string) { return a; }\n",
+            ),
+            (
+                "src/app/kit/cut.ts",
+                "export function chop(a: string) { return a; }\n",
+            ),
+        ],
+        checks: &[
+            Has("shape", "// am-paths", "exact"),
+            Has("shape", "// am-tilde", "exact"),
+            Has("shape", "// am-at", "exact"),
+            Has("shape", "// am-dependency", "probable"),
+            Has("shape", "// am-scope", "probable"),
+            Has("weigh", "// am-package", "exact"),
+            Has("weigh", "// am-value", "probable"),
+            Has("kitted", "// am-base-url", "exact"),
+            Has("chop", "// am-barrel", "exact"),
+            Has("chop", "// am-esm", "exact"),
+            Has("chop", "// am-prefix", "probable"),
+        ],
+    },
     Case {
         lang: "rust-spec-blanket-param",
         files: &[(

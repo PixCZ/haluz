@@ -534,7 +534,6 @@ impl QuerySession {
         declares.then(|| (file.to_path_buf(), name.to_string()))
     }
 
-    /// TS: the declaration (file, name) an import of `from` binds to, through re-exports.
     /// TS/JS: `x` in `x.f()` is bound to a package the repository does not hold
     /// (`x = require('content-type')`), so a free function `f` of the repository is only a guess.
     pub(super) fn ts_external_binding(
@@ -542,6 +541,7 @@ impl QuerySession {
         path: &Path,
         facts: &FileFacts,
         recv: &ReceiverExpr,
+        defs: &[MatchedDef],
     ) -> bool {
         let lang = code_lang(&facts.path, facts.lang);
         let ReceiverExpr::Ident(name) = recv else {
@@ -557,8 +557,13 @@ impl QuerySession {
         };
         self.imported_files(path, LangId::TypeScript, &imp)
             .is_empty()
+            // shortcut: a default import and `x = require(..)` look like a single imported value
+            // (`{ client }`, whose `f` is a method) and stay guesses, until `Import` tells them
+            // apart.
+            && !(imp.original_name == "*" && self.npm_may_name_file(path, &imp.module_path, defs))
     }
 
+    /// TS: the declaration (file, name) an import of `from` binds to, through re-exports.
     pub(super) fn ts_import_origin(
         &mut self,
         from: &Path,

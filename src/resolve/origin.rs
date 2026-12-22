@@ -9,10 +9,12 @@ use crate::lang::ts_js::TS_NAMESPACE;
 /// What the `tsconfig*.json`, `package.json` and `Cargo.toml` files of one directory declare.
 #[derive(Default, Clone)]
 pub(super) struct NpmDir {
-    /// tsconfig `paths` keys without their `*`: `@core/`, `@core`.
+    /// tsconfig `paths` keys: `@core/*`, `@core`.
     aliases: Vec<String>,
     /// Declared dependencies, each with whether it is the repo's own (`workspace:`, `file:`).
     deps: Vec<(String, bool)>,
+    /// `package.json` name.
+    npm_package: Option<String>,
     /// `Cargo.toml` `[package]` name.
     crate_name: Option<String>,
     /// `go.mod` module path.
@@ -217,35 +219,10 @@ impl QuerySession {
             .map(|i| i.local_name.clone())
             .unwrap_or_default();
         let found = |s: &mut Self| s.repo_class(&name, facts).is_some();
-        let mut dirs: Vec<PathBuf> = path
-            .ancestors()
-            .skip(1)
-            .take_while(|d| d.starts_with(&self.root))
-            .map(Path::to_path_buf)
-            .collect();
-        if dirs.is_empty() {
-            dirs.extend(path.parent().map(Path::to_path_buf));
-        }
-        let configs: Vec<NpmDir> = dirs.iter().map(|d| self.npm_dir(d)).collect();
-        if configs
-            .iter()
-            .flat_map(|c| &c.aliases)
-            .any(|a| module == a.trim_end_matches('/') || module.starts_with(a.as_str()))
-        {
-            return found(self).then_some(true);
-        }
-        let package = npm_package_name(module);
-        if let Some(own) = configs
-            .iter()
-            .flat_map(|c| &c.deps)
-            .find(|(d, _)| *d == package)
-            .map(|(_, own)| *own)
-        {
-            return if own {
-                found(self).then_some(true)
-            } else {
-                Some(false)
-            };
+        match self.npm_declares(path, module) {
+            Some(true) => return found(self).then_some(true),
+            Some(false) => return Some(false),
+            None => {}
         }
         // `@scope/pkg` that no alias names is a package even when a repo folder shares its last
         // segment (`@nestjs/common`, `src/common/`); a deeper `@app/web/services/x` whose tail
@@ -263,6 +240,80 @@ impl QuerySession {
         } else {
             Some(false)
         }
+    }
+
+    /// What the configs above `path` say of a bare module specifier: `Some(true)` for a tsconfig
+    /// `paths` alias or a workspace package, `Some(false)` for a registry package.
+    fn npm_declares(&mut self, path: &Path, module: &str) -> Option<bool> {
+        let mut dirs: Vec<PathBuf> = path
+            .ancestors()
+            .skip(1)
+            .take_while(|d| d.starts_with(&self.root))
+            .map(Path::to_path_buf)
+            .collect();
+        if dirs.is_empty() {
+            dirs.extend(path.parent().map(Path::to_path_buf));
+        }
+        let configs: Vec<NpmDir> = dirs.iter().map(|d| self.npm_dir(d)).collect();
+        // shortcut: where a key points is not read, so one mapped into `node_modules` counts as
+        // the repository's; read the `paths` values when that shows up.
+        let aliased = (configs.iter().flat_map(|c| &c.aliases)).any(|key| {
+            match key.strip_suffix('*') {
+                // A catch-all says nothing about one module.
+                Some("") => false,
+                Some(p) => module.starts_with(p) || module == p.trim_end_matches('/'),
+                None => module == key,
+            }
+        });
+        if aliased {
+            return Some(true);
+        }
+        let package = npm_package_name(module);
+        (configs.iter().flat_map(|c| &c.deps))
+            .find(|(d, _)| *d == package)
+            .map(|(_, own)| *own)
+    }
+
+    /// Whether a bare module specifier no file was found for may still name a file of `defs`: a
+    /// declared alias, an alias a bundler defines, or the package a definition lives in (npm
+    /// and Yarn workspaces depend on it by a plain version).
+    pub(super) fn npm_may_name_file(
+        &mut self,
+        path: &Path,
+        module: &str,
+        defs: &[MatchedDef],
+    ) -> bool {
+        // No registry package can be named so.
+        if module.starts_with(['~', '#']) || module.starts_with("@/") {
+            return true;
+        }
+        let package = Some(npm_package_name(module));
+        let root = self.root.clone();
+        let own = defs.iter().any(|d| {
+            let mut dirs = (d.path.ancestors().skip(1)).take_while(|p| p.starts_with(&root));
+            // The nearest `package.json` with a name is the file's package.
+            dirs.find_map(|p| self.npm_dir(p).npm_package) == package
+        });
+        if own {
+            return true;
+        }
+        let declared = self.npm_declares(path, module);
+        let by_tail = || {
+            // `utils/text` (tsconfig `baseUrl`), `@app/web/services/x`: the tail names the file,
+            // or a directory whose index passes the file's exports on.
+            // shortcut: a one-segment `baseUrl` module (`utils`) reads as a package.
+            let (dir, file) = module.rsplit_once('/')?;
+            let file = [".js", ".ts", ".mjs", ".cjs", ".jsx", ".tsx"]
+                .iter()
+                .find_map(|x| file.strip_suffix(x))
+                .unwrap_or(file);
+            let tail = Path::new(dir.rsplit('/').next()?).join(file);
+            Some(defs.iter().any(|d| {
+                d.path.with_extension("").ends_with(&tail)
+                    || d.path.parent().is_some_and(|p| p.ends_with(&tail))
+            }))
+        };
+        declared.or_else(by_tail).unwrap_or(false)
     }
 
     /// The package name of the nearest `Cargo.toml` above `path` inside the root.
@@ -366,11 +417,7 @@ impl QuerySession {
             "jsconfig.json",
         ] {
             if let Some(text) = read(f) {
-                out.aliases.extend(
-                    object_keys(&text, "\"paths\"")
-                        .into_iter()
-                        .map(|k| k.trim_end_matches('*').to_string()),
-                );
+                out.aliases.extend(object_keys(&text, "\"paths\""));
             }
         }
         out.crate_name = read("Cargo.toml").and_then(|t| cargo_package_name(&t));
@@ -383,6 +430,10 @@ impl QuerySession {
             Some(n.trim().trim_matches(['"', '\'']).to_string())
         });
         if let Some(text) = read("package.json") {
+            // The top-level member, not an author's name.
+            out.npm_package = (object_entries(&format!("\"\":{text}"), "\"\"").into_iter())
+                .find(|(k, _)| k == "name")
+                .map(|(_, v)| v);
             for section in [
                 "\"dependencies\"",
                 "\"devDependencies\"",
