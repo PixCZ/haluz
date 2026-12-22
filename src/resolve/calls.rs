@@ -269,7 +269,8 @@ impl QuerySession {
             .filter(|f| rules::decided(&langs, headers, f))
             .filter(|f| {
                 let refs = f.method_refs.iter().filter(|_| f.lang == LangId::Go);
-                f.calls.iter().chain(refs).any(|c| c.callee_name == symbol)
+                (f.calls.iter().chain(refs))
+                    .any(|c| c.callee_name == symbol || rules::aliased_call(f, c, symbol))
             })
             .map(|f| match f.lang {
                 LangId::C => LangId::Cpp,

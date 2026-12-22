@@ -15,6 +15,7 @@ mod dart;
 mod facts;
 mod go;
 mod homes;
+mod rust;
 mod solve;
 mod types;
 
@@ -29,9 +30,10 @@ use self::cxx::{crtp_call, cxx_cast, dot_call, method_call, path_call, qualified
 use self::facts::{Builder, Consts, Funcs, Id, Input, Strings};
 use self::go::{go_literal, go_method_sig, go_sigs_compatible};
 use self::homes::{ANY, LIB};
+use self::rust::{mod_at, mod_imports};
 use self::solve::solve;
 use self::types::{ELEM_METHODS, PASSTHROUGH};
-use crate::ir::{ArgExpr, CallSite, FileFacts, LangId, ReceiverExpr, SymbolDef};
+use crate::ir::{ArgExpr, CallSite, FileFacts, LangId, ReceiverExpr, SymbolDef, TypeKind};
 use crate::resolve::twins::match_ns;
 use crate::resolve::{Confidence, in_module, module_dir_name};
 
@@ -143,6 +145,17 @@ enum How {
     Other,
 }
 
+/// A bare call of an `as` alias of `name`, written in a file that imports it.
+pub(super) fn aliased_call(f: &FileFacts, c: &CallSite, name: &str) -> bool {
+    f.lang == LangId::Rust
+        && c.receiver.is_none()
+        && f.imports.iter().any(|i| {
+            i.local_name == c.callee_name
+                && i.original_name == name
+                && i.local_name != i.original_name
+        })
+}
+
 /// Calls of `owner.name` (`owner` empty for a free function) among `files` (facts, source):
 /// `(file index, call index, label, reason)`, plus the type and function names whose
 /// declarations the rules looked up (the next round loads the files declaring them), and the
@@ -175,6 +188,10 @@ pub(super) fn callers<'a>(
         trait_supers: flags.trait_supers,
         tparams: Vec::new(),
     };
+    let owner_trait = rust
+        && files
+            .iter()
+            .any(|(f, _)| (f.types.iter()).any(|t| t.name == owner && t.kind == TypeKind::Trait));
     let mut sites = Vec::new();
     let mut path_calls = HashSet::new();
     let mut qual_calls = HashSet::new();
@@ -183,8 +200,16 @@ pub(super) fn callers<'a>(
     let mut sym_base: Id = 0;
     for (fi, (f, src)) in files.iter().enumerate() {
         let decided = only.is_none_or(|o| decided(o.langs, o.headers, f));
+        // Rust: a bare `g()` where the file imports `use p::m as g` (also a `pub use` that a glob
+        // re-exports) calls `m`.
+        // Site(c) <- Flag(4), CallBare(c), CallName(c, g), CallFile(c, fi), Import(fi, g, m), Query(_, m).
+        // shortcut: the alias must be in the calling file's imports; one made in another file
+        // and reached through a glob is not followed, and a file that never writes `m` is no
+        // candidate; upgrade with `Homes::means` and a candidate scan of the alias.
         let site = |c: &&CallSite| {
-            decided && c.callee_name == name && !skip.contains(&(f.path.clone(), c.line))
+            decided
+                && (c.callee_name == name || rust && aliased_call(f, c, name))
+                && !skip.contains(&(f.path.clone(), c.line))
         };
         // Go: a method value (`f := t.M`, `r.Get(p, h.List)`) is judged as a call of it; its
         // index follows the calls'.
@@ -251,6 +276,7 @@ pub(super) fn callers<'a>(
                 sites.push((fi, ci));
                 continue;
             }
+            // The source at the call reads the name as written (an alias for a Rust `use .. as`).
             match &c.receiver {
                 Some(_) if let Some(e) = ext.filter(|_| declared) => {
                     let e = b.ty(e, s, c.byte_offset);
@@ -272,7 +298,7 @@ pub(super) fn callers<'a>(
                     b.how_ty.insert(e, "cast");
                     b.i.call_recv.push((id, e));
                 }
-                None if method_call(src, c.byte_offset, name, cxx) => {
+                None if method_call(src, c.byte_offset, c.callee_name.as_str(), cxx) => {
                     let e = b.node(s, c.byte_offset);
                     b.i.call_recv.push((id, e));
                     if cxx && crtp_call(src, c.byte_offset, name) {
@@ -281,7 +307,7 @@ pub(super) fn callers<'a>(
                 }
                 None => b.i.call_bare.push(id),
             }
-            if path_call(src, c.byte_offset, name) {
+            if path_call(src, c.byte_offset, c.callee_name.as_str()) {
                 path_calls.insert(id);
             }
             // OpenArg(c) <- Flag(4), CallAt(c, s), Arg(c, 0, n), Param(s, n, p), TypeParam(s, p).
@@ -296,7 +322,24 @@ pub(super) fn callers<'a>(
             {
                 b.i.open_arg.insert(id);
             }
-            if qualified_call(src, c.byte_offset, name, cxx) {
+            // Rust: a trait's method is called on a concrete type only where the trait is in scope:
+            // imported (also `as _`) or declared in the call's module, or maybe by a glob import.
+            // Unseen(c) <- Flag(4), Query(o, _), TraitDef(o), CallAt(c, fi, at), !ModImport(fi, at, o),
+            //     !ModImport(fi, at, "*"), !ModDecl(fi, at, o).
+            if owner_trait
+                && c.receiver.is_some()
+                && !mod_imports(f, c.byte_offset).any(|i| {
+                    i.local_name == "*" || i.local_name == owner || i.original_name == owner
+                })
+                && !(f.types.iter()).any(|t| {
+                    t.name == owner
+                        && t.kind == TypeKind::Trait
+                        && mod_at(f, t.span.start_byte) == mod_at(f, c.byte_offset)
+                })
+            {
+                b.i.trait_unseen.insert(id);
+            }
+            if qualified_call(src, c.byte_offset, c.callee_name.as_str(), cxx) {
                 qual_calls.insert(id);
             }
             if cxx && c.receiver.is_some() && dot_call(src, c.byte_offset, name) {

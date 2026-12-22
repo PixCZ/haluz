@@ -118,6 +118,8 @@ pub(super) struct Input {
     pub(super) cfg_fn: Vec<Id>,
     /// `OpenArg(c)`: a call whose first argument is a parameter typed by a type parameter.
     pub(super) open_arg: HashSet<Id>,
+    /// `Unseen(c)`: the queried trait is not in scope at call `c` (Rust).
+    pub(super) trait_unseen: HashSet<Id>,
     /// `SelfStep(t, m, k)`: `t`'s inherent or trait-declared method `m` takes `self` at
     /// autoref step `k` (0 by value, 1 `&self`, 2 `&mut self`).
     pub(super) self_step: Vec<(Id, Id, u8)>,

@@ -1135,6 +1135,10 @@ pub struct Generics {
     pub ts_defaults: Vec<(String, String, String)>,
     /// TS: `declare module "./m" { .. }`: the specifier and the block's start and end byte.
     pub ts_augments: Vec<(String, usize, usize)>,
+    /// Rust: the byte span of each inline `mod m { .. }` item of the file.
+    pub rust_mods: Vec<(usize, usize)>,
+    /// Rust: each import's index in `FileFacts::imports` and the byte its `use` starts at.
+    pub rust_use_at: Vec<(usize, usize)>,
 }
 
 /// Name, aliased type, the declaration's byte, and in a block or a class body the bytes where

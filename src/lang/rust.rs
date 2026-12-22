@@ -14,7 +14,7 @@ use crate::lang::{
     LanguageLayer, callback_param_locals, compact_signature, decl_type_params,
     element_lambda_locals_in, find_enclosing_scope, memo_receiver, named, named_child_count,
     node_span, node_text, path_receiver, reassign, receiver_link, type_alias_import, unwrap_parens,
-    written_type,
+    written_type, written_type_args,
 };
 use crate::text::is_ident;
 
@@ -85,6 +85,8 @@ fn walk(
                 for im in facts.imports.get_mut(from..).into_iter().flatten() {
                     im.module_path = file_relative(&im.module_path, inline);
                 }
+                let at = node.start_byte();
+                (facts.generics.rust_use_at).extend((from..facts.imports.len()).map(|i| (i, at)));
             }
             return;
         }
@@ -439,7 +441,7 @@ fn walk(
         "scoped_identifier" | "scoped_type_identifier" if variant_path(node, src) => {
             if let (Some(name), Some(recv)) = (
                 node.child_by_field_name("name"),
-                (node.child_by_field_name("path")).and_then(|p| path_receiver(p, src)),
+                (node.child_by_field_name("path")).and_then(|p| rust_path_receiver(p, src)),
             ) {
                 facts.calls.push(CallSite {
                     type_args: Vec::new(),
@@ -476,6 +478,9 @@ fn walk(
                     byte_offset: node.start_byte(),
                 });
             }
+        }
+        "mod_item" if node.child_by_field_name("body").is_some() => {
+            (facts.generics.rust_mods).push((node.start_byte(), node.end_byte()));
         }
         "macro_invocation" => {
             let mut cursor = node.walk();
@@ -1045,7 +1050,7 @@ fn extract_call(
     let Some(func) = node.child_by_field_name("function") else {
         return;
     };
-    let func = unwrap_parens(func);
+    let (func, type_args) = callee(unwrap_parens(func), src);
     let (callee_name, receiver, line) = match func.kind() {
         "field_expression" => {
             let Some(field) = func.child_by_field_name("field") else {
@@ -1066,7 +1071,7 @@ fn extract_call(
             };
             let recv = func
                 .child_by_field_name("path")
-                .and_then(|p| path_receiver(p, src));
+                .and_then(|p| rust_path_receiver(p, src));
             (
                 node_text(name_node, src).to_string(),
                 recv,
@@ -1117,7 +1122,7 @@ fn extract_call(
         .unwrap_or_default();
 
     facts.calls.push(CallSite {
-        type_args: Vec::new(),
+        type_args,
         ref_args: 0,
         callee_name,
         receiver,
@@ -1560,11 +1565,18 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
             ctor_type(node, src).map(TypeSource::Constructed)
         }
         "call_expression" => {
-            let func = unwrap_parens(node.child_by_field_name("function")?);
+            let (func, type_args) =
+                callee(unwrap_parens(node.child_by_field_name("function")?), src);
             let arg_count = named_child_count(node.child_by_field_name("arguments"));
             match func.kind() {
                 "field_expression" => {
                     let method = node_text(func.child_by_field_name("field")?, src).to_string();
+                    // std `Iterator::collect::<B>` returns `B`.
+                    if method == "collect"
+                        && let [t] = type_args.as_slice()
+                    {
+                        return Some(TypeSource::Explicit(TypeRef::from_raw(t)));
+                    }
                     let receiver = func
                         .child_by_field_name("value")
                         .and_then(|v| parse_receiver(v, src));
@@ -1578,7 +1590,7 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
                     let method = node_text(func.child_by_field_name("name")?, src).to_string();
                     let type_name = func
                         .child_by_field_name("path")
-                        .map(|p| normalize_type_name(node_text(p, src)));
+                        .map(|p| normalize_type_name(node_text(path_type(p).0, src)));
                     if let Some(t) = ctor_type(func, src) {
                         return Some(TypeSource::Constructed(t));
                     }
@@ -1739,7 +1751,7 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
             }
         }
         "call_expression" => {
-            let func = unwrap_parens(node.child_by_field_name("function")?);
+            let (func, _) = callee(unwrap_parens(node.child_by_field_name("function")?), src);
             let arg_count = named_child_count(node.child_by_field_name("arguments"));
             match func.kind() {
                 "field_expression" => {
@@ -1758,7 +1770,7 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
                     let method = node_text(func.child_by_field_name("name")?, src).to_string();
                     let path = func
                         .child_by_field_name("path")
-                        .and_then(|p| path_receiver(p, src))
+                        .and_then(|p| rust_path_receiver(p, src))
                         .map(Arc::new);
                     if let Some(t) = ctor_type(func, src) {
                         return Some(ReceiverExpr::Constructed(t));
@@ -1780,7 +1792,7 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
                 _ => None,
             }
         }
-        _ => None,
+        _ => literal_type(node, src).map(|t| ReceiverExpr::Constructed(t.to_string())),
     }
 }
 
@@ -1821,7 +1833,7 @@ fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
                 .unwrap_or(ArgExpr::Unknown),
             "call_expression" => {
                 if let Some(func) = arg.child_by_field_name("function") {
-                    let func = unwrap_parens(func);
+                    let (func, _) = callee(unwrap_parens(func), src);
                     let arg_count = named_child_count(arg.child_by_field_name("arguments"));
                     match func.kind() {
                         "field_expression" => func
@@ -1845,7 +1857,7 @@ fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
                                 ArgExpr::Call {
                                     receiver: func
                                         .child_by_field_name("path")
-                                        .and_then(|p| path_receiver(p, src))
+                                        .and_then(|p| rust_path_receiver(p, src))
                                         .map(Arc::new),
                                     method,
                                     arg_count,
@@ -1885,9 +1897,16 @@ fn tuple_ctor(name: &str) -> bool {
 /// segment is a tuple variant or struct constructor, so the value has the named type.
 fn ctor_type(func: Node<'_>, src: &[u8]) -> Option<String> {
     let name = node_text(func.child_by_field_name("name")?, src);
-    let path = func
-        .child_by_field_name("path")
-        .map(|p| written_type(p, src));
+    let path = func.child_by_field_name("path").map(|p| {
+        let (t, args) = path_type(p);
+        let args = written_type_args(args, src);
+        let t = written_type(t, src);
+        if args.is_empty() {
+            t
+        } else {
+            format!("{t}<{}>", args.join(","))
+        }
+    });
     if matches!(name, "new" | "default") {
         return path;
     }
@@ -1918,6 +1937,65 @@ fn unwrap_rust_wrappers(mut node: Node<'_>) -> Node<'_> {
         }
     }
     node
+}
+
+/// `x.collect::<T>()`: the call's function is a `generic_function`; its type arguments are the
+/// call's. Any other callee is itself.
+fn callee<'a>(func: Node<'a>, src: &[u8]) -> (Node<'a>, Vec<String>) {
+    match (
+        func.kind(),
+        func.child_by_field_name("function"),
+        func.child_by_field_name("type_arguments"),
+    ) {
+        ("generic_function", Some(f), args) => (f, written_type_args(args, src)),
+        _ => (func, Vec::new()),
+    }
+}
+
+/// The type a path qualifies: `<T as Trait>::f` and `<T>::f` give `T`, `Vec::<T>::f` gives `Vec`
+/// and its `<T>` arguments node.
+fn path_type(p: Node<'_>) -> (Node<'_>, Option<Node<'_>>) {
+    match p.kind() {
+        "bracketed_type" => {
+            let inner = p.named_child(0).unwrap_or(p);
+            let ty = if inner.kind() == "qualified_type" {
+                inner.child_by_field_name("type").unwrap_or(inner)
+            } else {
+                inner
+            };
+            (ty, None)
+        }
+        "generic_type" => match p.child_by_field_name("type") {
+            Some(t) => (t, p.child_by_field_name("type_arguments")),
+            None => (p, None),
+        },
+        _ => (p, None),
+    }
+}
+
+fn rust_path_receiver(p: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
+    path_receiver(path_type(p).0, src)
+}
+
+/// The type rustc picks for an unconstrained literal, or its written suffix.
+fn literal_type(node: Node<'_>, src: &[u8]) -> Option<&'static str> {
+    const INTS: &[&str] = &[
+        "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize",
+    ];
+    let text = node_text(node, src);
+    match node.kind() {
+        "integer_literal" => Some(
+            INTS.iter()
+                .find(|s| text.ends_with(**s))
+                .copied()
+                .unwrap_or("i32"),
+        ),
+        "float_literal" => Some(if text.ends_with("f32") { "f32" } else { "f64" }),
+        "string_literal" | "raw_string_literal" => Some("str"),
+        "char_literal" => Some("char"),
+        "boolean_literal" => Some("bool"),
+        _ => None,
+    }
 }
 
 fn parse_literal(node: Node<'_>) -> Option<PrimitiveType> {

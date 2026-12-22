@@ -1080,6 +1080,52 @@ const GAPS: &[Case] = &[
         ],
     },
     Case {
+        lang: "rust-spec-type-paths",
+        files: &[(
+            "src/lib.rs",
+            "pub struct Order(pub u32);\nimpl Order {\n    pub fn new() -> Order { Order(1) }\n    pub fn total(&self) -> u32 { self.0 }\n}\nimpl Default for Order {\n    fn default() -> Order { Order(2) }\n}\npub struct Invoice;\nimpl Invoice {\n    pub fn total(&self) -> u32 { 0 }\n}\npub trait Hello {\n    fn hello(&self) {}\n}\nimpl Hello for u8 {}\npub fn run() {\n    let v = Vec::<Order>::new();\n    v[0].total(); // t-turbofish\n    let w = std::iter::once(Order(3)).collect::<Vec<Order>>();\n    w[0].total(); // t-collect\n    <Order as Default>::default().total(); // t-qself\n    <Order>::new(); // t-bracket\n    7u8.hello(); // t-literal\n}\n",
+        )],
+        checks: &[
+            Has("Order.total", "// t-turbofish", "exact: Order"),
+            Has("Order.total", "// t-collect", "exact: Order"),
+            Has("Order.default", "// t-qself", "exact: Order"),
+            Has("Order.total", "// t-qself", "exact: Order"),
+            Has("Order.new", "// t-bracket", "exact: Order"),
+            Has("Hello.hello", "// t-literal", "exact: u8"),
+            Not("Order.new", "Vec::<Order>::new()", ""),
+            Not("Invoice.total", "// t-turbofish", ""),
+        ],
+    },
+    Case {
+        lang: "rust-spec-use-alias-call",
+        files: &[(
+            "src/lib.rs",
+            "mod a {\n    pub fn fa() {}\n    pub fn ga() {}\n}\nmod reexp {\n    pub use crate::a::ga as gg;\n}\nmod user {\n    use crate::a::fa as renamed;\n    use crate::reexp::*;\n    pub fn run() {\n        renamed(); // r-alias\n        gg(); // r-reexport\n    }\n}\n",
+        )],
+        checks: &[
+            Has("fa", "// r-alias", "exact: direct call"),
+            Has("ga", "// r-reexport", "exact: direct call"),
+            Not("ga", "// r-alias", ""),
+            Not("fa", "// r-reexport", ""),
+        ],
+    },
+    Case {
+        lang: "rust-spec-module-scope",
+        files: &[(
+            "src/lib.rs",
+            "mod my {\n    pub struct Vec;\n    impl Vec {\n        pub fn new() -> Vec { Vec }\n    }\n}\nmod uses_my {\n    use crate::my::Vec;\n    pub fn run() {\n        let _v = Vec::new(); // p-mine\n    }\n}\nmod uses_std {\n    pub fn run() {\n        let _v: Vec<u8> = Vec::new(); // p-std\n    }\n}\npub mod traits {\n    pub trait Label { fn name(&self); }\n    pub trait Tag { fn name(&self); }\n    pub trait Hello { fn hello(&self) {} }\n}\npub struct Order;\nimpl traits::Label for Order { fn name(&self) {} }\nimpl traits::Tag for Order { fn name(&self) {} }\nimpl traits::Hello for u8 {}\nmod only_label {\n    use crate::traits::Label;\n    pub fn run(o: &crate::Order) {\n        o.name(); // s-label\n    }\n}\nmod only_tag {\n    use crate::traits::Tag as _;\n    use crate::traits::Hello as _;\n    pub fn run(o: &crate::Order) {\n        o.name(); // s-tag\n        7u8.hello(); // s-literal\n    }\n}\n",
+        )],
+        checks: &[
+            Not("Vec.new", "// p-std", ""),
+            Not("Tag.name", "// s-label", ""),
+            Not("Label.name", "// s-tag", ""),
+            Has("Vec.new", "// p-mine", "exact: Vec"),
+            Has("Label.name", "// s-label", "hierarchy"),
+            Has("Tag.name", "// s-tag", "hierarchy"),
+            Has("Hello.hello", "// s-literal", "exact: u8"),
+        ],
+    },
+    Case {
         lang: "access-scan-comments",
         files: &[
             (

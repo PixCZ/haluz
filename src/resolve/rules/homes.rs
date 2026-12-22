@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 
 use super::cxx::{CxxScopes, common_ns, cxx_scopes, ns_in};
 use super::go::go_pkg;
+use super::rust::{mod_at, mod_imports};
 use super::types::WRAPPERS;
-use crate::ir::{FileFacts, Import, SymbolKind, TypeDef};
+use crate::ir::{FileFacts, Import, LangId, SymbolKind, TypeDef};
 use crate::resolve::twins::{GLOBAL, match_ns};
 
 // ---- Modules and homes (rules-only mode): which declaration a type name written in a file
@@ -1050,6 +1051,25 @@ impl<'a> Homes<'a> {
             .collect()
     }
 
+    /// Rust: a prelude type name the module neither imports nor declares is std's.
+    /// Pin(fi, n, n@_lib) <- Flag(4), Prelude(n), RepoType(n), At(fi, pos), !ModImport(fi, pos, n),
+    ///     !ModImport(fi, pos, "*"), !ModDecl(fi, pos, n).
+    fn std_prelude(&self, fi: usize, tok: &str, pos: usize) -> bool {
+        const PRELUDE: &[&str] = &["Box", "Option", "Result", "String", "Vec"];
+        let Some((f, _)) = self.files.get(fi).filter(|(f, _)| f.lang == LangId::Rust) else {
+            return false;
+        };
+        let here = mod_at(f, pos);
+        PRELUDE.contains(&tok)
+            && self.repo.contains(tok)
+            && !mod_imports(f, pos).any(|i| i.local_name == tok || i.local_name == "*")
+            && !(f.types.iter()).any(|t| {
+                t.name == tok
+                    && self.decl.contains(&(fi, tok))
+                    && mod_at(f, t.span.start_byte) == here
+            })
+    }
+
     /// Type text `t` written in `fi` with its names pinned; `None` when nothing changes.
     pub(super) fn rewrite(&self, fi: usize, t: &str, pos: usize) -> Option<String> {
         let is_tok = |c: char| {
@@ -1078,6 +1098,7 @@ impl<'a> Homes<'a> {
                 _ if self.cxx && self.twins.contains(last) => self.pin_cxx(fi, full, pos),
                 _ if self.cxx && self.aliases.contains_key(last) => self.alias_cxx(fi, full, pos),
                 true => self.pin_path(fi, tok),
+                false if self.std_prelude(fi, tok, pos) => Some(format!("{tok}@{LIB}")),
                 false => self.pin(fi, tok),
             };
             at = start + tok.len();

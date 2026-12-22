@@ -1477,8 +1477,11 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
                 true => runs().is_empty() || !runs().into_iter().all(is_o),
                 false => defines_m(x) || k.cxx && middle(),
             };
+            // Rust: a trait's method on a concrete type needs the trait in scope.
+            // no Hit(c, _, x) <- Unseen(c), RecvTy(c, x), !TraitDef(x), Sub(x, o).
+            let unseen = k.trait_supers && inp.trait_unseen.contains(&c) && !set(&trait_def, x);
             match qual {
-                _ if hidden(c, x) => {}
+                _ if unseen || hidden(c, x) => {}
                 true if shadowed => {}
                 true => hits.push((c, 0, x)),
                 false => hits.push((c, u8::from(shadowed || cxx_like && below()), x)),
