@@ -2461,7 +2461,7 @@ fn lambda_value(lambda: Node<'_>, src: &[u8]) -> Option<bool> {
 }
 
 /// The value of an expression-bodied lambda as a receiver expression, with the byte it starts
-/// at: `cs_infer` reads the delegate's result type from it (§12.6.3.14). Only the forms the
+/// at: the rules read the delegate's result type from it (§12.6.3.14). Only the forms the
 /// receiver form holds as the expression itself: a name, `new T(..)`, a member chain on a name or
 /// `this`, and one call on such a value (or a bare call) that takes no lambda. `None`: a block
 /// body, an `async` lambda (its result is a task of the value), any other expression.

@@ -2344,6 +2344,172 @@ export function k(u: URL, c: Ctx) {
             "probable: Map (",
         )],
     },
+    // tsc: `Unwrap<Repo[][]>` ends at `Repo`; reading the alias must end too.
+    Case {
+        lang: "ts-recursive-type",
+        files: &[(
+            "a.ts",
+            r#"export class Repo { save(): void {} }
+type Unwrap<T> = T extends Array<infer U> ? Unwrap<U> : T;
+type Loop<T> = T extends string ? never : Loop<T[]>;
+declare function unwrap<T>(x: T): Unwrap<T>;
+export function go(r: Repo[][], l: Loop<Repo>) {
+  unwrap(r).save(); // unwrapped
+  l.save(); // endless
+}
+"#,
+        )],
+        checks: &[Has("Repo.save", "// unwrapped", "probable")],
+    },
+    // Calls of one function inside each other's arguments, each with its own type.
+    Case {
+        lang: "ts-nested-generic-calls",
+        files: &[(
+            "a.ts",
+            r#"export class Repo { save(): void {} }
+export class Other { save(): void {} }
+declare function merge<T, U>(a: T, b: U): T & U;
+declare function id<T>(x: T): T;
+export class Box<T> { constructor(public item: T) {} }
+export function go(r: Repo, o: Other) {
+  const x = merge(merge(merge(r, r), merge(r, r)), merge(merge(r, r), merge(r, r)));
+  x.save(); // merged
+  id(id(r)).save(); // inner-repo
+  id(id(o)).save(); // inner-other
+  new Box(id(r)).item.save(); // boxed
+}
+"#,
+        )],
+        checks: &[
+            Has("Repo.save", "// merged", "exact: Repo"),
+            Has("Repo.save", "// inner-repo", "exact: Repo"),
+            Not("Repo.save", "// inner-other", ""),
+            Has("Other.save", "// inner-other", "exact: Other"),
+            Has("Repo.save", "// boxed", "exact: Repo"),
+        ],
+    },
+    // tsc: `T1<Repo>` gives a member of type `T` the argument, not the bound of `T`.
+    Case {
+        lang: "ts-bounded-parameter",
+        files: &[(
+            "a.ts",
+            r#"export class Base { id = 1; }
+export class Repo extends Base { save(): void {} }
+export class Zed extends Base { save(): void {} }
+export abstract class T1<T extends Base> { abstract make(): T; item!: T; }
+export function pick<K extends Base>(k: K): K { return k; }
+export function go(d: T1<Repo>, r: Repo) {
+  d.make().save(); // made
+  d.item.save(); // held
+  pick(r).save(); // picked
+}
+"#,
+        )],
+        checks: &[
+            Has("Repo.save", "// made", "exact: Repo"),
+            Has("Repo.save", "// held", "exact: Repo"),
+            Has("Repo.save", "// picked", "exact: Repo"),
+            Not("Zed.save", "// made", ""),
+        ],
+    },
+    // A template in its own file reads the component's members.
+    Case {
+        lang: "ts-angular-template-member",
+        files: &[
+            ("svc.ts", "export class Svc { save(): void {} }\n"),
+            (
+                "c.component.ts",
+                "import { Component } from '@angular/core';\nimport { Svc } from './svc';\n@Component({ selector: 'app-c', templateUrl: './c.component.html' })\nexport class CComponent { svc: Svc = new Svc(); }\n",
+            ),
+            ("c.component.html", "<b (click)=\"svc.save()\">ng-ext</b>\n"),
+        ],
+        checks: &[Has("Svc.save", "ng-ext", "exact: Svc")],
+    },
+    // A bare call of a package's function, of a destructured result, of a local function.
+    Case {
+        lang: "ts-bare-calls-of-no-declaration",
+        files: &[
+            (
+                "a.ts",
+                r#"import { tap } from 'rxjs';
+import { useCart } from './cart';
+export function go(x: any, given: () => void) {
+  x.pipe(tap(() => {})); // package
+  const { clearAll } = useCart();
+  clearAll(); // hook
+  const inner = () => 1;
+  inner(); // local
+  given(); // given
+}
+"#,
+            ),
+            (
+                "cart.ts",
+                "export function useCart() {\n  function clearAll() {}\n  return { clearAll };\n}\n",
+            ),
+            ("given.ts", "export function given() {}\n"),
+        ],
+        checks: &[
+            Has("tap", "// package", "exact: direct call"),
+            Has("clearAll", "// hook", "direct call"),
+            Has("inner", "// local", "direct call"),
+            Not("given", "// given", ""),
+        ],
+    },
+    // tsc: files without an import or export of their own share their namespaces.
+    Case {
+        lang: "ts-namespace-files",
+        files: &[
+            (
+                "a.ts",
+                "namespace App.Models {\n  export class In { save(): void {} }\n}\n",
+            ),
+            (
+                "b.ts",
+                "namespace App.Views {\n  export function one(x: Models.In) { x.save(); } // near\n  export function two(x: App.Models.In) { x.save(); } // full\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("In.save", "// near", "exact: In"),
+            Has("In.save", "// full", "exact: In"),
+        ],
+    },
+    // An object type names no class; a created library type keeps its arguments.
+    Case {
+        lang: "ts-object-type-and-created-promise",
+        files: &[(
+            "a.ts",
+            r#"export class Repo { save(): void {} }
+export function take(d: { save(): void }) {
+  d.save(); // object
+}
+export function go(o: Repo) {
+  new Promise<Repo>(res => res(o)).then(r => r.save()); // promised
+  for (const x of new Set([o])) x.save(); // untyped-set
+}
+"#,
+        )],
+        checks: &[
+            Has("save", "// object", "probable"),
+            Not("Repo.save", "// object", ""),
+            Has("Repo.save", "// promised", "exact: Repo"),
+            Has("save", "// untyped-set", "unresolved"),
+        ],
+    },
+    // JavaScript: the argument of an argument types the result.
+    Case {
+        lang: "js-nested-argument",
+        files: &[(
+            "a.js",
+            r#"export class Repo { save() {} }
+export class Box { constructor(item) { this.item = item; } }
+export function go() {
+  Array.from('ab', () => new Repo())[0].save(); // from
+}
+"#,
+        )],
+        checks: &[Has("save", "// from", "unresolved")],
+    },
     // tsc: a class expression is a type with members, named by what holds or returns it.
     Case {
         lang: "ts-class-expression",

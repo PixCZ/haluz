@@ -22,6 +22,7 @@ use self::text::{Env, Member, Scope, Sig, Ty, close, ident, merged, parse, split
 use crate::ir::{
     ArgExpr, CallSite, FileFacts, LangId, LocalBinding, MOD_NAMESPACE, MOD_NO_BODY, MOD_PUBLIC,
     MODULE_VALUE, RETURN_LOCAL, ReceiverExpr, SymbolKind, TypeKind, TypeSource,
+    normalize_type_name,
 };
 use crate::lang::ts_js::TS_NAMESPACE;
 use crate::lang::web::is_component;
@@ -48,6 +49,8 @@ pub(in crate::resolve) type Binds = HashMap<(PathBuf, String, String), Bound>;
 
 /// Expressions typed at once, one inside the other.
 const MAX_DEPTH: usize = 90;
+/// How often an alias is read inside its own reading.
+const MAX_EXPAND: usize = 6;
 /// Supertypes, aliases and unions followed for one member.
 const MAX_WALK: usize = 64;
 
@@ -141,6 +144,12 @@ struct Ts<'a> {
     /// The call being judged when no type is around it, and the type it belongs to.
     outside: Option<(At, &'a str)>,
     open: HashSet<(u8, usize, usize, String)>,
+    /// The aliases being read.
+    expanding: Vec<usize>,
+    /// The arguments being typed: file, call, index.
+    within: Vec<(usize, &'a CallSite, usize)>,
+    /// The types of arguments, by address.
+    args: HashMap<usize, (Ty, usize)>,
     depth: usize,
     needs: HashSet<Need>,
     /// How often something was lacking: what is typed meanwhile may change in a later round.
@@ -182,6 +191,46 @@ fn unchain(mut e: Option<&ReceiverExpr>) -> (Vec<Link<'_>>, Option<&ReceiverExpr
     }
 }
 
+/// The calls `name(..)` of `argc` arguments on `recv` an argument is written with, apart from the
+/// ones in its own arguments. With no `recv`, `new name(..)`.
+fn written_calls(
+    a: &ArgExpr,
+    name: &str,
+    recv: Option<(&[Link<'_>], Option<&ReceiverExpr>)>,
+    argc: usize,
+) -> usize {
+    let Some((links, base)) = recv else {
+        let last = |t: &str| normalize_type_name(t).rsplit('.').next() == Some(name);
+        return usize::from(matches!(a, ArgExpr::Constructed(t) if last(t)));
+    };
+    let (first, mut on) = match a {
+        ArgExpr::Call {
+            receiver,
+            method,
+            arg_count,
+        } => (
+            Some((method.as_str(), *arg_count, None)),
+            receiver.as_deref(),
+        ),
+        ArgExpr::Member { receiver, .. } => (None, Some(&**receiver)),
+        ArgExpr::Named { value, .. } => return written_calls(value, name, recv, argc),
+        _ => return 0,
+    };
+    let mut first: Vec<Link<'_>> = first.into_iter().collect();
+    let mut n = 0;
+    loop {
+        let (mut v, b) = unchain(on);
+        v.splice(0..0, first.drain(..));
+        n += (0..v.len())
+            .filter(|i| (v[*i].0, v[*i].1) == (name, argc) && v[i + 1..] == *links && b == base)
+            .count();
+        on = match b {
+            Some(ReceiverExpr::Element(r) | ReceiverExpr::Field(r, _)) => Some(r),
+            _ => return n,
+        };
+    }
+}
+
 fn is_ts(f: &FileFacts) -> bool {
     f.lang != LangId::JavaScript
 }
@@ -190,7 +239,9 @@ fn is_ts(f: &FileFacts) -> bool {
 fn is_script(f: &FileFacts, src: &str) -> bool {
     f.lang != LangId::Html
         && f.generics.ts_exports.is_empty()
-        && !(f.imports.iter()).any(|i| !i.local_name.starts_with("import("))
+        && !(f.imports.iter()).any(|i| {
+            !i.local_name.starts_with("import(") && !i.module_path.starts_with(TS_NAMESPACE)
+        })
         && !(src.lines()).any(|l| l.starts_with("export") || l.contains("module.exports"))
 }
 
@@ -239,6 +290,9 @@ impl<'a> Ts<'a> {
             supers: HashMap::new(),
             outside: None,
             open: HashSet::new(),
+            expanding: Vec::new(),
+            within: Vec::new(),
+            args: HashMap::new(),
             depth: 0,
             needs: HashSet::new(),
             lacked: 0,
@@ -513,13 +567,51 @@ impl<'a> Ts<'a> {
     }
 
     /// A type with its head resolved: no `Ref`, no alias, no parameter with a bound.
+    /// The parts of a union, an intersection or a computed type are resolved too, so what reads
+    /// them meets no alias that leads back to itself.
     fn norm(&mut self, t: &Ty) -> Ty {
+        if self.depth >= MAX_DEPTH {
+            return Ty::Any;
+        }
+        self.depth += 1;
+        let open = self.expanding.len();
+        let t = match self.head(t) {
+            Ty::Union(v) => union(v.iter().map(|p| self.norm(p)).collect()),
+            Ty::Inter(v) => Ty::Inter(v.iter().map(|p| self.norm(p)).collect()),
+            Ty::Computed(v) => {
+                let mut out: Vec<Ty> = Vec::new();
+                for p in &v {
+                    let parts = match self.norm(p) {
+                        Ty::Computed(v) => v,
+                        p => vec![p],
+                    };
+                    for p in parts {
+                        if !out.contains(&p) {
+                            out.push(p);
+                        }
+                    }
+                }
+                Ty::Computed(out)
+            }
+            t => t,
+        };
+        self.expanding.truncate(open);
+        self.depth -= 1;
+        t
+    }
+
+    fn head(&mut self, t: &Ty) -> Ty {
         let mut t = t.clone();
         for _ in 0..MAX_WALK {
             t = match t {
                 Ty::Ref(f, at, name, args) => self.meant(At { f, byte: at }, &name, args),
                 Ty::Var(_, Some(b)) => *b,
                 Ty::Inst(d, ref args) if self.decls[d].kind == TypeKind::TypeAlias => {
+                    // `type Flat<T> = T extends (infer U)[] ? Flat<U> : T` has no end here.
+                    if self.expanding.iter().filter(|e| **e == d).count() >= MAX_EXPAND {
+                        return Ty::Any;
+                    }
+                    self.expanding.push(d);
                     match self.alias(d, args) {
                         Some(t) => t,
                         None => return t,
@@ -529,10 +621,6 @@ impl<'a> Ts<'a> {
                     [of, key] => self.indexed(of, key),
                     _ => Ty::Any,
                 },
-                Ty::Union(v) => {
-                    let parts = v.iter().map(|p| self.norm(p)).collect();
-                    return union(parts);
-                }
                 t => return t,
             };
         }
@@ -1359,6 +1447,13 @@ impl<'a> Ts<'a> {
         if let Some(v) = self.top_binding(at.f, name, at.byte, true) {
             return self.local(at.f, Some(v), &[]);
         }
+        // `svc.save()` in an Angular template: the component's member.
+        if self.outside.is_some_and(|(o, _)| o == at)
+            && let Some((t, _)) = self.this(at)
+            && let Some(m) = self.member(&t, name)
+        {
+            return Some((m.ty, "field".to_string()));
+        }
         for (home, c) in self.scopes(at) {
             if let Some(items) = self.items.get(&(home, c.clone())).and_then(|m| m.get(name)) {
                 let mut items = items.clone();
@@ -1725,6 +1820,7 @@ impl<'a> Ts<'a> {
         let (links, base) = unchain(Some(e));
         let mut h = DefaultHasher::new();
         format!("{base:?}").hash(&mut h);
+        self.inside(at).map(|w| w.2).hash(&mut h);
         let keys: Vec<_> = (links.iter().rev())
             .map(|link| {
                 link.hash(&mut h);
@@ -1971,7 +2067,7 @@ impl<'a> Ts<'a> {
         argc: usize,
     ) -> Option<&'a CallSite> {
         let f = self.facts(at.f);
-        (self.calls.get(&(at.f, name))?.iter())
+        let own = (self.calls.get(&(at.f, name))?.iter())
             .filter(|i| {
                 let c = &f.calls[**i];
                 recv.is_none_or(|(links, base)| {
@@ -1981,8 +2077,30 @@ impl<'a> Ts<'a> {
                     }
                 })
             })
-            .map(|i| &f.calls[*i])
-            .min_by_key(|c| c.byte_offset.abs_diff(at.byte))
+            .map(|i| &f.calls[*i]);
+        let Some((_, call, i)) = self.inside(at) else {
+            return own.min_by_key(|c| c.byte_offset.abs_diff(at.byte));
+        };
+        // `both(wrap(a), wrap(b))`: the call is written after its caller's name, behind the ones
+        // of the arguments before it and all inside those.
+        let alike =
+            |v: &[ArgExpr]| -> usize { v.iter().map(|a| written_calls(a, name, recv, argc)).sum() };
+        let mut own: Vec<_> = own.filter(|c| c.byte_offset > at.byte).collect();
+        own.sort_by_key(|c| c.byte_offset);
+        let mut before = alike(&call.args[..i]);
+        for c in own {
+            if before == 0 {
+                return Some(c);
+            }
+            before += alike(&c.args);
+            before -= 1;
+        }
+        None
+    }
+
+    /// The argument being typed at `at`.
+    fn inside(&self, at: At) -> Option<(usize, &'a CallSite, usize)> {
+        (self.within.last().copied()).filter(|(f, c, _)| (*f, c.byte_offset) == (at.f, at.byte))
     }
 
     /// `CallType(e, t)`: the result of `recv.method(..)`.
@@ -2084,14 +2202,8 @@ impl<'a> Ts<'a> {
             Ty::Sig(s) => {
                 let mut env = Env::new();
                 if let Some((sf, call)) = site {
-                    for (p, a) in s.params.iter().zip(&call.args) {
-                        let a = self.arg(
-                            a,
-                            At {
-                                f: sf,
-                                byte: call.byte_offset,
-                            },
-                        );
+                    for (i, p) in s.params.iter().enumerate().take(call.args.len()) {
+                        let a = self.arg(sf, call, i);
                         self.unify(p, &a, &mut env, 0);
                     }
                 }
@@ -2165,12 +2277,8 @@ impl<'a> Ts<'a> {
             return all.pop().into_iter().collect();
         };
         let n = call.args.len();
-        let at = At {
-            f: sf,
-            byte: call.byte_offset,
-        };
-        let args: Vec<Ty> = (call.args.iter())
-            .map(|a| match a {
+        let args: Vec<Ty> = (call.args.iter().enumerate())
+            .map(|(i, a)| match a {
                 // Its parameters may be what the overload is asked for.
                 ArgExpr::Lambda { .. } => Ty::Sig(Rc::new(Sig {
                     params: Vec::new(),
@@ -2178,7 +2286,7 @@ impl<'a> Ts<'a> {
                     ret: Ty::Any,
                     ctor: false,
                 })),
-                a => self.arg(a, at),
+                _ => self.arg(sf, call, i),
             })
             .collect();
         let mut out = Vec::new();
@@ -2363,19 +2471,15 @@ impl<'a> Ts<'a> {
     fn unify_args(&mut self, (f, s): (usize, usize), call: &'a CallSite, sf: usize, env: &mut Env) {
         let params = &self.facts(f).symbols[s].params;
         let skip = params.first().is_some_and(|p| p.name == "this") as usize;
-        for (i, a) in call.args.iter().enumerate() {
+        for i in 0..call.args.len() {
             let last = params.len().saturating_sub(1);
             let rest = params.last().is_some_and(|p| p.is_variadic) && i + skip >= last;
-            let at = At {
-                f: sf,
-                byte: call.byte_offset,
-            };
             let p = self.param(f, s, if rest { last } else { i + skip });
             let p = match (rest, p) {
                 (true, Ty::Array(e)) => *e,
                 (_, p) => p,
             };
-            let a = self.arg(a, at);
+            let a = self.arg(sf, call, i);
             self.unify(&p, &a, env, 0);
         }
     }
@@ -2464,7 +2568,34 @@ impl<'a> Ts<'a> {
         None
     }
 
-    fn arg(&mut self, a: &ArgExpr, at: At) -> Ty {
+    /// `ExprType(e, t)` of an argument, once.
+    fn arg(&mut self, f: usize, call: &'a CallSite, i: usize) -> Ty {
+        let Some(mut a) = call.args.get(i) else {
+            return Ty::Any;
+        };
+        while let ArgExpr::Named { value, .. } = a {
+            a = value;
+        }
+        let key = std::ptr::from_ref(a).addr();
+        if let Some((t, open)) = self.args.get(&key) {
+            self.lacked += open;
+            return t.clone();
+        }
+        if !self.enter(2, key, 0, "") {
+            return Ty::Any;
+        }
+        let before = self.lacked;
+        self.within.push((f, call, i));
+        let byte = call.byte_offset;
+        let t = self.arg_of(a, At { f, byte });
+        self.within.pop();
+        self.leave(2, key, 0, "");
+        self.args
+            .insert(key, (t.clone(), usize::from(self.lacked > before)));
+        t
+    }
+
+    fn arg_of(&mut self, a: &ArgExpr, at: At) -> Ty {
         let t = match a {
             ArgExpr::Literal(p) => return lib::literal(*p),
             ArgExpr::Constructed(t) => self.construct(t, at),
@@ -2474,7 +2605,6 @@ impl<'a> Ts<'a> {
                 method,
                 arg_count,
             } => self.call(receiver.as_deref(), method, *arg_count, at),
-            ArgExpr::Named { value, .. } => return self.arg(value, at),
             ArgExpr::Member { receiver, name } => {
                 let r = self.expr(receiver, at);
                 r.and_then(|(t, h)| Some((self.member(&t, name)?.ty, h)))
@@ -2491,7 +2621,7 @@ impl<'a> Ts<'a> {
                     ctor: false,
                 }));
             }
-            ArgExpr::Unknown => None,
+            ArgExpr::Named { .. } | ArgExpr::Unknown => None,
         };
         t.map_or(Ty::Any, |t| t.0)
     }
@@ -2649,7 +2779,7 @@ impl<'a> Ts<'a> {
             }
         };
         let ts = match (self.callee(&t), site) {
-            (Ty::Fun(f, s, env), Some((_, call))) => {
+            (Ty::Fun(f, s, env), Some((sf, call))) => {
                 let mut out = Vec::new();
                 for s in self.overloads((f, s), site) {
                     let mut own = Env::new();
@@ -2659,7 +2789,7 @@ impl<'a> Ts<'a> {
                         for (i, a) in call.args.iter().enumerate().take(sym.params.len()) {
                             if i != arg && !matches!(a, ArgExpr::Lambda { .. }) {
                                 let p = self.param(f, s, i);
-                                let a = self.arg(a, at);
+                                let a = self.arg(sf, call, i);
                                 self.unify(&p, &a, &mut own, 0);
                             }
                         }

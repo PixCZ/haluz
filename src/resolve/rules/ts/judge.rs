@@ -5,7 +5,8 @@ use std::path::PathBuf;
 
 use super::{At, Binds, Decl, Home, Need, Sig, Ts, Ty, Typed, import_of};
 use crate::ir::{
-    CallSite, FileFacts, LangId, MOD_NO_BODY, ReceiverExpr, Span, SymbolKind, TypeDef, TypeKind,
+    CallSite, FileFacts, LangId, LocalBinding, MOD_NO_BODY, ReceiverExpr, Span, SymbolKind,
+    TypeDef, TypeKind, TypeSource,
 };
 use crate::resolve::Confidence;
 use crate::resolve::rules::{Hit, Only, bare_written, decided};
@@ -483,8 +484,12 @@ impl<'a> Ts<'a> {
                 ("module", Some(o)) => o.to_string(),
                 _ => label,
             };
+            // `d: { save(): void }` takes any object with a `save`.
+            let any =
+                matches!((t, &m.ty), (Ty::Obj(_), Ty::Sig(_))) && q.owner.is_none() && !q.pinned;
             return match hit {
                 true => Verdict::Hit(Confidence::Exact, format!("{label} ({how})")),
+                false if any => probable(&format!("object type ({how})")),
                 false => Verdict::No,
             };
         };
@@ -693,6 +698,17 @@ impl<'a> Ts<'a> {
             }
             Some((Ty::Any, _)) | None => match self.bound(name, at) {
                 _ if renamed || q.owner.is_some() => Verdict::No,
+                // The name of no declaration in sight: a package's, or a function in a function.
+                Bind::Local | Bind::External if q.syms.is_empty() && !q.pinned => {
+                    match self.given_to(name, at) {
+                        true => Verdict::No,
+                        false => Verdict::Hit(Confidence::Exact, "direct call".to_string()),
+                    }
+                }
+                // `const { save } = useCart()` may be the queried one.
+                Bind::Local if !self.given_to(name, at) && !self.literal(name, at) => {
+                    probable("direct call")
+                }
                 Bind::Local | Bind::External => Verdict::No,
                 Bind::Import => probable("direct call"),
                 Bind::None => {
@@ -724,6 +740,36 @@ impl<'a> Ts<'a> {
                     && self.around(f, x.span.start_byte) == self.around(f, me.span.start_byte)
                     && self.spaces(f, x.span.start_byte) == self.spaces(f, me.span.start_byte)
             })
+    }
+
+    /// The binding a name has in the functions around it.
+    fn held(&self, name: &str, at: At) -> Option<&'a LocalBinding> {
+        let f = self.facts(at.f);
+        (self.around(at.f, at.byte).into_iter())
+            .find_map(|s| super::local_with_branches(&f.symbols[s].locals, name, at.byte, false))
+            .and_then(|(b, _)| b)
+            .or_else(|| self.top_binding(at.f, name, at.byte, true))
+    }
+
+    /// Whether a name is a parameter of a function around it.
+    fn given_to(&self, name: &str, at: At) -> bool {
+        match self.held(name, at) {
+            Some(b) => matches!(
+                b.source,
+                TypeSource::CallbackParam { .. } | TypeSource::FnParam { .. }
+            ),
+            None => (self.around(at.f, at.byte).iter()).any(|s| {
+                self.facts(at.f).symbols[*s]
+                    .params
+                    .iter()
+                    .any(|p| p.name == name)
+            }),
+        }
+    }
+
+    /// Whether a name is bound to a function written there: `const save = () => ..`.
+    fn literal(&self, name: &str, at: At) -> bool {
+        self.held(&format!("{name}()"), at).is_some()
     }
 
     pub(super) fn bound(&mut self, name: &str, at: At) -> Bind {

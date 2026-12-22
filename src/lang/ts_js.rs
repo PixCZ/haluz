@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -14,8 +13,7 @@ use crate::lang::{
     LanguageLayer, body_returns, branch_region, callback_param_locals, compact_signature,
     constructor_call, decl_type_params, element_lambda_locals, find_enclosing_scope, memo_receiver,
     method_ref, named, named_child_count, node_span, node_text, project_element, reassign,
-    receiver_link, resolve_bounded_type_ref, top_level_scope, unwrap_parens, written_params,
-    written_type, written_type_args,
+    receiver_link, top_level_scope, unwrap_parens, written_params, written_type, written_type_args,
 };
 use crate::text::is_ident_dollar;
 
@@ -79,57 +77,8 @@ fn extract_ts_js(lang: LangId, path: &Path, source: &[u8], tree: &Tree) -> FileF
         generics: crate::ir::Generics::default(),
         type_uses: Vec::new(),
     };
-    let empty_bounds = HashMap::new();
-    walk(
-        tree.root_node(),
-        source,
-        None,
-        None,
-        &empty_bounds,
-        &mut facts,
-    );
+    walk(tree.root_node(), source, None, None, &mut facts);
     facts
-}
-
-fn extract_ts_type_bounds(
-    node: Node<'_>,
-    src: &[u8],
-    parent: &HashMap<String, String>,
-) -> HashMap<String, String> {
-    let mut bounds = parent.clone();
-    let mut tps_node = node.child_by_field_name("type_parameters");
-    if tps_node.is_none() {
-        let mut cursor = node.walk();
-        for ch in node.named_children(&mut cursor) {
-            if ch.kind() == "type_parameters" {
-                tps_node = Some(ch);
-                break;
-            }
-        }
-    }
-    let Some(tps) = tps_node else {
-        return bounds;
-    };
-    let mut tcur = tps.walk();
-    for tp in tps.named_children(&mut tcur) {
-        if tp.kind() != "type_parameter" {
-            continue;
-        }
-        let Some(name_node) = tp.child_by_field_name("name") else {
-            continue;
-        };
-        let param_name = node_text(name_node, src).trim().to_string();
-        if let Some(constraint) = tp.child_by_field_name("constraint") {
-            let mut ccur = constraint.walk();
-            if let Some(bound_node) = constraint.named_children(&mut ccur).next() {
-                let norm = normalize_type_name(node_text(bound_node, src));
-                if !param_name.is_empty() && !norm.is_empty() {
-                    bounds.insert(param_name, norm);
-                }
-            }
-        }
-    }
-    bounds
 }
 
 fn walk(
@@ -137,7 +86,6 @@ fn walk(
     src: &[u8],
     cur_type: Option<&str>,
     cur_sym: Option<usize>,
-    type_bounds: &HashMap<String, String>,
     facts: &mut FileFacts,
 ) {
     // Closure params hide same-named module-level variables. Registered one byte early so a
@@ -200,8 +148,10 @@ fn walk(
             .ts_exports
             .push(("default".to_string(), node_text(local, src).to_string()));
     }
-    // `export function g`, `export const a = ..`: the module exports the name it declares.
+    // `export function g`, `export const a = ..`: the module exports the name it declares; inside
+    // a namespace the file exports nothing by it.
     if node.kind() == "export_statement"
+        && node.parent().is_none_or(|p| p.kind() != "statement_block")
         && !(0..node.child_count()).any(|i| node.child(i).is_some_and(|c| c.kind() == "default"))
         && let Some(mut d) = node.child_by_field_name("declaration")
     {
@@ -381,7 +331,6 @@ fn walk(
             if !params.is_empty() {
                 facts.generics.params.push((type_name.clone(), params));
             }
-            let class_bounds = extract_ts_type_bounds(node, src, type_bounds);
             let mut supertypes = Vec::new();
             let mut fields = Vec::new();
             let mut cursor = node.walk();
@@ -429,12 +378,7 @@ fn walk(
                                     continue;
                                 }
                                 let type_ref = ann
-                                    .map(|t| {
-                                        resolve_bounded_type_ref(
-                                            strip_type_colon(node_text(t, src)),
-                                            &class_bounds,
-                                        )
-                                    })
+                                    .map(|t| TypeRef::from_raw(strip_type_colon(node_text(t, src))))
                                     .or_else(|| value.and_then(|v| constructed_type(v, src)));
                                 fields.push(FieldDef {
                                     // Kept with an inferred `type_ref` too: a later assignment of
@@ -469,10 +413,7 @@ fn walk(
                                         .map(|(_, s)| s),
                                     name: node_text(n, src).to_string(),
                                     type_ref: member.child_by_field_name("return_type").map(|t| {
-                                        resolve_bounded_type_ref(
-                                            strip_type_colon(node_text(t, src)),
-                                            &class_bounds,
-                                        )
+                                        TypeRef::from_raw(strip_type_colon(node_text(t, src)))
                                     }),
                                     span: node_span(member),
                                 });
@@ -485,7 +426,7 @@ fn walk(
                             if is_ctor
                                 && let Some(params) = member.child_by_field_name("parameters")
                             {
-                                collect_ctor_prop_fields(params, src, &class_bounds, &mut fields);
+                                collect_ctor_prop_fields(params, src, &mut fields);
                             }
                         }
                         _ => {}
@@ -504,7 +445,7 @@ fn walk(
             if let Some(body) = body {
                 let mut bcursor = body.walk();
                 for child in body.named_children(&mut bcursor) {
-                    walk(child, src, Some(&type_name), None, &class_bounds, facts);
+                    walk(child, src, Some(&type_name), None, facts);
                 }
             }
             return;
@@ -534,7 +475,6 @@ fn walk(
                 None => return,
             }
             .to_string();
-            let sym_bounds = extract_ts_type_bounds(node, src, type_bounds);
             let kind = if name == "constructor" {
                 SymbolKind::Constructor
             } else if is_accessor(node, "get")
@@ -558,13 +498,12 @@ fn walk(
                 } else {
                     "return_type"
                 };
-                node.child_by_field_name(field).map(|t| {
-                    resolve_bounded_type_ref(strip_type_colon(node_text(t, src)), &sym_bounds)
-                })
+                node.child_by_field_name(field)
+                    .map(|t| TypeRef::from_raw(strip_type_colon(node_text(t, src))))
             };
             let params = node
                 .child_by_field_name("parameters")
-                .map(|p| extract_params(p, src, &sym_bounds))
+                .map(|p| extract_params(p, src))
                 .unwrap_or_default();
             let body = node.child_by_field_name("body");
             let sig = compact_signature(src, node, body.map(|b| b.start_byte()));
@@ -595,7 +534,7 @@ fn walk(
                 decl,
             });
             if let Some(b) = body {
-                walk(b, src, cur_type, Some(sym_idx), &sym_bounds, facts);
+                walk(b, src, cur_type, Some(sym_idx), facts);
             }
             return;
         }
@@ -619,7 +558,7 @@ fn walk(
                     || (facts.lang == LangId::TypeScript && is_direct_const_object_member(node))
             });
             let name = node_text(name_node, src).trim_matches(['\'', '"']);
-            function_member(node, name, val, src, (owner, cur_type), type_bounds, facts);
+            function_member(node, name, val, src, (owner, cur_type), facts);
             return;
         }
         // Decorators on a class: `@Injectable()` is attributed to the decorated class.
@@ -637,7 +576,7 @@ fn walk(
                 extract_angular_decorator(node, src, class, facts);
             }
             for child in named(node) {
-                walk(child, src, name.as_deref(), cur_sym, type_bounds, facts);
+                walk(child, src, name.as_deref(), cur_sym, facts);
             }
             return;
         }
@@ -652,10 +591,10 @@ fn walk(
                 let function = matches!(right.kind(), "arrow_function" | "function_expression");
                 if let Some(name) = left.child_by_field_name("property").filter(|_| function) {
                     let (name, owner) = (node_text(name, src), Some(proto_owner.as_str()));
-                    function_member(node, name, right, src, (owner, owner), type_bounds, facts);
+                    function_member(node, name, right, src, (owner, owner), facts);
                     return;
                 }
-                walk(right, src, Some(&proto_owner), cur_sym, type_bounds, facts);
+                walk(right, src, Some(&proto_owner), cur_sym, facts);
                 return;
             }
             if let Some(v) = node.child_by_field_name("right") {
@@ -741,7 +680,7 @@ fn walk(
                     let destructured =
                         destructured_param_locals(params_node, src, decl_byte, scope_span);
                     facts.symbols[sym_idx].locals.extend(destructured);
-                    for p in extract_params(params_node, src, type_bounds) {
+                    for p in extract_params(params_node, src) {
                         if !p.name.is_empty()
                             && let Some(tr) = p.type_ref
                         {
@@ -757,7 +696,7 @@ fn walk(
             }
         }
         "lexical_declaration" | "variable_declaration" => {
-            extract_var_decls(node, src, cur_type, cur_sym, type_bounds, facts);
+            extract_var_decls(node, src, cur_type, cur_sym, facts);
             if cur_sym.is_none() {
                 extract_requires(node, src, facts);
                 // Arrow-function bodies were walked as their own symbols above; walking them
@@ -770,9 +709,9 @@ fn walk(
                         continue;
                     }
                     if let Some((name, obj)) = ts_const_object_literal(node, d, src, facts.lang) {
-                        walk_const_object(obj, &name, src, cur_type, type_bounds, facts);
+                        walk_const_object(obj, &name, src, cur_type, facts);
                     } else {
-                        walk(d, src, cur_type, cur_sym, type_bounds, facts);
+                        walk(d, src, cur_type, cur_sym, facts);
                     }
                 }
                 return;
@@ -951,7 +890,7 @@ fn walk(
                         None => {
                             let extracted = lambda
                                 .child_by_field_name("parameters")
-                                .map(|p| extract_params(p, src, type_bounds))
+                                .map(|p| extract_params(p, src))
                                 .unwrap_or_default();
                             for p in &extracted {
                                 if let Some(tr) = &p.type_ref
@@ -1087,7 +1026,7 @@ fn walk(
                     decl: Default::default(),
                 });
                 if let Some(a) = args {
-                    walk(a, src, cur_type, Some(idx), type_bounds, facts);
+                    walk(a, src, cur_type, Some(idx), facts);
                 }
                 return;
             }
@@ -1156,7 +1095,7 @@ fn walk(
 
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        walk(child, src, cur_type, cur_sym, type_bounds, facts);
+        walk(child, src, cur_type, cur_sym, facts);
     }
 }
 
@@ -1428,12 +1367,7 @@ fn heritage_texts(node: Node<'_>, src: &[u8], out: &mut Vec<String>) {
     }
 }
 
-fn collect_ctor_prop_fields(
-    params: Node<'_>,
-    src: &[u8],
-    type_bounds: &HashMap<String, String>,
-    fields: &mut Vec<FieldDef>,
-) {
+fn collect_ctor_prop_fields(params: Node<'_>, src: &[u8], fields: &mut Vec<FieldDef>) {
     let mut cursor = params.walk();
     for child in params.named_children(&mut cursor) {
         if !matches!(child.kind(), "required_parameter" | "optional_parameter") {
@@ -1454,9 +1388,9 @@ fn collect_ctor_prop_fields(
         }
         if let Some(pat) = child.child_by_field_name("pattern") {
             let name = node_text(pat, src).to_string();
-            let type_ref = child.child_by_field_name("type").map(|t| {
-                resolve_bounded_type_ref(strip_type_colon(node_text(t, src)), type_bounds)
-            });
+            let type_ref = child
+                .child_by_field_name("type")
+                .map(|t| TypeRef::from_raw(strip_type_colon(node_text(t, src))));
             fields.push(FieldDef {
                 init: None,
                 name,
@@ -1467,11 +1401,7 @@ fn collect_ctor_prop_fields(
     }
 }
 
-fn extract_params(
-    params: Node<'_>,
-    src: &[u8],
-    type_bounds: &HashMap<String, String>,
-) -> Vec<ParamDef> {
+fn extract_params(params: Node<'_>, src: &[u8]) -> Vec<ParamDef> {
     let mut out = Vec::new();
     let mut cursor = params.walk();
     for child in params.named_children(&mut cursor) {
@@ -1487,9 +1417,9 @@ fn extract_params(
                 .unwrap_or_default();
             let is_variadic =
                 child.kind() == "rest_pattern" || pat.is_some_and(|p| p.kind() == "rest_pattern");
-            let type_ref = child.child_by_field_name("type").map(|t| {
-                resolve_bounded_type_ref(strip_type_colon(node_text(t, src)), type_bounds)
-            });
+            let type_ref = child
+                .child_by_field_name("type")
+                .map(|t| TypeRef::from_raw(strip_type_colon(node_text(t, src))));
             out.push(ParamDef {
                 mode: "",
                 name,
@@ -1611,15 +1541,14 @@ fn walk_const_object(
     name: &str,
     src: &[u8],
     outer_type: Option<&str>,
-    type_bounds: &HashMap<String, String>,
     facts: &mut FileFacts,
 ) {
     let mut c = obj.walk();
     for member in obj.named_children(&mut c) {
         if is_const_object_fn_member(member) {
-            walk(member, src, Some(name), None, type_bounds, facts);
+            walk(member, src, Some(name), None, facts);
         } else {
-            walk(member, src, outer_type, None, type_bounds, facts);
+            walk(member, src, outer_type, None, facts);
         }
     }
 }
@@ -1640,7 +1569,6 @@ fn extract_var_decls(
     src: &[u8],
     cur_type: Option<&str>,
     cur_sym: Option<usize>,
-    type_bounds: &HashMap<String, String>,
     facts: &mut FileFacts,
 ) {
     // ECMA-262 §14.3.2: `var` declarations belong to the enclosing function or script, not a block.
@@ -1692,19 +1620,16 @@ fn extract_var_decls(
             && val.kind() == "arrow_function"
             && cur_sym.is_none()
         {
-            let arrow_bounds = extract_ts_type_bounds(val, src, type_bounds);
             let name = node_text(name_node, src).to_string();
             let params = val
                 .child_by_field_name("parameters")
-                .map(|p| extract_params(p, src, &arrow_bounds))
+                .map(|p| extract_params(p, src))
                 .unwrap_or_default();
             let body = val.child_by_field_name("body");
             // `const make = () => new Heap()`: the created type.
             let return_type = val
                 .child_by_field_name("return_type")
-                .map(|t| {
-                    resolve_bounded_type_ref(strip_type_colon(node_text(t, src)), &arrow_bounds)
-                })
+                .map(|t| TypeRef::from_raw(strip_type_colon(node_text(t, src))))
                 .or_else(|| body.and_then(|b| constructed_type(b, src)));
             let sig = compact_signature(src, node, body.map(|b| b.start_byte()));
             let idx = facts.symbols.len();
@@ -1728,7 +1653,7 @@ fn extract_var_decls(
                 decl: arrow_decl(val, exported(node), src),
             });
             if let Some(b) = body {
-                walk(b, src, cur_type, Some(idx), &arrow_bounds, facts);
+                walk(b, src, cur_type, Some(idx), facts);
             }
             continue;
         }
@@ -1845,7 +1770,7 @@ fn extract_var_decls(
         {
             let params = val
                 .child_by_field_name("parameters")
-                .map(|p| extract_params(p, src, type_bounds))
+                .map(|p| extract_params(p, src))
                 .unwrap_or_default();
             let mut locals = typed_arrow_params(child, val, &params, src);
             // The variable itself hides an outer function of its name.
@@ -1861,23 +1786,19 @@ fn extract_var_decls(
             let ret = match val.child_by_field_name("return_type") {
                 Some(t) => Some((
                     val.start_byte(),
-                    TypeSource::Explicit(resolve_bounded_type_ref(
-                        strip_type_colon(node_text(t, src)),
-                        type_bounds,
-                    )),
+                    TypeSource::Explicit(TypeRef::from_raw(strip_type_colon(node_text(t, src)))),
                 )),
                 None => body
                     .and_then(|b| body_return(b, src))
                     .map(|(e, s)| (e.start_byte(), s)),
             };
-            if let Some((decl_byte, source)) = ret {
-                locals.push(LocalBinding {
-                    name: format!("{}()", node_text(name_node, src)),
-                    decl_byte,
-                    scope_span,
-                    source,
-                });
-            }
+            let (decl_byte, source) = ret.unwrap_or((child.start_byte(), TypeSource::Opaque));
+            locals.push(LocalBinding {
+                name: format!("{}()", node_text(name_node, src)),
+                decl_byte,
+                scope_span,
+                source,
+            });
             facts.symbols[sym_idx].locals.extend(locals);
             continue;
         }
@@ -1900,10 +1821,7 @@ fn extract_var_decls(
                 });
                 TypeSource::Constructed(name.clone())
             } else if let Some(ann) = child.child_by_field_name("type") {
-                TypeSource::Explicit(resolve_bounded_type_ref(
-                    strip_type_colon(node_text(ann, src)),
-                    type_bounds,
-                ))
+                TypeSource::Explicit(TypeRef::from_raw(strip_type_colon(node_text(ann, src))))
             } else if let Some(val) = value {
                 match infer_expr_source(val, src) {
                     Some(s) => s,
@@ -2159,7 +2077,7 @@ fn arrow_decl(func: Node<'_>, modifiers: u16, src: &[u8]) -> Decl {
 
 fn written_ts_params(node: Node<'_>, src: &[u8]) -> Vec<String> {
     node.child_by_field_name("parameters")
-        .map(|p| written_params(&extract_params(p, src, &HashMap::new())))
+        .map(|p| written_params(&extract_params(p, src)))
         .unwrap_or_default()
 }
 
@@ -2250,6 +2168,13 @@ fn class_expr_name(node: Node<'_>, src: &[u8]) -> Option<String> {
     }
 }
 
+/// The type `new Map<string, Foo>()` creates, with its arguments.
+fn created_type(node: Node<'_>, src: &[u8]) -> Option<String> {
+    let of = written_type(node.child_by_field_name("constructor")?, src);
+    let args = (node.child_by_field_name("type_arguments")).map_or("", |t| node_text(t, src));
+    Some(format!("{of}{args}"))
+}
+
 fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
     let node = unwrap_await_and_parens(node);
     match node.kind() {
@@ -2257,13 +2182,7 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
         "class" if !(node.parent()).is_some_and(|p| p.kind() == "variable_declarator") => {
             class_expr_name(node, src).map(TypeSource::Alias)
         }
-        // `new Map<string, Foo>()`: the type arguments stay for element and value lookups.
-        "new_expression" => node.child_by_field_name("constructor").map(|c| {
-            let targs = node
-                .child_by_field_name("type_arguments")
-                .map_or("", |t| node_text(t, src));
-            TypeSource::Constructed(format!("{}{targs}", written_type(c, src)))
-        }),
+        "new_expression" => created_type(node, src).map(TypeSource::Constructed),
         "call_expression" => {
             if let Some(lookup) = lookup_call(node, src) {
                 return Some(TypeSource::Receiver(lookup));
@@ -2403,9 +2322,7 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
         "this" => Some(ReceiverExpr::This),
         // `super.m()`: resolved to the base class.
         "identifier" | "super" => Some(ReceiverExpr::Ident(node_text(node, src).to_string())),
-        "new_expression" => node
-            .child_by_field_name("constructor")
-            .map(|c| ReceiverExpr::Constructed(written_type(c, src))),
+        "new_expression" => created_type(node, src).map(ReceiverExpr::Constructed),
         "member_expression" => {
             let mut root = node;
             while root.kind() == "member_expression"
@@ -2504,17 +2421,16 @@ fn parse_args(args_node: Node<'_>, src: &[u8], ts: bool) -> Vec<ArgExpr> {
         let arg = unwrap_await_and_parens(child);
         let parsed = match arg.kind() {
             "identifier" => ArgExpr::Ident(node_text(arg, src).to_string()),
-            "new_expression" => arg
-                .child_by_field_name("constructor")
-                .map(|c| ArgExpr::Constructed(written_type(c, src)))
-                .unwrap_or(ArgExpr::Unknown),
+            "new_expression" => {
+                created_type(arg, src).map_or(ArgExpr::Unknown, ArgExpr::Constructed)
+            }
             "array" if ts => arg
                 .named_child(0)
                 .map(unwrap_await_and_parens)
                 .filter(|e| e.kind() == "new_expression")
-                .and_then(|e| e.child_by_field_name("constructor"))
+                .and_then(|e| created_type(e, src))
                 .map_or(ArgExpr::Unknown, |c| {
-                    ArgExpr::Constructed(format!("Array<{}>", written_type(c, src)))
+                    ArgExpr::Constructed(format!("Array<{c}>"))
                 }),
             "call_expression" => {
                 if let Some(func) = arg.child_by_field_name("function") {
@@ -2909,18 +2825,16 @@ fn function_member(
     val: Node<'_>,
     src: &[u8],
     (owner, cur_type): (Option<&str>, Option<&str>),
-    type_bounds: &HashMap<String, String>,
     facts: &mut FileFacts,
 ) {
-    let fn_bounds = extract_ts_type_bounds(val, src, type_bounds);
     let params = val
         .child_by_field_name("parameters")
-        .map(|p| extract_params(p, src, &fn_bounds))
+        .map(|p| extract_params(p, src))
         .unwrap_or_default();
     let body = val.child_by_field_name("body");
     let return_type = val
         .child_by_field_name("return_type")
-        .map(|t| resolve_bounded_type_ref(strip_type_colon(node_text(t, src)), &fn_bounds))
+        .map(|t| TypeRef::from_raw(strip_type_colon(node_text(t, src))))
         .or_else(|| body.and_then(|b| constructed_type(b, src)));
     let idx = facts.symbols.len();
     facts.symbols.push(SymbolDef {
@@ -2941,7 +2855,7 @@ fn function_member(
         span: node_span(node),
         decl: arrow_decl(val, 0, src),
     });
-    walk(val, src, cur_type, Some(idx), &fn_bounds, facts);
+    walk(val, src, cur_type, Some(idx), facts);
 }
 
 fn strip_type_colon(s: &str) -> &str {

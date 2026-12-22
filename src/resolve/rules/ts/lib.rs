@@ -2,7 +2,7 @@
 //! collection, a promise or an iterator comes out of it.
 
 use super::{At, Ts, Ty, boxed, ident, named, union};
-use crate::ir::{ArgExpr, CallSite, PrimitiveType};
+use crate::ir::{CallSite, PrimitiveType};
 
 /// Types that stand for their first argument: `await` is not kept in an expression, so a
 /// promise is what it gives.
@@ -176,6 +176,7 @@ pub(super) fn element(n: &str, args: &[Ty]) -> Option<Ty> {
         [k, v] if MAPS.contains(&n) => Some(Ty::Tuple(vec![k.clone(), v.clone()])),
         [_, v] if n == "Record" => Some(v.clone()),
         [e, ..] if iterable(n) => Some(e.clone()),
+        [] if iterable(n) || MAPS.contains(&n) => Some(Ty::Any),
         _ => None,
     }
 }
@@ -193,7 +194,7 @@ impl<'a> Ts<'a> {
             ("WeakRef", Some(t)) => Ty::Lib("WeakRef".into(), vec![t]),
             ("ReturnType", Some(t)) => self.result(&t, None, None),
             ("InstanceType", Some(t)) => self.instance(&t),
-            (n, Some(t)) if SAME.contains(&n) => t,
+            (n, t) if SAME.contains(&n) => t.unwrap_or(Ty::Any),
             (n, Some(t)) if COMPUTED.contains(&n) => Ty::Computed(vec![t]),
             (n, _) if is_type(n) => Ty::Lib(n.into(), args),
             (n, _) if n.starts_with(ident) && !n.starts_with("typeof") => self.foreign(n, at),
@@ -208,13 +209,7 @@ impl<'a> Ts<'a> {
         method: &str,
         site: Option<(usize, &'a CallSite)>,
     ) -> Option<Ty> {
-        let arg = |s: &mut Self, i: usize| -> Ty {
-            let Some((f, c)) = site else {
-                return Ty::Any;
-            };
-            let byte = c.byte_offset;
-            (c.args.get(i)).map_or(Ty::Any, |a: &ArgExpr| s.arg(a, At { f, byte }))
-        };
+        let arg = |s: &mut Self, i: usize| -> Ty { site.map_or(Ty::Any, |(f, c)| s.arg(f, c, i)) };
         let iter = |t: Ty| Ty::Lib("Iterator".into(), vec![t]);
         let pair = |a: Ty, b: Ty| Ty::Tuple(vec![a, b]);
         // Of a promise (its value), `then` gives what the callback does, or the value.
@@ -298,6 +293,11 @@ impl<'a> Ts<'a> {
                     let o = arg(self, 0);
                     let made = arg(self, 1);
                     match self.result(&made, None, None) {
+                        Ty::Any
+                            if site.is_some_and(|(_, c)| method == "from" && c.args.len() > 1) =>
+                        {
+                            boxed(Ty::Any)
+                        }
                         Ty::Any => boxed(self.element(&o)),
                         r => boxed(r),
                     }
@@ -350,8 +350,7 @@ impl<'a> Ts<'a> {
             },
             Ty::Lib(n, _) if &**n == "typeof Array" && method == "from" && (arg, i) == (1, 0) => {
                 let (f, c) = site?;
-                let byte = c.byte_offset;
-                let o = self.arg(c.args.first()?, At { f, byte });
+                let o = self.arg(f, c, 0);
                 Some(self.element(&o))
             }
             // A literal array reads as what it holds (`[new A()].forEach(a => ..)`).

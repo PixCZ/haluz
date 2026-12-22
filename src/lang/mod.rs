@@ -241,7 +241,7 @@ fn collect_top_level_var(lang: LangId, node: Node<'_>, src: &[u8], out: &mut Vec
             let body = node.child_by_field_name("body");
             if let Some(name) = node
                 .child_by_field_name("name")
-                .filter(|n| n.kind() == "identifier")
+                .filter(|n| matches!(n.kind(), "identifier" | "nested_identifier"))
             {
                 push(name, node, "");
                 if let Some(last) = out.last_mut() {
@@ -661,10 +661,24 @@ fn c_header_fallback(
     }
 }
 
-/// The names of the calls whose results the receiver `r` is made of.
-fn chain_methods(r: &crate::ir::ReceiverExpr, out: &mut std::collections::HashSet<String>) {
+/// The name `new T<A>(..)` is a call of.
+fn created(t: &str) -> String {
+    let t = crate::ir::normalize_type_name(t);
+    t.rsplit('.').next().unwrap_or(&t).to_string()
+}
+
+/// The names of the calls whose results the receiver `r` is made of; with `ts`, of the
+/// constructors too (their arguments bind the type parameters of a TypeScript class).
+fn chain_methods(
+    r: &crate::ir::ReceiverExpr,
+    ts: bool,
+    out: &mut std::collections::HashSet<String>,
+) {
     use crate::ir::ReceiverExpr as R;
     match r {
+        R::Constructed(t) if ts => {
+            out.insert(created(t));
+        }
         R::CallChain {
             receiver, method, ..
         }
@@ -672,12 +686,12 @@ fn chain_methods(r: &crate::ir::ReceiverExpr, out: &mut std::collections::HashSe
             receiver, method, ..
         } => {
             out.insert(method.clone());
-            receiver.iter().for_each(|r| chain_methods(r, out));
+            receiver.iter().for_each(|r| chain_methods(r, ts, out));
         }
-        R::Element(r) | R::Field(r, _) => chain_methods(r, out),
+        R::Element(r) | R::Field(r, _) => chain_methods(r, ts, out),
         R::Either(a, b) => {
-            chain_methods(a, out);
-            chain_methods(b, out);
+            chain_methods(a, ts, out);
+            chain_methods(b, ts, out);
         }
         _ => {}
     }
@@ -691,14 +705,17 @@ fn source_methods(
 ) {
     use crate::ir::TypeSource as T;
     match s {
+        T::Constructed(t) if ts => {
+            out.insert(created(t));
+        }
         T::CallReturn {
             receiver, method, ..
         } => {
             out.insert(method.clone());
-            receiver.iter().for_each(|r| chain_methods(r, out));
+            receiver.iter().for_each(|r| chain_methods(r, ts, out));
         }
         T::ElementOf(r) | T::Receiver(r) | T::FieldAccess { receiver: r, .. } => {
-            chain_methods(r, out)
+            chain_methods(r, ts, out)
         }
         T::Branch(s) => source_methods(s, ts, out),
         T::OneOf(v) => v.iter().for_each(|s| source_methods(s, ts, out)),
@@ -710,8 +727,27 @@ fn source_methods(
             ..
         } if ts => {
             out.insert(method.clone());
-            receiver.iter().for_each(|r| chain_methods(r, out));
+            receiver.iter().for_each(|r| chain_methods(r, ts, out));
         }
+        _ => {}
+    }
+}
+
+/// The same for an argument.
+fn arg_methods(a: &crate::ir::ArgExpr, out: &mut std::collections::HashSet<String>) {
+    use crate::ir::ArgExpr as A;
+    match a {
+        A::Constructed(t) => {
+            out.insert(created(t));
+        }
+        A::Call {
+            receiver, method, ..
+        } => {
+            out.insert(method.clone());
+            receiver.iter().for_each(|r| chain_methods(r, true, out));
+        }
+        A::Member { receiver, .. } => chain_methods(receiver, true, out),
+        A::Named { value, .. } => arg_methods(value, out),
         _ => {}
     }
 }
@@ -740,7 +776,10 @@ pub fn parse_files_parallel(
             };
             let indexer = f.lang == LangId::CSharp;
             let java = f.lang == LangId::Java;
-            let ts = f.lang == LangId::TypeScript;
+            let ts = matches!(
+                f.lang,
+                LangId::TypeScript | LangId::JavaScript | LangId::Html
+            );
             let inside: Vec<bool> = f
                 .symbols
                 .iter()
@@ -749,23 +788,20 @@ pub fn parse_files_parallel(
             let wanted = |c: &crate::ir::CallSite| {
                 is(&c.callee_name)
                     || accessor(&c.callee_name)
-                    // C# `p[i]` sites: `cs_indexer` reads a subscript's types from them.
+                    // C# `p[i]` sites: a subscript's types are read from them.
                     || (indexer && c.callee_name == "this")
                     || c.enclosing_symbol
                         .is_some_and(|i| inside.get(i).copied().unwrap_or(false))
             };
-            // Sites a kept call depends on stay too: C# `Inf.Id(a).N()` / Java `id(new C1()).m()`
-            // (`cs_infer` reads the arguments of the generic call the receiver is a result of),
-            // Java `run(c -> c.m())` (`lambda_param_raw` reads the call whose lambda binds `c`),
-            // TS (04e B/C read the arguments of the call a receiver is the result of or whose
-            // callback binds it). C# `Inf.Map(a, x => x.Cnt())`: `x` is typed from the other
-            // arguments of the call its lambda is passed to (`takes`).
+            // Sites a kept call depends on stay too: the call its receiver is a result of (its
+            // arguments bind the type parameters), Java `run(c -> c.m())` and C#
+            // `Inf.Map(a, x => x.Cnt())`, the call whose lambda binds the receiver.
             let follows = indexer || java || ts;
             let mut chain = std::collections::HashSet::new();
             let mut lambdas = std::collections::HashSet::new();
             if follows {
                 for c in f.calls.iter().filter(|c| wanted(c)) {
-                    c.receiver.iter().for_each(|r| chain_methods(r, &mut chain));
+                    (c.receiver.iter()).for_each(|r| chain_methods(r, ts, &mut chain));
                     if java && let Some(crate::ir::ReceiverExpr::Ident(n)) = &c.receiver {
                         let locals = match c.enclosing_symbol.and_then(|i| f.symbols.get(i)) {
                             Some(s) => s.locals.as_slice(),
@@ -804,6 +840,20 @@ pub fn parse_files_parallel(
                 (f.types.iter().flat_map(|t| &t.fields))
                     .filter_map(|x| x.init.as_ref())
                     .for_each(|i| source_methods(i, ts, &mut chain));
+                // `wrap(list(new Repo()))`: an argument's type may take its own arguments.
+                let mut seen = vec![false; f.calls.len()];
+                loop {
+                    let known = chain.len();
+                    for (c, seen) in f.calls.iter().zip(&mut seen) {
+                        if !*seen && (wanted(c) || chain.contains(c.callee_name.as_str())) {
+                            *seen = true;
+                            c.args.iter().for_each(|a| arg_methods(a, &mut chain));
+                        }
+                    }
+                    if chain.len() == known {
+                        break;
+                    }
+                }
             }
             // C# `Inf.Map(a, x => x.Cnt())`: `x` is typed from the other arguments of the call
             // its lambda is passed to, so that site stays too.
