@@ -1140,8 +1140,9 @@ pub struct Generics {
     pub variant_fields: Vec<(String, String, String)>,
     /// C/C++: each `using A = T;` / `typedef T A;`, class members included, for the rules.
     pub aliases: Vec<TypeAlias>,
-    /// C#: symbol index; a type parameter the method declares, or a parameter typed by one with two
-    /// or more constraints (CS0412: the names never collide); its chased constraints, written order.
+    /// C#: symbol index; a type parameter the method or a type around it declares, or a parameter
+    /// typed by one with two or more constraints (CS0412: the names never collide); its chased
+    /// constraints, written order (of a type's parameter, the first).
     pub cs_constraints: Vec<(usize, String, Vec<String>)>,
     /// C#: `interface IProd<out T>`: type name and each type parameter's `out`, `in` or empty.
     pub variance: Vec<(String, Vec<&'static str>)>,

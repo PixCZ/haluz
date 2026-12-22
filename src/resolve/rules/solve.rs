@@ -2703,19 +2703,26 @@ pub(super) fn solve(
     // Related(o, x) <- Query(o, _), Sub(o, x).
     // Related(o, x) <- Query(o, _), Sub(x, o).
     // Ambiguous(m) <- Query(o, m), Method(x, m, _, _), (x != o), !Related(o, x).
+    // Ambiguous(m) <- Flag(csharp), CsObjectMethod(m).    (every type has them, §8.2.3)
     // Hit(c, 2) <- Query(o, m), (!o.is_empty()), Call(c, m), CallRecv(c, e), !Typed(c),
     //     !Ambiguous(m), Open(e).
     // A value from outside is no repository type's, but may be an outside owner's (`Path`).
     // Foreign <- Flag(only), Query(o, _), !TypeDecl(o).
     // Open(e) <- !Ext(e).
     // Open(e) <- Foreign.
-    let ambiguous = inp.method.iter().any(|&(x, mm, _, _)| {
-        let related = match k.go {
-            true => go_related(x),
-            false => o_sub(x) || sub_o(x),
-        };
-        mm == m && !is_o(x) && Some(x) != k.any && !related
-    });
+    let of_object = |m: Id| {
+        (strs.strs.get(m as usize))
+            .is_some_and(|n| crate::resolve::tables::CS_OBJECT_METHODS.contains(&n.as_ref()))
+    };
+    let ambiguous = k.csharp && of_object(m);
+    let ambiguous = ambiguous
+        || inp.method.iter().any(|&(x, mm, _, _)| {
+            let related = match k.go {
+                true => go_related(x),
+                false => o_sub(x) || sub_o(x),
+            };
+            mm == m && !is_o(x) && Some(x) != k.any && !related
+        });
     let foreign = k.only && !os.iter().any(|&x| set(&type_decl, x));
     let open = |e: Id| (foreign || !set(&ext, e)) && !go_pkg(e);
     if o != k.empty && !ambiguous {

@@ -376,7 +376,8 @@ impl<'x, 'a> Terms<'x, 'a> {
 
     /// A member's type `raw`, written in the type `d`, for a receiver giving `subst`; `Slot`
     /// written in the generic `Depot<T>` is `Depot<T>.Slot` (§15.3.9.7). `None`: it names a type
-    /// parameter with no argument here.
+    /// parameter with no argument here; a receiver open in all of them (`this` in `Gen<T>`)
+    /// keeps the name inside a type (`IEnumerable<IRepo<T>>`), as a local declared there does.
     fn member_type(&self, raw: &str, d: Id, subst: &Subst) -> Option<String> {
         let ps = self.class_params(d);
         let mut raw = raw.to_string();
@@ -398,7 +399,8 @@ impl<'x, 'a> Terms<'x, 'a> {
         let open =
             |p: &String| mentions_word(&raw, &[p.as_str()]) && !subst.iter().any(|(s, _)| s == p);
         // The home a name is pinned to may hold a word that is a parameter's: texts are bounded.
-        (!ps.iter().any(open))
+        let inside = subst.is_empty() && raw.contains('<');
+        (inside || !ps.iter().any(open))
             .then(|| tight(&apply_subst(&raw, subst)))
             .filter(|t| t.len() < 512)
     }
@@ -1072,8 +1074,11 @@ impl<'x, 'a> Terms<'x, 'a> {
                     false => r.and_then(|r| self.element(&r, true)),
                 };
                 out.push(r.map_or("IEnumerable".into(), |r| format!("IEnumerable<{r}>")));
-            } else if super::types::ELEM_METHODS.contains(&mm.as_str())
-                && let Some(el) = self.element(&inner, true)
+            } else if (super::types::ELEM_METHODS.contains(&mm.as_str())
+                || tables::CS_ELEMENT.contains(&mm.as_str())
+                || tables::CS_DICT_VALUE.contains(&mm.as_str()))
+                && let Some(el) =
+                    self.element(&inner, !tables::CS_DICT_VALUE.contains(&mm.as_str()))
             {
                 out.push(el);
             } else if cs_name(&inner) == "string" && tables::CS_STRING_STRING.contains(&mm.as_str())
@@ -1084,10 +1089,42 @@ impl<'x, 'a> Terms<'x, 'a> {
             } else if super::types::PASSTHROUGH.contains(&mm.as_str())
                 || tables::ELEMENT_PRESERVING_METHODS.contains(&mm.as_str())
             {
-                out.push(self.awaited(&t).map(str::to_string).unwrap_or(t));
+                out.push(self.kept(self.awaited(&t).unwrap_or(&t).to_string(), &mm));
             }
         }
         out
+    }
+
+    /// What a LINQ method that keeps the elements of the sequence `t` gives: `ToList()` a list
+    /// of them, `Where(..)` no more than an `IEnumerable`. A query (`IQueryable`) stays one.
+    fn kept(&mut self, t: String, m: &str) -> String {
+        let inner = self.norm(&t);
+        let seq = match array_elem(&inner) {
+            Some(el) => Some(el.to_string()),
+            None => (self.view(&inner, "IEnumerable"))
+                .and_then(|v| args(&v).first().map(|a| a.to_string())),
+        };
+        // A sequence no table knows (`DbSet<T>`).
+        let one = match args(&inner)[..] {
+            [a] => Some(a.to_string()),
+            _ => None,
+        };
+        let sure = seq.is_some();
+        let Some(el) = seq.or(one) else {
+            return t;
+        };
+        match m {
+            "ToList" | "ToListAsync" => format!("List<{el}>"),
+            "ToArray" | "ToArrayAsync" => format!("{el}[]"),
+            "ToHashSet" => format!("HashSet<{el}>"),
+            _ if sure
+                && tables::CS_SEQUENCE.contains(&m)
+                && self.view(&inner, "IQueryable").is_none() =>
+            {
+                format!("IEnumerable<{el}>")
+            }
+            _ => t,
+        }
     }
 
     /// The element of a value of type `t`: what `foreach` gives, else what an index does.
@@ -1277,6 +1314,12 @@ impl<'x, 'a> Terms<'x, 'a> {
             let ts: Vec<Id> = (self.eval(x).into_iter())
                 .filter(|t| !matches!(t.as_str(), "" | "var"))
                 .map(|t| self.id(tight(&t)))
+                .collect();
+            // §15.2.5: a value typed by `T` alone (an element of `List<T>`) is its constraint's.
+            // ExprType(e, b) <- ExprType(e, p), At(e, s), Bound(s, p, b).
+            let of = |t: &Id| Some(self.inp.bounds.get(&(*self.at.get(&x)?, *t))?.clone());
+            let ts = (ts.iter())
+                .flat_map(|t| of(t).unwrap_or_else(|| vec![*t]))
                 .collect();
             self.open.remove(&x);
             self.done.insert(x, ts);

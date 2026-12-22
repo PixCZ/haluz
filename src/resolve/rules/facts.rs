@@ -1142,13 +1142,21 @@ impl<'a> Builder<'a> {
         let cs = f.lang == LangId::CSharp;
         let ty = |n: &String| h.repo.contains(n.as_str());
         let pkg = |n: &String| n.starts_with(|c: char| c.is_ascii_lowercase());
+        // `MediaType.Video` beside a class `Video` is the enum's value: a type has no member and
+        // nested type of one name (CS0102).
+        let has_field = |t: &String, n: &String| {
+            let mut types = h.files.iter().flat_map(|(f, _)| &f.types);
+            types.any(|d| d.name == *t && d.fields.iter().any(|fd| fd.name == *n))
+        };
         let repo = (1..chain.len()).rev().find(|&k| {
             // C#: a namespace has no case of its own; the homes tell its types.
             let named = || {
                 let pin = h.pin_session(self.fi, &chain[..=k].join("."), at);
                 pin.is_some_and(|p| !p.ends_with(super::LIB))
             };
-            ty(&chain[k]) && (chain[..k].iter().all(|n| ty(n) || pkg(n)) || cs && named())
+            ty(&chain[k])
+                && (chain[..k].iter().all(|n| ty(n) || pkg(n)) || cs && named())
+                && !(cs && has_field(&chain[k - 1], &chain[k]))
         });
         if let Some(k) = repo {
             return (k, false);

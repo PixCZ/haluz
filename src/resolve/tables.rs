@@ -387,6 +387,48 @@ pub(super) const CS_OBJECT_RESULTS: &[(&str, &str)] = &[
     ("ToString", "string"),
 ];
 
+/// LINQ and EF Core methods that give one element, beside `ELEM_METHODS`.
+pub(super) const CS_ELEMENT: &[&str] = &[
+    "ElementAtOrDefault",
+    "Find",
+    "FindAsync",
+    "FindLast",
+    "FirstAsync",
+    "FirstOrDefaultAsync",
+    "LastAsync",
+    "LastOrDefaultAsync",
+    "MaxBy",
+    "MinBy",
+    "SingleAsync",
+    "SingleOrDefaultAsync",
+];
+
+/// The methods of a .NET dictionary that give a value.
+pub(super) const CS_DICT_VALUE: &[&str] = &["AddOrUpdate", "GetOrAdd", "GetValueOrDefault"];
+
+/// LINQ methods that give the elements of a sequence as an `IEnumerable<T>`.
+pub(super) const CS_SEQUENCE: &[&str] = &[
+    "Append",
+    "AsEnumerable",
+    "Concat",
+    "DefaultIfEmpty",
+    "Distinct",
+    "DistinctBy",
+    "Except",
+    "Intersect",
+    "OrderBy",
+    "OrderByDescending",
+    "Prepend",
+    "Skip",
+    "SkipWhile",
+    "Take",
+    "TakeWhile",
+    "ThenBy",
+    "ThenByDescending",
+    "Union",
+    "Where",
+];
+
 /// The methods of a .NET `string` that give a `string`.
 pub(super) const CS_STRING_STRING: &[&str] = &[
     "Insert",

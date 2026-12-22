@@ -492,6 +492,11 @@ fn walk(
                 }
                 facts.generics.cs_constraints.push((sym_idx, tp, list));
             }
+            // The enclosing types' own, which the method may not redeclare unnoticed (CS0693).
+            let own: Vec<&str> = decl.type_params.iter().map(|t| t.0.as_str()).collect();
+            for (tp, bound) in type_bounds.iter().filter(|b| !own.contains(&b.0.as_str())) {
+                (facts.generics.cs_constraints).push((sym_idx, tp.clone(), vec![bound.clone()]));
+            }
             facts.symbols.push(SymbolDef {
                 name,
                 // `StorageExtensions.Touch` still finds it through the declaring class.

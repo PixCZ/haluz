@@ -394,15 +394,19 @@ pub(super) fn def_matches_arg_types(sym: &SymbolDef, expected: &[String]) -> boo
 }
 
 /// The primitive a C# parameter demands (`params int[] xs` takes `int`): only primitive
-/// parameters are judged, as user types rarely convert implicitly to `string`/`int`.
+/// parameters are judged, as user types rarely convert implicitly to `string`/`int`. A parameter
+/// of a generic or array type (`IReadOnlyList<string>`) demands none.
 pub(super) fn cs_primitive_param(param: &ParamDef) -> Option<&'static str> {
-    let ty = normalize_type_name(param.type_ref.as_ref()?.effective_type());
-    let target = if param.is_variadic {
-        ty.strip_suffix("[]").unwrap_or(&ty)
-    } else {
-        &ty
+    let raw = param.type_ref.as_ref()?.raw.trim();
+    let target = match raw.strip_suffix(']').and_then(|r| r.strip_suffix('[')) {
+        Some(elem) if param.is_variadic => elem.trim_end(),
+        Some(_) => return None,
+        None => raw,
     };
-    canonical_primitive_name(&normalize_type_name(target))
+    match target.contains(['<', '(', '[']) {
+        true => None,
+        false => canonical_primitive_name(&normalize_type_name(target)),
+    }
 }
 
 /// Whether a C# value of `actual` may pass as `param`; among primitives only `string`/`bool`
