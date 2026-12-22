@@ -2078,8 +2078,8 @@ class O {
             Has("save", "r.save(2)", "[exact: Repo"),
             Has("save", "f.save(5)", "[probable: File"),
             Not("save", "f.save(5)", "[exact"),
-            // A method call whose receiver the extractor did not parse.
-            Has("save", "(*self).save(6)", "unresolved receiver"),
+            // `*self` in `impl Repo` is a `Repo`.
+            Has("save", "(*self).save(6)", "[exact: Repo"),
         ],
     },
     // The receiver rules (`resolve/rules.rs`) follow a re-export, an alias chain and a return
@@ -10584,6 +10584,120 @@ pub fn run(mut it: OrderIter, iters: Vec<OrderIter>, s: &str) {
             Not("Invoice.total", "// g-qproj", ""),
             Has("OrderIter.next", "// g-bound", "hierarchy"),
             Not("OrderIter.next", "// g-bound", "exact"),
+        ],
+    },
+    Case {
+        lang: "rust-spec-deref",
+        files: &[(
+            "src/lib.rs",
+            r#"use std::ops::{Deref, DerefMut};
+use std::rc::Rc;
+pub struct Repo {
+    pub name: String,
+}
+impl Repo {
+    pub fn save(&self) {}
+    pub fn rename(&mut self) {}
+    pub fn id(&self) -> u32 { 1 }
+}
+pub struct Wrapper(pub Repo);
+impl Deref for Wrapper {
+    type Target = Repo;
+    fn deref(&self) -> &Repo { &self.0 }
+}
+impl DerefMut for Wrapper {
+    fn deref_mut(&mut self) -> &mut Repo { &mut self.0 }
+}
+impl Wrapper {
+    pub fn id(&self) -> u32 { 2 }
+}
+pub struct Outer(pub Wrapper);
+impl Deref for Outer {
+    type Target = Wrapper;
+    fn deref(&self) -> &Wrapper { &self.0 }
+}
+pub trait Shape {
+    fn area(&self) -> u32;
+}
+pub struct Square;
+impl Shape for Square {
+    fn area(&self) -> u32 { 1 }
+}
+pub struct Circle;
+impl Shape for Circle {
+    fn area(&self) -> u32 { 2 }
+}
+pub fn takes(_: &Repo) {}
+pub fn repo() -> Repo { Repo { name: String::new() } }
+pub fn by_ref(r: &Wrapper) -> u32 {
+    r.save(); // d-ref
+    (*r).id() // d-ref-star
+}
+pub fn main2() {
+    let mut w = Wrapper(repo());
+    w.save(); // d-save
+    w.rename(); // d-rename
+    w.id(); // d-own
+    (*w).id(); // d-star
+    w.name.len(); // d-field
+    w.name = String::from("n"); // d-assign
+    takes(&w); // d-coerce
+    takes(&repo()); // d-same
+    let alias = &w;
+    (*alias).id(); // d-alias
+    let o = Outer(Wrapper(repo()));
+    o.save(); // d-two
+    o.id(); // d-stop
+    let b = Box::new(repo());
+    b.save(); // d-box
+    let shared = Rc::new(Wrapper(repo()));
+    shared.save(); // d-rc
+    shared.id(); // d-rc-own
+    let c: Box<dyn Shape> = Box::new(Square);
+    c.area(); // d-dyn
+}
+"#,
+        )],
+        checks: &[
+            Has("Repo.save", "// d-save", "exact"),
+            Has("Wrapper.deref", "// d-save", "exact"),
+            Not("Wrapper.deref_mut", "// d-save", ""),
+            Has("Repo.rename", "// d-rename", "exact"),
+            Has("Wrapper.deref_mut", "// d-rename", "exact"),
+            Not("Wrapper.deref", "// d-rename", ""),
+            Not("Wrapper.deref", "// d-own", ""),
+            Not("Wrapper.deref_mut", "// d-own", ""),
+            Has("Repo.id", "// d-star", "exact"),
+            Has("Wrapper.deref", "// d-star", "exact"),
+            Not("Wrapper.id", "// d-star", ""),
+            Has("Wrapper.deref", "// d-field", "probable"),
+            Not("Wrapper.deref", "// d-field", "exact"),
+            Has("Wrapper.deref_mut", "// d-assign", "exact"),
+            Not("Wrapper.deref", "// d-assign", ""),
+            Has("Outer.deref", "// d-two", "exact"),
+            Has("Wrapper.deref", "// d-two", "exact"),
+            Has("Wrapper.id", "// d-stop", "exact"),
+            Not("Wrapper.deref", "// d-stop", ""),
+            Not("Repo.id", "// d-stop", ""),
+            Has("Wrapper.deref", "// d-ref", "exact"),
+            Has("Wrapper.id", "// d-ref-star", "exact"),
+            Not("Wrapper.deref", "// d-ref-star", ""),
+            Not("Repo.id", "// d-ref-star", ""),
+            Has("Wrapper.deref", "// d-alias", "probable"),
+            Not("Wrapper.deref", "// d-alias", "exact"),
+            Not("Repo.id", "// d-alias", ""),
+            NoOut("main2", "deref()"),
+            Has("Repo.save", "// d-box", "exact"),
+            Not("Wrapper.deref", "// d-box", ""),
+            Has("Repo.save", "// d-rc", "exact"),
+            Has("Wrapper.deref", "// d-rc", "exact"),
+            Has("Wrapper.id", "// d-rc-own", "exact"),
+            Not("Repo.id", "// d-rc-own", ""),
+            Has("Shape.area", "// d-dyn", "hierarchy"),
+            Not("Square.area", "// d-dyn", "exact"),
+            Has("Wrapper.deref", "// d-coerce", "exact"),
+            Not("Wrapper.deref", "// d-same", ""),
+            Not("Wrapper.deref_mut", "// d-coerce", ""),
         ],
     },
     Case {

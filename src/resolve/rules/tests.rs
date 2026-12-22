@@ -156,7 +156,7 @@ fn a_trait_object_reaches_the_implementor_by_hierarchy() {
 #[test]
 fn untyped_receiver_is_listed_only_when_no_other_type_defines_the_name() {
     // A receiver the extractor did not parse: no type, and nothing says it is external.
-    let call = "fn go(r: &R) {\n let x = 1;\n (*r).save();\n}\n";
+    let call = "fn go(r: &R) {\n let x = 1;\n pick!(r).save();\n}\n";
     let got = run(
         &[("repo.rs", REPO), ("c.rs", call)],
         "Repo",
@@ -420,7 +420,7 @@ fn modules_globbing_each_other_mean_the_same_declaration() {
 
 #[test]
 fn an_untyped_call_left_out_is_counted() {
-    let call = "fn go(r: &R) {\n (*r).save();\n}\n";
+    let call = "fn go(r: &R) {\n pick!(r).save();\n}\n";
     let other = "pub struct Other;\nimpl Other { pub fn save(&self) {} }\n";
     let files = [("repo.rs", REPO), ("c.rs", call), ("other.rs", other)];
     let (got, unresolved) = run_q(&files, "Repo", "save", Some(("repo.rs", &[])), None, None);

@@ -871,6 +871,9 @@ pub enum ReceiverExpr {
     },
     /// `((Storage) o).save()`, `(o as Storage).Save()`: the cast's target type.
     Cast(String),
+    /// Rust: `*x`: the operand and the `unary_expression`'s byte, looked up in
+    /// `Generics::rust_star`.
+    Star(Arc<ReceiverExpr>, usize),
     /// C# `m["k"].Save()`, `arr[0].Save()`: a dictionary's value or a collection's element.
     Element(Arc<ReceiverExpr>),
     /// C# `arr[0].Child`, `Get().Child`: a field of a receiver that is not a plain name.
@@ -1149,6 +1152,8 @@ pub struct Generics {
     pub rust_assoc: Vec<(String, String, String, String)>,
     /// Rust: the calls the source does not write (see [`RustImplied`]).
     pub rust_implied: Vec<RustImplied>,
+    /// Rust: the byte of a `*x` whose operand is no reference; `true`: an owned value.
+    pub rust_star: Vec<(usize, bool)>,
     /// Rust: a free fn (symbol index) returning `P::N` or `<P as Tr>::N` of its type parameter
     /// `P`, alone or in one `Option<..>` / `Result<.., _>`: the first parameter written `P`,
     /// `&P` or `&mut P`, and `N`.
@@ -1164,6 +1169,13 @@ pub struct RustImplied {
     pub callee: String,
     pub via: String,
     pub weak: bool,
+    /// `deref` sites: the member the use reaches (`x.m()`, `x.f`) or the function a `&x`
+    /// argument is passed to; empty: `*x`.
+    pub member: String,
+    /// The member is called.
+    pub call: bool,
+    /// `f(&x)`: the argument's index (coercion sites).
+    pub arg: Option<usize>,
 }
 
 /// Name, aliased type, the declaration's byte, and in a block or a class body the bytes where

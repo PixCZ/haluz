@@ -530,7 +530,12 @@ fn is_local_import(module_path: &str) -> bool {
 }
 
 /// Rust: the methods a source calls without writing them, each with the text that implies it.
-const RUST_IMPLIED: &[(&str, &str)] = &[("into_iter", r"(?-u)\bfor\b"), ("next", r"(?-u)\bfor\b")];
+const RUST_IMPLIED: &[(&str, &str)] = &[
+    ("into_iter", r"(?-u)\bfor\b"),
+    ("next", r"(?-u)\bfor\b"),
+    ("deref", r"(?-u)[.*&]"),
+    ("deref_mut", r"(?-u)[.*&]"),
+];
 
 /// Rust: what a file shows when it may call `ident` without writing it (`for` loops).
 pub(crate) fn rust_implied_pattern(ident: &str) -> Option<&'static str> {

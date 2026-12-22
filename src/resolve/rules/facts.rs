@@ -118,6 +118,18 @@ pub(super) struct Input {
     /// (empty: any method); `Weak(c)`: a guess.
     pub(super) implied: HashMap<Id, Id>,
     pub(super) weak: HashSet<Id>,
+    /// Rust: `DerefSite(c)`: the site is an implied `deref` / `deref_mut`.
+    pub(super) deref_site: HashSet<Id>,
+    /// Rust: `DerefUse(c, mem, call, mutable)`: the site reaches member `mem` (`call`: called)
+    /// through a `deref_mut` (`mutable`) or `deref` site; `DerefStar(c)`: the site is a `*x`.
+    pub(super) deref_use: Vec<(Id, Id, bool, bool)>,
+    pub(super) deref_star: HashSet<Id>,
+    /// Rust: `DerefTo(x, y)`: `impl Deref for X { type Target = Y; }`.
+    pub(super) deref_to: Vec<(Id, Id)>,
+    /// Rust: `Coerce(c, f, i)`: the site passes `&x` as argument `i` of free fn `f`;
+    /// `FnParam(f, i, t)`: that function's parameter `i` has the type `t`.
+    pub(super) coerce: Vec<(Id, Id, usize)>,
+    pub(super) fn_param: Vec<(Id, usize, Id)>,
     /// `Method(o, m, r, s)`: `o` declares method `m` returning `r` (`""` when unwritten).
     pub(super) method: Vec<(Id, Id, Id, Id)>,
     /// Go `MethodSig(o, m, g)`: `o`'s method `m` takes parameter types and a result count `g`.
@@ -227,6 +239,10 @@ pub(super) struct Builder<'a> {
     pub(super) dart: bool,
     /// Rust: trait-only supertypes and enum variant / tuple-struct fields.
     pub(super) trait_supers: bool,
+    /// Rust: `Generics::rust_star` of the file being loaded.
+    pub(super) rust_star: HashMap<usize, bool>,
+    /// Rust: the query is `deref` or `deref_mut`, so free functions' parameters are loaded.
+    pub(super) deref_q: bool,
     /// Go: the type parameters of the function being loaded, which hide package types of their
     /// names, each with the type a value of it is read as (see `go_tparams`).
     pub(super) tparams: Vec<(&'a str, &'a str)>,
@@ -403,6 +419,12 @@ impl<'a> Builder<'a> {
                 let b = self.recv(b, s, at);
                 self.elem(b, s, at)
             }
+            // Rust: `*x` of an owned value calls `deref`; of a reference it is `x`; else unknown.
+            ReceiverExpr::Star(x, k) => match self.rust_star.get(k) {
+                Some(true) => self.call(Some(x), "deref", s, at),
+                Some(false) => self.node(s, at),
+                None => self.recv(x, s, at),
+            },
             ReceiverExpr::Field(b, f) => {
                 let b = self.recv(b, s, at);
                 self.field(b, f, s, at)
@@ -481,6 +503,7 @@ impl<'a> Builder<'a> {
         fi: Id,
     ) {
         let top = base + f.symbols.len() as Id;
+        self.rust_star = f.generics.rust_star.iter().copied().collect();
         // Dart: a library (the file and its parts) is what Go's package directory is.
         let lib = (self.homes.filter(|_| self.dart))
             .and_then(|h| h.ctx.get(self.fi))
@@ -645,8 +668,12 @@ impl<'a> Builder<'a> {
             for (x, tr, n, t) in &f.generics.rust_assoc {
                 let item = n == "Item" && matches!(tr.as_str(), "Iterator" | "IntoIterator");
                 let iter = tr == "Iterator";
+                let deref = tr == "Deref" && n == "Target";
                 let (x, tr, n, t) = (self.t(x), self.s.id(tr), self.s.id(n), self.t(t));
                 self.i.assoc_ty.push((x, tr, n, t));
+                if deref {
+                    self.i.deref_to.push((x, t));
+                }
                 if item {
                     self.i.item_ty.push((x, t, iter));
                 }
@@ -687,6 +714,14 @@ impl<'a> Builder<'a> {
             };
             let ret = self.t(if self.go { go_result(raw) } else { raw });
             let name = self.s.id(&s.name);
+            if self.deref_q && s.owner_type.is_none() {
+                for (pi, p) in s.params.iter().enumerate() {
+                    if let Some(t) = &p.type_ref {
+                        let t = self.t(&t.raw);
+                        self.i.fn_param.push((name, pi, t));
+                    }
+                }
+            }
             if let Some((_, Some(pi), n)) = proj {
                 let n = self.s.id(n);
                 self.i.rust_proj.push((name, *pi, n));

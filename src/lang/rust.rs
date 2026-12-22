@@ -597,6 +597,39 @@ fn walk(
                 });
             }
         }
+        "field_expression" if !is_callee(node) => {
+            if let (Some(field), Some(recv)) = (
+                node.child_by_field_name("field"),
+                (node.child_by_field_name("value")).and_then(|v| parse_receiver(v, src)),
+            ) {
+                let (mutated, callee) = deref_place(node);
+                let kinds: &[(&str, bool)] = match (mutated, callee) {
+                    (true, _) => &[("deref_mut", false)],
+                    // `w.name.len()`: the method decides and may be std's.
+                    (_, true) => &[("deref", true), ("deref_mut", true)],
+                    _ => &[("deref", false)],
+                };
+                let at = (field.start_byte(), field.start_position().row + 1);
+                let member = node_text(field, src);
+                push_deref(facts, (cur_sym, cur_type), at, &recv, member, false, kinds);
+            }
+        }
+        "unary_expression" if node.child(0).is_some_and(|c| c.kind() == "*") => {
+            if let Some(x) = node.named_child(0) {
+                let owned = star_operand(x, src, cur_sym, facts);
+                if let (Some(owned), Some(recv)) = (owned, parse_receiver(x, src)) {
+                    facts.generics.rust_star.push((node.start_byte(), owned));
+                    let name = if deref_place(node).0 {
+                        "deref_mut"
+                    } else {
+                        "deref"
+                    };
+                    let at = (node.start_byte(), node.start_position().row + 1);
+                    let kinds = [(name, !owned)];
+                    push_deref(facts, (cur_sym, cur_type), at, &recv, "", false, &kinds);
+                }
+            }
+        }
         "mod_item" if node.child_by_field_name("body").is_some() => {
             (facts.generics.rust_mods).push((node.start_byte(), node.end_byte()));
         }
@@ -1271,8 +1304,143 @@ fn push_implied<'f>(
         callee,
         via: via.to_string(),
         weak,
+        member: String::new(),
+        call: false,
+        arg: None,
     });
     &mut list[n]
+}
+
+/// Records the implied `deref` / `deref_mut` sites of a use of `recv` reaching `member` (empty:
+/// `*recv`); each kind is the callee and whether the site is a guess.
+fn push_deref(
+    facts: &mut FileFacts,
+    (cur_sym, cur_type): (Option<usize>, Option<&str>),
+    (at, line): (usize, usize),
+    recv: &ReceiverExpr,
+    member: &str,
+    call: bool,
+    kinds: &[(&str, bool)],
+) {
+    for &(callee, weak) in kinds {
+        let site = CallSite {
+            callee_name: callee.to_string(),
+            receiver: Some(recv.clone()),
+            args: Vec::new(),
+            enclosing_symbol: cur_sym,
+            enclosing_type: cur_type.map(str::to_string),
+            line,
+            byte_offset: at,
+            type_args: Vec::new(),
+            ref_args: 0,
+        };
+        let via = if callee == "deref" {
+            "Deref"
+        } else {
+            "DerefMut"
+        };
+        let r = push_implied(facts, site, via, weak);
+        r.member = member.to_string();
+        r.call = call;
+    }
+}
+
+/// Whether `node` is the `function` of a call (`x.m` in `x.m()`), parentheses off.
+fn is_callee(node: Node<'_>) -> bool {
+    let mut cur = node;
+    while let Some(p) = cur.parent() {
+        match p.kind() {
+            "parenthesized_expression" => cur = p,
+            "call_expression" => return p.child_by_field_name("function") == Some(cur),
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Where the value `node` sits: `(a place that is written or borrowed mutably, the climbed
+/// expression is the receiver of a method call)`. The climb passes parentheses, `.f` and `[i]`.
+fn deref_place(node: Node<'_>) -> (bool, bool) {
+    let mut cur = node;
+    while let Some(p) = cur.parent() {
+        let held = match p.kind() {
+            "parenthesized_expression" => true,
+            "field_expression" => p.child_by_field_name("value") == Some(cur),
+            "index_expression" => p.named_child(0) == Some(cur),
+            _ => false,
+        };
+        if !held {
+            let mutated = match p.kind() {
+                "assignment_expression" | "compound_assignment_expr" => {
+                    p.child_by_field_name("left") == Some(cur)
+                }
+                "reference_expression" => {
+                    let mut c = p.walk();
+                    p.children(&mut c).any(|k| k.kind() == "mutable_specifier")
+                }
+                _ => false,
+            };
+            return (mutated, false);
+        }
+        if p.kind() == "field_expression" && is_callee(p) {
+            return (false, true);
+        }
+        cur = p;
+    }
+    (false, false)
+}
+
+/// What `*x` dereferences, read from the binding of `x`: `None` a reference, `Some(true)` an
+/// owned value, `Some(false)` unknown.
+// shortcut: a by-value `self`, a `match` binding `x @ T(..)` of a reference and a `T::new()`
+// returning a reference are misread; `let r = &w; *r` is unknown: `probable`.
+fn star_operand(
+    x: Node<'_>,
+    src: &[u8],
+    cur_sym: Option<usize>,
+    facts: &FileFacts,
+) -> Option<bool> {
+    let x = unwrap_parens(x);
+    if x.kind() == "self" {
+        return None;
+    }
+    let of_type = |raw: &str| {
+        let t = raw.trim();
+        if t.starts_with('&') {
+            None
+        } else {
+            Some(t.chars().all(|c| is_ident(c) || c == ':') && !t.is_empty())
+        }
+    };
+    if x.kind() != "identifier" {
+        return Some(false);
+    }
+    let (name, at) = (node_text(x, src), x.start_byte());
+    let Some(sym) = cur_sym.and_then(|i| facts.symbols.get(i)) else {
+        return Some(false);
+    };
+    let local = sym.locals.iter().rev().find(|l| {
+        l.name == name
+            && l.decl_byte < at
+            && l.scope_span.start_byte <= at
+            && at <= l.scope_span.end_byte
+    });
+    match local {
+        Some(l) => match &l.source {
+            TypeSource::Constructed(_) => Some(true),
+            TypeSource::Explicit(t) => of_type(&t.raw),
+            _ => Some(false),
+        },
+        None => match sym
+            .params
+            .iter()
+            .find(|p| p.name == name)
+            .and_then(|p| p.type_ref.as_ref())
+        {
+            Some(t) => of_type(&t.raw),
+            None => Some(false),
+        },
+    }
 }
 
 fn extract_call(
@@ -1442,6 +1610,61 @@ fn extract_call(
             ref_args: 0,
         };
         push_implied(facts, site, "Iterator", true);
+    }
+
+    // `f(&x)`: the argument may be coerced to the parameter's type through `Deref`.
+    // shortcut: `m::f(&x)`, `T::f(&x)` and `a.m(&x)` are not read (the callee's parameter needs
+    // its path or receiver type).
+    if func.kind() == "identifier"
+        && let Some(list) = node.child_by_field_name("arguments")
+    {
+        for (i, a) in named(list).into_iter().enumerate() {
+            let value = a
+                .child_by_field_name("value")
+                .filter(|_| a.kind() == "reference_expression");
+            let Some(recv) = value.and_then(|v| parse_receiver(v, src)) else {
+                continue;
+            };
+            let mutable = {
+                let mut c = a.walk();
+                a.children(&mut c).any(|k| k.kind() == "mutable_specifier")
+            };
+            let (callee, via) = match mutable {
+                true => ("deref_mut", "DerefMut"),
+                false => ("deref", "Deref"),
+            };
+            let site = CallSite {
+                callee_name: callee.to_string(),
+                receiver: Some(recv),
+                args: Vec::new(),
+                enclosing_symbol: cur_sym,
+                enclosing_type: cur_type.map(str::to_string),
+                line: a.start_position().row + 1,
+                byte_offset: a.start_byte(),
+                type_args: Vec::new(),
+                ref_args: 0,
+            };
+            let r = push_implied(facts, site, via, false);
+            r.member = callee_name.clone();
+            r.arg = Some(i);
+        }
+    }
+
+    // `x.m()` may go through `deref` / `deref_mut`; the rules pick the one `m`'s self mode wants.
+    if let (Some(recv), Some(field)) = (&receiver, func.child_by_field_name("field"))
+        && func.kind() == "field_expression"
+    {
+        let at = (field.start_byte(), field.start_position().row + 1);
+        let kinds = [("deref", false), ("deref_mut", false)];
+        push_deref(
+            facts,
+            (cur_sym, cur_type),
+            at,
+            recv,
+            &callee_name,
+            true,
+            &kinds,
+        );
     }
 
     facts.calls.push(CallSite {
@@ -1945,6 +2168,9 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
                     let type_name = func
                         .child_by_field_name("path")
                         .map(|p| normalize_type_name(node_text(path_type(p).0, src)));
+                    if let Some(r) = smart_ptr_new(func, node, src) {
+                        return Some(TypeSource::Receiver(r));
+                    }
                     if let Some(t) = ctor_type(func, src) {
                         return Some(TypeSource::Constructed(t));
                     }
@@ -2159,6 +2385,10 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
         "struct_expression" => node
             .child_by_field_name("name")
             .map(|n| ReceiverExpr::Constructed(written_type(n, src))),
+        "unary_expression" if node.child(0).is_some_and(|c| c.kind() == "*") => {
+            let x = parse_receiver(node.named_child(0)?, src)?;
+            Some(ReceiverExpr::Star(Arc::new(x), node.start_byte()))
+        }
         "scoped_identifier" if variant_path(node, src) => {
             ctor_type(node, src).map(ReceiverExpr::Constructed)
         }
@@ -2193,6 +2423,9 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
                         .child_by_field_name("path")
                         .and_then(|p| rust_path_receiver(p, src))
                         .map(Arc::new);
+                    if let Some(r) = smart_ptr_new(func, node, src) {
+                        return Some(r);
+                    }
                     if let Some(t) = ctor_type(func, src) {
                         return Some(ReceiverExpr::Constructed(t));
                     }
@@ -2329,6 +2562,26 @@ fn tuple_ctor(name: &str) -> bool {
 
 /// `Foo::new()`, `Foo::default()`, and `Error::Io(e)` / `crate::Wrapper(x)`: an uppercase last
 /// segment is a tuple variant or struct constructor, so the value has the named type.
+/// `Box::new(x)`, `Rc::new(x)`, `Arc::new(x)` (`func` the callee, `call` the call): the
+/// receiver of `x`, which the solver sees through those wrappers. A `Receiver`, not `x`'s own
+/// source: `*Rc::new(w)` is `Rc`'s deref, not `W`'s.
+// shortcut: `RefCell::new(x)` and `Mutex::new(x)` keep their path (typed `RefCell`).
+fn smart_ptr_new(func: Node<'_>, call: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
+    let path = normalize_type_name(node_text(
+        path_type(func.child_by_field_name("path")?).0,
+        src,
+    ));
+    if node_text(func.child_by_field_name("name")?, src) != "new"
+        || !matches!(path.as_str(), "Box" | "Rc" | "Arc")
+    {
+        return None;
+    }
+    match named(call.child_by_field_name("arguments")?).as_slice() {
+        [arg] => parse_receiver(*arg, src),
+        _ => None,
+    }
+}
+
 fn ctor_type(func: Node<'_>, src: &[u8]) -> Option<String> {
     let name = node_text(func.child_by_field_name("name")?, src);
     let path = func.child_by_field_name("path").map(|p| {

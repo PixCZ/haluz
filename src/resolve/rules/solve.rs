@@ -1131,6 +1131,51 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
             }
         }
     }
+    // Rust: user `Deref`. `Steps(x0, mem, call)`: the types noted on the way from `x0` to the
+    // first that has `mem` (a method, or a field when `call` is false), and that owner (none:
+    // the next type is not the repository's, so `mem` is probably std's).
+    // shortcut: a method the outer type has from a derive or a std blanket impl is not seen
+    // (`w.eq(..)`, `w.to_string()`): the passthrough names are kept out, the rest is a miss.
+    let deref_to: HashMap<Id, Id> = inp.deref_to.iter().copied().collect();
+    let fields: HashSet<(Id, Id)> = inp.field.iter().map(|&(t, fl, _)| (t, fl)).collect();
+    let has = |t: Id, mem: Id, call: bool| match call {
+        true => set(&defines, (t, mem)) || get(&sub, t).any(|s| set(&defines, (s, mem))),
+        false => fields.contains(&(t, mem)),
+    };
+    let deref_steps = |x0: Id, mem: Id, call: bool| -> Option<(Vec<Id>, Option<Id>)> {
+        if k.passthrough.contains(&mem) {
+            return None;
+        }
+        let (mut noted, mut cur) = (Vec::new(), x0);
+        for _ in 0..8 {
+            if has(cur, mem, call) {
+                return Some((noted, Some(cur)));
+            }
+            noted.push(cur);
+            let y = *deref_to.get(&cur)?;
+            match get(&f.head, y).find(|&h| h != k.empty && set(&type_decl, h)) {
+                Some(h) if !noted.contains(&h) => cur = h,
+                Some(_) => return None,
+                None => return Some((noted, None)),
+            }
+        }
+        None
+    };
+    // Rust: a receiver type without `m` is dereferenced (user `Deref`) to the first that has it.
+    // RecvTy(c, y) <- Flag(4), CallRecv(c, _), !Implied(c, _), RecvTy'(c, x), !Has(x, m, call),
+    //     Steps(x, m, call) = (_, y).      (and RecvTy'(c, x) is dropped)
+    if k.trait_supers {
+        let with_recv: HashSet<Id> = inp.call_recv.iter().map(|&(c, _)| c).collect();
+        for e in recv_ty.iter_mut() {
+            let (c, x) = *e;
+            if !with_recv.contains(&c) || inp.implied.contains_key(&c) || has(x, m, true) {
+                continue;
+            }
+            if let Some((_, Some(owner))) = deref_steps(x, m, true) {
+                e.1 = owner;
+            }
+        }
+    }
     let recv_ty = Relation::from_vec(recv_ty);
     // Typed(c) <- RecvTy(c, _).
     let typed: HashSet<Id> = recv_ty.iter().map(|&(c, _)| c).collect();
@@ -1861,6 +1906,73 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     if k.dart && own_syms().next().is_some() && own_syms().all(|s| inp.static_sym.contains(&s)) {
         let class_ref = |e: &Id| inp.e_self.binary_search(e).is_ok() || type_ref(*e);
         hits.retain(|h| recv_of.get(&h.0).is_none_or(class_ref));
+    }
+    // Rust: an implied `deref` is called only where a member is reached through it.
+    // Drop Hit(c, _) <- Flag(4), DerefSite(c).
+    if k.trait_supers {
+        hits.retain(|h| !inp.deref_site.contains(&h.0));
+    }
+    // Rust: a member reached through `Deref` calls the impl of each type on the way; `*x` x's own.
+    // Hit(c, 0, x) <- Flag(4), Query(o, m), DerefUse(c, mem, call), RecvTy(c, x0),
+    //     Steps(x0, mem, call) = (xs, t), (x in xs), (x == o), Mut(c, mem, call, t).
+    // Hit(c, 0, x0) <- Flag(4), Query(o, m), DerefStar(c), RecvTy(c, x0), (x0 == o).
+    // Mut: a field use is named by the extractor; a method use by the method's self mode, and a
+    // method with no known self mode (std's) or no owner is a guess (label 3).
+    if k.trait_supers {
+        let self_step = |t: Id, mem: Id| {
+            inp.self_step
+                .iter()
+                .find(|&&(x, mm, _)| mm == mem && (x == t || is_sub(t, x)))
+                .map(|&(.., st)| st)
+        };
+        for &(c, mem, call, mutable) in &inp.deref_use {
+            for x0 in get(&recv_ty, c) {
+                let Some((xs, owner)) = deref_steps(x0, mem, call) else {
+                    continue;
+                };
+                let step = owner.filter(|_| call).and_then(|t| self_step(t, mem));
+                let label = match (call, owner, step) {
+                    (false, ..) => 0,
+                    (true, Some(_), Some(st)) if (st == 2) == mutable => 0,
+                    (true, Some(_), Some(_)) => continue,
+                    _ => 3,
+                };
+                hits.extend(xs.iter().filter(|&&x| is_o(x)).map(|&x| (c, label, x)));
+            }
+        }
+        // Rust: `f(&x)` with `x: X` and `f`'s parameter typed `P != X` derefs x through user
+        // `Deref` up to `P`: each type before `P` calls its `deref`.
+        // Hit(c, 0, x) <- Flag(4), Query(o, m), Coerce(c, f, i), FnParam(f, i, p), RecvTy(c, x0),
+        //     (x0 != head(p)), DerefTo*(x0, .., x, .., head(p)), (x == o).
+        // shortcut: free functions are matched by name; two with different parameter heads: none.
+        for &(c, fnc, i) in &inp.coerce {
+            let heads: HashSet<Id> = (inp.fn_param.iter())
+                .filter(|&&(g, j, _)| (g, j) == (fnc, i))
+                .flat_map(|&(.., p)| get(&f.head, p))
+                .filter(|&h| h != k.empty)
+                .collect();
+            let [p] = heads.iter().copied().collect::<Vec<_>>()[..] else {
+                continue;
+            };
+            for x0 in get(&recv_ty, c).filter(|&x| x != p) {
+                let (mut noted, mut cur) = (Vec::new(), x0);
+                for _ in 0..8 {
+                    noted.push(cur);
+                    let next = deref_to.get(&cur).and_then(|&y| get(&f.head, y).next());
+                    match next {
+                        Some(h) if h == p => {
+                            hits.extend(noted.iter().filter(|&&x| is_o(x)).map(|&x| (c, 0, x)));
+                            break;
+                        }
+                        Some(h) if !noted.contains(&h) => cur = h,
+                        _ => break,
+                    }
+                }
+            }
+        }
+        for &c in &inp.deref_star {
+            hits.extend(get(&recv_ty, c).filter(|&x| is_o(x)).map(|x| (c, 0, x)));
+        }
     }
     // Rust: an implied call runs a trait impl's method only (`a + b`: `Add::add`).
     // Drop Hit(c, _) <- Flag(4), Implied(c, g), (g != ""), Query(o, m), !ExtOf(g, m, o, _).

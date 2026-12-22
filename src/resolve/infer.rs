@@ -76,7 +76,7 @@ impl QuerySession {
         depth: u8,
     ) -> Option<(String, String)> {
         match recv {
-            ReceiverExpr::RustCall { call: inner, .. } => {
+            ReceiverExpr::RustCall { call: inner, .. } | ReceiverExpr::Star(inner, _) => {
                 self.resolve_receiver_type_uncached(file_path, facts, call, inner, depth)
             }
             ReceiverExpr::This => {

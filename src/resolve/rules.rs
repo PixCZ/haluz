@@ -188,6 +188,8 @@ pub(super) fn callers<'a>(
         go,
         dart,
         trait_supers: flags.trait_supers,
+        rust_star: HashMap::new(),
+        deref_q: rust && matches!(name, "deref" | "deref_mut"),
         tparams: Vec::new(),
     };
     let owner_trait = rust
@@ -248,6 +250,22 @@ pub(super) fn callers<'a>(
                 b.i.implied.insert(id, b.s.id(&r.via));
                 if r.weak {
                     b.i.weak.insert(id);
+                }
+                if matches!(r.callee.as_str(), "deref" | "deref_mut") {
+                    b.i.deref_site.insert(id);
+                    let mutable = r.callee == "deref_mut";
+                    match r.member.is_empty() {
+                        true => {
+                            b.i.deref_star.insert(id);
+                        }
+                        false => {
+                            let mem = b.s.id(&r.member);
+                            match r.arg {
+                                Some(i) => b.i.coerce.push((id, mem, i)),
+                                None => b.i.deref_use.push((id, mem, r.call, mutable)),
+                            }
+                        }
+                    }
                 }
             } else if ci >= f.calls.len() {
                 b.i.ref_site.insert(id);
