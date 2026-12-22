@@ -3369,6 +3369,7 @@ pub(super) fn find_visible_local<'a>(
         .filter(|b| {
             eq_name(&b.name, name, ci)
                 && b.decl_byte < byte_offset
+                && b.scope_span.start_byte <= byte_offset
                 && byte_offset <= b.scope_span.end_byte
         })
         .max_by_key(|b| b.decl_byte)

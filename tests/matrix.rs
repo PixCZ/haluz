@@ -13988,6 +13988,59 @@ pub fn s(x: Order) {
         ],
     },
     Case {
+        lang: "go-binding-scope",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.23\n"),
+            (
+                "g.go",
+                r#"package g
+
+type Order struct{}
+type Bill struct{}
+
+func (o Order) Sum() Bill { return Bill{} }
+func (b Bill) Sum() int   { return 0 }
+
+func config() int  { return 1 }
+func items() []int { return nil }
+func step() int    { return 0 }
+
+func a() int {
+	config := config() // init-short
+	return config
+}
+func b() int {
+	var items = items() // init-var
+	return len(items)
+}
+func c() {
+	if v := step(); v > 0 { // init-if
+		_ = v
+	}
+}
+func d() {
+	for items := range items() { // init-range
+		_ = items
+	}
+}
+func e(x Order) {
+	x := x.Sum() // sh-recv
+	x.Sum()      // sh-after
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("config", "// init-short", "exact"),
+            Has("items", "// init-var", "exact"),
+            Has("step", "// init-if", "exact"),
+            Has("items", "// init-range", "exact"),
+            Has("Order.Sum", "// sh-recv", "exact: Order"),
+            Not("Bill.Sum", "// sh-recv", ""),
+            Has("Bill.Sum", "// sh-after", "exact: Bill"),
+        ],
+    },
+    Case {
         lang: "rust-review-static-trait-fn",
         files: &[(
             "src/lib.rs",

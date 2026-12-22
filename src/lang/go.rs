@@ -5,8 +5,8 @@ use tree_sitter::{Language, Node, Tree};
 
 use crate::ir::{
     ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LangId, LocalBinding, ParamDef,
-    PrimitiveType, ReceiverExpr, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
-    normalize_type_name,
+    PrimitiveType, ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef,
+    TypeSource, normalize_type_name,
 };
 use crate::lang::{
     LanguageLayer, compact_signature, constructor_call, find_enclosing_scope, memo_receiver,
@@ -379,6 +379,8 @@ fn walk(
                 node.parent(),
             ) {
                 let declares = node.children(&mut node.walk()).any(|c| c.kind() == ":=");
+                let body_start = (stmt.child_by_field_name("body"))
+                    .map_or(stmt.start_byte(), |b| b.start_byte());
                 for (i, v) in named(left).into_iter().enumerate() {
                     if v.kind() != "identifier" || node_text(v, src) == "_" {
                         continue;
@@ -390,7 +392,10 @@ fn walk(
                         facts.symbols[sym_idx].locals.push(LocalBinding {
                             name: node_text(v, src).to_string(),
                             decl_byte: node.start_byte(),
-                            scope_span: node_span(stmt),
+                            scope_span: Span {
+                                start_byte: body_start,
+                                ..node_span(stmt)
+                            },
                             source,
                         });
                     }
@@ -636,11 +641,16 @@ fn extract_short_var(
         rhs_exprs.push(c);
     }
 
-    let scope_span = find_enclosing_scope(node);
+    let block = find_enclosing_scope(node);
+    // A short variable is in scope from the end of its declaration, not in its initializer.
+    let scope_span = Span {
+        start_byte: node.end_byte(),
+        ..block
+    };
     // `i, n := T{}, 1` with `i` declared in the same block reuses `i`, typed as declared.
     let locals = &facts.symbols[sym_idx].locals;
     let redeclared: Vec<bool> = (lhs_names.iter())
-        .map(|n| (locals.iter()).any(|l| l.name == *n && l.scope_span == scope_span))
+        .map(|n| (locals.iter()).any(|l| l.name == *n && l.scope_span.end_byte == block.end_byte))
         .collect();
     let lhs_names: Vec<String> = (lhs_names.into_iter().zip(redeclared))
         .map(|(n, r)| if r { "_".to_string() } else { n })
@@ -682,12 +692,15 @@ fn extract_var_decl(
     sym_idx: usize,
     facts: &mut FileFacts,
 ) {
-    let scope_span = find_enclosing_scope(node);
+    let block = find_enclosing_scope(node);
     for (spec, name, source) in spec_bindings(node, src, recv_var) {
         facts.symbols[sym_idx].locals.push(LocalBinding {
             name,
             decl_byte: spec.start_byte(),
-            scope_span,
+            scope_span: Span {
+                start_byte: spec.end_byte(),
+                ..block
+            },
             source,
         });
     }
