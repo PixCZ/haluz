@@ -127,7 +127,7 @@ pub(in crate::resolve) struct Homes<'a> {
     dart: bool,
     pub(super) by_lib: HashMap<&'a str, Vec<usize>>,
     /// Java: the session's pin of a type name (see `Only::pin`).
-    pub(super) java: Option<super::PinFn<'a>>,
+    pub(super) session: Option<super::PinFn<'a>>,
 }
 
 impl<'a> Homes<'a> {
@@ -294,7 +294,7 @@ impl<'a> Homes<'a> {
             by_dir,
             dart,
             by_lib,
-            java: None,
+            session: None,
         }
     }
 
@@ -402,7 +402,7 @@ impl<'a> Homes<'a> {
     /// Java: what the type name `tok` (`T`, `Outer.T`, `a.b.T`) written at byte `at` of `fi`
     /// becomes: a repository type's name pinned to its package when two packages declare it or
     /// the type functions would see through it (`Box<T>`), `T@_lib` for another package's.
-    pub(super) fn pin_java(&self, fi: usize, tok: &str, at: usize) -> Option<String> {
+    pub(super) fn pin_session(&self, fi: usize, tok: &str, at: usize) -> Option<String> {
         let last = tok.rsplit('.').next().unwrap_or(tok);
         // `TestAllTypes.Builder` of an imported type the repository does not declare: a
         // member type of an outside type.
@@ -413,7 +413,7 @@ impl<'a> Homes<'a> {
             return Some(format!("{last}@{LIB}"));
         }
         match self.repo.contains(last) {
-            true => (self.java?)(fi, tok, at),
+            true => (self.session?)(fi, tok, at),
             false => None,
         }
     }
@@ -1098,7 +1098,7 @@ impl<'a> Homes<'a> {
             c.is_alphanumeric()
                 || c == '_'
                 || c == ':'
-                || (self.go || self.dart || self.java.is_some()) && c == '.'
+                || (self.go || self.dart || self.session.is_some()) && c == '.'
         };
         // Built only once a name changes: most texts pin nothing.
         let mut out: Option<String> = None;
@@ -1120,7 +1120,7 @@ impl<'a> Homes<'a> {
             let new = match tok.contains("::") {
                 _ if self.go => memo(&self.pinned, fi, tok, || self.pin_go(fi, tok)),
                 _ if self.dart => memo(&self.pinned, fi, tok, || self.pin_dart(fi, tok)),
-                _ if self.java.is_some() => self.pin_java(fi, tok, pos),
+                _ if self.session.is_some() => self.pin_session(fi, tok, pos),
                 _ if self.cxx && self.twins.contains(last) => self.pin_cxx(fi, full, pos),
                 _ if self.cxx && self.aliases.contains_key(last) => self.alias_cxx(fi, full, pos),
                 true => self.pin_path(fi, tok),

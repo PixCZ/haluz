@@ -768,7 +768,7 @@ impl QuerySession {
                 };
                 let o = rules::Only {
                     ctx: &ctx,
-                    pin: (lang == LangId::Java).then_some(&pin),
+                    pin: matches!(lang, LangId::Java | LangId::CSharp).then_some(&pin),
                     ..only
                 };
                 let (hits, wants, aliases, unresolved) = rules::callers(

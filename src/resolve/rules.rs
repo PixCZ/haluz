@@ -27,7 +27,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use self::cxx::{crtp_call, cxx_cast, dot_call, method_call, path_call, qualified_call};
-use self::facts::{Builder, Consts, Funcs, Id, Input, Strings, java_sams};
+use self::facts::{Builder, Consts, Funcs, Id, Input, Strings, lambda_types};
 use self::go::{go_literal, go_method_sig, go_sigs_compatible};
 use self::rust::{mod_at, mod_imports};
 use self::solve::solve;
@@ -55,6 +55,7 @@ pub(super) fn family(l: LangId) -> (&'static [LangId], Flags) {
         cxx: matches!(l, C | Cpp),
         go: l == Go,
         dart: l == Dart,
+        nominal: matches!(l, Java | CSharp),
         java: l == Java,
     };
     match l {
@@ -91,7 +92,11 @@ pub(super) struct Flags {
     /// Dart in the rules-only mode: libraries are files (with their parts), imported with or
     /// without a prefix; every method is virtual; mixins apply over the superclass.
     dart: bool,
-    /// Java in the rules-only mode: packages are the homes of types (see [`Only::pin`]).
+    /// Java and C# in the rules-only mode: a class has one superclass and written generics, a
+    /// call binds to the first declaration up from the static type, a bare one to the innermost
+    /// enclosing type that has it, and the session decides the homes of types ([`Only::pin`]).
+    nominal: bool,
+    /// Java in the rules-only mode: its library (`java.lang`, Lombok, generic repositories).
     java: bool,
 }
 
@@ -139,7 +144,7 @@ pub(super) struct Only<'a> {
     pub(super) headers: bool,
     /// The twin the query names (`billing.Client.send`): its home, a C++ namespace.
     pub(super) meant: Option<&'a str>,
-    /// Java: what the type name written in file `fi` at a byte means, pinned to its home
+    /// Java, C#: what the type name written in file `fi` at a byte means, pinned to its home
     /// (`QuerySession::rule_pin`); `None` when it stays as written.
     pub(super) pin: Option<PinFn<'a>>,
     /// The owners of the query's definitions: Java lists a queried field's Lombok builder
@@ -205,10 +210,11 @@ pub(super) fn callers<'a>(
     let go = flags.go && only.is_some();
     let dart = flags.dart && only.is_some();
     let rust = flags.trait_supers && only.is_some();
+    let nominal = flags.nominal && only.is_some();
     let java = flags.java && only.is_some();
     let homes = only.map(|o| {
         let mut h = Homes::new(files, o.ctx, cxx, go, dart);
-        h.java = o.pin.filter(|_| java);
+        h.session = o.pin.filter(|_| nominal);
         h
     });
     let mut b = Builder {
@@ -222,12 +228,12 @@ pub(super) fn callers<'a>(
         at: 0,
         go,
         dart,
-        java,
-        sams: match java {
-            true => java_sams(files),
+        nominal,
+        sams: match nominal {
+            true => lambda_types(files),
             false => HashMap::new(),
         },
-        type_params: (files.iter().filter(|_| java))
+        type_params: (files.iter().filter(|_| nominal))
             .flat_map(|(f, _)| &f.generics.params)
             .map(|(t, ps)| (t.as_str(), ps.as_slice()))
             .collect(),
@@ -335,7 +341,7 @@ pub(super) fn callers<'a>(
             let top = sym_base + f.symbols.len() as Id;
             let s = c.enclosing_symbol.map_or(top, |i| sym_base + i as Id);
             b.i.call_file.push((id, fi as Id));
-            if java {
+            if nominal {
                 b.i.call_argc.insert(id, c.args.len());
             }
             b.at = c.byte_offset;
@@ -372,11 +378,11 @@ pub(super) fn callers<'a>(
                 sites.push((fi, ci));
                 continue;
             }
-            // Java: `new T(..)`, `super(..)`, `this(..)`: a receiver-less call named like the
+            // Java, C#: `new T(..)`, `super(..)`, `this(..)`: a receiver-less call named like the
             // queried owner constructs the type the name means at the site.
-            // CallRecv(c, e), ETy(e, t), New(c) <- Flag(java), Query(o, o), CallName(c, o), !Recv(c).
+            // CallRecv(c, e), ETy(e, t), New(c) <- Flag(nominal), Query(o, o), CallName(c, o), !Recv(c).
             // Any other `new T(..)` is no call of a member `T`.
-            if java && c.receiver.is_none() && !owner.is_empty() {
+            if nominal && c.receiver.is_none() && !owner.is_empty() {
                 if name == owner {
                     let e = b.ty(&c.callee_name, s, c.byte_offset);
                     b.i.call_recv.push((id, e));
@@ -395,9 +401,9 @@ pub(super) fn callers<'a>(
                 Some(r) => {
                     let e = b.recv(r, s, c.byte_offset);
                     b.i.call_recv.push((id, e));
-                    // Java: a call written bare (the facts give it `this`): the types around
+                    // Java, C#: a call written bare (the facts give it `this`): the types around
                     // it and the types whose static members the file imports.
-                    if java && matches!(r, ReceiverExpr::This) && bare_written(src, c, name) {
+                    if nominal && matches!(r, ReceiverExpr::This) && bare_written(src, c, name) {
                         let at = c.byte_offset;
                         let mut around: Vec<&TypeDef> = (f.types.iter())
                             .filter(|t| t.span.start_byte <= at && at < t.span.end_byte)
@@ -423,7 +429,7 @@ pub(super) fn callers<'a>(
                             })
                             .map(|t| b.t_owned(t))
                             .collect();
-                        b.i.java_bare.push((id, encl, stat));
+                        b.i.lex_bare.push((id, encl, stat));
                     }
                     // Ufcs(e, a) <- Flag(4), CallRecv(c, e), FirstArg(c, a). `solve` tells a
                     // path `Label::name(o)` from a method call `s.name(o)` (both `Ident`).
@@ -506,7 +512,7 @@ pub(super) fn callers<'a>(
     }
     // Java: the library's generic repositories (Spring Data, MyBatis-Plus), which no file
     // declares: their type parameters and the methods the session's table lists.
-    // TypeParam(l, i, p), Method(l, m, r, s) <- Flag(java), LibGeneric(l, ps, ms), (l written).
+    // TypeParam(l, i, p), Method(l, m, r, s) <- Flag(nominal), LibGeneric(l, ps, ms), (l written).
     if java {
         for (names, params, methods) in tables::LIBRARY_GENERICS {
             for l in names.iter() {
@@ -680,11 +686,11 @@ pub(super) fn callers<'a>(
                 _ if cxx => h.pin_cxx(fi, owner, *at),
                 _ if go => h.pin_go(fi, owner),
                 _ if dart => h.pin_dart(fi, owner),
-                _ if java => h.pin_java(fi, owner, *at),
+                _ if nominal => h.pin_session(fi, owner, *at),
                 _ => h.pin(fi, owner),
             };
             let pin = |fi| pin_as(fi, owner);
-            // Query(w, m) <- Flag(java), Def(w, m), (w the queried field's Lombok builder).
+            // Query(w, m) <- Flag(nominal), Def(w, m), (w the queried field's Lombok builder).
             let builder = |w: &&String| {
                 (w.strip_suffix("BuilderImpl")
                     .or_else(|| w.strip_suffix("Builder")))
@@ -798,12 +804,16 @@ pub(super) fn callers<'a>(
         undecided: Vec::new(),
         m,
         empty: b.s.id(""),
-        // Java: and the library methods the session's table says keep the element type.
+        // Java, C#: and the library methods the session's table says keep the element type.
         passthrough: (PASSTHROUGH.iter())
-            .chain(tables::ELEMENT_PRESERVING_METHODS.iter().filter(|_| java))
+            .chain(
+                tables::ELEMENT_PRESERVING_METHODS
+                    .iter()
+                    .filter(|_| nominal),
+            )
             .map(|p| b.s.id(p))
             .collect(),
-        own_coll: java && tables::COLLECTION_OWN_METHODS.contains(&name),
+        own_coll: nominal && tables::COLLECTION_OWN_METHODS.contains(&name),
         signed: only.is_some_and(|o| o.signed),
         lib_heads: HashSet::new(),
         elem_methods: ELEM_METHODS.iter().map(|p| b.s.id(p)).collect(),
@@ -847,15 +857,15 @@ pub(super) fn callers<'a>(
             .map(|d| b.s.cow(Cow::Owned(d)))
             .collect(),
         dart,
-        java,
+        nominal,
         lex_open,
         elem_fields: ["first", "last", "single"].map(|x| b.s.id(x)).into(),
         pair_methods: ["forEach", "map"].map(|x| b.s.id(x)).into(),
     };
     let funcs = Funcs::new(&mut b.s, cxx);
     let mut consts = consts;
-    // Java: the names pinned outside the repository (`Logger@_lib`), heads included.
-    if java {
+    // Java, C#: the names pinned outside the repository (`Logger@_lib`), heads included.
+    if nominal {
         let lib = format!("@{LIB}");
         consts.lib_heads = (b.s.strs.iter().enumerate())
             .filter(|(_, t)| t.ends_with(&lib))
@@ -937,9 +947,9 @@ pub(super) fn callers<'a>(
                 Some(c) => format!("{}.{n}", c.key),
                 // C++: the namespace the pin names (`billing.Client`).
                 None if cxx && h != LIB && h != ANY => format!("{h}.{n}"),
-                // Java: the package (the pin's part before `/`: the classes a nested type is
+                // Java, C#: the package (the pin's part before `/`: the classes a nested type is
                 // in), of a name two packages declare.
-                None if java && h != LIB && h != ANY => {
+                None if nominal && h != LIB && h != ANY => {
                     // The type arguments of the text follow the home (`T@pkg<User>`).
                     let pkg = |h: &'_ str| h.split(['/', '<', '[']).next().unwrap_or(h).to_string();
                     let twin = strs.iter().any(|o| {
@@ -996,12 +1006,12 @@ pub(super) fn callers<'a>(
                 (true, 2) if owner.is_empty() => "unresolved receiver".to_string(),
                 (true, 2) => crate::resolve::UNKNOWN_RECEIVER.to_string(),
                 // Go: `Site{}` constructs the type it names. Java: `new T(..)`.
-                (true, _) if (x == consts.empty || java) && b.i.go_new.contains(&c) => {
+                (true, _) if (x == consts.empty || nominal) && b.i.go_new.contains(&c) => {
                     "new".to_string()
                 }
                 (true, _) if x == consts.empty => "direct call".to_string(),
                 // Java, as the matcher words a method reached through a type that inherits it.
-                (true, 0) if java && x != consts.empty && !consts.os.contains(&x) => match how {
+                (true, 0) if nominal && x != consts.empty && !consts.os.contains(&x) => match how {
                     How::This => format!("{owner} (this/self)"),
                     _ => format!("inherited by {} ({})", shown(x), how_text(how)),
                 },

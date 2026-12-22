@@ -17,15 +17,15 @@ use super::types::{
     tuple_elem,
 };
 use crate::ir::{
-    ArgExpr, CallSite, FileFacts, MOD_BLANKET, MOD_CFG, MOD_DEFAULT, MOD_NO_BODY, MOD_PRIVATE,
-    MOD_SELF, MOD_SELF_MUT, MOD_SELF_REF, MOD_STATIC, RETURN_LOCAL, ReceiverExpr, SymbolDef,
-    SymbolKind, TypeDef, TypeKind, TypeSource, callback_param_type, normalize_type_name,
+    ArgExpr, CallSite, FileFacts, LangId, MOD_BLANKET, MOD_CFG, MOD_DEFAULT, MOD_NO_BODY,
+    MOD_PRIVATE, MOD_SELF, MOD_SELF_MUT, MOD_SELF_REF, MOD_STATIC, RETURN_LOCAL, ReceiverExpr,
+    SymbolDef, SymbolKind, TypeDef, TypeKind, TypeSource, callback_param_type, normalize_type_name,
 };
 use crate::resolve::removed_type;
 
-/// Java: supertype `sup` as the header of type `name`, whose text is `body`, writes it with a
+/// Java, C#: supertype `sup` as the header of type `name`, whose text is `body`, writes it with a
 /// qualifier (`Outer.Base`), if it does; type arguments and record components are no supertypes.
-fn java_written<'s>(body: &'s str, name: &str, sup: &str) -> Option<&'s str> {
+fn written_super<'s>(body: &'s str, name: &str, sup: &str) -> Option<&'s str> {
     let at = (["class ", "interface ", "record ", "enum "].iter())
         .filter_map(|k| Some(body.find(&format!("{k}{name}"))? + k.len() + name.len()))
         .min()?;
@@ -243,24 +243,24 @@ pub(super) struct Input {
     /// where `p` is `y` before the test.
     pub(super) static_sym: HashSet<Id>,
     pub(super) promote: Vec<(Id, Id, Id)>,
-    /// Java: `Static(s)` too, and `Private(s)`: neither is inherited as an override.
+    /// Java, C#: `Static(s)` too, and `Private(s)`: neither is inherited as an override.
     pub(super) private_sym: HashSet<Id>,
-    /// Java: `Lex(c, ts, is)`: call `c` is written bare inside the types `ts` (innermost
+    /// Java, C#: `Lex(c, ts, is)`: call `c` is written bare inside the types `ts` (innermost
     /// first), in a file that imports the static members of the types `is`.
-    pub(super) java_bare: Vec<(Id, Vec<Id>, Vec<Id>)>,
-    /// Java: `Either(e)`: `e` is a conditional `c ? a : b`, of its operands' common type.
+    pub(super) lex_bare: Vec<(Id, Vec<Id>, Vec<Id>)>,
+    /// Java, C#: `Either(e)`: `e` is a conditional `c ? a : b`, of its operands' common type.
     pub(super) either: HashSet<Id>,
-    /// Java: `MethTp(m, p, j, i)`: a method named `m` declares the type parameter `p` (its
+    /// Java, C#: `MethTp(m, p, j, i)`: a method named `m` declares the type parameter `p` (its
     /// `i`-th), which its parameter `j` is typed by (`usize::MAX`: none named here).
     pub(super) meth_tp: Vec<(Id, Id, usize, usize)>,
-    /// Java: `Outer(t, o)`: type `t` is declared inside type `o`; `ImportStatic(fi, m, t)`:
+    /// Java, C#: `Outer(t, o)`: type `t` is declared inside type `o`; `ImportStatic(fi, m, t)`:
     /// file `fi` imports the static member `m` of type `t` (`""`: every one).
     pub(super) type_outer: Vec<(Id, Id)>,
     pub(super) static_imp: Vec<(Id, Id, Id)>,
-    /// Java: `Arity(s, n, v)`: method `s` takes `n` parameters, the last one variable (`v`);
+    /// Java, C#: `Arity(s, n, v)`: method `s` takes `n` parameters, the last one variable (`v`);
     /// `EArgc(e, n)`, `CallArgc(c, n)`: the call expression `e` / site `c` passes `n` arguments.
     pub(super) arity: HashMap<Id, (usize, bool)>,
-    /// Java: `Sig(s, gs)`: method `s` is written with the parameter types `gs`.
+    /// Java, C#: `Sig(s, gs)`: method `s` is written with the parameter types `gs`.
     pub(super) sig: HashMap<Id, Vec<Id>>,
     pub(super) e_argc: HashMap<Id, usize>,
     pub(super) call_argc: HashMap<Id, usize>,
@@ -289,15 +289,15 @@ pub(super) struct Builder<'a> {
     pub(super) go: bool,
     /// Dart in the rules-only mode.
     pub(super) dart: bool,
-    /// Java in the rules-only mode; each functional interface's single abstract method and
-    /// each generic type's parameters, by the type's name (see [`java_sams`]).
-    pub(super) java: bool,
+    /// Java and C# in the rules-only mode; each functional interface's single abstract method and
+    /// each generic type's parameters, by the type's name (see [`lambda_types`]).
+    pub(super) nominal: bool,
     pub(super) sams: HashMap<&'a str, &'a SymbolDef>,
     pub(super) type_params: HashMap<&'a str, &'a [String]>,
-    /// Java: the first symbol id of the file being loaded; how deep `java_args` is.
+    /// Java, C#: the first symbol id of the file being loaded; how deep `site_args` is.
     pub(super) sym_base: Id,
     pub(super) arg_depth: u8,
-    /// Java: the sites of one file by name (`java_args`), and the chain links already read,
+    /// Java, C#: the sites of one file by name (`site_args`), and the chain links already read,
     /// by the link and the symbol it is read in.
     pub(super) sites: (usize, HashMap<&'a str, Vec<&'a CallSite>>),
     pub(super) chain_memo: HashMap<(*const ReceiverExpr, Id), Id>,
@@ -350,7 +350,7 @@ impl<'a> Builder<'a> {
         let e = self.next;
         self.next += 1;
         self.i.e_at.push((e, s, at));
-        if self.go || self.dart || self.java {
+        if self.go || self.dart || self.nominal {
             self.i.e_file.push(self.fi as Id);
         }
         e
@@ -373,9 +373,9 @@ impl<'a> Builder<'a> {
             self.i.e_self.push(e);
         } else if !self.cxx && !self.go && sup {
             self.i.e_super.push(e);
-        } else if let Some(t) = n.strip_suffix(".super").filter(|_| self.java) {
+        } else if let Some(t) = n.strip_suffix(".super").filter(|_| self.nominal) {
             // Java `Iface.super.m()`: that superinterface's method, bound as `super`'s is.
-            // ESuper(e), ETy(e, t) <- Flag(java), written `t.super`.
+            // ESuper(e), ETy(e, t) <- Flag(nominal), written `t.super`.
             self.at = at;
             let t = self.t(t);
             self.i.e_super.push(e);
@@ -475,21 +475,21 @@ impl<'a> Builder<'a> {
                 self.i.e_arg.push((e, i, x));
             }
         }
-        if let Some(n) = argc.filter(|_| self.java) {
+        if let Some(n) = argc.filter(|_| self.nominal) {
             self.i.e_argc.insert(e, n);
-            self.java_args(e, name, n, s, at);
+            self.site_args(e, name, n, s, at);
         }
         e
     }
 
-    /// Java: the arguments of the call `name(..)` of `argc` arguments that the expression `e`
+    /// Java, C#: the arguments of the call `name(..)` of `argc` arguments that the expression `e`
     /// (the call, or a lambda parameter of it) is read from, as far as they are names,
     /// constructions, literals or calls.
-    /// EArg(e, j, x) <- Flag(java), the call's argument j is the readable value x.
+    /// EArg(e, j, x) <- Flag(nominal), the call's argument j is the readable value x.
     // shortcut: the site is found by name, argument count and symbol: the one starting at
     // `at` (a chain link starts where its chain starts), else the nearest one; carry the
     // arguments in `ReceiverExpr::CallChain` if a same-named call beside it is taken for it.
-    fn java_args(&mut self, e: Id, name: &str, argc: usize, s: Id, at: usize) {
+    fn site_args(&mut self, e: Id, name: &str, argc: usize, s: Id, at: usize) {
         let Some(f) = (self.homes.and_then(|h| h.files.get(self.fi))).map(|x| x.0) else {
             return;
         };
@@ -539,7 +539,7 @@ impl<'a> Builder<'a> {
             ReceiverExpr::FieldChain(v) => {
                 // Java (JLS 6.5.2): leading names that are no variable name a type through its
                 // package or its outer types (`util.Util`, `Outer.Inner`).
-                let (k, outside) = self.java_type_prefix(v, at);
+                let (k, outside) = self.type_prefix(v, at);
                 let mut e = match k {
                     0 => self.name(v.first().map_or("", String::as_str), s, at),
                     _ => {
@@ -561,13 +561,13 @@ impl<'a> Builder<'a> {
                 e
             }
             // Java `Main.<C2>id(x)`: a call written with its type arguments.
-            // ETyArg(e, i, t) <- Flag(java), the call e is written with type argument i.
+            // ETyArg(e, i, t) <- Flag(nominal), the call e is written with type argument i.
             ReceiverExpr::Lookup {
                 receiver,
                 method,
                 arg_count,
                 class,
-            } if self.java && class.starts_with('<') => {
+            } if self.nominal && class.starts_with('<') => {
                 let e = self.call(receiver.as_deref(), method, s, at, Some(*arg_count));
                 let args = class.trim_start_matches('<').trim_end_matches('>');
                 for (i, a) in crate::ir::split_top_level(args, ',')
@@ -588,7 +588,7 @@ impl<'a> Builder<'a> {
                 method,
                 arg_count,
                 class,
-            } if self.java => {
+            } if self.nominal => {
                 let e = self.call(receiver.as_deref(), method, s, at, Some(*arg_count));
                 let files = self.homes.map_or(&[][..], |h| h.files);
                 let named = || {
@@ -638,10 +638,10 @@ impl<'a> Builder<'a> {
                 self.how_ty.insert(e, "cast");
                 e
             }
-            // Java: a chain is walked link by link, each read once per symbol: a long one
+            // Java, C#: a chain is walked link by link, each read once per symbol: a long one
             // (`b.attr(..).attr(..)`, a thousand links, with a lambda per link that names the
             // chain before it) neither recurses nor is rebuilt per lambda.
-            ReceiverExpr::CallChain { .. } if self.java => {
+            ReceiverExpr::CallChain { .. } if self.nominal => {
                 let (mut links, mut cur, mut base) = (Vec::new(), r, None);
                 loop {
                     if let Some(&e) = self.chain_memo.get(&(std::ptr::from_ref(cur), s)) {
@@ -723,8 +723,8 @@ impl<'a> Builder<'a> {
                 self.field(b, f, s, at)
             }
             // Java `(c ? a : b).m()`: either operand's value.
-            // Either(e), EAlt(e, a), EAlt(e, b) <- Flag(java), written `c ? a : b`.
-            ReceiverExpr::Either(a, b) if self.java => {
+            // Either(e), EAlt(e, a), EAlt(e, b) <- Flag(nominal), written `c ? a : b`.
+            ReceiverExpr::Either(a, b) if self.nominal => {
                 let (a, b) = (self.recv(a, s, at), self.recv(b, s, at));
                 let e = self.node(s, at);
                 self.i.e_alt.extend([(e, a), (e, b)]);
@@ -740,7 +740,7 @@ impl<'a> Builder<'a> {
     // shortcut: interfaces are found by simple name, and an abstract method inherited from a
     // superinterface is not counted; pin the name if two packages declare the interface.
     fn sam_param(&self, fn_type: &str, j: usize) -> Option<String> {
-        if !self.java {
+        if !self.nominal {
             return None;
         }
         let base = base_name(fn_type);
@@ -757,14 +757,14 @@ impl<'a> Builder<'a> {
         })
     }
 
-    /// Java: the index of the last name of `chain`'s leading type name (0: none), and whether
+    /// Java, C#: the index of the last name of `chain`'s leading type name (0: none), and whether
     /// it is an outside type. The first name is no parameter, local or field in scope at `at`;
     /// the last is a repository type and those before it are package segments or repository
     /// types, or (outside) it is the first capitalised name after lower-case package segments.
     // shortcut: a field of a type named like a member type is not seen; check `FieldT` in
     // `solve` if a chain through such a field is mistyped.
-    fn java_type_prefix(&self, chain: &[String], at: usize) -> (usize, bool) {
-        let Some((h, first)) = (self.homes.filter(|_| self.java)).zip(chain.first()) else {
+    fn type_prefix(&self, chain: &[String], at: usize) -> (usize, bool) {
+        let Some((h, first)) = (self.homes.filter(|_| self.nominal)).zip(chain.first()) else {
             return (0, false);
         };
         let Some((f, _)) = h.files.get(self.fi) else {
@@ -880,15 +880,15 @@ impl<'a> Builder<'a> {
                     Some(b) => self.i.e_cb.push((e, b, m, *arg_index, *j)),
                     None => self.i.e_cb_free.push((e, m, *arg_index, *j)),
                 }
-                // Java: the call's other arguments may bind the method's type parameter that
+                // Java, C#: the call's other arguments may bind the method's type parameter that
                 // types the lambda's parameter (`each(new C2(), c -> ..)`).
-                if self.java {
-                    self.java_args(e, method, *arg_count, s, at);
+                if self.nominal {
+                    self.site_args(e, method, *arg_count, s, at);
                 }
                 e
             }
-            // Java: `Cons<C1> k = c -> ..`: the lambda's parameter is the interface method's.
-            TypeSource::FnParam { fn_type, index } if self.java => {
+            // Java, C#: `Cons<C1> k = c -> ..`: the lambda's parameter is the interface method's.
+            TypeSource::FnParam { fn_type, index } if self.nominal => {
                 let e = self.node(s, at);
                 let lib = || callback_param_type(fn_type, *index).map(|t| t.raw);
                 if let Some(t) = self.sam_param(fn_type, *index).or_else(lib) {
@@ -960,7 +960,7 @@ impl<'a> Builder<'a> {
             }
             self.i.type_decl.push(tn);
             self.i.type_in.push((fi, tn));
-            if self.java {
+            if self.nominal {
                 let inside = |o: &&crate::ir::TypeDef| {
                     !std::ptr::eq(*o, t)
                         && o.span.start_byte <= t.span.start_byte
@@ -991,12 +991,12 @@ impl<'a> Builder<'a> {
             let dart_head = (self.dart.then(|| self.type_text(t)))
                 .and_then(|s| s.split(['{', ';']).next())
                 .unwrap_or("");
-            // Java: so does `extends LabelSelector.Builder`.
-            let java_body = if self.java { self.type_text(t) } else { "" };
+            // Java, C#: so does `extends LabelSelector.Builder`.
+            let type_body = if self.nominal { self.type_text(t) } else { "" };
             let written = |sup: &'a str| {
                 (go_embedded(body, sup))
                     .or_else(|| dart_written(dart_head, sup))
-                    .or_else(|| java_written(java_body, &t.name, sup))
+                    .or_else(|| written_super(type_body, &t.name, sup))
                     .unwrap_or(sup)
             };
             for sup in t.supertypes.iter().filter(|_| !gone) {
@@ -1056,7 +1056,7 @@ impl<'a> Builder<'a> {
             }
             // Java (JLS 8.9.3): an enum's implicit `valueOf(String)` and `values()`.
             // Method(t, valueOf, t, _), Method(t, values, t[], _) <- Flag(java), EnumDef(t).
-            if self.java && t.kind == TypeKind::Enum {
+            if self.nominal && f.lang != LangId::CSharp && t.kind == TypeKind::Enum {
                 let arr = format!("{}[]", self.s.strs[tn as usize]);
                 let (value_of, values) = (self.s.id("valueOf"), self.s.id("values"));
                 let arr = self.s.cow(Cow::Owned(arr));
@@ -1075,11 +1075,11 @@ impl<'a> Builder<'a> {
             }
         }
         for (t, sup, args) in &f.generics.supers {
-            // Java: named as the type's header writes it, and pinned there.
-            let td = (f.types.iter()).find(|x| self.java && x.name == *t);
+            // Java, C#: named as the type's header writes it, and pinned there.
+            let td = (f.types.iter()).find(|x| self.nominal && x.name == *t);
             let sup = td.map_or(sup.as_str(), |x| {
                 self.at = x.span.start_byte;
-                java_written(self.type_text(x), t, sup).unwrap_or(sup)
+                written_super(self.type_text(x), t, sup).unwrap_or(sup)
             });
             let (t, sup) = (self.t(t), self.t_head(sup));
             for (i, a) in args.iter().enumerate() {
@@ -1134,8 +1134,8 @@ impl<'a> Builder<'a> {
         for im in f.imports.iter().filter(|_| !dart) {
             let l = self.s.id(&im.local_name);
             self.i.import_in.push((top, l));
-            // ImportStatic(fi, m, t) <- Flag(java), `import static p.T.m;` / `import static p.T.*;`.
-            if self.java {
+            // ImportStatic(fi, m, t) <- Flag(nominal), `import static p.T.m;` / `import static p.T.*;`.
+            if self.nominal {
                 self.at = 0;
                 let all = im
                     .module_path
@@ -1212,14 +1212,14 @@ impl<'a> Builder<'a> {
                     }
                     self.i.sym_owner.push((id, o));
                     self.i.method.push((o, name, ret, id));
-                    // Java: `T self()` of `Base<T extends Base<T>>` returns the bound, and what
+                    // Java, C#: `T self()` of `Base<T extends Base<T>>` returns the bound, and what
                     // the receiver's type binds `T` to.
-                    if let Some(w) = (s.decl.written_return.as_deref()).filter(|_| self.java) {
+                    if let Some(w) = (s.decl.written_return.as_deref()).filter(|_| self.nominal) {
                         let w = self.t(w);
                         self.i.method.push((o, name, w, id));
                     }
-                    // Java: a bare `run(c -> ..)` names a method (`ECbFree` reads `FnSym`).
-                    if self.java {
+                    // Java, C#: a bare `run(c -> ..)` names a method (`ECbFree` reads `FnSym`).
+                    if self.nominal {
                         self.i.fn_sym.push((name, id));
                         let variadic = s.params.last().is_some_and(|p| p.is_variadic);
                         self.i.arity.insert(id, (s.params.len(), variadic));
@@ -1227,7 +1227,7 @@ impl<'a> Builder<'a> {
                             .map(|w| self.s.id(w))
                             .collect();
                         self.i.sig.insert(id, sig);
-                        // MethTp(m, p, j, i) <- Flag(java), a method m's own type parameter.
+                        // MethTp(m, p, j, i) <- Flag(nominal), a method m's own type parameter.
                         for (ti, (p, _)) in s.decl.type_params.iter().enumerate() {
                             let pid = self.s.id(p);
                             self.i.meth_tp.push((name, pid, usize::MAX, ti));
@@ -1286,10 +1286,10 @@ impl<'a> Builder<'a> {
                     if self.dart && kw("static") {
                         self.i.static_sym.insert(id);
                     }
-                    if self.java && s.decl.has(MOD_STATIC) {
+                    if self.nominal && s.decl.has(MOD_STATIC) {
                         self.i.static_sym.insert(id);
                     }
-                    if self.java && s.decl.has(MOD_PRIVATE) {
+                    if self.nominal && s.decl.has(MOD_PRIVATE) {
                         self.i.private_sym.insert(id);
                     }
                 }
@@ -1363,7 +1363,7 @@ impl<'a> Builder<'a> {
                 for (i, p) in s.params.iter().enumerate() {
                     let raw = p.type_ref.as_ref().map_or("", |t| t.raw.as_str());
                     for j in 0.. {
-                        // Java: a functional interface's method takes what the lambda does
+                        // Java, C#: a functional interface's method takes what the lambda does
                         // (the repository's, else `java.util.function`'s by its name).
                         let t = (self.sam_param(raw, j))
                             .map(|t| crate::ir::TypeRef::from_raw(&t))
@@ -1390,11 +1390,11 @@ impl<'a> Builder<'a> {
                 let n = self.s.id(&p.name);
                 self.i.param_name.push((id, n));
                 // Go's `xs ...T` is a `[]T` in the body (only Go's rule extractors mark one).
-                // Java: a parameter of a type variable bounded by `A & B` has both types' members.
+                // Java, C#: a parameter of a type variable bounded by `A & B` has both types' members.
                 let bound = (s.decl.written_params.get(pi))
                     .and_then(|w| s.decl.type_params.iter().find(|(tp, _)| tp == w))
                     .and_then(|(_, bd)| bd.as_deref())
-                    .filter(|bd| self.java && bd.contains('&'));
+                    .filter(|bd| self.nominal && bd.contains('&'));
                 if let Some(bd) = bound {
                     for part in bd.split('&') {
                         let t = self.t(part.trim());
@@ -1403,7 +1403,7 @@ impl<'a> Builder<'a> {
                 } else if let Some(t) = &p.type_ref {
                     let t = match p.is_variadic {
                         // Java's `T... xs` is a `T[]` in the body.
-                        true if self.java => {
+                        true if self.nominal => {
                             self.t_owned(format!("{}[]", t.raw.trim_end_matches('.').trim_end()))
                         }
                         true => self.t_owned(format!("[]{}", t.raw)),
@@ -1427,21 +1427,22 @@ impl<'a> Builder<'a> {
                     src => self.source(src, id, l.decl_byte),
                 };
                 let n = self.s.id(&l.name);
-                // Java: a pattern variable's scope may start at its first use (`x instanceof T p
+                // Java, C#: a pattern variable's scope may start at its first use (`x instanceof T p
                 // && p.m()`): the scope's first byte is in it (`Vis` reads `d < at`).
-                let from = match self.java && l.scope_span.start_byte > l.decl_byte {
+                let from = match self.nominal && l.scope_span.start_byte > l.decl_byte {
                     true => l.scope_span.start_byte - 1,
                     false => l.decl_byte.max(l.scope_span.start_byte),
                 };
                 self.i.local.push((id, n, from, l.scope_span.end_byte, v));
             }
-            // Java: a method of a local or anonymous class reads the parameters and locals of
+            // Java, C#: a method of a local or anonymous class reads the parameters and locals of
             // the methods around it.
-            // Param(s, n, t) <- Flag(java), SymIn(s, o), Param(o, n, t), !ParamName(s, n).
-            // Local(s, n, d, hi, v) <- Flag(java), SymIn(s, o), Local(o, n, d, hi, v), !ParamName(s, n).
-            let java = self.java;
+            // Param(s, n, t) <- Flag(nominal), SymIn(s, o), Param(o, n, t), !ParamName(s, n).
+            // Local(s, n, d, hi, v) <- Flag(nominal), SymIn(s, o), Local(o, n, d, hi, v), !ParamName(s, n).
+            let nominal = self.nominal;
             let around = |o: &&SymbolDef| {
-                java && !std::ptr::eq(*o, s)
+                nominal
+                    && !std::ptr::eq(*o, s)
                     && o.span.start_byte <= s.span.start_byte
                     && s.span.end_byte <= o.span.end_byte
             };
@@ -1480,7 +1481,7 @@ impl<'a> Builder<'a> {
 }
 
 /// Java (JLS 9.8): each interface's single abstract method, by the interface's name.
-pub(super) fn java_sams<'a>(
+pub(super) fn lambda_types<'a>(
     files: &'a [(&'a FileFacts, &'a str)],
 ) -> HashMap<&'a str, &'a SymbolDef> {
     let mut sams: HashMap<&str, Option<&SymbolDef>> = HashMap::new();
@@ -1520,11 +1521,11 @@ pub(super) struct Consts {
     pub(super) m: Id,
     pub(super) empty: Id,
     pub(super) passthrough: HashSet<Id>,
-    /// Java: the queried name is a collection's own method (`size`, `add`): no element's;
+    /// Java, C#: the queried name is a collection's own method (`size`, `add`): no element's;
     /// the query names its parameter types.
     pub(super) own_coll: bool,
     pub(super) signed: bool,
-    /// Java: the type names pinned outside the repository (`T@_lib`).
+    /// Java, C#: the type names pinned outside the repository (`T@_lib`).
     pub(super) lib_heads: HashSet<Id>,
     pub(super) elem_methods: HashSet<Id>,
     /// Rust: the queried method is one the std collections have themselves.
@@ -1566,8 +1567,8 @@ pub(super) struct Consts {
     pub(super) fn_dirs: Vec<Id>,
     /// Dart in the rules-only mode (`fn_dirs` holds the function's libraries); `LexOpen(c)`.
     pub(super) dart: bool,
-    /// Java in the rules-only mode.
-    pub(super) java: bool,
+    /// Java and C# in the rules-only mode (see [`super::Flags`]).
+    pub(super) nominal: bool,
     pub(super) lex_open: HashSet<Id>,
     /// Dart: a collection's element getters; the map methods whose closure takes a key and a
     /// value.
