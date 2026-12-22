@@ -19,7 +19,7 @@ use super::types::{
 use crate::ir::{
     ArgExpr, CallSite, FileFacts, MOD_BLANKET, MOD_CFG, MOD_DEFAULT, MOD_NO_BODY, MOD_PRIVATE,
     MOD_SELF, MOD_SELF_MUT, MOD_SELF_REF, MOD_STATIC, RETURN_LOCAL, ReceiverExpr, SymbolDef,
-    SymbolKind, TypeKind, TypeSource, callback_param_type,
+    SymbolKind, TypeDef, TypeKind, TypeSource, callback_param_type, normalize_type_name,
 };
 use crate::resolve::removed_type;
 
@@ -735,8 +735,8 @@ impl<'a> Builder<'a> {
     /// it is an outside type. The first name is no parameter, local or field in scope at `at`;
     /// the last is a repository type and those before it are package segments or repository
     /// types, or (outside) it is the first capitalised name after lower-case package segments.
-    // shortcut: an inherited field or a field of a type named like a member type is not seen;
-    // check `FieldT` in `solve` if a chain through such a field is mistyped.
+    // shortcut: a field of a type named like a member type is not seen; check `FieldT` in
+    // `solve` if a chain through such a field is mistyped.
     fn java_type_prefix(&self, chain: &[String], at: usize) -> (usize, bool) {
         let Some((h, first)) = (self.homes.filter(|_| self.java)).zip(chain.first()) else {
             return (0, false);
@@ -744,6 +744,10 @@ impl<'a> Builder<'a> {
         let Some((f, _)) = h.files.get(self.fi) else {
             return (0, false);
         };
+        // `this.MAPPER`, `Outer.this.MAPPER`: a value's field.
+        if matches!(first.as_str(), "this" | "super") || first.ends_with(".this") {
+            return (0, false);
+        }
         let around = |sp: &crate::ir::Span| sp.start_byte <= at && at < sp.end_byte;
         let var = (f.symbols.iter().filter(|s| around(&s.span))).any(|s| {
             s.params.iter().any(|p| p.name == *first) || s.locals.iter().any(|l| l.name == *first)
@@ -762,9 +766,43 @@ impl<'a> Builder<'a> {
         }
         let cap = |n: &String| n.starts_with(|c: char| c.is_ascii_uppercase());
         match chain.iter().position(cap) {
-            Some(k) if k > 0 && chain[..k].iter().all(pkg) => (k, true),
+            Some(k) if k > 0 && chain[..k].iter().all(pkg) && !self.inherits_field(first, at) => {
+                (k, true)
+            }
             _ => (0, false),
         }
+    }
+
+    /// Whether a supertype of a type around byte `at`, by simple name among the loaded files,
+    /// declares a field `name`.
+    fn inherits_field(&self, name: &str, at: usize) -> bool {
+        let Some(h) = self.homes else {
+            return false;
+        };
+        let supers = |t: &TypeDef| {
+            t.supertypes
+                .iter()
+                .map(|s| normalize_type_name(s))
+                .collect()
+        };
+        let mut todo: Vec<String> = (h.files.get(self.fi).into_iter())
+            .flat_map(|(f, _)| &f.types)
+            .filter(|t| t.span.start_byte <= at && at < t.span.end_byte)
+            .flat_map(|t| -> Vec<String> { supers(t) })
+            .collect();
+        let mut seen = HashSet::new();
+        while let Some(n) = todo.pop() {
+            if !seen.insert(n.clone()) {
+                continue;
+            }
+            for t in (h.files.iter().flat_map(|(f, _)| &f.types)).filter(|t| t.name == n) {
+                if t.fields.iter().any(|fd| fd.name == name) {
+                    return true;
+                }
+                todo.extend(supers(t));
+            }
+        }
+        false
     }
 
     fn source(&mut self, src: &'a TypeSource, s: Id, at: usize) -> Id {

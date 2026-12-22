@@ -15771,6 +15771,186 @@ class Use {
             Has("Cat.mk", "AbsExt.mk()", "hierarchy"),
         ],
     },
+    // The superclass is the declared class, whatever outside interface (`Closeable`) an earlier
+    // file named first.
+    Case {
+        lang: "java-superclass-beside-an-outside-interface",
+        files: &[
+            (
+                "A1.java",
+                "import java.io.Closeable;\nclass First1 implements Closeable { void z(Closeable c, Base b) { b.go(); } }\n",
+            ),
+            (
+                "C1.java",
+                r#"import java.io.Closeable;
+class Foo1 extends Base implements Closeable { }
+class Fox1 extends Mid implements Closeable { }
+class Use { void u(Foo1 foo, Fox1 fox) { foo.go(); fox.go(); } }
+"#,
+            ),
+            (
+                "Z.java",
+                r#"interface Iface { void go(); }
+class Base implements Iface { public void go() { } }
+class Mid extends Base { public void go() { } }
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Base.go", "foo.go()", "exact"),
+            Has("Base.go", "fox.go()", "hierarchy"),
+            Has("Iface.go", "foo.go()", "hierarchy"),
+            Has("Iface.go", "fox.go()", "hierarchy"),
+        ],
+    },
+    Case {
+        lang: "java-inherited-member-of-a-twin",
+        files: &[
+            (
+                "p/A.java",
+                r#"package p;
+class AbsExt { public String meta() { return ""; } }
+class Cat extends AbsExt { String own() { return meta() + "own"; } }
+class Use { void d(Cat cat) { cat.meta(); } }
+"#,
+            ),
+            ("q/Cat.java", "package q;\nclass Cat { void other() { } }\n"),
+        ],
+        checks: &[
+            Has("Cat.meta", "cat.meta()", "exact"),
+            Has("Cat.meta", "meta() + \"own\"", "exact"),
+            Has("p.Cat.meta", "cat.meta()", "exact"),
+        ],
+    },
+    // `this.MAPPER.map()`: a constant is a field, not a type of a package `this` (or `holder`).
+    Case {
+        lang: "java-constant-field-chain",
+        files: &[(
+            "A.java",
+            r#"class Mapper { int map(int i) { return i; } }
+class Holder { final Mapper MAPPER = new Mapper(); }
+class Base { Holder held; }
+class U extends Base {
+  private final Mapper MAPPER = new Mapper();
+  void a() { this.MAPPER.map(1); }
+  void b() { MAPPER.map(2); }
+  void c() { held.MAPPER.map(3); }
+  class In { void d() { U.this.MAPPER.map(4); } }
+}
+"#,
+        )],
+        checks: &[
+            Has("Mapper.map", "this.MAPPER.map(1)", "exact"),
+            Has("Mapper.map", "MAPPER.map(2)", "exact"),
+            Has("Mapper.map", "held.MAPPER.map(3)", "exact"),
+            Has("Mapper.map", "U.this.MAPPER.map(4)", "exact"),
+        ],
+    },
+    Case {
+        lang: "java-calls-through-kotlin-declarations",
+        files: &[
+            (
+                "Svc.kt",
+                r#"package p
+class Svc { fun findOrder(): Order = Order() }
+interface Port { fun run() }
+"#,
+            ),
+            (
+                "A.java",
+                r#"package p;
+class Order { void cancel() { } }
+class Impl implements Port { public void run() { } }
+class Use {
+  void a(Svc svc) { svc.findOrder().cancel(); }
+  void b(Port port) { port.run(); }
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Order.cancel", "svc.findOrder().cancel()", "exact"),
+            Has("Impl.run", "port.run()", "hierarchy"),
+        ],
+    },
+    // JLS 8.4.8: a private method is not inherited.
+    Case {
+        lang: "java-private-is-not-inherited",
+        files: &[(
+            "A.java",
+            r#"interface I { default void ping() { } }
+class P { private void ping() { } private void log() { } }
+class S extends P implements I { }
+class Outer {
+  void log() { }
+  class Inner extends P { void f() { log(); } }
+}
+class Use { void u(S s) { s.ping(); } }
+"#,
+        )],
+        checks: &[
+            Has("I.ping", "s.ping()", "exact"),
+            Not("P.ping", "s.ping()", ""),
+            Has("Outer.log", "log();", "exact"),
+            Not("P.log", "f() { log(); }", ""),
+        ],
+    },
+    // JLS 15.11.2: plain `super` is the superclass, never a superinterface.
+    Case {
+        lang: "java-super-is-the-superclass",
+        files: &[(
+            "A.java",
+            r#"interface Speaker { default void speak() { } }
+class Animal { public void speak() { } }
+class Dog extends Animal implements Speaker { public void speak() { super.speak(); } }
+"#,
+        )],
+        checks: &[
+            Has("Animal.speak", "super.speak()", "exact"),
+            Not("Speaker.speak", "super.speak()", ""),
+        ],
+    },
+    // An overload of another type of the hierarchy: the one that takes the arguments' number,
+    // and `probable` where only their types tell the two apart.
+    Case {
+        lang: "java-overloads-across-the-hierarchy",
+        files: &[(
+            "A.java",
+            r#"class Base {
+  void run(int a, int b) { }
+  void log(Object o) { }
+  static Base of(int i) { return null; }
+}
+class Sub extends Base {
+  void run(String s) { }
+  private void log(String s) { }
+  static Base of(String s) { return null; }
+  void f() { log(42); }
+}
+class Use { void u(Sub sub) { sub.run(1, 2); Sub.of(5); } }
+"#,
+        )],
+        checks: &[
+            Not("Sub.run", "sub.run(1, 2)", ""),
+            Has("Base.run", "sub.run(1, 2)", "exact"),
+            Has("Base.log", "log(42)", "probable"),
+            Has("Base.of", "Sub.of(5)", "probable"),
+        ],
+    },
+    Case {
+        lang: "java-nearest-outer-field",
+        files: &[(
+            "A.java",
+            r#"class X { void hit() { } }
+class Y { void hit() { } }
+class A { X f; class B { Y f; class C { void g() { f.hit(); } } } }
+"#,
+        )],
+        checks: &[
+            Has("Y.hit", "f.hit()", "exact"),
+            Not("X.hit", "f.hit()", ""),
+        ],
+    },
     // `new Pet(1)` in `Ctl` is no call of a member `Ctl.Pet`; `Dto.Dto` of a record with no
     // written constructor is answered as the type, with every use of it.
     Case {

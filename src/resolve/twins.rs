@@ -394,7 +394,7 @@ impl QuerySession {
     }
 
     /// The home of type `idx` of the loaded file `path` (see [`Self::home_at`]).
-    fn type_home(&self, path: &Path, idx: usize) -> Option<String> {
+    pub(super) fn type_home(&self, path: &Path, idx: usize) -> Option<String> {
         let f = self.files.get(path)?;
         let td = f.types.get(idx)?;
         // Rust `impl Render for Account` in another file declares no `Account` of its own.

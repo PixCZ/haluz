@@ -60,7 +60,8 @@ pub(super) fn family(l: LangId) -> (&'static [LangId], Flags) {
     match l {
         TypeScript | JavaScript => (&[TypeScript, JavaScript], f(false, false, false)),
         C | Cpp => (&[C, Cpp], f(this, false, false)),
-        Java => (&[Java], f(this, false, false)),
+        // Kotlin and Scala declarations type Java calls; their own calls are not judged here.
+        Java => (&[Java, Kotlin, Scala], f(this, false, false)),
         CSharp => (&[CSharp], f(this, false, ext)),
         VisualBasic => (&[VisualBasic], f(this, false, ext)),
         Kotlin => (&[Kotlin], f(this, false, false)),
@@ -939,7 +940,8 @@ pub(super) fn callers<'a>(
                 // Java: the package (the pin's part before `/`: the classes a nested type is
                 // in), of a name two packages declare.
                 None if java && h != LIB && h != ANY => {
-                    let pkg = |h: &'_ str| h.split('/').next().unwrap_or(h).to_string();
+                    // The type arguments of the text follow the home (`T@pkg<User>`).
+                    let pkg = |h: &'_ str| h.split(['/', '<', '[']).next().unwrap_or(h).to_string();
                     let twin = strs.iter().any(|o| {
                         (o.split_once('@')).is_some_and(|(n2, h2)| {
                             n2 == n && pkg(h2) != pkg(h) && h2 != LIB && h2 != ANY

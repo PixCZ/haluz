@@ -82,8 +82,8 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
 
     // ---- Hierarchy: declared supertypes and, with structural interfaces (Go), every interface
     // whose methods the queried owner all defines.
-    // Defines(o, m) <- Method(o, m, _, s), !ExtSym(s), !Static(s).    (an extension's member is
-    //     no override; a static one no instance member)
+    // Defines(o, m) <- Method(o, m, _, s), !ExtSym(s), !(Flag(dart), Static(s)).    (an
+    //     extension's member is no override; a Dart static one no instance member)
     let defines: Relation<(Id, Id)> = Relation::from_iter(
         (inp.method.iter())
             .filter(|&&(_, _, _, s)| {
@@ -168,22 +168,44 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
                 .map(|&(_, of, v)| (of, v)),
         ),
     );
-    // Java: a class nested in another reads the outer class's fields by their bare names.
+    // Java: a class nested in another reads the outer class's fields by their bare names, the
+    // nearest class's first (`!FieldT` and `!FieldV` hold for each outer class in turn).
     // FieldT(t, f, ft) <- Flag(java), Outer(t, o), FieldT(o, f, ft), !FieldT(t, f, _).
     // FieldV(t, f, v) <- Flag(java), Outer(t, o), FieldV(o, f, v), !FieldV(t, f, _).
     // shortcut: `inner.f` of a value of the nested type reads the outer field too.
-    let with_outer = |own: ByPair<Id>| -> ByPair<Id> {
-        let mut v: Vec<((Id, Id), Id)> = own.iter().copied().collect();
-        for &(t, o) in inp.type_outer.iter().filter(|_| k.java) {
-            let of_o = own.iter().filter(|x| x.0.0 == o);
-            v.extend(
-                of_o.filter(|x| get(&own, (t, x.0.1)).next().is_none())
-                    .map(|&((_, fl), ft)| ((t, fl), ft)),
-            );
+    let (field_t, field_v) = match k.java && !inp.type_outer.is_empty() {
+        true => {
+            let depth = |o: Id| inp.type_outer.iter().filter(|x| x.0 == o).count();
+            let mut outers: Vec<(Id, usize, Id)> =
+                (inp.type_outer.iter().map(|&(t, o)| (t, depth(o), o))).collect();
+            outers.sort_unstable_by_key(|&(t, d, o)| (t, std::cmp::Reverse(d), o));
+            let of_type = |r: &ByPair<Id>| {
+                let mut by: HashMap<Id, Vec<(Id, Id)>> = HashMap::new();
+                for &((o, fl), v) in r.iter() {
+                    by.entry(o).or_default().push((fl, v));
+                }
+                by
+            };
+            let (ts, vs) = (of_type(&field_t), of_type(&field_v));
+            let mut seen: HashSet<(Id, Id)> =
+                (field_t.iter().chain(field_v.iter()).map(|x| x.0)).collect();
+            let (mut t2, mut v2) = (field_t.elements.clone(), field_v.elements.clone());
+            for (t, _, o) in outers {
+                let mut names = Vec::new();
+                for (by, out) in [(&ts, &mut t2), (&vs, &mut v2)] {
+                    for &(fl, v) in by.get(&o).into_iter().flatten() {
+                        if !seen.contains(&(t, fl)) {
+                            out.push(((t, fl), v));
+                            names.push((t, fl));
+                        }
+                    }
+                }
+                seen.extend(names);
+            }
+            (Relation::from_vec(t2), Relation::from_vec(v2))
         }
-        Relation::from_vec(v)
+        false => (field_t, field_v),
     };
-    let (field_t, field_v) = (with_outer(field_t), with_outer(field_v));
     // FieldName(o, f) <- FieldT(o, f, _).
     // FieldName(o, f) <- FieldV(o, f, _).
     let field_name: ByPair<()> = Relation::from_iter(
@@ -410,13 +432,15 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
             }
         }
     }
-    // ExprType(e, t) <- Need(e), ESuper(e), EAt(e, s, _), SymOwner(s, o), Super(o, t).
-    // (Java's `Iface.super` is typed by its `ETy`.)
+    // ExprType(e, t) <- Need(e), ESuper(e), !ETy(e, _), EAt(e, s, _), SymOwner(s, o),
+    //     Super(o, t), !(Flag(java), TraitDef(t)).
+    // (Java's `Iface.super` is typed by its `ETy`; plain `super` is the superclass, JLS 15.11.2.)
     let typed_super: HashSet<Id> = inp.e_ty.iter().map(|&(e, _)| e).collect();
     for &e in (inp.e_super.iter()).filter(|e| needed(e) && !typed_super.contains(*e)) {
         if let Some(&(s, _)) = e_at.get(&e) {
             for ow in owner_of(s) {
-                seeds.extend(get(&supers, ow).map(|t| (e, t)));
+                let class = |t: &Id| !(k.java && set(&trait_def, *t));
+                seeds.extend(get(&supers, ow).filter(class).map(|t| (e, t)));
             }
         }
     }
@@ -925,14 +949,18 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     let ret_val_at = it.variable::<(Id, Id)>("returned_value");
     let ret_of = it.variable::<((Id, Id), (Id, Id))>("ret_of");
     let ret_of_raw = it.variable::<((Id, Id), (Id, Id))>("ret_of_any_arity");
+    let mut syms_of: HashMap<Id, Vec<Id>> = HashMap::new();
+    for &(_, mm, _, s) in inp.method.iter().filter(|_| k.java) {
+        syms_of.entry(mm).or_default().push(s);
+    }
     let arity_bad: Relation<(Id, Id)> = Relation::from_iter(
         (inp.e_call.iter())
-            .filter(|_| k.java)
+            .filter(|x| k.java && needed(&x.0))
             .flat_map(|&(e, _, mm)| {
                 let argc = inp.e_argc.get(&e);
-                (inp.method.iter())
-                    .filter(move |&&(_, m2, _, s)| m2 == mm && !takes(s, argc))
-                    .map(move |&(.., s)| (e, s))
+                (syms_of.get(&mm).into_iter().flatten())
+                    .filter(move |&&s| !takes(s, argc))
+                    .map(move |&s| (e, s))
             }),
     );
     let ret_of_r = it.variable::<(Id, (Id, Id))>("ret_of_by_return");
@@ -1548,8 +1576,11 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     // RecvTy(c, t) <- Flag(java), Lex(c, ts, _), (t the first of ts with MethodOf(t, m, _, _)).
     // RecvTy(c, t) <- Flag(java), Lex(c, ts, is), !(t in ts, MethodOf(t, m, _, _)), (t in is),
     //     Method(t, m, _, _).
+    // (A private method is a member of its own type only, JLS 8.4.8.)
     let has_m: HashSet<Id> = (method_of.iter())
-        .filter(|&&(_, mm, _, _)| mm == m)
+        .filter(|&&(t, mm, _, s)| {
+            mm == m && (!inp.private_sym.contains(&s) || set(&defines, (t, m)))
+        })
         .map(|&(t, ..)| t)
         .collect();
     for (c, encl, stat) in &inp.java_bare {
@@ -1965,7 +1996,7 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     };
     // Dart: `super.m()` binds statically, to the first `m` up from the superclass: no override
     // below it runs, nor the owner's when the superclass is above the owner.
-    // SuperCall(c) <- Flag(dart), CallRecv(c, e), ESuper(e).
+    // SuperCall(c) <- (Flag(dart) or Flag(java)), CallRecv(c, e), ESuper(e).
     let on_super = |c: Id| {
         (k.dart || k.java)
             && recv_of
@@ -2029,26 +2060,32 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     // `super`.
     // Hit(c, 1) <- Flag(java), Query(o, m), !Method(o, m, _, _), RecvTy(c, x), Sub(o, x),
     //     First(x, f), First(o, f), !(SuperCall(c), !(CallIn(c, t), (t == o or Sub(t, o)))).
-    let declares_for = |c: Id, t: Id| {
+    let mut m_syms: HashMap<Id, Vec<Id>> = HashMap::new();
+    for &(ow, _, _, s) in inp.method.iter().filter(|x| k.java && x.1 == m) {
+        m_syms.entry(ow).or_default().push(s);
+    }
+    let of_m = |t: Id| m_syms.get(&t).map_or(&[][..], Vec::as_slice);
+    // Whether `t` declares an `m` the call can have; `below`: seen from a subtype, which
+    // inherits no private one.
+    let declares_for = |c: Id, t: Id, below: bool| {
         let argc = inp.call_argc.get(&c);
-        (inp.method.iter()).any(|&(ow, mm, _, s)| ow == t && mm == m && takes(s, argc))
+        (of_m(t).iter()).any(|&s| takes(s, argc) && !(below && inp.private_sym.contains(&s)))
     };
     // NonVirt(t) <- Method(t, m, _, _), !(Method(t, m, _, s), !StaticSym(s), !PrivateSym(s)).
     let non_virt = |t: Id| {
         let bound = |s: Id| inp.static_sym.contains(&s) || inp.private_sym.contains(&s);
-        defines_m(t)
-            && (inp.method.iter())
-                .filter(|&&(ow, mm, _, _)| ow == t && mm == m)
-                .all(|&(.., s)| bound(s))
+        defines_m(t) && of_m(t).iter().all(|&s| bound(s))
     };
     let java_first = |c: Id, x: Id| -> Vec<Id> {
-        let declares = |t: Id| declares_for(c, t);
+        let declares = |t: Id| declares_for(c, t, t != x);
         let (mut cur, mut seen) = (x, vec![x]);
         loop {
             if declares(cur) {
                 return vec![cur];
             }
-            let up = get(&supers, cur).find(|s| !set(&trait_def, *s) && !seen.contains(s));
+            // The declared superclass: of the undeclared supertypes any may be an interface.
+            let up = get(&supers, cur)
+                .find(|s| set(&type_decl, *s) && !set(&trait_def, *s) && !seen.contains(s));
             match up {
                 Some(s) => {
                     seen.push(s);
@@ -2088,12 +2125,12 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     //     Sig(s3, g2)).
     // (A supertype's parameter written as a type parameter, its own or its method's, is the
     // same one: `permalink(T)` of `Policy<T>` is what `permalink(Tag)` overrides.)
-    let java_rival = |c: Id, x: Id| {
+    let java_rival = |c: Id, x: Id, above: &dyn Fn(Id) -> bool| {
         let argc = inp.call_argc.get(&c);
         let sigs = |t: Id| -> Vec<&Vec<Id>> {
-            (inp.method.iter())
-                .filter(|&&(ow, mm, _, s)| ow == t && mm == m && takes(s, argc))
-                .filter_map(|&(.., s)| inp.sig.get(&s))
+            (of_m(t).iter())
+                .filter(|&&s| takes(s, argc) && (t == x || !inp.private_sym.contains(&s)))
+                .filter_map(|s| inp.sig.get(s))
                 .collect()
         };
         let own = sigs(x);
@@ -2110,17 +2147,30 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
                         .all(|(a, b)| a == b || open(y, *b))
             })
         };
-        !own.is_empty() && get(&sub, x).any(|y| sigs(y).iter().any(|g| !same(y, g)))
+        !own.is_empty()
+            && (get(&sub, x).filter(|&y| above(y))).any(|y| sigs(y).iter().any(|g| !same(y, g)))
     };
     for &(c, x) in recv_ty.iter().filter(|_| k.bare.is_none()) {
-        if k.java && !k.signed && is_o(x) && java_rival(c, x) {
+        if k.java && !k.signed && is_o(x) && java_rival(c, x, &|_| true) {
             hits.push((c, 3, x));
             continue;
         }
-        if k.java && !is_o(x) && k.any != Some(x) {
+        // The owner declares `m`, but none the call's number of arguments fits, and a supertype
+        // does: the call is the supertype's. (With no such supertype it stays the owner's, for
+        // `impact` to list the callers a new signature breaks.)
+        let others = is_o(x) && defines_m(x) && !declares_for(c, x, false);
+        if k.java && (!is_o(x) || others) && k.any != Some(x) {
             let first = java_first(c, x);
             if !first.is_empty() {
-                hits.extend(java_hit(c, x, &first).map(|l| (c, l, x)));
+                let hit = java_hit(c, x, &first).or_else(|| {
+                    // Bound at `First(x)` by name and number only: the owner's overload, above
+                    // it with other parameter types, may be the one the arguments fit.
+                    // Hit(c, 3) <- Flag(java), Query(o, m), RecvTy(c, x), First(x, f), Sub(f, o),
+                    //     Rival(c, f), (the rival declared by o).
+                    let rival = |&t: &Id| java_rival(c, t, &is_o);
+                    (first.iter().any(rival)).then_some(if k.signed { 0 } else { 3 })
+                });
+                hits.extend(hit.map(|l| (c, l, x)));
                 continue;
             }
             // A repository supertype of the owner with no loaded declaration of `m` has it from

@@ -326,9 +326,24 @@ impl QuerySession {
         let own = |d: &&MatchedDef| {
             lang != LangId::Java || owner.is_none() || d.def.owner_type.as_deref() == owner
         };
-        let def_files: Vec<(PathBuf, usize)> = (defs.iter().filter(own))
+        let mut def_files: Vec<(PathBuf, usize)> = (defs.iter().filter(own))
             .map(|d| (d.path.clone(), d.def.span.start_byte))
             .collect();
+        // Java: an owner that only inherits the member: where the type itself is declared.
+        if lang == LangId::Java && def_files.is_empty() {
+            let mut at: Vec<(PathBuf, usize, bool)> = (self.files.iter())
+                .flat_map(|(p, f)| f.types.iter().enumerate().map(move |(j, t)| (p, j, t)))
+                .filter(|(_, _, t)| Some(t.name.as_str()) == owner)
+                .map(|(p, j, t)| {
+                    let named = meant.is_some() && self.type_home(p, j).as_deref() == meant;
+                    (p.clone(), t.span.start_byte, named)
+                })
+                .collect();
+            if at.iter().any(|x| x.2) {
+                at.retain(|x| x.2);
+            }
+            def_files.extend(at.into_iter().map(|(p, b, _)| (p, b)));
+        }
         let owners: Vec<String> = (defs.iter())
             .filter_map(|d| d.def.owner_type.clone())
             .collect();
