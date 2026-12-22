@@ -558,7 +558,7 @@ const RUST_IMPLIED: &[(&str, &str)] = &[
     ("bitxor_assign", OP_ARITH),
     ("shl_assign", OP_ARITH),
     ("shr_assign", OP_ARITH),
-    ("eq", OP_CMP),
+    ("eq", r"(?-u)[=!<>]=|[<>]|assert_(?:eq|ne)!"),
     ("ne", OP_CMP),
     ("lt", OP_CMP),
     ("le", OP_CMP),

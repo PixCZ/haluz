@@ -14461,6 +14461,91 @@ pub fn star(w: Handle) -> u32 {
         ],
     },
     Case {
+        lang: "rust-review-try-parse-assert",
+        files: &[(
+            "src/lib.rs",
+            r#"use std::io;
+use std::str::FromStr;
+#[derive(Debug)]
+pub enum Error { Io(io::Error), Empty }
+impl From<io::Error> for Error {
+    fn from(e: io::Error) -> Error { Error::Io(e) }
+}
+fn read() -> Result<String, io::Error> { Ok(String::new()) }
+fn io_only() -> Result<String, io::Error> {
+    let s = read()?; // k-io
+    Ok(s)
+}
+fn mixed(s: Option<String>) -> Result<String, Error> {
+    read()?; // k-real
+    check("a")?; // k-same
+    s.clone().ok_or(Error::Empty)?; // k-ok-val
+    s.clone().ok_or_else(|| Error::Empty)?; // k-ok-or-else
+    read().map_err(Error::Io)?; // k-map-err
+    std::fs::read_to_string("a")?; // k-std
+    Ok(String::new())
+}
+fn check(_s: &str) -> Result<(), Error> { Ok(()) }
+pub struct Store;
+impl Store {
+    fn load(&self) -> Result<(), Error> {
+        self.open()?; // k-self-same
+        self.raw()?; // k-self-real
+        Ok(())
+    }
+    fn open(&self) -> Result<(), Error> { Ok(()) }
+    fn raw(&self) -> Result<(), io::Error> { Ok(()) }
+}
+#[derive(Default)]
+pub struct Token;
+impl FromStr for Token {
+    type Err = Error;
+    fn from_str(_s: &str) -> Result<Token, Error> { Ok(Token) }
+}
+impl PartialEq for Token {
+    fn eq(&self, _o: &Token) -> bool { true }
+}
+pub struct Parser;
+impl Parser {
+    pub fn parse<T: Default>(&self) -> T { T::default() }
+}
+pub fn parses(p: Parser, s: &str, t: String) {
+    p.parse::<Token>(); // p-own
+    let _a = s.parse::<Token>(); // p-str
+    let _b = t.parse::<Token>(); // p-string
+    let _c = "x".parse::<Token>(); // p-lit
+    let _d: Token = p.parse(); // p-let
+}
+#[test]
+fn same() {
+    let (a, b) = (Token, Token);
+    let c = Token;
+    assert_eq!(c, b); // a-eq
+    assert_ne!(c, a, "x"); // a-ne
+}
+"#,
+        )],
+        checks: &[
+            Not("Error.from", "// k-io", ""),
+            Has("Error.from", "// k-real", "probable"),
+            Not("Error.from", "// k-same", ""),
+            Not("Error.from", "// k-ok-val", ""),
+            Not("Error.from", "// k-ok-or-else", ""),
+            Not("Error.from", "// k-map-err", ""),
+            Has("Error.from", "// k-std", "probable"),
+            Not("Error.from", "// k-self-same", ""),
+            Has("Error.from", "// k-self-real", "probable"),
+            Has("Token.from_str", "// p-own", "probable"),
+            Not("Token.from_str", "// p-own", "exact"),
+            Has("Token.from_str", "// p-str", "exact"),
+            Has("Token.from_str", "// p-string", "exact"),
+            Has("Token.from_str", "// p-lit", "exact"),
+            Not("Token.from_str", "// p-let", "exact"),
+            Has("Token.eq", "// a-eq", "exact"),
+            Has("Token.eq", "// a-ne", "exact"),
+        ],
+    },
+    Case {
         lang: "rust-review-specialised-impl",
         files: &[(
             "src/lib.rs",
