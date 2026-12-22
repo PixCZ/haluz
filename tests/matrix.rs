@@ -1859,6 +1859,70 @@ class O {
         ],
     },
     Case {
+        lang: "typescript-barrel-private-twin",
+        files: &[
+            ("lib/a.ts", "export function g(): number { return 1; }\n"),
+            ("lib/c.ts", "export function k(): number { return 1; }\n"),
+            (
+                "lib/barrel.ts",
+                "export * from \"./a\";\nfunction g(): number { return 0; }\nexport const local = g(); // t1-local\n",
+            ),
+            (
+                "lib/barrel2.ts",
+                "export * from \"./c\";\nexport function k(): number { return 0; }\n",
+            ),
+            (
+                "main.ts",
+                "import * as ns from \"./lib/barrel\";\nimport { g as gee } from \"./lib/barrel\";\nimport { k } from \"./lib/barrel2\";\nexport function run(): number {\n  const a = ns.g(); // t1-ns\n  const b = gee(); // t1-renamed\n  return a + b + k(); // t1-own-export\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("lib/a.ts g", "// t1-ns", "exact"),
+            Has("lib/a.ts g", "// t1-renamed", "exact"),
+            Not("lib/barrel.ts g", "// t1-ns", ""),
+            Not("lib/barrel.ts g", "// t1-renamed", ""),
+            Has("lib/barrel.ts g", "// t1-local", "exact"),
+            Not("lib/a.ts g", "// t1-local", ""),
+            Has("lib/barrel2.ts k", "// t1-own-export", "exact"),
+            Not("lib/c.ts k", "// t1-own-export", ""),
+        ],
+    },
+    Case {
+        lang: "typescript-free-fn-binding",
+        files: &[
+            (
+                "svc.ts",
+                "export class Item { run(): void {} }\nexport class Other { run(): void {} }\nexport function first<T>(xs: T[]): T { return xs[0]; }\nexport function pick<T>(xs: T[]): T { return xs[0]; }\n",
+            ),
+            (
+                "use.ts",
+                "import { Item, Other, pick } from \"./svc\";\nimport { first } from \"lodash\";\nfunction own<T>(xs: T[]): T { return xs[0]; }\nexport function go(items: Item[], others: Other[]) {\n  first(others).run(); // t6-lib\n  pick(items).run(); // t6-rel\n  own(items).run(); // t6-own\n}\n",
+            ),
+        ],
+        checks: &[
+            Not("Other.run", "// t6-lib", "exact"),
+            Has("Other.run", "// t6-lib", "probable"),
+            Has("Item.run", "// t6-rel", "exact"),
+            Has("Item.run", "// t6-own", "exact"),
+        ],
+    },
+    Case {
+        lang: "typescript-overload-class-args",
+        files: &[(
+            "ov.ts",
+            "export class A { a(): void {} }\nexport class A2 extends A { a2(): void {} }\nexport class B { b(): void {} }\nexport class RA { run(): void {} }\nexport class RB { run(): void {} }\nexport class RS { run(): void {} }\nexport function conv(x: A): RA;\nexport function conv(x: B): RB;\nexport function conv(x: string): RS;\nexport function conv(x: any): any { return x; }\nexport function useIt(): void {\n  conv(new B()).run(); // t8-second\n  conv(new A()).run(); // t8-first\n  conv(\"s\").run(); // t8-lit\n  conv(new A2()).run(); // t8-sub\n}\n",
+        )],
+        checks: &[
+            Has("RA.run", "// t8-first", "exact"),
+            Has("RS.run", "// t8-lit", "exact"),
+            Has("RA.run", "// t8-sub", "exact"),
+            Not("RB.run", "// t8-first", ""),
+            Has("RA.run", "// t8-second", "probable"),
+            Has("RB.run", "// t8-second", "probable"),
+            Not("RS.run", "// t8-second", ""),
+        ],
+    },
+    Case {
         lang: "python-bare-free-function-vs-method",
         files: &[
             ("util.py", "def save(n):\n    pass\n"),

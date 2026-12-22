@@ -2336,6 +2336,8 @@ impl QuerySession {
             return None;
         }
         let site = cs_site(facts, enclosing_sym, byte_offset, None, arg_count, method)?;
+        // Return raws of the signatures not rejected before the first fully accepting one.
+        let mut open: Vec<&str> = Vec::new();
         for sig in sigs {
             let mut saw_unknown = false;
             let mut rejected = false;
@@ -2344,7 +2346,7 @@ impl QuerySession {
                     saw_unknown = true;
                     continue;
                 };
-                match ts_accepts(&pr.raw, arg) {
+                match ts_accepts(&pr.raw, arg, &|a, p| self.is_subtype_of(a, p)) {
                     Some(true) => {}
                     Some(false) => {
                         rejected = true;
@@ -2356,12 +2358,19 @@ impl QuerySession {
             if rejected {
                 continue;
             }
-            if saw_unknown {
-                return None;
+            let ret = sig.return_type.as_ref().map(|r| r.raw.as_str())?;
+            if !saw_unknown && open.is_empty() {
+                return Some(ret.to_string());
             }
-            return sig.return_type.as_ref().map(|r| r.raw.clone());
+            if !open.contains(&ret) {
+                open.push(ret);
+            }
+            if !saw_unknown {
+                break;
+            }
         }
-        None
+        // An undecided call is listed under each candidate result (`probable`).
+        (open.len() >= 2).then(|| open.join(" | "))
     }
 
     /// TS §4.15.2 / Handbook "Generics": a free generic function call's result type with its own
@@ -3100,7 +3109,11 @@ impl QuerySession {
 }
 
 /// Whether `arg` is accepted by TS parameter type `param_raw`: `None` when unknown.
-fn ts_accepts(param_raw: &str, arg: &ArgExpr) -> Option<bool> {
+fn ts_accepts(
+    param_raw: &str,
+    arg: &ArgExpr,
+    subtype: &dyn Fn(&str, &str) -> bool,
+) -> Option<bool> {
     let raw = param_raw.trim();
     match arg {
         ArgExpr::Literal(PrimitiveType::Null) => Some(true),
@@ -3134,7 +3147,17 @@ fn ts_accepts(param_raw: &str, arg: &ArgExpr) -> Option<bool> {
                 base.as_str(),
                 "string" | "number" | "boolean" | "bigint" | "symbol"
             );
-            Some(base == *t || !is_prim)
+            if base == *t || matches!(base.as_str(), "any" | "unknown" | "object") || raw == "{}" {
+                Some(true)
+            } else if is_prim {
+                Some(false)
+            } else if subtype(t, &base) {
+                Some(true)
+            } else {
+                // weaker by design: TypeScript is structural, so whether an unrelated class is
+                // assignable is not computed; the call then has no overload-typed result.
+                None
+            }
         }
         _ => None,
     }

@@ -488,12 +488,18 @@ impl QuerySession {
         }
         self.load_files_parallel(&[file.to_path_buf()]);
         let facts = self.files.get(file)?;
-        if facts
+        let declares = facts
             .symbols
             .iter()
             .any(|s| s.name == name && s.owner_type.is_none())
-            || facts.types.iter().any(|t| t.name == name)
-        {
+            || facts.types.iter().any(|t| t.name == name);
+        let exported = facts
+            .generics
+            .ts_exports
+            .iter()
+            .any(|(e, l)| e == name && l == name);
+        // A local export wins over `export *` (ECMA-262 16.2.1.6.3).
+        if declares && exported {
             return Some((file.to_path_buf(), name.to_string()));
         }
         let lang = facts.lang;
@@ -521,7 +527,9 @@ impl QuerySession {
                 }
             }
         }
-        None
+        // shortcut: an export form the extractor does not record (`export =`, a destructured
+        // `export const`, a global script): the own declaration is taken.
+        declares.then(|| (file.to_path_buf(), name.to_string()))
     }
 
     /// TS: the declaration (file, name) an import of `from` binds to, through re-exports.
@@ -554,6 +562,26 @@ impl QuerySession {
             .find(|i| i.local_name == call.callee_name && i.original_name != "*")?
             .clone();
         self.ts_import_origin(path, &imp)
+    }
+
+    /// TS: whether a receiver-less `name(..)` in `facts` binds to a repo declaration the
+    /// resolver can show: declared at the top of this file, or imported from a module that
+    /// resolves into the repo. A package import or no import at all is not: a same-named repo
+    /// function then only looks like the callee.
+    pub(super) fn ts_free_fn_bound(&mut self, path: &Path, facts: &FileFacts, name: &str) -> bool {
+        if facts
+            .symbols
+            .iter()
+            .any(|s| s.owner_type.is_none() && s.name == name)
+        {
+            return true;
+        }
+        let imp = facts
+            .imports
+            .iter()
+            .find(|i| i.local_name == name && i.original_name != "*")
+            .cloned();
+        imp.is_some_and(|imp| self.ts_import_origin(path, &imp).is_some())
     }
 
     /// TS: local names of renamed imports in `path` that a receiver-less call uses and that bind

@@ -1403,6 +1403,9 @@ impl QuerySession {
                 {
                     let ty = self.pinned_type(facts, &TypeRef::from_raw(&elem), None);
                     if !ty.is_empty() {
+                        if !self.ts_free_fn_bound(file_path, facts, method) {
+                            self.blind_hits += 1;
+                        }
                         return Some((ty, "element".to_string()));
                     }
                 }
@@ -1602,6 +1605,7 @@ impl QuerySession {
                     }
                 }
                 let declared = declared.filter(|t| !ts || !is_type_param(t));
+                let by_name = std::cell::Cell::new(false);
                 let ts_lambda = || {
                     let p = (*param_index).filter(|_| ts)?;
                     let raw = self.ts_lambda_param_raw(
@@ -1615,7 +1619,9 @@ impl QuerySession {
                         p,
                     )?;
                     let ty = self.pinned_type(facts, &TypeRef::from_raw(&raw), None);
-                    (!ty.is_empty()).then_some(ty)
+                    let ty = (!ty.is_empty()).then_some(ty)?;
+                    by_name.set(true);
+                    Some(ty)
                 };
                 let ty = match declared.or_else(moq).or_else(lambda).or_else(ts_lambda) {
                     Some(ty) => ty,
@@ -1623,6 +1629,12 @@ impl QuerySession {
                     // source writes: a resolved name may stand for something else.
                     None => self.cs_record_position(facts, &written?, *arg_count, *arg_index)?,
                 };
+                if by_name.get()
+                    && receiver.is_none()
+                    && !self.ts_free_fn_bound(file_path, facts, method)
+                {
+                    self.blind_hits += 1;
+                }
                 let via = if param_index.is_some() {
                     "callback"
                 } else {
@@ -1754,11 +1766,22 @@ impl QuerySession {
         // call's result with type parameters bound from written type arguments or inferred from
         // call arguments. No `is_type_param` filter: a class may be `A` or `B`.
         if receiver.is_none() && names::code_lang(&facts.path, facts.lang) == LangId::TypeScript {
-            if let Some(raw) =
-                self.ts_overload_raw(facts, enclosing_sym, byte_offset, method, arg_count)
+            let overload =
+                self.ts_overload_raw(facts, enclosing_sym, byte_offset, method, arg_count);
+            // An undecided overload (`A | B`): the union receiver handling lists each part.
+            if overload
+                .as_deref()
+                .is_some_and(|r| split_top_level(r, '|').len() > 1)
+            {
+                return None;
+            }
+            if let Some(raw) = overload
                 && let ty = self.pinned_type(facts, &TypeRef::from_raw(&raw), None)
                 && !ty.is_empty()
             {
+                if !self.ts_free_fn_bound(file_path, facts, method) {
+                    self.blind_hits += 1;
+                }
                 return Some(ty);
             }
             if let Some(raw) =
@@ -1766,6 +1789,9 @@ impl QuerySession {
                 && let ty = self.pinned_type(facts, &TypeRef::from_raw(&raw), None)
                 && !ty.is_empty()
             {
+                if !self.ts_free_fn_bound(file_path, facts, method) {
+                    self.blind_hits += 1;
+                }
                 return Some(ty);
             }
         }
@@ -2149,6 +2175,18 @@ impl QuerySession {
                             &[(t, class.clone())],
                         ))
                     });
+            }
+            // TS: an undecided overload call's candidate results, `A | B`.
+            ReceiverExpr::CallChain {
+                receiver: None,
+                method,
+                arg_count,
+            } if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript
+                && let Some(raw) = self
+                    .ts_overload_raw(facts, enclosing_sym, byte_offset, method, *arg_count)
+                    .filter(|r| split_top_level(r, '|').len() > 1) =>
+            {
+                return Some(raw);
             }
             // Java JLS 15.12.2.6: a call's result, its type parameters filled in.
             ReceiverExpr::CallChain {

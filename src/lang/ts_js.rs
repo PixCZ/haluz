@@ -197,6 +197,38 @@ fn walk(
             .ts_exports
             .push(("default".to_string(), node_text(local, src).to_string()));
     }
+    // TS `export function g`, `export const a = ..`: the module exports the name it declares.
+    if facts.lang == LangId::TypeScript
+        && node.kind() == "export_statement"
+        && !(0..node.child_count()).any(|i| node.child(i).is_some_and(|c| c.kind() == "default"))
+        && let Some(mut d) = node.child_by_field_name("declaration")
+    {
+        if d.kind() == "ambient_declaration"
+            && let Some(inner) = d.named_child(0)
+        {
+            d = inner;
+        }
+        let mut names = Vec::new();
+        if let Some(n) = d.child_by_field_name("name") {
+            names.push(node_text(n, src).to_string());
+        } else {
+            for i in 0..d.named_child_count() as u32 {
+                if let Some(v) = d.named_child(i)
+                    && v.kind() == "variable_declarator"
+                    && let Some(n) = v.child_by_field_name("name")
+                    && n.kind() == "identifier"
+                {
+                    names.push(node_text(n, src).to_string());
+                }
+            }
+        }
+        for n in names {
+            let pair = (n.clone(), n);
+            if !facts.generics.ts_exports.contains(&pair) {
+                facts.generics.ts_exports.push(pair);
+            }
+        }
+    }
     // TS `declare module "./m" { .. }`: record the specifier and block byte range.
     if facts.lang == LangId::TypeScript
         && node.kind() == "module"
