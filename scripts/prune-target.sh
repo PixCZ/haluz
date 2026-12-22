@@ -9,16 +9,25 @@ Remove stale Cargo build artifacts in target/ that are no longer referenced by
 the current debug or release build graph, keeping active caches warm.
 
 Options:
+  --auto          Prune target/ only above 5 GB, and remove Cargo target directories under
+                  .claude/tmp/ that nothing has written to for a day (scip-eval/ and a target
+                  holding a .keep file are left alone);
+                  scripts/check.sh runs this after every local pass
   -n, --dry-run   Show what would be removed without deleting anything
   -h, --help      Show this help message
 EOF
 }
 
 DRY_RUN=0
+AUTO=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         -n|--dry-run)
             DRY_RUN=1
+            shift
+            ;;
+        --auto)
+            AUTO=1
             shift
             ;;
         -h|--help)
@@ -36,32 +45,26 @@ done
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 
-exec python3 - "$ROOT_DIR" "$DRY_RUN" <<'PY'
+exec python3 - "$ROOT_DIR" "$DRY_RUN" "$AUTO" <<'PY'
 import json
 import os
 import pathlib
 import shutil
 import subprocess
 import sys
+import time
 
 root_dir = pathlib.Path(sys.argv[1]).resolve()
 dry_run = sys.argv[2] == "1"
+auto = sys.argv[3] == "1"
 target_dir = root_dir / "target"
-
-if not target_dir.is_dir():
-    print("Nothing to prune: target/ does not exist.")
-    sys.exit(0)
-
-profiles = [p for p in ("debug", "release") if (target_dir / p).is_dir()]
-if not profiles:
-    print("Nothing to prune: no debug/ or release/ directory in target/.")
-    sys.exit(0)
-
 
 def run_cargo(args: list[str]) -> str:
     proc = subprocess.run(
         ["cargo", *args],
         cwd=root_dir,
+        # Built elsewhere, nothing in target/ would look referenced and all of it would go.
+        env={k: v for k, v in os.environ.items() if k != "CARGO_TARGET_DIR"},
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -77,19 +80,18 @@ def run_cargo(args: list[str]) -> str:
 
 
 def dir_size(path: pathlib.Path) -> int:
-    if path.is_symlink() or path.is_file():
+    """Disk space used: Cargo hard-links its outputs, so each inode counts once."""
+    paths = [str(path)]
+    if path.is_dir() and not path.is_symlink():
+        paths = [os.path.join(d, f) for d, _, files in os.walk(path) for f in files]
+    blocks: dict[tuple[int, int], int] = {}
+    for p in paths:
         try:
-            return path.lstat().st_size
+            st = os.lstat(p)
         except OSError:
-            return 0
-    total = 0
-    for dirpath, _, filenames in os.walk(path, followlinks=False):
-        for name in filenames:
-            try:
-                total += os.lstat(os.path.join(dirpath, name)).st_size
-            except OSError:
-                pass
-    return total
+            continue
+        blocks[st.st_dev, st.st_ino] = st.st_blocks * 512
+    return sum(blocks.values())
 
 
 def format_bytes(n: int) -> str:
@@ -101,6 +103,62 @@ def format_bytes(n: int) -> str:
         val /= 1000.0
     return f"{n} B"
 
+
+def prune_scratch_targets(scratch: pathlib.Path) -> None:
+    day_ago = time.time() - 24 * 3600
+    for dirpath, dirnames, _ in os.walk(scratch, followlinks=False):
+        for name in list(dirnames):
+            path = pathlib.Path(dirpath, name)
+            if name == "scip-eval" or path.is_symlink():
+                dirnames.remove(name)
+                continue
+            try:
+                if "created by cargo" not in (path / "CACHEDIR.TAG").read_text(errors="ignore"):
+                    continue
+            except OSError:
+                continue
+            dirnames.remove(name)
+            if (path / ".keep").exists():
+                continue
+            try:
+                newest = max(
+                    (
+                        os.lstat(os.path.join(d, f)).st_mtime
+                        for d, _, files in os.walk(path)
+                        for f in files
+                    ),
+                    default=0.0,
+                )
+            except OSError:
+                continue  # Files vanish while a build runs: in use.
+            if newest > day_ago:
+                continue
+            size = format_bytes(dir_size(path))
+            if not dry_run:
+                shutil.rmtree(path, ignore_errors=True)
+            prefix = "[dry-run] " if dry_run else ""
+            print(f"{prefix}Removed {path.relative_to(root_dir)} ({size}).")
+
+
+if auto:
+    prune_scratch_targets(root_dir / ".claude" / "tmp")
+
+if not target_dir.is_dir():
+    print("Nothing to prune: target/ does not exist.")
+    sys.exit(0)
+
+profiles = [p for p in ("debug", "release") if (target_dir / p).is_dir()]
+if not profiles:
+    print("Nothing to prune: no debug/ or release/ directory in target/.")
+    sys.exit(0)
+
+if auto:
+    if dir_size(target_dir) < 5_000_000_000:
+        sys.exit(0)
+    # Finding what release/ still needs may take a full LTO build; it stays small anyway.
+    profiles = [p for p in profiles if p == "debug"]
+
+started = time.time()
 
 meta = json.loads(run_cargo(["metadata", "--no-deps", "--format-version", "1"]))
 packages = meta.get("packages", [])
@@ -195,7 +253,8 @@ for profile in profiles:
             for unit_dir in sorted(crate_dir.iterdir()):
                 if not unit_dir.is_dir():
                     continue
-                if unit_dir in keep_units:
+                # Newer than this run: another build is writing it.
+                if unit_dir in keep_units or unit_dir.stat().st_mtime > started:
                     kept_any = True
                     continue
                 freed_bytes += dir_size(unit_dir)

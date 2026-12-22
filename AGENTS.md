@@ -86,7 +86,8 @@ Follow Ponytail minimalism:
 - Release binaries: `cargo build --release --locked` (`target/release/haluz`,
   `target/release/haluz-setup`)
 - Sandbox self-check: `./target/release/haluz sandbox-check`
-- Prune stale build cache: `./scripts/prune-target.sh` (`--dry-run` to preview; keeps active debug/release caches warm)
+- Prune stale build cache: `./scripts/prune-target.sh` (`--dry-run` to preview; keeps active debug/release caches warm); `check.sh` runs it with `--auto`,
+  which also removes Cargo targets under `.claude/tmp/` unused for a day
 - Markdown tables: pad cells with spaces so columns align in plain text.
 - Extractor/resolver fixes: add a `Case` to `GAPS` in `tests/matrix.rs` (`Def`/`Has`/`Not`
   checks on query output) and confirm it fails without the fix.

@@ -28,3 +28,8 @@ python3 scripts/check-supply-chain.py --probe-binary target/debug/haluz --no-net
 if [ -f .claude/local/eval/gaps.py ]; then
     HALUZ_BIN="$PWD/target/debug/haluz" python3 .claude/local/eval/gaps.py
 fi
+
+# CI starts from a clean checkout; a developer's build output grows until something prunes it.
+if [ -z "${CI:-}" ]; then
+    ./scripts/prune-target.sh --auto
+fi
