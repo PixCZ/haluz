@@ -1065,6 +1065,7 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     let name_of: HashMap<Id, Id> = inp.e_name.iter().copied().collect();
     let type_ref =
         |e: Id| (name_of.get(&e)).is_some_and(|&n| bare_name(e) && is_type_name(ty_name(e, n)));
+    let mut elem_guess: HashSet<(Id, Id)> = HashSet::new();
     if k.only && !k.dart {
         let rt = Relation::from_iter(
             (recv_t.iter().copied())
@@ -1077,7 +1078,12 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
         );
         let re = Relation::from_join(&rt, &f.elem, |_, &c, &el| (el, c));
         let rh = Relation::from_join(&re, &f.head, |_, &c, &h| (c, h));
-        recv_ty.extend(rh.iter().copied().filter(|&(_, h)| h != k.empty));
+        let added: Vec<(Id, Id)> = rh.iter().copied().filter(|&(_, h)| h != k.empty).collect();
+        if k.coll_own {
+            let had: HashSet<(Id, Id)> = recv_ty.iter().copied().collect();
+            elem_guess.extend(added.iter().copied().filter(|p| !had.contains(p)));
+        }
+        recv_ty.extend(added);
     }
     let call_in: Relation<(Id, Id)> = Relation::from_iter(inp.call_in.iter().copied());
     let defines_m = |t: Id| set(&defines, (t, m));
@@ -1125,10 +1131,20 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     // receiver type (beside it, `Multi` would make every hit `probable`).
     // RecvTy(c, h) <- Flag(4), CallRecv(c, e), Ufcs(e, a), TypeRef(e), RecvTy(c, tr), TraitDef(tr),
     //     ExprType(a, t), let h = head(t), (!h.is_empty()).
-    // !RecvTy(c, tr) <- (same body).
+    // !RecvTy(c, tr) <- (same body), !AssocFn(tr).
+    // AssocFn(tr) <- (o == tr or Sub(tr, o)), Defines(o, m), !SelfStep(_, m, _) for every such o:
+    //     `Parse::parse(&i)` has no receiver, so the trait stays the receiver type.
     // The trait is named, so no inherent method or overriding impl hides it: !Hidden(c).
     let mut ufcs_call: HashSet<Id> = HashSet::new();
     if k.trait_supers {
+        let assoc_fn = |tr: Id| {
+            let owners: Vec<Id> = std::iter::once(tr).chain(get(&sub, tr)).collect();
+            owners.iter().any(|&o| set(&defines, (o, m)))
+                && !inp
+                    .self_step
+                    .iter()
+                    .any(|&(o, mm, _)| mm == m && owners.contains(&o))
+        };
         let names: HashMap<Id, Id> = inp.e_name.iter().copied().collect();
         for &(e, a) in inp.ufcs.iter() {
             let is_path = names
@@ -1143,7 +1159,7 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
             }
             for c in get(&recv_by_e, e) {
                 let before = recv_ty.len();
-                recv_ty.retain(|&(rc, tr)| rc != c || !set(&trait_def, tr));
+                recv_ty.retain(|&(rc, tr)| rc != c || !set(&trait_def, tr) || assoc_fn(tr));
                 if recv_ty.len() != before {
                     ufcs_call.insert(c);
                     recv_ty.extend(heads.iter().map(|&h| (c, h)));
@@ -1545,12 +1561,19 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     let steps: HashSet<(Id, Id, u8)> = (inp.self_step.iter().copied())
         .filter(|&(_, mm, _)| mm == m)
         .collect();
+    // Rust: an inherent method of a specialised impl (`impl Wrap<u8>`) serves only some `Wrap<_>`:
+    // it neither hides the trait's method nor is the only candidate.
+    // Hidden(c) additionally needs !Spec(x, m); Hit(c, 3) <- Spec(x, m), and for the owner `x`
+    // itself when a supertrait of `x` declares `m`.
+    // shortcut: the receiver's written argument is not compared; both rows are `probable`.
+    let spec = |x: Id| k.trait_supers && inp.spec_method.contains(&(x, m));
     let hidden = |c: Id, x: Id| {
         k.trait_supers
             && !ufcs_call.contains(&c)
             && os.iter().any(|&o| {
                 set(&trait_def, o)
                     && (!set(&trait_def, x)
+                        && !spec(x)
                         && (0..3u8).any(|st| {
                             steps.contains(&(x, m, st))
                                 && (steps.contains(&(o, m, st)) || k.qual_calls.contains(&c))
@@ -1587,7 +1610,8 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
                         .filter(|&&(tr, mm, t, _)| mm == m && t == x && tr != x)
                         .count()
                         >= 2;
-                let label = match open {
+                let spec_open = spec(x) && get(&sub, x).any(|t| set(&trait_def, t) && defines_m(t));
+                let label = match open || spec_open {
                     true => 3,
                     false => u8::from(set(&erased, e) || mix_super(c) || dispatch),
                 };
@@ -1657,6 +1681,7 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
                 _ if unseen || hidden(c, x) => {}
                 true if shadowed => {}
                 true => hits.push((c, 0, x)),
+                false if spec(x) => hits.push((c, 3, x)),
                 false => hits.push((c, u8::from(shadowed || cxx_like && below()), x)),
             }
         }
@@ -2009,11 +2034,17 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     // Hit(c, 3) <- Hit(c, 0), Multi(c).    (the exact label needs one receiver type)
     // Hit(c, 3) <- Flag(4), Hit(c, l), (l < 2), Weak(c).
     // Hit(c, 3) <- Flag(4), Hit(c, l), (l < 2), Implied(c, _), CallRecv(c, e), ExprType(e, t), Held(t).
+    // Hit(c, 3) <- Flag(4), Hit(c, l), (l < 2), ElemGuess(c, x).
     // Hit(c, 3) <- Hit(c, 0), CallRecv(c, e), AliasTyped(e).
     // Hit(c, 3) <- Hit(c, l), (l < 2), LexOpen(c).
     for h in hits.iter_mut() {
         let aliased = || recv_of.get(&h.0).is_some_and(|e| alias_typed.contains(e));
-        let guess = || k.trait_supers && (inp.weak.contains(&h.0) || held_site.contains(&h.0));
+        let guess = || {
+            k.trait_supers
+                && (inp.weak.contains(&h.0)
+                    || held_site.contains(&h.0)
+                    || elem_guess.contains(&(h.0, h.2)))
+        };
         if h.1 == 0 && (multi.contains(&h.0) || aliased())
             || h.1 < 2 && (k.lex_open.contains(&h.0) || guess())
         {

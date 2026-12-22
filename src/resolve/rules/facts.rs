@@ -161,6 +161,8 @@ pub(super) struct Input {
     pub(super) blanket: HashSet<(Id, Id, Id)>,
     /// `NoBody(t, m)`: `t`'s method `m` has no body (a required trait method).
     pub(super) no_body: HashSet<(Id, Id)>,
+    /// Rust `Spec(o, m)`: `m` is a method of an inherent `impl o<A>` with a written argument.
+    pub(super) spec_method: HashSet<(Id, Id)>,
     /// `TypeDecl(t)`, `Implements(t, s)`, `TraitDef(t)`: declared types, supertypes, interfaces.
     pub(super) type_decl: Vec<Id>,
     pub(super) implements: Vec<(Id, Id)>,
@@ -537,9 +539,13 @@ impl<'a> Builder<'a> {
         for l in &f.top_locals {
             let v = self.source(&l.source, top, l.decl_byte);
             let n = self.s.id(&l.name);
-            self.i
-                .local
-                .push((top, n, l.decl_byte, l.scope_span.end_byte, v));
+            self.i.local.push((
+                top,
+                n,
+                l.decl_byte.max(l.scope_span.start_byte),
+                l.scope_span.end_byte,
+                v,
+            ));
             // Go: a package's variables are seen by all its files (Dart: a library's).
             // PkgVar(d, n, v) <- Flag(go), FileDir(fi, d), TopLocal(fi, n, v).
             if self.go || self.dart {
@@ -742,7 +748,8 @@ impl<'a> Builder<'a> {
                     }
                 }
             }
-            if let Some((_, Some(pi), n)) = proj {
+            // shortcut: `P::N` of a method, or of the impl's own type parameter, is not typed.
+            if let Some((_, Some(pi), n)) = proj.filter(|_| s.owner_type.is_none()) {
                 let n = self.s.id(n);
                 self.i.rust_proj.push((name, *pi, n));
             }
@@ -781,6 +788,9 @@ impl<'a> Builder<'a> {
                         }
                         if s.decl.has(MOD_NO_BODY) {
                             self.i.no_body.insert((o, name));
+                        }
+                        if f.generics.rust_spec.contains(&i) {
+                            self.i.spec_method.insert((o, name));
                         }
                     }
                     if self.go {
@@ -916,9 +926,13 @@ impl<'a> Builder<'a> {
                     src => self.source(src, id, l.decl_byte),
                 };
                 let n = self.s.id(&l.name);
-                self.i
-                    .local
-                    .push((id, n, l.decl_byte, l.scope_span.end_byte, v));
+                self.i.local.push((
+                    id,
+                    n,
+                    l.decl_byte.max(l.scope_span.start_byte),
+                    l.scope_span.end_byte,
+                    v,
+                ));
             }
         }
         self.tparams.clear();
@@ -937,6 +951,8 @@ pub(super) struct Consts {
     pub(super) empty: Id,
     pub(super) passthrough: HashSet<Id>,
     pub(super) elem_methods: HashSet<Id>,
+    /// Rust: the queried method is one the std collections have themselves.
+    pub(super) coll_own: bool,
     pub(super) implicit_this: bool,
     pub(super) structural: bool,
     pub(super) extensions: bool,

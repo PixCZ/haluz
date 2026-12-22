@@ -13825,6 +13825,197 @@ func F2(x interface{ ~int | ~int8; Do() }) { x.Do() } // f2
             Not("A.Do", "// f2", ""),
         ],
     },
+    Case {
+        lang: "rust-review-let-scope",
+        files: &[(
+            "src/lib.rs",
+            r#"pub fn total(x: i32) -> i32 { x }
+pub fn items() -> Vec<i32> { vec![] }
+pub fn step() -> Option<i32> { None }
+pub fn a() -> i32 {
+    let total = total(1); // init-let
+    total
+}
+pub fn d() -> i32 {
+    if let Some(total) = Some(total(3)) { // init-iflet
+        return total;
+    }
+    0
+}
+pub fn e() {
+    while let Some(step) = step() { // init-while
+        let _ = step;
+    }
+    for items in items() { // init-for
+        let _ = items;
+    }
+}
+pub fn g() -> i32 {
+    let total = |x: i32| x;
+    total(4) // closure-call
+}
+pub struct Order;
+pub struct Bill;
+impl Order {
+    pub fn sum(&self) -> Bill { Bill }
+}
+impl Bill {
+    pub fn sum(&self) -> u32 { 0 }
+}
+pub fn s(x: Order) {
+    let x = x.sum(); // sh-recv
+    x.sum(); // sh-after
+}
+"#,
+        )],
+        checks: &[
+            Has("total", "// init-let", "exact"),
+            Has("total", "// init-iflet", "exact"),
+            Has("step", "// init-while", "exact"),
+            Has("items", "// init-for", "exact"),
+            Has("Order.sum", "// sh-recv", "exact: Order"),
+            Not("Bill.sum", "// sh-recv", ""),
+            Not("total", "// closure-call", ""),
+            Has("Bill.sum", "// sh-after", "exact: Bill"),
+        ],
+    },
+    Case {
+        lang: "rust-review-static-trait-fn",
+        files: &[(
+            "src/lib.rs",
+            r#"pub struct Input;
+pub trait Parse {
+    fn parse(i: &Input) -> Self;
+}
+pub struct Order;
+impl Parse for Order {
+    fn parse(_i: &Input) -> Self { Order }
+}
+pub fn run(input: Input) -> Order {
+    let o: Order = Parse::parse(&input); // static-local
+    o
+}
+pub fn run2(input: &Input) -> Order {
+    Parse::parse(input) // static-tail
+}
+pub trait Base {
+    fn name(&self) {}
+}
+pub trait Label: Base {}
+impl Base for Order {
+    fn name(&self) {}
+}
+impl Label for Order {}
+pub fn sup(o: &Order) {
+    Label::name(o); // via-super
+}
+"#,
+        )],
+        checks: &[
+            Has("Parse.parse", "// static-local", ""),
+            Has("Parse.parse", "// static-tail", ""),
+            Has("Order.parse", "// static-local", ""),
+            Has("Order.parse", "// static-tail", ""),
+            Not("Order.parse", "// static-tail", "exact"),
+            Has("Order.name", "// via-super", "exact: Order"),
+            Has("Base.name", "// via-super", "hierarchy"),
+        ],
+    },
+    Case {
+        lang: "rust-review-collection-own",
+        files: &[(
+            "src/lib.rs",
+            r#"pub struct Order;
+impl Order {
+    pub fn len(&self) -> usize { 0 }
+    pub fn clear(&mut self) {}
+    pub fn next(&self) -> u32 { 1 }
+    pub fn total(&self) -> u32 { 0 }
+}
+pub fn f(mut orders: Vec<Order>, o: Order, xs: &[Order]) {
+    orders.clear(); // vec-clear
+    orders.len(); // vec-len
+    xs.iter().next(); // slice-next
+    o.len(); // own-len
+    orders[0].total(); // idx-total
+}
+"#,
+        )],
+        checks: &[
+            Has("Order.clear", "// vec-clear", "probable"),
+            Has("Order.len", "// vec-len", "probable"),
+            Has("Order.next", "// slice-next", "probable"),
+            Has("Order.len", "// own-len", "exact"),
+            Has("Order.total", "// idx-total", "exact"),
+        ],
+    },
+    Case {
+        lang: "rust-review-method-projection",
+        files: &[(
+            "src/lib.rs",
+            r#"pub struct Output;
+impl Output { pub fn total(&self) -> u32 { 0 } }
+pub struct Order;
+impl Order { pub fn total(&self) -> u32 { 0 } }
+pub trait Make {
+    type Output;
+    fn make(&self) -> Self::Output;
+}
+pub struct M;
+impl Make for M {
+    type Output = Order;
+    fn make(&self) -> Order { Order }
+}
+pub struct Runner;
+impl Runner {
+    pub fn run<P: Make>(&self, p: &P) -> P::Output { p.make() }
+}
+pub fn free<P: Make>(p: &P) -> P::Output { p.make() }
+pub fn f(r: Runner, m: M) {
+    r.run(&m).total(); // method-proj
+    free(&m).total(); // free-proj
+}
+"#,
+        )],
+        checks: &[
+            Not("Output.total", "// method-proj", "exact"),
+            Has("Order.total", "// free-proj", "exact: Order"),
+            Not("Output.total", "// free-proj", ""),
+        ],
+    },
+    Case {
+        lang: "rust-review-specialised-impl",
+        files: &[(
+            "src/lib.rs",
+            r#"pub trait Show {
+    fn show(&self) -> u8 { 0 }
+}
+pub struct Wrap<T>(pub T);
+impl Wrap<u8> {
+    pub fn show(&self) -> u8 { 1 }
+    pub fn only(&self) {}
+}
+impl<T> Show for Wrap<T> {}
+pub struct Bag<T>(pub T);
+impl<T> Bag<T> {
+    pub fn show(&self) -> u8 { 1 }
+}
+impl<T> Show for Bag<T> {}
+pub fn use_it(w: Wrap<u16>, v: Wrap<u8>, b: Bag<u8>) {
+    w.show(); // trait-call
+    v.only(); // only-call
+    b.show(); // bag-call
+}
+"#,
+        )],
+        checks: &[
+            Has("Show.show", "// trait-call", "probable"),
+            Has("Wrap.show", "// trait-call", "probable"),
+            Has("Wrap.only", "// only-call", "exact"),
+            Has("Bag.show", "// bag-call", "exact"),
+            Not("Show.show", "// bag-call", ""),
+        ],
+    },
 ];
 
 const HIERARCHY: &[Case] = &[

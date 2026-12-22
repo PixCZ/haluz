@@ -334,22 +334,20 @@ fn walk(
                 .map(|p| extract_params(p, src))
                 .unwrap_or_default();
             // Read before `bounded_type` rewrites `i: I` to its bound.
-            if cur_type.is_none() {
-                let tps: Vec<String> =
-                    decl_type_params(node.child_by_field_name("type_parameters"), src)
-                        .into_iter()
-                        .map(|(n, _)| n)
-                        .collect();
-                let ret = node.child_by_field_name("return_type");
-                if let Some((p, n)) = ret.and_then(|r| proj_ret(node_text(r, src), &tps)) {
-                    let at = params.iter().position(|a| {
-                        a.type_ref.as_ref().is_some_and(|t| {
-                            let t = t.raw.trim().trim_start_matches('&').trim_start();
-                            t.strip_prefix("mut ").unwrap_or(t).trim() == p
-                        })
-                    });
-                    (facts.generics.rust_proj).push((facts.symbols.len(), at, n.to_string()));
-                }
+            let tps: Vec<String> =
+                decl_type_params(node.child_by_field_name("type_parameters"), src)
+                    .into_iter()
+                    .map(|(n, _)| n)
+                    .collect();
+            let ret = node.child_by_field_name("return_type");
+            if let Some((p, n)) = ret.and_then(|r| proj_ret(node_text(r, src), &tps)) {
+                let at = params.iter().position(|a| {
+                    a.type_ref.as_ref().is_some_and(|t| {
+                        let t = t.raw.trim().trim_start_matches('&').trim_start();
+                        t.strip_prefix("mut ").unwrap_or(t).trim() == p
+                    })
+                });
+                (facts.generics.rust_proj).push((facts.symbols.len(), at, n.to_string()));
             }
             // `f: F` with `F: Fn(&Order)`: the parameter's type is the callable bound.
             for p in &mut params {
@@ -364,6 +362,9 @@ fn walk(
             let body = node.child_by_field_name("body");
             let sig = compact_signature(src, node, body.map(|b| b.start_byte()));
             let sym_idx = facts.symbols.len();
+            if specialised_impl(node, src) {
+                facts.generics.rust_spec.push(sym_idx);
+            }
             for (p, b) in bounds.iter().filter(|(_, b)| !b.starts_with("Fn")) {
                 (facts.generics.sym_bounds).push((sym_idx, p.clone(), b.clone()));
             }
@@ -468,11 +469,15 @@ fn walk(
                 let incoming = Some(TypeSource::ElementOf(recv));
                 let imports = &facts.imports;
                 bind_pattern(pat, incoming, cur_type, src, imports, false, &mut bound);
+                let mut scope_span = node_span(node);
+                if let Some(body) = node.child_by_field_name("body") {
+                    scope_span.start_byte = body.start_byte();
+                }
                 for (name, source) in bound {
                     facts.symbols[sym_idx].locals.push(LocalBinding {
                         name,
                         decl_byte: at,
-                        scope_span: node_span(node),
+                        scope_span,
                         source,
                     });
                 }
@@ -506,7 +511,8 @@ fn walk(
                         None => node,
                     };
                     let decl_byte = node.start_byte();
-                    let scope_span = node_span(scope);
+                    let mut scope_span = node_span(scope);
+                    scope_span.start_byte = scope_span.start_byte.max(node.end_byte());
                     for (name, source) in bindings {
                         facts.symbols[sym_idx].locals.push(LocalBinding {
                             name,
@@ -1322,7 +1328,9 @@ fn extract_let(
     if bindings.is_empty() {
         return;
     }
-    let scope_span = find_enclosing_scope(node);
+    let mut scope_span = find_enclosing_scope(node);
+    // The binding is visible only after its statement, not in its own initializer.
+    scope_span.start_byte = node.end_byte();
     let decl_byte = node.start_byte();
     for (name, source) in bindings {
         facts.symbols[sym_idx].locals.push(LocalBinding {
@@ -1965,6 +1973,27 @@ const RUST_ITER_METHODS: &[&str] = &[
     "skip_while",
     "find_map",
 ];
+
+/// `func` sits in an inherent `impl X<A>` whose self type has an argument that is no lifetime and
+/// no type parameter of the impl (`impl Wrap<u8>`, not `impl<T> Wrap<T>`).
+fn specialised_impl(func: Node<'_>, src: &[u8]) -> bool {
+    let Some(imp) = (func.parent())
+        .filter(|p| p.kind() == "declaration_list")
+        .and_then(|p| p.parent())
+        .filter(|p| p.kind() == "impl_item" && p.child_by_field_name("trait").is_none())
+    else {
+        return false;
+    };
+    let params = decl_type_params(imp.child_by_field_name("type_parameters"), src);
+    let args = (imp.child_by_field_name("type"))
+        .filter(|t| t.kind() == "generic_type")
+        .and_then(|t| t.child_by_field_name("type_arguments"));
+    let Some(args) = args else { return false };
+    let mut cur = args.walk();
+    args.named_children(&mut cur)
+        .filter(|a| a.kind() != "lifetime")
+        .any(|a| !params.iter().any(|(n, _)| n == node_text(a, src)))
+}
 
 /// `MOD_BLANKET` when `func` sits in an `impl<S> .. for &S`: its owner is a type parameter.
 fn blanket_bit(func: Node<'_>, owner: Option<&str>, src: &[u8]) -> u16 {
@@ -3380,7 +3409,6 @@ fn token_elem_type(toks: &[Node<'_>], src: &[u8]) -> Option<String> {
     }
 }
 
-/// `#[test]`, `#[tokio::test]`, or anything inside a `#[cfg(test)] mod`.
 /// `MOD_*` bits of a fn: `#[cfg]`, the `self` parameter's kind, no body.
 fn fn_modifiers(node: Node<'_>, src: &[u8]) -> u16 {
     let mut mods = if has_cfg_attr(node, src) { MOD_CFG } else { 0 };
@@ -3431,6 +3459,7 @@ fn has_cfg_attr(node: Node<'_>, src: &[u8]) -> bool {
     false
 }
 
+/// `#[test]`, `#[tokio::test]`, or anything inside a `#[cfg(test)] mod`.
 fn in_test_code(node: Node<'_>, src: &[u8]) -> bool {
     let mut cur = Some(node);
     while let Some(n) = cur {

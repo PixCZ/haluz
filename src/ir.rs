@@ -1156,10 +1156,13 @@ pub struct Generics {
     pub rust_implied: Vec<RustImplied>,
     /// Rust: the byte of a `*x` whose operand is no reference; `true`: an owned value.
     pub rust_star: Vec<(usize, bool)>,
-    /// Rust: a free fn (symbol index) returning `P::N` or `<P as Tr>::N` of its type parameter
+    /// Rust: a fn (symbol index; methods: only the return text is dropped) returning `P::N` or `<P as Tr>::N` of its type parameter
     /// `P`, alone or in one `Option<..>` / `Result<.., _>`: the first parameter written `P`,
     /// `&P` or `&mut P`, and `N`.
     pub rust_proj: Vec<(usize, Option<usize>, String)>,
+    /// Rust: symbol indices of the methods of an inherent `impl X<A>` whose self type has a
+    /// written argument (`impl Wrap<u8>`).
+    pub rust_spec: Vec<usize>,
 }
 
 /// Rust: a call the source does not write: the entry of `FileFacts::method_refs` with this byte

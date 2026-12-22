@@ -32,7 +32,7 @@ use self::go::{go_literal, go_method_sig, go_sigs_compatible};
 use self::homes::{ANY, LIB};
 use self::rust::{mod_at, mod_imports};
 use self::solve::solve;
-use self::types::{ELEM_METHODS, PASSTHROUGH};
+use self::types::{ELEM_METHODS, PASSTHROUGH, RUST_COLL_OWN};
 use crate::ir::{
     ArgExpr, CallSite, FileFacts, LangId, ReceiverExpr, RustImplied, SymbolDef, TypeKind,
 };
@@ -306,8 +306,12 @@ pub(super) fn callers<'a>(
             let local = (c.enclosing_symbol.and_then(|i| f.symbols.get(i))).is_some_and(|s| {
                 let at = c.byte_offset;
                 s.params.iter().any(|p| p.name == name)
-                    || (s.locals.iter())
-                        .any(|l| l.name == name && l.decl_byte < at && at <= l.scope_span.end_byte)
+                    || (s.locals.iter()).any(|l| {
+                        l.name == name
+                            && l.decl_byte < at
+                            && l.scope_span.start_byte <= at
+                            && at <= l.scope_span.end_byte
+                    })
             });
             if (dart || go || rust) && bare && local {
                 sites.push((fi, ci));
@@ -660,6 +664,12 @@ pub(super) fn callers<'a>(
         empty: b.s.id(""),
         passthrough: PASSTHROUGH.iter().map(|p| b.s.id(p)).collect(),
         elem_methods: ELEM_METHODS.iter().map(|p| b.s.id(p)).collect(),
+        coll_own: flags.trait_supers
+            && (b.s.strs.get(m as usize)).is_some_and(|t| {
+                [RUST_COLL_OWN, ELEM_METHODS, PASSTHROUGH]
+                    .iter()
+                    .any(|l| l.contains(&t.as_ref()))
+            }),
         implicit_this: flags.implicit_this,
         structural: flags.structural,
         extensions: flags.extensions,
