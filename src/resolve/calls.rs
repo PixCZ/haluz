@@ -416,7 +416,7 @@ impl QuerySession {
             if !(is_cond || is_mapped || is_lib_mapped(v)) {
                 return None;
             }
-            let args = raw_type_args(&raw);
+            let args = generic_args(&raw);
             let params = facts
                 .generics
                 .params
@@ -427,7 +427,7 @@ impl QuerySession {
             let subst: Vec<(String, String)> = params
                 .iter()
                 .zip(args.iter())
-                .map(|(p, a)| (p.clone(), a.clone()))
+                .map(|(p, a)| (p.clone(), a.to_string()))
                 .collect();
             if subst.is_empty() {
                 v.to_string()
@@ -2031,23 +2031,6 @@ impl QuerySession {
         }
         Ok(target)
     }
-}
-
-/// Written generic arguments of `raw` (`Wrap<A, B>` -> `["A", "B"]`).
-fn raw_type_args(raw: &str) -> Vec<String> {
-    let Some(start) = raw.find('<') else {
-        return Vec::new();
-    };
-    let Some(end) = raw.rfind('>') else {
-        return Vec::new();
-    };
-    if end <= start {
-        return Vec::new();
-    }
-    split_top_level(&raw[start + 1..end], ',')
-        .into_iter()
-        .map(|s| s.trim().to_string())
-        .collect()
 }
 
 /// Whether `target` appears in `text` as a whole identifier, excluding immediately after `infer `.

@@ -36,7 +36,7 @@ impl QuerySession {
                 idx
             };
             let exp = &expected[exp_idx];
-            match self.java_arg_type(file_path, facts, call, arg) {
+            match self.call_arg_type(file_path, facts, call, arg) {
                 Some(actual) => {
                     if !types_compatible(&actual, exp) {
                         if self.is_subtype_of(&actual, exp) {
@@ -71,7 +71,7 @@ impl QuerySession {
         })
     }
 
-    fn java_arg_type(
+    fn call_arg_type(
         &mut self,
         file_path: &Path,
         facts: &FileFacts,
@@ -169,7 +169,7 @@ impl QuerySession {
             if matches!(arg, ArgExpr::Named { .. }) {
                 return None;
             }
-            args.push(self.java_arg_type(path, facts, call, arg)?);
+            args.push(self.call_arg_type(path, facts, call, arg)?);
         }
         fn param_raw(def: &SymbolDef, idx: usize, varargs: bool) -> Option<&str> {
             let p = if varargs && idx >= def.params.len() {
@@ -636,7 +636,7 @@ fn cs_ext_takes(def: &SymbolDef, walk: &[String]) -> bool {
     };
     extends_any(&p0)
         || walk.iter().filter(|w| cs_head(w) == cs_head(&p0)).any(|w| {
-            match cs_mentions(&p0, &tps) {
+            match mentions_word(&p0, &tps) {
                 true => cs_bounds(&p0, w, &tps, false, &mut Vec::new()),
                 false => *w == p0 || !p0.contains('<'),
             }
@@ -882,7 +882,7 @@ fn ts_bind(
     }
 }
 
-fn cs_mentions(text: &str, words: &[&str]) -> bool {
+fn mentions_word(text: &str, words: &[&str]) -> bool {
     text.split(|c: char| !c.is_alphanumeric() && c != '_')
         .any(|w| words.contains(&w))
 }
@@ -913,7 +913,7 @@ fn cs_bounds<'t>(
     exact: bool,
     out: &mut Vec<(&'t str, String, bool)>,
 ) -> bool {
-    if !cs_mentions(p, tps) {
+    if !mentions_word(p, tps) {
         return true;
     }
     // `T? x` takes a `Cart?` as `T x` takes a `Cart`.
@@ -946,7 +946,7 @@ fn cs_bounds<'t>(
 // `M(M(x, y), z)` the inner `M`, asked as an argument of the outer one, finds the outer site;
 // harmless while `cs_arg_types` leaves a call argument untyped. Carry the arguments in
 // `ReceiverExpr::CallChain` when a real miss shows up.
-fn cs_site<'f>(
+fn call_site_at<'f>(
     facts: &'f FileFacts,
     enclosing_sym: Option<usize>,
     byte_offset: usize,
@@ -1307,7 +1307,7 @@ impl QuerySession {
             let Some(first) = cs_delegate_sig(&p).and_then(|(ps, _)| ps.first().copied()) else {
                 continue;
             };
-            if cs_mentions(first, &tps) {
+            if mentions_word(first, &tps) {
                 continue;
             }
             let el = squeeze(&apply_subst(first, &subst));
@@ -1519,7 +1519,7 @@ impl QuerySession {
         // mention it. The written types are read: a constrained parameter's `type_ref` is its
         // bound, not `T`.
         let written = cs_written(def).unwrap_or_default();
-        let inferable = |tp: &&str| written.iter().any(|w| cs_mentions(w, &[*tp]));
+        let inferable = |tp: &&str| written.iter().any(|w| mentions_word(w, &[*tp]));
         let fits = match call.type_args.len() {
             0 => tps.iter().all(inferable),
             n => n == tps.len(),
@@ -2164,7 +2164,7 @@ impl QuerySession {
         {
             ret = q;
         }
-        if !cs_mentions(&ret, &scope) {
+        if !mentions_word(&ret, &scope) {
             // A plain type is answered only where asked for (`plain`): a caller of `call_raw`
             // resolves such a call as before. §8.3.11: a tuple type has no name that caller
             // could resolve; it is answered as written, for the code that reads its elements.
@@ -2174,7 +2174,7 @@ impl QuerySession {
         // caller's own handling stays.
         if type_params
             .iter()
-            .any(|p| cs_mentions(&ret, &[*p]) && !subst.iter().any(|(s, _)| s == p))
+            .any(|p| mentions_word(&ret, &[*p]) && !subst.iter().any(|(s, _)| s == p))
         {
             return None;
         }
@@ -2182,7 +2182,7 @@ impl QuerySession {
         let needed: Vec<&str> = tps
             .iter()
             .copied()
-            .filter(|t| cs_mentions(&ret, &[*t]))
+            .filter(|t| mentions_word(&ret, &[*t]))
             .collect();
         if !needed.is_empty() {
             let own: Vec<(String, String)> = match written {
@@ -2192,7 +2192,7 @@ impl QuerySession {
                     .map(|(t, a)| (t.to_string(), a.trim().to_string()))
                     .collect(),
                 None => {
-                    let site = cs_site(
+                    let site = call_site_at(
                         facts,
                         enclosing_sym,
                         byte_offset,
@@ -2343,7 +2343,7 @@ impl QuerySession {
         {
             return None;
         }
-        let site = cs_site(facts, enclosing_sym, byte_offset, None, arg_count, method)?;
+        let site = call_site_at(facts, enclosing_sym, byte_offset, None, arg_count, method)?;
         // Return raws of the signatures not rejected before the first fully accepting one.
         let mut open: Vec<&str> = Vec::new();
         for sig in sigs {
@@ -2397,14 +2397,14 @@ impl QuerySession {
             return None;
         }
         let ret = def.return_type.as_ref()?.raw.as_str();
-        if !cs_mentions(ret, &tps) {
+        if !mentions_word(ret, &tps) {
             return None;
         }
-        let site = cs_site(facts, enclosing_sym, byte_offset, None, arg_count, method)?;
+        let site = call_site_at(facts, enclosing_sym, byte_offset, None, arg_count, method)?;
         let resolved = self.ts_bind_site(facts, enclosing_sym, site, def, &tps, None)?;
         if tps
             .iter()
-            .any(|t| cs_mentions(ret, &[*t]) && !resolved.iter().any(|(p, _)| p == t))
+            .any(|t| mentions_word(ret, &[*t]) && !resolved.iter().any(|(p, _)| p == t))
         {
             return None;
         }
@@ -2502,7 +2502,7 @@ impl QuerySession {
         let named = |text: &str| -> Vec<&str> {
             tps.iter()
                 .copied()
-                .filter(|t| cs_mentions(text, &[*t]))
+                .filter(|t| mentions_word(text, &[*t]))
                 .collect()
         };
         let (mut bounds, mut open): (Vec<(&str, String, bool)>, Vec<&str>) =
@@ -2750,7 +2750,7 @@ impl QuerySession {
     ) -> Option<String> {
         // The call the lambda is passed to, found by where the lambda starts.
         let site = if facts.lang == LangId::Java {
-            // shortcut: by position, as cs_site; a same-named call nested between them could be
+            // shortcut: by position, as call_site_at; a same-named call nested between them could be
             // taken; carry the lambda in the args if a real miss shows up.
             facts
                 .calls
@@ -2792,7 +2792,7 @@ impl QuerySession {
             };
             // A type parameter of the type with no argument here (`this` in a generic class).
             if type_params.iter().any(|p| {
-                !tps.contains(p) && cs_mentions(&raw, &[*p]) && !subst.iter().any(|(s, _)| s == p)
+                !tps.contains(p) && mentions_word(&raw, &[*p]) && !subst.iter().any(|(s, _)| s == p)
             }) {
                 return None;
             }
@@ -2800,7 +2800,7 @@ impl QuerySession {
             let needed: Vec<&str> = tps
                 .iter()
                 .copied()
-                .filter(|t| cs_mentions(&raw, &[*t]))
+                .filter(|t| mentions_word(&raw, &[*t]))
                 .collect();
             if !needed.is_empty() {
                 // The first phase alone: see `cs_infer`.
@@ -2917,7 +2917,7 @@ impl QuerySession {
         if !generic {
             return;
         }
-        let Some(site) = cs_site(
+        let Some(site) = call_site_at(
             facts,
             enclosing_sym,
             byte_offset,

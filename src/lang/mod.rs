@@ -662,7 +662,7 @@ fn c_header_fallback(
 }
 
 /// The names of the calls whose results the receiver `r` is made of.
-fn cs_chain_methods(r: &crate::ir::ReceiverExpr, out: &mut std::collections::HashSet<String>) {
+fn chain_methods(r: &crate::ir::ReceiverExpr, out: &mut std::collections::HashSet<String>) {
     use crate::ir::ReceiverExpr as R;
     match r {
         R::CallChain {
@@ -672,32 +672,32 @@ fn cs_chain_methods(r: &crate::ir::ReceiverExpr, out: &mut std::collections::Has
             receiver, method, ..
         } => {
             out.insert(method.clone());
-            receiver.iter().for_each(|r| cs_chain_methods(r, out));
+            receiver.iter().for_each(|r| chain_methods(r, out));
         }
-        R::Element(r) | R::Field(r, _) => cs_chain_methods(r, out),
+        R::Element(r) | R::Field(r, _) => chain_methods(r, out),
         R::Either(a, b) => {
-            cs_chain_methods(a, out);
-            cs_chain_methods(b, out);
+            chain_methods(a, out);
+            chain_methods(b, out);
         }
         _ => {}
     }
 }
 
 /// The same for a local's source (`var w = Id(x)`, `foreach (var m in Many(x))`).
-fn cs_source_methods(s: &crate::ir::TypeSource, out: &mut std::collections::HashSet<String>) {
+fn source_methods(s: &crate::ir::TypeSource, out: &mut std::collections::HashSet<String>) {
     use crate::ir::TypeSource as T;
     match s {
         T::CallReturn {
             receiver, method, ..
         } => {
             out.insert(method.clone());
-            receiver.iter().for_each(|r| cs_chain_methods(r, out));
+            receiver.iter().for_each(|r| chain_methods(r, out));
         }
         T::ElementOf(r) | T::Receiver(r) | T::FieldAccess { receiver: r, .. } => {
-            cs_chain_methods(r, out)
+            chain_methods(r, out)
         }
-        T::Branch(s) => cs_source_methods(s, out),
-        T::OneOf(v) => v.iter().for_each(|s| cs_source_methods(s, out)),
+        T::Branch(s) => source_methods(s, out),
+        T::OneOf(v) => v.iter().for_each(|s| source_methods(s, out)),
         _ => {}
     }
 }
@@ -740,23 +740,29 @@ pub fn parse_files_parallel(
                     || c.enclosing_symbol
                         .is_some_and(|i| inside.get(i).copied().unwrap_or(false))
             };
-            // C# `Inf.Id(a).N()` and Java `id(new C1()).m()`: `cs_infer` reads the arguments of
-            // the generic call the kept call's receiver is a result of, so those sites stay too.
+            // Sites a kept call depends on stay too: C# `Inf.Id(a).N()` / Java `id(new C1()).m()`
+            // (`cs_infer` reads the arguments of the generic call the receiver is a result of),
+            // Java `run(c -> c.m())` (`lambda_param_raw` reads the call whose lambda binds `c`),
+            // TS (04e B/C read the arguments of the call a receiver is the result of or whose
+            // callback binds it). C# `Inf.Map(a, x => x.Cnt())`: `x` is typed from the other
+            // arguments of the call its lambda is passed to (`takes`).
+            let follows = indexer || java || ts;
             let mut chain = std::collections::HashSet::new();
             let mut lambdas = std::collections::HashSet::new();
-            if indexer || java {
+            if follows {
                 for c in f.calls.iter().filter(|c| wanted(c)) {
-                    c.receiver
-                        .iter()
-                        .for_each(|r| cs_chain_methods(r, &mut chain));
-                    // Java `run(c -> c.m())`: `lambda_param_raw` reads the call site whose
-                    // lambda binds `c`, so keep it when `c.m()` is wanted.
-                    if java && let Some(crate::ir::ReceiverExpr::Ident(n)) = &c.receiver {
+                    c.receiver.iter().for_each(|r| chain_methods(r, &mut chain));
+                    if (java || ts)
+                        && let Some(crate::ir::ReceiverExpr::Ident(n)) = &c.receiver
+                    {
                         let locals = match c.enclosing_symbol.and_then(|i| f.symbols.get(i)) {
                             Some(s) => s.locals.as_slice(),
                             None => f.top_locals.as_slice(),
                         };
                         for l in locals.iter().filter(|l| l.name == *n) {
+                            if ts {
+                                source_methods(&l.source, &mut chain);
+                            }
                             if let crate::ir::TypeSource::CallbackParam { method, .. } = &l.source {
                                 chain.insert(method.clone());
                             }
@@ -771,7 +777,7 @@ pub fn parse_files_parallel(
                     .flat_map(|s| &s.locals)
                     .chain(&f.top_locals)
                 {
-                    cs_source_methods(&l.source, &mut chain);
+                    source_methods(&l.source, &mut chain);
                     if matches!(
                         l.source,
                         crate::ir::TypeSource::CallbackParam {
@@ -780,28 +786,6 @@ pub fn parse_files_parallel(
                         }
                     ) {
                         lambdas.insert(l.decl_byte);
-                    }
-                }
-            }
-            // TS: the sites a kept call's receiver is the result of, or whose callback binds it
-            // (04e B/C read their arguments).
-            let mut ts_chain = std::collections::HashSet::new();
-            if ts {
-                for c in f.calls.iter().filter(|c| wanted(c)) {
-                    c.receiver
-                        .iter()
-                        .for_each(|r| cs_chain_methods(r, &mut ts_chain));
-                    if let Some(crate::ir::ReceiverExpr::Ident(n)) = &c.receiver {
-                        let locals = match c.enclosing_symbol.and_then(|i| f.symbols.get(i)) {
-                            Some(s) => s.locals.as_slice(),
-                            None => f.top_locals.as_slice(),
-                        };
-                        for l in locals.iter().filter(|l| l.name == *n) {
-                            cs_source_methods(&l.source, &mut ts_chain);
-                            if let crate::ir::TypeSource::CallbackParam { method, .. } = &l.source {
-                                ts_chain.insert(method.clone());
-                            }
-                        }
                     }
                 }
             }
@@ -814,9 +798,8 @@ pub fn parse_files_parallel(
             };
             f.calls.retain(|c| {
                 wanted(c)
-                    || ((indexer || java) && chain.contains(c.callee_name.as_str()))
+                    || (follows && chain.contains(c.callee_name.as_str()))
                     || (indexer && takes(c))
-                    || (ts && ts_chain.contains(c.callee_name.as_str()))
             });
             f.method_refs.retain(|r| is(&r.callee_name));
         }
