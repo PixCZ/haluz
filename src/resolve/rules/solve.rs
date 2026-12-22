@@ -4,11 +4,13 @@ use std::collections::{HashMap, HashSet};
 
 use datafrog::{Iteration, Relation};
 
-use super::How;
-use super::Ruled;
 use super::dart::dart_runs;
 use super::facts::{ByPair, Consts, Funcs, Id, Input, Strings, get, set};
 use super::terms::{Scope, Terms};
+use super::{By, How, Ruled, Solved};
+
+/// Whether the method (second) takes the call (first), given the types of its arguments.
+type Judge<'j> = dyn Fn(Id, Id, &[Option<String>]) -> Option<bool> + 'j;
 
 /// Runs the program to its fixpoint, stratum by stratum: each negated relation is complete
 /// before a rule reads its complement. Returns each call's strongest label and the `Want` names.
@@ -17,8 +19,8 @@ pub(super) fn solve(
     inp: &Input,
     f: &Funcs,
     k: &Consts,
-    fits: &dyn Fn(Id, Id) -> Option<bool>,
-) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, usize) {
+    fits: &Judge<'_>,
+) -> Solved {
     let (o, m) = (k.o, k.m);
     let e_at: HashMap<Id, (Id, usize)> = inp.e_at.iter().map(|&(e, s, at)| (e, (s, at))).collect();
     let sym_owner = Relation::from_iter(inp.sym_owner.iter().copied());
@@ -386,6 +388,10 @@ pub(super) fn solve(
         let mut it = Iteration::new();
         let need = it.variable::<(Id, ())>("need");
         need.extend(inp.call_recv.iter().map(|&(_, e)| (e, ())));
+        // Need(a) <- Flag(csharp), CallExpr(_, x), EArg(x, _, a).    (they choose the overload)
+        let sites: HashSet<Id> = inp.call_expr.iter().map(|x| x.1).collect();
+        let args = inp.e_arg.iter().filter(|a| sites.contains(&a.0));
+        need.extend(args.map(|a| (a.2, ())));
         while it.changed() {
             need.from_join(&need, &step, |_, _, &b| (b, ()));
         }
@@ -1273,9 +1279,17 @@ pub(super) fn solve(
     let expr_type: Relation<(Id, Id)> = et.complete();
     // C#: typed expression by expression instead (`terms`).
     let fresh;
+    // C#: the types of a call's arguments; the rows only `terms` can tell, and what binds them.
+    let mut arg_types: HashMap<Id, Vec<Option<String>>> = HashMap::new();
+    let mut bound_rows: Vec<(Id, u8, Id)> = Vec::new();
+    let mut by: HashMap<Id, By> = HashMap::new();
+    let mut objects: HashSet<Id> = HashSet::new();
+    let mut unsure: HashSet<Id> = HashSet::new();
+    let operator = (strs.strs.get(m as usize))
+        .is_some_and(|n| matches!(n.as_ref(), "op_Implicit" | "op_Explicit"));
     let (expr_type, f) = match k.csharp {
         true => {
-            let typed = {
+            let (typed, open) = {
                 let scope = Scope {
                     bound: &bound,
                     has_local: &|e| set(&has_local, e),
@@ -1288,15 +1302,39 @@ pub(super) fn solve(
                     },
                 };
                 let mut terms = Terms::new(strs, inp, scope);
-                (need.iter())
-                    .flat_map(|&e| terms.shown(e))
-                    .collect::<Vec<_>>()
+                let exprs: HashMap<Id, Id> = inp.call_expr.iter().copied().collect();
+                for (&c, &x) in &exprs {
+                    arg_types.insert(c, terms.arg_texts(x));
+                }
+                for (c, e, x) in
+                    (inp.call_recv.iter()).filter_map(|&(c, e)| Some((c, e, *exprs.get(&c)?)))
+                {
+                    let judge = |s: Id| fits(c, s, arg_types.get(&c).map_or(&[], Vec::as_slice));
+                    let space = inp.call_space.get(&c).map_or("", String::as_str);
+                    if let Some((l, t, b)) = terms.bind((x, e, m), k, space, &judge) {
+                        bound_rows.push((c, l, t));
+                        by.insert(c, b);
+                    }
+                }
+                let typed = (need.iter())
+                    .flat_map(|&e| terms.shown(e, m))
+                    .collect::<Vec<_>>();
+                (typed, terms.unsure)
             };
+            objects = (strs.ids.iter())
+                .filter(|(t, _)| {
+                    let n = t.split('@').next().unwrap_or(t);
+                    matches!(n, "object" | "Object")
+                })
+                .map(|(_, &i)| i)
+                .collect();
+            unsure = open;
             fresh = Funcs::new(strs, false);
             (Relation::from_vec(typed), &fresh)
         }
         false => (expr_type, f),
     };
+    let fits = |c: Id, s: Id| fits(c, s, arg_types.get(&c).map_or(&[], Vec::as_slice));
     let erased: Relation<Id> = Relation::from_iter(erased.complete().iter().map(|&(e, ())| e));
     // `ExprType(e, t), h = head(t)`.
     let expr_head: Relation<(Id, Id)> = Relation::from_join(
@@ -1863,6 +1901,8 @@ pub(super) fn solve(
             }
         }
     }
+    // Multi(c) <- Flag(csharp), CallRecv(c, e), (e is `a ?? b`, the type of one not known).
+    multi.extend((inp.call_recv.iter().filter(|r| unsure.contains(&r.1))).map(|r| r.0));
     // Rules-only: a receiver typed through an alias or re-export the homes did not follow to
     // its declaration is the aliased type only probably.
     // AliasTyped(e) <- Flag(only), ExprType(e, t), let h = head(t), Alias(h, a), !TypeDecl(h),
@@ -2135,7 +2175,8 @@ pub(super) fn solve(
     // NonVirt(t) <- Flag(csharp), Method(t, m, _, _), !(Method(t, m, _, s), Virtual(s)).
     let non_virt = |t: Id| {
         let bound = |s: Id| {
-            inp.static_sym.contains(&s)
+            // C# §19.4.4: `static abstract` is virtual.
+            inp.static_sym.contains(&s) && !(k.csharp && inp.virtual_sym.contains(&s))
                 || inp.private_sym.contains(&s) && !inp.explicit_sym.contains(&s)
                 || k.csharp && !inp.virtual_sym.contains(&s)
         };
@@ -2179,7 +2220,8 @@ pub(super) fn solve(
         if is_sub(ow, x) && of_m(ow).iter().any(|s| inp.override_sym.contains(s)) {
             return true;
         }
-        let own = of_m(ow).iter().any(|s| !inp.static_sym.contains(s));
+        let fixed = |t: Id| of_m(t).iter().all(|s| inp.static_sym.contains(s));
+        let own = defines_m(ow) && fixed(ow) == fixed(f);
         if !own || !set(&trait_def, f) {
             return false;
         }
@@ -2213,7 +2255,17 @@ pub(super) fn solve(
                 && (is_sub(o, x) || is_sub(x, o))
                 && first_decls(c, o).iter().any(|t| first.contains(t))
         };
-        (runs || os.iter().any(|&o| inherits(o))).then_some(1)
+        // C#: the class's method is its implementation of the interface's.
+        // Hit(c, 1) <- Flag(csharp), Query(o, m), TraitDef(o), RecvTy(c, x), Sub(x, o), First(x, f),
+        //     !TraitDef(f), Method(f, m, _, s), !StaticSym(s), !(Method(f, m, _, s2), Explicit(s2)).
+        let implements = |o: Id| {
+            let own = |s: &Id| !inp.static_sym.contains(s) && !inp.explicit_sym.contains(s);
+            k.csharp
+                && set(&trait_def, o)
+                && is_sub(x, o)
+                && (first.iter()).all(|&f| !set(&trait_def, f) && of_m(f).iter().all(own))
+        };
+        (runs || os.iter().any(|&o| inherits(o) || implements(o))).then_some(1)
     };
     // Java, C#: an overload of the same arity that a supertype of the receiver's type declares,
     // written with other parameter types than the type's own: the arguments' types pick one
@@ -2254,6 +2306,17 @@ pub(super) fn solve(
             && (get(&sub, x).filter(|&y| above(y))).any(|y| sigs(y).iter().any(|g| !same(y, g)))
     };
     for &(c, x) in recv_ty.iter().filter(|_| k.bare.is_none()) {
+        // C# §8.2.3: `o.ToString()` of an `object` binds its virtual; any override may run.
+        // Hit(c, 1) <- Flag(csharp), Query(o, m), RecvTy(c, object), (m a virtual of `object`),
+        //     Method(o, m, _, s), Override(s), Takes(s, n), CallArgc(c, n).
+        if objects.contains(&x)
+            && k.object_virtual
+            && (os.iter().flat_map(|&o| of_m(o)))
+                .any(|s| inp.override_sym.contains(s) && takes(*s, inp.call_argc.get(&c)))
+        {
+            hits.push((c, 1, x));
+            continue;
+        }
         if k.nominal && !k.signed && is_o(x) && rival(c, x, &|_| true) {
             hits.push((c, 3, x));
             continue;
@@ -2271,7 +2334,11 @@ pub(super) fn solve(
                     // Hit(c, 3) <- Flag(nominal), Query(o, m), RecvTy(c, x), First(x, f), Sub(f, o),
                     //     Rival(c, f), (the rival declared by o).
                     let rival = |&t: &Id| rival(c, t, &is_o);
-                    (first.iter().any(rival)).then_some(if k.signed { 0 } else { 3 })
+                    (first.iter().any(rival)).then_some(match k.signed {
+                        true => 0,
+                        false if k.csharp => 1,
+                        false => 3,
+                    })
                 });
                 hits.extend(hit.map(|l| (c, l, x)));
                 continue;
@@ -2282,7 +2349,9 @@ pub(super) fn solve(
             // type the owner implements is not listed: any implementor may run.)
             // Hit(c, 1) <- Flag(nominal), Query(o, m), !NonVirt(o), RecvTy(c, x), TypeDecl(x),
             //     Sub(o, x), !First(x, _), !SuperCall(c).
-            if set(&type_decl, x) && o_sub(x) && os.iter().any(|&o| !non_virt(o)) && !on_super(c) {
+            // (C#: a call that compiles has no such receiver: its type was read wrong.)
+            let virt = k.csharp || os.iter().any(|&o| !non_virt(o));
+            if set(&type_decl, x) && o_sub(x) && virt && !on_super(c) {
                 hits.push((c, 1, x));
                 continue;
             }
@@ -2511,7 +2580,13 @@ pub(super) fn solve(
     };
     // Untyped receivers an extension's member is listed for: their reason names no inference.
     let mut ext_open: HashSet<(Id, Id)> = HashSet::new();
-    if k.extensions {
+    // Hit(c, l) <- Flag(csharp), (an extension method, a conversion or a `dynamic` receiver, `terms`).
+    if k.csharp {
+        // An operator's call is bound as a conversion or not at all.
+        hits.retain(|h| !operator && !by.contains_key(&h.0));
+        hits.append(&mut bound_rows);
+    }
+    if k.extensions && !k.csharp {
         for &(_, _, x, d) in inp
             .ext_of
             .iter()
@@ -2805,13 +2880,17 @@ pub(super) fn solve(
         if let Some(mut n) = e_name(e) {
             // A local as the hand-written matcher labels it, by the value it is bound to: the
             // callee's callback parameter, an element, a call's result, a field read.
+            let of_call = |m: Id, j: usize| match j {
+                usize::MAX => How::Out(m),
+                _ => How::Callback(m),
+            };
             let of_value = |v: Id| {
                 let cb = (inp
                     .e_cb
                     .iter()
                     .find(|x| x.0 == v)
-                    .map(|x| How::Callback(x.2)))
-                .or_else(|| (inp.e_cb_free.iter().find(|x| x.0 == v)).map(|x| How::Callback(x.1)));
+                    .map(|x| of_call(x.2, x.4)))
+                .or_else(|| (inp.e_cb_free.iter().find(|x| x.0 == v)).map(|x| of_call(x.1, x.3)));
                 let elem = |x: &(Id, Id)| x.0 == v;
                 cb.or_else(|| {
                     (inp.e_elem.iter().chain(&inp.e_key).any(elem)).then_some(How::Element)
@@ -2931,5 +3010,12 @@ pub(super) fn solve(
         .flat_map(|&(_, e)| get(&expr_head, e))
         .filter(|&h| !set(&type_decl, h))
         .collect();
-    (best, wants.iter().copied().collect(), aliases, unresolved)
+    Solved {
+        hits: best,
+        by,
+        arg_types,
+        wants: wants.iter().copied().collect(),
+        aliases,
+        unresolved,
+    }
 }

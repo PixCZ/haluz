@@ -494,6 +494,8 @@ struct QuerySession {
     warming: bool,
     /// `names_repo_type` by (file, type name).
     origins: HashMap<(PathBuf, String), Option<bool>>,
+    /// C#: the types the receiver rules gave the arguments of the calls they list, by call.
+    rule_args: HashMap<(PathBuf, usize), Vec<Option<String>>>,
     /// Rust: whether a loaded declaration of a type (by name) sits in a crate named like an
     /// import's first segment; asked for every file importing the type.
     holder_crates: HashMap<(String, String), bool>,

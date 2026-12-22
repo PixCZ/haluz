@@ -121,10 +121,28 @@ pub(super) fn decided(langs: &[LangId], headers: bool, f: &FileFacts) -> bool {
 
 /// A call the rules found: file index, call index, label, reason.
 type Hit = (usize, usize, Confidence, String);
-/// What [`callers`] returns: the hits, the type and function names whose declarations the
-/// rules looked up, the receiver types looked up as aliases only, and how many calls of the
-/// name stayed out with a receiver of unknown type.
-pub(super) type Callers = (Vec<Hit>, Vec<String>, Vec<String>, usize);
+/// What [`callers`] returns.
+pub(super) struct Callers {
+    pub(super) hits: Vec<Hit>,
+    /// The type and function names whose declarations the rules looked up.
+    pub(super) wants: Vec<String>,
+    /// The receiver types looked up as aliases only.
+    pub(super) aliases: Vec<String>,
+    /// How many calls of the name stayed out with a receiver of unknown type.
+    pub(super) unresolved: usize,
+    /// C#: the types of the arguments of each hit, by file and call index.
+    pub(super) arg_types: HashMap<(usize, usize), Vec<Option<String>>>,
+}
+
+/// What [`solve`] finds; `arg_types` by call.
+struct Solved {
+    hits: Vec<Ruled>,
+    by: HashMap<Id, By>,
+    arg_types: HashMap<Id, Vec<Option<String>>>,
+    wants: Vec<Id>,
+    aliases: Vec<Id>,
+    unresolved: usize,
+}
 /// A hit call, its label (0 exact, 1 hierarchy, 2 probable), its receiver type and how it was typed.
 type Ruled = (Id, u8, Id, How);
 
@@ -161,9 +179,11 @@ pub(super) struct Only<'a> {
 /// `(file index, type name as written, byte offset)` to the pinned name.
 pub(super) type PinFn<'a> = &'a dyn Fn(usize, &str, usize) -> Option<String>;
 
-/// `(file, call, file, symbol)`, indices, to whether the call's arguments fit the method and it
+/// `(file, call, file, symbol)`, indices, and the types of the call's arguments, by simple name, to
+/// whether they fit the method and it
 /// is accessible there.
-pub(super) type FitFn<'a> = &'a dyn Fn(usize, usize, usize, usize) -> Option<bool>;
+pub(super) type FitFn<'a> =
+    &'a dyn Fn(usize, usize, usize, usize, &[Option<String>]) -> Option<bool>;
 
 /// How a receiver got its type, as the reason text says it.
 #[derive(Clone, Copy)]
@@ -177,6 +197,8 @@ enum How {
     FieldOf(Id),
     Via(Id),
     Callback(Id),
+    /// C#: the `out var` of a call.
+    Out(Id),
     Read(Id),
     /// A local read for its value's: a call's result, a field, a construction (`how_ty`).
     Bound(Id),
@@ -187,6 +209,16 @@ enum How {
     /// Java: a conditional expression's operands.
     Either,
     Other,
+}
+
+/// C#: what a call is bound by, other than its receiver's own methods.
+#[derive(Clone, Copy)]
+enum By {
+    Extension,
+    /// A conversion to this type.
+    Conversion(Id),
+    /// A `dynamic` receiver: at run time.
+    Dynamic,
 }
 
 /// A bare call of an `as` alias of `name`, written in a file that imports it.
@@ -360,6 +392,14 @@ pub(super) fn callers<'a>(
             if let Some(t) = &c.enclosing_type {
                 let t = b.t(t);
                 b.i.call_in.push((id, t));
+            }
+            // CallExpr(c, x) <- Flag(csharp), Call(c, m).
+            if b.is_cs() {
+                let at = c.byte_offset;
+                let r = c.receiver.as_ref().map(|r| b.recv(r, s, at));
+                let x = b.call_on(r, None, &c.callee_name, s, at, Some(c.args.len()));
+                b.i.call_expr.push((id, x));
+                b.i.call_space.insert(id, facts::cs_space(src, at));
             }
             // Dart: a bare `m()` in a class or extension means what the lexical scope declares
             // first: the class's own member (not an inherited one), an extension's own member
@@ -809,6 +849,22 @@ pub(super) fn callers<'a>(
         .filter(|t| homes.as_ref().is_none_or(|h| !h.repo.contains(*t)))
         .map(|t| b.s.id(t))
         .collect();
+    // C#: the extension methods the query's definitions are.
+    let defined = |sym: Id| {
+        let fj = bases.partition_point(|&b| b <= sym).checked_sub(1)?;
+        let f = files.get(fj)?.0;
+        let at = f.symbols.get((sym - bases[fj]) as usize)?.span.start_byte;
+        Some(
+            only?
+                .def_files
+                .iter()
+                .any(|(p, b)| *p == f.path && *b == at),
+        )
+    };
+    let queried = (b.i.meths.iter())
+        .filter(|x| x.ext && x.name == m && defined(x.sym) == Some(true))
+        .map(|x| x.sym)
+        .collect();
     let consts = Consts {
         o,
         os,
@@ -871,6 +927,8 @@ pub(super) fn callers<'a>(
         dart,
         nominal,
         csharp: nominal && only.is_some_and(|o| o.fits.is_some()),
+        object_virtual: matches!(name, "ToString" | "GetHashCode" | "Equals"),
+        queried,
         lex_open,
         elem_fields: ["first", "last", "single"].map(|x| b.s.id(x)).into(),
         pair_methods: ["forEach", "map"].map(|x| b.s.id(x)).into(),
@@ -925,13 +983,23 @@ pub(super) fn callers<'a>(
         });
     }
     // Fits(c, s) <- Flag(csharp), Call(c, m), Method(_, m, _, s), (`rule_fit` of the two).
-    let fits = |c: Id, s: Id| -> Option<bool> {
+    let fits = |c: Id, s: Id, args: &[Option<String>]| -> Option<bool> {
         let judge = only.and_then(|o| o.fits)?;
         let &(fi, ci) = sites.get(c as usize)?;
         let fj = bases.partition_point(|&b| b <= s).checked_sub(1)?;
-        judge(fi, ci, fj, (s - bases[fj]) as usize)
+        judge(fi, ci, fj, (s - bases[fj]) as usize, args)
     };
-    let (hits, wants, aliases, unresolved) = solve(&mut b.s, &b.i, &funcs, &consts, &fits);
+    let Solved {
+        hits,
+        by,
+        mut arg_types,
+        wants,
+        aliases,
+        unresolved,
+    } = solve(&mut b.s, &b.i, &funcs, &consts, &fits);
+    let arg_types = (hits.iter())
+        .filter_map(|h| Some((*sites.get(h.0 as usize)?, arg_types.remove(&h.0)?)))
+        .collect();
     let label = |l: u8| match l {
         0 => Confidence::Exact,
         1 => Confidence::Hierarchy,
@@ -997,6 +1065,7 @@ pub(super) fn callers<'a>(
         How::FieldOf(f) => format!("field .{}", text(f)),
         How::Via(m) => format!("inferred via {}()", text(m)),
         How::Callback(m) => format!("callback of {}()", text(m)),
+        How::Out(m) => format!("out of {}()", text(m)),
         How::Element => "element".to_string(),
         How::Read(fl) => format!("inferred field .{}", text(fl)),
         How::Bound(v) => b.how_ty.get(&v).copied().unwrap_or("local").to_string(),
@@ -1022,6 +1091,14 @@ pub(super) fn callers<'a>(
         .filter_map(|(c, l, x, how)| {
             let &(fi, ci) = sites.get(c as usize)?;
             let reason = match (only.is_some(), l) {
+                _ if let Some(by) = by.get(&c) => match (by, l) {
+                    (By::Extension, 0) => format!("extension on {} ({})", shown(x), how_text(how)),
+                    (By::Extension, 2) => "unresolved receiver (extension)".to_string(),
+                    (By::Extension, _) => format!("extension? {} ({})", shown(x), how_text(how)),
+                    (By::Conversion(t), 2) => format!("conversion ? -> {}", shown(*t)),
+                    (By::Conversion(t), _) => format!("conversion {} -> {}", shown(x), shown(*t)),
+                    (By::Dynamic, _) => "dynamic receiver".to_string(),
+                },
                 (false, _) => "receiver rules".to_string(),
                 (true, 2) if owner.is_empty() => "unresolved receiver".to_string(),
                 (true, 2) => crate::resolve::UNKNOWN_RECEIVER.to_string(),
@@ -1067,5 +1144,11 @@ pub(super) fn callers<'a>(
             .map(|w| w.to_string())
             .collect()
     };
-    (out, names(wants), names(aliases), unresolved)
+    Callers {
+        hits: out,
+        wants: names(wants),
+        aliases: names(aliases),
+        unresolved,
+        arg_types,
+    }
 }

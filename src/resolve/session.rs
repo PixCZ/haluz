@@ -88,6 +88,7 @@ impl QuerySession {
             resolve_budget: MAX_RESOLVE_STEPS,
             warming: false,
             origins: HashMap::new(),
+            rule_args: HashMap::new(),
             holder_crates: HashMap::new(),
             own_heads: HashMap::new(),
             npm_dirs: HashMap::new(),
@@ -766,20 +767,9 @@ impl QuerySession {
                     }
                     out
                 };
-                let args: RefCell<HashMap<(usize, usize), Vec<Option<String>>>> =
-                    RefCell::default();
-                let fits = |fi: usize, ci: usize, fj: usize, si: usize| {
-                    let f = facts.get(fi)?.0;
-                    let (call, (g, _)) = (f.calls.get(ci)?, facts.get(fj)?);
-                    let known = (args.try_borrow().ok()).and_then(|m| m.get(&(fi, ci)).cloned());
-                    let types = known.unwrap_or_else(|| {
-                        let ts = self.cs_arg_types(f, call);
-                        if let Ok(mut m) = args.try_borrow_mut() {
-                            m.insert((fi, ci), ts.clone());
-                        }
-                        ts
-                    });
-                    self.rule_fit(f, call, g, g.symbols.get(si)?, &types)
+                let fits = |fi: usize, ci: usize, fj: usize, si: usize, args: &[Option<String>]| {
+                    let (f, g) = (facts.get(fi)?.0, facts.get(fj)?.0);
+                    self.rule_fit(f, f.calls.get(ci)?, g, g.symbols.get(si)?, args)
                 };
                 let o = rules::Only {
                     ctx: &ctx,
@@ -787,7 +777,13 @@ impl QuerySession {
                     fits: (lang == LangId::CSharp).then_some(&fits),
                     ..only
                 };
-                let (hits, wants, aliases, unresolved) = rules::callers(
+                let rules::Callers {
+                    hits,
+                    wants,
+                    aliases,
+                    unresolved,
+                    arg_types,
+                } = rules::callers(
                     &facts,
                     owner.unwrap_or(""),
                     symbol,
@@ -795,6 +791,9 @@ impl QuerySession {
                     &HashSet::new(),
                     Some(&o),
                 );
+                self.rule_args = (arg_types.into_iter())
+                    .filter_map(|((fi, ci), t)| Some(((facts.get(fi)?.0.path.clone(), ci), t)))
+                    .collect();
                 let hits: Vec<(PathBuf, usize, Confidence, String)> = (hits.into_iter())
                     .filter_map(|(fi, ci, l, r)| Some((facts.get(fi)?.0.path.clone(), ci, l, r)))
                     .collect();

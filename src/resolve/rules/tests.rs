@@ -78,7 +78,8 @@ fn run_q(
     // The first file's language family: Rust, or C++ for `.cpp`/`.hpp` fixtures.
     let lang = facts.first().map_or(LangId::Rust, |f| f.lang);
     let (_, flags) = family(lang);
-    let (hits, _, _, unresolved) = callers(&pairs, owner, name, flags, &HashSet::new(), o.as_ref());
+    let found = callers(&pairs, owner, name, flags, &HashSet::new(), o.as_ref());
+    let (hits, unresolved) = (found.hits, found.unresolved);
     let mut out: Vec<_> = (hits.into_iter())
         .filter_map(|(fi, ci, l, r)| {
             let line = facts.get(fi)?.calls.get(ci)?.line;
@@ -893,7 +894,7 @@ fn go_rows(
         signed: false,
     };
     let (_, flags) = family(LangId::Go);
-    let (hits, ..) = callers(&pairs, owner, name, flags, &HashSet::new(), Some(&o));
+    let hits = callers(&pairs, owner, name, flags, &HashSet::new(), Some(&o)).hits;
     let mut out: Vec<_> = (hits.into_iter())
         .filter_map(|(fi, ci, l, r)| {
             let line = facts.get(fi)?.calls.get(ci)?.line;
@@ -1140,7 +1141,7 @@ fn dart_rows(
         signed: false,
     };
     let (_, flags) = family(LangId::Dart);
-    let (hits, ..) = callers(&pairs, owner, name, flags, &HashSet::new(), Some(&o));
+    let hits = callers(&pairs, owner, name, flags, &HashSet::new(), Some(&o)).hits;
     let mut out: Vec<_> = (hits.into_iter())
         .filter_map(|(fi, ci, l, r)| {
             let line = facts.get(fi)?.calls.get(ci)?.line;

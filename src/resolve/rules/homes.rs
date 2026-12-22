@@ -406,10 +406,15 @@ impl<'a> Homes<'a> {
         let last = tok.rsplit(['.', ':']).next().unwrap_or(tok);
         // C#: the head may be a `using` alias (`Gamma.Tool`, `Gamma::Tool`): the session reads it.
         if (self.files.get(fi)).is_some_and(|(f, _)| f.lang == LangId::CSharp) {
-            return match self.repo.contains(last) {
-                true => (self.session?)(fi, tok, at),
-                false => tok.contains("::").then(|| last.to_string()),
-            };
+            let first = tok.split(['.', ':']).next().unwrap_or(tok);
+            let alias = (self.files.get(fi)).and_then(|(f, _)| {
+                (f.imports.iter()).find(|i| i.local_name == first && i.original_name != first)
+            });
+            if self.repo.contains(last) || alias.is_some() {
+                let pin = (self.session?)(fi, tok, at);
+                return pin.or_else(|| Some(alias.filter(|_| tok == first)?.original_name.clone()));
+            }
+            return tok.contains("::").then(|| last.to_string());
         }
         // `TestAllTypes.Builder` of an imported type the repository does not declare: a
         // member type of an outside type.

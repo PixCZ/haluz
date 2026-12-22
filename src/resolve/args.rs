@@ -3092,7 +3092,7 @@ impl QuerySession {
                     split: false,
                 })
                 .collect();
-            self.cs_binds(facts, site, &overloads) == Some(true)
+            self.cs_binds(facts, site, &overloads, None) == Some(true)
         });
         Some(picked.and_then(|i| defs[i].1.return_type.as_ref().map(|t| t.raw.clone())))
     }
@@ -3139,8 +3139,9 @@ impl QuerySession {
         facts: &FileFacts,
         call: &CallSite,
         overloads: &[CsOverload],
+        types: Option<Vec<Option<String>>>,
     ) -> Option<bool> {
-        let types = self.cs_arg_types(facts, call);
+        let types = types.unwrap_or_else(|| self.cs_arg_types(facts, call));
         // §7.5: a private overload is a candidate only inside its type, nested types included.
         let reachable =
             |o: &&CsOverload| !o.private || within_type(facts, call, cs_declaring(&o.def));

@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use datafrog::Relation;
 
@@ -117,6 +118,36 @@ pub(super) struct Meth {
     /// The result type, and the same with a constrained `T` read as its constraint.
     pub(super) ret: Id,
     pub(super) bound: Id,
+    /// The namespace an extension method is declared in.
+    pub(super) space: String,
+}
+
+/// C#: the namespace of byte `at` of a file, dotted; `""` for the global one.
+// shortcut: braces in strings and comments are counted; read the tree if a namespace is missed.
+pub(super) fn cs_space(src: &str, at: usize) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let mut pos = 0;
+    for line in src.get(..at).unwrap_or(src).split_inclusive('\n') {
+        let from = pos;
+        pos += line.len();
+        let Some(rest) = line
+            .trim_start()
+            .trim_start_matches('\u{feff}')
+            .strip_prefix("namespace ")
+        else {
+            continue;
+        };
+        let end = rest.find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.')));
+        let mut depth = 0;
+        let closed = (src.get(from..at).unwrap_or("").bytes()).any(|b| {
+            depth += i32::from(b == b'{') - i32::from(b == b'}');
+            b == b'}' && depth <= 0
+        });
+        if !closed {
+            out.push(&rest[..end.unwrap_or(rest.len())]);
+        }
+    }
+    out.join(".")
 }
 
 /// C#: an argument of a call.
@@ -348,13 +379,23 @@ pub(super) struct Input {
     /// C# (`terms`): the methods; the calls as written and the call expression or lambda
     /// parameter each is read for (0: an index whose arguments are not known); `Delegate(t, d)`:
     /// `delegate` type `t` is `Func` / `Action` type `d`; `Positional(t, ps)`: record `t` takes
-    /// apart into `ps`; `Struct(t)`; `Bounds(s, t, ts)`: `T` of method `s` is constrained to `ts`.
+    /// apart into `ps`; `Struct(t)`.
     pub(super) meths: Vec<Meth>,
     pub(super) sites: Vec<Site>,
     pub(super) e_site: HashMap<Id, usize>,
     pub(super) delegates: HashMap<Id, Id>,
     pub(super) positional: HashMap<Id, Vec<Id>>,
     pub(super) structs: HashSet<Id>,
+    /// C#: `CallExpr(c, x)`: the site `c` as an expression, for its arguments; the namespace it
+    /// is written in, where it may be an extension method's call; `Bounds(s, n, ts)`: the type
+    /// parameter `n` of method `s`, or its parameter `n` of such a type, is constrained to `ts`.
+    pub(super) call_expr: Vec<(Id, Id)>,
+    pub(super) call_space: HashMap<Id, String>,
+    /// C#: `Using(fi, ns)`, file `fi` has `using ns;`.
+    pub(super) usings: HashSet<(Id, String)>,
+    /// C#: a type named with its qualifier (`Outer.T.M()`), no value.
+    pub(super) e_static: HashSet<Id>,
+    pub(super) bounds: HashMap<(Id, Id), Vec<Id>>,
     /// C#: `EFnParam(e, t, j)`: parameter `j` of a lambda converted to the delegate type `t`.
     pub(super) e_fn_param: Vec<(Id, Id, usize)>,
 }
@@ -547,7 +588,7 @@ impl<'a> Builder<'a> {
     }
 
     /// The call `m(..)` on the value `b` (written `recv`).
-    fn call_on(
+    pub(super) fn call_on(
         &mut self,
         b: Option<Id>,
         recv: Option<&'a ReceiverExpr>,
@@ -646,7 +687,7 @@ impl<'a> Builder<'a> {
     }
 
     /// Whether the file being loaded is C# (in the rules-only mode).
-    fn is_cs(&self) -> bool {
+    pub(super) fn is_cs(&self) -> bool {
         self.nominal
             && (self.homes.and_then(|h| h.files.get(self.fi)))
                 .is_some_and(|x| x.0.lang == LangId::CSharp)
@@ -789,7 +830,7 @@ impl<'a> Builder<'a> {
     }
 
     /// C#: the method `s` (its symbol `id`) of the file `f`, for `terms`.
-    fn meth(&mut self, s: &'a SymbolDef, id: Id, owner: Id, ext: bool) {
+    fn meth(&mut self, s: &'a SymbolDef, id: Id, owner: Id, ext: bool, src: &str) {
         let squeezed = |t: &str| t.split_whitespace().collect::<String>();
         // The written text only where it differs by a type parameter's constraint: it has no
         // spaces, which a tuple's element names need.
@@ -816,6 +857,10 @@ impl<'a> Builder<'a> {
                 .collect(),
             ret,
             bound,
+            space: match ext {
+                true => cs_space(src, s.span.start_byte),
+                false => String::new(),
+            },
         };
         self.i.meths.push(m);
     }
@@ -840,6 +885,7 @@ impl<'a> Builder<'a> {
                         };
                         self.i.e_ty.push((e, t));
                         self.how_ty.insert(e, "static");
+                        self.i.e_static.insert(e);
                         e
                     }
                 };
@@ -1027,7 +1073,15 @@ impl<'a> Builder<'a> {
             // Java `(c ? a : b).m()`: either operand's value.
             // Either(e), EAlt(e, a), EAlt(e, b) <- Flag(nominal), written `c ? a : b`.
             ReceiverExpr::Either(a, b) if self.nominal => {
-                let (a, b) = (self.recv(a, s, at), self.recv(b, s, at));
+                let (first, second) = (a, b);
+                self.last_site = at;
+                let a = self.recv(first, s, at);
+                // C#: a call in the second operand is written after those of the first.
+                let from = match self.is_cs() && !Arc::ptr_eq(first, second) {
+                    true if self.last_site > at => self.last_site + 1,
+                    _ => at,
+                };
+                let b = self.recv(second, s, from);
                 let e = self.node(s, at);
                 self.i.e_alt.extend([(e, a), (e, b)]);
                 self.i.either.insert(e);
@@ -1084,11 +1138,17 @@ impl<'a> Builder<'a> {
         if var {
             return (0, false);
         }
+        let cs = f.lang == LangId::CSharp;
         let ty = |n: &String| h.repo.contains(n.as_str());
         let pkg = |n: &String| n.starts_with(|c: char| c.is_ascii_lowercase());
-        let repo = (1..chain.len())
-            .rev()
-            .find(|&k| ty(&chain[k]) && chain[..k].iter().all(|n| ty(n) || pkg(n)));
+        let repo = (1..chain.len()).rev().find(|&k| {
+            // C#: a namespace has no case of its own; the homes tell its types.
+            let named = || {
+                let pin = h.pin_session(self.fi, &chain[..=k].join("."), at);
+                pin.is_some_and(|p| !p.ends_with(super::LIB))
+            };
+            ty(&chain[k]) && (chain[..k].iter().all(|n| ty(n) || pkg(n)) || cs && named())
+        });
         if let Some(k) = repo {
             return (k, false);
         }
@@ -1431,6 +1491,12 @@ impl<'a> Builder<'a> {
                 self.i.type_param.push((t, i, p));
             }
         }
+        for (i, n, list) in f.generics.cs_constraints.iter().filter(|_| cs) {
+            self.at = f.symbols.get(*i).map_or(0, |s| s.span.start_byte);
+            let ts = list.iter().map(|t| self.t(t)).collect();
+            let n = self.s.id(n);
+            self.i.bounds.insert((base + *i as Id, n), ts);
+        }
         for (i, p, bd) in &f.generics.sym_bounds {
             let (p, bd) = (self.s.id(p), self.t(bd));
             self.i.sym_bound.push((base + *i as Id, p, bd));
@@ -1464,6 +1530,13 @@ impl<'a> Builder<'a> {
                 if index {
                     self.i.index_ty.push((x, t));
                 }
+            }
+        }
+        for l in src.lines().filter(|_| cs) {
+            let l = l.trim_start().trim_start_matches('\u{feff}');
+            let l = l.strip_prefix("global ").unwrap_or(l);
+            if let Some((ns, _)) = l.strip_prefix("using ").and_then(|r| r.split_once(';')) {
+                self.i.usings.insert((fi, ns.trim().to_string()));
             }
         }
         // Dart: prefixes and visible libraries come with the file's context (`PkgRef`, `Sees`).
@@ -1553,7 +1626,7 @@ impl<'a> Builder<'a> {
                     self.i.sym_owner.push((id, o));
                     if cs {
                         let cls = ext.map(|c| self.t(c));
-                        self.meth(s, id, cls.unwrap_or(o), ext.is_some());
+                        self.meth(s, id, cls.unwrap_or(o), ext.is_some(), src);
                     }
                     self.i.method.push((o, name, ret, id));
                     // Java, C#: `T self()` of `Base<T extends Base<T>>` returns the bound, and what
@@ -1940,6 +2013,9 @@ pub(super) struct Consts {
     /// value.
     pub(super) elem_fields: HashSet<Id>,
     pub(super) pair_methods: HashSet<Id>,
+    /// C#: the queried method is one of `object`'s virtual ones; the queried extension methods.
+    pub(super) object_virtual: bool,
+    pub(super) queried: HashSet<Id>,
 }
 
 /// The string functions as relations over every interned string, closed under themselves

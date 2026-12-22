@@ -419,12 +419,14 @@ impl QuerySession {
                 let Some(call) = f.calls.get(*ci) else {
                     return false;
                 };
+                // C#: `terms` has chosen among extension methods and conversions already.
+                let chosen = ["extension", "conversion", "unresolved receiver (ext"];
+                if lang == LangId::CSharp && chosen.iter().any(|r| c.reason.starts_with(r)) {
+                    return true;
+                }
                 if lang == LangId::CSharp && !overloads.is_empty() {
-                    let recv = match &call.receiver {
-                        Some(ReceiverExpr::Ident(n)) => Some(n.as_str()),
-                        _ => None,
-                    };
-                    match self.cs_picks(f, call, &overloads, recv, None) {
+                    let types = self.rule_args.get(&(c.path.clone(), *ci)).cloned();
+                    match self.cs_binds(f, call, &overloads, types) {
                         Some(false) => return false,
                         None => c.confidence = c.confidence.max(Confidence::Probable),
                         Some(true) => {}
@@ -448,6 +450,12 @@ impl QuerySession {
                 true
             });
         }
+        if lang == LangId::CSharp {
+            self.cs_operator_rows(&mut found);
+            if arg_types.is_none() {
+                self.cs_drop_misses(defs, &mut found);
+            }
+        }
         // Counted by call, as the hand-written matcher counts the calls it drops.
         let named = (self.files.values())
             .filter(|f| rules::decided(langs, headers, f))
@@ -458,6 +466,50 @@ impl QuerySession {
             .count();
         calls.extend(found.into_iter().map(|(_, c)| c));
         (named.saturating_sub(listed), unresolved)
+    }
+
+    /// C#: `n1 + n2` has a site per operand: one row per use, the surest.
+    fn cs_operator_rows(&self, found: &mut Vec<(usize, MatchedCall)>) {
+        let at = |ci: usize, c: &MatchedCall| {
+            let call = self.files.get(&c.path)?.calls.get(ci)?;
+            crate::lang::csharp::is_operator_name(&call.callee_name)
+                .then(|| (c.path.clone(), call.byte_offset))
+        };
+        let mut best: HashMap<(PathBuf, usize), (Confidence, usize)> = HashMap::new();
+        for (ci, c) in found.iter() {
+            if let Some(k) = at(*ci, c) {
+                let b = best.entry(k).or_insert((c.confidence, *ci));
+                *b = (*b).min((c.confidence, *ci));
+            }
+        }
+        found.retain(|(ci, c)| at(*ci, c).is_none_or(|k| best.get(&k).is_some_and(|b| b.1 == *ci)));
+    }
+
+    /// C#: takes out the calls of the owner's name that none of its methods takes; `impact` lists
+    /// them (a new signature breaks them).
+    fn cs_drop_misses(&mut self, defs: &[MatchedDef], found: &mut Vec<(usize, MatchedCall)>) {
+        if defs.is_empty() || defs.iter().any(|d| d.def.kind != SymbolKind::Method) {
+            return;
+        }
+        let missed: Vec<bool> = (found.iter())
+            .map(|(ci, c)| {
+                let types = self.rule_args.get(&(c.path.clone(), *ci));
+                let call = self.files.get(&c.path).and_then(|f| f.calls.get(*ci));
+                (call.zip(types))
+                    .filter(|_| !c.reason.starts_with("conversion"))
+                    .is_some_and(|(k, t)| !defs.iter().any(|d| Self::cs_def_accepts(k, &d.def, t)))
+            })
+            .collect();
+        let mut missed = missed.into_iter();
+        let mut out = Vec::new();
+        found.retain(|(_, c)| {
+            let miss = missed.next() == Some(true);
+            out.extend(miss.then(|| c.clone()));
+            !miss
+        });
+        if let Some(misses) = &mut self.overload_misses {
+            misses.extend(out);
+        }
     }
 
     /// TS "Union Types" / "Intersection Types": a union or intersection, also through `type X = ..`
@@ -1431,14 +1483,14 @@ impl QuerySession {
             .cloned()
             .collect();
         if exts.is_empty() {
-            return self.cs_binds(facts, call, overloads);
+            return self.cs_binds(facts, call, overloads, None);
         }
         let mut shifted = call.clone();
         shifted
             .args
             .insert(0, this.map_or(ArgExpr::Unknown, ArgExpr::Constructed));
         shifted.ref_args <<= 1;
-        self.cs_binds(facts, &shifted, &exts)
+        self.cs_binds(facts, &shifted, &exts, None)
     }
 
     /// C# §10.5.3-10.5.5: a conversion site (`receiver` = source `S`, the one argument = target
@@ -1816,7 +1868,7 @@ impl QuerySession {
                                 args: ps.into_iter().map(ArgExpr::Constructed).collect(),
                                 ..r.clone()
                             };
-                            self.cs_binds(&facts, &call, &overloads)
+                            self.cs_binds(&facts, &call, &overloads, None)
                         });
                         match verdict {
                             Some(true) => Some((conf, reason)),
