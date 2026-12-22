@@ -365,6 +365,9 @@ fn walk(
             if specialised_impl(node, src) {
                 facts.generics.rust_spec.push(sym_idx);
             }
+            if for_all(node, src) {
+                facts.generics.rust_for_all.push(sym_idx);
+            }
             for (p, b) in bounds.iter().filter(|(_, b)| !b.starts_with("Fn")) {
                 (facts.generics.sym_bounds).push((sym_idx, p.clone(), b.clone()));
             }
@@ -1332,6 +1335,9 @@ fn extract_let(
     // The binding is visible only after its statement, not in its own initializer.
     scope_span.start_byte = node.end_byte();
     let decl_byte = node.start_byte();
+    if (node.child_by_field_name("value")).is_some_and(|v| is_rc(v, src, Some(sym_idx), facts)) {
+        facts.generics.rust_rc.push(decl_byte);
+    }
     for (name, source) in bindings {
         facts.symbols[sym_idx].locals.push(LocalBinding {
             name,
@@ -1540,6 +1546,46 @@ fn deref_place(node: Node<'_>) -> (bool, bool) {
     (false, false)
 }
 
+/// The local variable `name` means at byte `at` of `sym`.
+fn local_at<'f>(sym: &'f SymbolDef, name: &str, at: usize) -> Option<&'f LocalBinding> {
+    sym.locals.iter().rev().find(|l| {
+        l.name == name
+            && l.decl_byte < at
+            && l.scope_span.start_byte <= at
+            && at <= l.scope_span.end_byte
+    })
+}
+
+/// Whether `node` is an `Rc` / `Arc` we type as its pointee: `Rc::new(x)`, `Rc::clone(&r)`,
+/// `r.clone()` or `r` of such a local `r`. (A written `Rc<T>` is the rules' `own_clone`.)
+fn is_rc(node: Node<'_>, src: &[u8], sym: Option<usize>, facts: &FileFacts) -> bool {
+    let node = unwrap_parens(node);
+    let func = match node.kind() {
+        "identifier" => {
+            return (sym.and_then(|i| facts.symbols.get(i)))
+                .and_then(|s| local_at(s, node_text(node, src), node.start_byte()))
+                .is_some_and(|l| facts.generics.rust_rc.contains(&l.decl_byte));
+        }
+        "call_expression" => node.child_by_field_name("function"),
+        _ => None,
+    };
+    let part = |f: &str| func.and_then(|n| n.child_by_field_name(f));
+    match func.map(|f| f.kind()) {
+        Some("field_expression") => {
+            part("field").is_some_and(|n| node_text(n, src) == "clone")
+                && part("value").is_some_and(|v| is_rc(v, src, sym, facts))
+        }
+        Some("scoped_identifier") => {
+            part("name").is_some_and(|n| matches!(node_text(n, src), "new" | "clone"))
+                && part("path").is_some_and(|p| {
+                    let p = normalize_type_name(node_text(path_type(p).0, src));
+                    matches!(p.as_str(), "Rc" | "Arc")
+                })
+        }
+        _ => false,
+    }
+}
+
 /// What `*x` dereferences, read from the binding of `x`: `None` a reference, `Some(true)` an
 /// owned value, `Some(false)` unknown.
 // shortcut: a by-value `self`, a `match` binding `x @ T(..)` of a reference and a `T::new()`
@@ -1569,13 +1615,7 @@ fn star_operand(
     let Some(sym) = cur_sym.and_then(|i| facts.symbols.get(i)) else {
         return Some(false);
     };
-    let local = sym.locals.iter().rev().find(|l| {
-        l.name == name
-            && l.decl_byte < at
-            && l.scope_span.start_byte <= at
-            && at <= l.scope_span.end_byte
-    });
-    match local {
+    match local_at(sym, name, at) {
         Some(l) => match &l.source {
             TypeSource::Constructed(_) => Some(true),
             TypeSource::Explicit(t) => of_type(&t.raw),
@@ -1609,14 +1649,16 @@ fn extract_call(
             let Some(field) = func.child_by_field_name("field") else {
                 return;
             };
-            let recv = func
-                .child_by_field_name("value")
-                .and_then(|v| parse_receiver(v, src));
-            (
-                node_text(field, src).to_string(),
-                recv,
-                field.start_position().row + 1,
-            )
+            let value = func.child_by_field_name("value");
+            let method = node_text(field, src);
+            let recv = match value {
+                // `rc.clone()` is the pointer's own `clone`, not the pointee's.
+                Some(v) if method == "clone" && is_rc(v, src, cur_sym, facts) => {
+                    Some(ReceiverExpr::Ident("Rc".to_string()))
+                }
+                _ => value.and_then(|v| parse_receiver(v, src)),
+            };
+            (method.to_string(), recv, field.start_position().row + 1)
         }
         "scoped_identifier" => {
             let Some(name_node) = func.child_by_field_name("name") else {
@@ -1993,6 +2035,18 @@ fn specialised_impl(func: Node<'_>, src: &[u8]) -> bool {
     args.named_children(&mut cur)
         .filter(|a| a.kind() != "lifetime")
         .any(|a| !params.iter().any(|(n, _)| n == node_text(a, src)))
+}
+
+/// Whether `func` sits in an `impl<T> Tr for T`.
+fn for_all(func: Node<'_>, src: &[u8]) -> bool {
+    (func.parent().and_then(|p| p.parent()))
+        .filter(|p| p.kind() == "impl_item" && p.child_by_field_name("trait").is_some())
+        .and_then(|p| {
+            let ps = decl_type_params(p.child_by_field_name("type_parameters"), src);
+            let t = node_text(p.child_by_field_name("type")?, src);
+            Some(ps.iter().any(|(n, _)| n == t))
+        })
+        .unwrap_or(false)
 }
 
 /// `MOD_BLANKET` when `func` sits in an `impl<S> .. for &S`: its owner is a type parameter.
@@ -3585,6 +3639,14 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
     let Some(_link) = receiver_link() else {
         return Some(ReceiverExpr::Unknown);
     };
+    let node = unwrap_parens(node);
+    // `v[i]` is an element of `v`, `v[a..b]` a slice of it.
+    if node.kind() == "index_expression"
+        && let (Some(base), Some(i)) = (node.named_child(0), node.named_child(1))
+        && i.kind() != "range_expression"
+    {
+        return Some(ReceiverExpr::Element(Arc::new(parse_receiver(base, src)?)));
+    }
     let node = unwrap_rust_wrappers(node);
     match node.kind() {
         "self" => Some(ReceiverExpr::This),

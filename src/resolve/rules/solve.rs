@@ -1048,7 +1048,7 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     for &(t, c) in recv_t.iter() {
         match get(&f.wrapper, t)
             .next()
-            .filter(|_| k.dot_calls.contains(&c))
+            .filter(|_| k.own_clone || k.dot_calls.contains(&c))
         {
             Some(w) => recv_ty.push((c, w)),
             None => recv_ty.extend(get(&f.head, t).filter(|&h| h != k.empty).map(|h| (c, h))),
@@ -1171,7 +1171,8 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     // first that has `mem` (a method, or a field when `call` is false), and that owner (none:
     // the next type is not the repository's, so `mem` is probably std's).
     // shortcut: a method the outer type has from a derive or a std blanket impl is not seen
-    // (`w.eq(..)`, `w.to_string()`): the passthrough names are kept out, the rest is a miss.
+    // (`w.eq(..)`, `w.to_string()`): the passthrough names are kept out; one the Deref target
+    // also has may be a wrong `exact`, otherwise it is a miss.
     let deref_to: HashMap<Id, Id> = inp.deref_to.iter().copied().collect();
     let fields: HashSet<(Id, Id)> = inp.field.iter().map(|&(t, fl, _)| (t, fl)).collect();
     let has = |t: Id, mem: Id, call: bool| match call {
@@ -1202,6 +1203,7 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     //     Steps(x, m, call) = (_, y).      (and RecvTy'(c, x) is dropped)
     if k.trait_supers {
         let with_recv: HashSet<Id> = inp.call_recv.iter().map(|&(c, _)| c).collect();
+        let mut kept = Vec::new();
         for e in recv_ty.iter_mut() {
             let (c, x) = *e;
             if !with_recv.contains(&c) || inp.implied.contains_key(&c) || has(x, m, true) {
@@ -1209,8 +1211,17 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
             }
             if let Some((_, Some(owner))) = deref_steps(x, m, true) {
                 e.1 = owner;
+                // `impl<T: B> Tr for T` may give `x` its own `m` (`B` is not checked): both.
+                let open = inp.for_all.iter().any(|&(_, mm)| mm == m);
+                if open {
+                    kept.push((c, x));
+                }
+                if open || elem_guess.contains(&(c, x)) {
+                    elem_guess.extend([(c, x), (c, owner)]);
+                }
             }
         }
+        recv_ty.extend(kept);
     }
     let recv_ty = Relation::from_vec(recv_ty);
     // Typed(c) <- RecvTy(c, _).
@@ -1685,6 +1696,18 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
                 false => hits.push((c, u8::from(shadowed || cxx_like && below()), x)),
             }
         }
+        // Rust: `impl<T: B> o for T` gives `x` the method unless `B` keeps it out (not checked).
+        // Hit(c, 3) <- Flag(4), Query(o, m), Call(c, m), RecvTy(c, x), ForAll(o, m),
+        //     TypeDecl(x), !TraitDef(x), !Sub(x, o), !Defines(x, m).
+        if k.trait_supers
+            && inp.for_all.iter().any(|&(tr, mm)| mm == m && is_o(tr))
+            && set(&type_decl, x)
+            && !set(&trait_def, x)
+            && !sub_o(x)
+            && !defines_m(x)
+        {
+            hits.push((c, 3, x));
+        }
         // Hit(c, 1) <- Query(o, m), Call(c, m), RecvTy(c, tr), Sub(o, tr), Defines(tr, m),
         //     (!Flag(4) or TraitDef(tr)), (!SuperCall(c) or (MixSuper(c), !CallIn(c, o))).
         // C++: or `tr` inherits the `m` the owner overrides (`Other* o; o->m()`, `Sub : Other`).
@@ -1971,6 +1994,9 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
                 let Some((xs, owner)) = deref_steps(x0, mem, call) else {
                     continue;
                 };
+                if xs.is_empty() {
+                    continue;
+                }
                 let step = owner.filter(|_| call).and_then(|t| self_step(t, mem));
                 let label = match (call, owner, step) {
                     (false, ..) => 0,

@@ -159,6 +159,8 @@ pub(super) struct Input {
     pub(super) self_step: Vec<(Id, Id, u8)>,
     /// `Blanket(tr, m, x)`: `impl<X> tr for X` declares `m`; `X` is a type parameter, no type.
     pub(super) blanket: HashSet<(Id, Id, Id)>,
+    /// `ForAll(tr, m)`: `impl<X> tr for X` declares `m`, so any type may have it.
+    pub(super) for_all: HashSet<(Id, Id)>,
     /// `NoBody(t, m)`: `t`'s method `m` has no body (a required trait method).
     pub(super) no_body: HashSet<(Id, Id)>,
     /// Rust `Spec(o, m)`: `m` is a method of an inherent `impl o<A>` with a written argument.
@@ -789,6 +791,12 @@ impl<'a> Builder<'a> {
                         if s.decl.has(MOD_NO_BODY) {
                             self.i.no_body.insert((o, name));
                         }
+                        if f.generics.rust_for_all.contains(&i)
+                            && let Some(tr) = &s.trait_name
+                        {
+                            let tr = self.s.id(tr);
+                            self.i.for_all.insert((tr, name));
+                        }
                         if f.generics.rust_spec.contains(&i) {
                             self.i.spec_method.insert((o, name));
                         }
@@ -953,6 +961,8 @@ pub(super) struct Consts {
     pub(super) elem_methods: HashSet<Id>,
     /// Rust: the queried method is one the std collections have themselves.
     pub(super) coll_own: bool,
+    /// Rust: the queried method is `clone`, which `Rc` and `Arc` have themselves.
+    pub(super) own_clone: bool,
     pub(super) implicit_this: bool,
     pub(super) structural: bool,
     pub(super) extensions: bool,
@@ -1034,8 +1044,12 @@ impl Funcs {
         let mut i = 0;
         while let Some(t) = s.strs.get(i).cloned() {
             let id = i as Id;
-            let w = Some(base_name(&t))
-                .filter(|w| cxx && CXX_WRAPPERS.contains(w))
+            let bare = t.trim_start_matches('&');
+            let w = Some(base_name(bare.strip_prefix("mut ").unwrap_or(bare)))
+                .filter(|w| match cxx {
+                    true => CXX_WRAPPERS.contains(w),
+                    false => matches!(*w, "Rc" | "Arc"),
+                })
                 .map(str::to_string);
             if !cxx && t.trim_start_matches('&').trim_start().starts_with('(') {
                 // shortcut: tuples of up to 16 elements; upgrade on a real miss.

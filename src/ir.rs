@@ -1156,6 +1156,12 @@ pub struct Generics {
     pub rust_implied: Vec<RustImplied>,
     /// Rust: the byte of a `*x` whose operand is no reference; `true`: an owned value.
     pub rust_star: Vec<(usize, bool)>,
+    /// Rust: `decl_byte` of each `let` whose value is an `Rc` / `Arc` (typed as what it points
+    /// to): `x.clone()` is the pointer's own.
+    pub rust_rc: Vec<usize>,
+    /// Rust: symbol indices of the methods of an `impl<T> Tr for T` (not of `&T`, which only
+    /// forwards): any type may have them.
+    pub rust_for_all: Vec<usize>,
     /// Rust: a fn (symbol index; methods: only the return text is dropped) returning `P::N` or `<P as Tr>::N` of its type parameter
     /// `P`, alone or in one `Option<..>` / `Result<.., _>`: the first parameter written `P`,
     /// `&P` or `&mut P`, and `N`.

@@ -14337,6 +14337,130 @@ pub fn branches(flag: bool, o: Option<Order>) -> u32 {
         ],
     },
     Case {
+        lang: "rust-review-pointer-clone",
+        files: &[(
+            "src/lib.rs",
+            r#"use std::rc::Rc;
+use std::sync::Arc;
+pub struct Order(pub u32);
+impl Clone for Order {
+    fn clone(&self) -> Order { Order(self.0) }
+}
+impl Order {
+    pub fn total(&self) -> u32 { self.0 }
+}
+pub struct Shop { pub best: Arc<Order> }
+pub fn built(o: Order, p: Order) {
+    let shared = Rc::new(o);
+    let s2 = shared.clone(); // rc-new
+    let s3 = s2.clone(); // rc-again
+    s3.total(); // rc-total
+    let b = Box::new(p);
+    let _b2 = b.clone(); // box-new
+}
+pub fn written(x: Rc<Order>, y: &Arc<Order>, z: Box<Order>, o: &Order, s: Shop) {
+    let _a = x.clone(); // rc-param
+    let _b = y.clone(); // arc-param
+    let _e = s.best.clone(); // arc-field
+    let _c = z.clone(); // box-param
+    let _d = o.clone(); // ref-param
+    x.clone().total(); // rc-chain
+}
+"#,
+        )],
+        checks: &[
+            Not("Order.clone", "// rc-new", ""),
+            Not("Order.clone", "// rc-again", ""),
+            Has("Order.total", "// rc-total", "exact"),
+            Has("Order.clone", "// box-new", "exact"),
+            Not("Order.clone", "// rc-param", ""),
+            Not("Order.clone", "// arc-param", ""),
+            Not("Order.clone", "// arc-field", ""),
+            Has("Order.clone", "// box-param", "exact"),
+            Has("Order.clone", "// ref-param", "exact"),
+            Has("Order.total", "// rc-chain", "exact"),
+        ],
+    },
+    Case {
+        lang: "rust-review-deref-guesses",
+        files: &[(
+            "src/lib.rs",
+            r#"use std::ops::{Deref, Index};
+pub struct Order(pub u32);
+impl Order {
+    pub fn total(&self) -> u32 { self.0 }
+    pub fn len(&self) -> usize { 0 }
+    pub fn id(&self) -> u32 { 0 }
+}
+pub struct Handle(pub Order);
+impl Handle {
+    pub fn id(&self) -> u32 { 1 }
+}
+impl Deref for Handle {
+    type Target = Order;
+    fn deref(&self) -> &Order { &self.0 }
+}
+pub trait Describe {
+    fn describe(&self) -> u32;
+}
+impl<T> Describe for T {
+    fn describe(&self) -> u32 { 0 }
+}
+pub struct Other;
+impl Other {
+    pub fn describe(&self) -> u32 { 9 }
+}
+pub struct Hold(pub Other);
+impl Deref for Hold {
+    type Target = Other;
+    fn deref(&self) -> &Other { &self.0 }
+}
+pub struct Grid(pub Vec<Order>);
+impl Grid {
+    pub fn total(&self) -> u32 { 0 }
+}
+impl Index<usize> for Grid {
+    type Output = Order;
+    fn index(&self, i: usize) -> &Order { &self.0[i] }
+}
+pub fn guesses(hold: Hold, hs: Vec<Handle>, h: Handle, g: Grid) {
+    hold.describe(); // h-blanket
+    hs.len(); // h-vec-len
+    hs[0].total(); // h-idx-total
+    hs[0].len(); // h-idx-len
+    hs[1..].len(); // h-range-len
+    h.total(); // h-total
+    g[0].total(); // j-index
+}
+pub fn takes(_o: &Order) {}
+pub fn coerce(h: Handle) {
+    takes(&h); // h-coerce
+    let takes = |_: &Handle| {};
+    takes(&h); // h-closure
+}
+pub fn star(w: Handle) -> u32 {
+    (*w).id() // d-star
+}
+"#,
+        )],
+        checks: &[
+            Has("Other.describe", "// h-blanket", "probable"),
+            Has("Describe.describe", "// h-blanket", "probable"),
+            Has("Order.len", "// h-vec-len", "probable"),
+            Has("Order.total", "// h-idx-total", "exact"),
+            Has("Handle.deref", "// h-idx-total", "exact"),
+            Has("Order.len", "// h-idx-len", "exact"),
+            Has("Order.len", "// h-range-len", "probable"),
+            Has("Order.total", "// h-total", "exact"),
+            Not("Grid.total", "// j-index", ""),
+            Has("Order.total", "// j-index", "exact"),
+            Has("Handle.deref", "// h-coerce", "exact"),
+            Not("Handle.deref", "// h-closure", ""),
+            Has("Order.id", "// d-star", "exact"),
+            NoOut("star", "Handle.id()"),
+        ],
+    },
+    Case {
         lang: "rust-review-specialised-impl",
         files: &[(
             "src/lib.rs",
