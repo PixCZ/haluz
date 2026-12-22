@@ -1315,6 +1315,9 @@ impl QuerySession {
                             Some(true) => {}
                         }
                     }
+                    if overloads.iter().any(|o| o.split) {
+                        confidence = confidence.max(Confidence::Probable);
+                    }
                 }
                 None => {
                     return CallVerdict::Drop(false);
@@ -1443,7 +1446,9 @@ impl QuerySession {
     /// C# and Java: what a signature query (`Ov.F(A)`) competes among: every same-named method
     /// (and, for Java, constructor) of the queried symbols' type, in its files (also another
     /// `partial` part), for Java the non-private methods of ancestors it does not override, and
-    /// C# extension methods of their static class.
+    /// C# extension methods of their static class. Two same-named nested Java types of one
+    /// package are told apart only by file and span (`split` marks the ambiguity).
+    // shortcut: nested same-named Java types of one package are not told apart (`probable` under each).
     // shortcut: a type's parts and ancestors count only when their files are loaded; C#
     // inherited overloads are not rivals (§12.6.4.2 removes base methods when a derived one applies).
     fn cs_overloads(
@@ -1472,23 +1477,45 @@ impl QuerySession {
                 .iter()
                 .any(|d| d.path == f.path && d.def.span == s.span),
             private: lang == LangId::CSharp && cs_private(f, s),
+            split: false,
+        };
+        // Same type: one file and one declaring type; C# `partial` parts: equal homes.
+        let same_type = |d: &MatchedDef, f: &FileFacts, s: &SymbolDef| {
+            let Some(o) = cs_declaring(s) else {
+                return d.path == f.path;
+            };
+            (d.path == f.path
+                && self.owner_type(&d.path, o, Some(&d.def.span))
+                    == self.owner_type(&f.path, o, Some(&s.span)))
+                || (lang == LangId::CSharp && {
+                    let (h1, h2) = (
+                        self.owner_home(&d.path, o, Some(&d.def.span)),
+                        self.owner_home(&f.path, o, Some(&s.span)),
+                    );
+                    h1.is_some() && h1 == h2
+                })
         };
         let mut own: Vec<(&FileFacts, &SymbolDef)> = members()
             .filter(|(f, s)| {
                 defs.iter().any(|d| {
                     d.def.kind == s.kind
                         && cs_declaring(&d.def) == cs_declaring(s)
-                        && (d.path == f.path
-                            || cs_declaring(s).is_some_and(|o| {
-                                let (h1, h2) = (
-                                    self.owner_home(&d.path, o, Some(&d.def.span)),
-                                    self.owner_home(&f.path, o, Some(&s.span)),
-                                );
-                                h1.is_some() && h1 == h2
-                            }))
+                        && same_type(d, f, s)
                 })
             })
             .collect();
+        let split = lang == LangId::Java
+            && members().any(|(f, s)| {
+                defs.iter().any(|d| {
+                    d.def.kind == s.kind
+                        && cs_declaring(&d.def) == cs_declaring(s)
+                        && !same_type(d, f, s)
+                        && cs_declaring(s).is_some_and(|o| {
+                            let h = self.owner_home(&d.path, o, Some(&d.def.span));
+                            h.is_some() && h == self.owner_home(&f.path, o, Some(&s.span))
+                        })
+                })
+            });
         let mut inherited = Vec::new();
         let owner = cs_declaring(&defs[0].def);
         if lang == LangId::Java
@@ -1506,7 +1533,12 @@ impl QuerySession {
                 .collect();
         }
         own.extend(inherited);
-        own.into_iter().map(|(f, s)| make(f, s)).collect()
+        own.into_iter()
+            .map(|(f, s)| CsOverload {
+                split,
+                ..make(f, s)
+            })
+            .collect()
     }
 
     /// Methods used as values (`r.Get(path, h.List)`, `this::save`): listed only where the

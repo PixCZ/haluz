@@ -503,6 +503,30 @@ impl QuerySession {
         owner: &str,
         span: Option<&Span>,
     ) -> Option<String> {
+        if let Some(i) = self.owner_type(path, owner, span) {
+            return self.type_home(path, i);
+        }
+        let f = self.files.get(path)?;
+        let ci = f.lang.is_case_insensitive();
+        // C++ `void billing::Client::send()` outside the class: by its namespace.
+        let several = f
+            .types
+            .iter()
+            .filter(|t| eq_name(&t.name, owner, ci))
+            .count()
+            >= 2;
+        span.filter(|_| several)
+            .map(|s| self.home_at(path, code_lang(path, f.lang), s.start_byte))
+    }
+
+    /// Index in `files[path].types` of the type `owner` that holds `span`, else the only one
+    /// of that name.
+    pub(super) fn owner_type(
+        &self,
+        path: &Path,
+        owner: &str,
+        span: Option<&Span>,
+    ) -> Option<usize> {
         let f = self.files.get(path)?;
         let ci = f.lang.is_case_insensitive();
         let named: Vec<usize> = (0..f.types.len())
@@ -516,13 +540,9 @@ impl QuerySession {
                 .min_by_key(|&i| f.types[i].span.end_byte - f.types[i].span.start_byte)
         });
         match (inside, named.as_slice()) {
-            (Some(i), _) => self.type_home(path, i),
-            (None, [i]) => self.type_home(path, *i),
-            // C++ `void billing::Client::send()` outside the class: by its namespace.
-            (None, [_, ..]) => {
-                span.map(|s| self.home_at(path, code_lang(path, f.lang), s.start_byte))
-            }
-            (None, []) => None,
+            (Some(i), _) => Some(i),
+            (None, [i]) => Some(*i),
+            _ => None,
         }
     }
 

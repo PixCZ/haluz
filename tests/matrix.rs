@@ -12121,6 +12121,114 @@ class Sub extends Base {
         ],
     },
     Case {
+        lang: "java-overload-nested-twins",
+        files: &[
+            (
+                "A.java",
+                r##"package p;
+
+class A {
+    static class Builder {
+        Builder name(Object o) { return this; }
+    }
+    void use(A.Builder b) {
+        b.name("x"); // a-call
+    }
+}
+"##,
+            ),
+            (
+                "B.java",
+                r##"package p;
+
+class B {
+    static class Builder {
+        Builder name(String s) { return this; }
+    }
+}
+"##,
+            ),
+            (
+                "S.java",
+                r##"package q;
+
+class C {
+    static class Maker {
+        Maker name(Object o) { return this; }
+    }
+    void use(C.Maker b) {
+        b.name("x"); // c-call
+    }
+}
+class D {
+    static class Maker {
+        Maker name(String s) { return this; }
+    }
+}
+"##,
+            ),
+        ],
+        checks: &[
+            Has("Builder.name(Object)", "// a-call", "probable"),
+            Not("Builder.name(String)", "// a-call", "exact"),
+            Has("Maker.name(Object)", "// c-call", "probable"),
+            Not("Maker.name(String)", "// c-call", "exact"),
+        ],
+    },
+    Case {
+        lang: "csharp-overload-nested-twins",
+        files: &[(
+            "S.cs",
+            r##"namespace P {
+class A {
+    public class Builder { public Builder Name(object o) { return this; } }
+    void Use(A.Builder b) {
+        b.Name("x"); // a-call
+    }
+}
+class B {
+    public class Builder { public Builder Name(string s) { return this; } }
+}
+}
+"##,
+        )],
+        checks: &[
+            Has("Builder.Name(object)", "// a-call", "exact"),
+            Not("Builder.Name(string)", "// a-call", ""),
+        ],
+    },
+    Case {
+        lang: "java-overload-object-arg",
+        files: &[(
+            "Ov.java",
+            r##"package p;
+
+import java.util.ArrayList;
+import java.util.List;
+
+class Ov {
+    void l(List<String> xs) {}
+    void l(Object o) {}
+    void n(Number x) {}
+    void n(Object o) {}
+    void use(Object o, ArrayList<String> al) {
+        l(o); // l-object
+        n(o); // n-object
+        l(al); // l-arraylist
+    }
+}
+"##,
+        )],
+        checks: &[
+            Not("Ov.l(List)", "// l-object", ""),
+            Has("Ov.l(Object)", "// l-object", "exact"),
+            Not("Ov.n(Number)", "// n-object", ""),
+            Has("Ov.n(Object)", "// n-object", "exact"),
+            Has("Ov.l(List)", "// l-arraylist", "probable"),
+            Has("Ov.l(Object)", "// l-arraylist", "probable"),
+        ],
+    },
+    Case {
         lang: "csharp-overload-partial-parts",
         files: &[
             (

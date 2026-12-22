@@ -538,6 +538,7 @@ const JAVA_SUPERS: &[(&str, &[&str])] = &[
     ("Collection", &["Iterable"]),
     ("Map", &[]),
     ("Optional", &[]),
+    ("Object", &[]),
 ];
 /// The non-final ones: a JDK class the repo does not declare may extend them.
 const JAVA_OPEN: [&str; 8] = [
@@ -706,6 +707,9 @@ pub(super) struct CsOverload {
     pub(super) queried: bool,
     /// Only code inside its own type may call it.
     pub(super) private: bool,
+    /// Java: another nested type of the same name and package also declares this method, so
+    /// the receiver is only known as "a `Builder` of this package".
+    pub(super) split: bool,
 }
 
 /// How one overload takes a call: per argument the parameter type it lands in, whether that is
@@ -3018,6 +3022,7 @@ impl QuerySession {
                     def: (*s).clone(),
                     queried: i == j,
                     private: cs_private(f, s),
+                    split: false,
                 })
                 .collect();
             self.cs_binds(facts, site, &overloads) == Some(true)
