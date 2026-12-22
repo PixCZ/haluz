@@ -370,6 +370,7 @@ impl QuerySession {
             headers,
             meant,
             pin: None,
+            fits: None,
             owners: &owners,
             signed: arg_types.is_some(),
         };
@@ -418,6 +419,18 @@ impl QuerySession {
                 let Some(call) = f.calls.get(*ci) else {
                     return false;
                 };
+                if lang == LangId::CSharp && !overloads.is_empty() {
+                    let recv = match &call.receiver {
+                        Some(ReceiverExpr::Ident(n)) => Some(n.as_str()),
+                        _ => None,
+                    };
+                    match self.cs_picks(f, call, &overloads, recv, None) {
+                        Some(false) => return false,
+                        None => c.confidence = c.confidence.max(Confidence::Probable),
+                        Some(true) => {}
+                    }
+                    return true;
+                }
                 let Some(conf) = self.match_call_args(&c.path, f, call, expected, variadic) else {
                     return false;
                 };
@@ -650,44 +663,12 @@ impl QuerySession {
         }
         let ci = facts.lang.is_case_insensitive();
         let mut overload_miss = false;
-        // C# overloads: a call no queried method can take binds to another overload
-        // (`writer.WriteLineAsync()` on a `TextWriter` subclass overriding only the
-        // one-argument form), whatever its receiver. Overrides share the owner's
-        // signature, so the owner's own defs decide; subclass overloads are other methods.
-        if facts.lang == LangId::CSharp
-            && let Some(owner) = owner_type
-            && !defs.is_empty()
-            && defs.iter().all(|d| d.def.kind == SymbolKind::Method)
-        {
-            let owned = |d: &&MatchedDef| {
-                [&d.def.owner_type, &d.def.trait_name]
-                    .iter()
-                    .any(|o| o.as_deref().is_some_and(|o| eq_name(o, owner, ci)))
-            };
-            let own: Vec<&MatchedDef> = if defs.iter().any(|d| owned(&d)) {
-                defs.iter().filter(owned).collect()
-            } else {
-                defs.iter().collect()
-            };
-            // Only primitive parameters are judged: skip resolving arguments otherwise.
-            let judged = own
-                .iter()
-                .any(|d| d.def.params.iter().any(|p| cs_primitive_param(p).is_some()));
-            let arg_types: Vec<Option<String>> = call
-                .args
-                .iter()
-                .map(|a| judged.then(|| self.resolve_arg_type(path, facts, call, a))?)
-                .collect();
-            if !own
-                .iter()
-                .any(|d| Self::cs_def_accepts(call, &d.def, &arg_types))
-            {
-                if self.overload_misses.is_none() {
-                    return CallVerdict::Drop(false);
-                }
-                // Judged like a call to keep, and counted out once, wherever it ends.
-                overload_miss = true;
+        if self.cs_overload_miss(path, facts, call, owner_type, defs) {
+            if self.overload_misses.is_none() {
+                return CallVerdict::Drop(false);
             }
+            // Judged like a call to keep, and counted out once, wherever it ends.
+            overload_miss = true;
         }
         let mut confidence = Confidence::Exact;
         let mut recv_base: Option<String> = None;
@@ -1342,42 +1323,20 @@ impl QuerySession {
 
         // C#: the signature names one overload; the call is its only if it is the best of them all.
         if facts.lang == LangId::CSharp && !overloads.is_empty() {
-            // `a.Hi()` is `Ext.Hi(a)` (§12.8.10.3): the receiver fills the `this` parameter and only
-            // extension methods compete. A receiver naming their static class is the static form.
-            let exts: Vec<CsOverload> = match &call.receiver {
-                Some(_) => overloads
-                    .iter()
-                    .filter(|o| {
-                        (o.def.trait_name.as_deref())
-                            .is_some_and(|c| recv_base.as_deref() != Some(c))
-                    })
-                    .cloned()
-                    .collect(),
-                None => Vec::new(),
-            };
-            let verdict = if exts.is_empty() {
-                self.cs_binds(facts, call, overloads)
-            } else {
-                // A collection is typed as its element (`IQueryable<Item> q` -> `Item`): its own
-                // type is not known here.
-                let this = recv_base.clone().filter(|_| {
-                    !call.receiver.as_ref().is_some_and(|r| {
-                        self.is_collection_receiver(
-                            facts,
-                            call.enclosing_symbol,
-                            call.enclosing_type.as_deref(),
-                            call.byte_offset,
-                            r,
-                        )
-                    })
-                });
-                let mut shifted = call.clone();
-                shifted
-                    .args
-                    .insert(0, this.map_or(ArgExpr::Unknown, ArgExpr::Constructed));
-                shifted.ref_args <<= 1;
-                self.cs_binds(facts, &shifted, &exts)
-            };
+            // A collection is typed as its element (`IQueryable<Item> q` -> `Item`): its own type is
+            // not known here.
+            let this = recv_base.clone().filter(|_| {
+                !call.receiver.as_ref().is_some_and(|r| {
+                    self.is_collection_receiver(
+                        facts,
+                        call.enclosing_symbol,
+                        call.enclosing_type.as_deref(),
+                        call.byte_offset,
+                        r,
+                    )
+                })
+            });
+            let verdict = self.cs_picks(facts, call, overloads, recv_base.as_deref(), this);
             match verdict {
                 Some(true) => {}
                 Some(false) => return CallVerdict::Drop(false),
@@ -1416,6 +1375,70 @@ impl QuerySession {
                 .then_some(call.args.len()),
         };
         CallVerdict::Keep(matched, overload_miss)
+    }
+
+    /// C# overloads: whether no queried method can take the call, whatever its receiver
+    /// (`writer.WriteLineAsync()` on a `TextWriter` subclass overriding only the one-argument
+    /// form): it binds to another overload. Overrides share the owner's signature, so the owner's
+    /// own defs decide; subclass overloads are other methods.
+    fn cs_overload_miss(
+        &mut self,
+        path: &Path,
+        facts: &FileFacts,
+        call: &CallSite,
+        owner: Option<&str>,
+        defs: &[MatchedDef],
+    ) -> bool {
+        let Some(owner) = owner.filter(|_| {
+            facts.lang == LangId::CSharp
+                && !defs.is_empty()
+                && defs.iter().all(|d| d.def.kind == SymbolKind::Method)
+        }) else {
+            return false;
+        };
+        let owned = |d: &&MatchedDef| {
+            [&d.def.owner_type, &d.def.trait_name]
+                .iter()
+                .any(|o| o.as_deref() == Some(owner))
+        };
+        let own: Vec<&MatchedDef> = match defs.iter().any(|d| owned(&d)) {
+            true => defs.iter().filter(owned).collect(),
+            false => defs.iter().collect(),
+        };
+        // Only primitive parameters are judged: skip resolving arguments otherwise.
+        let judged =
+            (own.iter()).any(|d| d.def.params.iter().any(|p| cs_primitive_param(p).is_some()));
+        let arg_types: Vec<Option<String>> = (call.args.iter())
+            .map(|a| judged.then(|| self.resolve_arg_type(path, facts, call, a))?)
+            .collect();
+        !(own.iter()).any(|d| Self::cs_def_accepts(call, &d.def, &arg_types))
+    }
+
+    /// C# §12.6.4: whether `call` binds to one of `overloads` the query names. `a.Hi()` is
+    /// `Ext.Hi(a)` (§12.8.10.3): the receiver, of type `this`, fills the `this` parameter and only
+    /// extension methods compete; a receiver naming their static class (`recv`) is the static form.
+    fn cs_picks(
+        &self,
+        facts: &FileFacts,
+        call: &CallSite,
+        overloads: &[CsOverload],
+        recv: Option<&str>,
+        this: Option<String>,
+    ) -> Option<bool> {
+        let exts: Vec<CsOverload> = (overloads.iter())
+            .filter(|_| call.receiver.is_some())
+            .filter(|o| o.def.trait_name.as_deref().is_some_and(|c| recv != Some(c)))
+            .cloned()
+            .collect();
+        if exts.is_empty() {
+            return self.cs_binds(facts, call, overloads);
+        }
+        let mut shifted = call.clone();
+        shifted
+            .args
+            .insert(0, this.map_or(ArgExpr::Unknown, ArgExpr::Constructed));
+        shifted.ref_args <<= 1;
+        self.cs_binds(facts, &shifted, &exts)
     }
 
     /// C# §10.5.3-10.5.5: a conversion site (`receiver` = source `S`, the one argument = target

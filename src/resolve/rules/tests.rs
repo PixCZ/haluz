@@ -71,6 +71,7 @@ fn run_q(
         headers: true,
         meant: None,
         pin: None,
+        fits: None,
         owners: &[],
         signed: false,
     });
@@ -887,6 +888,7 @@ fn go_rows(
         headers: false,
         meant: None,
         pin: None,
+        fits: None,
         owners: &[],
         signed: false,
     };
@@ -1133,6 +1135,7 @@ fn dart_rows(
         headers: false,
         meant: None,
         pin: None,
+        fits: None,
         owners: &[],
         signed: false,
     };

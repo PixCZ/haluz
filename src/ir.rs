@@ -1080,6 +1080,8 @@ pub const MOD_STATIC: u16 = 1 << 4;
 pub const MOD_OVERRIDE: u16 = 1 << 5;
 /// Java: an interface `default` method.
 pub const MOD_DEFAULT: u16 = 1 << 6;
+/// C#: `virtual` or `abstract` (a bit no C# declaration needs for [`MOD_DEFAULT`]).
+pub const MOD_VIRTUAL: u16 = MOD_DEFAULT;
 /// Java: declared without a body (`abstract`, an interface method, `native`).
 pub const MOD_NO_BODY: u16 = 1 << 7;
 /// C#: an explicit interface member (`void I.M()`).

@@ -766,9 +766,25 @@ impl QuerySession {
                     }
                     out
                 };
+                let args: RefCell<HashMap<(usize, usize), Vec<Option<String>>>> =
+                    RefCell::default();
+                let fits = |fi: usize, ci: usize, fj: usize, si: usize| {
+                    let f = facts.get(fi)?.0;
+                    let (call, (g, _)) = (f.calls.get(ci)?, facts.get(fj)?);
+                    let known = (args.try_borrow().ok()).and_then(|m| m.get(&(fi, ci)).cloned());
+                    let types = known.unwrap_or_else(|| {
+                        let ts = self.cs_arg_types(f, call);
+                        if let Ok(mut m) = args.try_borrow_mut() {
+                            m.insert((fi, ci), ts.clone());
+                        }
+                        ts
+                    });
+                    self.rule_fit(f, call, g, g.symbols.get(si)?, &types)
+                };
                 let o = rules::Only {
                     ctx: &ctx,
                     pin: matches!(lang, LangId::Java | LangId::CSharp).then_some(&pin),
+                    fits: (lang == LangId::CSharp).then_some(&fits),
                     ..only
                 };
                 let (hits, wants, aliases, unresolved) = rules::callers(

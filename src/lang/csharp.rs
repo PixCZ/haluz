@@ -7,8 +7,8 @@ use tree_sitter::{Language, Node, Tree};
 use crate::ir::{
     ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LangId, LocalBinding, MOD_EXPLICIT,
     MOD_INTERNAL, MOD_OVERRIDE, MOD_PRIVATE, MOD_PROTECTED, MOD_PUBLIC, MOD_RECEIVER, MOD_STATIC,
-    ParamDef, PrimitiveType, ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef,
-    TypeSource, cs_delegate_sig, normalize_type_name, split_top_level,
+    MOD_VIRTUAL, ParamDef, PrimitiveType, ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef,
+    TypeKind, TypeRef, TypeSource, cs_delegate_sig, normalize_type_name, split_top_level,
 };
 use crate::lang::{
     LanguageLayer, callback_param_locals, compact_signature, compact_text, constructor_call,
@@ -1854,6 +1854,7 @@ fn method_decl(
             "private" => MOD_PRIVATE,
             "static" => MOD_STATIC,
             "override" => MOD_OVERRIDE,
+            "virtual" | "abstract" => MOD_VIRTUAL,
             _ => 0,
         };
     }

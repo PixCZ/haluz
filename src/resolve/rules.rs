@@ -147,6 +147,8 @@ pub(super) struct Only<'a> {
     /// Java, C#: what the type name written in file `fi` at a byte means, pinned to its home
     /// (`QuerySession::rule_pin`); `None` when it stays as written.
     pub(super) pin: Option<PinFn<'a>>,
+    /// C#: whether the call takes the method (`QuerySession::rule_fit`); `None` when open.
+    pub(super) fits: Option<FitFn<'a>>,
     /// The owners of the query's definitions: Java lists a queried field's Lombok builder
     /// setter (`PostBuilder.content` for `Post.content`), so that type is a queried owner too.
     pub(super) owners: &'a [String],
@@ -157,6 +159,10 @@ pub(super) struct Only<'a> {
 
 /// `(file index, type name as written, byte offset)` to the pinned name.
 pub(super) type PinFn<'a> = &'a dyn Fn(usize, &str, usize) -> Option<String>;
+
+/// `(file, call, file, symbol)`, indices, to whether the call's arguments fit the method and it
+/// is accessible there.
+pub(super) type FitFn<'a> = &'a dyn Fn(usize, usize, usize, usize) -> Option<bool>;
 
 /// How a receiver got its type, as the reason text says it.
 #[derive(Clone, Copy)]
@@ -256,6 +262,7 @@ pub(super) fn callers<'a>(
     let mut dot_calls = HashSet::new();
     let mut lex = Vec::new();
     let mut sym_base: Id = 0;
+    let mut bases: Vec<Id> = Vec::with_capacity(files.len());
     for (fi, (f, src)) in files.iter().enumerate() {
         let decided = only.is_none_or(|o| decided(o.langs, o.headers, f));
         // Rust: a bare `g()` where the file imports `use p::m as g` (also a `pub use` that a glob
@@ -300,6 +307,7 @@ pub(super) fn callers<'a>(
             })
         };
         b.fi = fi;
+        bases.push(sym_base);
         b.load_file(f, src, sym_base, &hot, fi as Id);
         for (ci, c) in f
             .calls
@@ -858,6 +866,7 @@ pub(super) fn callers<'a>(
             .collect(),
         dart,
         nominal,
+        csharp: nominal && only.is_some_and(|o| o.fits.is_some()),
         lex_open,
         elem_fields: ["first", "last", "single"].map(|x| b.s.id(x)).into(),
         pair_methods: ["forEach", "map"].map(|x| b.s.id(x)).into(),
@@ -911,7 +920,14 @@ pub(super) fn callers<'a>(
                 && (traits.contains(s) || !types.contains(s))
         });
     }
-    let (hits, wants, aliases, unresolved) = solve(&b.i, &funcs, &consts);
+    // Fits(c, s) <- Flag(csharp), Call(c, m), Method(_, m, _, s), (`rule_fit` of the two).
+    let fits = |c: Id, s: Id| -> Option<bool> {
+        let judge = only.and_then(|o| o.fits)?;
+        let &(fi, ci) = sites.get(c as usize)?;
+        let fj = bases.partition_point(|&b| b <= s).checked_sub(1)?;
+        judge(fi, ci, fj, (s - bases[fj]) as usize)
+    };
+    let (hits, wants, aliases, unresolved) = solve(&b.i, &funcs, &consts, &fits);
     let label = |l: u8| match l {
         0 => Confidence::Exact,
         1 => Confidence::Hierarchy,

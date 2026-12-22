@@ -11,15 +11,19 @@ use super::facts::{ByPair, Consts, Funcs, Id, Input, get, set};
 
 /// Runs the program to its fixpoint, stratum by stratum: each negated relation is complete
 /// before a rule reads its complement. Returns each call's strongest label and the `Want` names.
-pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, usize) {
+pub(super) fn solve(
+    inp: &Input,
+    f: &Funcs,
+    k: &Consts,
+    fits: &dyn Fn(Id, Id) -> Option<bool>,
+) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, usize) {
     let (o, m) = (k.o, k.m);
     let e_at: HashMap<Id, (Id, usize)> = inp.e_at.iter().map(|&(e, s, at)| (e, (s, at))).collect();
     let sym_owner = Relation::from_iter(inp.sym_owner.iter().copied());
     let owner_of = |s: Id| get(&sym_owner, s);
     // Java, C#: whether method `s` can take `n` arguments (JLS 15.12.2.1); one of unknown arity can.
     let takes = |s: Id, n: Option<&usize>| match (inp.arity.get(&s), n) {
-        (Some(&(params, true)), Some(&n)) => n + 1 >= params,
-        (Some(&(params, false)), Some(&n)) => n == params,
+        (Some(&(lo, hi)), Some(&n)) => lo <= n && n <= hi,
         _ => true,
     };
     // `EName(e, n), EAt(e, s, at)` keyed by `(s, n)`.
@@ -2081,19 +2085,31 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     // Hit(c, 1) <- Flag(nominal), Query(o, m), !Method(o, m, _, _), RecvTy(c, x), Sub(o, x),
     //     First(x, f), First(o, f), !(SuperCall(c), !(CallIn(c, t), (t == o or Sub(t, o)))).
     let mut m_syms: HashMap<Id, Vec<Id>> = HashMap::new();
-    for &(ow, _, _, s) in inp.method.iter().filter(|x| k.nominal && x.1 == m) {
+    let own_m = |x: &&(Id, Id, Id, Id)| k.nominal && x.1 == m && !inp.ext_sym.contains(&x.3);
+    for &(ow, _, _, s) in inp.method.iter().filter(own_m) {
         m_syms.entry(ow).or_default().push(s);
     }
     let of_m = |t: Id| m_syms.get(&t).map_or(&[][..], Vec::as_slice);
     // Whether `t` declares an `m` the call can have; `below`: seen from a subtype, which
     // inherits no private one.
-    let declares_for = |c: Id, t: Id, below: bool| {
-        let argc = inp.call_argc.get(&c);
-        (of_m(t).iter()).any(|&s| takes(s, argc) && !(below && inp.private_sym.contains(&s)))
+    // C#: one the arguments may fit, found by its name (§12.8.7 sees no explicit interface member).
+    // Declares(c, t) <- Flag(csharp), Method(t, m, _, s), !Explicit(s), Fits(c, s) (or open).
+    let candidate = |c: Id, s: Id, below: bool| {
+        takes(s, inp.call_argc.get(&c))
+            && !(below && inp.private_sym.contains(&s))
+            && !inp.explicit_sym.contains(&s)
+            && (!k.csharp || fits(c, s) != Some(false))
     };
+    let declares_for = |c: Id, t: Id, below: bool| of_m(t).iter().any(|&s| candidate(c, s, below));
     // NonVirt(t) <- Method(t, m, _, _), !(Method(t, m, _, s), !StaticSym(s), !PrivateSym(s)).
+    // C#: a method is virtual only where it is written so, or an interface's.
+    // NonVirt(t) <- Flag(csharp), Method(t, m, _, _), !(Method(t, m, _, s), Virtual(s)).
     let non_virt = |t: Id| {
-        let bound = |s: Id| inp.static_sym.contains(&s) || inp.private_sym.contains(&s);
+        let bound = |s: Id| {
+            inp.static_sym.contains(&s)
+                || inp.private_sym.contains(&s) && !inp.explicit_sym.contains(&s)
+                || k.csharp && !inp.virtual_sym.contains(&s)
+        };
         defines_m(t) && of_m(t).iter().all(|&s| bound(s))
     };
     let first_decls = |c: Id, x: Id| -> Vec<Id> {
@@ -2121,13 +2137,47 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
             .filter(|&t| !ifaces.iter().any(|&u| u != t && is_sub(u, t)))
             .collect()
     };
+    // C#: whether `o`'s `m` runs for a call on `x` bound at `f`: an `override`, or for an
+    // interface's method the class's own, unless a base class already implements the interface and
+    // `o` does not name it again (§19.6.7).
+    // Runs(o, x, f) <- Flag(csharp), Sub(o, x), Method(o, m, _, s), Override(s).
+    // Runs(o, x, f) <- Flag(csharp), TraitDef(f), Sub(o, x), Method(o, m, _, s), !StaticSym(s),
+    //     !(Sub(o, b), !TraitDef(b), Sub(b, f), Defines(b, m), !(Super(o, i), (i == f or
+    //     Sub(i, f)))).
+    // A class inherits its implementation too (§19.6.5):
+    // Runs(o, x, f) <- Flag(csharp), TraitDef(f), Sub(d, o), Sub(d, x), !TraitDef(d), First(d, o).
+    let runs_cs = |c: Id, ow: Id, x: Id, f: Id| {
+        if is_sub(ow, x) && of_m(ow).iter().any(|s| inp.override_sym.contains(s)) {
+            return true;
+        }
+        let own = of_m(ow).iter().any(|s| !inp.static_sym.contains(s));
+        if !own || !set(&trait_def, f) {
+            return false;
+        }
+        let names = |i: Id| i == f || is_sub(i, f);
+        let base = |b: Id| !set(&trait_def, b) && is_sub(b, f) && defines_m(b);
+        if is_sub(ow, x) {
+            return get(&supers, ow).any(|i| set(&trait_def, i) && names(i))
+                || !get(&sub, ow).any(base);
+        }
+        !set(&trait_def, ow)
+            && get(&sub_by_s, ow)
+                .any(|d| is_sub(d, x) && !set(&trait_def, d) && first_decls(c, d).contains(&ow))
+    };
     let nominal_hit = |c: Id, x: Id, first: &[Id]| -> Option<u8> {
         if first.iter().any(|&t| is_o(t)) {
             return Some(0);
         }
         let virt = |t: &Id| !non_virt(*t);
         let related = o_sub(x) || first.iter().any(|&t| os.iter().any(|&o| is_sub(t, o)));
-        let runs = related && first.iter().all(virt) && os.iter().any(virt) && !on_super(c);
+        let runs = match k.csharp {
+            true => {
+                first.iter().all(virt)
+                    && !on_super(c)
+                    && (os.iter()).any(|&o| first.iter().any(|&f| runs_cs(c, o, x, f)))
+            }
+            false => related && first.iter().all(virt) && os.iter().any(virt) && !on_super(c),
+        };
         let elsewhere = on_super(c) && !get(&call_in, c).any(|t| is_o(t) || sub_o(t));
         let inherits = |o: Id| {
             !(defines_m(o) || elsewhere)
@@ -2145,11 +2195,15 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     //     Sig(s3, g2)).
     // (A supertype's parameter written as a type parameter, its own or its method's, is the
     // same one: `permalink(T)` of `Policy<T>` is what `permalink(Tag)` overrides.)
+    // C#: an applicable method of the type leaves the inherited ones out (§12.8.10.2), so only a
+    // call whose own fit is open has a rival.
     let rival = |c: Id, x: Id, above: &dyn Fn(Id) -> bool| {
-        let argc = inp.call_argc.get(&c);
+        if k.csharp && of_m(x).iter().any(|&s| fits(c, s) == Some(true)) {
+            return false;
+        }
         let sigs = |t: Id| -> Vec<&Vec<Id>> {
             (of_m(t).iter())
-                .filter(|&&s| takes(s, argc) && (t == x || !inp.private_sym.contains(&s)))
+                .filter(|&&s| candidate(c, s, t != x))
                 .filter_map(|s| inp.sig.get(s))
                 .collect()
         };

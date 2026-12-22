@@ -790,6 +790,15 @@ pub(super) fn cs_private(f: &FileFacts, s: &SymbolDef) -> bool {
     in_class && !s.decl.has(MOD_EXPLICIT) && !s.decl.has(MOD_PUBLIC | MOD_PROTECTED | MOD_INTERNAL)
 }
 
+/// Whether `call` is written inside the type `owner`, a nested type's body included.
+fn within_type(facts: &FileFacts, call: &CallSite, owner: Option<&str>) -> bool {
+    call.enclosing_type.as_deref() == owner
+        || facts.types.iter().any(|t| {
+            Some(t.name.as_str()) == owner
+                && (t.span.start_byte..t.span.end_byte).contains(&call.byte_offset)
+        })
+}
+
 /// Whether the method is declared `override` (also `sealed override`, `abstract override`);
 /// `None` for an explicit interface member (`void I.M()`).
 fn cs_overrides(s: &SymbolDef) -> Option<bool> {
@@ -1028,7 +1037,7 @@ thread_local! {
 
 impl QuerySession {
     /// The types of a call's arguments as written; `None` where the source does not say.
-    fn cs_arg_types(&self, facts: &FileFacts, call: &CallSite) -> Vec<Option<String>> {
+    pub(super) fn cs_arg_types(&self, facts: &FileFacts, call: &CallSite) -> Vec<Option<String>> {
         call.args
             .iter()
             .map(|a| {
@@ -1604,6 +1613,25 @@ impl QuerySession {
             fit.slots.push((p, same, bare));
         }
         Some(fit)
+    }
+
+    /// The rules' `Fits` ([`rules::Only::fits`]): whether method `s` of file `g` is accessible at
+    /// `call` (§7.5) and applicable to it; `None` when a conversion is not known here.
+    pub(super) fn rule_fit(
+        &self,
+        facts: &FileFacts,
+        call: &CallSite,
+        g: &FileFacts,
+        s: &SymbolDef,
+        types: &[Option<String>],
+    ) -> Option<bool> {
+        if cs_private(g, s) && !within_type(facts, call, cs_declaring(s)) {
+            return Some(false);
+        }
+        match self.cs_fit(call, s, types) {
+            Some(fit) => fit.sure.then_some(true),
+            None => Some(false),
+        }
     }
 
     /// §12.6.4.3: `d` is a better function member than `c`.
@@ -3106,15 +3134,8 @@ impl QuerySession {
     ) -> Option<bool> {
         let types = self.cs_arg_types(facts, call);
         // §7.5: a private overload is a candidate only inside its type, nested types included.
-        let reachable = |o: &&CsOverload| {
-            let owner = cs_declaring(&o.def);
-            !o.private
-                || call.enclosing_type.as_deref() == owner
-                || facts.types.iter().any(|t| {
-                    Some(t.name.as_str()) == owner
-                        && (t.span.start_byte..t.span.end_byte).contains(&call.byte_offset)
-                })
-        };
+        let reachable =
+            |o: &&CsOverload| !o.private || within_type(facts, call, cs_declaring(&o.def));
         let fits: Vec<(bool, CsFit)> = overloads
             .iter()
             .filter(reachable)

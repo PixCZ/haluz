@@ -17,10 +17,12 @@ use super::types::{
     tuple_elem,
 };
 use crate::ir::{
-    ArgExpr, CallSite, FileFacts, LangId, MOD_BLANKET, MOD_CFG, MOD_DEFAULT, MOD_NO_BODY,
-    MOD_PRIVATE, MOD_SELF, MOD_SELF_MUT, MOD_SELF_REF, MOD_STATIC, RETURN_LOCAL, ReceiverExpr,
-    SymbolDef, SymbolKind, TypeDef, TypeKind, TypeSource, callback_param_type, normalize_type_name,
+    ArgExpr, CallSite, FileFacts, LangId, MOD_BLANKET, MOD_CFG, MOD_DEFAULT, MOD_EXPLICIT,
+    MOD_NO_BODY, MOD_OVERRIDE, MOD_PRIVATE, MOD_SELF, MOD_SELF_MUT, MOD_SELF_REF, MOD_STATIC,
+    MOD_VIRTUAL, ParamDef, RETURN_LOCAL, ReceiverExpr, SymbolDef, SymbolKind, TypeDef, TypeKind,
+    TypeSource, callback_param_type, normalize_type_name,
 };
+use crate::resolve::args::cs_private;
 use crate::resolve::removed_type;
 
 /// Java, C#: supertype `sup` as the header of type `name`, whose text is `body`, writes it with a
@@ -245,6 +247,11 @@ pub(super) struct Input {
     pub(super) promote: Vec<(Id, Id, Id)>,
     /// Java, C#: `Static(s)` too, and `Private(s)`: neither is inherited as an override.
     pub(super) private_sym: HashSet<Id>,
+    /// C#: `Virtual(s)`: `virtual`, `abstract`, `override` or an interface's member;
+    /// `Override(s)`; `Explicit(s)`: an explicit interface member (`void I.M()`).
+    pub(super) virtual_sym: HashSet<Id>,
+    pub(super) override_sym: HashSet<Id>,
+    pub(super) explicit_sym: HashSet<Id>,
     /// Java, C#: `Lex(c, ts, is)`: call `c` is written bare inside the types `ts` (innermost
     /// first), in a file that imports the static members of the types `is`.
     pub(super) lex_bare: Vec<(Id, Vec<Id>, Vec<Id>)>,
@@ -257,9 +264,9 @@ pub(super) struct Input {
     /// file `fi` imports the static member `m` of type `t` (`""`: every one).
     pub(super) type_outer: Vec<(Id, Id)>,
     pub(super) static_imp: Vec<(Id, Id, Id)>,
-    /// Java, C#: `Arity(s, n, v)`: method `s` takes `n` parameters, the last one variable (`v`);
+    /// Java, C#: `Arity(s, lo, hi)`: method `s` takes from `lo` to `hi` arguments;
     /// `EArgc(e, n)`, `CallArgc(c, n)`: the call expression `e` / site `c` passes `n` arguments.
-    pub(super) arity: HashMap<Id, (usize, bool)>,
+    pub(super) arity: HashMap<Id, (usize, usize)>,
     /// Java, C#: `Sig(s, gs)`: method `s` is written with the parameter types `gs`.
     pub(super) sig: HashMap<Id, Vec<Id>>,
     pub(super) e_argc: HashMap<Id, usize>,
@@ -1166,6 +1173,7 @@ impl<'a> Builder<'a> {
                 self.i.alias.push((l, o));
             }
         }
+        let cs = self.nominal && f.lang == LangId::CSharp;
         for (i, s) in f.symbols.iter().enumerate() {
             let id = base + i as Id;
             self.tparams = match self.go {
@@ -1200,14 +1208,17 @@ impl<'a> Builder<'a> {
             match &s.owner_type {
                 Some(o) => {
                     let o = self.t(o);
-                    if let Some(cls) = &s.trait_name {
+                    let ext = s.trait_name.as_ref().filter(|_| !s.decl.has(MOD_EXPLICIT));
+                    if let Some(cls) = ext {
                         let cls = self.s.id(cls);
                         self.i.ext_of.push((cls, name, o, dir));
                         // FnIn(d, x, x) <- Flag(dart), FileDir(fi, d), ExtOf(x, _, _, d).
                         //     (an explicit application `p.X(o)`)
                         if self.dart {
-                            self.i.ext_sym.insert(id);
                             self.i.fn_in.push((dir, cls, cls));
+                        }
+                        if self.dart || cs {
+                            self.i.ext_sym.insert(id);
                         }
                     }
                     self.i.sym_owner.push((id, o));
@@ -1221,8 +1232,14 @@ impl<'a> Builder<'a> {
                     // Java, C#: a bare `run(c -> ..)` names a method (`ECbFree` reads `FnSym`).
                     if self.nominal {
                         self.i.fn_sym.push((name, id));
-                        let variadic = s.params.last().is_some_and(|p| p.is_variadic);
-                        self.i.arity.insert(id, (s.params.len(), variadic));
+                        let must = |p: &&ParamDef| !p.is_variadic && !p.is_optional;
+                        let hi = match s.params.last().is_some_and(|p| p.is_variadic) {
+                            true => usize::MAX,
+                            false => s.params.len(),
+                        };
+                        self.i
+                            .arity
+                            .insert(id, (s.params.iter().filter(must).count(), hi));
                         let sig = (s.decl.written_params.iter())
                             .map(|w| self.s.id(w))
                             .collect();
@@ -1289,8 +1306,22 @@ impl<'a> Builder<'a> {
                     if self.nominal && s.decl.has(MOD_STATIC) {
                         self.i.static_sym.insert(id);
                     }
-                    if self.nominal && s.decl.has(MOD_PRIVATE) {
+                    if self.nominal && (s.decl.has(MOD_PRIVATE) || cs && cs_private(f, s)) {
                         self.i.private_sym.insert(id);
+                    }
+                    if cs {
+                        let of_iface = |t: &&TypeDef| Some(&t.name) == s.owner_type.as_ref();
+                        let iface = (f.types.iter().find(of_iface))
+                            .is_some_and(|t| t.kind == TypeKind::Interface);
+                        if iface || s.decl.has(MOD_VIRTUAL | MOD_OVERRIDE) {
+                            self.i.virtual_sym.insert(id);
+                        }
+                        if s.decl.has(MOD_OVERRIDE) {
+                            self.i.override_sym.insert(id);
+                        }
+                        if s.decl.has(MOD_EXPLICIT) {
+                            self.i.explicit_sym.insert(id);
+                        }
                     }
                 }
                 None if s.kind != SymbolKind::Variable => {
@@ -1569,6 +1600,8 @@ pub(super) struct Consts {
     pub(super) dart: bool,
     /// Java and C# in the rules-only mode (see [`super::Flags`]).
     pub(super) nominal: bool,
+    /// C# in the rules-only mode.
+    pub(super) csharp: bool,
     pub(super) lex_open: HashSet<Id>,
     /// Dart: a collection's element getters; the map methods whose closure takes a key and a
     /// value.
