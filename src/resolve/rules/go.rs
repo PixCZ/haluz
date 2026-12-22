@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::path::Path;
 
 use super::types::closing;
-use crate::ir::{FileFacts, ParamDef, ReceiverExpr, TypeRef, split_top_level};
+use crate::ir::{Decl, FileFacts, ParamDef, ReceiverExpr, TypeRef, split_top_level};
 use crate::resolve::origin::go_package_clause;
 
 /// Go: a function's first result type, what `x := f()` and `x, err := f()` bind `x` to:
@@ -98,33 +98,19 @@ pub(super) fn go_core(body: &str, name: &str) -> Option<String> {
     }
 }
 
-/// Go: the type parameters a function's signature declares (`func f[T Doer, K, V any]`) or
-/// its receiver names (`func (l *List[T])`), each with the type a value of it is read as: its
-/// constraint where that names a type (an interface: its implementers through the hierarchy),
-/// else `any`, no type.
-pub(super) fn go_tparams(sig: &str) -> Vec<(&str, &str)> {
-    let Some(r) = sig.strip_prefix("func").map(str::trim_start) else {
-        return Vec::new();
-    };
-    let (part, receiver) = match r.starts_with('(') {
-        true => (r.get(1..closing(r, 0).unwrap_or(0)).unwrap_or(""), true),
-        false => (r, false),
-    };
-    let Some(open) = part
-        .find(['[', '('])
-        .filter(|&i| part[i..].starts_with('['))
-    else {
-        return Vec::new();
-    };
-    let inner = closing(part, open).and_then(|c| part.get(open + 1..c));
-    let (mut out, mut pending) = (Vec::new(), Vec::new());
-    for p in split_top_level(inner.unwrap_or(""), ',') {
-        let (n, c) = match p.trim().split_once(char::is_whitespace) {
-            Some((n, c)) if !receiver => (n, c.trim()),
-            _ => {
-                pending.push(p.trim());
-                continue;
-            }
+/// Go: the type parameters a function declares (`func f[T Doer, K, V any]`) or its receiver
+/// names (`func (l *List[T])`), as the extractor read them off the tree, each with the type a
+/// value of it is read as: its constraint where that names a type (an interface: its
+/// implementers through the hierarchy), else `any`, no type.
+pub(super) fn go_tparams(decl: &Decl) -> Vec<(&str, &str)> {
+    let mut out = Vec::new();
+    for (n, c) in &decl.type_params {
+        let n = n.as_str();
+        // A receiver's parameter stays itself: the type's own parameter, which an instance's
+        // arguments replace (`List[U].Get()`).
+        let Some(c) = c.as_deref().map(str::trim) else {
+            out.push((n, n));
+            continue;
         };
         let named = c
             .bytes()
@@ -139,15 +125,8 @@ pub(super) fn go_tparams(sig: &str) -> Vec<(&str, &str)> {
             false if core => c.trim_start_matches('~'),
             false => "any",
         };
-        out.extend(pending.drain(..).chain([n]).map(|n| (n, c)));
+        out.push((n, c));
     }
-    // A receiver's parameter stays itself: the type's own parameter, which an instance's
-    // arguments replace (`List[U].Get()`).
-    out.extend(
-        pending
-            .into_iter()
-            .map(|n| (n, if receiver { n } else { "any" })),
-    );
     out
 }
 

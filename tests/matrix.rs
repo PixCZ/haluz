@@ -12948,6 +12948,56 @@ func New() UUID { return UUID{} }
         ],
         checks: &[Not("UUID.Compare", "u.Compare(u)", "exact")],
     },
+    // A constraint is read from the tree: over several lines or past the signature's cut.
+    Case {
+        lang: "go-rules-constraint-from-tree",
+        files: &[
+            ("go.mod", "module example.com/m\n\ngo 1.23\n"),
+            (
+                "g.go",
+                r#"package g
+
+type A struct{}
+
+func (a *A) Do() {}
+
+type MyInt int
+
+func (m MyInt) Do() {}
+
+func P1[T interface{ Do() }](x T) { x.Do() } // p1
+
+func P2[T interface {
+	Do()
+}](x T) {
+	x.Do() // p2
+}
+
+func P6[TheFirstTypeParameterWithAVeryLongNameIndeed any, TheSecondTypeParameterWithAnEvenLongerNameThanTheFirstOne any, TheThirdTypeParameterStillBeforeTheCut any, T interface{ Do() }](x T) {
+	x.Do() // p6
+}
+
+func P7[K comparable, V interface{ Do() }](k K, v V) { v.Do() } // p7
+
+func P3[T interface{ ~int | ~int8; Do() }](x T) { x.Do() } // p3
+
+func F2(x interface{ ~int | ~int8; Do() }) { x.Do() } // f2
+"#,
+            ),
+        ],
+        checks: &[
+            Has("MyInt.Do", "// p2", "hierarchy"),
+            Has("A.Do", "// p2", "hierarchy"),
+            Has("MyInt.Do", "// p6", "hierarchy"),
+            Has("MyInt.Do", "// p1", "hierarchy"),
+            Has("A.Do", "// p1", "hierarchy"),
+            Has("MyInt.Do", "// p7", "hierarchy"),
+            Has("MyInt.Do", "// p3", "hierarchy"),
+            Has("MyInt.Do", "// f2", "hierarchy"),
+            Not("A.Do", "// p3", ""),
+            Not("A.Do", "// f2", ""),
+        ],
+    },
 ];
 
 const HIERARCHY: &[Case] = &[

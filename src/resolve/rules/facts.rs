@@ -619,7 +619,7 @@ impl<'a> Builder<'a> {
         for (i, s) in f.symbols.iter().enumerate() {
             let id = base + i as Id;
             self.tparams = match self.go {
-                true => go_tparams(&s.signature),
+                true => go_tparams(&s.decl),
                 false => Vec::new(),
             };
             self.i.sym_top.push((id, top));

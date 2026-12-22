@@ -4,8 +4,8 @@ use std::sync::Arc;
 use tree_sitter::{Language, Node, Tree};
 
 use crate::ir::{
-    ArgExpr, CallSite, FieldDef, FileFacts, Import, LangId, LocalBinding, ParamDef, PrimitiveType,
-    ReceiverExpr, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
+    ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LangId, LocalBinding, ParamDef,
+    PrimitiveType, ReceiverExpr, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
     normalize_type_name,
 };
 use crate::lang::{
@@ -247,7 +247,10 @@ fn walk(
                 signature: sig,
                 span: node_span(node),
                 locals: body.map_or_else(Vec::new, |b| result_locals(node, b, src)),
-                decl: Default::default(),
+                decl: Decl {
+                    type_params: go_type_params(node, src),
+                    ..Default::default()
+                },
             });
             // Only for the interface literals a signature writes.
             for sig_part in ["type_parameters", "parameters", "result"] {
@@ -1172,4 +1175,41 @@ fn parse_literal(node: Node<'_>) -> Option<PrimitiveType> {
         "nil" => Some(PrimitiveType::Null),
         _ => None,
     }
+}
+
+/// A function's type parameters with their constraints as written (`[K, V any]`: `K` and `V`
+/// both `any`), or a method's receiver arguments (`func (l *List[T])`: `T`, no bound).
+fn go_type_params(node: Node<'_>, src: &[u8]) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    if let Some(tps) = node.child_by_field_name("type_parameters") {
+        for decl in named(tps) {
+            let bound = decl
+                .child_by_field_name("type")
+                .map(|t| node_text(t, src).to_string());
+            let mut cur = decl.walk();
+            out.extend(
+                decl.children_by_field_name("name", &mut cur)
+                    .map(|n| (node_text(n, src).to_string(), bound.clone())),
+            );
+        }
+    }
+    let recv_ty = node
+        .child_by_field_name("receiver")
+        .and_then(|r| named(r).into_iter().next())
+        .and_then(|p| p.child_by_field_name("type"));
+    let generic = recv_ty.and_then(|t| match t.kind() {
+        "pointer_type" => named(t).into_iter().next(),
+        _ => Some(t),
+    });
+    if let Some(args) = generic
+        .filter(|g| g.kind() == "generic_type")
+        .and_then(|g| g.child_by_field_name("type_arguments"))
+    {
+        out.extend(
+            named(args)
+                .into_iter()
+                .map(|a| (node_text(a, src).to_string(), None)),
+        );
+    }
+    out
 }

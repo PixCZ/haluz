@@ -1037,13 +1037,14 @@ pub struct SymbolDef {
 }
 
 /// What a declaration writes that `signature` (cut at 140 characters) may lose: read off the
-/// tree by the extractor. C#, Java and TypeScript fill it; other languages keep the default.
+/// tree by the extractor. C#, Java, TypeScript and Go fill it; other languages keep the default.
 #[derive(Debug, Clone, Default)]
 pub struct Decl {
     /// `MOD_*` bits, as written (an access modifier left out sets none).
     pub modifiers: u16,
     /// The method's own type parameters in written order, each with its bound as written
     /// without spaces (Java `T extends A`, TS `T extends {..}`: the text after `extends`).
+    /// Go: a function's `[K, V any]` bounds, or a method's receiver arguments with `None`.
     /// C# keeps its `where` constraints in `Generics::cs_constraints`: `None` there.
     pub type_params: Vec<(String, Option<String>)>,
     /// Each parameter's type as written without spaces, one per `SymbolDef::params` (a

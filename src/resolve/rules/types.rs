@@ -176,7 +176,12 @@ fn peel(mut t: &str, cxx: bool) -> &str {
         if let Some(r) = t.strip_prefix('\'') {
             t = r.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_');
         }
-        if t.contains('|') && targ_open(t).is_none_or(|o| t.find('|').is_some_and(|b| b < o)) {
+        // A Go interface literal is one type; its `|` joins type terms, not union members.
+        let literal = t.starts_with("interface") && t.ends_with('}');
+        if !literal
+            && t.contains('|')
+            && targ_open(t).is_none_or(|o| t.find('|').is_some_and(|b| b < o))
+        {
             t = t
                 .split('|')
                 .map(str::trim)
