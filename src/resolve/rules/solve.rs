@@ -101,8 +101,8 @@ pub(super) fn solve(
     );
     let trait_def: Relation<Id> = Relation::from_iter(inp.trait_def.iter().copied());
     let mut supers: Vec<(Id, Id)> = Vec::new();
-    // Super(t, s) <- Implements(t, s).
-    supers.extend(inp.implements.iter().copied());
+    // Super(t, s) <- Implements(t, s), t != s.    (`IRepo<T> : IRepo` are of one name)
+    supers.extend(inp.implements.iter().filter(|(t, s)| t != s).copied());
     if k.structural {
         // Lacks(o, i) <- Flag(2), Query(o, _), TraitDef(i), Method(i, m, _, _), !Defines(o, m).
         let lacks: Relation<Id> = Relation::from_iter(
@@ -1834,7 +1834,13 @@ pub(super) fn solve(
     // field of function type, its own or promoted (a twin inheriting it through embedding too).
     // Query(n@k, m) <- Flag(go), Twin(n), Decl(k, n), (MethodSet(n@k, m) or FieldName(n@k, m)).
     let field_m = |x: Id| get(&field_name, (x, m)).next().is_some();
+    // C#: an extension method is no member of the type it extends (`Terms::bind`).
+    let extended = |x: Id| {
+        let of = |r: &&(Id, Id, Id, Id)| r.0 == x && r.1 == m;
+        !defines_m(x) && (inp.method.iter().filter(of)).any(|r| inp.ext_sym.contains(&r.3))
+    };
     let os: Vec<Id> = (k.os.iter().copied())
+        .filter(|&x| !(k.csharp && extended(x)))
         .filter(|&x| {
             !k.go
                 || x == o

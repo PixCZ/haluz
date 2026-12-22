@@ -287,6 +287,15 @@ impl<'x, 'a> Terms<'x, 'a> {
         t.to_string()
     }
 
+    /// The `T` of a `Task<T>`: an expression does not say it is awaited (`(await F()).M()`).
+    fn awaited<'t>(&self, t: &'t str) -> Option<&'t str> {
+        let of = matches!(plain(head(t)), "Task" | "ValueTask") && self.decl(head(t)).is_none();
+        match args(t)[..] {
+            [x] if of => Some(x),
+            _ => None,
+        }
+    }
+
     /// The arguments the type `t` gives the type parameters of its declaration and, written
     /// `Gen<C2>.Nested`, of the types around it. An open type (`this` in `Gen<T>`) gives none.
     fn subst_of(&self, t: &str) -> Subst {
@@ -435,6 +444,11 @@ impl<'x, 'a> Terms<'x, 'a> {
             ("Values", Some((_, v)), _) => list(v),
             ("Key", _, [k, _]) if matches!(h, "KeyValuePair" | "IGrouping") => Some(k.to_string()),
             ("Value", _, [_, v]) if h == "KeyValuePair" => Some(v.to_string()),
+            // `Tuple<A, B>.Item1`.
+            (_, _, given) if matches!(h, "Tuple" | "ValueTuple") => {
+                let n = f.strip_prefix("Item")?.parse::<usize>().ok()?;
+                given.get(n.checked_sub(1)?).map(|t| t.to_string())
+            }
             // Moq `mock.Object`.
             ("Object", _, [x]) if h == "Mock" => Some(x.to_string()),
             // `Nullable<S>.Value`, `Task<T>.Result`, `Lazy<T>.Value`.
@@ -706,6 +720,12 @@ impl<'x, 'a> Terms<'x, 'a> {
             return cands;
         };
         let types: Vec<Option<String>> = site.args.iter().map(|a| self.arg_type(&a.1)).collect();
+        // §12.6.3.1: a type parameter no parameter mentions is never inferred (`T Get<T>(int id)`).
+        let mut cands = cands;
+        cands.retain(|(x, ..)| {
+            let used = |tp: &str| (x.params.iter()).any(|&p| mentions_word(self.text(p), &[tp]));
+            !site.targs.is_empty() || x.tparams.iter().all(|&tp| used(self.text(tp)))
+        });
         let mut left = Vec::new();
         for (x, subst, shift) in cands {
             let (mut fits, mut same) = (true, true);
@@ -851,11 +871,15 @@ impl<'x, 'a> Terms<'x, 'a> {
             }
         }
         let mut out = Vec::new();
-        for p in tp.iter().filter(|p| !open.contains(p)) {
+        for p in &tp {
             let of: Vec<(String, bool)> = (bounds.iter().filter(|b| b.0 == *p))
                 .map(|b| (b.1.clone(), b.2))
                 .collect();
-            // §12.6.3.12: an exact bound is the type; else the one every other converts to.
+            // §12.6.3.12: an exact bound is the type, whatever an argument not known here gives;
+            // else the one every other converts to.
+            if open.contains(p) && !of.iter().any(|b| b.1) {
+                continue;
+            }
             let fixed = match of.iter().find(|b| b.1) {
                 Some(b) => Some(b.0.clone()),
                 None => (of.iter())
@@ -1004,11 +1028,21 @@ impl<'x, 'a> Terms<'x, 'a> {
         // `sp.GetRequiredService<IRepo>()`, `Substitute.For<IRepo>()`: a library's method no
         // file declares gives the type it is asked for.
         if let Some([t]) = site.map(|s| &s.targs[..]) {
-            return vec![self.text(*t).to_string()];
+            let on = b.and_then(|b| self.ty(b).first().copied());
+            let t = self.text(*t);
+            return vec![match (on.map(|o| plain(self.text(o))), mm.as_str()) {
+                (Some("Array"), "Empty") => format!("{t}[]"),
+                (Some("Enumerable"), "Empty") => format!("IEnumerable<{t}>"),
+                _ => t.to_string(),
+            }];
         }
         let Some(b) = b else {
             return Vec::new();
         };
+        // §8.2.3: a member of `object`, on a value of any type.
+        if let Some(r) = tables::CS_OBJECT_RESULTS.iter().find(|r| r.0 == mm) {
+            return vec![r.1.to_string()];
+        }
         let mut out = Vec::new();
         for t in self.ty(b) {
             let t = self.text(t).to_string();
@@ -1037,13 +1071,20 @@ impl<'x, 'a> Terms<'x, 'a> {
                     true => r,
                     false => r.and_then(|r| self.element(&r, true)),
                 };
-                out.extend(r.map(|r| format!("IEnumerable<{r}>")));
+                out.push(r.map_or("IEnumerable".into(), |r| format!("IEnumerable<{r}>")));
+            } else if super::types::ELEM_METHODS.contains(&mm.as_str())
+                && let Some(el) = self.element(&inner, true)
+            {
+                out.push(el);
+            } else if cs_name(&inner) == "string" && tables::CS_STRING_STRING.contains(&mm.as_str())
+            {
+                out.push("string".into());
+            } else if cs_name(&inner) == "string" && mm == "Split" {
+                out.push("string[]".into());
             } else if super::types::PASSTHROUGH.contains(&mm.as_str())
                 || tables::ELEMENT_PRESERVING_METHODS.contains(&mm.as_str())
             {
-                out.push(t);
-            } else if super::types::ELEM_METHODS.contains(&mm.as_str()) {
-                out.extend(self.element(&inner, true));
+                out.push(self.awaited(&t).map(str::to_string).unwrap_or(t));
             }
         }
         out
@@ -1394,7 +1435,16 @@ impl<'x, 'a> Terms<'x, 'a> {
     pub(super) fn arg_texts(&mut self, x: Id) -> Vec<Option<String>> {
         let inp = self.inp;
         (inp.site(x).into_iter().flat_map(|s| &s.args))
-            .map(|(_, a)| self.arg_type(a).map(|t| unpinned(&t)))
+            .map(|(_, a)| {
+                // A `T item`: its constraint says what it converts to, not what it is.
+                if let ArgV::Value(v) = a
+                    && let Node::Name(n) = self.node(*v)
+                    && (self.at.get(v)).is_some_and(|&s| inp.bounds.contains_key(&(s, n)))
+                {
+                    return None;
+                }
+                self.arg_type(a).map(|t| unpinned(&t))
+            })
             .collect()
     }
 
@@ -1408,7 +1458,7 @@ impl<'x, 'a> Terms<'x, 'a> {
         space: &str,
         judge: &dyn Fn(Id) -> Option<bool>,
     ) -> Option<(u8, Id, By)> {
-        let ts = self.ty(e);
+        let mut ts = self.ty(e);
         let dynamic = |t: &Id| self.text(*t) == "dynamic";
         // §12.3.3: bound at run time, to any method of the name its arguments fit; never to an
         // extension method.
@@ -1434,17 +1484,29 @@ impl<'x, 'a> Terms<'x, 'a> {
         //     !Meth(t, m, _).
         if let [t] = ts[..]
             && (self.type_refs.contains(&e) || self.inp.e_static.contains(&e))
-            && let Some(d) = self.decl(head(self.text(t)))
-            && !self.meths.contains_key(&(d, m))
         {
+            let h = head(self.text(t)).to_string();
+            let d = self.decl(&h);
+            if d.is_some_and(|d| self.meths.contains_key(&(d, m))) {
+                return None;
+            }
             let argc = self.inp.e_argc.get(&x).copied();
-            return (self.exts.get(&m).into_iter().flatten())
-                .any(|s| {
-                    k.queried.contains(&s.sym)
-                        && self.owner.get(&s.sym) == Some(&d)
-                        && self.takes(s, argc)
-                })
-                .then_some((0, t, By::Extension));
+            let hit = (self.exts.get(&m).into_iter().flatten()).any(|s| {
+                let of = self.owner.get(&s.sym).map(|&o| self.text(o));
+                k.queried.contains(&s.sym)
+                    && of.is_some_and(|o| self.same_head(head(o), &h))
+                    && self.takes(s, argc)
+            });
+            if hit {
+                return Some((0, t, By::Extension));
+            }
+            // A type the repository declares has no such member: the name is a value's, of a
+            // property inherited from outside (`Server.PatchAsync()`).
+            let ghost = d.is_some() && self.candidates(&[h], m, argc, 0).is_empty();
+            if !ghost {
+                return None;
+            }
+            ts.clear();
         }
         // §12.8.10.3: an extension method on a receiver of unknown type.
         if ts.is_empty() {
@@ -1454,7 +1516,15 @@ impl<'x, 'a> Terms<'x, 'a> {
             return takes.then_some((2, k.empty, By::Extension));
         }
         (ts.into_iter())
-            .filter_map(|t| Some((self.extension(x, t, m, &k.queried, space, judge)?, t)))
+            .filter_map(|t| {
+                let on = |s: &mut Self, t| s.extension(x, t, m, &k.queried, space, judge);
+                if let Some(l) = on(self, t) {
+                    return Some((l, t));
+                }
+                let t = self.awaited(self.text(t))?.to_string();
+                let t = self.id(t);
+                Some((on(self, t)?, t))
+            })
             .min_by_key(|r| r.0)
             .map(|(l, t)| (l, t, By::Extension))
     }
@@ -1569,7 +1639,6 @@ impl<'x, 'a> Terms<'x, 'a> {
                 }
             }
         }
-        let whole = walk.iter().all(|v| self.known(v));
         let fi = inp.e_file.get(x as usize).copied().unwrap_or_default();
         let mut cands: Vec<(&'x Meth, usize)> = Vec::new();
         for (s, _) in self.extensions(&t, m, argc, targs) {
@@ -1605,10 +1674,31 @@ impl<'x, 'a> Terms<'x, 'a> {
             let of = cands.into_iter().map(|c| (c.0, Vec::new(), 1)).collect();
             cands = self.pick(x, of).into_iter().map(|c| (c.0, 0)).collect();
         }
+        // `xs.Select(..)` of values of unknown type.
+        let raw = best.and_then(|b| walk.get(b.0)).is_some_and(|v| {
+            let of = |s: &Meth| {
+                s.params
+                    .first()
+                    .is_some_and(|&p| self.text(p).contains('<'))
+            };
+            args(v).is_empty() && cands.iter().any(|c| of(c.0))
+        });
         let hit = cands.iter().filter(|c| queried.contains(&c.0.sym)).count();
         if hit == 0 {
             return None;
         }
+        // A type from outside may declare the method itself; not the one the extension is written
+        // for (it would never be called), nor an interface of a class (§19.6.5: the class would).
+        let class = (self.decl(head(&t))).is_some_and(|d| !self.traits.contains(&d));
+        let ifc = |v: &str| {
+            let mut c = plain(head(v)).chars();
+            c.next() == Some('I') && c.next().is_some_and(|c| c.is_ascii_uppercase())
+        };
+        let at = best.map_or(0, |b| b.0);
+        let whole = (walk.iter().enumerate()).all(|(i, v)| match best {
+            Some((_, false)) if i >= at => true,
+            _ => self.known(v) || class && ifc(v),
+        });
         let mm = self.text(m);
         // An outside type's own method of the name, or LINQ's, may take the call first.
         let lib = (walk.iter().filter(|v| self.decl(head(v)).is_none()))
@@ -1619,7 +1709,7 @@ impl<'x, 'a> Terms<'x, 'a> {
                     || tables::ELEMENT_PRESERVING_METHODS.contains(&mm)
                     || crate::lang::ELEMENT_LAMBDA_METHODS.contains(&mm)
             });
-        Some(if open || lib || !whole || hit < cands.len() {
+        Some(if open || raw || lib || !whole || hit < cands.len() {
             3
         } else {
             0

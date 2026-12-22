@@ -379,6 +379,33 @@ pub(super) const CS_FRAMEWORK_TYPES: &[CsFramework] = &[
 /// Instance methods every .NET object has.
 pub(super) const CS_OBJECT_METHODS: &[&str] = &["Equals", "GetHashCode", "GetType", "ToString"];
 
+/// What the methods every .NET object has give.
+pub(super) const CS_OBJECT_RESULTS: &[(&str, &str)] = &[
+    ("Equals", "bool"),
+    ("GetHashCode", "int"),
+    ("GetType", "Type"),
+    ("ToString", "string"),
+];
+
+/// The methods of a .NET `string` that give a `string`.
+pub(super) const CS_STRING_STRING: &[&str] = &[
+    "Insert",
+    "Normalize",
+    "PadLeft",
+    "PadRight",
+    "Remove",
+    "Replace",
+    "ReplaceLineEndings",
+    "Substring",
+    "ToLower",
+    "ToLowerInvariant",
+    "ToUpper",
+    "ToUpperInvariant",
+    "Trim",
+    "TrimEnd",
+    "TrimStart",
+];
+
 /// .NET library methods whose single type argument is the type they yield, for a callee the repo
 /// does not define: DI containers (`sp.GetRequiredService<IRepo>()`, Autofac `Resolve<T>`),
 /// mocks (NSubstitute `Substitute.For<T>`, Moq `Mock.Of<T>`), AutoFixture `Create<T>` /

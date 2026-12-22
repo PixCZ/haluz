@@ -499,14 +499,15 @@ impl<'a> Builder<'a> {
     pub(super) fn name(&mut self, n: &'a str, s: Id, at: usize) -> Id {
         let e = self.node(s, at);
         // C++'s one such keyword is `this`: a `self`, `base` or `parent` there is a value. Go has
-        // none; its extractor writes a method's receiver as `this`. Dart's are `this`, `super`.
+        // none; its extractor writes a method's receiver as `this`. Dart's and Java's are `this`,
+        // `super`, C#'s `this`, `base`.
         let this = match (self.cxx, self.go) {
             (true, _) | (_, true) => n == "this",
-            _ if self.dart => n == "this",
+            _ if self.dart || self.nominal => n == "this",
             _ => matches!(n, "self" | "this" | "Self" | "Me" | "MyClass" | "static"),
         };
-        let sup = match self.dart {
-            true => n == "super",
+        let sup = match self.dart || self.nominal {
+            true => n == if self.is_cs() { "base" } else { "super" },
             false => matches!(n, "super" | "base" | "MyBase" | "parent"),
         };
         if this {
