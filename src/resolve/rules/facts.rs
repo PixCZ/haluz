@@ -264,7 +264,7 @@ pub(super) struct Input {
     pub(super) sig: HashMap<Id, Vec<Id>>,
     pub(super) e_argc: HashMap<Id, usize>,
     pub(super) call_argc: HashMap<Id, usize>,
-    /// The member each call names, when the receiver types are asked for.
+    /// The member each asked site names (`Only::asks`).
     pub(super) call_name: HashMap<Id, Id>,
     /// Dart: `ExtSees(fi, d)`, file `fi` imports library `d` (with a prefix or not) as the
     /// combinators let the queried extension through; `Heritage(t, bases, mixins)`, the types

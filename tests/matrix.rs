@@ -16194,6 +16194,130 @@ class Box<V extends Node> { List<V> all; void each() { all.forEach(b -> b.hit())
         ],
     },
     Case {
+        lang: "java-callees-through-static-imports",
+        files: &[
+            (
+                "q/Queries.java",
+                "package q;\npublic class Queries {\n  public static Cond isNull(String f) { return null; }\n  public static Cond only(String f) { return null; }\n}\n",
+            ),
+            (
+                "q/Cond.java",
+                "package q;\npublic class Cond { public void run() { } }\n",
+            ),
+            (
+                "b/Base.java",
+                "package b;\npublic class Base { protected q.Cond isNull(String f) { return null; } }\n",
+            ),
+            (
+                "a/Uses.java",
+                r#"package a;
+import static q.Queries.*;
+class Uses { void all() { isNull("x"); } void chain() { isNull("y").run(); } }
+"#,
+            ),
+            (
+                "a/One.java",
+                r#"package a;
+import static q.Queries.only;
+class One { void one() { only("x"); } }
+"#,
+            ),
+            (
+                "a/Sub.java",
+                r#"package a;
+import b.Base;
+import static q.Queries.*;
+class Sub extends Base { void own() { isNull("z"); } }
+"#,
+            ),
+        ],
+        checks: &[
+            Out("Uses.all", "isNull():3"),
+            Out("Uses.all", "Queries.java"),
+            Out("Uses.chain", "run():2"),
+            Out("One.one", "only():4"),
+            Out("Sub.own", "Base.java"),
+            NoOut("Sub.own", "Queries.java"),
+        ],
+    },
+    Case {
+        lang: "java-types-through-generic-bases-and-own-names",
+        files: &[
+            (
+                "g/G.java",
+                r#"package g;
+import java.util.List;
+class Item { void go() { } int w; }
+class Base<T> { T one() { return null; } T get(int i) { return null; } T fld; List<T> all; }
+class Mid<S> extends Base<S> { }
+class Sub extends Base<Item> {
+  P p;
+  void a1() { one().go(); }
+  void a2() { fld.go(); }
+  int a3() { return one().w; }
+  void a4() { all.get(0).go(); }
+  void a5() { p.f(one()); }
+  void a6() { p.f(fld); }
+}
+class Far extends Mid<Item> { void b1() { one().go(); } void b2() { fld.go(); } }
+class P { void f(Item i) { } void f(String s) { } }
+class Out { void c1(Sub s) { s.fld.go(); } void c2(Base<Item> b) { b.all.get(0).go(); } }
+"#,
+            ),
+            (
+                "r/R.java",
+                r#"package r;
+class Node { void hit() { } }
+class Result<V> { Node one() { return null; } void m2() { one().hit(); } }
+class Holder { void h(Result<Node> b) { b.one().hit(); } }
+"#,
+            ),
+            (
+                "e/E.java",
+                r#"package e;
+import java.util.*;
+class Node { void sit() { } }
+class Entry { Node getValue() { return null; } }
+class Other { void sit() { } }
+class Uses {
+  void vals(Map<String, Other> m) { for (var e : m.entrySet()) e.getValue().sit(); }
+  void typed(Map<String, Other> m) { for (Map.Entry<String, Other> x : m.entrySet()) x.getValue().sit(); }
+  void own(Entry o) { o.getValue().sit(); }
+}
+"#,
+            ),
+            (
+                "s/S.java",
+                r#"package s;
+class Strm { Strm stream() { return this; } }
+class Sink { void only(Strm s) { } void only(String s) { } void u(Strm s) { only(s.stream()); } }
+"#,
+            ),
+        ],
+        checks: &[
+            Out("Sub.a1", "go():3"),
+            Out("Sub.a2", "go():3"),
+            Out("Sub.a4", "go():3"),
+            Out("Far.b1", "go():3"),
+            Out("Far.b2", "go():3"),
+            Out("Out.c1", "go():3"),
+            Out("Out.c2", "go():3"),
+            Has("Item.go", "one().go()", "exact"),
+            Has("Item.w", "one().w", "exact"),
+            Has("P.f(Item)", "p.f(one())", "exact"),
+            Has("P.f(Item)", "p.f(fld)", "exact"),
+            Out("Holder.h", "one():3"),
+            NoOut("Result.m2", "r.Result"),
+            Has("Other.sit", "e.getValue().sit()", "exact"),
+            Has("Other.sit", "x.getValue().sit()", "exact"),
+            NoOut("e.Node.sit", "e.getValue().sit()"),
+            NoOut("e.Node.sit", "x.getValue().sit()"),
+            NoOut("Entry.getValue", "e.getValue()"),
+            Has("Entry.getValue", "o.getValue()", "exact"),
+            Has("Sink.only(Strm)", "only(s.stream())", "exact"),
+        ],
+    },
+    Case {
         lang: "csharp-query-syntax-select-first-and-moq",
         files: &[(
             "R.cs",

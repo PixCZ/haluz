@@ -737,6 +737,15 @@ impl QuerySession {
 
         // Find calls among matched symbols / tokens.
         let mut calls: Vec<MatchedCall> = Vec::new();
+        let asks = (candidates.iter())
+            .filter_map(|p| Some((p, self.files.get(p).filter(|f| f.lang == LangId::Java)?)))
+            .flat_map(|(p, f)| {
+                (f.calls.iter())
+                    .filter(|c| tokens.contains(&c.callee_name))
+                    .map(|c| (p.clone(), c.clone()))
+            })
+            .collect();
+        self.type_by_rules(asks);
         for path in &candidates {
             let has_match = self.files.get(path).is_some_and(|f| {
                 let ci = f.lang.is_case_insensitive();
@@ -759,7 +768,7 @@ impl QuerySession {
                 let reason = call
                     .receiver
                     .as_ref()
-                    .and_then(|r| self.receiver_of(&facts, call, r))
+                    .and_then(|r| self.resolve_receiver_type(path, &facts, call, r, 0))
                     .map_or_else(|| "call".to_string(), |(ty, how)| format!("{ty} ({how})"));
                 calls.push(MatchedCall {
                     path: path.clone(),

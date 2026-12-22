@@ -86,7 +86,8 @@ type LibGeneric = (
     &'static [(&'static str, &'static str)],
 );
 /// The JDK's maps: what a `var`, a lambda or a chain reads out of one. The parameter names are
-/// no code's own: a binding goes by the name (a `V` of the repository is another).
+/// no code's own: a binding goes by the name (a `V` of the repository is another). `Entry` is
+/// pinned outside (`rules::LIB`): a repository often has its own.
 pub(super) const JDK_GENERICS: &[LibGeneric] = &[
     (
         &[
@@ -104,13 +105,13 @@ pub(super) const JDK_GENERICS: &[LibGeneric] = &[
         &[
             ("values", "Collection<MapV>"),
             ("keySet", "Set<MapK>"),
-            ("entrySet", "Set<Map.Entry<MapK, MapV>>"),
+            ("entrySet", "Set<Map.Entry@_lib<MapK, MapV>>"),
             ("getOrDefault", "MapV"),
             ("computeIfAbsent", "MapV"),
             ("putIfAbsent", "MapV"),
             ("remove", "MapV"),
-            ("firstEntry", "Map.Entry<MapK, MapV>"),
-            ("lastEntry", "Map.Entry<MapK, MapV>"),
+            ("firstEntry", "Map.Entry@_lib<MapK, MapV>"),
+            ("lastEntry", "Map.Entry@_lib<MapK, MapV>"),
         ],
     ),
     (

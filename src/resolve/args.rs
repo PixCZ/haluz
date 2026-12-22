@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::ir::{
-    MOD_DEFAULT, MOD_EXPLICIT, MOD_INTERNAL, MOD_NO_BODY, MOD_OVERRIDE, MOD_PRIVATE, MOD_PROTECTED,
-    MOD_PUBLIC, MOD_RECEIVER, MOD_STATIC, PrimitiveType, cs_delegate_sig,
+    MOD_EXPLICIT, MOD_INTERNAL, MOD_OVERRIDE, MOD_PROTECTED, MOD_PUBLIC, MOD_RECEIVER,
+    PrimitiveType, cs_delegate_sig,
 };
 
 impl QuerySession {
@@ -78,6 +78,12 @@ impl QuerySession {
         call: &CallSite,
         arg: &ArgExpr,
     ) -> Option<String> {
+        if facts.lang == LangId::Java
+            && let Some(site) = java_arg_site(call, arg)
+        {
+            let (ty, _) = self.rule_type(facts, &site, site.receiver.as_ref()?)?;
+            return Some(java_value_type(&ty, arg));
+        }
         // A declared `Set<String> all` passes the set, not the `String` it holds.
         let wrapper = match arg {
             ArgExpr::Ident(n) => self
@@ -328,6 +334,52 @@ impl QuerySession {
             ArgExpr::Lambda { .. } | ArgExpr::Member { .. } | ArgExpr::Unknown => None,
             ArgExpr::Named { value, .. } => self.resolve_arg_type(file_path, facts, call, value),
         }
+    }
+}
+
+/// The site that asks the rules for the type of `arg` as a value ([`rules::Only::asks`]);
+/// `None` for one they need not infer (a literal, `new T()`) or do not read (a lambda).
+pub(super) fn java_arg_site(call: &CallSite, arg: &ArgExpr) -> Option<CallSite> {
+    let receiver = match arg {
+        ArgExpr::Ident(n) => ReceiverExpr::Ident(n.clone()),
+        ArgExpr::Call {
+            receiver,
+            method,
+            arg_count,
+        } => ReceiverExpr::CallChain {
+            receiver: receiver.clone(),
+            method: method.clone(),
+            arg_count: *arg_count,
+        },
+        _ => return None,
+    };
+    Some(CallSite {
+        callee_name: String::new(),
+        receiver: Some(receiver),
+        args: Vec::new(),
+        ..call.clone()
+    })
+}
+
+/// The type name (no type arguments, `[]` kept) of a value the rules type as `ty`. They read
+/// `o.orElseThrow()` and `xs.stream()` as what they are called on.
+fn java_value_type(ty: &str, arg: &ArgExpr) -> String {
+    let base = |t: &str| match t.split_once('<') {
+        Some((b, _)) if t.ends_with("[]") => format!("{b}[]"),
+        Some((b, _)) => b.to_string(),
+        None => t.to_string(),
+    };
+    let name = base(ty);
+    match arg {
+        ArgExpr::Call { method, .. } if method == "stream" && infer::is_collection(ty) => {
+            "Stream".to_string()
+        }
+        ArgExpr::Call { method, .. }
+            if method.starts_with("orElse") && normalize_type_name(&name) == "Optional" =>
+        {
+            infer::generic_args(ty).first().map_or(name, |a| base(a))
+        }
+        _ => name,
     }
 }
 
@@ -1875,7 +1927,7 @@ impl QuerySession {
         (self.truncated_files == 0 && between.iter().all(|t| t.len() >= 3)).then_some(true)
     }
 
-    /// C# §8.4.2, §12.6.3; Java JLS 15.12.2.6 (through this same code): the type of the call
+    /// C# §8.4.2, §12.6.3: the type of the call
     /// `receiver.method(..)` as written, type arguments kept, when the method's result type names
     /// a type parameter: one of the receiver's type, replaced by that type's argument
     /// (`Crate<Cart>.Get()` is `Cart`, through base classes), or one of the method's own,
@@ -1935,8 +1987,8 @@ impl QuerySession {
         found
     }
 
-    /// Member lookup for the call `receiver.method(..)` (C# §12.8.7; Java JLS 15.12.1 and
-    /// TypeScript use it through this same function): the methods of that name taking
+    /// Member lookup for the call `receiver.method(..)` (C# §12.8.7;
+    /// TypeScript uses it through this same function): the methods of that name taking
     /// `arg_count` arguments that the receiver's type as written declares, else those of the
     /// nearest base type that has one. `per_def` answers for each (the method, the type
     /// parameters of its type, their arguments here); all of them have to give one answer.
@@ -2204,7 +2256,7 @@ impl QuerySession {
                         arg_count,
                         &def.name,
                     )?;
-                    self.cs_infer(facts, site, def, &tps, true, None)?
+                    self.cs_infer(facts, site, def, &tps, true)?
                 }
             };
             if needed.iter().any(|t| !own.iter().any(|(p, _)| p == t)) {
@@ -2511,14 +2563,13 @@ impl QuerySession {
         def: &SymbolDef,
         tps: &[&str],
         outputs: bool,
-        skip_arg: Option<usize>,
     ) -> Option<Vec<(String, String)>> {
         let depth = CS_INFER_DEPTH.get();
         if depth >= 8 {
             return None;
         }
         CS_INFER_DEPTH.set(depth + 1);
-        let found = self.cs_infer_args(facts, site, def, tps, outputs, skip_arg);
+        let found = self.cs_infer_args(facts, site, def, tps, outputs);
         CS_INFER_DEPTH.set(depth);
         found
     }
@@ -2530,7 +2581,6 @@ impl QuerySession {
         def: &SymbolDef,
         tps: &[&str],
         outputs: bool,
-        skip_arg: Option<usize>,
     ) -> Option<Vec<(String, String)>> {
         let params = cs_written(def)?.to_vec();
         let types = self.cs_arg_types(facts, site);
@@ -2687,9 +2737,6 @@ impl QuerySession {
                         }
                         // A method group bounds the delegate's result and nothing else.
                         _ if bound => {}
-                        // Java's `parse_args` has no `ArgExpr::Lambda`: the lambda being typed
-                        // here does not leave the other arguments' type parameters open.
-                        _ if facts.lang == LangId::Java && skip_arg == Some(i) => {}
                         _ => open.extend(named(p)),
                     }
                 }
@@ -2784,27 +2831,12 @@ impl QuerySession {
         param_index: usize,
     ) -> Option<String> {
         // The call the lambda is passed to, found by where the lambda starts.
-        let site = if facts.lang == LangId::Java {
-            // shortcut: by position, as call_site_at; a same-named call nested between them could be
-            // taken; carry the lambda in the args if a real miss shows up.
-            facts
-                .calls
-                .iter()
-                .filter(|c| {
-                    c.callee_name == method
-                        && c.args.len() == arg_count
-                        && c.enclosing_symbol == enclosing_sym
-                        && c.byte_offset <= at
-                })
-                .max_by_key(|c| c.byte_offset)?
-        } else {
-            facts.calls.iter().find(|c| {
-                c.callee_name == method
-                    && c.type_args.is_empty()
-                    && c.args.len() == arg_count
-                    && matches!(c.args.get(arg_index), Some(ArgExpr::Lambda { at: a, .. }) if *a == at)
-            })?
-        };
+        let site = facts.calls.iter().find(|c| {
+            c.callee_name == method
+                && c.type_args.is_empty()
+                && c.args.len() == arg_count
+                && matches!(c.args.get(arg_index), Some(ArgExpr::Lambda { at: a, .. }) if *a == at)
+        })?;
         let per_def = |def: &SymbolDef, type_params: &[&str], subst: &[(String, String)]| {
             let tps = cs_tps(def);
             // A lambda a `params` array takes is not read.
@@ -2817,14 +2849,8 @@ impl QuerySession {
             } else {
                 cs_written(def)?.get(slot)?.clone()
             };
-            let raw = if facts.lang == LangId::Java {
-                // shortcut: an interface declared in a file not loaded yet is not read; load it via
-                // files_for_type if a real miss shows up.
-                self.java_sam_param(facts, &delegate, param_index, true)?
-            } else {
-                let (ps, _) = cs_delegate_sig(&delegate)?;
-                (*ps.get(param_index)?).to_string()
-            };
+            let (ps, _) = cs_delegate_sig(&delegate)?;
+            let raw = (*ps.get(param_index)?).to_string();
             // A type parameter of the type with no argument here (`this` in a generic class).
             if type_params.iter().any(|p| {
                 !tps.contains(p) && mentions_word(&raw, &[*p]) && !subst.iter().any(|(s, _)| s == p)
@@ -2839,14 +2865,7 @@ impl QuerySession {
                 .collect();
             if !needed.is_empty() {
                 // The first phase alone: see `cs_infer`.
-                let own = self.cs_infer(
-                    facts,
-                    site,
-                    def,
-                    &tps,
-                    false,
-                    (facts.lang == LangId::Java).then_some(arg_index),
-                )?;
+                let own = self.cs_infer(facts, site, def, &tps, false)?;
                 if needed.iter().any(|t| !own.iter().any(|(p, _)| p == t)) {
                     return None;
                 }
@@ -2865,62 +2884,6 @@ impl QuerySession {
             None,
             &per_def,
         )
-    }
-
-    /// JLS 9.9: parameter `index` of a functional interface's single abstract method, with
-    /// type arguments from `iface` substituted.
-    // shortcut: abstract methods inherited from superinterfaces are not counted.
-    pub(super) fn java_sam_param(
-        &self,
-        facts: &FileFacts,
-        iface: &str,
-        index: usize,
-        keep_tparams: bool,
-    ) -> Option<String> {
-        let base = normalize_type_name(iface);
-        let has_iface = self.named_type_defs(&base).into_iter().any(|(f, td)| {
-            f.lang == LangId::Java && td.name == base && td.kind == TypeKind::Interface
-        });
-        if !has_iface {
-            return None;
-        }
-        let mut sam: Option<&SymbolDef> = None;
-        for p in self.files_declaring(&base) {
-            let Some(f) = self.files.get(&p).filter(|f| f.lang == LangId::Java) else {
-                continue;
-            };
-            if !f
-                .types
-                .iter()
-                .any(|td| td.name == base && td.kind == TypeKind::Interface)
-            {
-                continue;
-            }
-            for s in &f.symbols {
-                if s.owner_type.as_deref() == Some(base.as_str())
-                    && s.kind == SymbolKind::Method
-                    && s.decl.has(MOD_NO_BODY)
-                    && !s.decl.has(MOD_DEFAULT)
-                    && !s.decl.has(MOD_STATIC)
-                    && !s.decl.has(MOD_PRIVATE)
-                {
-                    if sam.is_some() {
-                        return None;
-                    }
-                    sam = Some(s);
-                }
-            }
-        }
-        let raw = sam?.params.get(index)?.type_ref.as_ref()?.raw.as_str();
-        let out = apply_subst(raw, &self.generic_subst(facts, iface));
-        let ok = keep_tparams
-            || !is_type_param(&out)
-            || self
-                .named_type_defs(&out)
-                .into_iter()
-                .any(|(f, td)| f.lang == LangId::Java && td.name == out)
-            || !self.files_for_type(&out, facts).is_empty();
-        (!out.is_empty() && ok).then_some(out)
     }
 
     /// C# §12.6.3.8: `cs_infer` reads a lambda's value and a method group from loaded files

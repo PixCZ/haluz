@@ -2,6 +2,7 @@
 //! that may hold a name.
 
 use super::*;
+use std::collections::hash_map::Entry;
 
 /// Go: the standard library's top-level packages, which a path without a go.mod to tell may
 /// name as a GOPATH-style tail of the root does (`net/http`, `http/`).
@@ -66,13 +67,22 @@ type PinMemo = HashMap<(usize, Option<usize>, String), Option<String>>;
 /// A call the rules answer: its file and index among its calls, the label and the reason.
 type RuleRow = (PathBuf, usize, Confidence, String);
 
-/// What tells one call of a session from another: file, position, name.
-fn rule_type_key(path: &Path, call: &CallSite) -> (PathBuf, usize, String) {
-    (
-        path.to_path_buf(),
-        call.byte_offset,
-        call.callee_name.clone(),
-    )
+/// A type text of the rules without its homes: `Map<Id@a.b, Node@a>` is `Map<Id, Node>`.
+fn unpinned(t: &str) -> String {
+    let mut parts = t.split('@');
+    let first = parts.next().unwrap_or("").to_string();
+    parts.fold(first, |out, p| {
+        out + &p[p.find(['<', '>', ',', '[']).unwrap_or(p.len())..]
+    })
+}
+
+/// What tells one asked expression of a session from another.
+// shortcut: a 64-bit hash, as `receiver_memo` has it, with the same odds of a collision.
+fn rule_type_key(path: &Path, site: &CallSite, recv: &ReceiverExpr) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (path, site.byte_offset, site.enclosing_symbol).hash(&mut h);
+    (&site.enclosing_type, &site.callee_name, recv).hash(&mut h);
+    h.finish()
 }
 
 impl QuerySession {
@@ -109,7 +119,6 @@ impl QuerySession {
             members: HashMap::new(),
             fn_alias_files: HashMap::new(),
             rule_scan: None,
-            rule_typed: HashSet::new(),
             rule_types: HashMap::new(),
             rules_cut: false,
             rules_unjudged: false,
@@ -272,7 +281,6 @@ impl QuerySession {
             self.named_types.clear();
             self.members.clear();
             self.fn_alias_files.clear();
-            self.rule_typed.clear();
             self.rule_types.clear();
             self.receiver_memo.clear();
             self.inferred_returns.clear();
@@ -730,8 +738,8 @@ impl QuerySession {
         (calls, unresolved)
     }
 
-    /// The rules' rows for [`QuerySession::rule_calls`] or, with `only.bodies`, the receiver
-    /// types of the calls in those functions: rounds of solving and loading the files that
+    /// The rules' rows for [`QuerySession::rule_calls`] or, with `only.asks`, the types
+    /// asked for: rounds of solving and loading the files that
     /// declare what the rules looked up.
     fn rule_rows(
         &mut self,
@@ -756,7 +764,7 @@ impl QuerySession {
         // elsewhere); the owner's declarations and impls carry its methods and traits. Each
         // family's pass (Rust's, then C++'s in a mixed repository) takes its own.
         let mut seeds: Vec<PathBuf> = Vec::new();
-        if let Some(own) = self.rule_scan.as_ref().filter(|_| only.bodies.is_none()) {
+        if let Some(own) = self.rule_scan.as_ref().filter(|_| only.asks.is_none()) {
             let own: Vec<PathBuf> = own.iter().filter(|p| in_family(p)).cloned().collect();
             let pat = decl_pattern(&[owner.unwrap_or("").to_string()], true, rust);
             seeds.extend(filter_paths_matching(&own, &pat, MAX_SCAN_FILES).unwrap_or_default());
@@ -877,36 +885,42 @@ impl QuerySession {
         })
     }
 
-    /// The receiver type of `call`, made in `facts`' file, as the rules type it, and how:
-    /// pinned as [`pin_of`] reads it. The first question types every call of the function.
-    fn rule_receiver(&mut self, facts: &FileFacts, call: &CallSite) -> Option<(String, String)> {
-        self.type_receivers(&[(facts.path.clone(), call.enclosing_symbol)], facts.lang);
-        self.rule_types
-            .get(&rule_type_key(&facts.path, call))
-            .cloned()
-    }
-
-    /// The receiver type of a listed call and how it was found, by the rules where they decide
-    /// the language wholly.
-    // shortcut: Rust, C++, Go and Dart callees are still typed by hand; add them here one by one.
-    pub(super) fn receiver_of(
+    /// The type the rules give `recv`, read at `call` in `facts`' file, and how: pinned as
+    /// [`pin_of`] reads it. Ask for many in one [`QuerySession::type_by_rules`] first: each run
+    /// builds the facts of every loaded file.
+    pub(super) fn rule_type(
         &mut self,
         facts: &FileFacts,
         call: &CallSite,
         recv: &ReceiverExpr,
     ) -> Option<(String, String)> {
-        match facts.lang {
-            LangId::Java => self.rule_receiver(facts, call),
-            _ => self.resolve_receiver_type(&facts.path, facts, call, recv, 0),
+        let key = rule_type_key(&facts.path, call, recv);
+        if !self.rule_types.contains_key(&key) {
+            let ask = CallSite {
+                receiver: Some(recv.clone()),
+                ..call.clone()
+            };
+            self.type_by_rules(vec![(facts.path.clone(), ask)]);
         }
+        self.rule_types.get(&key).cloned().flatten()
     }
 
-    /// Types the receivers of all calls in `bodies` with the rules, in one run.
-    pub(super) fn type_receivers(&mut self, bodies: &[rules::Body], lang: LangId) {
-        let new: Vec<rules::Body> = (bodies.iter())
-            .filter(|b| self.rule_typed.insert((*b).clone()))
-            .cloned()
-            .collect();
+    /// Types the receivers of the Java sites among `asks` with the rules, in one run.
+    pub(super) fn type_by_rules(&mut self, asks: Vec<rules::Ask>) {
+        let mut keys = Vec::new();
+        let mut new: Vec<rules::Ask> = Vec::new();
+        for (path, site) in asks {
+            let java = (self.files.get(&path)).is_some_and(|f| f.lang == LangId::Java);
+            let Some(recv) = site.receiver.as_ref().filter(|_| java) else {
+                continue;
+            };
+            let key = rule_type_key(&path, &site, recv);
+            if let Entry::Vacant(slot) = self.rule_types.entry(key) {
+                slot.insert(None);
+                keys.push(key);
+                new.push((path, site));
+            }
+        }
         if new.is_empty() {
             return;
         }
@@ -921,28 +935,50 @@ impl QuerySession {
             pin: None,
             owners: &[],
             signed: false,
-            bodies: Some(&new),
+            asks: Some(&new),
         };
         // A cut here leaves receivers untyped; it says nothing about the listed callers.
         let cut = self.rules_cut;
-        let (rows, _) = self.rule_rows(None, "", lang, only);
+        let (rows, _) = self.rule_rows(None, "", LangId::Java, only);
         self.rules_cut = cut;
-        for (path, ci, _, text) in rows {
-            let Some(call) = self.files.get(&path).and_then(|f| f.calls.get(ci)) else {
+        for (_, i, _, text) in rows {
+            let Some((ty, how)) = text.rsplit_once(" (") else {
                 continue;
             };
-            let Some((ty, how)) = text.split_once(" (") else {
-                continue;
+            // The type name's own pin comes before its arguments'. The rules also pin a wrapper's
+            // name (`Result@pkg`) that no other type of the repository has.
+            let twin = |n: &str| {
+                let facts = new.get(i).and_then(|(p, _)| self.files.get(p));
+                self.twin_homes(n, facts).is_some()
             };
             let ty = match ty.split_once('@') {
-                Some((n, rules::LIB)) => format!("{LIBRARY}.{n}"),
-                Some((n, rules::ANY)) => format!("{UNDECIDED}.{n}"),
-                Some((n, home)) => format!("{}.{n}", home.split('/').next().unwrap_or(home)),
+                Some((n, _)) if n.contains('<') => unpinned(ty),
+                Some((n, rest)) => {
+                    let end = rest.find(['<', '[']).unwrap_or(rest.len());
+                    let (home, args) = rest.split_at(end);
+                    let home = match home {
+                        rules::LIB => LIBRARY,
+                        rules::ANY => UNDECIDED,
+                        _ if !twin(n) => "",
+                        h => h.split('/').next().unwrap_or(h),
+                    };
+                    let dot = if home.is_empty() { "" } else { "." };
+                    format!("{home}{dot}{n}{}", unpinned(args))
+                }
                 None => ty.to_string(),
             };
+            // Nothing says what the map holds (`JDK_GENERICS`' own parameters).
+            let ty = match ty.split_once('<') {
+                Some((base, args)) if args.contains("MapK") || args.contains("MapV") => {
+                    base.to_string()
+                }
+                _ => ty,
+            };
             let how = how.trim_end_matches(')').to_string();
-            let key = rule_type_key(&path, call);
-            self.rule_types.entry(key).or_insert((ty, how));
+            // Of several types (an intersection's bounds) the first.
+            if let Some(t @ None) = keys.get(i).and_then(|k| self.rule_types.get_mut(k)) {
+                *t = Some((ty, how));
+            }
         }
     }
 
