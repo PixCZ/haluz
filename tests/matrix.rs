@@ -5084,6 +5084,57 @@ class S {
             Has("Wheel.Go", "// comparer", "exact"),
         ],
     },
+    // C# calls of VB.NET types: static, through a namespace, on a result.
+    Case {
+        lang: "csharp-vb-declarations",
+        files: &[
+            (
+                "Pages.vb",
+                r#"Namespace Zml
+    Public Class Pages
+        Public Shared Sub Compile(Optional n As Integer = 0)
+        End Sub
+        Public Function Next() As Page
+            Return Nothing
+        End Function
+    End Class
+    Public Class Page
+        Public Sub Show()
+        End Sub
+    End Class
+    Public Class Other
+        Public Shared Sub Compile()
+        End Sub
+        Public Sub Show()
+        End Sub
+    End Class
+End Namespace
+"#,
+            ),
+            (
+                "App.cs",
+                r#"using Zml;
+class App {
+    void Run(Pages p) {
+        Pages.Compile(1); // simple
+        Zml.Pages.Compile(); // dotted
+        p.Next().Show(); // result
+        Other.Compile(); // other
+    }
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Compile", "// simple", "exact: Pages (static)"),
+            Has("Compile", "// other", "exact: Other (static)"),
+            Has("Pages.Compile", "// simple", "exact: Pages (static)"),
+            Has("Pages.Compile", "// dotted", "exact: Pages (static)"),
+            Not("Pages.Compile", "// other", ""),
+            Has("Page.Show", "// result", "exact"),
+            Not("Other.Show", "// result", ""),
+        ],
+    },
     // C# indexers: `this[int i]` is a def, `obj[i]` calls it.
     Case {
         lang: "csharp-indexer",

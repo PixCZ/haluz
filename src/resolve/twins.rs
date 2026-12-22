@@ -848,7 +848,9 @@ impl QuerySession {
             .filter_map(|(p, j, ..)| self.type_home(p, *j))
             .collect();
         let last = q.rsplit(['.', ':']).next().unwrap_or(&q);
-        types(last).is_none_or(|e| e.is_empty())
+        // A VB.NET project's root namespace is in its `.vbproj`, not in the sources.
+        let vb = (types(name).into_iter().flatten()).any(|e| e.3 == LangId::VisualBasic);
+        !vb && types(last).is_none_or(|e| e.is_empty())
             && (self.decide_home(facts, Some(&q), name, name, &homes, Some(at))).is_none()
             // More than one home fits: not decided, not outside.
             && !homes.iter().any(|h| h.rsplit('.').next() == Some(last))

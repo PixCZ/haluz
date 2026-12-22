@@ -87,7 +87,9 @@ fn rule_type_key(path: &Path, site: &CallSite, recv: &ReceiverExpr) -> u64 {
 
 impl QuerySession {
     pub(super) fn new(root: PathBuf) -> Self {
+        let all = all_extensions();
         Self {
+            scan_cache: (!scan_cached(&root, &all)).then(|| open_scan_cache(&root, &all)),
             root,
             files: BTreeMap::new(),
             sources: HashMap::new(),
@@ -771,136 +773,141 @@ impl QuerySession {
             seeds.extend(filter_paths_matching(&own, &pat, MAX_SCAN_FILES).unwrap_or_default());
         }
         let root = self.root.clone();
-        // The rounds' declaration scans read the family's files once.
-        with_scan_cache(&root, &ex, || {
-            if lang == LangId::Go && self.go_tree.is_none() {
-                let files = cached_source_files(&root, &ex).unwrap_or_default();
-                self.go_tree = Some(self.go_tree(&files));
+        // The declaration scans of all runs and rounds read the family's files once.
+        if !scan_cached(&root, &ex) {
+            // The old one goes first: each puts back the cache it replaced.
+            self.scan_cache = None;
+            self.scan_cache = Some(open_scan_cache(&root, &ex));
+        }
+        if lang == LangId::Go && self.go_tree.is_none() {
+            let files = cached_source_files(&root, &ex).unwrap_or_default();
+            self.go_tree = Some(self.go_tree(&files));
+        }
+        if seeds.len() > MAX_RULE_FILES {
+            self.rules_cut = true;
+            seeds.truncate(MAX_RULE_FILES);
+        }
+        self.load_files_parallel(&seeds);
+        let (mut asked, mut asked_alias) = (HashSet::new(), HashSet::new());
+        let mut ctx_memo = HashMap::new();
+        let mut loaded = seeds.len();
+        let mut dart_seen = HashSet::new();
+        for round in 1.. {
+            if lang == LangId::Dart {
+                loaded += self.dart_closure(&mut dart_seen, loaded);
             }
-            if seeds.len() > MAX_RULE_FILES {
-                self.rules_cut = true;
-                seeds.truncate(MAX_RULE_FILES);
-            }
-            self.load_files_parallel(&seeds);
-            let (mut asked, mut asked_alias) = (HashSet::new(), HashSet::new());
-            let mut ctx_memo = HashMap::new();
-            let mut loaded = seeds.len();
-            let mut dart_seen = HashSet::new();
-            for round in 1.. {
-                if lang == LangId::Dart {
-                    loaded += self.dart_closure(&mut dart_seen, loaded);
+            let paths: Vec<PathBuf> = (self.files.iter())
+                .filter(|(_, f)| fam.contains(&f.lang))
+                .map(|(p, _)| p.clone())
+                .collect();
+            let ctx = self.rule_file_ctx(&paths, &mut ctx_memo);
+            let facts: Vec<(&FileFacts, &str)> = (paths.iter())
+                .filter_map(|p| {
+                    let src = self.sources.get(p).map_or("", String::as_str);
+                    self.files.get(p).map(|f| (f, src))
+                })
+                .collect();
+            // Java: a type name's home is the session's, as `twins.rs` decides it.
+            let pins: RefCell<PinMemo> = RefCell::default();
+            let pin = |fi: usize, tok: &str, at: usize| {
+                // A name the file imports from a package outside the repository.
+                if ctx.get(fi).is_some_and(|c| c.external.contains(tok)) {
+                    return Some(format!("{tok}@{}", rules::LIB));
                 }
-                let paths: Vec<PathBuf> = (self.files.iter())
-                    .filter(|(_, f)| fam.contains(&f.lang))
-                    .map(|(p, _)| p.clone())
+                // The answer depends on `at` only by the innermost type around it.
+                let f = facts.get(fi)?.0;
+                let around = (f.types.iter())
+                    .filter(|t| t.span.start_byte <= at && at < t.span.end_byte)
+                    .map(|t| t.span.start_byte)
+                    .max();
+                let key = (fi, around, tok.to_string());
+                let hit = (pins.try_borrow().ok()).and_then(|m| m.get(&key).cloned());
+                if let Some(hit) = hit {
+                    return hit;
+                }
+                let out = self.rule_pin(f, tok, at);
+                if let Ok(mut m) = pins.try_borrow_mut() {
+                    m.insert(key, out.clone());
+                }
+                out
+            };
+            let fits = |fi: usize, ci: usize, fj: usize, si: usize, args: &[Option<String>]| {
+                let (f, g) = (facts.get(fi)?.0, facts.get(fj)?.0);
+                self.rule_fit(f, f.calls.get(ci)?, g, g.symbols.get(si)?, args)
+            };
+            let o = rules::Only {
+                ctx: &ctx,
+                pin: matches!(lang, LangId::Java | LangId::CSharp).then_some(&pin),
+                fits: (lang == LangId::CSharp).then_some(&fits),
+                ..only
+            };
+            let rules::Callers {
+                hits,
+                wants,
+                aliases,
+                unresolved,
+                arg_types,
+            } = rules::callers(
+                &facts,
+                owner.unwrap_or(""),
+                symbol,
+                flags,
+                &HashSet::new(),
+                Some(&o),
+            );
+            // A run that only types receivers leaves the listed calls' arguments alone.
+            if only.asks.is_none() {
+                self.rule_args = (arg_types.into_iter())
+                    .filter_map(|((fi, ci), t)| Some(((facts.get(fi)?.0.path.clone(), ci), t)))
                     .collect();
-                let ctx = self.rule_file_ctx(&paths, &mut ctx_memo);
-                let facts: Vec<(&FileFacts, &str)> = (paths.iter())
-                    .filter_map(|p| {
-                        let src = self.sources.get(p).map_or("", String::as_str);
-                        self.files.get(p).map(|f| (f, src))
+            }
+            let hits: Vec<RuleRow> = (hits.into_iter())
+                .filter_map(|(fi, ci, l, r)| Some((facts.get(fi)?.0.path.clone(), ci, l, r)))
+                .collect();
+            // Only identifiers can be declared: `""` or `dyn A + 'static` match every file.
+            let ident = |w: &String| {
+                !w.is_empty()
+                    && w.chars().all(|c| c.is_alphanumeric() || c == '_')
+                    && !(lang == LangId::CSharp && args::cs_keyword_type(w))
+            };
+            let mut new: Vec<String> = (wants.into_iter())
+                .filter(|w| ident(w) && asked.insert(w.clone()))
+                .collect();
+            // Java: Lombok declares `XBuilder` and `XBuilderImpl` with the class `X`.
+            if lang == LangId::Java {
+                let bases: Vec<String> = (new.iter())
+                    .filter_map(|w| {
+                        w.strip_suffix("BuilderImpl")
+                            .or_else(|| w.strip_suffix("Builder"))
                     })
+                    .filter(|b| !b.is_empty() && asked.insert(b.to_string()))
+                    .map(str::to_string)
                     .collect();
-                // Java: a type name's home is the session's, as `twins.rs` decides it.
-                let pins: RefCell<PinMemo> = RefCell::default();
-                let pin = |fi: usize, tok: &str, at: usize| {
-                    // A name the file imports from a package outside the repository.
-                    if ctx.get(fi).is_some_and(|c| c.external.contains(tok)) {
-                        return Some(format!("{tok}@{}", rules::LIB));
-                    }
-                    // The answer depends on `at` only by the innermost type around it.
-                    let f = facts.get(fi)?.0;
-                    let around = (f.types.iter())
-                        .filter(|t| t.span.start_byte <= at && at < t.span.end_byte)
-                        .map(|t| t.span.start_byte)
-                        .max();
-                    let key = (fi, around, tok.to_string());
-                    let hit = (pins.try_borrow().ok()).and_then(|m| m.get(&key).cloned());
-                    if let Some(hit) = hit {
-                        return hit;
-                    }
-                    let out = self.rule_pin(f, tok, at);
-                    if let Ok(mut m) = pins.try_borrow_mut() {
-                        m.insert(key, out.clone());
-                    }
-                    out
-                };
-                let fits = |fi: usize, ci: usize, fj: usize, si: usize, args: &[Option<String>]| {
-                    let (f, g) = (facts.get(fi)?.0, facts.get(fj)?.0);
-                    self.rule_fit(f, f.calls.get(ci)?, g, g.symbols.get(si)?, args)
-                };
-                let o = rules::Only {
-                    ctx: &ctx,
-                    pin: matches!(lang, LangId::Java | LangId::CSharp).then_some(&pin),
-                    fits: (lang == LangId::CSharp).then_some(&fits),
-                    ..only
-                };
-                let rules::Callers {
-                    hits,
-                    wants,
-                    aliases,
-                    unresolved,
-                    arg_types,
-                } = rules::callers(
-                    &facts,
-                    owner.unwrap_or(""),
-                    symbol,
-                    flags,
-                    &HashSet::new(),
-                    Some(&o),
-                );
-                // A run that only types receivers leaves the listed calls' arguments alone.
-                if only.asks.is_none() {
-                    self.rule_args = (arg_types.into_iter())
-                        .filter_map(|((fi, ci), t)| Some(((facts.get(fi)?.0.path.clone(), ci), t)))
-                        .collect();
-                }
-                let hits: Vec<RuleRow> = (hits.into_iter())
-                    .filter_map(|(fi, ci, l, r)| Some((facts.get(fi)?.0.path.clone(), ci, l, r)))
-                    .collect();
-                // Only identifiers can be declared: `""` or `dyn A + 'static` match every file.
-                let ident = |w: &String| {
-                    !w.is_empty() && w.chars().all(|c| c.is_alphanumeric() || c == '_')
-                };
-                let mut new: Vec<String> = (wants.into_iter())
-                    .filter(|w| ident(w) && asked.insert(w.clone()))
-                    .collect();
-                // Java: Lombok declares `XBuilder` and `XBuilderImpl` with the class `X`.
-                if lang == LangId::Java {
-                    let bases: Vec<String> = (new.iter())
-                        .filter_map(|w| {
-                            w.strip_suffix("BuilderImpl")
-                                .or_else(|| w.strip_suffix("Builder"))
-                        })
-                        .filter(|b| !b.is_empty() && asked.insert(b.to_string()))
-                        .map(str::to_string)
-                        .collect();
-                    new.extend(bases);
-                }
-                let new_aliases: Vec<String> = (aliases.into_iter())
-                    .filter(|w| ident(w) && !asked.contains(w) && asked_alias.insert(w.clone()))
-                    .collect();
-                let mut missing: Vec<PathBuf> = Vec::new();
-                if !new.is_empty() || !new_aliases.is_empty() {
-                    if round >= MAX_RULE_ROUNDS || loaded >= MAX_RULE_FILES {
-                        self.rules_cut = true;
-                    } else {
-                        missing = self.rule_declaring(&new, &new_aliases, &ex, rust);
-                        missing.retain(|p| !self.files.contains_key(p));
-                        if loaded + missing.len() > MAX_RULE_FILES {
-                            self.rules_cut = true;
-                            missing.truncate(MAX_RULE_FILES - loaded);
-                        }
-                    }
-                }
-                if missing.is_empty() {
-                    return (hits, unresolved);
-                }
-                loaded += missing.len();
-                self.load_files_parallel(&missing);
+                new.extend(bases);
             }
-            (Vec::new(), 0)
-        })
+            let new_aliases: Vec<String> = (aliases.into_iter())
+                .filter(|w| ident(w) && !asked.contains(w) && asked_alias.insert(w.clone()))
+                .collect();
+            let mut missing: Vec<PathBuf> = Vec::new();
+            if !new.is_empty() || !new_aliases.is_empty() {
+                if round >= MAX_RULE_ROUNDS || loaded >= MAX_RULE_FILES {
+                    self.rules_cut = true;
+                } else {
+                    missing = self.rule_declaring(&new, &new_aliases, &ex, rust);
+                    missing.retain(|p| !self.files.contains_key(p));
+                    if loaded + missing.len() > MAX_RULE_FILES {
+                        self.rules_cut = true;
+                        missing.truncate(MAX_RULE_FILES - loaded);
+                    }
+                }
+            }
+            if missing.is_empty() {
+                return (hits, unresolved);
+            }
+            loaded += missing.len();
+            self.load_files_parallel(&missing);
+        }
+        (Vec::new(), 0)
     }
 
     /// The type the rules give `recv`, read at `call` in `facts`' file, and how: pinned as
@@ -1430,6 +1437,14 @@ impl QuerySession {
             (false, true) => decl_pattern(names, false, rust),
             _ => alias,
         };
+        // C# (VB.NET's matched in any case): a type's declaration, an alias included, has its
+        // keyword before the name.
+        if ex.contains(&"cs") {
+            pat = format!(
+                r"(?m-u)\b(?:class|struct|interface|enum|record|structure|module)\s+(?:(?:class|struct)\s+)?(?:{0})\b|\bdelegate\s[^;(]*\b(?:{0})\s*[(<]|\busing\s+(?:{0})\s*=",
+                esc(&[names, aliases].concat())
+            );
+        }
         // Go: a spec of a `var (` or `const (` block (`\tTools Category = iota`, `\tEpoch T`).
         if ex.contains(&"go") && !names.is_empty() {
             let spec = format!(

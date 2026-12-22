@@ -19,9 +19,9 @@ use crate::lang::{
 };
 use crate::sandbox::validate_path_within_root;
 use crate::search::{
-    CandidateScan, cached_source_files, filter_paths_matching, find_candidate_files,
-    find_candidate_files_in, is_non_prod_path, regex_escape, scan_owner_and_symbol,
-    with_scan_cache, word_pattern,
+    CandidateScan, ScanCacheGuard, cached_source_files, filter_paths_matching,
+    find_candidate_files, find_candidate_files_in, is_non_prod_path, open_scan_cache, regex_escape,
+    scan_cached, scan_owner_and_symbol, word_pattern,
 };
 use crate::text::{has_word, is_ident, is_ident_dollar, line_of};
 
@@ -520,6 +520,8 @@ struct QuerySession {
     fn_alias_files: HashMap<String, Vec<PathBuf>>,
     /// An owner query's files naming the owner, for the receiver rules.
     rule_scan: Option<Vec<PathBuf>>,
+    /// The family's sources, read once for the declaration scans of the receiver rules.
+    scan_cache: Option<ScanCacheGuard>,
     /// The receiver rules stopped at `MAX_RULE_ROUNDS` or `MAX_RULE_FILES`.
     rules_cut: bool,
     /// Files naming the symbol were left unparsed (`MAX_SYMBOL_ONLY_PARSE`).

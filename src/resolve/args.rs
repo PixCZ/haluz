@@ -784,6 +784,11 @@ pub(super) const CS_SIMPLE: [&str; 14] = [
     "decimal", "bool", "string",
 ];
 
+/// Whether `t` is a C# keyword that names a type: no file declares it.
+pub(super) fn cs_keyword_type(t: &str) -> bool {
+    CS_SIMPLE.contains(&t) || matches!(t, "object" | "void" | "var" | "dynamic" | "nint" | "nuint")
+}
+
 /// A C# type name without `?` and `System.`, a framework name as its keyword.
 pub(super) fn cs_name(t: &str) -> &str {
     let t = t.strip_suffix('?').unwrap_or(t);

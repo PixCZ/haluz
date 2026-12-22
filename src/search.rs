@@ -150,7 +150,7 @@ static SCAN_CACHE: Mutex<Option<HashMap<ThreadId, ScanCache>>> = Mutex::new(None
 
 /// Ends a thread's scan cache, putting back the one it nested in (an impact run's, around a
 /// lookup's own).
-struct ScanCacheGuard(ThreadId, Option<ScanCache>);
+pub struct ScanCacheGuard(ThreadId, Option<ScanCache>);
 
 impl Drop for ScanCacheGuard {
     fn drop(&mut self) {
@@ -192,6 +192,12 @@ fn cache_ext_key(cache_exts: &[String], req_exts: &[String]) -> Option<String> {
 
 /// Installs an ephemeral per-thread scan cache for `root` across all lookups inside `f`.
 pub fn with_scan_cache<R>(root: &Path, extensions: &[&str], f: impl FnOnce() -> R) -> R {
+    let _drop_guard = open_scan_cache(root, extensions);
+    f()
+}
+
+/// [`with_scan_cache`] until the guard is dropped, on this thread.
+pub fn open_scan_cache(root: &Path, extensions: &[&str]) -> ScanCacheGuard {
     let tid = std::thread::current().id();
     let norm = normalize_exts(extensions);
     let mut outer = None;
@@ -206,8 +212,12 @@ pub fn with_scan_cache<R>(root: &Path, extensions: &[&str], f: impl FnOnce() -> 
             },
         );
     }
-    let _drop_guard = ScanCacheGuard(tid, outer);
-    f()
+    ScanCacheGuard(tid, outer)
+}
+
+/// Whether this thread's scan cache serves files of `extensions` under `root`.
+pub fn scan_cached(root: &Path, extensions: &[&str]) -> bool {
+    cache_snapshot_for(root, extensions).is_some()
 }
 
 struct CacheStateSnapshot {

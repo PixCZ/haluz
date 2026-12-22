@@ -1104,13 +1104,14 @@ fn parse_member_params(toks: &[Tok], mut idx: usize) -> (Vec<ParamDef>, usize) {
 
 fn parse_single_param(seg: &[Tok]) -> Option<ParamDef> {
     let mut i = skip_leading_attributes(seg);
-    let mut is_variadic = false;
+    let (mut is_variadic, mut is_optional) = (false, false);
     while i < seg.len() && seg[i].kind == TokKind::Ident {
         let lower = seg[i].text.to_ascii_lowercase();
         if lower == "paramarray" {
             is_variadic = true;
             i += 1;
         } else if matches!(lower.as_str(), "byval" | "byref" | "optional") {
+            is_optional |= lower == "optional";
             i += 1;
         } else {
             break;
@@ -1134,7 +1135,7 @@ fn parse_single_param(seg: &[Tok]) -> Option<ParamDef> {
         name,
         type_ref,
         is_variadic,
-        is_optional: false,
+        is_optional,
     })
 }
 

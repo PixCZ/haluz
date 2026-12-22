@@ -3094,8 +3094,8 @@ pub(super) fn solve(
     // Ask(h, "") <- Need(e), EKey(e, b), ExprType(b, t), let h = head(t).
     // Ask(tr, f) <- Ask(t, f), Implements(t, tr).
     // Want(h) <- Ask(h, _).
-    // Want(m) <- Need(e), ECallFree(e, m).
-    // Want(m) <- Query(_, m), Hit(_, 2).    (an untyped call counts while no other type has `m`)
+    // Want(m) <- !Flag(csharp), Need(e), ECallFree(e, m).    (C# has no free functions)
+    // Want(m) <- !Flag(csharp), Query(_, m), Hit(_, 2).    (an untyped call counts while no other type has `m`)
     // AliasWant(h) <- CallRecv(_, e), ExprType(e, t), let h = head(t), !TypeDecl(h).
     let known: HashSet<(Id, Id)> = (method_of.iter().map(|&(t, mm, _, _)| (t, mm)))
         .chain(field_name.iter().map(|&(tf, ())| tf))
@@ -3139,7 +3139,8 @@ pub(super) fn solve(
             .filter(|(e, _)| needed(e))
             .map(|&(_, mm)| mm)
             .chain(pkg_reads)
-            .chain(best.iter().any(|&(_, l, _, _)| l == 2).then_some(m));
+            .chain(best.iter().any(|&(_, l, _, _)| l == 2).then_some(m))
+            .filter(|_| !k.csharp);
         Relation::from_iter(ask_v.complete().iter().map(|&(h, _)| h).chain(free))
     };
     let aliases = (inp.call_recv.iter())

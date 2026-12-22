@@ -693,7 +693,7 @@ impl<'a> Builder<'a> {
     pub(super) fn is_cs(&self) -> bool {
         self.nominal
             && (self.homes.and_then(|h| h.files.get(self.fi)))
-                .is_some_and(|x| x.0.lang == LangId::CSharp)
+                .is_some_and(|x| matches!(x.0.lang, LangId::CSharp | LangId::VisualBasic))
     }
 
     /// C#: the call `name` that `site_of` reads, by the symbol `s` and the offset `at`.

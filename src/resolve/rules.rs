@@ -64,7 +64,8 @@ pub(super) fn family(l: LangId) -> (&'static [LangId], Flags) {
         C | Cpp => (&[C, Cpp], f(this, false, false)),
         // Kotlin and Scala declarations type Java calls; their own calls are not judged here.
         Java => (&[Java, Kotlin, Scala], f(this, false, false)),
-        CSharp => (&[CSharp], f(this, false, ext)),
+        // VB.NET declarations too, as Kotlin's for Java.
+        CSharp => (&[CSharp, VisualBasic], f(this, false, ext)),
         VisualBasic => (&[VisualBasic], f(this, false, ext)),
         Kotlin => (&[Kotlin], f(this, false, false)),
         Ruby => (&[Ruby], f(this, false, false)),
@@ -1157,7 +1158,7 @@ pub(super) fn callers<'a>(
                 }
                 (true, _) if x == consts.empty => "direct call".to_string(),
                 // Java, as the matcher words a method reached through a type that inherits it.
-                (true, 0) if nominal && x != consts.empty && !consts.os.contains(&x) => match how {
+                (true, 0) if nominal && !owner.is_empty() && !consts.os.contains(&x) => match how {
                     How::This => format!("{owner} (this/self)"),
                     _ => format!("inherited by {} ({})", shown(x), how_text(how)),
                 },
