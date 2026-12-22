@@ -224,12 +224,11 @@ impl QuerySession {
     }
 
     /// The receiver rules' mode in `lang`: by [`LangId::rules_mode`], or in development builds
-    /// off with `HALUZ_RULES=off`, or on for a language being moved (`HALUZ_RULES=java`).
+    /// off with `HALUZ_RULES=off`.
     pub(super) fn rules_mode(&self, lang: LangId) -> RulesMode {
         let dev = cfg!(debug_assertions).then(|| std::env::var("HALUZ_RULES").unwrap_or_default());
         match dev.as_deref() {
             Some("off") => RulesMode::Off,
-            Some("java") if lang == LangId::Java => RulesMode::Only,
             _ => lang.rules_mode(),
         }
     }
