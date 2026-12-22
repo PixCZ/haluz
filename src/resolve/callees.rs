@@ -644,7 +644,7 @@ pub fn resolve_callees(root: &Path, files: Vec<ChangedFile>) -> (Vec<(PathBuf, C
         .filter_map(|(i, c)| Some((changed.get(i)?, c)))
         .collect();
     let asks = (pending.iter())
-        .filter(|(f, _)| f.lang == LangId::Java)
+        .filter(|(f, _)| f.lang.typed_by_rules())
         .map(|(f, c)| (f.path.clone(), c.clone()))
         .collect();
     session.type_by_rules(asks);
@@ -764,7 +764,7 @@ impl QuerySession {
 
         let asks: Vec<rules::Ask> = (by_path.iter())
             .filter_map(|(p, syms)| Some((*p, syms, self.files.get(*p)?)))
-            .filter(|(.., f)| f.lang == LangId::Java)
+            .filter(|(.., f)| f.lang.typed_by_rules())
             .flat_map(|(p, syms, f)| {
                 (f.calls.iter())
                     .filter(|c| c.enclosing_symbol.is_some_and(|s| syms.contains(&s)))
@@ -829,15 +829,15 @@ impl QuerySession {
                             if operator_use && !on_element {
                                 continue;
                             }
-                            let java = facts.lang == LangId::Java && !on_element;
+                            let asked = facts.lang.typed_by_rules() && !on_element;
                             let value =
-                                java.then(|| self.rule_type(&facts, &value_site(call), recv));
+                                asked.then(|| self.rule_type(&facts, &value_site(call), recv));
                             let value = value.flatten().map(|(raw, _)| match pin_of(&raw) {
                                 Some(p) => raw[p.len() + 1..].to_string(),
                                 None => raw,
                             });
                             let collection = (!on_element
-                                && !java
+                                && !asked
                                 && self.is_collection_receiver(
                                     &facts,
                                     call.enclosing_symbol,

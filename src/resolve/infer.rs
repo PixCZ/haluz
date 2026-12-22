@@ -11,8 +11,7 @@ impl QuerySession {
         recv: &ReceiverExpr,
         depth: u8,
     ) -> Option<(String, String)> {
-        // The rules decide Java's types.
-        if facts.lang == LangId::Java {
+        if facts.lang.typed_by_rules() {
             return self.rule_type(facts, call, recv);
         }
         if self.too_deep(depth) {

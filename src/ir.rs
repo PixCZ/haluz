@@ -160,15 +160,24 @@ impl LangId {
 
     /// Whether the receiver rules (`resolve/rules.rs`) decide this language's call sites alone,
     /// chosen by measurement against the hand-written matcher on SCIP-indexed repositories
-    /// (Rust, C++, Go, Java) or, with no index to measure against, on compiler-confirmed cases
+    /// (Rust, C++, Go, Java, C#) or, with no index to measure against, on compiler-confirmed cases
     /// (Dart); the others stay off.
     pub fn rules_mode(self) -> RulesMode {
         match self {
-            LangId::Rust | LangId::Cpp | LangId::Go | LangId::Dart | LangId::Java => {
-                RulesMode::Only
-            }
+            LangId::Rust
+            | LangId::Cpp
+            | LangId::Go
+            | LangId::Dart
+            | LangId::Java
+            | LangId::CSharp => RulesMode::Only,
             _ => RulesMode::Off,
         }
+    }
+
+    /// Whether every question for a type (a callee's receiver, an argument) goes to the rules
+    /// too, not only the callers'.
+    pub fn typed_by_rules(self) -> bool {
+        matches!(self, LangId::Java | LangId::CSharp)
     }
 
     /// Languages where a file's own free function shadows same-named ones elsewhere. Not C/C++

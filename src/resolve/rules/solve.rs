@@ -1364,11 +1364,12 @@ pub(super) fn solve(
     let mut by: HashMap<Id, By> = HashMap::new();
     let mut objects: HashSet<Id> = HashSet::new();
     let mut unsure: HashSet<Id> = HashSet::new();
+    let mut elements: HashSet<Id> = HashSet::new();
     let operator = (strs.strs.get(m as usize))
         .is_some_and(|n| matches!(n.as_ref(), "op_Implicit" | "op_Explicit"));
     let (expr_type, f) = match k.csharp {
         true => {
-            let (typed, open) = {
+            let (typed, open, els) = {
                 let scope = Scope {
                     bound: &bound,
                     has_local: &|e| set(&has_local, e),
@@ -1395,10 +1396,13 @@ pub(super) fn solve(
                         by.insert(c, b);
                     }
                 }
+                let named: HashMap<Id, Id> = (inp.call_recv.iter())
+                    .map(|&(c, e)| (e, name_of_call(c)))
+                    .collect();
                 let typed = (need.iter())
-                    .flat_map(|&e| terms.shown(e, m))
+                    .flat_map(|&e| terms.shown(e, named.get(&e).copied().unwrap_or(m)))
                     .collect::<Vec<_>>();
-                (typed, terms.unsure)
+                (typed, terms.unsure, terms.elements)
             };
             objects = (strs.ids.iter())
                 .filter(|(t, _)| {
@@ -1408,6 +1412,7 @@ pub(super) fn solve(
                 .map(|(_, &i)| i)
                 .collect();
             unsure = open;
+            elements = els;
             fresh = Funcs::new(strs, false);
             (Relation::from_vec(typed), &fresh)
         }
@@ -1579,9 +1584,9 @@ pub(super) fn solve(
     let type_ref =
         |e: Id| (name_of.get(&e)).is_some_and(|&n| bare_name(e) && is_type_name(ty_name(e, n)));
     let mut elem_guess: HashSet<(Id, Id)> = HashSet::new();
-    // Java, C#: a library collection read as its element (`queue.take().getLogo()` keeps the
+    // Java: a library collection read as its element (`queue.take().getLogo()` keeps the
     // queue's type), but for the collection's own methods (`orders.size()`).
-    if k.only && !k.dart {
+    if k.only && !k.dart && !k.csharp {
         let rt = Relation::from_iter(
             (recv_t.iter().copied())
                 .filter(|&(t, _)| !get(&f.head, t).any(|h| set(&type_decl, h)))
@@ -2989,6 +2994,9 @@ pub(super) fn solve(
                 _ => How::Callback(m),
             };
             let of_value = |v: Id| {
+                if elements.contains(&v) {
+                    return Some(How::Element);
+                }
                 let cb = (inp
                     .e_cb
                     .iter()

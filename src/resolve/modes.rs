@@ -738,7 +738,7 @@ impl QuerySession {
         // Find calls among matched symbols / tokens.
         let mut calls: Vec<MatchedCall> = Vec::new();
         let asks = (candidates.iter())
-            .filter_map(|p| Some((p, self.files.get(p).filter(|f| f.lang == LangId::Java)?)))
+            .filter_map(|p| Some((p, self.files.get(p).filter(|f| f.lang.typed_by_rules())?)))
             .flat_map(|(p, f)| {
                 (f.calls.iter())
                     .filter(|c| tokens.contains(&c.callee_name))

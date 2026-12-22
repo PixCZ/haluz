@@ -12,9 +12,9 @@ use crate::ir::{
 };
 use crate::lang::{
     LanguageLayer, callback_param_locals, compact_signature, compact_text, constructor_call,
-    element_lambda_locals, find_enclosing_scope, memo_receiver, method_ref, named,
-    named_child_count, no_ws, node_span, node_text, project_element, receiver_link,
-    resolve_bounded_type_ref, unwrap_parens, written_params, written_type,
+    find_enclosing_scope, memo_receiver, method_ref, named, named_child_count, no_ws, node_span,
+    node_text, receiver_link, resolve_bounded_type_ref, unwrap_parens, written_params,
+    written_type,
 };
 
 pub struct CSharpLayer;
@@ -1337,11 +1337,7 @@ fn extract_invocation(
                 .map(|l| (i, l))
         }) {
             let params = lambda_param_names(lambda, src);
-            let mut locals = if member_parts(func).is_some() {
-                element_lambda_locals(&callee_name, r, lambda, &params)
-            } else {
-                Vec::new()
-            };
+            let mut locals = Vec::new();
             // `services.Configure<MailOptions>(o => ..)`: the options type the lambda fills in.
             let options = func
                 .child_by_field_name("name")
@@ -1435,9 +1431,6 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
             .child_by_field_name("type")
             .map(|t| TypeSource::Constructed(node_text(t, src).trim().to_string())),
         "invocation_expression" => {
-            if let Some(r) = same_receiver(node, src) {
-                return parse_receiver(r, src).map(TypeSource::ElementOf);
-            }
             if let Some(lookup @ ReceiverExpr::Lookup { .. }) = parse_receiver(node, src) {
                 return Some(TypeSource::Receiver(lookup));
             }
@@ -1601,24 +1594,9 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
             }
         }
         "invocation_expression" => {
-            if let Some(r) = same_receiver(node, src) {
-                return parse_receiver(r, src);
-            }
             let func = unwrap_parens(node.child_by_field_name("function")?);
             let arg_count = named_child_count(node.child_by_field_name("arguments"));
-            let projection = select_projection(node, src);
             let (name, receiver) = match member_parts(func) {
-                // `xs.Select(x => x.Child)`: see `project_element`; the object is parsed once.
-                Some((name, Some(expr))) if let Some((param, body)) = projection => {
-                    let base = parse_receiver(expr, src);
-                    if let Some(p) = base
-                        .as_ref()
-                        .and_then(|b| project_element(b, &param, parse_receiver(body, src)?))
-                    {
-                        return Some(p);
-                    }
-                    (name, base.map(Arc::new))
-                }
                 Some((name, expr)) => (
                     name,
                     expr.and_then(|e| parse_receiver(e, src)).map(Arc::new),
@@ -2296,47 +2274,6 @@ fn plain_name(name: Node<'_>) -> Node<'_> {
     }
 }
 
-/// `xs.Select(s => s)`: the receiver itself.
-fn same_receiver<'a>(inv: Node<'a>, src: &[u8]) -> Option<Node<'a>> {
-    let func = unwrap_parens(inv.child_by_field_name("function")?);
-    let name =
-        (func.kind() == "member_access_expression").then(|| func.child_by_field_name("name"))??;
-    let recv = func.child_by_field_name("expression")?;
-    let lambda = named(inv.child_by_field_name("arguments")?)
-        .into_iter()
-        .next()?
-        .named_child(0)?;
-    let body = lambda.child_by_field_name("body")?;
-    let identity = node_text(name, src) == "Select"
-        && lambda.kind() == "lambda_expression"
-        && lambda_param_names(lambda, src).first().map(String::as_str)
-            == Some(node_text(body, src));
-    identity.then_some(recv)
-}
-
-/// `Select(x => x.Child)`: its parameter and expression body.
-fn select_projection<'a>(inv: Node<'a>, src: &[u8]) -> Option<(String, Node<'a>)> {
-    let func = unwrap_parens(inv.child_by_field_name("function")?);
-    let name =
-        (func.kind() == "member_access_expression").then(|| func.child_by_field_name("name"))??;
-    if node_text(name, src) != "Select" {
-        return None;
-    }
-    let [arg] = named(inv.child_by_field_name("arguments")?)[..] else {
-        return None;
-    };
-    let lambda = arg
-        .named_child(0)
-        .filter(|l| l.kind() == "lambda_expression")?;
-    let body = lambda
-        .child_by_field_name("body")
-        .filter(|b| b.kind() != "block")?;
-    match &lambda_param_names(lambda, src)[..] {
-        [p] => Some((p.clone(), body)),
-        _ => None,
-    }
-}
-
 /// Type arguments of a called generic method (`Get<IRepo, int>` -> `IRepo, int`). Read from the
 /// callee, not by `parent()`, which costs a walk from the root: per link of a long chain.
 fn type_args(func: Node<'_>, src: &[u8]) -> Option<String> {
@@ -2533,7 +2470,7 @@ fn lambda_value(lambda: Node<'_>, src: &[u8]) -> Option<bool> {
 fn lambda_body(lambda: Node<'_>, src: &[u8]) -> Option<(usize, Arc<ReceiverExpr>)> {
     fn value(n: Node<'_>) -> bool {
         match n.kind() {
-            "identifier" | "this" | "object_creation_expression" => true,
+            "identifier" | "this" | "object_creation_expression" | "invocation_expression" => true,
             "member_access_expression" => n.child_by_field_name("expression").is_some_and(value),
             _ => false,
         }
@@ -2546,23 +2483,7 @@ fn lambda_body(lambda: Node<'_>, src: &[u8]) -> Option<(usize, Arc<ReceiverExpr>
         return None;
     }
     let body = lambda.child_by_field_name("body")?;
-    let call = body.kind() == "invocation_expression"
-        && body.child_by_field_name("function").is_some_and(|f| {
-            f.kind() == "identifier"
-                || (f.kind() == "member_access_expression"
-                    && f.child_by_field_name("expression").is_some_and(value))
-        })
-        && body.child_by_field_name("arguments").is_some_and(|args| {
-            named(args).into_iter().all(|a| {
-                named(a).into_iter().all(|e| {
-                    !matches!(
-                        e.kind(),
-                        "lambda_expression" | "anonymous_method_expression"
-                    )
-                })
-            })
-        });
-    if !value(body) && !call {
+    if !value(body) {
         return None;
     }
     let expr = parse_receiver(body, src)?;

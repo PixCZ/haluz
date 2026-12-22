@@ -849,9 +849,12 @@ impl QuerySession {
                     &HashSet::new(),
                     Some(&o),
                 );
-                self.rule_args = (arg_types.into_iter())
-                    .filter_map(|((fi, ci), t)| Some(((facts.get(fi)?.0.path.clone(), ci), t)))
-                    .collect();
+                // A run that only types receivers leaves the listed calls' arguments alone.
+                if only.asks.is_none() {
+                    self.rule_args = (arg_types.into_iter())
+                        .filter_map(|((fi, ci), t)| Some(((facts.get(fi)?.0.path.clone(), ci), t)))
+                        .collect();
+                }
                 let hits: Vec<RuleRow> = (hits.into_iter())
                     .filter_map(|(fi, ci, l, r)| Some((facts.get(fi)?.0.path.clone(), ci, l, r)))
                     .collect();
@@ -920,13 +923,21 @@ impl QuerySession {
         self.rule_types.get(&key).cloned().flatten()
     }
 
-    /// Types the receivers of the Java sites among `asks` with the rules, in one run.
+    /// Types the receivers of the sites among `asks` in the languages the rules type
+    /// ([`LangId::typed_by_rules`]), in one run for each.
     pub(super) fn type_by_rules(&mut self, asks: Vec<rules::Ask>) {
+        for lang in [LangId::Java, LangId::CSharp] {
+            let of = |(p, _): &&rules::Ask| self.files.get(p).is_some_and(|f| f.lang == lang);
+            let own = asks.iter().filter(of).cloned().collect();
+            self.type_family(lang, own);
+        }
+    }
+
+    fn type_family(&mut self, lang: LangId, asks: Vec<rules::Ask>) {
         let mut keys = Vec::new();
         let mut new: Vec<rules::Ask> = Vec::new();
         for (path, site) in asks {
-            let java = (self.files.get(&path)).is_some_and(|f| f.lang == LangId::Java);
-            let Some(recv) = site.receiver.as_ref().filter(|_| java) else {
+            let Some(recv) = site.receiver.as_ref() else {
                 continue;
             };
             let key = rule_type_key(&path, &site, recv);
@@ -955,7 +966,7 @@ impl QuerySession {
         };
         // A cut here leaves receivers untyped; it says nothing about the listed callers.
         let cut = self.rules_cut;
-        let (rows, _) = self.rule_rows(None, "", LangId::Java, only);
+        let (rows, _) = self.rule_rows(None, "", lang, only);
         self.rules_cut = cut;
         for (_, i, _, text) in rows {
             let Some((ty, how)) = text.rsplit_once(" (") else {

@@ -696,6 +696,50 @@ impl<'a> Builder<'a> {
                 .is_some_and(|x| x.0.lang == LangId::CSharp)
     }
 
+    /// C#: the call `name` that `site_of` reads, by the symbol `s` and the offset `at`.
+    fn find_site(
+        &mut self,
+        name: &str,
+        argc: Option<usize>,
+        arg: Option<(usize, bool)>,
+        s: Id,
+        at: usize,
+        links: usize,
+    ) -> Option<&'a CallSite> {
+        let f = self.homes.and_then(|h| h.files.get(self.fi))?.0;
+        let sym = s.checked_sub(self.sym_base).map(|i| i as usize);
+        let sym = sym.filter(|&i| i < f.symbols.len());
+        if self.sites.0 != self.fi || self.sites.1.is_empty() {
+            let mut by: HashMap<&'a str, Vec<&'a CallSite>> = HashMap::new();
+            for c in &f.calls {
+                by.entry(c.callee_name.as_str()).or_default().push(c);
+            }
+            self.sites = (self.fi, by);
+        }
+        let is_lambda = |c: &CallSite, i: usize| {
+            let a = match c.args.get(i) {
+                Some(ArgExpr::Named { value, .. }) => Some(value.as_ref()),
+                a => a,
+            };
+            matches!(a, Some(ArgExpr::Lambda { at: l, .. }) if *l == at)
+        };
+        (self.sites.1.get(name).into_iter().flatten())
+            .filter(|c| argc.is_none_or(|n| c.args.len() == n))
+            .filter(|c| match arg {
+                Some((i, false)) => is_lambda(c, i),
+                Some((_, true)) => c.byte_offset <= at,
+                None => c.byte_offset >= at,
+            })
+            .min_by_key(|c| {
+                (
+                    c.enclosing_symbol != sym,
+                    c.byte_offset.abs_diff(at),
+                    arg.is_none() && site_links(c) != links,
+                )
+            })
+            .copied()
+    }
+
     /// C#: the call `name(..)` of `argc` arguments that the expression `e` is read from: the
     /// call itself, asked at `at` (a chain link starts where its chain starts, a local's value
     /// after its name), or the one argument `arg` of which is the lambda whose parameter `e` is
@@ -710,41 +754,8 @@ impl<'a> Builder<'a> {
         s: Id,
         at: usize,
     ) {
-        let Some(f) = (self.homes.and_then(|h| h.files.get(self.fi))).map(|x| x.0) else {
-            return;
-        };
-        let sym = s.checked_sub(self.sym_base).map(|i| i as usize);
-        let sym = sym.filter(|&i| i < f.symbols.len());
-        if self.sites.0 != self.fi || self.sites.1.is_empty() {
-            let mut by: HashMap<&'a str, Vec<&'a CallSite>> = HashMap::new();
-            for c in &f.calls {
-                by.entry(c.callee_name.as_str()).or_default().push(c);
-            }
-            self.sites = (self.fi, by);
-        }
         let links = self.links.get(&e).copied().unwrap_or(1);
-        let is_lambda = |c: &CallSite, i: usize| {
-            let a = match c.args.get(i) {
-                Some(ArgExpr::Named { value, .. }) => Some(value.as_ref()),
-                a => a,
-            };
-            matches!(a, Some(ArgExpr::Lambda { at: l, .. }) if *l == at)
-        };
-        let site: Option<&'a CallSite> = (self.sites.1.get(name).into_iter().flatten())
-            .filter(|c| argc.is_none_or(|n| c.args.len() == n))
-            .filter(|c| match arg {
-                Some((i, false)) => is_lambda(c, i),
-                Some((_, true)) => c.byte_offset <= at,
-                None => c.byte_offset >= at,
-            })
-            .min_by_key(|c| {
-                (
-                    c.enclosing_symbol != sym,
-                    c.byte_offset.abs_diff(at),
-                    arg.is_none() && site_links(c) != links,
-                )
-            })
-            .copied();
+        let site = self.find_site(name, argc, arg, s, at, links);
         let Some(site) = site.filter(|_| self.arg_depth < 16) else {
             return;
         };
@@ -1246,7 +1257,13 @@ impl<'a> Builder<'a> {
                 arg_index,
                 param_index,
             } if self.homes.is_some() && (param_index.is_some() || self.is_cs()) => {
-                let b = receiver.as_ref().map(|r| self.recv(r, s, at));
+                // C#: the receiver is before the lambda, so its calls are read from the site's start.
+                let arg = Some((*arg_index, param_index.is_none()));
+                let site = (self.is_cs())
+                    .then(|| self.find_site(method, Some(*arg_count), arg, s, at, 1))
+                    .flatten();
+                let from = site.map_or(at, |c| c.byte_offset);
+                let b = receiver.as_ref().map(|r| self.recv(r, s, from));
                 let e = self.node(s, at);
                 let m = self.s.id(method);
                 // C#: no index is the `out var` itself.
@@ -1257,7 +1274,6 @@ impl<'a> Builder<'a> {
                 }
                 if self.is_cs() {
                     self.i.e_argc.insert(e, *arg_count);
-                    let arg = Some((*arg_index, param_index.is_none()));
                     self.site_of(e, method, Some(*arg_count), arg, s, at);
                     return e;
                 }

@@ -73,6 +73,8 @@ pub(super) struct Terms<'x, 'a> {
     open: HashSet<Id>,
     /// `a ?? b` with an operand of unknown type, and what is assigned it.
     pub(super) unsure: HashSet<Id>,
+    /// A lambda's parameter that holds what the receiver of a library's method holds.
+    pub(super) elements: HashSet<Id>,
     /// The names that are a type's, not a value's.
     type_refs: HashSet<Id>,
     walks: HashMap<String, Vec<String>>,
@@ -245,6 +247,7 @@ impl<'x, 'a> Terms<'x, 'a> {
             done: HashMap::new(),
             open: HashSet::new(),
             unsure: HashSet::new(),
+            elements: HashSet::new(),
             type_refs: HashSet::new(),
             walks: HashMap::new(),
             s,
@@ -432,15 +435,6 @@ impl<'x, 'a> Terms<'x, 'a> {
         }
         let h = plain(head(&inner));
         let list = |x: &str| Some(format!("IEnumerable<{x}>"));
-        // `xs.Select(x => x.F)` is read as `xs.F` (`parse_receiver`).
-        if self.decl(head(&inner)).is_none()
-            && let Some(v) = self.view(&inner, "IEnumerable")
-            && let [x] = args(&v)[..]
-            && self.decl(head(x)).is_some()
-            && let Some(r) = self.member(x, f)
-        {
-            return list(&r);
-        }
         match (f, dictionary(&inner), &args(&inner)[..]) {
             ("Keys", Some((k, _)), _) => list(k),
             ("Values", Some((_, v)), _) => list(v),
@@ -1240,7 +1234,8 @@ impl<'x, 'a> Terms<'x, 'a> {
                 .into_iter()
                 .collect();
         }
-        if i != 0 || j != 0 {
+        // `xs.Sort((a, b) => ..)`: both are elements.
+        if i != 0 || j != 0 && !(j == 1 && mm == "Sort") {
             return Vec::new();
         }
         // Moq `mock.Setup(r => ..)` gives the mocked type; any other library method what the
@@ -1250,7 +1245,10 @@ impl<'x, 'a> Terms<'x, 'a> {
         }
         match args(&inner).is_empty() && inner == trim(&t) {
             true => Vec::new(),
-            false => self.element(&inner, true).into_iter().collect(),
+            false => {
+                self.elements.insert(e);
+                self.element(&inner, true).into_iter().collect()
+            }
         }
     }
 
@@ -1347,6 +1345,8 @@ impl<'x, 'a> Terms<'x, 'a> {
         }
         (ts.into_iter())
             .map(|t| match split_outer(self.text(t)) {
+                // §17.2: an array's members are `System.Array`'s, never its elements'.
+                _ if trim(self.text(t)).ends_with(']') => (e, self.id("Array@_lib".into())),
                 (Some(_), n) => (e, self.id(n.to_string())),
                 _ => (e, t),
             })

@@ -78,7 +78,7 @@ impl QuerySession {
         call: &CallSite,
         arg: &ArgExpr,
     ) -> Option<String> {
-        if facts.lang == LangId::Java
+        if facts.lang.typed_by_rules()
             && let Some(site) = java_arg_site(call, arg)
         {
             let (ty, _) = self.rule_type(facts, &site, site.receiver.as_ref()?)?;

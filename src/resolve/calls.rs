@@ -223,12 +223,11 @@ impl QuerySession {
     }
 
     /// The receiver rules' mode in `lang`: by [`LangId::rules_mode`], or in development builds
-    /// off with `HALUZ_RULES=off`, on for C# with `HALUZ_RULES=csharp`.
+    /// off with `HALUZ_RULES=off`.
     pub(super) fn rules_mode(&self, lang: LangId) -> RulesMode {
         let dev = cfg!(debug_assertions).then(|| std::env::var("HALUZ_RULES").unwrap_or_default());
         match dev.as_deref() {
             Some("off") => RulesMode::Off,
-            Some("csharp") if lang == LangId::CSharp => RulesMode::Only,
             _ => lang.rules_mode(),
         }
     }
@@ -408,7 +407,8 @@ impl QuerySession {
                 LangId::Java | LangId::CSharp => self.cs_overloads(lang, symbol, arg_types, defs),
                 _ => Vec::new(),
             };
-            let asks = (found.iter())
+            // (C# arguments: the run that found the calls typed them, `rule_args`.)
+            let asks = (found.iter().filter(|_| lang == LangId::Java))
                 .filter_map(|(ci, c)| Some((c, self.files.get(&c.path)?.calls.get(*ci)?)))
                 .flat_map(|(c, call)| {
                     (call.args.iter())
@@ -1729,7 +1729,7 @@ impl QuerySession {
                     .any(|t| t.fields.iter().any(|m| eq_name(&m.name, symbol, true)))
         });
         let asks = (candidates.iter())
-            .filter_map(|p| Some((p, self.files.get(p).filter(|f| f.lang == LangId::Java)?)))
+            .filter_map(|p| Some((p, self.files.get(p).filter(|f| f.lang.typed_by_rules())?)))
             .flat_map(|(p, f)| {
                 (f.method_refs.iter())
                     .filter(|r| r.callee_name == symbol)

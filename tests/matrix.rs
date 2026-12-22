@@ -4049,7 +4049,11 @@ public static class Registrar {
                 "c.IsOpen()",
                 "exact: extension on Crate",
             ),
-            Has("Registrar.IsOpen", "big.IsOpen()", "probable"),
+            Has(
+                "Registrar.IsOpen",
+                "big.IsOpen()",
+                "exact: extension on BigCrate",
+            ),
             Has("Registrar.IsOpen", "Find().IsOpen()", "unresolved"),
         ],
     },
@@ -5038,6 +5042,46 @@ class App {
             Has("App.Helper", "Helper(3)", "exact: App"),
             Has("Storage.Save", "p.Save(1)", "exact: Storage"),
             Has("Storage.Save", "q.Save(2)", "exact: Storage"),
+        ],
+    },
+    // C# lambdas: a parameter is its own call's (a second `s` below), a body may be any call, and
+    // a sequence is not its element.
+    Case {
+        lang: "csharp-rules-lambdas",
+        files: &[(
+            "A.cs",
+            r#"using System; using System.Linq; using System.Collections.Generic;
+class Wheel { public Wheel Next; public void Tag() {} public void Go() {} }
+class Cart { public Wheel Spare; }
+class Lot { public List<Cart> Carts; public List<Wheel> All; public Wheel Get(Func<Wheel, bool> f) => null; }
+static class Marks { public static void Tag(this IEnumerable<Wheel> ws) {} }
+static class Inf { public static R Map<S, R>(S s, Func<S, R> f) { return f(s); } }
+class S {
+    void A(Lot lot, IEnumerable<Wheel> w) {
+        w.Tag(); // param
+        lot.Carts.Select(c => c.Spare).Tag(); // projection
+        Inf.Map(lot, l => l.Carts.Select(c => c.Spare)).Tag(); // nested
+    }
+    void B(IEnumerable<Wheel> l) { l.Select(s => s).ToList().ForEach(s => s.Go()); } // same name
+    void C(IEnumerable<Wheel> l) { l.Select(s => s.Next).ToList().ForEach(z => z.Go()); } // member
+    void D(Lot q) {
+        Inf.Map(q, z => z.Get(c => true)).Go(); // body lambda
+        Inf.Map(q, z => z.All.Where(c => true).First()).Go(); // body chain
+        q.All.Sort((a, b) => { b.Go(); return 0; }); // comparer
+    }
+}
+"#,
+        )],
+        checks: &[
+            Not("Wheel.Tag", "", ""),
+            Has("Marks.Tag", "// param", "exact"),
+            Has("Marks.Tag", "// projection", "exact"),
+            Has("Marks.Tag", "// nested", "exact"),
+            Has("Wheel.Go", "// same name", "exact: Wheel (element)"),
+            Has("Wheel.Go", "// member", "exact: Wheel (element)"),
+            Has("Wheel.Go", "// body lambda", "exact"),
+            Has("Wheel.Go", "// body chain", "exact"),
+            Has("Wheel.Go", "// comparer", "exact"),
         ],
     },
     // C# indexers: `this[int i]` is a def, `obj[i]` calls it.
@@ -16788,8 +16832,8 @@ class Program
             Has("Ov.F(B)", "Ov.F(null);", "exact"),
             Not("Ov.F(A)", "Ov.F(null);", ""),
             Not("Ov.F(object)", "Ov.F(null);", ""),
-            Has("Ov.F(A)", "Ov.F(Make());", "probable"),
-            Has("Ov.F(B)", "Ov.F(Make());", "probable"),
+            Has("Ov.F(A)", "Ov.F(Make());", "exact"),
+            Not("Ov.F(B)", "Ov.F(Make());", ""),
         ],
     },
     Case {
@@ -17550,7 +17594,7 @@ class K
             Not("C2.M", "// two", ""),
             Has("C1.M", "// viavar", "exact"),
             Not("C2.M", "// viavar", ""),
-            Has("C2.M", "// call", "probable"),
+            Has("C2.M", "// call", "exact"),
             Has("C1.M", "// same", "exact"),
         ],
     },
@@ -18388,7 +18432,7 @@ class Shop
             Has("Cart.Tag", "// new-plain", "exact"),
             Not("Wheel.Tag", "// new-plain", ""),
             Not("Wheel.Tag", "// out-projection", ""),
-            Has("Marks.Tag", "// out-projection", "probable"),
+            Has("Marks.Tag", "// out-projection", "exact"),
             Has("Inf.Take(List<Wheel>)", "// take", "exact"),
             Not("Inf.Take(List<Cart>)", "// take", ""),
         ],
@@ -19239,6 +19283,97 @@ class Use3 {
             Has("Person5.Hi5", "// cls-base", "inherited by Emp5"),
             Not("Person3.Hi", "// other", ""),
             Has("Other.Hi", "// other", "exact"),
+        ],
+    },
+    // Checked with dotnet 11: each line binds as listed here.
+    Case {
+        lang: "csharp-rules-values",
+        files: &[(
+            "Vals.cs",
+            r#"using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+namespace Vals {
+public enum Media { Video, Audio }
+public class Item {
+    public Item Own() => this;
+    public void Hi() {}
+    public string Text(int a) => "";
+    public override string ToString() => "";
+}
+public class Video : Item {}
+public static class Ext {
+    public static int Mark(this Item i, int t) => t;
+    public static int Shout(this string s) => 0;
+    public static int Count2(this IEnumerable<Item> xs) => 0;
+    public static T? First1<T>(this IReadOnlyList<T>? s) => default;
+    extension(Math) { public static int Twice(int x) => 2 * x; }
+}
+public interface IPre<in T> where T : notnull { Task Process(T request, int t); }
+public class Pipe<T> where T : notnull {
+    private readonly IEnumerable<IPre<T>> _pre = null!;
+    public async Task Run(T request) {
+        foreach (var p in _pre) { await p.Process(request, 1).ConfigureAwait(false); } // open-field
+    }
+}
+public class Bag<T> where T : Item {
+    private List<T> _all = new();
+    void Each() { foreach (var x in _all) x.Hi(); } // bounded-element
+}
+public interface IGet { Item Get(int id); T Get<T>(int id) where T : class; }
+public interface IFetch {}
+public interface IFetch<T> : IFetch { int Fetch(T item); }
+public class ItemFetch : IFetch<Item> { public int Fetch(Item item) => 1; }
+public class Take {
+    private static void ByList(IReadOnlyList<string> names, int n) {}
+    private static int Pick(List<Item> xs) => 0;
+    private static int Pick(IEnumerable<Item> xs) => 1;
+    async Task<IEnumerable<Item>> Load() { await Task.Yield(); return Array.Empty<Item>(); }
+    async Task Go(Item a, IEnumerable<Item> xs, IReadOnlyList<Item> ro, Tuple<int, Item> pair, IGet get, IFetch<Item> f) {
+        var parent = a.Own() ?? a;
+        parent.Mark(1); // named-parent
+        Array.Empty<Item>().Count2(); // empty-array
+        Enumerable.Empty<Item>().Count2(); // empty-seq
+        (await Load()).ToList().Count2(); // awaited-list
+        Math.Twice(3); // static-extension
+        xs.Where(x => x != a).First().Hi(); // first-element
+        pair.Item2.Hi(); // tuple-item
+        get.Get(3).Hi(); // non-generic-get
+        f.Fetch(a); // same-name-generic
+        ro.First1(); // own-first
+        xs.Select(x => x.Text(1)).First().Shout(); // selected-text
+        ByList(xs.Select(x => x.Text(2)).ToList(), xs.Count() - 1); // list-argument
+        Pick(xs.Where(x => x != a)); // pick-seq
+        Pick(xs.Where(x => x != a).ToList()); // pick-list
+        Media.Video.ToString(); // enum-value
+        Guid.NewGuid().ToString(); // outside-value
+    }
+}
+}
+"#,
+        )],
+        checks: &[
+            Has("IPre.Process", "// open-field", "exact"),
+            Has("Item.Hi", "// bounded-element", "exact"),
+            Has("Ext.Mark", "// named-parent", "exact"),
+            Has("Ext.Count2", "// empty-array", "exact"),
+            Has("Ext.Count2", "// empty-seq", "exact"),
+            Has("Ext.Count2", "// awaited-list", "exact"),
+            Has("Ext.Twice", "// static-extension", "exact"),
+            Has("Item.Hi", "// first-element", "exact"),
+            Has("Item.Hi", "// tuple-item", "exact"),
+            Has("Item.Hi", "// non-generic-get", "exact"),
+            Has("ItemFetch.Fetch", "// same-name-generic", "hierarchy"),
+            Has("Ext.First1", "// own-first", "exact"),
+            Has("Ext.Shout", "// selected-text", "exact"),
+            Has("Take.ByList", "// list-argument", "exact"),
+            Has("Take.Pick(IEnumerable<Item>)", "// pick-seq", "exact"),
+            Not("Take.Pick(List<Item>)", "// pick-seq", ""),
+            Has("Take.Pick(List<Item>)", "// pick-list", "exact"),
+            Not("Take.Pick(IEnumerable<Item>)", "// pick-list", ""),
+            Not("Item.ToString", "// enum-value", ""),
+            Not("Item.ToString", "// outside-value", ""),
         ],
     },
 ];
