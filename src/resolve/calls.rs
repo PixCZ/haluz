@@ -18,10 +18,10 @@ struct CallScope<'a> {
     elsewhere: HashSet<PathBuf>,
 }
 
-/// A call dropped (whether as an unresolved receiver) or kept (whether as an overload miss).
+/// A call dropped (whether as an unresolved receiver) or kept.
 enum CallVerdict {
     Drop(bool),
-    Keep(MatchedCall, bool),
+    Keep(MatchedCall),
 }
 
 impl QuerySession {
@@ -188,34 +188,16 @@ impl QuerySession {
             } else {
                 &[]
             };
-            let mut operator_uses: HashSet<usize> = HashSet::new();
             for call in &facts.calls {
                 if !wanted(&call.callee_name, ci) && !aliased(call) {
                     continue;
                 }
-                let (matched, overload_miss) =
-                    match self.match_one_call(&scope, path, &facts, call, ext_types) {
-                        // `n1 + n2` has a site per operand: one row per use.
-                        CallVerdict::Keep(..)
-                            if facts.lang == LangId::CSharp
-                                && crate::lang::csharp::is_operator_name(&call.callee_name)
-                                && !operator_uses.insert(call.byte_offset) =>
-                        {
-                            continue;
-                        }
-                        CallVerdict::Keep(matched, overload_miss) => (matched, overload_miss),
-                        CallVerdict::Drop(unresolved) => {
-                            filtered_out += 1;
-                            unresolved_out += usize::from(unresolved);
-                            continue;
-                        }
-                    };
-                match (&mut self.overload_misses, overload_miss) {
-                    (Some(misses), true) => {
+                match self.match_one_call(&scope, path, &facts, call, ext_types) {
+                    CallVerdict::Keep(matched) => calls.push(matched),
+                    CallVerdict::Drop(unresolved) => {
                         filtered_out += 1;
-                        misses.push(matched);
+                        unresolved_out += usize::from(unresolved);
                     }
-                    _ => calls.push(matched),
                 }
             }
         }
@@ -436,7 +418,9 @@ impl QuerySession {
                     return true;
                 }
                 if lang == LangId::CSharp && !overloads.is_empty() {
-                    let types = self.rule_args.get(&(c.path.clone(), *ci)).cloned();
+                    let untyped = || vec![None; call.args.len()];
+                    let types = (self.rule_args.get(&(c.path.clone(), *ci)).cloned())
+                        .unwrap_or_else(untyped);
                     match self.cs_binds(f, call, &overloads, types) {
                         Some(false) => return false,
                         None => c.confidence = c.confidence.max(Confidence::Probable),
@@ -719,22 +703,8 @@ impl QuerySession {
             ref home,
             ref elsewhere,
         } = scope;
-        if facts.lang == LangId::CSharp
-            && matches!(call.callee_name.as_str(), "op_Implicit" | "op_Explicit")
-        {
-            return self.cs_conversion(scope, path, facts, call);
-        }
         let ci = facts.lang.is_case_insensitive();
-        let mut overload_miss = false;
-        if self.cs_overload_miss(path, facts, call, owner_type, defs) {
-            if self.overload_misses.is_none() {
-                return CallVerdict::Drop(false);
-            }
-            // Judged like a call to keep, and counted out once, wherever it ends.
-            overload_miss = true;
-        }
         let mut confidence = Confidence::Exact;
-        let mut recv_base: Option<String> = None;
         let mut union_unsure = false;
 
         // TS: a bare call in a query on a module's free functions (`dflt.named`) is theirs only
@@ -766,59 +736,6 @@ impl QuerySession {
             }
             confidence = Confidence::Probable;
             "implicit member".to_string()
-        // C# §12.3.3: a call on a `dynamic` receiver is bound at run time, to any method of the
-        // name that its arguments fit; never to an extension method (§12.8.10.3, CS1973).
-        // shortcut: members of a dynamic value (`d.X.M()`) are not followed.
-        } else if facts.lang == LangId::CSharp
-            && owner_type.is_some()
-            && let Some(recv) = &call.receiver
-            && self
-                .receiver_declared_type(
-                    facts,
-                    call.enclosing_symbol,
-                    call.enclosing_type.as_deref(),
-                    call.byte_offset,
-                    recv,
-                )
-                .is_some_and(|raw| raw.split_whitespace().collect::<String>() == "dynamic")
-        {
-            if defs.iter().all(|d| d.def.trait_name.is_some())
-                || !defs.iter().any(|d| arity_fits(&d.def, call.args.len()))
-            {
-                return CallVerdict::Drop(false);
-            }
-            confidence = Confidence::Probable;
-            "dynamic receiver".to_string()
-        // C# §12.8.10.3: a receiver of a framework type (`List<C1>`, `C1[]`) takes an extension
-        // method through the interfaces it converts to.
-        } else if facts.lang == LangId::CSharp
-            && !ext_types.is_empty()
-            && let Some(recv) = &call.receiver
-            && let Some(raw) = self.receiver_declared_type(
-                facts,
-                call.enclosing_symbol,
-                call.enclosing_type.as_deref(),
-                call.byte_offset,
-                recv,
-            )
-            && !is_type_param(&normalize_type_name(&raw))
-            && let Some(verdict) = self.cs_extension_on(facts, call, &raw, defs)
-        {
-            let Some(label) = verdict else {
-                return CallVerdict::Drop(false);
-            };
-            let base = normalize_type_name(&raw);
-            if self.cs_nearer_extension(path, call, &base, defs) {
-                return CallVerdict::Drop(false);
-            }
-            confidence = label;
-            let how = (self.resolve_receiver_type(path, facts, call, recv, 0))
-                .map_or_else(|| "declared".to_string(), |(_, h)| h);
-            recv_base = Some(base.clone());
-            match label {
-                Confidence::Exact => format!("extension on {base} ({how})"),
-                _ => format!("extension? {base} ({how})"),
-            }
         } else if !ext_types.is_empty()
             && let Some(recv) = &call.receiver
             && self
@@ -898,7 +815,7 @@ impl QuerySession {
                     })
                     .or(resolved),
             }) else {
-                return CallVerdict::Drop(!overload_miss);
+                return CallVerdict::Drop(true);
             };
             // The type came from every loaded `send()` agreeing on its return type; the
             // receiver's own (`HttpClient.send`) may be another, unloaded one.
@@ -906,7 +823,6 @@ impl QuerySession {
                 confidence = Confidence::Probable;
             }
             let resolved_base = normalize_type_name(&resolved_ty);
-            recv_base = Some(resolved_base.clone());
             let pin = pin_of(&resolved_ty);
             // A library's type named like the repo's, pinned where it was written.
             if pin == Some(LIBRARY) {
@@ -1062,30 +978,7 @@ impl QuerySession {
                 {
                     return CallVerdict::Drop(false);
                 }
-                // C# §12.5, §12.6.4.2, §15.6.5: the receiver's static type says which declaration
-                // the call binds to. Only for a receiver type that is sure, and not for a
-                // collection typed as its element.
-                let bound = if facts.lang == LangId::CSharp
-                    && confidence == Confidence::Exact
-                    && let Some(owner) = owner_type
-                    && !self.is_collection_receiver(
-                        facts,
-                        call.enclosing_symbol,
-                        call.enclosing_type.as_deref(),
-                        call.byte_offset,
-                        recv,
-                    ) {
-                    let own: Vec<&SymbolDef> = defs
-                        .iter()
-                        .map(|d| &d.def)
-                        .filter(|s| {
-                            s.kind == SymbolKind::Method
-                                && s.trait_name.is_none()
-                                && s.owner_type.as_deref() == Some(owner)
-                        })
-                        .collect();
-                    self.cs_inherited_binding(facts, call, &resolved_base, owner, &own)
-                } else if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript
+                let bound = if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript
                     && confidence == Confidence::Exact
                     && let Some(owner) = owner_type
                 {
@@ -1102,12 +995,6 @@ impl QuerySession {
                         format!("{resolved_base} via hierarchy ({how})")
                     }
                 }
-            } else if facts.lang == LangId::CSharp
-                && cs_object_virtual(&resolved_base, call, owner_type, defs)
-            {
-                // §8.2.3: `o.ToString()` binds object's virtual; any repo override may run.
-                confidence = Confidence::Hierarchy;
-                format!("{resolved_base} via hierarchy ({how})")
             } else {
                 // `this object o` / `this T x` extend every type that has no own method
                 // of the name (instance methods win).
@@ -1133,27 +1020,6 @@ impl QuerySession {
                         });
                 if !on && !maybe {
                     return CallVerdict::Drop(false);
-                }
-                // C# §12.8.10.3: an extension method is tried only when no instance method takes
-                // the call, and those of the call's own namespace before imported ones. A
-                // collection is typed as its element, whose methods are not the receiver's.
-                if facts.lang == LangId::CSharp
-                    && !self.is_collection_receiver(
-                        facts,
-                        call.enclosing_symbol,
-                        call.enclosing_type.as_deref(),
-                        call.byte_offset,
-                        recv,
-                    )
-                {
-                    match self.cs_instance_takes(facts, call, &resolved_base) {
-                        Some(true) => return CallVerdict::Drop(false),
-                        None => confidence = Confidence::Probable,
-                        Some(false) => {}
-                    }
-                    if self.cs_nearer_extension(path, call, &resolved_base, defs) {
-                        return CallVerdict::Drop(false);
-                    }
                 }
                 if on {
                     format!("extension on {resolved_base} ({how})")
@@ -1384,28 +1250,7 @@ impl QuerySession {
             confidence = confidence.max(Confidence::Probable);
         }
 
-        // C#: the signature names one overload; the call is its only if it is the best of them all.
-        if facts.lang == LangId::CSharp && !overloads.is_empty() {
-            // A collection is typed as its element (`IQueryable<Item> q` -> `Item`): its own type is
-            // not known here.
-            let this = recv_base.clone().filter(|_| {
-                !call.receiver.as_ref().is_some_and(|r| {
-                    self.is_collection_receiver(
-                        facts,
-                        call.enclosing_symbol,
-                        call.enclosing_type.as_deref(),
-                        call.byte_offset,
-                        r,
-                    )
-                })
-            });
-            let verdict = self.cs_picks(facts, call, overloads, recv_base.as_deref(), this);
-            match verdict {
-                Some(true) => {}
-                Some(false) => return CallVerdict::Drop(false),
-                None => confidence = confidence.max(Confidence::Probable),
-            }
-        } else if let Some(expected_args) = arg_types {
+        if let Some(expected_args) = arg_types {
             let variadic = defs
                 .iter()
                 .any(|d| d.def.params.last().is_some_and(|p| p.is_variadic));
@@ -1437,173 +1282,7 @@ impl QuerySession {
             arity: (!call.args.iter().any(|a| matches!(a, ArgExpr::Named { .. })))
                 .then_some(call.args.len()),
         };
-        CallVerdict::Keep(matched, overload_miss)
-    }
-
-    /// C# overloads: whether no queried method can take the call, whatever its receiver
-    /// (`writer.WriteLineAsync()` on a `TextWriter` subclass overriding only the one-argument
-    /// form): it binds to another overload. Overrides share the owner's signature, so the owner's
-    /// own defs decide; subclass overloads are other methods.
-    fn cs_overload_miss(
-        &mut self,
-        path: &Path,
-        facts: &FileFacts,
-        call: &CallSite,
-        owner: Option<&str>,
-        defs: &[MatchedDef],
-    ) -> bool {
-        let Some(owner) = owner.filter(|_| {
-            facts.lang == LangId::CSharp
-                && !defs.is_empty()
-                && defs.iter().all(|d| d.def.kind == SymbolKind::Method)
-        }) else {
-            return false;
-        };
-        let owned = |d: &&MatchedDef| {
-            [&d.def.owner_type, &d.def.trait_name]
-                .iter()
-                .any(|o| o.as_deref() == Some(owner))
-        };
-        let own: Vec<&MatchedDef> = match defs.iter().any(|d| owned(&d)) {
-            true => defs.iter().filter(owned).collect(),
-            false => defs.iter().collect(),
-        };
-        // Only primitive parameters are judged: skip resolving arguments otherwise.
-        let judged =
-            (own.iter()).any(|d| d.def.params.iter().any(|p| cs_primitive_param(p).is_some()));
-        let arg_types: Vec<Option<String>> = (call.args.iter())
-            .map(|a| judged.then(|| self.resolve_arg_type(path, facts, call, a))?)
-            .collect();
-        !(own.iter()).any(|d| Self::cs_def_accepts(call, &d.def, &arg_types))
-    }
-
-    /// C# §12.6.4: whether `call` binds to one of `overloads` the query names. `a.Hi()` is
-    /// `Ext.Hi(a)` (§12.8.10.3): the receiver, of type `this`, fills the `this` parameter and only
-    /// extension methods compete; a receiver naming their static class (`recv`) is the static form.
-    fn cs_picks(
-        &self,
-        facts: &FileFacts,
-        call: &CallSite,
-        overloads: &[CsOverload],
-        recv: Option<&str>,
-        this: Option<String>,
-    ) -> Option<bool> {
-        let exts: Vec<CsOverload> = (overloads.iter())
-            .filter(|_| call.receiver.is_some())
-            .filter(|o| o.def.trait_name.as_deref().is_some_and(|c| recv != Some(c)))
-            .cloned()
-            .collect();
-        if exts.is_empty() {
-            return self.cs_binds(facts, call, overloads, None);
-        }
-        let mut shifted = call.clone();
-        shifted
-            .args
-            .insert(0, this.map_or(ArgExpr::Unknown, ArgExpr::Constructed));
-        shifted.ref_args <<= 1;
-        self.cs_binds(facts, &shifted, &exts, None)
-    }
-
-    /// C# §10.5.3-10.5.5: a conversion site (`receiver` = source `S`, the one argument = target
-    /// `T`) binds to the queried owner's `op_Implicit`/`op_Explicit` taking `S` and giving `T`.
-    // shortcut: bases of S/T declaring operators (§10.5.3), lifted `T?` conversions and "most
-    // specific" ranking among several fitting operators are not modelled.
-    fn cs_conversion(
-        &mut self,
-        scope: &CallScope,
-        path: &Path,
-        facts: &FileFacts,
-        call: &CallSite,
-    ) -> CallVerdict {
-        let (Some(owner), Some(recv), Some(ArgExpr::Constructed(target))) =
-            (scope.owner_type, call.receiver.as_ref(), call.args.first())
-        else {
-            return CallVerdict::Drop(false);
-        };
-        let target = normalize_type_name(target);
-        let source = match self.resolve_receiver_type(path, facts, call, recv, 0) {
-            Some((_, how)) if how == "static" => return CallVerdict::Drop(false),
-            Some((ty, _)) if pin_of(&ty) == Some(LIBRARY) => return CallVerdict::Drop(false),
-            Some((ty, _)) => Some(normalize_type_name(&ty)),
-            None => self
-                .receiver_declared_type(
-                    facts,
-                    call.enclosing_symbol,
-                    call.enclosing_type.as_deref(),
-                    call.byte_offset,
-                    recv,
-                )
-                .map(|raw| normalize_type_name(&raw)),
-        };
-        if self.is_collection_receiver(
-            facts,
-            call.enclosing_symbol,
-            call.enclosing_type.as_deref(),
-            call.byte_offset,
-            recv,
-        ) {
-            return CallVerdict::Drop(false);
-        }
-        // No conversion between a type and itself or its base.
-        if let Some(s) = &source {
-            for ty in [s, &target] {
-                let files = self.files_for_type(ty, facts);
-                self.load_files_parallel(&files);
-            }
-            if *s == target
-                || self.cs_subtype(s, &target) == Some(true)
-                || self.cs_subtype(&target, s) == Some(true)
-            {
-                return CallVerdict::Drop(false);
-            }
-        }
-        let mut best: Option<Confidence> = None;
-        for d in scope.defs.iter().filter(|d| {
-            d.def.name == call.callee_name && d.def.owner_type.as_deref() == Some(owner)
-        }) {
-            if d.def
-                .return_type
-                .as_ref()
-                .is_none_or(|r| normalize_type_name(&r.raw) != target)
-            {
-                continue;
-            }
-            let param = d
-                .def
-                .params
-                .first()
-                .and_then(|p| p.type_ref.as_ref())
-                .map(|t| normalize_type_name(&t.raw));
-            let conf = match (&source, &param) {
-                (Some(s), Some(p)) if s == p || self.cs_subtype(s, p) == Some(true) => {
-                    Confidence::Exact
-                }
-                (Some(_), Some(p)) if is_type_param(p) => Confidence::Probable,
-                (Some(_), _) => continue,
-                // Unsure is listed weakly, not dropped.
-                (None, _) => Confidence::Unresolved,
-            };
-            best = Some(best.map_or(conf, |b| b.min(conf)));
-        }
-        let Some(confidence) = best else {
-            return CallVerdict::Drop(false);
-        };
-        CallVerdict::Keep(
-            MatchedCall {
-                path: path.to_path_buf(),
-                line: call.line,
-                enclosing: enclosing_label(facts, call),
-                confidence,
-                reason: format!(
-                    "conversion {} -> {target}",
-                    source.as_deref().unwrap_or("?")
-                ),
-                snippet: self.call_snippet(path, call.byte_offset, call.line),
-                sort_rank: 0,
-                arity: None,
-            },
-            false,
-        )
+        CallVerdict::Keep(matched)
     }
 
     /// C# and Java: what a signature query (`Ov.F(A)`) competes among: every same-named method
@@ -1884,11 +1563,12 @@ impl QuerySession {
                             _ => None,
                         };
                         let verdict = params.and_then(|ps| {
+                            let types = ps.iter().cloned().map(Some).collect();
                             let call = CallSite {
                                 args: ps.into_iter().map(ArgExpr::Constructed).collect(),
                                 ..r.clone()
                             };
-                            self.cs_binds(&facts, &call, &overloads, None)
+                            self.cs_binds(&facts, &call, &overloads, types)
                         });
                         match verdict {
                             Some(true) => Some((conf, reason)),

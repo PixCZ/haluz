@@ -14,8 +14,8 @@ use crate::ir::{
     eq_ignore_case, is_zero, normalize_type_name, split_top_level, ts_union_members,
 };
 use crate::lang::{
-    all_extensions, csharp::STATIC_USING, for_path, line_from_byte, line_snippet_1based,
-    line_snippet_at, parse_files_parallel, read_source_utf8_or_cp1250, web::pascal_case,
+    all_extensions, for_path, line_from_byte, line_snippet_1based, line_snippet_at,
+    parse_files_parallel, read_source_utf8_or_cp1250, web::pascal_case,
 };
 use crate::sandbox::validate_path_within_root;
 use crate::search::{
@@ -54,8 +54,8 @@ use query::{
     looks_like_file_path, looks_like_sentence, parse_query, starts_uppercase,
 };
 use tables::{
-    BUILTIN_RECEIVER_TYPES, COLLECTION_OWN_METHODS, CS_FRAMEWORK_TYPES, CS_OBJECT_METHODS,
-    CsFramework, ELEMENT_PRESERVING_METHODS, EXTRA_TEXT_EXTENSIONS, GENERIC_FACTORY_METHODS,
+    BUILTIN_RECEIVER_TYPES, COLLECTION_OWN_METHODS, CS_FRAMEWORK_TYPES, CsFramework,
+    ELEMENT_PRESERVING_METHODS, EXTRA_TEXT_EXTENSIONS, GENERIC_FACTORY_METHODS,
     GENERIC_PRODUCER_NAMES, IGNORED_UNIVERSAL_TYPES, LIBRARY_GENERICS, MOCK_IDENTITY_METHODS,
     TRIVIAL_CALLEE_NAMES,
 };
@@ -730,17 +730,6 @@ fn wildcard_imports(src: &str) -> Vec<&str> {
         })
         .collect()
 }
-
-/// Moq methods whose first argument is a lambda over the mocked type.
-const MOQ_LAMBDA_METHODS: &[&str] = &[
-    "Setup",
-    "SetupGet",
-    "SetupSet",
-    "SetupSequence",
-    "Verify",
-    "VerifyGet",
-    "VerifySet",
-];
 
 /// The package dir of a type qualified by [`qualified_type`] (`progress` in `progress.Model`).
 fn type_package(ty: &str) -> Option<&str> {

@@ -55,11 +55,7 @@ impl QuerySession {
             }
         }
         let (cutoffs, blind_hits) = (self.depth_cutoffs, self.blind_hits);
-        let found = self
-            .resolve_receiver_type_uncached(file_path, facts, call, recv, depth)
-            // C# §8.3.11: a member chain through a tuple's element, which that walk (it reads
-            // fields of named types) gives up on.
-            .or_else(|| self.cs_tuple_chain(facts, call, recv));
+        let found = self.resolve_receiver_type_uncached(file_path, facts, call, recv, depth);
         let from = if self.depth_cutoffs == cutoffs {
             0
         } else {
@@ -95,38 +91,8 @@ impl QuerySession {
                     return Some((self.pinned_type(facts, tr, None), "this param".to_string()));
                 }
                 let inner = call.enclosing_type.as_ref()?;
-                let mut owner = outer_declaring(facts, inner, &call.callee_name)
+                let owner = outer_declaring(facts, inner, &call.callee_name)
                     .unwrap_or_else(|| inner.clone());
-                // C#: an inherited method, or a `using static` class's (`Helpers.Make()` as
-                // `Make()`), when the class itself declares none of that name.
-                if facts.lang == LangId::CSharp && !call.callee_name.is_empty() {
-                    // C# §12.8.4: the type's own and inherited members come
-                    // before those of the class around it.
-                    // shortcut: a base class that is not loaded is not seen; the containing
-                    // class's method is then taken as exact.
-                    let inherited = self.nearest_declaring(inner, &call.callee_name, facts);
-                    owner = if self.declares_method(facts, &inherited, &call.callee_name)
-                        || owner == *inner
-                    {
-                        inherited
-                    } else {
-                        self.nearest_declaring(&owner, &call.callee_name, facts)
-                    };
-                    if !self.declares_method(facts, &owner, &call.callee_name)
-                        && let Some(class) = facts
-                            .imports
-                            .iter()
-                            .filter(|i| i.module_path.starts_with(STATIC_USING))
-                            .map(|i| i.original_name.clone())
-                            .find(|c| {
-                                let files = self.files_for_type(c, facts);
-                                self.load_files_parallel(&files);
-                                self.declares_method(facts, c, &call.callee_name)
-                            })
-                    {
-                        owner = class;
-                    }
-                }
                 let owner = self.pin(facts, &owner.clone(), owner, Some(call.byte_offset));
                 Some((owner, "this/self".to_string()))
             }
@@ -281,21 +247,7 @@ impl QuerySession {
             ReceiverExpr::Field(base, field) => {
                 let (ty, _) =
                     self.resolve_receiver_type(file_path, facts, call, base, depth + 1)?;
-                let mut ty = self.resolve_field_type(&ty, field, file_path)?;
-                // `duo.Swap().First` of a `Duo<TRight, TLeft>`: the type argument, as the name
-                // and field-chain arms do.
-                if facts.lang == LangId::CSharp
-                    && is_type_param(&ty)
-                    && let Some(raw) = self.receiver_declared_type(
-                        facts,
-                        call.enclosing_symbol,
-                        call.enclosing_type.as_deref(),
-                        call.byte_offset,
-                        recv,
-                    )
-                {
-                    ty = self.pinned_type(facts, &TypeRef::from_raw(&raw), None);
-                }
+                let ty = self.resolve_field_type(&ty, field, file_path)?;
                 Some((ty, format!("field .{field}")))
             }
             ReceiverExpr::Element(inner) => {
@@ -331,73 +283,14 @@ impl QuerySession {
                         depth + 1,
                     )
                 {
-                    // C# §12.8.12.4: of several indexers the subscript's types pick one.
-                    // Undecided, or the picked one declares a type parameter (not substituted
-                    // here): the first indexer's type, but not sure (listed as probable).
-                    if facts.lang == LangId::CSharp
-                        && let Some((owner, _)) =
-                            self.resolve_receiver_type(file_path, facts, call, inner, depth + 1)
-                        && let Some(picked) =
-                            self.cs_indexer(facts, call, inner, &normalize_type_name(&owner))
-                    {
-                        let ty = match picked.filter(|raw| !is_type_param(raw)) {
-                            Some(raw) => self.pinned_type(facts, &TypeRef::from_raw(&raw), None),
-                            None => {
-                                self.blind_hits += 1;
-                                ret
-                            }
-                        };
-                        return Some((ty, "indexer".to_string()));
-                    }
                     return Some((ret, "indexer".to_string()));
                 }
                 self.resolve_receiver_type(file_path, facts, call, inner, depth + 1)
             }
-            // C# §12.20, §12.17: the operand type the other one converts to. Read as: the same
-            // type, or the base of the two (no user conversion exists between a class and its
-            // base, §15.10.4). One operand without a known type: the other's, not sure (probable).
-            // shortcut: only the two types' own files are loaded; a base further up in a file
-            // that is not loaded leaves unrelated-looking types without an answer.
-            ReceiverExpr::Either(x, y) => {
-                // An operand is a value: a type name (`Uri.Http` read as a nested type) is not.
-                let mut operand = |r: &ReceiverExpr| {
-                    self.resolve_receiver_type(file_path, facts, call, r, depth + 1)
-                        .filter(|(_, how)| how != "static")
-                };
-                let a = operand(x);
-                let b = operand(y);
-                let (ty, _) = match (a, b) {
-                    (Some(a), Some(b)) => {
-                        let (na, nb) = (normalize_type_name(&a.0), normalize_type_name(&b.0));
-                        if na == nb {
-                            // Same-named twins disagree, as in `resolve_local`.
-                            if pin_of(&a.0).zip(pin_of(&b.0)).is_some_and(|(p, q)| p != q) {
-                                return None;
-                            }
-                            a
-                        } else {
-                            for t in [&na, &nb] {
-                                let files = self.files_for_type(t, facts);
-                                self.load_files_parallel(&files);
-                            }
-                            if self.cs_subtype(&na, &nb) == Some(true) {
-                                b
-                            } else if self.cs_subtype(&nb, &na) == Some(true) {
-                                a
-                            } else {
-                                return None;
-                            }
-                        }
-                    }
-                    (Some(t), None) | (None, Some(t)) => {
-                        self.blind_hits += 1;
-                        t
-                    }
-                    (None, None) => return None,
-                };
-                Some((ty, "either operand".to_string()))
-            }
-            ReceiverExpr::Implicit | ReceiverExpr::Sql | ReceiverExpr::Unknown => None,
+            ReceiverExpr::Either(..)
+            | ReceiverExpr::Implicit
+            | ReceiverExpr::Sql
+            | ReceiverExpr::Unknown => None,
             ReceiverExpr::Lookup {
                 receiver,
                 method,
@@ -475,25 +368,6 @@ impl QuerySession {
                     None if factory => return type_arg(0),
                     _ => {}
                 }
-                // C# `Build<Maker>()`: the written type arguments in the method's result type; a
-                // constrained `T` (held as its bound) and `Shelf<T>` too.
-                if facts.lang == LangId::CSharp
-                    && let Some(raw) = self.call_raw(
-                        facts,
-                        call.enclosing_symbol,
-                        call.enclosing_type.as_deref(),
-                        call.byte_offset,
-                        receiver.as_deref(),
-                        method,
-                        *arg_count,
-                        Some(class),
-                    )
-                    && cs_tuple_elems(&raw).is_none()
-                    && let ty = self.pinned_type(facts, &TypeRef::from_raw(&raw), None)
-                    && !ty.is_empty()
-                {
-                    return Some((ty, format!("lookup {method}<>()")));
-                }
                 let ret = self.resolve_call_return_type(
                     file_path,
                     facts,
@@ -519,19 +393,6 @@ impl QuerySession {
                 )?;
                 if how == "super" && !call.callee_name.is_empty() {
                     return Some((self.nearest_declaring(&ty, &call.callee_name, facts), how));
-                }
-                if facts.lang == LangId::CSharp
-                    && matches!(how.as_str(), "param" | "static")
-                    && !call.callee_name.is_empty()
-                    && let Some(cons) = facts
-                        .generics
-                        .cs_constraints
-                        .iter()
-                        .find(|(i, n, _)| Some(*i) == call.enclosing_symbol && n == name)
-                        .map(|(_, _, c)| c.clone())
-                    && let Some(c) = self.cs_constraint_owner(facts, &cons, &call.callee_name)
-                {
-                    return Some((self.pinned_name(facts, &c), how));
                 }
                 // A field typed by a type parameter of a generic base (`T Sut` of `TestBase<T>`).
                 if is_type_param(&ty)
@@ -582,14 +443,6 @@ impl QuerySession {
                 };
                 let mut declared: Option<(usize, String)> = None;
                 for (i, field) in parts.iter().enumerate().skip(1) {
-                    // §8.3.12: `.Value` of a `Gauge?` is the `Gauge`.
-                    if facts.lang == LangId::CSharp
-                        && field == "Value"
-                        && self.cs_nullable_struct(facts, call, &parts[..i], &cur_type)
-                    {
-                        how = "field .Value".to_string();
-                        continue;
-                    }
                     cur_type = match self.resolve_field_type(&cur_type, field, file_path) {
                         Some(t) => t,
                         // `Outer.Inner.m()`: a nested type named through its enclosing one
@@ -852,10 +705,9 @@ impl QuerySession {
         if name.eq_ignore_ascii_case("this") || name.eq_ignore_ascii_case("self") {
             return enclosing_type.map(|t| (t.to_string(), "this/self".to_string()));
         }
-        // `super.m()`, C# `base.M()`, VB `MyBase.M()`: the base class, the first supertype the
+        // `super.m()`, VB `MyBase.M()`: the base class, the first supertype the
         // class names.
         if name == "super"
-            || (facts.lang == LangId::CSharp && name == "base")
             || (facts.lang == LangId::VisualBasic && name.eq_ignore_ascii_case("MyBase"))
         {
             let sup = facts
@@ -983,25 +835,6 @@ impl QuerySession {
             && let Some(found) = self.imported_value_type(facts, imp, depth)
         {
             return Some(found);
-        }
-
-        // C# `using static Util.Kind;` (§14.5.4): a bare `Red` is that type's member, unless the repo declares a type of the name.
-        if facts.lang == LangId::CSharp
-            && !std::iter::once(facts)
-                .chain(self.files.values())
-                .any(|f| f.types.iter().any(|t| t.name == name))
-        {
-            let classes: Vec<String> = facts
-                .imports
-                .iter()
-                .filter(|i| i.module_path.starts_with(STATIC_USING))
-                .map(|i| i.original_name.clone())
-                .collect();
-            for class in classes {
-                if let Some(ty) = self.resolve_field_type(&class, name, file_path) {
-                    return Some((ty, format!("field .{name}")));
-                }
-            }
         }
 
         // 4. Static/associated call on a type name (`UserService.save()` or `US.save()`), or SQL schema (`dbo.Proc`).
@@ -1140,31 +973,9 @@ impl QuerySession {
                     line: 0,
                     byte_offset,
                 };
-                // C# §8.3.11: an element of a tuple, read from the tuple type as written when
-                // the member is not found as a field of a named type.
-                let element = |this: &Self| {
-                    (facts.lang == LangId::CSharp).then_some(())?;
-                    let raw = this.receiver_declared_type(
-                        facts,
-                        enclosing_sym,
-                        enclosing_type,
-                        byte_offset,
-                        receiver,
-                    )?;
-                    cs_tuple_elems(&raw)?;
-                    let elem = this.member_raw(facts, &raw, field)?;
-                    let ty = this.pinned_type(facts, &TypeRef::from_raw(&elem), None);
-                    (!ty.is_empty() && !is_type_param(&ty))
-                        .then(|| (ty, format!("inferred field .{field}")))
-                };
-                let Some((base_ty, _)) =
-                    self.resolve_receiver_type(file_path, facts, &dummy_call, receiver, depth + 1)
-                else {
-                    return element(self);
-                };
-                let Some(mut field_ty) = self.resolve_field_type(&base_ty, field, file_path) else {
-                    return element(self);
-                };
+                let (base_ty, _) =
+                    self.resolve_receiver_type(file_path, facts, &dummy_call, receiver, depth + 1)?;
+                let mut field_ty = self.resolve_field_type(&base_ty, field, file_path)?;
                 if is_type_param(&field_ty)
                     && let Some(raw) = self
                         .receiver_declared_type(
@@ -1303,11 +1114,6 @@ impl QuerySession {
                     if tr.unwrapped.is_some() {
                         return Some((self.pinned_type(facts, &tr, None), "element".to_string()));
                     }
-                    if facts.lang == LangId::CSharp
-                        && let Some(el) = self.cs_query_element(facts, &raw)
-                    {
-                        return Some((el, "element".to_string()));
-                    }
                 }
                 // Collections unwrap to their element (`List<Storage>` -> `Storage`).
                 let (ty, _) =
@@ -1338,74 +1144,6 @@ impl QuerySession {
                     && receiver.is_none()
                     && param_index.is_some()
                     && self.ts_free_fn_bound(file_path, facts, method);
-                // Moq `mock.Setup(r => r.Get(1))` on a `Mock<IRepo<Order>>`: the lambda gets
-                // the mocked type, a library's generic the repo never declares.
-                let moq = || {
-                    let raw = self.receiver_declared_type(
-                        facts,
-                        enclosing_sym,
-                        enclosing_type,
-                        byte_offset,
-                        receiver.as_ref()?,
-                    )?;
-                    (facts.lang == LangId::CSharp
-                        && *arg_index == 0
-                        && *param_index == Some(0)
-                        && MOQ_LAMBDA_METHODS.contains(&method.as_str()))
-                    .then_some(())?;
-                    let inner = raw.trim().strip_prefix("Mock<")?.strip_suffix('>')?;
-                    Some(inner.trim().to_string())
-                };
-                // C# §12.7: `var (a, b) = e` takes a tuple apart by its elements (no method
-                // runs, §8.3.11) and any other value by `e.Deconstruct(out a, out b)`, which a
-                // positional record declares without writing it. `written`: the type of `e` as
-                // the source writes it; `declared` above has loaded the files it is read from.
-                let written = receiver
-                    .as_ref()
-                    .filter(|_| {
-                        facts.lang == LangId::CSharp
-                            && method == "Deconstruct"
-                            && param_index.is_none()
-                    })
-                    .and_then(|r| {
-                        self.receiver_declared_type(
-                            facts,
-                            enclosing_sym,
-                            enclosing_type,
-                            byte_offset,
-                            r,
-                        )
-                    });
-                if let Some(raw) = &written
-                    && let Some(elems) = cs_tuple_elems(raw)
-                {
-                    let (elem, _) = elems
-                        .get(*arg_index)
-                        .filter(|_| elems.len() == *arg_count)?;
-                    let ty = self.pinned_type(facts, &TypeRef::from_raw(elem), None);
-                    return (*elem != "var" && !ty.is_empty() && !is_type_param(&ty))
-                        .then(|| (ty, "tuple element".to_string()));
-                }
-                // C# §12.6.3.7: a lambda's parameter typed by a type parameter that the other
-                // arguments of the call, or the receiver's type arguments, fix. `declared` above
-                // has loaded the file the method is read from; `byte_offset` is the binding's
-                // declaration, the lambda's start, which the call is found by.
-                let lambda = || {
-                    let p = (*param_index).filter(|_| facts.lang == LangId::CSharp)?;
-                    let raw = self.lambda_param_raw(
-                        facts,
-                        enclosing_sym,
-                        enclosing_type,
-                        byte_offset,
-                        receiver.as_ref(),
-                        method,
-                        *arg_count,
-                        *arg_index,
-                        p,
-                    )?;
-                    let ty = self.pinned_type(facts, &TypeRef::from_raw(&raw), None);
-                    (!ty.is_empty()).then_some(ty)
-                };
                 let ts = names::code_lang(&facts.path, facts.lang) == LangId::TypeScript;
                 let mut declared = declared;
                 if ts && let Some(p) = *param_index {
@@ -1493,12 +1231,7 @@ impl QuerySession {
                     by_name.set(true);
                     Some(ty)
                 };
-                let ty = match declared.or_else(moq).or_else(lambda).or_else(ts_lambda) {
-                    Some(ty) => ty,
-                    // No `Deconstruct` method: a positional record's own. Only for a type the
-                    // source writes: a resolved name may stand for something else.
-                    None => self.cs_record_position(facts, &written?, *arg_count, *arg_index)?,
-                };
+                let ty = declared.or_else(ts_lambda)?;
                 if by_name.get() && receiver.is_none() && !ts_bound {
                     self.blind_hits += 1;
                 }
@@ -1529,15 +1262,13 @@ impl QuerySession {
         arg_count: usize,
         depth: u8,
     ) -> Option<String> {
-        // C# `Get(1)`, `this.Get(1)`, `base.Get(1)` in a `Repo<Customer>`: the own or inherited
+        // VB `Get(1)`, `Me.Get(1)`, `MyBase.Get(1)` in a `Repo(Of Customer)`: the own or inherited
         // method, the base's type arguments filled in, not a same-named one of another class.
-        if matches!(facts.lang, LangId::CSharp | LangId::VisualBasic)
+        if facts.lang == LangId::VisualBasic
             && let Some(own) = enclosing_type
             && match receiver {
                 None | Some(ReceiverExpr::This) => true,
-                Some(ReceiverExpr::Ident(b)) => {
-                    matches!(b.to_ascii_lowercase().as_str(), "base" | "mybase")
-                }
+                Some(ReceiverExpr::Ident(b)) => b.eq_ignore_ascii_case("mybase"),
                 _ => false,
             }
         {
@@ -1563,38 +1294,6 @@ impl QuerySession {
             None,
             depth,
         );
-        if facts.lang == LangId::CSharp {
-            self.cs_load_values(
-                file_path,
-                facts,
-                enclosing_sym,
-                enclosing_type,
-                byte_offset,
-                receiver,
-                method,
-                arg_count,
-                depth,
-            );
-        }
-        // C# §8.4.2, §12.6.3: a result type naming a type parameter, of the receiver's type or of
-        // the method itself (inferred from the arguments). No name test: a class may be called `A`.
-        if facts.lang == LangId::CSharp
-            && let Some(raw) = self.call_raw(
-                facts,
-                enclosing_sym,
-                enclosing_type,
-                byte_offset,
-                receiver,
-                method,
-                arg_count,
-                None,
-            )
-            && cs_tuple_elems(&raw).is_none()
-            && let ty = self.pinned_type(facts, &TypeRef::from_raw(&raw), None)
-            && !ty.is_empty()
-        {
-            return Some(ty);
-        }
         // TS: an overloaded free function's first matching signature, or a free generic function
         // call's result with type parameters bound from written type arguments or inferred from
         // call arguments. No `is_type_param` filter: a class may be `A` or `B`.
@@ -1976,47 +1675,6 @@ impl QuerySession {
             {
                 return Some(raw);
             }
-            // C# `duo.Swap()`, `Inf.Id(a)`, `Build<Maker>()`: a call's result, its type
-            // parameters filled in.
-            ReceiverExpr::CallChain {
-                receiver,
-                method,
-                arg_count,
-            } if facts.lang == LangId::CSharp => {
-                return self.call_raw(
-                    facts,
-                    enclosing_sym,
-                    enclosing_type,
-                    byte_offset,
-                    receiver.as_deref(),
-                    method,
-                    *arg_count,
-                    None,
-                );
-            }
-            ReceiverExpr::Lookup {
-                receiver,
-                method,
-                arg_count,
-                class,
-            } if facts.lang == LangId::CSharp => {
-                return self.call_raw(
-                    facts,
-                    enclosing_sym,
-                    enclosing_type,
-                    byte_offset,
-                    receiver.as_deref(),
-                    method,
-                    *arg_count,
-                    Some(class),
-                );
-            }
-            // C# `duo.Swap().First`: a member of such a result.
-            ReceiverExpr::Field(base, field) if facts.lang == LangId::CSharp => {
-                return self
-                    .receiver_declared_type(facts, enclosing_sym, enclosing_type, byte_offset, base)
-                    .and_then(|raw| self.member_raw(facts, &raw, field));
-            }
             // TS `tup[0]` or destructured element from a tuple / iterated `Map` entry.
             ReceiverExpr::Field(base, i)
                 if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript
@@ -2055,44 +1713,6 @@ impl QuerySession {
             TypeSource::Receiver(r) => {
                 this.receiver_declared_type(facts, enclosing_sym, enclosing_type, b.decl_byte, r)
             }
-            // `var sw = duo.Swap()`, `var w = Inf.Id(x)`: a generic call's result.
-            TypeSource::CallReturn {
-                receiver,
-                method,
-                arg_count,
-            } if facts.lang == LangId::CSharp
-                && let Some(raw) = this.call_raw(
-                    facts,
-                    enclosing_sym,
-                    enclosing_type,
-                    b.decl_byte,
-                    receiver.as_ref(),
-                    method,
-                    *arg_count,
-                    None,
-                ) =>
-            {
-                Some(raw)
-            }
-            // C# `Inf.Map(a, x => x.Make())`: a lambda's parameter, as the callee's delegate
-            // parameter declares it (§12.6.3.7).
-            TypeSource::CallbackParam {
-                receiver,
-                method,
-                arg_count,
-                arg_index,
-                param_index: Some(p),
-            } if facts.lang == LangId::CSharp => this.lambda_param_raw(
-                facts,
-                enclosing_sym,
-                enclosing_type,
-                b.decl_byte,
-                receiver.as_ref(),
-                method,
-                *arg_count,
-                *arg_index,
-                *p,
-            ),
             // `var p = GetSutProvider()`: an own method's declared return type.
             TypeSource::CallReturn {
                 receiver: receiver @ (None | Some(ReceiverExpr::This)),
@@ -2243,15 +1863,6 @@ impl QuerySession {
         // A callback type is never borrowed by name alone: `u.each(s => ...)` on an unknown `u`
         // must not take the type of some repo `each(cb: (s: Storage) => void)`.
         if callback.is_some() && receiver.is_some() && target_owner.is_none() && module.is_none() {
-            return None;
-        }
-        // Nor is a C# operator's: `a + b` of an unknown `a` is not any loaded `op_Addition`'s.
-        if facts.lang == LangId::CSharp
-            && receiver.is_some()
-            && target_owner.is_none()
-            && module.is_none()
-            && crate::lang::csharp::is_operator_name(method)
-        {
             return None;
         }
         let lookup = |this: &Self, f: &FileFacts| match module.as_deref() {
@@ -2520,21 +2131,6 @@ impl QuerySession {
         member: &str,
         args: Option<usize>,
     ) -> Option<String> {
-        // C# §8.3.11: an element of a tuple, by its name or as `ItemN`; a tuple has no other
-        // member read here, and `var` is an element whose type is not written.
-        if facts.lang == LangId::CSharp
-            && let Some(elems) = cs_tuple_elems(owner_raw)
-        {
-            let nth = member
-                .strip_prefix("Item")
-                .and_then(|n| n.parse::<usize>().ok());
-            return elems
-                .iter()
-                .enumerate()
-                .find(|(i, (_, name))| *name == Some(member) || nth == Some(i + 1))
-                .map(|(_, (ty, _))| ty.to_string())
-                .filter(|ty| args.is_none() && ty != "var");
-        }
         let ci = facts.lang.is_case_insensitive();
         let mut queue = vec![owner_raw.to_string()];
         let mut seen = HashSet::new();
@@ -2571,10 +2167,7 @@ impl QuerySession {
                     .map(|tr| tr.raw.as_str()),
             };
             if let Some(tr) = found {
-                let qualified = (facts.lang == LangId::CSharp)
-                    .then(|| self.cs_qualified_nested(&name, tr))
-                    .flatten();
-                return Some(apply_subst(qualified.as_deref().unwrap_or(tr), &subst));
+                return Some(apply_subst(tr, &subst));
             }
             queue.extend(
                 files()
@@ -2592,129 +2185,6 @@ impl QuerySession {
             );
         }
         None
-    }
-
-    /// Whether the prefix is declared `T?` and `ty` is a loaded C# struct (`Nullable<T>`).
-    fn cs_nullable_struct(
-        &self,
-        facts: &FileFacts,
-        call: &CallSite,
-        prefix: &[String],
-        ty: &str,
-    ) -> bool {
-        let recv = match prefix {
-            [one] => ReceiverExpr::Ident(one.clone()),
-            _ => ReceiverExpr::FieldChain(prefix.to_vec()),
-        };
-        self.receiver_declared_type(
-            facts,
-            call.enclosing_symbol,
-            call.enclosing_type.as_deref(),
-            call.byte_offset,
-            &recv,
-        )
-        .is_some_and(|raw| raw.trim().ends_with('?'))
-            && std::iter::once(facts)
-                .flat_map(|f| &f.types)
-                .chain(
-                    (self.named_type_defs(ty).into_iter())
-                        .filter(|(f, _)| f.lang == LangId::CSharp)
-                        .map(|(_, t)| t),
-                )
-                .any(|t| t.name == ty && t.kind == TypeKind::Struct)
-    }
-
-    /// C# §8.3.11: the type of a member chain that reads an element of a tuple (`tp.Front`,
-    /// `Pair().Item2.Inner`), from the types as written. `None`: no link of the chain is a tuple.
-    fn cs_tuple_chain(
-        &self,
-        facts: &FileFacts,
-        call: &CallSite,
-        recv: &ReceiverExpr,
-    ) -> Option<(String, String)> {
-        if facts.lang != LangId::CSharp {
-            return None;
-        }
-        let declared = |r: &ReceiverExpr| {
-            self.receiver_declared_type(
-                facts,
-                call.enclosing_symbol,
-                call.enclosing_type.as_deref(),
-                call.byte_offset,
-                r,
-            )
-        };
-        // The values whose members the chain reads: every proper prefix of it.
-        let (prefixes, last): (Vec<ReceiverExpr>, &String) = match recv {
-            ReceiverExpr::FieldChain(parts) if parts.len() >= 2 => (
-                (1..parts.len())
-                    .map(|k| match k {
-                        1 => ReceiverExpr::Ident(parts[0].clone()),
-                        _ => ReceiverExpr::FieldChain(parts[..k].to_vec()),
-                    })
-                    .collect(),
-                parts.last()?,
-            ),
-            ReceiverExpr::Field(base, name) => (
-                std::iter::successors(Some(base.as_ref()), |b| match b {
-                    ReceiverExpr::Field(inner, _) => Some(inner.as_ref()),
-                    _ => None,
-                })
-                .cloned()
-                .collect(),
-                name,
-            ),
-            _ => return None,
-        };
-        prefixes
-            .iter()
-            .any(|p| declared(p).is_some_and(|raw| cs_tuple_elems(&raw).is_some()))
-            .then_some(())?;
-        let ty = self.pinned_type(facts, &TypeRef::from_raw(&declared(recv)?), None);
-        (!ty.is_empty() && !is_type_param(&ty)).then(|| (ty, format!("field .{last}")))
-    }
-
-    /// C# §12.7: the type of parameter `index` of the `Deconstruct` a positional record declares
-    /// without writing it, for a value of the written type `raw` taken apart into `count`
-    /// variables. `None`: the type has no `count` positional parameters, same-named types
-    /// disagree, or the parameter is typed by a type parameter.
-    // shortcut: a positional parameter is a leading field of the type, all of them carrying the
-    // parameter list's span (csharp.rs 147-155), so a class with a primary constructor answers
-    // as a record does (it has no such method, but then the code compiles only through an
-    // extension `Deconstruct`, which is asked first); a base record's shorter `Deconstruct`
-    // (`var (a, b) = emp` with `record Emp(x, y, z) : Person(..)`) is not followed.
-    fn cs_record_position(
-        &self,
-        facts: &FileFacts,
-        raw: &str,
-        count: usize,
-        index: usize,
-    ) -> Option<String> {
-        let name = normalize_type_name(raw);
-        let found: Vec<&str> = std::iter::once(facts)
-            .flat_map(|f| &f.types)
-            .chain(
-                (self.named_type_defs(&name).into_iter())
-                    .filter(|(f, _)| f.lang == LangId::CSharp)
-                    .map(|(_, t)| t),
-            )
-            .filter(|t| t.name == name)
-            .filter_map(|t| {
-                let span = t.fields.first()?.span;
-                let positional: Vec<&crate::ir::FieldDef> =
-                    t.fields.iter().take_while(|f| f.span == span).collect();
-                (positional.len() == count)
-                    .then(|| positional.get(index)?.type_ref.as_ref())
-                    .flatten()
-                    .map(|tr| tr.raw.as_str())
-            })
-            .collect();
-        let first = found.first()?;
-        if found.iter().any(|r| r != first) {
-            return None;
-        }
-        let ty = self.pinned_type(facts, &TypeRef::from_raw(first), None);
-        (!ty.is_empty() && !is_type_param(&ty)).then_some(ty)
     }
 
     pub(super) fn resolve_field_type(
