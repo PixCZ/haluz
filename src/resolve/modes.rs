@@ -769,7 +769,15 @@ impl QuerySession {
                     .receiver
                     .as_ref()
                     .and_then(|r| self.resolve_receiver_type(path, &facts, call, r, 0))
-                    .map_or_else(|| "call".to_string(), |(ty, how)| format!("{ty} ({how})"));
+                    .map_or_else(
+                        || "call".to_string(),
+                        |(ty, how)| match pin_of(&ty) {
+                            Some(p) if is_marker(p) => {
+                                format!("{} ({how})", normalize_type_name(&ty))
+                            }
+                            _ => format!("{ty} ({how})"),
+                        },
+                    );
                 calls.push(MatchedCall {
                     path: path.clone(),
                     line: call.line,

@@ -2331,6 +2331,19 @@ export function k(u: URL, c: Ctx) {
         ],
         checks: &[Has("translate", "{{ translate(name) }}", "exact")],
     },
+    // A keyword search labels a library's type by its name, without the resolver's marker.
+    Case {
+        lang: "ts-keyword-library-type",
+        files: &[(
+            "a.ts",
+            "export class Store {\n  items = new Map<string, number>();\n  readItems(k: string) {\n    return this.items.forEach(() => k);\n  }\n}\n",
+        )],
+        checks: &[Has(
+            "store items forEach",
+            "this.items.forEach",
+            "probable: Map (",
+        )],
+    },
     // tsc: a class expression is a type with members, named by what holds or returns it.
     Case {
         lang: "ts-class-expression",
