@@ -1013,6 +1013,49 @@ test "saves" {
 /// queries by an import alias.
 const GAPS: &[Case] = &[
     Case {
+        lang: "access-scan-comments",
+        files: &[
+            (
+                "Num.cs",
+                "class Num { public int Value; }\nclass U {\n    // doc: Num.Value is read below (c-comment)\n    string S() { return \"Num.Value\"; } // c-string\n    int F(Num n) { return n.Value; } // c-code\n}\n",
+            ),
+            (
+                "JNum.java",
+                "class JNum { int value; }\nclass JU {\n    /* JNum.value in a block comment (j-comment) */\n    String s() { return \"JNum.value\"; } // j-string\n    int f(JNum n) { return n.value; } // j-code\n}\n",
+            ),
+            (
+                "num.ts",
+                "class TNum { value = 0; }\n// TNum.value in a comment (t-comment)\nconst t = \"TNum.value\"; // t-string\nfunction g(n: TNum) { return `TNum.value ${n.value}`; } // t-template\nfunction f(n: TNum) { return n.value; } // t-code\n",
+            ),
+            (
+                "num.go",
+                "package p\n\ntype GNum struct{ Value int }\n\n// GNum.Value in a comment (g-comment)\nvar s = \"GNum.Value\" // g-string\nfunc f(n GNum) int { return n.Value } // g-code\n",
+            ),
+            (
+                "num.rs",
+                "pub struct RNum { pub value: i32 }\n// RNum.value in a comment (r-comment)\npub fn s() -> &'static str { \"RNum.value\" } // r-string\npub fn f(n: RNum) -> i32 { n.value } // r-code\n",
+            ),
+        ],
+        checks: &[
+            Not("Num.Value", "c-comment", ""),
+            Not("Num.Value", "// c-string", ""),
+            Not("JNum.value", "j-comment", ""),
+            Not("JNum.value", "// j-string", ""),
+            Not("TNum.value", "t-comment", ""),
+            Not("TNum.value", "// t-string", ""),
+            Not("GNum.Value", "g-comment", ""),
+            Not("GNum.Value", "// g-string", ""),
+            Not("RNum.value", "r-comment", ""),
+            Not("RNum.value", "// r-string", ""),
+            Has("TNum.value", "// t-template", "(param)"),
+            Has("Num.Value", "// c-code", "access: Num (param)"),
+            Has("JNum.value", "// j-code", "access: JNum (param)"),
+            Has("TNum.value", "// t-code", "access: TNum (param)"),
+            Has("GNum.Value", "// g-code", "access: GNum (param)"),
+            Has("RNum.value", "// r-code", "access: RNum (param)"),
+        ],
+    },
+    Case {
         lang: "java-spec-lambdas",
         files: &[(
             "L.java",

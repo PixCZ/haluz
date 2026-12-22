@@ -901,6 +901,20 @@ fn module_tail_matches(module: &str, def_files: &HashSet<PathBuf>) -> bool {
     })
 }
 
+/// A text hit inside a comment or a string/char literal is no code: the smallest node
+/// over it is the comment or the literal's text, while an interpolated expression
+/// (`${n.value}`, `{n.Value}`) has its own identifier node.
+/// shortcut: by node-kind name, so a grammar that calls literal text neither `*string*`
+/// nor `*char*literal` (HTML `raw_text` of an inline script, JSX text) is not masked.
+pub(super) fn in_comment_or_string(root: Node<'_>, at: usize, end: usize) -> bool {
+    root.descendant_for_byte_range(at, end).is_some_and(|n| {
+        let k = n.kind();
+        k.contains("comment")
+            || k.contains("string")
+            || (k.contains("char") && k.ends_with("literal"))
+    })
+}
+
 /// Imports, exports, `global X`, keyword arguments (`f(MAX=1)`): mentions, not uses.
 fn skipped_context(node: Node<'_>, src: &str, end: usize) -> bool {
     if let Some(p) = node.parent()

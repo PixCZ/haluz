@@ -1894,6 +1894,16 @@ impl QuerySession {
                     byte_offset: at,
                 });
             }
+            // `Type.member` in a comment or a string is text, not an access. No tree (VB, a
+            // cancelled parse): the hits stay as they are.
+            if !sites.is_empty()
+                && let Some(tree) = crate::lang::parse_tree(path, src)
+            {
+                let root = tree.root_node();
+                sites.retain(|s| {
+                    !names::in_comment_or_string(root, s.byte_offset, s.byte_offset + symbol.len())
+                });
+            }
             if sites.is_empty() {
                 continue;
             }
