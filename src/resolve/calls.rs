@@ -12,7 +12,6 @@ struct CallScope<'a> {
     defs: &'a [MatchedDef],
     exact_types: &'a HashSet<String>,
     hierarchy_types: &'a HashSet<String>,
-    accessors: &'a [String],
     twins: Option<&'a Twins>,
     implicit_ok: bool,
     home: Option<PathBuf>,
@@ -123,7 +122,6 @@ impl QuerySession {
             defs,
             exact_types,
             hierarchy_types,
-            accessors,
             twins,
             implicit_ok,
             home,
@@ -611,7 +609,6 @@ impl QuerySession {
             defs,
             exact_types,
             hierarchy_types,
-            accessors,
             twins,
             implicit_ok,
             ref home,
@@ -992,19 +989,10 @@ impl QuerySession {
                 {
                     return CallVerdict::Drop(false);
                 }
-                // A same-named supertype from elsewhere (`jakarta.validation.Validator`
-                // vs Spring's): without default arguments, a call no listed def can take is
-                // not a call of the queried method where overloads exist.
-                let misfit = facts.lang == LangId::Java
-                    && !accessors.contains(&call.callee_name)
-                    && !defs.iter().any(|d| arity_fits(&d.def, call.args.len()));
-                if misfit {
-                    return CallVerdict::Drop(false);
-                }
-                // C# §12.5, §12.6.4.2, §15.6.5 / Java JLS 8.4.8, 8.4.8.4, 6.6.1: the receiver's
-                // static type says which declaration the call binds to. Only for a receiver type
-                // that is sure, and not for a collection typed as its element.
-                let bound = if matches!(facts.lang, LangId::CSharp | LangId::Java)
+                // C# §12.5, §12.6.4.2, §15.6.5: the receiver's static type says which declaration
+                // the call binds to. Only for a receiver type that is sure, and not for a
+                // collection typed as its element.
+                let bound = if facts.lang == LangId::CSharp
                     && confidence == Confidence::Exact
                     && let Some(owner) = owner_type
                     && !self.is_collection_receiver(
@@ -1023,11 +1011,7 @@ impl QuerySession {
                                 && s.owner_type.as_deref() == Some(owner)
                         })
                         .collect();
-                    if facts.lang == LangId::Java {
-                        self.java_inherited_binding(call, &resolved_base, owner, &own, &how)
-                    } else {
-                        self.cs_inherited_binding(facts, call, &resolved_base, owner, &own)
-                    }
+                    self.cs_inherited_binding(facts, call, &resolved_base, owner, &own)
                 } else if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript
                     && confidence == Confidence::Exact
                     && let Some(owner) = owner_type
@@ -1377,13 +1361,6 @@ impl QuerySession {
                 Some(arg_conf) => {
                     if arg_conf > confidence {
                         confidence = arg_conf;
-                    }
-                    if facts.lang == LangId::Java && overloads.len() >= 2 {
-                        match self.java_binds(path, facts, call, overloads) {
-                            Some(false) => return CallVerdict::Drop(false),
-                            None => confidence = confidence.max(Confidence::Probable),
-                            Some(true) => {}
-                        }
                     }
                     if overloads.iter().any(|o| o.split) {
                         confidence = confidence.max(Confidence::Probable);
