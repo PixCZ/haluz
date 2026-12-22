@@ -222,11 +222,12 @@ impl QuerySession {
     }
 
     /// The receiver rules' mode in `lang`: by [`LangId::rules_mode`], or in development builds
-    /// off with `HALUZ_RULES=off`.
+    /// off with `HALUZ_RULES=off`, on for C# with `HALUZ_RULES=csharp`.
     pub(super) fn rules_mode(&self, lang: LangId) -> RulesMode {
         let dev = cfg!(debug_assertions).then(|| std::env::var("HALUZ_RULES").unwrap_or_default());
         match dev.as_deref() {
             Some("off") => RulesMode::Off,
+            Some("csharp") if lang == LangId::CSharp => RulesMode::Only,
             _ => lang.rules_mode(),
         }
     }
@@ -396,11 +397,12 @@ impl QuerySession {
         // hand-written matcher judges each (`args.rs`). Rust has none.
         // Java: the same, and of several overloads the call binds to the queried one
         // (`java_binds`): the overload choice is a function over the rules' rows.
-        if let Some(expected) = arg_types.filter(|_| matches!(lang, LangId::Cpp | LangId::Java)) {
+        let judged = matches!(lang, LangId::Cpp | LangId::Java | LangId::CSharp);
+        if let Some(expected) = arg_types.filter(|_| judged) {
             let variadic =
                 (defs.iter()).any(|d| d.def.params.last().is_some_and(|p| p.is_variadic));
             let overloads = match lang {
-                LangId::Java => self.cs_overloads(LangId::Java, symbol, arg_types, defs),
+                LangId::Java | LangId::CSharp => self.cs_overloads(lang, symbol, arg_types, defs),
                 _ => Vec::new(),
             };
             let mut facts: HashMap<PathBuf, FileFacts> = HashMap::new();
