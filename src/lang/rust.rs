@@ -5,14 +5,16 @@ use std::sync::Arc;
 use tree_sitter::{Language, Node, Tree};
 
 use crate::ir::{
-    ArgExpr, CallSite, FieldDef, FileFacts, Import, LangId, LocalBinding, ParamDef, PrimitiveType,
+    ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LangId, LocalBinding, MOD_BLANKET,
+    MOD_CFG, MOD_NO_BODY, MOD_SELF, MOD_SELF_MUT, MOD_SELF_REF, ParamDef, PrimitiveType,
     ReceiverExpr, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
     normalize_type_name, split_top_level,
 };
 use crate::lang::{
-    LanguageLayer, callback_param_locals, compact_signature, element_lambda_locals_in,
-    find_enclosing_scope, memo_receiver, named, named_child_count, node_span, node_text,
-    path_receiver, reassign, receiver_link, type_alias_import, unwrap_parens, written_type,
+    LanguageLayer, callback_param_locals, compact_signature, decl_type_params,
+    element_lambda_locals_in, find_enclosing_scope, memo_receiver, named, named_child_count,
+    node_span, node_text, path_receiver, reassign, receiver_link, type_alias_import, unwrap_parens,
+    written_type,
 };
 use crate::text::is_ident;
 
@@ -282,7 +284,11 @@ fn walk(
                 signature: sig,
                 span: node_span(node),
                 locals: Vec::new(),
-                decl: Default::default(),
+                decl: Decl {
+                    modifiers: fn_modifiers(node, src) | blanket_bit(node, cur_type, src),
+                    type_params: decl_type_params(node.child_by_field_name("type_parameters"), src),
+                    ..Default::default()
+                },
             });
             if let Some(b) = body {
                 walk(b, src, cur_type, cur_trait, Some(sym_idx), facts);
@@ -997,8 +1003,12 @@ fn extract_let(
     let source = if let Some(ty) = node.child_by_field_name("type") {
         Some(TypeSource::Explicit(TypeRef::from_raw(node_text(ty, src))))
     } else {
-        node.child_by_field_name("value")
-            .and_then(|val| infer_expr_source(val, src))
+        node.child_by_field_name("value").and_then(|val| {
+            infer_expr_source(val, src).or_else(|| {
+                // A closure local shadows a same-named fn item for bare calls.
+                (val.kind() == "closure_expression").then_some(TypeSource::Opaque)
+            })
+        })
     };
     let mut bindings = Vec::new();
     bind_pattern(
@@ -1131,6 +1141,20 @@ const RUST_ITER_METHODS: &[&str] = &[
     "skip_while",
     "find_map",
 ];
+
+/// `MOD_BLANKET` when `func` sits in an `impl<S> .. for &S`: its owner is a type parameter.
+fn blanket_bit(func: Node<'_>, owner: Option<&str>, src: &[u8]) -> u16 {
+    let params = func
+        .parent()
+        .filter(|p| p.kind() == "declaration_list")
+        .and_then(|p| p.parent())
+        .filter(|p| p.kind() == "impl_item")
+        .map(|p| decl_type_params(p.child_by_field_name("type_parameters"), src));
+    match (params, owner) {
+        (Some(ps), Some(o)) if ps.iter().any(|(n, _)| n == o) => MOD_BLANKET,
+        _ => 0,
+    }
+}
 
 /// `fn each<F: Fn(&Order)>(..)` / `where F: Fn(&Order)`: callable bounds by type parameter name;
 /// `S: Store + Clone`: the first bound that is not a std marker (`S` is used as a `Store`).
@@ -1602,6 +1626,56 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
 }
 
 /// `#[test]`, `#[tokio::test]`, or anything inside a `#[cfg(test)] mod`.
+/// `MOD_*` bits of a fn: `#[cfg]`, the `self` parameter's kind, no body.
+fn fn_modifiers(node: Node<'_>, src: &[u8]) -> u16 {
+    let mut mods = if has_cfg_attr(node, src) { MOD_CFG } else { 0 };
+    if node.child_by_field_name("body").is_none() {
+        mods |= MOD_NO_BODY;
+    }
+    if let Some(params) = node.child_by_field_name("parameters") {
+        let mut cur = params.walk();
+        if let Some(sp) = params
+            .named_children(&mut cur)
+            .find(|p| p.kind() == "self_parameter")
+        {
+            mods |= MOD_SELF;
+            let mut c2 = sp.walk();
+            let kids: Vec<_> = sp.children(&mut c2).collect();
+            if kids.iter().any(|k| k.kind() == "&") {
+                mods |= MOD_SELF_REF;
+                if kids.iter().any(|k| k.kind() == "mutable_specifier") {
+                    mods |= MOD_SELF_MUT;
+                }
+            }
+        }
+    }
+    mods
+}
+
+/// An attribute `#[cfg(..)]` among the item's preceding attributes (`cfg_attr` does not count).
+fn has_cfg_attr(node: Node<'_>, src: &[u8]) -> bool {
+    let mut prev = node.prev_named_sibling();
+    while let Some(p) = prev {
+        match p.kind() {
+            "attribute_item" => {
+                let mut cur = p.walk();
+                let is_cfg = p.named_children(&mut cur).any(|a| {
+                    a.kind() == "attribute"
+                        && a.named_child(0)
+                            .is_some_and(|path| node_text(path, src) == "cfg")
+                });
+                if is_cfg {
+                    return true;
+                }
+            }
+            "line_comment" | "block_comment" => {}
+            _ => return false,
+        }
+        prev = p.prev_named_sibling();
+    }
+    false
+}
+
 fn in_test_code(node: Node<'_>, src: &[u8]) -> bool {
     let mut cur = Some(node);
     while let Some(n) = cur {

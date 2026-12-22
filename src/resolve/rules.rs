@@ -31,7 +31,7 @@ use self::go::{go_literal, go_method_sig, go_sigs_compatible};
 use self::homes::{ANY, LIB};
 use self::solve::solve;
 use self::types::{ELEM_METHODS, PASSTHROUGH};
-use crate::ir::{CallSite, FileFacts, LangId, ReceiverExpr, SymbolDef};
+use crate::ir::{ArgExpr, CallSite, FileFacts, LangId, ReceiverExpr, SymbolDef};
 use crate::resolve::twins::match_ns;
 use crate::resolve::{Confidence, in_module, module_dir_name};
 
@@ -159,6 +159,7 @@ pub(super) fn callers<'a>(
     let cxx = flags.cxx && only.is_some();
     let go = flags.go && only.is_some();
     let dart = flags.dart && only.is_some();
+    let rust = flags.trait_supers && only.is_some();
     let homes = only.map(|o| Homes::new(files, o.ctx, cxx, go, dart));
     let mut b = Builder {
         s: Strings::default(),
@@ -233,9 +234,9 @@ pub(super) fn callers<'a>(
                 || (f.types.iter().filter(|_| ext.is_none()))
                     .filter(|t| Some(&t.name) == c.enclosing_type.as_ref())
                     .any(|t| t.fields.iter().any(|fd| fd.name == name));
-            // Dart, Go: a bare `m()` of a parameter, local variable or local function `m` calls
-            // that value, no member nor top-level function.
-            // LocalCall(c) <- (Flag(dart) or Flag(go)), BareName(c), CallAt(c, s, at),
+            // Dart, Go, Rust: a bare `m()` of a parameter, local variable or local function `m`
+            // calls that value, no member nor top-level function.
+            // LocalCall(c) <- (Flag(dart) or Flag(go) or Flag(4)), BareName(c), CallAt(c, s, at),
             //     (ParamName(s, m) or Local(s, m, d, hi, _), (d < at && at <= hi)).
             let bare = lexical
                 || c.receiver.is_none()
@@ -246,7 +247,7 @@ pub(super) fn callers<'a>(
                     || (s.locals.iter())
                         .any(|l| l.name == name && l.decl_byte < at && at <= l.scope_span.end_byte)
             });
-            if (dart || go) && bare && local {
+            if (dart || go || rust) && bare && local {
                 sites.push((fi, ci));
                 continue;
             }
@@ -282,6 +283,18 @@ pub(super) fn callers<'a>(
             }
             if path_call(src, c.byte_offset, name) {
                 path_calls.insert(id);
+            }
+            // OpenArg(c) <- Flag(4), CallAt(c, s), Arg(c, 0, n), Param(s, n, p), TypeParam(s, p).
+            // shortcut: a bounded `T` (its param type is rewritten to the bound), `&t` and
+            // impl-level type params are not seen; upgrade when a set shows one.
+            if rust
+                && let Some(ArgExpr::Ident(n)) = c.args.first()
+                && let Some(s) = c.enclosing_symbol.and_then(|i| f.symbols.get(i))
+                && (s.params.iter().filter(|p| p.name == *n))
+                    .filter_map(|p| p.type_ref.as_ref())
+                    .any(|t| s.decl.type_params.iter().any(|(tp, _)| tp == t.raw.trim()))
+            {
+                b.i.open_arg.insert(id);
             }
             if qualified_call(src, c.byte_offset, name, cxx) {
                 qual_calls.insert(id);

@@ -1071,6 +1071,16 @@ pub const MOD_EXPLICIT: u16 = 1 << 8;
 pub const MOD_RECEIVER: u16 = 1 << 9;
 /// TypeScript: a `namespace`/`module` block (a symbol, not a type).
 pub const MOD_NAMESPACE: u16 = 1 << 10;
+/// Rust: the item carries a `#[cfg(..)]` attribute.
+pub const MOD_CFG: u16 = 1 << 11;
+/// Rust: takes `self` (by value, `&self` or `&mut self`).
+pub const MOD_SELF: u16 = 1 << 12;
+/// Rust: `&self` or `&mut self`.
+pub const MOD_SELF_REF: u16 = 1 << 13;
+/// Rust: `&mut self`.
+pub const MOD_SELF_MUT: u16 = 1 << 14;
+/// Rust: a method of an impl whose self type is the impl's own type parameter (`impl<S> T for &S`).
+pub const MOD_BLANKET: u16 = 1 << 15;
 
 impl Decl {
     pub fn has(&self, m: u16) -> bool {

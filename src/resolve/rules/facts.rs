@@ -14,7 +14,8 @@ use super::go::{
 use super::homes::{Homes, readded};
 use super::types::{CXX_WRAPPERS, base_name, elem, head, key, parts, sole_targ};
 use crate::ir::{
-    FileFacts, RETURN_LOCAL, ReceiverExpr, SymbolKind, TypeKind, TypeSource, callback_param_type,
+    FileFacts, MOD_BLANKET, MOD_CFG, MOD_NO_BODY, MOD_SELF, MOD_SELF_MUT, MOD_SELF_REF,
+    RETURN_LOCAL, ReceiverExpr, SymbolKind, TypeKind, TypeSource, callback_param_type,
 };
 use crate::resolve::removed_type;
 
@@ -113,6 +114,17 @@ pub(super) struct Input {
     pub(super) ret_val: Vec<(Id, Id, Id)>,
     /// `FnDef(m, r)`: a free function and its return type.
     pub(super) fn_def: Vec<(Id, Id)>,
+    /// `CfgFn(m)`: a free function `m` under `#[cfg]`, once per def.
+    pub(super) cfg_fn: Vec<Id>,
+    /// `OpenArg(c)`: a call whose first argument is a parameter typed by a type parameter.
+    pub(super) open_arg: HashSet<Id>,
+    /// `SelfStep(t, m, k)`: `t`'s inherent or trait-declared method `m` takes `self` at
+    /// autoref step `k` (0 by value, 1 `&self`, 2 `&mut self`).
+    pub(super) self_step: Vec<(Id, Id, u8)>,
+    /// `Blanket(tr, m, x)`: `impl<X> tr for X` declares `m`; `X` is a type parameter, no type.
+    pub(super) blanket: HashSet<(Id, Id, Id)>,
+    /// `NoBody(t, m)`: `t`'s method `m` has no body (a required trait method).
+    pub(super) no_body: HashSet<(Id, Id)>,
     /// `TypeDecl(t)`, `Implements(t, s)`, `TraitDef(t)`: declared types, supertypes, interfaces.
     pub(super) type_decl: Vec<Id>,
     pub(super) implements: Vec<(Id, Id)>,
@@ -642,6 +654,28 @@ impl<'a> Builder<'a> {
                     }
                     self.i.sym_owner.push((id, o));
                     self.i.method.push((o, name, ret, id));
+                    if self.trait_supers {
+                        // SelfStep(o, m, k) <- Flag(4), an inherent or trait-declared method.
+                        if s.decl.has(MOD_SELF)
+                            && (s.trait_name.is_none() || s.trait_name == s.owner_type)
+                        {
+                            let step = match (s.decl.has(MOD_SELF_REF), s.decl.has(MOD_SELF_MUT)) {
+                                (false, _) => 0,
+                                (true, false) => 1,
+                                (true, true) => 2,
+                            };
+                            self.i.self_step.push((o, name, step));
+                        }
+                        if s.decl.has(MOD_BLANKET)
+                            && let Some(cls) = &s.trait_name
+                        {
+                            let cls = self.s.id(cls);
+                            self.i.blanket.insert((cls, name, o));
+                        }
+                        if s.decl.has(MOD_NO_BODY) {
+                            self.i.no_body.insert((o, name));
+                        }
+                    }
                     if self.go {
                         let sig = go_method_sig(&s.params, raw_results(&s.return_type));
                         self.i
@@ -662,6 +696,10 @@ impl<'a> Builder<'a> {
                 }
                 None if s.kind != SymbolKind::Variable => {
                     self.i.fn_def.push((name, ret));
+                    // CfgFn(m) <- Flag(4), FnDef(m, _), the def carries #[cfg].
+                    if self.trait_supers && s.decl.has(MOD_CFG) {
+                        self.i.cfg_fn.push(name);
+                    }
                     self.i.fn_sym.push((name, id));
                     // FnIn(d, m, r) <- Flag(go), FileDir(fi, d), FnDef(fi, m, r).
                     if self.go || self.dart {

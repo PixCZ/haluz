@@ -1013,6 +1013,73 @@ test "saves" {
 /// queries by an import alias.
 const GAPS: &[Case] = &[
     Case {
+        lang: "rust-spec-blanket-param",
+        files: &[(
+            "src/lib.rs",
+            "pub trait Sink {\n    fn data(&mut self) {}\n}\nimpl<'a, S: Sink> Sink for &'a mut S {\n    fn data(&mut self) {}\n}\npub struct Core<S> {\n    sink: S,\n}\nimpl<S: Sink> Core<S> {\n    pub fn run(&mut self) {\n        self.sink.data(); // z-param\n    }\n}\n",
+        )],
+        checks: &[Has("Sink.data", "// z-param", "hierarchy")],
+    },
+    Case {
+        lang: "rust-spec-generic-trait-impls",
+        files: &[(
+            "src/lib.rs",
+            "pub struct Cents(pub i64);\npub struct Euros(pub i64);\npub struct Money(pub i64);\nimpl From<Cents> for Money {\n    fn from(c: Cents) -> Money { Money(c.0) }\n}\nimpl From<Euros> for Money {\n    fn from(e: Euros) -> Money { Money(e.0) }\n}\npub fn generic<T>(t: T) -> Money\nwhere\n    Money: From<T>,\n{\n    Money::from(t) // g-open\n}\npub fn concrete(c: Cents) -> Money {\n    Money::from(c) // g-param\n}\npub fn built() -> Money {\n    Money::from(Euros(2)) // g-built\n}\n",
+        )],
+        checks: &[
+            Has("Money.from", "// g-open", "probable: Money"),
+            Not("Money.from", "// g-open", "exact"),
+            Has("Money.from", "// g-param", "exact: Money"),
+            Has("Money.from", "// g-built", "exact: Money"),
+        ],
+    },
+    Case {
+        lang: "rust-spec-inherent-override",
+        files: &[(
+            "src/lib.rs",
+            "pub trait Describe {\n    fn describe(&self);\n}\npub trait Shape {\n    fn area(&self) -> f64;\n    fn show(&self) {}\n}\npub trait Go {\n    fn go(&self);\n}\npub struct Order;\nimpl Order {\n    pub fn describe(&self) {}\n    pub fn go(&mut self) {}\n}\nimpl Describe for Order {\n    fn describe(&self) {}\n}\nimpl Go for Order {\n    fn go(&self) {}\n}\npub struct Circle;\npub struct Square;\nimpl Shape for Circle {\n    fn area(&self) -> f64 { 1.0 }\n}\nimpl Shape for Square {\n    fn area(&self) -> f64 { 2.0 }\n    fn show(&self) {}\n}\npub fn run(mut o: Order) {\n    o.describe(); // i-same\n    Describe::describe(&o); // i-path\n    o.go(); // i-step\n    Order::go(&mut o); // i-type-path\n    Circle.show(); // o-default\n    Square.show(); // o-override\n    Square.area(); // o-required\n}\n",
+        )],
+        checks: &[
+            Not("Describe.describe", "// i-same", ""),
+            Not("Go.go", "// i-type-path", ""),
+            Not("Shape.show", "// o-override", ""),
+            Has("Order.describe", "// i-same", "exact: Order"),
+            Has("Describe.describe", "// i-path", "hierarchy"),
+            Has("Go.go", "// i-step", "hierarchy: Order via hierarchy"),
+            Has("Shape.show", "// o-default", "exact: Circle"),
+            Has("Square.show", "// o-override", "exact: Square"),
+            Has(
+                "Shape.area",
+                "// o-required",
+                "hierarchy: Square via hierarchy",
+            ),
+        ],
+    },
+    Case {
+        lang: "rust-spec-cfg-fns",
+        files: &[(
+            "src/lib.rs",
+            "#[cfg(unix)]\npub fn platform() {}\n#[cfg(not(unix))]\npub fn platform() {}\npub fn single() {}\npub fn run() {\n    platform(); // c-two\n    single(); // c-one\n}\n",
+        )],
+        checks: &[
+            Has("platform", "// c-two", "probable: direct call"),
+            Not("platform", "// c-two", "exact"),
+            Has("single", "// c-one", "exact: direct call"),
+        ],
+    },
+    Case {
+        lang: "rust-spec-bare-shadow",
+        files: &[(
+            "src/lib.rs",
+            "pub fn helper() {}\npub fn run() {\n    helper(); // s-before\n    let helper = || 1;\n    helper(); // s-let\n}\npub fn param(helper: fn()) {\n    helper(); // s-param\n}\n",
+        )],
+        checks: &[
+            Not("helper", "// s-let", ""),
+            Not("helper", "// s-param", ""),
+            Has("helper", "// s-before", "exact: direct call"),
+        ],
+    },
+    Case {
         lang: "access-scan-comments",
         files: &[
             (

@@ -1199,9 +1199,13 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     let go_pkg = |e: Id| (k.go || k.dart) && pkg_names.contains(&e);
     if let Some((own, free)) = &k.bare {
         let call_file: Relation<(Id, Id)> = Relation::from_iter(inp.call_file.iter().copied());
+        // Rust: several fns m under #[cfg]: the build picks one.
+        // Hit(c, 3) <- Flag(4), Query("", m), CallBare(c), FnDef(m, _), CfgFn(m) twice or more.
+        // shortcut: only bare calls; a module path to a cfg'd fn keeps its label.
+        let cfg_many = k.trait_supers && inp.cfg_fn.iter().filter(|&&n| n == m).count() >= 2;
         for &c in &inp.call_bare {
             if !get(&call_file, c).any(|fi| k.elsewhere.contains(&fi)) {
-                hits.push((c, 0, k.empty));
+                hits.push((c, if cfg_many { 3 } else { 0 }, k.empty));
             }
         }
         let names: HashMap<Id, Id> = inp.e_name.iter().copied().collect();
@@ -1362,6 +1366,33 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
         let other = |o: Id| set(&trait_def, o) && defines_m(o) && !get(&call_in, c).any(|t| t == o);
         hits.extend(os.iter().copied().filter(|&o| other(o)).map(|o| (c, 3, o)));
     }
+    // Rust: an inherent method at the trait method's autoref step, or any inherent one for a
+    // type path `X::m(..)`, wins; an impl overriding a default body hides that body.
+    // Hidden(c) <- Flag(4), Query(o, m), TraitDef(o), RecvTy(c, x), !TraitDef(x),
+    //     SelfStep(x, m, k), (SelfStep(o, m, k) or PathCall(c)).
+    // Hidden(c) <- Flag(4), Query(o, m), TraitDef(o), RecvTy(c, x), ExtOf(o, m, x, _),
+    //     !NoBody(o, m).
+    let steps: HashSet<(Id, Id, u8)> = (inp.self_step.iter().copied())
+        .filter(|&(_, mm, _)| mm == m)
+        .collect();
+    let hidden = |c: Id, x: Id| {
+        k.trait_supers
+            && os.iter().any(|&o| {
+                set(&trait_def, o)
+                    && (!set(&trait_def, x)
+                        && (0..3u8).any(|st| {
+                            steps.contains(&(x, m, st))
+                                && (steps.contains(&(o, m, st)) || k.qual_calls.contains(&c))
+                        })
+                        || x != o
+                            && !inp.no_body.contains(&(o, m))
+                            && !inp.blanket.contains(&(o, m, x))
+                            && inp
+                                .ext_of
+                                .iter()
+                                .any(|&(tr, mm, t, _)| (tr, mm, t) == (o, m, x)))
+            })
+    };
     for &(c, x) in recv_ty.iter().filter(|_| k.bare.is_none()) {
         if is_o(x) {
             // Hit(c, 0) <- Query(o, m), Call(c, m), RecvTy(c, o), CallRecv(c, e), !Erased(e),
@@ -1373,7 +1404,23 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
             // Hit(c, 1) <- Flag(4), Query(o, m), Call(c, m), RecvTy(c, o), TraitDef(o).
             if let Some(&e) = recv_of.get(&c) {
                 let dispatch = k.trait_supers && set(&trait_def, x);
-                hits.push((c, u8::from(set(&erased, e) || mix_super(c) || dispatch), x));
+                // Rust: `X::m(t)`, `t` of a type parameter, `X` declaring `m` in several trait
+                // impls (`From<A>`, `From<B>`): the argument's type picks the impl.
+                // Hit(c, 3) <- Flag(4), Query(o, m), Call(c, m), RecvTy(c, o), OpenArg(c),
+                //     ExtOf(_, m, o, _) twice or more.
+                let open = k.trait_supers
+                    && inp.open_arg.contains(&c)
+                    && inp
+                        .ext_of
+                        .iter()
+                        .filter(|&&(tr, mm, t, _)| mm == m && t == x && tr != x)
+                        .count()
+                        >= 2;
+                let label = match open {
+                    true => 3,
+                    false => u8::from(set(&erased, e) || mix_super(c) || dispatch),
+                };
+                hits.push((c, label, x));
             }
             // Hit(c, 0) <- Query(o, m), Call(c, m), RecvTy(c, o), CallBare(c).
             if call_bare.contains(&c) {
@@ -1431,6 +1478,7 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
                 false => defines_m(x) || k.cxx && middle(),
             };
             match qual {
+                _ if hidden(c, x) => {}
                 true if shadowed => {}
                 true => hits.push((c, 0, x)),
                 false => hits.push((c, u8::from(shadowed || cxx_like && below()), x)),
