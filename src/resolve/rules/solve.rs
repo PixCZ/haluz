@@ -80,7 +80,9 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     //     no override; a static one no instance member)
     let defines: Relation<(Id, Id)> = Relation::from_iter(
         (inp.method.iter())
-            .filter(|&&(_, _, _, s)| !inp.ext_sym.contains(&s) && !inp.static_sym.contains(&s))
+            .filter(|&&(_, _, _, s)| {
+                !inp.ext_sym.contains(&s) && !(k.dart && inp.static_sym.contains(&s))
+            })
             .map(|&(o, m, _, _)| (o, m)),
     );
     let trait_def: Relation<Id> = Relation::from_iter(inp.trait_def.iter().copied());
@@ -128,11 +130,24 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     // FieldT(o, f, t) <- Sub(o, s), Field(s, f, t).
     let field_by_o: Relation<(Id, (Id, Id))> =
         Relation::from_iter(inp.field.iter().map(|&(o, fl, t)| (o, (fl, t))));
+    // Java: a field hides the same-named fields of the supertypes (JLS 8.3).
+    // FieldT(o, f, t) <- Flag(java), Sub(o, s), Field(s, f, t), !Own(o, f),
+    //     !(Sub(o, x), Sub(x, s), Own(x, f)).
+    let own_field: HashSet<(Id, Id)> = (inp.field.iter().map(|&(o, fl, _)| (o, fl)))
+        .chain(inp.field_init.iter().map(|&(o, fl, _)| (o, fl)))
+        .collect();
+    let hidden_field = |o: Id, s: Id, fl: Id| {
+        k.java
+            && (own_field.contains(&(o, fl))
+                || get(&sub, o)
+                    .any(|x| x != s && set(&sub, (x, s)) && own_field.contains(&(x, fl))))
+    };
     let field_t: ByPair<Id> = Relation::from_iter(
         field_by_o.iter().map(|&(o, (fl, t))| ((o, fl), t)).chain(
-            Relation::from_join(&sub_by_s, &field_by_o, |_, &o, &(fl, t)| ((o, fl), t))
+            Relation::from_join(&sub_by_s, &field_by_o, |&s, &o, &(fl, t)| (s, (o, fl), t))
                 .iter()
-                .copied(),
+                .filter(|&&(s, (o, fl), _)| !hidden_field(o, s, fl))
+                .map(|&(_, of, t)| (of, t)),
         ),
     );
     // FieldV(o, f, v) <- FieldInit(o, f, v).
@@ -141,9 +156,10 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
         Relation::from_iter(inp.field_init.iter().map(|&(o, fl, v)| (o, (fl, v))));
     let field_v: ByPair<Id> = Relation::from_iter(
         init_by_o.iter().map(|&(o, (fl, v))| ((o, fl), v)).chain(
-            Relation::from_join(&sub_by_s, &init_by_o, |_, &o, &(fl, v)| ((o, fl), v))
+            Relation::from_join(&sub_by_s, &init_by_o, |&s, &o, &(fl, v)| (s, (o, fl), v))
                 .iter()
-                .copied(),
+                .filter(|&&(s, (o, fl), _)| !hidden_field(o, s, fl))
+                .map(|&(_, of, v)| (of, v)),
         ),
     );
     // FieldName(o, f) <- FieldT(o, f, _).
@@ -358,13 +374,24 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
         }
     }
     // ExprType(e, t) <- Need(e), ESelf(e), EAt(e, s, _), SymOwner(s, t).
+    // Java: `this` in a field initializer or an initializer block is in no symbol.
+    // ExprType(e, t) <- Flag(java), Need(e), ESelf(e), EAt(e, s, _), !SymOwner(s, _),
+    //     CallRecv(c, e), CallIn(c, t).
     for &e in inp.e_self.iter().filter(|e| needed(e)) {
         if let Some(&(s, _)) = e_at.get(&e) {
+            let before = seeds.len();
             seeds.extend(owner_of(s).map(|t| (e, t)));
+            if k.java && seeds.len() == before {
+                let calls = inp.call_recv.iter().filter(|&&(_, r)| r == e);
+                let ins = calls.flat_map(|&(c, _)| inp.call_in.iter().filter(move |x| x.0 == c));
+                seeds.extend(ins.map(|&(_, t)| (e, t)));
+            }
         }
     }
     // ExprType(e, t) <- Need(e), ESuper(e), EAt(e, s, _), SymOwner(s, o), Super(o, t).
-    for &e in inp.e_super.iter().filter(|e| needed(e)) {
+    // (Java's `Iface.super` is typed by its `ETy`.)
+    let typed_super: HashSet<Id> = inp.e_ty.iter().map(|&(e, _)| e).collect();
+    for &e in (inp.e_super.iter()).filter(|e| needed(e) && !typed_super.contains(*e)) {
         if let Some(&(s, _)) = e_at.get(&e) {
             for ow in owner_of(s) {
                 seeds.extend(get(&supers, ow).map(|t| (e, t)));
@@ -466,12 +493,25 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
         // C++: a bare call in a method is `this->m()`, the class's own or inherited method.
         // ExprType(e, r) <- Flag(5), Need(e), ECallFree(e, m), EAt(e, s, _), SymOwner(s, o),
         //     MethodOf(o, m, r, _), (!r.is_empty()).
-        if k.cxx
+        // Java: the same; with none, a method of a type of the file (an outer class's).
+        // ExprType(e, r) <- Flag(java), Need(e), ECallFree(e, m), EAt(e, s, _), SymOwner(s, o),
+        //     !MethodOf(o, m, _, _), EFile(e, fi), TypeIn(fi, t), Method(t, m, r, _), (!r.is_empty()).
+        if (k.cxx || k.java)
             && let Some(&(s, _)) = e_at.get(&e)
         {
+            let before = seeds.len();
             for ow in owner_of(s) {
                 let rs = (method_of.iter())
                     .filter(|&&(t, m2, r, _)| t == ow && m2 == mm && r != k.empty);
+                seeds.extend(rs.map(|&(_, _, r, _)| (e, r)));
+            }
+            if k.java
+                && seeds.len() == before
+                && let Some(&fi) = inp.e_file.get(e as usize)
+            {
+                let here = |t: Id| inp.type_in.contains(&(fi, t));
+                let rs = (inp.method.iter())
+                    .filter(|&&(t, m2, r, _)| m2 == mm && r != k.empty && here(t));
                 seeds.extend(rs.map(|&(_, _, r, _)| (e, r)));
             }
         }
@@ -720,8 +760,42 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
             .filter(|&&(e, _, mm, ..)| k.dart && needed(&e) && k.pair_methods.contains(&mm))
             .map(|&(e, b, _, _, j)| (b, (e, j))),
     );
+    // Java: a generic method's own type parameter is what its argument is (JLS 18.5.1, by the
+    // first argument typed by it), or the type argument the call writes.
+    // TpArg(x, e, p) <- Flag(java), Need(e), (ECall(e, _, m) or ECallFree(e, m) or ECb(e, _, m, ..)
+    //     or ECbFree(e, m, ..)), MethTp(m, p, j, _), EArg(e, j, x).
+    // Env(e, p, t) <- Flag(java), Need(e), (the call e of m), MethTp(m, p, _, i), ETyArg(e, i, t).
+    // shortcut: the method is found by name; a same-named method without the type parameter
+    // gets the binding too (it types nothing unless a type of the parameter's name shows up).
+    let mut tp_arg: Vec<(Id, (Id, Id))> = Vec::new();
+    let mut env_seed: Vec<((Id, Id), Id)> = Vec::new();
+    if k.java && !inp.meth_tp.is_empty() {
+        let named = (inp.e_call.iter().map(|&(e, _, mm)| (e, mm)))
+            .chain(inp.e_call_free.iter().copied())
+            .chain(inp.e_cb.iter().map(|&(e, _, mm, ..)| (e, mm)))
+            .chain(inp.e_cb_free.iter().map(|&(e, mm, ..)| (e, mm)));
+        for (e, mm) in named.filter(|(e, _)| needed(e)) {
+            for &(_, p, j, i) in inp.meth_tp.iter().filter(|t| t.0 == mm) {
+                tp_arg.extend(get(&e_arg, (e, j)).map(|x| (x, (e, p))));
+                let written = inp.e_targ.iter().filter(|t| t.0 == e && t.1 == i);
+                env_seed.extend(written.filter(|_| j == usize::MAX).map(|t| ((e, p), t.2)));
+            }
+        }
+    }
+    let tp_arg = Relation::from_vec(tp_arg);
+    // What reads a value through `b`: a call on it, a field of it, a name bound to it.
+    let need_up: Relation<(Id, Id)> = Relation::from_iter(
+        (need_call_e.iter().copied())
+            .chain(need_field.iter().map(|&(b, (e, _))| (b, e)))
+            .chain(need_bound.iter().copied())
+            .filter(|_| k.java),
+    );
     let mut it = Iteration::new();
     let et = it.variable::<(Id, Id)>("expr_type");
+    let env = it.variable::<((Id, Id), Id)>("type_param_binding");
+    let env_by_e = it.variable::<(Id, (Id, Id))>("type_param_binding_by_expr");
+    let et_pair = it.variable::<((Id, Id), ())>("expr_type_pair");
+    env.extend(env_seed);
     let et_by_t = it.variable::<(Id, Id)>("expr_type_by_type");
     let field_at = it.variable::<(Id, (Id, Id))>("field_of_type");
     let field_at_h = it.variable::<((Id, Id), (Id, Id))>("field_of_head");
@@ -946,6 +1020,24 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
         // `type A = B` and `use x::B as A` (re-exports included), chained.
         // ExprType(e, a) <- ExprType(e, t), let h = head(t), Alias(h, a).
         et_by_t.from_map(&et, |&(e, t)| (t, e));
+        // Java: a value typed by a method's type parameter is of the type the call binds it
+        // to, also read through the call's result (`b.map(new C2()).get()`).
+        // Env(e, p, a) <- TpArg(x, e, p), ExprType(x, a).
+        // Env(e2, p, a) <- Env(e, p, a), (e2 reads through e).
+        // ExprType(e, a) <- ExprType(e, p), Env(e, p, a).
+        if k.java {
+            env.from_join(&et, &tp_arg, |_, &a, &(e, p)| ((e, p), a));
+            env_by_e.from_map(&env, |&((e, p), a)| (e, (p, a)));
+            env.from_join(&env_by_e, &need_up, |_, &(p, a), &e2| ((e2, p), a));
+            et_pair.from_map(&et, |&(e, t)| ((e, t), ()));
+            et.from_join(&et_pair, &env, |&(e, _), _, &a| (e, a));
+        }
+        // Java: the facts drop an index (`grid[0][0].m()` has the receiver `grid`): a value of
+        // an array type is read as its element too.
+        // ExprType(e, el) <- Flag(java), ExprType(e, t), Array(t, el).
+        if k.java {
+            et.from_join(&et_by_t, &f.array, |_, &e, &el| (e, el));
+        }
         alias_at.from_join(&et_by_t, &f.head, |_, &e, &h| (h, e));
         et.from_join(&alias_at, &alias, |_, &e, &a| (e, a));
     }
@@ -1066,7 +1158,8 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     let type_ref =
         |e: Id| (name_of.get(&e)).is_some_and(|&n| bare_name(e) && is_type_name(ty_name(e, n)));
     let mut elem_guess: HashSet<(Id, Id)> = HashSet::new();
-    if k.only && !k.dart {
+    // Java writes an element as one too (an array's is typed above; `xs.get(0)` is a call).
+    if k.only && !k.dart && !k.java {
         let rt = Relation::from_iter(
             (recv_t.iter().copied())
                 .filter(|&(t, _)| !get(&f.head, t).any(|h| set(&type_decl, h)))
@@ -1211,6 +1304,44 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
                 e.1 = owner;
             }
         }
+    }
+    // Java (JLS 15.12.1): a bare `m()` is a method of the innermost enclosing type that has a
+    // member `m`, its own or inherited; else of a type whose static members the file imports;
+    // with neither, `this.m()`.
+    // RecvTy(c, t) <- Flag(java), Lex(c, ts, _), (t the first of ts with MethodOf(t, m, _, _)).
+    // RecvTy(c, t) <- Flag(java), Lex(c, ts, is), !(t in ts, MethodOf(t, m, _, _)), (t in is),
+    //     Method(t, m, _, _).
+    let has_m: HashSet<Id> = (method_of.iter())
+        .filter(|&&(_, mm, _, _)| mm == m)
+        .map(|&(t, ..)| t)
+        .collect();
+    for (c, encl, stat) in &inp.java_bare {
+        let pick: Vec<Id> = match encl.iter().find(|t| has_m.contains(t)) {
+            Some(&t) => vec![t],
+            None => (stat.iter().copied())
+                .filter(|t| has_m.contains(t))
+                .collect(),
+        };
+        if !pick.is_empty() {
+            recv_ty.retain(|&(rc, _)| rc != *c);
+            recv_ty.extend(pick.into_iter().map(|t| (*c, t)));
+        }
+    }
+    // Java: of a receiver's several types (an intersection's bounds, a conditional's operands)
+    // those without a member `m` are not the call's; a conditional has its operands' common
+    // supertype (JLS 15.25: one operand's type, when the other's is its subtype).
+    // Drop RecvTy(c, x) <- Flag(java), RecvTy(c, y), MethodOf(y, m, _, _), !MethodOf(x, m, _, _).
+    // Drop RecvTy(c, x) <- Flag(java), CallRecv(c, e), Either(e), RecvTy(c, y), Sub(x, y).
+    if k.java {
+        recv_ty.sort_unstable();
+        recv_ty.dedup();
+        let all = recv_ty.clone();
+        let of = |c: Id| all.iter().filter(move |p| p.0 == c).map(|p| p.1);
+        recv_ty.retain(|&(c, x)| {
+            let either = recv_of.get(&c).is_some_and(|e| inp.either.contains(e));
+            (has_m.contains(&x) || !of(c).any(|y| has_m.contains(&y)))
+                && !(either && of(c).any(|y| set(&sub, (x, y))))
+        });
     }
     let recv_ty = Relation::from_vec(recv_ty);
     // Typed(c) <- RecvTy(c, _).
@@ -1537,7 +1668,7 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     // below it runs, nor the owner's when the superclass is above the owner.
     // SuperCall(c) <- Flag(dart), CallRecv(c, e), ESuper(e).
     let on_super = |c: Id| {
-        k.dart
+        (k.dart || k.java)
             && recv_of
                 .get(&c)
                 .is_some_and(|e| inp.e_super.binary_search(e).is_ok())
@@ -1587,7 +1718,58 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
                                 .any(|&(tr, mm, t, _)| (tr, mm, t) == (o, m, x)))
             })
     };
+    // Java (JLS 15.12): a call on the static type `x` names the `m` of `First(x)`: `x`'s own,
+    // else the nearest superclass's, else a superinterface's (one no other of them overrides).
+    // A static or private `m` is bound there (`NonVirt`); a virtual one also runs the overrides
+    // below `x`, and overrides those above its declaration.
+    // Hit(c, 0) <- Flag(java), Query(o, m), RecvTy(c, x), First(x, o).
+    // Hit(c, 1) <- Flag(java), Query(o, m), RecvTy(c, x), First(x, f), !NonVirt(f), !NonVirt(o),
+    //     !SuperCall(c), (Sub(o, x) or Sub(f, o)).
+    let declares = |t: Id| inp.method.iter().any(|&(ow, mm, _, _)| ow == t && mm == m);
+    let non_virt = |t: Id| {
+        let mut syms = (inp.method.iter())
+            .filter(|&&(ow, mm, _, _)| ow == t && mm == m)
+            .map(|&(.., s)| s);
+        syms.all(|s| inp.static_sym.contains(&s) || inp.private_sym.contains(&s))
+    };
+    let java_first = |x: Id| -> Vec<Id> {
+        let (mut cur, mut seen) = (x, vec![x]);
+        loop {
+            if declares(cur) {
+                return vec![cur];
+            }
+            let up = get(&supers, cur).find(|s| !set(&trait_def, *s) && !seen.contains(s));
+            match up {
+                Some(s) => {
+                    seen.push(s);
+                    cur = s;
+                }
+                None => break,
+            }
+        }
+        let ifaces: Vec<Id> = (get(&sub, x))
+            .filter(|&t| set(&trait_def, t) && declares(t))
+            .collect();
+        (ifaces.iter().copied())
+            .filter(|&t| !ifaces.iter().any(|&u| u != t && is_sub(u, t)))
+            .collect()
+    };
+    let java_hit = |c: Id, x: Id, first: &[Id]| -> Option<u8> {
+        if first.iter().any(|&t| is_o(t)) {
+            return Some(0);
+        }
+        let virt = |t: &Id| !non_virt(*t);
+        let related = o_sub(x) || first.iter().any(|&t| os.iter().any(|&o| is_sub(t, o)));
+        (related && first.iter().all(virt) && os.iter().any(virt) && !on_super(c)).then_some(1)
+    };
     for &(c, x) in recv_ty.iter().filter(|_| k.bare.is_none()) {
+        if k.java && !is_o(x) && k.any != Some(x) {
+            let first = java_first(x);
+            if !first.is_empty() {
+                hits.extend(java_hit(c, x, &first).map(|l| (c, l, x)));
+                continue;
+            }
+        }
         if is_o(x) {
             // Hit(c, 0) <- Query(o, m), Call(c, m), RecvTy(c, o), CallRecv(c, e), !Erased(e),
             //     !MixSuper(c).
@@ -2083,6 +2265,9 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
         }
         if inp.e_super.binary_search(&e).is_ok() {
             return How::Super;
+        }
+        if inp.either.contains(&e) {
+            return How::Either;
         }
         let e_name = |e: Id| inp.e_name.iter().find(|(x, _)| *x == e).map(|x| x.1);
         if let Some(mut n) = e_name(e) {

@@ -739,7 +739,14 @@ impl QuerySession {
                         self.files.get(p).map(|f| (f, src))
                     })
                     .collect();
-                let o = rules::Only { ctx: &ctx, ..only };
+                // Java: a type name's home is the session's, as `twins.rs` decides it.
+                let pin =
+                    |fi: usize, tok: &str, at: usize| self.rule_pin(facts.get(fi)?.0, tok, at);
+                let o = rules::Only {
+                    ctx: &ctx,
+                    pin: (lang == LangId::Java).then_some(&pin),
+                    ..only
+                };
                 let (hits, wants, aliases, unresolved) = rules::callers(
                     &facts,
                     owner.unwrap_or(""),

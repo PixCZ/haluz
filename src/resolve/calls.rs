@@ -224,12 +224,13 @@ impl QuerySession {
     }
 
     /// The receiver rules' mode in `lang`: by [`LangId::rules_mode`], or in development builds
-    /// off with `HALUZ_RULES=off`.
+    /// off with `HALUZ_RULES=off`, or on for a language being moved (`HALUZ_RULES=java`).
     pub(super) fn rules_mode(&self, lang: LangId) -> RulesMode {
-        let off = cfg!(debug_assertions) && std::env::var("HALUZ_RULES").is_ok_and(|v| v == "off");
-        match off {
-            true => RulesMode::Off,
-            false => lang.rules_mode(),
+        let dev = cfg!(debug_assertions).then(|| std::env::var("HALUZ_RULES").unwrap_or_default());
+        match dev.as_deref() {
+            Some("off") => RulesMode::Off,
+            Some("java") if lang == LangId::Java => RulesMode::Only,
+            _ => lang.rules_mode(),
         }
     }
 
@@ -338,13 +339,20 @@ impl QuerySession {
             langs,
             headers,
             meant,
+            pin: None,
         };
         let (mut found, unresolved) = self.rule_calls(owner, symbol, lang, q);
         // C++ overloads: a query's argument types keep the calls that can take them, as the
         // hand-written matcher judges each (`args.rs`). Rust has none.
-        if let Some(expected) = arg_types.filter(|_| lang == LangId::Cpp) {
+        // Java: the same, and of several overloads the call binds to the queried one
+        // (`java_binds`): the overload choice is a function over the rules' rows.
+        if let Some(expected) = arg_types.filter(|_| matches!(lang, LangId::Cpp | LangId::Java)) {
             let variadic =
                 (defs.iter()).any(|d| d.def.params.last().is_some_and(|p| p.is_variadic));
+            let overloads = match lang {
+                LangId::Java => self.cs_overloads(LangId::Java, symbol, arg_types, defs),
+                _ => Vec::new(),
+            };
             let mut facts: HashMap<PathBuf, FileFacts> = HashMap::new();
             found.retain_mut(|(ci, c)| {
                 if !facts.contains_key(&c.path)
@@ -355,14 +363,24 @@ impl QuerySession {
                 let Some(f) = facts.get(&c.path) else {
                     return false;
                 };
-                let call = f.calls.get(*ci);
-                match call.and_then(|k| self.match_call_args(&c.path, f, k, expected, variadic)) {
-                    Some(conf) => {
-                        c.confidence = c.confidence.max(conf);
-                        true
+                let Some(call) = f.calls.get(*ci) else {
+                    return false;
+                };
+                let Some(conf) = self.match_call_args(&c.path, f, call, expected, variadic) else {
+                    return false;
+                };
+                c.confidence = c.confidence.max(conf);
+                if overloads.len() >= 2 {
+                    match self.java_binds(&c.path, f, call, &overloads) {
+                        Some(false) => return false,
+                        None => c.confidence = c.confidence.max(Confidence::Probable),
+                        Some(true) => {}
                     }
-                    None => false,
                 }
+                if overloads.iter().any(|o| o.split) {
+                    c.confidence = c.confidence.max(Confidence::Probable);
+                }
+                true
             });
         }
         // Counted by call, as the hand-written matcher counts the calls it drops.

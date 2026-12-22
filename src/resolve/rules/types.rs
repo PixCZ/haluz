@@ -206,7 +206,7 @@ pub(super) fn base_name(t: &str) -> &str {
     t.get(start.unwrap_or(0)..).unwrap_or("").trim()
 }
 
-fn targ_raw(t: &str, i: usize) -> Option<&str> {
+pub(super) fn targ_raw(t: &str, i: usize) -> Option<&str> {
     let open = targ_open(t)?;
     let close = if t.as_bytes().get(open) == Some(&b'<') {
         t.rfind('>')?

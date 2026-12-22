@@ -70,6 +70,7 @@ fn run_q(
         langs: &[LangId::Rust, LangId::Cpp],
         headers: true,
         meant: None,
+        pin: None,
     });
     // The first file's language family: Rust, or C++ for `.cpp`/`.hpp` fixtures.
     let lang = facts.first().map_or(LangId::Rust, |f| f.lang);
@@ -883,6 +884,7 @@ fn go_rows(
         langs: &[LangId::Go],
         headers: false,
         meant: None,
+        pin: None,
     };
     let (_, flags) = family(LangId::Go);
     let (hits, ..) = callers(&pairs, owner, name, flags, &HashSet::new(), Some(&o));
@@ -1127,6 +1129,7 @@ fn dart_rows(
         langs: &[LangId::Dart],
         headers: false,
         meant: None,
+        pin: None,
     };
     let (_, flags) = family(LangId::Dart);
     let (hits, ..) = callers(&pairs, owner, name, flags, &HashSet::new(), Some(&o));

@@ -788,6 +788,25 @@ impl QuerySession {
         format!("{key}.{resolved}")
     }
 
+    /// The rules' pin ([`rules::Only::pin`]) of the type name `tok` (`T`, `Outer.T`, `a.b.T`)
+    /// that `facts`' file writes at byte `at`: `T@home` for a twin or a type named like a wrapper
+    /// the rules' type functions see through, `T@_lib` / `T@_any` for another package's or an
+    /// undecided one, the bare name for a qualified one; `None` when it stays as written.
+    pub(super) fn rule_pin(&self, facts: &FileFacts, tok: &str, at: usize) -> Option<String> {
+        let name = tok.rsplit('.').next()?;
+        let pinned = self.pin(facts, tok, name.to_string(), Some(at));
+        match pinned.rsplit_once('.') {
+            Some((LIBRARY, n)) => Some(format!("{n}@{}", rules::LIB)),
+            Some((UNDECIDED, n)) => Some(format!("{n}@{}", rules::ANY)),
+            Some((home, n)) => Some(format!("{n}@{home}")),
+            None if rules::is_wrapper(name) => {
+                let (p, j, ..) = self.named_types.get(&fold_case(name))?.entries.first()?;
+                self.type_home(p, *j).map(|h| format!("{name}@{h}"))
+            }
+            None => (tok != name).then(|| name.to_string()),
+        }
+    }
+
     /// `name` declared in `file`, pinned to that file's home when the repo has same-named types
     /// (`lib.b.K`); the bare name otherwise.
     pub(super) fn ts_pinned(&self, file: &Path, name: &str, from: &FileFacts) -> String {

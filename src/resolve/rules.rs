@@ -27,20 +27,20 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use self::cxx::{crtp_call, cxx_cast, dot_call, method_call, path_call, qualified_call};
-use self::facts::{Builder, Consts, Funcs, Id, Input, Strings};
+use self::facts::{Builder, Consts, Funcs, Id, Input, Strings, java_sams};
 use self::go::{go_literal, go_method_sig, go_sigs_compatible};
-use self::homes::{ANY, LIB};
 use self::rust::{mod_at, mod_imports};
 use self::solve::solve;
 use self::types::{ELEM_METHODS, PASSTHROUGH, RUST_COLL_OWN};
 use crate::ir::{
-    ArgExpr, CallSite, FileFacts, LangId, ReceiverExpr, RustImplied, SymbolDef, TypeKind,
+    ArgExpr, CallSite, FileFacts, LangId, ReceiverExpr, RustImplied, SymbolDef, TypeDef, TypeKind,
 };
+use crate::lang::csharp::STATIC_USING;
 use crate::resolve::twins::match_ns;
 use crate::resolve::{Confidence, in_module, module_dir_name};
 
 pub(super) use self::dart::dart_combinator;
-pub(super) use self::homes::{DartLib, FileCtx, Homes};
+pub(super) use self::homes::{ANY, DartLib, FileCtx, Homes, LIB};
 
 /// The languages one query's rules see together, and their switches.
 pub(super) fn family(l: LangId) -> (&'static [LangId], Flags) {
@@ -54,6 +54,7 @@ pub(super) fn family(l: LangId) -> (&'static [LangId], Flags) {
         cxx: matches!(l, C | Cpp),
         go: l == Go,
         dart: l == Dart,
+        java: l == Java,
     };
     match l {
         TypeScript | JavaScript => (&[TypeScript, JavaScript], f(false, false, false)),
@@ -88,6 +89,19 @@ pub(super) struct Flags {
     /// Dart in the rules-only mode: libraries are files (with their parts), imported with or
     /// without a prefix; every method is virtual; mixins apply over the superclass.
     dart: bool,
+    /// Java in the rules-only mode: packages are the homes of types (see [`Only::pin`]).
+    java: bool,
+}
+
+/// Whether the call `c` of `name` is written with no receiver: the source at it reads the name.
+fn bare_written(src: &str, c: &CallSite, name: &str) -> bool {
+    src.get(c.byte_offset..)
+        .is_some_and(|r| r.starts_with(name))
+}
+
+/// Whether the rules' type functions see through a type of this name (`Box<T>` reads as `T`).
+pub(super) fn is_wrapper(name: &str) -> bool {
+    types::WRAPPERS.contains(&name)
 }
 
 /// Whether the rules decide the call sites of `f`: a file of `langs`, or with `headers` a C
@@ -123,7 +137,13 @@ pub(super) struct Only<'a> {
     pub(super) headers: bool,
     /// The twin the query names (`billing.Client.send`): its home, a C++ namespace.
     pub(super) meant: Option<&'a str>,
+    /// Java: what the type name written in file `fi` at a byte means, pinned to its home
+    /// (`QuerySession::rule_pin`); `None` when it stays as written.
+    pub(super) pin: Option<PinFn<'a>>,
 }
+
+/// `(file index, type name as written, byte offset)` to the pinned name.
+pub(super) type PinFn<'a> = &'a dyn Fn(usize, &str, usize) -> Option<String>;
 
 /// How a receiver got its type, as the reason text says it.
 #[derive(Clone, Copy)]
@@ -144,6 +164,8 @@ enum How {
     Ty(Id),
     /// Dart: an extension's member on a receiver of unknown type.
     ExtOn,
+    /// Java: a conditional expression's operands.
+    Either,
     Other,
 }
 
@@ -175,7 +197,12 @@ pub(super) fn callers<'a>(
     let go = flags.go && only.is_some();
     let dart = flags.dart && only.is_some();
     let rust = flags.trait_supers && only.is_some();
-    let homes = only.map(|o| Homes::new(files, o.ctx, cxx, go, dart));
+    let java = flags.java && only.is_some();
+    let homes = only.map(|o| {
+        let mut h = Homes::new(files, o.ctx, cxx, go, dart);
+        h.java = o.pin.filter(|_| java);
+        h
+    });
     let mut b = Builder {
         s: Strings::default(),
         i: Input::default(),
@@ -187,6 +214,17 @@ pub(super) fn callers<'a>(
         at: 0,
         go,
         dart,
+        java,
+        sams: match java {
+            true => java_sams(files),
+            false => HashMap::new(),
+        },
+        type_params: (files.iter().filter(|_| java))
+            .flat_map(|(f, _)| &f.generics.params)
+            .map(|(t, ps)| (t.as_str(), ps.as_slice()))
+            .collect(),
+        sym_base: 0,
+        arg_depth: 0,
         trait_supers: flags.trait_supers,
         rust_star: HashMap::new(),
         deref_q: rust && matches!(name, "deref" | "deref_mut"),
@@ -317,6 +355,16 @@ pub(super) fn callers<'a>(
                 sites.push((fi, ci));
                 continue;
             }
+            // Java: `new T(..)`, `super(..)`, `this(..)`: a receiver-less call named like the
+            // queried owner constructs the type the name means at the site.
+            // CallRecv(c, e), ETy(e, t), New(c) <- Flag(java), Query(o, o), CallName(c, o), !Recv(c).
+            if java && c.receiver.is_none() && name == owner {
+                let e = b.ty(&c.callee_name, s, c.byte_offset);
+                b.i.call_recv.push((id, e));
+                b.i.go_new.insert(id);
+                sites.push((fi, ci));
+                continue;
+            }
             // The source at the call reads the name as written (an alias for a Rust `use .. as`).
             match &c.receiver {
                 Some(_) if let Some(e) = ext.filter(|_| declared) => {
@@ -327,6 +375,36 @@ pub(super) fn callers<'a>(
                 Some(r) => {
                     let e = b.recv(r, s, c.byte_offset);
                     b.i.call_recv.push((id, e));
+                    // Java: a call written bare (the facts give it `this`): the types around
+                    // it and the types whose static members the file imports.
+                    if java && matches!(r, ReceiverExpr::This) && bare_written(src, c, name) {
+                        let at = c.byte_offset;
+                        let mut around: Vec<&TypeDef> = (f.types.iter())
+                            .filter(|t| t.span.start_byte <= at && at < t.span.end_byte)
+                            .collect();
+                        around.sort_unstable_by_key(|t| std::cmp::Reverse(t.span.start_byte));
+                        let mut encl = Vec::new();
+                        for t in around {
+                            b.at = t.span.start_byte;
+                            encl.push(b.t(&t.name));
+                        }
+                        b.at = at;
+                        let stat = (f.imports.iter())
+                            .filter_map(|i| {
+                                let path = i.module_path.strip_prefix(STATIC_USING);
+                                match path {
+                                    Some(_) => Some(i.local_name.clone()),
+                                    None if i.local_name == name => {
+                                        let (ty, _) = i.module_path.rsplit_once('.')?;
+                                        Some(ty.to_string())
+                                    }
+                                    None => None,
+                                }
+                            })
+                            .map(|t| b.t_owned(t))
+                            .collect();
+                        b.i.java_bare.push((id, encl, stat));
+                    }
                     // Ufcs(e, a) <- Flag(4), CallRecv(c, e), FirstArg(c, a). `solve` tells a
                     // path `Label::name(o)` from a method call `s.name(o)` (both `Ident`).
                     if rust
@@ -559,6 +637,7 @@ pub(super) fn callers<'a>(
                 _ if cxx => h.pin_cxx(fi, owner, *at),
                 _ if go => h.pin_go(fi, owner),
                 _ if dart => h.pin_dart(fi, owner),
+                _ if java => h.pin_java(fi, owner, *at),
                 _ => h.pin(fi, owner),
             };
             match h.loaded(p).and_then(pin) {
@@ -703,6 +782,7 @@ pub(super) fn callers<'a>(
             .map(|d| b.s.cow(Cow::Owned(d)))
             .collect(),
         dart,
+        java,
         lex_open,
         elem_fields: ["first", "last", "single"].map(|x| b.s.id(x)).into(),
         pair_methods: ["forEach", "map"].map(|x| b.s.id(x)).into(),
@@ -765,6 +845,7 @@ pub(super) fn callers<'a>(
         v.sort_unstable_by(|a, b| b.cmp(a));
         v.into_iter().collect()
     };
+    let is_twin = |n: &str| homes.as_ref().is_some_and(|h| h.twins.contains(n));
     // `Name@fk` shows as the type its home qualifies, a marker pin as the bare name.
     let shown = |x: Id| {
         if let Some(w) = written.get(text(x)) {
@@ -779,6 +860,8 @@ pub(super) fn callers<'a>(
                 Some(c) => format!("{}.{n}", c.key),
                 // C++: the namespace the pin names (`billing.Client`).
                 None if cxx && h != LIB && h != ANY => format!("{h}.{n}"),
+                // Java: the package, of a name two files declare.
+                None if java && h != LIB && h != ANY && is_twin(n) => format!("{h}.{n}"),
                 None => n.to_string(),
             },
             None => t.to_string(),
@@ -799,6 +882,7 @@ pub(super) fn callers<'a>(
         How::Bound(v) => b.how_ty.get(&v).copied().unwrap_or("local").to_string(),
         How::Ty(e) => b.how_ty.get(&e).copied().unwrap_or("new").to_string(),
         How::ExtOn => "extension on it, receiver type unknown".to_string(),
+        How::Either => "either operand".to_string(),
         How::Other => "receiver rules".to_string(),
     };
     // Go: a method value on a line with a listed call of the name is that call's row.
@@ -821,8 +905,10 @@ pub(super) fn callers<'a>(
                 (false, _) => "receiver rules".to_string(),
                 (true, 2) if owner.is_empty() => "unresolved receiver".to_string(),
                 (true, 2) => crate::resolve::UNKNOWN_RECEIVER.to_string(),
-                // Go: `Site{}` constructs the type it names.
-                (true, _) if x == consts.empty && b.i.go_new.contains(&c) => "new".to_string(),
+                // Go: `Site{}` constructs the type it names. Java: `new T(..)`.
+                (true, _) if (x == consts.empty || java) && b.i.go_new.contains(&c) => {
+                    "new".to_string()
+                }
                 (true, _) if x == consts.empty => "direct call".to_string(),
                 (true, 1) => format!("{} via hierarchy ({})", shown(x), how_text(how)),
                 (true, _) => format!("{} ({})", shown(x), how_text(how)),

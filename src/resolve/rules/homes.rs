@@ -33,8 +33,8 @@ use crate::resolve::twins::{GLOBAL, match_ns};
 // `super::` from the crate root or the file's module; another crate's by its path's tail).
 
 /// Pin suffixes: a repository type's name taken from another crate, a twin nothing decides.
-pub(super) const LIB: &str = "_lib";
-pub(super) const ANY: &str = "_any";
+pub(in crate::resolve) const LIB: &str = "_lib";
+pub(in crate::resolve) const ANY: &str = "_any";
 
 /// What the session tells the rules-only mode about one file: its home key (`twins.rs`), the
 /// names its `use` items take from another crate (`origin.rs`), and the names a path's first
@@ -126,6 +126,8 @@ pub(in crate::resolve) struct Homes<'a> {
     /// Dart: the loaded files of each library, by its key.
     dart: bool,
     pub(super) by_lib: HashMap<&'a str, Vec<usize>>,
+    /// Java: the session's pin of a type name (see `Only::pin`).
+    pub(super) java: Option<super::PinFn<'a>>,
 }
 
 impl<'a> Homes<'a> {
@@ -292,6 +294,7 @@ impl<'a> Homes<'a> {
             by_dir,
             dart,
             by_lib,
+            java: None,
         }
     }
 
@@ -393,6 +396,17 @@ impl<'a> Homes<'a> {
             }
             Some(_) => None,
             None => Some(format!("{n}@{LIB}")),
+        }
+    }
+
+    /// Java: what the type name `tok` (`T`, `Outer.T`, `a.b.T`) written at byte `at` of `fi`
+    /// becomes: a repository type's name pinned to its package when two packages declare it or
+    /// the type functions would see through it (`Box<T>`), `T@_lib` for another package's.
+    pub(super) fn pin_java(&self, fi: usize, tok: &str, at: usize) -> Option<String> {
+        let last = tok.rsplit('.').next().unwrap_or(tok);
+        match self.repo.contains(last) {
+            true => (self.java?)(fi, tok, at),
+            false => None,
         }
     }
 
@@ -1073,7 +1087,10 @@ impl<'a> Homes<'a> {
     /// Type text `t` written in `fi` with its names pinned; `None` when nothing changes.
     pub(super) fn rewrite(&self, fi: usize, t: &str, pos: usize) -> Option<String> {
         let is_tok = |c: char| {
-            c.is_alphanumeric() || c == '_' || c == ':' || (self.go || self.dart) && c == '.'
+            c.is_alphanumeric()
+                || c == '_'
+                || c == ':'
+                || (self.go || self.dart || self.java.is_some()) && c == '.'
         };
         // Built only once a name changes: most texts pin nothing.
         let mut out: Option<String> = None;
@@ -1095,6 +1112,7 @@ impl<'a> Homes<'a> {
             let new = match tok.contains("::") {
                 _ if self.go => memo(&self.pinned, fi, tok, || self.pin_go(fi, tok)),
                 _ if self.dart => memo(&self.pinned, fi, tok, || self.pin_dart(fi, tok)),
+                _ if self.java.is_some() => self.pin_java(fi, tok, pos),
                 _ if self.cxx && self.twins.contains(last) => self.pin_cxx(fi, full, pos),
                 _ if self.cxx && self.aliases.contains_key(last) => self.alias_cxx(fi, full, pos),
                 true => self.pin_path(fi, tok),
