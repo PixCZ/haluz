@@ -1262,11 +1262,45 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
             ext_seed.push((e, ()));
         }
     }
+    // Java: a type no loaded file declares may be the package's own (its result stays a
+    // receiver of unknown type, counted as the matcher counts it); it is an outside type
+    // when the file imports its name, the homes pin it outside, or it is `java.lang`'s.
+    // Outside(b) <- Flag(java), ExprType(b, t), let h = head(t), !TypeDecl(h),
+    //     (Builtin(h) or LibPin(h) or (EAt(b, s, _), SymTop(s, top), ImportIn(top, h))).
+    let java_outside = |b: Id| {
+        let top = e_at
+            .get(&b)
+            .map(|&(s, _)| get(&sym_top, s).next().unwrap_or(s));
+        get(&expr_head, b).any(|h| {
+            !set(&type_decl, h)
+                && (k.builtin.contains(&h)
+                    || k.lib_heads.contains(&h)
+                    || top.is_some_and(|t| import_in.contains(&(t, h))))
+        })
+    };
+    let outside_base = |b: Id| match k.java {
+        true => java_outside(b),
+        false => undeclared_head(b),
+    };
     // Ext(e) <- Need(e), ECall(e, b, _), ExprType(b, t), let h = head(t), !TypeDecl(h).
-    // (Java: a type no loaded file declares may be the package's own; its result stays a
-    // receiver of unknown type, counted as the matcher counts it.)
-    for &(e, b, _) in inp.e_call.iter().filter(|(e, _, _)| needed(e) && !k.java) {
-        if undeclared_head(b) {
+    for &(e, b, _) in inp.e_call.iter().filter(|(e, _, _)| needed(e)) {
+        if outside_base(b) {
+            ext_seed.push((e, ()));
+        }
+    }
+    // Java: a bare call of a static member the file imports from an outside type
+    // (`assertThat(x)` of `import static com.google.common.truth.Truth.assertThat;`).
+    // Ext(e) <- Flag(java), Need(e), ECallFree(e, m), EFile(e, fi), ImportStatic(fi, m or "", t),
+    //     !TypeDecl(t), !(TypeIn(fi, x), Method(x, m, _, _)).
+    for &(e, mm) in (inp.e_call_free.iter()).filter(|(e, _)| k.java && needed(e)) {
+        let Some(&fi) = inp.e_file.get(e as usize) else {
+            continue;
+        };
+        let from_outside = (inp.static_imp.iter())
+            .any(|&(f2, m2, t)| f2 == fi && (m2 == mm || m2 == k.empty) && !set(&type_decl, t));
+        let own =
+            (inp.method.iter()).any(|&(x, m2, _, _)| m2 == mm && inp.type_in.contains(&(fi, x)));
+        if from_outside && !own {
             ext_seed.push((e, ()));
         }
     }
@@ -1283,9 +1317,22 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
             ext_seed.push((e, ()));
         }
     }
+    // Java: a bare name that is no local, parameter, field or type, in a class with a
+    // supertype no loaded file declares, may be a field that supertype gives it.
+    // Ext(e) <- Flag(java), Need(e), EName(e, n), !HasLocal(e), !ParamHit(e), !HasField(e),
+    //     (!is_type_name(n)), EAt(e, s, _), SymOwner(s, o), Sub(o, t), !TypeDecl(t).
+    for &(e, n) in (inp.e_name.iter()).filter(|(e, _)| k.java && needed(e)) {
+        if bare_name(e)
+            && !is_type_name(ty_name(e, n))
+            && let Some(&(s, _)) = e_at.get(&e)
+            && owner_of(s).any(|ow| get(&sub, ow).any(|t| !set(&type_decl, t)))
+        {
+            ext_seed.push((e, ()));
+        }
+    }
     // Ext(e) <- Need(e), EField(e, b, _), ExprType(b, t), let h = head(t), !TypeDecl(h).
-    for &(e, b, _) in inp.e_field.iter().filter(|(e, _, _)| needed(e) && !k.java) {
-        if undeclared_head(b) {
+    for &(e, b, _) in inp.e_field.iter().filter(|(e, _, _)| needed(e)) {
+        if outside_base(b) {
             ext_seed.push((e, ()));
         }
     }
@@ -1512,6 +1559,7 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     //     (Blind(b, x), MethodOf(x, m, r, _) or !Blind(b, _), Method(_, m, r, _)), let h = head(r),
     //     TypeDecl(h), (one such h).
     // RecvTy(c, h), BlindCall(c) <- Flag(java), CallRecv(c, e), !RecvTy(c, _), Blind(e, h).
+    // (An exact row of such a call is only probable; one through the hierarchy stays.)
     let mut blind_calls: HashSet<Id> = HashSet::new();
     if k.java {
         let untyped = |e: Id| get(&expr_type, e).next().is_none();
@@ -1527,6 +1575,11 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
             }
         };
         let blind = |e0: Id| -> Option<Id> {
+            // A name reads as the value it is bound to (`var op = index.prepare(x); op.m()`).
+            let mut e0 = e0;
+            while let Some(v) = get(&bound, e0).next().filter(|_| untyped(e0)) {
+                e0 = v;
+            }
             // The chain of calls below `e0` with no type, innermost last.
             let (mut chain, mut e) = (Vec::new(), e0);
             while let Some(&(_, b, mm)) =
@@ -2001,11 +2054,58 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
         let related = o_sub(x) || first.iter().any(|&t| os.iter().any(|&o| is_sub(t, o)));
         (related && first.iter().all(virt) && os.iter().any(virt) && !on_super(c)).then_some(1)
     };
+    // Java: an overload of the same arity that a supertype of the receiver's type declares,
+    // written with other parameter types than the type's own: the arguments' types pick one
+    // (JLS 15.12.2), which the rules do not read, so the owner's is only probably the call's
+    // (a query naming its parameter types has the overload choice decide).
+    // Rival(c, x) <- Flag(java), CallArgc(c, n), Method(x, m, _, s), Takes(s, n), Sig(s, g),
+    //     Sub(x, y), Method(y, m, _, s2), Takes(s2, n), Sig(s2, g2), !(Method(x, m, _, s3),
+    //     Sig(s3, g2)).
+    // (A supertype's parameter written as a type parameter, its own or its method's, is the
+    // same one: `permalink(T)` of `Policy<T>` is what `permalink(Tag)` overrides.)
+    let java_rival = |c: Id, x: Id| {
+        let argc = inp.call_argc.get(&c);
+        let sigs = |t: Id| -> Vec<&Vec<Id>> {
+            (inp.method.iter())
+                .filter(|&&(ow, mm, _, s)| ow == t && mm == m && takes(s, argc))
+                .filter_map(|&(.., s)| inp.sig.get(&s))
+                .collect()
+        };
+        let own = sigs(x);
+        let open = |y: Id, p: Id| {
+            get(&type_param_by_t, y).any(|(_, q)| q == p)
+                || inp.meth_tp.iter().any(|t| t.0 == m && t.1 == p)
+        };
+        let same = |y: Id, theirs: &Vec<Id>| {
+            own.iter().any(|mine| {
+                mine.len() == theirs.len()
+                    && mine
+                        .iter()
+                        .zip(theirs.iter())
+                        .all(|(a, b)| a == b || open(y, *b))
+            })
+        };
+        !own.is_empty() && get(&sub, x).any(|y| sigs(y).iter().any(|g| !same(y, g)))
+    };
     for &(c, x) in recv_ty.iter().filter(|_| k.bare.is_none()) {
+        if k.java && !k.signed && is_o(x) && java_rival(c, x) {
+            hits.push((c, 3, x));
+            continue;
+        }
         if k.java && !is_o(x) && k.any != Some(x) {
             let first = java_first(c, x);
             if !first.is_empty() {
                 hits.extend(java_hit(c, x, &first).map(|l| (c, l, x)));
+                continue;
+            }
+            // A repository supertype of the owner with no loaded declaration of `m` has it from
+            // outside (`Object`'s `toString`, a library interface's method): the call compiles,
+            // so it runs the owner's override through the hierarchy. (A receiver of a library
+            // type the owner implements is not listed: any implementor may run.)
+            // Hit(c, 1) <- Flag(java), Query(o, m), !NonVirt(o), RecvTy(c, x), TypeDecl(x),
+            //     Sub(o, x), !First(x, _), !SuperCall(c).
+            if set(&type_decl, x) && o_sub(x) && os.iter().any(|&o| !non_virt(o)) && !on_super(c) {
+                hits.push((c, 1, x));
                 continue;
             }
         }
@@ -2466,8 +2566,8 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
                     || held_site.contains(&h.0)
                     || elem_guess.contains(&(h.0, h.2)))
         };
-        if h.1 == 0 && (multi.contains(&h.0) || aliased())
-            || h.1 < 2 && (k.lex_open.contains(&h.0) || guess() || blind_calls.contains(&h.0))
+        if h.1 == 0 && (multi.contains(&h.0) || aliased() || blind_calls.contains(&h.0))
+            || h.1 < 2 && (k.lex_open.contains(&h.0) || guess())
         {
             h.1 = 3;
         }

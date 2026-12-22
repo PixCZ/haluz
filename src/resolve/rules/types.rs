@@ -185,6 +185,46 @@ pub(super) const ELEM_METHODS: &[&str] = &[
     "shift",
     "iterator",
 ];
+/// Java: the types of `java.lang` a file names without an import: outside types, where a
+/// name no loaded file declares may otherwise be a type of the file's own package.
+pub(super) const JAVA_LANG: &[&str] = &[
+    "Object",
+    "String",
+    "StringBuilder",
+    "StringBuffer",
+    "CharSequence",
+    "Math",
+    "StrictMath",
+    "System",
+    "Runtime",
+    "Thread",
+    "ThreadLocal",
+    "Process",
+    "ProcessBuilder",
+    "Class",
+    "ClassLoader",
+    "Enum",
+    "Record",
+    "Number",
+    "Integer",
+    "Long",
+    "Short",
+    "Byte",
+    "Double",
+    "Float",
+    "Character",
+    "Boolean",
+    "Void",
+    "Iterable",
+    "Comparable",
+    "Runnable",
+    "AutoCloseable",
+    "Throwable",
+    "Exception",
+    "RuntimeException",
+    "Error",
+    "StackTraceElement",
+];
 const NULLS: &[&str] = &["null", "undefined", "None", "nil", "void"];
 
 fn targ_open(t: &str) -> Option<usize> {

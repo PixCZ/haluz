@@ -31,7 +31,7 @@ use self::facts::{Builder, Consts, Funcs, Id, Input, Strings, java_sams};
 use self::go::{go_literal, go_method_sig, go_sigs_compatible};
 use self::rust::{mod_at, mod_imports};
 use self::solve::solve;
-use self::types::{ELEM_METHODS, PASSTHROUGH, RUST_COLL_OWN};
+use self::types::{ELEM_METHODS, JAVA_LANG, PASSTHROUGH, RUST_COLL_OWN};
 use crate::ir::{
     ArgExpr, CallSite, FileFacts, LangId, ReceiverExpr, RustImplied, SymbolDef, TypeDef, TypeKind,
 };
@@ -144,6 +144,9 @@ pub(super) struct Only<'a> {
     /// The owners of the query's definitions: Java lists a queried field's Lombok builder
     /// setter (`PostBuilder.content` for `Post.content`), so that type is a queried owner too.
     pub(super) owners: &'a [String],
+    /// The query names its parameter types (`T.m(int)`): the overload choice over the rules'
+    /// rows tells same-arity overloads apart.
+    pub(super) signed: bool,
 }
 
 /// `(file index, type name as written, byte offset)` to the pinned name.
@@ -776,6 +779,7 @@ pub(super) fn callers<'a>(
     }
     // `impl Trait for str` declares no `str` of the repository's.
     let builtin = (crate::resolve::BUILTIN_RECEIVER_TYPES.iter())
+        .chain(JAVA_LANG.iter().filter(|_| java))
         .filter(|t| homes.as_ref().is_none_or(|h| !h.repo.contains(*t)))
         .map(|t| b.s.id(t))
         .collect();
@@ -792,6 +796,8 @@ pub(super) fn callers<'a>(
             .map(|p| b.s.id(p))
             .collect(),
         own_coll: java && tables::COLLECTION_OWN_METHODS.contains(&name),
+        signed: only.is_some_and(|o| o.signed),
+        lib_heads: HashSet::new(),
         elem_methods: ELEM_METHODS.iter().map(|p| b.s.id(p)).collect(),
         coll_own: flags.trait_supers
             && (b.s.strs.get(m as usize)).is_some_and(|t| {
@@ -839,6 +845,14 @@ pub(super) fn callers<'a>(
     };
     let funcs = Funcs::new(&mut b.s, cxx);
     let mut consts = consts;
+    // Java: the names pinned outside the repository (`Logger@_lib`), heads included.
+    if java {
+        let lib = format!("@{LIB}");
+        consts.lib_heads = (b.s.strs.iter().enumerate())
+            .filter(|(_, t)| t.ends_with(&lib))
+            .map(|(i, _)| i as Id)
+            .collect();
+    }
     if only.is_some() {
         let pinned: Vec<(&str, &str, Id)> = (b.s.strs.iter().enumerate())
             .filter_map(|(i, t)| t.split_once('@').map(|(n, h)| (n, h, i as Id)))

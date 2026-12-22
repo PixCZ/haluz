@@ -404,6 +404,14 @@ impl<'a> Homes<'a> {
     /// the type functions would see through it (`Box<T>`), `T@_lib` for another package's.
     pub(super) fn pin_java(&self, fi: usize, tok: &str, at: usize) -> Option<String> {
         let last = tok.rsplit('.').next().unwrap_or(tok);
+        // `TestAllTypes.Builder` of an imported type the repository does not declare: a
+        // member type of an outside type.
+        if let Some((first, _)) = tok.split_once('.')
+            && !self.repo.contains(first)
+            && !self.imports_of(fi, first).is_empty()
+        {
+            return Some(format!("{last}@{LIB}"));
+        }
         match self.repo.contains(last) {
             true => (self.java?)(fi, tok, at),
             false => None,

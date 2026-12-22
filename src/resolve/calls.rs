@@ -346,8 +346,28 @@ impl QuerySession {
             meant,
             pin: None,
             owners: &owners,
+            signed: arg_types.is_some(),
         };
         let (mut found, unresolved) = self.rule_calls(owner, symbol, lang, q);
+        // Java: a call on a subtype or supertype of the owner that no listed definition of
+        // the name can take, by its argument count, is none of the queried method's (a
+        // same-named method of a supertype from elsewhere), as the hand-written matcher has
+        // it; a call on the owner itself stays (impact lists the callers a new signature breaks).
+        if lang == LangId::Java {
+            let named: Vec<&MatchedDef> = (defs.iter())
+                .filter(|d| d.def.name == symbol && d.def.kind != SymbolKind::Variable)
+                .collect();
+            found.retain(|(ci, c)| {
+                let argc = (self.files.get(&c.path))
+                    .and_then(|f| f.calls.get(*ci))
+                    .map(|k| k.args.len());
+                let through =
+                    c.confidence == Confidence::Hierarchy || c.reason.starts_with("inherited by ");
+                named.is_empty()
+                    || !through
+                    || argc.is_none_or(|n| named.iter().any(|d| arity_fits(&d.def, n)))
+            });
+        }
         // C++ overloads: a query's argument types keep the calls that can take them, as the
         // hand-written matcher judges each (`args.rs`). Rust has none.
         // Java: the same, and of several overloads the call binds to the queried one

@@ -239,6 +239,8 @@ pub(super) struct Input {
     /// Java: `Arity(s, n, v)`: method `s` takes `n` parameters, the last one variable (`v`);
     /// `EArgc(e, n)`, `CallArgc(c, n)`: the call expression `e` / site `c` passes `n` arguments.
     pub(super) arity: HashMap<Id, (usize, bool)>,
+    /// Java: `Sig(s, gs)`: method `s` is written with the parameter types `gs`.
+    pub(super) sig: HashMap<Id, Vec<Id>>,
     pub(super) e_argc: HashMap<Id, usize>,
     pub(super) call_argc: HashMap<Id, usize>,
     /// Dart: `ExtSees(fi, d)`, file `fi` imports library `d` (with a prefix or not) as the
@@ -509,13 +511,17 @@ impl<'a> Builder<'a> {
             ReceiverExpr::FieldChain(v) => {
                 // Java (JLS 6.5.2): leading names that are no variable name a type through its
                 // package or its outer types (`util.Util`, `Outer.Inner`).
-                let k = self.java_type_prefix(v, at);
+                let (k, outside) = self.java_type_prefix(v, at);
                 let mut e = match k {
                     0 => self.name(v.first().map_or("", String::as_str), s, at),
                     _ => {
                         let e = self.node(s, at);
                         self.at = at;
-                        let t = self.t_owned(v[..=k].join("."));
+                        // `com.google.Hashing`: a type of a package the repository has not.
+                        let t = match outside {
+                            true => self.s.cow(Cow::Owned(format!("{}@{}", v[k], super::LIB))),
+                            false => self.t_owned(v[..=k].join(".")),
+                        };
                         self.i.e_ty.push((e, t));
                         self.how_ty.insert(e, "static");
                         e
@@ -586,7 +592,9 @@ impl<'a> Builder<'a> {
                         let t = self.t_owned(r);
                         self.i.e_ty.push((x, t));
                         self.how_ty.insert(x, "class literal");
-                        self.i.e_alt.push((x, e));
+                        // The call is still read (as an argument no parameter index names):
+                        // the rules ask for its method's declaration, which may take the class.
+                        self.i.e_arg.push((x, usize::MAX - 1, e));
                         x
                     }
                     None => e,
@@ -721,17 +729,18 @@ impl<'a> Builder<'a> {
         })
     }
 
-    /// Java: the index of the last name of `chain`'s leading type name (0: none). The first
-    /// name is no parameter, local or field in scope at `at`; the last is a repository type;
-    /// those before it are package segments or repository types.
+    /// Java: the index of the last name of `chain`'s leading type name (0: none), and whether
+    /// it is an outside type. The first name is no parameter, local or field in scope at `at`;
+    /// the last is a repository type and those before it are package segments or repository
+    /// types, or (outside) it is the first capitalised name after lower-case package segments.
     // shortcut: an inherited field or a field of a type named like a member type is not seen;
     // check `FieldT` in `solve` if a chain through such a field is mistyped.
-    fn java_type_prefix(&self, chain: &[String], at: usize) -> usize {
+    fn java_type_prefix(&self, chain: &[String], at: usize) -> (usize, bool) {
         let Some((h, first)) = (self.homes.filter(|_| self.java)).zip(chain.first()) else {
-            return 0;
+            return (0, false);
         };
         let Some((f, _)) = h.files.get(self.fi) else {
-            return 0;
+            return (0, false);
         };
         let around = |sp: &crate::ir::Span| sp.start_byte <= at && at < sp.end_byte;
         let var = (f.symbols.iter().filter(|s| around(&s.span))).any(|s| {
@@ -739,14 +748,21 @@ impl<'a> Builder<'a> {
         }) || (f.types.iter().filter(|t| around(&t.span)))
             .any(|t| t.fields.iter().any(|fd| fd.name == *first));
         if var {
-            return 0;
+            return (0, false);
         }
         let ty = |n: &String| h.repo.contains(n.as_str());
         let pkg = |n: &String| n.starts_with(|c: char| c.is_ascii_lowercase());
-        (1..chain.len())
+        let repo = (1..chain.len())
             .rev()
-            .find(|&k| ty(&chain[k]) && chain[..k].iter().all(|n| ty(n) || pkg(n)))
-            .unwrap_or(0)
+            .find(|&k| ty(&chain[k]) && chain[..k].iter().all(|n| ty(n) || pkg(n)));
+        if let Some(k) = repo {
+            return (k, false);
+        }
+        let cap = |n: &String| n.starts_with(|c: char| c.is_ascii_uppercase());
+        match chain.iter().position(cap) {
+            Some(k) if k > 0 && chain[..k].iter().all(pkg) => (k, true),
+            _ => (0, false),
+        }
     }
 
     fn source(&mut self, src: &'a TypeSource, s: Id, at: usize) -> Id {
@@ -1133,6 +1149,10 @@ impl<'a> Builder<'a> {
                         self.i.fn_sym.push((name, id));
                         let variadic = s.params.last().is_some_and(|p| p.is_variadic);
                         self.i.arity.insert(id, (s.params.len(), variadic));
+                        let sig = (s.decl.written_params.iter())
+                            .map(|w| self.s.id(w))
+                            .collect();
+                        self.i.sig.insert(id, sig);
                         // MethTp(m, p, j, i) <- Flag(java), a method m's own type parameter.
                         for (ti, (p, _)) in s.decl.type_params.iter().enumerate() {
                             let pid = self.s.id(p);
@@ -1420,8 +1440,12 @@ pub(super) struct Consts {
     pub(super) m: Id,
     pub(super) empty: Id,
     pub(super) passthrough: HashSet<Id>,
-    /// Java: the queried name is a collection's own method (`size`, `add`): no element's.
+    /// Java: the queried name is a collection's own method (`size`, `add`): no element's;
+    /// the query names its parameter types.
     pub(super) own_coll: bool,
+    pub(super) signed: bool,
+    /// Java: the type names pinned outside the repository (`T@_lib`).
+    pub(super) lib_heads: HashSet<Id>,
     pub(super) elem_methods: HashSet<Id>,
     /// Rust: the queried method is one the std collections have themselves.
     pub(super) coll_own: bool,
