@@ -2221,6 +2221,20 @@ impl QuerySession {
         facts: &'a FileFacts,
         method: &str,
     ) -> Option<&'a SymbolDef> {
+        if let Some((file, name)) = self.ts_fn_home(facts, method) {
+            let f = if *file == facts.path {
+                facts
+            } else {
+                self.files.get(file)?
+            };
+            let mut defs = f.symbols.iter().filter(|s| {
+                names::code_lang(&f.path, f.lang) == LangId::TypeScript
+                    && s.name == *name
+                    && s.owner_type.is_none()
+            });
+            let def = defs.next()?;
+            return defs.next().is_none().then_some(def);
+        }
         let mut defs = std::iter::once(facts)
             .flat_map(|f| f.symbols.iter().map(move |s| (f, s)))
             .chain(self.named_members(method))
@@ -2326,17 +2340,27 @@ impl QuerySession {
             v.sort_by_key(|s| s.span.start_byte);
             v
         }
-        let mut sigs = collect(facts, method, arg_count);
-        if sigs.is_empty()
-            && let Some((f, _)) = self.named_members(method).find(|(f, s)| {
-                names::code_lang(&f.path, f.lang) == LangId::TypeScript
-                    && s.owner_type.is_none()
-                    && s.name == method
-                    && s.params.len() == arg_count
-            })
-        {
-            sigs = collect(f, method, arg_count);
-        }
+        let sigs = if let Some((file, name)) = self.ts_fn_home(facts, method) {
+            let f = if *file == facts.path {
+                facts
+            } else {
+                self.files.get(file)?
+            };
+            collect(f, name, arg_count)
+        } else {
+            let mut sigs = collect(facts, method, arg_count);
+            if sigs.is_empty()
+                && let Some((f, _)) = self.named_members(method).find(|(f, s)| {
+                    names::code_lang(&f.path, f.lang) == LangId::TypeScript
+                        && s.owner_type.is_none()
+                        && s.name == method
+                        && s.params.len() == arg_count
+                })
+            {
+                sigs = collect(f, method, arg_count);
+            }
+            sigs
+        };
         if sigs.len() < 2 {
             return None;
         }
@@ -2370,7 +2394,14 @@ impl QuerySession {
             if rejected {
                 continue;
             }
-            let ret = sig.return_type.as_ref().map(|r| r.raw.as_str())?;
+            let Some(ret) = sig.return_type.as_ref().map(|r| r.raw.as_str()) else {
+                // Implicit `any`, or the implementation: no result type; it ends the search if
+                // it accepts.
+                if saw_unknown {
+                    continue;
+                }
+                break;
+            };
             if !saw_unknown && open.is_empty() {
                 return Some(ret.to_string());
             }

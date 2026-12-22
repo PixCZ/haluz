@@ -80,6 +80,7 @@ impl QuerySession {
             receiver_memo: HashMap::new(),
             blind_hits: 0,
             inferred_returns: HashMap::new(),
+            ts_fn_homes: HashMap::new(),
             depth_cutoffs: 0,
             resolve_budget: MAX_RESOLVE_STEPS,
             warming: false,
@@ -256,6 +257,7 @@ impl QuerySession {
             self.fn_alias_files.clear();
             self.receiver_memo.clear();
             self.inferred_returns.clear();
+            self.ts_fn_homes.clear();
         }
         self.focus = name.map(str::to_string);
     }

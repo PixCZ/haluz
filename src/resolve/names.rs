@@ -569,19 +569,35 @@ impl QuerySession {
     /// resolves into the repo. A package import or no import at all is not: a same-named repo
     /// function then only looks like the callee.
     pub(super) fn ts_free_fn_bound(&mut self, path: &Path, facts: &FileFacts, name: &str) -> bool {
-        if facts
+        let key = (facts.path.clone(), name.to_string());
+        if let Some(home) = self.ts_fn_homes.get(&key) {
+            return home.is_some();
+        }
+        let home = if facts
             .symbols
             .iter()
             .any(|s| s.owner_type.is_none() && s.name == name)
         {
-            return true;
-        }
-        let imp = facts
-            .imports
-            .iter()
-            .find(|i| i.local_name == name && i.original_name != "*")
-            .cloned();
-        imp.is_some_and(|imp| self.ts_import_origin(path, &imp).is_some())
+            Some((facts.path.clone(), name.to_string()))
+        } else {
+            let imp = facts
+                .imports
+                .iter()
+                .find(|i| i.local_name == name && i.original_name != "*")
+                .cloned();
+            imp.and_then(|imp| self.ts_import_origin(path, &imp))
+        };
+        let bound = home.is_some();
+        self.ts_fn_homes.insert(key, home);
+        bound
+    }
+
+    /// The declaration `ts_free_fn_bound` found for `name` in `facts`.
+    // shortcut: a `&self` reader reached before the memo is filled picks by name, as before.
+    pub(super) fn ts_fn_home(&self, facts: &FileFacts, name: &str) -> Option<&(PathBuf, String)> {
+        self.ts_fn_homes
+            .get(&(facts.path.clone(), name.to_string()))?
+            .as_ref()
     }
 
     /// TS: local names of renamed imports in `path` that a receiver-less call uses and that bind

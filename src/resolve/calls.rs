@@ -450,6 +450,16 @@ impl QuerySession {
         exact_types: &HashSet<String>,
         hierarchy_types: &HashSet<String>,
     ) -> Option<(String, bool)> {
+        if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript
+            && let ReceiverExpr::CallChain {
+                receiver: None,
+                method,
+                ..
+            } = recv
+        {
+            // Fills the home memo the overload lookup reads.
+            self.ts_free_fn_bound(&facts.path, facts, method);
+        }
         let raw = self.receiver_declared_type(
             facts,
             call.enclosing_symbol,

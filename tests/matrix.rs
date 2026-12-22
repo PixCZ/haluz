@@ -15322,6 +15322,83 @@ export function ro(x: Readonly<Store>, p: Partial<Store>, n: NonNullable<Store>,
         ],
     },
     Case {
+        lang: "ts-free-fn-import-origin",
+        files: &[
+            (
+                "svc.ts",
+                r#"export class Item { run(): void {} }
+export class Other { run(): void {} }
+"#,
+            ),
+            (
+                "a.ts",
+                r#"import { Item } from "./svc";
+export function first<T>(xs: T[]): T { return xs[0]; }
+export function pick(x: string): Item;
+export function pick(x: number): Item;
+export function pick(x: any): any { return x; }
+"#,
+            ),
+            (
+                "b.ts",
+                r#"import { Item, Other } from "./svc";
+// run
+export function first<T>(xs: T[]): Other { return new Other(); }
+export function pick(x: string): Other;
+export function pick(x: number): Item;
+export function pick(x: any): any { return x; }
+"#,
+            ),
+            (
+                "use.ts",
+                r#"import { first, pick } from "./a";
+import { first as head } from "./a";
+import { Item } from "./svc";
+export function go(items: Item[]) {
+  first(items).run(); // generic
+  pick("a").run(); // overload
+  head(items).run(); // renamed
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Item.run", "// generic", "exact: Item"),
+            Not("Other.run", "// generic", ""),
+            Not("Other.run", "// overload", ""),
+            Has("Item.run", "// overload", "exact: Item"),
+            Has("Item.run", "// renamed", "exact: Item"),
+        ],
+    },
+    Case {
+        lang: "ts-overload-bare-implementation",
+        files: &[(
+            "s.ts",
+            r#"interface HasA { a: number }
+interface HasB { b: number }
+export class C { b = 1 }
+export class RA { run(): void {} }
+export class RB { run(): void {} }
+export function f(x: HasA): RA;
+export function f(x: HasB): RB;
+export function f(x: any) { return x; }
+export function g(x: HasA): RA;
+export function g(x: HasB): RB;
+export function g(x: any): any { return x; }
+export function k() {
+  f(new C()).run(); // impl-bare
+  g(new C()).run(); // impl-typed
+}
+"#,
+        )],
+        checks: &[
+            Has("RA.run", "// impl-bare", "probable"),
+            Has("RB.run", "// impl-bare", "probable"),
+            Has("RA.run", "// impl-typed", "probable"),
+            Has("RB.run", "// impl-typed", "probable"),
+        ],
+    },
+    Case {
         lang: "vue-script-setup-state",
         files: &[
             (

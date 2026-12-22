@@ -482,6 +482,9 @@ struct QuerySession {
     blind_hits: usize,
     /// `inferred_return` by (calling file, owner, function).
     inferred_returns: HashMap<(PathBuf, Option<String>, String), Option<String>>,
+    /// TS: the declaration (file, name) a receiver-less `name(..)` of a file binds to; `None`:
+    /// none in the repo.
+    ts_fn_homes: HashMap<(PathBuf, String), Option<(PathBuf, String)>>,
     /// Times a resolution stopped at `MAX_RESOLVE_DEPTH`. An answer reached past such a stop holds
     /// only for requests as deep or deeper; a shallower one may get further.
     depth_cutoffs: usize,

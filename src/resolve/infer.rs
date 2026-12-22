@@ -1392,6 +1392,17 @@ impl QuerySession {
                 self.resolve_receiver_type(file_path, facts, &dummy_call, receiver, depth + 1)
             }
             TypeSource::ElementOf(receiver) => {
+                let bound = if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript
+                    && let ReceiverExpr::CallChain {
+                        receiver: None,
+                        method,
+                        ..
+                    } = receiver
+                {
+                    self.ts_free_fn_bound(file_path, facts, method)
+                } else {
+                    false
+                };
                 if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript
                     && let ReceiverExpr::CallChain {
                         receiver: None,
@@ -1406,7 +1417,7 @@ impl QuerySession {
                 {
                     let ty = self.pinned_type(facts, &TypeRef::from_raw(&elem), None);
                     if !ty.is_empty() {
-                        if !self.ts_free_fn_bound(file_path, facts, method) {
+                        if !bound {
                             self.blind_hits += 1;
                         }
                         return Some((ty, "element".to_string()));
@@ -1470,6 +1481,11 @@ impl QuerySession {
                     Some((*arg_index, *param_index)),
                     depth + 1,
                 );
+                // Fills the memo the `&self` lookups below read.
+                let ts_bound = names::code_lang(&facts.path, facts.lang) == LangId::TypeScript
+                    && receiver.is_none()
+                    && param_index.is_some()
+                    && self.ts_free_fn_bound(file_path, facts, method);
                 // Moq `mock.Setup(r => r.Get(1))` on a `Mock<IRepo<Order>>`: the lambda gets
                 // the mocked type, a library's generic the repo never declares.
                 let moq = || {
@@ -1632,10 +1648,7 @@ impl QuerySession {
                     // source writes: a resolved name may stand for something else.
                     None => self.cs_record_position(facts, &written?, *arg_count, *arg_index)?,
                 };
-                if by_name.get()
-                    && receiver.is_none()
-                    && !self.ts_free_fn_bound(file_path, facts, method)
-                {
+                if by_name.get() && receiver.is_none() && !ts_bound {
                     self.blind_hits += 1;
                 }
                 let via = if param_index.is_some() {
@@ -1769,6 +1782,7 @@ impl QuerySession {
         // call's result with type parameters bound from written type arguments or inferred from
         // call arguments. No `is_type_param` filter: a class may be `A` or `B`.
         if receiver.is_none() && names::code_lang(&facts.path, facts.lang) == LangId::TypeScript {
+            let bound = self.ts_free_fn_bound(file_path, facts, method);
             let overload =
                 self.ts_overload_raw(facts, enclosing_sym, byte_offset, method, arg_count);
             // An undecided overload (`A | B`): the union receiver handling lists each part.
@@ -1782,7 +1796,7 @@ impl QuerySession {
                 && let ty = self.pinned_type(facts, &TypeRef::from_raw(&raw), None)
                 && !ty.is_empty()
             {
-                if !self.ts_free_fn_bound(file_path, facts, method) {
+                if !bound {
                     self.blind_hits += 1;
                 }
                 return Some(ty);
@@ -1792,7 +1806,7 @@ impl QuerySession {
                 && let ty = self.pinned_type(facts, &TypeRef::from_raw(&raw), None)
                 && !ty.is_empty()
             {
-                if !self.ts_free_fn_bound(file_path, facts, method) {
+                if !bound {
                     self.blind_hits += 1;
                 }
                 return Some(ty);
