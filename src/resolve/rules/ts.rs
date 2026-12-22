@@ -24,6 +24,7 @@ use crate::ir::{
     MODULE_VALUE, RETURN_LOCAL, ReceiverExpr, SymbolKind, TypeKind, TypeSource,
 };
 use crate::lang::ts_js::TS_NAMESPACE;
+use crate::lang::web::is_component;
 use crate::resolve::infer::local_with_branches;
 
 /// What a round lacked.
@@ -340,6 +341,10 @@ impl<'a> Ts<'a> {
                     .max_by_key(|(_, t)| t.span.start_byte)
                     .or_else(|| f.types.iter().enumerate().find(|(_, t)| t.name == *o))
                     .and_then(|(ti, _)| self.decl_of.get(&(fi, ti)).copied());
+                // A template's ids and test hooks declare nothing of its class.
+                if own.is_none() && f.lang == LangId::Html && !is_component(&f.path) {
+                    continue;
+                }
                 // `Foo.prototype.go = function ..`: the constructor function's instances.
                 let d = own.unwrap_or_else(|| {
                     *protos.entry(o).or_insert_with(|| {
@@ -1804,8 +1809,17 @@ impl<'a> Ts<'a> {
             let (_, owner) = self.outside.filter(|(o, _)| *o == at)?;
             f.types.iter().position(|t| t.name == owner)
         });
+        // An external one belongs to a class of another file.
+        let template = (ti.is_none() && f.lang == LangId::Html)
+            .then(|| self.outside.filter(|(o, _)| *o == at))
+            .flatten()
+            .and_then(|(_, owner)| match self.type_name(at, owner) {
+                Ty::Inst(d, _) => Some(d),
+                _ => self.decls.iter().position(|d| d.name == owner),
+            });
         let d = match ti {
             Some(ti) => *self.decl_of.get(&(at.f, ti))?,
+            None if template.is_some() => template?,
             None => {
                 let s = (self.around(at.f, at.byte).into_iter())
                     .find(|s| f.symbols[*s].owner_type.is_some())?;

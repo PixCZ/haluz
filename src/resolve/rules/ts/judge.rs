@@ -254,7 +254,11 @@ impl<'a> Ts<'a> {
         let f = self.facts(fi);
         let around = |t: &TypeDef| t.span.start_byte <= at.byte && at.byte < t.span.end_byte;
         self.outside = (c.enclosing_type.as_deref())
-            .filter(|_| c.enclosing_symbol.is_none() && !f.types.iter().any(around))
+            .filter(|_| {
+                // A template's symbols are its ids and test hooks.
+                (c.enclosing_symbol.is_none() || f.lang == LangId::Html)
+                    && !f.types.iter().any(around)
+            })
             .map(|t| (at, t));
         at
     }
@@ -595,7 +599,11 @@ impl<'a> Ts<'a> {
                 return Verdict::Hit(Confidence::Exact, format!("{} ({tag})", t.base));
             }
         }
-        Verdict::No
+        // An outside component: a kebab `(gov-click)` is a DOM event, any other name a prop of its.
+        match q.owner.is_none() && q.symbol.contains('-') {
+            true => Verdict::Hit(Confidence::Exact, "direct call".to_string()),
+            false => Verdict::No,
+        }
     }
 
     fn judge_new(&mut self, q: &Query<'_>, c: &'a CallSite, at: At) -> Verdict {

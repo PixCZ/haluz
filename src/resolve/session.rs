@@ -85,6 +85,21 @@ fn rule_type_key(path: &Path, site: &CallSite, recv: &ReceiverExpr) -> u64 {
     h.finish()
 }
 
+/// The specifier `from` imports the module file `to` by.
+fn relative_module(from: &Path, to: &Path) -> String {
+    let dir: Vec<_> = from
+        .parent()
+        .map_or_else(Vec::new, |d| d.components().collect());
+    let to: Vec<_> = to.components().collect();
+    let same = dir.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    let up = "../".repeat(dir.len() - same);
+    let down: Vec<_> = to[same..]
+        .iter()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect();
+    format!("./{up}{}", down.join("/").trim_end_matches(".ts"))
+}
+
 impl QuerySession {
     pub(super) fn new(root: PathBuf) -> Self {
         let all = all_extensions();
@@ -225,9 +240,13 @@ impl QuerySession {
         if templates.is_empty() {
             return;
         }
-        let mut named: Vec<(PathBuf, String)> = (self.sources.iter())
+        let mut named: Vec<(PathBuf, String, PathBuf)> = (self.sources.iter())
             .filter(|(p, _)| p.extension().is_some_and(|e| e == "ts"))
-            .flat_map(|(p, src)| template_urls(p, src))
+            .flat_map(|(p, src)| {
+                template_urls(p, src)
+                    .into_iter()
+                    .map(|(t, c)| (t, c, p.clone()))
+            })
             .collect();
         for t in templates {
             for ts in crate::lang::web::template_siblings(t) {
@@ -236,18 +255,28 @@ impl QuerySession {
                         crate::vfs::read_file_capped(&ts, crate::search::MAX_FILE_BYTES)
                     && let Ok(src) = String::from_utf8(b)
                 {
-                    named.extend(template_urls(&ts, &src));
+                    named.extend(
+                        (template_urls(&ts, &src).into_iter()).map(|(t, c)| (t, c, ts.clone())),
+                    );
                 }
             }
             let mut owners: Vec<String> = Vec::new();
-            for (_, c) in named.iter().filter(|(p, _)| p == t) {
+            let mut homes: Vec<Import> = Vec::new();
+            for (_, c, home) in named.iter().filter(|(p, ..)| p == t) {
                 if !owners.contains(c) {
                     owners.push(c.clone());
+                    homes.push(Import {
+                        local_name: c.clone(),
+                        original_name: c.clone(),
+                        module_path: relative_module(t, home),
+                    });
                 }
             }
             let (Some(first), Some(facts)) = (owners.first(), self.files.get_mut(t)) else {
                 continue;
             };
+            // Its names are the class's members: the rules find the class as they find an import.
+            facts.imports.extend(homes);
             let guess = crate::lang::web::template_class_guess(t);
             for c in facts.calls.iter_mut().chain(facts.method_refs.iter_mut()) {
                 if c.enclosing_type.as_deref() == Some(&guess) {
@@ -941,7 +970,7 @@ impl QuerySession {
     pub(super) fn type_by_rules(&mut self, asks: Vec<rules::Ask>) {
         for lang in [LangId::Java, LangId::CSharp, LangId::TypeScript] {
             let of = |(p, _): &&rules::Ask| {
-                let l = self.files.get(p).map(|f| names::code_lang(p, f.lang));
+                let l = self.files.get(p).map(|f| names::code_lang(f.lang));
                 l == Some(lang) || lang.is_ts_js() && l.is_some_and(LangId::is_ts_js)
             };
             let own = asks.iter().filter(of).cloned().collect();

@@ -119,7 +119,7 @@ pub(super) fn is_wrapper(name: &str) -> bool {
 /// header (`.h`, parsed as C++).
 pub(super) fn decided(langs: &[LangId], headers: bool, f: &FileFacts) -> bool {
     let h = || (f.path.extension()).is_some_and(|x| x.eq_ignore_ascii_case("h"));
-    langs.contains(&code_lang(&f.path, f.lang)) || headers && f.lang == LangId::C && h()
+    langs.contains(&code_lang(f.lang)) || headers && f.lang == LangId::C && h()
 }
 
 /// A call the rules found: file index, call index, label, reason.
@@ -234,7 +234,7 @@ enum By {
 /// A bare call of an `as` alias of `name`, written in a file that imports it.
 pub(super) fn aliased_call(f: &FileFacts, c: &CallSite, name: &str) -> bool {
     if f.lang != LangId::Rust {
-        return code_lang(&f.path, f.lang).is_ts_js() && ts::may_alias(f, c, name);
+        return code_lang(f.lang).is_ts_js() && ts::may_alias(f, c, name);
     }
     c.receiver.is_none()
         && f.imports.iter().any(|i| {

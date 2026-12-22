@@ -142,7 +142,7 @@ impl QuerySession {
             let bound: Vec<String> = if owner_type.is_none() {
                 self.files
                     .get(path)
-                    .filter(|f| names::code_lang(&f.path, f.lang) == LangId::TypeScript)
+                    .filter(|f| names::code_lang(f.lang) == LangId::TypeScript)
                     .map(|f| {
                         f.top_locals
                             .iter()
@@ -216,7 +216,7 @@ impl QuerySession {
         let cpp = (kinds.iter()).any(|&(l, owned)| l == LangId::Cpp || owned);
         let c = !cpp && !kinds.is_empty();
         let mut langs: Vec<LangId> = (self.files.values())
-            .map(|f| names::code_lang(&f.path, f.lang))
+            .map(|f| names::code_lang(f.lang))
             .filter(|&l| l.rules_mode() == RulesMode::Only && !(c && l == LangId::Cpp))
             .collect();
         langs.sort_unstable_by_key(|l| *l as u8);
@@ -246,7 +246,7 @@ impl QuerySession {
                 (f.calls.iter().chain(refs))
                     .any(|c| c.callee_name == symbol || rules::aliased_call(f, c, symbol))
             })
-            .map(|f| match names::code_lang(&f.path, f.lang) {
+            .map(|f| match names::code_lang(f.lang) {
                 LangId::C => LangId::Cpp,
                 LangId::JavaScript => LangId::TypeScript,
                 l => l,
@@ -573,7 +573,7 @@ impl QuerySession {
         exact_types: &HashSet<String>,
         hierarchy_types: &HashSet<String>,
     ) -> Option<(String, bool)> {
-        if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript
+        if names::code_lang(facts.lang) == LangId::TypeScript
             && let ReceiverExpr::CallChain {
                 receiver: None,
                 method,
@@ -703,7 +703,7 @@ impl QuerySession {
             && call.receiver.is_none()
             && !defs.is_empty()
             && defs.iter().all(|d| d.def.owner_type.is_none())
-            && names::code_lang(&facts.path, facts.lang) == LangId::TypeScript;
+            && names::code_lang(facts.lang) == LangId::TypeScript;
         let ts_module_target = if ts_module_bare {
             // `import Check = N.check`: only the member of the queried namespace.
             let elsewhere = (facts.imports.iter())
@@ -776,7 +776,7 @@ impl QuerySession {
             {
                 return CallVerdict::Drop(false);
             }
-            let union = if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript {
+            let union = if names::code_lang(facts.lang) == LangId::TypeScript {
                 self.ts_union_pick(facts, call, recv, exact_types, hierarchy_types)
             } else {
                 None
@@ -785,7 +785,7 @@ impl QuerySession {
             let blind_hits = self.blind_hits;
             let resolved = self.resolve_receiver_type(path, facts, call, recv, 0);
             let computed = || {
-                if names::code_lang(&facts.path, facts.lang) != LangId::TypeScript {
+                if names::code_lang(facts.lang) != LangId::TypeScript {
                     return None;
                 }
                 let owner = owner_type?;
@@ -903,7 +903,7 @@ impl QuerySession {
                 };
                 // the queried owner declares no such member: the call reaches the inherited
                 // declaration, which the reason names.
-                if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript
+                if names::code_lang(facts.lang) == LangId::TypeScript
                     && let Some(o) = owner_type
                     && !defs.is_empty()
                     && !defs.iter().any(|d| {
@@ -968,7 +968,7 @@ impl QuerySession {
                 {
                     return CallVerdict::Drop(false);
                 }
-                let bound = if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript
+                let bound = if names::code_lang(facts.lang) == LangId::TypeScript
                     && confidence == Confidence::Exact
                     && let Some(owner) = owner_type
                 {
@@ -1023,7 +1023,7 @@ impl QuerySession {
             let ts_imp = match (&call.receiver, home.as_deref()) {
                 (Some(ReceiverExpr::Ident(n)), Some(_))
                     if owner_type.is_none()
-                        && names::code_lang(&facts.path, facts.lang) == LangId::TypeScript =>
+                        && names::code_lang(facts.lang) == LangId::TypeScript =>
                 {
                     facts.imports.iter().find(|i| i.local_name == *n).cloned()
                 }
@@ -1051,7 +1051,7 @@ impl QuerySession {
             // value calls is data flow, hence `probable`.
             let ts_bound: Option<String> = (owner_type.is_none()
                 && call.receiver.is_none()
-                && names::code_lang(&facts.path, facts.lang) == LangId::TypeScript)
+                && names::code_lang(facts.lang) == LangId::TypeScript)
                 .then(|| {
                     let local = call
                         .enclosing_symbol

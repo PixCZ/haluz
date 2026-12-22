@@ -27,8 +27,8 @@ pub(super) struct NamedTypes {
 
 /// Languages whose code names each other's types: a Java file may mean a Kotlin class, never a
 /// C# one of the same name.
-fn family(path: &Path, lang: LangId) -> LangId {
-    match code_lang(path, lang) {
+fn family(lang: LangId) -> LangId {
+    match code_lang(lang) {
         LangId::JavaScript => LangId::TypeScript,
         LangId::C => LangId::Cpp,
         LangId::Kotlin | LangId::Scala => LangId::Java,
@@ -196,7 +196,7 @@ impl QuerySession {
         let Some(f) = self.files.get(path) else {
             return;
         };
-        let fam = family(path, f.lang);
+        let fam = family(f.lang);
         let names: Vec<String> = f.types.iter().map(|t| fold_case(&t.name)).collect();
         for (i, name) in names.into_iter().enumerate() {
             let e = self.named_types.entry(name.clone()).or_default();
@@ -302,7 +302,7 @@ impl QuerySession {
         if e.homes.len() < 2 {
             return None;
         }
-        let fam = from.map(|f| family(&f.path, f.lang));
+        let fam = from.map(|f| family(f.lang));
         let mut homes: Vec<String> = e
             .homes
             .iter()
@@ -407,7 +407,7 @@ impl QuerySession {
         {
             return None;
         }
-        let lang = code_lang(path, f.lang);
+        let lang = code_lang(f.lang);
         if lang == LangId::CSharp {
             return Some(self.cs_scope(f, at));
         }
@@ -516,7 +516,7 @@ impl QuerySession {
             .count()
             >= 2;
         span.filter(|_| several)
-            .map(|s| self.home_at(path, code_lang(path, f.lang), s.start_byte))
+            .map(|s| self.home_at(path, code_lang(f.lang), s.start_byte))
     }
 
     /// Index in `files[path].types` of the type `owner` that holds `span`, else the only one
@@ -557,7 +557,7 @@ impl QuerySession {
                 !f.types.iter().any(|t| eq_name(&t.name, owner, ci))
                     && self.home_at(
                         path,
-                        code_lang(path, f.lang),
+                        code_lang(f.lang),
                         span.map_or(0, |s| s.start_byte),
                     ) == pin
             })
@@ -576,7 +576,7 @@ impl QuerySession {
         cands: &[String],
         at: Option<usize>,
     ) -> Option<String> {
-        let lang = code_lang(&facts.path, facts.lang);
+        let lang = code_lang(facts.lang);
         let ci = lang.is_case_insensitive();
         let in_cands = |k: &String| cands.contains(k);
         let one = |mut ks: Vec<String>| {
@@ -779,7 +779,7 @@ impl QuerySession {
         }
         // JLS 6.5.5.2: `java.lang.Thread` is the type of package `java.lang`; a repo type of the
         // same simple name declared elsewhere (a member type `Main.Thread`) is not it.
-        if names::code_lang(&facts.path, facts.lang) == LangId::Java
+        if names::code_lang(facts.lang) == LangId::Java
             && let (Some(q), _) = written_parts(facts, raw, &resolved)
             && q.starts_with(|c: char| c.is_ascii_lowercase())
             && let Some(e) = self.named_types.get(&fold_case(&resolved))
@@ -946,7 +946,7 @@ impl QuerySession {
 
     /// The type `tr` of `facts`' file names, as [`qualified_type`] reads it, pinned.
     pub(super) fn pinned_type(&self, facts: &FileFacts, tr: &TypeRef, at: Option<usize>) -> String {
-        if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript
+        if names::code_lang(facts.lang) == LangId::TypeScript
             && let Some(x) = self.ts_expand_alias(facts, &tr.raw)
             && split_top_level(&x, '|').len() == 1
             && split_top_level(&x, '&').len() == 1
@@ -1016,12 +1016,12 @@ mod tests {
         assert_eq!(s.named_type_defs("A").len(), 1);
         for t in ["Save", "Handler", "Missing"] {
             let scan = (s.files.iter())
-                .filter(|(p, f)| names::code_lang(p, f.lang) == LangId::TypeScript)
+                .filter(|(_, f)| names::code_lang(f.lang) == LangId::TypeScript)
                 .flat_map(|(_, f)| f.fn_aliases.iter())
                 .find(|(n, _)| n == t);
             let indexed = (s.fn_alias_files.get(t).into_iter().flatten())
                 .filter_map(|p| s.files.get(p).map(|f| (p, f)))
-                .filter(|(p, f)| names::code_lang(p, f.lang) == LangId::TypeScript)
+                .filter(|(_, f)| names::code_lang(f.lang) == LangId::TypeScript)
                 .flat_map(|(_, f)| f.fn_aliases.iter())
                 .find(|(n, _)| n == t);
             assert_eq!(scan, indexed);

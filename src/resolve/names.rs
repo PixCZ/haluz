@@ -26,9 +26,9 @@ fn covered(lang: LangId) -> bool {
     )
 }
 
-/// The language of a file's code: a Vue or Svelte component's scripts are TypeScript.
-pub(super) fn code_lang(path: &Path, lang: LangId) -> LangId {
-    if lang == LangId::Html && crate::lang::web::is_component(path) {
+/// The language of a file's code: a component's scripts and templates are TypeScript.
+pub(super) fn code_lang(lang: LangId) -> LangId {
+    if lang == LangId::Html {
         LangId::TypeScript
     } else {
         lang
@@ -37,7 +37,7 @@ pub(super) fn code_lang(path: &Path, lang: LangId) -> LangId {
 
 /// Whether the receiver rules type every expression of a file.
 pub(super) fn typed(f: &FileFacts) -> bool {
-    code_lang(&f.path, f.lang).typed_by_rules()
+    code_lang(f.lang).typed_by_rules()
 }
 
 /// Leaves that name a value (`variable_name` is Bash's `$MAX`, `name` PHP's).
@@ -107,7 +107,7 @@ impl QuerySession {
         defs: &[MatchedDef],
         calls: &mut Vec<MatchedCall>,
     ) -> (usize, Option<LangId>) {
-        let lang_of = |p: &PathBuf| self.files.get(p).map(|f| code_lang(p, f.lang));
+        let lang_of = |p: &PathBuf| self.files.get(p).map(|f| code_lang(f.lang));
         let mut targets: Vec<&MatchedDef> = defs.iter().filter(|d| is_value_def(&d.def)).collect();
         // `src/calc.ts RATE` and impact's lookups mean that file's definition, not its namesakes.
         if let Some(home) = &self.prefer_path
@@ -161,7 +161,7 @@ impl QuerySession {
         let (Some(facts), Some(src)) = (self.files.get(path), self.sources.get(path)) else {
             return 0;
         };
-        let lang = code_lang(path, facts.lang);
+        let lang = code_lang(facts.lang);
         if !covered(lang) {
             return 0;
         }
@@ -442,7 +442,7 @@ impl QuerySession {
                 .files
                 .iter()
                 .filter(|(p, facts)| {
-                    let lang = code_lang(p, facts.lang);
+                    let lang = code_lang(facts.lang);
                     !via.contains(*p)
                         && covered(lang)
                         && !facts
@@ -591,7 +591,7 @@ impl QuerySession {
         recv: &ReceiverExpr,
         defs: &[MatchedDef],
     ) -> bool {
-        let lang = code_lang(&facts.path, facts.lang);
+        let lang = code_lang(facts.lang);
         let ReceiverExpr::Ident(name) = recv else {
             return false;
         };
@@ -637,7 +637,7 @@ impl QuerySession {
         facts: &FileFacts,
         call: &CallSite,
     ) -> Option<(PathBuf, String)> {
-        if call.receiver.is_some() || code_lang(&facts.path, facts.lang) != LangId::TypeScript {
+        if call.receiver.is_some() || code_lang(facts.lang) != LangId::TypeScript {
             return None;
         }
         let imp = facts
@@ -696,7 +696,7 @@ impl QuerySession {
         let Some(f) = self.files.get(path) else {
             return Vec::new();
         };
-        if code_lang(&f.path, f.lang) != LangId::TypeScript {
+        if code_lang(f.lang) != LangId::TypeScript {
             return Vec::new();
         }
         let facts = f.clone();
@@ -774,7 +774,7 @@ impl QuerySession {
                 let (Some(facts), Some(src)) = (self.files.get(p), self.sources.get(p)) else {
                     continue;
                 };
-                let lang = code_lang(p, facts.lang);
+                let lang = code_lang(facts.lang);
                 // Rust re-exports spell the name, or sit in files the candidates already hold.
                 if !covered(lang) || lang == LangId::Rust {
                     continue;
@@ -847,7 +847,7 @@ impl QuerySession {
         symbol: &str,
         def_files: &HashSet<PathBuf>,
     ) -> Option<(Confidence, String)> {
-        let lang = code_lang(path, facts.lang);
+        let lang = code_lang(facts.lang);
         let hits = |imp: &Import| {
             self.import_files(path, lang, imp)
                 .iter()

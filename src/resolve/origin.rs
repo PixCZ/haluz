@@ -59,7 +59,7 @@ impl QuerySession {
         facts: &FileFacts,
         name: &str,
     ) -> Option<bool> {
-        let lang = code_lang(path, facts.lang);
+        let lang = code_lang(facts.lang);
         let imp = facts
             .imports
             .iter()

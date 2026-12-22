@@ -58,7 +58,7 @@ impl QuerySession {
 
     fn ts_facts(&self) -> Vec<(&FileFacts, &str)> {
         (self.files.iter())
-            .filter(|(p, f)| names::code_lang(p, f.lang).is_ts_js())
+            .filter(|(_, f)| names::code_lang(f.lang).is_ts_js())
             .map(|(p, f)| (f, self.sources.get(p).map_or("", String::as_str)))
             .collect()
     }

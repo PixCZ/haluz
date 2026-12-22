@@ -44,7 +44,7 @@ impl QuerySession {
                     .map(|(_, s, a)| (s.clone(), a.clone()))
                     .collect();
                 // TypeScript populates `types[].supertypes` rather than `generics.supers`.
-                if names::code_lang(&hint.path, hint.lang) == LangId::TypeScript {
+                if names::code_lang(hint.lang) == LangId::TypeScript {
                     for f in this.files.values().chain(std::iter::once(hint)) {
                         for t in f.types.iter().filter(|t| t.name == ty) {
                             for s in &t.supertypes {
@@ -87,7 +87,7 @@ impl QuerySession {
                     .zip(args.iter().map(|a| apply_subst(a, &subst)))
                     .collect();
                 // TS Handbook "Classes > `this` Types": an inherited `this` return is the receiver.
-                if names::code_lang(&hint.path, hint.lang) == LangId::TypeScript {
+                if names::code_lang(hint.lang) == LangId::TypeScript {
                     sub.push(("this".to_string(), owner.to_string()));
                 }
                 for f in self.files.values() {
@@ -281,7 +281,7 @@ impl QuerySession {
         if recv_ty == owner {
             return None;
         }
-        let ts = |f: &FileFacts| names::code_lang(&f.path, f.lang) == LangId::TypeScript;
+        let ts = |f: &FileFacts| names::code_lang(f.lang) == LangId::TypeScript;
         let (rk, ok) = (self.type_kinds(&ts, recv_ty), self.type_kinds(&ts, owner));
         let all = |ks: &[TypeKind], k: TypeKind| !ks.is_empty() && ks.iter().all(|x| *x == k);
         if !self.is_subtype_of(recv_ty, owner) {

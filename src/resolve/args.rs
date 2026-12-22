@@ -1509,7 +1509,7 @@ impl QuerySession {
                 self.files.get(file)?
             };
             let mut defs = f.symbols.iter().filter(|s| {
-                names::code_lang(&f.path, f.lang) == LangId::TypeScript
+                names::code_lang(f.lang) == LangId::TypeScript
                     && s.name == *name
                     && s.owner_type.is_none()
             });
@@ -1520,7 +1520,7 @@ impl QuerySession {
             .flat_map(|f| f.symbols.iter().map(move |s| (f, s)))
             .chain(self.named_members(method))
             .filter(|(f, s)| {
-                names::code_lang(&f.path, f.lang) == LangId::TypeScript
+                names::code_lang(f.lang) == LangId::TypeScript
                     && s.name == method
                     && s.owner_type.is_none()
             });
@@ -1608,7 +1608,7 @@ impl QuerySession {
         arg_count: usize,
     ) -> Option<String> {
         fn collect<'f>(f: &'f FileFacts, method: &str, arg_count: usize) -> Vec<&'f SymbolDef> {
-            if names::code_lang(&f.path, f.lang) != LangId::TypeScript {
+            if names::code_lang(f.lang) != LangId::TypeScript {
                 return Vec::new();
             }
             let mut v: Vec<&SymbolDef> = f
@@ -1632,7 +1632,7 @@ impl QuerySession {
             let mut sigs = collect(facts, method, arg_count);
             if sigs.is_empty()
                 && let Some((f, _)) = self.named_members(method).find(|(f, s)| {
-                    names::code_lang(&f.path, f.lang) == LangId::TypeScript
+                    names::code_lang(f.lang) == LangId::TypeScript
                         && s.owner_type.is_none()
                         && s.name == method
                         && s.params.len() == arg_count

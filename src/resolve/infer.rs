@@ -82,7 +82,7 @@ impl QuerySession {
             }
             ReceiverExpr::This => {
                 // TS Handbook "Declaring `this` in a Function": the declared `this` type wins.
-                if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript
+                if names::code_lang(facts.lang) == LangId::TypeScript
                     && let Some(sym) = call.enclosing_symbol.and_then(|i| facts.symbols.get(i))
                     && let Some(first) = sym.params.first()
                     && first.name == "this"
@@ -112,7 +112,7 @@ impl QuerySession {
                 // TS: a re-exported or renamed class is the declaration the import binds to.
                 // shortcut: `Cast` and static receivers of such a class keep the one-import
                 // path; upgrade when needed.
-                if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript {
+                if names::code_lang(facts.lang) == LangId::TypeScript {
                     if let Some(imp) = facts
                         .imports
                         .iter()
@@ -192,7 +192,7 @@ impl QuerySession {
             // TS/JS digit subscript (`xs[0]`): try tuple element type; fallback keeps arrays and JS
             // as they were (reading `xs[0]` as `xs`).
             ReceiverExpr::Field(base, field)
-                if names::code_lang(&facts.path, facts.lang).is_ts_js()
+                if names::code_lang(facts.lang).is_ts_js()
                     && !field.is_empty()
                     && field.bytes().all(|b| b.is_ascii_digit()) =>
             {
@@ -213,10 +213,10 @@ impl QuerySession {
             // TS/JS string-literal subscript (`rec["k"]`): try index signature, else property `k`;
             // fallback keeps JS and unresolved lookups reading `x["k"]` as `x`.
             ReceiverExpr::Field(base, field)
-                if names::code_lang(&facts.path, facts.lang).is_ts_js()
+                if names::code_lang(facts.lang).is_ts_js()
                     && (field.starts_with('"') || field.starts_with('\'')) =>
             {
-                if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript {
+                if names::code_lang(facts.lang) == LangId::TypeScript {
                     if let Some(raw) = self.receiver_declared_type(
                         facts,
                         call.enclosing_symbol,
@@ -460,7 +460,7 @@ impl QuerySession {
                             );
                             continue;
                         }
-                        None if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript => {
+                        None if names::code_lang(facts.lang) == LangId::TypeScript => {
                             let prefix = if i == 1 {
                                 ReceiverExpr::Ident(parts[0].clone())
                             } else {
@@ -651,8 +651,7 @@ impl QuerySession {
         imp: &Import,
         depth: u8,
     ) -> Option<(String, String)> {
-        let files =
-            self.imported_files(&facts.path, names::code_lang(&facts.path, facts.lang), imp);
+        let files = self.imported_files(&facts.path, names::code_lang(facts.lang), imp);
         self.load_files_parallel(&files);
         let mut reached: Vec<PathBuf> = self
             .load_reexports(&files, &imp.original_name)
@@ -828,7 +827,7 @@ impl QuerySession {
         // An imported module-level value (`import { repo } from './repo'` of
         // `export const repo = new Repo()`): its type where it is declared.
         if matches!(
-            names::code_lang(&facts.path, facts.lang),
+            names::code_lang(facts.lang),
             LangId::TypeScript | LangId::JavaScript | LangId::Python
         ) && name.starts_with(char::is_lowercase)
             && let Some(imp) = facts.imports.iter().find(|i| i.local_name == name)
@@ -848,7 +847,7 @@ impl QuerySession {
                 .iter()
                 .any(|i| eq_name(&i.local_name, name, ci))
             || starts_uppercase(&unaliased)
-            || (names::code_lang(&facts.path, facts.lang) == LangId::TypeScript
+            || (names::code_lang(facts.lang) == LangId::TypeScript
                 && facts.symbols.iter().any(|s| {
                     s.owner_type.is_none()
                         && s.decl.has(MOD_NAMESPACE)
@@ -1055,7 +1054,7 @@ impl QuerySession {
                 self.resolve_receiver_type(file_path, facts, &dummy_call, receiver, depth + 1)
             }
             TypeSource::ElementOf(receiver) => {
-                let bound = if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript
+                let bound = if names::code_lang(facts.lang) == LangId::TypeScript
                     && let ReceiverExpr::CallChain {
                         receiver: None,
                         method,
@@ -1066,7 +1065,7 @@ impl QuerySession {
                 } else {
                     false
                 };
-                if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript
+                if names::code_lang(facts.lang) == LangId::TypeScript
                     && let ReceiverExpr::CallChain {
                         receiver: None,
                         method,
@@ -1140,11 +1139,11 @@ impl QuerySession {
                     depth + 1,
                 );
                 // Fills the memo the `&self` lookups below read.
-                let ts_bound = names::code_lang(&facts.path, facts.lang) == LangId::TypeScript
+                let ts_bound = names::code_lang(facts.lang) == LangId::TypeScript
                     && receiver.is_none()
                     && param_index.is_some()
                     && self.ts_free_fn_bound(file_path, facts, method);
-                let ts = names::code_lang(&facts.path, facts.lang) == LangId::TypeScript;
+                let ts = names::code_lang(facts.lang) == LangId::TypeScript;
                 let mut declared = declared;
                 if ts && let Some(p) = *param_index {
                     let is_coll = receiver.as_ref().is_some_and(|r| {
@@ -1297,7 +1296,7 @@ impl QuerySession {
         // TS: an overloaded free function's first matching signature, or a free generic function
         // call's result with type parameters bound from written type arguments or inferred from
         // call arguments. No `is_type_param` filter: a class may be `A` or `B`.
-        if receiver.is_none() && names::code_lang(&facts.path, facts.lang) == LangId::TypeScript {
+        if receiver.is_none() && names::code_lang(facts.lang) == LangId::TypeScript {
             let bound = self.ts_free_fn_bound(file_path, facts, method);
             let overload =
                 self.ts_overload_raw(facts, enclosing_sym, byte_offset, method, arg_count);
@@ -1332,7 +1331,7 @@ impl QuerySession {
             if ret.is_some() {
                 return ret;
             }
-            if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript
+            if names::code_lang(facts.lang) == LangId::TypeScript
                 && let Some(raw) = self.receiver_declared_type(
                     facts,
                     enclosing_sym,
@@ -1480,7 +1479,7 @@ impl QuerySession {
         if self.too_deep(depth) {
             return None;
         }
-        let script = |f: &FileFacts| names::code_lang(&f.path, f.lang).is_ts_js();
+        let script = |f: &FileFacts| names::code_lang(f.lang).is_ts_js();
         if !script(facts) {
             return None;
         }
@@ -1513,7 +1512,7 @@ impl QuerySession {
         method: &str,
         depth: u8,
     ) -> Option<String> {
-        let script = |f: &FileFacts| names::code_lang(&f.path, f.lang).is_ts_js();
+        let script = |f: &FileFacts| names::code_lang(f.lang).is_ts_js();
         let find = |f: &FileFacts| {
             f.symbols.iter().enumerate().find_map(|(idx, s)| {
                 (s.name == method && s.return_type.is_none() && s.owner_type.as_deref() == owner)
@@ -1668,7 +1667,7 @@ impl QuerySession {
                 receiver: None,
                 method,
                 arg_count,
-            } if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript
+            } if names::code_lang(facts.lang) == LangId::TypeScript
                 && let Some(raw) = self
                     .ts_overload_raw(facts, enclosing_sym, byte_offset, method, *arg_count)
                     .filter(|r| split_top_level(r, '|').len() > 1) =>
@@ -1677,7 +1676,7 @@ impl QuerySession {
             }
             // TS `tup[0]` or destructured element from a tuple / iterated `Map` entry.
             ReceiverExpr::Field(base, i)
-                if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript
+                if names::code_lang(facts.lang) == LangId::TypeScript
                     && !i.is_empty()
                     && i.bytes().all(|b| b.is_ascii_digit()) =>
             {
@@ -1842,7 +1841,7 @@ impl QuerySession {
                     .imports
                     .iter()
                     .find(|i| {
-                        (names::code_lang(&facts.path, facts.lang) != LangId::TypeScript
+                        (names::code_lang(facts.lang) != LangId::TypeScript
                             || i.original_name == "*")
                             && (i.local_name == *t
                                 || matches!(recv, ReceiverExpr::Ident(n) if i.local_name == *n))
@@ -1992,7 +1991,7 @@ impl QuerySession {
         if found.is_none()
             && let Some(owner) = target_owner.as_deref()
         {
-            if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript
+            if names::code_lang(facts.lang) == LangId::TypeScript
                 && let Some(raw) = self.member_raw(facts, owner, method)
                 && let Some(r) = ts_fn_result(&raw)
             {
@@ -2059,7 +2058,7 @@ impl QuerySession {
 
     fn generic_subst_part(&self, facts: &FileFacts, raw: &str) -> Vec<(String, String)> {
         let args = generic_args(raw);
-        let ts = names::code_lang(&facts.path, facts.lang) == LangId::TypeScript;
+        let ts = names::code_lang(facts.lang) == LangId::TypeScript;
         if !ts && args.is_empty() {
             return Vec::new();
         }
@@ -2394,7 +2393,7 @@ impl QuerySession {
                     .chain(
                         (self.fn_alias_files.get(t).into_iter().flatten())
                             .filter_map(|p| self.files.get(p).map(|f| (p, f)))
-                            .filter(|(p, f)| names::code_lang(p, f.lang) == LangId::TypeScript)
+                            .filter(|(_, f)| names::code_lang(f.lang) == LangId::TypeScript)
                             .flat_map(|(_, f)| f.fn_aliases.iter()),
                     )
                     .find(|(n, _)| n == t)
@@ -2475,7 +2474,7 @@ impl QuerySession {
                     .chain(
                         self.files
                             .iter()
-                            .filter(|(p, f)| names::code_lang(p, f.lang) == LangId::TypeScript)
+                            .filter(|(_, f)| names::code_lang(f.lang) == LangId::TypeScript)
                             .flat_map(|(_, f)| f.types.iter()),
                     )
                     .filter(|td| td.name == owner)
@@ -3264,7 +3263,7 @@ pub(super) fn qualified_type(facts: &FileFacts, tr: &TypeRef) -> String {
 
 /// TypeScript namespaces are symbols, not types, so their members carry no owner.
 pub(super) fn ts_namespace_at<'a>(facts: &'a FileFacts, span: &Span) -> Option<&'a str> {
-    if names::code_lang(&facts.path, facts.lang) != LangId::TypeScript {
+    if names::code_lang(facts.lang) != LangId::TypeScript {
         return None;
     }
     facts
@@ -3383,8 +3382,7 @@ pub(super) fn find_return_type_in_facts(
             }
             _ => sess.pinned_type(facts, &ret, Some(sym.span.start_byte)),
         };
-        let ts_cb =
-            callback.is_some() && names::code_lang(&facts.path, facts.lang) == LangId::TypeScript;
+        let ts_cb = callback.is_some() && names::code_lang(facts.lang) == LangId::TypeScript;
         if resolved.is_empty()
             || resolved == "void"
             || (((callback.is_some() && !ts_cb) || this_t) && is_type_param(&resolved))
