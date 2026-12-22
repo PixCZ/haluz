@@ -63,6 +63,18 @@ const GO_STD: &[&str] = &[
 /// The pin of each type name by file, start of the innermost type around it, and name.
 type PinMemo = HashMap<(usize, Option<usize>, String), Option<String>>;
 
+/// A call the rules answer: its file and index among its calls, the label and the reason.
+type RuleRow = (PathBuf, usize, Confidence, String);
+
+/// What tells one call of a session from another: file, position, name.
+fn rule_type_key(path: &Path, call: &CallSite) -> (PathBuf, usize, String) {
+    (
+        path.to_path_buf(),
+        call.byte_offset,
+        call.callee_name.clone(),
+    )
+}
+
 impl QuerySession {
     pub(super) fn new(root: PathBuf) -> Self {
         Self {
@@ -97,6 +109,8 @@ impl QuerySession {
             members: HashMap::new(),
             fn_alias_files: HashMap::new(),
             rule_scan: None,
+            rule_typed: HashSet::new(),
+            rule_types: HashMap::new(),
             rules_cut: false,
             rules_unjudged: false,
         }
@@ -258,6 +272,8 @@ impl QuerySession {
             self.named_types.clear();
             self.members.clear();
             self.fn_alias_files.clear();
+            self.rule_typed.clear();
+            self.rule_types.clear();
             self.receiver_memo.clear();
             self.inferred_returns.clear();
             self.ts_fn_homes.clear();
@@ -690,6 +706,40 @@ impl QuerySession {
         lang: LangId,
         only: rules::Only<'_>,
     ) -> (Vec<(usize, MatchedCall)>, usize) {
+        let (rows, unresolved) = self.rule_rows(owner, symbol, lang, only);
+        let calls: Vec<(usize, MatchedCall)> = (rows.into_iter())
+            .filter_map(|(path, ci, confidence, reason)| {
+                let f = self.files.get(&path)?;
+                // Go: a method value's index follows the calls'.
+                let call = (f.calls.get(ci))
+                    .or_else(|| f.method_refs.get(ci.checked_sub(f.calls.len())?))?;
+                let c = MatchedCall {
+                    path: f.path.clone(),
+                    line: call.line,
+                    enclosing: enclosing_label(f, call),
+                    confidence,
+                    reason,
+                    snippet: self.call_snippet(&f.path, call.byte_offset, call.line),
+                    sort_rank: 0,
+                    arity: (!call.args.iter().any(|a| matches!(a, ArgExpr::Named { .. })))
+                        .then_some(call.args.len()),
+                };
+                Some((ci, c))
+            })
+            .collect();
+        (calls, unresolved)
+    }
+
+    /// The rules' rows for [`QuerySession::rule_calls`] or, with `only.bodies`, the receiver
+    /// types of the calls in those functions: rounds of solving and loading the files that
+    /// declare what the rules looked up.
+    fn rule_rows(
+        &mut self,
+        owner: Option<&str>,
+        symbol: &str,
+        lang: LangId,
+        only: rules::Only<'_>,
+    ) -> (Vec<RuleRow>, usize) {
         let (fam, flags) = rules::family(lang);
         let ex: Vec<&'static str> = crate::lang::all_languages()
             .iter()
@@ -706,7 +756,7 @@ impl QuerySession {
         // elsewhere); the owner's declarations and impls carry its methods and traits. Each
         // family's pass (Rust's, then C++'s in a mixed repository) takes its own.
         let mut seeds: Vec<PathBuf> = Vec::new();
-        if let Some(own) = &self.rule_scan {
+        if let Some(own) = self.rule_scan.as_ref().filter(|_| only.bodies.is_none()) {
             let own: Vec<PathBuf> = own.iter().filter(|p| in_family(p)).cloned().collect();
             let pat = decl_pattern(&[owner.unwrap_or("").to_string()], true, rust);
             seeds.extend(filter_paths_matching(&own, &pat, MAX_SCAN_FILES).unwrap_or_default());
@@ -779,7 +829,7 @@ impl QuerySession {
                     &HashSet::new(),
                     Some(&o),
                 );
-                let hits: Vec<(PathBuf, usize, Confidence, String)> = (hits.into_iter())
+                let hits: Vec<RuleRow> = (hits.into_iter())
                     .filter_map(|(fi, ci, l, r)| Some((facts.get(fi)?.0.path.clone(), ci, l, r)))
                     .collect();
                 // Only identifiers can be declared: `""` or `dyn A + 'static` match every file.
@@ -818,36 +868,82 @@ impl QuerySession {
                     }
                 }
                 if missing.is_empty() {
-                    let calls: Vec<(usize, MatchedCall)> = (hits.into_iter())
-                        .filter_map(|(path, ci, confidence, reason)| {
-                            let f = self.files.get(&path)?;
-                            // Go: a method value's index follows the calls'.
-                            let call = (f.calls.get(ci))
-                                .or_else(|| f.method_refs.get(ci.checked_sub(f.calls.len())?))?;
-                            let c = MatchedCall {
-                                path: f.path.clone(),
-                                line: call.line,
-                                enclosing: enclosing_label(f, call),
-                                confidence,
-                                reason,
-                                snippet: self.call_snippet(&f.path, call.byte_offset, call.line),
-                                sort_rank: 0,
-                                arity: (!call
-                                    .args
-                                    .iter()
-                                    .any(|a| matches!(a, ArgExpr::Named { .. })))
-                                .then_some(call.args.len()),
-                            };
-                            Some((ci, c))
-                        })
-                        .collect();
-                    return (calls, unresolved);
+                    return (hits, unresolved);
                 }
                 loaded += missing.len();
                 self.load_files_parallel(&missing);
             }
             (Vec::new(), 0)
         })
+    }
+
+    /// The receiver type of `call`, made in `facts`' file, as the rules type it, and how:
+    /// pinned as [`pin_of`] reads it. The first question types every call of the function.
+    fn rule_receiver(&mut self, facts: &FileFacts, call: &CallSite) -> Option<(String, String)> {
+        self.type_receivers(&[(facts.path.clone(), call.enclosing_symbol)], facts.lang);
+        self.rule_types
+            .get(&rule_type_key(&facts.path, call))
+            .cloned()
+    }
+
+    /// The receiver type of a listed call and how it was found, by the rules where they decide
+    /// the language wholly.
+    // shortcut: Rust, C++, Go and Dart callees are still typed by hand; add them here one by one.
+    pub(super) fn receiver_of(
+        &mut self,
+        facts: &FileFacts,
+        call: &CallSite,
+        recv: &ReceiverExpr,
+    ) -> Option<(String, String)> {
+        match facts.lang {
+            LangId::Java => self.rule_receiver(facts, call),
+            _ => self.resolve_receiver_type(&facts.path, facts, call, recv, 0),
+        }
+    }
+
+    /// Types the receivers of all calls in `bodies` with the rules, in one run.
+    pub(super) fn type_receivers(&mut self, bodies: &[rules::Body], lang: LangId) {
+        let new: Vec<rules::Body> = (bodies.iter())
+            .filter(|b| self.rule_typed.insert((*b).clone()))
+            .cloned()
+            .collect();
+        if new.is_empty() {
+            return;
+        }
+        let only = rules::Only {
+            ctx: &[],
+            def_files: &[],
+            bare: None,
+            home: None,
+            langs: &[],
+            headers: false,
+            meant: None,
+            pin: None,
+            owners: &[],
+            signed: false,
+            bodies: Some(&new),
+        };
+        // A cut here leaves receivers untyped; it says nothing about the listed callers.
+        let cut = self.rules_cut;
+        let (rows, _) = self.rule_rows(None, "", lang, only);
+        self.rules_cut = cut;
+        for (path, ci, _, text) in rows {
+            let Some(call) = self.files.get(&path).and_then(|f| f.calls.get(ci)) else {
+                continue;
+            };
+            let Some((ty, how)) = text.split_once(" (") else {
+                continue;
+            };
+            let ty = match ty.split_once('@') {
+                Some((n, rules::LIB)) => format!("{LIBRARY}.{n}"),
+                Some((n, rules::ANY)) => format!("{UNDECIDED}.{n}"),
+                Some((n, home)) => format!("{}.{n}", home.split('/').next().unwrap_or(home)),
+                None => ty.to_string(),
+            };
+            let how = how.trim_end_matches(')').to_string();
+            let key = rule_type_key(&path, call);
+            self.rule_types.entry(key).or_insert((ty, how));
+        }
     }
 
     /// The rules-only mode's view of each file of `paths`: its home key and the names its `use`

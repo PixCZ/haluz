@@ -372,6 +372,7 @@ impl QuerySession {
             pin: None,
             owners: &owners,
             signed: arg_types.is_some(),
+            bodies: None,
         };
         let (mut found, unresolved) = self.rule_calls(owner, symbol, lang, q);
         // Java: a call on a subtype or supertype of the owner that no listed definition of

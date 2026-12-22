@@ -153,7 +153,14 @@ pub(super) struct Only<'a> {
     /// The query names its parameter types (`T.m(int)`): the overload choice over the rules'
     /// rows tells same-arity overloads apart.
     pub(super) signed: bool,
+    /// No query for callers: the receiver types of every call in these functions, or outside
+    /// any function (file, symbol index). Each answer's reason is then `T@home (how)`.
+    pub(super) bodies: Option<&'a [Body]>,
 }
+
+/// A function whose calls' receivers are typed: its file and symbol index, `None` for the
+/// calls outside functions.
+pub(super) type Body = (PathBuf, Option<usize>);
 
 /// `(file index, type name as written, byte offset)` to the pinned name.
 pub(super) type PinFn<'a> = &'a dyn Fn(usize, &str, usize) -> Option<String>;
@@ -256,6 +263,7 @@ pub(super) fn callers<'a>(
     let mut dot_calls = HashSet::new();
     let mut lex = Vec::new();
     let mut sym_base: Id = 0;
+    let bodies = only.and_then(|o| o.bodies);
     for (fi, (f, src)) in files.iter().enumerate() {
         let decided = only.is_none_or(|o| decided(o.langs, o.headers, f));
         // Rust: a bare `g()` where the file imports `use p::m as g` (also a `pub use` that a glob
@@ -265,6 +273,9 @@ pub(super) fn callers<'a>(
         // and reached through a glob is not followed, and a file that never writes `m` is no
         // candidate; upgrade with `Homes::means` and a candidate scan of the alias.
         let site = |c: &&CallSite| {
+            if let Some(bodies) = bodies {
+                return (bodies.iter()).any(|(p, s)| *s == c.enclosing_symbol && *p == f.path);
+            }
             decided
                 && (c.callee_name == name || rust && aliased_call(f, c, name))
                 && !skip.contains(&(f.path.clone(), c.line))
@@ -309,6 +320,15 @@ pub(super) fn callers<'a>(
             .filter(|(_, c)| site(c))
         {
             let id = sites.len() as Id;
+            // CallName(c, m) <- Bodies(s), CallAt(c, s), (m the called name).
+            let name = match bodies {
+                Some(_) => {
+                    let m = b.s.id(&c.callee_name);
+                    b.i.call_name.insert(id, m);
+                    c.callee_name.as_str()
+                }
+                None => name,
+            };
             let imp = (ci >= f.calls.len() && rust)
                 .then(|| implied.get(&c.byte_offset))
                 .flatten();
@@ -511,12 +531,22 @@ pub(super) fn callers<'a>(
         sym_base += f.symbols.len() as Id + 1;
     }
     // Java: the library's generic repositories (Spring Data, MyBatis-Plus), which no file
-    // declares: their type parameters and the methods the session's table lists.
+    // declares, and the JDK's maps: their type parameters and the methods the tables list.
     // TypeParam(l, i, p), Method(l, m, r, s) <- Flag(nominal), LibGeneric(l, ps, ms), (l written).
     if java {
-        for (names, params, methods) in tables::LIBRARY_GENERICS {
+        let all = || tables::LIBRARY_GENERICS.iter().chain(tables::JDK_GENERICS);
+        let known: HashSet<&str> = all().flat_map(|(names, ..)| *names).copied().collect();
+        let mut written: HashSet<&str> = (b.s.strs.iter())
+            .filter_map(|t| known.get(types::base_name(t)).copied())
+            .collect();
+        if !written.is_empty() {
+            // `entrySet()` gives it unwritten.
+            written.insert("Entry");
+        }
+        let repo = |l: &str| homes.as_ref().is_some_and(|h| h.repo.contains(l));
+        for (names, params, methods) in all() {
             for l in names.iter() {
-                if !b.s.ids.contains_key(*l) {
+                if repo(l) || !written.contains(l) {
                     continue;
                 }
                 let l = b.s.id(l);
@@ -813,7 +843,11 @@ pub(super) fn callers<'a>(
             )
             .map(|p| b.s.id(p))
             .collect(),
-        own_coll: nominal && tables::COLLECTION_OWN_METHODS.contains(&name),
+        own_coll: (tables::COLLECTION_OWN_METHODS.iter())
+            .filter(|_| nominal)
+            .map(|p| b.s.id(p))
+            .collect(),
+        types: bodies.is_some(),
         signed: only.is_some_and(|o| o.signed),
         lib_heads: HashSet::new(),
         elem_methods: ELEM_METHODS.iter().map(|p| b.s.id(p)).collect(),
@@ -1001,6 +1035,9 @@ pub(super) fn callers<'a>(
     let out = (hits.into_iter())
         .filter_map(|(c, l, x, how)| {
             let &(fi, ci) = sites.get(c as usize)?;
+            if bodies.is_some() {
+                return Some((fi, ci, label(l), format!("{} ({})", text(x), how_text(how))));
+            }
             let reason = match (only.is_some(), l) {
                 (false, _) => "receiver rules".to_string(),
                 (true, 2) if owner.is_empty() => "unresolved receiver".to_string(),

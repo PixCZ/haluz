@@ -264,6 +264,8 @@ pub(super) struct Input {
     pub(super) sig: HashMap<Id, Vec<Id>>,
     pub(super) e_argc: HashMap<Id, usize>,
     pub(super) call_argc: HashMap<Id, usize>,
+    /// The member each call names, when the receiver types are asked for.
+    pub(super) call_name: HashMap<Id, Id>,
     /// Dart: `ExtSees(fi, d)`, file `fi` imports library `d` (with a prefix or not) as the
     /// combinators let the queried extension through; `Heritage(t, bases, mixins)`, the types
     /// whose bodies `t` inherits: its superclass (a mixin's `on` types) and its mixins in order.
@@ -1523,7 +1525,9 @@ pub(super) struct Consts {
     pub(super) passthrough: HashSet<Id>,
     /// Java, C#: the queried name is a collection's own method (`size`, `add`): no element's;
     /// the query names its parameter types.
-    pub(super) own_coll: bool,
+    pub(super) own_coll: HashSet<Id>,
+    /// The answer is each call's receiver type, no hit of the query.
+    pub(super) types: bool,
     pub(super) signed: bool,
     /// Java, C#: the type names pinned outside the repository (`T@_lib`).
     pub(super) lib_heads: HashSet<Id>,

@@ -13,6 +13,8 @@ use super::facts::{ByPair, Consts, Funcs, Id, Input, get, set};
 /// before a rule reads its complement. Returns each call's strongest label and the `Want` names.
 pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>, Vec<Id>, usize) {
     let (o, m) = (k.o, k.m);
+    // The member a call names: the queried one, or its own when the receiver types are asked for.
+    let name_of_call = |c: Id| inp.call_name.get(&c).copied().unwrap_or(m);
     let e_at: HashMap<Id, (Id, usize)> = inp.e_at.iter().map(|&(e, s, at)| (e, (s, at))).collect();
     let sym_owner = Relation::from_iter(inp.sym_owner.iter().copied());
     let owner_of = |s: Id| get(&sym_owner, s);
@@ -1418,10 +1420,11 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     let mut elem_guess: HashSet<(Id, Id)> = HashSet::new();
     // Java, C#: a library collection read as its element (`queue.take().getLogo()` keeps the
     // queue's type), but for the collection's own methods (`orders.size()`).
-    if k.only && !k.dart && !k.own_coll {
+    if k.only && !k.dart {
         let rt = Relation::from_iter(
             (recv_t.iter().copied())
                 .filter(|&(t, _)| !get(&f.head, t).any(|h| set(&type_decl, h)))
+                .filter(|&(_, c)| !k.own_coll.contains(&name_of_call(c)))
                 // Rust: an implied site's receiver is written out.
                 .filter(|&(_, c)| !k.trait_supers || !inp.implied.contains_key(&c))
                 .filter(|&(_, c)| {
@@ -1582,23 +1585,31 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     // RecvTy(c, t) <- Flag(nominal), Lex(c, ts, is), !(t in ts, MethodOf(t, m, _, _)), (t in is),
     //     Method(t, m, _, _).
     // (A private method is a member of its own type only, JLS 8.4.8.)
-    let has_m: HashSet<Id> = (method_of.iter())
+    let named: HashSet<Id> = (inp.call_name.values().copied()).chain([m]).collect();
+    let has_m: HashSet<(Id, Id)> = (method_of.iter())
         .filter(|&&(t, mm, _, s)| {
-            mm == m && (!inp.private_sym.contains(&s) || set(&defines, (t, m)))
+            named.contains(&mm) && (!inp.private_sym.contains(&s) || set(&defines, (t, mm)))
         })
-        .map(|&(t, ..)| t)
+        .map(|&(t, mm, ..)| (t, mm))
         .collect();
+    let has_m = |c: Id, t: Id| has_m.contains(&(t, name_of_call(c)));
     for (c, encl, stat) in &inp.lex_bare {
-        let pick: Vec<Id> = match encl.iter().find(|t| has_m.contains(t)) {
+        let pick: Vec<Id> = match encl.iter().find(|&&t| has_m(*c, t)) {
             Some(&t) => vec![t],
-            None => (stat.iter().copied())
-                .filter(|t| has_m.contains(t))
-                .collect(),
+            None => (stat.iter().copied()).filter(|&t| has_m(*c, t)).collect(),
         };
         if !pick.is_empty() {
             recv_ty.retain(|&(rc, _)| rc != *c);
             recv_ty.extend(pick.into_iter().map(|t| (*c, t)));
         }
+    }
+    // Java, C#: a type parameter nothing binds (`List<V>` in `Box<V>`, a raw `Map`) is no type.
+    // Drop RecvTy(c, p) <- Flag(nominal), TypeParam(_, _, p), !TypeDecl(p).
+    // shortcut: a class parameter's bound (`V extends Node`) is not in the facts; the call stays
+    // unresolved instead of being its bound's.
+    if k.nominal {
+        let params: HashSet<Id> = inp.type_param.iter().map(|&(.., p)| p).collect();
+        recv_ty.retain(|(_, h)| !params.contains(h) || set(&type_decl, *h));
     }
     // Java, C#: a call on a receiver of unknown type, in a chain: when every method of the name in
     // the loaded files returns the one type, the next call is probably on it.
@@ -1676,7 +1687,7 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
         let of = |c: Id| all.iter().filter(move |p| p.0 == c).map(|p| p.1);
         recv_ty.retain(|&(c, x)| {
             let either = recv_of.get(&c).is_some_and(|e| inp.either.contains(e));
-            (has_m.contains(&x) || !of(c).any(|y| has_m.contains(&y)))
+            (has_m(c, x) || !of(c).any(|y| has_m(c, y)))
                 && !of(c).any(|y| set(&sub, if either { (x, y) } else { (y, x) }))
         });
     }
@@ -2769,6 +2780,10 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
         How::Other
     };
     let best: Vec<Ruled> = match k.only {
+        // Type(c, x) <- CallName(c, _), RecvTy(c, x).    (a blind one only probably)
+        _ if k.types => (recv_ty.iter())
+            .map(|&(c, x)| (c, if blind_calls.contains(&c) { 3 } else { 0 }, x, how(c)))
+            .collect(),
         true => best
             .into_iter()
             .map(|(c, l, x)| match ext_open.contains(&(c, x)) && l == 3 {

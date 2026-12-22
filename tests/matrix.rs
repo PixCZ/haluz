@@ -16164,6 +16164,35 @@ class Ctl {
             Has("Dto.Dto", "o instanceof Dto", "exact"),
         ],
     },
+    // The JDK's maps, for callers and for callees (whose receivers the rules type too). A type
+    // parameter nothing binds is no type: the call is listed unresolved, not left out.
+    Case {
+        lang: "java-map-views-and-callee-receivers",
+        files: &[(
+            "A.java",
+            r#"import java.util.*;
+class Node { void hit() { } }
+class Other { }
+class Uses {
+  void views(Map<String, Node> m) { m.values().stream().forEach(v -> v.hit()); }
+  void entries(Map<String, Node> m) { for (var e : m.entrySet()) e.getValue().hit(); }
+  void keys(TreeMap<Node, Other> k) { k.keySet().iterator().next().hit(); }
+  void raw(Map r) { r.values().forEach(x -> x.hit()); }
+}
+class Box<V extends Node> { List<V> all; void each() { all.forEach(b -> b.hit()); } }
+"#,
+        )],
+        checks: &[
+            Has("Node.hit", "v -> v.hit()", "exact"),
+            Has("Node.hit", "e.getValue().hit()", "exact"),
+            Has("Node.hit", "k.keySet()", "exact"),
+            Has("Node.hit", "x -> x.hit()", "unresolved"),
+            Has("Node.hit", "b -> b.hit()", "unresolved"),
+            Out("Uses.views", "Node.hit():2"),
+            Out("Uses.entries", "Node.hit():2"),
+            Out("Uses.keys", "Node.hit():2"),
+        ],
+    },
     Case {
         lang: "csharp-query-syntax-select-first-and-moq",
         files: &[(

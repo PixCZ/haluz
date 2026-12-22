@@ -189,7 +189,7 @@ impl QuerySession {
         let Some(recv) = &call.receiver else {
             return Ok(None);
         };
-        if let Some((ty, _)) = self.resolve_receiver_type(&facts.path, facts, call, recv, 0) {
+        if let Some((ty, _)) = self.receiver_of(facts, call, recv) {
             let base = normalize_type_name(&ty);
             // A library's type named like the repo's runs none of its methods.
             return match super::pin_of(&ty) {
@@ -634,6 +634,11 @@ pub fn resolve_callees(root: &Path, files: Vec<ChangedFile>) -> (Vec<(PathBuf, C
         .into_iter()
         .filter_map(|(i, c)| Some((changed.get(i)?, c)))
         .collect();
+    let bodies: Vec<rules::Body> = (pending.iter())
+        .filter(|(f, c)| f.lang == LangId::Java && c.receiver.is_some())
+        .map(|(f, c)| (f.path.clone(), c.enclosing_symbol))
+        .collect();
+    session.type_receivers(&bodies, LangId::Java);
     // A second round types receivers by the files the first one opened (`let s = Store::new();
     // s.put()`).
     for round in 0..2 {
@@ -748,6 +753,16 @@ impl QuerySession {
             entry.push(d.sym_idx);
         }
 
+        let bodies: Vec<rules::Body> = (defs.iter())
+            .filter(|d| {
+                self.files
+                    .get(&d.path)
+                    .is_some_and(|f| f.lang == LangId::Java)
+            })
+            .map(|d| (d.path.clone(), Some(d.sym_idx)))
+            .collect();
+        self.type_receivers(&bodies, LangId::Java);
+
         for path in ordered_paths {
             let Some(facts) = self.files.get(path).cloned() else {
                 continue;
@@ -773,9 +788,7 @@ impl QuerySession {
                     && crate::lang::csharp::is_operator_name(&call.callee_name);
                 let (tier, label) = match &call.receiver {
                     Some(recv) => {
-                        if let Some((ty, _)) =
-                            self.resolve_receiver_type(path, &facts, call, recv, 0)
-                        {
+                        if let Some((ty, _)) = self.receiver_of(&facts, call, recv) {
                             // A twin's pin picks its callee; the name itself is compared below.
                             let base = normalize_type_name(&ty);
                             let twin_pin = pin_of(&ty)

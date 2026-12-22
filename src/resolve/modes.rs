@@ -759,7 +759,7 @@ impl QuerySession {
                 let reason = call
                     .receiver
                     .as_ref()
-                    .and_then(|r| self.resolve_receiver_type(path, &facts, call, r, 0))
+                    .and_then(|r| self.receiver_of(&facts, call, r))
                     .map_or_else(|| "call".to_string(), |(ty, how)| format!("{ty} ({how})"));
                 calls.push(MatchedCall {
                     path: path.clone(),
