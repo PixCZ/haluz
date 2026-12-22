@@ -108,6 +108,7 @@ impl QuerySession {
             }
         }
 
+        // A Java method's: for its callers in Kotlin and Scala; Java's own are the rules'.
         let java = self.cs_overloads(LangId::Java, symbol, arg_types, defs);
         let overloads = if !java.is_empty() {
             java
@@ -373,6 +374,7 @@ impl QuerySession {
             fits: None,
             owners: &owners,
             signed: arg_types.is_some(),
+            asks: None,
         };
         let (mut found, unresolved) = self.rule_calls(owner, symbol, lang, q);
         // Java: a call on a subtype or supertype of the owner that no listed definition of
@@ -406,6 +408,15 @@ impl QuerySession {
                 LangId::Java | LangId::CSharp => self.cs_overloads(lang, symbol, arg_types, defs),
                 _ => Vec::new(),
             };
+            let asks = (found.iter())
+                .filter_map(|(ci, c)| Some((c, self.files.get(&c.path)?.calls.get(*ci)?)))
+                .flat_map(|(c, call)| {
+                    (call.args.iter())
+                        .filter_map(|a| java_arg_site(call, a))
+                        .map(|s| (c.path.clone(), s))
+                })
+                .collect();
+            self.type_by_rules(asks);
             let mut facts: HashMap<PathBuf, FileFacts> = HashMap::new();
             found.retain_mut(|(ci, c)| {
                 if !facts.contains_key(&c.path)
@@ -1717,6 +1728,15 @@ impl QuerySession {
                     .iter()
                     .any(|t| t.fields.iter().any(|m| eq_name(&m.name, symbol, true)))
         });
+        let asks = (candidates.iter())
+            .filter_map(|p| Some((p, self.files.get(p).filter(|f| f.lang == LangId::Java)?)))
+            .flat_map(|(p, f)| {
+                (f.method_refs.iter())
+                    .filter(|r| r.callee_name == symbol)
+                    .map(|r| (p.clone(), r.clone()))
+            })
+            .collect();
+        self.type_by_rules(asks);
         for path in candidates {
             let Some(facts) = self.files.get(path) else {
                 continue;
@@ -1931,11 +1951,11 @@ impl QuerySession {
                 .iter()
                 .any(|t| t.name == symbol && t.kind == TypeKind::Enum)
         });
+        let mut found: Vec<(&PathBuf, Vec<CallSite>, Vec<usize>)> = Vec::new();
         for path in candidates {
             let (Some(facts), Some(src)) = (self.files.get(path), self.sources.get(path)) else {
                 continue;
             };
-            let ci = facts.lang.is_case_insensitive();
             let mut sites = Vec::new();
             let mut implicit_sites = Vec::new();
             // Java/C#/Kotlin/C++/Scala/VB read members without `this.`.
@@ -2113,11 +2133,22 @@ impl QuerySession {
                     !names::in_comment_or_string(root, s.byte_offset, s.byte_offset + symbol.len())
                 });
             }
-            if sites.is_empty() {
-                continue;
+            sites.retain(|s| !(calls.iter()).any(|c| c.path == *path && c.line == s.line));
+            if !sites.is_empty() {
+                found.push((path, sites, implicit_sites));
             }
-            let facts = facts.clone();
-            for site in &sites {
+        }
+        let asks = (found.iter())
+            .flat_map(|(p, sites, _)| sites.iter().map(|s| ((*p).clone(), s.clone())))
+            .collect();
+        self.type_by_rules(asks);
+        for (path, sites, implicit_sites) in &found {
+            let path = *path;
+            let Some(facts) = self.files.get(path).cloned() else {
+                continue;
+            };
+            let ci = facts.lang.is_case_insensitive();
+            for site in sites {
                 let Some(recv) = &site.receiver else {
                     continue;
                 };

@@ -11,6 +11,10 @@ impl QuerySession {
         recv: &ReceiverExpr,
         depth: u8,
     ) -> Option<(String, String)> {
+        // The rules decide Java's types.
+        if facts.lang == LangId::Java {
+            return self.rule_type(facts, call, recv);
+        }
         if self.too_deep(depth) {
             return None;
         }
@@ -94,47 +98,14 @@ impl QuerySession {
                 let inner = call.enclosing_type.as_ref()?;
                 let mut owner = outer_declaring(facts, inner, &call.callee_name)
                     .unwrap_or_else(|| inner.clone());
-                // C#, Java (JLS 15.12.1): an inherited method, or a `using static` /
-                // `import static` class's (`Helpers.Make()` as `Make()`), when the class itself
-                // declares none of that name.
-                if matches!(facts.lang, LangId::CSharp | LangId::Java)
-                    && !call.callee_name.is_empty()
-                {
-                    // C# §12.8.4, Java JLS 15.12.1: the type's own and inherited members come
+                // C#: an inherited method, or a `using static` class's (`Helpers.Make()` as
+                // `Make()`), when the class itself declares none of that name.
+                if facts.lang == LangId::CSharp && !call.callee_name.is_empty() {
+                    // C# §12.8.4: the type's own and inherited members come
                     // before those of the class around it.
                     // shortcut: a base class that is not loaded is not seen; the containing
                     // class's method is then taken as exact.
-                    let mut inherited = self.nearest_declaring(inner, &call.callee_name, facts);
-                    // Java: when two nested classes in this file share a simple name,
-                    // `nearest_declaring` sees the first one; pick the enclosing `TypeDef`.
-                    if facts.lang == LangId::Java
-                        && !self.declares_method(facts, &inherited, &call.callee_name)
-                        && let Some(sup) = facts
-                            .types
-                            .iter()
-                            .filter(|t| {
-                                t.name == *inner
-                                    && t.kind == TypeKind::Class
-                                    && t.span.start_byte <= call.byte_offset
-                                    && call.byte_offset <= t.span.end_byte
-                            })
-                            .min_by_key(|t| t.span.end_byte - t.span.start_byte)
-                            .and_then(|t| t.supertypes.first())
-                            .filter(|b| {
-                                !std::iter::once(facts)
-                                    .flat_map(|f| &f.types)
-                                    .chain(self.named_type_defs(b).into_iter().map(|(_, t)| t))
-                                    .any(|t| {
-                                        eq_name(&t.name, b, false) && t.kind == TypeKind::Interface
-                                    })
-                            })
-                            .cloned()
-                    {
-                        let found = self.nearest_declaring(&sup, &call.callee_name, facts);
-                        if self.declares_method(facts, &found, &call.callee_name) {
-                            inherited = found;
-                        }
-                    }
+                    let inherited = self.nearest_declaring(inner, &call.callee_name, facts);
                     owner = if self.declares_method(facts, &inherited, &call.callee_name)
                         || owner == *inner
                     {
@@ -434,37 +405,6 @@ impl QuerySession {
                 arg_count,
                 class,
             } => {
-                // Java JLS 15.12.2.1: written type arguments `<C2>`.
-                if facts.lang == LangId::Java
-                    && let Some(w) = class.strip_prefix('<').and_then(|c| c.strip_suffix('>'))
-                {
-                    if let Some(raw) = self.call_raw(
-                        facts,
-                        call.enclosing_symbol,
-                        call.enclosing_type.as_deref(),
-                        call.byte_offset,
-                        receiver.as_deref(),
-                        method,
-                        *arg_count,
-                        Some(w),
-                    ) && let ty = self.pinned_type(facts, &TypeRef::from_raw(&raw), None)
-                        && !ty.is_empty()
-                        && !is_type_param(&ty)
-                    {
-                        return Some((ty, format!("lookup {method}<>()")));
-                    }
-                    return self.resolve_receiver_type(
-                        file_path,
-                        facts,
-                        call,
-                        &ReceiverExpr::CallChain {
-                            receiver: receiver.clone(),
-                            method: method.clone(),
-                            arg_count: *arg_count,
-                        },
-                        depth + 1,
-                    );
-                }
                 let dotnet = facts.lang.is_cs_vb();
                 // C#/VB `Get<IRepo, int>`: the explicit type arguments.
                 let type_arg = |i: usize| {
@@ -475,9 +415,6 @@ impl QuerySession {
                     (!ty.is_empty()).then(|| (ty, format!("lookup {method}<>()")))
                 };
                 let factory = dotnet && GENERIC_FACTORY_METHODS.contains(&method.as_str());
-                // Java's class-literal argument fixes only a repo method's `Class<T>` parameter;
-                // a library's (`LoggerFactory.getLogger(Foo.class)`) says nothing.
-                let java = facts.lang == LangId::Java;
                 // The context `resolve_declared_return_type` gives the inner receiver, so the
                 // memo answers its request and the inner chain is resolved once.
                 let inner_call = CallSite {
@@ -491,16 +428,14 @@ impl QuerySession {
                     line: 0,
                     byte_offset: call.byte_offset,
                 };
-                if !java
-                    && self.is_outside_callee(
-                        file_path,
-                        facts,
-                        &inner_call,
-                        receiver.as_deref(),
-                        method,
-                        depth,
-                    )
-                {
+                if self.is_outside_callee(
+                    file_path,
+                    facts,
+                    &inner_call,
+                    receiver.as_deref(),
+                    method,
+                    depth,
+                ) {
                     if factory {
                         return type_arg(0);
                     }
@@ -534,37 +469,11 @@ impl QuerySession {
                 );
                 match &declared {
                     Some(t) if is_type_param(t) => {
-                        if java {
-                            if std::iter::once(facts)
-                                .chain(self.files.values())
-                                .flat_map(|f| &f.symbols)
-                                .any(|s| s.name == *method && class_param(s).as_ref() == Some(t))
-                            {
-                                return Some((class.clone(), format!("lookup {method}()")));
-                            }
-                        } else if let Some(i) = self.method_type_param(facts, method, t) {
+                        if let Some(i) = self.method_type_param(facts, method, t) {
                             return type_arg(i);
                         }
                     }
                     None if factory => return type_arg(0),
-                    // A library data client's `client.fetch(User.class, name)`, JPA's
-                    // `em.find(User.class, id)`.
-                    None if java
-                        && *arg_count >= 2
-                        && matches!(
-                            method.as_str(),
-                            "fetch" | "get" | "list" | "listAll" | "find" | "getReference"
-                        ) =>
-                    {
-                        return Some((class.clone(), format!("lookup {method}()")));
-                    }
-                    // `AnnotatedElement.getAnnotation(Class<A>)` returns an `A`.
-                    None if java
-                        && *arg_count == 1
-                        && matches!(method.as_str(), "getAnnotation" | "getDeclaredAnnotation") =>
-                    {
-                        return Some((class.clone(), format!("lookup {method}()")));
-                    }
                     _ => {}
                 }
                 // C# `Build<Maker>()`: the written type arguments in the method's result type; a
@@ -612,7 +521,7 @@ impl QuerySession {
                 if how == "super" && !call.callee_name.is_empty() {
                     return Some((self.nearest_declaring(&ty, &call.callee_name, facts), how));
                 }
-                if matches!(facts.lang, LangId::CSharp | LangId::Java)
+                if facts.lang == LangId::CSharp
                     && matches!(how.as_str(), "param" | "static")
                     && !call.callee_name.is_empty()
                     && let Some(cons) = facts
@@ -658,53 +567,22 @@ impl QuerySession {
                 if parts.is_empty() {
                     return None;
                 }
-                let mut start = 0;
                 let (mut cur_type, mut how) = if parts[0] == "this" {
                     let t = call.enclosing_type.as_ref()?.clone();
                     (t, "this".to_string())
-                } else if let Some(found) = self.resolve_ident_type(
-                    file_path,
-                    facts,
-                    call.enclosing_symbol,
-                    call.enclosing_type.as_deref(),
-                    call.byte_offset,
-                    &parts[0],
-                    depth,
-                ) {
-                    found
-                } else if facts.lang == LangId::Java
-                    && parts[0].starts_with(|c: char| c.is_lowercase())
-                {
-                    // JLS 6.5.2: an ambiguous name that is no variable or type in scope is a
-                    // package; `pkg.Type` names the type of that package.
-                    let k = parts.iter().skip(1).position(|p| starts_uppercase(p))? + 1;
-                    let pkg = parts[..k].join(".");
-                    let ty = &parts[k];
-                    let files = self.files_for_type(ty, facts);
-                    self.load_files_parallel(&files);
-                    let in_pkg = self.named_type_defs(ty).into_iter().any(|(f, td)| {
-                        f.lang == LangId::Java
-                            && td.name == *ty
-                            && self.home_at(&f.path, LangId::Java, td.span.start_byte) == pkg
-                    });
-                    if !in_pkg {
-                        return None;
-                    }
-                    start = k;
-                    (
-                        self.pin(
-                            facts,
-                            &parts[..=k].join("."),
-                            ty.clone(),
-                            Some(call.byte_offset),
-                        ),
-                        "static".to_string(),
-                    )
                 } else {
-                    return None;
+                    self.resolve_ident_type(
+                        file_path,
+                        facts,
+                        call.enclosing_symbol,
+                        call.enclosing_type.as_deref(),
+                        call.byte_offset,
+                        &parts[0],
+                        depth,
+                    )?
                 };
                 let mut declared: Option<(usize, String)> = None;
-                for (i, field) in parts.iter().enumerate().skip(start + 1) {
+                for (i, field) in parts.iter().enumerate().skip(1) {
                     // §8.3.12: `.Value` of a `Gauge?` is the `Gauge`.
                     if facts.lang == LangId::CSharp
                         && field == "Value"
@@ -988,23 +866,6 @@ impl QuerySession {
                 .supertypes
                 .first()?;
             return Some((self.pinned_name(facts, sup), "super".to_string()));
-        }
-        // Java `T.super.m()` (15.12.1): T is an interface, or a lexically enclosing class whose
-        // superclass is meant.
-        if facts.lang == LangId::Java
-            && let Some(t) = name.strip_suffix(".super")
-        {
-            let class = facts
-                .types
-                .iter()
-                .find(|td| td.name == t && td.kind == TypeKind::Class);
-            return match class {
-                Some(td) => Some((
-                    self.pinned_name(facts, td.supertypes.first()?),
-                    "super".into(),
-                )),
-                None => Some((self.pinned_name(facts, t), "super".into())),
-            };
         }
 
         if let Some(sym_idx) = enclosing_sym
@@ -1364,20 +1225,10 @@ impl QuerySession {
                 found
             }
             TypeSource::FnParam { fn_type, index } => {
-                if facts.lang == LangId::Java {
-                    let base = normalize_type_name(fn_type);
-                    self.load_files_parallel(&self.files_for_type(&base, facts));
-                    let raw = self.java_sam_param(facts, fn_type, *index, false)?;
-                    Some((
-                        self.pinned_type(facts, &TypeRef::from_raw(&raw), None),
-                        "param".to_string(),
-                    ))
-                } else {
-                    // shortcut: only aliases the file itself declares are followed.
-                    let ci = facts.lang.is_case_insensitive();
-                    let tr = callback_param_via_aliases(facts, fn_type, *index, ci, 0)?;
-                    Some((self.pinned_type(facts, &tr, None), "param".to_string()))
-                }
+                // shortcut: only aliases the file itself declares are followed.
+                let ci = facts.lang.is_case_insensitive();
+                let tr = callback_param_via_aliases(facts, fn_type, *index, ci, 0)?;
+                Some((self.pinned_type(facts, &tr, None), "param".to_string()))
             }
             TypeSource::Receiver(receiver) => {
                 let dummy_call = CallSite {
@@ -1541,8 +1392,7 @@ impl QuerySession {
                 // has loaded the file the method is read from; `byte_offset` is the binding's
                 // declaration, the lambda's start, which the call is found by.
                 let lambda = || {
-                    let p = (*param_index)
-                        .filter(|_| matches!(facts.lang, LangId::CSharp | LangId::Java))?;
+                    let p = (*param_index).filter(|_| facts.lang == LangId::CSharp)?;
                     let raw = self.lambda_param_raw(
                         facts,
                         enclosing_sym,
@@ -1680,46 +1530,14 @@ impl QuerySession {
         arg_count: usize,
         depth: u8,
     ) -> Option<String> {
-        // JLS 8.9.3: an enum's implicit `values()` and `valueOf(String)` return the enum.
-        if facts.lang == LangId::Java
-            && matches!((method, arg_count), ("valueOf", 1) | ("values", 0))
-            && let Some(r) = receiver
-        {
-            let dummy = CallSite {
-                type_args: Vec::new(),
-                ref_args: 0,
-                callee_name: String::new(),
-                receiver: None,
-                args: Vec::new(),
-                enclosing_symbol: enclosing_sym,
-                enclosing_type: enclosing_type.map(str::to_string),
-                line: 0,
-                byte_offset,
-            };
-            if let Some((ty, _)) =
-                self.resolve_receiver_type(file_path, facts, &dummy, r, depth + 1)
-                && self.named_type_defs(&ty).iter().any(|(f, t)| {
-                    f.lang == LangId::Java && t.name == ty && t.kind == TypeKind::Enum
-                })
-                && !self.named_members(method).any(|(f, s)| {
-                    f.lang == LangId::Java
-                        && s.name == method
-                        && s.owner_type.as_deref() == Some(ty.as_str())
-                })
-            {
-                return Some(ty);
-            }
-        }
         // C# `Get(1)`, `this.Get(1)`, `base.Get(1)` in a `Repo<Customer>`: the own or inherited
         // method, the base's type arguments filled in, not a same-named one of another class.
-        if matches!(
-            facts.lang,
-            LangId::CSharp | LangId::VisualBasic | LangId::Java
-        ) && let Some(own) = enclosing_type
+        if matches!(facts.lang, LangId::CSharp | LangId::VisualBasic)
+            && let Some(own) = enclosing_type
             && match receiver {
                 None | Some(ReceiverExpr::This) => true,
                 Some(ReceiverExpr::Ident(b)) => {
-                    matches!(b.to_ascii_lowercase().as_str(), "base" | "mybase" | "super")
+                    matches!(b.to_ascii_lowercase().as_str(), "base" | "mybase")
                 }
                 _ => false,
             }
@@ -1759,10 +1577,9 @@ impl QuerySession {
                 depth,
             );
         }
-        // C# §8.4.2, §12.6.3; Java JLS 15.12.2.6: a result type naming a type parameter, of the
-        // receiver's type or of the method itself (inferred from the arguments). No name test for
-        // C#: a class may be called `A`.
-        if matches!(facts.lang, LangId::CSharp | LangId::Java)
+        // C# §8.4.2, §12.6.3: a result type naming a type parameter, of the receiver's type or of
+        // the method itself (inferred from the arguments). No name test: a class may be called `A`.
+        if facts.lang == LangId::CSharp
             && let Some(raw) = self.call_raw(
                 facts,
                 enclosing_sym,
@@ -1776,7 +1593,6 @@ impl QuerySession {
             && cs_tuple_elems(&raw).is_none()
             && let ty = self.pinned_type(facts, &TypeRef::from_raw(&raw), None)
             && !ty.is_empty()
-            && (facts.lang != LangId::Java || !is_type_param(&ty))
         {
             return Some(ty);
         }
@@ -2044,10 +1860,6 @@ impl QuerySession {
         byte_offset: usize,
         recv: &ReceiverExpr,
     ) -> bool {
-        let is_collection = |raw: &str| {
-            let tr = TypeRef::from_raw(raw);
-            tr.unwrapped.is_some() || raw.trim_end().ends_with("[]") || map_value(raw).is_some()
-        };
         // Element-keeping links pass the question to their receiver; walked in a loop, as a
         // fluent chain may run to thousands of links.
         let mut recv = recv;
@@ -2073,12 +1885,6 @@ impl QuerySession {
                     .filter(|s| eq_name(&s.name, method, ci))
                     .filter_map(|s| s.return_type.as_ref())
                     .any(|tr| is_collection(&tr.raw))
-                    // `repo.findById(1).get()` on a library repository: not declared in the repo.
-                    || (facts.lang == LangId::Java
-                        && LIBRARY_GENERICS
-                        .iter()
-                        .flat_map(|(_, _, ms)| ms.iter())
-                        .any(|(m, ret)| m == method && is_collection(ret)))
             }
             // `xs.Select(x => x.Child)`, read as `xs.Child` (`project_element`): still a
             // collection, of children.
@@ -2159,42 +1965,6 @@ impl QuerySession {
             }
             // `new List<Invoice> { inv }`: the type as written.
             ReceiverExpr::Constructed(t) if !t.starts_with('<') => return Some(t.clone()),
-            // Java JLS 15.12.2.1: written type arguments `<C2>`, passed to `call_raw`.
-            ReceiverExpr::Lookup {
-                receiver,
-                method,
-                arg_count,
-                class,
-            } if facts.lang == LangId::Java
-                && let Some(w) = class.strip_prefix('<').and_then(|c| c.strip_suffix('>')) =>
-            {
-                return self.call_raw(
-                    facts,
-                    enclosing_sym,
-                    enclosing_type,
-                    byte_offset,
-                    receiver.as_deref(),
-                    method,
-                    *arg_count,
-                    Some(w),
-                );
-            }
-            // `client.fetch(Foo.class, n)` of `<T> Optional<T> fetch(Class<T>, String)`.
-            ReceiverExpr::Lookup { method, class, .. }
-                if facts.lang == LangId::Java && !class.starts_with('<') =>
-            {
-                return std::iter::once(facts)
-                    .chain(self.files.values())
-                    .flat_map(|f| &f.symbols)
-                    .filter(|s| s.name == *method)
-                    .find_map(|s| {
-                        let t = class_param(s)?;
-                        Some(apply_subst(
-                            &s.return_type.as_ref()?.raw,
-                            &[(t, class.clone())],
-                        ))
-                    });
-            }
             // TS: an undecided overload call's candidate results, `A | B`.
             ReceiverExpr::CallChain {
                 receiver: None,
@@ -2204,25 +1974,6 @@ impl QuerySession {
                 && let Some(raw) = self
                     .ts_overload_raw(facts, enclosing_sym, byte_offset, method, *arg_count)
                     .filter(|r| split_top_level(r, '|').len() > 1) =>
-            {
-                return Some(raw);
-            }
-            // Java JLS 15.12.2.6: a call's result, its type parameters filled in.
-            ReceiverExpr::CallChain {
-                receiver,
-                method,
-                arg_count,
-            } if facts.lang == LangId::Java
-                && let Some(raw) = self.call_raw(
-                    facts,
-                    enclosing_sym,
-                    enclosing_type,
-                    byte_offset,
-                    receiver.as_deref(),
-                    method,
-                    *arg_count,
-                    None,
-                ) =>
             {
                 return Some(raw);
             }
@@ -3435,9 +3186,9 @@ pub(super) fn callback_param_via_aliases(
     })
 }
 
-/// Java: a bare `helper()` inside a nested or inner class (`@Nested class XTest`) that does not
-/// declare `helper` calls the one the enclosing class declares.
-// shortcut: a supertype of the inner class that also declares it would win in Java, and an
+/// C#: a bare `Helper()` inside a nested class that does not declare `Helper` calls the one the
+/// enclosing class declares.
+// shortcut: a supertype of the inner class that also declares it would win, and an
 // explicit `this.helper()` is read like the bare call; neither is checked.
 pub(super) fn outer_declaring(facts: &FileFacts, inner: &str, method: &str) -> Option<String> {
     let owns = |t: &str| {
@@ -3835,6 +3586,12 @@ pub(super) fn is_type_param(t: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether a type as written holds elements: `List<Order>`, `Order[]`, a map.
+pub(super) fn is_collection(raw: &str) -> bool {
+    let tr = TypeRef::from_raw(raw);
+    tr.unwrapped.is_some() || raw.trim_end().ends_with("[]") || map_value(raw).is_some()
 }
 
 /// The value type of a map that is no .NET dictionary: TS `Map<K, V>`, Java `HashMap<K, V>`.

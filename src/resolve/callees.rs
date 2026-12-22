@@ -588,6 +588,15 @@ fn free_pattern(name: &str, lang: LangId) -> String {
     )
 }
 
+/// The site that asks the rules for a call's receiver as a value (`List<Order>`).
+fn value_site(call: &CallSite) -> CallSite {
+    CallSite {
+        callee_name: String::new(),
+        args: Vec::new(),
+        ..call.clone()
+    }
+}
+
 /// A parsed changed file: its source, facts and changed line ranges.
 pub type ChangedFile = (String, FileFacts, Vec<(usize, usize)>);
 
@@ -634,6 +643,11 @@ pub fn resolve_callees(root: &Path, files: Vec<ChangedFile>) -> (Vec<(PathBuf, C
         .into_iter()
         .filter_map(|(i, c)| Some((changed.get(i)?, c)))
         .collect();
+    let asks = (pending.iter())
+        .filter(|(f, _)| f.lang == LangId::Java)
+        .map(|(f, c)| (f.path.clone(), c.clone()))
+        .collect();
+    session.type_by_rules(asks);
     // A second round types receivers by the files the first one opened (`let s = Store::new();
     // s.put()`).
     for round in 0..2 {
@@ -748,6 +762,18 @@ impl QuerySession {
             entry.push(d.sym_idx);
         }
 
+        let asks: Vec<rules::Ask> = (by_path.iter())
+            .filter_map(|(p, syms)| Some((*p, syms, self.files.get(*p)?)))
+            .filter(|(.., f)| f.lang == LangId::Java)
+            .flat_map(|(p, syms, f)| {
+                (f.calls.iter())
+                    .filter(|c| c.enclosing_symbol.is_some_and(|s| syms.contains(&s)))
+                    .flat_map(|c| [c.clone(), value_site(c)])
+                    .map(|c| (p.clone(), c))
+            })
+            .collect();
+        self.type_by_rules(asks);
+
         for path in ordered_paths {
             let Some(facts) = self.files.get(path).cloned() else {
                 continue;
@@ -803,7 +829,15 @@ impl QuerySession {
                             if operator_use && !on_element {
                                 continue;
                             }
+                            let java = facts.lang == LangId::Java && !on_element;
+                            let value =
+                                java.then(|| self.rule_type(&facts, &value_site(call), recv));
+                            let value = value.flatten().map(|(raw, _)| match pin_of(&raw) {
+                                Some(p) => raw[p.len() + 1..].to_string(),
+                                None => raw,
+                            });
                             let collection = (!on_element
+                                && !java
                                 && self.is_collection_receiver(
                                     &facts,
                                     call.enclosing_symbol,
@@ -836,7 +870,8 @@ impl QuerySession {
                                     _ => None,
                                 })
                             })
-                            .flatten();
+                            .flatten()
+                            .or_else(|| value.filter(|raw| infer::is_collection(raw)));
                             let display_ty = collection.as_deref().unwrap_or(ty.as_str());
                             let locally_imported_type = collection.is_none()
                                 && facts.imports.iter().any(|i| {

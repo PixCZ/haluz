@@ -174,7 +174,14 @@ pub(super) struct Only<'a> {
     /// The query names its parameter types (`T.m(int)`): the overload choice over the rules'
     /// rows tells same-arity overloads apart.
     pub(super) signed: bool,
+    /// No query for callers: the type of each site's receiver, as a member of the site's name
+    /// is looked up on it; with an empty name, of the receiver as a value (`List<Order>`). Each
+    /// answer's call index is the ask's, its reason `T@home (how)`.
+    pub(super) asks: Option<&'a [Ask]>,
 }
+
+/// An expression whose type is asked for: its file and a site with it as the receiver.
+pub(super) type Ask = (PathBuf, CallSite);
 
 /// `(file index, type name as written, byte offset)` to the pinned name.
 pub(super) type PinFn<'a> = &'a dyn Fn(usize, &str, usize) -> Option<String>;
@@ -299,6 +306,7 @@ pub(super) fn callers<'a>(
     let mut lex = Vec::new();
     let mut sym_base: Id = 0;
     let mut bases: Vec<Id> = Vec::with_capacity(files.len());
+    let asks = only.and_then(|o| o.asks);
     for (fi, (f, src)) in files.iter().enumerate() {
         let decided = only.is_none_or(|o| decided(o.langs, o.headers, f));
         // Rust: a bare `g()` where the file imports `use p::m as g` (also a `pub use` that a glob
@@ -324,7 +332,16 @@ pub(super) fn callers<'a>(
             .map(|r| (r.at, r))
             .collect();
         let mut hot = vec![false; f.symbols.len()];
-        for c in f.calls.iter().chain(refs.clone()).filter(site) {
+        let listed: Vec<(usize, &CallSite)> = match asks {
+            Some(asks) => (asks.iter().enumerate())
+                .filter(|(_, (p, _))| *p == f.path)
+                .map(|(i, (_, c))| (i, c))
+                .collect(),
+            None => (f.calls.iter().chain(refs).enumerate())
+                .filter(|(_, c)| site(c))
+                .collect(),
+        };
+        for (_, c) in &listed {
             if let Some(h) = c.enclosing_symbol.and_then(|i| hot.get_mut(i)) {
                 *h = true;
             }
@@ -345,14 +362,17 @@ pub(super) fn callers<'a>(
         b.fi = fi;
         bases.push(sym_base);
         b.load_file(f, src, sym_base, &hot, fi as Id);
-        for (ci, c) in f
-            .calls
-            .iter()
-            .chain(refs)
-            .enumerate()
-            .filter(|(_, c)| site(c))
-        {
+        for (ci, c) in listed {
             let id = sites.len() as Id;
+            // CallName(c, m) <- Ask(c), (m the member read on the receiver).
+            let name = match asks {
+                Some(_) => {
+                    let m = b.s.id(&c.callee_name);
+                    b.i.call_name.insert(id, m);
+                    c.callee_name.as_str()
+                }
+                None => name,
+            };
             let imp = (ci >= f.calls.len() && rust)
                 .then(|| implied.get(&c.byte_offset))
                 .flatten();
@@ -379,7 +399,7 @@ pub(super) fn callers<'a>(
                         }
                     }
                 }
-            } else if ci >= f.calls.len() {
+            } else if ci >= f.calls.len() && asks.is_none() {
                 b.i.ref_site.insert(id);
             }
             let top = sym_base + f.symbols.len() as Id;
@@ -563,15 +583,37 @@ pub(super) fn callers<'a>(
         sym_base += f.symbols.len() as Id + 1;
     }
     // Java: the library's generic repositories (Spring Data, MyBatis-Plus), which no file
-    // declares: their type parameters and the methods the session's table lists.
+    // declares, and the JDK's maps: their type parameters and the methods the tables list.
     // TypeParam(l, i, p), Method(l, m, r, s) <- Flag(nominal), LibGeneric(l, ps, ms), (l written).
     if java {
-        for (names, params, methods) in tables::LIBRARY_GENERICS {
-            for l in names.iter() {
-                if !b.s.ids.contains_key(*l) {
+        let all = || tables::LIBRARY_GENERICS.iter().chain(tables::JDK_GENERICS);
+        let known: HashSet<&str> = all().flat_map(|(names, ..)| *names).copied().collect();
+        // The name as written and, beside a repository type of that name, as pinned outside.
+        let mut written: HashSet<(&str, bool)> = (b.s.strs.iter())
+            .filter_map(|t| {
+                let (name, home) = match types::base_name(t).split_once('@') {
+                    Some((name, home)) => (name, Some(home)),
+                    None => (types::base_name(t), None),
+                };
+                let l = known.get(name)?;
+                home.is_none_or(|h| h == LIB)
+                    .then_some((*l, home.is_some()))
+            })
+            .collect();
+        if !written.is_empty() {
+            // `entrySet()` gives it unwritten.
+            written.insert(("Entry", true));
+        }
+        let repo = |l: &str| homes.as_ref().is_some_and(|h| h.repo.contains(l));
+        for (names, params, methods) in all() {
+            for (l, outside) in names.iter().flat_map(|&l| [(l, false), (l, true)]) {
+                if !outside && repo(l) || !written.contains(&(l, outside)) {
                     continue;
                 }
-                let l = b.s.id(l);
+                let l = match outside {
+                    true => b.s.cow(Cow::Owned(format!("{l}@{LIB}"))),
+                    false => b.s.id(l),
+                };
                 for (i, p) in params.iter().enumerate() {
                     let p = b.s.id(p);
                     b.i.type_param.push((l, i, p));
@@ -881,7 +923,11 @@ pub(super) fn callers<'a>(
             )
             .map(|p| b.s.id(p))
             .collect(),
-        own_coll: nominal && tables::COLLECTION_OWN_METHODS.contains(&name),
+        own_coll: (tables::COLLECTION_OWN_METHODS.iter())
+            .filter(|_| nominal)
+            .map(|p| b.s.id(p))
+            .collect(),
+        types: asks.is_some(),
         signed: only.is_some_and(|o| o.signed),
         lib_heads: HashSet::new(),
         elem_methods: ELEM_METHODS.iter().map(|p| b.s.id(p)).collect(),
@@ -1090,6 +1136,9 @@ pub(super) fn callers<'a>(
     let out = (hits.into_iter())
         .filter_map(|(c, l, x, how)| {
             let &(fi, ci) = sites.get(c as usize)?;
+            if asks.is_some() {
+                return Some((fi, ci, label(l), format!("{} ({})", text(x), how_text(how))));
+            }
             let reason = match (only.is_some(), l) {
                 _ if let Some(by) = by.get(&c) => match (by, l) {
                     (By::Extension, 0) => format!("extension on {} ({})", shown(x), how_text(how)),

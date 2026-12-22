@@ -22,6 +22,8 @@ pub(super) fn solve(
     fits: &Judge<'_>,
 ) -> Solved {
     let (o, m) = (k.o, k.m);
+    // The member a call names: the queried one, or its own when the receiver types are asked for.
+    let name_of_call = |c: Id| inp.call_name.get(&c).copied().unwrap_or(m);
     let e_at: HashMap<Id, (Id, usize)> = inp.e_at.iter().map(|&(e, s, at)| (e, (s, at))).collect();
     let sym_owner = Relation::from_iter(inp.sym_owner.iter().copied());
     let owner_of = |s: Id| get(&sym_owner, s);
@@ -900,6 +902,45 @@ pub(super) fn solve(
             }
         }
     }
+    // An inherited member's type names its declaring type's parameters: they are the arguments the
+    // reading type gives that supertype (`fld`, `get()` of `Base<T>` in a `Sub extends Base<Item>`).
+    // FieldEnv(h, f, p, a) <- Flag(nominal), Own(d, f), Sub(h, d), !HiddenField(h, d, f),
+    //     TypeParam(d, i, p), SuperArg(h, d, i, a).
+    // FieldTp(d, f, i, p) <- Flag(nominal), Own(d, f), TypeParam(d, i, p).
+    // Env(e, p, a) <- Need(e), HasField(e), EName(e, f), EAt(e, s, _), SymOwner(s, h),
+    //     FieldEnv(h, f, p, a).
+    // Env(e, p, a) <- Flag(nominal), Need(e), ECallFree(e, m), EAt(e, s, _), SymOwner(s, h),
+    //     MethodOf(h, m, _, s2), SymOwner(s2, d), TypeParam(d, i, p), SuperArg(h, d, i, a).
+    let (mut field_env, mut field_own_tp) = (Vec::new(), Vec::new());
+    if k.nominal {
+        for &(d, fl) in &own_field {
+            for (i, p) in get(&type_param_by_t, d) {
+                field_own_tp.push(((d, fl), (i, p)));
+                for h in get(&sub_by_s, d).filter(|&h| !hidden_field(h, d, fl)) {
+                    field_env.extend(get(&super_arg, (h, d, i)).map(|a| ((h, fl), (p, a))));
+                }
+            }
+        }
+    }
+    let field_env: ByPair<(Id, Id)> = Relation::from_vec(field_env);
+    let field_own_tp: ByPair<(usize, Id)> = Relation::from_vec(field_own_tp);
+    if k.nominal {
+        let owners = |e: Id| (e_at.get(&e).into_iter()).flat_map(|&(s, _)| owner_of(s));
+        for &(e, n) in (inp.e_name.iter()).filter(|(e, _)| needed(e) && set(&has_field, *e)) {
+            for h in owners(e) {
+                env_seed.extend(get(&field_env, (h, n)).map(|(p, a)| ((e, p), a)));
+            }
+        }
+        for &(e, mm) in inp.e_call_free.iter().filter(|(e, _)| needed(e)) {
+            for h in owners(e) {
+                for d in get(&method_sym, (h, mm)).flat_map(owner_of) {
+                    for (i, p) in get(&type_param_by_t, d) {
+                        env_seed.extend(get(&super_arg, (h, d, i)).map(|a| ((e, p), a)));
+                    }
+                }
+            }
+        }
+    }
     let tp_arg = Relation::from_vec(tp_arg);
     // What reads a value through `b`: a call on it, a field of it, a name bound to it.
     let need_up: Relation<(Id, Id)> = Relation::from_iter(
@@ -937,6 +978,34 @@ pub(super) fn solve(
     let cb0_lib = it.variable::<(Id, Id)>("lambda_on_library_type");
     let env_by_e = it.variable::<(Id, (Id, Id))>("type_param_binding_by_expr");
     let env_up = it.variable::<((Id, Id), Id)>("type_param_binding_read_through");
+    // MayBeOn(e, o): the call e may be on a value of `o`. No, when it is read from a field, and
+    // every field of the name is of an outside type or of one that is not `o`'s
+    // (`all.get(0)` of a `List<T> all` beside a `T get()` of the repository's).
+    let read_field: HashMap<Id, Id> = (inp.e_field.iter().map(|&(e, _, fl)| (e, fl)))
+        .chain(
+            inp.e_name
+                .iter()
+                .copied()
+                .filter(|(e, _)| set(&has_field, *e)),
+        )
+        .filter(|_| k.nominal)
+        .collect();
+    let mut field_heads: HashMap<Id, HashSet<Id>> = HashMap::new();
+    for &(_, fl, ft) in inp.field.iter().filter(|_| k.nominal) {
+        field_heads.entry(fl).or_default().extend(get(&f.head, ft));
+    }
+    let any_param: HashSet<Id> = inp.type_param.iter().map(|&(.., p)| p).collect();
+    let call_base: HashMap<Id, Id> = (inp.e_call.iter().filter(|_| k.nominal))
+        .map(|&(e, b, _)| (e, b))
+        .collect();
+    let may_be_on = |e: Id, o: Id| {
+        let heads = (call_base.get(&e).and_then(|b| read_field.get(b)))
+            .and_then(|fl| field_heads.get(fl))
+            .filter(|hs| !hs.is_empty());
+        heads.is_none_or(|hs| {
+            (hs.iter()).any(|&h| h == o || any_param.contains(&h) || set(&sub, (h, o)))
+        })
+    };
     let rebinds: Relation<(Id, Id)> = {
         let mut v: Vec<(Id, Id)> = Vec::new();
         if k.nominal {
@@ -946,7 +1015,9 @@ pub(super) fn solve(
             for (e, mm) in calls {
                 v.extend(inp.meth_tp.iter().filter(|t| t.0 == mm).map(|t| (e, t.1)));
                 for &(o, ..) in inp.method.iter().filter(|x| x.1 == mm) {
-                    v.extend(get(&type_param_by_t, o).map(|(_, p)| (e, p)));
+                    if get(&type_param_by_t, o).next().is_some() && may_be_on(e, o) {
+                        v.extend(get(&type_param_by_t, o).map(|(_, p)| (e, p)));
+                    }
                 }
             }
         }
@@ -1242,6 +1313,14 @@ pub(super) fn solve(
             env_tp_own.from_join(&env_tp_at, &f.head_pair, |&(t, _), &(e, i, p), _| {
                 ((t, i), (e, p))
             });
+            // Env(e, p, a) <- Need(e), EField(e, b, f), ExprType(b, t), let h = head(t),
+            //     FieldEnv(h, f, p, a).
+            // Env(e, p, a) <- Need(e), EField(e, b, f), ExprType(b, t), let h = head(t),
+            //     FieldTp(h, f, i, p), let Some(a) = targ(t, i).
+            env.from_join(&field_at_h, &field_env, |_, &(e, _), &(p, a)| ((e, p), a));
+            env_tp_own.from_join(&field_at_h, &field_own_tp, |_, &(e, t), &(i, p)| {
+                ((t, i), (e, p))
+            });
             env.from_join(&env_tp_own, &f.targ, |_, &ep, &a| (ep, a));
             env_tp_t.from_map(&env_tp_at, |&((t, d), (e, i, p))| (t, (e, d, i, p)));
             env_tp_sup.from_join(&env_tp_t, &f.head, |_, &(e, d, i, p), &h| {
@@ -1502,10 +1581,11 @@ pub(super) fn solve(
     let mut elem_guess: HashSet<(Id, Id)> = HashSet::new();
     // Java, C#: a library collection read as its element (`queue.take().getLogo()` keeps the
     // queue's type), but for the collection's own methods (`orders.size()`).
-    if k.only && !k.dart && !k.own_coll {
+    if k.only && !k.dart {
         let rt = Relation::from_iter(
             (recv_t.iter().copied())
                 .filter(|&(t, _)| !get(&f.head, t).any(|h| set(&type_decl, h)))
+                .filter(|&(_, c)| !k.own_coll.contains(&name_of_call(c)))
                 // Rust: an implied site's receiver is written out.
                 .filter(|&(_, c)| !k.trait_supers || !inp.implied.contains_key(&c))
                 .filter(|&(_, c)| {
@@ -1666,23 +1746,34 @@ pub(super) fn solve(
     // RecvTy(c, t) <- Flag(nominal), Lex(c, ts, is), !(t in ts, MethodOf(t, m, _, _)), (t in is),
     //     Method(t, m, _, _).
     // (A private method is a member of its own type only, JLS 8.4.8.)
-    let has_m: HashSet<Id> = (method_of.iter())
+    let named: HashSet<Id> = (inp.call_name.values().copied()).chain([m]).collect();
+    let has_m: HashSet<(Id, Id)> = (method_of.iter())
         .filter(|&&(t, mm, _, s)| {
-            mm == m && (!inp.private_sym.contains(&s) || set(&defines, (t, m)))
+            named.contains(&mm) && (!inp.private_sym.contains(&s) || set(&defines, (t, mm)))
         })
-        .map(|&(t, ..)| t)
+        .map(|&(t, mm, ..)| (t, mm))
         .collect();
+    let has_m = |c: Id, t: Id| has_m.contains(&(t, name_of_call(c)));
     for (c, encl, stat) in &inp.lex_bare {
-        let pick: Vec<Id> = match encl.iter().find(|t| has_m.contains(t)) {
+        // A field asked for by its bare name is a member too.
+        let field = |t: &&Id| k.types && get(&field_name, (**t, name_of_call(*c))).next().is_some();
+        let own = (encl.iter().find(|&&t| has_m(*c, t))).or_else(|| encl.iter().find(field));
+        let pick: Vec<Id> = match own {
             Some(&t) => vec![t],
-            None => (stat.iter().copied())
-                .filter(|t| has_m.contains(t))
-                .collect(),
+            None => (stat.iter().copied()).filter(|&t| has_m(*c, t)).collect(),
         };
         if !pick.is_empty() {
             recv_ty.retain(|&(rc, _)| rc != *c);
             recv_ty.extend(pick.into_iter().map(|t| (*c, t)));
         }
+    }
+    // Java, C#: a type parameter nothing binds (`List<V>` in `Box<V>`, a raw `Map`) is no type.
+    // Drop RecvTy(c, p) <- Flag(nominal), TypeParam(_, _, p), !TypeDecl(p).
+    // shortcut: a class parameter's bound (`V extends Node`) is not in the facts; the call stays
+    // unresolved instead of being its bound's.
+    if k.nominal {
+        let params: HashSet<Id> = inp.type_param.iter().map(|&(.., p)| p).collect();
+        recv_ty.retain(|(_, h)| !params.contains(h) || set(&type_decl, *h));
     }
     // Java, C#: a call on a receiver of unknown type, in a chain: when every method of the name in
     // the loaded files returns the one type, the next call is probably on it.
@@ -1760,7 +1851,7 @@ pub(super) fn solve(
         let of = |c: Id| all.iter().filter(move |p| p.0 == c).map(|p| p.1);
         recv_ty.retain(|&(c, x)| {
             let either = recv_of.get(&c).is_some_and(|e| inp.either.contains(e));
-            (has_m.contains(&x) || !of(c).any(|y| has_m.contains(&y)))
+            (has_m(c, x) || !of(c).any(|y| has_m(c, y)))
                 && !of(c).any(|y| set(&sub, if either { (x, y) } else { (y, x) }))
         });
     }
@@ -2957,6 +3048,19 @@ pub(super) fn solve(
         How::Other
     };
     let best: Vec<Ruled> = match k.only {
+        // Type(c, x) <- CallName(c, m), (!m.is_empty()), RecvTy(c, x).
+        // Type(c, t) <- CallName(c, ""), CallRecv(c, e), ExprType(e, t), !TypeParam(_, _, head(t)).
+        _ if k.types => {
+            let params: HashSet<Id> = inp.type_param.iter().map(|&(.., p)| p).collect();
+            let named = recv_ty.iter().copied();
+            let whole = (recv_t.iter().map(|&(t, c)| (c, t))).filter(|&(_, t)| {
+                !get(&f.head, t).any(|h| params.contains(&h) && !set(&type_decl, h))
+            });
+            (named.filter(|&(c, _)| name_of_call(c) != k.empty))
+                .chain(whole.filter(|&(c, _)| name_of_call(c) == k.empty))
+                .map(|(c, x)| (c, 0, x, how(c)))
+                .collect()
+        }
         true => best
             .into_iter()
             .map(|(c, l, x)| match ext_open.contains(&(c, x)) && l == 3 {
@@ -2998,6 +3102,17 @@ pub(super) fn solve(
                 .filter(|&h| !known.contains(&(h, fl)))
                 .map(|h| (h, fl)),
         );
+    }
+    // Java: the types a bare call may be on, until one of them is seen to have the member.
+    // Ask(t, m) <- Flag(types), Lex(c, ts, is), CallName(c, m), !(x in ts + is, HasM(x, m)),
+    //     (t in ts + is).
+    if k.types {
+        for (c, encl, stat) in &inp.lex_bare {
+            let around = || encl.iter().chain(stat).copied();
+            if !around().any(|t| has_m(*c, t)) {
+                ask.extend(around().map(|t| (t, name_of_call(*c))));
+            }
+        }
     }
     let implements: Relation<(Id, Id)> = Relation::from_iter(inp.implements.iter().copied());
     let wants: Relation<Id> = {

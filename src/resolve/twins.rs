@@ -807,7 +807,11 @@ impl QuerySession {
     /// undecided one, the bare name for a qualified one; `None` when it stays as written.
     pub(super) fn rule_pin(&self, facts: &FileFacts, tok: &str, at: usize) -> Option<String> {
         let name = tok.rsplit(['.', ':']).next()?;
-        if self.cs_qualified_outside(facts, tok, name, at) {
+        // The JDK's, whatever `Entry` the repository has.
+        let jdk = facts.lang == LangId::Java
+            && (tok == "Map.Entry" || tok == "java.util.Map.Entry")
+            && !self.named_types.contains_key("map");
+        if jdk || self.cs_qualified_outside(facts, tok, name, at) {
             return Some(format!("{name}@{}", rules::LIB));
         }
         let pinned = self.pin(facts, tok, name.to_string(), Some(at));

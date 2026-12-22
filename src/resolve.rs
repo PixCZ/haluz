@@ -478,6 +478,8 @@ struct QuerySession {
     /// inner receiver is asked for by several rules, and without the memo each link multiplied
     /// the work.
     receiver_memo: HashMap<u64, MemoEntry>,
+    /// The expressions the rules were asked to type (by hash), and the types with their reasons.
+    rule_types: HashMap<u64, Option<(String, String)>>,
     /// Return types taken from every loaded same-named method agreeing, the receiver unknown.
     blind_hits: usize,
     /// `inferred_return` by (calling file, owner, function).
