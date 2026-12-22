@@ -806,7 +806,10 @@ impl QuerySession {
     /// the rules' type functions see through, `T@_lib` / `T@_any` for another package's or an
     /// undecided one, the bare name for a qualified one; `None` when it stays as written.
     pub(super) fn rule_pin(&self, facts: &FileFacts, tok: &str, at: usize) -> Option<String> {
-        let name = tok.rsplit('.').next()?;
+        let name = tok.rsplit(['.', ':']).next()?;
+        if self.cs_qualified_outside(facts, tok, name, at) {
+            return Some(format!("{name}@{}", rules::LIB));
+        }
         let pinned = self.pin(facts, tok, name.to_string(), Some(at));
         let home = match pinned.rsplit_once('.') {
             Some((LIBRARY, n)) => return Some(format!("{n}@{}", rules::LIB)),
@@ -825,6 +828,26 @@ impl QuerySession {
             }
             None => (tok != name).then(|| name.to_string()),
         }
+    }
+
+    /// C# §7.8.2: `tok` is `name` qualified by neither a home of a repository type `name` nor a
+    /// repository type, which may inherit a nested one: a type from outside.
+    fn cs_qualified_outside(&self, facts: &FileFacts, tok: &str, name: &str, at: usize) -> bool {
+        let (Some(q), _) = written_parts(facts, tok, name) else {
+            return false;
+        };
+        if facts.lang != LangId::CSharp {
+            return false;
+        }
+        let types = |n: &str| self.named_types.get(&fold_case(n)).map(|e| &e.entries);
+        let homes: Vec<String> = (types(name).into_iter().flatten())
+            .filter_map(|(p, j, ..)| self.type_home(p, *j))
+            .collect();
+        let last = q.rsplit(['.', ':']).next().unwrap_or(&q);
+        types(last).is_none_or(|e| e.is_empty())
+            && (self.decide_home(facts, Some(&q), name, name, &homes, Some(at))).is_none()
+            // More than one home fits: not decided, not outside.
+            && !homes.iter().any(|h| h.rsplit('.').next() == Some(last))
     }
 
     /// Java: `name` pinned among same-named types of one package that differ by the classes

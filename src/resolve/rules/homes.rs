@@ -399,11 +399,18 @@ impl<'a> Homes<'a> {
         }
     }
 
-    /// Java: what the type name `tok` (`T`, `Outer.T`, `a.b.T`) written at byte `at` of `fi`
+    /// Java, C#: what the type name `tok` (`T`, `Outer.T`, `a.b.T`) written at byte `at` of `fi`
     /// becomes: a repository type's name pinned to its package when two packages declare it or
     /// the type functions would see through it (`Box<T>`), `T@_lib` for another package's.
     pub(super) fn pin_session(&self, fi: usize, tok: &str, at: usize) -> Option<String> {
-        let last = tok.rsplit('.').next().unwrap_or(tok);
+        let last = tok.rsplit(['.', ':']).next().unwrap_or(tok);
+        // C#: the head may be a `using` alias (`Gamma.Tool`, `Gamma::Tool`): the session reads it.
+        if (self.files.get(fi)).is_some_and(|(f, _)| f.lang == LangId::CSharp) {
+            return match self.repo.contains(last) {
+                true => (self.session?)(fi, tok, at),
+                false => tok.contains("::").then(|| last.to_string()),
+            };
+        }
         // `TestAllTypes.Builder` of an imported type the repository does not declare: a
         // member type of an outside type.
         if let Some((first, _)) = tok.split_once('.')

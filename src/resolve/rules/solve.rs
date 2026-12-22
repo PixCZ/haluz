@@ -461,8 +461,21 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
         }
         // ExprType(e, t) <- Need(e), EName(e, _), TyName(e, t), !HasLocal(e), !ParamHit(e),
         //     !HasField(e), (is_type_name(t)).
+        // Java, C#: a field or enum member imported by `import static` / `using static`.
+        // ExprType(e, t) <- Flag(nominal), Need(e), EName(e, n), !HasLocal(e), !ParamHit(e),
+        //     !HasField(e), !TypeDecl(n), EFile(e, fi), ImportStatic(fi, n or "", x), FieldT(x, n, t).
         let t = ty_name(e, n);
-        if bare_name(e) && is_type_name(t) {
+        let before = seeds.len();
+        if k.nominal
+            && bare_name(e)
+            && !set(&type_decl, t)
+            && let Some(&fi) = inp.e_file.get(e as usize)
+        {
+            let of = (inp.static_imp.iter())
+                .filter(|&&(f2, m2, _)| f2 == fi && (m2 == n || m2 == k.empty));
+            seeds.extend(of.flat_map(|&(.., x)| get(&field_t, (x, n)).map(|t| (e, t))));
+        }
+        if seeds.len() == before && bare_name(e) && is_type_name(t) {
             seeds.push((e, t));
         }
     }
