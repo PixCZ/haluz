@@ -10225,6 +10225,42 @@ pub fn go(x: &dyn Other) {
         checks: &[Not("Debug.n", "// z-call", "")],
     },
     Case {
+        lang: "rust-std-trait-impl-edge",
+        files: &[(
+            "src/lib.rs",
+            r#"pub struct Error;
+impl Error {
+    pub fn from_x() {}
+}
+pub struct CmdError;
+impl std::error::Error for CmdError {}
+impl CmdError {
+    pub fn from_x() {}
+}
+pub fn go() {
+    CmdError::from_x(); // z-call
+}
+"#,
+        )],
+        checks: &[Not("Error.from_x", "// z-call", "")],
+    },
+    Case {
+        lang: "rust-repo-trait-impl-edge",
+        files: &[(
+            "src/lib.rs",
+            r#"pub trait Shape {
+    fn area(&self) {}
+}
+pub struct Sq;
+impl Shape for Sq {}
+pub fn go(s: &dyn Shape) {
+    s.area(); // z-call
+}
+"#,
+        )],
+        checks: &[Has("Shape.area", "// z-call", "")],
+    },
+    Case {
         lang: "rust-spec-ufcs-call",
         files: &[(
             "src/lib.rs",

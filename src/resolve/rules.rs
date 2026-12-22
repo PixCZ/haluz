@@ -742,11 +742,16 @@ pub(super) fn callers<'a>(
         });
     }
     // Rust: a trait's supertype is a trait of the repository; a std `Debug` is not a `struct Debug`.
+    // Nor does `impl std::error::Error for E` name a repo `struct Error`: an edge targets a trait.
     // Implements(t, s) <- Flag(4), TraitDef(t), TraitDef(s).
+    // Implements(t, s) <- Flag(4), TypeDecl(s), !TraitDef(s).   (dropped)
     if rust {
         let traits: HashSet<Id> = b.i.trait_def.iter().copied().collect();
-        b.i.implements
-            .retain(|(t, s)| !traits.contains(t) || traits.contains(s));
+        let types: HashSet<Id> = b.i.type_decl.iter().copied().collect();
+        b.i.implements.retain(|(t, s)| {
+            (!traits.contains(t) || traits.contains(s))
+                && (traits.contains(s) || !types.contains(s))
+        });
     }
     let (hits, wants, aliases, unresolved) = solve(&b.i, &funcs, &consts);
     let label = |l: u8| match l {
