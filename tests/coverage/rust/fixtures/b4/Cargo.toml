@@ -1,0 +1,10 @@
+[package]
+name = "b4"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+fast = []
+
+[dependencies]
+b4dep = { path = "deps/b4dep" }
