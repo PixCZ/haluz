@@ -251,7 +251,7 @@ impl QuerySession {
             // TS/JS digit subscript (`xs[0]`): try tuple element type; fallback keeps arrays and JS
             // as they were (reading `xs[0]` as `xs`).
             ReceiverExpr::Field(base, field)
-                if facts.lang.is_ts_js()
+                if names::code_lang(&facts.path, facts.lang).is_ts_js()
                     && !field.is_empty()
                     && field.bytes().all(|b| b.is_ascii_digit()) =>
             {
@@ -272,7 +272,8 @@ impl QuerySession {
             // TS/JS string-literal subscript (`rec["k"]`): try index signature, else property `k`;
             // fallback keeps JS and unresolved lookups reading `x["k"]` as `x`.
             ReceiverExpr::Field(base, field)
-                if facts.lang.is_ts_js() && (field.starts_with('"') || field.starts_with('\'')) =>
+                if names::code_lang(&facts.path, facts.lang).is_ts_js()
+                    && (field.starts_with('"') || field.starts_with('\'')) =>
             {
                 if names::code_lang(&facts.path, facts.lang) == LangId::TypeScript {
                     if let Some(raw) = self.receiver_declared_type(

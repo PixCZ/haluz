@@ -14027,6 +14027,61 @@ export function outer() {
         ],
     },
     Case {
+        lang: "vue-ts-subscript-receivers",
+        files: &[
+            (
+                "Comp.vue",
+                r#"<template><div></div></template>
+<script lang="ts">
+import { Store } from "./store";
+export function run(xs: Store[], pair: [Store, number], o: { k: Store }) {
+  xs[0].save(); // v-digit
+  pair[0].save(); // v-tuple
+  o["k"].save(); // v-key
+  xs.forEach((s) => s.save()); // v-plain
+}
+</script>
+"#,
+            ),
+            (
+                "store.ts",
+                r#"export class Store {
+  save(): void {}
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Store.save", "// v-digit", "exact"),
+            Has("Store.save", "// v-plain", "exact"),
+            Has("Store.save", "// v-tuple", "exact"),
+            Has("Store.save", "// v-key", "exact"),
+        ],
+    },
+    Case {
+        lang: "ts-readonly-receiver",
+        files: &[(
+            "ro.ts",
+            r#"export class Store { save(): void {} }
+export class Other { save(): void {} }
+type Mapped<T> = { [K in keyof T]: T[K] };
+export function ro(x: Readonly<Store>, p: Partial<Store>, n: NonNullable<Store>, m: Mapped<Store>): void {
+  x.save(); // u-readonly
+  p.save(); // u-partial
+  n.save(); // u-nonnull
+  m.save(); // u-mapped
+}
+"#,
+        )],
+        checks: &[
+            Has("Store.save", "// u-readonly", "exact"),
+            Has("Store.save", "// u-partial", "probable"),
+            Has("Store.save", "// u-nonnull", "probable"),
+            Has("Store.save", "// u-mapped", "probable"),
+            Not("Other.save", "// u-readonly", ""),
+        ],
+    },
+    Case {
         lang: "vue-script-setup-state",
         files: &[
             (

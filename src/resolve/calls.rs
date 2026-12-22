@@ -389,11 +389,13 @@ impl QuerySession {
         recv: &ReceiverExpr,
         owner: &str,
     ) -> Option<(String, bool)> {
+        // `Readonly<T>` keeps every member of T (Handbook, Utility Types): left to the resolved
+        // receiver, which is exact.
         let is_lib_mapped = |s: &str| {
             let base = normalize_type_name(s);
             matches!(
                 base.as_str(),
-                "Partial" | "Readonly" | "Required" | "Pick" | "Omit" | "NonNullable"
+                "Partial" | "Required" | "Pick" | "Omit" | "NonNullable"
             ) && s.contains('<')
         };
         let raw = self.receiver_declared_type(
