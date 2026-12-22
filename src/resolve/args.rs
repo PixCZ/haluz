@@ -638,7 +638,7 @@ fn cs_ext_takes(def: &SymbolDef, walk: &[String]) -> bool {
     extends_any(&p0)
         || walk.iter().filter(|w| cs_head(w) == cs_head(&p0)).any(|w| {
             match mentions_word(&p0, &tps) {
-                true => cs_bounds(&p0, w, &tps, false, &mut Vec::new()),
+                true => cs_bounds(&p0, w, &tps, false, &mut Vec::new(), &cs_same),
                 false => *w == p0 || !p0.contains('<'),
             }
         })
@@ -653,7 +653,7 @@ fn cs_head(t: &str) -> String {
 }
 
 /// The `CS_FRAMEWORK_TYPES` entry that names `name`.
-fn cs_table_entry(name: &str) -> Option<&'static CsFramework> {
+pub(super) fn cs_table_entry(name: &str) -> Option<&'static CsFramework> {
     CS_FRAMEWORK_TYPES.iter().find(|e| e.0.contains(&name))
 }
 
@@ -723,13 +723,13 @@ struct CsFit {
     defaults: bool,
 }
 
-const CS_SIMPLE: [&str; 14] = [
+pub(super) const CS_SIMPLE: [&str; 14] = [
     "sbyte", "byte", "short", "ushort", "int", "uint", "long", "ulong", "char", "float", "double",
     "decimal", "bool", "string",
 ];
 
 /// A C# type name without `?` and `System.`, a framework name as its keyword.
-fn cs_name(t: &str) -> &str {
+pub(super) fn cs_name(t: &str) -> &str {
     let t = t.strip_suffix('?').unwrap_or(t);
     match t.strip_prefix("System.").unwrap_or(t) {
         "SByte" => "sbyte",
@@ -752,7 +752,7 @@ fn cs_name(t: &str) -> &str {
 }
 
 /// C# §10.2.3: the implicit numeric conversions.
-fn cs_widens(from: &str, to: &str) -> bool {
+pub(super) fn cs_widens(from: &str, to: &str) -> bool {
     let to_any: &[&str] = match from {
         "sbyte" => &["short", "int", "long", "float", "double", "decimal"],
         "byte" => &[
@@ -895,7 +895,7 @@ fn ts_bind(
     }
 }
 
-fn mentions_word(text: &str, words: &[&str]) -> bool {
+pub(super) fn mentions_word(text: &str, words: &[&str]) -> bool {
     text.split(|c: char| !c.is_alphanumeric() && c != '_')
         .any(|w| words.contains(&w))
 }
@@ -919,12 +919,14 @@ fn cs_written_return(def: &SymbolDef, params: &[&str]) -> Option<String> {
 /// parameter type `p` (both without spaces), pushed as (parameter, type, exact). A type argument
 /// and an array element are read as exact (variance is not). `false`: `p` names a type parameter
 /// and the two types are not of one shape, so nothing is known.
-fn cs_bounds<'t>(
+/// `same`: whether two generic type texts name one type.
+pub(super) fn cs_bounds<'t>(
     p: &str,
     a: &str,
     tps: &[&'t str],
     exact: bool,
     out: &mut Vec<(&'t str, String, bool)>,
+    same: &dyn Fn(&str, &str) -> bool,
 ) -> bool {
     if !mentions_word(p, tps) {
         return true;
@@ -939,18 +941,23 @@ fn cs_bounds<'t>(
         return true;
     }
     if let (Some(pe), Some(ae)) = (p.strip_suffix("[]"), a.strip_suffix("[]")) {
-        return cs_bounds(pe, ae, tps, true, out);
+        return cs_bounds(pe, ae, tps, true, out, same);
     }
     let (pa, aa) = (generic_args(p), generic_args(a));
     !pa.is_empty()
         && pa.len() == aa.len()
         && !p.ends_with(']')
         && !a.ends_with(']')
-        && normalize_type_name(p) == normalize_type_name(a)
+        && same(p, a)
         && pa
             .iter()
             .zip(&aa)
-            .all(|(x, y)| cs_bounds(x, y, tps, true, out))
+            .all(|(x, y)| cs_bounds(x, y, tps, true, out, same))
+}
+
+/// Whether two type texts of the facts name one type: by simple name.
+fn cs_same(a: &str, b: &str) -> bool {
+    normalize_type_name(a) == normalize_type_name(b)
 }
 
 /// The site of the call `receiver.name(..)` with `arg_count` arguments, asked about at
@@ -2597,7 +2604,7 @@ impl QuerySession {
                 })
                 .is_some_and(|raw| {
                     let t = self.cs_view_as(&raw, &cs_head(p0)).unwrap_or(raw);
-                    cs_bounds(p0, &squeeze(&t), tps, false, &mut bounds)
+                    cs_bounds(p0, &squeeze(&t), tps, false, &mut bounds, &cs_same)
                 });
             if !bounded {
                 open.extend(named(p0));
@@ -2630,10 +2637,11 @@ impl QuerySession {
                 (_, Some("null")) => {}
                 (_, Some(t)) => {
                     // `List<C2>` for `IEnumerable<T>`: through the one view of it (§12.6.3.10).
-                    let bounded = cs_bounds(p, t, tps, false, &mut bounds)
+                    let bounded = cs_bounds(p, t, tps, false, &mut bounds, &cs_same)
                         || p.contains('<')
-                            && (self.cs_view_as(t, &cs_head(p)))
-                                .is_some_and(|v| cs_bounds(p, &v, tps, false, &mut bounds));
+                            && (self.cs_view_as(t, &cs_head(p))).is_some_and(|v| {
+                                cs_bounds(p, &v, tps, false, &mut bounds, &cs_same)
+                            });
                     if !bounded {
                         open.extend(named(p));
                     }
@@ -2700,7 +2708,7 @@ impl QuerySession {
                     };
                     let bound = match (value, ret) {
                         (Some(v), Some(ret)) => {
-                            cs_bounds(ret, &squeeze(&v), tps, false, &mut bounds)
+                            cs_bounds(ret, &squeeze(&v), tps, false, &mut bounds, &cs_same)
                         }
                         _ => false,
                     };

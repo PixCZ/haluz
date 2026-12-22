@@ -17,6 +17,7 @@ mod go;
 mod homes;
 mod rust;
 mod solve;
+mod terms;
 mod types;
 
 #[cfg(test)]
@@ -247,6 +248,9 @@ pub(super) fn callers<'a>(
         arg_depth: 0,
         sites: (0, HashMap::new()),
         chain_memo: HashMap::new(),
+        links: HashMap::new(),
+        site_memo: HashMap::new(),
+        last_site: 0,
         trait_supers: flags.trait_supers,
         rust_star: HashMap::new(),
         deref_q: rust && matches!(name, "deref" | "deref_mut"),
@@ -927,7 +931,7 @@ pub(super) fn callers<'a>(
         let fj = bases.partition_point(|&b| b <= s).checked_sub(1)?;
         judge(fi, ci, fj, (s - bases[fj]) as usize)
     };
-    let (hits, wants, aliases, unresolved) = solve(&b.i, &funcs, &consts, &fits);
+    let (hits, wants, aliases, unresolved) = solve(&mut b.s, &b.i, &funcs, &consts, &fits);
     let label = |l: u8| match l {
         0 => Confidence::Exact,
         1 => Confidence::Hierarchy,

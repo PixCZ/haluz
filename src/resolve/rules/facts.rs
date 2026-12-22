@@ -44,6 +44,34 @@ fn written_super<'s>(body: &'s str, name: &str, sup: &str) -> Option<&'s str> {
     })
 }
 
+impl ArgV {
+    /// `self`, the argument that starts at `at`: the ones after it start later.
+    fn after(self, from: &mut usize, at: usize) -> Self {
+        *from = (*from).max(at + 1);
+        self
+    }
+}
+
+/// The links of the chain that ends with the call `c`, itself included.
+fn site_links(c: &CallSite) -> usize {
+    let (mut n, mut cur) = (1, c.receiver.as_ref());
+    while let Some(r) = cur {
+        cur = match r {
+            ReceiverExpr::CallChain { receiver, .. } | ReceiverExpr::Lookup { receiver, .. } => {
+                n += 1;
+                receiver.as_deref()
+            }
+            ReceiverExpr::Element(b) => {
+                n += 1;
+                Some(b.as_ref())
+            }
+            ReceiverExpr::Field(b, _) => Some(b.as_ref()),
+            _ => None,
+        };
+    }
+    n
+}
+
 pub(super) type Id = u32;
 /// A relation keyed by a pair of interned strings, ready to join on it.
 pub(super) type ByPair<V> = Relation<((Id, Id), V)>;
@@ -70,6 +98,47 @@ impl<'a> Strings<'a> {
         self.ids.insert(s, i);
         i
     }
+}
+
+/// C#: a method as written, its type names pinned.
+pub(super) struct Meth {
+    pub(super) sym: Id,
+    /// The type that declares it (an extension method's static class).
+    pub(super) owner: Id,
+    pub(super) name: Id,
+    /// Its first parameter is a `this` one.
+    pub(super) ext: bool,
+    /// The parameters' types (a constrained `T` stays `T`) and names.
+    pub(super) params: Vec<Id>,
+    pub(super) names: Vec<Id>,
+    pub(super) variadic: bool,
+    /// Its own type parameters.
+    pub(super) tparams: Vec<Id>,
+    /// The result type, and the same with a constrained `T` read as its constraint.
+    pub(super) ret: Id,
+    pub(super) bound: Id,
+}
+
+/// C#: an argument of a call.
+#[derive(Clone, Copy)]
+pub(super) enum ArgV {
+    /// An expression with a type of its own.
+    Value(Id),
+    /// An anonymous function of `params` parameters and the expression it gives.
+    Lambda {
+        params: usize,
+        body: Option<Id>,
+    },
+    /// `x.M`: a method group, or a member's value.
+    Group(Id, Id),
+    Unknown,
+}
+
+/// C#: a call as written: its type arguments, and its arguments with the parameter they name.
+#[derive(Default)]
+pub(super) struct Site {
+    pub(super) targs: Vec<Id>,
+    pub(super) args: Vec<(Option<Id>, ArgV)>,
 }
 
 /// The input relations: the facts of every loaded file of the query's language family.
@@ -276,6 +345,24 @@ pub(super) struct Input {
     /// whose bodies `t` inherits: its superclass (a mixin's `on` types) and its mixins in order.
     pub(super) ext_sees: HashSet<(Id, Id, Id)>,
     pub(super) heritage: HashMap<Id, (Vec<Id>, Vec<Id>)>,
+    /// C# (`terms`): the methods; the calls as written and the call expression or lambda
+    /// parameter each is read for (0: an index whose arguments are not known); `Delegate(t, d)`:
+    /// `delegate` type `t` is `Func` / `Action` type `d`; `Positional(t, ps)`: record `t` takes
+    /// apart into `ps`; `Struct(t)`; `Bounds(s, t, ts)`: `T` of method `s` is constrained to `ts`.
+    pub(super) meths: Vec<Meth>,
+    pub(super) sites: Vec<Site>,
+    pub(super) e_site: HashMap<Id, usize>,
+    pub(super) delegates: HashMap<Id, Id>,
+    pub(super) positional: HashMap<Id, Vec<Id>>,
+    pub(super) structs: HashSet<Id>,
+    /// C#: `EFnParam(e, t, j)`: parameter `j` of a lambda converted to the delegate type `t`.
+    pub(super) e_fn_param: Vec<(Id, Id, usize)>,
+}
+
+impl Input {
+    pub(super) fn site(&self, e: Id) -> Option<&Site> {
+        self.sites.get(*self.e_site.get(&e)?)
+    }
 }
 
 /// Flattens receiver and type-source trees into expression facts.
@@ -308,6 +395,11 @@ pub(super) struct Builder<'a> {
     /// by the link and the symbol it is read in.
     pub(super) sites: (usize, HashMap<&'a str, Vec<&'a CallSite>>),
     pub(super) chain_memo: HashMap<(*const ReceiverExpr, Id), Id>,
+    /// C#: how many links each expression's chain has; the calls already read, by the symbol
+    /// they are read in; the offset of the last one.
+    pub(super) links: HashMap<Id, usize>,
+    pub(super) site_memo: HashMap<(*const CallSite, Id), usize>,
+    pub(super) last_site: usize,
     /// Rust: trait-only supertypes and enum variant / tuple-struct fields.
     pub(super) trait_supers: bool,
     /// Rust: `Generics::rust_star` of the file being loaded.
@@ -414,12 +506,18 @@ impl<'a> Builder<'a> {
         let e = self.node(s, at);
         let f = self.s.id(f);
         self.i.e_field.push((e, b, f));
+        if let Some(&n) = self.links.get(&b) {
+            self.links.insert(e, n);
+        }
         e
     }
 
     fn elem(&mut self, b: Id, s: Id, at: usize) -> Id {
         let e = self.node(s, at);
         self.i.e_elem.push((e, b));
+        if let Some(&n) = self.links.get(&b) {
+            self.links.insert(e, n + 1);
+        }
         e
     }
 
@@ -459,9 +557,14 @@ impl<'a> Builder<'a> {
         argc: Option<usize>,
     ) -> Id {
         // Go: `g()` may call a variable `g` of function type.
-        let v = (self.go && b.is_none()).then(|| self.name(m, s, at));
+        let cs = self.is_cs();
+        let v = ((self.go || cs) && b.is_none()).then(|| self.name(m, s, at));
         let e = self.node(s, at);
         let (name, m) = (m, self.s.id(m));
+        if cs {
+            let links = b.map_or(0, |b| self.links.get(&b).copied().unwrap_or(0));
+            self.links.insert(e, links + 1);
+        }
         match b {
             Some(b) => self.i.e_call.push((e, b, m)),
             None => self.i.e_call_free.push((e, m)),
@@ -484,7 +587,10 @@ impl<'a> Builder<'a> {
         }
         if let Some(n) = argc.filter(|_| self.nominal) {
             self.i.e_argc.insert(e, n);
-            self.site_args(e, name, n, s, at);
+            match cs {
+                true => self.site_of(e, name, Some(n), None, s, at),
+                false => self.site_args(e, name, n, s, at),
+            }
         }
         e
     }
@@ -539,6 +645,181 @@ impl<'a> Builder<'a> {
         self.arg_depth -= 1;
     }
 
+    /// Whether the file being loaded is C# (in the rules-only mode).
+    fn is_cs(&self) -> bool {
+        self.nominal
+            && (self.homes.and_then(|h| h.files.get(self.fi)))
+                .is_some_and(|x| x.0.lang == LangId::CSharp)
+    }
+
+    /// C#: the call `name(..)` of `argc` arguments that the expression `e` is read from: the
+    /// call itself, asked at `at` (a chain link starts where its chain starts, a local's value
+    /// after its name), or the one argument `arg` of which is the lambda whose parameter `e` is
+    /// (it starts at `at`) or, the `bool`, the `out var` declared at `at`.
+    /// Site(e, x), EArg(e, j, a) <- Flag(csharp), the call x's argument j is a.
+    fn site_of(
+        &mut self,
+        e: Id,
+        name: &str,
+        argc: Option<usize>,
+        arg: Option<(usize, bool)>,
+        s: Id,
+        at: usize,
+    ) {
+        let Some(f) = (self.homes.and_then(|h| h.files.get(self.fi))).map(|x| x.0) else {
+            return;
+        };
+        let sym = s.checked_sub(self.sym_base).map(|i| i as usize);
+        let sym = sym.filter(|&i| i < f.symbols.len());
+        if self.sites.0 != self.fi || self.sites.1.is_empty() {
+            let mut by: HashMap<&'a str, Vec<&'a CallSite>> = HashMap::new();
+            for c in &f.calls {
+                by.entry(c.callee_name.as_str()).or_default().push(c);
+            }
+            self.sites = (self.fi, by);
+        }
+        let links = self.links.get(&e).copied().unwrap_or(1);
+        let is_lambda = |c: &CallSite, i: usize| {
+            let a = match c.args.get(i) {
+                Some(ArgExpr::Named { value, .. }) => Some(value.as_ref()),
+                a => a,
+            };
+            matches!(a, Some(ArgExpr::Lambda { at: l, .. }) if *l == at)
+        };
+        let site: Option<&'a CallSite> = (self.sites.1.get(name).into_iter().flatten())
+            .filter(|c| argc.is_none_or(|n| c.args.len() == n))
+            .filter(|c| match arg {
+                Some((i, false)) => is_lambda(c, i),
+                Some((_, true)) => c.byte_offset <= at,
+                None => c.byte_offset >= at,
+            })
+            .min_by_key(|c| {
+                (
+                    c.enclosing_symbol != sym,
+                    c.byte_offset.abs_diff(at),
+                    arg.is_none() && site_links(c) != links,
+                )
+            })
+            .copied();
+        let Some(site) = site.filter(|_| self.arg_depth < 16) else {
+            return;
+        };
+        if let Some(&i) = self.site_memo.get(&(std::ptr::from_ref(site), s)) {
+            self.i.e_site.insert(e, i);
+            self.last_site = site.byte_offset;
+            // Its arguments are needed for `e` too.
+            let args = (self.i.sites.get(i)).map_or(Vec::new(), |x| x.args.clone());
+            self.push_args(e, &args);
+            return;
+        }
+        let i = self.i.sites.len();
+        self.site_memo.insert((std::ptr::from_ref(site), s), i);
+        self.i.e_site.insert(e, i);
+        let mut read = Site::default();
+        self.at = at;
+        for t in &site.type_args {
+            read.targs.push(self.t(t));
+        }
+        self.i.sites.push(Site::default());
+        self.arg_depth += 1;
+        // The arguments start after the call does: a call of the same name among them is the
+        // next one, not this one.
+        let mut from = site.byte_offset + 1;
+        for a in &site.args {
+            let (n, a) = match a {
+                ArgExpr::Named { name, value } => (Some(self.s.id(name)), value.as_ref()),
+                a => (None, a),
+            };
+            let v = match a {
+                ArgExpr::Ident(n) => ArgV::Value(self.name(n, s, from)),
+                ArgExpr::Constructed(t) => {
+                    let x = self.ty(t, s, from);
+                    self.how_ty.insert(x, "new");
+                    ArgV::Value(x)
+                }
+                ArgExpr::Literal(p) => ArgV::Value(self.ty(
+                    match p {
+                        crate::ir::PrimitiveType::Float => "double",
+                        p => p.canonical_name(),
+                    },
+                    s,
+                    from,
+                )),
+                ArgExpr::Call {
+                    receiver,
+                    method,
+                    arg_count,
+                } => {
+                    self.last_site = from;
+                    let x = self.call(receiver.as_deref(), method, s, from, Some(*arg_count));
+                    from = from.max(self.last_site + 1);
+                    ArgV::Value(x)
+                }
+                ArgExpr::Lambda {
+                    params, body, at, ..
+                } => ArgV::Lambda {
+                    params: *params,
+                    body: (body.as_ref()).map(|(at, b)| self.recv(b, s, *at)),
+                }
+                .after(&mut from, *at),
+                ArgExpr::Member { receiver, name } => {
+                    let b = self.recv(receiver, s, from);
+                    ArgV::Group(b, self.s.id(name))
+                }
+                ArgExpr::Named { .. } | ArgExpr::Unknown => ArgV::Unknown,
+            };
+            read.args.push((n, v));
+        }
+        self.arg_depth -= 1;
+        self.last_site = site.byte_offset;
+        self.push_args(e, &read.args);
+        if let Some(slot) = self.i.sites.get_mut(i) {
+            *slot = read;
+        }
+    }
+
+    fn push_args(&mut self, e: Id, args: &[(Option<Id>, ArgV)]) {
+        for (j, (_, a)) in args.iter().enumerate() {
+            let x = match a {
+                ArgV::Value(x) | ArgV::Lambda { body: Some(x), .. } | ArgV::Group(x, _) => *x,
+                _ => continue,
+            };
+            self.i.e_arg.push((e, j, x));
+        }
+    }
+
+    /// C#: the method `s` (its symbol `id`) of the file `f`, for `terms`.
+    fn meth(&mut self, s: &'a SymbolDef, id: Id, owner: Id, ext: bool) {
+        let squeezed = |t: &str| t.split_whitespace().collect::<String>();
+        // The written text only where it differs by a type parameter's constraint: it has no
+        // spaces, which a tuple's element names need.
+        let mut text = |w: Option<&'a String>, r: Option<&'a crate::ir::TypeRef>| match (w, r) {
+            (Some(w), Some(r)) if *w == squeezed(&r.raw) => self.t(&r.raw),
+            (Some(w), _) => self.t(w),
+            (None, r) => self.t(r.map_or("", |r| r.raw.as_str())),
+        };
+        let params = (s.params.iter().enumerate())
+            .map(|(i, p)| text(s.decl.written_params.get(i), p.type_ref.as_ref()))
+            .collect();
+        let ret = text(s.decl.written_return.as_ref(), s.return_type.as_ref());
+        let bound = text(None, s.return_type.as_ref());
+        let m = Meth {
+            sym: id,
+            owner,
+            name: self.s.id(&s.name),
+            ext,
+            params,
+            names: s.params.iter().map(|p| self.s.id(&p.name)).collect(),
+            variadic: s.params.last().is_some_and(|p| p.is_variadic),
+            tparams: (s.decl.type_params.iter())
+                .map(|(p, _)| self.s.id(p))
+                .collect(),
+            ret,
+            bound,
+        };
+        self.i.meths.push(m);
+    }
+
     pub(super) fn recv(&mut self, r: &'a ReceiverExpr, s: Id, at: usize) -> Id {
         match r {
             ReceiverExpr::This => self.name("this", s, at),
@@ -567,6 +848,13 @@ impl<'a> Builder<'a> {
                 }
                 e
             }
+            // C# `sp.GetRequiredService<IRepo>()`: a call, whose site has its type arguments.
+            ReceiverExpr::Lookup {
+                receiver,
+                method,
+                arg_count,
+                ..
+            } if self.is_cs() => self.call(receiver.as_deref(), method, s, at, Some(*arg_count)),
             // Java `Main.<C2>id(x)`: a call written with its type arguments.
             // ETyArg(e, i, t) <- Flag(nominal), the call e is written with type argument i.
             ReceiverExpr::Lookup {
@@ -717,7 +1005,14 @@ impl<'a> Builder<'a> {
             }
             ReceiverExpr::Element(b) => {
                 let b = self.recv(b, s, at);
-                self.elem(b, s, at)
+                let e = self.elem(b, s, at);
+                if self.is_cs() {
+                    // An index, not a `foreach` element, whose call of `this` may not be found.
+                    self.i.e_site.insert(e, 0);
+                    self.links.entry(e).or_insert(1);
+                    self.site_of(e, "this", None, None, s, at);
+                }
+                e
             }
             // Rust: `*x` of an owned value calls `deref`; of a reference it is `x`; else unknown.
             ReceiverExpr::Star(x, k) => match self.rust_star.get(k) {
@@ -878,14 +1173,22 @@ impl<'a> Builder<'a> {
                 method,
                 arg_count,
                 arg_index,
-                param_index: Some(j),
-            } if self.homes.is_some() => {
+                param_index,
+            } if self.homes.is_some() && (param_index.is_some() || self.is_cs()) => {
                 let b = receiver.as_ref().map(|r| self.recv(r, s, at));
                 let e = self.node(s, at);
                 let m = self.s.id(method);
+                // C#: no index is the `out var` itself.
+                let j = param_index.unwrap_or(usize::MAX);
                 match b {
-                    Some(b) => self.i.e_cb.push((e, b, m, *arg_index, *j)),
-                    None => self.i.e_cb_free.push((e, m, *arg_index, *j)),
+                    Some(b) => self.i.e_cb.push((e, b, m, *arg_index, j)),
+                    None => self.i.e_cb_free.push((e, m, *arg_index, j)),
+                }
+                if self.is_cs() {
+                    self.i.e_argc.insert(e, *arg_count);
+                    let arg = Some((*arg_index, param_index.is_none()));
+                    self.site_of(e, method, Some(*arg_count), arg, s, at);
+                    return e;
                 }
                 // Java, C#: the call's other arguments may bind the method's type parameter that
                 // types the lambda's parameter (`each(new C2(), c -> ..)`).
@@ -897,6 +1200,12 @@ impl<'a> Builder<'a> {
             // Java, C#: `Cons<C1> k = c -> ..`: the lambda's parameter is the interface method's.
             TypeSource::FnParam { fn_type, index } if self.nominal => {
                 let e = self.node(s, at);
+                if self.is_cs() {
+                    self.at = at;
+                    let t = self.t(fn_type);
+                    self.i.e_fn_param.push((e, t, *index));
+                    return e;
+                }
                 let lib = || callback_param_type(fn_type, *index).map(|t| t.raw);
                 if let Some(t) = self.sam_param(fn_type, *index).or_else(lib) {
                     self.at = at;
@@ -959,9 +1268,30 @@ impl<'a> Builder<'a> {
                 self.i.pkg_var.push((dir, n, v));
             }
         }
+        let cs = self.is_cs();
+        if cs {
+            self.at = 0;
+            for (n, d) in &f.fn_aliases {
+                let (n, d) = (self.t(n), self.t(d));
+                self.i.delegates.insert(n, d);
+            }
+            if self.i.sites.is_empty() {
+                self.i.sites.push(Site::default());
+            }
+        }
         for t in &f.types {
             self.at = t.span.start_byte;
             let tn = self.t(&t.name);
+            if cs && t.kind == TypeKind::Struct {
+                self.i.structs.insert(tn);
+            }
+            // §15.16.4: the parameters of a positional record are its first fields, of one span.
+            if let Some(sp) = t.fields.first().map(|x| x.span).filter(|_| cs) {
+                let ps = (t.fields.iter().take_while(|x| x.span == sp))
+                    .map(|x| self.t(x.type_ref.as_ref().map_or("", |r| r.raw.as_str())))
+                    .collect();
+                self.i.positional.insert(tn, ps);
+            }
             if matches!(t.kind, TypeKind::Trait | TypeKind::Interface) {
                 self.i.trait_def.push(tn);
             }
@@ -1173,7 +1503,6 @@ impl<'a> Builder<'a> {
                 self.i.alias.push((l, o));
             }
         }
-        let cs = self.nominal && f.lang == LangId::CSharp;
         for (i, s) in f.symbols.iter().enumerate() {
             let id = base + i as Id;
             self.tparams = match self.go {
@@ -1222,6 +1551,10 @@ impl<'a> Builder<'a> {
                         }
                     }
                     self.i.sym_owner.push((id, o));
+                    if cs {
+                        let cls = ext.map(|c| self.t(c));
+                        self.meth(s, id, cls.unwrap_or(o), ext.is_some());
+                    }
                     self.i.method.push((o, name, ret, id));
                     // Java, C#: `T self()` of `Base<T extends Base<T>>` returns the bound, and what
                     // the receiver's type binds `T` to.

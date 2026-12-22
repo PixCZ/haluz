@@ -7,11 +7,13 @@ use datafrog::{Iteration, Relation};
 use super::How;
 use super::Ruled;
 use super::dart::dart_runs;
-use super::facts::{ByPair, Consts, Funcs, Id, Input, get, set};
+use super::facts::{ByPair, Consts, Funcs, Id, Input, Strings, get, set};
+use super::terms::{Scope, Terms};
 
 /// Runs the program to its fixpoint, stratum by stratum: each negated relation is complete
 /// before a rule reads its complement. Returns each call's strongest label and the `Want` names.
 pub(super) fn solve(
+    strs: &mut Strings,
     inp: &Input,
     f: &Funcs,
     k: &Consts,
@@ -1004,7 +1006,8 @@ pub(super) fn solve(
     let elem_field_out = it.variable::<(Id, Id)>("element_getter_of_outside_type");
     let pair_at = it.variable::<(Id, (Id, usize))>("pair_callback_on_type");
     let pair_arg = it.variable::<((Id, usize), Id)>("pair_callback_type_arg");
-    et.extend(seeds);
+    // (C# is typed after the loop, by `terms`.)
+    et.extend(seeds.into_iter().filter(|_| !k.csharp));
     while it.changed() {
         // ExprType(e, t) <- Need(e), Bound(e, v), ExprType(v, t).
         et.from_join(&et, &need_bound, |_, &t, &e| (e, t));
@@ -1268,6 +1271,32 @@ pub(super) fn solve(
         et.from_join(&alias_at, &alias, |_, &e, &a| (e, a));
     }
     let expr_type: Relation<(Id, Id)> = et.complete();
+    // C#: typed expression by expression instead (`terms`).
+    let fresh;
+    let (expr_type, f) = match k.csharp {
+        true => {
+            let typed = {
+                let scope = Scope {
+                    bound: &bound,
+                    has_local: &|e| set(&has_local, e),
+                    params: &|s, n| {
+                        let ts = || get(&param_by_sn, (s, n)).collect();
+                        set(&param_name, ((s, n), ())).then(ts)
+                    },
+                    type_name: &|e, n| {
+                        Some(ty_name(e, n)).filter(|&t| bare_name(e) && is_type_name(t))
+                    },
+                };
+                let mut terms = Terms::new(strs, inp, scope);
+                (need.iter())
+                    .flat_map(|&e| terms.shown(e))
+                    .collect::<Vec<_>>()
+            };
+            fresh = Funcs::new(strs, false);
+            (Relation::from_vec(typed), &fresh)
+        }
+        false => (expr_type, f),
+    };
     let erased: Relation<Id> = Relation::from_iter(erased.complete().iter().map(|&(e, ())| e));
     // `ExprType(e, t), h = head(t)`.
     let expr_head: Relation<(Id, Id)> = Relation::from_join(
