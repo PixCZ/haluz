@@ -10457,6 +10457,56 @@ fn extra(ev: Event) {
         ],
     },
     Case {
+        lang: "rust-spec-tuple-slice-patterns",
+        files: &[(
+            "src/lib.rs",
+            r#"pub struct Order(pub u32);
+impl Order { pub fn total(&self) -> u32 { self.0 } }
+pub struct Invoice;
+impl Invoice { pub fn total(&self) -> u32 { 0 } }
+pub struct Holder { pub t: (Order, Invoice) }
+pub fn run(h: Holder) {
+    let (a, _b) = (Invoice, Order(6));
+    a.total(); // p-tuple
+    let ((_x, _), y) = ((Order(7), 0), Invoice);
+    y.total(); // p-nested
+    let (c, d): (Invoice, Order) = (Invoice, Order(1));
+    d.total(); // p-dtyped
+    c.total(); // p-ctyped
+    let list = [Order(1), Order(2), Order(3)];
+    if let [_first, .., last] = &list {
+        last.total(); // p-slice
+    }
+    let pairs = vec![(Invoice, Order(4))];
+    pairs.iter().for_each(|(_i, o)| {
+        o.total(); // p-closure
+    });
+    match Some(Order(8)) {
+        Some(x) => x.total(), // p-some
+        None => 0,
+    };
+    h.t.0.total(); // p-index-0
+    h.t.1.total(); // p-index-1
+}
+"#,
+        )],
+        checks: &[
+            Has("Invoice.total", "// p-tuple", "exact"),
+            Not("Order.total", "// p-tuple", ""),
+            Has("Invoice.total", "// p-nested", "exact"),
+            Has("Order.total", "// p-dtyped", "exact"),
+            Not("Invoice.total", "// p-dtyped", ""),
+            Has("Invoice.total", "// p-ctyped", "exact"),
+            Has("Order.total", "// p-slice", "exact"),
+            Not("Invoice.total", "// p-slice", ""),
+            Has("Order.total", "// p-closure", "exact"),
+            Not("Invoice.total", "// p-closure", ""),
+            Has("Order.total", "// p-some", "exact"),
+            Has("Order.total", "// p-index-0", "exact"),
+            Has("Invoice.total", "// p-index-1", "exact"),
+        ],
+    },
+    Case {
         lang: "rust-rules-closure-bound",
         files: &[(
             "src/lib.rs",

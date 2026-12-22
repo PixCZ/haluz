@@ -11,10 +11,10 @@ use crate::ir::{
     normalize_type_name, split_top_level,
 };
 use crate::lang::{
-    LanguageLayer, callback_param_locals, compact_signature, decl_type_params,
-    element_lambda_locals_in, find_enclosing_scope, memo_receiver, named, named_child_count,
-    node_span, node_text, path_receiver, reassign, receiver_link, type_alias_import, unwrap_parens,
-    written_type, written_type_args,
+    COMPARATOR_METHODS, ELEMENT_LAMBDA_METHODS, LanguageLayer, callback_param_locals,
+    compact_signature, decl_type_params, element_lambda_locals_in, find_enclosing_scope,
+    memo_receiver, named, named_child_count, node_span, node_text, path_receiver, reassign,
+    receiver_link, type_alias_import, unwrap_parens, written_type, written_type_args,
 };
 use crate::text::is_ident;
 
@@ -806,6 +806,30 @@ fn pattern_self_source(
     }
 }
 
+/// The receiver a destructuring pattern reads its parts from: `source_to_recv`, or a value's
+/// own type (a tuple, array or `vec!` value). Kept apart from `source_to_recv`, whose `Some`
+/// arm must not read a `Constructed` scrutinee as an element holder.
+fn value_recv(s: &TypeSource) -> Option<ReceiverExpr> {
+    match s {
+        TypeSource::Constructed(t) => Some(ReceiverExpr::Constructed(t.clone())),
+        TypeSource::Explicit(r) => Some(ReceiverExpr::Constructed(r.raw.clone())),
+        TypeSource::ElementOf(r) => Some(ReceiverExpr::Element(Arc::new(r.clone()))),
+        _ => source_to_recv(s),
+    }
+}
+
+/// The type text of a value written as a tuple/array element: a constructor call, a struct
+/// literal, a nested tuple, or a unit struct's name.
+// shortcut: an upper-case local or const named like a type reads as that type.
+fn element_type_text(node: Node<'_>, src: &[u8]) -> Option<String> {
+    match infer_expr_source(node, src)? {
+        TypeSource::Constructed(t) => Some(t),
+        TypeSource::Explicit(r) => Some(r.raw),
+        TypeSource::Alias(n) if tuple_ctor(&n) => Some(n),
+        _ => None,
+    }
+}
+
 fn source_to_recv(s: &TypeSource) -> Option<ReceiverExpr> {
     match s {
         TypeSource::Alias(n) => Some(ReceiverExpr::Ident(n.clone())),
@@ -931,6 +955,57 @@ fn bind_pattern(
                     }
                     None => push_binding(out, fname, fsrc),
                 }
+            }
+        }
+        "slice_pattern" => {
+            let elem = incoming
+                .as_ref()
+                .and_then(value_recv)
+                .map(TypeSource::ElementOf);
+            let mut cursor = pat.walk();
+            for child in pat.named_children(&mut cursor) {
+                match child.kind() {
+                    "remaining_field_pattern" | "line_comment" | "block_comment" => {}
+                    // `rest @ ..` is a sub-slice: the slice's own type.
+                    "captured_pattern"
+                        if child
+                            .named_child(1)
+                            .is_some_and(|c| c.kind() == "remaining_field_pattern") =>
+                    {
+                        if let (Some(name), Some(s)) = (child.named_child(0), incoming.clone()) {
+                            bind_pattern(name, Some(s), cur_type, src, imports, require_held, out);
+                        }
+                    }
+                    _ => bind_pattern(
+                        child,
+                        elem.clone(),
+                        cur_type,
+                        src,
+                        imports,
+                        require_held,
+                        out,
+                    ),
+                }
+            }
+        }
+        "tuple_pattern" => {
+            let mut cursor = pat.walk();
+            let parts = pat.children(&mut cursor).filter(|c| {
+                (c.is_named() && !matches!(c.kind(), "line_comment" | "block_comment"))
+                    || c.kind() == "_"
+            });
+            for (i, child) in parts.enumerate() {
+                if child.kind() == "remaining_field_pattern" {
+                    // shortcut: patterns after `..` are not indexed from the end.
+                    break;
+                }
+                let fsrc = incoming.as_ref().and_then(value_recv).map(|receiver| {
+                    TypeSource::FieldAccess {
+                        receiver,
+                        field: i.to_string(),
+                    }
+                });
+                bind_pattern(child, fsrc, cur_type, src, imports, require_held, out);
             }
         }
         "tuple_struct_pattern" => {
@@ -1148,6 +1223,41 @@ fn extract_call(
                     element_lambda_locals_in(RUST_ITER_METHODS, &callee_name, r, *lambda, &names)
                 })
                 .unwrap_or_default();
+            // `|(i, o)|`, `|[a, b]|`: the pattern destructures the element.
+            if let (Some(r), Some(params)) = (
+                receiver
+                    .as_ref()
+                    .filter(|_| is_element_method(&callee_name)),
+                lambda.child_by_field_name("parameters"),
+            ) {
+                let take = if COMPARATOR_METHODS.contains(&callee_name.as_str()) {
+                    2
+                } else {
+                    1
+                };
+                for p in named(params).into_iter().take(take) {
+                    let pat = match p.kind() {
+                        "reference_pattern" => p.named_child(0).unwrap_or(p),
+                        _ => p,
+                    };
+                    if !matches!(
+                        pat.kind(),
+                        "tuple_pattern" | "slice_pattern" | "tuple_struct_pattern"
+                    ) {
+                        continue;
+                    }
+                    let mut bound = Vec::new();
+                    let incoming = Some(TypeSource::ElementOf(r.clone()));
+                    let imports = &facts.imports;
+                    bind_pattern(pat, incoming, cur_type, src, imports, false, &mut bound);
+                    locals.extend(bound.into_iter().map(|(name, source)| LocalBinding {
+                        name,
+                        decl_byte: lambda.start_byte(),
+                        scope_span: node_span(*lambda),
+                        source,
+                    }));
+                }
+            }
             if locals.is_empty() {
                 locals = callback_param_locals(
                     receiver.as_ref(),
@@ -1178,6 +1288,10 @@ fn extract_call(
         line,
         byte_offset: node.start_byte(),
     });
+}
+
+fn is_element_method(method: &str) -> bool {
+    RUST_ITER_METHODS.contains(&method) || ELEMENT_LAMBDA_METHODS.contains(&method)
 }
 
 /// Iterator adapters whose closure takes the collection's elements.
@@ -1679,8 +1793,75 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
         "identifier" if node_text(node, src) == "None" => {
             Some(TypeSource::Literal(PrimitiveType::Null))
         }
+        // `[Order(1), Order(2)]`, `[x; n]`: `[T]` of the first element.
+        "array_expression" => {
+            let first = named(node)
+                .into_iter()
+                .find(|c| !matches!(c.kind(), "line_comment" | "block_comment"))?;
+            element_type_text(first, src).map(|t| TypeSource::Constructed(format!("[{t}]")))
+        }
+        "macro_invocation"
+            if node
+                .child_by_field_name("macro")
+                .is_some_and(|m| node_text(m, src) == "vec") =>
+        {
+            // shortcut: vec![] elements by ctor name only (no paths, calls or literals); upgrade
+            // when repo rows show vec! of other values.
+            let tree = named(node).into_iter().find(|c| c.kind() == "token_tree")?;
+            let mut cursor = tree.walk();
+            let toks: Vec<Node<'_>> = tree.children(&mut cursor).collect();
+            let inner = toks.get(1..toks.len().checked_sub(1)?)?;
+            token_elem_type(inner, src).map(|t| TypeSource::Constructed(format!("Vec<{t}>")))
+        }
+        // `(Invoice, Order(6))`: the tuple type, `_` for an element of unknown type.
+        "tuple_expression" => {
+            let mut cursor = node.walk();
+            let elems: Vec<String> = node
+                .named_children(&mut cursor)
+                .filter(|c| !matches!(c.kind(), "line_comment" | "block_comment"))
+                .map(|c| element_type_text(c, src).unwrap_or_else(|| "_".to_string()))
+                .collect();
+            elems
+                .iter()
+                .any(|t| t != "_")
+                .then(|| TypeSource::Constructed(format!("({})", elems.join(", "))))
+        }
         "identifier" => Some(TypeSource::Alias(node_text(node, src).to_string())),
         _ => parse_literal(node).map(TypeSource::Literal),
+    }
+}
+
+/// The type of the first element in the macro tokens `toks` (up to the first top-level `,` / `;`):
+/// `Name`, `Name(..)`, `Name{..}`, or a `(..)` tuple of those (`_` for an unknown part).
+fn token_elem_type(toks: &[Node<'_>], src: &[u8]) -> Option<String> {
+    let end = toks
+        .iter()
+        .position(|t| matches!(t.kind(), "," | ";"))
+        .unwrap_or(toks.len());
+    let open =
+        |t: &Node<'_>| t.kind() == "token_tree" && node_text(*t, src).starts_with(['(', '{']);
+    match &toks[..end] {
+        [id] | [id, _] if id.kind() == "identifier" && tuple_ctor(node_text(*id, src)) => {
+            match toks[..end].get(1) {
+                Some(t) if !open(t) => None,
+                _ => Some(node_text(*id, src).to_string()),
+            }
+        }
+        [tt] if node_text(*tt, src).starts_with('(') => {
+            let mut cursor = tt.walk();
+            let inner: Vec<Node<'_>> = tt.children(&mut cursor).collect();
+            let inner = inner.get(1..inner.len().checked_sub(1)?)?;
+            let parts: Vec<String> = inner
+                .split(|t| t.kind() == ",")
+                .filter(|run| !run.is_empty())
+                .map(|run| token_elem_type(run, src).unwrap_or_else(|| "_".to_string()))
+                .collect();
+            parts
+                .iter()
+                .any(|t| t != "_")
+                .then(|| format!("({})", parts.join(", ")))
+        }
+        _ => None,
     }
 }
 

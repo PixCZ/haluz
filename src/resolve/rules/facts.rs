@@ -12,7 +12,7 @@ use super::go::{
     go_tparam_subst, go_tparams, go_under, raw_results,
 };
 use super::homes::{Homes, readded};
-use super::types::{CXX_WRAPPERS, base_name, elem, head, key, parts, sole_targ};
+use super::types::{CXX_WRAPPERS, base_name, elem, head, key, parts, sole_targ, tuple_elem};
 use crate::ir::{
     FileFacts, MOD_BLANKET, MOD_CFG, MOD_NO_BODY, MOD_SELF, MOD_SELF_MUT, MOD_SELF_REF,
     RETURN_LOCAL, ReceiverExpr, SymbolKind, TypeKind, TypeSource, callback_param_type,
@@ -872,6 +872,8 @@ pub(super) struct Funcs {
     pub(super) head: Relation<(Id, Id)>,
     pub(super) head_pair: ByPair<()>,
     pub(super) targ: Relation<((Id, usize), Id)>,
+    /// Rust: `Tuple(t, i, ti)`: element `i` (as the field name `"i"`) of tuple type `t` is `ti`.
+    pub(super) tuple: Relation<((Id, Id), Id)>,
     pub(super) elem: Relation<(Id, Id)>,
     pub(super) held: Relation<(Id, Id)>,
     pub(super) key: Relation<(Id, Id)>,
@@ -894,12 +896,22 @@ impl Funcs {
             HashSet::new(),
         );
         let (mut wrapper_v, mut key_v, mut ret_v) = (Vec::new(), Vec::new(), Vec::new());
+        let mut tuple_v = Vec::new();
         let mut i = 0;
         while let Some(t) = s.strs.get(i).cloned() {
             let id = i as Id;
             let w = Some(base_name(&t))
                 .filter(|w| cxx && CXX_WRAPPERS.contains(w))
                 .map(str::to_string);
+            if !cxx && t.trim_start_matches('&').trim_start().starts_with('(') {
+                // shortcut: tuples of up to 16 elements; upgrade on a real miss.
+                for j in 0..16 {
+                    if let Some(e) = tuple_elem(&t, j) {
+                        let (f, e) = (j.to_string(), e.to_string());
+                        tuple_v.push(((id, s.cow(Cow::Owned(f))), s.cow(Cow::Owned(e))));
+                    }
+                }
+            }
             // A borrowed text's parts borrow the facts too; an owned (pinned) one's are copied.
             let (h, el, args, hv, kv, rv) = match t {
                 Cow::Borrowed(b) => {
@@ -961,6 +973,7 @@ impl Funcs {
             ),
             head,
             targ: Relation::from_vec(targ_v),
+            tuple: Relation::from_vec(tuple_v),
             elem: Relation::from_vec(elem_v),
             held: Relation::from_vec(held_v),
             key: Relation::from_vec(key_v),

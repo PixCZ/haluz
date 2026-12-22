@@ -252,6 +252,18 @@ pub(super) fn sole_targ(t: &str) -> Option<&str> {
     targ_raw(t, 0).filter(|_| t.ends_with(']') && targ_raw(t, 1).is_none())
 }
 
+/// Rust: the `i`-th element of a tuple type `(T0, T1, ..)`, `None` when `t` is no tuple or the
+/// element is missing or `_`.
+pub(super) fn tuple_elem(t: &str, i: usize) -> Option<&str> {
+    let t = t.trim().trim_start_matches('&').trim_start();
+    let t = t.strip_prefix("mut ").unwrap_or(t);
+    if closing(t, 0)? + 1 != t.len() {
+        return None;
+    }
+    let e = split_top_level(t.get(1..t.len() - 1)?, ',').get(i)?.trim();
+    (!e.is_empty() && e != "_").then_some(e)
+}
+
 /// The index of the bracket closing the one at `open` (`[` or `(`).
 pub(super) fn closing(t: &str, open: usize) -> Option<usize> {
     let (o, c) = match t.as_bytes().get(open)? {

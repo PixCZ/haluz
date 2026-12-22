@@ -698,6 +698,7 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     let field_at_h = it.variable::<((Id, Id), (Id, Id))>("field_of_head");
     let field_tp_at = it.variable::<((Id, usize), Id)>("field_type_param");
     let field_v_at = it.variable::<(Id, Id)>("field_value");
+    let tuple_by_t = it.variable::<((Id, Id), Id)>("field_of_tuple");
     let elem_at = it.variable::<(Id, Id)>("element_of_type");
     let key_at = it.variable::<(Id, Id)>("key_of_type");
     let call_val_at = it.variable::<(Id, Id)>("call_of_value_type");
@@ -765,6 +766,12 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
         //     FieldV(h, f, v), ExprType(v, ft).
         field_v_at.from_join(&field_at_h, &field_v, |_, &(e, _), &v| (v, e));
         et.from_join(&field_v_at, &et, |_, &e, &ft| (e, ft));
+        // Rust: `t.i` of a tuple type `(T0, .., Tn)` is `Ti`.
+        // ExprType(e, ti) <- Flag(trait_supers), Need(e), EField(e, b, i), ExprType(b, t), Tuple(t, i, ti).
+        if k.trait_supers {
+            tuple_by_t.from_map(&field_at, |&(t, (e, fl))| ((t, fl), e));
+            et.from_join(&tuple_by_t, &f.tuple, |_, &e, &ti| (e, ti));
+        }
         // ExprType(e, el) <- Need(e), EElem(e, b), ExprType(b, t), let Some(el) = elem(t),
         //     (!Flag(only) or held(t).is_none()).
         // Rules-only: a closure of an `Option` or `Result` takes the value it holds.

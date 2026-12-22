@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use super::cxx::{cxx_scopes, ns_in};
 use super::go::go_embedded;
+use super::types::tuple_elem;
 use super::{Confidence, FileCtx, Only, callers, family};
 use crate::ir::{FileFacts, LangId};
 use crate::resolve::twins::GLOBAL;
@@ -82,6 +83,13 @@ fn run_q(
         .collect();
     out.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
     (out, unresolved)
+}
+
+#[test]
+fn tuple_elem_reads_top_level_elements() {
+    assert_eq!(tuple_elem("&((Order, _), Invoice)", 1), Some("Invoice"));
+    assert_eq!(tuple_elem("(Order, _)", 1), None);
+    assert_eq!(tuple_elem("Vec<A>", 0), None);
 }
 
 const REPO: &str = "pub struct Repo;\nimpl Repo { pub fn save(&self) {} }\n";
