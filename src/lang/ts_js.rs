@@ -376,20 +376,6 @@ fn walk(
                     text("constraint"),
                     text("value"),
                 ));
-                if facts.lang == LangId::TypeScript
-                    && let Some(val) = p.child_by_field_name("value")
-                {
-                    let def = if val.kind() == "default_type" {
-                        val.named_child(0).unwrap_or(val)
-                    } else {
-                        val
-                    };
-                    facts.generics.ts_defaults.push((
-                        type_name.clone(),
-                        pname.clone(),
-                        node_text(def, src).to_string(),
-                    ));
-                }
                 params.push(pname);
             }
             if !params.is_empty() {

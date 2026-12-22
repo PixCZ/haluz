@@ -121,8 +121,6 @@ impl QuerySession {
             overload_misses: KEEP_OVERLOAD_MISSES.with(Cell::get).then(Vec::new),
             receiver_memo: HashMap::new(),
             blind_hits: 0,
-            inferred_returns: HashMap::new(),
-            ts_fn_homes: HashMap::new(),
             depth_cutoffs: 0,
             resolve_budget: MAX_RESOLVE_STEPS,
             warming: false,
@@ -137,7 +135,6 @@ impl QuerySession {
             dart_uris: HashMap::new(),
             named_types: HashMap::new(),
             members: HashMap::new(),
-            fn_alias_files: HashMap::new(),
             rule_scan: None,
             rule_types: HashMap::new(),
             rules_cut: false,
@@ -215,7 +212,6 @@ impl QuerySession {
         self.bind_templates(&templates);
         // A receiver left unresolved may resolve with the new files' declarations.
         self.receiver_memo.clear();
-        self.inferred_returns.clear();
         // So may a Rust import's crate: a holder loaded now names it (`names_repo_type`), only
         // one declaring the imported type, so the other answers stand.
         self.holder_crates
@@ -314,11 +310,8 @@ impl QuerySession {
             self.sources.clear();
             self.named_types.clear();
             self.members.clear();
-            self.fn_alias_files.clear();
             self.rule_types.clear();
             self.receiver_memo.clear();
-            self.inferred_returns.clear();
-            self.ts_fn_homes.clear();
         }
         self.focus = name.map(str::to_string);
     }

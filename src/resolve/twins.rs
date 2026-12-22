@@ -187,15 +187,6 @@ impl QuerySession {
         let Some(f) = self.files.get(path) else {
             return;
         };
-        for (alias, _) in &f.fn_aliases {
-            let at = self.fn_alias_files.entry(alias.clone()).or_default();
-            if let Err(pos) = at.binary_search_by(|p| p.as_path().cmp(path)) {
-                at.insert(pos, path.to_path_buf());
-            }
-        }
-        let Some(f) = self.files.get(path) else {
-            return;
-        };
         let fam = family(f.lang);
         let names: Vec<String> = f.types.iter().map(|t| fold_case(&t.name)).collect();
         for (i, name) in names.into_iter().enumerate() {
@@ -932,30 +923,8 @@ impl QuerySession {
             .or_else(|| Some(format!("{name}@{}", rules::ANY)))
     }
 
-    /// `name` declared in `file`, pinned to that file's home when the repo has same-named types
-    /// (`lib.b.K`); the bare name otherwise.
-    pub(super) fn ts_pinned(&self, file: &Path, name: &str, from: &FileFacts) -> String {
-        match self.twin_homes(name, Some(from)) {
-            Some(homes) => homes
-                .into_iter()
-                .find(|h| self.in_home(file, name, None, h))
-                .map_or_else(|| name.to_string(), |h| format!("{h}.{name}")),
-            None => name.to_string(),
-        }
-    }
-
     /// The type `tr` of `facts`' file names, as [`qualified_type`] reads it, pinned.
     pub(super) fn pinned_type(&self, facts: &FileFacts, tr: &TypeRef, at: Option<usize>) -> String {
-        if names::code_lang(facts.lang) == LangId::TypeScript
-            && let Some(x) = self.ts_expand_alias(facts, &tr.raw)
-            && split_top_level(&x, '|').len() == 1
-            && split_top_level(&x, '&').len() == 1
-            && !x.contains(['(', '{'])
-            && !x.contains("=>")
-        {
-            let xtr = TypeRef::from_raw(&x);
-            return self.pin(facts, &xtr.raw, qualified_type(facts, &xtr), at);
-        }
         self.pin(facts, &tr.raw, qualified_type(facts, tr), at)
     }
 
@@ -988,21 +957,16 @@ mod tests {
     fn session_index_matches_a_scan() {
         let root = std::env::temp_dir().join(format!("haluz-twins-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let (a, b, c) = (
-            root.join("a/One.cs"),
-            root.join("b/Two.cs"),
-            root.join("c/h.ts"),
-        );
+        let (a, b) = (root.join("a/One.cs"), root.join("b/Two.cs"));
         for (p, src) in [
             (&a, "class A { void Save() {} void save() {} }"),
             (&b, "class B : A { void Save() {} }"),
-            (&c, "type Handler = (a: number) => void;"),
         ] {
             let _ = std::fs::create_dir_all(p.parent().unwrap_or(&root));
             let _ = std::fs::write(p, src);
         }
         let mut s = QuerySession::new(root.clone());
-        s.load_files_parallel(&[a, b, c]);
+        s.load_files_parallel(&[a, b]);
         let got: Vec<_> = (s.named_members("Save"))
             .map(|(f, d)| (f.path.clone(), d.span))
             .collect();
@@ -1014,19 +978,6 @@ mod tests {
         assert_eq!(got.len(), 3);
         assert_eq!(got, want);
         assert_eq!(s.named_type_defs("A").len(), 1);
-        for t in ["Save", "Handler", "Missing"] {
-            let scan = (s.files.iter())
-                .filter(|(_, f)| names::code_lang(f.lang) == LangId::TypeScript)
-                .flat_map(|(_, f)| f.fn_aliases.iter())
-                .find(|(n, _)| n == t);
-            let indexed = (s.fn_alias_files.get(t).into_iter().flatten())
-                .filter_map(|p| s.files.get(p).map(|f| (p, f)))
-                .filter(|(_, f)| names::code_lang(f.lang) == LangId::TypeScript)
-                .flat_map(|(_, f)| f.fn_aliases.iter())
-                .find(|(n, _)| n == t);
-            assert_eq!(scan, indexed);
-            assert_eq!(scan.is_some(), t == "Handler");
-        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

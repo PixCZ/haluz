@@ -483,31 +483,6 @@ pub(super) const CS_STRING_STRING: &[&str] = &[
     "TrimStart",
 ];
 
-/// .NET library methods whose single type argument is the type they yield, for a callee the repo
-/// does not define: DI containers (`sp.GetRequiredService<IRepo>()`, Autofac `Resolve<T>`),
-/// mocks (NSubstitute `Substitute.For<T>`, Moq `Mock.Of<T>`), AutoFixture `Create<T>` /
-/// `Freeze<T>`, `Activator.CreateInstance<T>`, LINQ `OfType<T>` / `Cast<T>` (elements),
-/// `JsonSerializer.Deserialize<T>` and `IConfiguration.Get<T>`.
-pub(super) const GENERIC_FACTORY_METHODS: &[&str] = &[
-    "For",
-    "ForPartsOf",
-    "Of",
-    "GetRequiredService",
-    "GetService",
-    "GetRequiredKeyedService",
-    "GetKeyedService",
-    "GetServices",
-    "GetKeyedServices",
-    "Resolve",
-    "CreateInstance",
-    "OfType",
-    "Cast",
-    "Deserialize",
-    "Get",
-    "Create",
-    "Freeze",
-];
-
 pub(super) const MOCK_IDENTITY_METHODS: &[&str] = &[
     "Received",
     "DidNotReceive",

@@ -2324,7 +2324,10 @@ export function k(u: URL, c: Ctx) {
                 "tag/tag.component.ts",
                 "import { Component } from '@angular/core';\nimport { translate } from '../text';\n@Component({ selector: 'app-tag', templateUrl: './tag.html' })\nexport class TagComponent {\n  protected readonly translate = translate;\n}\n",
             ),
-            ("tag/tag.html", "<b data-test=\"b\">{{ translate(name) }}</b>\n"),
+            (
+                "tag/tag.html",
+                "<b data-test=\"b\">{{ translate(name) }}</b>\n",
+            ),
         ],
         checks: &[Has("translate", "{{ translate(name) }}", "exact")],
     },

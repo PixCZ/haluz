@@ -274,48 +274,6 @@ impl QuerySession {
             .map(|(_, own)| *own)
     }
 
-    /// Whether a bare module specifier no file was found for may still name a file of `defs`: a
-    /// declared alias, an alias a bundler defines, or the package a definition lives in (npm
-    /// and Yarn workspaces depend on it by a plain version).
-    pub(super) fn npm_may_name_file(
-        &mut self,
-        path: &Path,
-        module: &str,
-        defs: &[MatchedDef],
-    ) -> bool {
-        // No registry package can be named so.
-        if module.starts_with(['~', '#']) || module.starts_with("@/") {
-            return true;
-        }
-        let package = Some(npm_package_name(module));
-        let root = self.root.clone();
-        let own = defs.iter().any(|d| {
-            let mut dirs = (d.path.ancestors().skip(1)).take_while(|p| p.starts_with(&root));
-            // The nearest `package.json` with a name is the file's package.
-            dirs.find_map(|p| self.npm_dir(p).npm_package) == package
-        });
-        if own {
-            return true;
-        }
-        let declared = self.npm_declares(path, module);
-        let by_tail = || {
-            // `utils/text` (tsconfig `baseUrl`), `@app/web/services/x`: the tail names the file,
-            // or a directory whose index passes the file's exports on.
-            // shortcut: a one-segment `baseUrl` module (`utils`) reads as a package.
-            let (dir, file) = module.rsplit_once('/')?;
-            let file = [".js", ".ts", ".mjs", ".cjs", ".jsx", ".tsx"]
-                .iter()
-                .find_map(|x| file.strip_suffix(x))
-                .unwrap_or(file);
-            let tail = Path::new(dir.rsplit('/').next()?).join(file);
-            Some(defs.iter().any(|d| {
-                d.path.with_extension("").ends_with(&tail)
-                    || d.path.parent().is_some_and(|p| p.ends_with(&tail))
-            }))
-        };
-        declared.or_else(by_tail).unwrap_or(false)
-    }
-
     /// The package name of the nearest `Cargo.toml` above `path` inside the root.
     pub(super) fn crate_name(&mut self, path: &Path) -> Option<String> {
         let dirs: Vec<PathBuf> = path

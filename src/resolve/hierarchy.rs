@@ -35,27 +35,13 @@ impl QuerySession {
                 continue;
             }
             let supers = |this: &Self| -> Vec<(String, Vec<String>)> {
-                let mut out: Vec<(String, Vec<String>)> = this
-                    .files
+                this.files
                     .values()
                     .chain(std::iter::once(hint))
                     .flat_map(|f| f.generics.supers.iter())
                     .filter(|(t, _, _)| *t == ty)
                     .map(|(_, s, a)| (s.clone(), a.clone()))
-                    .collect();
-                // TypeScript populates `types[].supertypes` rather than `generics.supers`.
-                if names::code_lang(hint.lang) == LangId::TypeScript {
-                    for f in this.files.values().chain(std::iter::once(hint)) {
-                        for t in f.types.iter().filter(|t| t.name == ty) {
-                            for s in &t.supertypes {
-                                if !out.iter().any(|(existing, _)| existing == s) {
-                                    out.push((s.clone(), Vec::new()));
-                                }
-                            }
-                        }
-                    }
-                }
-                out
+                    .collect()
             };
             let mut sups = supers(self);
             if sups.is_empty() {
@@ -82,14 +68,10 @@ impl QuerySession {
                     .find(|(t, _)| *t == sup)
                     .map(|(_, ps)| ps.clone())
                     .unwrap_or_default();
-                let mut sub: Vec<(String, String)> = params
+                let sub: Vec<(String, String)> = params
                     .into_iter()
                     .zip(args.iter().map(|a| apply_subst(a, &subst)))
                     .collect();
-                // TS Handbook "Classes > `this` Types": an inherited `this` return is the receiver.
-                if names::code_lang(hint.lang) == LangId::TypeScript {
-                    sub.push(("this".to_string(), owner.to_string()));
-                }
                 for f in self.files.values() {
                     if let Some(ret) = find_return_type_in_facts(
                         self,
@@ -203,115 +185,6 @@ impl QuerySession {
             }
         }
         false
-    }
-
-    /// The kinds of the loaded types named `name` in files `fam` admits (index read).
-    pub(super) fn type_kinds(&self, fam: &dyn Fn(&FileFacts) -> bool, name: &str) -> Vec<TypeKind> {
-        (self.named_type_defs(name).into_iter())
-            .filter(|(f, t)| fam(f) && t.name == name)
-            .map(|(_, t)| t.kind)
-            .collect()
-    }
-
-    /// The types from `recv` up its supertypes (normalized), `owner` excluded, that `keep`
-    /// admits; a type `keep` rejects is not expanded. Walk order, no duplicates.
-    pub(super) fn types_between(
-        &self,
-        fam: &dyn Fn(&FileFacts) -> bool,
-        recv: &str,
-        owner: &str,
-        keep: &dyn Fn(&str) -> bool,
-    ) -> Vec<String> {
-        let mut between: Vec<String> = Vec::new();
-        let mut stack = vec![recv.to_string()];
-        while let Some(t) = stack.pop() {
-            if t == owner || between.contains(&t) || !keep(&t) {
-                continue;
-            }
-            for (f, td) in self.named_type_defs(&t) {
-                if fam(f) && td.name == t {
-                    stack.extend(td.supertypes.iter().map(|s| normalize_type_name(s)));
-                }
-            }
-            between.push(t);
-        }
-        between
-    }
-
-    /// The class `X` when `recv` is a name declared `const n: T = new X(..)`.
-    // shortcut: `let` never reassigned and destructured declarators are not read.
-    fn ts_const_new_type(
-        &self,
-        facts: &FileFacts,
-        call: &CallSite,
-        recv: &ReceiverExpr,
-    ) -> Option<String> {
-        let ReceiverExpr::Ident(n) = recv else {
-            return None;
-        };
-        let binding = call
-            .enclosing_symbol
-            .and_then(|i| facts.symbols.get(i))
-            .and_then(|s| find_visible_local(&s.locals, n, call.byte_offset, false))
-            .or_else(|| facts.top_local(n, call.byte_offset, false))?;
-        if !matches!(binding.source, TypeSource::Explicit(_)) {
-            return None;
-        }
-        facts
-            .generics
-            .ts_const_new
-            .iter()
-            .find(|(b, _)| *b == binding.decl_byte)
-            .map(|(_, c)| c.clone())
-    }
-
-    /// TS member lookup (Handbook "Classes > Inheritance"; ECMA-262 [[Get]] on the prototype
-    /// chain): a receiver of static type `recv_ty` below `owner` reaches `owner`'s member only
-    /// when no type in between declares the name again. `Some(true)` reached for sure,
-    /// `Some(false)` not reached, `None` undecided (dispatch: keep `hierarchy`).
-    pub(super) fn ts_inherited_binding(
-        &mut self,
-        _path: &Path,
-        facts: &FileFacts,
-        call: &CallSite,
-        recv: &ReceiverExpr,
-        recv_ty: &str,
-        owner: &str,
-    ) -> Option<bool> {
-        if recv_ty == owner {
-            return None;
-        }
-        let ts = |f: &FileFacts| names::code_lang(f.lang) == LangId::TypeScript;
-        let (rk, ok) = (self.type_kinds(&ts, recv_ty), self.type_kinds(&ts, owner));
-        let all = |ks: &[TypeKind], k: TypeKind| !ks.is_empty() && ks.iter().all(|x| *x == k);
-        if !self.is_subtype_of(recv_ty, owner) {
-            if self.is_subtype_of(owner, recv_ty)
-                && let Some(x) = self.ts_const_new_type(facts, call, recv)
-                && x != owner
-                && !self.is_subtype_of(&x, owner)
-                && !self.is_subtype_of(owner, &x)
-            {
-                return Some(false);
-            }
-            // Dispatch to a subclass override: not decided here.
-            return None;
-        }
-        let alike = (all(&rk, TypeKind::Class) && all(&ok, TypeKind::Class))
-            || (all(&rk, TypeKind::Interface) && all(&ok, TypeKind::Interface));
-        if !alike {
-            return None;
-        }
-        let between = self.types_between(&ts, recv_ty, owner, &|t| self.is_subtype_of(t, owner));
-        // shortcut: a static and an instance member of one name are treated as one; upgrade if
-        // a repo mixes them.
-        let hidden = self.named_members(&call.callee_name).any(|(f, s)| {
-            ts(f)
-                && s.name == call.callee_name
-                && s.owner_type
-                    .as_deref()
-                    .is_some_and(|o| between.iter().any(|b| b == o))
-        });
-        Some(!hidden)
     }
 
     /// A mismatch that cannot be judged: one of the types is declared nowhere in the repo and

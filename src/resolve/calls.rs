@@ -1,11 +1,9 @@
 //! Matching the calls, method references and field accesses of a symbol in candidate files.
 
 use super::*;
-use crate::lang::ts_js::TS_NAMESPACE;
 
 /// What every call of the queried name is judged against.
 struct CallScope<'a> {
-    symbol: &'a str,
     owner_type: Option<&'a str>,
     arg_types: Option<&'a [String]>,
     overloads: &'a [CsOverload],
@@ -116,7 +114,6 @@ impl QuerySession {
             self.cs_overloads(LangId::CSharp, symbol, arg_types, defs)
         };
         let scope = CallScope {
-            symbol,
             owner_type,
             arg_types,
             overloads: &overloads,
@@ -131,49 +128,10 @@ impl QuerySession {
         // Files the receiver rules decide alone are not judged here.
         let (ruled, headers) = self.rules_scope(defs);
         for path in candidates {
-            let aliases = if owner_type.is_none()
-                || !defs.is_empty() && defs.iter().all(|d| d.def.owner_type.is_none())
-            {
-                self.ts_import_aliases(path, symbol, candidates)
-            } else {
-                Vec::new()
-            };
-            // ECMA-262 §20.2.3.2: locals initialized from `<symbol>.bind(...)` in TS files.
-            let bound: Vec<String> = if owner_type.is_none() {
-                self.files
-                    .get(path)
-                    .filter(|f| names::code_lang(f.lang) == LangId::TypeScript)
-                    .map(|f| {
-                        f.top_locals
-                            .iter()
-                            .chain(f.symbols.iter().flat_map(|s| s.locals.iter()))
-                            .filter(|b| {
-                                matches!(
-                                    &b.source,
-                                    TypeSource::CallReturn {
-                                        receiver: Some(ReceiverExpr::Ident(n)),
-                                        method,
-                                        ..
-                                    } if method == "bind" && n == symbol
-                                )
-                            })
-                            .map(|b| b.name.clone())
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            let aliased = |c: &CallSite| {
-                c.receiver.is_none()
-                    && (aliases.contains(&c.callee_name) || bound.contains(&c.callee_name))
-            };
             let has_match = self.files.get(path).is_some_and(|f| {
                 let ci = f.lang.is_case_insensitive();
                 !rules::decided(&ruled, headers, f)
-                    && f.calls
-                        .iter()
-                        .any(|c| wanted(&c.callee_name, ci) || aliased(c))
+                    && f.calls.iter().any(|c| wanted(&c.callee_name, ci))
             });
             if !has_match {
                 continue;
@@ -189,7 +147,7 @@ impl QuerySession {
                 &[]
             };
             for call in &facts.calls {
-                if !wanted(&call.callee_name, ci) && !aliased(call) {
+                if !wanted(&call.callee_name, ci) {
                     continue;
                 }
                 match self.match_one_call(&scope, path, &facts, call, ext_types) {
@@ -497,179 +455,6 @@ impl QuerySession {
         }
     }
 
-    /// TS "Union Types" / "Intersection Types": a union or intersection, also through `type X = ..`
-    /// aliases. A member access on `A | B` needs the member on every part, so a call that compiles
-    /// while one part declares it was narrowed to that part; on `A & B` it binds to the declaring
-    /// part; several declaring parts may each run. Returns the part the call binds to and whether
-    /// that is sure.
-    /// Handbook "Mapped Types", "Conditional Types": when a receiver's declared type is a mapped,
-    /// conditional, or library mapped utility type, a named type it is built from may supply the
-    /// queried member (`probable`).
-    // shortcut: the type-level computation is not evaluated; any named type in it may supply the
-    // member.
-    fn ts_computed_pick(
-        &self,
-        facts: &FileFacts,
-        call: &CallSite,
-        recv: &ReceiverExpr,
-        owner: &str,
-    ) -> Option<(String, bool)> {
-        // `Readonly<T>` keeps every member of T (Handbook, Utility Types): left to the resolved
-        // receiver, which is exact.
-        let is_lib_mapped = |s: &str| {
-            let base = normalize_type_name(s);
-            matches!(
-                base.as_str(),
-                "Partial" | "Required" | "Pick" | "Omit" | "NonNullable"
-            ) && s.contains('<')
-        };
-        let raw = self.receiver_declared_type(
-            facts,
-            call.enclosing_symbol,
-            call.enclosing_type.as_deref(),
-            call.byte_offset,
-            recv,
-        )?;
-        let text = if is_lib_mapped(&raw) {
-            raw
-        } else {
-            let name = normalize_type_name(&raw);
-            let (_, value) = facts.fn_aliases.iter().find(|(n, _)| *n == name)?;
-            let v = value.trim();
-            let is_cond = v.contains(" extends ") && split_top_level(v, '?').len() > 1;
-            let is_mapped = v.starts_with('{') && v.contains(" in ");
-            if !(is_cond || is_mapped || is_lib_mapped(v)) {
-                return None;
-            }
-            let args = generic_args(&raw);
-            let params = facts
-                .generics
-                .params
-                .iter()
-                .find(|(n, _)| *n == name)
-                .map(|(_, ps)| ps.as_slice())
-                .unwrap_or(&[]);
-            let subst: Vec<(String, String)> = params
-                .iter()
-                .zip(args.iter())
-                .map(|(p, a)| (p.clone(), a.to_string()))
-                .collect();
-            if subst.is_empty() {
-                v.to_string()
-            } else {
-                apply_subst(v, &subst)
-            }
-        };
-        whole_ident_outside_infer(&text, owner).then(|| (owner.to_string(), false))
-    }
-
-    // shortcut: callees (`collect_outgoing_callees`) still list the first part, and parts are not
-    // expanded one by one; upgrade with the impact pass / if nested aliases matter.
-    fn ts_union_pick(
-        &mut self,
-        facts: &FileFacts,
-        call: &CallSite,
-        recv: &ReceiverExpr,
-        exact_types: &HashSet<String>,
-        hierarchy_types: &HashSet<String>,
-    ) -> Option<(String, bool)> {
-        if names::code_lang(facts.lang) == LangId::TypeScript
-            && let ReceiverExpr::CallChain {
-                receiver: None,
-                method,
-                ..
-            } = recv
-        {
-            // Fills the home memo the overload lookup reads.
-            self.ts_free_fn_bound(&facts.path, facts, method);
-        }
-        let raw = self.receiver_declared_type(
-            facts,
-            call.enclosing_symbol,
-            call.enclosing_type.as_deref(),
-            call.byte_offset,
-            recv,
-        )?;
-        let raw = self.ts_expand_alias(facts, &raw).unwrap_or(raw);
-        let and_parts = split_top_level(&raw, '&');
-        let parts = if and_parts.len() > 1 {
-            and_parts
-                .into_iter()
-                .map(str::trim)
-                .filter(|p| !p.is_empty() && !p.contains('{'))
-                .map(str::to_string)
-                .collect()
-        } else {
-            ts_union_members(&raw)
-        };
-        if parts.len() < 2 {
-            return None;
-        }
-        let bases: Vec<String> = parts.iter().map(|p| normalize_type_name(p)).collect();
-        for base in &bases {
-            let files = self.files_for_type(base, facts);
-            self.load_files_parallel(&files);
-        }
-        let owners: Vec<String> = std::iter::once(facts)
-            .flat_map(|f| &f.symbols)
-            .chain(self.named_members(&call.callee_name).map(|(_, s)| s))
-            .filter(|s| s.name == call.callee_name)
-            .filter_map(|s| s.owner_type.clone())
-            .collect();
-        let types = |name: &str| {
-            std::iter::once(facts)
-                .flat_map(|f| &f.types)
-                .chain(self.named_type_defs(name).into_iter().map(|(_, t)| t))
-                .collect::<Vec<_>>()
-        };
-        // A class type whose whole supertype chain is declared in the repo has no hidden members.
-        let closed = |base: &str| {
-            let mut stack = vec![base.to_string()];
-            let mut seen: HashSet<String> = HashSet::new();
-            while let Some(t) = stack.pop() {
-                if !seen.insert(t.clone()) {
-                    continue;
-                }
-                if seen.len() > 8 {
-                    return false;
-                }
-                let Some(def) =
-                    (types(&t).into_iter()).find(|d| d.name == t && d.kind != TypeKind::TypeAlias)
-                else {
-                    return false;
-                };
-                stack.extend(def.supertypes.iter().map(|s| normalize_type_name(s)));
-            }
-            true
-        };
-        let mut declaring: Vec<&str> = Vec::new();
-        let mut unknown = false;
-        for base in &bases {
-            if owners
-                .iter()
-                .any(|o| o == base || self.is_subtype_of(base, o))
-            {
-                declaring.push(base);
-            } else if !closed(base) {
-                unknown = true;
-            }
-        }
-        if declaring.is_empty() {
-            return None;
-        }
-        let sure = declaring.len() == 1 && !unknown;
-        let pick = declaring
-            .iter()
-            .find(|b| set_contains(exact_types, b, false))
-            .or_else(|| {
-                declaring
-                    .iter()
-                    .find(|b| set_contains(hierarchy_types, b, false))
-            })
-            .unwrap_or(&declaring[0]);
-        Some(((*pick).to_string(), sure))
-    }
-
     /// Judges one call of the queried name: dropped, with whether its receiver stayed
     /// unresolved, or kept with whether no queried overload can take it.
     fn match_one_call(
@@ -681,7 +466,6 @@ impl QuerySession {
         ext_types: &[&str],
     ) -> CallVerdict {
         let &CallScope {
-            symbol,
             owner_type,
             arg_types,
             overloads,
@@ -695,28 +479,6 @@ impl QuerySession {
         } = scope;
         let ci = facts.lang.is_case_insensitive();
         let mut confidence = Confidence::Exact;
-        let mut union_unsure = false;
-
-        // TS: a bare call in a query on a module's free functions (`dflt.named`) is theirs only
-        // through an import that binds to one of them (possibly renamed).
-        let ts_module_bare = owner_type.is_some()
-            && call.receiver.is_none()
-            && !defs.is_empty()
-            && defs.iter().all(|d| d.def.owner_type.is_none())
-            && names::code_lang(facts.lang) == LangId::TypeScript;
-        let ts_module_target = if ts_module_bare {
-            // `import Check = N.check`: only the member of the queried namespace.
-            let elsewhere = (facts.imports.iter())
-                .find(|i| i.local_name == call.callee_name)
-                .and_then(|i| i.module_path.strip_prefix(TS_NAMESPACE))
-                .is_some_and(|ns| ns.rsplit('.').next() != owner_type);
-            match elsewhere {
-                true => None,
-                false => self.ts_bare_import_target(path, facts, call),
-            }
-        } else {
-            None
-        };
         // The contextual type of `.name()` is unknown: keep it only if the owner defines it.
         let reason = if owner_type.is_some()
             && matches!(call.receiver, Some(ReceiverExpr::Implicit))
@@ -740,19 +502,6 @@ impl QuerySession {
             && defs.iter().any(|d| d.def.kind == SymbolKind::Constructor)
         {
             "new".to_string()
-        } else if ts_module_bare && let Some(m) = names::ts_scope_member(facts, call) {
-            if !(defs.iter()).any(|d| d.path == *path && d.def.span.start_byte == m.span.start_byte)
-            {
-                return CallVerdict::Drop(false);
-            }
-            "namespace member".to_string()
-        } else if ts_module_bare {
-            match ts_module_target {
-                Some((p, n)) if defs.iter().any(|d| d.path == p && d.def.name == n) => {
-                    "import".to_string()
-                }
-                _ => return CallVerdict::Drop(false),
-            }
         } else if owner_type.is_some() {
             let Some(recv) = &call.receiver else {
                 return CallVerdict::Drop(false);
@@ -776,35 +525,9 @@ impl QuerySession {
             {
                 return CallVerdict::Drop(false);
             }
-            let union = if names::code_lang(facts.lang) == LangId::TypeScript {
-                self.ts_union_pick(facts, call, recv, exact_types, hierarchy_types)
-            } else {
-                None
-            };
-            union_unsure = union.as_ref().is_some_and(|u| !u.1);
             let blind_hits = self.blind_hits;
-            let resolved = self.resolve_receiver_type(path, facts, call, recv, 0);
-            let computed = || {
-                if names::code_lang(facts.lang) != LangId::TypeScript {
-                    return None;
-                }
-                let owner = owner_type?;
-                let (pick, sure) = self.ts_computed_pick(facts, call, recv, owner)?;
-                Some((pick, sure))
-            };
-            let Some((resolved_ty, how)) = (match union {
-                Some((pick, _)) => {
-                    Some((pick, resolved.map_or_else(|| "union".to_string(), |r| r.1)))
-                }
-                None => computed()
-                    .map(|(pick, sure)| {
-                        if !sure {
-                            union_unsure = true;
-                        }
-                        (pick, "computed type".to_string())
-                    })
-                    .or(resolved),
-            }) else {
+            let Some((resolved_ty, how)) = self.resolve_receiver_type(path, facts, call, recv, 0)
+            else {
                 return CallVerdict::Drop(true);
             };
             // The type came from every loaded `send()` agreeing on its return type; the
@@ -901,28 +624,7 @@ impl QuerySession {
                 } else {
                     &resolved_base
                 };
-                // the queried owner declares no such member: the call reaches the inherited
-                // declaration, which the reason names.
-                if names::code_lang(facts.lang) == LangId::TypeScript
-                    && let Some(o) = owner_type
-                    && !defs.is_empty()
-                    && !defs.iter().any(|d| {
-                        d.def
-                            .owner_type
-                            .as_deref()
-                            .is_some_and(|x| eq_name(x, o, ci))
-                            || d.def
-                                .trait_name
-                                .as_deref()
-                                .is_some_and(|x| eq_name(x, o, ci))
-                    })
-                    && let Some(from) = defs.first().and_then(|d| d.def.owner_type.as_deref())
-                {
-                    confidence = Confidence::Hierarchy;
-                    format!("{shown} ({how}), inherited from {from}")
-                } else {
-                    format!("{shown} ({how})")
-                }
+                format!("{shown} ({how})")
             } else if set_contains(hierarchy_types, &resolved_base, ci) {
                 // `super.m()` in the queried type calls its base's `m`, not its own.
                 if how == "super"
@@ -968,23 +670,8 @@ impl QuerySession {
                 {
                     return CallVerdict::Drop(false);
                 }
-                let bound = if names::code_lang(facts.lang) == LangId::TypeScript
-                    && confidence == Confidence::Exact
-                    && let Some(owner) = owner_type
-                {
-                    self.ts_inherited_binding(path, facts, call, recv, &resolved_base, owner)
-                } else {
-                    None
-                };
-                match bound {
-                    Some(false) => return CallVerdict::Drop(false),
-                    // The queried method itself, reached through a type that inherits it.
-                    Some(true) => format!("inherited by {resolved_base} ({how})"),
-                    None => {
-                        confidence = Confidence::Hierarchy;
-                        format!("{resolved_base} via hierarchy ({how})")
-                    }
-                }
+                confidence = Confidence::Hierarchy;
+                format!("{resolved_base} via hierarchy ({how})")
             } else {
                 // `this object o` / `this T x` extend every type that has no own method
                 // of the name (instance methods win).
@@ -1019,95 +706,30 @@ impl QuerySession {
                 }
             }
         } else {
-            // TS: a module receiver reaches `home` only through what that module exports.
-            let ts_imp = match (&call.receiver, home.as_deref()) {
-                (Some(ReceiverExpr::Ident(n)), Some(_))
-                    if owner_type.is_none()
-                        && names::code_lang(facts.lang) == LangId::TypeScript =>
-                {
-                    facts.imports.iter().find(|i| i.local_name == *n).cloned()
-                }
-                _ => None,
-            };
-            let ts_reach: Option<bool> = match (ts_imp, home.as_deref()) {
-                (Some(imp), Some(h)) => {
-                    let files = self.ts_namespace_files(path, &imp, 0);
-                    if files.is_empty() {
-                        None
-                    } else {
-                        Some(files.iter().any(|f| {
-                            self.ts_export_origin(f, &call.callee_name, 0)
-                                .is_some_and(|(p, _)| p == *h)
-                        }))
-                    }
-                }
-                _ => None,
-            };
-            // TS: `import { g as gee }` binds `gee()` to the declaration it exports.
-            let ts_renamed = self
-                .ts_bare_import_target(path, facts, call)
-                .filter(|(_, n)| *n != call.callee_name);
-            // ECMA-262 §20.2.3.2: a `.bind()` result calls its target; which function a bound
-            // value calls is data flow, hence `probable`.
-            let ts_bound: Option<String> = (owner_type.is_none()
-                && call.receiver.is_none()
-                && names::code_lang(facts.lang) == LangId::TypeScript)
-                .then(|| {
-                    let local = call
-                        .enclosing_symbol
-                        .and_then(|i| facts.symbols.get(i))
-                        .and_then(|s| {
-                            find_visible_local(
-                                &s.locals,
-                                &call.callee_name,
-                                call.byte_offset,
-                                false,
-                            )
-                        })
-                        .or_else(|| {
-                            find_visible_local(
-                                &facts.top_locals,
-                                &call.callee_name,
-                                call.byte_offset,
-                                false,
-                            )
-                        })?;
-                    match &local.source {
-                        TypeSource::CallReturn {
-                            receiver: Some(ReceiverExpr::Ident(n)),
-                            method,
-                            ..
-                        } if method == "bind" && n == symbol => Some(n.clone()),
-                        _ => None,
-                    }
-                })
-                .flatten();
             match &call.receiver {
-                Some(_) if ts_reach == Some(false) => return CallVerdict::Drop(false),
                 // A free function named with its file is reached through a receiver
                 // only when that names its module (`util.save`, Go `st.Open`), not on
                 // a value (`this.users.save(u)`). Python `pkg.util.save`: its last part.
                 Some(recv)
-                    if ts_reach.is_none()
-                        && home.as_deref().is_some_and(|h| {
-                            let name = match recv {
-                                ReceiverExpr::Ident(n) => Some(n),
-                                ReceiverExpr::FieldChain(c)
-                                    if c.first().is_some_and(|f| f != "this") =>
-                                {
-                                    c.last()
-                                }
-                                _ => None,
-                            };
-                            !name.is_some_and(|n| {
-                                in_module(h, n)
-                                    || facts.imports.iter().any(|i| {
-                                        i.local_name == *n
-                                            && (i.original_name == "*"
-                                                || in_module(h, &module_dir_name(i)))
-                                    })
-                            })
-                        }) =>
+                    if home.as_deref().is_some_and(|h| {
+                        let name = match recv {
+                            ReceiverExpr::Ident(n) => Some(n),
+                            ReceiverExpr::FieldChain(c)
+                                if c.first().is_some_and(|f| f != "this") =>
+                            {
+                                c.last()
+                            }
+                            _ => None,
+                        };
+                        !name.is_some_and(|n| {
+                            in_module(h, n)
+                                || facts.imports.iter().any(|i| {
+                                    i.local_name == *n
+                                        && (i.original_name == "*"
+                                            || in_module(h, &module_dir_name(i)))
+                                })
+                        })
+                    }) =>
                 {
                     return CallVerdict::Drop(false);
                 }
@@ -1134,8 +756,8 @@ impl QuerySession {
                         {
                             return CallVerdict::Drop(false);
                         }
-                        // A free function is reached through a module or type name, or the
-                        // browser's `window`; on a value the name is that type's method.
+                        // A free function is reached through a module or type name; on a value the
+                        // name is that type's method.
                         // Kotlin's `fun String.save()` is a free function with a receiver.
                         // A listed method of the receiver's own type is called for sure, and a
                         // bare `save(1)` inside a class that has none is the free function,
@@ -1145,8 +767,7 @@ impl QuerySession {
                         });
                         let implicit = matches!(recv, ReceiverExpr::This)
                             && super::callees::implicit_this(facts.lang);
-                        if (!matches!(how.as_str(), "static" | "global")
-                            || self.ts_external_binding(path, facts, recv, defs))
+                        if how != "static"
                             && facts.lang != LangId::Kotlin
                             && !own
                             && !implicit
@@ -1158,13 +779,6 @@ impl QuerySession {
                             confidence = Confidence::Probable;
                         }
                         format!("{ty} ({how})")
-                    } else if matches!(recv, ReceiverExpr::Constructed(t) if t.starts_with('<')) {
-                        // A binding on a component the repo does not define: a kebab
-                        // `(gov-click)` is a DOM event, any other name an outside prop.
-                        if !call.callee_name.contains('-') {
-                            return CallVerdict::Drop(false);
-                        }
-                        "direct call".to_string()
                     } else {
                         confidence = Confidence::Unresolved;
                         "unresolved receiver".to_string()
@@ -1178,41 +792,6 @@ impl QuerySession {
                 }) =>
                 {
                     "new".to_string()
-                }
-                None if ts_renamed.is_some() => {
-                    let kept = ts_renamed.as_ref().is_some_and(|(p, n)| {
-                        owner_type.is_none()
-                            && defs.iter().any(|d| {
-                                d.path == *p && d.def.name == *n && d.def.owner_type.is_none()
-                            })
-                            && home.as_ref().is_none_or(|h| h == p)
-                    });
-                    if !kept {
-                        return CallVerdict::Drop(false);
-                    }
-                    "import alias".to_string()
-                }
-                None if ts_bound.is_some() => {
-                    let kept = ts_bound.as_deref().is_some_and(|n| {
-                        defs.iter().any(|d| {
-                            d.def.owner_type.is_none()
-                                && d.def.name == n
-                                && home.as_ref().is_none_or(|h| *h == d.path)
-                                && (d.path == *path
-                                    || facts
-                                        .imports
-                                        .iter()
-                                        .find(|i| i.local_name == n && i.original_name != "*")
-                                        .cloned()
-                                        .and_then(|imp| self.ts_import_origin(path, &imp))
-                                        .is_some_and(|(p, orig)| p == d.path && orig == n))
-                        })
-                    });
-                    if !kept {
-                        return CallVerdict::Drop(false);
-                    }
-                    confidence = Confidence::Probable;
-                    "bound by .bind()".to_string()
                 }
                 None if elsewhere.contains(path) => {
                     return CallVerdict::Drop(false);
@@ -1235,11 +814,6 @@ impl QuerySession {
                 None => "direct call".to_string(),
             }
         };
-        // Declared by several parts, or a part not seen to lack it: the call may bind to any.
-        if union_unsure {
-            confidence = confidence.max(Confidence::Probable);
-        }
-
         if let Some(expected_args) = arg_types {
             let variadic = defs
                 .iter()
@@ -1918,31 +1492,6 @@ impl QuerySession {
         }
         Ok(target)
     }
-}
-
-/// Whether `target` appears in `text` as a whole identifier, excluding immediately after `infer `.
-fn whole_ident_outside_infer(text: &str, target: &str) -> bool {
-    if target.is_empty() {
-        return false;
-    }
-    let bytes = text.as_bytes();
-    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
-    let mut from = 0;
-    while let Some(rel) = text[from..].find(target) {
-        let i = from + rel;
-        let end = i + target.len();
-        let before_ok = i == 0 || !is_id(bytes[i - 1]);
-        let after_ok = end == bytes.len() || !is_id(bytes[end]);
-        let after_infer = text[..i]
-            .trim_end()
-            .strip_suffix("infer")
-            .is_some_and(|pre| pre.is_empty() || !is_id(pre.as_bytes()[pre.len() - 1]));
-        if before_ok && after_ok && !after_infer {
-            return true;
-        }
-        from = i + target.len().max(1);
-    }
-    false
 }
 
 /// Parameter types of the delegate type `raw` names: `Func<int, C1>`, `Action`, or a delegate

@@ -1173,8 +1173,6 @@ pub struct Generics {
     /// TS: a `const` declarator's byte (`LocalBinding::decl_byte`) and the class `X` of its
     /// `new X(..)` initializer.
     pub ts_const_new: Vec<(usize, String)>,
-    /// TS: `interface Wrapper<T = A>`: type name, type parameter, default type as written.
-    pub ts_defaults: Vec<(String, String, String)>,
     /// TS: `declare module "./m" { .. }`: the specifier and the block's start and end byte;
     /// `declare global { .. }`: the specifier is `global`.
     pub ts_augments: Vec<(String, usize, usize)>,

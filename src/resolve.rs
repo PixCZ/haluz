@@ -9,9 +9,9 @@ use serde::Serialize;
 
 use crate::ir::{
     ArgExpr, CallSite, FileFacts, Import, LangId, LocalBinding, MOD_NAMESPACE, ParamDef,
-    RETURN_LOCAL, ReceiverExpr, RulesMode, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef,
-    TypeSource, callback_param_type, canonical_primitive_name, cs_delegate_sig, dictionary_args,
-    eq_ignore_case, is_zero, normalize_type_name, split_top_level, ts_union_members,
+    ReceiverExpr, RulesMode, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
+    callback_param_type, canonical_primitive_name, cs_delegate_sig, dictionary_args,
+    eq_ignore_case, is_zero, normalize_type_name, split_top_level,
 };
 use crate::lang::{
     all_extensions, for_path, line_from_byte, line_snippet_1based, line_snippet_at,
@@ -56,9 +56,8 @@ use query::{
 };
 use tables::{
     BUILTIN_RECEIVER_TYPES, COLLECTION_OWN_METHODS, CS_FRAMEWORK_TYPES, CsFramework,
-    ELEMENT_PRESERVING_METHODS, EXTRA_TEXT_EXTENSIONS, GENERIC_FACTORY_METHODS,
-    GENERIC_PRODUCER_NAMES, IGNORED_UNIVERSAL_TYPES, LIBRARY_GENERICS, MOCK_IDENTITY_METHODS,
-    TRIVIAL_CALLEE_NAMES,
+    ELEMENT_PRESERVING_METHODS, EXTRA_TEXT_EXTENSIONS, GENERIC_PRODUCER_NAMES,
+    IGNORED_UNIVERSAL_TYPES, LIBRARY_GENERICS, MOCK_IDENTITY_METHODS, TRIVIAL_CALLEE_NAMES,
 };
 use twins::{LIBRARY, UNDECIDED, is_marker, pin_of, written_at};
 
@@ -483,11 +482,6 @@ struct QuerySession {
     rule_types: HashMap<u64, Option<(String, String)>>,
     /// Return types taken from every loaded same-named method agreeing, the receiver unknown.
     blind_hits: usize,
-    /// `inferred_return` by (calling file, owner, function).
-    inferred_returns: HashMap<(PathBuf, Option<String>, String), Option<String>>,
-    /// TS: the declaration (file, name) a receiver-less `name(..)` of a file binds to; `None`:
-    /// none in the repo.
-    ts_fn_homes: HashMap<(PathBuf, String), Option<(PathBuf, String)>>,
     /// Times a resolution stopped at `MAX_RESOLVE_DEPTH`. An answer reached past such a stop holds
     /// only for requests as deep or deeper; a shallower one may get further.
     depth_cutoffs: usize,
@@ -521,8 +515,6 @@ struct QuerySession {
     /// Loaded symbols by case-folded name: (file, index into its `symbols`), sorted, so a lookup
     /// reads only the files that declare the name, in `files` order.
     members: HashMap<String, Vec<(PathBuf, usize)>>,
-    /// Files whose `fn_aliases` has an alias name as written, sorted by path, each once.
-    fn_alias_files: HashMap<String, Vec<PathBuf>>,
     /// An owner query's files naming the owner, for the receiver rules.
     rule_scan: Option<Vec<PathBuf>>,
     /// The family's sources, read once for the declaration scans of the receiver rules.

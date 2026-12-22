@@ -81,97 +81,13 @@ impl QuerySession {
                 self.resolve_receiver_type_uncached(file_path, facts, call, inner, depth)
             }
             ReceiverExpr::This => {
-                // TS Handbook "Declaring `this` in a Function": the declared `this` type wins.
-                if names::code_lang(facts.lang) == LangId::TypeScript
-                    && let Some(sym) = call.enclosing_symbol.and_then(|i| facts.symbols.get(i))
-                    && let Some(first) = sym.params.first()
-                    && first.name == "this"
-                    && let Some(tr) = &first.type_ref
-                {
-                    return Some((self.pinned_type(facts, tr, None), "this param".to_string()));
-                }
                 let inner = call.enclosing_type.as_ref()?;
                 let owner = outer_declaring(facts, inner, &call.callee_name)
                     .unwrap_or_else(|| inner.clone());
                 let owner = self.pin(facts, &owner.clone(), owner, Some(call.byte_offset));
                 Some((owner, "this/self".to_string()))
             }
-            // `<app-child [item]>`: the class whose selector def (loaded as a producer of the
-            // queried owner) names the tag.
-            // `<UserCard :title>`: the `.vue`/`.svelte` file def, loaded with the prop it declares.
-            ReceiverExpr::Constructed(t) if t.starts_with('<') => {
-                let tag = t.trim_matches(['<', '>']);
-                std::iter::once(facts)
-                    .chain(self.files.values())
-                    .flat_map(|f| &f.symbols)
-                    .filter(|s| s.name == tag && s.owner_type.is_none())
-                    .find_map(|s| s.return_type.as_ref())
-                    .map(|r| (r.base.clone(), t.clone()))
-            }
             ReceiverExpr::Constructed(t) => {
-                // TS: a re-exported or renamed class is the declaration the import binds to.
-                // shortcut: `Cast` and static receivers of such a class keep the one-import
-                // path; upgrade when needed.
-                if names::code_lang(facts.lang) == LangId::TypeScript {
-                    if let Some(imp) = facts
-                        .imports
-                        .iter()
-                        .find(|i| i.local_name == *t && i.original_name != "*")
-                        .cloned()
-                        && let Some((file, name)) = self.ts_import_origin(file_path, &imp)
-                        && (name != *t
-                            || !self
-                                .imported_files(file_path, LangId::TypeScript, &imp)
-                                .contains(&file))
-                    {
-                        return Some((self.ts_pinned(&file, &name, facts), "new".to_string()));
-                    }
-                    let has_type = facts.types.iter().any(|td| td.name == *t)
-                        || self.named_type_defs(t).iter().any(|(_, td)| td.name == *t);
-                    if !has_type
-                        && let Some(raw) = self.receiver_declared_type(
-                            facts,
-                            call.enclosing_symbol,
-                            call.enclosing_type.as_deref(),
-                            call.byte_offset,
-                            &ReceiverExpr::Ident(t.clone()),
-                        )
-                    {
-                        let base = normalize_type_name(&raw);
-                        let fn_raw = facts
-                            .fn_aliases
-                            .iter()
-                            .find(|(n, _)| n == &base)
-                            .map_or(raw.as_str(), |(_, v)| v.as_str());
-                        let found = if fn_raw.trim_start().starts_with("new")
-                            && fn_raw.trim_start().get(3..).is_some_and(|r| {
-                                r.starts_with(|c: char| c.is_whitespace() || c == '(' || c == '<')
-                            }) {
-                            ts_fn_result(fn_raw)
-                                .map(|r| self.pinned_type(facts, &TypeRef::from_raw(&r), None))
-                        } else if !base.is_empty() {
-                            self.resolve_declared_return_type(
-                                file_path,
-                                facts,
-                                call.enclosing_symbol,
-                                call.enclosing_type.as_deref(),
-                                call.byte_offset,
-                                Some(&ReceiverExpr::Cast(base)),
-                                "new",
-                                0,
-                                None,
-                                depth + 1,
-                            )
-                        } else {
-                            None
-                        };
-                        if let Some(res) = found
-                            && !res.is_empty()
-                        {
-                            return Some((res, "construct signature".to_string()));
-                        }
-                    }
-                }
                 let resolved = self.pin(
                     facts,
                     t,
@@ -188,61 +104,6 @@ impl QuerySession {
                     written_at(facts, call.byte_offset),
                 );
                 Some((resolved, "cast".to_string()))
-            }
-            // TS/JS digit subscript (`xs[0]`): try tuple element type; fallback keeps arrays and JS
-            // as they were (reading `xs[0]` as `xs`).
-            ReceiverExpr::Field(base, field)
-                if names::code_lang(facts.lang).is_ts_js()
-                    && !field.is_empty()
-                    && field.bytes().all(|b| b.is_ascii_digit()) =>
-            {
-                if let Some(raw) = self.receiver_declared_type(
-                    facts,
-                    call.enclosing_symbol,
-                    call.enclosing_type.as_deref(),
-                    call.byte_offset,
-                    recv,
-                ) {
-                    return Some((
-                        self.pinned_type(facts, &TypeRef::from_raw(&raw), None),
-                        "tuple element".to_string(),
-                    ));
-                }
-                self.resolve_receiver_type(file_path, facts, call, base, depth + 1)
-            }
-            // TS/JS string-literal subscript (`rec["k"]`): try index signature, else property `k`;
-            // fallback keeps JS and unresolved lookups reading `x["k"]` as `x`.
-            ReceiverExpr::Field(base, field)
-                if names::code_lang(facts.lang).is_ts_js()
-                    && (field.starts_with('"') || field.starts_with('\'')) =>
-            {
-                if names::code_lang(facts.lang) == LangId::TypeScript {
-                    if let Some(raw) = self.receiver_declared_type(
-                        facts,
-                        call.enclosing_symbol,
-                        call.enclosing_type.as_deref(),
-                        call.byte_offset,
-                        base,
-                    ) && let Some(v) = ts_index_value(&raw)
-                    {
-                        return Some((
-                            self.pinned_type(facts, &TypeRef::from_raw(&v), None),
-                            "index signature".to_string(),
-                        ));
-                    }
-                    let key = field
-                        .strip_prefix('"')
-                        .and_then(|s| s.strip_suffix('"'))
-                        .or_else(|| field.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-                        .unwrap_or(field);
-                    if let Some((ty, _)) =
-                        self.resolve_receiver_type(file_path, facts, call, base, depth + 1)
-                        && let Some(ft) = self.resolve_field_type(&ty, key, file_path)
-                    {
-                        return Some((ft, format!("field .{key}")));
-                    }
-                }
-                self.resolve_receiver_type(file_path, facts, call, base, depth + 1)
             }
             ReceiverExpr::Field(base, field) => {
                 let (ty, _) =
@@ -290,97 +151,9 @@ impl QuerySession {
             ReceiverExpr::Either(..)
             | ReceiverExpr::Implicit
             | ReceiverExpr::Sql
+            // Only of languages the rules type.
+            | ReceiverExpr::Lookup { .. }
             | ReceiverExpr::Unknown => None,
-            ReceiverExpr::Lookup {
-                receiver,
-                method,
-                arg_count,
-                class,
-            } => {
-                let dotnet = facts.lang.is_cs_vb();
-                // C#/VB `Get<IRepo, int>`: the explicit type arguments.
-                let type_arg = |i: usize| {
-                    let arg = split_top_level(class, ',')
-                        .get(i)
-                        .map(|a| a.trim().to_string())?;
-                    let ty = qualified_type(facts, &TypeRef::from_raw(&arg));
-                    (!ty.is_empty()).then(|| (ty, format!("lookup {method}<>()")))
-                };
-                let factory = dotnet && GENERIC_FACTORY_METHODS.contains(&method.as_str());
-                // The context `resolve_declared_return_type` gives the inner receiver, so the
-                // memo answers its request and the inner chain is resolved once.
-                let inner_call = CallSite {
-                    type_args: Vec::new(),
-                    ref_args: 0,
-                    callee_name: method.clone(),
-                    receiver: None,
-                    args: Vec::new(),
-                    enclosing_symbol: call.enclosing_symbol,
-                    enclosing_type: call.enclosing_type.clone(),
-                    line: 0,
-                    byte_offset: call.byte_offset,
-                };
-                if self.is_outside_callee(
-                    file_path,
-                    facts,
-                    &inner_call,
-                    receiver.as_deref(),
-                    method,
-                    depth,
-                ) {
-                    if factory {
-                        return type_arg(0);
-                    }
-                    if !dotnet && let Some(class) = self.repo_class(class, facts) {
-                        return Some((class, format!("lookup {method}()")));
-                    }
-                    // `useContext(CartContext)`: a context value, typed where it is created.
-                    if method == "useContext" {
-                        // An imported context is a value, not the class its capital suggests.
-                        if let Some(imp) = facts.imports.iter().find(|i| i.local_name == *class)
-                            && let Some(found) = self.imported_value_type(facts, imp, depth)
-                        {
-                            return Some(found);
-                        }
-                        let ctx = ReceiverExpr::Ident(class.clone());
-                        return self.resolve_receiver_type(file_path, facts, call, &ctx, depth + 1);
-                    }
-                }
-                // A repo method returning its own type parameter: `T GetDependency<T>()`.
-                let declared = self.resolve_declared_return_type(
-                    file_path,
-                    facts,
-                    call.enclosing_symbol,
-                    call.enclosing_type.as_deref(),
-                    call.byte_offset,
-                    receiver.as_deref(),
-                    method,
-                    *arg_count,
-                    None,
-                    depth + 1,
-                );
-                match &declared {
-                    Some(t) if is_type_param(t) => {
-                        if let Some(i) = self.method_type_param(facts, method, t) {
-                            return type_arg(i);
-                        }
-                    }
-                    None if factory => return type_arg(0),
-                    _ => {}
-                }
-                let ret = self.resolve_call_return_type(
-                    file_path,
-                    facts,
-                    call.enclosing_symbol,
-                    call.enclosing_type.as_deref(),
-                    call.byte_offset,
-                    receiver.as_deref(),
-                    method,
-                    *arg_count,
-                    depth + 1,
-                )?;
-                Some((ret, format!("inferred via {method}()")))
-            }
             ReceiverExpr::Ident(name) => {
                 let (ty, how) = self.resolve_ident_type(
                     file_path,
@@ -460,24 +233,6 @@ impl QuerySession {
                             );
                             continue;
                         }
-                        None if names::code_lang(facts.lang) == LangId::TypeScript => {
-                            let prefix = if i == 1 {
-                                ReceiverExpr::Ident(parts[0].clone())
-                            } else {
-                                ReceiverExpr::FieldChain(parts[..i].to_vec())
-                            };
-                            let raw = self.receiver_declared_type(
-                                facts,
-                                call.enclosing_symbol,
-                                call.enclosing_type.as_deref(),
-                                call.byte_offset,
-                                &prefix,
-                            )?;
-                            let v = ts_index_value(&raw)?;
-                            cur_type = self.pinned_type(facts, &TypeRef::from_raw(&v), None);
-                            how = "index signature".to_string();
-                            continue;
-                        }
                         None => return None,
                     };
                     // `sutProvider.Sut` of a `SutProvider<CipherService>`: the type argument. The
@@ -522,59 +277,6 @@ impl QuerySession {
                 Some((ret, format!("inferred via {method}()")))
             }
         }
-    }
-
-    /// Whether `receiver.method` (or a bare `method`) is a library's, not the repo's: a bare name
-    /// imported from a package, or a method of a receiver whose type the repo does not declare
-    /// (`TestBed`, `ModuleRef`, an unresolved `app`), except built-ins and collections
-    /// (`Map.get(Key)` yields a value, not the key).
-    // shortcut: a bare callee imported through a path alias counts as a package's; resolve the
-    // alias if a repo defines its own `inject` that way without a declared return type.
-    pub(super) fn is_outside_callee(
-        &mut self,
-        file_path: &Path,
-        facts: &FileFacts,
-        call: &CallSite,
-        receiver: Option<&ReceiverExpr>,
-        method: &str,
-        depth: u8,
-    ) -> bool {
-        let Some(recv) = receiver else {
-            return !facts
-                .symbols
-                .iter()
-                .any(|s| s.name == method && s.owner_type.is_none())
-                && facts
-                    .imports
-                    .iter()
-                    .any(|i| i.local_name == method && !is_local_import(&i.module_path));
-        };
-        if self.is_collection_receiver(
-            facts,
-            call.enclosing_symbol,
-            call.enclosing_type.as_deref(),
-            call.byte_offset,
-            recv,
-        ) {
-            return false;
-        }
-        let Some((ty, _)) = self.resolve_receiver_type(file_path, facts, call, recv, depth + 1)
-        else {
-            return true;
-        };
-        let ty = normalize_type_name(&ty);
-        if BUILTIN_RECEIVER_TYPES.contains(&ty.as_str()) {
-            return false;
-        }
-        let declares = |f: &FileFacts| f.types.iter().any(|t| t.name == ty);
-        if declares(facts) || self.files.values().any(declares) {
-            return false;
-        }
-        let files = self.files_for_type(&ty, facts);
-        self.load_files_parallel(&files);
-        !files
-            .iter()
-            .any(|p| self.files.get(p).is_some_and(declares))
     }
 
     /// The repo type `name` denotes in `from`: declared there, or imported from the repo file
@@ -826,10 +528,8 @@ impl QuerySession {
 
         // An imported module-level value (`import { repo } from './repo'` of
         // `export const repo = new Repo()`): its type where it is declared.
-        if matches!(
-            names::code_lang(facts.lang),
-            LangId::TypeScript | LangId::JavaScript | LangId::Python
-        ) && name.starts_with(char::is_lowercase)
+        if facts.lang == LangId::Python
+            && name.starts_with(char::is_lowercase)
             && let Some(imp) = facts.imports.iter().find(|i| i.local_name == name)
             && let Some(found) = self.imported_value_type(facts, imp, depth)
         {
@@ -847,19 +547,9 @@ impl QuerySession {
                 .iter()
                 .any(|i| eq_name(&i.local_name, name, ci))
             || starts_uppercase(&unaliased)
-            || (names::code_lang(facts.lang) == LangId::TypeScript
-                && facts.symbols.iter().any(|s| {
-                    s.owner_type.is_none()
-                        && s.decl.has(MOD_NAMESPACE)
-                        && eq_name(&s.name, name, ci)
-                }))
         {
             let pinned = self.pin(facts, name, unaliased, Some(byte_offset));
             return Some((pinned, "static".to_string()));
-        }
-        // The browser's global `window` (its `interface Window` may be extended by the repo).
-        if name == "window" && facts.lang.is_ts_js() {
-            return Some(("Window".to_string(), "global".to_string()));
         }
 
         None
@@ -1054,37 +744,6 @@ impl QuerySession {
                 self.resolve_receiver_type(file_path, facts, &dummy_call, receiver, depth + 1)
             }
             TypeSource::ElementOf(receiver) => {
-                let bound = if names::code_lang(facts.lang) == LangId::TypeScript
-                    && let ReceiverExpr::CallChain {
-                        receiver: None,
-                        method,
-                        ..
-                    } = receiver
-                {
-                    self.ts_free_fn_bound(file_path, facts, method)
-                } else {
-                    false
-                };
-                if names::code_lang(facts.lang) == LangId::TypeScript
-                    && let ReceiverExpr::CallChain {
-                        receiver: None,
-                        method,
-                        ..
-                    } = receiver
-                    && let Some(def) = self.ts_generic_def(facts, method)
-                    && let Some(raw) = def.return_type.as_ref().map(|t| t.raw.as_str())
-                    && let Some(elem) = ts_iter_elem(raw)
-                    && !elem.is_empty()
-                    && !def.decl.type_params.iter().any(|(tp, _)| tp == &elem)
-                {
-                    let ty = self.pinned_type(facts, &TypeRef::from_raw(&elem), None);
-                    if !ty.is_empty() {
-                        if !bound {
-                            self.blind_hits += 1;
-                        }
-                        return Some((ty, "element".to_string()));
-                    }
-                }
                 let dummy_call = CallSite {
                     type_args: Vec::new(),
                     ref_args: 0,
@@ -1126,7 +785,7 @@ impl QuerySession {
                 arg_index,
                 param_index,
             } => {
-                let declared = self.resolve_declared_return_type(
+                let ty = self.resolve_declared_return_type(
                     file_path,
                     facts,
                     enclosing_sym,
@@ -1137,103 +796,7 @@ impl QuerySession {
                     *arg_count,
                     Some((*arg_index, *param_index)),
                     depth + 1,
-                );
-                // Fills the memo the `&self` lookups below read.
-                let ts_bound = names::code_lang(facts.lang) == LangId::TypeScript
-                    && receiver.is_none()
-                    && param_index.is_some()
-                    && self.ts_free_fn_bound(file_path, facts, method);
-                let ts = names::code_lang(facts.lang) == LangId::TypeScript;
-                let mut declared = declared;
-                if ts && let Some(p) = *param_index {
-                    let is_coll = receiver.as_ref().is_some_and(|r| {
-                        self.is_collection_receiver(
-                            facts,
-                            enclosing_sym,
-                            enclosing_type,
-                            byte_offset,
-                            r,
-                        )
-                    });
-                    // A repo generic whose name collides with a stdlib wrapper (e.g. `Box<T>`)
-                    // keeps its own method's callback signature over element unwrapping.
-                    let own_declared = declared.is_some()
-                        && receiver.as_ref().is_some_and(|r| {
-                            self.receiver_declared_type(
-                                facts,
-                                enclosing_sym,
-                                enclosing_type,
-                                byte_offset,
-                                r,
-                            )
-                            .is_some_and(|raw| {
-                                let base = normalize_type_name(&raw);
-                                std::iter::once(facts).chain(self.files.values()).any(|f| {
-                                    f.symbols.iter().any(|s| {
-                                        s.owner_type.as_deref() == Some(base.as_str())
-                                            && s.name == *method
-                                    })
-                                })
-                            })
-                        });
-                    if (is_coll && !own_declared) || declared.is_none() {
-                        let take = if crate::lang::COMPARATOR_METHODS.contains(&method.as_str()) {
-                            2
-                        } else {
-                            1
-                        };
-                        if p < take
-                            && crate::lang::ELEMENT_LAMBDA_METHODS.contains(&method.as_str())
-                            && let Some(r) = receiver.as_ref()
-                        {
-                            return self.resolve_type_source(
-                                file_path,
-                                facts,
-                                enclosing_sym,
-                                enclosing_type,
-                                byte_offset,
-                                &TypeSource::ElementOf(r.clone()),
-                                depth + 1,
-                            );
-                        }
-                    } else if let Some(decl_t) = declared.as_deref()
-                        && is_type_param(decl_t)
-                        && let Some(r) = receiver.as_ref()
-                        && let Some(raw) = self.receiver_declared_type(
-                            facts,
-                            enclosing_sym,
-                            enclosing_type,
-                            byte_offset,
-                            r,
-                        )
-                        && let Some(sub) = self.type_arg_of(facts, &raw, decl_t)
-                    {
-                        declared = Some(sub);
-                    }
-                }
-                let declared = declared.filter(|t| !ts || !is_type_param(t));
-                let by_name = std::cell::Cell::new(false);
-                let ts_lambda = || {
-                    let p = (*param_index).filter(|_| ts)?;
-                    let raw = self.ts_lambda_param_raw(
-                        facts,
-                        enclosing_sym,
-                        byte_offset,
-                        receiver.as_ref(),
-                        method,
-                        *arg_count,
-                        *arg_index,
-                        p,
-                    )?;
-                    let ty = self.pinned_type(facts, &TypeRef::from_raw(&raw), None);
-                    let ty = (!ty.is_empty()).then_some(ty)?;
-                    by_name.set(true);
-                    Some(ty)
-                };
-                let ty = declared.or_else(ts_lambda)?;
-                if by_name.get() && receiver.is_none() && !ts_bound {
-                    self.blind_hits += 1;
-                }
+                )?;
                 let via = if param_index.is_some() {
                     "callback"
                 } else {
@@ -1293,80 +856,9 @@ impl QuerySession {
             None,
             depth,
         );
-        // TS: an overloaded free function's first matching signature, or a free generic function
-        // call's result with type parameters bound from written type arguments or inferred from
-        // call arguments. No `is_type_param` filter: a class may be `A` or `B`.
-        if receiver.is_none() && names::code_lang(facts.lang) == LangId::TypeScript {
-            let bound = self.ts_free_fn_bound(file_path, facts, method);
-            let overload =
-                self.ts_overload_raw(facts, enclosing_sym, byte_offset, method, arg_count);
-            // An undecided overload (`A | B`): the union receiver handling lists each part.
-            if overload
-                .as_deref()
-                .is_some_and(|r| split_top_level(r, '|').len() > 1)
-            {
-                return None;
-            }
-            if let Some(raw) = overload
-                && let ty = self.pinned_type(facts, &TypeRef::from_raw(&raw), None)
-                && !ty.is_empty()
-            {
-                if !bound {
-                    self.blind_hits += 1;
-                }
-                return Some(ty);
-            }
-            if let Some(raw) =
-                self.ts_call_raw(facts, enclosing_sym, byte_offset, method, arg_count)
-                && let ty = self.pinned_type(facts, &TypeRef::from_raw(&raw), None)
-                && !ty.is_empty()
-            {
-                if !bound {
-                    self.blind_hits += 1;
-                }
-                return Some(ty);
-            }
-        }
         let Some(recv) = receiver else {
             if ret.is_some() {
                 return ret;
-            }
-            if names::code_lang(facts.lang) == LangId::TypeScript
-                && let Some(raw) = self.receiver_declared_type(
-                    facts,
-                    enclosing_sym,
-                    enclosing_type,
-                    byte_offset,
-                    &ReceiverExpr::Ident(method.to_string()),
-                )
-            {
-                let base = normalize_type_name(&raw);
-                let fn_raw = facts
-                    .fn_aliases
-                    .iter()
-                    .find(|(n, _)| n == &base)
-                    .map_or(raw.as_str(), |(_, v)| v.as_str());
-                if let Some(r) = ts_fn_result(fn_raw) {
-                    let ty = self.pinned_type(facts, &TypeRef::from_raw(&r), None);
-                    if !ty.is_empty() {
-                        return Some(ty);
-                    }
-                } else if !base.is_empty()
-                    && let Some(ty) = self.resolve_declared_return_type(
-                        file_path,
-                        facts,
-                        enclosing_sym,
-                        enclosing_type,
-                        byte_offset,
-                        Some(&ReceiverExpr::Cast(base.clone())),
-                        &base,
-                        arg_count,
-                        None,
-                        depth + 1,
-                    )
-                {
-                    return Some(ty);
-                }
             }
             // `const make = () => new Repo(); make().save()`: a local arrow's return.
             let factory = enclosing_sym
@@ -1389,7 +881,7 @@ impl QuerySession {
                     )
                     .map(|(t, _)| t);
             }
-            return self.inferred_return(file_path, facts, None, method, depth);
+            return None;
         };
         match ret {
             // A method's own `T` (`T Get<T>(..)`) is not the receiver's type argument.
@@ -1445,104 +937,8 @@ impl QuerySession {
                             .map(|(t, _)| t)
                     })
             }
-            None => {
-                let dummy = CallSite {
-                    type_args: Vec::new(),
-                    ref_args: 0,
-                    callee_name: method.to_string(),
-                    receiver: None,
-                    args: Vec::new(),
-                    enclosing_symbol: enclosing_sym,
-                    enclosing_type: enclosing_type.map(str::to_string),
-                    line: 0,
-                    byte_offset,
-                };
-                let owner = self
-                    .resolve_receiver_type(file_path, facts, &dummy, recv, depth + 1)
-                    .map(|(t, _)| normalize_type_name(&t))?;
-                self.inferred_return(file_path, facts, Some(&owner), method, depth)
-            }
+            None => None,
         }
-    }
-
-    /// The return type of an unannotated TS/JS function (`function useCart() { return
-    /// useContext(Cart); }`): its returned expression, resolved where it is returned. The calling
-    /// file is searched first, then the loaded ones.
-    pub(super) fn inferred_return(
-        &mut self,
-        file_path: &Path,
-        facts: &FileFacts,
-        owner: Option<&str>,
-        method: &str,
-        depth: u8,
-    ) -> Option<String> {
-        if self.too_deep(depth) {
-            return None;
-        }
-        let script = |f: &FileFacts| names::code_lang(f.lang).is_ts_js();
-        if !script(facts) {
-            return None;
-        }
-        let key = (
-            file_path.to_path_buf(),
-            owner.map(str::to_string),
-            method.to_string(),
-        );
-        if let Some(hit) = self.inferred_returns.get(&key) {
-            return hit.clone();
-        }
-        // Set first: a function returning its own call stays unknown.
-        self.inferred_returns.insert(key.clone(), None);
-        let cutoffs = self.depth_cutoffs;
-        let found = self.inferred_return_uncached(file_path, facts, owner, method, depth);
-        if self.depth_cutoffs == cutoffs {
-            self.inferred_returns.insert(key, found.clone());
-        } else {
-            // Cut off by depth here: a shallower call may still resolve it.
-            self.inferred_returns.remove(&key);
-        }
-        found
-    }
-
-    pub(super) fn inferred_return_uncached(
-        &mut self,
-        file_path: &Path,
-        facts: &FileFacts,
-        owner: Option<&str>,
-        method: &str,
-        depth: u8,
-    ) -> Option<String> {
-        let script = |f: &FileFacts| names::code_lang(f.lang).is_ts_js();
-        let find = |f: &FileFacts| {
-            f.symbols.iter().enumerate().find_map(|(idx, s)| {
-                (s.name == method && s.return_type.is_none() && s.owner_type.as_deref() == owner)
-                    .then(|| s.locals.iter().find(|l| l.name == RETURN_LOCAL))?
-                    .map(|l| (idx, s.owner_type.clone(), l.decl_byte, l.source.clone()))
-            })
-        };
-        let (path, other, (idx, ty, decl, source)) = match find(facts) {
-            Some(hit) => (file_path.to_path_buf(), facts.clone(), hit),
-            None => {
-                let mut paths: Vec<&PathBuf> = self.files.keys().collect();
-                paths.sort();
-                let (p, hit) = paths.into_iter().find_map(|p| {
-                    let f = self.files.get(p).filter(|f| script(f))?;
-                    Some((p.clone(), find(f)?))
-                })?;
-                let f = self.files.get(&p)?.clone();
-                (p, f, hit)
-            }
-        };
-        self.resolve_type_source(
-            &path,
-            &other,
-            Some(idx),
-            ty.as_deref(),
-            decl,
-            &source,
-            depth + 1,
-        )
-        .map(|(t, _)| t)
     }
 
     /// Whether `recv` is known to be a collection, stream, Optional or task (`List<Storage>`,
@@ -1662,46 +1058,6 @@ impl QuerySession {
             }
             // `new List<Invoice> { inv }`: the type as written.
             ReceiverExpr::Constructed(t) if !t.starts_with('<') => return Some(t.clone()),
-            // TS: an undecided overload call's candidate results, `A | B`.
-            ReceiverExpr::CallChain {
-                receiver: None,
-                method,
-                arg_count,
-            } if names::code_lang(facts.lang) == LangId::TypeScript
-                && let Some(raw) = self
-                    .ts_overload_raw(facts, enclosing_sym, byte_offset, method, *arg_count)
-                    .filter(|r| split_top_level(r, '|').len() > 1) =>
-            {
-                return Some(raw);
-            }
-            // TS `tup[0]` or destructured element from a tuple / iterated `Map` entry.
-            ReceiverExpr::Field(base, i)
-                if names::code_lang(facts.lang) == LangId::TypeScript
-                    && !i.is_empty()
-                    && i.bytes().all(|b| b.is_ascii_digit()) =>
-            {
-                let idx = i.parse::<usize>().ok()?;
-                let raw = match base.as_ref() {
-                    ReceiverExpr::Element(inner) => self
-                        .receiver_declared_type(
-                            facts,
-                            enclosing_sym,
-                            enclosing_type,
-                            byte_offset,
-                            inner,
-                        )
-                        .and_then(|r| ts_iterated_raw(&r))?,
-                    _ => self.receiver_declared_type(
-                        facts,
-                        enclosing_sym,
-                        enclosing_type,
-                        byte_offset,
-                        base,
-                    )?,
-                };
-                let raw = self.ts_expand_alias(facts, &raw).unwrap_or(raw);
-                return ts_tuple_element(&raw, idx);
-            }
             _ => return None,
         };
         let sym = enclosing_sym.and_then(|i| facts.symbols.get(i));
@@ -1835,16 +1191,12 @@ impl QuerySession {
             // elsewhere.
             module = match (&ty, recv) {
                 // `ship.New()` of `import ship ".../shipping"` resolved through its alias.
-                // In TS only namespace imports (`original_name == "*"`) name a module; named value
-                // imports (e.g. an imported `const` object literal) keep `target_owner`.
                 (Some(t), _) if lowercase(t) => facts
                     .imports
                     .iter()
                     .find(|i| {
-                        (names::code_lang(facts.lang) != LangId::TypeScript
-                            || i.original_name == "*")
-                            && (i.local_name == *t
-                                || matches!(recv, ReceiverExpr::Ident(n) if i.local_name == *n))
+                        i.local_name == *t
+                            || matches!(recv, ReceiverExpr::Ident(n) if i.local_name == *n)
                     })
                     .map(module_dir_name),
                 (None, ReceiverExpr::Ident(n))
@@ -1986,36 +1338,25 @@ impl QuerySession {
             }
             _ => None,
         };
-        // A field holding a callable: TS `get!: HandlerInterface<E>`, whose call signatures are
-        // the interface's own-named members.
+        // A field holding a callable whose call signature is its type's own-named member.
         if found.is_none()
             && let Some(owner) = target_owner.as_deref()
+            && let Some(ty) = self.resolve_field_type(owner, method, file_path)
+            && let ty = normalize_type_name(&ty)
+            && ty != method
         {
-            if names::code_lang(facts.lang) == LangId::TypeScript
-                && let Some(raw) = self.member_raw(facts, owner, method)
-                && let Some(r) = ts_fn_result(&raw)
-            {
-                let res = self.pinned_type(facts, &TypeRef::from_raw(&r), None);
-                found = (!res.is_empty()).then_some(res);
-            }
-            if found.is_none()
-                && let Some(ty) = self.resolve_field_type(owner, method, file_path)
-                && let ty = normalize_type_name(&ty)
-                && ty != method
-            {
-                found = self.resolve_declared_return_type(
-                    file_path,
-                    facts,
-                    enclosing_sym,
-                    enclosing_type,
-                    byte_offset,
-                    Some(&ReceiverExpr::Cast(ty.clone())),
-                    &ty,
-                    arg_count,
-                    callback,
-                    depth + 1,
-                );
-            }
+            found = self.resolve_declared_return_type(
+                file_path,
+                facts,
+                enclosing_sym,
+                enclosing_type,
+                byte_offset,
+                Some(&ReceiverExpr::Cast(ty.clone())),
+                &ty,
+                arg_count,
+                callback,
+                depth + 1,
+            );
         }
         self.return_type_cache.insert(cache_key, found.clone());
         found
@@ -2058,45 +1399,21 @@ impl QuerySession {
 
     fn generic_subst_part(&self, facts: &FileFacts, raw: &str) -> Vec<(String, String)> {
         let args = generic_args(raw);
-        let ts = names::code_lang(facts.lang) == LangId::TypeScript;
-        if !ts && args.is_empty() {
+        if args.is_empty() {
             return Vec::new();
         }
         let name = normalize_type_name(raw);
-        if !ts {
-            return std::iter::once(facts)
-                .chain(self.files.values())
-                .flat_map(|f| &f.generics.params)
-                .find(|(t, ps)| *t == name && ps.len() == args.len())
-                .map(|(_, ps)| {
-                    ps.iter()
-                        .cloned()
-                        .zip(args.iter().map(|a| a.to_string()))
-                        .collect()
-                })
-                .unwrap_or_default();
-        }
-        let all_files = || std::iter::once(facts).chain(self.files.values());
-        let Some((_, ps)) = all_files()
+        std::iter::once(facts)
+            .chain(self.files.values())
             .flat_map(|f| &f.generics.params)
-            .find(|(t, ps)| *t == name && args.len() <= ps.len())
-        else {
-            return Vec::new();
-        };
-        let mut out = Vec::with_capacity(ps.len());
-        for (i, p) in ps.iter().enumerate() {
-            if let Some(a) = args.get(i) {
-                out.push((p.clone(), (*a).to_string()));
-            } else if let Some((_, _, def)) = all_files()
-                .flat_map(|f| &f.generics.ts_defaults)
-                .find(|(t, tp, _)| *t == name && tp == p)
-            {
-                out.push((p.clone(), def.clone()));
-            } else {
-                return Vec::new();
-            }
-        }
-        out
+            .find(|(t, ps)| *t == name && ps.len() == args.len())
+            .map(|(_, ps)| {
+                ps.iter()
+                    .cloned()
+                    .zip(args.iter().map(|a| a.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// The argument `raw` (`Repo<Storage, Long>`) gives type parameter `t`: by position when the
@@ -2364,219 +1681,6 @@ impl QuerySession {
         self.field_type_cache.insert(cache_key, found.clone());
         found
     }
-
-    /// TS type alias, `typeof v`, and indexed access lookup (Handbook "Everyday Types > Type
-    /// Aliases", "Typeof Type Operator", "Indexed Access Types").
-    // shortcut: aliases in files not loaded yet and generic aliases (`type Box<T> = Foo<T>`,
-    // arguments not substituted) are not followed; upgrade by loading `files_for_type`.
-    pub(super) fn ts_expand_alias(&self, facts: &FileFacts, raw: &str) -> Option<String> {
-        self.ts_expand_alias_at(facts, raw, 0)
-    }
-
-    fn ts_expand_alias_at(&self, facts: &FileFacts, raw: &str, depth: u8) -> Option<String> {
-        let orig = raw.trim();
-        let mut cur = orig.to_string();
-        let mut changed = false;
-        let mut d = depth;
-        while d < 8 {
-            d += 1;
-            let t = cur.trim();
-            if let Some(inner) = strip_outer_parens(t) {
-                cur = inner.to_string();
-                changed = true;
-                continue;
-            }
-            if !t.is_empty() && t.chars().all(is_ident_dollar) && normalize_type_name(t) == t {
-                let alias = facts
-                    .fn_aliases
-                    .iter()
-                    .chain(
-                        (self.fn_alias_files.get(t).into_iter().flatten())
-                            .filter_map(|p| self.files.get(p).map(|f| (p, f)))
-                            .filter(|(_, f)| names::code_lang(f.lang) == LangId::TypeScript)
-                            .flat_map(|(_, f)| f.fn_aliases.iter()),
-                    )
-                    .find(|(n, _)| n == t)
-                    .map(|(_, v)| v.clone());
-                if let Some(v) = alias {
-                    if v.trim() == t {
-                        break;
-                    }
-                    cur = v;
-                    changed = true;
-                    continue;
-                }
-                break;
-            }
-            if let Some(v) = t.strip_prefix("typeof ").map(str::trim)
-                && !v.is_empty()
-                && v.chars().all(is_ident_dollar)
-            {
-                let next = facts
-                    .top_locals
-                    .iter()
-                    .filter(|b| b.name == v)
-                    .max_by_key(|b| b.decl_byte)
-                    .and_then(|b| match &b.source {
-                        TypeSource::Constructed(c) => Some(c.clone()),
-                        TypeSource::Explicit(tr) => Some(tr.raw.clone()),
-                        _ => None,
-                    });
-                match next {
-                    Some(val) => {
-                        cur = val;
-                        changed = true;
-                        continue;
-                    }
-                    None => break,
-                }
-            }
-            if let Some(base) = t.strip_suffix("[number]").map(str::trim) {
-                let expanded = self
-                    .ts_expand_alias_at(facts, base, d)
-                    .unwrap_or_else(|| base.to_string());
-                let eb = expanded.trim();
-                let elem = eb.strip_suffix("[]").or_else(|| {
-                    eb.strip_prefix("ReadonlyArray<")
-                        .or_else(|| eb.strip_prefix("Array<"))
-                        .and_then(|s| s.strip_suffix('>'))
-                });
-                match elem {
-                    Some(e) if !e.trim().is_empty() => {
-                        cur = e.trim().to_string();
-                        changed = true;
-                        continue;
-                    }
-                    _ => break,
-                }
-            }
-            if let Some((base, raw_key)) = t.strip_suffix(']').and_then(|s| s.rsplit_once('['))
-                && let Some(key) = raw_key
-                    .trim()
-                    .strip_prefix('"')
-                    .and_then(|k| k.strip_suffix('"'))
-                    .or_else(|| {
-                        raw_key
-                            .trim()
-                            .strip_prefix('\'')
-                            .and_then(|k| k.strip_suffix('\''))
-                    })
-                && !key.is_empty()
-                && !key.contains(['"', '\''])
-            {
-                let expanded = self
-                    .ts_expand_alias_at(facts, base.trim(), d)
-                    .unwrap_or_else(|| base.trim().to_string());
-                let owner = normalize_type_name(&expanded);
-                let field_ty = facts
-                    .types
-                    .iter()
-                    .chain(
-                        self.files
-                            .iter()
-                            .filter(|(_, f)| names::code_lang(f.lang) == LangId::TypeScript)
-                            .flat_map(|(_, f)| f.types.iter()),
-                    )
-                    .filter(|td| td.name == owner)
-                    .find_map(|td| {
-                        td.fields
-                            .iter()
-                            .find(|f| f.name == key)
-                            .and_then(|f| f.type_ref.as_ref())
-                    })
-                    .map(|tr| tr.raw.clone());
-                match field_ty {
-                    Some(ft) => {
-                        cur = ft;
-                        changed = true;
-                        continue;
-                    }
-                    None => break,
-                }
-            }
-            break;
-        }
-        (changed && cur.trim() != orig).then(|| cur.trim().to_string())
-    }
-}
-
-/// Result type of a TS function/constructor type expression: `(..) => R`, `<T>(..) => R`,
-/// `new (..) => R`, optionally wrapped in parentheses.
-fn ts_fn_result(raw: &str) -> Option<String> {
-    let mut s = raw.trim();
-    while let Some(inner) = strip_outer_parens(s) {
-        s = inner.trim();
-    }
-    if let Some(rest) = s
-        .strip_prefix("new")
-        .filter(|r| r.starts_with(|c: char| c.is_whitespace() || c == '(' || c == '<'))
-    {
-        s = rest.trim_start();
-    }
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    let skip_balanced = |i: &mut usize, open: u8, close: u8| -> bool {
-        if bytes.get(*i) != Some(&open) {
-            return false;
-        }
-        let mut depth: usize = 0;
-        let mut angle: usize = 0;
-        let mut bracket: usize = 0;
-        let mut brace: usize = 0;
-        while *i < bytes.len() {
-            let b = bytes[*i];
-            match b {
-                b'(' => depth += 1,
-                b')' => depth = depth.saturating_sub(1),
-                b'<' => angle += 1,
-                b'>' if *i == 0 || bytes[*i - 1] != b'=' => angle = angle.saturating_sub(1),
-                b'[' => bracket += 1,
-                b']' => bracket = bracket.saturating_sub(1),
-                b'{' => brace += 1,
-                b'}' => brace = brace.saturating_sub(1),
-                _ => {}
-            }
-            *i += 1;
-            if b == close && depth == 0 && angle == 0 && bracket == 0 && brace == 0 {
-                return true;
-            }
-        }
-        false
-    };
-    if bytes.get(i) == Some(&b'<') {
-        if !skip_balanced(&mut i, b'<', b'>') {
-            return None;
-        }
-        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
-            i += 1;
-        }
-    }
-    if !skip_balanced(&mut i, b'(', b')') {
-        return None;
-    }
-    while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
-        i += 1;
-    }
-    let ret = s.get(i..)?.strip_prefix("=>")?.trim();
-    (!ret.is_empty()).then(|| ret.to_string())
-}
-
-fn strip_outer_parens(s: &str) -> Option<&str> {
-    let inner = s.strip_prefix('(')?.strip_suffix(')')?;
-    let mut depth = 1i32;
-    for (i, ch) in s.char_indices().skip(1) {
-        match ch {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return (i == s.len() - 1).then_some(inner.trim());
-                }
-            }
-            _ => {}
-        }
-    }
-    None
 }
 
 pub(super) fn find_visible_local<'a>(
@@ -3105,115 +2209,6 @@ pub(super) fn element_raw(raw: &str) -> Option<String> {
         .map(|a| a.trim().to_string())
 }
 
-/// Value type of a TypeScript `Record<K, V>` or single-index-signature object type literal
-/// (`{ [key: string]: V }`, optionally `readonly`).
-pub(super) fn ts_index_value(raw: &str) -> Option<String> {
-    let s = raw.trim();
-    if normalize_type_name(s) == "Record" {
-        let inner = s.get(s.find('<')? + 1..s.rfind('>')?)?;
-        let args = split_top_level(inner, ',');
-        if args.len() == 2 {
-            let v = args[1].trim();
-            return (!v.is_empty()).then(|| v.to_string());
-        }
-        return None;
-    }
-    let body = s.strip_prefix('{')?.strip_suffix('}')?.trim();
-    let body = body
-        .strip_suffix(';')
-        .or_else(|| body.strip_suffix(','))
-        .unwrap_or(body)
-        .trim();
-    let body = body.strip_prefix("readonly ").map_or(body, str::trim_start);
-    let rest = body.strip_prefix('[')?;
-    let (head, val) = rest.split_once(']')?;
-    if !head.contains(':') {
-        return None;
-    }
-    let val = val.trim_start().strip_prefix(':')?.trim();
-    if val.is_empty()
-        || split_top_level(val, ';').len() != 1
-        || split_top_level(val, ',').len() != 1
-    {
-        return None;
-    }
-    Some(val.to_string())
-}
-
-/// Element type yielded by iterating a TypeScript iterable or generator annotation.
-pub(super) fn ts_iter_elem(raw: &str) -> Option<String> {
-    let s = raw.trim();
-    if let Some(elem) = s.strip_suffix("[]") {
-        let elem = elem.trim();
-        let elem = elem.strip_prefix("readonly ").map_or(elem, str::trim_start);
-        return (!elem.is_empty()).then(|| elem.to_string());
-    }
-    let base = normalize_type_name(s);
-    if !matches!(
-        base.as_str(),
-        "Generator"
-            | "AsyncGenerator"
-            | "Iterator"
-            | "AsyncIterator"
-            | "IterableIterator"
-            | "AsyncIterableIterator"
-            | "Iterable"
-            | "AsyncIterable"
-            | "Set"
-            | "ReadonlySet"
-            | "Array"
-            | "ReadonlyArray"
-    ) {
-        return None;
-    }
-    let inner = s.get(s.find('<')? + 1..s.rfind('>')?)?;
-    split_top_level(inner, ',')
-        .first()
-        .map(|a| a.trim().to_string())
-        .filter(|a| !a.is_empty())
-}
-
-/// Type yielded by iterating `raw` with `for ... of`: a `Map<K, V>` yields `[K, V]` entries;
-/// arrays and other collections yield their element type (ECMA-262 §14.7.5).
-pub(super) fn ts_iterated_raw(raw: &str) -> Option<String> {
-    if map_value(raw).is_some() {
-        let trimmed = raw.trim().trim_end_matches('?');
-        let (_, args) = trimmed.split_once('<')?;
-        let inner = args.strip_suffix('>')?;
-        if let [k, v] = split_top_level(inner, ',').as_slice() {
-            return Some(format!("[{}, {}]", k.trim(), v.trim()));
-        }
-    }
-    element_raw(raw)
-}
-
-/// Element type at position `i` of a TypeScript tuple (Handbook "Object Types > Tuple Types").
-pub(super) fn ts_tuple_element(raw: &str, i: usize) -> Option<String> {
-    let s = raw.trim();
-    let s = s.strip_prefix("readonly ").map_or(s, str::trim_start);
-    let inner = s.strip_prefix('[')?.strip_suffix(']')?;
-    let part = split_top_level(inner, ',').into_iter().nth(i)?;
-    let part = part.trim();
-    if part.is_empty() || part.starts_with("...") {
-        return None;
-    }
-    // Strip optional label `first: A` or `first?: A`.
-    let ty = match part.split_once(':') {
-        Some((label, ty))
-            if {
-                let l = label.trim().strip_suffix('?').unwrap_or(label.trim());
-                !l.is_empty()
-                    && l.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
-            } =>
-        {
-            ty.trim()
-        }
-        _ => part,
-    };
-    Some(ty.to_string())
-}
-
 /// The generic argument a type parameter stands for in `raw` (`Repo<Storage, Long>`): values
 /// (`V`, `TValue`) are last, everything else (`T`, `K`, `TEntity`) first.
 pub(super) fn pick_generic_arg(raw: &str, param: &str) -> Option<String> {
@@ -3382,10 +2377,9 @@ pub(super) fn find_return_type_in_facts(
             }
             _ => sess.pinned_type(facts, &ret, Some(sym.span.start_byte)),
         };
-        let ts_cb = callback.is_some() && names::code_lang(facts.lang) == LangId::TypeScript;
         if resolved.is_empty()
             || resolved == "void"
-            || (((callback.is_some() && !ts_cb) || this_t) && is_type_param(&resolved))
+            || ((callback.is_some() || this_t) && is_type_param(&resolved))
         {
             continue;
         }
