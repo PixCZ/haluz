@@ -20,7 +20,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tree_sitter::{Language, Node, Tree};
 
@@ -931,8 +931,17 @@ pub fn decode_cp1250(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// tree-sitter-properties keeps its scanner's end-of-file flag in a C global: two threads
+/// parsing at once flip it for each other and read end-of-file tokens until memory runs out.
+static PROPERTIES_PARSE: Mutex<()> = Mutex::new(());
+
 // No wall-clock limit: it would make results depend on machine load. Only cancellation aborts.
-fn parse_bytes_bounded(parser: &mut tree_sitter::Parser, bytes: &[u8]) -> Option<Tree> {
+fn parse_bytes_bounded(parser: &mut tree_sitter::Parser, id: LangId, bytes: &[u8]) -> Option<Tree> {
+    let _alone = (id == LangId::Properties).then(|| {
+        PROPERTIES_PARSE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    });
     let mut progress = |_: &tree_sitter::ParseState| {
         if crate::search::cancelled() {
             std::ops::ControlFlow::Break(())
@@ -959,10 +968,18 @@ pub(crate) fn parse_tree(path: &Path, source: &str) -> Option<Tree> {
     let mut parser = tree_sitter::Parser::new();
     if web::is_component(path) {
         parser.set_language(&TS_LAYER.ts_language("ts")?).ok()?;
-        return parse_bytes_bounded(&mut parser, &web::script_only(source.as_bytes()));
+        return parse_bytes_bounded(
+            &mut parser,
+            LangId::TypeScript,
+            &web::script_only(source.as_bytes()),
+        );
     }
     parser.set_language(&layer.ts_language(ext)?).ok()?;
-    parse_bytes_bounded(&mut parser, &grammar_bytes(layer.id(), source.as_bytes()))
+    parse_bytes_bounded(
+        &mut parser,
+        layer.id(),
+        &grammar_bytes(layer.id(), source.as_bytes()),
+    )
 }
 
 /// What the grammar parses: tree-sitter-pascal takes ASCII names only, so each byte of a
@@ -1016,7 +1033,7 @@ fn parse_read(
             *cur_lang = Some((static_ext, id));
         }
         let parsed = grammar_bytes(id, content.as_bytes());
-        let Some(tree) = parse_bytes_bounded(parser, &parsed) else {
+        let Some(tree) = parse_bytes_bounded(parser, id, &parsed) else {
             *cur_lang = None;
             if crate::search::cancelled() {
                 return None;
@@ -1867,6 +1884,24 @@ pub fn named_child_count(node: Option<Node<'_>>) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn properties_files_parse_in_parallel() {
+        let dir = std::env::temp_dir().join(format!("haluz_props_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let paths: Vec<PathBuf> = (0..64)
+            .map(|i| dir.join(format!("messages_{i}.properties")))
+            .collect();
+        let text = "app.title=Title\napp.name = Name\n".repeat(300);
+        for p in &paths {
+            std::fs::write(p, &text).expect("write");
+        }
+        // Without the lock some file reads end-of-file tokens until memory runs out.
+        let parsed = parse_files_parallel(&paths, None);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(parsed.len(), paths.len());
+    }
 
     #[test]
     fn oversized_xml_config_skips_parsing() {
