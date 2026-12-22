@@ -80,6 +80,9 @@ pub(super) struct Terms<'x, 'a> {
     walks: HashMap<String, Vec<String>>,
 }
 
+/// How many expressions may be being typed at once.
+const MAX_OPEN: usize = 256;
+
 /// The name of a pinned head (`Order@shop` is `Order`).
 fn plain(h: &str) -> &str {
     h.split('@').next().unwrap_or(h)
@@ -333,7 +336,8 @@ impl<'x, 'a> Terms<'x, 'a> {
             let cur = seen[i].clone();
             i += 1;
             for b in self.bases(&cur) {
-                if !seen.contains(&b) {
+                // (`class K<P> : L<K<K<P>>>` grows with each step.)
+                if b.len() < 512 && !seen.contains(&b) {
                     seen.push(b);
                 }
             }
@@ -640,6 +644,10 @@ impl<'x, 'a> Terms<'x, 'a> {
     fn converts(&mut self, a: &str, b: &str) -> Option<bool> {
         let simple = |t: &str| CS_SIMPLE.contains(&t);
         let nullable = b.trim().ends_with('?');
+        // §10.2.6: no implicit conversion of a `T?` to the value type `T`.
+        if a.trim().ends_with('?') && !nullable && self.is_struct(b) {
+            return Some(false);
+        }
         let (x, y) = (cs_name(trim(a)), cs_name(trim(b)));
         if x == y || matches!(plain(y), "object" | "dynamic") {
             return Some(true);
@@ -687,6 +695,11 @@ impl<'x, 'a> Terms<'x, 'a> {
         let ArgV::Value(x) = a else {
             return None;
         };
+        // shortcut: arguments nest (`x2 = F(x1)`, `x1 = F(x0)`, ..) this deep on the stack; past
+        // it the type stays unknown.
+        if self.open.len() > MAX_OPEN {
+            return None;
+        }
         match self.ty(*x)[..] {
             // A type's name is no value: the argument is a method group of the name.
             [t] if !self.type_refs.contains(x) => Some(self.text(t).to_string()),
@@ -1029,6 +1042,9 @@ impl<'x, 'a> Terms<'x, 'a> {
             return vec![match (on.map(|o| plain(self.text(o))), mm.as_str()) {
                 (Some("Array"), "Empty") => format!("{t}[]"),
                 (Some("Enumerable"), "Empty") => format!("IEnumerable<{t}>"),
+                (_, "GetServices" | "GetKeyedServices" | "OfType" | "Cast") => {
+                    format!("IEnumerable<{t}>")
+                }
                 _ => t.to_string(),
             }];
         }
@@ -1151,11 +1167,9 @@ impl<'x, 'a> Terms<'x, 'a> {
                 }
             }
             let v = self.view(&t, "IEnumerable");
-            return v
-                .and_then(|v| args(&v).first().map(|a| a.to_string()))
-                .or(Some(t));
+            return v.and_then(|v| args(&v).first().map(|a| a.to_string()));
         }
-        args(&t).last().map(|a| a.to_string()).or(Some(t))
+        args(&t).last().map(|a| a.to_string())
     }
 
     /// The type of a lambda's parameter `j`, or of the `out var` (`j` is `usize::MAX`), that is
@@ -1561,12 +1575,20 @@ impl<'x, 'a> Terms<'x, 'a> {
         (ts.into_iter())
             .filter_map(|t| {
                 let on = |s: &mut Self, t| s.extension(x, t, m, &k.queried, space, judge);
-                if let Some(l) = on(self, t) {
-                    return Some((l, t));
-                }
-                let t = self.awaited(self.text(t))?.to_string();
-                let t = self.id(t);
-                Some((on(self, t)?, t))
+                let own = on(self, t).map(|l| (l, t));
+                let Some(of) = self.awaited(self.text(t)).map(str::to_string) else {
+                    return own;
+                };
+                let of = self.id(of);
+                let hit = own.or_else(|| Some((on(self, of)?, of)))?;
+                // The facts do not say whether the task was awaited: with extensions for both,
+                // either may be called.
+                let all: HashSet<Id> = (self.exts.get(&m).into_iter().flatten())
+                    .map(|s| s.sym)
+                    .collect();
+                let mut any = |t| self.extension(x, t, m, &all, space, judge).is_some();
+                let both = any(t) && any(of);
+                Some((if both { 3 } else { hit.0 }, hit.1))
             })
             .min_by_key(|r| r.0)
             .map(|(l, t)| (l, t, By::Extension))

@@ -205,11 +205,12 @@ impl QuerySession {
     }
 
     /// The receiver rules' mode in `lang`: by [`LangId::rules_mode`], or in development builds
-    /// off with `HALUZ_RULES=off`.
+    /// off with `HALUZ_RULES=off`, on for TypeScript and JavaScript with `HALUZ_RULES=ts`.
     pub(super) fn rules_mode(&self, lang: LangId) -> RulesMode {
         let dev = cfg!(debug_assertions).then(|| std::env::var("HALUZ_RULES").unwrap_or_default());
         match dev.as_deref() {
             Some("off") => RulesMode::Off,
+            Some("ts") if lang.is_ts_js() => RulesMode::Only,
             _ => lang.rules_mode(),
         }
     }

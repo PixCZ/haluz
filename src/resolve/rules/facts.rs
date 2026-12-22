@@ -466,7 +466,6 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// The head of a supertype text written in the file being loaded, pinned.
     /// The source text of type `t` of the file being loaded.
     fn type_text(&self, t: &TypeDef) -> &'a str {
         (self.homes.and_then(|h| h.files.get(self.fi)))
@@ -474,6 +473,7 @@ impl<'a> Builder<'a> {
             .unwrap_or("")
     }
 
+    /// The head of a supertype text written in the file being loaded, pinned.
     fn t_head(&mut self, t: &'a str) -> Id {
         match self.homes.and_then(|h| h.rewrite(self.fi, t, self.at)) {
             Some(r) => self.s.cow(Cow::Owned(head(&r, self.cxx).to_string())),
@@ -1490,7 +1490,13 @@ impl<'a> Builder<'a> {
             for fd in &t.fields {
                 let name = self.s.id(&fd.name);
                 if let Some(tr) = &fd.type_ref {
+                    // C#: a nested type's name is read inside the type (§7.8.2).
+                    let head = self.at;
+                    if cs {
+                        self.at = fd.span.start_byte;
+                    }
                     let ty = self.t(&tr.raw);
+                    self.at = head;
                     self.i.field.push((tn, name, ty));
                 } else if let Some(init) = &fd.init {
                     let v = self.source(init, top, fd.span.start_byte);
@@ -1867,9 +1873,11 @@ impl<'a> Builder<'a> {
                 } else if let Some(t) = &p.type_ref {
                     let t = match p.is_variadic {
                         // Java's `T... xs` is a `T[]` in the body.
-                        true if self.nominal => {
+                        true if self.nominal && !self.is_cs() => {
                             self.t_owned(format!("{}[]", t.raw.trim_end_matches('.').trim_end()))
                         }
+                        // C# writes the collection's own type: `params T[] xs`.
+                        true if self.nominal => self.t(&t.raw),
                         true => self.t_owned(format!("[]{}", t.raw)),
                         false => self.t(&t.raw),
                     };

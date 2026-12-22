@@ -5044,6 +5044,68 @@ class App {
             Has("Storage.Save", "q.Save(2)", "exact: Storage"),
         ],
     },
+    // Found by review: a `params` array's element, `using` aliases of same-named types, a nested
+    // type beside its namesake, awaited and plain tasks with extensions for both, a nullable
+    // argument, `foreach` over a type with its own enumerator.
+    Case {
+        lang: "csharp-rules-review",
+        files: &[
+            (
+                "A.cs",
+                r#"using System.Threading.Tasks; using System.Collections.Generic;
+namespace One { public class Svc { public void Run() {} } }
+namespace Two { public class Svc { public void Run() {} } }
+namespace App {
+    public class Order { public class Line { public void Go() {} } Line L;
+        void F(Line a) { a.Go(); } // nested param
+        void G() { L.Go(); } // nested field
+    }
+    public class Item { public void Tag() {} public Task<Item> Get() => null; }
+    public class Bag { public Er GetEnumerator() => null; public void Tag() {} }
+    public class Er { public Item Current => null; public bool MoveNext() => false; }
+    public class S { public void K(int i) {} public void K(object o) {} }
+    public static class X { public static void Then(this Item i) {} public static void Then(this Task<Item> t) {} }
+}
+"#,
+            ),
+            (
+                "B.cs",
+                "namespace App { public class Invoice { public class Line { public void Go() {} } } }\n",
+            ),
+            (
+                "C.cs",
+                r#"using OneSvc = One.Svc; using TwoSvc = Two.Svc;
+namespace App {
+    class U {
+        OneSvc a; TwoSvc b;
+        void A(params Item[] xs) { xs[0].Tag(); } // params element
+        void B(params Item[] xs) { foreach (var x in xs) x.Tag(); } // params each
+        void C() { a.Run(); } // alias one
+        void D() { b.Run(); } // alias two
+        void E(Item i) { i.Get().Then(); } // task
+        void F(S s, int? n) { s.K(n); } // nullable
+        void G(Bag bag) { foreach (var y in bag) y.Tag(); } // own enumerator
+    }
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Item.Tag", "// params element", "exact"),
+            Has("Item.Tag", "// params each", "exact"),
+            Has("One.Svc.Run", "// alias one", "exact"),
+            Not("One.Svc.Run", "// alias two", ""),
+            Has("Two.Svc.Run", "// alias two", "exact"),
+            Not("Two.Svc.Run", "// alias one", ""),
+            Has("Order.Line.Go", "// nested param", "exact"),
+            Has("Order.Line.Go", "// nested field", "exact"),
+            Not("Invoice.Line.Go", "// nested", ""),
+            Has("X.Then", "// task", "probable"),
+            Has("S.K(object)", "// nullable", "exact"),
+            Not("S.K(int)", "// nullable", ""),
+            Not("Bag.Tag", "// own enumerator", ""),
+        ],
+    },
     // C# lambdas: a parameter is its own call's (a second `s` below), a body may be any call, and
     // a sequence is not its element.
     Case {

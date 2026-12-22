@@ -749,6 +749,16 @@ pub(super) const CS_SIMPLE: [&str; 14] = [
     "decimal", "bool", "string",
 ];
 
+/// The library's value types a parameter often is.
+const CS_LIB_VALUES: [&str; 6] = [
+    "DateTime",
+    "DateTimeOffset",
+    "DateOnly",
+    "TimeOnly",
+    "TimeSpan",
+    "Guid",
+];
+
 /// Whether `t` is a C# keyword that names a type: no file declares it.
 pub(super) fn cs_keyword_type(t: &str) -> bool {
     CS_SIMPLE.contains(&t) || matches!(t, "object" | "void" | "var" | "dynamic" | "nint" | "nuint")
@@ -1126,8 +1136,13 @@ impl QuerySession {
 
     fn cs_converts(&self, t: &str, p: &str) -> Option<bool> {
         let nullable = p.ends_with('?');
+        let lifted = t.ends_with('?') && !nullable;
         let (t, p) = (cs_name(t), cs_name(p));
         let simple = |x: &str| CS_SIMPLE.contains(&x);
+        // §10.2.6: no implicit conversion of a `T?` to the value type `T`.
+        if lifted && (simple(p) && p != "string" || CS_LIB_VALUES.contains(&p)) {
+            return Some(false);
+        }
         if t == p || matches!(p, "object" | "dynamic") {
             return Some(true);
         }

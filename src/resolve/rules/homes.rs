@@ -411,8 +411,10 @@ impl<'a> Homes<'a> {
                 (f.imports.iter()).find(|i| i.local_name == first && i.original_name != first)
             });
             if self.repo.contains(last) || alias.is_some() {
-                let pin = (self.session?)(fi, tok, at);
-                return pin.or_else(|| Some(alias.filter(|_| tok == first)?.original_name.clone()));
+                // An alias of a type is that type, written in full.
+                let of = alias.filter(|_| tok == first);
+                let pin = (self.session?)(fi, of.map_or(tok, |i| i.module_path.as_str()), at);
+                return pin.or_else(|| Some(of?.original_name.clone()));
             }
             return tok.contains("::").then(|| last.to_string());
         }
