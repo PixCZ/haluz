@@ -10872,6 +10872,72 @@ pub fn run(a: Money, b: Money, mut l: Ledger, v: Vec<Counter>, o: Option<Money>)
         ],
     },
     Case {
+        lang: "rust-spec-macros",
+        files: &[(
+            "src/lib.rs",
+            r#"pub struct Order;
+pub struct Invoice;
+pub struct Unused;
+impl Order {
+    pub fn total(&self) {}
+    pub fn make() -> Order { Order }
+}
+impl Invoice {
+    pub fn total(&self) {}
+    pub fn make() -> Invoice { Invoice }
+}
+impl Unused {
+    pub fn total(&self) {}
+}
+macro_rules! total_of {
+    ($o:expr) => {
+        $o.total() // m-body
+    };
+}
+macro_rules! make_via {
+    ($t:ty) => {
+        <$t>::make()
+    };
+}
+macro_rules! make_fn {
+    ($n:ident) => {
+        pub fn $n() {}
+    };
+}
+macro_rules! each {
+    ($($o:expr),*) => { $( $o.total(); )* };
+}
+make_fn!(gen_one); // m-def
+pub fn run(held: Invoice) {
+    total_of!(Order); // m-expr
+    total_of!(held); // m-local
+    make_via!(Invoice); // m-ty
+    each!(Order, Invoice); // m-rep
+    total_of!(make_via!(Order)); // m-nested
+    gen_one(); // m-call
+}
+"#,
+        )],
+        checks: &[
+            Has("Order.total", "// m-expr", "exact"),
+            Not("Invoice.total", "// m-expr", ""),
+            Has("Invoice.total", "// m-local", "exact"),
+            Not("Order.total", "// m-local", ""),
+            Has("Order.total", "// m-body", "probable"),
+            Has("Invoice.total", "// m-body", "probable"),
+            Not("Order.total", "// m-body", "exact"),
+            Not("Unused.total", "// m-body", ""),
+            Has("Invoice.make", "// m-ty", "exact"),
+            Not("Order.make", "// m-ty", ""),
+            Not("Order.total", "// m-nested", ""),
+            Has("Order.total", "// m-rep", "exact"),
+            Has("Invoice.total", "// m-rep", "exact"),
+            Not("Unused.total", "// m-rep", ""),
+            Def("gen_one", "fn gen_one()"),
+            Has("gen_one", "// m-call", "exact"),
+        ],
+    },
+    Case {
         lang: "rust-spec-std-calls",
         files: &[(
             "src/lib.rs",

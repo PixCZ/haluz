@@ -49,6 +49,7 @@ impl LanguageLayer for RustLayer {
         };
         walk(tree.root_node(), source, None, None, None, &mut facts);
         expected_pass(tree.root_node(), source, &mut facts);
+        expand_macros(tree.root_node(), source, &mut facts);
         facts
     }
 }
@@ -2516,6 +2517,284 @@ fn classify_macro_arg(raw: &str) -> ArgExpr {
     }
 }
 
+/// A same-file `macro_rules!` rule reduced to what the resolver needs.
+struct MacroRule {
+    /// Variables before the repetition, then the repeated one (`rep`).
+    lead: Vec<String>,
+    rep: Option<String>,
+    calls: Vec<BodyCall>,
+    /// Variables written after `fn` in the body.
+    fns: Vec<String>,
+}
+
+/// A call in a macro body on a variable (`$o.m()`, `$t::m()`, `<$t>::m()`).
+struct BodyCall {
+    var: String,
+    method: String,
+    on_type: bool,
+    /// Where `method` is written: the line and byte of the weak body site.
+    line: usize,
+    byte: usize,
+    repeated: bool,
+}
+
+fn macro_rule(rule: Node<'_>, src: &[u8]) -> Option<MacroRule> {
+    let (left, right) = (
+        rule.child_by_field_name("left")?,
+        rule.child_by_field_name("right")?,
+    );
+    let (mut lead, mut rep) = (Vec::new(), None);
+    let mut stack = vec![(left, false)];
+    while let Some((n, in_rep)) = stack.pop() {
+        if n.kind() == "token_binding_pattern" {
+            let name = node_text(n.child_by_field_name("name")?, src).to_string();
+            if !in_rep {
+                lead.push(name);
+            } else if rep.replace(name).is_some() {
+                return None; // shortcut: one repetition with one variable; others give no site.
+            }
+            continue;
+        }
+        let rep_here = n.kind() == "token_repetition_pattern";
+        if rep_here && in_rep {
+            return None;
+        }
+        let mut c = n.walk();
+        let kids: Vec<_> = n.children(&mut c).collect();
+        stack.extend(kids.into_iter().rev().map(|k| (k, in_rep || rep_here)));
+    }
+    let mut toks: Vec<(&str, usize, bool, usize)> = Vec::new();
+    let mut stack = vec![(right, false)];
+    while let Some((n, in_rep)) = stack.pop() {
+        if n.child_count() == 0 {
+            toks.push((
+                node_text(n, src),
+                n.start_position().row + 1,
+                in_rep,
+                n.start_byte(),
+            ));
+            continue;
+        }
+        let rep_here = in_rep || n.kind() == "token_repetition";
+        let mut c = n.walk();
+        let kids: Vec<_> = n.children(&mut c).collect();
+        stack.extend(kids.into_iter().rev().map(|k| (k, rep_here)));
+    }
+    let var = |t: &str| t.starts_with('$') && t.len() > 1;
+    let (mut calls, mut fns) = (Vec::new(), Vec::new());
+    for (i, &(t, ..)) in toks.iter().enumerate() {
+        let at = |k: usize| toks.get(i + k).map(|x| x.0).unwrap_or("");
+        if t == "fn" && var(at(1)) {
+            fns.push(at(1).to_string());
+        }
+        let Some(&(m, line, repeated, byte)) = toks.get(i + 2) else {
+            continue;
+        };
+        let is_m = m
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphabetic() || c == '_');
+        if var(t) && is_m && at(3) == "(" && matches!(at(1), "." | "::") {
+            calls.push(BodyCall {
+                var: t.to_string(),
+                method: m.to_string(),
+                on_type: at(1) == "::",
+                line,
+                byte,
+                repeated,
+            });
+        }
+        if t == "<" && var(at(1)) && at(2) == ">" && at(3) == "::" && at(5) == "(" {
+            let (mm, line, repeated, byte) = toks.get(i + 4).copied().unwrap_or(("", 0, false, 0));
+            calls.push(BodyCall {
+                var: at(1).to_string(),
+                method: mm.to_string(),
+                on_type: true,
+                line,
+                byte,
+                repeated,
+            });
+        }
+    }
+    Some(MacroRule {
+        lead,
+        rep,
+        calls,
+        fns,
+    })
+}
+
+/// The receiver a macro argument becomes, from its text alone (`None`: not a plain name/path).
+fn macro_arg_receiver(arg: &str, on_type: bool) -> Option<ReceiverExpr> {
+    let arg = arg.trim();
+    let parts: Vec<&str> = arg.split(['.', ':']).filter(|p| !p.is_empty()).collect();
+    if parts.is_empty() || !parts.iter().all(|p| p.chars().all(is_ident)) {
+        return None;
+    }
+    let (dots, colons) = (arg.contains('.'), arg.contains("::"));
+    if dots && colons || arg.replace("::", "").contains(':') {
+        return None;
+    }
+    let last = parts.last()?.to_string();
+    if on_type {
+        return (!dots).then_some(ReceiverExpr::Ident(last));
+    }
+    if colons {
+        let path = (parts.len() > 1).then(|| parts[..parts.len() - 1].join("::"));
+        return ctor_of(path, &last).map(ReceiverExpr::Constructed);
+    }
+    match parts.as_slice() {
+        ["self"] => Some(ReceiverExpr::This),
+        [one] => Some(ReceiverExpr::Ident((*one).to_string())),
+        _ => Some(ReceiverExpr::FieldChain(
+            parts
+                .iter()
+                .map(|p| if *p == "self" { "this" } else { p }.to_string())
+                .collect(),
+        )),
+    }
+}
+
+/// Turns each invocation of a `macro_rules!` of THIS file into ordinary facts: a call and a weak
+/// body-line site per body call on an argument, and a function for a generated `fn $name`.
+// shortcut: a macro of another file or crate is not expanded (found by name only it would guess);
+// a macro calling a macro is not expanded.
+fn expand_macros(root: Node<'_>, src: &[u8], facts: &mut FileFacts) {
+    if !src.windows(12).any(|w| w == b"macro_rules!") {
+        return;
+    }
+    let mut rules: HashMap<String, Vec<MacroRule>> = HashMap::new();
+    let mut invs = Vec::new();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        match n.kind() {
+            "macro_definition" => {
+                let Some(name) = n.child_by_field_name("name") else {
+                    continue;
+                };
+                let mut c = n.walk();
+                let rs: Vec<MacroRule> = n
+                    .children(&mut c)
+                    .filter(|k| k.kind() == "macro_rule")
+                    .filter_map(|k| macro_rule(k, src))
+                    .collect();
+                rules
+                    .entry(node_text(name, src).to_string())
+                    .or_default()
+                    .extend(rs);
+                continue;
+            }
+            "macro_invocation" => invs.push(n),
+            _ => {}
+        }
+        let mut c = n.walk();
+        let kids: Vec<_> = n.children(&mut c).collect();
+        stack.extend(kids.into_iter().rev());
+    }
+    invs.reverse();
+    let nsyms = facts.symbols.len();
+    for inv in invs {
+        let (Some(mac), Some(tt)) = (inv.child_by_field_name("macro"), {
+            let mut c = inv.walk();
+            inv.children(&mut c).find(|k| k.kind() == "token_tree")
+        }) else {
+            continue;
+        };
+        let Some(rs) = rules.get(node_text(mac, src).rsplit("::").next().unwrap_or("")) else {
+            continue;
+        };
+        let raw = node_text(tt, src).trim();
+        let inner = raw.get(1..raw.len().saturating_sub(1)).unwrap_or("").trim();
+        let args: Vec<&str> = split_macro_args(inner)
+            .into_iter()
+            .map(|(_, a)| a.trim())
+            .collect();
+        let Some(rule) = rs.iter().find(|r| match r.rep {
+            Some(_) => args.len() >= r.lead.len(),
+            None => args.len() == r.lead.len(),
+        }) else {
+            continue;
+        };
+        let at = inv.start_byte();
+        let sym = (0..nsyms)
+            .filter(|&i| {
+                let s = facts.symbols[i].span;
+                s.start_byte <= at && at < s.end_byte
+            })
+            .min_by_key(|&i| facts.symbols[i].span.end_byte - facts.symbols[i].span.start_byte);
+        let owner = sym.and_then(|i| facts.symbols[i].owner_type.clone());
+        let arg_of = |v: &str| -> Vec<&str> {
+            if let Some(i) = rule.lead.iter().position(|l| l == v) {
+                args.get(i).copied().into_iter().collect()
+            } else if rule.rep.as_deref() == Some(v) {
+                args[rule.lead.len()..].to_vec()
+            } else {
+                Vec::new()
+            }
+        };
+        for bc in &rule.calls {
+            let (v, repeated) = (&bc.var, &bc.repeated);
+            let given = arg_of(v);
+            // A repeated variable is only read inside its repetition.
+            if rule.rep.as_deref() == Some(v) && !repeated || given.len() > 1 && !repeated {
+                continue;
+            }
+            for a in given {
+                let Some(receiver) = macro_arg_receiver(a, bc.on_type) else {
+                    continue;
+                };
+                let mut site = CallSite {
+                    type_args: Vec::new(),
+                    ref_args: 0,
+                    callee_name: bc.method.clone(),
+                    receiver: Some(receiver.clone()),
+                    args: Vec::new(),
+                    enclosing_symbol: sym,
+                    enclosing_type: owner.clone(),
+                    line: inv.start_position().row + 1,
+                    byte_offset: at,
+                };
+                facts.calls.push(site.clone());
+                // The body site shows (and is found at) the body line, so a parameter passed on
+                // is typed here: the invocation's scope is not reachable from there.
+                let declared = sym.and_then(|i| {
+                    facts.symbols[i]
+                        .params
+                        .iter()
+                        .find(|p| p.name == a.trim())?
+                        .type_ref
+                        .clone()
+                });
+                if let Some(t) = declared {
+                    site.receiver = Some(ReceiverExpr::Ident(t.base));
+                }
+                (site.line, site.byte_offset) = (bc.line, bc.byte);
+                push_implied(facts, site, "", true);
+            }
+        }
+        for v in &rule.fns {
+            if let [name] = arg_of(v)[..]
+                && !name.is_empty()
+                && name.chars().all(is_ident)
+            {
+                // shortcut: parameters, return type and body calls of a generated fn are not read.
+                facts.symbols.push(SymbolDef {
+                    name: name.to_string(),
+                    owner_type: None,
+                    trait_name: None,
+                    kind: SymbolKind::Function,
+                    params: Vec::new(),
+                    return_type: None,
+                    signature: format!("fn {name}()"),
+                    span: node_span(inv),
+                    locals: Vec::new(),
+                    decl: Decl::default(),
+                });
+            }
+        }
+    }
+}
+
 const STD_COLLECTIONS: &[&str] = &["Vec", "VecDeque", "BinaryHeap", "HashSet", "BTreeSet"];
 
 /// `raw`'s type argument between the outer `<` `>`, when there is exactly one.
@@ -3420,6 +3699,11 @@ fn ctor_type(func: Node<'_>, src: &[u8]) -> Option<String> {
             format!("{t}<{}>", args.join(","))
         }
     });
+    ctor_of(path, name)
+}
+
+/// The type a call of `name` constructs, from its written `path` (`None`: not a constructor).
+fn ctor_of(path: Option<String>, name: &str) -> Option<String> {
     if matches!(name, "new" | "default") {
         return path;
     }
