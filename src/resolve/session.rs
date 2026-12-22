@@ -740,8 +740,13 @@ impl QuerySession {
                     })
                     .collect();
                 // Java: a type name's home is the session's, as `twins.rs` decides it.
-                let pin =
-                    |fi: usize, tok: &str, at: usize| self.rule_pin(facts.get(fi)?.0, tok, at);
+                let pin = |fi: usize, tok: &str, at: usize| {
+                    // A name the file imports from a package outside the repository.
+                    if ctx.get(fi).is_some_and(|c| c.external.contains(tok)) {
+                        return Some(format!("{tok}@{}", rules::LIB));
+                    }
+                    self.rule_pin(facts.get(fi)?.0, tok, at)
+                };
                 let o = rules::Only {
                     ctx: &ctx,
                     pin: (lang == LangId::Java).then_some(&pin),
@@ -762,9 +767,21 @@ impl QuerySession {
                 let ident = |w: &String| {
                     !w.is_empty() && w.chars().all(|c| c.is_alphanumeric() || c == '_')
                 };
-                let new: Vec<String> = (wants.into_iter())
+                let mut new: Vec<String> = (wants.into_iter())
                     .filter(|w| ident(w) && asked.insert(w.clone()))
                     .collect();
+                // Java: Lombok declares `XBuilder` and `XBuilderImpl` with the class `X`.
+                if lang == LangId::Java {
+                    let bases: Vec<String> = (new.iter())
+                        .filter_map(|w| {
+                            w.strip_suffix("BuilderImpl")
+                                .or_else(|| w.strip_suffix("Builder"))
+                        })
+                        .filter(|b| !b.is_empty() && asked.insert(b.to_string()))
+                        .map(str::to_string)
+                        .collect();
+                    new.extend(bases);
+                }
                 let new_aliases: Vec<String> = (aliases.into_iter())
                     .filter(|w| ident(w) && !asked.contains(w) && asked_alias.insert(w.clone()))
                     .collect();
@@ -851,7 +868,12 @@ impl QuerySession {
             // through the facts it is given (a Rust holder scan adds `p` itself anyway).
             if let Some(f) = self.files.remove(p) {
                 // `type A = Order` (a path of one segment) names what its target names here.
-                let used = |i: &&Import| i.local_name != "*" && i.module_path.contains("::");
+                // Java: `import org.slf4j.Logger;` names no `Logger` of the repository's.
+                let java = f.lang == LangId::Java;
+                let used = |i: &&Import| {
+                    i.local_name != "*"
+                        && (i.module_path.contains("::") || java && i.module_path.contains('.'))
+                };
                 for im in f.imports.iter().filter(used) {
                     let root = im.module_path.split("::").next().unwrap_or("");
                     if matches!(root, "std" | "core" | "alloc")

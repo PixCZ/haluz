@@ -16,6 +16,12 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     let e_at: HashMap<Id, (Id, usize)> = inp.e_at.iter().map(|&(e, s, at)| (e, (s, at))).collect();
     let sym_owner = Relation::from_iter(inp.sym_owner.iter().copied());
     let owner_of = |s: Id| get(&sym_owner, s);
+    // Java: whether method `s` can take `n` arguments (JLS 15.12.2.1); one of unknown arity can.
+    let takes = |s: Id, n: Option<&usize>| match (inp.arity.get(&s), n) {
+        (Some(&(params, true)), Some(&n)) => n + 1 >= params,
+        (Some(&(params, false)), Some(&n)) => n == params,
+        _ => true,
+    };
     // `EName(e, n), EAt(e, s, at)` keyed by `(s, n)`.
     let name_at: ByPair<(Id, usize)> = Relation::from_iter(
         inp.e_name
@@ -162,6 +168,22 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
                 .map(|&(_, of, v)| (of, v)),
         ),
     );
+    // Java: a class nested in another reads the outer class's fields by their bare names.
+    // FieldT(t, f, ft) <- Flag(java), Outer(t, o), FieldT(o, f, ft), !FieldT(t, f, _).
+    // FieldV(t, f, v) <- Flag(java), Outer(t, o), FieldV(o, f, v), !FieldV(t, f, _).
+    // shortcut: `inner.f` of a value of the nested type reads the outer field too.
+    let with_outer = |own: ByPair<Id>| -> ByPair<Id> {
+        let mut v: Vec<((Id, Id), Id)> = own.iter().copied().collect();
+        for &(t, o) in inp.type_outer.iter().filter(|_| k.java) {
+            let of_o = own.iter().filter(|x| x.0.0 == o);
+            v.extend(
+                of_o.filter(|x| get(&own, (t, x.0.1)).next().is_none())
+                    .map(|&((_, fl), ft)| ((t, fl), ft)),
+            );
+        }
+        Relation::from_vec(v)
+    };
+    let (field_t, field_v) = (with_outer(field_t), with_outer(field_v));
     // FieldName(o, f) <- FieldT(o, f, _).
     // FieldName(o, f) <- FieldV(o, f, _).
     let field_name: ByPair<()> = Relation::from_iter(
@@ -500,9 +522,11 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
             && let Some(&(s, _)) = e_at.get(&e)
         {
             let before = seeds.len();
+            let argc = inp.e_argc.get(&e);
             for ow in owner_of(s) {
-                let rs = (method_of.iter())
-                    .filter(|&&(t, m2, r, _)| t == ow && m2 == mm && r != k.empty);
+                let rs = (method_of.iter()).filter(|&&(t, m2, r, s2)| {
+                    t == ow && m2 == mm && r != k.empty && takes(s2, argc)
+                });
                 seeds.extend(rs.map(|&(_, _, r, _)| (e, r)));
             }
             if k.java
@@ -510,8 +534,24 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
                 && let Some(&fi) = inp.e_file.get(e as usize)
             {
                 let here = |t: Id| inp.type_in.contains(&(fi, t));
+                let rs = (inp.method.iter()).filter(|&&(t, m2, r, s2)| {
+                    m2 == mm && r != k.empty && here(t) && takes(s2, argc)
+                });
+                seeds.extend(rs.map(|&(_, _, r, _)| (e, r)));
+            }
+            // ... with none there, a static member the file imports (`import static p.T.m;`).
+            // ExprType(e, r) <- Flag(java), Need(e), ECallFree(e, m), (none above), EFile(e, fi),
+            //     ImportStatic(fi, m or "", t), Method(t, m, r, _), (!r.is_empty()).
+            if k.java
+                && seeds.len() == before
+                && let Some(&fi) = inp.e_file.get(e as usize)
+            {
+                let imported = |t: Id| {
+                    (inp.static_imp.iter())
+                        .any(|&(f2, m2, t2)| f2 == fi && t2 == t && (m2 == mm || m2 == k.empty))
+                };
                 let rs = (inp.method.iter())
-                    .filter(|&&(t, m2, r, _)| m2 == mm && r != k.empty && here(t));
+                    .filter(|&&(t, m2, r, _)| m2 == mm && r != k.empty && imported(t));
                 seeds.extend(rs.map(|&(_, _, r, _)| (e, r)));
             }
         }
@@ -710,8 +750,37 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     );
     let ret_bound: ByPair<Id> =
         Relation::from_join(&rs_p, &bound_by_sp, |&(s, _), &r, &b| ((r, s), b));
+    // Java: a type's arguments for an ancestor further up, through each supertype's own
+    // (`Impl extends Mid<Post, Impl>`, `Mid<C, B> extends Top<C, B>`: `Top`'s `B` is `Impl`).
+    // SuperArg(h, d2, i2, a) <- Flag(java), SuperArg(h, d, i, a), SuperArg(d, d2, i2, p),
+    //     TypeParam(d, i, p).
+    // SuperArg(h, d2, i2, x) <- Flag(java), SuperArg(h, d, _, _), SuperArg(d, d2, i2, x),
+    //     !TypeParam(d, _, x).
+    let mut super_args: Vec<(Id, Id, usize, Id)> = inp.super_arg.clone();
+    if k.java {
+        for _ in 0..8 {
+            let mut more = Vec::new();
+            for &(h, d, i, a) in &super_args {
+                for &(_, d2, i2, x) in inp.super_arg.iter().filter(|t| t.0 == d) {
+                    let param = inp.type_param.iter().find(|t| t.0 == d && t.2 == x);
+                    let new = match param {
+                        Some(&(_, j, _)) if j == i => Some((h, d2, i2, a)),
+                        Some(_) => None,
+                        None => Some((h, d2, i2, x)),
+                    };
+                    more.extend(new.filter(|n| !super_args.contains(n)));
+                }
+            }
+            more.sort_unstable();
+            more.dedup();
+            if more.is_empty() {
+                break;
+            }
+            super_args.extend(more);
+        }
+    }
     let super_arg: Relation<((Id, Id, usize), Id)> =
-        Relation::from_iter(inp.super_arg.iter().map(|&(t, s, i, a)| ((t, s, i), a)));
+        Relation::from_iter(super_args.iter().map(|&(t, s, i, a)| ((t, s, i), a)));
     let alias: Relation<(Id, Id)> = Relation::from_iter(inp.alias.iter().copied());
 
     let need_cb: Relation<(Id, (Id, Id, usize, usize))> = Relation::from_iter(
@@ -788,12 +857,52 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
         (need_call_e.iter().copied())
             .chain(need_field.iter().map(|&(b, (e, _))| (b, e)))
             .chain(need_bound.iter().copied())
+            .chain(inp.e_cb.iter().map(|&(e, b, ..)| (b, e)))
+            .chain(need_elem.iter().copied())
             .filter(|_| k.java),
     );
     let mut it = Iteration::new();
     let et = it.variable::<(Id, Id)>("expr_type");
     let env = it.variable::<((Id, Id), Id)>("type_param_binding");
+    // Each method's owner's type parameters, by the method's `(r, s)`.
+    let ret_tp_all: ByPair<(Id, usize, Id)> = Relation::from_iter(
+        Relation::from_join(&rs_d, &type_param_by_t, |&d, &(r, s), &(i, p)| {
+            ((r, s), (d, i, p))
+        })
+        .iter()
+        .filter(|_| k.java)
+        .copied(),
+    );
+    let env_tp_at = it.variable::<((Id, Id), (Id, usize, Id))>("owner_type_param_at");
+    let env_tp_own = it.variable::<((Id, usize), (Id, Id))>("owner_type_param_own");
+    let env_tp_t = it.variable::<(Id, (Id, Id, usize, Id))>("owner_type_param_by_type");
+    let env_tp_sup = it.variable::<((Id, Id, usize), (Id, Id))>("owner_type_param_super");
+    let wrapped_keys: Relation<Id> = Relation::from_iter(f.wrapped.iter().map(|&(t, _)| t));
+    let need_cb0: Relation<(Id, Id)> = Relation::from_iter(
+        (inp.e_cb.iter())
+            .filter(|&&(e, _, _, _, j)| k.java && j == 0 && needed(&e))
+            .map(|&(e, b, ..)| (b, e)),
+    );
+    let cb0_at = it.variable::<(Id, Id)>("lambda_on_type");
+    let cb0_plain = it.variable::<(Id, Id)>("lambda_on_unwrapped_type");
+    let cb0_lib = it.variable::<(Id, Id)>("lambda_on_library_type");
     let env_by_e = it.variable::<(Id, (Id, Id))>("type_param_binding_by_expr");
+    let env_up = it.variable::<((Id, Id), Id)>("type_param_binding_read_through");
+    let rebinds: Relation<(Id, Id)> = {
+        let mut v: Vec<(Id, Id)> = Vec::new();
+        if k.java {
+            let calls = (inp.e_call.iter().map(|&(e, _, mm)| (e, mm)))
+                .chain(inp.e_call_free.iter().copied())
+                .filter(|(e, _)| needed(e));
+            for (e, mm) in calls {
+                v.extend(inp.meth_tp.iter().filter(|t| t.0 == mm).map(|t| (e, t.1)));
+                for &(o, ..) in inp.method.iter().filter(|x| x.1 == mm) {
+                    v.extend(get(&type_param_by_t, o).map(|(_, p)| (e, p)));
+                }
+            }
+        }
+        Relation::from_vec(v)
+    };
     let et_pair = it.variable::<((Id, Id), ())>("expr_type_pair");
     env.extend(env_seed);
     let et_by_t = it.variable::<(Id, Id)>("expr_type_by_type");
@@ -815,6 +924,17 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     let call_at_h = it.variable::<((Id, Id), (Id, Id))>("call_on_head");
     let ret_val_at = it.variable::<(Id, Id)>("returned_value");
     let ret_of = it.variable::<((Id, Id), (Id, Id))>("ret_of");
+    let ret_of_raw = it.variable::<((Id, Id), (Id, Id))>("ret_of_any_arity");
+    let arity_bad: Relation<(Id, Id)> = Relation::from_iter(
+        (inp.e_call.iter())
+            .filter(|_| k.java)
+            .flat_map(|&(e, _, mm)| {
+                let argc = inp.e_argc.get(&e);
+                (inp.method.iter())
+                    .filter(move |&&(_, m2, _, s)| m2 == mm && !takes(s, argc))
+                    .map(move |&(.., s)| (e, s))
+            }),
+    );
     let ret_of_r = it.variable::<(Id, (Id, Id))>("ret_of_by_return");
     let proj_arg = Relation::from_vec(proj_arg);
     let proj_arg_t = it.variable::<(Id, (Id, Id))>("rust_proj_arg_type");
@@ -822,6 +942,7 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     let no_elem_at = it.variable::<(Id, Id)>("item_of_type");
     let item_h = it.variable::<(Id, Id)>("item_of_head");
     let pass_own = it.variable::<(Id, (Id, Id))>("passthrough_without_own_method");
+    let pass_at = it.variable::<(Id, Id)>("passthrough_on_type");
     let proj_at = it.variable::<(Id, (Id, Id))>("self_proj_receiver");
     let proj_t = it.variable::<((Id, Id), Id)>("self_proj_by_type");
     let proj_h = it.variable::<((Id, Id), Id)>("self_proj_by_head");
@@ -897,6 +1018,13 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
             }
             false => et.from_join(&elem_at, &f.elem, |_, &e, &el| (e, el)),
         }
+        // Java: the facts write a lambda's parameter as an element of what the lambda is
+        // mapped over; of a wrapper's value (`Optional<User>` reads as `User`) it is the value.
+        // ExprType(e, t) <- Flag(java), Need(e), EElem(e, b), ExprType(b, t), !Elem(t, _).
+        // shortcut: a repository type that is `Iterable` gives itself, not its element.
+        if k.java {
+            et.from_antijoin(&elem_at, &elem_keys, |&t, &e| (e, t));
+        }
         // Rust: an element of a type with an `Iterator` / `IntoIterator` impl is its `Item`.
         // ExprType(e, it) <- Flag(4), Need(e), EElem(e, b), ExprType(b, t), !Elem(t, _),
         //     AssocTy(head(t), "Iterator", "Item", it).
@@ -933,12 +1061,23 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
         // A type's own method wins over the passthrough guess (Rust: `Orders.into_iter`).
         // ExprType(e, t) <- Need(e), ECall(e, b, m), Passthrough(m), ExprType(b, t),
         //     !(Flag(4), MethodOf(head(t), m, r, _), (!r.is_empty())).
-        match k.trait_supers {
-            true => {
+        // Java: the session's table of library methods that keep the element type, on a
+        // wrapper (`Optional<User>`) or a type the repository does not declare; a repository
+        // type has only its own methods.
+        // ExprType(e, t) <- Flag(java), Need(e), ECall(e, b, m), Passthrough(m), ExprType(b, t),
+        //     !MethodOf(head(t), m, r, _), (Wrapped(t, _) or !TypeDecl(head(t))).
+        match (k.trait_supers, k.java) {
+            (true, _) => {
                 pass_own.from_antijoin(&call_at_h, &ret_keys, |&(_, mm), &(e, t)| (mm, (e, t)));
                 et.from_join(&pass_own, &pass_m, |_, &(e, t), _| (e, t));
             }
-            false => et.from_join(&et, &need_pass, |_, &t, &e| (e, t)),
+            (_, true) => {
+                pass_own.from_antijoin(&call_at_h, &ret_keys, |&(_, mm), &(e, t)| (mm, (e, t)));
+                pass_at.from_join(&pass_own, &pass_m, |_, &(e, t), _| (t, e));
+                et.from_join(&pass_at, &f.wrapped, |&t, &e, _| (e, t));
+                et.from_antijoin(&pass_at, &declared_t, |&t, &e| (e, t));
+            }
+            _ => et.from_join(&et, &need_pass, |_, &t, &e| (e, t)),
         }
         // ExprType(e, t) <- Need(e), ECallFree(e, m), RetVal(m, s, v), !SymOwner(s, _),
         //     ExprType(v, t).
@@ -949,9 +1088,13 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
         //     MethodOf(h, m, r, s), (!r.is_empty()).
         call_at.from_join(&et, &need_call, |_, &t, &(e, mm)| (t, (e, mm)));
         call_at_h.from_join(&call_at, &f.head, |&t, &(e, mm), &h| ((h, mm), (e, t)));
-        ret_of.from_join(&call_at_h, &method_ret, |_, &(e, t), &(r, s)| {
-            ((r, s), (e, t))
+        // Java: only a method that can take the call's arguments (an inherited overload of
+        // another arity is another method).
+        // RetOf(e, t, r, s) additionally needs !(Flag(java), EArgc(e, n), Arity(s, ..), !Takes(s, n)).
+        ret_of_raw.from_join(&call_at_h, &method_ret, |_, &(e, t), &(r, s)| {
+            ((e, s), (r, t))
         });
+        ret_of.from_antijoin(&ret_of_raw, &arity_bad, |&(e, s), &(r, t)| ((r, s), (e, t)));
         ret_of_r.from_map(&ret_of, |&((r, _), (e, t))| (r, (e, t)));
         // ExprType(e, r) <- RetOf(e, _, r, _), (head(r) != "Self").
         et.from_antijoin(&ret_of_r, &self_heads, |&r, &(e, _)| (e, r));
@@ -1023,13 +1166,46 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
         // Java: a value typed by a method's type parameter is of the type the call binds it
         // to, also read through the call's result (`b.map(new C2()).get()`).
         // Env(e, p, a) <- TpArg(x, e, p), ExprType(x, a).
-        // Env(e2, p, a) <- Env(e, p, a), (e2 reads through e).
+        // Env(e2, p, a) <- Env(e, p, a), (e2 reads through e), !Rebinds(e2, p).
+        // Rebinds(e, p) <- (the call e of m), (MethTp(m, p, _, _) or (Method(o, m, _, _),
+        //     TypeParam(o, _, p))).    (a call binds its own method's and owner's parameters)
         // ExprType(e, a) <- ExprType(e, p), Env(e, p, a).
         if k.java {
+            // A method's owner's type parameters are the receiver's arguments for them
+            // (`List<T>` of `findAll()` on a `JpaRepository<User, Long>`: `T` is `User`).
+            // Env(e, p, a) <- RetOf(e, t, _, s), SymOwner(s, d), TypeParam(d, i, p),
+            //     (head(t) == d), let Some(a) = targ(t, i).
+            // Env(e, p, a) <- RetOf(e, t, _, s), SymOwner(s, d), TypeParam(d, i, p),
+            //     let h = head(t), SuperArg(h, d, i, a).
+            env_tp_at.from_join(&ret_of, &ret_tp_all, |_, &(e, t), &(d, i, p)| {
+                ((t, d), (e, i, p))
+            });
+            env_tp_own.from_join(&env_tp_at, &f.head_pair, |&(t, _), &(e, i, p), _| {
+                ((t, i), (e, p))
+            });
+            env.from_join(&env_tp_own, &f.targ, |_, &ep, &a| (ep, a));
+            env_tp_t.from_map(&env_tp_at, |&((t, d), (e, i, p))| (t, (e, d, i, p)));
+            env_tp_sup.from_join(&env_tp_t, &f.head, |_, &(e, d, i, p), &h| {
+                ((h, d, i), (e, p))
+            });
+            env.from_join(&env_tp_sup, &super_arg, |_, &ep, &a| (ep, a));
+            // A lambda passed to a library method takes what the receiver holds: a wrapper's
+            // value (`Optional<User>`), an outside collection's element.
+            // ExprType(e, x) <- ECb(e, b, _, _, 0), ExprType(b, t), Wrapped(t, x).
+            // ExprType(e, el) <- ECb(e, b, _, _, 0), ExprType(b, t), !Wrapped(t, _),
+            //     !TypeDecl(head(t)), let Some(el) = elem(t).
+            cb0_at.from_join(&et, &need_cb0, |_, &t, &e| (t, e));
+            et.from_join(&cb0_at, &f.wrapped, |_, &e, &x| (e, x));
+            cb0_plain.from_antijoin(&cb0_at, &wrapped_keys, |&t, &e| (t, e));
+            cb0_lib.from_antijoin(&cb0_plain, &declared_t, |&t, &e| (t, e));
+            et.from_join(&cb0_lib, &f.elem, |_, &e, &el| (e, el));
             env.from_join(&et, &tp_arg, |_, &a, &(e, p)| ((e, p), a));
             env_by_e.from_map(&env, |&((e, p), a)| (e, (p, a)));
-            env.from_join(&env_by_e, &need_up, |_, &(p, a), &e2| ((e2, p), a));
-            et_pair.from_map(&et, |&(e, t)| ((e, t), ()));
+            env_up.from_join(&env_by_e, &need_up, |_, &(p, a), &e2| ((e2, p), a));
+            env.from_antijoin(&env_up, &rebinds, |&ep, &a| (ep, a));
+            // ... by the type's head: `Optional<T>` (a wrapper `head` sees through) too.
+            // ExprType(e, a) <- ExprType(e, t), let p = head(t), Env(e, p, a).
+            et_pair.from_join(&et_by_t, &f.head, |_, &e, &h| ((e, h), ()));
             et.from_join(&et_pair, &env, |&(e, _), _, &a| (e, a));
         }
         // Java: the facts drop an index (`grid[0][0].m()` has the receiver `grid`): a value of
@@ -1087,7 +1263,9 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
         }
     }
     // Ext(e) <- Need(e), ECall(e, b, _), ExprType(b, t), let h = head(t), !TypeDecl(h).
-    for &(e, b, _) in inp.e_call.iter().filter(|(e, _, _)| needed(e)) {
+    // (Java: a type no loaded file declares may be the package's own; its result stays a
+    // receiver of unknown type, counted as the matcher counts it.)
+    for &(e, b, _) in inp.e_call.iter().filter(|(e, _, _)| needed(e) && !k.java) {
         if undeclared_head(b) {
             ext_seed.push((e, ()));
         }
@@ -1106,7 +1284,7 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
         }
     }
     // Ext(e) <- Need(e), EField(e, b, _), ExprType(b, t), let h = head(t), !TypeDecl(h).
-    for &(e, b, _) in inp.e_field.iter().filter(|(e, _, _)| needed(e)) {
+    for &(e, b, _) in inp.e_field.iter().filter(|(e, _, _)| needed(e) && !k.java) {
         if undeclared_head(b) {
             ext_seed.push((e, ()));
         }
@@ -1158,8 +1336,9 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     let type_ref =
         |e: Id| (name_of.get(&e)).is_some_and(|&n| bare_name(e) && is_type_name(ty_name(e, n)));
     let mut elem_guess: HashSet<(Id, Id)> = HashSet::new();
-    // Java writes an element as one too (an array's is typed above; `xs.get(0)` is a call).
-    if k.only && !k.dart && !k.java {
+    // Java: a library collection read as its element (`queue.take().getLogo()` keeps the
+    // queue's type), but for the collection's own methods (`orders.size()`).
+    if k.only && !k.dart && !k.own_coll {
         let rt = Relation::from_iter(
             (recv_t.iter().copied())
                 .filter(|&(t, _)| !get(&f.head, t).any(|h| set(&type_decl, h)))
@@ -1325,6 +1504,62 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
         if !pick.is_empty() {
             recv_ty.retain(|&(rc, _)| rc != *c);
             recv_ty.extend(pick.into_iter().map(|t| (*c, t)));
+        }
+    }
+    // Java: a call on a receiver of unknown type, in a chain: when every method of the name in
+    // the loaded files returns the one type, the next call is probably on it.
+    // Blind(e, h) <- Flag(java), ECall(e, b, m), !ExprType(e, _), !ExprType(b, _),
+    //     (Blind(b, x), MethodOf(x, m, r, _) or !Blind(b, _), Method(_, m, r, _)), let h = head(r),
+    //     TypeDecl(h), (one such h).
+    // RecvTy(c, h), BlindCall(c) <- Flag(java), CallRecv(c, e), !RecvTy(c, _), Blind(e, h).
+    let mut blind_calls: HashSet<Id> = HashSet::new();
+    if k.java {
+        let untyped = |e: Id| get(&expr_type, e).next().is_none();
+        let one_head = |rets: Vec<Id>| -> Option<Id> {
+            let mut hs: Vec<Id> = (rets.into_iter().flat_map(|r| get(&f.head, r)))
+                .filter(|&h| h != k.empty)
+                .collect();
+            hs.sort_unstable();
+            hs.dedup();
+            match hs.as_slice() {
+                [h] if set(&type_decl, *h) => Some(*h),
+                _ => None,
+            }
+        };
+        let blind = |e0: Id| -> Option<Id> {
+            // The chain of calls below `e0` with no type, innermost last.
+            let (mut chain, mut e) = (Vec::new(), e0);
+            while let Some(&(_, b, mm)) =
+                (inp.e_call.iter()).find(|x| x.0 == e && untyped(e) && chain.len() < 4)
+            {
+                chain.push(mm);
+                e = b;
+            }
+            if chain.is_empty() || !untyped(e) {
+                return None;
+            }
+            let mut on: Option<Id> = None;
+            for &mm in chain.iter().rev() {
+                let rets: Vec<Id> = match on {
+                    Some(x) => (method_of.iter())
+                        .filter(|&&(t, m2, r, _)| t == x && m2 == mm && r != k.empty)
+                        .map(|&(_, _, r, _)| r)
+                        .collect(),
+                    None => (inp.method.iter())
+                        .filter(|&&(_, m2, r, _)| m2 == mm && r != k.empty)
+                        .map(|&(_, _, r, _)| r)
+                        .collect(),
+                };
+                on = Some(one_head(rets)?);
+            }
+            on
+        };
+        let had: HashSet<Id> = recv_ty.iter().map(|&(c, _)| c).collect();
+        for &(c, e) in inp.call_recv.iter().filter(|(c, _)| !had.contains(c)) {
+            if let Some(h) = blind(e) {
+                recv_ty.push((c, h));
+                blind_calls.insert(c);
+            }
         }
     }
     // Java: of a receiver's several types (an intersection's bounds, a conditional's operands)
@@ -1725,14 +1960,18 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     // Hit(c, 0) <- Flag(java), Query(o, m), RecvTy(c, x), First(x, o).
     // Hit(c, 1) <- Flag(java), Query(o, m), RecvTy(c, x), First(x, f), !NonVirt(f), !NonVirt(o),
     //     !SuperCall(c), (Sub(o, x) or Sub(f, o)).
-    let declares = |t: Id| inp.method.iter().any(|&(ow, mm, _, _)| ow == t && mm == m);
+    let declares_for = |c: Id, t: Id| {
+        let argc = inp.call_argc.get(&c);
+        (inp.method.iter()).any(|&(ow, mm, _, s)| ow == t && mm == m && takes(s, argc))
+    };
     let non_virt = |t: Id| {
         let mut syms = (inp.method.iter())
             .filter(|&&(ow, mm, _, _)| ow == t && mm == m)
             .map(|&(.., s)| s);
         syms.all(|s| inp.static_sym.contains(&s) || inp.private_sym.contains(&s))
     };
-    let java_first = |x: Id| -> Vec<Id> {
+    let java_first = |c: Id, x: Id| -> Vec<Id> {
+        let declares = |t: Id| declares_for(c, t);
         let (mut cur, mut seen) = (x, vec![x]);
         loop {
             if declares(cur) {
@@ -1764,7 +2003,7 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
     };
     for &(c, x) in recv_ty.iter().filter(|_| k.bare.is_none()) {
         if k.java && !is_o(x) && k.any != Some(x) {
-            let first = java_first(x);
+            let first = java_first(c, x);
             if !first.is_empty() {
                 hits.extend(java_hit(c, x, &first).map(|l| (c, l, x)));
                 continue;
@@ -2228,7 +2467,7 @@ pub(super) fn solve(inp: &Input, f: &Funcs, k: &Consts) -> (Vec<Ruled>, Vec<Id>,
                     || elem_guess.contains(&(h.0, h.2)))
         };
         if h.1 == 0 && (multi.contains(&h.0) || aliased())
-            || h.1 < 2 && (k.lex_open.contains(&h.0) || guess())
+            || h.1 < 2 && (k.lex_open.contains(&h.0) || guess() || blind_calls.contains(&h.0))
         {
             h.1 = 3;
         }

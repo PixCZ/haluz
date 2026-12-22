@@ -317,7 +317,12 @@ impl QuerySession {
         meant: Option<&str>,
     ) -> (usize, usize) {
         self.rules_cut |= self.rules_unjudged;
-        let def_files: Vec<(PathBuf, usize)> = (defs.iter())
+        // Java: the owner's name is pinned where its own definitions are; an inherited one's
+        // file (a supertype's) may mean another type by that name.
+        let own = |d: &&MatchedDef| {
+            lang != LangId::Java || owner.is_none() || d.def.owner_type.as_deref() == owner
+        };
+        let def_files: Vec<(PathBuf, usize)> = (defs.iter().filter(own))
             .map(|d| (d.path.clone(), d.def.span.start_byte))
             .collect();
         let owners: Vec<String> = (defs.iter())
@@ -340,6 +345,7 @@ impl QuerySession {
             headers,
             meant,
             pin: None,
+            owners: &owners,
         };
         let (mut found, unresolved) = self.rule_calls(owner, symbol, lang, q);
         // C++ overloads: a query's argument types keep the calls that can take them, as the

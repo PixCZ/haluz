@@ -232,6 +232,15 @@ pub(super) struct Input {
     /// Java: `MethTp(m, p, j, i)`: a method named `m` declares the type parameter `p` (its
     /// `i`-th), which its parameter `j` is typed by (`usize::MAX`: none named here).
     pub(super) meth_tp: Vec<(Id, Id, usize, usize)>,
+    /// Java: `Outer(t, o)`: type `t` is declared inside type `o`; `ImportStatic(fi, m, t)`:
+    /// file `fi` imports the static member `m` of type `t` (`""`: every one).
+    pub(super) type_outer: Vec<(Id, Id)>,
+    pub(super) static_imp: Vec<(Id, Id, Id)>,
+    /// Java: `Arity(s, n, v)`: method `s` takes `n` parameters, the last one variable (`v`);
+    /// `EArgc(e, n)`, `CallArgc(c, n)`: the call expression `e` / site `c` passes `n` arguments.
+    pub(super) arity: HashMap<Id, (usize, bool)>,
+    pub(super) e_argc: HashMap<Id, usize>,
+    pub(super) call_argc: HashMap<Id, usize>,
     /// Dart: `ExtSees(fi, d)`, file `fi` imports library `d` (with a prefix or not) as the
     /// combinators let the queried extension through; `Heritage(t, bases, mixins)`, the types
     /// whose bodies `t` inherits: its superclass (a mixin's `on` types) and its mixins in order.
@@ -265,6 +274,10 @@ pub(super) struct Builder<'a> {
     /// Java: the first symbol id of the file being loaded; how deep `java_args` is.
     pub(super) sym_base: Id,
     pub(super) arg_depth: u8,
+    /// Java: the sites of one file by name (`java_args`), and the chain links already read,
+    /// by the link and the symbol it is read in.
+    pub(super) sites: (usize, HashMap<&'a str, Vec<&'a CallSite>>),
+    pub(super) chain_memo: HashMap<(*const ReceiverExpr, Id), Id>,
     /// Rust: trait-only supertypes and enum variant / tuple-struct fields.
     pub(super) trait_supers: bool,
     /// Rust: `Generics::rust_star` of the file being loaded.
@@ -395,6 +408,19 @@ impl<'a> Builder<'a> {
             return e;
         }
         let b = recv.map(|r| self.recv(r, s, at));
+        self.call_on(b, recv, m, s, at, argc)
+    }
+
+    /// The call `m(..)` on the value `b` (written `recv`).
+    fn call_on(
+        &mut self,
+        b: Option<Id>,
+        recv: Option<&'a ReceiverExpr>,
+        m: &'a str,
+        s: Id,
+        at: usize,
+        argc: Option<usize>,
+    ) -> Id {
         // Go: `g()` may call a variable `g` of function type.
         let v = (self.go && b.is_none()).then(|| self.name(m, s, at));
         let e = self.node(s, at);
@@ -420,6 +446,7 @@ impl<'a> Builder<'a> {
             }
         }
         if let Some(n) = argc.filter(|_| self.java) {
+            self.i.e_argc.insert(e, n);
             self.java_args(e, name, n, s, at);
         }
         e
@@ -438,9 +465,18 @@ impl<'a> Builder<'a> {
         };
         let sym = s.checked_sub(self.sym_base).map(|i| i as usize);
         let sym = sym.filter(|&i| i < f.symbols.len());
-        let site: Option<&'a CallSite> = (f.calls.iter())
-            .filter(|c| c.callee_name == name && c.args.len() == argc && c.enclosing_symbol == sym)
-            .min_by_key(|c| c.byte_offset.abs_diff(at));
+        // The file's sites by name, read once: a chain has a link per call.
+        if self.sites.0 != self.fi || self.sites.1.is_empty() {
+            let mut by: HashMap<&'a str, Vec<&'a CallSite>> = HashMap::new();
+            for c in &f.calls {
+                by.entry(c.callee_name.as_str()).or_default().push(c);
+            }
+            self.sites = (self.fi, by);
+        }
+        let site: Option<&'a CallSite> = (self.sites.1.get(name).into_iter().flatten())
+            .filter(|c| c.args.len() == argc && c.enclosing_symbol == sym)
+            .min_by_key(|c| c.byte_offset.abs_diff(at))
+            .copied();
         let Some(site) = site.filter(|_| self.arg_depth < 3) else {
             return;
         };
@@ -510,6 +546,52 @@ impl<'a> Builder<'a> {
                 }
                 e
             }
+            // Java `f.fetch("k", Basic.class)` of `<T> Optional<T> fetch(String, Class<T>)`: the
+            // result with the class for `T`; of any other method, the call's own result
+            // (`LoggerFactory.getLogger(Other.class)` is no `Other`).
+            ReceiverExpr::Lookup {
+                receiver,
+                method,
+                arg_count,
+                class,
+            } if self.java => {
+                let e = self.call(receiver.as_deref(), method, s, at, Some(*arg_count));
+                let files = self.homes.map_or(&[][..], |h| h.files);
+                let named = || {
+                    (files.iter().flat_map(|(f, _)| &f.symbols)).filter(|sym| sym.name == *method)
+                };
+                // A library's data client or JPA (`em.find(User.class, id)`) and
+                // `getAnnotation(A.class)` give the class too, as the matcher's list has it.
+                let library = match *arg_count {
+                    1 => matches!(method.as_str(), "getAnnotation" | "getDeclaredAnnotation"),
+                    _ => matches!(
+                        method.as_str(),
+                        "fetch" | "get" | "list" | "listAll" | "find" | "getReference"
+                    ),
+                };
+                let result = (named())
+                    .find_map(|sym| {
+                        let t = crate::resolve::infer::class_param(sym)?;
+                        let raw = &sym.return_type.as_ref()?.raw;
+                        Some(crate::resolve::infer::apply_subst(
+                            raw,
+                            &[(t, class.clone())],
+                        ))
+                    })
+                    .or_else(|| (library && named().next().is_none()).then(|| class.clone()));
+                match result {
+                    Some(r) => {
+                        let x = self.node(s, at);
+                        self.at = at;
+                        let t = self.t_owned(r);
+                        self.i.e_ty.push((x, t));
+                        self.how_ty.insert(x, "class literal");
+                        self.i.e_alt.push((x, e));
+                        x
+                    }
+                    None => e,
+                }
+            }
             ReceiverExpr::Constructed(t) | ReceiverExpr::Lookup { class: t, .. } => {
                 let e = self.ty(t, s, at);
                 self.how_ty.insert(e, "new");
@@ -518,6 +600,49 @@ impl<'a> Builder<'a> {
             ReceiverExpr::Cast(t) => {
                 let e = self.ty(t, s, at);
                 self.how_ty.insert(e, "cast");
+                e
+            }
+            // Java: a chain is walked link by link, each read once per symbol: a long one
+            // (`b.attr(..).attr(..)`, a thousand links, with a lambda per link that names the
+            // chain before it) neither recurses nor is rebuilt per lambda.
+            ReceiverExpr::CallChain { .. } if self.java => {
+                let (mut links, mut cur, mut base) = (Vec::new(), r, None);
+                loop {
+                    if let Some(&e) = self.chain_memo.get(&(std::ptr::from_ref(cur), s)) {
+                        base = Some(e);
+                        break;
+                    }
+                    match cur {
+                        ReceiverExpr::CallChain {
+                            receiver: Some(inner),
+                            ..
+                        } => {
+                            links.push(cur);
+                            cur = inner.as_ref();
+                        }
+                        _ => break,
+                    }
+                }
+                let mut e = match (base, cur) {
+                    (Some(e), _) => e,
+                    (
+                        None,
+                        ReceiverExpr::CallChain {
+                            method, arg_count, ..
+                        },
+                    ) => self.call(None, method, s, at, Some(*arg_count)),
+                    (None, other) => self.recv(other, s, at),
+                };
+                self.chain_memo.insert((std::ptr::from_ref(cur), s), e);
+                for link in links.into_iter().rev() {
+                    if let ReceiverExpr::CallChain {
+                        method, arg_count, ..
+                    } = link
+                    {
+                        e = self.call_on(Some(e), None, method, s, at, Some(*arg_count));
+                        self.chain_memo.insert((std::ptr::from_ref(link), s), e);
+                    }
+                }
                 e
             }
             ReceiverExpr::CallChain {
@@ -579,6 +704,9 @@ impl<'a> Builder<'a> {
     // shortcut: interfaces are found by simple name, and an abstract method inherited from a
     // superinterface is not counted; pin the name if two packages declare the interface.
     fn sam_param(&self, fn_type: &str, j: usize) -> Option<String> {
+        if !self.java {
+            return None;
+        }
         let base = base_name(fn_type);
         let pt = self.sams.get(base)?.params.get(j)?.type_ref.as_ref()?;
         let pt = pt.raw.trim();
@@ -680,7 +808,8 @@ impl<'a> Builder<'a> {
             // Java: `Cons<C1> k = c -> ..`: the lambda's parameter is the interface method's.
             TypeSource::FnParam { fn_type, index } if self.java => {
                 let e = self.node(s, at);
-                if let Some(t) = self.sam_param(fn_type, *index) {
+                let lib = || callback_param_type(fn_type, *index).map(|t| t.raw);
+                if let Some(t) = self.sam_param(fn_type, *index).or_else(lib) {
                     self.at = at;
                     let t = self.t_owned(t);
                     self.i.e_ty.push((e, t));
@@ -749,6 +878,19 @@ impl<'a> Builder<'a> {
             }
             self.i.type_decl.push(tn);
             self.i.type_in.push((fi, tn));
+            if self.java {
+                let inside = |o: &&crate::ir::TypeDef| {
+                    !std::ptr::eq(*o, t)
+                        && o.span.start_byte <= t.span.start_byte
+                        && t.span.end_byte <= o.span.end_byte
+                };
+                for o in f.types.iter().filter(inside) {
+                    self.at = o.span.start_byte;
+                    let on = self.t(&o.name);
+                    self.i.type_outer.push((tn, on));
+                }
+                self.at = t.span.start_byte;
+            }
             // FnIn(d, t, t) <- Flag(go), FileDir(fi, d), TypeDef(fi, t).    (a conversion `t(x)`)
             // Dart: the unnamed constructor `T()`, `p.T()`.
             if self.go || self.dart {
@@ -904,9 +1046,29 @@ impl<'a> Builder<'a> {
             }
         }
         // Dart: prefixes and visible libraries come with the file's context (`PkgRef`, `Sees`).
-        for im in f.imports.iter().filter(|_| !self.dart) {
+        let dart = self.dart;
+        for im in f.imports.iter().filter(|_| !dart) {
             let l = self.s.id(&im.local_name);
             self.i.import_in.push((top, l));
+            // ImportStatic(fi, m, t) <- Flag(java), `import static p.T.m;` / `import static p.T.*;`.
+            if self.java {
+                self.at = 0;
+                let all = im
+                    .module_path
+                    .strip_prefix(crate::lang::csharp::STATIC_USING);
+                match (all, im.module_path.rsplit_once('.')) {
+                    (Some(_), _) => {
+                        let t = self.t(&im.local_name);
+                        let any = self.s.id("");
+                        self.i.static_imp.push((fi, any, t));
+                    }
+                    (None, Some((ty, m))) if m == im.local_name => {
+                        let t = self.t_owned(ty.to_string());
+                        self.i.static_imp.push((fi, l, t));
+                    }
+                    _ => {}
+                }
+            }
             // C++: an alias sharing a declared type's name is meant only where the homes say.
             let declared = || {
                 self.homes
@@ -969,6 +1131,8 @@ impl<'a> Builder<'a> {
                     // Java: a bare `run(c -> ..)` names a method (`ECbFree` reads `FnSym`).
                     if self.java {
                         self.i.fn_sym.push((name, id));
+                        let variadic = s.params.last().is_some_and(|p| p.is_variadic);
+                        self.i.arity.insert(id, (s.params.len(), variadic));
                         // MethTp(m, p, j, i) <- Flag(java), a method m's own type parameter.
                         for (ti, (p, _)) in s.decl.type_params.iter().enumerate() {
                             let pid = self.s.id(p);
@@ -1099,13 +1263,11 @@ impl<'a> Builder<'a> {
                 for (i, p) in s.params.iter().enumerate() {
                     let raw = p.type_ref.as_ref().map_or("", |t| t.raw.as_str());
                     for j in 0.. {
-                        // Java: a functional interface's method takes what the lambda does.
-                        let t = match self.java {
-                            true => self
-                                .sam_param(raw, j)
-                                .map(|t| crate::ir::TypeRef::from_raw(&t)),
-                            false => callback_param_type(raw, j),
-                        };
+                        // Java: a functional interface's method takes what the lambda does
+                        // (the repository's, else `java.util.function`'s by its name).
+                        let t = (self.sam_param(raw, j))
+                            .map(|t| crate::ir::TypeRef::from_raw(&t))
+                            .or_else(|| callback_param_type(raw, j));
                         let Some(t) = t else {
                             break;
                         };
@@ -1173,6 +1335,45 @@ impl<'a> Builder<'a> {
                 };
                 self.i.local.push((id, n, from, l.scope_span.end_byte, v));
             }
+            // Java: a method of a local or anonymous class reads the parameters and locals of
+            // the methods around it.
+            // Param(s, n, t) <- Flag(java), SymIn(s, o), Param(o, n, t), !ParamName(s, n).
+            // Local(s, n, d, hi, v) <- Flag(java), SymIn(s, o), Local(o, n, d, hi, v), !ParamName(s, n).
+            let java = self.java;
+            let around = |o: &&SymbolDef| {
+                java && !std::ptr::eq(*o, s)
+                    && o.span.start_byte <= s.span.start_byte
+                    && s.span.end_byte <= o.span.end_byte
+            };
+            let outer: Vec<&'a SymbolDef> = f.symbols.iter().filter(around).collect();
+            // The class's own field hides them (JLS 6.4.1), as its method's parameter does.
+            let fields: Vec<&str> = (f.types.iter())
+                .filter(|t| {
+                    Some(&t.name) == s.owner_type.as_ref()
+                        && t.span.start_byte <= s.span.start_byte
+                        && s.span.end_byte <= t.span.end_byte
+                })
+                .flat_map(|t| t.fields.iter().map(|fd| fd.name.as_str()))
+                .collect();
+            for o in outer {
+                let own = |n: &str| s.params.iter().any(|p| p.name == n) || fields.contains(&n);
+                for p in o.params.iter().filter(|p| !own(&p.name)) {
+                    let n = self.s.id(&p.name);
+                    self.i.param_name.push((id, n));
+                    if let Some(t) = &p.type_ref {
+                        self.at = o.span.start_byte;
+                        let t = self.t(&t.raw);
+                        self.i.param.push((id, n, t));
+                    }
+                }
+                let seen = |l: &&crate::ir::LocalBinding| l.name != RETURN_LOCAL && !own(&l.name);
+                for l in o.locals.iter().filter(seen) {
+                    let v = self.source(&l.source, id, l.decl_byte);
+                    let n = self.s.id(&l.name);
+                    let from = l.decl_byte.max(l.scope_span.start_byte);
+                    self.i.local.push((id, n, from, l.scope_span.end_byte, v));
+                }
+            }
         }
         self.tparams.clear();
     }
@@ -1219,6 +1420,8 @@ pub(super) struct Consts {
     pub(super) m: Id,
     pub(super) empty: Id,
     pub(super) passthrough: HashSet<Id>,
+    /// Java: the queried name is a collection's own method (`size`, `add`): no element's.
+    pub(super) own_coll: bool,
     pub(super) elem_methods: HashSet<Id>,
     /// Rust: the queried method is one the std collections have themselves.
     pub(super) coll_own: bool,
@@ -1290,6 +1493,9 @@ pub(super) struct Funcs {
     pub(super) wrapper: Relation<(Id, Id)>,
     /// `Array(t, el)`: the type text `t` is `el[]`.
     pub(super) array: Relation<(Id, Id)>,
+    /// `Wrapped(t, x)`: the type text `t` is a wrapper of `x` (`Optional<x>`), which `head`
+    /// sees through.
+    pub(super) wrapped: Relation<(Id, Id)>,
 }
 
 impl Funcs {
@@ -1304,6 +1510,7 @@ impl Funcs {
         let (mut wrapper_v, mut key_v, mut ret_v) = (Vec::new(), Vec::new(), Vec::new());
         let mut tuple_v = Vec::new();
         let mut array_v = Vec::new();
+        let mut wrapped_v = Vec::new();
         let (mut assoc_v, mut self_proj_v) = (Vec::new(), Vec::new());
         let mut i = 0;
         while let Some(t) = s.strs.get(i).cloned() {
@@ -1322,6 +1529,12 @@ impl Funcs {
             }
             if let Some(el) = t.trim_end().strip_suffix("[]") {
                 array_v.push((id, s.cow(Cow::Owned(el.trim_end().to_string()))));
+            }
+            if !cxx
+                && super::types::WRAPPERS.contains(&base_name(&t))
+                && let Some(x) = targ_raw(&t, 0)
+            {
+                wrapped_v.push((id, s.cow(Cow::Owned(x.to_string()))));
             }
             if !cxx && let Some(n) = self_proj(&t) {
                 self_proj_v.push((id, s.cow(Cow::Owned(n.to_string()))));
@@ -1401,6 +1614,7 @@ impl Funcs {
             type_name,
             wrapper: Relation::from_vec(wrapper_v),
             array: Relation::from_vec(array_v),
+            wrapped: Relation::from_vec(wrapped_v),
         }
     }
 }

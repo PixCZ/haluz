@@ -38,6 +38,8 @@ pub(super) const WRAPPERS: &[&str] = &[
     "CompletableFuture",
     "Future",
     "Awaitable",
+    "ResponseEntity",
+    "HttpEntity",
 ];
 /// C++'s own: a class of the repository named like another language's wrapper (`Box<T>`,
 /// `Result<T>`) has its own methods.

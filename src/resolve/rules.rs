@@ -36,6 +36,7 @@ use crate::ir::{
     ArgExpr, CallSite, FileFacts, LangId, ReceiverExpr, RustImplied, SymbolDef, TypeDef, TypeKind,
 };
 use crate::lang::csharp::STATIC_USING;
+use crate::resolve::tables;
 use crate::resolve::twins::match_ns;
 use crate::resolve::{Confidence, in_module, module_dir_name};
 
@@ -140,6 +141,9 @@ pub(super) struct Only<'a> {
     /// Java: what the type name written in file `fi` at a byte means, pinned to its home
     /// (`QuerySession::rule_pin`); `None` when it stays as written.
     pub(super) pin: Option<PinFn<'a>>,
+    /// The owners of the query's definitions: Java lists a queried field's Lombok builder
+    /// setter (`PostBuilder.content` for `Post.content`), so that type is a queried owner too.
+    pub(super) owners: &'a [String],
 }
 
 /// `(file index, type name as written, byte offset)` to the pinned name.
@@ -225,6 +229,8 @@ pub(super) fn callers<'a>(
             .collect(),
         sym_base: 0,
         arg_depth: 0,
+        sites: (0, HashMap::new()),
+        chain_memo: HashMap::new(),
         trait_supers: flags.trait_supers,
         rust_star: HashMap::new(),
         deref_q: rust && matches!(name, "deref" | "deref_mut"),
@@ -311,6 +317,9 @@ pub(super) fn callers<'a>(
             let top = sym_base + f.symbols.len() as Id;
             let s = c.enclosing_symbol.map_or(top, |i| sym_base + i as Id);
             b.i.call_file.push((id, fi as Id));
+            if java {
+                b.i.call_argc.insert(id, c.args.len());
+            }
             b.at = c.byte_offset;
             if let Some(t) = &c.enclosing_type {
                 let t = b.t(t);
@@ -484,6 +493,29 @@ pub(super) fn callers<'a>(
         }
         sym_base += f.symbols.len() as Id + 1;
     }
+    // Java: the library's generic repositories (Spring Data, MyBatis-Plus), which no file
+    // declares: their type parameters and the methods the session's table lists.
+    // TypeParam(l, i, p), Method(l, m, r, s) <- Flag(java), LibGeneric(l, ps, ms), (l written).
+    if java {
+        for (names, params, methods) in tables::LIBRARY_GENERICS {
+            for l in names.iter() {
+                if !b.s.ids.contains_key(*l) {
+                    continue;
+                }
+                let l = b.s.id(l);
+                for (i, p) in params.iter().enumerate() {
+                    let p = b.s.id(p);
+                    b.i.type_param.push((l, i, p));
+                }
+                for (m, r) in methods.iter() {
+                    let (m, r) = (b.s.id(m), b.s.id(r));
+                    b.i.method.push((l, m, r, sym_base));
+                    b.i.sym_owner.push((sym_base, l));
+                    sym_base += 1;
+                }
+            }
+        }
+    }
     // Go: the predeclared `error` interface, which no file declares.
     // TraitDef(error) <- Flag(go).
     // Method(error, Error, string, s) <- Flag(go), (s a symbol of no file).
@@ -633,13 +665,26 @@ pub(super) fn callers<'a>(
         && !owner.is_empty()
     {
         for (p, at) in only.def_files {
-            let pin = |fi| match () {
+            let pin_as = |fi, owner: &str| match () {
                 _ if cxx => h.pin_cxx(fi, owner, *at),
                 _ if go => h.pin_go(fi, owner),
                 _ if dart => h.pin_dart(fi, owner),
                 _ if java => h.pin_java(fi, owner, *at),
                 _ => h.pin(fi, owner),
             };
+            let pin = |fi| pin_as(fi, owner);
+            // Query(w, m) <- Flag(java), Def(w, m), (w the queried field's Lombok builder).
+            let builder = |w: &&String| {
+                (w.strip_suffix("BuilderImpl")
+                    .or_else(|| w.strip_suffix("Builder")))
+                .is_some_and(|base| base == owner)
+            };
+            for w in only.owners.iter().filter(|w| java && builder(w)) {
+                os.push(b.s.id(w));
+                if let Some(pinned) = h.loaded(p).and_then(|fi| pin_as(fi, w)) {
+                    os.push(b.s.cow(Cow::Owned(pinned)));
+                }
+            }
             match h.loaded(p).and_then(pin) {
                 // Go: a definition outside the owner's packages (`Titled.Title` promoted into
                 // `Page`): every package's owner, kept in `solve` if its method set has it.
@@ -741,7 +786,12 @@ pub(super) fn callers<'a>(
         undecided: Vec::new(),
         m,
         empty: b.s.id(""),
-        passthrough: PASSTHROUGH.iter().map(|p| b.s.id(p)).collect(),
+        // Java: and the library methods the session's table says keep the element type.
+        passthrough: (PASSTHROUGH.iter())
+            .chain(tables::ELEMENT_PRESERVING_METHODS.iter().filter(|_| java))
+            .map(|p| b.s.id(p))
+            .collect(),
+        own_coll: java && tables::COLLECTION_OWN_METHODS.contains(&name),
         elem_methods: ELEM_METHODS.iter().map(|p| b.s.id(p)).collect(),
         coll_own: flags.trait_supers
             && (b.s.strs.get(m as usize)).is_some_and(|t| {
@@ -845,7 +895,6 @@ pub(super) fn callers<'a>(
         v.sort_unstable_by(|a, b| b.cmp(a));
         v.into_iter().collect()
     };
-    let is_twin = |n: &str| homes.as_ref().is_some_and(|h| h.twins.contains(n));
     // `Name@fk` shows as the type its home qualifies, a marker pin as the bare name.
     let shown = |x: Id| {
         if let Some(w) = written.get(text(x)) {
@@ -860,8 +909,20 @@ pub(super) fn callers<'a>(
                 Some(c) => format!("{}.{n}", c.key),
                 // C++: the namespace the pin names (`billing.Client`).
                 None if cxx && h != LIB && h != ANY => format!("{h}.{n}"),
-                // Java: the package, of a name two files declare.
-                None if java && h != LIB && h != ANY && is_twin(n) => format!("{h}.{n}"),
+                // Java: the package (the pin's part before `/`: the classes a nested type is
+                // in), of a name two packages declare.
+                None if java && h != LIB && h != ANY => {
+                    let pkg = |h: &'_ str| h.split('/').next().unwrap_or(h).to_string();
+                    let twin = strs.iter().any(|o| {
+                        (o.split_once('@')).is_some_and(|(n2, h2)| {
+                            n2 == n && pkg(h2) != pkg(h) && h2 != LIB && h2 != ANY
+                        })
+                    });
+                    match twin {
+                        true => format!("{}.{n}", pkg(h)),
+                        false => n.to_string(),
+                    }
+                }
                 None => n.to_string(),
             },
             None => t.to_string(),
@@ -910,6 +971,11 @@ pub(super) fn callers<'a>(
                     "new".to_string()
                 }
                 (true, _) if x == consts.empty => "direct call".to_string(),
+                // Java, as the matcher words a method reached through a type that inherits it.
+                (true, 0) if java && x != consts.empty && !consts.os.contains(&x) => match how {
+                    How::This => format!("{owner} (this/self)"),
+                    _ => format!("inherited by {} ({})", shown(x), how_text(how)),
+                },
                 (true, 1) => format!("{} via hierarchy ({})", shown(x), how_text(how)),
                 (true, _) => format!("{} ({})", shown(x), how_text(how)),
             };

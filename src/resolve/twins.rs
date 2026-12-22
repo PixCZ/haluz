@@ -795,16 +795,99 @@ impl QuerySession {
     pub(super) fn rule_pin(&self, facts: &FileFacts, tok: &str, at: usize) -> Option<String> {
         let name = tok.rsplit('.').next()?;
         let pinned = self.pin(facts, tok, name.to_string(), Some(at));
-        match pinned.rsplit_once('.') {
-            Some((LIBRARY, n)) => Some(format!("{n}@{}", rules::LIB)),
-            Some((UNDECIDED, n)) => Some(format!("{n}@{}", rules::ANY)),
-            Some((home, n)) => Some(format!("{n}@{home}")),
+        let home = match pinned.rsplit_once('.') {
+            Some((LIBRARY, n)) => return Some(format!("{n}@{}", rules::LIB)),
+            Some((UNDECIDED, n)) => return Some(format!("{n}@{}", rules::ANY)),
+            Some((home, _)) => Some(home),
+            None => None,
+        };
+        if let Some(nested) = self.java_nested_pin(facts, tok, name, at, home) {
+            return Some(nested);
+        }
+        match home {
+            Some(home) => Some(format!("{name}@{home}")),
             None if rules::is_wrapper(name) => {
                 let (p, j, ..) = self.named_types.get(&fold_case(name))?.entries.first()?;
                 self.type_home(p, *j).map(|h| format!("{name}@{h}"))
             }
             None => (tok != name).then(|| name.to_string()),
         }
+    }
+
+    /// Java: `name` pinned among same-named types of one package that differ by the classes
+    /// they are nested in (`Finder.Query` beside a top-level `Query`): `T@pkg/Outer`, `T@pkg`
+    /// for the top-level one. JLS 6.4.1: a member type of a class around the name, else the
+    /// file's own, an import's, the package's top-level type. `None` with no such twins.
+    // shortcut: a member type inherited from a supertype is not in scope here.
+    fn java_nested_pin(
+        &self,
+        facts: &FileFacts,
+        tok: &str,
+        name: &str,
+        at: usize,
+        home: Option<&str>,
+    ) -> Option<String> {
+        let e = self.named_types.get(&fold_case(name))?;
+        // Each declaration: its file, its package, the classes around it (outermost first).
+        let mut decls: Vec<(&Path, String, Vec<&str>, &Span)> = Vec::new();
+        for (p, j, ..) in &e.entries {
+            let f = self.files.get(p).filter(|f| f.lang == LangId::Java)?;
+            let td = f.types.get(*j)?;
+            let pkg = self.type_home(p, *j).unwrap_or_else(|| GLOBAL.to_string());
+            let mut outers: Vec<&TypeDef> = (f.types.iter())
+                .filter(|o| !std::ptr::eq(*o, td) && span_within(&td.span, &o.span))
+                .collect();
+            outers.sort_by_key(|o| o.span.start_byte);
+            let outers = outers.into_iter().map(|o| o.name.as_str()).collect();
+            decls.push((p.as_path(), pkg, outers, &td.span));
+        }
+        decls.retain(|d| home.is_none_or(|h| d.1 == h));
+        let pkg = decls.first()?.1.clone();
+        let nested = decls.iter().any(|d| !d.2.is_empty());
+        if !nested || decls.len() < 2 || decls.iter().any(|d| d.1 != pkg) {
+            return None;
+        }
+        let key = |d: &(&Path, String, Vec<&str>, &Span)| match d.2.is_empty() {
+            true => format!("{name}@{pkg}"),
+            false => format!("{name}@{pkg}/{}", d.2.join(".")),
+        };
+        if let Some((q, _)) = tok.rsplit_once('.') {
+            let q = q.rsplit('.').next().unwrap_or(q);
+            let lower = q.starts_with(|c: char| c.is_ascii_lowercase());
+            return (decls.iter())
+                .find(|d| match lower {
+                    true => d.2.is_empty(),
+                    false => d.2.last() == Some(&q),
+                })
+                .map(key);
+        }
+        let here = |d: &&(&Path, String, Vec<&str>, &Span)| d.0 == facts.path.as_path();
+        // In scope at `at`: inside the type itself, or inside the class declaring it.
+        let scope = |d: &(&Path, String, Vec<&str>, &Span)| -> Option<usize> {
+            let own = d.3.start_byte <= at && at < d.3.end_byte;
+            let around = (facts.types.iter())
+                .filter(|o| d.2.last() == Some(&o.name.as_str()) && span_within(d.3, &o.span))
+                .filter(|o| o.span.start_byte <= at && at < o.span.end_byte)
+                .map(|o| o.span.end_byte - o.span.start_byte)
+                .min();
+            around.or(own.then(|| d.3.end_byte - d.3.start_byte))
+        };
+        let inner = (decls.iter().filter(here))
+            .filter_map(|d| Some((scope(d)?, d)))
+            .min_by_key(|x| x.0)
+            .map(|x| x.1);
+        let imported = || {
+            let imp = facts.imports.iter().find(|i| i.local_name == name)?;
+            let (path, _) = imp.module_path.rsplit_once('.')?;
+            let outer = path.rsplit('.').next()?;
+            decls.iter().find(|d| d.2.last() == Some(&outer))
+        };
+        inner
+            .or_else(|| decls.iter().filter(here).find(|d| d.2.is_empty()))
+            .or_else(imported)
+            .or_else(|| decls.iter().find(|d| d.2.is_empty()))
+            .map(key)
+            .or_else(|| Some(format!("{name}@{}", rules::ANY)))
     }
 
     /// `name` declared in `file`, pinned to that file's home when the repo has same-named types

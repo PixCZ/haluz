@@ -383,16 +383,19 @@ impl QuerySession {
             &accessors,
             twins.as_ref(),
         );
-        let (out, unresolved) = self.apply_rules(
-            owner_type,
-            symbol,
-            &defs,
-            &mut calls,
-            arg_types,
-            twins.as_ref().map(|t| t.meant.as_str()),
-        );
-        filtered_out += out;
-        unresolved_out += unresolved;
+        // The rules list the calls of the name and, for a Java field, of its accessors.
+        for name in std::iter::once(symbol).chain(accessors.iter().map(String::as_str)) {
+            let (out, unresolved) = self.apply_rules(
+                owner_type,
+                name,
+                &defs,
+                &mut calls,
+                arg_types,
+                twins.as_ref().map(|t| t.meant.as_str()),
+            );
+            filtered_out += out;
+            unresolved_out += unresolved;
+        }
 
         // `getByTestId('login')`, `cy.get('[data-cy=login]')` use a `data-testid="login"` hook.
         let hook_def = defs.iter().any(|d| {
