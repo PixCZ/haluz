@@ -1225,7 +1225,7 @@ fn dart_symbol(
     };
     let body = node.child_by_field_name("body");
     let mut params = Vec::new();
-    if let Some(pl) = fsig.child_by_field_name("parameters") {
+    if let Some(pl) = dart_param_list(fsig) {
         dart_params(pl, src, &mut params);
     }
     let return_type = match (ctor, cur_type) {
@@ -1252,6 +1252,12 @@ fn dart_symbol(
         decl: Default::default(),
     });
     Some(sym_idx)
+}
+
+/// The parameter list; `f<T>(T x)` has its type parameters under the same field.
+fn dart_param_list(node: Node<'_>) -> Option<Node<'_>> {
+    let mut c = node.walk();
+    (node.children_by_field_name("parameters", &mut c)).find(|p| p.kind() != "type_parameters")
 }
 
 /// Typed and untyped parameters, the optional `[..]` and named `{..}` ones included; a
@@ -1286,7 +1292,7 @@ fn dart_params(list: Node<'_>, src: &[u8], out: &mut Vec<ParamDef>) {
 fn dart_closure_params(lambda: Node<'_>, src: &[u8]) -> Vec<LocalBinding> {
     let mut out = dart_closure_typed(lambda, src);
     let mut params = Vec::new();
-    if let Some(pl) = lambda.child_by_field_name("parameters") {
+    if let Some(pl) = dart_param_list(lambda) {
         dart_params(pl, src, &mut params);
     }
     for p in params {
@@ -1306,7 +1312,7 @@ fn dart_closure_params(lambda: Node<'_>, src: &[u8]) -> Vec<LocalBinding> {
 /// call (`xs.forEach((x) => ..)`), else the callee's declared callback parameter.
 fn dart_closure_typed(lambda: Node<'_>, src: &[u8]) -> Vec<LocalBinding> {
     let mut params = Vec::new();
-    if let Some(pl) = lambda.child_by_field_name("parameters") {
+    if let Some(pl) = dart_param_list(lambda) {
         dart_params(pl, src, &mut params);
     }
     // By position, a typed parameter's left empty: the callee's callback type numbers them so.

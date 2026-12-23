@@ -15471,6 +15471,28 @@ pub static ONE: Bin = Bin;
             Not("Other.from", "/*primitive*/", ""),
         ],
     },
+    // A generic function's parameters: its type parameters share their field in the grammar.
+    Case {
+        lang: "dart-generic-params",
+        files: &[(
+            "lib/a.dart",
+            r#"class Two { void go() {} void call(int a) {} }
+class Six { void go() {} }
+void plain<T>(Two t) { t.go(); /*positional*/ }
+void named<T>({required Two t}) { t.go(); /*named*/ }
+class Box { void put<T>(Six s, Two t) { s.go(); /*six*/ t.go(); /*method*/ } }
+void fun<R>({R Function(int index)? f}) { f?.call(1); /*function*/ }
+"#,
+        )],
+        checks: &[
+            Has("Two.go", "/*positional*/", "exact"),
+            Has("Two.go", "/*named*/", "exact"),
+            Has("Two.go", "/*method*/", "exact"),
+            Has("Six.go", "/*six*/", "exact"),
+            Not("Six.go", "/*positional*/", ""),
+            Not("Two.call", "/*function*/", ""),
+        ],
+    },
 ];
 
 const HIERARCHY: &[Case] = &[
