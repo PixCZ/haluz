@@ -211,84 +211,114 @@ pub(super) fn starts_uppercase(s: &str) -> bool {
     s.chars().next().is_some_and(char::is_uppercase)
 }
 
+/// Words of a question or request, not names: dropped from a query of several words.
+const STOPWORDS: &[&str] = &[
+    "how",
+    "does",
+    "do",
+    "is",
+    "are",
+    "where",
+    "what",
+    "who",
+    "which",
+    "when",
+    "why",
+    "the",
+    "a",
+    "an",
+    "in",
+    "on",
+    "of",
+    "to",
+    "for",
+    "with",
+    "from",
+    "by",
+    "and",
+    "or",
+    "call",
+    "calls",
+    "called",
+    "calling",
+    "use",
+    "uses",
+    "used",
+    "using",
+    "method",
+    "function",
+    "class",
+    "struct",
+    "interface",
+    "trait",
+    "find",
+    "show",
+    "get",
+    // Czech stopwords
+    "kde",
+    "jak",
+    "co",
+    "kdo",
+    "se",
+    "je",
+    "jsou",
+    "vola",
+    "volá",
+    "pouziva",
+    "používá",
+    "metoda",
+    "metodu",
+    "tridy",
+    "třídy",
+    "trida",
+    "třída",
+    "funkce",
+    "najdi",
+    "ukaz",
+];
+
+/// Of `STOPWORDS`, the ones only a sentence has: with none of them a query is a list of names.
+const ASKING: &[&str] = &[
+    "how", "does", "do", "is", "are", "where", "what", "who", "which", "when", "why", "the", "a",
+    "an", "kde", "jak", "co", "kdo", "se", "je", "jsou",
+];
+
+/// The stop words dropped from a list of names (`Execute ExecuteC Find`, `Emitter on off`),
+/// where one may be a name the caller meant; none for a question, quoted text or a signature.
+/// The caller leaves out the ones its answer lists after all.
+pub(super) fn skipped_fillers(raw: &str) -> Vec<String> {
+    let stop = |w: &str, list: &[&str]| list.contains(&w.to_ascii_lowercase().as_str());
+    // A file path's segments are no words of the query.
+    let path = |w: &&str| w.contains(['/', '\\']) && w.contains('.');
+    let words: Vec<String> = (raw.split_whitespace())
+        .filter(|w| !path(w))
+        .flat_map(query_words)
+        .collect();
+    if raw.contains(['"', '\'', '(']) || words.len() < 2 || words.iter().any(|w| stop(w, ASKING)) {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    for w in words.into_iter().filter(|w| stop(w, STOPWORDS)) {
+        if !out.contains(&w) {
+            out.push(w);
+        }
+    }
+    out
+}
+
+/// The words of a query as [`extract_query_tokens`] splits them, stop words included.
+fn query_words(raw: &str) -> impl Iterator<Item = String> + '_ {
+    raw.split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '.' | ':' | '-'))
+        .map(|t| t.trim_matches(|c: char| c == '.' || c == ':'))
+        .filter(|t| t.len() >= 2)
+        .map(str::to_string)
+}
+
 pub(super) fn extract_query_tokens(raw: &str) -> Vec<String> {
-    const STOPWORDS: &[&str] = &[
-        "how",
-        "does",
-        "do",
-        "is",
-        "are",
-        "where",
-        "what",
-        "who",
-        "which",
-        "when",
-        "why",
-        "the",
-        "a",
-        "an",
-        "in",
-        "on",
-        "of",
-        "to",
-        "for",
-        "with",
-        "from",
-        "by",
-        "and",
-        "or",
-        "call",
-        "calls",
-        "called",
-        "calling",
-        "use",
-        "uses",
-        "used",
-        "using",
-        "method",
-        "function",
-        "class",
-        "struct",
-        "interface",
-        "trait",
-        "find",
-        "show",
-        "get",
-        // Czech stopwords
-        "kde",
-        "jak",
-        "co",
-        "kdo",
-        "se",
-        "je",
-        "jsou",
-        "vola",
-        "volá",
-        "pouziva",
-        "používá",
-        "metoda",
-        "metodu",
-        "tridy",
-        "třídy",
-        "trida",
-        "třída",
-        "funkce",
-        "najdi",
-        "ukaz",
-    ];
-    let mut out = Vec::new();
-    for raw_tok in raw.split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '.' | ':' | '-'))
-    {
-        let tok = raw_tok.trim_matches(|c: char| c == '.' || c == ':');
-        if tok.len() < 2 {
-            continue;
-        }
-        let lower = tok.to_ascii_lowercase();
-        if STOPWORDS.contains(&lower.as_str()) {
-            continue;
-        }
-        if !out.iter().any(|existing: &String| existing == tok) {
-            out.push(tok.to_string());
+    let mut out: Vec<String> = Vec::new();
+    for tok in query_words(raw) {
+        if !STOPWORDS.contains(&tok.to_ascii_lowercase().as_str()) && !out.contains(&tok) {
+            out.push(tok);
         }
     }
     out

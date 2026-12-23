@@ -26,10 +26,78 @@ pub fn explore_structured_with_ceiling(
     })
 }
 
+/// The answer, with what the caller should know about how the query was read.
 pub(super) fn explore_with_retry(
     req: &ExploreRequest,
     ceiling: Option<&Path>,
 ) -> Result<ExploreResult, String> {
+    if let Some(in_range) = explore_line_range(req, ceiling) {
+        return Ok(in_range);
+    }
+    let mut res = explore_retried(req, ceiling)?;
+    // A word the answer lists was searched after all (`src/app.go find`); a text match read
+    // the query as its words.
+    let listed = |w: &String| {
+        let is = |n: &str| n.eq_ignore_ascii_case(w);
+        res.defs.iter().any(|d| is(&d.name)) || res.types.iter().any(|t| is(&t.name))
+    };
+    let skipped: Vec<String> = match res.result_kind {
+        ResultKind::TextMatches => Vec::new(),
+        _ => (skipped_fillers(req.query.trim()).into_iter())
+            .filter(|w| !listed(w))
+            .collect(),
+    };
+    if !skipped.is_empty() {
+        let words: Vec<String> = skipped.iter().map(|w| format!("`{w}`")).collect();
+        res.notes.push(format!(
+            "not searched, read as filler: {}; ask for one alone or as `Type.name`",
+            words.join(", ")
+        ));
+    }
+    Ok(res)
+}
+
+/// `src/app.go:25-33` (what an outline's rows invite): the file's definitions on those lines.
+/// Lines themselves are not printed here; a name is the way to its source.
+fn explore_line_range(req: &ExploreRequest, ceiling: Option<&Path>) -> Option<ExploreResult> {
+    let (file, spec) = req.query.trim().rsplit_once(':')?;
+    let (from, to) = spec.split_once('-').unwrap_or((spec, spec));
+    let (from, to) = (from.parse::<usize>().ok()?, to.parse::<usize>().ok()?);
+    // The whole outline, cut to the lines and only then to the outline's ceiling: the lines
+    // asked for may lie past it.
+    let outline = ExploreRequest {
+        query: file.to_string(),
+        path: req.path.clone(),
+        max_results: 1_000_000,
+        include_source: req.include_source,
+    };
+    let mut res = explore_retried(&outline, ceiling)
+        .ok()
+        .filter(|r| r.outline)?;
+    res.types
+        .retain(|t| t.start_line <= to && from <= t.end_line);
+    res.defs
+        .retain(|d| d.start_line <= to && from <= d.end_line);
+    res.calls.clear();
+    res.test_calls.clear();
+    res.total_defs = res.types.len() + res.defs.len();
+    res.types.truncate(MIN_OUTLINE_RESULTS);
+    res.defs.truncate(MIN_OUTLINE_RESULTS - res.types.len());
+    res.total_types = res.types.len();
+    res.total_calls = 0;
+    res.max_results = MIN_OUTLINE_RESULTS;
+    res.truncated_defs.clear();
+    let which = match from == to {
+        true => format!("line {from}"),
+        false => format!("lines {from}-{to}"),
+    };
+    res.notes.push(format!(
+        "{which}: the definitions there; their source comes with a name (`Type.name`)"
+    ));
+    Some(res)
+}
+
+fn explore_retried(req: &ExploreRequest, ceiling: Option<&Path>) -> Result<ExploreResult, String> {
     let res = explore_scoped(req, ceiling)?;
     // `ClickUp` with only `ClickUpClient` to suggest: answer for it instead of costing a
     // second round. Only a name the query starts (case aside), never a typo or a shared word.
@@ -59,6 +127,37 @@ pub(super) fn explore_with_retry(
             return Ok(retry);
         }
     }
+    // Vue, Svelte: `<router-link>` and `<RouterLink>` name one component.
+    // shortcut: only when the kebab form finds nothing; a repository that writes both forms
+    // gets the uses of the one asked for.
+    let tag = q.trim_start_matches('<').trim_end_matches('>');
+    if res.total_defs == 0
+        && res.total_calls == 0
+        && tag.contains('-')
+        && tag.starts_with(|c: char| c.is_ascii_lowercase())
+        && (tag.chars()).all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        let pascal = crate::lang::web::pascal_case(tag);
+        let retry_req = ExploreRequest {
+            query: pascal.clone(),
+            path: req.path.clone(),
+            max_results: req.max_results,
+            include_source: req.include_source,
+        };
+        // Only a component: `max-results` is no spelling of a class `MaxResults`.
+        let sfc = |p: &String| p.ends_with(".vue") || p.ends_with(".svelte");
+        if let Ok(mut retry) = explore_scoped(&retry_req, ceiling)
+            && ((retry.defs.iter().map(|d| &d.path))
+                .chain(retry.types.iter().map(|t| &t.path))
+                .chain(retry.calls.iter().map(|c| &c.path))
+                .any(sfc))
+        {
+            retry.notes.push(format!(
+                "no `{tag}`; showing `{pascal}`, the same component's other spelling"
+            ));
+            return Ok(retry);
+        }
+    }
     Ok(res)
 }
 
@@ -66,7 +165,7 @@ pub const CODE_EXPLORE_USAGE_HINT: &str = "\
 `code_explore` usage — pass a code/config/text query (not prose):\n\
 - Symbol / method / overload: `Name`, `Type.method`, `Type.method(ArgType)`\n\
 - Multi-term (up to 6): `TypeA TypeB Type.method`\n\
-- File outline / prefer file: `src/path/file.ext`, `src/path/file.ext SymA SymB`\n\
+- File outline / its lines / prefer file: `src/path/file.ext`, `src/path/file.ext:10-40`, `src/path/file.ext SymA SymB`\n\
 - Web / config / SQL / literal text: `.class-name`, `<tag-name>`, `a.b.key`, `dbo.Table`, `\"exact text\"` (`\"a\" \"b\"`)\n\
 - Impact (blast radius — callers + tests): `impact [depth=1..3] <Type.method|Symbol|file:a-b|file>...`, `impact diff:FILE` or `impact <unified diff>`\n\
 - Params: `query` (required), `path` (optional repo root/subdir), `max_results` (1..200, default 20), `include_source` (bool, default true; false = locations only), `include_calls` (bool, default true; false = defs only)";

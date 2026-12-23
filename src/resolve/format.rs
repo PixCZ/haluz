@@ -72,6 +72,9 @@ impl ExploreResult {
         if let Some(note) = &self.uses_note {
             let _ = writeln!(out, "> Note: {note}");
         }
+        for note in &self.notes {
+            let _ = writeln!(out, "> Note: {note}");
+        }
         if self.truncated_files > 0 {
             let _ = writeln!(
                 out,
@@ -95,21 +98,30 @@ impl ExploreResult {
                 };
                 let _ = writeln!(
                     out,
-                    "- {}{}-{} `type {}{}`",
+                    "- {}{} `type {}{}`",
                     at(&td.path),
-                    td.start_line,
-                    td.end_line,
+                    lines(td.start_line, td.end_line),
                     td.name,
                     sups
                 );
             }
             if self.result_kind != ResultKind::TypeUsages {
+                // An outline's rows come in runs of one owner: its name once, on its own line
+                // (`[top-level]` after an owner's run), as a call's tag.
+                let mut owner_in_force: Option<&str> = None;
                 for d in &self.defs {
-                    let owner_tag = d
-                        .owner_type
-                        .as_deref()
-                        .map(|o| format!("[{o}] "))
-                        .unwrap_or_default();
+                    let owner = d.owner_type.as_deref();
+                    let owner_tag = match (self.outline, owner) {
+                        (true, _) => {
+                            if owner != owner_in_force {
+                                let _ = writeln!(out, "[{}]", owner.unwrap_or("top-level"));
+                                owner_in_force = owner;
+                            }
+                            String::new()
+                        }
+                        (false, Some(o)) => format!("[{o}] "),
+                        (false, None) => String::new(),
+                    };
                     // A callable's signature is a query away; a constant's line is its value.
                     let what = match self.names_only && d.kind != "variable" {
                         true => format!("{} {}", d.kind, d.name),
@@ -117,10 +129,9 @@ impl ExploreResult {
                     };
                     let _ = writeln!(
                         out,
-                        "- {}{}-{} {owner_tag}{what}",
+                        "- {}{} {owner_tag}{what}",
                         at(&d.path),
-                        d.start_line,
-                        d.end_line
+                        lines(d.start_line, d.end_line)
                     );
                 }
                 let shown = self.types.len() + self.defs.len();
@@ -804,6 +815,7 @@ impl QuerySession {
             filtered_out,
             unresolved_out: 0,
             unresolved_at: Vec::new(),
+            notes: Vec::new(),
             truncated_files: self.truncated_files,
             scope_note: None,
             uses_note: self.resolve_budget_note(),
@@ -841,16 +853,28 @@ impl QuerySession {
 }
 
 /// The places of calls on a receiver of unknown type: a line per file, non-test files first.
+/// A definition's lines: `12-40`, or `12` for one line.
+fn lines(start: usize, end: usize) -> String {
+    match start == end {
+        true => start.to_string(),
+        false => format!("{start}-{end}"),
+    }
+}
+
 fn write_unknown(out: &mut String, at: &[(String, usize)]) {
-    let mut files: BTreeMap<(bool, &str), BTreeSet<usize>> = BTreeMap::new();
+    // Per line, how many calls: the header counts calls, so two on a line read `154 x2`.
+    let mut files: BTreeMap<(bool, &str), BTreeMap<usize, usize>> = BTreeMap::new();
     for (path, line) in at {
         let key = (is_non_prod_path(Path::new(path)), path.as_str());
-        files.entry(key).or_default().insert(*line);
+        *files.entry(key).or_default().entry(*line).or_default() += 1;
     }
     out.push_str("\n## Receiver of unknown type\n");
     for ((_, path), lines) in files.iter().take(MAX_UNKNOWN_FILES) {
         let shown: Vec<String> = (lines.iter().take(MAX_UNKNOWN_LINES))
-            .map(usize::to_string)
+            .map(|(line, n)| match n {
+                1 => line.to_string(),
+                _ => format!("{line} x{n}"),
+            })
             .collect();
         let _ = write!(out, "- {path}:{}", shown.join(", "));
         match lines.len().saturating_sub(MAX_UNKNOWN_LINES) {

@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -52,7 +52,7 @@ pub(crate) use callees::{short_name, write_located};
 
 use query::{
     ParsedQuery, attribute_phrases, extract_query_tokens, extract_quoted_phrases, is_identifier,
-    looks_like_file_path, looks_like_sentence, parse_query, starts_uppercase,
+    looks_like_file_path, looks_like_sentence, parse_query, skipped_fillers, starts_uppercase,
 };
 use tables::{
     BUILTIN_RECEIVER_TYPES, COLLECTION_OWN_METHODS, CS_FRAMEWORK_TYPES, CsFramework,
@@ -221,6 +221,9 @@ pub struct ExploreResult {
     /// Uses of the queried name were not searched (a language the name lookup does not cover).
     #[serde(skip)]
     pub uses_note: Option<String>,
+    /// What the caller should know about how the query was read (words left out, a line range).
+    #[serde(skip)]
+    pub notes: Vec<String>,
     pub types: Vec<TypeResult>,
     pub defs: Vec<DefResult>,
     pub calls: Vec<CallResult>,
@@ -370,6 +373,7 @@ impl ExploreResult {
         self.filtered_out += other.filtered_out;
         self.truncated_files = self.truncated_files.max(other.truncated_files);
         self.uses_note = self.uses_note.take().or(other.uses_note);
+        self.notes.extend(other.notes);
         self.total_prod_calls += other.total_prod_calls.saturating_sub(dup_calls);
         self.total_test_calls += other.total_test_calls.saturating_sub(dup_tests);
         merge_term_counts(&mut self.filtered_terms, other.filtered_terms);

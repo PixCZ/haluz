@@ -142,13 +142,13 @@ Query examples:
 - `UserController UserService save` or `src/app.go App.run App.stop` — multiple names in one call, or scoped to one file.
 - `impact UserService.save`, `impact src/order.rs:40-65` or `impact diff:changes.diff` (a unified diff from `git diff`, `svn diff`, ..., kept inside the workspace) — optional blast-radius summary: direct and transitive callers (up to `depth=3`) plus nearby tests; for a diff, each target's changed lines and where the repository functions they call are defined. `impact diff:changes.diff UserService.save src/order.rs` shows only those targets of the diff, with their whole change.
 
-| Parameter        | Required | Default | Description                                                              |
-| ---------------- | -------- | ------- | ------------------------------------------------------------------------ |
-| `query`          | Yes      | —       | Symbol (`Type.method`), type, selector/tag, file path (outline), or text |
-| `path`           | No       | CWD     | Project root directory                                                   |
-| `max_results`    | No       | `20`    | Maximum definitions and call sites (`1`–`200`); outlines list up to 200  |
-| `include_source` | No       | `true`  | Include line-numbered source code for matched definitions                |
-| `include_calls`  | No       | `true`  | `false`: definitions (and their source) only, the uses are just counted  |
+| Parameter        | Required | Default | Description                                                                             |
+| ---------------- | -------- | ------- | --------------------------------------------------------------------------------------- |
+| `query`          | Yes      | —       | Symbol (`Type.method`), type, selector/tag, file path (outline), or text                |
+| `path`           | No       | CWD     | Project root directory                                                                  |
+| `max_results`    | No       | `20`    | Maximum definitions and call sites (`1`–`200`); a source file's outline lists up to 200 |
+| `include_source` | No       | `true`  | Include line-numbered source code for matched definitions                               |
+| `include_calls`  | No       | `true`  | `false`: definitions (and their source) only, the uses are just counted                 |
 
 **Tip for lazy-loading MCP clients** (e.g. OpenCode Code Mode, Claude Code tool search): add one pointer line to your global `AGENTS.md` / `CLAUDE.md` (`haluz` provides its schema on demand):
 
@@ -167,11 +167,13 @@ git diff | haluz impact --diff - --path /path/to/repo
 git diff | haluz impact --diff - --path /path/to/repo UserService.save
 ```
 
-Calls, usages and matches are listed as `path:line in <function>` rows under one `[confidence: reason]` line per run of rows that share it. A file outline names the file once in its heading; its definition rows start with their lines (`12-40`).
+Calls, usages and matches are listed as `path:line in <function>` rows under one `[confidence: reason]` line per run of rows that share it. A file outline names the file once in its heading; its definition rows start with their lines (`12-40`, or `12` for one line), and a run of members follows one line naming their owner (`[UserService]`; `[top-level]` after an owner's run). `src/app.go:25-40` gives the outline rows of those lines. `impact` lists its direct callers the same way, a `[confidence: reason]` line per run (`[exact]` only after another).
+
+A query of several names leaves out words it reads as part of a sentence (`find`, `get`, `on`, `of`, `use`, ...); the answer says which (`> Note: not searched, read as filler: ...`), so ask for such a name alone or as `Type.name`. A Vue or Svelte tag written in kebab case (`<user-card>`) that finds nothing is answered for its PascalCase component (`UserCard`), with a note.
 
 Locations only (`--no-source`, `include_source: false`) print a call's source line only under `probable` and `unresolved` rows and under text matches, and the outline of a source file names a function or method by kind and name without its signature (constants, and files whose lines are the content — CSS, HTML, SQL, Markdown, Protobuf, configuration — keep the line). Definitions only (`--no-calls`, `include_calls: false`) leave out calls, usages, tests and callees; the heading still counts them, and a text search keeps its matches. `--rows` prints just the rows of calls, usages, tests and matches, one per line with their `[confidence: reason]`, for `grep` and scripts.
 
-A `Type.method` answer lists the calls whose receiver is known to be that type. Calls of the same name on a receiver whose type could not be determined are not mixed in: the header counts them (`N on a receiver of unknown type`) and a `## Receiver of unknown type` section gives their places, one `path:line, line` row per file, so they can be checked by hand.
+A `Type.method` answer lists the calls whose receiver is known to be that type. Calls of the same name on a receiver whose type could not be determined are not mixed in: the header counts them (`N on a receiver of unknown type`) and a `## Receiver of unknown type` section gives their places, one `path:line, line` row per file (`154 x2` for two calls on a line), so they can be checked by hand.
 
 For scripts running many queries without per-query spawn overhead, start the sandboxed NDJSON stdin/stdout worker (`haluz json /path/to/repo`, optionally locked to `<ROOT>`) and send one `{"id":1,"query":"...","max_results":20,"include_source":false}` line per query.
 

@@ -368,6 +368,8 @@ impl ImpactResult {
 
         if !t.direct_callers.is_empty() {
             let _ = writeln!(out, "### Direct callers");
+            // `None`: no tag line above speaks for the next row.
+            let mut tag_in_force = Some(String::new());
             for (path, cs) in by_file(&t.direct_callers, |c| c.path.as_str()) {
                 shown_files.insert(path);
                 // `outside_diff` is per file: the mark of one caller is the file's.
@@ -384,11 +386,31 @@ impl ImpactResult {
                     continue;
                 }
                 let lone = cs.len() == 1;
+                // One tag line per run of rows that share it (`[exact]` only after another):
+                // before the file when all its callers agree, else among its rows.
+                let uniform = (cs.iter()).all(|c| caller_tags(c, true) == caller_tags(cs[0], true));
+                let mut tag_line = |out: &mut String, c: &CallerRef, indent: &str| {
+                    let tag = caller_tags(c, true);
+                    if tag_in_force.as_ref() != Some(&tag) {
+                        let label = match tag.trim_start() {
+                            "" => "[exact]",
+                            t => t,
+                        };
+                        let _ = writeln!(out, "{indent}{label}");
+                        tag_in_force = Some(tag);
+                    }
+                };
+                if uniform {
+                    tag_line(out, cs[0], "");
+                }
                 if !lone {
                     let _ = writeln!(out, "- {path}{end}");
                 }
                 for c in cs {
-                    let who = format!("{}{}", ticked(&c.enclosing, path), caller_tags(c, true));
+                    if !uniform {
+                        tag_line(out, c, "  ");
+                    }
+                    let who = ticked(&c.enclosing, path);
                     let who = who.trim_start();
                     let indent = if lone {
                         let _ = writeln!(out, "- {path}:{} {who}{end}", c.line);
@@ -400,6 +422,10 @@ impl ImpactResult {
                     if snippets && !c.snippet.trim().is_empty() {
                         let _ = writeln!(out, "{indent}{}", trim_snippet(&c.snippet));
                     }
+                }
+                // A tag printed among a file's rows ends with the file.
+                if !uniform {
+                    tag_in_force = None;
                 }
             }
             more(

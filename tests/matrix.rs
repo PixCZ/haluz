@@ -15689,7 +15689,8 @@ export function c() { return C().render() /*component*/ }
         ],
         checks: &[
             Out("A.save B.save", "5 on a receiver of unknown type"),
-            Out("A.save B.save", "- a.ts:2\n- b.dart:4, 5, 6\n"),
+            // Two calls on line 2: the row says so, as the header's count does.
+            Out("A.save B.save", "- a.ts:2 x2\n- b.dart:4, 5, 6\n"),
             NoOut("save A.save", "## Receiver of unknown type"),
         ],
     },
@@ -16115,6 +16116,34 @@ export const p: Plugin = { make() { return (c) => { c.clear(); /*method*/ }; } }
             ),
         ],
         checks: &[Has("LIMIT", "fun f() = LIMIT", "exact: read")],
+    },
+    // Java: a local of an initializer block belongs to no method; it is typed all the same.
+    Case {
+        lang: "java-initializer-local",
+        files: &[(
+            "Store.java",
+            r#"import java.util.Properties;
+
+class Store {
+    String getProperty(String k) { return k; }
+}
+
+class Loader {
+    static final String NAME;
+    static {
+        Properties props = new Properties();
+        NAME = props.getProperty("name");
+        Store store = new Store();
+        store.getProperty("own");
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Store.getProperty", "store.getProperty(\"own\")", "exact"),
+            NoOut("Store.getProperty", "props.getProperty"),
+            NoOut("Store.getProperty", "unknown type"),
+        ],
     },
 ];
 

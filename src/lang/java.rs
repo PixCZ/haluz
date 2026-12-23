@@ -798,7 +798,7 @@ fn walk(
         }
         "local_variable_declaration" => {
             if let Some(sym_idx) = cur_sym {
-                extract_local(node, src, sym_idx, type_bounds, facts);
+                extract_local(node, src, Some(sym_idx), type_bounds, facts);
                 // `Consumer<User> c = u -> u.greet()`: the interface's type arguments type the
                 // lambda's parameters.
                 let ty = node
@@ -882,6 +882,10 @@ fn walk(
                         }
                     }
                 }
+            } else {
+                // `static { Properties p = load(); p.getProperty(..) }`: an initializer block's
+                // locals, scoped to their block.
+                extract_local(node, src, None, type_bounds, facts);
             }
         }
         // `case Circle c -> c.area()`: the binding lives in its own arm, so arms binding the
@@ -1874,10 +1878,12 @@ fn extract_params(
     out
 }
 
+/// The locals a declaration makes, for the symbol around it; `None` is an initializer block
+/// (`static { .. }`), which belongs to no symbol.
 fn extract_local(
     node: Node<'_>,
     src: &[u8],
-    sym_idx: usize,
+    sym_idx: Option<usize>,
     type_bounds: &HashMap<String, String>,
     facts: &mut FileFacts,
 ) {
@@ -1905,12 +1911,16 @@ fn extract_local(
         } else {
             continue;
         };
-        facts.symbols[sym_idx].locals.push(LocalBinding {
+        let binding = LocalBinding {
             name,
             decl_byte: child.start_byte(),
             scope_span,
             source,
-        });
+        };
+        match sym_idx {
+            Some(i) => facts.symbols[i].locals.push(binding),
+            None => facts.top_locals.push(binding),
+        }
     }
 }
 

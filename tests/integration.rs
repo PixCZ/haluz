@@ -729,14 +729,14 @@ fn top_level_test(l: &mut PeakLimiter) {
     // Locations only: the heading names the file, a row its lines, kind and name.
     assert!(
         out.starts_with("# src/many.rs — ")
-            && out.contains("\n- 200-200 function f199\n")
+            && out.contains("\n- 200 function f199\n")
             && out.contains("(5 more defs truncated by max_results=200)"),
         "outline truncation not reported:\n{out}"
     );
     // With source the row keeps its signature; a file's name alone still heads its full path.
     let out = run_explore(fx.path(), "many.rs");
     assert!(
-        out.starts_with("# src/many.rs — ") && out.contains("\n- 200-200 `fn f199()`\n"),
+        out.starts_with("# src/many.rs — ") && out.contains("\n- 200 `fn f199()`\n"),
         "outline rows:\n{out}"
     );
     // Where a line is the content (a selector, an index), a locations-only outline keeps it.
@@ -746,8 +746,8 @@ fn top_level_test(l: &mut PeakLimiter) {
         "CREATE TABLE t (c INT);\nCREATE UNIQUE INDEX idx_a ON t (c);\n",
     );
     for (file, row) in [
-        ("src/a.css", "\n- 1-1 `.content main`\n"),
-        ("db/m.sql", "\n- 2-2 `CREATE UNIQUE INDEX idx_a ON t (c)`\n"),
+        ("src/a.css", "\n- 1 `.content main`\n"),
+        ("db/m.sql", "\n- 2 `CREATE UNIQUE INDEX idx_a ON t (c)`\n"),
     ] {
         let out = explore(&ExploreRequest {
             query: file.to_string(),
@@ -2856,6 +2856,121 @@ fn windows_1250_legacy_encoding_fallback() {
     );
 }
 
+/// What a client meets: an outline's owner once per run, a line range, a name dropped as a
+/// filler word, a component's other spelling, two unknown receivers on one line.
+#[test]
+fn outline_runs_line_ranges_and_notes_on_how_a_query_was_read() {
+    let fx = TempFixture::new("client_notes");
+    fx.write(
+        "src/Svc.java",
+        "class Svc {\n    void save(int n) {}\n    void find(int n) {}\n    void run() {\n        save(1);\n        find(2);\n    }\n}\n\nvoid helper() {}\n",
+    );
+    fx.write(
+        "src/shapes.ts",
+        "class Sq { area() { return 1; } }\nclass Tri { area() { return 2; } }\nexport function sum(a, b) { return a.area() + b.area(); }\nexport function one(q: Sq) { return q.area(); }\n",
+    );
+    fx.write(
+        "web/UserCard.vue",
+        "<template><div>x</div></template>\n<script setup lang=\"ts\">\nconst n = 1\n</script>\n",
+    );
+    fx.write(
+        "web/Page.vue",
+        "<template><UserCard /></template>\n<script setup lang=\"ts\">\nimport UserCard from \"./UserCard.vue\"\n</script>\n",
+    );
+    let locations = |query: &str| {
+        explore(&ExploreRequest {
+            query: query.to_string(),
+            path: fx.path().to_path_buf(),
+            max_results: 50,
+            include_source: false,
+        })
+        .expect("explore succeeds")
+    };
+
+    // The owner on its own line, once per run; `[top-level]` ends an owner's run; one line
+    // of a definition is one number.
+    let out = locations("src/Svc.java");
+    assert!(
+        out.contains(
+            "\n- 1-8 `type Svc`\n[Svc]\n- 2 method save\n- 3 method find\n- 4-7 method run\n[top-level]\n- 10 method helper\n"
+        ),
+        "outline runs:\n{out}"
+    );
+    // Outside an outline the owner stays on the row, beside the path.
+    let out = locations("Svc.save");
+    assert!(
+        out.contains("src/Svc.java:2 [Svc] `void save(int n)`"),
+        "{out}"
+    );
+
+    // A line range, which an outline's rows invite, gives the definitions on those lines.
+    let out = locations("src/Svc.java:3-5");
+    assert!(
+        out.starts_with("# src/Svc.java — 3 def(s)")
+            && out.contains("> Note: lines 3-5: the definitions there")
+            && out.contains("\n- 3 method find\n- 4-7 method run\n")
+            && !out.contains("method save")
+            && !out.contains("helper"),
+        "line range:\n{out}"
+    );
+    let out = locations("src/Svc.java:10");
+    assert!(
+        out.contains("> Note: line 10: ") && out.contains("\n- 10 method helper\n"),
+        "one line:\n{out}"
+    );
+    let out = locations("src/Nope.java:3");
+    assert!(out.contains("0 def(s)") && !out.contains("> Note"), "{out}");
+
+    // A list of names says which one it read as a filler word; a sentence does not.
+    let out = locations("save find");
+    assert!(
+        out.contains("> Note: not searched, read as filler: `find`; ask for one alone")
+            && out.contains("`void save(int n)`"),
+        "filler note:\n{out}"
+    );
+    // Past the outline's 200 rows too: the lines are picked before the cut.
+    let fns: String = (0..300).map(|i| format!("fn f{i}() {{}}\n")).collect();
+    fx.write("src/big.rs", &fns);
+    let out = locations("src/big.rs:250-251");
+    assert!(
+        out.contains("\n- 250 function f249\n- 251 function f250\n") && out.contains("2 def(s)"),
+        "range past the outline's cut:\n{out}"
+    );
+
+    // A word the answer lists was searched (a single name beside its file).
+    for quiet in [
+        "where is save used",
+        "Svc.find",
+        "find",
+        "\"find\"",
+        "src/Svc.java find",
+    ] {
+        let out = locations(quiet);
+        assert!(!out.contains("read as filler"), "`{quiet}`:\n{out}");
+    }
+
+    // Vue: `<user-card>` is `<UserCard>`.
+    let out = locations("<user-card>");
+    assert!(
+        out.starts_with("# UserCard — ")
+            && out.contains("> Note: no `user-card`; showing `UserCard`")
+            && out.contains("web/Page.vue:1"),
+        "kebab tag:\n{out}"
+    );
+
+    // No component: a class `MaxResults` is not what `max-results` spells.
+    fx.write("src/MaxResults.java", "class MaxResults {}\n");
+    let out = locations("max-results");
+    assert!(out.contains("0 def(s)") && !out.contains("> Note"), "{out}");
+
+    // Two calls on one line count twice in the header and say so on the row.
+    let out = locations("Sq.area");
+    assert!(
+        out.contains("2 on a receiver of unknown type") && out.contains("src/shapes.ts:3 x2\n"),
+        "unknown receivers:\n{out}"
+    );
+}
+
 #[test]
 fn file_outline_did_you_mean_and_path_traversal_guard() {
     let fx = TempFixture::new("outline_suggest");
@@ -2888,7 +3003,7 @@ public class UserService {
     let partial = run_explore(fx.path(), "saveUse");
     assert!(
         partial.contains("showing `saveUser`, the only similar name found")
-            && partial.contains("UserService.java:3-3")
+            && partial.contains("UserService.java:3 [UserService]")
             && !partial.contains("## Did you mean"),
         "single prefix match not followed:\n{partial}"
     );
@@ -2982,7 +3097,7 @@ test('more button works', async ({ page }) => {
     // 1. Companion Angular TS + HTML binding
     let toggle = run_explore(fx.path(), "CitHeaderComponent.onToggleMenu");
     assert!(
-        toggle.contains("cit-header.component.ts:3-3"),
+        toggle.contains("cit-header.component.ts:3 [CitHeaderComponent]"),
         "TS method def missing:\n{toggle}"
     );
     assert!(
@@ -3025,7 +3140,7 @@ test('more button works', async ({ page }) => {
     // 4. CSS custom property `--gov-primary`
     let var_out = run_explore(fx.path(), "--gov-primary");
     assert!(
-        var_out.contains("cit-header.component.scss:2-2"),
+        var_out.contains("cit-header.component.scss:2 "),
         "CSS custom prop def missing:\n{var_out}"
     );
     assert!(
@@ -3042,7 +3157,7 @@ test('more button works', async ({ page }) => {
 
     let more = run_explore(fx.path(), "more-btn");
     assert!(
-        more.contains("cit-header.component.html:3-3") && more.contains("header.spec.ts:3"),
+        more.contains("cit-header.component.html:3 ") && more.contains("header.spec.ts:3"),
         "more-btn def or E2E test missing:\n{more}"
     );
 
@@ -3756,7 +3871,8 @@ class Other {
         );
         for line in defs {
             assert!(
-                out.contains(&format!("{file}:{line}-")),
+                out.contains(&format!("{file}:{line} ["))
+                    || out.contains(&format!("{file}:{line}-")),
                 "{file}:{line} def missing:\n{out}"
             );
         }
@@ -7154,18 +7270,35 @@ fn impact_text_groups_callers_by_file_and_counts_cuts() {
         .expect("impact query succeeds");
     let text = res.format_text();
     assert!(
-        text.contains("### Direct callers\n- src/Use.java\n  - 2 `viaIface` [hierarchy: ")
-            && text.contains("\n  - 3 `direct`\n    int direct(Sq q)")
+        text.contains("### Direct callers\n- src/Use.java\n  [hierarchy: ")
+            && text.contains(")]\n  - 2 `viaIface`\n")
+            && text.contains("\n  [exact]\n  - 3 `direct`\n    int direct(Sq q)")
             && text.contains("\n  - 4 `twice`\n")
             && text.matches("src/Use.java").count() == 1,
         "{text}"
     );
 
+    // A tag among a mixed file's rows ends with that file: the next file names its own.
+    fx.write(
+        "src/Vse.java",
+        "class Vse {\n    int a(Shape s) { return s.area(); }\n    int b(Shape s) { return s.area(); }\n}\n",
+    );
+    let res = haluz::impact::run_impact_query("impact Sq.area", fx.path(), 50, None)
+        .expect("impact query succeeds");
+    let text = res.format_text_with_options(false);
+    assert!(
+        text.contains("\n  [exact]\n  - 3 `direct`\n  - 4 `twice`\n[hierarchy: ")
+            && text.contains(")]\n- src/Vse.java\n  - 2 `a`\n  - 3 `b`\n"),
+        "{text}"
+    );
+    std::fs::remove_file(fx.path().join("src/Vse.java")).expect("remove fixture file");
+
     let res = haluz::impact::run_impact_query("impact Sq.area", fx.path(), 1, None)
         .expect("impact query succeeds");
     let text = res.format_text();
     assert!(
-        text.contains("- src/Use.java:2 `viaIface` [hierarchy: ")
+        text.contains("### Direct callers\n[hierarchy: ")
+            && text.contains(")]\n- src/Use.java:2 `viaIface`\n")
             && text.contains("\n- ... 2 more direct caller(s) past max_results\n"),
         "{text}"
     );
@@ -7992,7 +8125,7 @@ fn czech_names_in_cp1250_sources_queries_exact_text_and_removal_diffs() {
     for (query, def, call) in [
         (
             "SkladW.Uložit",
-            "cs/SkladW.cs:3-3 [SkladW]",
+            "cs/SkladW.cs:3 [SkladW]",
             "cs/SkladW.cs:8 in `KlientW.Běh`",
         ),
         (
