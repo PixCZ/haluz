@@ -2378,7 +2378,13 @@ pub(super) fn solve(
     };
     let nominal_hit = |c: Id, x: Id, first: &[Id]| -> Option<u8> {
         if first.iter().any(|&t| is_o(t)) {
-            return Some(0);
+            // C#: a class takes no implementation from an interface, so a call on one that
+            // reaches the interface's member is `hierarchy`.
+            let via = k.csharp
+                && set(&type_decl, x)
+                && !set(&trait_def, x)
+                && first.iter().all(|&t| set(&trait_def, t));
+            return Some(u8::from(via));
         }
         let virt = |t: &Id| !non_virt(*t);
         let related = o_sub(x) || first.iter().any(|&t| os.iter().any(|&o| is_sub(t, o)));

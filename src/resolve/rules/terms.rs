@@ -75,6 +75,9 @@ pub(super) struct Terms<'x, 'a> {
     pub(super) unsure: HashSet<Id>,
     /// A lambda's parameter that holds what the receiver of a library's method holds.
     pub(super) elements: HashSet<Id>,
+    /// Values typed by the type argument of a call no file declares: a guess, which may find a
+    /// method but never rules one out.
+    guessed: HashSet<Id>,
     /// The names that are a type's, not a value's.
     type_refs: HashSet<Id>,
     walks: HashMap<String, Vec<String>>,
@@ -251,6 +254,7 @@ impl<'x, 'a> Terms<'x, 'a> {
             open: HashSet::new(),
             unsure: HashSet::new(),
             elements: HashSet::new(),
+            guessed: HashSet::new(),
             type_refs: HashSet::new(),
             walks: HashMap::new(),
             s,
@@ -1039,18 +1043,42 @@ impl<'x, 'a> Terms<'x, 'a> {
         if let Some([t]) = site.map(|s| &s.targs[..]) {
             let on = b.and_then(|b| self.ty(b).first().copied());
             let t = self.text(*t);
-            return vec![match (on.map(|o| plain(self.text(o))), mm.as_str()) {
+            let mut guess = false;
+            let r = match (on.map(|o| plain(self.text(o))), mm.as_str()) {
                 (Some("Array"), "Empty") => format!("{t}[]"),
                 (Some("Enumerable"), "Empty") => format!("IEnumerable<{t}>"),
                 (_, "GetServices" | "GetKeyedServices" | "OfType" | "Cast") => {
                     format!("IEnumerable<{t}>")
                 }
-                _ => t.to_string(),
-            }];
+                _ => {
+                    guess = true;
+                    t.to_string()
+                }
+            };
+            if guess {
+                self.guessed.insert(e);
+            }
+            return vec![r];
         }
         let Some(b) = b else {
             return Vec::new();
         };
+        // Past a guessed receiver, the repository's extension methods of the name, where their
+        // written results agree, type the value: probably, as the receiver's own method would win.
+        if self.guessed.contains(&b) {
+            let mut rets: Vec<String> = (self.exts.get(&m).into_iter().flatten())
+                .filter(|x| self.takes(x, Some(argc + 1)) && x.tparams.is_empty())
+                .map(|x| self.text(x.ret).to_string())
+                .collect();
+            rets.sort();
+            rets.dedup();
+            if let [r] = &rets[..]
+                && r != "void"
+            {
+                self.unsure.insert(e);
+                return rets;
+            }
+        }
         // §8.2.3: a member of `object`, on a value of any type.
         if let Some(r) = tables::CS_OBJECT_RESULTS.iter().find(|r| r.0 == mm) {
             return vec![r.1.to_string()];
@@ -1455,6 +1483,9 @@ impl<'x, 'a> Terms<'x, 'a> {
                 if self.unsure.contains(&v) {
                     self.unsure.insert(e);
                 }
+                if self.guessed.contains(&v) {
+                    self.guessed.insert(e);
+                }
             }
             return out;
         }
@@ -1566,13 +1597,16 @@ impl<'x, 'a> Terms<'x, 'a> {
             ts.clear();
         }
         // §12.8.10.3: an extension method on a receiver of unknown type.
+        let unknown = |s: &Self| {
+            let argc = s.inp.e_argc.get(&x).copied().unwrap_or(0);
+            let takes = (s.exts.get(&m).into_iter().flatten())
+                .any(|y| k.queried.contains(&y.sym) && s.takes(y, Some(argc + 1)));
+            takes.then_some((2, k.empty, By::Extension))
+        };
         if ts.is_empty() {
-            let argc = self.inp.e_argc.get(&x).copied().unwrap_or(0);
-            let takes = (self.exts.get(&m).into_iter().flatten())
-                .any(|s| k.queried.contains(&s.sym) && self.takes(s, Some(argc + 1)));
-            return takes.then_some((2, k.empty, By::Extension));
+            return unknown(self);
         }
-        (ts.into_iter())
+        let hit = (ts.into_iter())
             .filter_map(|t| {
                 let on = |s: &mut Self, t| s.extension(x, t, m, &k.queried, space, judge);
                 let own = on(self, t).map(|l| (l, t));
@@ -1591,7 +1625,9 @@ impl<'x, 'a> Terms<'x, 'a> {
                 Some((if both { 3 } else { hit.0 }, hit.1))
             })
             .min_by_key(|r| r.0)
-            .map(|(l, t)| (l, t, By::Extension))
+            .map(|(l, t)| (l, t, By::Extension));
+        // A guessed type that misses is a receiver of unknown type.
+        hit.or_else(|| unknown(self).filter(|_| self.guessed.contains(&e)))
     }
 
     /// §10.5.3-10.5.5: a conversion site (its receiver the source, its argument the target type)

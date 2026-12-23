@@ -15725,6 +15725,41 @@ export function c() { return C().render() /*component*/ }
             Not("named", "/*shadow*/", ""),
         ],
     },
+    // C#: the type guessed for an outside generic call proves no miss; a class reaching an
+    // interface's member is `hierarchy`.
+    Case {
+        lang: "csharp-guessed-receivers-and-class-to-interface",
+        files: &[(
+            "A.cs",
+            r#"using Lib;
+public interface IB { }
+public static class Ext {
+    public static IB AddAuthToken(this IB b) => b;
+    public static IB AddApi(this IB b, double v) => b;
+}
+public interface IUow { System.Threading.Tasks.Task<int> SaveChangesAsync(); }
+public class Ctx : DbContext, IUow { public async System.Threading.Tasks.Task Commit() { await SaveChangesAsync(); /*self*/ } }
+class U {
+    Ctx _ctx;
+    void M(Services s) {
+        s.AddGrpcClient<Foo.Client>(o => o.X = 1).AddAuthToken(); /*generic-arg*/
+        s.AddHttpClient<Foo.Client>().AddAuthToken(); /*generic*/
+        s.Plain().AddAuthToken(); /*plain*/
+        s.AddHttpClient<Foo.Client>().AddApi(2.0).AddAuthToken(); /*via-repo*/
+        _ctx.SaveChangesAsync(); /*field*/
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Ext.AddAuthToken", "/*generic-arg*/", "unresolved"),
+            Has("Ext.AddAuthToken", "/*generic*/", "unresolved"),
+            Has("Ext.AddAuthToken", "/*plain*/", "unresolved"),
+            Has("Ext.AddAuthToken", "/*via-repo*/", "probable"),
+            Has("IUow.SaveChangesAsync", "/*self*/", "hierarchy"),
+            Has("IUow.SaveChangesAsync", "/*field*/", "hierarchy"),
+        ],
+    },
     // A name no file read declares is outside only when it is known to be.
     Case {
         lang: "typescript-unexplained-names",
