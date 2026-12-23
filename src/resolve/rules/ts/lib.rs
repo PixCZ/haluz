@@ -212,6 +212,7 @@ pub(super) fn literal(p: PrimitiveType) -> Ty {
 pub(super) fn field(n: &str, args: &[Ty], name: &str) -> Option<Ty> {
     match (n, name) {
         ("string", "length") => Some(named("number")),
+        ("Error", "message" | "name" | "stack") => Some(named("string")),
         (_, "size") if MAPS.contains(&n) || iterable(n) => Some(named("number")),
         // `it.next().value`.
         ("IteratorResult", "value") => args.first().cloned(),

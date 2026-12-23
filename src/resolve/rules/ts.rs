@@ -930,6 +930,21 @@ impl<'a> Ts<'a> {
             return Ty::Space(global, name.into());
         }
         self.wanted(name);
+        // A JSX value's `JSX.Element` is in the module `jsxImportSource` names, not in sight.
+        // shortcut: the one module of the repository that exports `JSX.Element`; read the pragma
+        // and tsconfig if a repository holds two JSX libraries.
+        if name == "JSX" {
+            let mut homes = (self.items.iter())
+                .filter(|((_, c), m)| {
+                    **c == *name
+                        && (m.get("Element"))
+                            .is_some_and(|v| v.iter().any(|i| matches!(i, Item::Type(_))))
+                })
+                .map(|((h, _), _)| *h);
+            if let (Some(h), None) = (homes.next(), homes.next()) {
+                return Ty::Space(h, name.into());
+            }
+        }
         Ty::Any
     }
 
@@ -2160,6 +2175,10 @@ impl<'a> Ts<'a> {
         }
         if let Some((t, _)) = self.value(method, at) {
             return Some(self.result(&t, site, None));
+        }
+        // The runtime's own, no declaration of the repository being in sight.
+        if method == "fetch" {
+            return Some(self.foreign("Response", at));
         }
         // A package's function: one of the repository's of that name is a guess.
         let (spec, orig) = self.import(at.f, method)?;

@@ -15567,6 +15567,54 @@ template <class... T> void u(T... args) {
             Out("A.def", "1 on a receiver of unknown type"),
         ],
     },
+    // A receiver whose syntax says its type: a JSX value, an operator's result, the runtime's
+    // `fetch`, a library error's message. Only `any` stays unknown.
+    Case {
+        lang: "ts-receivers-typed-by-syntax",
+        files: &[(
+            "a.tsx",
+            r#"export class Repo { toString(): string { return 'r' } }
+let counter = 0
+export function jsxVar() { const t = <div>x</div>; return t.toString() }
+export function jsxParen() { return (<p>y</p>).toString() }
+export function update() { return (counter++).toString() }
+export function plus(a: number, b: number) { return (a + b).toString() }
+export function times(a: number, b: number) { return (a * b).toString() }
+export function not(a: number) { return (!a).toString() }
+export function message(e: unknown) { return (e as Error).message.toString() }
+export async function fetched() { return (await fetch('u')).toString() }
+export function any(x: any) { return x.toString() }
+"#,
+        )],
+        checks: &[Out(
+            "Repo.toString",
+            "(filtered 9 other 'toString' call(s), 1 on a receiver of unknown type",
+        )],
+    },
+    // A JSX value is of the `JSX.Element` the repository's own JSX library exports.
+    Case {
+        lang: "ts-jsx-element-of-the-repository",
+        files: &[
+            (
+                "rt.ts",
+                "export class El { render(): string { return '' } }\nexport namespace JSX { export type Element = El }\n",
+            ),
+            (
+                "a.tsx",
+                r#"export function a() { const t = <div>x</div>; return t.render() /*var*/ }
+export function b() { return (<p>y</p>).render() /*paren*/ }
+function C() { return <b/> }
+export function c() { return C().render() /*component*/ }
+"#,
+            ),
+        ],
+        checks: &[
+            Has("El.render", "/*var*/", "exact"),
+            Has("El.render", "/*paren*/", "exact"),
+            Has("El.render", "/*component*/", "exact"),
+            NoOut("El.render", "receiver of unknown type"),
+        ],
+    },
     // A name no file read declares is outside only when it is known to be.
     Case {
         lang: "typescript-unexplained-names",

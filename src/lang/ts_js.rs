@@ -2254,8 +2254,43 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
                 src,
             ))
         }
+        k if is_jsx(k) => Some(TypeSource::Explicit(TypeRef::from_raw(JSX_ELEMENT))),
         _ => parse_literal(node).map(TypeSource::Literal),
     }
+}
+
+/// The type of a JSX value, in the namespace `jsxImportSource` names.
+const JSX_ELEMENT: &str = "JSX.Element";
+
+fn is_jsx(kind: &str) -> bool {
+    matches!(
+        kind,
+        "jsx_element" | "jsx_self_closing_element" | "jsx_fragment"
+    )
+}
+
+/// The type an operator gives whatever its operands are: `i++`, `a * b`, `!x`, `typeof x`.
+/// For a receiver only: an argument's type must be the exact one.
+// shortcut: `bigint` arithmetic reads as `number`, and neither has members of the repository;
+// tell them apart if a repository extends `interface BigInt`.
+fn operator_type(node: Node<'_>) -> Option<&'static str> {
+    let op = node.child_by_field_name("operator")?.kind();
+    Some(match (node.kind(), op) {
+        ("update_expression", _) => "number",
+        ("unary_expression", "!" | "delete") => "boolean",
+        ("unary_expression", "typeof") => "string",
+        ("unary_expression", "-" | "+" | "~") => "number",
+        ("binary_expression", "+") => "string | number",
+        (
+            "binary_expression",
+            "-" | "*" | "/" | "%" | "**" | "<<" | ">>" | ">>>" | "&" | "|" | "^",
+        ) => "number",
+        (
+            "binary_expression",
+            "==" | "!=" | "===" | "!==" | "<" | ">" | "<=" | ">=" | "instanceof" | "in",
+        ) => "boolean",
+        _ => return None,
+    })
 }
 
 fn either_of(a: Option<Node<'_>>, b: Option<Node<'_>>, src: &[u8]) -> TypeSource {
@@ -2403,6 +2438,12 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
                 "import" => Some(ReceiverExpr::Ident(node_text(node, src).to_string())),
                 _ => None,
             }
+        }
+        // `(<p/>).toString()`: as `(x as JSX.Element)`.
+        k if is_jsx(k) => Some(ReceiverExpr::Cast(JSX_ELEMENT.to_string())),
+        // `(i++).toString()`, `(a * b).toFixed(2)`.
+        "update_expression" | "unary_expression" | "binary_expression" => {
+            operator_type(node).map(|t| ReceiverExpr::Cast(t.to_string()))
         }
         _ => None,
     }
