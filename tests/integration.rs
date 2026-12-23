@@ -9236,7 +9236,9 @@ fn a_long_method_chain_is_read_once() {
         let took = start.elapsed();
         let head = out.lines().next().unwrap_or_default();
         assert!(head.contains("4000 call(s)"), "{file}: {head}");
-        assert!(took.as_secs() < 10, "{file}: {took:?}");
+        // A guard against reading the chain once per link (minutes here), not a speed test:
+        // a debug build on a loaded CI runner took 11 s for the C# chain, 4 s on a desk.
+        assert!(took.as_secs() < 60, "{file}: {took:?}");
     }
 }
 
