@@ -719,7 +719,7 @@ fn source_methods(
         }
         T::Branch(s) => source_methods(s, ts, out),
         T::OneOf(v) => v.iter().for_each(|s| source_methods(s, ts, out)),
-        T::MemberParam { of, .. } => source_methods(of, ts, out),
+        T::Within { of, .. } => source_methods(of, ts, out),
         // C# finds the call by the lambda it passes (`takes`).
         T::CallbackParam {
             receiver, method, ..

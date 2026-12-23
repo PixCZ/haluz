@@ -1653,7 +1653,7 @@ fn extract_var_decls(
                     destructured_param_locals(p, src, val.start_byte(), node_span(val))
                 });
             locals.extend(return_local(return_type.is_none(), body, node, src));
-            locals.extend(typed_arrow_params(child, val, &params, src));
+            locals.extend(given_params(val, src));
             facts.symbols.push(SymbolDef {
                 name,
                 owner_type: cur_type.map(str::to_string),
@@ -1778,15 +1778,11 @@ fn extract_var_decls(
             continue;
         }
         // A local `const make = () => new Repo()`: its return under `make()`, a name no variable
-        // has; `const h: Handler = (c) => ..`: `c` typed by the annotation.
+        // has.
         if let (Some(val), Some(sym_idx)) =
             (value.filter(|v| v.kind() == "arrow_function"), cur_sym)
         {
-            let params = val
-                .child_by_field_name("parameters")
-                .map(|p| extract_params(p, src))
-                .unwrap_or_default();
-            let mut locals = typed_arrow_params(child, val, &params, src);
+            let mut locals = Vec::new();
             // The variable itself hides an outer function of its name.
             if facts.lang == LangId::TypeScript && name_node.kind() == "identifier" {
                 locals.push(LocalBinding {
@@ -2626,13 +2622,10 @@ fn destructured_param_locals(
                     .map(|t| {
                         TypeSource::Explicit(TypeRef::from_raw(strip_type_colon(node_text(t, src))))
                     }),
-                None if matches!(ty.kind(), "type_identifier" | "generic_type") => {
-                    Some(TypeSource::FieldAccess {
-                        receiver: ReceiverExpr::Cast(normalize_type_name(node_text(ty, src))),
-                        field: key,
-                    })
-                }
-                None => None,
+                None => Some(TypeSource::Within {
+                    of: Box::new(TypeSource::Explicit(TypeRef::from_raw(node_text(ty, src)))),
+                    path: vec![key],
+                }),
             };
             if let Some(source) = source {
                 out.push(LocalBinding {
@@ -2715,33 +2708,6 @@ fn is_accessor(method: Node<'_>, kw: &str) -> bool {
         .any(|k| k.kind() == kw)
 }
 
-/// `const h: Handler = (c) => ..`: the untyped parameters, typed by the variable's annotation.
-fn typed_arrow_params(
-    declarator: Node<'_>,
-    arrow: Node<'_>,
-    params: &[ParamDef],
-    src: &[u8],
-) -> Vec<LocalBinding> {
-    let Some(ann) = declarator.child_by_field_name("type") else {
-        return Vec::new();
-    };
-    let fn_type = strip_type_colon(node_text(ann, src)).to_string();
-    params
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| p.type_ref.is_none() && p.name.chars().all(is_ident_dollar))
-        .map(|(index, p)| LocalBinding {
-            name: p.name.clone(),
-            decl_byte: arrow.start_byte(),
-            scope_span: node_span(arrow),
-            source: TypeSource::FnParam {
-                fn_type: fn_type.clone(),
-                index,
-            },
-        })
-        .collect()
-}
-
 /// The only value a function gives: an arrow's expression body, the operand of its one `return`.
 fn lambda_value(func: Node<'_>) -> Option<Node<'_>> {
     let body = func.child_by_field_name("body")?;
@@ -2756,43 +2722,63 @@ fn lambda_value(func: Node<'_>) -> Option<Node<'_>> {
 
 /// The untyped parameters of a function that is part of a typed value: `return (c) => ..` in a
 /// function that returns `Handler`, `const p: Plugin = { hook(c) {..} }`, `use({ onError: (c) =>
-/// .. })`, `<List onPick={(x) => ..} />`.
+/// .. })`, `<List onPick={({ item }) => ..} />`.
 fn given_params(func: Node<'_>, src: &[u8]) -> Vec<LocalBinding> {
-    let untyped = match func.child_by_field_name("parameter") {
-        Some(p) => vec![(0, node_text(p, src).to_string())],
-        None => (func.child_by_field_name("parameters"))
-            .map(|p| extract_params(p, src))
-            .unwrap_or_default()
-            .into_iter()
-            .enumerate()
-            .filter(|(_, p)| {
-                p.type_ref.is_none() && !p.is_variadic && p.name.chars().all(is_ident_dollar)
-            })
-            .map(|(i, p)| (i, p.name))
-            .collect(),
-    };
+    // The parameter, the member read off it and the name it binds.
+    let mut untyped: Vec<(usize, Option<String>, String)> = Vec::new();
+    let params = func
+        .child_by_field_name("parameters")
+        .map_or(Vec::new(), named);
+    for (i, p) in params.into_iter().enumerate() {
+        let Some(pat) = p.child_by_field_name("pattern") else {
+            continue;
+        };
+        if p.child_by_field_name("type").is_none() {
+            match pat.kind() {
+                "identifier" => untyped.push((i, None, node_text(pat, src).to_string())),
+                _ => untyped.extend(
+                    (destructured_names(pat, src).into_iter())
+                        .map(|(key, name)| (i, Some(key), name)),
+                ),
+            }
+        }
+    }
+    if let Some(p) = func.child_by_field_name("parameter") {
+        untyped.push((0, None, node_text(p, src).to_string()));
+    }
     if untyped.is_empty() {
         return Vec::new();
     }
     let Some((of, path)) = surrounding_type(func, src) else {
         return Vec::new();
     };
+    // `xs.map((x) => ..)`: `x` is bound as a callback's parameter.
+    let direct = path.is_empty() && matches!(of, TypeSource::CallbackParam { .. });
     (untyped.into_iter())
-        .map(|(index, name)| LocalBinding {
-            name,
-            decl_byte: func.start_byte(),
-            scope_span: node_span(func),
-            source: TypeSource::MemberParam {
-                of: Box::new(of.clone()),
-                path: path.clone(),
-                index,
-            },
+        .filter(|(_, key, _)| !direct || key.is_some())
+        .map(|(i, key, name)| {
+            let mut of = of.clone();
+            let mut path = path.clone();
+            match &mut of {
+                TypeSource::CallbackParam { param_index, .. } if direct => *param_index = Some(i),
+                _ => path.push(format!("({i})")),
+            }
+            path.extend(key);
+            LocalBinding {
+                name,
+                decl_byte: func.start_byte(),
+                scope_span: node_span(func),
+                source: TypeSource::Within {
+                    of: Box::new(of),
+                    path,
+                },
+            }
         })
         .collect()
 }
 
 /// The type written around a value and the way from it to the value (see
-/// [`TypeSource::MemberParam`]).
+/// [`TypeSource::Within`]).
 fn surrounding_type(value: Node<'_>, src: &[u8]) -> Option<(TypeSource, Vec<String>)> {
     let written = |n: Node<'_>, field: &str| {
         let t = strip_type_colon(node_text(n.child_by_field_name(field)?, src));
@@ -2839,7 +2825,7 @@ fn surrounding_type(value: Node<'_>, src: &[u8]) -> Option<(TypeSource, Vec<Stri
                 at = func;
                 continue;
             }
-            "arguments" if !path.is_empty() => {
+            "arguments" => {
                 let call = up.parent().filter(|c| c.kind() == "call_expression")?;
                 let func = call_function(call.child_by_field_name("function")?);
                 let args = named(up);

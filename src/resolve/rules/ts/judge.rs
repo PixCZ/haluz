@@ -777,7 +777,7 @@ impl<'a> Ts<'a> {
         match self.held(name, at) {
             Some(b) => matches!(
                 b.source,
-                TypeSource::CallbackParam { .. } | TypeSource::FnParam { .. }
+                TypeSource::CallbackParam { .. } | TypeSource::Within { .. }
             ),
             None => (self.around(at.f, at.byte).iter()).any(|s| {
                 self.facts(at.f).symbols[*s]

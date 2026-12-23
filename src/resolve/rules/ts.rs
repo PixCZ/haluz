@@ -1717,7 +1717,8 @@ impl<'a> Ts<'a> {
             }
             TypeSource::KeyOf(_) => (named("string"), "element".to_string()),
             TypeSource::Receiver(r) => self.expr(r, at)?,
-            TypeSource::Opaque => return None,
+            // The extractor writes `Within` for a typed function's parameter.
+            TypeSource::Opaque | TypeSource::FnParam { .. } => return None,
             TypeSource::CallbackParam {
                 receiver,
                 method,
@@ -1728,20 +1729,19 @@ impl<'a> Ts<'a> {
                 let i = (*arg_index, *param_index);
                 self.callback(receiver.as_ref(), method, *arg_count, i, at)?
             }
-            TypeSource::FnParam { fn_type, index } => {
-                let t = self.written(fn_type, at);
-                (self.param_of(&t, *index), "param".to_string())
-            }
-            TypeSource::MemberParam { of, path, index } => {
+            TypeSource::Within { of, path } => {
                 let (mut t, _) = self.source(of, at)?;
                 for k in path {
                     t = match k.as_str() {
                         "()" => self.result(&t, None, None),
                         "[]" => self.element(&t),
-                        k => self.member(&t, k)?.ty,
+                        k => match k.strip_prefix('(').and_then(|k| k.strip_suffix(')')) {
+                            Some(i) => self.param_of(&t, i.parse().ok()?),
+                            None => self.member(&t, k)?.ty,
+                        },
                     };
                 }
-                (self.param_of(&t, *index), "param".to_string())
+                (t, "param".to_string())
             }
             TypeSource::OneOf(v) => {
                 let all: Vec<Option<Typed>> = v.iter().map(|s| self.source(s, at)).collect();

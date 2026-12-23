@@ -15365,6 +15365,13 @@ export const o: Opt = {
   nested: { deep(c) { c.clear(/*deep*/); } },
   all: [(c) => c.clear(/*element*/)],
 };
+type Props = { ctx: Ctx; st: Store };
+const parts: (p: Props, n: number) => void = ({ ctx, st: kept }) => {
+  ctx.clear(/*part*/);
+  kept.clear(/*renamed*/);
+};
+export const each = (ps: Props[]) => ps.forEach(({ ctx }) => ctx.clear(/*each*/));
+export const View: React.FC<Props> = ({ ctx }) => { ctx.clear(/*view*/); return null; };
 function mk() {
   const ctx = new Ctx();
   return { ctx, st: new Store(), clear() {}, odd: foo() };
@@ -15401,6 +15408,10 @@ export class Uses {
             Has("Ctx.clear", "/*picked*/", "exact"),
             Has("Ctx.clear", "/*brand*/", "exact"),
             Has("Ctx.clear", "/*prop*/", "exact"),
+            Has("Ctx.clear", "/*part*/", "exact"),
+            Has("Ctx.clear", "/*each*/", "exact"),
+            Has("Ctx.clear", "/*view*/", "exact"),
+            Has("Store.clear", "/*renamed*/", "exact"),
             Has("Store.clear", "/*store*/", "exact"),
             Not("Store.clear", "/*picked*/", ""),
             Not("Ctx.clear", "/*literal*/", ""),

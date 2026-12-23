@@ -730,7 +730,7 @@ impl QuerySession {
                 Some((self.pinned_type(facts, &tr, None), "param".to_string()))
             }
             // TypeScript and JavaScript are typed by the rules.
-            TypeSource::MemberParam { .. } => None,
+            TypeSource::Within { .. } => None,
             TypeSource::Receiver(receiver) => {
                 let dummy_call = CallSite {
                     type_args: Vec::new(),

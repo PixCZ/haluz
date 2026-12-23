@@ -994,19 +994,19 @@ pub enum TypeSource {
         arg_index: usize,
         param_index: Option<usize>,
     },
-    /// `const h: Handler = (c) => ..`: parameter `index` of the function type (or alias of one)
-    /// the variable is annotated with.
+    /// Java, C#: `Handler h = c -> ..`: parameter `index` of the function type the variable is
+    /// declared with.
     FnParam {
         fn_type: String,
         index: usize,
     },
-    /// An untyped parameter of a function whose type is that of what surrounds it (`return (c) =>
-    /// ..` in a function that returns `Handler`, `use({ onError: (c) => .. })`): parameter `index`
-    /// of the member `path` of the type `of`; `()` in a path is a call's result, `[]` an element.
-    MemberParam {
+    /// What the steps of `path` lead to from the type `of`: a member's name, `()` a call's result,
+    /// `(0)` its first parameter, `[]` an element. An untyped parameter of a function is typed by
+    /// what surrounds the function: `return (c) => ..` in one that returns `Handler`,
+    /// `use({ onError: (c) => .. })`, `const f: Handler = ({ req }) => ..`.
+    Within {
         of: Box<TypeSource>,
         path: Vec<String>,
-        index: usize,
     },
     /// Values that may each be the one (`c ? new A() : b`, every `return` of a function, a
     /// field assigned in several methods): a type only when all of them agree. `Opaque` among

@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use super::text::Member;
-use super::{At, Ts, Ty, boxed, ident, named, union};
+use super::{At, Sig, Ts, Ty, boxed, ident, named, union};
 use crate::ir::{CallSite, PrimitiveType};
 
 /// Types that stand for their first argument: `await` is not kept in an expression, so a
@@ -205,6 +205,15 @@ impl<'a> Ts<'a> {
             (n, t) if SAME.contains(&n) => t.unwrap_or(Ty::Any),
             (n, Some(t)) if COMPUTED.contains(&n) => Ty::Computed(vec![t]),
             (n, _) if is_type(n) => Ty::Lib(n.into(), args),
+            // A React component: a function of its props.
+            ("React.FC" | "FC" | "React.FunctionComponent" | "FunctionComponent", Some(t)) => {
+                Ty::Sig(Rc::new(Sig {
+                    params: vec![t],
+                    rest: false,
+                    ret: Ty::Any,
+                    ctor: false,
+                }))
+            }
             (n, _) if n.starts_with(ident) && !n.starts_with("typeof") => self.foreign(n, at),
             _ => Ty::Any,
         }
