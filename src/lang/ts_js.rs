@@ -10,10 +10,11 @@ use crate::ir::{
 };
 use crate::lang::web::{extract_angular_decorator, is_test_hook_attr};
 use crate::lang::{
-    LanguageLayer, body_returns, branch_region, callback_param_locals, compact_signature,
-    constructor_call, decl_type_params, element_lambda_locals, find_enclosing_scope, memo_receiver,
-    method_ref, named, named_child_count, node_span, node_text, project_element, reassign,
-    receiver_link, top_level_scope, unwrap_parens, written_params, written_type, written_type_args,
+    LanguageLayer, NESTED_FN_KINDS, body_returns, branch_region, callback_param_locals,
+    compact_signature, constructor_call, decl_type_params, element_lambda_locals,
+    find_enclosing_scope, memo_receiver, method_ref, named, named_child_count, node_span,
+    node_text, project_element, reassign, receiver_link, top_level_scope, unwrap_parens,
+    written_params, written_type, written_type_args,
 };
 use crate::text::is_ident_dollar;
 
@@ -521,6 +522,7 @@ fn walk(
                     destructured_param_locals(p, src, node.start_byte(), node_span(node))
                 });
             locals.extend(return_local(return_type.is_none(), body, node, src));
+            locals.extend(given_params(node, src));
             facts.symbols.push(SymbolDef {
                 name,
                 owner_type: cur_type.map(str::to_string),
@@ -647,6 +649,13 @@ fn walk(
                 {
                     match td.fields.iter_mut().find(|f| f.name == name) {
                         Some(f) if f.type_ref.is_some() && f.init.is_none() => {}
+                        // TypeScript: a declared field is of its initializer's type.
+                        Some(f)
+                            if facts.lang == LangId::TypeScript
+                                && f.init.as_ref().is_some_and(|i| {
+                                    !i.is_null() && !matches!(i, TypeSource::Opaque)
+                                })
+                                && !src[f.span.start_byte..].starts_with(b"this") => {}
                         Some(f) => {
                             let first = f.init.as_ref().is_none_or(TypeSource::is_null);
                             let all = TypeSource::either(
@@ -673,6 +682,11 @@ fn walk(
             }
         }
         "arrow_function" | "function_expression" => {
+            let given = given_params(node, src);
+            match cur_sym {
+                Some(i) => facts.symbols[i].locals.extend(given),
+                None => facts.top_locals.extend(given),
+            }
             if let Some(sym_idx) = cur_sym {
                 let scope_span = node_span(node);
                 let decl_byte = node.start_byte();
@@ -2219,6 +2233,7 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
             })
         }
         "identifier" => Some(TypeSource::Alias(node_text(node, src).to_string())),
+        "this" => Some(TypeSource::Receiver(ReceiverExpr::This)),
         "as_expression" | "type_assertion" | "satisfies_expression" => {
             cast_type(node, src).map(|t| TypeSource::Explicit(TypeRef::from_raw(&t)))
         }
@@ -2459,6 +2474,16 @@ fn parse_args(args_node: Node<'_>, src: &[u8], ts: bool) -> Vec<ArgExpr> {
                     ArgExpr::Unknown
                 }
             }
+            "arrow_function" | "function_expression" => ArgExpr::Lambda {
+                params: match arg.child_by_field_name("parameters") {
+                    Some(p) => extract_params(p, src).len(),
+                    None => 1,
+                },
+                value: None,
+                at: arg.start_byte(),
+                body: lambda_value(arg)
+                    .and_then(|b| Some((b.start_byte(), Arc::new(parse_receiver(b, src)?)))),
+            },
             _ => parse_literal(arg).map_or(ArgExpr::Unknown, ArgExpr::Literal),
         };
         out.push(parsed);
@@ -2717,12 +2742,210 @@ fn typed_arrow_params(
         .collect()
 }
 
+/// The only value a function gives: an arrow's expression body, the operand of its one `return`.
+fn lambda_value(func: Node<'_>) -> Option<Node<'_>> {
+    let body = func.child_by_field_name("body")?;
+    if body.kind() != "statement_block" {
+        return Some(body);
+    }
+    match body_returns(body, "return_statement")[..] {
+        [ret] => ret.named_child(0),
+        _ => None,
+    }
+}
+
+/// The untyped parameters of a function that is part of a typed value: `return (c) => ..` in a
+/// function that returns `Handler`, `const p: Plugin = { hook(c) {..} }`, `use({ onError: (c) =>
+/// .. })`, `<List onPick={(x) => ..} />`.
+fn given_params(func: Node<'_>, src: &[u8]) -> Vec<LocalBinding> {
+    let untyped = match func.child_by_field_name("parameter") {
+        Some(p) => vec![(0, node_text(p, src).to_string())],
+        None => (func.child_by_field_name("parameters"))
+            .map(|p| extract_params(p, src))
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+            .filter(|(_, p)| {
+                p.type_ref.is_none() && !p.is_variadic && p.name.chars().all(is_ident_dollar)
+            })
+            .map(|(i, p)| (i, p.name))
+            .collect(),
+    };
+    if untyped.is_empty() {
+        return Vec::new();
+    }
+    let Some((of, path)) = surrounding_type(func, src) else {
+        return Vec::new();
+    };
+    (untyped.into_iter())
+        .map(|(index, name)| LocalBinding {
+            name,
+            decl_byte: func.start_byte(),
+            scope_span: node_span(func),
+            source: TypeSource::MemberParam {
+                of: Box::new(of.clone()),
+                path: path.clone(),
+                index,
+            },
+        })
+        .collect()
+}
+
+/// The type written around a value and the way from it to the value (see
+/// [`TypeSource::MemberParam`]).
+fn surrounding_type(value: Node<'_>, src: &[u8]) -> Option<(TypeSource, Vec<String>)> {
+    let written = |n: Node<'_>, field: &str| {
+        let t = strip_type_colon(node_text(n.child_by_field_name(field)?, src));
+        Some(TypeSource::Explicit(TypeRef::from_raw(t)))
+    };
+    let key = |n: Node<'_>, field: &str| {
+        let k = n.child_by_field_name(field)?;
+        (k.kind() != "computed_property_name")
+            .then(|| node_text(k, src).trim_matches(['"', '\'']).to_string())
+    };
+    let argument = |method: &str, receiver, arg_index, arg_count| TypeSource::CallbackParam {
+        receiver,
+        method: method.to_string(),
+        arg_count,
+        arg_index,
+        param_index: None,
+    };
+    let mut path = Vec::new();
+    if value.kind() == "method_definition" {
+        path.push(key(value, "name")?);
+    }
+    let mut at = value;
+    let of = loop {
+        let up = at.parent()?;
+        match up.kind() {
+            "parenthesized_expression"
+            | "ternary_expression"
+            | "binary_expression"
+            | "object"
+            | "jsx_expression" => {}
+            "pair" => path.push(key(up, "key")?),
+            "array" => path.push("[]".to_string()),
+            "as_expression" | "satisfies_expression" => {
+                break TypeSource::Explicit(TypeRef::from_raw(&cast_type(up, src)?));
+            }
+            "variable_declarator" | "public_field_definition" => break written(up, "type")?,
+            "return_statement" | "arrow_function" => {
+                let func = std::iter::successors(Some(up), |n| n.parent())
+                    .find(|n| NESTED_FN_KINDS.contains(&n.kind()))?;
+                match written(func, "return_type") {
+                    Some(t) => break t,
+                    None => path.push("()".to_string()),
+                }
+                at = func;
+                continue;
+            }
+            "arguments" if !path.is_empty() => {
+                let call = up.parent().filter(|c| c.kind() == "call_expression")?;
+                let func = call_function(call.child_by_field_name("function")?);
+                let args = named(up);
+                let i = args.iter().position(|a| *a == at)?;
+                let (name, on) = match func.kind() {
+                    "identifier" => (func, None),
+                    "member_expression" => {
+                        let on = func.child_by_field_name("object")?;
+                        let on = parse_receiver(on, src)?;
+                        (func.child_by_field_name("property")?, Some(on))
+                    }
+                    _ => return None,
+                };
+                break argument(node_text(name, src), on, i, args.len());
+            }
+            "jsx_attribute" => {
+                path.push(node_text(up.named_child(0)?, src).to_string());
+                let tag = up.parent()?.child_by_field_name("name")?;
+                let name = node_text(tag, src);
+                if tag.kind() != "identifier" || !name.starts_with(char::is_uppercase) {
+                    return None;
+                }
+                break argument(name, None, 0, 1);
+            }
+            _ => return None,
+        }
+        at = up;
+    };
+    path.reverse();
+    Some((of, path))
+}
+
+/// The type of an object literal, written out; `None` where a part of it cannot be named.
+fn object_type(obj: Node<'_>, src: &[u8]) -> Option<String> {
+    let text = |n| node_text(n, src);
+    let mut own = Vec::new();
+    let mut spread = String::new();
+    for m in named(obj) {
+        match m.kind() {
+            "pair" => {
+                let key = m.child_by_field_name("key")?;
+                if matches!(key.kind(), "property_identifier" | "string") {
+                    let ty = written_value(m.child_by_field_name("value")?, src);
+                    own.push(format!("{}: {ty}", text(key)));
+                }
+            }
+            "shorthand_property_identifier" => own.push(format!("{0}: typeof {0}", text(m))),
+            "method_definition" => {
+                let name = text(m.child_by_field_name("name")?);
+                let ty = match is_accessor(m, "get") || is_accessor(m, "set") {
+                    true => "any".to_string(),
+                    false => written_value(m, src),
+                };
+                own.push(format!("{name}: {ty}"));
+            }
+            "spread_element" => {
+                let of = m.named_child(0).filter(|n| n.kind() == "identifier")?;
+                spread.push_str(&format!(" & typeof {}", text(of)));
+            }
+            _ => {}
+        }
+    }
+    Some(format!("{{ {} }}{spread}", own.join("; ")).replace('\n', " "))
+}
+
+/// The type of a value in an object literal, written out.
+fn written_value(value: Node<'_>, src: &[u8]) -> String {
+    let value = unwrap_await_and_parens(value);
+    let text = node_text(value, src);
+    let ty = match value.kind() {
+        "identifier" => Some(format!("typeof {text}")),
+        "member_expression" if text.chars().all(|c| is_ident_dollar(c) || c == '.') => {
+            Some(format!("typeof {text}"))
+        }
+        "new_expression" => created_type(value, src),
+        "as_expression" => cast_type(value, src),
+        "object" => object_type(value, src),
+        "arrow_function" | "function_expression" | "method_definition" => {
+            let ret = (value.child_by_field_name("return_type"))
+                .map_or("any", |t| strip_type_colon(node_text(t, src)));
+            Some(format!("(...args: any[]) => {ret}"))
+        }
+        "string" | "template_string" => Some("string".to_string()),
+        "number" => Some("number".to_string()),
+        "true" | "false" => Some("boolean".to_string()),
+        _ => None,
+    };
+    ty.unwrap_or_else(|| "any".to_string())
+}
+
+/// The type source of what a function returns.
+fn returned_source(expr: Node<'_>, src: &[u8]) -> Option<TypeSource> {
+    match unwrap_await_and_parens(expr) {
+        o if o.kind() == "object" => {
+            object_type(o, src).map(|t| TypeSource::Explicit(TypeRef::from_raw(&t)))
+        }
+        _ => infer_expr_source(expr, src),
+    }
+}
+
 /// What an unannotated function returns: an arrow's expression body, or every `return` of the
 /// body (not of a nested function), a type only where all agree. Read at the last one: a value
 /// named in a block an earlier `return` closes is not seen there, which leaves it unknown.
 fn body_return<'a>(body: Node<'a>, src: &[u8]) -> Option<(Node<'a>, TypeSource)> {
     if body.kind() != "statement_block" {
-        return Some((body, infer_expr_source(body, src)?));
+        return Some((body, returned_source(body, src)?));
     }
     let mut last = None;
     let mut all = TypeSource::Literal(PrimitiveType::Null);
@@ -2730,7 +2953,7 @@ fn body_return<'a>(body: Node<'a>, src: &[u8]) -> Option<(Node<'a>, TypeSource)>
         let Some(expr) = ret.named_child(0) else {
             continue;
         };
-        let source = infer_expr_source(expr, src).unwrap_or(TypeSource::Opaque);
+        let source = returned_source(expr, src).unwrap_or(TypeSource::Opaque);
         all = TypeSource::either(all, source);
         last = Some(expr);
     }

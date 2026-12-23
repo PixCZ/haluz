@@ -1732,6 +1732,17 @@ impl<'a> Ts<'a> {
                 let t = self.written(fn_type, at);
                 (self.param_of(&t, *index), "param".to_string())
             }
+            TypeSource::MemberParam { of, path, index } => {
+                let (mut t, _) = self.source(of, at)?;
+                for k in path {
+                    t = match k.as_str() {
+                        "()" => self.result(&t, None, None),
+                        "[]" => self.element(&t),
+                        k => self.member(&t, k)?.ty,
+                    };
+                }
+                (self.param_of(&t, *index), "param".to_string())
+            }
             TypeSource::OneOf(v) => {
                 let all: Vec<Option<Typed>> = v.iter().map(|s| self.source(s, at)).collect();
                 let how = (all.iter().flatten().next()).map(|t| t.1.clone())?;
@@ -2290,6 +2301,12 @@ impl<'a> Ts<'a> {
             // `ReturnType<typeof f>` reads the last one.
             return all.pop().into_iter().collect();
         };
+        // `brand<Id>(x)` names the type parameters of one overload.
+        let given = call.type_args.len();
+        let takes = |s: &Self, i: &usize| s.facts(f).symbols[*i].decl.type_params.len() == given;
+        if given > 0 && all.iter().any(|i| takes(self, i)) {
+            all.retain(|i| takes(self, i));
+        }
         let n = call.args.len();
         let args: Vec<Ty> = (call.args.iter().enumerate())
             .map(|(i, a)| match a {

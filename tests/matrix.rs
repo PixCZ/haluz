@@ -2508,7 +2508,7 @@ export function go() {
 }
 "#,
         )],
-        checks: &[Has("save", "// from", "unresolved")],
+        checks: &[Has("save", "// from", "exact")],
     },
     // tsc: a class expression is a type with members, named by what holds or returns it.
     Case {
@@ -15335,6 +15335,76 @@ pub fn use_it(w: Wrap<u16>, v: Wrap<u8>, b: Bag<u8>) {
             Has("Store.clear", "st!.clear();", "exact"),
             Has("Store.clear", "own.current.clear( );", "exact"),
             Not("Store.clear", "other.current.clear(  );", ""),
+        ],
+    },
+    // tsc: contextual typing, `return this`, the members of a returned object.
+    Case {
+        lang: "typescript",
+        files: &[
+            (
+                "src/ctx.ts",
+                r#"export class Ctx { clear(): void {} me() { return this; } }
+export class Store { clear(): void {} }
+export type Handler = (c: Ctx, next: () => void) => void;
+export interface Opt { onError?: (c: Ctx) => void; nested: { deep(c: Ctx): void }; all: Handler[] }
+export function use(o: Opt): void {}
+export function wrap<T>(f: () => T): T { return f(); }
+export function List(p: { onPick: (c: Ctx) => void }): any {}
+export function brand<B>(v: Partial<B>): B;
+export function brand<B, C>(v: C): B & C;
+export function brand(v: unknown) { return v; }
+"#,
+            ),
+            (
+                "src/uses.tsx",
+                r#"import { Ctx, Handler, List, Opt, Store, brand, use, wrap } from "./ctx";
+export function mw(): Handler { return (c, next) => { c.clear(/*returned*/); }; }
+export const mw2 = (): Handler => async (c) => { c.clear(/*arrow*/); };
+export const o: Opt = {
+  onError: (c) => c.clear(/*typed*/),
+  nested: { deep(c) { c.clear(/*deep*/); } },
+  all: [(c) => c.clear(/*element*/)],
+};
+function mk() {
+  const ctx = new Ctx();
+  return { ctx, st: new Store(), clear() {}, odd: foo() };
+}
+export class Uses {
+  private held = new Map<string, Ctx>();
+  private own = brand<Ctx>({});
+  run() {
+    use({ onError: (c) => c.clear(/*passed*/), nested: null!, all: [] });
+    wrap(() => new Ctx()).clear(/*result*/);
+    new Ctx().me().clear(/*this*/);
+    const { ctx, odd } = mk();
+    ctx.clear(/*picked*/);
+    mk().st.clear(/*store*/);
+    mk().clear(/*literal*/);
+    this.own.clear(/*brand*/);
+    this.held.clear(/*map*/);
+    this.held = make();
+    return <List onPick={(c) => c.clear(/*prop*/)} />;
+  }
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Ctx.clear", "/*returned*/", "exact"),
+            Has("Ctx.clear", "/*arrow*/", "exact"),
+            Has("Ctx.clear", "/*typed*/", "exact"),
+            Has("Ctx.clear", "/*deep*/", "exact"),
+            Has("Ctx.clear", "/*element*/", "exact"),
+            Has("Ctx.clear", "/*passed*/", "exact"),
+            Has("Ctx.clear", "/*result*/", "exact"),
+            Has("Ctx.clear", "/*this*/", "exact"),
+            Has("Ctx.clear", "/*picked*/", "exact"),
+            Has("Ctx.clear", "/*brand*/", "exact"),
+            Has("Ctx.clear", "/*prop*/", "exact"),
+            Has("Store.clear", "/*store*/", "exact"),
+            Not("Store.clear", "/*picked*/", ""),
+            Not("Ctx.clear", "/*literal*/", ""),
+            Not("Ctx.clear", "/*map*/", ""),
         ],
     },
 ];

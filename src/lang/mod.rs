@@ -719,12 +719,10 @@ fn source_methods(
         }
         T::Branch(s) => source_methods(s, ts, out),
         T::OneOf(v) => v.iter().for_each(|s| source_methods(s, ts, out)),
+        T::MemberParam { of, .. } => source_methods(of, ts, out),
         // C# finds the call by the lambda it passes (`takes`).
         T::CallbackParam {
-            receiver,
-            method,
-            param_index: Some(_),
-            ..
+            receiver, method, ..
         } if ts => {
             out.insert(method.clone());
             receiver.iter().for_each(|r| chain_methods(r, ts, out));
@@ -748,6 +746,9 @@ fn arg_methods(a: &crate::ir::ArgExpr, out: &mut std::collections::HashSet<Strin
         }
         A::Member { receiver, .. } => chain_methods(receiver, true, out),
         A::Named { value, .. } => arg_methods(value, out),
+        A::Lambda {
+            body: Some((_, e)), ..
+        } => chain_methods(e, true, out),
         _ => {}
     }
 }

@@ -487,6 +487,10 @@ impl<'a> Ts<'a> {
         {
             return Verdict::Hit(Confidence::Exact, format!("{o} ({how})"));
         }
+        // `return { save: any }`.
+        if matches!(t, Ty::Obj(_)) && m.ty == Ty::Any {
+            return self.unknown(q);
+        }
         let hit = m.syms.iter().any(|s| q.syms.contains(s))
             // `translate = translate;`: a field that holds the queried function.
             || matches!(self.norm(&m.ty), Ty::Fun(f, s, _) if q.free && self.same(q, (f, s)));

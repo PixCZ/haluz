@@ -1000,6 +1000,14 @@ pub enum TypeSource {
         fn_type: String,
         index: usize,
     },
+    /// An untyped parameter of a function whose type is that of what surrounds it (`return (c) =>
+    /// ..` in a function that returns `Handler`, `use({ onError: (c) => .. })`): parameter `index`
+    /// of the member `path` of the type `of`; `()` in a path is a call's result, `[]` an element.
+    MemberParam {
+        of: Box<TypeSource>,
+        path: Vec<String>,
+        index: usize,
+    },
     /// Values that may each be the one (`c ? new A() : b`, every `return` of a function, a
     /// field assigned in several methods): a type only when all of them agree. `Opaque` among
     /// them is a value of unknown type; a `null` one is no value and is skipped.
