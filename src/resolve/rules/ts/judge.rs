@@ -299,6 +299,10 @@ impl<'a> Ts<'a> {
                 root.is_some_and(|n| matches!(self.bound(n, at), Bind::External | Bind::Import));
             return match imported && q.owner.is_none() && !q.pinned {
                 true => probable("unresolved receiver"),
+                false if root.is_some_and(|n| self.outside_value(n, at)) => match q.owner {
+                    Some(_) => Verdict::No,
+                    None => self.unknown(q),
+                },
                 false => self.unknown(q),
             };
         };
@@ -319,6 +323,18 @@ impl<'a> Ts<'a> {
                 Verdict::Hit(l, r.replacen("module", n, 1))
             }
             (v, _) => v,
+        }
+    }
+
+    /// Whether a name is a package's export or, in TypeScript, a global no file declares
+    /// (`localStorage`): its members are not the repository's.
+    fn outside_value(&mut self, name: &str, at: At) -> bool {
+        match self.bound(name, at) {
+            Bind::External => true,
+            Bind::None => {
+                self.facts(at.f).lang == LangId::TypeScript && self.value(name, at).is_none()
+            }
+            _ => false,
         }
     }
 
@@ -397,25 +413,26 @@ impl<'a> Ts<'a> {
             t => return self.judge_part(q, t, how),
         };
         let mut hits = Vec::new();
-        let (mut others, mut unknown) = (0, false);
+        let (mut others, mut unknown, mut outside) = (0, false, false);
         for p in &parts {
             match self.judge_type(q, p, how) {
                 Verdict::Hit(c, r) => hits.push((c, r)),
                 Verdict::Unknown => unknown = true,
-                Verdict::No if matches!(self.norm(p), Ty::Foreign(_)) => unknown = true,
+                Verdict::No if matches!(self.norm(p), Ty::Foreign(_)) => outside = true,
                 Verdict::No => {
                     others += usize::from(self.member(p, q.symbol).is_some());
                 }
             }
         }
         if hits.is_empty() {
-            return match unknown {
+            return match unknown || outside && q.owner.is_none() {
                 true => self.unknown(q),
                 false => Verdict::No,
             };
         }
         // `Context<A> | Context<B>` is one class.
         hits.dedup();
+        let unknown = unknown || outside;
         let one = hits.len() == 1 && others == 0 && !unknown;
         let (conf, reason) = hits.swap_remove(0);
         if computed {

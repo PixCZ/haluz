@@ -6866,7 +6866,7 @@ fn header_admits_calls_whose_receiver_type_is_unknown() {
         ),
         (
             "a.ts",
-            "export class A {\n  gone(x: number) {}\n}\nexport class B {\n  gone(x: number) {}\n}\nexport function u(b: B, a: any) {\n  a.gone(1);\n  b.gone(2);\n}\n",
+            "import { pkg } from \"pkg\";\nexport class A {\n  gone(x: number) {}\n}\nexport class B {\n  gone(x: number) {}\n}\nexport function u(b: B, a: any, r: string | Request) {\n  a.gone(1);\n  b.gone(2);\n  localStorage.gone(3);\n  pkg.gone(4);\n  r.gone(5);\n  Math.max(1, 2).gone(6);\n}\n",
         ),
     ];
     for (file, src) in cases {

@@ -1556,6 +1556,8 @@ impl<'a> Ts<'a> {
             && let Some((d, _)) = self.ghost.filter(|(_, n)| *n == orig)
         {
             found.push(Ty::Static(d));
+        } else if homes.is_empty() && orig == "default" && lib::is_react(spec) {
+            found.push(Ty::Module(fi, spec.into()));
         }
         let t = union_or_any(found);
         let how = match t {
@@ -2149,6 +2151,11 @@ impl<'a> Ts<'a> {
         if !self.bind(at.f, spec, orig).external {
             return None;
         }
+        if lib::is_react(spec)
+            && let Some(t) = self.react(orig, site)
+        {
+            return Some(t);
+        }
         // A later round may load one.
         self.lacked += 1;
         let same = (0..self.files.len())
@@ -2213,6 +2220,13 @@ impl<'a> Ts<'a> {
                 let v: Vec<Ty> = v.iter().map(|t| self.result(t, site, this)).collect();
                 union(v)
             }
+            // `String(x)`.
+            Ty::Lib(n, _) => match &*n {
+                "typeof String" => named("string"),
+                "typeof Number" => named("number"),
+                "typeof Boolean" => named("boolean"),
+                _ => Ty::Any,
+            },
             _ => Ty::Any,
         }
     }

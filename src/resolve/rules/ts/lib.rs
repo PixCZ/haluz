@@ -1,6 +1,9 @@
 //! What the rules know of ECMAScript's and TypeScript's own library: how a value held in a
 //! collection, a promise or an iterator comes out of it.
 
+use std::rc::Rc;
+
+use super::text::Member;
 use super::{At, Ts, Ty, boxed, ident, named, union};
 use crate::ir::{CallSite, PrimitiveType};
 
@@ -91,6 +94,11 @@ pub(super) fn is_value(name: &str) -> bool {
             | "console"
             | "require"
     )
+}
+
+/// The packages whose hooks are React's.
+pub(super) fn is_react(spec: &str) -> bool {
+    matches!(spec, "react" | "preact/hooks" | "preact/compat")
 }
 
 pub(super) fn iterable(n: &str) -> bool {
@@ -222,6 +230,7 @@ impl<'a> Ts<'a> {
             return Some(r);
         }
         Some(match t {
+            Ty::Module(_, spec) if is_react(spec) => self.react(method, site)?,
             Ty::Fun(..) | Ty::Sig(_) if method == "bind" => t.clone(),
             Ty::Fun(..) | Ty::Sig(_) if matches!(method, "call" | "apply") => {
                 self.result(t, None, None)
@@ -277,7 +286,10 @@ impl<'a> Ts<'a> {
                 }
                 (n, "toArray", [e, ..]) if iterable(n) => boxed(e.clone()),
                 ("string", "split", _) => boxed(named("string")),
-                ("string", _, _) => named("string"),
+                ("string" | "number" | "typeof JSON", _, _) if method != "parse" => named("string"),
+                ("typeof Math", _, _) | ("typeof Date", "now" | "parse" | "UTC", _) => {
+                    named("number")
+                }
                 ("typeof Object", "values", _) => {
                     let o = arg(self, 0);
                     let e = self.element(&o);
@@ -309,6 +321,37 @@ impl<'a> Ts<'a> {
                 }
                 _ => return None,
             },
+            _ => return None,
+        })
+    }
+
+    /// What React's hooks give, by the types `@types/react` declares.
+    pub(super) fn react(&mut self, hook: &str, site: Option<(usize, &'a CallSite)>) -> Option<Ty> {
+        let (f, c) = site?;
+        let byte = c.byte_offset;
+        let of = match c.type_args.first() {
+            Some(t) => self.written(t, At { f, byte }),
+            None => match self.arg(f, c, 0) {
+                // `useRef(null)` in JavaScript: assigned later.
+                Ty::Nil => Ty::Any,
+                t => t,
+            },
+        };
+        let made = |s: &mut Self| match c.type_args.is_empty() {
+            true => match s.result(&of, None, None) {
+                Ty::Any if hook == "useState" => of.clone(),
+                t => t,
+            },
+            false => of.clone(),
+        };
+        Some(match hook {
+            "useRef" | "createRef" => Ty::Obj(Rc::new(vec![Member {
+                name: "current".to_string(),
+                ty: of,
+            }])),
+            "useState" => Ty::Tuple(vec![made(self), Ty::Any]),
+            "useMemo" => made(self),
+            "useCallback" => of,
             _ => return None,
         })
     }

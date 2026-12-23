@@ -15323,6 +15323,20 @@ pub fn use_it(w: Wrap<u16>, v: Wrap<u8>, b: Bag<u8>) {
             Not("Show.show", "// bag-call", ""),
         ],
     },
+    // React's hooks are typed by what `@types/react` declares.
+    Case {
+        lang: "typescript",
+        files: &[(
+            "src/app.tsx",
+            "import React, { useRef, useState } from \"react\";\nexport class Store {\n  clear(): void {}\n}\nexport class Other {\n  clear(): void {}\n}\nexport function App() {\n  const ref = useRef<Store>(null);\n  ref.current?.clear();\n  const [st, setSt] = useState<Store | null>(null);\n  st!.clear();\n  const own = React.useRef(new Store());\n  own.current.clear( );\n  const other = useRef(new Other());\n  other.current.clear(  );\n  return null;\n}\n",
+        )],
+        checks: &[
+            Has("Store.clear", "ref.current?.clear();", "exact"),
+            Has("Store.clear", "st!.clear();", "exact"),
+            Has("Store.clear", "own.current.clear( );", "exact"),
+            Not("Store.clear", "other.current.clear(  );", ""),
+        ],
+    },
 ];
 
 const HIERARCHY: &[Case] = &[
