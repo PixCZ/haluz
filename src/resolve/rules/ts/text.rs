@@ -289,9 +289,18 @@ fn parse_at(s: &str, sc: &Scope<'_>, nest: u8) -> Ty {
         );
     }
     if s.starts_with('[') && s.ends_with(']') {
-        let items = split(&s[1..s.len() - 1], &[',']);
+        let mut items = split(&s[1..s.len() - 1], &[',']);
+        items.retain(|p| !p.trim().is_empty());
+        // `[...middleware: M, handler: H]`: `M` may be empty, and `H` is then first.
+        let spread = |p: &String| p.trim().starts_with("...");
+        let fixed = items.iter().rposition(|p| !spread(p)).unwrap_or(0);
+        let mut i = 0;
+        items.retain(|p| {
+            i += 1;
+            i > fixed || !spread(p)
+        });
         return Ty::Tuple(
-            (items.iter().filter(|p| !p.trim().is_empty()))
+            (items.iter())
                 .map(|p| {
                     let p = p.trim().trim_start_matches("...");
                     // `[name: T, other?: U]`.

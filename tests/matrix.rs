@@ -15803,6 +15803,52 @@ pub fn bounded(wrap: Wrap) {
             Has("Inner.name", "h-bounded", "probable"),
         ],
     },
+    // A bare call of a local cast to a member's type calls the local, not the member.
+    Case {
+        lang: "ts-local-of-member-type",
+        files: &[(
+            "a.ts",
+            r#"export interface Router<T> { match(method: string, path: string): T }
+export function build<T>(this: Router<T>, method: string, path: string): T {
+  const match = ((m: string, p: string) => null) as Router<T>['match']
+  this.match = match
+  return match(method, path) /*local*/
+}
+export function viaObject<T>(r: Router<T>) { return r.match('GET', '/') /*method*/ }
+"#,
+        )],
+        checks: &[
+            Not("Router.match", "/*local*/", ""),
+            Has("Router.match", "/*method*/", "exact"),
+        ],
+    },
+    // A handler behind `...middleware: M` in a rest tuple, and one given to a returned function.
+    Case {
+        lang: "ts-callback-behind-spread",
+        files: &[(
+            "a.ts",
+            r#"export class Ctx<E> { req = new Req() }
+export class Req { param(k: string): string { return k } }
+export interface Define<E> {
+  <E2 = E, M extends unknown[] = []>(...args: [...middleware: M, handler: (c: Ctx<E2>) => void]): void
+}
+export const define: Define<any> = null as any
+export interface Validated<E> {
+  <E2 = E>(options: object): <E3 = E2>(handler: (c: Ctx<E3>) => void) => void
+}
+export const validated: Validated<any> = null as any
+export function useIt() {
+  define((c) => { c.req.param('id') /*spread*/ })
+  validated({})((c) => { c.req.param('id') /*curried*/ })
+}
+"#,
+        )],
+        checks: &[
+            Has("Req.param", "/*spread*/", "exact"),
+            Has("Req.param", "/*curried*/", "exact"),
+            NoOut("Req.param", "receiver of unknown type"),
+        ],
+    },
     // A name no file read declares is outside only when it is known to be.
     Case {
         lang: "typescript-unexplained-names",

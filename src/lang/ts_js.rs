@@ -2875,16 +2875,29 @@ fn surrounding_type(value: Node<'_>, src: &[u8]) -> Option<(TypeSource, Vec<Stri
                 let func = call_function(call.child_by_field_name("function")?);
                 let args = named(up);
                 let i = args.iter().position(|a| *a == at)?;
-                let (name, on) = match func.kind() {
-                    "identifier" => (func, None),
+                let named_call = |func: Node<'_>| match func.kind() {
+                    "identifier" => Some((node_text(func, src), None)),
                     "member_expression" => {
                         let on = func.child_by_field_name("object")?;
                         let on = parse_receiver(on, src)?;
-                        (func.child_by_field_name("property")?, Some(on))
+                        let name = func.child_by_field_name("property")?;
+                        Some((node_text(name, src), Some(on)))
                     }
-                    _ => return None,
+                    _ => None,
                 };
-                break argument(node_text(name, src), on, i, args.len());
+                // `make(o)((c) => ..)`: parameter `i` of what `make` returns.
+                if func.kind() == "call_expression" {
+                    let inner = call_function(func.child_by_field_name("function")?);
+                    let (method, receiver) = named_call(inner)?;
+                    path.push(format!("({i})"));
+                    break TypeSource::CallReturn {
+                        receiver,
+                        method: method.to_string(),
+                        arg_count: func.child_by_field_name("arguments").map(named)?.len(),
+                    };
+                }
+                let (name, on) = named_call(func)?;
+                break argument(name, on, i, args.len());
             }
             "jsx_attribute" => {
                 path.push(node_text(up.named_child(0)?, src).to_string());

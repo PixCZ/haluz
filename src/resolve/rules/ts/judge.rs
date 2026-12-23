@@ -699,7 +699,16 @@ impl<'a> Ts<'a> {
                 if renamed && super::bound_name(self.facts(at.f), c, q.symbol) {
                     return probable("bound by .bind()");
                 }
-                // `const match = f as Router['match']`: the base's member.
+                // `const match = f as Router['match']; match()` calls the local's value: a
+                // written type gives a member's signature, not the member.
+                let typed = match self.held(name, at) {
+                    Some(b) => matches!(b.source, TypeSource::Explicit(_)),
+                    None => self.given_to(name, at),
+                };
+                if typed && self.facts(f).symbols[s].owner_type.is_some() {
+                    return Verdict::No;
+                }
+                // `const { save } = derived`: the base's member.
                 let of = self.facts(f).symbols[s].owner_type.as_deref();
                 if let (Some(o), Some(base)) = (q.owner, of)
                     && o != base
