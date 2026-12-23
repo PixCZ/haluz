@@ -673,6 +673,9 @@ impl QuerySession {
                 && c.snippet.trim_start().starts_with(&at_symbol)
             {
                 "annotation".to_string()
+            } else if c.reason.contains('\n') {
+                // A type written over several lines (Go `interface {..}`): a row is one line.
+                c.reason.split_whitespace().collect::<Vec<_>>().join(" ")
             } else {
                 c.reason.clone()
             },

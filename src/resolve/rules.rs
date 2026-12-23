@@ -455,7 +455,10 @@ pub(super) fn callers<'a>(
             let bare = lexical
                 || c.receiver.is_none()
                     && (src.get(c.byte_offset..)).is_some_and(|r| r.starts_with(name));
-            if (dart || go || rust) && bare && is_local(c, name) {
+            // A bare name that no member and no function declares means that value: listed.
+            let undeclared = (only.and_then(|o| o.bare))
+                .is_some_and(|(owners, free)| owners.is_empty() && !free);
+            if (dart || go || rust) && bare && is_local(c, name) && !undeclared {
                 sites.push((fi, ci));
                 continue;
             }

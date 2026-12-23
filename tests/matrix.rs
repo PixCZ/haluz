@@ -15693,6 +15693,38 @@ export function c() { return C().render() /*component*/ }
             NoOut("save A.save", "## Receiver of unknown type"),
         ],
     },
+    // A constraint written over several lines stays on the call's one row.
+    Case {
+        lang: "go-multi-line-constraint-label",
+        files: &[(
+            "g.go",
+            "package a\n\ntype MyInt int\n\nfunc (m MyInt) Do() {}\n\nfunc P[T interface {\n\tDo()\n}](x T) {\n\tx.Do() /*multi*/\n}\n",
+        )],
+        checks: &[
+            Has("MyInt.Do", "/*multi*/", "hierarchy: interface { Do() }"),
+            NoOut("MyInt.Do", "interface {\n"),
+        ],
+    },
+    // A bare name that only a local function or closure bears: its calls are listed (as in
+    // 0.4.2); beside a function of the name, the local's call is not that function's.
+    Case {
+        lang: "local-function-of-an-undeclared-name",
+        files: &[
+            (
+                "a.dart",
+                "void main() {\n  int helper() => 1;\n  helper(); /*dart*/\n}\n",
+            ),
+            (
+                "a.go",
+                "package a\n\nfunc named() int { return 0 }\n\nfunc Main() {\n\tclosure := func() int { return 1 }\n\tclosure() /*go*/\n\tnamed := func() int { return 2 }\n\tnamed() /*shadow*/\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("helper", "/*dart*/", "exact"),
+            Has("closure", "/*go*/", "exact"),
+            Not("named", "/*shadow*/", ""),
+        ],
+    },
     // A name no file read declares is outside only when it is known to be.
     Case {
         lang: "typescript-unexplained-names",
