@@ -1309,6 +1309,13 @@ impl FileFacts {
             .sort_by(|a, b| a.name.cmp(&b.name).then(a.decl_byte.cmp(&b.decl_byte)));
     }
 
+    /// The `top_locals` of one name, by declaration (needs the sorted order).
+    pub fn top_named(&self, name: &str) -> &[LocalBinding] {
+        let lo = self.top_locals.partition_point(|b| b.name.as_str() < name);
+        let hi = self.top_locals.partition_point(|b| b.name.as_str() <= name);
+        &self.top_locals[lo..hi]
+    }
+
     /// The module-level binding of `name` visible at `byte_offset` (needs the sorted order).
     pub fn top_local(&self, name: &str, byte_offset: usize, ci: bool) -> Option<&LocalBinding> {
         let visible =
@@ -1321,9 +1328,7 @@ impl FileFacts {
                 .filter(visible)
                 .max_by_key(|b| b.decl_byte);
         }
-        let lo = self.top_locals.partition_point(|b| b.name.as_str() < name);
-        let hi = self.top_locals.partition_point(|b| b.name.as_str() <= name);
-        let bucket = &self.top_locals[lo..hi];
+        let bucket = self.top_named(name);
         // Sorted by declaration: walking back from the last one before the use, the first whose
         // scope still covers it is the latest visible binding.
         let before = bucket.partition_point(|b| b.decl_byte < byte_offset);

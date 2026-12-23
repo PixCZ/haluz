@@ -54,6 +54,9 @@ impl ArgV {
     }
 }
 
+/// A file's call sites by name, each with the links of its chain.
+type SitesByName<'a> = HashMap<&'a str, Vec<(&'a CallSite, usize)>>;
+
 /// The links of the chain that ends with the call `c`, itself included.
 fn site_links(c: &CallSite) -> usize {
     let (mut n, mut cur) = (1, c.receiver.as_ref());
@@ -447,7 +450,7 @@ pub(super) struct Builder<'a> {
     pub(super) arg_depth: u8,
     /// Java, C#: the sites of one file by name (`site_args`), and the chain links already read,
     /// by the link and the symbol it is read in.
-    pub(super) sites: (usize, HashMap<&'a str, Vec<&'a CallSite>>),
+    pub(super) sites: (usize, SitesByName<'a>),
     pub(super) chain_memo: HashMap<(*const ReceiverExpr, Id), Id>,
     /// C#: how many links each expression's chain has; the calls already read, by the symbol
     /// they are read in; the offset of the last one.
@@ -672,18 +675,11 @@ impl<'a> Builder<'a> {
         };
         let sym = s.checked_sub(self.sym_base).map(|i| i as usize);
         let sym = sym.filter(|&i| i < f.symbols.len());
-        // The file's sites by name, read once: a chain has a link per call.
-        if self.sites.0 != self.fi || self.sites.1.is_empty() {
-            let mut by: HashMap<&'a str, Vec<&'a CallSite>> = HashMap::new();
-            for c in &f.calls {
-                by.entry(c.callee_name.as_str()).or_default().push(c);
-            }
-            self.sites = (self.fi, by);
-        }
+        self.index_sites(f);
         let site: Option<&'a CallSite> = (self.sites.1.get(name).into_iter().flatten())
+            .map(|x| x.0)
             .filter(|c| c.args.len() == argc && c.enclosing_symbol == sym)
-            .min_by_key(|c| c.byte_offset.abs_diff(at))
-            .copied();
+            .min_by_key(|c| c.byte_offset.abs_diff(at));
         let Some(site) = site.filter(|_| self.arg_depth < 3) else {
             return;
         };
@@ -716,6 +712,19 @@ impl<'a> Builder<'a> {
                 .is_some_and(|x| matches!(x.0.lang, LangId::CSharp | LangId::VisualBasic))
     }
 
+    /// The file's sites by name, each with the links of its chain, read once: a chain has a
+    /// link per call, and counting a site's links per lookup walks the whole chain.
+    fn index_sites(&mut self, f: &'a crate::ir::FileFacts) {
+        if self.sites.0 == self.fi && !self.sites.1.is_empty() {
+            return;
+        }
+        let mut by = SitesByName::new();
+        for c in &f.calls {
+            (by.entry(c.callee_name.as_str()).or_default()).push((c, site_links(c)));
+        }
+        self.sites = (self.fi, by);
+    }
+
     /// C#: the call `name` that `site_of` reads, by the symbol `s` and the offset `at`.
     fn find_site(
         &mut self,
@@ -729,13 +738,7 @@ impl<'a> Builder<'a> {
         let f = self.homes.and_then(|h| h.files.get(self.fi))?.0;
         let sym = s.checked_sub(self.sym_base).map(|i| i as usize);
         let sym = sym.filter(|&i| i < f.symbols.len());
-        if self.sites.0 != self.fi || self.sites.1.is_empty() {
-            let mut by: HashMap<&'a str, Vec<&'a CallSite>> = HashMap::new();
-            for c in &f.calls {
-                by.entry(c.callee_name.as_str()).or_default().push(c);
-            }
-            self.sites = (self.fi, by);
-        }
+        self.index_sites(f);
         let is_lambda = |c: &CallSite, i: usize| {
             let a = match c.args.get(i) {
                 Some(ArgExpr::Named { value, .. }) => Some(value.as_ref()),
@@ -744,20 +747,20 @@ impl<'a> Builder<'a> {
             matches!(a, Some(ArgExpr::Lambda { at: l, .. }) if *l == at)
         };
         (self.sites.1.get(name).into_iter().flatten())
-            .filter(|c| argc.is_none_or(|n| c.args.len() == n))
-            .filter(|c| match arg {
+            .filter(|(c, _)| argc.is_none_or(|n| c.args.len() == n))
+            .filter(|(c, _)| match arg {
                 Some((i, false)) => is_lambda(c, i),
                 Some((_, true)) => c.byte_offset <= at,
                 None => c.byte_offset >= at,
             })
-            .min_by_key(|c| {
+            .min_by_key(|&&(c, n)| {
                 (
                     c.enclosing_symbol != sym,
                     c.byte_offset.abs_diff(at),
-                    arg.is_none() && site_links(c) != links,
+                    arg.is_none() && n != links,
                 )
             })
-            .copied()
+            .map(|x| x.0)
     }
 
     /// C#: the call `name(..)` of `argc` arguments that the expression `e` is read from: the

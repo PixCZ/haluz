@@ -8812,6 +8812,11 @@ fn a_long_method_chain_is_read_once() {
             "Repo.save",
             "pub struct Repo;\nimpl Repo { pub fn save(self) -> Repo { self } }\npub fn f(r: Repo) -> Repo { r@ }\n",
         ),
+        (
+            "A.cs",
+            "Repo.Save",
+            "class Repo { public Repo Save() { return this; } }\nclass U { Repo F(Repo r) { return r@; } }\n",
+        ),
     ] {
         let fx = TempFixture::new("long_chain");
         let link = format!(".{}()", &query["Repo.".len()..]);
@@ -8831,4 +8836,22 @@ fn a_long_method_chain_is_read_once() {
         assert!(head.contains("4000 call(s)"), "{file}: {head}");
         assert!(took.as_secs() < 10, "{file}: {took:?}");
     }
+}
+
+/// Every callback looks up its call and its parameter: scanning all the file's calls and
+/// bindings for each made N callbacks cost N^2.
+#[test]
+fn many_callbacks_in_one_file_are_not_quadratic() {
+    let fx = TempFixture::new("many_callbacks");
+    let head = "export class Repo { save(): Repo { return this } }\ndeclare function on(f: (r: Repo) => void): void\n";
+    fx.write(
+        "a.ts",
+        &format!("{head}{}", "on(r => { r.save() })\n".repeat(20_000)),
+    );
+    let start = std::time::Instant::now();
+    let out = run_explore(fx.path(), "Repo.save");
+    let took = start.elapsed();
+    let head = out.lines().next().unwrap_or_default();
+    assert!(head.contains("20000 call(s)"), "{head}");
+    assert!(took.as_secs() < 10, "{took:?}");
 }

@@ -444,8 +444,12 @@ impl<'a> Ts<'a> {
             let home = self.file_home[fi];
             self.item(home, "".into(), name, Item::Type(d));
         }
-        for (ci, c) in f.calls.iter().enumerate() {
-            self.calls.entry((fi, &c.callee_name)).or_default().push(ci);
+        // By offset, for `site` to bisect.
+        let mut order: Vec<usize> = (0..f.calls.len()).collect();
+        order.sort_by_key(|i| f.calls[*i].byte_offset);
+        for ci in order {
+            let name = f.calls[ci].callee_name.as_str();
+            self.calls.entry((fi, name)).or_default().push(ci);
         }
     }
 
@@ -1600,9 +1604,10 @@ impl<'a> Ts<'a> {
         at: usize,
         scoped: bool,
     ) -> Option<&'a LocalBinding> {
-        let locals = &self.facts(fi).top_locals;
-        let from = locals.partition_point(|b| b.name.as_str() < name);
-        let of = (locals[from..].iter()).take_while(|b| b.name == name);
+        // Walked back from the last declaration before `at`: every callback of a script
+        // declares the same few names.
+        let named = self.facts(fi).top_named(name);
+        let mut of = (named[..named.partition_point(|b| b.decl_byte < at)].iter()).rev();
         // The program node: from the first token to the end.
         let src = self.files[fi].1;
         let blank = |c: char| c.is_whitespace() || c == '\u{feff}';
@@ -1610,16 +1615,11 @@ impl<'a> Ts<'a> {
         let last = src.trim_end().len();
         let whole =
             |b: &LocalBinding| b.scope_span.start_byte <= first && b.scope_span.end_byte >= last;
-        let around = |b: &LocalBinding| {
-            b.scope_span.start_byte <= at && at <= b.scope_span.end_byte && b.decl_byte < at
-        };
+        let around =
+            |b: &LocalBinding| b.scope_span.start_byte <= at && at <= b.scope_span.end_byte;
         match scoped {
-            true => of
-                .filter(|b| !whole(b) && around(b))
-                .max_by_key(|b| b.decl_byte),
-            false => of
-                .filter(|b| whole(b) && b.decl_byte < at)
-                .max_by_key(|b| b.decl_byte),
+            true => of.find(|b| !whole(b) && around(b)),
+            false => of.find(|b| whole(b)),
         }
     }
 
@@ -2097,28 +2097,40 @@ impl<'a> Ts<'a> {
         argc: usize,
     ) -> Option<&'a CallSite> {
         let f = self.facts(at.f);
-        let own = (self.calls.get(&(at.f, name))?.iter())
-            .filter(|i| {
-                let c = &f.calls[**i];
-                recv.is_none_or(|(links, base)| {
-                    c.args.len() == argc && self.links[at.f][**i] == links.len() && {
-                        let (own, on) = unchain(c.receiver.as_ref());
-                        own == links && on == base
-                    }
-                })
+        let named = self.calls.get(&(at.f, name))?;
+        let fits = |i: &&usize| {
+            let c = &f.calls[**i];
+            recv.is_none_or(|(links, base)| {
+                c.args.len() == argc && self.links[at.f][**i] == links.len() && {
+                    let (own, on) = unchain(c.receiver.as_ref());
+                    own == links && on == base
+                }
             })
-            .map(|i| &f.calls[*i]);
+        };
+        let offset = |i: &usize| f.calls[*i].byte_offset;
         let Some((_, call, i)) = self.inside(at) else {
-            return own.min_by_key(|c| c.byte_offset.abs_diff(at.byte));
+            // The nearest one, looked for from `at` outwards.
+            let near = |i: &usize| (offset(i).abs_diff(at.byte), *i);
+            let split = named.partition_point(|i| offset(i) < at.byte);
+            let after = named[split..].iter().find(fits).map(near);
+            let before = (named[..split].iter().rev())
+                .take_while(|i| after.is_none_or(|a| near(i).0 <= a.0))
+                .find(fits)
+                .and_then(|b| {
+                    // The first written of the ones starting there.
+                    let from = named.partition_point(|i| offset(i) < offset(b));
+                    named[from..split].iter().find(fits).map(near)
+                });
+            let best = before.into_iter().chain(after).min();
+            return best.map(|(_, i)| &f.calls[i]);
         };
         // `both(wrap(a), wrap(b))`: the call is written after its caller's name, behind the ones
         // of the arguments before it and all inside those.
         let alike =
             |v: &[ArgExpr]| -> usize { v.iter().map(|a| written_calls(a, name, recv, argc)).sum() };
-        let mut own: Vec<_> = own.filter(|c| c.byte_offset > at.byte).collect();
-        own.sort_by_key(|c| c.byte_offset);
+        let from = named.partition_point(|i| offset(i) <= at.byte);
         let mut before = alike(&call.args[..i]);
-        for c in own {
+        for c in named[from..].iter().filter(fits).map(|i| &f.calls[*i]) {
             if before == 0 {
                 return Some(c);
             }
@@ -2944,7 +2956,7 @@ fn bound_name(f: &FileFacts, c: &CallSite, symbol: &str) -> bool {
                 _ => false,
             })
     };
-    f.top_locals.iter().any(of)
+    f.top_named(&c.callee_name).iter().any(of)
         || (c.enclosing_symbol.and_then(|s| f.symbols.get(s)))
             .is_some_and(|s| s.locals.iter().any(of))
 }
