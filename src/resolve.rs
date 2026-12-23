@@ -245,6 +245,12 @@ pub struct ExploreResult {
     max_results: usize,
     #[serde(skip)]
     include_source: bool,
+    /// A file's outline: every def is in the one file the heading names.
+    #[serde(skip)]
+    outline: bool,
+    /// A locations-only outline of a programming language: a callable's row is its kind and name.
+    #[serde(skip)]
+    names_only: bool,
     #[serde(skip)]
     result_kind: ResultKind,
     #[serde(skip)]
@@ -262,6 +268,25 @@ pub struct ExploreResult {
 }
 
 impl ExploreResult {
+    /// `include_calls=false`: the definitions and their source alone. The heading still counts
+    /// the uses; the matches of a text search are the answer and stay.
+    // shortcut: the uses are still searched (definitions and uses share one candidate scan);
+    // skip the search itself if queries for definitions alone turn out to be slow.
+    pub fn without_calls(mut self) -> Self {
+        if self.result_kind != ResultKind::TextMatches {
+            if self.total_defs == 0 && self.total_calls > 0 {
+                self.uses_note
+                    .get_or_insert_with(|| "uses left out (include_calls=false)".to_string());
+            }
+            self.calls.clear();
+            self.test_calls.clear();
+            self.callees.clear();
+            self.callee_defs.clear();
+            self.unresolved_at.clear();
+        }
+        self
+    }
+
     /// Locations only (`include_source=false`) carry no signature.
     fn with_callee_defs(mut self, mut defs: Vec<CalleeDef>, domain: Vec<String>) -> Self {
         if !self.include_source {

@@ -120,6 +120,14 @@ impl QuerySession {
         // The outline's defs carry no source; its rows keep their lines unless asked for
         // locations only.
         res.include_source = include_source;
+        res.outline = true;
+        // Where the line is the content (a selector, a column, a heading, a key's value), it stays.
+        res.names_only = !include_source
+            && !facts.lang.is_config()
+            && !matches!(
+                facts.lang,
+                LangId::Markdown | LangId::Proto | LangId::Html | LangId::Css | LangId::Sql
+            );
         if nested_keys > 0 {
             res.scope_note = Some(format!(
                 "{nested_keys} deeper key(s) not listed; ask for one by its path (`a.b.c`)."

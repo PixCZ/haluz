@@ -16,6 +16,15 @@ impl ExploreResult {
             ResultKind::TypeUsages => ("usage", "\n## Usages\n"),
             ResultKind::TextMatches => ("match", "\n## Matches\n"),
         };
+        // An outline's rows are all in one file: the heading names it, the rows only their lines.
+        let outline_path = (self.types.first().map(|t| t.path.as_str()))
+            .or(self.defs.first().map(|d| d.path.as_str()))
+            .filter(|_| self.outline);
+        let title = outline_path.unwrap_or(&self.query);
+        let at = |path: &str| match outline_path {
+            Some(_) => String::new(),
+            None => format!("{path}:"),
+        };
         let mut admits_unknown = false;
         if self.filtered_out > 0 {
             let filter_desc = match self.filtered_terms.as_slice() {
@@ -47,14 +56,14 @@ impl ExploreResult {
             admits_unknown = !unknown.is_empty();
             let _ = writeln!(
                 out,
-                "# {} — {} def(s), {} {item_noun}(s) (filtered {} {filter_desc}{unknown})",
-                self.query, self.total_defs, self.total_calls, self.filtered_out
+                "# {title} — {} def(s), {} {item_noun}(s) (filtered {} {filter_desc}{unknown})",
+                self.total_defs, self.total_calls, self.filtered_out
             );
         } else {
             let _ = writeln!(
                 out,
-                "# {} — {} def(s), {} {item_noun}(s)",
-                self.query, self.total_defs, self.total_calls
+                "# {title} — {} def(s), {} {item_noun}(s)",
+                self.total_defs, self.total_calls
             );
         }
         if let Some(note) = &self.scope_note {
@@ -86,8 +95,12 @@ impl ExploreResult {
                 };
                 let _ = writeln!(
                     out,
-                    "- {}:{}-{} `type {}{}`",
-                    td.path, td.start_line, td.end_line, td.name, sups
+                    "- {}{}-{} `type {}{}`",
+                    at(&td.path),
+                    td.start_line,
+                    td.end_line,
+                    td.name,
+                    sups
                 );
             }
             if self.result_kind != ResultKind::TypeUsages {
@@ -97,10 +110,17 @@ impl ExploreResult {
                         .as_deref()
                         .map(|o| format!("[{o}] "))
                         .unwrap_or_default();
+                    // A callable's signature is a query away; a constant's line is its value.
+                    let what = match self.names_only && d.kind != "variable" {
+                        true => format!("{} {}", d.kind, d.name),
+                        false => format!("`{}`", d.signature),
+                    };
                     let _ = writeln!(
                         out,
-                        "- {}:{}-{} {owner_tag}`{}`",
-                        d.path, d.start_line, d.end_line, d.signature
+                        "- {}{}-{} {owner_tag}{what}",
+                        at(&d.path),
+                        d.start_line,
+                        d.end_line
                     );
                 }
                 let shown = self.types.len() + self.defs.len();
@@ -419,21 +439,35 @@ fn share_lines(blocks: &[SourceBlock], budget: usize) -> Vec<usize> {
 }
 
 impl CallResult {
-    /// `path:line in `f` [confidence: reason]`, as the text answer and `--rows` list a use.
+    /// `path:line in `f` [confidence: reason]`, as `--rows` lists a use.
     pub fn row(&self) -> String {
-        let tag = if self.confidence == "unresolved" {
+        format!("{} {}", self.place(), self.tag())
+    }
+
+    fn place(&self) -> String {
+        format!("{}:{} in `{}`", self.path, self.line, self.enclosing)
+    }
+
+    fn tag(&self) -> String {
+        if self.confidence == "unresolved" {
             "[unresolved receiver]".to_string()
         } else {
             format!("[{}: {}]", self.confidence, self.reason)
-        };
-        format!("{}:{} in `{}` {tag}", self.path, self.line, self.enclosing)
+        }
     }
 }
 
-/// `- row`, then the snippet where `snippet` keeps it.
+/// `[confidence: reason]` once over each run of rows that share it, then per row `- place` and
+/// the snippet where `snippet` keeps it.
 fn write_calls(out: &mut String, calls: &[CallResult], snippet: impl Fn(&CallResult) -> bool) {
+    let mut last = String::new();
     for c in calls {
-        let _ = writeln!(out, "- {}", c.row());
+        let tag = c.tag();
+        if tag != last {
+            let _ = writeln!(out, "{tag}");
+            last = tag;
+        }
+        let _ = writeln!(out, "- {}", c.place());
         if snippet(c) {
             let _ = writeln!(out, "  {}", c.snippet);
         }
@@ -793,6 +827,8 @@ impl QuerySession {
                 .collect(),
             max_results,
             include_source,
+            outline: false,
+            names_only: false,
             result_kind,
             total_prod_calls,
             total_test_calls,

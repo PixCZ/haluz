@@ -69,7 +69,7 @@ pub const CODE_EXPLORE_USAGE_HINT: &str = "\
 - File outline / prefer file: `src/path/file.ext`, `src/path/file.ext SymA SymB`\n\
 - Web / config / SQL / literal text: `.class-name`, `<tag-name>`, `a.b.key`, `dbo.Table`, `\"exact text\"` (`\"a\" \"b\"`)\n\
 - Impact (blast radius — callers + tests): `impact [depth=1..3] <Type.method|Symbol|file:a-b|file>...`, `impact diff:FILE` or `impact <unified diff>`\n\
-- Params: `query` (required), `path` (optional repo root/subdir), `max_results` (1..200, default 20), `include_source` (bool, default true; false = locations only)";
+- Params: `query` (required), `path` (optional repo root/subdir), `max_results` (1..200, default 20), `include_source` (bool, default true; false = locations only), `include_calls` (bool, default true; false = defs only)";
 
 pub(super) fn explore_scoped(
     req: &ExploreRequest,

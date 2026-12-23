@@ -148,6 +148,7 @@ Query examples:
 | `path`           | No       | CWD     | Project root directory                                                   |
 | `max_results`    | No       | `20`    | Maximum definitions and call sites (`1`–`200`); outlines list up to 200  |
 | `include_source` | No       | `true`  | Include line-numbered source code for matched definitions                |
+| `include_calls`  | No       | `true`  | `false`: definitions (and their source) only, the uses are just counted  |
 
 **Tip for lazy-loading MCP clients** (e.g. OpenCode Code Mode, Claude Code tool search): add one pointer line to your global `AGENTS.md` / `CLAUDE.md` (`haluz` provides its schema on demand):
 
@@ -158,6 +159,7 @@ Query examples:
 ```sh
 haluz --query "UserService.save(User)" --path /path/to/repo
 haluz --query "UserService.save" --path . --no-source
+haluz --query "UserService.save" --path . --no-calls
 haluz --query "UserService.save" --path . --rows
 haluz --query "UserService.save(User)" --path /path/to/repo --json
 haluz impact UserService.save --path /path/to/repo --depth 3
@@ -165,7 +167,9 @@ git diff | haluz impact --diff - --path /path/to/repo
 git diff | haluz impact --diff - --path /path/to/repo UserService.save
 ```
 
-Locations only (`--no-source`, `include_source: false`) print a call's source line only under `probable` and `unresolved` rows and under text matches. `--rows` prints just the rows of calls, usages, tests and matches, one per line, for `grep` and scripts.
+Calls, usages and matches are listed as `path:line in <function>` rows under one `[confidence: reason]` line per run of rows that share it. A file outline names the file once in its heading; its definition rows start with their lines (`12-40`).
+
+Locations only (`--no-source`, `include_source: false`) print a call's source line only under `probable` and `unresolved` rows and under text matches, and the outline of a source file names a function or method by kind and name without its signature (constants, and files whose lines are the content — CSS, HTML, SQL, Markdown, Protobuf, configuration — keep the line). Definitions only (`--no-calls`, `include_calls: false`) leave out calls, usages, tests and callees; the heading still counts them, and a text search keeps its matches. `--rows` prints just the rows of calls, usages, tests and matches, one per line with their `[confidence: reason]`, for `grep` and scripts.
 
 A `Type.method` answer lists the calls whose receiver is known to be that type. Calls of the same name on a receiver whose type could not be determined are not mixed in: the header counts them (`N on a receiver of unknown type`) and a `## Receiver of unknown type` section gives their places, one `path:line, line` row per file, so they can be checked by hand.
 

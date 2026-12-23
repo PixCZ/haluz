@@ -15,7 +15,7 @@ use haluz::impact::{
     read_diff_file, run_impact_query,
 };
 use haluz::resolve::{
-    CODE_EXPLORE_USAGE_HINT, ExploreRequest, explore_structured, explore_structured_with_ceiling,
+    CODE_EXPLORE_USAGE_HINT, ExploreRequest, ExploreResult, explore_structured_with_ceiling,
 };
 use haluz::sandbox::{
     bootstrap_windows_appcontainer, enter_readonly_sandbox, run_sandbox_self_check,
@@ -40,6 +40,7 @@ struct CodeExploreArgs {
     path: Option<String>,
     max_results: Option<usize>,
     include_source: Option<bool>,
+    include_calls: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -215,7 +216,7 @@ fn print_help() {
          Usage:\n  \
            haluz [mcp [<ROOT>] | --mcp]                       Start sandboxed read-only MCP server\n  \
            haluz json [<ROOT>]                                 Start sandboxed NDJSON stdin/stdout API\n  \
-           haluz --query <QUERY> [--path <DIR>] [--max-results N] [--no-source] [--json] [--rows]\n  \
+           haluz --query <QUERY> [--path <DIR>] [--max-results N] [--no-source] [--no-calls] [--json] [--rows]\n  \
            haluz impact [<TARGET>...] [--path <DIR>] [--depth N] [--diff <FILE|->] [--json]\n  \
            haluz sandbox-check                                 Verify kernel read-only / no-net / no-exec sandbox\n\
          Any mode but sandbox-check: --exclude <GLOB> (repeatable) skips gitignore-style matches\n\
@@ -233,6 +234,7 @@ fn run_cli(args: &[String]) {
     let mut path = vfs::current_dir();
     let mut max_results = 20usize;
     let mut include_source = true;
+    let mut include_calls = true;
     let mut json_mode = false;
     let mut rows = false;
 
@@ -256,6 +258,7 @@ fn run_cli(args: &[String]) {
                 }
             }
             "--no-source" => include_source = false,
+            "--no-calls" => include_calls = false,
             "--json" => json_mode = true,
             "--rows" => rows = true,
             "--format" => {
@@ -281,6 +284,10 @@ fn run_cli(args: &[String]) {
         eprintln!("error: --rows does not apply to impact");
         process::exit(2);
     }
+    if rows && !include_calls {
+        eprintln!("error: --rows and --no-calls exclude each other");
+        process::exit(2);
+    }
 
     let req = ExploreRequest {
         query,
@@ -294,7 +301,7 @@ fn run_cli(args: &[String]) {
         return;
     }
     if json_mode {
-        match explore_structured(&req) {
+        match explore(&req, include_calls, None) {
             Ok(res) => match serde_json::to_string_pretty(&res) {
                 Ok(s) => println!("{s}"),
                 Err(e) => {
@@ -311,7 +318,7 @@ fn run_cli(args: &[String]) {
             }
         }
     } else {
-        match explore_structured(&req) {
+        match explore(&req, include_calls, None) {
             Ok(res) if rows => {
                 // stdout keeps the rows alone; a script still learns that more exist.
                 let (rows, notes) = res.format_rows();
@@ -591,6 +598,19 @@ fn print_impact_cli_result(
     }
 }
 
+/// The answer to `req`, without its uses where `include_calls` is false.
+fn explore(
+    req: &ExploreRequest,
+    include_calls: bool,
+    ceiling: Option<&Path>,
+) -> Result<ExploreResult, String> {
+    let res = explore_structured_with_ceiling(req, ceiling)?;
+    Ok(match include_calls {
+        true => res,
+        false => res.without_calls(),
+    })
+}
+
 fn build_explore_request(
     args: CodeExploreArgs,
     locked_root: Option<&Path>,
@@ -641,6 +661,7 @@ fn run_ndjson_stdio(locked_root: Option<&Path>) {
         };
 
         let id = req.id;
+        let include_calls = req.explore.include_calls.unwrap_or(true);
         let resp =
             match build_explore_request(req.explore, locked_root, None).and_then(|explore_req| {
                 if is_impact_query(&explore_req.query) {
@@ -659,7 +680,7 @@ fn run_ndjson_stdio(locked_root: Option<&Path>) {
                             .map_err(|e| format!("JSON serialization failed: {e}"))
                     })
                 } else {
-                    explore_structured_with_ceiling(&explore_req, locked_root).and_then(|res| {
+                    explore(&explore_req, include_calls, locked_root).and_then(|res| {
                         serde_json::to_value(res)
                             .map_err(|e| format!("JSON serialization failed: {e}"))
                     })
@@ -903,7 +924,8 @@ fn handle_request(
                                     "type": "boolean",
                                     "description": "false: locations only.",
                                     "default": true
-                                }
+                                },
+                                "include_calls": { "type": "boolean", "description": "false: defs only." }
                             },
                             "required": ["query"]
                         },
@@ -965,6 +987,7 @@ fn handle_tool_call(
         }
     };
 
+    let include_calls = parsed.include_calls.unwrap_or(true);
     let req = match build_explore_request(parsed, locked_root, default_root) {
         Ok(r) => r,
         Err(e) => return tool_err(id, e),
@@ -984,7 +1007,7 @@ fn handle_tool_call(
         };
     }
 
-    match explore_structured_with_ceiling(&req, locked_root) {
+    match explore(&req, include_calls, locked_root) {
         Ok(res) => json!({
             "jsonrpc": "2.0",
             "id": id,

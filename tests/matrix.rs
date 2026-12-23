@@ -20816,24 +20816,25 @@ fn run_case(case: &Case) -> Vec<String> {
     for check in case.checks {
         let (query, ok, what) = match check {
             Has(q, snip, tag) | Not(q, snip, tag) => {
-                let (out, uses) = run(&dir, q);
+                let (out, uses) = run(&dir, q, false);
                 let hit = (uses.iter()).any(|(row, s, _)| s.contains(snip) && row.contains(tag));
                 let want = matches!(check, Has(..));
                 let verb = if want { "missing" } else { "unexpected" };
                 (q, hit == want, (format!("{verb} `{snip}` [{tag}]"), out))
             }
             InTests(q, snip) => {
-                let (out, uses) = run(&dir, q);
+                let (out, uses) = run(&dir, q, false);
                 let ok = (uses.iter()).any(|(_, s, test)| *test && s.contains(snip));
                 (q, ok, (format!("`{snip}` not listed as a test"), out))
             }
             Def(q, text) => {
-                let (out, _) = run(&dir, q);
+                // With source: a locations-only outline names a callable without its signature.
+                let (out, _) = run(&dir, q, true);
                 let ok = defs_section(&out).contains(text);
                 (q, ok, (format!("def `{text}` missing"), out))
             }
             Out(q, text) | NoOut(q, text) => {
-                let (out, uses) = run(&dir, q);
+                let (out, uses) = run(&dir, q, false);
                 // Every use's snippet too: the text answer leaves out those of exact rows.
                 let seen = out.contains(text) || uses.iter().any(|(_, s, _)| s.contains(text));
                 let want = matches!(check, Out(..));
@@ -20854,14 +20855,19 @@ fn run_case(case: &Case) -> Vec<String> {
     failures
 }
 
-/// The locations-only answer and its listed uses as (row, snippet, is a test) from the result
-/// itself: the text keeps a snippet only under rows the reader has to judge.
-fn run(dir: &std::path::Path, query: &str) -> (String, Vec<(String, String, bool)>) {
+/// The answer (locations only unless `include_source`) and its listed uses as (row, snippet, is
+/// a test) from the result itself: the text keeps a snippet only under rows the reader has to
+/// judge.
+fn run(
+    dir: &std::path::Path,
+    query: &str,
+    include_source: bool,
+) -> (String, Vec<(String, String, bool)>) {
     let res = explore_structured(&ExploreRequest {
         query: query.to_string(),
         path: dir.to_path_buf(),
         max_results: 50,
-        include_source: false,
+        include_source,
     });
     match res {
         Ok(r) => {

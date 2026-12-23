@@ -68,6 +68,18 @@ impl Drop for TempFixture {
     }
 }
 
+/// Whether `out` lists a row containing `row` under a `[confidence: reason]` line starting
+/// with `tag`.
+fn tagged(out: &str, tag: &str, row: &str) -> bool {
+    let mut cur = "";
+    out.lines().any(|l| {
+        if l.starts_with('[') {
+            cur = l;
+        }
+        l.starts_with("- ") && l.contains(row) && cur.starts_with(tag)
+    })
+}
+
 fn run_explore(dir: &Path, query: &str) -> String {
     explore(&ExploreRequest {
         query: query.to_string(),
@@ -584,7 +596,7 @@ function run() {
     );
     let out = run_explore(fx.path(), "Box.fill");
     assert!(
-        out.contains("in `each %i` [exact: Box"),
+        tagged(&out, "[exact: Box", "in `each %i`"),
         "describe.each callback is not a resolved test scope:\n{out}"
     );
 
@@ -649,15 +661,22 @@ fn top_level_test(l: &mut PeakLimiter) {
     // A module path is not a receiver, even when a parameter shares the module's name.
     let out = run_explore(fx.path(), "write_atomic");
     assert!(
-        out.contains("presets.rs:2 in `save_preset` [exact: direct call]"),
+        tagged(
+            &out,
+            "[exact: direct call]",
+            "presets.rs:2 in `save_preset`"
+        ),
         "module-qualified call misresolved:\n{out}"
     );
 
     // Every term gets the exact lookup it would get alone.
     let out = run_explore(fx.path(), "load_json save_json");
     assert!(
-        out.contains("presets.rs:3 in `save_preset` [exact: direct call]")
-            && out.contains("`pub fn save_json(path: &str)`"),
+        tagged(
+            &out,
+            "[exact: direct call]",
+            "presets.rs:3 in `save_preset`"
+        ) && out.contains("`pub fn save_json(path: &str)`"),
         "multi-term query lost exact results:\n{out}"
     );
     let out = run_explore(fx.path(), "PeakLimiter.process soft_limit");
@@ -707,10 +726,63 @@ fn top_level_test(l: &mut PeakLimiter) {
         include_source: false,
     })
     .expect("explore succeeds");
+    // Locations only: the heading names the file, a row its lines, kind and name.
     assert!(
-        out.contains("f199()") && out.contains("(5 more defs truncated by max_results=200)"),
+        out.starts_with("# src/many.rs — ")
+            && out.contains("\n- 200-200 function f199\n")
+            && out.contains("(5 more defs truncated by max_results=200)"),
         "outline truncation not reported:\n{out}"
     );
+    // With source the row keeps its signature; a file's name alone still heads its full path.
+    let out = run_explore(fx.path(), "many.rs");
+    assert!(
+        out.starts_with("# src/many.rs — ") && out.contains("\n- 200-200 `fn f199()`\n"),
+        "outline rows:\n{out}"
+    );
+    // Where a line is the content (a selector, an index), a locations-only outline keeps it.
+    fx.write("src/a.css", ".content main { color: red; }\n");
+    fx.write(
+        "db/m.sql",
+        "CREATE TABLE t (c INT);\nCREATE UNIQUE INDEX idx_a ON t (c);\n",
+    );
+    for (file, row) in [
+        ("src/a.css", "\n- 1-1 `.content main`\n"),
+        ("db/m.sql", "\n- 2-2 `CREATE UNIQUE INDEX idx_a ON t (c)`\n"),
+    ] {
+        let out = explore(&ExploreRequest {
+            query: file.to_string(),
+            path: fx.path().to_path_buf(),
+            max_results: 50,
+            include_source: false,
+        })
+        .expect("explore succeeds");
+        assert!(out.contains(row), "{file}:\n{out}");
+    }
+
+    // `include_calls=false`: definitions and source alone, the uses only counted; a text
+    // search keeps its matches.
+    let defs_only = |query: &str| {
+        haluz::resolve::explore_structured(&ExploreRequest {
+            query: query.to_string(),
+            path: fx.path().to_path_buf(),
+            max_results: 50,
+            include_source: true,
+        })
+        .expect("explore succeeds")
+        .without_calls()
+        .format_text()
+    };
+    let out = defs_only("write_atomic");
+    assert!(
+        out.contains("2 call(s)")
+            && out.contains("## Defs")
+            && out.contains("## Source")
+            && !out.contains("## Calls")
+            && !out.contains("## Callees"),
+        "defs only:\n{out}"
+    );
+    let out = defs_only("\"write_atomic\"");
+    assert!(out.contains("## Matches"), "text matches dropped:\n{out}");
 
     // A missing source path is an error, not a fuzzy text search.
     let err = explore(&ExploreRequest {
@@ -859,6 +931,10 @@ public class UserService {
     assert_eq!(
         tools[0]["inputSchema"]["properties"]["max_results"]["maximum"],
         200
+    );
+    assert_eq!(
+        tools[0]["inputSchema"]["properties"]["include_calls"]["type"],
+        "boolean"
     );
 
     // Verify tools/call output
@@ -2425,27 +2501,37 @@ fn cli_rows_and_locations_only_snippets() {
     assert_eq!(run(&["-q", "Use.go", "--rows"]), "");
 
     // Locations only: a snippet under the probable row only; with source, under every row.
-    let exact = "- Use.java:5 in `Use.go` [exact: Item (param)]\n- Use.java:6";
-    let probable = "[probable: Item (inferred via getOnly())]\n  unknown().getOnly().run();\n";
+    let exact = "[exact: Item (param)]\n- Use.java:5 in `Use.go`\n[probable";
+    let probable = "[probable: Item (inferred via getOnly())]\n- Use.java:6 in `Use.go`\n  unknown().getOnly().run();\n";
     let locations = run(&["-q", "Item.run", "--no-source"]);
     assert!(
         locations.contains(exact)
             && locations.contains(probable)
-            && locations.ends_with("ItemTest.t` [exact: Item (param)]\n"),
+            && locations.ends_with(
+                "[exact: Item (param)]\n- src/test/java/ItemTest.java:3 in `ItemTest.t`\n"
+            ),
         "{locations}"
     );
     // A literal match's line is the answer.
     let literal = run(&["-q", "\"getOnly().run\"", "--no-source"]);
     assert!(
-        literal.contains("[exact: literal match]\n  unknown().getOnly().run();\n"),
+        literal.contains(
+            "[exact: literal match]\n- Use.java:6 in `Use.go`\n  unknown().getOnly().run();\n"
+        ),
         "{literal}"
     );
     let full = run(&["-q", "Item.run"]);
     assert!(
-        full.contains("[exact: Item (param)]\n  i.run();\n- Use.java:6")
+        full.contains("[exact: Item (param)]\n- Use.java:5 in `Use.go`\n  i.run();\n[probable")
             && full.contains(probable)
-            && full.contains("ItemTest.t` [exact: Item (param)]\n  i.run();\n"),
+            && full.contains("- src/test/java/ItemTest.java:3 in `ItemTest.t`\n  i.run();\n"),
         "{full}"
+    );
+    // Definitions only: the uses are counted in the heading, not listed.
+    let defs = run(&["-q", "Item.run", "--no-calls", "--no-source"]);
+    assert!(
+        defs.contains("## Defs") && defs.contains("call(s)") && !defs.contains("Use.java:5"),
+        "{defs}"
     );
 
     let both = Command::new(haluz_bin())
@@ -2498,7 +2584,8 @@ fn cli_rows_truncation_impact_and_config_lines() {
     let out = run(&["-q", "spring.datasource.url", "--no-source"]);
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
-        text.contains("[exact: config reference]\n  db: ${spring.datasource.url}\n"),
+        text.contains("[exact: config reference]\n")
+            && text.contains("\n  db: ${spring.datasource.url}\n"),
         "{text}"
     );
 }
@@ -3306,7 +3393,7 @@ def application():
         let out = run_explore(fx.path(), q);
         assert!(
             out.contains("## Matches")
-                && out.contains("globals.py:3 in `get_ctx` [exact: literal match]")
+                && tagged(&out, "[exact: literal match]", "globals.py:3 in `get_ctx`")
                 && !out.contains("other.py"),
             "phrase query `{q}` failed:\n{out}"
         );
@@ -3316,7 +3403,11 @@ def application():
     let two_word = run_explore(fx.path(), "Connection refused");
     assert!(
         two_word.contains("## Matches")
-            && two_word.contains("globals.py:6 in `connect` [exact: literal match]"),
+            && tagged(
+                &two_word,
+                "[exact: literal match]",
+                "globals.py:6 in `connect`"
+            ),
         "two-word phrase query failed:\n{two_word}"
     );
 
@@ -3324,7 +3415,11 @@ def application():
     let json_match = run_explore(fx.path(), "Session expired please sign in");
     assert!(
         json_match.contains("## Matches")
-            && json_match.contains("i18n/messages.json:2 in `auth_expired` [exact: literal match]"),
+            && tagged(
+                &json_match,
+                "[exact: literal match]",
+                "i18n/messages.json:2 in `auth_expired`"
+            ),
         "JSON literal text query failed:\n{json_match}"
     );
 
@@ -3332,7 +3427,11 @@ def application():
     let quoted_err = run_explore(fx.path(), "\"ERR_DISK_FULL\"");
     assert!(
         quoted_err.contains("## Matches")
-            && quoted_err.contains("globals.py:9 in `fail_disk` [exact: literal match]"),
+            && tagged(
+                &quoted_err,
+                "[exact: literal match]",
+                "globals.py:9 in `fail_disk`"
+            ),
         "quoted single token query failed:\n{quoted_err}"
     );
 }
