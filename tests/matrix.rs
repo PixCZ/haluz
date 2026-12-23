@@ -15189,7 +15189,7 @@ pub fn star(w: Handle) -> u32 {
 "#,
         )],
         checks: &[
-            Has("Other.describe", "// h-blanket", "probable"),
+            Not("Other.describe", "// h-blanket", ""),
             Has("Describe.describe", "// h-blanket", "probable"),
             Has("Order.len", "// h-vec-len", "probable"),
             Has("Order.total", "// h-idx-total", "exact"),
@@ -15758,6 +15758,49 @@ class U {
             Has("Ext.AddAuthToken", "/*via-repo*/", "probable"),
             Has("IUow.SaveChangesAsync", "/*self*/", "hierarchy"),
             Has("IUow.SaveChangesAsync", "/*field*/", "hierarchy"),
+        ],
+    },
+    // `impl<T> Tr for T` gives the outer type `m` before any `Deref` step.
+    Case {
+        lang: "rust-blanket-before-deref",
+        files: &[(
+            "src/lib.rs",
+            r#"use std::ops::Deref;
+pub trait Describe { fn describe(&self) -> u32; }
+impl<T> Describe for T { fn describe(&self) -> u32 { 0 } }
+pub struct Other;
+impl Other { pub fn describe(&self) -> u32 { 9 } }
+pub struct Hold(pub Other);
+impl Deref for Hold {
+    type Target = Other;
+    fn deref(&self) -> &Other { &self.0 }
+}
+pub trait Marker {}
+pub trait Named { fn name(&self) -> u32; }
+impl<T: Marker> Named for T { fn name(&self) -> u32 { 0 } }
+pub struct Inner;
+impl Inner { pub fn name(&self) -> u32 { 1 } }
+pub struct Wrap(pub Inner);
+impl Deref for Wrap {
+    type Target = Inner;
+    fn deref(&self) -> &Inner { &self.0 }
+}
+pub fn handle(hold: Hold) {
+    hold.describe(); // h-blanket
+}
+pub fn bounded(wrap: Wrap) {
+    wrap.name(); // h-bounded
+}
+"#,
+        )],
+        checks: &[
+            Not("Hold.deref", "h-blanket", ""),
+            Not("Other.describe", "h-blanket", ""),
+            Has("Describe.describe", "h-blanket", ""),
+            Not("Wrap.deref", "h-bounded", "exact"),
+            Has("Wrap.deref", "h-bounded", "probable"),
+            Not("Inner.name", "h-bounded", "exact"),
+            Has("Inner.name", "h-bounded", "probable"),
         ],
     },
     // A name no file read declares is outside only when it is known to be.

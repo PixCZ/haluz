@@ -377,8 +377,8 @@ fn walk<'t>(
             if specialised_impl(node, src) {
                 facts.generics.rust_spec.push(sym_idx);
             }
-            if for_all(node, src) {
-                facts.generics.rust_for_all.push(sym_idx);
+            if let Some(unbounded) = for_all(node, src) {
+                facts.generics.rust_for_all.push((sym_idx, unbounded));
             }
             for (p, b) in bounds.iter().filter(|(_, b)| !b.starts_with("Fn")) {
                 (facts.generics.sym_bounds).push((sym_idx, p.clone(), b.clone()));
@@ -2050,16 +2050,23 @@ fn specialised_impl(func: Node<'_>, src: &[u8]) -> bool {
         .any(|a| !params.iter().any(|(n, _)| n == node_text(a, src)))
 }
 
-/// Whether `func` sits in an `impl<T> Tr for T`.
-fn for_all(func: Node<'_>, src: &[u8]) -> bool {
-    (func.parent().and_then(|p| p.parent()))
-        .filter(|p| p.kind() == "impl_item" && p.child_by_field_name("trait").is_some())
-        .and_then(|p| {
-            let ps = decl_type_params(p.child_by_field_name("type_parameters"), src);
-            let t = node_text(p.child_by_field_name("type")?, src);
-            Some(ps.iter().any(|(n, _)| n == t))
-        })
-        .unwrap_or(false)
+/// `func` sits in an `impl<T> Tr for T`: whether `T` is unbounded (`?Sized` aside).
+fn for_all(func: Node<'_>, src: &[u8]) -> Option<bool> {
+    let imp = (func.parent().and_then(|p| p.parent()))
+        .filter(|p| p.kind() == "impl_item" && p.child_by_field_name("trait").is_some())?;
+    let list = imp.child_by_field_name("type_parameters")?;
+    let t = node_text(imp.child_by_field_name("type")?, src);
+    let mut cur = list.walk();
+    let param = (list.named_children(&mut cur))
+        .find(|p| (p.child_by_field_name("name")).is_some_and(|n| node_text(n, src) == t))?;
+    // shortcut: any `where` clause counts as a bound on `T`.
+    let mut cur = imp.walk();
+    let clause = imp
+        .named_children(&mut cur)
+        .any(|c| c.kind() == "where_clause");
+    let bound = (param.child_by_field_name("bounds"))
+        .map(|b| node_text(b, src).trim_start_matches(':').trim());
+    Some(!clause && bound.is_none_or(|b| b == "?Sized"))
 }
 
 /// `MOD_BLANKET` when `func` sits in an `impl<S> .. for &S`: its owner is a type parameter.

@@ -290,6 +290,8 @@ pub(super) struct Input {
     pub(super) blanket: HashSet<(Id, Id, Id)>,
     /// `ForAll(tr, m)`: `impl<X> tr for X` declares `m`, so any type may have it.
     pub(super) for_all: HashSet<(Id, Id)>,
+    /// `ForEvery(m)`: an `impl<T> Tr for T` with no bound has the method `m` (with `self`).
+    pub(super) for_every: HashSet<Id>,
     /// `NoBody(t, m)`: `t`'s method `m` has no body (a required trait method).
     pub(super) no_body: HashSet<(Id, Id)>,
     /// Rust `Spec(o, m)`: `m` is a method of an inherent `impl o<A>` with a written argument.
@@ -1736,11 +1738,15 @@ impl<'a> Builder<'a> {
                         if s.decl.has(MOD_NO_BODY) {
                             self.i.no_body.insert((o, name));
                         }
-                        if f.generics.rust_for_all.contains(&i)
+                        if let Some(&(_, unbounded)) =
+                            (f.generics.rust_for_all.iter()).find(|&&(x, _)| x == i)
                             && let Some(tr) = &s.trait_name
                         {
                             let tr = self.s.id(tr);
                             self.i.for_all.insert((tr, name));
+                            if unbounded && s.decl.has(MOD_SELF) {
+                                self.i.for_every.insert(name);
+                            }
                         }
                         if f.generics.rust_spec.contains(&i) {
                             self.i.spec_method.insert((o, name));

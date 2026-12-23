@@ -1203,8 +1203,8 @@ pub struct Generics {
     /// to): `x.clone()` is the pointer's own.
     pub rust_rc: Vec<usize>,
     /// Rust: symbol indices of the methods of an `impl<T> Tr for T` (not of `&T`, which only
-    /// forwards): any type may have them.
-    pub rust_for_all: Vec<usize>,
+    /// forwards): any type may have them; `true`: `T` has no bound, so every type has them.
+    pub rust_for_all: Vec<(usize, bool)>,
     /// Rust: a fn (symbol index; methods: only the return text is dropped) returning `P::N` or `<P as Tr>::N` of its type parameter
     /// `P`, alone or in one `Option<..>` / `Result<.., _>`: the first parameter written `P`,
     /// `&P` or `&mut P`, and `N`.

@@ -227,6 +227,19 @@ impl QuerySession {
         fams.sort_unstable_by_key(|l| *l as u8);
         fams.dedup();
         let mut out = (0, Vec::new());
+        // A Rust call or operator cannot reach a member declared only in another language: the
+        // Rust pass is not run. Each pass counts the calls left out in every family, so with no
+        // pass to run, count them here.
+        if owner.is_some() && fams.contains(&LangId::Rust) {
+            fams.retain(|&l| l != LangId::Rust || self.reachable_from(l, defs));
+            if fams.is_empty() {
+                out.0 = (self.files.values())
+                    .filter(|f| rules::decided(&langs, headers, f))
+                    .flat_map(|f| &f.calls)
+                    .filter(|c| c.callee_name == symbol)
+                    .count();
+            }
+        }
         for lang in fams {
             let scope = (langs.as_slice(), headers);
             let (f, u) = self.rules_only(owner, symbol, defs, lang, scope, calls, arg_types, meant);

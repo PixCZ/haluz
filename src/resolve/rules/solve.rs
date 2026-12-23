@@ -1748,6 +1748,11 @@ pub(super) fn solve(
             if has(cur, mem, call) {
                 return Some((noted, Some(cur)));
             }
+            // An unbounded blanket impl gives `cur` the method: no further `Deref` step.
+            // shortcut: its trait is taken to be in scope at the call.
+            if call && inp.for_every.contains(&mem) {
+                return None;
+            }
             noted.push(cur);
             let y = *deref_to.get(&cur)?;
             match get(&f.head, y).find(|&h| h != k.empty && set(&type_decl, h)) {
@@ -2921,8 +2926,11 @@ pub(super) fn solve(
                     continue;
                 }
                 let step = owner.filter(|_| call).and_then(|t| self_step(t, mem));
+                // A bounded blanket impl may give an outer type the method (bound not checked).
+                let open = call && inp.for_all.iter().any(|&(_, mm)| mm == mem);
                 let label = match (call, owner, step) {
                     (false, ..) => 0,
+                    (true, Some(_), Some(st)) if (st == 2) == mutable && open => 3,
                     (true, Some(_), Some(st)) if (st == 2) == mutable => 0,
                     (true, Some(_), Some(_)) => continue,
                     _ => 3,
