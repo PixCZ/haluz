@@ -426,6 +426,24 @@ fn walk<'t>(
                 }
             }
         }
+        "const_item" | "static_item" => {
+            let field = |f| Some(node_text(node.child_by_field_name(f)?, src));
+            if let (Some(name), Some(ty)) = (field("name"), field("type")) {
+                let of = |scope| LocalBinding {
+                    name: name.to_string(),
+                    decl_byte: 0,
+                    scope_span: node_span(scope),
+                    source: TypeSource::Explicit(TypeRef::from_raw(ty)),
+                };
+                match (cur_sym, node.parent()) {
+                    (Some(i), Some(block)) => facts.symbols[i].locals.push(of(block)),
+                    (None, Some(root)) if rust_item_is_module_level(node) => {
+                        facts.top_locals.push(of(root));
+                    }
+                    _ => {}
+                }
+            }
+        }
         "let_declaration" => {
             if let Some(sym_idx) = cur_sym {
                 extract_let(node, src, cur_type, sym_idx, facts);
@@ -469,9 +487,7 @@ fn walk<'t>(
                     pat
                 };
                 let mut bound = Vec::new();
-                let incoming = Some(TypeSource::ElementOf(recv));
-                let imports = &facts.imports;
-                bind_pattern(pat, incoming, cur_type, src, imports, false, &mut bound);
+                bind_element(pat, &recv, cur_type, src, &facts.imports, &mut bound);
                 let mut scope_span = node_span(node);
                 if let Some(body) = node.child_by_field_name("body") {
                     scope_span.start_byte = body.start_byte();
@@ -1310,6 +1326,33 @@ fn bind_pattern(
     }
 }
 
+/// Binds the pattern of one element of `recv`; `(i, x)` of `xs.enumerate()`: an element of `xs`.
+fn bind_element(
+    pat: Node<'_>,
+    recv: &ReceiverExpr,
+    cur_type: Option<&str>,
+    src: &[u8],
+    imports: &[Import],
+    out: &mut Vec<(String, TypeSource)>,
+) {
+    let (mut pat, mut of) = (pat, recv);
+    if let ReceiverExpr::CallChain {
+        receiver: Some(xs),
+        method,
+        ..
+    } = recv
+        && method == "enumerate"
+        && pat.kind() == "tuple_pattern"
+        && let [i, x] = named(pat)[..]
+    {
+        let index = TypeSource::Explicit(TypeRef::from_raw("usize"));
+        bind_pattern(i, Some(index), cur_type, src, imports, false, out);
+        (pat, of) = (x, xs);
+    }
+    let incoming = Some(TypeSource::ElementOf(of.clone()));
+    bind_pattern(pat, incoming, cur_type, src, imports, false, out);
+}
+
 fn extract_let(
     node: Node<'_>,
     src: &[u8],
@@ -1604,6 +1647,16 @@ fn star_operand(
     if x.kind() == "self" {
         return None;
     }
+    // `**self` in `impl<S: Sink> Sink for &mut S`.
+    if x.kind() == "unary_expression" && x.named_child(0).is_some_and(|s| s.kind() == "self") {
+        let of = std::iter::successors(Some(x), |n| n.parent())
+            .find(|n| n.kind() == "impl_item")
+            .and_then(|i| i.child_by_field_name("type"));
+        return match of.is_some_and(|t| t.kind() == "reference_type") {
+            true => None,
+            false => Some(false),
+        };
+    }
     let of_type = |raw: &str| {
         let t = raw.trim();
         if t.starts_with('&') {
@@ -1755,9 +1808,7 @@ fn extract_call(
                         continue;
                     }
                     let mut bound = Vec::new();
-                    let incoming = Some(TypeSource::ElementOf(r.clone()));
-                    let imports = &facts.imports;
-                    bind_pattern(pat, incoming, cur_type, src, imports, false, &mut bound);
+                    bind_element(pat, r, cur_type, src, &facts.imports, &mut bound);
                     locals.extend(bound.into_iter().map(|(name, source)| LocalBinding {
                         name,
                         decl_byte: lambda.start_byte(),
@@ -3405,7 +3456,9 @@ fn branch_sources(node: Node<'_>, src: &[u8], out: &mut Vec<TypeSource>) -> bool
         "return_expression" | "break_expression" | "continue_expression" => true,
         "macro_invocation" => e.child_by_field_name("macro").is_some_and(|m| {
             let m = node_text(m, src).rsplit("::").next();
-            m.is_some_and(|m| ["panic", "unreachable", "todo", "unimplemented"].contains(&m))
+            m.is_some_and(|m| {
+                ["bail", "panic", "unreachable", "todo", "unimplemented"].contains(&m)
+            })
         }),
         _ => false,
     };
@@ -3455,9 +3508,29 @@ fn branch_sources(node: Node<'_>, src: &[u8], out: &mut Vec<TypeSource>) -> bool
                 .filter(|a| a.kind() == "match_arm")
                 .collect();
             !arms.is_empty()
-                && arms
-                    .iter()
-                    .all(|a| (a.child_by_field_name("value")).is_some_and(|v| leaf(v, out)))
+                && arms.iter().all(|a| {
+                    let Some(v) = a.child_by_field_name("value") else {
+                        return false;
+                    };
+                    // `Look::Match(m) => m`: what the arm's own pattern binds.
+                    let mut bound = Vec::new();
+                    if v.kind() == "identifier"
+                        && let Some(pat) =
+                            (a.child_by_field_name("pattern")).and_then(|p| p.named_child(0))
+                    {
+                        let whole = node.child_by_field_name("value");
+                        let whole = whole.and_then(|w| infer_expr_source(w, src));
+                        bind_pattern(pat, whole, None, src, &[], true, &mut bound);
+                    }
+                    let name = node_text(v, src);
+                    match bound.into_iter().find(|(n, _)| n == name) {
+                        Some((_, s)) => {
+                            out.push(s);
+                            true
+                        }
+                        None => leaf(v, out),
+                    }
+                })
         }
         _ => false,
     }
@@ -3744,6 +3817,15 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
         }
         "scoped_identifier" if variant_path(node, src) => {
             ctor_type(node, src).map(ReceiverExpr::Constructed)
+        }
+        // `crate::defs::FLAGS`: a constant has one name wherever it is read.
+        "scoped_identifier" => {
+            let n = node_text(node.child_by_field_name("name")?, src);
+            let path = node_text(node.child_by_field_name("path")?, src);
+            let module = (path.rsplit("::").next())
+                .is_some_and(|p| p.starts_with(|c: char| c.is_ascii_lowercase()));
+            (module && n.len() > 1 && !n.contains(char::is_lowercase))
+                .then(|| ReceiverExpr::Ident(n.to_string()))
         }
         "field_expression" => {
             let mut chain = Vec::new();

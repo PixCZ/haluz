@@ -726,7 +726,7 @@ fn decl_pattern(names: &[String], as_trait: bool, rust: bool) -> String {
         r"\s*(?:<[^{;]*>)?\s*(?:\{|where\b|$)"
     };
     format!(
-        r"(?m-u)\b(?:struct|enum|union|trait|type|fn|as)\s+(?:{alt})\b|\bimpl\s*(?:<[^>]*>\s*)?(?:[^{{;]*?\s+for\s+)?(?:&(?:'\w+\s+)?(?:mut\s+)?)?(?:[A-Za-z0-9_]+::)*(?:{alt})\b{end}"
+        r"(?m-u)\b(?:struct|enum|union|trait|type|fn|as)\s+(?:{alt})\b|\b(?:const|static)\s+(?:{alt})\s*:|\bimpl\s*(?:<[^>]*>\s*)?(?:[^{{;]*?\s+for\s+)?(?:&(?:'\w+\s+)?(?:mut\s+)?)?(?:[A-Za-z0-9_]+::)*(?:{alt})\b{end}"
     )
 }
 

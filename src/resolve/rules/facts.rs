@@ -23,6 +23,7 @@ use crate::ir::{
     MOD_VIRTUAL, ParamDef, RETURN_LOCAL, ReceiverExpr, SymbolDef, SymbolKind, TypeDef, TypeKind,
     TypeSource, callback_param_type, normalize_type_name,
 };
+use crate::lang::RUST_PRIMITIVES;
 use crate::resolve::args::cs_private;
 use crate::resolve::removed_type;
 
@@ -120,6 +121,11 @@ pub(super) struct Meth {
     pub(super) bound: Id,
     /// The namespace an extension method is declared in.
     pub(super) space: String,
+}
+
+/// `FLAGS`, `MAX_LEN`: a name written as Rust's constants and statics are.
+fn is_constant(n: &str) -> bool {
+    n.starts_with(|c: char| c.is_uppercase()) && !n.contains(char::is_lowercase)
 }
 
 /// C#: the namespace of byte `at` of a file, dotted; `""` for the global one.
@@ -318,6 +324,9 @@ pub(super) struct Input {
     pub(super) e_file: Vec<Id>,
     pub(super) file_dir: Vec<Id>,
     pub(super) pkg_var: Vec<(Id, Id, Id)>,
+    /// Rust: `ConstRef(e, n, fi)`: name `e` of file `fi`, written as constants are; `PkgVar`'s
+    /// package is the declaring file.
+    pub(super) const_ref: Vec<(Id, Id, Id)>,
     pub(super) fn_in: Vec<(Id, Id, Id)>,
     /// Go: `GenRet(d, m, i, k)`: function `m` of package `d` returns its type parameter, which
     /// parameter `i` binds as itself (k 0), as its element (1) or as its key (2);
@@ -526,6 +535,7 @@ impl<'a> Builder<'a> {
         } else {
             self.at = at;
             let p = self.t(n);
+            let text = n;
             let n = match self.go {
                 true => self.s.id(n),
                 false => p,
@@ -534,6 +544,9 @@ impl<'a> Builder<'a> {
                 self.i.e_pin.insert(e, p);
             }
             self.i.e_name.push((e, n));
+            if self.trait_supers && text.len() > 1 && is_constant(text) {
+                self.i.const_ref.push((e, n, self.fi as Id));
+            }
         }
         e
     }
@@ -1351,8 +1364,11 @@ impl<'a> Builder<'a> {
             ));
             // Go: a package's variables are seen by all its files (Dart: a library's).
             // PkgVar(d, n, v) <- Flag(go), FileDir(fi, d), TopLocal(fi, n, v).
+            // PkgVar(fi, n, v) <- Flag(rust), TopLocal(fi, n, v).
             if self.go || self.dart {
                 self.i.pkg_var.push((dir, n, v));
+            } else if self.trait_supers {
+                self.i.pkg_var.push((self.fi as Id, n, v));
             }
         }
         let cs = self.is_cs();
@@ -2085,7 +2101,7 @@ pub(super) struct Funcs {
 }
 
 impl Funcs {
-    pub(super) fn new(s: &mut Strings, cxx: bool) -> Self {
+    pub(super) fn new(s: &mut Strings, cxx: bool, rust: bool) -> Self {
         let (mut head_v, mut targ_v, mut elem_v, mut held_v, mut type_name) = (
             Vec::new(),
             Vec::new(),
@@ -2155,7 +2171,10 @@ impl Funcs {
                     )
                 }
             };
-            if h.starts_with(|c: char| c.is_ascii_uppercase()) {
+            // Rust: `char::from(b)`.
+            if h.starts_with(|c: char| c.is_ascii_uppercase())
+                || rust && RUST_PRIMITIVES.contains(&&*h)
+            {
                 type_name.insert(id);
             }
             if let Some(w) = w {

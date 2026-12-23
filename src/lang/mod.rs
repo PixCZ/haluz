@@ -1470,19 +1470,20 @@ pub fn compact_text(raw: &str) -> String {
     }
 }
 
+pub const RUST_PRIMITIVES: &[&str] = &[
+    "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32",
+    "f64", "bool", "char", "str",
+];
+
 /// Receiver of `path::name()` in Rust and C++. A lowercase last segment (`crate::storage`,
 /// `std`) is a module or namespace, so the call is a plain function call; resolving it to a
 /// same-named variable would be wrong.
 // shortcut: lowercase class names (`my_class::create()`) also lose their receiver; check the
 // declared namespaces if that shows up in real code.
 pub fn path_receiver(path: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
-    const PRIMITIVES: &[&str] = &[
-        "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize",
-        "f32", "f64", "bool", "char", "str",
-    ];
     let text = node_text(path, src);
     let last = text.rsplit("::").next().unwrap_or(text);
-    if last.starts_with(|c: char| c.is_ascii_lowercase()) && !PRIMITIVES.contains(&last) {
+    if last.starts_with(|c: char| c.is_ascii_lowercase()) && !RUST_PRIMITIVES.contains(&last) {
         return None;
     }
     // The module path stays (`grep::searcher::BinaryDetection`): it tells same-named types apart.

@@ -339,6 +339,38 @@ pub(super) fn solve(
             }
         }
     }
+    // Rust: a constant or static of the file, else the one file's that declares the name.
+    // PkgVal(e, v) <- ConstRef(e, n, fi), !HasLocal(e), !ParamHit(e), PkgVar(fi, n, v).
+    // PkgVal(e, v) <- ConstRef(e, n, fi), !HasLocal(e), !ParamHit(e), !PkgVar(fi, n, _),
+    //     PkgVar(d, n, v), !(PkgVar(d2, n, _), d2 != d).
+    let mut const_open: Vec<(Id, Id)> = Vec::new();
+    if !inp.const_ref.is_empty() {
+        let vars: Relation<(Id, (Id, Id))> =
+            Relation::from_iter(inp.pkg_var.iter().map(|&(d, n, v)| (n, (d, v))));
+        for &(e, n, fi) in inp.const_ref.iter().filter(|r| bare_name(r.0)) {
+            let own = get(&vars, n).any(|(d, _)| d == fi);
+            let from = if own {
+                Some(fi)
+            } else {
+                get(&vars, n).map(|(d, _)| d).next()
+            };
+            if own || get(&vars, n).all(|(d, _)| Some(d) == from) {
+                pkg_val.extend(
+                    get(&vars, n)
+                        .filter(|v| Some(v.0) == from)
+                        .map(|(_, v)| (e, v)),
+                );
+            }
+            if from.is_none() {
+                const_open.push((e, n));
+            }
+        }
+    }
+    // The rest are named as types are (`URL`), or declared where no rule reads (a macro).
+    let not_type: HashSet<Id> = (inp.const_ref.iter())
+        .filter(|r| bare_name(r.0) && !set(&type_decl, r.1))
+        .map(|r| r.0)
+        .collect();
     let init_by_f: Relation<(Id, Id)> =
         Relation::from_iter(inp.field_init.iter().map(|&(_, fl, v)| (fl, v)));
     let ret_by_m: Relation<(Id, Id)> =
@@ -490,7 +522,7 @@ pub(super) fn solve(
                 .filter(|&&(f2, m2, _)| f2 == fi && (m2 == n || m2 == k.empty));
             seeds.extend(of.flat_map(|&(.., x)| get(&field_t, (x, n)).map(|t| (e, t))));
         }
-        if seeds.len() == before && bare_name(e) && is_type_name(t) {
+        if seeds.len() == before && bare_name(e) && is_type_name(t) && !not_type.contains(&e) {
             seeds.push((e, t));
         }
     }
@@ -1414,7 +1446,7 @@ pub(super) fn solve(
                 .collect();
             unsure = open;
             elements = els;
-            fresh = Funcs::new(strs, false);
+            fresh = Funcs::new(strs, false, k.trait_supers);
             (Relation::from_vec(typed), &fresh)
         }
         false => (expr_type, f),
@@ -3102,6 +3134,7 @@ pub(super) fn solve(
     // Ask(h, "") <- Need(e), EKey(e, b), ExprType(b, t), let h = head(t).
     // Ask(tr, f) <- Ask(t, f), Implements(t, tr).
     // Want(h) <- Ask(h, _).
+    // Want(n) <- Need(e), ConstRef(e, n, _), !PkgVar(_, n, _).
     // Want(m) <- !Flag(csharp), Need(e), ECallFree(e, m).    (C# has no free functions)
     // Want(m) <- !Flag(csharp), Query(_, m), Hit(_, 2).    (an untyped call counts while no other type has `m`)
     // AliasWant(h) <- CallRecv(_, e), ExprType(e, t), let h = head(t), !TypeDecl(h).
@@ -3147,6 +3180,7 @@ pub(super) fn solve(
             .filter(|(e, _)| needed(e))
             .map(|&(_, mm)| mm)
             .chain(pkg_reads)
+            .chain((const_open.iter().filter(|(e, _)| needed(e))).map(|&(_, n)| n))
             .chain(best.iter().any(|&(_, l, _, _)| l == 2).then_some(m))
             .filter(|_| !k.csharp);
         Relation::from_iter(ask_v.complete().iter().map(|&(h, _)| h).chain(free))

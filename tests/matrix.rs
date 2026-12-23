@@ -15418,6 +15418,59 @@ export class Uses {
             Not("Ctx.clear", "/*map*/", ""),
         ],
     },
+    // Constants and statics of this and another file, `enumerate()`, a match that gives what its
+    // pattern binds, `**self`, a primitive's path.
+    Case {
+        lang: "rust-constants",
+        files: &[
+            (
+                "src/lib.rs",
+                r#"pub mod defs;
+use crate::defs::{FLAGS, ONE};
+pub trait Flag { fn name(&self) -> &'static str; }
+pub struct Bin;
+impl Flag for Bin { fn name(&self) -> &'static str { "" } }
+pub struct Other;
+impl Other { pub fn name(&self) {} }
+impl From<u8> for Other { fn from(b: u8) -> Other { Other } }
+pub struct Held { pub flag: Bin }
+pub enum Look<'a> { Match(&'a Held), Bad(u8) }
+pub fn look() -> Look<'static> { loop {} }
+pub fn run() {
+    for flag in FLAGS.iter() { flag.name(); /*each*/ }
+    for (i, flag) in FLAGS.iter().enumerate() { flag.name(); /*pair*/ }
+    FLAGS.iter().enumerate().for_each(|(i, f)| { f.name(); /*closure*/ });
+    ONE.name(); /*static*/
+    crate::defs::ONE.name(); /*path*/
+    let held = match look() { Look::Match(m) => m, Look::Bad(_) => return };
+    held.flag.name(); /*arm*/
+    let c = char::from(1); /*primitive*/
+}
+impl<'a, S: Flag + ?Sized> Flag for &'a mut S {
+    fn name(&self) -> &'static str { (**self).name() /*derefs*/ }
+}
+"#,
+            ),
+            (
+                "src/defs.rs",
+                r#"use crate::{Bin, Flag};
+pub const FLAGS: &[&dyn Flag] = &[&Bin];
+pub static ONE: Bin = Bin;
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Bin.name", "/*each*/", "hierarchy"),
+            Has("Bin.name", "/*pair*/", "hierarchy"),
+            Has("Bin.name", "/*closure*/", "hierarchy"),
+            Has("Bin.name", "/*static*/", "exact"),
+            Has("Bin.name", "/*path*/", "exact"),
+            Has("Bin.name", "/*arm*/", "exact"),
+            Not("Other.name", "/*each*/", ""),
+            Not("Other.name", "/*derefs*/", ""),
+            Not("Other.from", "/*primitive*/", ""),
+        ],
+    },
 ];
 
 const HIERARCHY: &[Case] = &[

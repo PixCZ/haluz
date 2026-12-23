@@ -988,7 +988,7 @@ pub(super) fn callers<'a>(
         elem_fields: ["first", "last", "single"].map(|x| b.s.id(x)).into(),
         pair_methods: ["forEach", "map"].map(|x| b.s.id(x)).into(),
     };
-    let funcs = Funcs::new(&mut b.s, cxx);
+    let funcs = Funcs::new(&mut b.s, cxx, rust);
     let mut consts = consts;
     // Java, C#: the names pinned outside the repository (`Logger@_lib`), heads included.
     if nominal {
