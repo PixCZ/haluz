@@ -2854,6 +2854,56 @@ fn windows_1250_legacy_encoding_fallback() {
         out.contains("Legacy.vb:4 in `LegacyService.Run`"),
         "CP1250 file call missing:\n{out}"
     );
+    // A line range reads the file the same way.
+    let out = run_explore(fx.path(), "Legacy.vb:1-2");
+    assert!(
+        out.contains("   1: ' Příliš žluťoučký kůň\n   2: Public Class LegacyService\n"),
+        "CP1250 line range:\n{out}"
+    );
+}
+
+/// A capitalized stop word is searched where the rest of the query was: a definition outside
+/// the directory asked for stays out, and so does a merely similar name.
+#[test]
+fn a_stop_word_is_searched_in_the_scope_of_its_query() {
+    let fx = TempFixture::new("stop_scope");
+    fx.write(".git/HEAD", "ref: refs/heads/main\n");
+    fx.write(
+        "sub/s.go",
+        "package s\n\nfunc Store() {}\n\nfunc GetUser() {}\n",
+    );
+    fx.write("other/o.go", "package o\n\nfunc Find() {}\n");
+    let out = run_explore(&fx.path().join("sub"), "Store Find");
+    assert!(
+        out.contains("`func Store()`")
+            && !out.contains("other/o.go")
+            && out.contains("read as filler: `Find`"),
+        "outside the scope:\n{out}"
+    );
+    let out = run_explore(&fx.path().join("sub"), "Store Get");
+    assert!(
+        !out.contains("GetUser()`") && out.contains("read as filler: `Get`"),
+        "a similar name:\n{out}"
+    );
+    let out = run_explore(fx.path(), "Store Find");
+    assert!(
+        out.contains("`func Store()`")
+            && out.contains("`func Find()`")
+            && !out.contains("read as filler"),
+        "inside the scope:\n{out}"
+    );
+    // Beside its type the word is that type's member, not every definition of the name.
+    fx.write(
+        "sub/r.go",
+        "package s\n\ntype Repo struct{}\n\nfunc (r *Repo) Find() {}\n\nfunc use(r *Repo) { r.Find() }\n",
+    );
+    let out = run_explore(fx.path(), "Repo Find");
+    assert!(
+        out.contains("sub/r.go:7 in `use`")
+            && !out.contains("other/o.go")
+            && !out.contains("read as filler"),
+        "a member of the listed type:\n{out}"
+    );
 }
 
 /// What a client meets: an outline's owner once per run, a line range, a name dropped as a
@@ -2918,8 +2968,17 @@ fn outline_runs_line_ranges_and_notes_on_how_a_query_was_read() {
         out.contains("> Note: line 10: ") && out.contains("\n- 10 method helper\n"),
         "one line:\n{out}"
     );
-    let out = locations("src/Nope.java:3");
-    assert!(out.contains("0 def(s)") && !out.contains("> Note"), "{out}");
+    // A file that is not there says so, as it does without the lines.
+    let missing = explore(&ExploreRequest {
+        query: "src/Nope.java:3".to_string(),
+        path: fx.path().to_path_buf(),
+        max_results: 50,
+        include_source: false,
+    });
+    assert_eq!(
+        missing.err().as_deref(),
+        Some("file not found: `src/Nope.java`")
+    );
     // `:0` is the first line, a reversed range is read in order.
     let out = locations("src/Svc.java:5-0");
     assert!(

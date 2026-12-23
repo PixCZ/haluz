@@ -26,14 +26,13 @@ pub(super) struct NpmDir {
 }
 
 /// Node's built-in modules, importable without the `node:` prefix.
-const NODE_MODULES: [&str; 38] = [
+const NODE_MODULES: [&str; 37] = [
     "assert",
     "async_hooks",
     "buffer",
     "child_process",
     "cluster",
     "console",
-    "constants",
     "crypto",
     "dgram",
     "diagnostics_channel",

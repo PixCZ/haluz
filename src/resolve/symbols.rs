@@ -460,6 +460,25 @@ impl QuerySession {
             unsearched_lang = lang;
         }
 
+        // `.user-card` asks for the class and `<user-card>` for the tag: in a template, the
+        // row of the other kind goes. A tag's call starts right behind its `<`.
+        let want_tag = match raw_query.trim().chars().next() {
+            Some('<') => Some(true),
+            Some('.') => Some(false),
+            _ => None,
+        };
+        if let Some(want_tag) = want_tag.filter(|_| owner_type.is_none()) {
+            calls.retain(|c| {
+                let template = self.files.get(&c.path).filter(|f| f.lang == LangId::Html);
+                let src = self.sources.get(&c.path).map(String::as_bytes);
+                let mut tags = (template.iter().flat_map(|f| &f.calls))
+                    .filter(|s| s.line == c.line && s.callee_name == symbol)
+                    .map(|s| src.and_then(|b| b.get(s.byte_offset.wrapping_sub(1))) == Some(&b'<'))
+                    .peekable();
+                tags.peek().is_none() || tags.any(|tag| tag == want_tag)
+            });
+        }
+
         calls.sort_by(|a, b| {
             a.confidence
                 .cmp(&b.confidence)
@@ -854,32 +873,10 @@ impl QuerySession {
         Ok((symbol_candidates, exact, hierarchy))
     }
 
-    /// Files that may define or call a bare `symbol`; `resolve_args` allows one helper lookup.
-    pub(super) fn symbol_candidates(
-        &mut self,
-        symbol: &str,
-        resolve_args: bool,
-    ) -> Result<Vec<PathBuf>, String> {
-        // Only allow 1 helper lookup when overload argument types need resolving.
-        self.extra_walks_remaining = usize::from(resolve_args);
-        let scan = self.search_ident(symbol, MAX_SCAN_FILES)?;
-        self.note_truncated(scan.total_matched.saturating_sub(scan.files.len()));
-        let mut candidates = scan.files;
-        // A Vue component is written `<UserCard>` or `<user-card>`: where such files are in
-        // play, the ones that spell it the other way are too. Svelte's `<user-card>` is a custom
-        // element, no component.
-        let is_sfc = |p: &PathBuf| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("vue"));
-        if candidates.iter().any(is_sfc)
-            && let Some(other) = other_tag_spelling(symbol)
-        {
-            let more = self.search_ident(&other, MAX_SCAN_FILES)?.files;
-            let more = more.into_iter().filter(is_sfc);
-            candidates.extend(more.filter(|p| !candidates.contains(p)).collect::<Vec<_>>());
-        }
-        self.load_files_parallel(&candidates);
-        // `import UserCard from './UserCard.vue'`: a single-file component is named only by
-        // its file, which need not mention `UserCard` or `<user-card>`.
-        let pascal = pascal_case(symbol);
+    /// `import UserCard from './UserCard.vue'`: a single-file component is named only by its
+    /// file, which need not mention `UserCard` or `<user-card>`. The component files the
+    /// candidates import under `pascal`, each once.
+    fn sfc_imports(&self, candidates: &[PathBuf], pascal: &str) -> Vec<PathBuf> {
         let mut sfc: Vec<PathBuf> = candidates
             .iter()
             .filter_map(|p| Some((p.parent()?, self.files.get(p)?)))
@@ -904,9 +901,41 @@ impl QuerySession {
             })
             .filter(|p| crate::vfs::is_file(p) && !candidates.contains(p))
             .collect();
-        // Two importers name it once.
         sfc.sort();
         sfc.dedup();
+        sfc
+    }
+
+    /// Files that may define or call a bare `symbol`; `resolve_args` allows one helper lookup.
+    pub(super) fn symbol_candidates(
+        &mut self,
+        symbol: &str,
+        resolve_args: bool,
+    ) -> Result<Vec<PathBuf>, String> {
+        // Only allow 1 helper lookup when overload argument types need resolving.
+        self.extra_walks_remaining = usize::from(resolve_args);
+        let scan = self.search_ident(symbol, MAX_SCAN_FILES)?;
+        self.note_truncated(scan.total_matched.saturating_sub(scan.files.len()));
+        let mut candidates = scan.files;
+        self.load_files_parallel(&candidates);
+        let pascal = pascal_case(symbol);
+        let mut sfc = self.sfc_imports(&candidates, &pascal);
+        // A Vue component is written `<UserCard>` or `<user-card>`: where a Vue file is in
+        // play, as a candidate or as the component imported, the files that spell it the other
+        // way are too, with the component they import. Svelte's `<user-card>` is a custom
+        // element, no component.
+        let vue = |p: &PathBuf| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("vue"));
+        if candidates.iter().chain(&sfc).any(vue)
+            && let Some(other) = other_tag_spelling(symbol)
+        {
+            let more = self.search_ident(&other, MAX_SCAN_FILES)?.files;
+            let more: Vec<PathBuf> = (more.into_iter())
+                .filter(|p| !candidates.contains(p))
+                .collect();
+            self.load_files_parallel(&more);
+            candidates.extend(more);
+            sfc = self.sfc_imports(&candidates, &pascal);
+        }
         self.load_files_parallel(&sfc);
         candidates.extend(sfc);
         Ok(candidates)

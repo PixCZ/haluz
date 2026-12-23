@@ -133,21 +133,21 @@ fn walk(
         });
     }
     module_value(node, src, cur_sym, facts);
-    // `export default X` / `export default class X`: `default` names the local declaration.
+    // `export default X` / `export default class X`: `default` names the local declaration;
+    // an anonymous value (`export default { .. }`) is exported under `default` itself, which
+    // says that the module has a default export.
     if node.kind() == "export_statement"
         && (0..node.child_count()).any(|i| node.child(i).is_some_and(|c| c.kind() == "default"))
-        && let Some(local) = node
+    {
+        let local = node
             .child_by_field_name("declaration")
             .and_then(|d| d.child_by_field_name("name"))
             .or_else(|| {
                 node.child_by_field_name("value")
                     .filter(|v| v.kind() == "identifier")
-            })
-    {
-        facts
-            .generics
-            .ts_exports
-            .push(("default".to_string(), node_text(local, src).to_string()));
+            });
+        let local = local.map_or("default", |l| node_text(l, src));
+        (facts.generics.ts_exports).push(("default".to_string(), local.to_string()));
     }
     // `export function g`, `export const a = ..`: the module exports the name it declares; inside
     // a namespace the file exports nothing by it.

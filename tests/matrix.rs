@@ -16162,6 +16162,11 @@ class Loader {
                 "q.sql",
                 "SELECT id FROM dbo.Orders;\nSELECT id FROM dbo.Plain;\n",
             ),
+            (
+                "Billing.cs",
+                "namespace Billing { class Invoices { void Pay() {} } }\n",
+            ),
+            ("b.sql", "CREATE TABLE billing.Invoices (id INT);\n"),
         ],
         checks: &[
             Out("dbo.Orders", "schema.sql:1 `type Orders`"),
@@ -16170,6 +16175,11 @@ class Loader {
             Out("dbo.Plain", "schema.sql:3 `type Plain`"),
             // A class is no schema: its member is not the table of that name.
             NoOut("Order.status", "schema.sql"),
+            // Another schema's uses are not this table's.
+            Out("sales.Orders", "schema.sql:2 `type Orders`"),
+            NoOut("sales.Orders", "q.sql:1"),
+            // A class of the name beside the table is not hidden by it.
+            Out("Billing.Invoices", "Billing.cs:1 `type Invoices`"),
             Out("Order.status", "App.java:1 [Order] `int status()`"),
         ],
     },
@@ -16234,6 +16244,27 @@ class Loader {
             NoOut("UserCard", "2 def(s)"),
         ],
     },
+    // Vue: a component registered for the whole app is imported in no template, and its
+    // file need not spell its name: both come through the script that registers it.
+    Case {
+        lang: "vue-global-registration",
+        files: &[
+            ("src/UserCard.vue", "<template><div>x</div></template>\n"),
+            (
+                "src/main.ts",
+                "import UserCard from './UserCard.vue';\ndeclare const app: any;\napp.component('UserCard', UserCard);\n",
+            ),
+            (
+                "src/App.vue",
+                "<template>\n  <user-card :id=\"7\" />\n</template>\n",
+            ),
+        ],
+        checks: &[
+            Has("UserCard", ":id=\"7\"", "exact"),
+            Out("user-card", "`component UserCard (UserCard.vue)`"),
+            Has("user-card", ":id=\"7\"", "exact"),
+        ],
+    },
     // Svelte: `<user-card>` is a custom element, not the component `UserCard`.
     Case {
         lang: "svelte-kebab-tag-is-no-component",
@@ -16258,6 +16289,58 @@ class Loader {
             "class C { save(): void {} }\nclass D {}\ntype W = Omit<C, 'save'> & { save(x: number): D };\nexport function t(w: W) { w.save(1); } // om-over\n",
         )],
         checks: &[Not("C.save", "// om-over", "exact")],
+    },
+    // TS/JS: a module without a default export is a CommonJS one where its default import
+    // compiles, and that import is what `require` gives.
+    Case {
+        lang: "ts-default-import-of-a-module-without-default",
+        files: &[
+            (
+                "lib/cjs.js",
+                "function legacy() {}\nmodule.exports = { legacy };\n",
+            ),
+            ("lib/api.ts", "export default { ping(): void {} };\n"),
+            (
+                "lib/named.ts",
+                "const api = { ping(): void {} };\nexport default api;\n",
+            ),
+            (
+                "main.ts",
+                "import cjs from './lib/cjs';\nimport api from './lib/api';\nimport n from './lib/named';\ncjs.legacy(); // d-cjs\napi.ping(); // d-anon\nn.ping(); // d-named\n",
+            ),
+        ],
+        checks: &[
+            Has("legacy", "// d-cjs", "exact"),
+            Has("ping", "// d-named", "exact"),
+            // An anonymous default object is no module: its member stays a guess, also
+            // beside an object that happens to be named like the import.
+            Has("ping", "// d-anon", "probable"),
+        ],
+    },
+    // Templates: `.user-card` asks for the class and `<user-card>` for the tag; the bare
+    // name lists both.
+    Case {
+        lang: "web-class-query-is-not-a-tag-query",
+        files: &[
+            (
+                "UserCard.vue",
+                "<template><div>x</div></template>\n<style>\n.user-card { color: red; }\n</style>\n",
+            ),
+            (
+                "Page.vue",
+                "<template>\n  <user-card :id=\"1\" />\n  <UserCard :id=\"2\" />\n  <p class=\"user-card big\">y</p>\n</template>\n<script setup lang=\"ts\">\nimport UserCard from \"./UserCard.vue\"\n</script>\n",
+            ),
+        ],
+        checks: &[
+            Has(".user-card", "class=\"user-card big\"", "exact"),
+            Not(".user-card", ":id=\"1\"", ""),
+            Not(".user-card", ":id=\"2\"", ""),
+            Has("<user-card>", ":id=\"1\"", "exact"),
+            Has("<user-card>", ":id=\"2\"", "exact"),
+            Not("<user-card>", "class=\"user-card big\"", ""),
+            Has("user-card", "class=\"user-card big\"", "exact"),
+            Has("user-card", ":id=\"1\"", "exact"),
+        ],
     },
 ];
 

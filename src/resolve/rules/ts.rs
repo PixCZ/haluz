@@ -1572,17 +1572,33 @@ impl<'a> Ts<'a> {
             }
             return Some((t, import));
         }
+        let whole = |ts: &mut Self| match ts.module_value(fi, spec) {
+            Some(t @ Ty::Static(_)) => (t, "static".to_string()),
+            Some(t) => (t, "import".to_string()),
+            None => (Ty::Module(fi, spec.into()), "import".to_string()),
+        };
         if orig == "*" {
-            return Some(match self.module_value(fi, spec) {
-                Some(t @ Ty::Static(_)) => (t, "static".to_string()),
-                Some(t) => (t, import),
-                None => (Ty::Module(fi, spec.into()), import),
-            });
+            return Some(whole(self));
         }
         if !self.enter(4, fi, 0, name) {
             return None;
         }
         let homes = self.bind(fi, spec, orig).homes;
+        // A repository module without a default export is a CommonJS one where its default
+        // import compiles: what `require` gives.
+        if homes.is_empty() && orig == "default" {
+            let files = self.bind(fi, spec, "*").homes;
+            let no_default = |ts: &Self, p: &Path| {
+                (ts.index.get(p)).is_some_and(|&m| {
+                    let exports = &ts.facts(m).generics.ts_exports;
+                    !exports.iter().any(|(e, _)| e == "default")
+                })
+            };
+            if !files.is_empty() && files.iter().all(|(p, _)| no_default(self, p)) {
+                self.leave(4, fi, 0, name);
+                return Some(whole(self));
+            }
+        }
         let mut found = Vec::new();
         for h in &homes {
             match self.exported(h) {
