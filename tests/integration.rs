@@ -6851,6 +6851,42 @@ fn impact_counts_calls_whose_receiver_type_is_unknown() {
     );
 }
 
+/// A call left out because its receiver's type is unknown is admitted in the header, unless no
+/// method of the owner takes its argument count.
+#[test]
+fn header_admits_calls_whose_receiver_type_is_unknown() {
+    let cases = [
+        (
+            "A.java",
+            "class A {\n    void gone(int x) {}\n}\nclass B {\n    void gone(int x) {}\n}\nclass U {\n    void u(B b) {\n        Lib.make().gone(1);\n        Lib.make().gone(1, 2);\n        b.gone(2);\n    }\n}\n",
+        ),
+        (
+            "A.cs",
+            "class A {\n    public void gone(int x) {}\n}\nclass B {\n    public void gone(int x) {}\n}\nclass U {\n    void u(B b) {\n        Lib.make().gone(1);\n        Lib.make().gone(1, 2);\n        b.gone(2);\n    }\n}\n",
+        ),
+        (
+            "a.ts",
+            "export class A {\n  gone(x: number) {}\n}\nexport class B {\n  gone(x: number) {}\n}\nexport function u(b: B, a: any) {\n  a.gone(1);\n  b.gone(2);\n}\n",
+        ),
+    ];
+    for (file, src) in cases {
+        let fx = TempFixture::new("header_unknown");
+        fx.write(file, src);
+        let text = explore(&ExploreRequest {
+            query: "A.gone".to_string(),
+            path: fx.path().to_path_buf(),
+            max_results: 50,
+            include_source: true,
+        })
+        .expect("query succeeds");
+        assert!(
+            text.contains("1 on a receiver of unknown type: query 'gone' lists them"),
+            "{file}: {text}"
+        );
+        assert!(!text.contains("gone(1)"), "{file}: {text}");
+    }
+}
+
 #[test]
 fn impact_diff_keeps_the_riskiest_targets_under_the_cap() {
     let fx = TempFixture::new("impact_risk_cap");

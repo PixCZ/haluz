@@ -34,9 +34,18 @@ impl ExploreResult {
                     format!("other {syms} call(s)")
                 }
             };
+            // `Repo.save` leaves out `x.save()` of an untyped `x`; it may be one after all.
+            let unknown = match (self.unresolved_out, self.filtered_terms.as_slice()) {
+                (0, _) => String::new(),
+                (n, [(sym, _)]) if *sym != self.query => {
+                    format!(", {n} on a receiver of unknown type: query '{sym}' lists them")
+                }
+                (_, [_]) => String::new(),
+                (n, _) => format!("; {n} on a receiver of unknown type"),
+            };
             let _ = writeln!(
                 out,
-                "# {} — {} def(s), {} {item_noun}(s) (filtered {} {filter_desc})",
+                "# {} — {} def(s), {} {item_noun}(s) (filtered {} {filter_desc}{unknown})",
                 self.query, self.total_defs, self.total_calls, self.filtered_out
             );
         } else {

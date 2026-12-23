@@ -20,6 +20,7 @@ pub(super) fn solve(
     f: &Funcs,
     k: &Consts,
     fits: &Judge<'_>,
+    counts: &dyn Fn(Id, Id) -> bool,
 ) -> Solved {
     let (o, m) = (k.o, k.m);
     // The member a call names: the queried one, or its own when the receiver types are asked for.
@@ -2795,10 +2796,14 @@ pub(super) fn solve(
         };
         hits.extend(modp.map(|&(c, e)| (c, 0, shown(e))));
     }
-    // An untyped receiver: listed only when no unrelated repository type defines the name.
+    // An untyped receiver: listed only when no unrelated repository type defines the name. (One
+    // that takes another number of arguments counts too: on real code the call is a library's.)
     // Related(o, x) <- Query(o, _), Sub(o, x).
     // Related(o, x) <- Query(o, _), Sub(x, o).
-    // Ambiguous(m) <- Query(o, m), Method(x, m, _, _), (x != o), !Related(o, x).
+    // Rival(s) <- Query(o, m), Method(x, m, _, s), (x != o), !Related(o, x).
+    // Own(s) <- Query(o, m), Method(x, m, _, s), !Rival(s).
+    // Alien(c) <- Own(_), !(Own(s), Counts(c, s)).
+    // Ambiguous(m) <- Rival(_).
     // Ambiguous(m) <- Flag(csharp), CsObjectMethod(m).    (every type has them, §8.2.3)
     // Hit(c, 2) <- Query(o, m), (!o.is_empty()), Call(c, m), CallRecv(c, e), !Typed(c),
     //     !Ambiguous(m), Open(e).
@@ -2810,15 +2815,17 @@ pub(super) fn solve(
         (strs.strs.get(m as usize))
             .is_some_and(|n| crate::resolve::tables::CS_OBJECT_METHODS.contains(&n.as_ref()))
     };
-    let ambiguous = k.csharp && of_object(m);
-    let ambiguous = ambiguous
-        || inp.method.iter().any(|&(x, mm, _, _)| {
+    let (rivals, own): (Vec<_>, Vec<_>) = (inp.method.iter())
+        .filter(|&&(x, mm, _, _)| mm == m && Some(x) != k.any)
+        .partition(|&&(x, ..)| {
             let related = match k.go {
                 true => go_related(x),
                 false => o_sub(x) || sub_o(x),
             };
-            mm == m && !is_o(x) && Some(x) != k.any && !related
+            !is_o(x) && !related
         });
+    let alien = |c: Id| !own.is_empty() && !own.iter().any(|&&(.., s)| counts(c, s));
+    let ambiguous = k.csharp && of_object(m) || !rivals.is_empty();
     let foreign = k.only && !os.iter().any(|&x| set(&type_decl, x));
     let open = |e: Id| (foreign || !set(&ext, e)) && !go_pkg(e);
     if o != k.empty && !ambiguous {
@@ -2966,11 +2973,12 @@ pub(super) fn solve(
         !inp.ref_site.contains(&c) || l != 2 && (x == k.empty || pkg() || mset(x).contains(&m))
     });
     // Calls of the name left out with a receiver of unknown type (not from outside).
-    // Unlisted(c) <- CallRecv(c, e), !ERef(c), !Typed(c), Open(e), !Hit(c, _).
+    // Unlisted(c) <- CallRecv(c, e), !ERef(c), !Typed(c), Open(e), !Hit(c, _), !Alien(c).
     let listed: HashSet<Id> = best.iter().map(|b| b.0).collect();
     let unresolved = (inp.call_recv.iter())
         .filter(|(c, e)| !typed.contains(c) && open(*e) && !listed.contains(c))
         .filter(|(c, _)| !inp.ref_site.contains(c) && !inp.implied.contains_key(c))
+        .filter(|(c, _)| !alien(*c))
         .count();
     let how = |c: Id| -> How {
         let Some(&e) = recv_of.get(&c) else {

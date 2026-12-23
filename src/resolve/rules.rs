@@ -178,6 +178,9 @@ pub(super) struct Only<'a> {
     /// The query names its parameter types (`T.m(int)`): the overload choice over the rules'
     /// rows tells same-arity overloads apart.
     pub(super) signed: bool,
+    /// Whether a call that passes another number of arguments still counts as maybe the
+    /// queried method's: `impact` asks for the callers a new signature breaks.
+    pub(super) any_count: bool,
     /// No query for callers: the type of each site's receiver, as a member of the site's name
     /// is looked up on it; with an empty name, of the receiver as a value (`List<Order>`). Each
     /// answer's call index is the ask's, its reason `T@home (how)`.
@@ -1041,6 +1044,27 @@ pub(super) fn callers<'a>(
         let fj = bases.partition_point(|&b| b <= s).checked_sub(1)?;
         judge(fi, ci, fj, (s - bases[fj]) as usize, args)
     };
+    // Whether method `s` can take as many arguments as call `c` passes; what is not known, can.
+    let counts = |c: Id, s: Id| -> bool {
+        let sym = || {
+            let &(fi, ci) = sites.get(c as usize)?;
+            let (f, fj) = (
+                files[fi].0,
+                bases.partition_point(|&b| b <= s).checked_sub(1)?,
+            );
+            let (call, def) = (
+                f.calls.get(ci)?,
+                files[fj].0.symbols.get((s - bases[fj]) as usize)?,
+            );
+            // Go `f(g())` passes every result of `g`; Rust `T::m(x)` writes the receiver.
+            let open = go && matches!(call.args[..], [ArgExpr::Call { .. }])
+                || rust && consts.path_calls.contains(&c);
+            // C# `x.M()` of an extension method `M(this X x)`.
+            let own = usize::from(b.i.ext_sym.contains(&s) && !dart);
+            (!open && !only?.any_count).then(|| super::arity_fits(def, call.args.len() + own))
+        };
+        sym().unwrap_or(true)
+    };
     let Solved {
         hits,
         by,
@@ -1048,7 +1072,7 @@ pub(super) fn callers<'a>(
         wants,
         aliases,
         unresolved,
-    } = solve(&mut b.s, &b.i, &funcs, &consts, &fits);
+    } = solve(&mut b.s, &b.i, &funcs, &consts, &fits, &counts);
     let arg_types = (hits.iter())
         .filter_map(|h| Some((*sites.get(h.0 as usize)?, arg_types.remove(&h.0)?)))
         .collect();

@@ -303,6 +303,7 @@ impl QuerySession {
             fits: None,
             owners: &owners,
             signed: arg_types.is_some(),
+            any_count: self.overload_misses.is_some(),
             asks: None,
         };
         let (mut found, unresolved) = self.rule_calls(owner, symbol, lang, q);
