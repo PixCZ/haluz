@@ -66,6 +66,8 @@ type PinMemo = HashMap<(usize, Option<(usize, bool)>, String), Option<String>>;
 
 /// A call the rules answer: its file and index among its calls, the label and the reason.
 pub(super) type RuleRow = (PathBuf, usize, Confidence, String);
+/// Calls by file and line, or by file and index among its calls.
+pub(super) type Places = Vec<(PathBuf, usize)>;
 
 /// A type text of the rules without its homes: `Map<Id@a.b, Node@a>` is `Map<Id, Node>`.
 fn unpinned(t: &str) -> String {
@@ -740,7 +742,7 @@ impl QuerySession {
         symbol: &str,
         lang: LangId,
         only: rules::Only<'_>,
-    ) -> (Vec<(usize, MatchedCall)>, usize) {
+    ) -> (Vec<(usize, MatchedCall)>, Places) {
         let (rows, unresolved) = self.rule_rows(owner, symbol, lang, only);
         let calls: Vec<(usize, MatchedCall)> = (rows.into_iter())
             .filter_map(|(path, ci, confidence, reason)| {
@@ -762,6 +764,14 @@ impl QuerySession {
                 Some((ci, c))
             })
             .collect();
+        let unresolved = (unresolved.into_iter())
+            .filter_map(|(path, ci)| {
+                let f = self.files.get(&path)?;
+                let call = (f.calls.get(ci))
+                    .or_else(|| f.method_refs.get(ci.checked_sub(f.calls.len())?))?;
+                Some((f.path.clone(), call.line))
+            })
+            .collect();
         (calls, unresolved)
     }
 
@@ -774,7 +784,7 @@ impl QuerySession {
         symbol: &str,
         lang: LangId,
         only: rules::Only<'_>,
-    ) -> (Vec<RuleRow>, usize) {
+    ) -> (Vec<RuleRow>, Places) {
         if lang.is_ts_js() {
             return self.ts_rows(owner, symbol, only);
         }
@@ -889,6 +899,9 @@ impl QuerySession {
                     .filter_map(|((fi, ci), t)| Some(((facts.get(fi)?.0.path.clone(), ci), t)))
                     .collect();
             }
+            let unresolved = (unresolved.into_iter())
+                .filter_map(|(fi, ci)| Some((facts.get(fi)?.0.path.clone(), ci)))
+                .collect();
             let hits: Vec<RuleRow> = (hits.into_iter())
                 .filter_map(|(fi, ci, l, r)| Some((facts.get(fi)?.0.path.clone(), ci, l, r)))
                 .collect();
@@ -935,7 +948,7 @@ impl QuerySession {
             loaded += missing.len();
             self.load_files_parallel(&missing);
         }
-        (Vec::new(), 0)
+        (Vec::new(), Vec::new())
     }
 
     /// The type the rules give `recv`, read at `call` in `facts`' file, and how: pinned as

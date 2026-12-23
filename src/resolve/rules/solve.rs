@@ -3017,7 +3017,8 @@ pub(super) fn solve(
         .filter(|(c, e)| !typed.contains(c) && open(*e) && !listed.contains(c))
         .filter(|(c, _)| !inp.ref_site.contains(c) && !inp.implied.contains_key(c))
         .filter(|(c, _)| !alien(*c))
-        .count();
+        .map(|&(c, _)| c)
+        .collect();
     let how = |c: Id| -> How {
         let Some(&e) = recv_of.get(&c) else {
             return How::Other;

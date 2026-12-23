@@ -3,7 +3,7 @@
 
 use super::origin::npm_package_name;
 use super::rules::ts::{self, Bound, Need};
-use super::session::{MAX_RULE_FILES, MAX_RULE_ROUNDS, RuleRow};
+use super::session::{MAX_RULE_FILES, MAX_RULE_ROUNDS, Places, RuleRow};
 use super::*;
 use crate::search::{cached_source_files, open_scan_cache, scan_cached};
 
@@ -17,7 +17,7 @@ impl QuerySession {
         owner: Option<&str>,
         symbol: &str,
         only: rules::Only<'_>,
-    ) -> (Vec<RuleRow>, usize) {
+    ) -> (Vec<RuleRow>, Places) {
         self.ts_scan();
         let mut asked: HashSet<String> = HashSet::new();
         let mut settled = ts::Settled::default();
@@ -38,12 +38,15 @@ impl QuerySession {
                 let rows = (found.hits.into_iter())
                     .filter_map(|(fi, ci, l, r)| Some((facts.get(fi)?.0.path.clone(), ci, l, r)))
                     .collect();
+                let unresolved = (found.unresolved.into_iter())
+                    .filter_map(|(fi, ci)| Some((facts.get(fi)?.0.path.clone(), ci)))
+                    .collect();
                 self.rules_cut |= !found.needs.is_empty();
-                return (rows, found.unresolved);
+                return (rows, unresolved);
             }
             self.ts_load(found.needs, &mut asked);
         }
-        (Vec::new(), 0)
+        (Vec::new(), Vec::new())
     }
 
     /// The declaration scans of all rounds read the files once.

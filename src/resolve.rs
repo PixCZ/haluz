@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -74,6 +74,9 @@ const MAX_TYPE_SOURCE_PREVIEW_LINES: usize = 15;
 const MAX_TYPE_COMPACT_MEMBERS: usize = 30;
 const MAX_SHOWN_CALLEES: usize = 20;
 const MAX_TEST_RESULTS: usize = 8;
+/// Caps of the section listing calls on a receiver of unknown type.
+const MAX_UNKNOWN_FILES: usize = 10;
+const MAX_UNKNOWN_LINES: usize = 8;
 /// A file outline is asked for whole: one line per def, so list up to the `max_results` ceiling.
 const MIN_OUTLINE_RESULTS: usize = 200;
 /// Most terms a multi-term query looks up one by one before falling back to scoring.
@@ -208,6 +211,9 @@ pub struct ExploreResult {
     /// Of `filtered_out`, the calls whose receiver's type was not resolved: maybe calls after all.
     #[serde(skip)]
     pub unresolved_out: usize,
+    /// Where those calls are (path as call rows print it, line); name matches have no place.
+    #[serde(skip)]
+    pub unresolved_at: Vec<(String, usize)>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub truncated_files: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -315,12 +321,21 @@ impl ExploreResult {
         let dup_tests = add(&mut self.test_calls, &self.calls, other.test_calls, |c| {
             (c.path.clone(), c.line)
         });
-        // `A.save B.save` leave out the same untyped `x.save()`.
-        // shortcut: the larger count of the two terms; count call sites if it must be exact.
-        self.unresolved_out = match self.symbol.split(' ').any(|t| t == other.symbol) {
-            true => self.unresolved_out.max(other.unresolved_out),
-            false => self.unresolved_out + other.unresolved_out,
-        };
+        if !self.symbol.split(' ').any(|t| t == other.symbol) {
+            self.unresolved_out += other.unresolved_out;
+            self.unresolved_at.extend(other.unresolved_at);
+        } else {
+            // `A.save B.save` leave out the same untyped `x.save()`: once.
+            // shortcut: calls without a place count as the larger of the two terms.
+            let seen: HashSet<_> = self.unresolved_at.iter().cloned().collect();
+            let new = other
+                .unresolved_at
+                .into_iter()
+                .filter(|p| !seen.contains(p));
+            self.unresolved_at.extend(new);
+            self.unresolved_out =
+                (self.unresolved_out.max(other.unresolved_out)).max(self.unresolved_at.len());
+        }
         if !self.symbol.split(' ').any(|t| t == other.symbol) {
             self.symbol = format!("{} {}", self.symbol, other.symbol);
         }
@@ -392,6 +407,9 @@ impl ExploreResult {
         }
         for c in &mut self.test_calls {
             add(&mut c.path);
+        }
+        for (p, _) in &mut self.unresolved_at {
+            add(p);
         }
         for c in &mut self.callee_defs {
             add(&mut c.path);

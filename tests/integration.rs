@@ -6880,11 +6880,50 @@ fn header_admits_calls_whose_receiver_type_is_unknown() {
         })
         .expect("query succeeds");
         assert!(
-            text.contains("1 on a receiver of unknown type: query 'gone' lists them"),
+            text.contains("1 on a receiver of unknown type)"),
             "{file}: {text}"
         );
+        let line = 1
+            + (src.lines())
+                .position(|l| l.contains("gone(1)"))
+                .expect("fixture call");
+        let section = format!("## Receiver of unknown type\n- {file}:{line}\n");
+        assert!(text.contains(&section), "{file}: {text}");
         assert!(!text.contains("gone(1)"), "{file}: {text}");
     }
+}
+
+/// Non-test files come before test files, each with its lines ascending and capped.
+#[test]
+fn unknown_receiver_calls_are_listed_by_file() {
+    let fx = TempFixture::new("header_unknown_files");
+    fx.write("a.ts", "export class A {\n  gone(x: number) {}\n}\n");
+    let calls = |n| {
+        format!(
+            "export function u(a: any) {{\n{}}}\n",
+            "  a.gone(1);\n".repeat(n)
+        )
+    };
+    fx.write("a.test.ts", &calls(1));
+    fx.write("b.ts", &calls(10));
+    fx.write("c.ts", &calls(1));
+    let text = explore(&ExploreRequest {
+        query: "A.gone".to_string(),
+        path: fx.path().to_path_buf(),
+        max_results: 50,
+        include_source: false,
+    })
+    .expect("query succeeds");
+    let section = "## Receiver of unknown type\n- b.ts:2, 3, 4, 5, 6, 7, 8, 9 (+2)\n- c.ts:2\n- a.test.ts:2\n";
+    assert!(text.contains(section), "{text}");
+
+    // From a subdirectory the places are written from the repository root, as call rows are.
+    fx.write(".git/HEAD", "ref: refs/heads/main\n");
+    fx.write("src/a.ts", "export class S {\n  sub(x: number) {}\n}\n");
+    fx.write("src/u.ts", "export function u(a: any) {\n  a.sub(1);\n}\n");
+    let text = run_explore(&fx.path().join("src"), "S.sub");
+    let section = "## Receiver of unknown type\n- src/u.ts:2\n";
+    assert!(text.contains(section), "{text}");
 }
 
 /// A script beside a Java method calls something else, whatever its receiver is.

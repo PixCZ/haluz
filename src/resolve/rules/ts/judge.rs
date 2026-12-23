@@ -22,7 +22,8 @@ pub(in crate::resolve) struct Settled {
 /// What a round found.
 pub(in crate::resolve) struct Judged {
     pub(in crate::resolve) hits: Vec<Hit>,
-    pub(in crate::resolve) unresolved: usize,
+    /// File and call index.
+    pub(in crate::resolve) unresolved: Vec<(usize, usize)>,
     pub(in crate::resolve) needs: HashSet<Need>,
 }
 
@@ -77,7 +78,7 @@ pub(in crate::resolve) fn callers<'a>(
     let sure = ts.lacked == 0;
     let also = aliases(files, symbol);
     let mut hits = Vec::new();
-    let mut unresolved = 0;
+    let mut unresolved = Vec::new();
     for (fi, (f, src)) in files.iter().enumerate() {
         if !decided(only.langs, only.headers, f) {
             continue;
@@ -107,7 +108,7 @@ pub(in crate::resolve) fn callers<'a>(
             };
             match v {
                 Verdict::Hit(conf, how) => hits.push((fi, ci, conf, how)),
-                Verdict::Unknown => unresolved += 1,
+                Verdict::Unknown => unresolved.push((fi, ci)),
                 Verdict::No => {}
             }
         }

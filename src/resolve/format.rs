@@ -16,6 +16,7 @@ impl ExploreResult {
             ResultKind::TypeUsages => ("usage", "\n## Usages\n"),
             ResultKind::TextMatches => ("match", "\n## Matches\n"),
         };
+        let mut admits_unknown = false;
         if self.filtered_out > 0 {
             let filter_desc = match self.filtered_terms.as_slice() {
                 [(sym, _)] => format!("other '{sym}' call(s)"),
@@ -38,11 +39,12 @@ impl ExploreResult {
             let unknown = match (self.unresolved_out, self.filtered_terms.as_slice()) {
                 (0, _) => String::new(),
                 (n, [(sym, _)]) if *sym != self.query => {
-                    format!(", {n} on a receiver of unknown type: query '{sym}' lists them")
+                    format!(", {n} on a receiver of unknown type")
                 }
                 (_, [_]) => String::new(),
                 (n, _) => format!("; {n} on a receiver of unknown type"),
             };
+            admits_unknown = !unknown.is_empty();
             let _ = writeln!(
                 out,
                 "# {} — {} def(s), {} {item_noun}(s) (filtered {} {filter_desc}{unknown})",
@@ -196,6 +198,18 @@ impl ExploreResult {
         }
         if snippet_lines > 0 {
             out.push_str("- (call snippets left out for the source below)\n");
+        }
+
+        // `save Repo.save`: the bare name lists such a call itself.
+        let listed = |p: &str, l: usize| {
+            (self.calls.iter().chain(&self.test_calls)).any(|c| c.path == p && c.line == l)
+        };
+        let unknown: Vec<(String, usize)> = (self.unresolved_at.iter())
+            .filter(|(p, l)| !listed(p, *l))
+            .cloned()
+            .collect();
+        if admits_unknown && !unknown.is_empty() {
+            write_unknown(&mut out, &unknown);
         }
 
         if !self.callees.is_empty() {
@@ -752,6 +766,7 @@ impl QuerySession {
             total_calls: calls.len(),
             filtered_out,
             unresolved_out: 0,
+            unresolved_at: Vec::new(),
             truncated_files: self.truncated_files,
             scope_note: None,
             uses_note: self.resolve_budget_note(),
@@ -783,6 +798,32 @@ impl QuerySession {
             truncated_prod_calls: term_count(trunc_prod),
             truncated_test_calls: term_count(trunc_test),
         }
+    }
+}
+
+/// The places of calls on a receiver of unknown type: a line per file, non-test files first.
+fn write_unknown(out: &mut String, at: &[(String, usize)]) {
+    let mut files: BTreeMap<(bool, &str), BTreeSet<usize>> = BTreeMap::new();
+    for (path, line) in at {
+        let key = (is_non_prod_path(Path::new(path)), path.as_str());
+        files.entry(key).or_default().insert(*line);
+    }
+    out.push_str("\n## Receiver of unknown type\n");
+    for ((_, path), lines) in files.iter().take(MAX_UNKNOWN_FILES) {
+        let shown: Vec<String> = (lines.iter().take(MAX_UNKNOWN_LINES))
+            .map(usize::to_string)
+            .collect();
+        let _ = write!(out, "- {path}:{}", shown.join(", "));
+        match lines.len().saturating_sub(MAX_UNKNOWN_LINES) {
+            0 => out.push('\n'),
+            more => {
+                let _ = writeln!(out, " (+{more})");
+            }
+        }
+    }
+    let more = files.len().saturating_sub(MAX_UNKNOWN_FILES);
+    if more > 0 {
+        let _ = writeln!(out, "- ... {more} more file(s)");
     }
 }
 

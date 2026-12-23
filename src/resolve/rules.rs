@@ -132,8 +132,8 @@ pub(super) struct Callers {
     pub(super) wants: Vec<String>,
     /// The receiver types looked up as aliases only.
     pub(super) aliases: Vec<String>,
-    /// How many calls of the name stayed out with a receiver of unknown type.
-    pub(super) unresolved: usize,
+    /// The calls of the name left out with a receiver of unknown type: file and call index.
+    pub(super) unresolved: Vec<(usize, usize)>,
     /// C#: the types of the arguments of each hit, by file and call index.
     pub(super) arg_types: HashMap<(usize, usize), Vec<Option<String>>>,
 }
@@ -145,7 +145,7 @@ struct Solved {
     arg_types: HashMap<Id, Vec<Option<String>>>,
     wants: Vec<Id>,
     aliases: Vec<Id>,
-    unresolved: usize,
+    unresolved: Vec<Id>,
 }
 /// A hit call, its label (0 exact, 1 hierarchy, 2 probable), its receiver type and how it was typed.
 type Ruled = (Id, u8, Id, How);
@@ -1229,7 +1229,9 @@ pub(super) fn callers<'a>(
         hits: out,
         wants: names(wants),
         aliases: names(aliases),
-        unresolved,
+        unresolved: (unresolved.iter())
+            .filter_map(|&c| sites.get(c as usize).copied())
+            .collect(),
         arg_types,
     }
 }

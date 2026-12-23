@@ -1,5 +1,6 @@
 //! Matching the calls, method references and field accesses of a symbol in candidate files.
 
+use super::session::Places;
 use super::*;
 
 /// What every call of the queried name is judged against.
@@ -37,14 +38,14 @@ impl QuerySession {
         hierarchy_types: &HashSet<String>,
         accessors: &[String],
         twins: Option<&Twins>,
-    ) -> (Vec<MatchedCall>, usize, usize) {
+    ) -> (Vec<MatchedCall>, usize, Places) {
         let wanted = |name: &str, ci: bool| {
             eq_name(name, symbol, ci) || accessors.iter().any(|a| eq_name(name, a, ci))
         };
 
         let mut calls: Vec<MatchedCall> = Vec::new();
         let mut filtered_out = 0usize;
-        let mut unresolved_out = 0usize;
+        let mut unresolved_out = Vec::new();
         // `.json()` could belong to any type with a static `json`: implicit members only count
         // when no loaded type outside the owner's hierarchy also defines the name.
         let implicit_ok = owner_type.is_some()
@@ -154,7 +155,9 @@ impl QuerySession {
                     CallVerdict::Keep(matched) => calls.push(matched),
                     CallVerdict::Drop(unresolved) => {
                         filtered_out += 1;
-                        unresolved_out += usize::from(unresolved);
+                        if unresolved {
+                            unresolved_out.push((path.clone(), call.line));
+                        }
                     }
                 }
             }
@@ -204,7 +207,7 @@ impl QuerySession {
         calls: &mut Vec<MatchedCall>,
         arg_types: Option<&[String]>,
         meant: Option<&str>,
-    ) -> (usize, usize) {
+    ) -> (usize, Places) {
         let (langs, headers) = self.rules_scope(defs);
         // One pass per family: a C header's calls go with C++'s.
         let mut fams: Vec<LangId> = (self.files.values())
@@ -223,16 +226,14 @@ impl QuerySession {
             .collect();
         fams.sort_unstable_by_key(|l| *l as u8);
         fams.dedup();
-        let mut out = (0, 0);
+        let mut out = (0, Vec::new());
         for lang in fams {
             let scope = (langs.as_slice(), headers);
             let (f, u) = self.rules_only(owner, symbol, defs, lang, scope, calls, arg_types, meant);
-            let u = if self.reachable_from(lang, defs) {
-                u
-            } else {
-                0
-            };
-            out = (out.0 + f, out.1 + u);
+            out.0 += f;
+            if self.reachable_from(lang, defs) {
+                out.1.extend(u);
+            }
         }
         // The files left unparsed may hold the calls the rules would list, though no file
         // loaded calls the name (a C++ method declared in a `.h` too).
@@ -246,8 +247,8 @@ impl QuerySession {
 
     /// The rules list the calls of `symbol` in `lang`'s family, in the files of `scope`
     /// ([`QuerySession::rules_scope`]), for the owner or, for a bare name, every call of it.
-    /// Returns how many calls of the name they left out, and how many of those with a
-    /// receiver of unknown type.
+    /// Returns how many calls of the name they left out, and where those with a receiver of
+    /// unknown type are.
     #[allow(clippy::too_many_arguments)]
     fn rules_only(
         &mut self,
@@ -259,14 +260,14 @@ impl QuerySession {
         calls: &mut Vec<MatchedCall>,
         arg_types: Option<&[String]>,
         meant: Option<&str>,
-    ) -> (usize, usize) {
+    ) -> (usize, Places) {
         self.rules_cut |= self.rules_unjudged;
         // Java `X.X` with no written constructor: the query is answered as the type's.
         if lang == LangId::Java
             && owner == Some(symbol)
             && !(defs.iter()).any(|d| d.def.kind == SymbolKind::Constructor)
         {
-            return (0, 0);
+            return (0, Vec::new());
         }
         // Java: the owner's name is pinned where its own definitions are; an inherited one's
         // file (a supertype's) may mean another type by that name.

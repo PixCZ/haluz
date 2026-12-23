@@ -372,7 +372,7 @@ impl QuerySession {
             defs.retain(meant);
             field_defs.retain(meant);
         }
-        let (mut calls, mut filtered_out, mut unresolved_out) = self.match_symbol_calls(
+        let (mut calls, mut filtered_out, mut unresolved_at) = self.match_symbol_calls(
             &candidates,
             symbol,
             owner_type,
@@ -394,7 +394,7 @@ impl QuerySession {
                 twins.as_ref().map(|t| t.meant.as_str()),
             );
             filtered_out += out;
-            unresolved_out += unresolved;
+            unresolved_at.extend(unresolved);
         }
 
         // `getByTestId('login')`, `cy.get('[data-cy=login]')` use a `data-testid="login"` hook.
@@ -438,11 +438,12 @@ impl QuerySession {
         // A module-level constant or variable (`RATE`, `conf.MAX_RETRY`): only then, so function,
         // type and member queries pay nothing.
         let mut unsearched_lang = None;
+        let mut unplaced = 0;
         if field_query && owner_type.is_none() {
             let (unexplained, lang) =
                 self.match_module_name_uses(&candidates, symbol, &field_defs, &mut calls);
             filtered_out += unexplained;
-            unresolved_out += unexplained;
+            unplaced = unexplained;
             unsearched_lang = lang;
         }
 
@@ -475,7 +476,10 @@ impl QuerySession {
                 ResultKind::Calls,
             )
             .with_callee_defs(callee_defs, domain_callees);
-        res.unresolved_out = unresolved_out;
+        res.unresolved_out = unresolved_at.len() + unplaced;
+        res.unresolved_at = (unresolved_at.iter())
+            .map(|(p, line)| (self.rel_path(p), *line))
+            .collect();
         res.uses_note = unsearched_lang.map(|l| {
             format!(
                 "uses of module-level names are not resolved for {}; search `\"{symbol}\"` for the exact text",

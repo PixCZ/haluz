@@ -89,7 +89,7 @@ fn run_q(
         })
         .collect();
     out.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
-    (out, unresolved)
+    (out, unresolved.len())
 }
 
 #[test]
