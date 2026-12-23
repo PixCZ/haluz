@@ -16103,6 +16103,19 @@ export const p: Plugin = { make() { return (c) => { c.clear(); /*method*/ }; } }
             Has("Ctx.clear", "/*method*/", "exact"),
         ],
     },
+    // Kotlin: `import LIMIT` names a declaration of the root package, which is no directory:
+    // any file may declare it.
+    Case {
+        lang: "kotlin-root-import",
+        files: &[
+            ("src/Config.kt", "const val LIMIT = 5\n"),
+            (
+                "app/Main.kt",
+                "package app\n\nimport LIMIT\n\nfun f() = LIMIT\n",
+            ),
+        ],
+        checks: &[Has("LIMIT", "fun f() = LIMIT", "exact: read")],
+    },
 ];
 
 const HIERARCHY: &[Case] = &[

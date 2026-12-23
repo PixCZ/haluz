@@ -1492,11 +1492,9 @@ fn ends_with_ci(s: &str, suffix: &str) -> bool {
 }
 
 fn sort_paths_prod_first(paths: &mut [PathBuf]) {
-    paths.sort_by(|a, b| {
-        let a_test = is_non_prod_path(a);
-        let b_test = is_non_prod_path(b);
-        a_test.cmp(&b_test).then_with(|| a.cmp(b))
-    });
+    // By path, then (stable) production first: the test check runs once per path.
+    paths.sort();
+    paths.sort_by_cached_key(|p| is_non_prod_path(p));
 }
 
 /// Test, example and benchmark code, by the directory and file-name conventions of each

@@ -169,6 +169,23 @@ fn written_parts(facts: &FileFacts, raw: &str, name: &str) -> (Option<String>, S
     (None, name.to_string())
 }
 
+/// Whether a type of `lang` lives in its package or namespace, not in its file.
+fn namespaced(lang: LangId) -> bool {
+    matches!(
+        lang,
+        LangId::Java
+            | LangId::Kotlin
+            | LangId::Scala
+            | LangId::Go
+            | LangId::CSharp
+            | LangId::VisualBasic
+            | LangId::Php
+            | LangId::Cpp
+            | LangId::C
+            | LangId::Ruby
+    )
+}
+
 impl QuerySession {
     /// Records the types and members of a just loaded file by name (and the homes of the shared
     /// type names).
@@ -469,20 +486,11 @@ impl QuerySession {
     /// language has them (`GLOBAL` outside any: a partial class or reopened Ruby class spread
     /// over files stays one type), else the file.
     pub(super) fn home_at(&self, path: &Path, lang: LangId, at: usize) -> String {
-        match lang {
-            LangId::Java
-            | LangId::Kotlin
-            | LangId::Scala
-            | LangId::Go
-            | LangId::CSharp
-            | LangId::VisualBasic
-            | LangId::Php
-            | LangId::Cpp
-            | LangId::C
-            | LangId::Ruby => self
+        match namespaced(lang) {
+            true => self
                 .namespace_at(path, lang, at)
                 .unwrap_or_else(|| GLOBAL.to_string()),
-            _ => self.file_key(path),
+            false => self.file_key(path),
         }
     }
 
@@ -591,6 +599,9 @@ impl QuerySession {
                         .filter(|(_, t)| eq_name(&t.name, name, ci))
                         .filter_map(|(i, _)| self.type_home(p, i))
                         .collect::<Vec<_>>(),
+                    // A file not loaded is its own home only where files are homes; a package
+                    // import lists a whole directory of them.
+                    None if namespaced(lang) => Vec::new(),
                     None => vec![self.file_key(p)],
                 })
                 .filter(in_cands)
@@ -861,23 +872,36 @@ impl QuerySession {
         home: Option<&str>,
     ) -> Option<String> {
         let e = self.named_types.get(&fold_case(name))?;
+        // The packages first, as `index_types` recorded them once two types shared the name: a
+        // common name (`Builder`) has hundreds of declarations and is written in most files.
+        fn pkg_of(h: &Option<String>) -> &str {
+            h.as_deref().unwrap_or(GLOBAL)
+        }
+        let kept = || (e.entries.iter()).filter(|x| home.is_none_or(|h| pkg_of(&x.2) == h));
+        let pkg = pkg_of(&kept().next()?.2);
+        if kept().count() < 2 || kept().any(|x| pkg_of(&x.2) != pkg) {
+            return None;
+        }
+        let java = |p: &PathBuf| self.files.get(p).filter(|f| f.lang == LangId::Java);
+        if !e.entries.iter().all(|x| java(&x.0).is_some()) {
+            return None;
+        }
+        let mut at_pkg: Vec<(&FileFacts, &TypeDef)> = Vec::new();
+        for (p, j, ..) in kept() {
+            let f = java(p)?;
+            at_pkg.push((f, f.types.get(*j)?));
+        }
         // Each declaration: its file, its package, the classes around it (outermost first).
         let mut decls: Vec<(&Path, String, Vec<&str>, &Span)> = Vec::new();
-        for (p, j, ..) in &e.entries {
-            let f = self.files.get(p).filter(|f| f.lang == LangId::Java)?;
-            let td = f.types.get(*j)?;
-            let pkg = self.type_home(p, *j).unwrap_or_else(|| GLOBAL.to_string());
+        for (f, td) in at_pkg {
             let mut outers: Vec<&TypeDef> = (f.types.iter())
                 .filter(|o| !std::ptr::eq(*o, td) && span_within(&td.span, &o.span))
                 .collect();
             outers.sort_by_key(|o| o.span.start_byte);
             let outers = outers.into_iter().map(|o| o.name.as_str()).collect();
-            decls.push((p.as_path(), pkg, outers, &td.span));
+            decls.push((f.path.as_path(), pkg.to_string(), outers, &td.span));
         }
-        decls.retain(|d| home.is_none_or(|h| d.1 == h));
-        let pkg = decls.first()?.1.clone();
-        let nested = decls.iter().any(|d| !d.2.is_empty());
-        if !nested || decls.len() < 2 || decls.iter().any(|d| d.1 != pkg) {
+        if decls.iter().all(|d| d.2.is_empty()) {
             return None;
         }
         let key = |d: &(&Path, String, Vec<&str>, &Span)| match d.2.is_empty() {

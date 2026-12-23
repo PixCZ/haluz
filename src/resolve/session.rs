@@ -3,6 +3,7 @@
 
 use super::*;
 use std::collections::hash_map::Entry;
+use std::ffi::OsString;
 
 /// Go: the standard library's top-level packages, which a path without a go.mod to tell may
 /// name as a GOPATH-style tail of the root does (`net/http`, `http/`).
@@ -102,6 +103,57 @@ fn relative_module(from: &Path, to: &Path) -> String {
     format!("./{up}{}", down.join("/").trim_end_matches(".ts"))
 }
 
+/// A walk's source files by parent directory, and the directories by their last segment: a
+/// package import asks for the directories ending in a path, once per type name a file writes,
+/// and a large tree has thousands of directories.
+#[derive(Default)]
+pub(super) struct DirIndex {
+    by_dir: HashMap<PathBuf, Vec<PathBuf>>,
+    by_leaf: HashMap<OsString, Vec<PathBuf>>,
+}
+
+impl DirIndex {
+    pub(super) fn clear(&mut self) {
+        self.by_dir.clear();
+        self.by_leaf.clear();
+    }
+
+    pub(super) fn push(&mut self, file: &Path) {
+        let Some(dir) = file.parent() else {
+            return;
+        };
+        match self.by_dir.entry(dir.to_path_buf()) {
+            Entry::Occupied(mut e) => e.get_mut().push(file.to_path_buf()),
+            Entry::Vacant(e) => {
+                if let Some(leaf) = dir.file_name() {
+                    let dirs = self.by_leaf.entry(leaf.to_os_string()).or_default();
+                    dirs.push(dir.to_path_buf());
+                }
+                e.insert(vec![file.to_path_buf()]);
+            }
+        }
+    }
+
+    pub(super) fn get(&self, dir: &Path) -> Option<&Vec<PathBuf>> {
+        self.by_dir.get(dir)
+    }
+
+    /// The files of the directories whose path ends with `suffix`; every file for an empty one
+    /// (an import of the root package names no directory).
+    pub(super) fn ending_with(&self, suffix: &Path) -> Vec<PathBuf> {
+        if suffix.as_os_str().is_empty() {
+            return self.by_dir.values().flatten().cloned().collect();
+        }
+        let dirs = suffix.file_name().and_then(|leaf| self.by_leaf.get(leaf));
+        (dirs.into_iter().flatten())
+            .filter(|d| d.ends_with(suffix))
+            .filter_map(|d| self.by_dir.get(d))
+            .flatten()
+            .cloned()
+            .collect()
+    }
+}
+
 impl QuerySession {
     pub(super) fn new(root: PathBuf) -> Self {
         let all = all_extensions();
@@ -116,7 +168,7 @@ impl QuerySession {
             extra_walks_remaining: 0,
             focus: None,
             files_by_name: HashMap::new(),
-            files_by_dir: HashMap::new(),
+            files_by_dir: DirIndex::default(),
             truncated_files: 0,
             prefer_path: None,
             declaring_scanned: HashSet::new(),
@@ -175,12 +227,7 @@ impl QuerySession {
     /// Fills `files_by_name` / `files_by_dir` from a walk's source files.
     pub(super) fn index_source_files(&mut self, files: Vec<PathBuf>) {
         for p in files {
-            if let Some(dir) = p.parent() {
-                self.files_by_dir
-                    .entry(dir.to_path_buf())
-                    .or_default()
-                    .push(p.clone());
-            }
+            self.files_by_dir.push(&p);
             if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
                 self.files_by_name
                     .entry(flat_name(stem))
@@ -474,13 +521,7 @@ impl QuerySession {
             (segs.len().min(2)..=segs.len())
                 .rev()
                 .map(|k| segs[segs.len() - k..].iter().collect::<PathBuf>())
-                .map(|suffix| {
-                    self.files_by_dir
-                        .iter()
-                        .filter(|(d, _)| d.ends_with(&suffix))
-                        .flat_map(|(_, fs)| fs.iter().cloned())
-                        .collect::<Vec<_>>()
-                })
+                .map(|suffix| self.files_by_dir.ending_with(&suffix))
                 .find(|fs| !fs.is_empty())
                 .unwrap_or_default()
         };

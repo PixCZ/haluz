@@ -514,7 +514,7 @@ struct QuerySession {
     /// lookups go by file name.
     files_by_name: HashMap<String, Vec<PathBuf>>,
     /// The same files by parent directory, for package imports (Go, Java, Kotlin).
-    files_by_dir: HashMap<PathBuf, Vec<PathBuf>>,
+    files_by_dir: session::DirIndex,
     truncated_files: usize,
     /// File passed as `path`; its matches sort first, before results are truncated.
     prefer_path: Option<PathBuf>,

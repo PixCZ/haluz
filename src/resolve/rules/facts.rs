@@ -30,9 +30,13 @@ use crate::resolve::removed_type;
 /// Java, C#: supertype `sup` as the header of type `name`, whose text is `body`, writes it with a
 /// qualifier (`Outer.Base`), if it does; type arguments and record components are no supertypes.
 fn written_super<'s>(body: &'s str, name: &str, sup: &str) -> Option<&'s str> {
-    let at = (["class ", "interface ", "record ", "enum "].iter())
-        .filter_map(|k| Some(body.find(&format!("{k}{name}"))? + k.len() + name.len()))
-        .min()?;
+    // The first `name` after a declaring keyword, in one pass: a class body can be long.
+    let at = (body.match_indices(name))
+        .find(|(i, _)| {
+            let before = &body[..*i];
+            (["class ", "interface ", "record ", "enum "].iter()).any(|k| before.ends_with(k))
+        })
+        .map(|(i, _)| i + name.len())?;
     let head = body.get(at..)?.split('{').next()?;
     let mut depth = 0i32;
     head.split_inclusive(['<', '>', '(', ')']).find_map(|seg| {
