@@ -36,7 +36,8 @@ use self::rust::{mod_at, mod_imports};
 use self::solve::solve;
 use self::types::{ELEM_METHODS, JAVA_LANG, PASSTHROUGH, RUST_COLL_OWN};
 use crate::ir::{
-    ArgExpr, CallSite, FileFacts, LangId, ReceiverExpr, RustImplied, SymbolDef, TypeDef, TypeKind,
+    ArgExpr, CallSite, FileFacts, LangId, ReceiverExpr, RustImplied, SymbolDef, SymbolKind,
+    TypeDef, TypeKind,
 };
 use crate::lang::csharp::STATIC_USING;
 use crate::resolve::names::code_lang;
@@ -316,6 +317,12 @@ pub(super) fn callers<'a>(
     let mut sym_base: Id = 0;
     let mut bases: Vec<Id> = Vec::with_capacity(files.len());
     let asks = only.and_then(|o| o.asks);
+    // A top-level variable of the name: a bare call may mean it, so a shadowing one does not.
+    let variable = files.iter().any(|(f, _)| {
+        (f.symbols.iter())
+            .any(|s| s.name == name && s.owner_type.is_none() && s.kind == SymbolKind::Variable)
+            || f.top_locals.iter().any(|l| l.name == name)
+    });
     for (fi, (f, src)) in files.iter().enumerate() {
         let decided = only.is_none_or(|o| decided(o.langs, o.headers, f));
         // Rust: a bare `g()` where the file imports `use p::m as g` (also a `pub use` that a glob
@@ -456,8 +463,9 @@ pub(super) fn callers<'a>(
                 || c.receiver.is_none()
                     && (src.get(c.byte_offset..)).is_some_and(|r| r.starts_with(name));
             // A bare name that no member and no function declares means that value: listed.
-            let undeclared = (only.and_then(|o| o.bare))
-                .is_some_and(|(owners, free)| owners.is_empty() && !free);
+            let undeclared = !variable
+                && (only.and_then(|o| o.bare))
+                    .is_some_and(|(owners, free)| owners.is_empty() && !free);
             if (dart || go || rust) && bare && is_local(c, name) && !undeclared {
                 sites.push((fi, ci));
                 continue;

@@ -599,6 +599,24 @@ impl<'a> Ts<'a> {
                 }
                 Ty::Computed(out)
             }
+            // `[...Base, x: X]`: `Base`'s elements in place; an array or unknown spread is dropped.
+            Ty::Tuple(v)
+                if v.iter()
+                    .any(|p| matches!(p, Ty::Lib(n, _) if &**n == "...")) =>
+            {
+                let mut out = Vec::new();
+                for p in v {
+                    match p {
+                        Ty::Lib(n, of) if &*n == "..." => {
+                            if let Some(Ty::Tuple(w)) = of.first().map(|t| self.norm(t)) {
+                                out.extend(w);
+                            }
+                        }
+                        p => out.push(p),
+                    }
+                }
+                Ty::Tuple(out)
+            }
             t => t,
         };
         self.expanding.truncate(open);

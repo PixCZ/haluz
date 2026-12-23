@@ -1397,7 +1397,10 @@ impl<'x, 'a> Terms<'x, 'a> {
 
     fn eval(&mut self, e: Id) -> Vec<String> {
         if let Some(xs) = self.alts.get(&e).cloned() {
-            let ts: Vec<Vec<Id>> = xs.into_iter().map(|x| self.ty(x)).collect();
+            let ts: Vec<Vec<Id>> = xs.iter().map(|&x| self.ty(x)).collect();
+            if xs.iter().any(|x| self.guessed.contains(x)) {
+                self.guessed.insert(e);
+            }
             if ts.iter().any(Vec::is_empty) {
                 self.unsure.insert(e);
             }

@@ -294,7 +294,9 @@ pub(super) struct Input {
     /// `ForAll(tr, m)`: `impl<X> tr for X` declares `m`, so any type may have it.
     pub(super) for_all: HashSet<(Id, Id)>,
     /// `ForEvery(m)`: an `impl<T> Tr for T` with no bound has the method `m` (with `self`).
-    pub(super) for_every: HashSet<Id>,
+    pub(super) for_every: HashSet<(Id, Id)>,
+    /// `TraitIn(fi, n)`: a name the file declares as a type or imports.
+    pub(super) trait_in: HashSet<(Id, Id)>,
     /// `NoBody(t, m)`: `t`'s method `m` has no body (a required trait method).
     pub(super) no_body: HashSet<(Id, Id)>,
     /// Rust `Spec(o, m)`: `m` is a method of an inherent `impl o<A>` with a written argument.
@@ -1358,6 +1360,12 @@ impl<'a> Builder<'a> {
         let top = base + f.symbols.len() as Id;
         self.sym_base = base;
         self.rust_star = f.generics.rust_star.iter().copied().collect();
+        if self.trait_supers {
+            for imp in &f.imports {
+                let name = self.s.id(&imp.original_name);
+                self.i.trait_in.insert((fi, name));
+            }
+        }
         // Dart: a library (the file and its parts) is what Go's package directory is.
         let lib = (self.homes.filter(|_| self.dart))
             .and_then(|h| h.ctx.get(self.fi))
@@ -1420,6 +1428,7 @@ impl<'a> Builder<'a> {
             }
             self.i.type_decl.push(tn);
             self.i.type_in.push((fi, tn));
+            self.i.trait_in.insert((fi, tn));
             if self.nominal {
                 let inside = |o: &&crate::ir::TypeDef| {
                     !std::ptr::eq(*o, t)
@@ -1758,7 +1767,7 @@ impl<'a> Builder<'a> {
                             let tr = self.s.id(tr);
                             self.i.for_all.insert((tr, name));
                             if unbounded && s.decl.has(MOD_SELF) {
-                                self.i.for_every.insert(name);
+                                self.i.for_every.insert((name, tr));
                             }
                         }
                         if f.generics.rust_spec.contains(&i) {

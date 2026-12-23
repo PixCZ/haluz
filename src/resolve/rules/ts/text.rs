@@ -291,29 +291,28 @@ fn parse_at(s: &str, sc: &Scope<'_>, nest: u8) -> Ty {
     if s.starts_with('[') && s.ends_with(']') {
         let mut items = split(&s[1..s.len() - 1], &[',']);
         items.retain(|p| !p.trim().is_empty());
-        // `[...middleware: M, handler: H]`: `M` may be empty, and `H` is then first.
-        let spread = |p: &String| p.trim().starts_with("...");
+        // A spread before the last fixed element stays as `...` for `norm` to expand in place; a
+        // type parameter (`[...middleware: M, handler: H]`) may be empty, so it is dropped.
+        let spread = |p: &str| p.trim().starts_with("...");
         let fixed = items.iter().rposition(|p| !spread(p)).unwrap_or(0);
-        let mut i = 0;
-        items.retain(|p| {
-            i += 1;
-            i > fixed || !spread(p)
-        });
-        return Ty::Tuple(
-            (items.iter())
-                .map(|p| {
-                    let p = p.trim().trim_start_matches("...");
-                    // `[name: T, other?: U]`.
-                    let named = split(p, &[':']);
-                    match &named[..] {
-                        [n, _, ..] if n.trim().trim_end_matches('?').chars().all(ident) => {
-                            go(&p[n.len() + 1..])
-                        }
-                        _ => go(p.trim_end_matches('?')),
-                    }
-                })
-                .collect(),
-        );
+        let element = |(i, p): (usize, &String)| {
+            let lead = i < fixed && spread(p);
+            let p = p.trim().trim_start_matches("...");
+            // `[name: T, other?: U]`.
+            let named = split(p, &[':']);
+            let text = match &named[..] {
+                [n, _, ..] if n.trim().trim_end_matches('?').chars().all(ident) => {
+                    &p[n.len() + 1..]
+                }
+                _ => p.trim_end_matches('?'),
+            };
+            match lead {
+                true if sc.vars.iter().any(|v| *v.0 == *text.trim()) => None,
+                true => Some(Ty::Lib("...".into(), vec![go(text)])),
+                false => Some(go(text)),
+            }
+        };
+        return Ty::Tuple(items.iter().enumerate().filter_map(element).collect());
     }
     if s.starts_with('{') && s.ends_with('}') {
         return object(&s[1..s.len() - 1], sc, nest);

@@ -1739,26 +1739,35 @@ pub(super) fn solve(
         true => set(&defines, (t, mem)) || get(&sub, t).any(|s| set(&defines, (s, mem))),
         false => fields.contains(&(t, mem)),
     };
-    let deref_steps = |x0: Id, mem: Id, call: bool| -> Option<(Vec<Id>, Option<Id>)> {
+    let file_of: HashMap<Id, Id> = inp.call_file.iter().copied().collect();
+    // The last flag: a blanket impl whose trait the call's file does not name was passed over.
+    let deref_steps = |c: Id, x0: Id, mem: Id, call: bool| {
         if k.passthrough.contains(&mem) {
             return None;
         }
-        let (mut noted, mut cur) = (Vec::new(), x0);
+        let (mut noted, mut cur, mut passed) = (Vec::new(), x0, false);
         for _ in 0..8 {
             if has(cur, mem, call) {
-                return Some((noted, Some(cur)));
+                return Some((noted, Some(cur), passed));
             }
-            // An unbounded blanket impl gives `cur` the method: no further `Deref` step.
-            // shortcut: its trait is taken to be in scope at the call.
-            if call && inp.for_every.contains(&mem) {
-                return None;
+            // An unbounded blanket impl gives `cur` the method: no further `Deref` step, when the
+            // call's file declares or imports its trait.
+            // shortcut: a glob import brings no trait into scope here; the row stays probable.
+            if call {
+                for &(_, tr) in inp.for_every.iter().filter(|&&(mm, _)| mm == mem) {
+                    let fi = file_of.get(&c);
+                    if fi.is_some_and(|&fi| inp.trait_in.contains(&(fi, tr))) {
+                        return None;
+                    }
+                    passed = true;
+                }
             }
             noted.push(cur);
             let y = *deref_to.get(&cur)?;
             match get(&f.head, y).find(|&h| h != k.empty && set(&type_decl, h)) {
                 Some(h) if !noted.contains(&h) => cur = h,
                 Some(_) => return None,
-                None => return Some((noted, None)),
+                None => return Some((noted, None, passed)),
             }
         }
         None
@@ -1774,14 +1783,14 @@ pub(super) fn solve(
             if !with_recv.contains(&c) || inp.implied.contains_key(&c) || has(x, m, true) {
                 continue;
             }
-            if let Some((_, Some(owner))) = deref_steps(x, m, true) {
+            if let Some((_, Some(owner), passed)) = deref_steps(c, x, m, true) {
                 e.1 = owner;
                 // `impl<T: B> Tr for T` may give `x` its own `m` (`B` is not checked): both.
                 let open = inp.for_all.iter().any(|&(_, mm)| mm == m);
                 if open {
                     kept.push((c, x));
                 }
-                if open || elem_guess.contains(&(c, x)) {
+                if open || passed || elem_guess.contains(&(c, x)) {
                     elem_guess.extend([(c, x), (c, owner)]);
                 }
             }
@@ -2919,7 +2928,7 @@ pub(super) fn solve(
         };
         for &(c, mem, call, mutable) in &inp.deref_use {
             for x0 in get(&recv_ty, c) {
-                let Some((xs, owner)) = deref_steps(x0, mem, call) else {
+                let Some((xs, owner, passed)) = deref_steps(c, x0, mem, call) else {
                     continue;
                 };
                 if xs.is_empty() {
@@ -2935,6 +2944,7 @@ pub(super) fn solve(
                     (true, Some(_), Some(_)) => continue,
                     _ => 3,
                 };
+                let label = if passed { 3 } else { label };
                 hits.extend(xs.iter().filter(|&&x| is_o(x)).map(|&x| (c, label, x)));
             }
         }

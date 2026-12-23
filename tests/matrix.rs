@@ -15818,7 +15818,8 @@ export function viaObject<T>(r: Router<T>) { return r.match('GET', '/') /*method
 "#,
         )],
         checks: &[
-            Not("Router.match", "/*local*/", ""),
+            Not("Router.match", "/*local*/", "exact"),
+            Has("Router.match", "/*local*/", "probable"),
             Has("Router.match", "/*method*/", "exact"),
         ],
     },
@@ -15848,6 +15849,207 @@ export function useIt() {
             Has("Req.param", "/*curried*/", "exact"),
             NoOut("Req.param", "receiver of unknown type"),
         ],
+    },
+    // A spread of a fixed-length tuple keeps its places.
+    Case {
+        lang: "ts-tuple-alias-spread",
+        files: &[(
+            "a.ts",
+            r#"export class Req { body(): void {} } export class Ctx { body(): void {} }
+type Base = [req: Req, id: number];
+type Handler = (...args: [...Base, ctx: Ctx]) => void;
+export const h: Handler = (r, id, ctx) => {
+  r.body() /*req*/;
+  ctx.body() /*ctx*/
+}
+"#,
+        )],
+        checks: &[
+            Has("Req.body", "/*req*/", "exact"),
+            Has("Ctx.body", "/*ctx*/", "exact"),
+            Not("Ctx.body", "/*req*/", ""),
+        ],
+    },
+    // A value written with a member's type may be the member.
+    Case {
+        lang: "ts-value-of-member-type",
+        files: &[(
+            "a.ts",
+            r#"export class Repo { save(): void {} }
+export function a(o: Repo) { const save: Repo['save'] = o.save.bind(o); save() /*bound*/ }
+export function b(o: Repo) { const save = o.save as Repo['save']; save() /*cast*/ }
+export function c(save: Repo['save']) { save() /*param*/ }
+"#,
+        )],
+        checks: &[
+            Has("Repo.save", "/*bound*/", "probable"),
+            Has("Repo.save", "/*cast*/", "probable"),
+            Has("Repo.save", "/*param*/", "probable"),
+        ],
+    },
+    // A shadowing parameter or local of a top-level variable's name is not that variable.
+    Case {
+        lang: "go-shadowed-variable",
+        files: &[(
+            "a.go",
+            r#"package a
+
+import "time"
+
+var clock = time.Now
+
+func Param(clock func() time.Time) {
+	clock() /*param*/
+}
+
+func Use() {
+	clock() /*global*/
+}
+"#,
+        )],
+        checks: &[
+            Has("clock", "/*global*/", "exact"),
+            Not("clock", "/*param*/", ""),
+        ],
+    },
+    Case {
+        lang: "rust-shadowed-static",
+        files: &[(
+            "a.rs",
+            r#"fn f() -> i32 { 1 }
+static tick: fn() -> i32 = f;
+pub fn param(tick: fn() -> i32) {
+    tick(); /*param*/
+}
+pub fn using() {
+    tick(); /*global*/
+}
+"#,
+        )],
+        checks: &[
+            Has("tick", "/*global*/", "exact"),
+            Not("tick", "/*param*/", ""),
+        ],
+    },
+    Case {
+        lang: "dart-shadowed-variable",
+        files: &[(
+            "a.dart",
+            r#"int f() => 1;
+final int Function() ticker = f;
+void param(int Function() ticker) {
+  ticker(); /*param*/
+}
+void local() {
+  int ticker() => 2;
+  ticker(); /*local*/
+}
+void use() {
+  ticker(); /*global*/
+}
+"#,
+        )],
+        checks: &[
+            Has("ticker", "/*global*/", "exact"),
+            Not("ticker", "/*param*/", ""),
+            Not("ticker", "/*local*/", ""),
+        ],
+    },
+    // A blanket impl of a trait the call's file does not name hides no `Deref` step.
+    Case {
+        lang: "rust-blanket-out-of-scope",
+        files: &[
+            (
+                "a.rs",
+                r#"use std::ops::Deref;
+pub struct Inner;
+impl Inner { pub fn describe(&self) -> u32 { 9 } }
+pub struct Hold(pub Inner);
+impl Deref for Hold { type Target = Inner; fn deref(&self) -> &Inner { &self.0 } }
+pub fn f(h: Hold) {
+    h.describe(); /*call*/
+}
+"#,
+            ),
+            (
+                "b.rs",
+                r#"mod private {
+    pub trait Describe { fn describe(&self) -> u32; }
+    impl<T> Describe for T { fn describe(&self) -> u32 { 0 } }
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Inner.describe", "/*call*/", "probable"),
+            Has("Hold.deref", "/*call*/", "probable"),
+        ],
+    },
+    // A guessed type stays guessed through `?:` and `??`.
+    Case {
+        lang: "csharp-guess-through-alternatives",
+        files: &[(
+            "a.cs",
+            r#"using Lib;
+public class Builder { }
+public static class Ext { public static Builder Wire(this Builder b) => b; }
+class U {
+  void M(Loader l, bool c) {
+    var d = c ? l.Make<W>() : l.Make<W>();
+    d.Wire(); /*ternary*/
+    var e = l.Make<W>() ?? l.Make<W>();
+    e.Wire(); /*coalesce*/
+    (c ? l.Make<W>() : null).Wire(); /*inline*/
+  }
+}
+"#,
+        )],
+        checks: &[
+            Has("Ext.Wire", "/*ternary*/", "unresolved receiver"),
+            Has("Ext.Wire", "/*coalesce*/", "unresolved receiver"),
+            Has("Ext.Wire", "/*inline*/", "unresolved receiver"),
+        ],
+    },
+    // A derived Rust member of a type another language declares too.
+    Case {
+        lang: "rust-derived-beside-java",
+        files: &[
+            (
+                "a.rs",
+                r#"#[derive(Clone)]
+pub struct Cart;
+pub fn f(c: &Cart) -> Cart {
+    c.clone() /*rust*/
+}
+"#,
+            ),
+            (
+                "Cart.java",
+                r#"class Cart { public Cart clone() { return this; } }
+"#,
+            ),
+        ],
+        checks: &[Has("Cart.clone", "/*rust*/", "exact")],
+    },
+    // Each language's pass counts only its own files' left-out calls.
+    Case {
+        lang: "mixed-filtered-count",
+        files: &[
+            (
+                "Cart.java",
+                r#"class Cart { public void add(int x) {} }
+class Other { public void add(int x) {} }
+class U { void m(Cart c, Other o) { c.add(1); /*hit*/ o.add(2); /*other*/ } }
+"#,
+            ),
+            (
+                "b.ts",
+                r#"export class Bag { add(x: number): void {} }
+export function f(b: Bag) { b.add(1); /*ts1*/ b.add(2); /*ts2*/ }
+"#,
+            ),
+        ],
+        checks: &[Out("Cart.add", "filtered 3 other")],
     },
     // A name no file read declares is outside only when it is known to be.
     Case {

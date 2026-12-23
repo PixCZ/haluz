@@ -23,6 +23,15 @@ enum CallVerdict {
     Keep(MatchedCall),
 }
 
+/// The pass that decides a file's calls: one per family, a C header's with C++'s.
+fn pass_of(f: &FileFacts) -> LangId {
+    match names::code_lang(f.lang) {
+        LangId::C => LangId::Cpp,
+        LangId::JavaScript => LangId::TypeScript,
+        l => l,
+    }
+}
+
 impl QuerySession {
     /// Calls of `symbol` (or its Java accessors) in `candidates` that bind to `defs`, and how
     /// many same-named calls were dropped as binding elsewhere.
@@ -218,27 +227,22 @@ impl QuerySession {
                 (f.calls.iter().chain(refs))
                     .any(|c| c.callee_name == symbol || rules::aliased_call(f, c, symbol))
             })
-            .map(|f| match names::code_lang(f.lang) {
-                LangId::C => LangId::Cpp,
-                LangId::JavaScript => LangId::TypeScript,
-                l => l,
-            })
+            .map(pass_of)
             .collect();
         fams.sort_unstable_by_key(|l| *l as u8);
         fams.dedup();
         let mut out = (0, Vec::new());
-        // A Rust call or operator cannot reach a member declared only in another language: the
-        // Rust pass is not run. Each pass counts the calls left out in every family, so with no
-        // pass to run, count them here.
-        if owner.is_some() && fams.contains(&LangId::Rust) {
-            fams.retain(|&l| l != LangId::Rust || self.reachable_from(l, defs));
-            if fams.is_empty() {
-                out.0 = (self.files.values())
-                    .filter(|f| rules::decided(&langs, headers, f))
-                    .flat_map(|f| &f.calls)
-                    .filter(|c| c.callee_name == symbol)
-                    .count();
-            }
+        // A Rust call or operator cannot reach a member declared only in another language, unless
+        // a Rust type shares the owner's name (a derived member): the Rust pass is not run, and
+        // the calls it would leave out are counted here.
+        if let Some(o) = owner
+            && fams.contains(&LangId::Rust)
+            && !self.reachable_from(LangId::Rust, defs)
+            && !(self.files.values())
+                .any(|f| f.lang == LangId::Rust && f.types.iter().any(|t| t.name == o))
+        {
+            fams.retain(|&l| l != LangId::Rust);
+            out.0 = self.named_calls(LangId::Rust, (&langs, headers), symbol);
         }
         for lang in fams {
             let scope = (langs.as_slice(), headers);
@@ -256,6 +260,19 @@ impl QuerySession {
             self.rules_cut |= self.rules_unjudged;
         }
         out
+    }
+
+    /// The calls of `symbol` written in the files `lang`'s pass decides.
+    fn named_calls(
+        &self,
+        lang: LangId,
+        (langs, headers): (&[LangId], bool),
+        symbol: &str,
+    ) -> usize {
+        (self.files.values())
+            .filter(|f| rules::decided(langs, headers, f) && pass_of(f) == lang)
+            .map(|f| f.calls.iter().filter(|c| c.callee_name == symbol).count())
+            .sum()
     }
 
     /// The rules list the calls of `symbol` in `lang`'s family, in the files of `scope`
@@ -431,10 +448,7 @@ impl QuerySession {
             }
         }
         // Counted by call, as the hand-written matcher counts the calls it drops.
-        let named = (self.files.values())
-            .filter(|f| rules::decided(langs, headers, f))
-            .map(|f| f.calls.iter().filter(|c| c.callee_name == symbol).count())
-            .sum::<usize>();
+        let named = self.named_calls(lang, (langs, headers), symbol);
         let listed = (found.iter())
             .filter(|(ci, c)| self.files.get(&c.path).is_some_and(|f| *ci < f.calls.len()))
             .count();

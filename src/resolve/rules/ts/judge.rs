@@ -706,7 +706,7 @@ impl<'a> Ts<'a> {
                     None => self.given_to(name, at),
                 };
                 if typed && self.facts(f).symbols[s].owner_type.is_some() {
-                    return Verdict::No;
+                    return probable("value of the member's type");
                 }
                 // `const { save } = derived`: the base's member.
                 let of = self.facts(f).symbols[s].owner_type.as_deref();
