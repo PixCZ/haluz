@@ -1061,7 +1061,17 @@ impl<'a> Builder<'a> {
                 method,
                 arg_count,
                 ..
-            } => self.call(receiver.as_deref(), method, s, at, Some(*arg_count)),
+            } => {
+                // Once per symbol too: every call of a chain carries the links before it, and
+                // reading them again per call made n links n^2 expressions.
+                let key = (std::ptr::from_ref(r), s);
+                if let Some(&e) = self.chain_memo.get(&key) {
+                    return e;
+                }
+                let e = self.call(receiver.as_deref(), method, s, at, Some(*arg_count));
+                self.chain_memo.insert(key, e);
+                e
+            }
             // EArg(e, i, a) <- Flag(4), the call e's argument i is a readable value a.
             ReceiverExpr::RustCall {
                 call,

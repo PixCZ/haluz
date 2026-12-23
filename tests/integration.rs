@@ -8790,3 +8790,45 @@ fn implied_rust_calls_are_searched_for_trait_impls_only() {
     let out = run_explore(fx.path(), "Money.add");
     assert!(out.contains("additional matching file(s)"), "{out}");
 }
+
+/// Every call of a chain carries the links before it: reading them again per call made a chain
+/// of n links cost n^2 expressions in the receiver rules (minutes at n = 4000).
+#[test]
+fn a_long_method_chain_is_read_once() {
+    let n = 4000;
+    for (file, query, text) in [
+        (
+            "a.dart",
+            "Repo.save",
+            "class Repo { Repo save() => this; }\nRepo f(Repo r) => r@;\n",
+        ),
+        (
+            "a.go",
+            "Repo.Save",
+            "package a\ntype Repo struct{}\nfunc (r *Repo) Save() *Repo { return r }\nfunc F(r *Repo) *Repo { return r@ }\n",
+        ),
+        (
+            "a.rs",
+            "Repo.save",
+            "pub struct Repo;\nimpl Repo { pub fn save(self) -> Repo { self } }\npub fn f(r: Repo) -> Repo { r@ }\n",
+        ),
+    ] {
+        let fx = TempFixture::new("long_chain");
+        let link = format!(".{}()", &query["Repo.".len()..]);
+        fx.write(file, &text.replace('@', &link.repeat(n)));
+        // A debug build's frames are large, and the walk recurses once per link.
+        let start = std::time::Instant::now();
+        let out = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(64 << 20)
+                .spawn_scoped(scope, || run_explore(fx.path(), query))
+                .expect("spawn")
+                .join()
+                .expect("query")
+        });
+        let took = start.elapsed();
+        let head = out.lines().next().unwrap_or_default();
+        assert!(head.contains("4000 call(s)"), "{file}: {head}");
+        assert!(took.as_secs() < 10, "{file}: {took:?}");
+    }
+}

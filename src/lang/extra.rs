@@ -10,7 +10,7 @@ use crate::ir::{
 };
 use crate::lang::{
     LanguageLayer, callback_param_locals, compact_signature, element_lambda_locals_in,
-    find_enclosing_scope, named, named_child_count, node_span, node_text, reassign,
+    find_enclosing_scope, memo_receiver, named, named_child_count, node_span, node_text, reassign,
     type_alias_import, unwrap_parens, written_type,
 };
 use crate::text::is_ident;
@@ -1465,6 +1465,10 @@ fn dart_object(m: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
 /// A call's receiver: a name chain, past `x!`, `(x)` and `await`, a cast, a construction, a
 /// call's result (`A.named().run()`) or an element (`m[k]`).
 fn dart_recv(n: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
+    memo_receiver(n, src, 0, || dart_recv_uncached(n, src))
+}
+
+fn dart_recv_uncached(n: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
     let n = unwrap_parens(n);
     match n.kind() {
         "null_assertion_expression" | "cascade" => dart_recv(n.named_child(0)?, src),
