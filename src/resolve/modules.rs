@@ -149,10 +149,16 @@ impl QuerySession {
             true => (self.ts_module(from, spec), false),
             false => self.ts_package(from, spec, name),
         };
+        let foreign = external
+            && (!spec.starts_with(['@', '~', '#']) || self.npm_declares(from, spec) == Some(false));
         if name == "*" {
             self.load_files_parallel(&files);
             let homes = files.into_iter().map(|f| (f, name.to_string())).collect();
-            return Bound { homes, external };
+            return Bound {
+                homes,
+                external,
+                foreign,
+            };
         }
         let mut homes = Vec::new();
         for f in &files {
@@ -162,7 +168,11 @@ impl QuerySession {
                 homes.push(home);
             }
         }
-        Bound { homes, external }
+        Bound {
+            homes,
+            external,
+            foreign,
+        }
     }
 
     /// The files a bare specifier may name, and whether it is a package from outside.

@@ -15493,6 +15493,132 @@ void fun<R>({R Function(int index)? f}) { f?.call(1); /*function*/ }
             Not("Two.call", "/*function*/", ""),
         ],
     },
+    // One name, constants of two types: only the file's own is sure.
+    Case {
+        lang: "rust-constant-twins",
+        files: &[
+            (
+                "src/lib.rs",
+                r#"pub mod defs; pub mod a; pub mod c; pub mod d;
+pub struct Bin; impl Bin { pub fn name(&self) {} }
+pub struct Other; impl Other { pub fn name(&self) {} }
+pub static ONE: Bin = Bin;
+pub fn go() { ONE.name(); /*own*/ }
+pub fn path() { crate::defs::ONE.name(); /*path*/ }
+pub fn arm(m: Other) {
+    let h = match ext::e() { Ok(m) => { m } Err(_) => return };
+    h.name(); /*arm*/
+}
+"#,
+            ),
+            (
+                "src/defs.rs",
+                "use crate::Other;\npub static ONE: Other = Other;\n",
+            ),
+            (
+                "src/d.rs",
+                "use crate::defs::ONE;\npub fn go() { ONE.name(); /*import*/ }\n",
+            ),
+        ],
+        checks: &[
+            Has("Bin.name", "/*own*/", "exact"),
+            Not("Bin.name", "/*path*/", ""),
+            Not("Bin.name", "/*import*/", ""),
+            Out("Bin.name", "3 on a receiver of unknown type"),
+            Not("Other.name", "/*own*/", ""),
+            Not("Other.name", "/*arm*/", ""),
+            Out("Other.name", "3 on a receiver of unknown type"),
+        ],
+    },
+    // A call that leaves an optional parameter out may still be the method's.
+    Case {
+        lang: "dart-optional-params",
+        files: &[(
+            "a.dart",
+            r#"class A { void nam(int a, {bool b = false}) {} void pos(int a, [int b = 1]) {} }
+class B { void nam(int a, {bool b = false}) {} void pos(int a, [int b = 1]) {} }
+void u(x) { x.nam(1); x.pos(1); x.pos(); }
+"#,
+        )],
+        checks: &[
+            Out("A.nam", "1 on a receiver of unknown type"),
+            Out("A.pos", "1 on a receiver of unknown type"),
+        ],
+    },
+    Case {
+        lang: "cpp-open-params",
+        files: &[(
+            "a.cpp",
+            r#"struct A { void pack(int a, int b); void none(void); void dots(int a, ...); void def(int a, int b = 1); };
+struct B { void pack(int a, int b); void none(void); void dots(int a, ...); void def(int a, int b = 1); };
+template <class... T> void u(T... args) {
+    auto x = make();
+    x.pack(args...);
+    x.none();
+    x.dots(1, 2, 3);
+    x.def(1, 2);
+}
+"#,
+        )],
+        checks: &[
+            Out("A.pack", "1 on a receiver of unknown type"),
+            Out("A.none", "1 on a receiver of unknown type"),
+            Out("A.dots", "1 on a receiver of unknown type"),
+            Out("A.def", "1 on a receiver of unknown type"),
+        ],
+    },
+    // A name no file read declares is outside only when it is known to be.
+    Case {
+        lang: "typescript-unexplained-names",
+        files: &[
+            (
+                "a.ts",
+                r#"export class Ctx { clear(): void {} }
+export class Store { clear(): void {} }
+"#,
+            ),
+            (
+                "globals.d.ts",
+                r#"import { Store } from "./a";
+declare global { const appStore: Store; }
+"#,
+            ),
+            (
+                "use.ts",
+                r#"import { s2 } from "@app/state";
+import { pkg } from "pkg";
+appStore.clear();
+s2.clear();
+pkg.clear();
+localStorage.clear();
+"#,
+            ),
+        ],
+        checks: &[Out("Store.clear", "2 on a receiver of unknown type")],
+    },
+    // A local of a block an earlier `return` closes is not the later one of its name.
+    Case {
+        lang: "typescript-returns-of-blocks",
+        files: &[(
+            "a.ts",
+            r#"export class Ctx { clear(): void {} }
+export class Store { clear(): void {} }
+function plain(c: boolean) { if (c) { const z = new Ctx(); return z; } const z = new Store(); return z; }
+plain(true).clear(); /*plain*/
+function obj(c: boolean) { if (c) { const z = new Ctx(); return { z }; } const z = new Store(); return { z }; }
+obj(true).z.clear(); /*obj*/
+export type Handler = (c: Ctx) => void;
+export interface Plugin { make(): Handler; }
+export const p: Plugin = { make() { return (c) => { c.clear(); /*method*/ }; } };
+"#,
+        )],
+        checks: &[
+            Has("Store.clear", "/*plain*/", "probable"),
+            Has("Store.clear", "/*obj*/", "probable"),
+            Out("Ctx.clear", "2 on a receiver of unknown type"),
+            Has("Ctx.clear", "/*method*/", "exact"),
+        ],
+    },
 ];
 
 const HIERARCHY: &[Case] = &[

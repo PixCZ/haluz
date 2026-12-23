@@ -1281,7 +1281,13 @@ fn dart_params(list: Node<'_>, src: &[u8], out: &mut Vec<ParamDef>) {
                     is_optional: false,
                 });
             }
-            "optional_formal_parameters" | "ERROR" => dart_params(p, src, out),
+            "optional_formal_parameters" => {
+                let from = out.len();
+                dart_params(p, src, out);
+                // shortcut: a `required` one counts as optional; read it if arity must be exact.
+                out[from..].iter_mut().for_each(|p| p.is_optional = true);
+            }
+            "ERROR" => dart_params(p, src, out),
             _ => {}
         }
     }

@@ -1056,8 +1056,10 @@ pub(super) fn callers<'a>(
                 f.calls.get(ci)?,
                 files[fj].0.symbols.get((s - bases[fj]) as usize)?,
             );
-            // Go `f(g())` passes every result of `g`; Rust `T::m(x)` writes the receiver.
-            let open = go && matches!(call.args[..], [ArgExpr::Call { .. }])
+            // Go `f(g())` passes every result of `g`; Rust `T::m(x)` writes the receiver. C++
+            // parameters are kept without defaults, `...` and packs.
+            let open = cxx
+                || go && matches!(call.args[..], [ArgExpr::Call { .. }])
                 || rust && consts.path_calls.contains(&c);
             // C# `x.M()` of an extension method `M(this X x)`.
             let own = usize::from(b.i.ext_sym.contains(&s) && !dart);

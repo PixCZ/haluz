@@ -315,6 +315,12 @@ impl ExploreResult {
         let dup_tests = add(&mut self.test_calls, &self.calls, other.test_calls, |c| {
             (c.path.clone(), c.line)
         });
+        // `A.save B.save` leave out the same untyped `x.save()`.
+        // shortcut: the larger count of the two terms; count call sites if it must be exact.
+        self.unresolved_out = match self.symbol.split(' ').any(|t| t == other.symbol) {
+            true => self.unresolved_out.max(other.unresolved_out),
+            false => self.unresolved_out + other.unresolved_out,
+        };
         if !self.symbol.split(' ').any(|t| t == other.symbol) {
             self.symbol = format!("{} {}", self.symbol, other.symbol);
         }
@@ -322,7 +328,6 @@ impl ExploreResult {
         self.total_types += other.total_types.saturating_sub(dup_types);
         self.total_calls += other.total_calls.saturating_sub(dup_calls + dup_tests);
         self.filtered_out += other.filtered_out;
-        self.unresolved_out += other.unresolved_out;
         self.truncated_files = self.truncated_files.max(other.truncated_files);
         self.uses_note = self.uses_note.take().or(other.uses_note);
         self.total_prod_calls += other.total_prod_calls.saturating_sub(dup_calls);

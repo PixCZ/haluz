@@ -326,14 +326,13 @@ impl<'a> Ts<'a> {
         }
     }
 
-    /// Whether a name is a package's export or, in TypeScript, a global no file declares
+    /// Whether a name is a package's export or a global of the runtime no file declares
     /// (`localStorage`): its members are not the repository's.
     fn outside_value(&mut self, name: &str, at: At) -> bool {
         match self.bound(name, at) {
-            Bind::External => true,
-            Bind::None => {
-                self.facts(at.f).lang == LangId::TypeScript && self.value(name, at).is_none()
-            }
+            Bind::External => (self.import(at.f, name))
+                .is_some_and(|(spec, orig)| self.bind(at.f, spec, orig).foreign),
+            Bind::None => super::lib::is_global(name) && self.value(name, at).is_none(),
             _ => false,
         }
     }

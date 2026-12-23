@@ -3509,10 +3509,16 @@ fn branch_sources(node: Node<'_>, src: &[u8], out: &mut Vec<TypeSource>) -> bool
                 .collect();
             !arms.is_empty()
                 && arms.iter().all(|a| {
-                    let Some(v) = a.child_by_field_name("value") else {
+                    let Some(mut v) = a.child_by_field_name("value") else {
                         return false;
                     };
-                    // `Look::Match(m) => m`: what the arm's own pattern binds.
+                    // `Look::Match(m) => m`, `=> { m }`: what the arm's own pattern binds.
+                    if v.kind() == "block"
+                        && v.named_child_count() == 1
+                        && let Some(only) = v.named_child(0).filter(|n| n.kind() == "identifier")
+                    {
+                        v = only;
+                    }
                     let mut bound = Vec::new();
                     if v.kind() == "identifier"
                         && let Some(pat) =
@@ -3818,14 +3824,14 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
         "scoped_identifier" if variant_path(node, src) => {
             ctor_type(node, src).map(ReceiverExpr::Constructed)
         }
-        // `crate::defs::FLAGS`: a constant has one name wherever it is read.
+        // `crate::defs::FLAGS`: written with its path, so no local or constant of the file is it.
         "scoped_identifier" => {
             let n = node_text(node.child_by_field_name("name")?, src);
             let path = node_text(node.child_by_field_name("path")?, src);
             let module = (path.rsplit("::").next())
                 .is_some_and(|p| p.starts_with(|c: char| c.is_ascii_lowercase()));
             (module && n.len() > 1 && !n.contains(char::is_lowercase))
-                .then(|| ReceiverExpr::Ident(n.to_string()))
+                .then(|| ReceiverExpr::Ident(format!("{path}::{n}")))
         }
         "field_expression" => {
             let mut chain = Vec::new();

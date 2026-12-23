@@ -324,8 +324,8 @@ pub(super) struct Input {
     pub(super) e_file: Vec<Id>,
     pub(super) file_dir: Vec<Id>,
     pub(super) pkg_var: Vec<(Id, Id, Id)>,
-    /// Rust: `ConstRef(e, n, fi)`: name `e` of file `fi`, written as constants are; `PkgVar`'s
-    /// package is the declaring file.
+    /// Rust: `ConstRef(e, n, fi)`: name `e` of file `fi`, written as constants are (no file, for
+    /// one written with its path); `PkgVar`'s package is the declaring file.
     pub(super) const_ref: Vec<(Id, Id, Id)>,
     pub(super) fn_in: Vec<(Id, Id, Id)>,
     /// Go: `GenRet(d, m, i, k)`: function `m` of package `d` returns its type parameter, which
@@ -544,8 +544,13 @@ impl<'a> Builder<'a> {
                 self.i.e_pin.insert(e, p);
             }
             self.i.e_name.push((e, n));
-            if self.trait_supers && text.len() > 1 && is_constant(text) {
-                self.i.const_ref.push((e, n, self.fi as Id));
+            let (path, last) = text.rsplit_once("::").unwrap_or(("", text));
+            if self.trait_supers && last.len() > 1 && is_constant(last) {
+                let (n, fi) = match path.is_empty() {
+                    true => (n, self.fi as Id),
+                    false => (self.s.id(last), Id::MAX),
+                };
+                self.i.const_ref.push((e, n, fi));
             }
         }
         e

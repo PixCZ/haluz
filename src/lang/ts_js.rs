@@ -2822,6 +2822,9 @@ fn surrounding_type(value: Node<'_>, src: &[u8]) -> Option<(TypeSource, Vec<Stri
                     Some(t) => break t,
                     None => path.push("()".to_string()),
                 }
+                if func.kind() == "method_definition" {
+                    path.push(key(func, "name")?);
+                }
                 at = func;
                 continue;
             }
@@ -2926,24 +2929,47 @@ fn returned_source(expr: Node<'_>, src: &[u8]) -> Option<TypeSource> {
     }
 }
 
+/// The names declared in the blocks of `body` around `at`, those of `body` itself left out.
+fn block_names<'a>(at: Node<'_>, body: Node<'_>, src: &'a [u8], out: &mut Vec<&'a str>) {
+    let blocks = std::iter::successors(at.parent(), |n| n.parent()).take_while(|n| *n != body);
+    for b in blocks.filter(|b| b.kind() == "statement_block") {
+        for d in named(b)
+            .into_iter()
+            .filter(|d| d.kind() == "lexical_declaration")
+        {
+            let names = (named(d).into_iter()).filter_map(|v| v.child_by_field_name("name"));
+            // `const { a, b: c } = ..`: its keys too, which only leaves more unknown.
+            out.extend(names.flat_map(|n| node_text(n, src).split(|c| !is_ident_dollar(c))));
+        }
+    }
+    out.retain(|n| !n.is_empty());
+}
+
 /// What an unannotated function returns: an arrow's expression body, or every `return` of the
-/// body (not of a nested function), a type only where all agree. Read at the last one: a value
-/// named in a block an earlier `return` closes is not seen there, which leaves it unknown.
+/// body (not of a nested function), a type only where all agree. Read at the last one: an
+/// earlier `return` naming a value declared in either one's block is unknown there.
 fn body_return<'a>(body: Node<'a>, src: &[u8]) -> Option<(Node<'a>, TypeSource)> {
     if body.kind() != "statement_block" {
         return Some((body, returned_source(body, src)?));
     }
-    let mut last = None;
     let mut all = TypeSource::Literal(PrimitiveType::Null);
-    for ret in body_returns(body, "return_statement") {
-        let Some(expr) = ret.named_child(0) else {
-            continue;
-        };
-        let source = returned_source(expr, src).unwrap_or(TypeSource::Opaque);
-        all = TypeSource::either(all, source);
-        last = Some(expr);
+    let exprs: Vec<_> = (body_returns(body, "return_statement").into_iter())
+        .filter_map(|r| r.named_child(0))
+        .collect();
+    let last = *exprs.last()?;
+    let mut ends = Vec::new();
+    block_names(last, body, src, &mut ends);
+    for &expr in &exprs {
+        let mut names = Vec::new();
+        if expr != last {
+            names.clone_from(&ends);
+            block_names(expr, body, src, &mut names);
+        }
+        let hidden = !names.is_empty()
+            && (node_text(expr, src).split(|c| !is_ident_dollar(c))).any(|w| names.contains(&w));
+        let source = (!hidden).then(|| returned_source(expr, src)).flatten();
+        all = TypeSource::either(all, source.unwrap_or(TypeSource::Opaque));
     }
-    let last = last?;
     (!all.is_null() && !matches!(all, TypeSource::Opaque)).then_some((last, all))
 }
 

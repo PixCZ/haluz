@@ -6904,6 +6904,22 @@ fn header_does_not_admit_calls_of_a_language_that_cannot_call_the_method() {
     assert!(!text.contains("unknown type"), "{text}");
 }
 
+/// Two terms of one method name leave out the same call.
+#[test]
+fn header_counts_an_unknown_call_of_two_terms_once() {
+    let fx = TempFixture::new("header_unknown_terms");
+    let src = "class A {\n  gone(x) {}\n}\nclass B {\n  gone(x) {}\n}\nfunction u(a: any) {\n  a.gone(1);\n}\n";
+    fx.write("a.ts", src);
+    let text = explore(&ExploreRequest {
+        query: "A.gone B.gone".to_string(),
+        path: fx.path().to_path_buf(),
+        max_results: 50,
+        include_source: true,
+    })
+    .expect("query succeeds");
+    assert!(text.contains("1 on a receiver of unknown type"), "{text}");
+}
+
 #[test]
 fn impact_diff_keeps_the_riskiest_targets_under_the_cap() {
     let fx = TempFixture::new("impact_risk_cap");

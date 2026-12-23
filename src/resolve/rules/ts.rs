@@ -38,11 +38,13 @@ pub(in crate::resolve) enum Need {
 }
 
 /// What an import binds: the declarations (file, local name there), several when the specifier
-/// does not tell them apart; none of an `external` package's.
+/// does not tell them apart; none of an `external` package's. `foreign`: that it is a package
+/// is known, not a bundler's alias (`@app/state`) no config here explains.
 #[derive(Clone, Debug, Default)]
 pub(in crate::resolve) struct Bound {
     pub(in crate::resolve) homes: Vec<(PathBuf, String)>,
     pub(in crate::resolve) external: bool,
+    pub(in crate::resolve) foreign: bool,
 }
 
 pub(in crate::resolve) type Binds = HashMap<(PathBuf, String, String), Bound>;
@@ -1166,6 +1168,8 @@ impl<'a> Ts<'a> {
                 let ty = union(found.iter().map(|f| f.ty.clone()).collect());
                 let ty = match found.is_empty() {
                     true => return None,
+                    // What an unknown part holds stays unknown.
+                    false if v.contains(&Ty::Any) => union(vec![ty, Ty::Any]),
                     false => ty,
                 };
                 Some(Found {

@@ -343,12 +343,17 @@ pub(super) fn solve(
     // PkgVal(e, v) <- ConstRef(e, n, fi), !HasLocal(e), !ParamHit(e), PkgVar(fi, n, v).
     // PkgVal(e, v) <- ConstRef(e, n, fi), !HasLocal(e), !ParamHit(e), !PkgVar(fi, n, _),
     //     PkgVar(d, n, v), !(PkgVar(d2, n, _), d2 != d).
+    // OwnConst(e) <- ConstRef(e, n, _), PkgVar(_, n, _): the repository's, of whatever file.
     let mut const_open: Vec<(Id, Id)> = Vec::new();
+    let mut own_const: HashSet<Id> = HashSet::new();
     if !inp.const_ref.is_empty() {
         let vars: Relation<(Id, (Id, Id))> =
             Relation::from_iter(inp.pkg_var.iter().map(|&(d, n, v)| (n, (d, v))));
         for &(e, n, fi) in inp.const_ref.iter().filter(|r| bare_name(r.0)) {
             let own = get(&vars, n).any(|(d, _)| d == fi);
+            if get(&vars, n).next().is_some() {
+                own_const.insert(e);
+            }
             let from = if own {
                 Some(fi)
             } else {
@@ -361,7 +366,8 @@ pub(super) fn solve(
                         .map(|(_, v)| (e, v)),
                 );
             }
-            if from.is_none() {
+            // Another file may declare the name too, whatever the loaded ones do.
+            if !own {
                 const_open.push((e, n));
             }
         }
@@ -1545,7 +1551,7 @@ pub(super) fn solve(
     for &(e, n) in inp.e_name.iter().filter(|(e, _)| needed(e)) {
         let outside = match k.go || k.dart {
             true => inp.pkg_out.contains(&e),
-            false => imported(e, n) && !set(&type_decl, n),
+            false => imported(e, n) && !set(&type_decl, n) && !own_const.contains(&e),
         };
         if bare_name(e) && outside {
             ext_seed.push((e, ()));

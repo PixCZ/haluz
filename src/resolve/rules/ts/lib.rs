@@ -96,6 +96,47 @@ pub(super) fn is_value(name: &str) -> bool {
     )
 }
 
+/// The globals of browsers, Node, Deno and Bun, and of the common test runners.
+pub(super) fn is_global(name: &str) -> bool {
+    is_value(name)
+        || matches!(
+            name,
+            "window"
+                | "document"
+                | "globalThis"
+                | "self"
+                | "localStorage"
+                | "sessionStorage"
+                | "indexedDB"
+                | "navigator"
+                | "location"
+                | "history"
+                | "screen"
+                | "crypto"
+                | "performance"
+                | "caches"
+                | "process"
+                | "Buffer"
+                | "Deno"
+                | "Bun"
+                | "Intl"
+                | "BigInt"
+                | "Atomics"
+                | "WebAssembly"
+                | "URL"
+                | "AbortSignal"
+                | "Response"
+                | "jest"
+                | "vi"
+                | "expect"
+                | "describe"
+                | "it"
+                | "test"
+                | "cy"
+                | "Cypress"
+        )
+}
+
 /// The packages whose hooks are React's.
 pub(super) fn is_react(spec: &str) -> bool {
     matches!(spec, "react" | "preact/hooks" | "preact/compat")
