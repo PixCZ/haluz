@@ -851,7 +851,9 @@ public class UserService {
                 "arguments": {
                     "query": "UserService.save",
                     "path": fx.path().to_string_lossy(),
-                    "include_source": false
+                    "include_source": false,
+                    // Below the range: the server clamps it, the schema need not say so.
+                    "max_results": 0
                 }
             }
         }),
@@ -921,12 +923,8 @@ public class UserService {
         .as_str()
         .expect("path description");
     assert!(
-        path_desc.contains("subdir") && path_desc.contains("optional"),
+        path_desc.contains("Absolute") && path_desc.contains("subdir"),
         "unexpected path description: {path_desc}"
-    );
-    assert_eq!(
-        tools[0]["inputSchema"]["properties"]["max_results"]["minimum"],
-        1
     );
     assert_eq!(
         tools[0]["inputSchema"]["properties"]["max_results"]["maximum"],
@@ -935,6 +933,12 @@ public class UserService {
     assert_eq!(
         tools[0]["inputSchema"]["properties"]["include_calls"]["type"],
         "boolean"
+    );
+    // Measured on Haiku: "false: defs only." beside "false: locations only." made it skip
+    // `include_source`; this wording keeps both parameters in use.
+    assert_eq!(
+        tools[0]["inputSchema"]["properties"]["include_calls"]["description"],
+        "false: no callers."
     );
 
     // Verify tools/call output

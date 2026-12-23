@@ -913,19 +913,18 @@ fn handle_request(
                 "tools": [
                     {
                         "name": "code_explore",
-                        "description": "Code/config/SQL/exact-text before grep/read. Defs+numbered source (counts as read), calls, usages, members. Query, not prose: `Name`, `Type.method`, `Type.m(Arg)`, `A B Type.c` (<=6), `src/f.ext` (outline), `src/f.ext A B` (prefer file), `.cls`, `<tag>`, `key`/`a.b.key` (config), `dbo.Table`, `\"exact text\"` (`\"a\" \"b\"`), `impact T|f:a-b|diff:x.diff` (blast radius).",
+                        "description": "Code/config/SQL/exact-text before grep/read. Defs+numbered source (counts as read), calls, usages. Query, not prose: `Name`, `Type.method`, `Type.m(Arg)`, `A B Type.c` (<=6), `src/f.ext` (outline), `src/f.ext A B` (prefer file), `.cls`, `<tag>`, `key`/`a.b.key` (config), `dbo.Table`, `\"exact text\"` (`\"a\" \"b\"`), `impact T|f:a-b|diff:x.diff` (blast radius).",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
                                 "query": { "type": "string" },
-                                "path": { "type": "string", "description": "Absolute repo root or subdir (optional)." },
-                                "max_results": { "type": "integer", "default": 20, "minimum": 1, "maximum": 200 },
+                                "path": { "type": "string", "description": "Absolute repo root or subdir." },
+                                "max_results": { "type": "integer", "default": 20, "maximum": 200 },
                                 "include_source": {
                                     "type": "boolean",
-                                    "description": "false: locations only.",
-                                    "default": true
+                                    "description": "false: locations only."
                                 },
-                                "include_calls": { "type": "boolean", "description": "false: defs only." }
+                                "include_calls": { "type": "boolean", "description": "false: no callers." }
                             },
                             "required": ["query"]
                         },
