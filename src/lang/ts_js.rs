@@ -1993,13 +1993,15 @@ fn extract_call(
                 return;
             };
             let recv = func.child_by_field_name("object").and_then(|o| {
+                let inner = unwrap_await_and_parens(o);
                 if facts.lang == LangId::TypeScript
-                    && matches!(
-                        unwrap_await_and_parens(o).kind(),
-                        "string" | "template_string"
-                    )
+                    && matches!(inner.kind(), "string" | "template_string")
                 {
                     Some(ReceiverExpr::Cast("String".to_string()))
+                } else if let Some(t) = operator_type(inner) {
+                    // `(i++).toString()`, `(a * b).toFixed(2)`: of this call only, not in
+                    // `parse_receiver`, whose values reach arguments.
+                    Some(ReceiverExpr::Cast(t.to_string()))
                 } else {
                     parse_receiver(o, src)
                 }
@@ -2254,7 +2256,10 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
                 src,
             ))
         }
-        k if is_jsx(k) => Some(TypeSource::Explicit(TypeRef::from_raw(JSX_ELEMENT))),
+        // Not `Explicit`: a later assignment replaces it.
+        k if is_jsx(k) => Some(TypeSource::Receiver(ReceiverExpr::Cast(
+            JSX_ELEMENT.to_string(),
+        ))),
         _ => parse_literal(node).map(TypeSource::Literal),
     }
 }
@@ -2270,7 +2275,7 @@ fn is_jsx(kind: &str) -> bool {
 }
 
 /// The type an operator gives whatever its operands are: `i++`, `a * b`, `!x`, `typeof x`.
-/// For a receiver only: an argument's type must be the exact one.
+/// For a call's receiver only: an argument's type must be the exact one.
 // shortcut: `bigint` arithmetic reads as `number`, and neither has members of the repository;
 // tell them apart if a repository extends `interface BigInt`.
 fn operator_type(node: Node<'_>) -> Option<&'static str> {
@@ -2441,10 +2446,6 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
         }
         // `(<p/>).toString()`: as `(x as JSX.Element)`.
         k if is_jsx(k) => Some(ReceiverExpr::Cast(JSX_ELEMENT.to_string())),
-        // `(i++).toString()`, `(a * b).toFixed(2)`.
-        "update_expression" | "unary_expression" | "binary_expression" => {
-            operator_type(node).map(|t| ReceiverExpr::Cast(t.to_string()))
-        }
         _ => None,
     }
 }

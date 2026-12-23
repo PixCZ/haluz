@@ -15615,6 +15615,84 @@ export function c() { return C().render() /*component*/ }
             NoOut("El.render", "receiver of unknown type"),
         ],
     },
+    // Typing by syntax never hides a call: a later assignment, an imported `fetch`, the
+    // repository's own `interface Response`.
+    Case {
+        lang: "ts-typed-by-syntax-reassigned",
+        files: &[(
+            "a.jsx",
+            "export class Repo { save() {} }\nexport function f() { let v = <p/>; v = new Repo(); v.save() /*reassigned*/ }\n",
+        )],
+        checks: &[Has("Repo.save", "/*reassigned*/", "exact")],
+    },
+    Case {
+        lang: "ts-fetch-imported",
+        files: &[
+            ("r.ts", "export class Repo { save(): void {} }\n"),
+            (
+                "net.ts",
+                "declare function wrap(x: any): any\nexport const fetch = wrap(1)\n",
+            ),
+            (
+                "b.ts",
+                "import { fetch } from './net'\nexport async function f() { (await fetch()).save() /*imported*/ }\n",
+            ),
+        ],
+        checks: &[Out("Repo.save", "1 on a receiver of unknown type")],
+    },
+    Case {
+        lang: "ts-fetch-response-of-the-repository",
+        files: &[
+            (
+                "g.ts",
+                "declare global { interface Response { save(): void } }\nexport {}\n",
+            ),
+            (
+                "c.ts",
+                "export async function f() { (await fetch('u')).save() /*aug*/ }\n",
+            ),
+        ],
+        checks: &[Has("Response.save", "/*aug*/", "exact")],
+    },
+    // Two JSX libraries in one repository: either may be meant.
+    Case {
+        lang: "ts-jsx-element-of-two-modules",
+        files: &[
+            (
+                "rt1.ts",
+                "export class El { render(): void {} }\nexport namespace JSX { export type Element = El }\n",
+            ),
+            (
+                "rt2.ts",
+                "export class Other { render(): void {} }\nexport namespace JSX { export type Element = Other }\n",
+            ),
+            (
+                "a.tsx",
+                "export function f() { return (<p>y</p>).render() /*two*/ }\n",
+            ),
+        ],
+        checks: &[Has("El.render", "/*two*/", "probable")],
+    },
+    // Two terms of one name: the places of both languages; a call the bare name lists is not
+    // repeated among them.
+    Case {
+        lang: "unknown-places-of-two-terms",
+        files: &[
+            (
+                "a.ts",
+                "export class A { save(): void {} }\nexport function u(x: any) { x.save(); x.save() }\n",
+            ),
+            (
+                "b.dart",
+                "class B { void save() {} }\nclass B2 { void save() {} }\nvoid u(x) {\n  x.save();\n  x.save();\n  x.save();\n}\n",
+            ),
+        ],
+        checks: &[
+            Out("A.save B.save", "5 on a receiver of unknown type"),
+            Out("A.save B.save", "- a.ts:2\n- b.dart:4, 5, 6\n"),
+            NoOut("save A.save", "## Receiver of unknown type"),
+        ],
+    },
     // A name no file read declares is outside only when it is known to be.
     Case {
         lang: "typescript-unexplained-names",

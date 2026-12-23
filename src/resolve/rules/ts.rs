@@ -763,7 +763,20 @@ impl<'a> Ts<'a> {
                 s => s,
             },
         };
-        rest.iter().fold(t, |t, s| self.type_member(&t, s))
+        let t = rest.iter().fold(t, |t, s| self.type_member(&t, s));
+        // A JSX value's `JSX.Element` is in the module `jsxImportSource` names, not in sight.
+        // shortcut: every module of the repository that exports one, as a union; read the pragma
+        // and tsconfig to pick the one.
+        if t == Ty::Any && name == "JSX.Element" {
+            self.wanted(first);
+            let mut v: Vec<(usize, Ty)> = (self.items.keys())
+                .filter(|(_, c)| **c == *first)
+                .filter_map(|(h, c)| Some((*h, self.type_of(*h, c, "Element")?)))
+                .collect();
+            v.sort_by_key(|(h, _)| *h);
+            return union_or_any(v.into_iter().map(|(_, t)| t).collect());
+        }
+        t
     }
 
     /// `typeof a.b`: the type of the value.
@@ -930,21 +943,6 @@ impl<'a> Ts<'a> {
             return Ty::Space(global, name.into());
         }
         self.wanted(name);
-        // A JSX value's `JSX.Element` is in the module `jsxImportSource` names, not in sight.
-        // shortcut: the one module of the repository that exports `JSX.Element`; read the pragma
-        // and tsconfig if a repository holds two JSX libraries.
-        if name == "JSX" {
-            let mut homes = (self.items.iter())
-                .filter(|((_, c), m)| {
-                    **c == *name
-                        && (m.get("Element"))
-                            .is_some_and(|v| v.iter().any(|i| matches!(i, Item::Type(_))))
-                })
-                .map(|((h, _), _)| *h);
-            if let (Some(h), None) = (homes.next(), homes.next()) {
-                return Ty::Space(h, name.into());
-            }
-        }
         Ty::Any
     }
 
@@ -2176,9 +2174,9 @@ impl<'a> Ts<'a> {
         if let Some((t, _)) = self.value(method, at) {
             return Some(self.result(&t, site, None));
         }
-        // The runtime's own, no declaration of the repository being in sight.
-        if method == "fetch" {
-            return Some(self.foreign("Response", at));
+        // The runtime's own, nothing in sight being named so.
+        if method == "fetch" && matches!(self.bound(method, at), judge::Bind::None) {
+            return Some(self.written("Response", at));
         }
         // A package's function: one of the repository's of that name is a guess.
         let (spec, orig) = self.import(at.f, method)?;
