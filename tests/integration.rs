@@ -2920,13 +2920,83 @@ fn outline_runs_line_ranges_and_notes_on_how_a_query_was_read() {
     );
     let out = locations("src/Nope.java:3");
     assert!(out.contains("0 def(s)") && !out.contains("> Note"), "{out}");
+    // `:0` is the first line, a reversed range is read in order.
+    let out = locations("src/Svc.java:5-0");
+    assert!(
+        out.contains("> Note: lines 1-5: ") && out.contains("method save"),
+        "range edges:\n{out}"
+    );
+    // With source the lines themselves follow, and a long range says where it goes on.
+    let read = |query: &str| {
+        explore(&ExploreRequest {
+            query: query.to_string(),
+            path: fx.path().to_path_buf(),
+            max_results: 50,
+            include_source: true,
+        })
+        .expect("explore succeeds")
+    };
+    let out = read("src/Svc.java:2-3");
+    assert!(
+        out.contains("## Source\n### src/Svc.java\n   2: ")
+            && out.contains("\n   3: ")
+            && !out.contains("\n   4: ")
+            && !out.contains("> Note"),
+        "lines read:\n{out}"
+    );
+    let out = read("src/Svc.java:900-901");
+    assert!(
+        out.contains("> Note: lines 900-901: `src/Svc.java` has ") && !out.contains("## Source"),
+        "past the end:\n{out}"
+    );
+    // A template's tag is one row of its file's outline, whatever spellings it answers to.
+    let out = locations("web/Page.vue");
+    assert!(out.contains(", 1 call(s)"), "one row a tag:\n{out}");
+    let rows: String = (0..300).map(|i| format!("fn g{i}() {{}}\n")).collect();
+    fx.write("src/long.rs", &rows);
+    let out = read("src/long.rs:10-290");
+    assert!(
+        out.contains("> Note: lines 10-290: 10-209 shown; the rest is `src/long.rs:210-290`")
+            && out.contains("\n 209: fn g208() {}\n")
+            && !out.contains("\n 210: "),
+        "a long range:\n{out}"
+    );
 
-    // A list of names says which one it read as a filler word; a sentence does not.
+    // In a list of names a capitalized stop word that names a definition is searched like the
+    // rest; a lower-case one, one that names nothing and the word a request opens with are
+    // said to be left out.
+    fx.write("src/q.go", "package q\n\nfunc Find() {}\n");
+    let out = locations("save Find");
+    assert!(
+        out.starts_with("# save Find — 2 def(s)")
+            && out.contains("`void save(int n)`")
+            && out.contains("`func Find()`")
+            && !out.contains("read as filler"),
+        "a stop word that is a name:\n{out}"
+    );
     let out = locations("save find");
     assert!(
         out.contains("> Note: not searched, read as filler: `find`; ask for one alone")
+            && out.contains("`void save(int n)`")
+            && !out.contains("`void find(int n)`"),
+        "a lower-case stop word:\n{out}"
+    );
+    let out = locations("save Show");
+    assert!(
+        out.contains("read as filler: `Show`"),
+        "no such name:\n{out}"
+    );
+    let out = locations("save show");
+    assert!(
+        out.contains("> Note: not searched, read as filler: `show`; ask for one alone")
             && out.contains("`void save(int n)`"),
         "filler note:\n{out}"
+    );
+    let out = locations("find save");
+    assert!(
+        out.contains("> Note: not searched, read as filler: `find`; ask for one alone")
+            && !out.contains("`void find(int n)`"),
+        "a request:\n{out}"
     );
     // Past the outline's 200 rows too: the lines are picked before the cut.
     let fns: String = (0..300).map(|i| format!("fn f{i}() {{}}\n")).collect();
@@ -7250,6 +7320,43 @@ fn impact_text_lists_omitted_targets_as_a_query() {
     got.sort_unstable();
     want.sort_unstable();
     assert_eq!(got, want, "{}", again.format_text());
+}
+
+/// Transitive callers and tests of one file that share a tag say it once, before them; a
+/// mixed run keeps each caller's own.
+#[test]
+fn impact_text_says_the_tag_of_a_run_once() {
+    let fx = TempFixture::new("impact_run_tag");
+    fx.write("src/Shape.java", "interface Shape {\n    int area();\n}\n");
+    fx.write(
+        "src/Sq.java",
+        "class Sq implements Shape {\n    public int area() { return 4; }\n}\n",
+    );
+    fx.write(
+        "src/Lane.java",
+        "interface Lane {\n    int a(Shape s);\n}\n",
+    );
+    fx.write(
+        "src/Vse.java",
+        "class Vse implements Lane {\n    public int a(Shape s) { return s.area(); }\n    int b(Shape s) { return s.area(); }\n}\n",
+    );
+    fx.write(
+        "src/Top.java",
+        "class Top {\n    int x(Lane l, Shape s) { return l.a(s); }\n    int y(Lane l, Shape s) { return l.a(s); }\n    int p(Vse v, Shape s) { return v.b(s); }\n    int q(Lane l, Vse v, Shape s) { return v.b(s) + l.a(s); }\n}\n",
+    );
+    fx.write(
+        "src/test/java/VseTest.java",
+        "import org.junit.jupiter.api.Test;\nclass VseTest {\n    @Test void one(Shape s) { s.area(); }\n    @Test void two(Shape s) { s.area(); }\n}\n",
+    );
+    let res = haluz::impact::run_impact_query("impact Sq.area", fx.path(), 50, None)
+        .expect("impact query succeeds");
+    let text = res.format_text_with_options(false);
+    assert!(
+        text.contains(
+            "- src/Top.java: [hierarchy] 2 `x`, 3 `y` via `Vse.a`; 4 `p` via `Vse.b`; 5 `q` [hierarchy] via `Vse.a`\n"
+        ) && text.contains("- src/test/java/VseTest.java: [hierarchy] `one`, `two`\n"),
+        "{text}"
+    );
 }
 
 /// Callers of a file are grouped under it; a weak match keeps its confidence, and a cut says

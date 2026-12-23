@@ -145,6 +145,7 @@ fn walk(
                 supertypes,
                 fields: Vec::new(),
                 span: node_span(node),
+                schema: None,
             });
             if let Some(body) = node.child_by_field_name("body") {
                 let prev_syms = facts.symbols.len();

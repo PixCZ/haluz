@@ -296,6 +296,13 @@ impl ExploreResult {
             let _ = writeln!(out, "- {}", self.suggestions.join(", "));
         }
 
+        if !self.lines.is_empty() {
+            let _ = writeln!(out, "\n## Source\n### {title}");
+            for (n, text) in &self.lines {
+                let _ = writeln!(out, "{n:>4}: {text}");
+            }
+        }
+
         if !blocks.is_empty() {
             // Several definitions cut by the budget were asked for by name: they get half as
             // much again, paid for by the call snippets and callee signatures left out.
@@ -840,6 +847,8 @@ impl QuerySession {
             max_results,
             include_source,
             outline: false,
+            outline_file: None,
+            lines: Vec::new(),
             names_only: false,
             result_kind,
             total_prod_calls,

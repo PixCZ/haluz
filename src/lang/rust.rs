@@ -251,6 +251,7 @@ fn walk<'t>(
                 supertypes,
                 fields,
                 span: node_span(node),
+                schema: None,
             });
             return;
         }
@@ -275,6 +276,7 @@ fn walk<'t>(
                         supertypes: vec![tr.clone()],
                         fields: Vec::new(),
                         span: node_span(node),
+                        schema: None,
                     });
                 }
             }

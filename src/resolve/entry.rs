@@ -47,6 +47,38 @@ pub(super) fn explore_with_retry(
             .filter(|w| !listed(w))
             .collect(),
     };
+    // A capitalized stop word that names a definition was a name after all (`Execute ExecuteC
+    // Find`): it is searched like the rest, beside the file the query prefers. A lower-case
+    // one may be a word of a request (`save method`, `find callers of X`) and keeps the note.
+    let words = req.query.split_whitespace();
+    let file = (words.clone()).find(|w| w.contains(['/', '\\']) && w.contains('.'));
+    let list = words.count() <= MAX_EXACT_TERMS
+        && !opens_with_filler(&req.query)
+        && res.total_defs + res.total_calls > 0;
+    let mut unsearched = Vec::new();
+    for w in skipped {
+        let alone = ExploreRequest {
+            query: file.map_or_else(|| w.clone(), |f| format!("{f} {w}")),
+            path: req.path.clone(),
+            max_results: req.max_results,
+            include_source: req.include_source,
+        };
+        let named = (list && starts_uppercase(&w))
+            .then(|| explore_retried(&alone, ceiling).ok())
+            .flatten()
+            // The word itself, found where the rest was: not a similar name, not a wider scope.
+            .filter(|n| {
+                let is = |name: &str| name.eq_ignore_ascii_case(&w);
+                n.scope_note == res.scope_note
+                    && n.result_kind != ResultKind::TextMatches
+                    && (n.defs.iter().any(|d| is(&d.name)) || n.types.iter().any(|t| is(&t.name)))
+            });
+        match named {
+            Some(named) => res.absorb(named),
+            None => unsearched.push(w),
+        }
+    }
+    let skipped = unsearched;
     if !skipped.is_empty() {
         let words: Vec<String> = skipped.iter().map(|w| format!("`{w}`")).collect();
         res.notes.push(format!(
@@ -57,12 +89,14 @@ pub(super) fn explore_with_retry(
     Ok(res)
 }
 
-/// `src/app.go:25-33` (what an outline's rows invite): the file's definitions on those lines.
-/// Lines themselves are not printed here; a name is the way to its source.
+/// `src/app.go:25-33` (what an outline's rows and a cut source invite): the file's definitions
+/// on those lines and, unless locations alone are asked for, the lines themselves.
 fn explore_line_range(req: &ExploreRequest, ceiling: Option<&Path>) -> Option<ExploreResult> {
     let (file, spec) = req.query.trim().rsplit_once(':')?;
     let (from, to) = spec.split_once('-').unwrap_or((spec, spec));
     let (from, to) = (from.parse::<usize>().ok()?, to.parse::<usize>().ok()?);
+    // `:0` is the first line, `5-2` is `2-5`.
+    let (from, to) = (from.min(to).max(1), from.max(to).max(1));
     // The whole outline, cut to the lines and only then to the outline's ceiling: the lines
     // asked for may lie past it.
     let outline = ExploreRequest {
@@ -91,9 +125,32 @@ fn explore_line_range(req: &ExploreRequest, ceiling: Option<&Path>) -> Option<Ex
         true => format!("line {from}"),
         false => format!("lines {from}-{to}"),
     };
-    res.notes.push(format!(
-        "{which}: the definitions there; their source comes with a name (`Type.name`)"
-    ));
+    if !req.include_source {
+        res.notes.push(format!(
+            "{which}: the definitions there; their source comes with a name (`Type.name`)"
+        ));
+        return Some(res);
+    }
+    let text = (res.outline_file.as_deref())
+        .and_then(read_source_utf8_or_cp1250)
+        .unwrap_or_default();
+    let wanted = (to - from).saturating_add(1);
+    res.lines = (text.lines().enumerate())
+        .skip(from - 1)
+        .take(wanted.min(MAX_TOTAL_SOURCE_LINES))
+        .map(|(i, l)| (i + 1, l.to_string()))
+        .collect();
+    let last = res.lines.last().map_or(from, |(n, _)| *n);
+    let end = to.min(text.lines().count());
+    if res.lines.is_empty() {
+        res.notes
+            .push(format!("{which}: `{file}` has {end} line(s)"));
+    } else if last < end {
+        res.notes.push(format!(
+            "{which}: {from}-{last} shown; the rest is `{file}:{}-{end}`",
+            last + 1
+        ));
+    }
     Some(res)
 }
 
@@ -127,9 +184,8 @@ fn explore_retried(req: &ExploreRequest, ceiling: Option<&Path>) -> Result<Explo
             return Ok(retry);
         }
     }
-    // Vue, Svelte: `<router-link>` and `<RouterLink>` name one component.
-    // shortcut: only when the kebab form finds nothing; a repository that writes both forms
-    // gets the uses of the one asked for.
+    // Vue, Svelte: `<router-link>` and `<RouterLink>` name one component. No file spells the
+    // kebab form here; where some do, `symbol_candidates` adds the files of the other one.
     let tag = q.trim_start_matches('<').trim_end_matches('>');
     if res.total_defs == 0
         && res.total_calls == 0
@@ -688,6 +744,61 @@ pub(super) fn explore_at_root_once(
                     req.include_source,
                 )?;
                 res.query = format!("{} (`{owner}` is an import alias of `{orig}`)", req.query);
+            }
+            // `dbo.Orders`: a table or view is a type under its schema, not a member of it. One
+            // created without a schema answers for a schema that has none of the name, when the
+            // owner is a schema at all: SQL names it so, or it is a default one.
+            if res.total_defs == 0
+                && arg_types.is_none()
+                && let Some(owner) = owner_type.as_deref()
+                && session.files.values().any(|f| f.lang == LangId::Sql)
+            {
+                let named = session.explore_single_ident(
+                    &req.query,
+                    &symbol,
+                    false,
+                    req.max_results,
+                    req.include_source,
+                )?;
+                let created = |schema: Option<&str>| -> Vec<(String, usize)> {
+                    let sql = session.files.iter().filter(|(_, f)| f.lang == LangId::Sql);
+                    sql.flat_map(|(p, f)| f.types.iter().map(move |t| (p, t)))
+                        .filter(|(_, t)| {
+                            t.name.eq_ignore_ascii_case(&symbol)
+                                && match (schema, &t.schema) {
+                                    (Some(s), Some(of)) => of.eq_ignore_ascii_case(s),
+                                    (None, None) => true,
+                                    _ => false,
+                                }
+                        })
+                        .map(|(p, t)| (session.rel_path(p), t.span.start_line))
+                        .collect()
+                };
+                let mut tables = created(Some(owner));
+                let is_schema = (res.calls.iter().chain(&res.test_calls))
+                    .any(|c| c.reason.ends_with("(schema)"))
+                    || ["dbo", "public"]
+                        .iter()
+                        .any(|d| owner.eq_ignore_ascii_case(d));
+                if tables.is_empty() && is_schema {
+                    tables = created(None);
+                }
+                let mut named = named;
+                (named.types).retain(|t| tables.contains(&(t.path.clone(), t.start_line)));
+                if !named.types.is_empty() && res.total_calls == 0 {
+                    // No use names the schema: the table's uses under its bare name.
+                    named.defs.clear();
+                    named.truncated_defs.clear();
+                    named.suggestions.clear();
+                    named.total_types = named.types.len();
+                    named.total_defs = named.types.len();
+                    return Ok(named);
+                }
+                if !named.types.is_empty() {
+                    res.total_types = named.types.len();
+                    res.total_defs += named.types.len();
+                    res.types = named.types;
+                }
             }
             // `Storage.Builder`: a nested type, not a member.
             if res.total_defs == 0

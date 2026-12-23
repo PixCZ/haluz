@@ -113,7 +113,7 @@ const el: Elem<A[]> = ghost();
 el.a(); // @ ty-conditional A.a=probable
 type Opt = Partial<A>;
 const po: Opt = ghost();
-po.a?.(); // @ ty-mapped A.a=probable
+po.a?.(); // @ ty-utility-partial A.a=exact
 
 // assertions, non-null, optional chaining, satisfies
 const unk: unknown = ghost();

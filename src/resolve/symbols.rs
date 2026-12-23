@@ -59,6 +59,7 @@ impl QuerySession {
         let mut outline_calls: Vec<MatchedCall> = Vec::new();
         if facts.lang == LangId::Html {
             let src_bytes = self.sources.get(file_path).map(String::as_bytes);
+            // A tag is one row under whichever of its spellings comes first.
             let mut seen_calls: HashSet<(usize, String)> = HashSet::new();
             for c in &facts.calls {
                 let is_custom_tag =
@@ -67,7 +68,10 @@ impl QuerySession {
                     || c.callee_name.starts_with("data-cy")
                     || c.callee_name.starts_with("data-qa");
                 if (c.receiver.is_some() || is_custom_tag || is_test_hook)
-                    && seen_calls.insert((c.line, c.callee_name.clone()))
+                    && seen_calls.insert(match is_custom_tag {
+                        true => (c.byte_offset, String::new()),
+                        false => (c.line, c.callee_name.clone()),
+                    })
                 {
                     let reason = if is_custom_tag {
                         "component"
@@ -121,6 +125,7 @@ impl QuerySession {
         // locations only.
         res.include_source = include_source;
         res.outline = true;
+        res.outline_file = Some(file_path.to_path_buf());
         // Where the line is the content (a selector, a column, a heading, a key's value), it stays.
         res.names_only = !include_source
             && !facts.lang.is_config()
@@ -860,11 +865,22 @@ impl QuerySession {
         let scan = self.search_ident(symbol, MAX_SCAN_FILES)?;
         self.note_truncated(scan.total_matched.saturating_sub(scan.files.len()));
         let mut candidates = scan.files;
+        // A Vue component is written `<UserCard>` or `<user-card>`: where such files are in
+        // play, the ones that spell it the other way are too. Svelte's `<user-card>` is a custom
+        // element, no component.
+        let is_sfc = |p: &PathBuf| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("vue"));
+        if candidates.iter().any(is_sfc)
+            && let Some(other) = other_tag_spelling(symbol)
+        {
+            let more = self.search_ident(&other, MAX_SCAN_FILES)?.files;
+            let more = more.into_iter().filter(is_sfc);
+            candidates.extend(more.filter(|p| !candidates.contains(p)).collect::<Vec<_>>());
+        }
         self.load_files_parallel(&candidates);
         // `import UserCard from './UserCard.vue'`: a single-file component is named only by
         // its file, which need not mention `UserCard` or `<user-card>`.
         let pascal = pascal_case(symbol);
-        let sfc: Vec<PathBuf> = candidates
+        let mut sfc: Vec<PathBuf> = candidates
             .iter()
             .filter_map(|p| Some((p.parent()?, self.files.get(p)?)))
             .flat_map(|(dir, f)| f.imports.iter().map(move |i| (dir, i)))
@@ -888,6 +904,9 @@ impl QuerySession {
             })
             .filter(|p| crate::vfs::is_file(p) && !candidates.contains(p))
             .collect();
+        // Two importers name it once.
+        sfc.sort();
+        sfc.dedup();
         self.load_files_parallel(&sfc);
         candidates.extend(sfc);
         Ok(candidates)

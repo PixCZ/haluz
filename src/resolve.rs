@@ -15,7 +15,7 @@ use crate::ir::{
 };
 use crate::lang::{
     all_extensions, for_path, line_from_byte, line_snippet_1based, line_snippet_at,
-    parse_files_parallel, read_source_utf8_or_cp1250, web::pascal_case,
+    parse_files_parallel, read_source_utf8_or_cp1250, web::other_tag_spelling, web::pascal_case,
 };
 use crate::sandbox::validate_path_within_root;
 use crate::search::{
@@ -52,7 +52,8 @@ pub(crate) use callees::{short_name, write_located};
 
 use query::{
     ParsedQuery, attribute_phrases, extract_query_tokens, extract_quoted_phrases, is_identifier,
-    looks_like_file_path, looks_like_sentence, parse_query, skipped_fillers, starts_uppercase,
+    looks_like_file_path, looks_like_sentence, opens_with_filler, parse_query, skipped_fillers,
+    starts_uppercase,
 };
 use tables::{
     BUILTIN_RECEIVER_TYPES, COLLECTION_OWN_METHODS, CS_FRAMEWORK_TYPES, CsFramework,
@@ -251,6 +252,11 @@ pub struct ExploreResult {
     /// A file's outline: every def is in the one file the heading names.
     #[serde(skip)]
     outline: bool,
+    /// The outlined file, and the numbered lines a `file:a-b` query asked for.
+    #[serde(skip)]
+    outline_file: Option<PathBuf>,
+    #[serde(skip)]
+    lines: Vec<(usize, String)>,
     /// A locations-only outline of a programming language: a callable's row is its kind and name.
     #[serde(skip)]
     names_only: bool,

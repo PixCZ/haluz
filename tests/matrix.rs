@@ -1899,7 +1899,7 @@ class O {
         checks: &[
             Has("A.a", "// ct-map", "probable"),
             Has("A.a", "// ct-cond", "probable"),
-            Has("A.a", "// ct-partial", "probable"),
+            Has("A.a", "// ct-partial", "exact"),
             Not("A.a", "// ct-other", ""),
         ],
     },
@@ -16145,6 +16145,120 @@ class Loader {
             NoOut("Store.getProperty", "unknown type"),
         ],
     },
+    // SQL: `dbo.Orders` names the table created in that schema; a table created without a
+    // schema answers when the schema asked for has none.
+    Case {
+        lang: "sql-schema-qualified-table",
+        files: &[
+            (
+                "schema.sql",
+                "CREATE TABLE dbo.Orders (id INT);\nCREATE TABLE sales.Orders (id INT);\nCREATE TABLE Plain (id INT);\nCREATE TABLE status (id INT);\n",
+            ),
+            (
+                "App.java",
+                "class Order { int status() { return 1; } }\nclass Main { int f(Order o) { return o.status(); } }\n",
+            ),
+            (
+                "q.sql",
+                "SELECT id FROM dbo.Orders;\nSELECT id FROM dbo.Plain;\n",
+            ),
+        ],
+        checks: &[
+            Out("dbo.Orders", "schema.sql:1 `type Orders`"),
+            NoOut("dbo.Orders", "schema.sql:2"),
+            Out("dbo.Orders", "q.sql:1"),
+            Out("dbo.Plain", "schema.sql:3 `type Plain`"),
+            // A class is no schema: its member is not the table of that name.
+            NoOut("Order.status", "schema.sql"),
+            Out("Order.status", "App.java:1 [Order] `int status()`"),
+        ],
+    },
+    // TS: a one-segment module under tsconfig `baseUrl` is the repository's file; a `paths` key
+    // mapped into `node_modules` is a package, whatever repository file shares its tail.
+    Case {
+        lang: "ts-baseurl-module-and-vendored-path",
+        files: &[
+            (
+                "tsconfig.json",
+                r#"{ "compilerOptions": { "baseUrl": ".", "paths": { "vendor/*": ["node_modules/vendor/dist/*"], "@/*": ["src/*"] } } }"#,
+            ),
+            ("utils/index.ts", "export function fmt(): void {}\n"),
+            ("events/index.ts", "export function once(): void {}\n"),
+            (
+                "src/node.ts",
+                "import { once } from 'events';\nonce(); // m-node\n",
+            ),
+            ("src/api.ts", "export function load(): void {}\n"),
+            (
+                "src/main.ts",
+                "import * as u from 'utils';\nimport * as v from 'vendor/api';\nimport * as mine from '@/api';\nu.fmt(); // m-base\nv.load(); // m-vendor\nmine.load(); // m-mine\n",
+            ),
+        ],
+        checks: &[
+            Has("fmt", "// m-base", "exact"),
+            Has("load", "// m-mine", "exact"),
+            Not("load", "// m-vendor", "exact"),
+            // Node's own module of that name comes before a `baseUrl` directory.
+            Not("once", "// m-node", "exact"),
+        ],
+    },
+    // Vue: `<user-card>` and `<UserCard>` are one component, whichever a file writes and
+    // whichever is asked for; the import of the `.vue` file makes the use `exact`.
+    Case {
+        lang: "vue-tag-both-spellings",
+        files: &[
+            (
+                "web/UserCard.vue",
+                "<template><div>x</div></template>\n<script setup lang=\"ts\">\ndefineProps<{ id: number }>()\n</script>\n",
+            ),
+            (
+                "web/Pascal.vue",
+                "<template>\n  <UserCard :id=\"1\" />\n</template>\n<script setup lang=\"ts\">\nimport UserCard from \"./UserCard.vue\"\n</script>\n",
+            ),
+            (
+                "web/Kebab.vue",
+                "<template>\n  <user-card :id=\"2\" />\n</template>\n<script>\nimport UserCard from \"./UserCard.vue\"\nexport default { components: { UserCard } }\n</script>\n",
+            ),
+            (
+                "web/Global.vue",
+                "<template>\n  <user-card :id=\"3\" />\n</template>\n",
+            ),
+        ],
+        checks: &[
+            Has("<user-card>", ":id=\"1\"", "exact"),
+            Has("<user-card>", ":id=\"2\"", "exact"),
+            Has("<user-card>", ":id=\"3\"", "exact"),
+            Has("UserCard", ":id=\"1\"", "exact"),
+            Has("UserCard", ":id=\"2\"", "exact"),
+            Has("UserCard", ":id=\"3\"", "exact"),
+            NoOut("UserCard", "2 def(s)"),
+        ],
+    },
+    // Svelte: `<user-card>` is a custom element, not the component `UserCard`.
+    Case {
+        lang: "svelte-kebab-tag-is-no-component",
+        files: &[
+            ("UserCard.svelte", "<div>x</div>\n"),
+            (
+                "App.svelte",
+                "<script>\n  import UserCard from \"./UserCard.svelte\";\n</script>\n<user-card id=\"1\" />\n<UserCard id=\"2\" />\n",
+            ),
+        ],
+        checks: &[
+            Has("UserCard", "id=\"2\"", "exact"),
+            Not("UserCard", "id=\"1\"", ""),
+        ],
+    },
+    // TS: `Omit<C, 'save'> & { save(): D }` has the other `save`; which members an `Omit` or
+    // a `Pick` keeps is not evaluated, so a call through one is no `exact`.
+    Case {
+        lang: "ts-omit-override-is-not-exact",
+        files: &[(
+            "pp.ts",
+            "class C { save(): void {} }\nclass D {}\ntype W = Omit<C, 'save'> & { save(x: number): D };\nexport function t(w: W) { w.save(1); } // om-over\n",
+        )],
+        checks: &[Not("C.save", "// om-over", "exact")],
+    },
 ];
 
 const HIERARCHY: &[Case] = &[
@@ -17860,8 +17974,8 @@ export function ro(x: Readonly<Store>, p: Partial<Store>, n: NonNullable<Store>,
         )],
         checks: &[
             Has("Store.save", "// u-readonly", "exact"),
-            Has("Store.save", "// u-partial", "probable"),
-            Has("Store.save", "// u-nonnull", "probable"),
+            Has("Store.save", "// u-partial", "exact"),
+            Has("Store.save", "// u-nonnull", "exact"),
             Has("Store.save", "// u-mapped", "probable"),
             Not("Other.save", "// u-readonly", ""),
         ],

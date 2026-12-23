@@ -227,6 +227,7 @@ fn walk_ruby(
                 supertypes,
                 fields: Vec::new(),
                 span: node_span(node),
+                schema: None,
             });
             if let Some(body) = node.child_by_field_name("body") {
                 walk_ruby(body, src, Some(&tname), None, facts);
@@ -607,6 +608,7 @@ fn walk_swift(
                 supertypes,
                 fields,
                 span: node_span(node),
+                schema: None,
             });
             if let Some(b) = body {
                 walk_swift(b, src, Some(&tname), None, facts);
@@ -914,6 +916,7 @@ fn walk_dart(
                 supertypes,
                 fields,
                 span: node_span(node),
+                schema: None,
             });
             if let Some(body) = node.child_by_field_name("body") {
                 walk_dart(body, src, Some(&tname), None, facts);
@@ -1713,6 +1716,7 @@ fn walk_lua(
                         supertypes: Vec::new(),
                         fields: Vec::new(),
                         span: node_span(stmt),
+                        schema: None,
                     });
                 }
                 let body = fn_node.child_by_field_name("body");
@@ -1866,6 +1870,7 @@ fn walk_elixir(
                         supertypes: Vec::new(),
                         fields: Vec::new(),
                         span: node_span(node),
+                        schema: None,
                     });
                     if let Some(b) = do_block {
                         walk_elixir(b, src, Some(&mod_name), None, facts);
@@ -2069,6 +2074,7 @@ fn walk_zig(
                     supertypes: Vec::new(),
                     fields,
                     span: node_span(node),
+                    schema: None,
                 });
                 walk_zig(snode, src, Some(tname), None, facts);
                 return;
@@ -2489,6 +2495,7 @@ fn walk_proto(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
                 supertypes: Vec::new(),
                 fields,
                 span: node_span(node),
+                schema: None,
             });
             for n in nested {
                 walk_proto(n, src, facts);

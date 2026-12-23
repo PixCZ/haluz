@@ -761,11 +761,12 @@ fn probe_module(from: &Path, lang: LangId, module: &str, root: &Path) -> Vec<Pat
                     s => base.push(s),
                 }
             }
-            if base
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| SCRIPT.contains(&e))
-            {
+            let ext = base.extension().and_then(|e| e.to_str());
+            // `./UserCard.vue` names its file whole.
+            if matches!(ext, Some("vue" | "svelte")) {
+                return Vec::from_iter(crate::vfs::is_file(&base).then_some(base));
+            }
+            if ext.is_some_and(|e| SCRIPT.contains(&e)) {
                 base.set_extension("");
             }
             (vec![base], &SCRIPT)

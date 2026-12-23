@@ -264,6 +264,9 @@ impl QuerySession {
             let found = near(tail(rest));
             return (found, false);
         }
+        if let Some(f) = self.npm_base_url_file(from, spec, &all) {
+            return (vec![f], false);
+        }
         let segs: Vec<&str> = spec.split('/').collect();
         if segs.len() < 2 || spec.starts_with('@') && segs.len() == 2 {
             return (Vec::new(), true);

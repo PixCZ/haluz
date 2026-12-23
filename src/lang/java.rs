@@ -498,6 +498,7 @@ fn walk(
                 supertypes,
                 fields,
                 span: node_span(node),
+                schema: None,
             });
             // 8.10.3: each component without an explicit accessor gets one.
             if node.kind() == "record_declaration"
@@ -1090,6 +1091,7 @@ fn walk(
                     supertypes: base.iter().cloned().collect(),
                     fields,
                     span: node_span(body),
+                    schema: None,
                 });
                 if let Some(base) = base {
                     facts.generics.supers.push((anon.clone(), base, Vec::new()));
@@ -1358,6 +1360,7 @@ fn push_builder(b: LombokBuilder, declared: &[String], facts: &mut FileFacts) {
         supertypes,
         fields: Vec::new(),
         span: b.span,
+        schema: None,
     };
     let (made, setter_ret, built) = match &b.superbuilder {
         Some(parent) => {

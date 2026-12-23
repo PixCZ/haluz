@@ -203,7 +203,7 @@ fn walk(
         }
         "create_type" => {
             if let Some(obj) = find_first_kind(node, "object_reference") {
-                let (_, name) = sql_obj_parts(obj, src);
+                let (schema, name) = sql_obj_parts(obj, src);
                 if !name.is_empty() {
                     let mut fields = Vec::new();
                     if let Some(cols) = find_first_kind(node, "column_definitions") {
@@ -215,6 +215,7 @@ fn walk(
                         supertypes: Vec::new(),
                         fields,
                         span: node_span(node),
+                        schema,
                     });
                 }
             }
@@ -350,6 +351,7 @@ fn walk(
                         supertypes: Vec::new(),
                         fields: Vec::new(),
                         span: node_span(node),
+                        schema: schema.clone(),
                     });
                     let mut cursor = node.walk();
                     for child in node.named_children(&mut cursor) {
@@ -390,7 +392,7 @@ fn extract_create_table(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
     let Some(obj) = find_first_kind(node, "object_reference") else {
         return;
     };
-    let (_, table_name) = sql_obj_parts(obj, src);
+    let (schema, table_name) = sql_obj_parts(obj, src);
     if table_name.is_empty() {
         return;
     }
@@ -406,6 +408,7 @@ fn extract_create_table(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
         supertypes,
         fields,
         span: node_span(node),
+        schema,
     });
 
     if let Some(q) = find_first_kind(node, "create_query") {
@@ -558,7 +561,7 @@ fn extract_create_view(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
     let Some(obj) = find_first_kind(node, "object_reference") else {
         return;
     };
-    let (_, view_name) = sql_obj_parts(obj, src);
+    let (schema, view_name) = sql_obj_parts(obj, src);
     if view_name.is_empty() {
         return;
     }
@@ -568,6 +571,7 @@ fn extract_create_view(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
         supertypes: Vec::new(),
         fields: Vec::new(),
         span: node_span(node),
+        schema,
     });
     if let Some(q) = find_first_kind(node, "create_query") {
         walk(q, src, Some(&view_name), None, facts);

@@ -49,13 +49,37 @@ fn by_file<'a, T>(
     groups
 }
 
+/// A run of a file's entries: the tag they share (`[hierarchy] `), their shared suffix (`via`),
+/// and each entry's line and text.
+type Run = (String, String, Vec<(usize, String)>);
+
+/// Entries on their way to a line, each with its place, text and tag, under what they share.
+type Tagged<T> = Vec<(String, Vec<(T, String, String)>)>;
+
+/// The tag every one of several entries carries, to be said once before them, and the entries
+/// without it; else no tag and each entry with its own.
+fn shared_tag<T>(entries: Vec<(T, String, String)>) -> (String, Vec<(T, String)>) {
+    let first = entries.first().map_or("", |e| e.2.as_str());
+    let shared = entries.len() > 1 && !first.is_empty() && entries.iter().all(|e| e.2 == first);
+    let tag = match shared {
+        true => format!("{} ", first.trim_start()),
+        false => String::new(),
+    };
+    let join = |(at, name, tag): (T, String, String)| match shared {
+        true => (at, name),
+        false => (at, name + &tag),
+    };
+    (tag, entries.into_iter().map(join).collect())
+}
+
 /// One line for a file: `- path:line text` for a lone entry, else `- path: l1 t1, l2, l3 t2`;
-/// each run of entries ends with its shared suffix (`via`), runs split by `;`.
-fn file_line(out: &mut String, path: &str, runs: Vec<(String, Vec<(usize, String)>)>, end: &str) {
-    let lone = matches!(runs.as_slice(), [(_, e)] if e.len() == 1);
+/// each run of entries starts with its shared tag and ends with its shared suffix, runs split
+/// by `;`.
+fn file_line(out: &mut String, path: &str, runs: Vec<Run>, end: &str) {
+    let lone = matches!(runs.as_slice(), [(_, _, e)] if e.len() == 1);
     let parts: Vec<String> = runs
         .into_iter()
-        .map(|(suffix, entries)| {
+        .map(|(tag, suffix, entries)| {
             // Consecutive entries with the same text share it: `55, 56 `run``.
             let mut merged: Vec<(Vec<String>, String)> = Vec::new();
             for (line, text) in entries {
@@ -68,7 +92,7 @@ fn file_line(out: &mut String, path: &str, runs: Vec<(String, Vec<(usize, String
                 .into_iter()
                 .map(|(lines, t)| format!("{} {t}", lines.join(", ")))
                 .collect();
-            format!("{}{suffix}", items.join(", "))
+            format!("{tag}{}{suffix}", items.join(", "))
         })
         .collect();
     let sep = if lone { ":" } else { ": " };
@@ -211,7 +235,12 @@ impl ImpactResult {
                     .iter()
                     .map(|ct| (ct.start_line, format!("`{}`", short_name(&ct.name, path))))
                     .collect();
-                file_line(&mut out, path, vec![(String::new(), entries)], "");
+                file_line(
+                    &mut out,
+                    path,
+                    vec![(String::new(), String::new(), entries)],
+                    "",
+                );
             }
             more(
                 &mut out,
@@ -382,7 +411,12 @@ impl ImpactResult {
                             (c.line, format!("{name}{}", caller_tags(c, true)))
                         })
                         .collect();
-                    file_line(out, path, vec![(String::new(), entries)], end);
+                    file_line(
+                        out,
+                        path,
+                        vec![(String::new(), String::new(), entries)],
+                        end,
+                    );
                     continue;
                 }
                 let lone = cs.len() == 1;
@@ -461,19 +495,23 @@ impl ImpactResult {
                 let shown = &t.transitive_callers[..t.transitive_callers.len().min(cap)];
                 for (path, cs) in by_file(shown, |c| c.path.as_str()) {
                     shown_files.insert(path);
-                    // Runs of callers reached the same way share their `via`.
-                    let mut runs: Vec<(String, Vec<(usize, String)>)> = Vec::new();
+                    // Runs of callers reached the same way share their `via`, and their tag
+                    // when it is one.
+                    let mut runs: Tagged<usize> = Vec::new();
                     for c in &cs {
                         let via = via_suffix(c.via.as_deref(), c.depth);
-                        let entry = (
-                            c.line,
-                            format!("{}{}", ticked(&c.enclosing, path), caller_tags(c, false)),
-                        );
+                        let entry = (c.line, ticked(&c.enclosing, path), caller_tags(c, false));
                         match runs.last_mut() {
                             Some((v, e)) if *v == via => e.push(entry),
                             _ => runs.push((via, vec![entry])),
                         }
                     }
+                    let runs = (runs.into_iter())
+                        .map(|(via, entries)| {
+                            let (tag, entries) = shared_tag(entries);
+                            (tag, via, entries)
+                        })
+                        .collect();
                     file_line(out, path, runs, mark(cs[0]));
                 }
                 more(
@@ -544,13 +582,14 @@ fn ticked(enclosing: &str, path: &str) -> String {
 }
 
 fn write_tests(out: &mut String, path: &str, ts: &[&TestRef]) {
-    let mut runs: Vec<(String, Vec<String>)> = Vec::new();
+    let mut runs: Tagged<()> = Vec::new();
     for tc in ts {
         let suffix = via_suffix(tc.via.as_deref(), tc.depth);
-        let mut name = ticked(&tc.enclosing, path);
-        if tc.confidence != "exact" {
-            let _ = write!(name, " [{}]", tc.confidence);
-        }
+        let tag = match tc.confidence {
+            "exact" => String::new(),
+            weaker => format!(" [{weaker}]"),
+        };
+        let name = ((), ticked(&tc.enclosing, path), tag);
         match runs.iter_mut().find(|(s, _)| *s == suffix) {
             Some((_, names)) if names.contains(&name) => {}
             Some((_, names)) => names.push(name),
@@ -559,7 +598,11 @@ fn write_tests(out: &mut String, path: &str, ts: &[&TestRef]) {
     }
     let parts: Vec<String> = runs
         .into_iter()
-        .map(|(suffix, names)| format!("{}{suffix}", names.join(", ")))
+        .map(|(suffix, names)| {
+            let (tag, names) = shared_tag(names);
+            let names: Vec<String> = names.into_iter().map(|(_, n)| n).collect();
+            format!("{tag}{}{suffix}", names.join(", "))
+        })
         .collect();
     match ts {
         [tc] => {

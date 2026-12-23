@@ -812,6 +812,8 @@ pub struct TypeDef {
     pub supertypes: Vec<String>,
     pub fields: Vec<FieldDef>,
     pub span: Span,
+    /// SQL: the schema a table or view is created in (`dbo` of `CREATE TABLE dbo.Orders`).
+    pub schema: Option<String>,
 }
 
 #[derive(Debug, Clone)]

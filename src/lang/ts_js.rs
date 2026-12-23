@@ -256,6 +256,7 @@ fn walk(
                     supertypes: vec![name.to_string()],
                     fields: Vec::new(),
                     span: node_span(node),
+                    schema: None,
                 });
             }
             return;
@@ -441,6 +442,7 @@ fn walk(
                 supertypes,
                 fields,
                 span: node_span(node),
+                schema: None,
             });
 
             if let Some(body) = body {
@@ -1828,6 +1830,7 @@ fn extract_var_decls(
                     supertypes: Vec::new(),
                     fields: Vec::new(),
                     span: node_span(obj),
+                    schema: None,
                 });
                 TypeSource::Constructed(name.clone())
             } else if let Some(ann) = child.child_by_field_name("type") {

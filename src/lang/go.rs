@@ -141,6 +141,7 @@ fn walk(
                             supertypes: Vec::new(),
                             fields: Vec::new(),
                             span: node_span(node),
+                            schema: None,
                         })
                     }
                     _ => type_alias_import(facts, node_text(n, src), node_text(t, src)),
@@ -159,6 +160,7 @@ fn walk(
                     supertypes,
                     fields: Vec::new(),
                     span: node_span(node),
+                    schema: None,
                 });
             }
         }
@@ -206,6 +208,7 @@ fn walk(
                 supertypes,
                 fields,
                 span: node_span(node),
+                schema: None,
             });
             return;
         }

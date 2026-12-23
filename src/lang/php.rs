@@ -172,6 +172,7 @@ fn walk(
                 supertypes,
                 fields,
                 span: node_span(node),
+                schema: None,
             });
             if let Some(body) = node.child_by_field_name("body") {
                 let mut bcur = body.walk();

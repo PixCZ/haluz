@@ -306,6 +306,11 @@ pub(super) fn skipped_fillers(raw: &str) -> Vec<String> {
     out
 }
 
+/// A request (`find callers of X`) opens with a stop word; a list of names does not.
+pub(super) fn opens_with_filler(raw: &str) -> bool {
+    (query_words(raw).next()).is_some_and(|w| STOPWORDS.contains(&w.to_ascii_lowercase().as_str()))
+}
+
 /// The words of a query as [`extract_query_tokens`] splits them, stop words included.
 fn query_words(raw: &str) -> impl Iterator<Item = String> + '_ {
     raw.split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '.' | ':' | '-'))

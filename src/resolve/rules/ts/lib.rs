@@ -9,7 +9,9 @@ use crate::ir::{CallSite, PrimitiveType};
 
 /// Types that stand for their first argument: `await` is not kept in an expression, so a
 /// promise is what it gives.
-const SAME: [&str; 8] = [
+/// `Partial` and `NonNullable` keep every member's declaration (tsc lists such a call among the
+/// member's references), so a member read through one is the argument's.
+const SAME: [&str; 10] = [
     "Promise",
     "PromiseLike",
     "Awaited",
@@ -17,17 +19,13 @@ const SAME: [&str; 8] = [
     "Required",
     "NoInfer",
     "ThisType",
+    "Partial",
+    "NonNullable",
     "Ref",
 ];
-/// Types computed from their first argument's members.
-const COMPUTED: [&str; 6] = [
-    "Partial",
-    "Pick",
-    "Omit",
-    "NonNullable",
-    "Extract",
-    "Exclude",
-];
+/// Types that keep some of their first argument's members or parts: which, only an evaluation
+/// tells (`Omit<A, 'save'> & { save(): B }` has the other `save`).
+const COMPUTED: [&str; 4] = ["Pick", "Omit", "Extract", "Exclude"];
 const MAPS: [&str; 3] = ["Map", "WeakMap", "ReadonlyMap"];
 const ITERABLES: [&str; 13] = [
     "Set",
@@ -47,7 +45,7 @@ const ITERABLES: [&str; 13] = [
 
 /// Whether a type of this name is the library's unless the repository declares a class so named.
 pub(super) fn is_type(name: &str) -> bool {
-    SAME[..7].contains(&name)
+    SAME[..9].contains(&name)
         || COMPUTED.contains(&name)
         || MAPS.contains(&name)
         || ITERABLES.contains(&name)

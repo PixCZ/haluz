@@ -595,6 +595,7 @@ fn extract_statements(
                     start_byte: stmt.start_byte,
                     end_byte: stmt.end_byte,
                 },
+                schema: None,
             });
             type_stack.push(TypeFrame {
                 type_idx,

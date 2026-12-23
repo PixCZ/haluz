@@ -44,7 +44,7 @@ impl LanguageLayer for HtmlLayer {
         let root = reparsed.as_ref().unwrap_or(tree).root_node();
         walk_template(path, source, root, companion.as_deref(), &mut facts);
         // A single-file component is defined by its file: `UserCard.vue` is `UserCard`, used as
-        // `<UserCard>` or `<user-card>`.
+        // `<UserCard>` or, in Vue, `<user-card>` (Svelte reads that as a custom element).
         if let Some(name) = sfc_component(path) {
             let kebab = kebab_case(&name);
             let line_end = source
@@ -55,7 +55,10 @@ impl LanguageLayer for HtmlLayer {
                 .file_name()
                 .and_then(|f| f.to_str())
                 .unwrap_or_default();
-            let kebab = kebab.contains('-').then_some(kebab);
+            let vue = path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("vue"));
+            let kebab = (vue && kebab.contains('-')).then_some(kebab);
             for n in std::iter::once(name.clone())
                 .chain(kebab)
                 .filter(|n| is_css_ident(n))
@@ -126,6 +129,19 @@ fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
         .windows(needle.len())
         .position(|w| w == needle)
         .map(|i| from + i)
+}
+
+/// The other way a Vue template may write a component's tag: `user-card` for
+/// `UserCard` and back; none for a name of one word.
+pub(crate) fn other_tag_spelling(name: &str) -> Option<String> {
+    let lower = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+    if name.contains('-') && name.starts_with(lower) && name.chars().all(|c| lower(c) || c == '-') {
+        return Some(pascal_case(name));
+    }
+    let camel = name.starts_with(|c: char| c.is_ascii_uppercase())
+        && name.chars().all(|c| c.is_ascii_alphanumeric())
+        && name.chars().skip(1).any(|c| c.is_ascii_uppercase());
+    camel.then(|| kebab_case(name))
 }
 
 /// `UserCard` -> `user-card`.
@@ -507,6 +523,8 @@ fn extract_embedded_script(raw: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut Fil
     let sym_offset = facts.symbols.len();
 
     facts.imports.extend(sub.imports);
+    // Which imports are default or whole-module ones: `import UserCard from './UserCard.vue'`.
+    (facts.generics.ts_whole).append(&mut sub.generics.ts_whole);
     for td in &mut sub.types {
         shift_span(&mut td.span, base_line, base_byte);
         for f in &mut td.fields {
@@ -630,8 +648,9 @@ fn extract_tag(tag_node: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut FileFacts)
         .is_some_and(|e| e.eq_ignore_ascii_case("vue") || e.eq_ignore_ascii_case("svelte"));
     // The child an attribute binds into: an Angular selector, or the SFC a Vue `<user-card>`
     // names in PascalCase.
+    let vue = (ctx.path.extension()).is_some_and(|e| e.eq_ignore_ascii_case("vue"));
     let component = (upper || tag_name.contains('-')).then(|| {
-        if sfc && !upper {
+        if vue && !upper {
             pascal_case(tag_name)
         } else {
             tag_name.to_string()
@@ -647,6 +666,13 @@ fn extract_tag(tag_node: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut FileFacts)
             .push(bare_call(tag_name, ctx.companion, line, byte));
         if comp != tag_name {
             facts.calls.push(bare_call(comp, ctx.companion, line, byte));
+        }
+        // `<UserCard>` is `<user-card>` too: a use is found under either spelling.
+        let kebab = kebab_case(tag_name);
+        if vue && upper && kebab.contains('-') {
+            facts
+                .calls
+                .push(bare_call(&kebab, ctx.companion, line, byte));
         }
     }
 

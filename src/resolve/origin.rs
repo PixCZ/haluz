@@ -9,8 +9,10 @@ use crate::lang::ts_js::TS_NAMESPACE;
 /// What the `tsconfig*.json`, `package.json` and `Cargo.toml` files of one directory declare.
 #[derive(Default, Clone)]
 pub(super) struct NpmDir {
-    /// tsconfig `paths` keys: `@core/*`, `@core`.
+    /// tsconfig `paths` keys: `@core/*`, `@core`; not the ones mapped into `node_modules`.
     aliases: Vec<String>,
+    /// tsconfig `baseUrl`.
+    base_url: Option<String>,
     /// Declared dependencies, each with whether it is the repo's own (`workspace:`, `file:`).
     deps: Vec<(String, bool)>,
     /// `package.json` name.
@@ -22,6 +24,48 @@ pub(super) struct NpmDir {
     /// `pubspec.yaml` package name.
     dart_package: Option<String>,
 }
+
+/// Node's built-in modules, importable without the `node:` prefix.
+const NODE_MODULES: [&str; 38] = [
+    "assert",
+    "async_hooks",
+    "buffer",
+    "child_process",
+    "cluster",
+    "console",
+    "constants",
+    "crypto",
+    "dgram",
+    "diagnostics_channel",
+    "dns",
+    "domain",
+    "events",
+    "fs",
+    "http",
+    "http2",
+    "https",
+    "inspector",
+    "module",
+    "net",
+    "os",
+    "path",
+    "perf_hooks",
+    "process",
+    "punycode",
+    "querystring",
+    "readline",
+    "repl",
+    "stream",
+    "string_decoder",
+    "timers",
+    "tls",
+    "tty",
+    "url",
+    "util",
+    "v8",
+    "vm",
+    "zlib",
+];
 
 /// Go: the root's modules (directory, module path) and the first non-test source files of each
 /// package directory, with the package names read from them so far.
@@ -255,8 +299,6 @@ impl QuerySession {
             dirs.extend(path.parent().map(Path::to_path_buf));
         }
         let configs: Vec<NpmDir> = dirs.iter().map(|d| self.npm_dir(d)).collect();
-        // shortcut: where a key points is not read, so one mapped into `node_modules` counts as
-        // the repository's; read the `paths` values when that shows up.
         let aliased = (configs.iter().flat_map(|c| &c.aliases)).any(|key| {
             match key.strip_suffix('*') {
                 // A catch-all says nothing about one module.
@@ -380,6 +422,32 @@ impl QuerySession {
         })
     }
 
+    /// The file a tsconfig `baseUrl` above `from` gives a bare specifier: `utils` under
+    /// `baseUrl: "src"` is `src/utils.ts` or `src/utils/index.ts`.
+    pub(super) fn npm_base_url_file(
+        &mut self,
+        from: &Path,
+        module: &str,
+        all: &[PathBuf],
+    ) -> Option<PathBuf> {
+        // `util`, `events`: Node's own, which its ambient declarations put before any file.
+        if NODE_MODULES.contains(&npm_package_name(module).as_str()) {
+            return None;
+        }
+        let dirs: Vec<PathBuf> = (from.ancestors().skip(1))
+            .take_while(|d| d.starts_with(&self.root))
+            .map(Path::to_path_buf)
+            .collect();
+        dirs.iter().find_map(|d| {
+            let base = d.join(self.npm_dir(d).base_url?).join(module);
+            let named = |p: &&PathBuf| {
+                let bare = p.with_extension("");
+                bare == base || bare == base.join("index")
+            };
+            all.iter().find(named).cloned()
+        })
+    }
+
     fn npm_dir(&mut self, dir: &Path) -> NpmDir {
         if let Some(hit) = self.npm_dirs.get(dir) {
             return hit.clone();
@@ -396,7 +464,16 @@ impl QuerySession {
             "jsconfig.json",
         ] {
             if let Some(text) = read(f) {
-                out.aliases.extend(object_keys(&text, "\"paths\""));
+                let paths = object_entries(&text, "\"paths\"").into_iter();
+                out.aliases.extend(
+                    paths
+                        .filter(|(_, to)| !to.contains("node_modules"))
+                        .map(|(key, _)| key),
+                );
+                let options = object_entries(&text, "\"compilerOptions\"").into_iter();
+                out.base_url = (options.filter(|(k, _)| k == "baseUrl").map(|(_, v)| v))
+                    .next()
+                    .or(out.base_url);
             }
         }
         out.crate_name = read("Cargo.toml").and_then(|t| cargo_package_name(&t));
@@ -472,15 +549,9 @@ pub(super) fn npm_package_name(module: &str) -> String {
     }
 }
 
-fn object_keys(text: &str, key: &str) -> Vec<String> {
-    object_entries(text, key)
-        .into_iter()
-        .map(|(k, _)| k)
-        .collect()
-}
-
 /// The string-keyed members of the object under `key` in a JSON or JSONC text (comments and
-/// trailing commas allowed): each key with its value's text when that is a string.
+/// trailing commas allowed): each key with its value's text when that is a string, or the first
+/// string of a list.
 // shortcut: the first `key` anywhere in the text is taken; nested same-named keys are rare in
 // tsconfig and package.json.
 fn object_entries(text: &str, key: &str) -> Vec<(String, String)> {
@@ -504,6 +575,8 @@ fn object_entries(text: &str, key: &str) -> Vec<(String, String)> {
     let mut chars = rest[open + 1..].chars().peekable();
     // The last string read at the object's own level, and whether it is a member's value.
     let (mut pending, mut in_value) = (None::<String>, false);
+    // Inside a list that is a member's value.
+    let mut list = false;
     while let Some(c) = chars.next() {
         match c {
             '"' => {
@@ -516,6 +589,11 @@ fn object_entries(text: &str, key: &str) -> Vec<(String, String)> {
                     }
                 }
                 if depth > 0 {
+                    if let (1, true, Some((_, v))) = (depth, list, out.last_mut())
+                        && v.is_empty()
+                    {
+                        *v = s;
+                    }
                     continue;
                 }
                 match out.last_mut() {
@@ -534,6 +612,11 @@ fn object_entries(text: &str, key: &str) -> Vec<(String, String)> {
                 }
             }
             '{' | '[' => {
+                list = if depth == 0 {
+                    c == '[' && in_value
+                } else {
+                    list
+                };
                 depth += 1;
                 in_value = false;
             }
@@ -561,7 +644,14 @@ mod tests {
         let text = r#"{ "compilerOptions": { // aliases
             "paths": { "@core/*": ["src/core/*"], "@app": ["src/app"], }, },
           "dependencies": { "@nestjs/common": "^10", "@acme/shared": "workspace:*" } }"#;
-        assert_eq!(object_keys(text, "\"paths\""), vec!["@core/*", "@app"]);
+        // A list gives its first string.
+        assert_eq!(
+            object_entries(text, "\"paths\""),
+            vec![
+                ("@core/*".to_string(), "src/core/*".to_string()),
+                ("@app".to_string(), "src/app".to_string())
+            ]
+        );
         assert_eq!(
             object_entries(text, "\"dependencies\""),
             vec![
