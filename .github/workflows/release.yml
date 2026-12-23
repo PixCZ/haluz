@@ -279,7 +279,10 @@ jobs:
 
   sign-macos:
     needs: [macos-bottle, macos-x64]
-    runs-on: macos-15
+    # Signing does not depend on the macOS version, so it takes the current image, which has the
+    # larger runner pool. `macos-bottle` stays on macOS 15: a bottle is installed on the macOS it
+    # was built on and on newer ones, not on older ones.
+    runs-on: macos-26
     timeout-minutes: 20
     permissions:
       contents: read
