@@ -182,6 +182,17 @@ impl QuerySession {
         (langs, cpp)
     }
 
+    /// Whether code in `lang` can call any of `defs`: a TypeScript call is none of a Java
+    /// method's, whatever its receiver is. With no definition known, it may.
+    fn reachable_from(&self, lang: LangId, defs: &[MatchedDef]) -> bool {
+        let to = |d: &MatchedDef| {
+            self.files
+                .get(&d.path)
+                .is_some_and(|f| lang.can_call(f.lang))
+        };
+        defs.is_empty() || defs.iter().any(to)
+    }
+
     /// Lists the calls of `owner.symbol` in the files the receiver rules decide alone
     /// ([`QuerySession::rules_scope`]), whatever the defs' language. Returns how many calls of
     /// the name they left out, and how many of those with a receiver of unknown type.
@@ -216,6 +227,11 @@ impl QuerySession {
         for lang in fams {
             let scope = (langs.as_slice(), headers);
             let (f, u) = self.rules_only(owner, symbol, defs, lang, scope, calls, arg_types, meant);
+            let u = if self.reachable_from(lang, defs) {
+                u
+            } else {
+                0
+            };
             out = (out.0 + f, out.1 + u);
         }
         // The files left unparsed may hold the calls the rules would list, though no file
@@ -529,7 +545,7 @@ impl QuerySession {
             let blind_hits = self.blind_hits;
             let Some((resolved_ty, how)) = self.resolve_receiver_type(path, facts, call, recv, 0)
             else {
-                return CallVerdict::Drop(true);
+                return CallVerdict::Drop(self.reachable_from(facts.lang, defs));
             };
             // The type came from every loaded `send()` agreeing on its return type; the
             // receiver's own (`HttpClient.send`) may be another, unloaded one.

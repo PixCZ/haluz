@@ -6887,6 +6887,23 @@ fn header_admits_calls_whose_receiver_type_is_unknown() {
     }
 }
 
+/// A script beside a Java method calls something else, whatever its receiver is.
+#[test]
+fn header_does_not_admit_calls_of_a_language_that_cannot_call_the_method() {
+    let fx = TempFixture::new("header_unknown_lang");
+    fx.write("A.java", "class A {\n    void gone(int x) {}\n}\n");
+    fx.write("a.ts", "export function u(a: any) {\n  a.gone(1);\n}\n");
+    fx.write("b.py", "def u(a):\n    a.gone(1)\n");
+    let text = explore(&ExploreRequest {
+        query: "A.gone".to_string(),
+        path: fx.path().to_path_buf(),
+        max_results: 50,
+        include_source: true,
+    })
+    .expect("query succeeds");
+    assert!(!text.contains("unknown type"), "{text}");
+}
+
 #[test]
 fn impact_diff_keeps_the_riskiest_targets_under_the_cap() {
     let fx = TempFixture::new("impact_risk_cap");
