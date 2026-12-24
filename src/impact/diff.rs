@@ -477,15 +477,17 @@ fn entries(facts: &FileFacts, src: &str) -> Vec<Entry> {
         let (class, qname, name, params, member, whole) = match at {
             At::Sym(s) => {
                 let s = &facts.symbols[s];
+                // An owned Python variable symbol is a property: a `def` with a body.
+                let property = lang == LangId::Python && s.owner_type.is_some();
+                let member = s.kind == SymbolKind::Variable && !property;
                 let class = match s.kind {
                     SymbolKind::Test => 'X',
-                    SymbolKind::Variable => 'V',
+                    SymbolKind::Variable if member => 'V',
                     _ => 'M',
                 };
                 let params: Vec<&str> = (s.params.iter())
                     .map(|p| p.type_ref.as_ref().map_or("", |t| t.raw.as_str()))
                     .collect();
-                let member = s.kind == SymbolKind::Variable;
                 let qname = s.qualified_name();
                 (class, qname, &s.name, params.join(","), member, false)
             }

@@ -80,7 +80,15 @@ impl QuerySession {
         {
             // Type-centric query: return type def + methods + semantic usages.
             sym_defs.retain(|d| d.def.kind != SymbolKind::Test);
-            let usages = self.collect_type_usages(&candidates, ident);
+            let mut usages = self.collect_type_usages(&candidates, ident);
+            let classes: Vec<(PathBuf, usize)> = (type_defs.iter())
+                .filter(|(p, _)| self.files.get(p).is_some_and(|f| f.lang == LangId::Python))
+                .map(|(p, t)| (p.clone(), t.span.start_byte))
+                .collect();
+            if !classes.is_empty() {
+                self.python_name_uses(&candidates, ident, &classes, &mut usages);
+                self.sort_usages(&mut usages);
+            }
             let (callees, callee_defs, domain_callees) = self.collect_outgoing_callees(&sym_defs);
             // An import alias above has asked for another name.
             let capped = scan.total_matched > candidates.len();

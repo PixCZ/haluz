@@ -103,11 +103,14 @@ pub(super) fn init_targets(
             }
             // No access of the field resolved (an untyped receiver, `Mode::Fast`): its type
             // stands for it rather than a false zero.
-            if let Ok(TargetInitOutcome::Active(state)) = &outcome
-                && state.prod_map.is_empty()
-                && state.test_map.is_empty()
+            // Keywords alone (Python `C(field=1)`) are kept beside the type's, whose other
+            // constructions pass the field by position.
+            if let Ok(TargetInitOutcome::Active(state)) = &mut outcome
+                && (state.keywords_only || state.prod_map.is_empty() && state.test_map.is_empty())
                 && let Some(mut ty) = fallback
             {
+                let prod = std::mem::take(&mut state.prod_map);
+                let tests = std::mem::take(&mut state.test_map);
                 let key = (ty.query_name.clone(), ty.rel_path.clone());
                 if !seed_keys.insert(key.clone()) {
                     run.type_changes.extend(change.map(|c| (key, c)));
@@ -119,6 +122,14 @@ pub(super) fn init_targets(
                     false => ty.change = change,
                 }
                 outcome = init_target_bfs(*ty, root, changed_file_set);
+                if let Ok(TargetInitOutcome::Active(state)) = &mut outcome {
+                    for (k, c) in prod {
+                        state.prod_map.entry(k).or_insert(c);
+                    }
+                    for (k, t) in tests {
+                        state.test_map.entry(k).or_insert(t);
+                    }
+                }
             }
             let outcome = match outcome {
                 Ok(outcome) => outcome,
@@ -511,6 +522,8 @@ pub(super) struct TargetBfsState {
     /// Definitions still carrying the name of a removed target.
     pub(super) homonyms: usize,
     pub(super) unresolved_calls: usize,
+    /// Every use found is a constructor keyword naming the field.
+    keywords_only: bool,
     /// The places of those outside tests.
     pub(super) unresolved_at: Vec<(String, usize)>,
     pub(super) unclassified: Option<Unclassified>,
@@ -719,6 +732,8 @@ pub(super) fn init_target_bfs(
         prod_map.insert((r.path.clone(), r.line, r.enclosing.clone()), r);
     }
     let mut overload_calls = 0usize;
+    let mut uses = hop1.calls.iter().chain(&hop1.test_calls).peekable();
+    let keywords_only = uses.peek().is_some() && uses.all(|c| c.reason.starts_with("keyword: "));
     for mut c in hop1.calls.into_iter().chain(hop1.test_calls).chain(misses) {
         // A type constructing itself in its own body (`new Order(..)` in `withStatus`) uses it.
         let own_new = c.reason == "new" && matches!(seed.kind, "class" | "struct");
@@ -792,6 +807,7 @@ pub(super) fn init_target_bfs(
         unsearched_files,
         homonyms,
         unresolved_calls,
+        keywords_only,
         unresolved_at,
         unclassified: hop1.unclassified.pop(),
         uses_note: hop1.uses_note,

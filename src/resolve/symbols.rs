@@ -470,6 +470,19 @@ impl QuerySession {
             unplaced = unexplained;
             unsearched_lang = lang;
         }
+        self.fixture_uses(&candidates, symbol, &defs, &mut calls);
+        if owner_type.is_none() && arg_types.is_none() {
+            let functions: Vec<(PathBuf, usize)> = (defs.iter())
+                .filter(|d| d.def.owner_type.is_none() && d.def.kind == SymbolKind::Function)
+                .filter(|d| {
+                    self.files.get(&d.path).is_some_and(|f| {
+                        f.lang == LangId::Python && enclosing_function(f, d.sym_idx).is_none()
+                    })
+                })
+                .map(|d| (d.path.clone(), d.def.span.start_byte))
+                .collect();
+            self.python_name_uses(&candidates, symbol, &functions, &mut calls);
+        }
         // Accesses on a receiver of unknown type, as calls on one: rows of a bare name, and of
         // `Type.field` when no other type has the name; else only counted and placed.
         unknown.retain(|u| !(calls.iter()).any(|c| c.line == u.line && c.path == u.path));
@@ -1397,6 +1410,11 @@ impl QuerySession {
         let strings = self.sql_string_uses(candidates, ident, None);
         usages.extend((strings.into_iter()).filter(|r| seen.insert((r.path.clone(), r.line))));
 
+        self.sort_usages(&mut usages);
+        usages
+    }
+
+    pub(super) fn sort_usages(&self, usages: &mut [MatchedCall]) {
         usages.sort_by(|a, b| {
             let a_test = is_non_prod_path(Path::new(&self.rel_path(&a.path)));
             let b_test = is_non_prod_path(Path::new(&self.rel_path(&b.path)));
@@ -1406,7 +1424,5 @@ impl QuerySession {
                 .then_with(|| a.path.cmp(&b.path))
                 .then_with(|| a.line.cmp(&b.line))
         });
-
-        usages
     }
 }

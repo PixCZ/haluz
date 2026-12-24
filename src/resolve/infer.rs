@@ -3,7 +3,44 @@
 use super::*;
 
 impl QuerySession {
+    /// The type of a receiver; `None` too for one of several classes (Python `x: A | B`), which
+    /// [`QuerySession::union_sites`] tells apart.
     pub(super) fn resolve_receiver_type(
+        &mut self,
+        file_path: &Path,
+        facts: &FileFacts,
+        call: &CallSite,
+        recv: &ReceiverExpr,
+        depth: u8,
+    ) -> Option<(String, String)> {
+        self.receiver_type_or_union(file_path, facts, call, recv, depth)
+            .filter(|(ty, _)| !ty.contains(UNION))
+    }
+
+    /// Python `x.m()` with `x: A | B`: the site read once per class, and the union; empty
+    /// for any other receiver.
+    pub(super) fn union_sites(
+        &mut self,
+        path: &Path,
+        facts: &FileFacts,
+        site: &CallSite,
+    ) -> (Vec<CallSite>, String) {
+        let union = (site.receiver.as_ref())
+            .filter(|_| facts.lang == LangId::Python)
+            .and_then(|recv| self.receiver_type_or_union(path, facts, site, recv, 0))
+            .map(|(ty, _)| ty)
+            .filter(|ty| ty.contains(UNION))
+            .unwrap_or_default();
+        let sites = (union.split(UNION).filter(|m| !m.is_empty()))
+            .map(|m| CallSite {
+                receiver: Some(ReceiverExpr::Cast(m.to_string())),
+                ..site.clone()
+            })
+            .collect();
+        (sites, union)
+    }
+
+    fn receiver_type_or_union(
         &mut self,
         file_path: &Path,
         facts: &FileFacts,
@@ -769,7 +806,15 @@ impl QuerySession {
                         return Some((format!("KeyValuePair<{k}, {v}>"), "element".to_string()));
                     }
                     // `var l = new List<Foo>()` resolves to `List`; its element is `Foo`.
-                    let tr = TypeRef::from_raw(&raw);
+                    let tr = if facts.lang == LangId::Python {
+                        (python::union_members(&raw)
+                            .into_iter()
+                            .map(python::type_ref))
+                        .find(|t| t.unwrapped.is_some())
+                        .unwrap_or_else(|| python::type_ref(&raw))
+                    } else {
+                        TypeRef::from_raw(&raw)
+                    };
                     if tr.unwrapped.is_some() {
                         return Some((self.pinned_type(facts, &tr, None), "element".to_string()));
                     }
@@ -1242,6 +1287,9 @@ impl QuerySession {
         // A receiver of unknown type: any same-named method may be meant, so its return type
         // counts only when every loaded definition agrees on it.
         let blind = receiver.is_some() && target_owner.is_none() && module.is_none();
+        if blind && facts.lang == LangId::Python {
+            return None;
+        }
         // Check current file first to avoid unnecessary ripgrep when helper is local.
         if !blind && let Some(ret) = lookup(self, facts) {
             return Some(ret);
@@ -1512,6 +1560,9 @@ impl QuerySession {
     ) -> Option<String> {
         if owner_type.starts_with('{') {
             return inline_member_type(owner_type, field_name);
+        }
+        if owner_type.contains(UNION) {
+            return None;
         }
         if let Some(inner) = owner_type
             .strip_prefix("KeyValuePair<")

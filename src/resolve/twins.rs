@@ -949,6 +949,12 @@ impl QuerySession {
 
     /// The type `tr` of `facts`' file names, as [`qualified_type`] reads it, pinned.
     pub(super) fn pinned_type(&self, facts: &FileFacts, tr: &TypeRef, at: Option<usize>) -> String {
+        let written = tr.effective_type();
+        if written.contains(UNION) {
+            let names = written.split(UNION);
+            let names: Vec<String> = names.map(|n| resolve_import_alias(facts, n)).collect();
+            return names.join(UNION);
+        }
         self.pin(facts, &tr.raw, qualified_type(facts, tr), at)
     }
 

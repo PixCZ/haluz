@@ -235,6 +235,9 @@ pub struct Span {
     pub end_byte: usize,
 }
 
+/// Joins the classes of a Python union in `TypeRef::base`; the other languages' names have none.
+pub const UNION: &str = " | ";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeRef {
     pub raw: String,
@@ -1129,6 +1132,8 @@ pub const MOD_SELF_REF: u16 = 1 << 13;
 pub const MOD_SELF_MUT: u16 = 1 << 14;
 /// Rust: a method of an impl whose self type is the impl's own type parameter (`impl<S> T for &S`).
 pub const MOD_BLANKET: u16 = 1 << 15;
+/// Python: a pytest fixture (a bit only Rust uses otherwise).
+pub const MOD_FIXTURE: u16 = MOD_BLANKET;
 
 impl Decl {
     pub fn has(&self, m: u16) -> bool {
@@ -1296,7 +1301,8 @@ pub struct FileFacts {
     pub calls: Vec<CallSite>,
     /// Methods used as values, not called (`r.Get(path, h.List)`, `this::save`,
     /// `arr.map(this.onClick)`). Kept apart from `calls` because `foo(x.length)` looks the
-    /// same; the resolver lists one only when its receiver type defines the method.
+    /// same; the resolver lists one only when its receiver type defines the method. Python: the
+    /// pytest fixtures a test asks for by name, their receiver `Implicit`.
     pub method_refs: Vec<CallSite>,
     /// Locals of module-level code (Python scripts, `const o = new Order()` in a script), which
     /// belongs to no symbol: looked up when a call has no enclosing symbol.

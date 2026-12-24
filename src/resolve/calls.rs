@@ -524,6 +524,19 @@ impl QuerySession {
             ref home,
             ref elsewhere,
         } = scope;
+        let (sites, union) = self.union_sites(path, facts, call);
+        if !sites.is_empty() {
+            for site in &sites {
+                if let CallVerdict::Keep(mut c) =
+                    self.match_one_call(scope, path, facts, site, ext_types)
+                {
+                    c.confidence = c.confidence.max(Confidence::Probable);
+                    c.reason = format!("one of {union}");
+                    return CallVerdict::Keep(c);
+                }
+            }
+            return CallVerdict::Drop(false);
+        }
         let ci = facts.lang.is_case_insensitive();
         let mut confidence = Confidence::Exact;
         // The contextual type of `.name()` is unknown: keep it only if the owner defines it.
@@ -1233,6 +1246,13 @@ impl QuerySession {
             };
             let mut sites = Vec::new();
             let mut implicit_sites = Vec::new();
+            // Python `C(name=1)`: the field a dataclass's constructor keyword sets.
+            let mut keywords = HashSet::new();
+            let tree = OnceCell::new();
+            let tree = || {
+                let parse = || crate::lang::parse_tree(path, src);
+                tree.get_or_init(parse).as_ref()
+            };
             // Written `x.name`: listed though the type of `x` stays unknown.
             let mut dotted = HashSet::new();
             // (A module-level name has no owner: no value holds it.)
@@ -1304,6 +1324,21 @@ impl QuerySession {
                         None if !dotted.contains(&at) => continue,
                         r => r,
                     },
+                    None if facts.lang == LangId::Python => {
+                        let set = after.trim_start().strip_prefix('=');
+                        let owner = (set.filter(|a| !a.starts_with('=')))
+                            .filter(|_| !fields.is_empty() && !before.ends_with(is_ident_dollar))
+                            .and_then(|_| tree())
+                            .and_then(|t| {
+                                let end = at + symbol.len();
+                                python::keyword_owner(t.root_node(), src.as_bytes(), at, end)
+                            });
+                        if owner.is_none() {
+                            continue;
+                        }
+                        keywords.insert(at);
+                        owner
+                    }
                     // `new TodoItem { Title = x }` / `new TodoItem(1) { Title = x }`.
                     None if let Some(ty) = initializer_type(before, after) => {
                         Some(ReceiverExpr::Constructed(ty))
@@ -1415,13 +1450,14 @@ impl QuerySession {
             // cancelled parse): the hits stay as they are, those of unknown receivers judged by
             // their line. shortcut: `$"{x.Name}"` counts as string text there.
             if !sites.is_empty()
-                && let Some(tree) = crate::lang::parse_tree(path, src)
+                && let Some(tree) = tree()
             {
                 let root = tree.root_node();
                 sites.retain(|s| {
                     !names::in_comment_or_string(root, s.byte_offset, s.byte_offset + symbol.len())
                 });
                 dotted.retain(|&at| names::names_member(root, src, at, at + symbol.len()));
+                dotted.extend(&keywords);
             } else {
                 dotted.retain(|&at| {
                     let head = src[..at].rsplit('\n').next().unwrap_or("");
@@ -1431,14 +1467,14 @@ impl QuerySession {
             }
             sites.retain(|s| !(calls.iter()).any(|c| c.path == *path && c.line == s.line));
             if !sites.is_empty() {
-                found.push((path, sites, implicit_sites, dotted));
+                found.push((path, sites, implicit_sites, dotted, keywords));
             }
         }
         let asks = (found.iter())
             .flat_map(|(p, sites, ..)| sites.iter().map(|s| ((*p).clone(), s.clone())))
             .collect();
         self.type_by_rules(asks);
-        for (path, sites, implicit_sites, dotted) in &found {
+        for (path, sites, implicit_sites, dotted, keywords) in &found {
             let path = *path;
             let Some(facts) = self.files.get(path).cloned() else {
                 continue;
@@ -1459,8 +1495,17 @@ impl QuerySession {
                 if shadowed {
                     continue;
                 }
-                let typed = (site.receiver.as_ref())
-                    .and_then(|recv| self.resolve_receiver_type(path, &facts, site, recv, 0));
+                let (members, union) = self.union_sites(path, &facts, site);
+                // Of `x: A | B`, the class that has the field.
+                let asked = (members.iter())
+                    .find(|m| {
+                        matches!(&m.receiver, Some(ReceiverExpr::Cast(t))
+                            if set_contains(exact_types, t, ci) || set_contains(hierarchy_types, t, ci))
+                    })
+                    .or(members.first())
+                    .unwrap_or(site);
+                let typed = (asked.receiver.as_ref())
+                    .and_then(|recv| self.resolve_receiver_type(path, &facts, asked, recv, 0));
                 let enclosing = enclosing_label(&facts, site);
                 let Some((ty, how)) = typed else {
                     let row = |c: &MatchedCall| c.line == site.line && c.path == *path;
@@ -1510,7 +1555,14 @@ impl QuerySession {
                 {
                     continue;
                 }
-                let confidence = if set_contains(hierarchy_types, &base, ci) {
+                // An `__init__` the class writes itself has parameters, not fields.
+                let keyword = keywords.contains(&site.byte_offset);
+                if keyword && self.declares_method(&facts, &base, "__init__") {
+                    continue;
+                }
+                let confidence = if !union.is_empty() {
+                    Confidence::Probable
+                } else if set_contains(hierarchy_types, &base, ci) {
                     Confidence::Hierarchy
                 } else if pin == Some(UNDECIDED) {
                     Confidence::Probable
@@ -1522,7 +1574,13 @@ impl QuerySession {
                     line: site.line,
                     enclosing,
                     confidence,
-                    reason: format!("access: {ty} ({how})"),
+                    reason: if keyword {
+                        format!("keyword: {base}")
+                    } else if union.is_empty() {
+                        format!("access: {ty} ({how})")
+                    } else {
+                        format!("access: one of {union}")
+                    },
                     snippet: self.call_snippet(path, site.byte_offset, site.line),
                     sort_rank: 0,
                     arity: None,

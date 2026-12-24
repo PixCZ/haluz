@@ -4,9 +4,9 @@ use std::sync::Arc;
 use tree_sitter::{Language, Node, Tree};
 
 use crate::ir::{
-    ArgExpr, CallSite, FieldDef, FileFacts, Import, LangId, LocalBinding, ParamDef, PrimitiveType,
-    ReceiverExpr, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
-    normalize_type_name,
+    ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LangId, LocalBinding, MOD_FIXTURE,
+    ParamDef, PrimitiveType, ReceiverExpr, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef,
+    TypeSource, UNION, normalize_type_name, split_top_level,
 };
 use crate::lang::{
     LanguageLayer, compact_signature, find_enclosing_scope, memo_receiver, named,
@@ -156,8 +156,22 @@ fn walk(
                             name: node_text(left, src).to_string(),
                             type_ref: assign
                                 .child_by_field_name("type")
-                                .map(|ty| TypeRef::from_raw(node_text(ty, src))),
+                                .map(|ty| type_ref(node_text(ty, src))),
                             span: node_span(assign),
+                        });
+                    }
+                    // A property is read like an attribute, so it types one too.
+                    if let Some(def) = child.child_by_field_name("definition")
+                        && let Some(name) = def.child_by_field_name("name")
+                        && property_accessor(def, src) == Some(true)
+                    {
+                        facts.types[type_idx].fields.push(FieldDef {
+                            init: None,
+                            name: node_text(name, src).to_string(),
+                            type_ref: def
+                                .child_by_field_name("return_type")
+                                .map(|t| type_ref(node_text(t, src))),
+                            span: node_span(def),
                         });
                     }
                 }
@@ -170,7 +184,15 @@ fn walk(
                 return;
             };
             let name = node_text(name_node, src).to_string();
-            let kind = if cur_type.is_some() {
+            // shortcut: `@fixture(name="x")` is known by its function's name only.
+            let fixture = decorator_names(node, src).contains(&"fixture");
+            let is_test = name.starts_with("test");
+            let kind = if cur_type.is_some()
+                && cur_sym.is_none()
+                && property_accessor(node, src).is_some()
+            {
+                SymbolKind::Variable
+            } else if cur_type.is_some() {
                 SymbolKind::Method
             } else {
                 SymbolKind::Function
@@ -181,7 +203,7 @@ fn walk(
                 .unwrap_or_default();
             let return_type = node
                 .child_by_field_name("return_type")
-                .map(|t| TypeRef::from_raw(node_text(t, src)));
+                .map(|t| type_ref(node_text(t, src)));
             let body = node.child_by_field_name("body");
             let sig = compact_signature(src, node, body.map(|b| b.start_byte()));
             let sym_idx = facts.symbols.len();
@@ -195,8 +217,24 @@ fn walk(
                 signature: sig,
                 span: node_span(node),
                 locals: Vec::new(),
-                decl: Default::default(),
+                decl: Decl {
+                    modifiers: if fixture { MOD_FIXTURE } else { 0 },
+                    ..Decl::default()
+                },
             });
+            if (fixture || is_test) && cur_sym.is_none() {
+                let params = node.child_by_field_name("parameters");
+                for p in params.map(named).unwrap_or_default() {
+                    let id = match p.kind() {
+                        "identifier" => Some(p),
+                        "typed_parameter" => p.named_child(0),
+                        _ => None,
+                    };
+                    if let Some(id) = id.filter(|n| n.kind() == "identifier") {
+                        push_fixture_use(id, src, cur_type, Some(sym_idx), facts);
+                    }
+                }
+            }
             if let Some(b) = body {
                 walk(b, src, cur_type, Some(sym_idx), facts);
             }
@@ -226,7 +264,7 @@ fn walk(
                         name: node_text(alias, src).to_string(),
                         decl_byte: node.start_byte(),
                         scope_span: node_span(node),
-                        source: TypeSource::Explicit(TypeRef::from_raw(node_text(ty, src))),
+                        source: TypeSource::Explicit(type_ref(node_text(ty, src))),
                     },
                 );
             }
@@ -393,6 +431,170 @@ fn walk(
     }
 }
 
+/// What the keyword at `at..end` sets a field of: `C(asn=1)`, `case C(asn=n)`, `replace(o, asn=1)`,
+/// `o._replace(asn=1)`. `None` for a keyword of any other call.
+pub fn keyword_owner(root: Node<'_>, src: &[u8], at: usize, end: usize) -> Option<ReceiverExpr> {
+    let name = root.descendant_for_byte_range(at, end)?;
+    let keyword = name.parent()?;
+    if keyword.named_child(0) != Some(name) {
+        return None;
+    }
+    if keyword.kind() == "keyword_pattern" {
+        let mut pattern = keyword.parent()?;
+        if pattern.kind() == "case_pattern" {
+            pattern = pattern.parent()?;
+        }
+        let class = pattern
+            .named_child(0)
+            .filter(|c| c.kind() == "dotted_name")?;
+        return Some(ReceiverExpr::Constructed(node_text(class, src).to_string()));
+    }
+    if keyword.kind() != "keyword_argument" {
+        return None;
+    }
+    let args = keyword.parent()?;
+    let func = args.parent()?.child_by_field_name("function")?;
+    if let Some(class) = constructed_class(func, src) {
+        return Some(ReceiverExpr::Constructed(class));
+    }
+    let callee = func.child_by_field_name("attribute").unwrap_or(func);
+    match node_text(callee, src) {
+        "cls" => Some(ReceiverExpr::This),
+        "replace" => {
+            let copied = args
+                .named_child(0)
+                .filter(|a| a.kind() != "keyword_argument")?;
+            parse_receiver(copied, src)
+        }
+        "_replace" => parse_receiver(func.child_by_field_name("object")?, src),
+        _ => None,
+    }
+}
+
+/// Whether a decorated `def` is read or written without a call: `Some(true)` for the getter
+/// (`@property`, `@functools.cached_property`), `Some(false)` for `@x.setter` / `@x.deleter`.
+fn property_accessor(def: Node<'_>, src: &[u8]) -> Option<bool> {
+    decorator_names(def, src).into_iter().find_map(|n| match n {
+        "property" | "cached_property" | "abstractproperty" => Some(true),
+        "setter" | "deleter" => Some(false),
+        _ => None,
+    })
+}
+
+/// The last name of each decorator on a `def` (`fixture` of `@pytest.fixture(scope="module")`).
+fn decorator_names<'s>(def: Node<'_>, src: &'s [u8]) -> Vec<&'s str> {
+    let decorated = def.parent().filter(|p| p.kind() == "decorated_definition");
+    (decorated.map(named).unwrap_or_default().into_iter())
+        .filter(|d| d.kind() == "decorator")
+        .filter_map(|d| {
+            let name = d.named_child(0)?;
+            let name = match name.kind() {
+                "call" => name.child_by_field_name("function")?,
+                _ => name,
+            };
+            node_text(name, src).rsplit('.').next()
+        })
+        .collect()
+}
+
+/// A pytest fixture asked for by name: a test's parameter, `usefixtures("x")`.
+fn push_fixture_use(
+    name: Node<'_>,
+    src: &[u8],
+    cur_type: Option<&str>,
+    cur_sym: Option<usize>,
+    facts: &mut FileFacts,
+) {
+    facts.method_refs.push(CallSite {
+        type_args: Vec::new(),
+        ref_args: 0,
+        callee_name: node_text(name, src).to_string(),
+        receiver: Some(ReceiverExpr::Implicit),
+        args: Vec::new(),
+        enclosing_symbol: cur_sym,
+        enclosing_type: cur_type.map(str::to_string),
+        line: name.start_position().row + 1,
+        byte_offset: name.start_byte(),
+    });
+}
+
+/// The alternatives of `A | B`, `Union[A, B]`, `Optional[A]`, without `None`.
+pub fn union_members(raw: &str) -> Vec<&str> {
+    let raw = raw.trim().trim_matches(['"', '\'']);
+    let typing = raw.split_once('[').and_then(|(head, rest)| {
+        let head = head.trim().rsplit('.').next()?;
+        matches!(head, "Union" | "Optional").then(|| rest.strip_suffix(']'))?
+    });
+    let parts = match typing {
+        Some(inner) => split_top_level(inner, ','),
+        None => split_top_level(raw, '|'),
+    };
+    if typing.is_none() && parts.len() == 1 {
+        return Vec::from_iter((!matches!(raw, "None" | "")).then_some(raw));
+    }
+    parts.into_iter().flat_map(union_members).collect()
+}
+
+/// A written annotation. A union of several classes has all of them in `base` (`A | B`): no one
+/// of them is the type, and the resolver asks each ([`crate::ir::UNION`]).
+pub fn type_ref(raw: &str) -> TypeRef {
+    const BUILTINS: [&str; 14] = [
+        "str",
+        "int",
+        "float",
+        "bool",
+        "bytes",
+        "list",
+        "dict",
+        "set",
+        "tuple",
+        "frozenset",
+        "object",
+        "Any",
+        "type",
+        "Literal",
+    ];
+    let whole = TypeRef::from_raw(raw);
+    let refs: Vec<TypeRef> = union_members(raw)
+        .into_iter()
+        .map(TypeRef::from_raw)
+        .collect();
+    let mut classes: Vec<&TypeRef> = Vec::new();
+    for t in &refs {
+        if !BUILTINS.contains(&t.base.as_str())
+            && !classes
+                .iter()
+                .any(|c| c.effective_type() == t.effective_type())
+        {
+            classes.push(t);
+        }
+    }
+    let (base, unwrapped) = match classes[..] {
+        // `list[A | B]`: its element is the union.
+        [] if refs.len() == 1 && whole.unwrapped.is_some() => {
+            let inner = raw
+                .split_once('[')
+                .and_then(|(_, r)| r.trim_end().strip_suffix(']'));
+            let of = inner.map(type_ref).filter(|t| t.base.contains(UNION));
+            (whole.base, of.map(|t| t.base).or(whole.unwrapped))
+        }
+        [] => (whole.base, whole.unwrapped),
+        [one] if refs.len() > 1 || whole.base == "Union" => {
+            (one.base.clone(), one.unwrapped.clone())
+        }
+        [_] => (whole.base, whole.unwrapped),
+        _ => {
+            let names: Vec<&str> = classes.iter().map(|t| t.effective_type()).collect();
+            (names.join(UNION), None)
+        }
+    };
+    TypeRef {
+        raw: whole.raw,
+        base,
+        unwrapped,
+    }
+}
+
 fn extract_params(params: Node<'_>, src: &[u8]) -> Vec<ParamDef> {
     let mut out = Vec::new();
     let mut cursor = params.walk();
@@ -459,7 +661,7 @@ fn extract_params(params: Node<'_>, src: &[u8]) -> Vec<ParamDef> {
                 }
                 let type_ref = child
                     .child_by_field_name("type")
-                    .map(|t| TypeRef::from_raw(node_text(t, src)));
+                    .map(|t| type_ref(node_text(t, src)));
                 out.push(ParamDef {
                     mode: "",
                     name,
@@ -495,7 +697,7 @@ fn extract_assignment(
         && let Some(attr) = left.child_by_field_name("attribute")
     {
         let fname = node_text(attr, src).to_string();
-        let mut field_ty = ty_ann.map(|t| TypeRef::from_raw(node_text(t, src)));
+        let mut field_ty = ty_ann.map(|t| type_ref(node_text(t, src)));
         if field_ty.is_none()
             && let Some(r) = right
             && let Some(sym_idx) = cur_sym
@@ -561,7 +763,7 @@ fn extract_assignment(
         return;
     }
     let source = if let Some(t) = ty_ann {
-        TypeSource::Explicit(TypeRef::from_raw(node_text(t, src)))
+        TypeSource::Explicit(type_ref(node_text(t, src)))
     } else if let Some(val) = right {
         match infer_expr_source(val, src) {
             Some(s) => s,
@@ -653,6 +855,17 @@ fn extract_call(
         ),
         _ => return,
     };
+    if matches!(callee_name.as_str(), "usefixtures" | "getfixturevalue") {
+        let args = node.child_by_field_name("arguments");
+        for arg in args.map(named).unwrap_or_default() {
+            let text = named(arg)
+                .into_iter()
+                .find(|c| c.kind() == "string_content");
+            if let Some(text) = text.filter(|_| arg.kind() == "string") {
+                push_fixture_use(text, src, cur_type, cur_sym, facts);
+            }
+        }
+    }
     let args = node
         .child_by_field_name("arguments")
         .map(|a| parse_args(a, src))

@@ -18697,6 +18697,291 @@ def go():
         ],
     },
     Case {
+        lang: "python-union-annotation",
+        files: &[(
+            "m.py",
+            r#"from typing import Optional, Union
+
+class Mail:
+    def render(self):
+        return "Mail"
+
+class Pdf:
+    def render(self):
+        return "Pdf"
+
+class Other:
+    def render(self):
+        return "Other"
+
+class Job:
+    item: Mail | Pdf
+
+    def go(self):
+        self.item.render()  # u-field
+
+def new(a: Mail | Pdf):
+    a.render()  # u-param
+
+def old(b: Optional[Union[Mail, Pdf]]):
+    b.render()  # u-optional
+
+def one(c: Mail | None):
+    c.render()  # u-none
+
+def local(d: Mail | Pdf):
+    e = d
+    e.render()  # u-local
+"#,
+        )],
+        checks: &[
+            Has("Mail.render", "# u-param", "probable"),
+            Has("Mail.render", "# u-param", "one of Mail | Pdf"),
+            Not("Mail.render", "# u-param", "exact"),
+            Has("Pdf.render", "# u-param", "one of Mail | Pdf"),
+            Has("Mail.render", "# u-optional", "one of Mail | Pdf"),
+            Has("Pdf.render", "# u-optional", "one of Mail | Pdf"),
+            Has("Pdf.render", "# u-field", "one of Mail | Pdf"),
+            Has("Mail.render", "# u-none", "exact"),
+            Not("Pdf.render", "# u-none", ""),
+            Not("Other.render", "# u-", ""),
+        ],
+    },
+    Case {
+        lang: "python-unknown-chain-is-not-a-guess",
+        files: &[
+            (
+                "models.py",
+                "from django.db import models\n\nclass Doc(models.Model):\n    def label(self):\n        return \"Doc\"\n",
+            ),
+            (
+                "views.py",
+                r#"class Page:
+    def label(self):
+        return "Page"
+
+class PageView:
+    def get(self, request) -> Page:
+        return Page()
+"#,
+            ),
+            (
+                "use.py",
+                r#"from models import Doc
+
+def get():
+    d = Doc.objects.get(pk=1)
+    d.label()  # g-local
+
+def direct():
+    Doc.objects.get(pk=1).label()  # g-direct
+"#,
+            ),
+        ],
+        checks: &[Not("Page.label", "# g-", ""), Out("Doc.label", "use.py")],
+    },
+    Case {
+        lang: "python-property-reads",
+        files: &[(
+            "m.py",
+            r#"from functools import cached_property
+
+class Part:
+    def cut(self):
+        pass
+
+class Doc:
+    @property
+    def path(self) -> str:
+        return "x"
+
+    @path.setter
+    def path(self, v):
+        pass
+
+    @cached_property
+    def part(self) -> Part:
+        return Part()
+
+    def show(self):
+        return self.path  # p-self
+
+class Other:
+    path: str = ""
+
+def use(d: Doc, o: Other):
+    print(d.path)  # p-param
+    print(o.path)  # p-other
+    d.part.cut()  # p-chain
+"#,
+        )],
+        checks: &[
+            Has("Doc.path", "# p-self", "exact"),
+            Has("Doc.path", "# p-param", "exact"),
+            Not("Doc.path", "# p-other", ""),
+            Has("Doc.part", "# p-chain", "exact"),
+            Has("Part.cut", "# p-chain", "exact"),
+        ],
+    },
+    Case {
+        lang: "python-renamed-import-calls",
+        files: &[
+            (
+                "pkg/__init__.py",
+                "from .loader import load as load_config\nfrom .loader import dump\n",
+            ),
+            (
+                "pkg/loader.py",
+                "def load(path):\n    return path\n\ndef dump(path):\n    return path\n",
+            ),
+            (
+                "use.py",
+                r#"import pkg
+from pkg import dump, load_config
+from pkg import dump as write
+from elsewhere import load_config as foreign
+
+def run():
+    load_config("a")  # i-name
+    pkg.load_config("b")  # i-module
+    dump("c")  # i-same
+    write("e")  # i-renamed
+    foreign("f")  # i-foreign
+"#,
+            ),
+        ],
+        checks: &[
+            Has("load", "# i-name", "call (import pkg)"),
+            Has("load", "# i-module", "call"),
+            Has("dump", "# i-same", "exact"),
+            Has("dump", "# i-renamed", "call (import pkg)"),
+            Not("load", "# i-foreign", ""),
+        ],
+    },
+    Case {
+        lang: "python-function-and-class-as-value",
+        files: &[
+            (
+                "m.py",
+                r#"class StoreError(Exception):
+    pass
+
+class Repo:
+    pass
+
+def job():
+    raise StoreError("x")
+
+TABLE = {"job": job}  # v-dict
+"#,
+            ),
+            (
+                "use.py",
+                r#"from m import job, Repo, StoreError
+
+def submit(f):
+    f()
+
+def run(x):
+    submit(job)  # v-arg
+    if isinstance(x, Repo):  # v-isinstance
+        pass
+    try:
+        pass
+    except StoreError:  # v-except
+        pass
+
+def shadow(job):
+    submit(job)  # v-shadow
+"#,
+            ),
+        ],
+        checks: &[
+            Has("job", "# v-dict", "reference (same file)"),
+            Has("job", "# v-arg", "reference (import m)"),
+            Not("job", "# v-shadow", ""),
+            Has("Repo", "# v-isinstance", "reference"),
+            Has("StoreError", "# v-except", "reference"),
+        ],
+    },
+    Case {
+        lang: "python-pytest-fixtures",
+        files: &[
+            (
+                "conftest.py",
+                "import pytest\n\n@pytest.fixture\ndef store():\n    return 1\n",
+            ),
+            (
+                "sub/conftest.py",
+                "import pytest\n\n@pytest.fixture()\ndef store():\n    return 2\n",
+            ),
+            (
+                "test_a.py",
+                r#"import pytest
+
+def test_param(store):  # f-param
+    assert store
+
+@pytest.mark.usefixtures("store")  # f-mark
+def test_mark():
+    pass
+
+def helper(store):  # f-helper
+    return store
+"#,
+            ),
+            (
+                "sub/test_b.py",
+                "def test_near(store):  # f-near\n    assert store\n",
+            ),
+        ],
+        checks: &[
+            Has("store", "# f-param", "probable: pytest fixture"),
+            Has("store", "# f-mark", "probable: pytest fixture"),
+            Has("store", "# f-near", "probable: pytest fixture"),
+            Not("store", "# f-helper", ""),
+        ],
+    },
+    Case {
+        lang: "python-dataclass-keywords",
+        files: &[(
+            "m.py",
+            r#"from dataclasses import dataclass, replace
+
+@dataclass
+class Overrides:
+    title: str = ""
+    asn: int = 0
+
+@dataclass
+class Other:
+    asn: int = 0
+
+class Own:
+    asn: int = 0
+
+    def __init__(self, asn):
+        pass
+
+def build():
+    o = Overrides(title="a", asn=1)  # k-new
+    replace(o, asn=2)  # k-replace
+    Other(asn=3)  # k-other
+    Own(asn=4)  # k-own
+    match o:
+        case Overrides(asn=n):  # k-match
+            print(n)
+"#,
+        )],
+        checks: &[
+            Has("Overrides.asn", "# k-new", "keyword: Overrides"),
+            Has("Overrides.asn", "# k-replace", "Overrides"),
+            Has("Overrides.asn", "# k-match", "Overrides"),
+            Not("Overrides.asn", "# k-other", ""),
+            Not("Own.asn", "# k-own", ""),
+        ],
+    },
+    Case {
         lang: "blind-agreement-and-sibling",
         files: &[
             (

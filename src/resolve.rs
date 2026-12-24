@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
@@ -10,12 +10,13 @@ use serde::Serialize;
 use crate::ir::{
     ArgExpr, CallSite, FileFacts, Import, LangId, LocalBinding, MOD_NAMESPACE, ParamDef,
     ReceiverExpr, RulesMode, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
-    callback_param_type, canonical_primitive_name, cs_delegate_sig, dictionary_args,
+    UNION, callback_param_type, canonical_primitive_name, cs_delegate_sig, dictionary_args,
     eq_ignore_case, is_zero, normalize_type_name, split_top_level,
 };
 use crate::lang::{
     all_extensions, for_path, line_from_byte, line_snippet_1based, line_snippet_at,
-    parse_files_parallel, read_source_utf8_or_cp1250, web::other_tag_spelling, web::pascal_case,
+    parse_files_parallel, python, read_source_utf8_or_cp1250, web::other_tag_spelling,
+    web::pascal_case,
 };
 use crate::sandbox::validate_path_within_root;
 use crate::search::{

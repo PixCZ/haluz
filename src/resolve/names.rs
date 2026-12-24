@@ -7,7 +7,7 @@ use tree_sitter::Node;
 
 use super::session::Places;
 use super::*;
-use crate::ir::MODULE_VALUE;
+use crate::ir::{MOD_FIXTURE, MODULE_VALUE};
 
 /// Languages whose module-level names are matched here.
 fn covered(lang: LangId) -> bool {
@@ -93,6 +93,7 @@ struct Use<'a> {
     line: usize,
     name: &'a str,
     role: Role,
+    called: bool,
     /// How the name reaches a definition; `None`: nothing in this file ties it to one.
     how: Option<(Confidence, String)>,
 }
@@ -140,7 +141,8 @@ impl QuerySession {
         let via = self.name_sources(candidates, symbol, &def_files);
         let mut unexplained = Vec::new();
         for path in candidates {
-            let lines = self.module_name_uses_in(path, symbol, &def_files, &via, &spans, calls);
+            let lines =
+                self.module_name_uses_in(path, symbol, &def_files, &via, &spans, true, calls);
             unexplained.extend(lines.into_iter().map(|line| (path.clone(), line)));
         }
         if temp_index {
@@ -150,6 +152,163 @@ impl QuerySession {
         (unexplained, unsearched)
     }
 
+    /// Python: uses of the module-level functions and classes `defs` (file, name, first byte)
+    /// that are no plain call: as a value (`submit(job)`, `except E:`, `X.LIMIT`), or called by
+    /// the other name an import gives them. One row per line that has none in `calls`.
+    pub(super) fn python_name_uses(
+        &mut self,
+        candidates: &[PathBuf],
+        symbol: &str,
+        defs: &[(PathBuf, usize)],
+        calls: &mut Vec<MatchedCall>,
+    ) {
+        let mut defs = defs.to_vec();
+        if let Some(home) = self.prefer_path.clone()
+            && defs.iter().any(|d| d.0 == home)
+        {
+            defs.retain(|d| d.0 == home);
+        }
+        if defs.is_empty() {
+            return;
+        }
+        let def_files: HashSet<PathBuf> = defs.iter().map(|d| d.0.clone()).collect();
+        // Up to the name alone: a body may use its own function or class.
+        let spans: Vec<(PathBuf, Span)> = (defs.iter())
+            .filter_map(|(p, at)| {
+                let head = self.sources.get(p)?.get(*at..)?;
+                let span = Span {
+                    start_line: 0,
+                    end_line: 0,
+                    start_byte: *at,
+                    end_byte: at + head.find(symbol)? + symbol.len(),
+                };
+                Some((p.clone(), span))
+            })
+            .collect();
+        let temp_index = self.files_by_name.is_empty();
+        if temp_index {
+            self.index_source_files(candidates.to_vec());
+        }
+        let via = self.name_sources(candidates, symbol, &def_files);
+        for path in candidates {
+            self.module_name_uses_in(path, symbol, &def_files, &via, &spans, false, calls);
+        }
+        // `from .loader import load as load_config` in a package's `__init__.py`: the package
+        // offers the function by that name.
+        // shortcut: only `__init__.py` renames are followed; any module may re-export if it matters.
+        let mut offered: BTreeMap<String, HashSet<PathBuf>> = BTreeMap::new();
+        for path in candidates {
+            let Some(facts) = self.files.get(path) else {
+                continue;
+            };
+            if path.file_name().is_none_or(|n| n != "__init__.py") {
+                continue;
+            }
+            for i in &facts.imports {
+                if i.original_name == symbol
+                    && i.local_name != symbol
+                    && self.import_reaches(facts, path, LangId::Python, i, symbol, &via)
+                {
+                    let files = offered.entry(i.local_name.clone()).or_default();
+                    files.insert(path.clone());
+                }
+            }
+        }
+        for (alias, files) in offered {
+            let Ok(scan) = self.search_ident(&alias, MAX_SCAN_FILES) else {
+                continue;
+            };
+            self.load_files_parallel(&scan.files);
+            self.index_source_files(scan.files.iter().chain(candidates).cloned().collect());
+            let via = self.name_sources(&scan.files, &alias, &files);
+            for path in scan.files.iter().filter(|p| !files.contains(*p)) {
+                self.module_name_uses_in(path, &alias, &files, &via, &[], false, calls);
+            }
+        }
+        if temp_index {
+            self.files_by_name.clear();
+            self.files_by_dir.clear();
+        }
+    }
+
+    /// pytest: the tests and fixtures that take one of the fixtures among `defs` by its name. Each
+    /// gets the nearest one: its class's, its file's, then the closest `conftest.py` above.
+    pub(super) fn fixture_uses(
+        &self,
+        candidates: &[PathBuf],
+        symbol: &str,
+        defs: &[MatchedDef],
+        calls: &mut Vec<MatchedCall>,
+    ) {
+        if !defs.iter().any(|d| d.def.decl.has(MOD_FIXTURE)) {
+            return;
+        }
+        let all: Vec<(&PathBuf, &SymbolDef)> = (self.files.iter())
+            .flat_map(|(p, f)| f.symbols.iter().map(move |s| (p, s)))
+            .filter(|(_, s)| s.name == symbol && s.decl.has(MOD_FIXTURE))
+            .collect();
+        for path in candidates {
+            let Some(facts) = self.files.get(path) else {
+                continue;
+            };
+            let imported = (facts.imports.iter()).any(|i| i.local_name == symbol);
+            for site in &facts.method_refs {
+                if site.callee_name != symbol || site.receiver != Some(ReceiverExpr::Implicit) {
+                    continue;
+                }
+                let nearness = |p: &PathBuf, s: &SymbolDef| {
+                    let conftest = p.file_name().is_some_and(|n| n == "conftest.py");
+                    if let Some(o) = &s.owner_type {
+                        (site.enclosing_type.as_ref())
+                            .is_some_and(|t| t == o || self.is_subtype_of(t, o))
+                            .then_some(usize::MAX)
+                    } else if p == path || (imported && !conftest) {
+                        Some(usize::MAX - 1)
+                    } else {
+                        (p.parent())
+                            .filter(|dir| conftest && path.starts_with(dir))
+                            .map(|dir| dir.components().count())
+                    }
+                };
+                // `def store(store)` extends the one it hides.
+                let holds = |p: &PathBuf, s: &SymbolDef| {
+                    p == path
+                        && s.span.start_byte <= site.byte_offset
+                        && site.byte_offset < s.span.end_byte
+                };
+                let nearest = (all.iter())
+                    .filter(|(p, s)| !holds(p, s))
+                    .filter_map(|(p, s)| Some((nearness(p, s)?, *p, s.span)))
+                    .max_by_key(|n| n.0);
+                let (confidence, reason) = match nearest {
+                    Some((_, p, span)) => {
+                        if !defs.iter().any(|d| d.path == *p && d.def.span == span) {
+                            continue;
+                        }
+                        (Confidence::Probable, "pytest fixture")
+                    }
+                    // A plugin module's fixture reaches every test.
+                    None => (Confidence::Unresolved, "pytest fixture of that name"),
+                };
+                if calls.iter().any(|c| c.path == *path && c.line == site.line) {
+                    continue;
+                }
+                calls.push(MatchedCall {
+                    path: path.clone(),
+                    line: site.line,
+                    enclosing: enclosing_label(facts, site),
+                    confidence,
+                    reason: reason.to_string(),
+                    snippet: self.call_snippet(path, site.byte_offset, site.line),
+                    sort_rank: 0,
+                    arity: None,
+                });
+            }
+        }
+    }
+
+    // `values`: the name is a constant or variable, else a Python function or class.
+    #[expect(clippy::too_many_arguments, reason = "one scan, two kinds of name")]
     fn module_name_uses_in(
         &self,
         path: &PathBuf,
@@ -157,13 +316,14 @@ impl QuerySession {
         def_files: &HashSet<PathBuf>,
         via: &HashSet<PathBuf>,
         def_spans: &[(PathBuf, Span)],
+        values: bool,
         calls: &mut Vec<MatchedCall>,
     ) -> Vec<usize> {
         let (Some(facts), Some(src)) = (self.files.get(path), self.sources.get(path)) else {
             return Vec::new();
         };
         let lang = code_lang(facts.lang);
-        if !covered(lang) {
+        if !covered(lang) || (!values && lang != LangId::Python) {
             return Vec::new();
         }
         // How the bare name and import aliases reach a definition in this file.
@@ -176,6 +336,7 @@ impl QuerySession {
             .symbols
             .iter()
             .any(|s| s.name == symbol && s.owner_type.is_none())
+            || (!values && facts.types.iter().any(|t| t.name == symbol))
         {
             other = true;
         } else if matches!(lang, LangId::Go | LangId::Kotlin)
@@ -218,7 +379,7 @@ impl QuerySession {
         let qualified = [".", "::", "->"]
             .iter()
             .any(|sep| src.contains(&format!("{sep}{symbol}")));
-        if names.is_empty() && other && !qualified {
+        if names.is_empty() && (other || !values) && !qualified {
             return Vec::new();
         }
         let Some(tree) = crate::lang::parse_tree(path, src) else {
@@ -279,6 +440,7 @@ impl QuerySession {
                     line: node.start_position().row + 1,
                     name,
                     role,
+                    called: is_callee(node),
                     how,
                 });
             }
@@ -298,7 +460,10 @@ impl QuerySession {
                 if !contains(s, *at) {
                     break;
                 }
-                if s.kind != SymbolKind::Variable {
+                // A Python property is a function with locals.
+                if s.kind != SymbolKind::Variable
+                    || lang == LangId::Python && s.owner_type.is_some()
+                {
                     chain.push(i);
                 }
                 let len = |j: usize| {
@@ -348,7 +513,11 @@ impl QuerySession {
             .symbols
             .iter()
             .filter(|s| s.name == symbol && s.owner_type.is_none())
-            .filter(|s| !def_spans.iter().any(|(p, sp)| p == path && *sp == s.span))
+            .filter(|s| {
+                !def_spans
+                    .iter()
+                    .any(|(p, sp)| p == path && sp.start_byte == s.span.start_byte)
+            })
             .filter_map(|s| {
                 facts
                     .symbols
@@ -409,6 +578,10 @@ impl QuerySession {
             };
             let verb = if matches!(u.role, Role::Write | Role::Assign) {
                 "write"
+            } else if !values && u.called {
+                "call"
+            } else if !values {
+                "reference"
             } else {
                 "read"
             };
@@ -887,6 +1060,15 @@ pub(super) fn names_member(root: Node<'_>, src: &str, at: usize, end: usize) -> 
     })
 }
 
+/// Whether a Python name is what a call calls: `f` of `f()`, `m.f()`.
+fn is_callee(node: Node<'_>) -> bool {
+    let whole = match node.parent() {
+        Some(p) if p.kind() == "attribute" => p,
+        _ => node,
+    };
+    (whole.parent()).is_some_and(|p| p.kind() == "call" && field_of(p, whole) == Some("function"))
+}
+
 /// Imports, exports, `global X`, keyword arguments (`f(MAX=1)`): mentions, not uses.
 fn skipped_context(node: Node<'_>, src: &str, end: usize) -> bool {
     if let Some(p) = node.parent()
@@ -895,6 +1077,13 @@ fn skipped_context(node: Node<'_>, src: &str, end: usize) -> bool {
             let next = src[end..].trim_start();
             next.starts_with('=') && !next.starts_with("==") && !next.starts_with("=>")
         })
+    {
+        return true;
+    }
+    // Python `def job(self)`, `class Job`: a definition of its own.
+    if let Some(p) = node.parent()
+        && matches!(p.kind(), "function_definition" | "class_definition")
+        && field_of(p, node) == Some("name")
     {
         return true;
     }

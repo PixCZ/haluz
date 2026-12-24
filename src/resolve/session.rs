@@ -555,6 +555,19 @@ impl QuerySession {
                 let mut with_name = segs.clone();
                 with_name.push(&imp.original_name);
                 files.extend(by_suffix(&with_name, "__init__"));
+                // `from ..conf import X`: one directory up per dot after the first, not any `conf`.
+                let dots = module.len() - module.trim_start_matches('.').len();
+                if let Some(up) = (dots.checked_sub(1)).and_then(|n| from.ancestors().nth(n + 1)) {
+                    let at = up.join(segs.iter().collect::<PathBuf>());
+                    let named = at.join(&imp.original_name);
+                    files.retain(|p| {
+                        let bare = match p.file_stem() {
+                            Some(s) if s == "__init__" => p.parent().map(Path::to_path_buf),
+                            _ => Some(p.with_extension("")),
+                        };
+                        bare.is_some_and(|b| b == at || b == named)
+                    });
+                }
                 files
             }
             LangId::Rust => {
