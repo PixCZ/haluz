@@ -3109,7 +3109,8 @@ fn written_value(value: Node<'_>, src: &[u8]) -> String {
         "arrow_function" | "function_expression" | "method_definition" => {
             let ret = (value.child_by_field_name("return_type"))
                 .map_or("any", |t| strip_type_colon(node_text(t, src)));
-            Some(format!("(...args: any[]) => {ret}"))
+            // `any`, not `any[]`: `judge_structure` tells the function of a value by it.
+            Some(format!("(...args: any) => {ret}"))
         }
         "string" | "template_string" => Some("string".to_string()),
         "number" => Some("number".to_string()),

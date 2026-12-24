@@ -18,6 +18,7 @@ use std::rc::Rc;
 
 pub(in crate::resolve) use self::ask::{Answer, Place, types};
 pub(in crate::resolve) use self::judge::{Settled, callers, may_alias};
+pub(in crate::resolve) use self::lib::array_own;
 use self::text::{Env, Member, Scope, Sig, Ty, close, ident, merged, parse, split, subst, union};
 use crate::ir::{
     ArgExpr, CallSite, FileFacts, LangId, LocalBinding, MOD_NAMESPACE, MOD_NO_BODY, MOD_PRIVATE,
@@ -2554,7 +2555,10 @@ impl<'a> Ts<'a> {
         }
         let before = self.lacked;
         let needs = match t {
-            Ty::Obj(m) => Some(m.iter().map(|m| m.name.clone()).collect()),
+            Ty::Obj(m) => {
+                let required = m.iter().filter(|m| !m.optional);
+                Some(required.map(|m| m.name.clone()).collect())
+            }
             Ty::Inst(d, _)
                 if matches!(
                     self.decls[*d].kind,
@@ -2743,7 +2747,7 @@ impl<'a> Ts<'a> {
                 self.unify(&p.ret, &ret, env, nest + 1);
             }
             (Ty::Obj(m), _) => {
-                for Member { name, ty } in m.iter() {
+                for Member { name, ty, .. } in m.iter() {
                     if name != "[]"
                         && let Some(f) = self.member(&a, name)
                     {

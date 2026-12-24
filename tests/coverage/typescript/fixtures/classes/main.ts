@@ -38,7 +38,7 @@ class Other extends Base {
 
 const d = new Derived(); // @ cls-new Derived=exact Base=absent
 d.n(); // @ cls-override Derived.n=exact Base.n=absent
-d.greet(); // @ cls-inherit Base.greet=exact Derived.greet=absent
+d.greet(); // @ cls-inherit Base.greet=exact Derived.greet=hierarchy
 d.only(); // @ cls-own Derived.only=exact
 const b: Base = new Derived(); // @ cls-new Derived=exact
 b.m(); // @ ty-var-annotation Base.m=exact cls-virtual Base.m=exact Derived.m=hierarchy Other.m=absent

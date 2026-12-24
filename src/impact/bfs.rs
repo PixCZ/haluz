@@ -725,6 +725,7 @@ pub(super) fn init_target_bfs(
         if is_inside_seed(&seed, &c.path, c.line) && !own_new || (ctor && c.reason != "new") {
             continue;
         }
+        let unknown_receiver = c.reason.starts_with(UNKNOWN_RECEIVER);
         // A call that fits a sibling as well goes to the riskiest change, marked as a guess.
         if let (Some(ov), Some(n)) = (&seed.overloads, c.arity) {
             match ov.claims(n) {
@@ -761,7 +762,7 @@ pub(super) fn init_target_bfs(
                 is_type_target && matches!(c.reason.as_str(), "return" | "param" | "local");
             // A receiver of unknown type is a guess: its callers are not the change's.
             let can_expand = !passive_type_mention
-                && c.reason != UNKNOWN_RECEIVER
+                && !unknown_receiver
                 && is_expandable_caller(&c.enclosing, c.confidence)
                 && visited.insert((c.enclosing.clone(), c.path.clone()));
             if can_expand {
@@ -992,6 +993,7 @@ pub(super) fn apply_hop_calls(
         } else {
             let outside_diff = !changed_file_set.is_empty() && !changed_file_set.contains(&c2.path);
             let can_expand = hop < max_depth
+                && !c2.reason.starts_with(UNKNOWN_RECEIVER)
                 && is_expandable_caller(&c2.enclosing, c2.confidence)
                 && state
                     .visited

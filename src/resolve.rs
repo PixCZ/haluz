@@ -502,7 +502,8 @@ impl ExploreResult {
     }
 }
 
-/// The reason of a call listed though its receiver's type is unknown: never a proven break.
+/// How the reason of a call listed though its receiver's type is unknown starts: never a proven
+/// break.
 pub(crate) const UNKNOWN_RECEIVER: &str = "receiver of unknown type";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

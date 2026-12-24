@@ -146,7 +146,7 @@ pub(super) fn iterable(n: &str) -> bool {
 
 /// Methods and fields every array has itself: any other member read off an array is read off
 /// its elements (the extractor drops `[i]` and the callback of `map(x => x.f)`).
-pub(super) fn array_own(name: &str) -> bool {
+pub(in crate::resolve) fn array_own(name: &str) -> bool {
     matches!(
         name,
         "at" | "concat"
@@ -397,6 +397,7 @@ impl<'a> Ts<'a> {
             "useRef" | "createRef" => Ty::Obj(Rc::new(vec![Member {
                 name: "current".to_string(),
                 ty: of,
+                optional: false,
             }])),
             "useState" => Ty::Tuple(vec![made(self), Ty::Any]),
             "useMemo" => made(self),

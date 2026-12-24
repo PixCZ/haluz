@@ -69,7 +69,7 @@ const MAY_CONVERT: &str = "may pass an implementor to the interface";
 /// Functions taking a changed Go interface whose callers get listed.
 const MAX_IFACE_TAKERS: usize = 8;
 
-const GENERIC_BARE_NAMES: &[&str] = &[
+pub(crate) const GENERIC_BARE_NAMES: &[&str] = &[
     "main",
     "new",
     "default",

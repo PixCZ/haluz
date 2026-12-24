@@ -466,10 +466,20 @@ fn walk_ruby(
                     }
                     // `attr_reader :headers`: each name is a method of the class (`res.headers`).
                     // The writer half keeps the plain name: `res.status = 1` calls `status`.
-                    if matches!(name, "attr_reader" | "attr_accessor" | "attr_writer") {
+                    // `has_many :stories, through: :taggings`: only the first name is one.
+                    let named = match name {
+                        "attr_reader" | "attr_accessor" | "attr_writer" => usize::MAX,
+                        "has_many"
+                        | "has_one"
+                        | "belongs_to"
+                        | "has_and_belongs_to_many"
+                        | "scope"
+                        | "attribute" => 1,
+                        _ => 0,
+                    };
+                    if named > 0 {
                         let mut c = args.walk();
-                        for a in args
-                            .named_children(&mut c)
+                        for a in (args.named_children(&mut c).take(named))
                             .filter(|a| a.kind() == "simple_symbol")
                         {
                             facts.symbols.push(SymbolDef {

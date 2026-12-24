@@ -1131,8 +1131,8 @@ const GAPS: &[Case] = &[
             Has("YBox.yhit", "# y-call", "exact"),
         ],
     },
-    // A field read or written on a receiver of unknown type is listed weak for the bare name and
-    // counted for `Type.field`, as a call is; another type's field stays out.
+    // A field read or written on a receiver of unknown type is listed weak, as a call is; another
+    // type's field stays out.
     Case {
         lang: "rust-field-unknown-receiver",
         files: &[(
@@ -1150,12 +1150,22 @@ const GAPS: &[Case] = &[
             Not("scope_end", "in a comment", ""),
             Not("scope_end", "// range", ""),
             Has("Bind.scope_end", "// typed", "exact: access: Bind (param)"),
-            Not("Bind.scope_end", "// closure", ""),
-            Out("Bind.scope_end", "3 on a receiver of unknown type"),
-            Out(
+            Has(
                 "Bind.scope_end",
-                "## Receiver of unknown type\n- src/lib.rs:6, 7, 8\n",
+                "// closure",
+                "probable: receiver of unknown type",
             ),
+            Has(
+                "Bind.scope_end",
+                "// write",
+                "probable: receiver of unknown type",
+            ),
+            Has(
+                "Bind.scope_end",
+                "// unparsed",
+                "probable: receiver of unknown type",
+            ),
+            Not("Bind.scope_end", "// other", ""),
         ],
     },
     Case {
@@ -1173,11 +1183,23 @@ const GAPS: &[Case] = &[
             Not("maxSize", "// string", ""),
             Not("maxSize", "// spread", ""),
             Not("maxSize", "/* type */", "unresolved"),
-            Out("Box.maxSize", "3 on a receiver of unknown type"),
-            Out(
+            // No other type has the name: rows, under a weak label.
+            Has(
                 "Box.maxSize",
-                "## Receiver of unknown type\n- a.ts:7, 8, 9\n",
+                "// write",
+                "probable: receiver of unknown type",
             ),
+            Has(
+                "Box.maxSize",
+                "// closure",
+                "probable: receiver of unknown type",
+            ),
+            Has(
+                "Box.maxSize",
+                "// cast",
+                "probable: receiver of unknown type",
+            ),
+            Not("Box.maxSize", "// other", ""),
         ],
     },
     // No syntax tree to tell a comment or a string from code: the line does.
@@ -2537,13 +2559,19 @@ app.each((app) => {
             ),
             (
                 "nest.ts",
-                "export interface Box { inner: { shut(a: string): void } }\nexport class Door { shut(): void {} }\nexport function k(b: Box) {\n  b.inner.shut('x'); // mf-nested\n}\n",
+                "export interface Box { inner: { shut(a: string): void } }\nexport class Door { shut(): void {} }\nexport class Lid { shut(n: number): void {} }\nexport function k(b: Box) {\n  b.inner.shut('x'); // mf-nested\n}\n",
             ),
         ],
         checks: &[
             Has("View", "// mf-new", "exact"),
             Has("View.render", "// mf-call", "exact"),
-            Not("Door.shut", "// mf-nested", ""),
+            // tsc 6.0.3: a `Door` fits `inner`, a `Lid` does not.
+            Has(
+                "Door.shut",
+                "// mf-nested",
+                "probable: object type by structure",
+            ),
+            Not("Lid.shut", "// mf-nested", ""),
         ],
     },
     // `declare class`-less names are a library's: an owner of the repository's that shares only
@@ -2730,14 +2758,34 @@ export function go(x: any, given: () => void) {
             Has("In.save", "// full", "exact: In"),
         ],
     },
-    // An object type names no class; a created library type keeps its arguments.
+    // tsc 6.0.3: a `Repo` fits `{ save(): void }`, not a type with a member it lacks or an index
+    // signature, nor does a private, static or longer `save`; a created library type keeps its
+    // arguments.
     Case {
         lang: "ts-object-type-and-created-promise",
         files: &[(
             "a.ts",
             r#"export class Repo { save(): void {} }
+export class Hidden { private save(): void {} }
+export class Shared { static save(): void {} }
+export class Longer { save(n: number): void {} }
 export function take(d: { save(): void }) {
   d.save(); // object
+}
+export function bound<T extends { save(): void; note?: string }>(d: T) {
+  d.save(); // constraint
+}
+export function more(d: { save(): void; load(): void }) {
+  d.save(); // more
+}
+export function loose(d: { save?(): void }) {
+  d.save?.(); // loose
+}
+export function weak(d: { save?(): void } & { note?: string }) {
+  d.save?.(); // weak
+}
+export function open(d: { save(): void; [k: string]: unknown }) {
+  d.save(); // open
 }
 export function go(o: Repo) {
   new Promise<Repo>(res => res(o)).then(r => r.save()); // promised
@@ -2747,7 +2795,23 @@ export function go(o: Repo) {
         )],
         checks: &[
             Has("save", "// object", "probable"),
-            Not("Repo.save", "// object", ""),
+            Has(
+                "Repo.save",
+                "// object",
+                "probable: object type by structure",
+            ),
+            Has(
+                "Repo.save",
+                "// constraint",
+                "probable: object type by structure",
+            ),
+            Not("Repo.save", "// more", ""),
+            Not("Repo.save", "// loose", ""),
+            Not("Repo.save", "// weak", ""),
+            Not("Repo.save", "// open", ""),
+            Not("Hidden.save", "// object", ""),
+            Not("Shared.save", "// object", ""),
+            Not("Longer.save", "// object", ""),
             Has("Repo.save", "// promised", "exact: Repo"),
             Has("save", "// untyped-set", "unresolved"),
         ],
@@ -3340,7 +3404,11 @@ void hidden(Sub s) { s.first()->go(5); }
             Not("Base.f", "d.Derived::f(2)", ""),
             Has("Base.f", "this->Base::f(3)", "exact"),
             Not("Derived.f", "this->Base::f(3)", ""),
-            Has("Q.send", "sender()->send(4)", "unresolved"),
+            Has(
+                "Q.send",
+                "sender()->send(4)",
+                "probable: receiver of unknown type",
+            ),
         ],
     },
     // A `\` before CRLF continues a preprocessor line; `typedef Repo* RP` aliases `Repo`.
@@ -10959,7 +11027,11 @@ func Run() {
         ],
         checks: &[
             Has("Reader.Fetch", "i.st.Fetch(id)", "exact"),
-            Has("Reader.Fetch", "pick(v).Fetch(1)", "unresolved"),
+            Has(
+                "Reader.Fetch",
+                "pick(v).Fetch(1)",
+                "probable: receiver of unknown type",
+            ),
             Has("Reader.Fetch", "c.Store.Fetch(id)", "exact"),
         ],
     },
@@ -10969,7 +11041,11 @@ func Run() {
             "src/lib.rs",
             "pub struct Ledger;\n\nimpl Ledger {\n    pub fn settle_all(&self) {}\n}\n\npub fn run(s: &str) {\n    let l = serde_json::from_str(s).unwrap();\n    l.settle_all();\n}\n",
         )],
-        checks: &[Has("Ledger.settle_all", "l.settle_all()", "unresolved")],
+        checks: &[Has(
+            "Ledger.settle_all",
+            "l.settle_all()",
+            "probable: receiver of unknown type",
+        )],
     },
     Case {
         lang: "go-library-supertype-and-twin-package",
@@ -15894,7 +15970,11 @@ export function c() { return C().render() /*component*/ }
                 "import { fetch } from './net'\nexport async function f() { (await fetch()).save() /*imported*/ }\n",
             ),
         ],
-        checks: &[Out("Repo.save", "1 on a receiver of unknown type")],
+        checks: &[Has(
+            "Repo.save",
+            "/*imported*/",
+            "probable: receiver of unknown type",
+        )],
     },
     Case {
         lang: "ts-fetch-response-of-the-repository",
@@ -15929,6 +16009,89 @@ export function c() { return C().render() /*component*/ }
         ],
         checks: &[Has("El.render", "/*two*/", "probable")],
     },
+    // `Type.member` on a receiver of unknown type: a row while no unrelated type has the member,
+    // else a counted place. An override is no rival; a Rails association is one, and so is a
+    // library's own member.
+    Case {
+        lang: "ruby-sole-type-with-the-member",
+        files: &[
+            (
+                "run.rb",
+                "def run(s)\n  s.bump_score(1) # r-only\n  s.shown_at # r-attr\n  s.shared_one # r-shared\n  s.stories # r-macro\n  s.close # r-library\nend\ndef typed\n  Story.new.bump_score(2) # r-typed\nend\n",
+            ),
+            (
+                "story.rb",
+                "class Story\n  attr_accessor :shown_at\n  def bump_score(n) = n\n  def shared_one = 1\n  def close = 1\nend\nclass Feature < Story\n  def bump_score(n) = n + 1\nend\nclass Rival\n  def shared_one = 2\nend\nclass Domain\n  def stories = []\nend\nclass Tag\n  has_many :stories, through: :taggings\nend\n",
+            ),
+        ],
+        checks: &[
+            Has("Story.bump_score", "# r-typed", "exact: Story"),
+            Has(
+                "Story.bump_score",
+                "# r-only",
+                "probable: receiver of unknown type, no other type defines the name",
+            ),
+            NoOut("Story.bump_score", "on a receiver of unknown type"),
+            Has(
+                "Story.shown_at",
+                "# r-attr",
+                "probable: receiver of unknown type, no other type defines the name",
+            ),
+            Not("Story.shared_one", "# r-shared", ""),
+            Out("Story.shared_one", "1 on a receiver of unknown type"),
+            Def("Tag.stories", "has_many :stories"),
+            Not("Domain.stories", "# r-macro", ""),
+            Out("Domain.stories", "1 on a receiver of unknown type"),
+            Not("Story.close", "# r-library", ""),
+            Out("Story.close", "1 on a receiver of unknown type"),
+        ],
+    },
+    Case {
+        lang: "csharp-sole-type-with-the-member",
+        files: &[(
+            "a.cs",
+            "public class Story {\n  public int ShownAt;\n  public virtual void BumpScore(int n) {}\n  public void SharedOne() {}\n}\npublic class Feature : Story {\n  public override void BumpScore(int n) {}\n}\npublic class Rival { public void SharedOne() {} }\nclass R {\n  void Run(Story t) {\n    var s = Ext.Make();\n    s.BumpScore(1); // c-only\n    var x = s.ShownAt; // c-field\n    s.SharedOne(); // c-shared\n    t.BumpScore(2); // c-typed\n  }\n}\n",
+        )],
+        checks: &[
+            Has("Story.BumpScore", "// c-typed", "exact: Story"),
+            Has(
+                "Story.BumpScore",
+                "// c-only",
+                "probable: receiver of unknown type, no other type defines the name",
+            ),
+            Has(
+                "Story.ShownAt",
+                "// c-field",
+                "probable: receiver of unknown type, no other type defines the name",
+            ),
+            Not("Story.SharedOne", "// c-shared", ""),
+            Out("Story.SharedOne", "1 on a receiver of unknown type"),
+            // Which overload it means is not known.
+            Has("Story.BumpScore(int)", "// c-only", "unresolved receiver"),
+        ],
+    },
+    Case {
+        lang: "php-sole-type-with-the-member",
+        files: &[(
+            "a.php",
+            "<?php\nclass Story {\n  public $shownAt;\n  function bumpScore($n) {}\n  function sharedOne() {}\n}\nclass Rival { function sharedOne() {} }\nfunction run($s, Story $t) {\n  $s->bumpScore(1); // p-only\n  $s->shownAt; // p-field\n  $s->sharedOne(); // p-shared\n  $t->bumpScore(2); // p-typed\n}\n",
+        )],
+        checks: &[
+            Has("Story.bumpScore", "// p-typed", "exact: Story"),
+            Has(
+                "Story.bumpScore",
+                "// p-only",
+                "probable: receiver of unknown type, no other type defines the name",
+            ),
+            Has(
+                "Story.shownAt",
+                "// p-field",
+                "probable: receiver of unknown type, no other type defines the name",
+            ),
+            Not("Story.sharedOne", "// p-shared", ""),
+            Out("Story.sharedOne", "1 on a receiver of unknown type"),
+        ],
+    },
     // Two terms of one name: the places of both languages; a call the bare name lists is not
     // repeated among them.
     Case {
@@ -15936,7 +16099,7 @@ export function c() { return C().render() /*component*/ }
         files: &[
             (
                 "a.ts",
-                "export class A { save(): void {} }\nexport function u(x: any) { x.save(); x.save() }\n",
+                "export class A { save(): void {} }\nexport function u(x: any) { x.save(); x.save() }\nexport class A2 { save(): void {} }\n",
             ),
             (
                 "b.dart",
@@ -18093,7 +18256,7 @@ class Ctl {
         ],
     },
     // The JDK's maps, for callers and for callees (whose receivers the rules type too). A type
-    // parameter nothing binds is no type: the call is listed unresolved, not left out.
+    // parameter nothing binds is no type: the call is listed as a guess, not left out.
     Case {
         lang: "java-map-views-and-callee-receivers",
         files: &[(
@@ -18114,8 +18277,16 @@ class Box<V extends Node> { List<V> all; void each() { all.forEach(b -> b.hit())
             Has("Node.hit", "v -> v.hit()", "exact"),
             Has("Node.hit", "e.getValue().hit()", "exact"),
             Has("Node.hit", "k.keySet()", "exact"),
-            Has("Node.hit", "x -> x.hit()", "unresolved"),
-            Has("Node.hit", "b -> b.hit()", "unresolved"),
+            Has(
+                "Node.hit",
+                "x -> x.hit()",
+                "probable: receiver of unknown type",
+            ),
+            Has(
+                "Node.hit",
+                "b -> b.hit()",
+                "probable: receiver of unknown type",
+            ),
             Out("Uses.views", "Node.hit():2"),
             Out("Uses.entries", "Node.hit():2"),
             Out("Uses.keys", "Node.hit():2"),

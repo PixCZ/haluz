@@ -48,6 +48,33 @@ use crate::resolve::{Confidence, in_module, module_dir_name};
 pub(super) use self::dart::dart_combinator;
 pub(super) use self::homes::{ANY, DartLib, FileCtx, Homes, LIB};
 
+/// Whether a collection, optional, string or the like of a language's library has a member of
+/// this name, by the lists kept for the element types; a list kept for one language stands for
+/// those without their own.
+pub(super) fn library_member(name: &str) -> bool {
+    [
+        tables::COLLECTION_OWN_METHODS,
+        tables::ELEMENT_PRESERVING_METHODS,
+        tables::CS_OBJECT_METHODS,
+        tables::CS_ELEMENT,
+        tables::CS_DICT_VALUE,
+        tables::CS_SEQUENCE,
+        tables::CS_STRING_STRING,
+        crate::lang::ELEMENT_LAMBDA_METHODS,
+        crate::lang::COMPARATOR_METHODS,
+        crate::impact::GENERIC_BARE_NAMES,
+        tables::TRIVIAL_CALLEE_NAMES,
+        ELEM_METHODS,
+        PASSTHROUGH,
+        RUST_COLL_OWN,
+    ]
+    .iter()
+    .copied()
+    .chain(tables::CS_FRAMEWORK_TYPES.iter().map(|t| t.3))
+    .any(|l| l.iter().any(|m| m.eq_ignore_ascii_case(name)))
+        || ts::array_own(name)
+}
+
 /// The languages one query's rules see together, and their switches.
 pub(super) fn family(l: LangId) -> (&'static [LangId], Flags) {
     use LangId::*;

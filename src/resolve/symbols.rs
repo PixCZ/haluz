@@ -3,6 +3,9 @@
 
 use super::*;
 
+/// How many calls on a receiver of unknown type one answer lists as guesses of the asked member.
+const MAX_SOLE_ROWS: usize = 20;
+
 impl QuerySession {
     pub(super) fn explore_file_outline(
         &mut self,
@@ -385,7 +388,7 @@ impl QuerySession {
             defs.retain(meant);
             field_defs.retain(meant);
         }
-        let (mut calls, mut filtered_out, mut unresolved_at) = self.match_symbol_calls(
+        let (mut calls, mut filtered_out, mut unresolved) = self.match_symbol_calls(
             &candidates,
             symbol,
             owner_type,
@@ -398,7 +401,7 @@ impl QuerySession {
         );
         // The rules list the calls of the name and, for a Java field, of its accessors.
         for name in std::iter::once(symbol).chain(accessors.iter().map(String::as_str)) {
-            let (out, unresolved) = self.apply_rules(
+            let (out, untyped) = self.apply_rules(
                 owner_type,
                 name,
                 &defs,
@@ -407,7 +410,7 @@ impl QuerySession {
                 twins.as_ref().map(|t| t.meant.as_str()),
             );
             filtered_out += out;
-            unresolved_at.extend(unresolved);
+            unresolved.extend(untyped);
         }
 
         if arg_types.is_none() {
@@ -467,14 +470,46 @@ impl QuerySession {
             unplaced = unexplained;
             unsearched_lang = lang;
         }
-        // Accesses on a receiver of unknown type, as calls on one: rows of a bare name, only
-        // counted and placed for `Type.field`.
+        // Accesses on a receiver of unknown type, as calls on one: rows of a bare name, and of
+        // `Type.field` when no other type has the name; else only counted and placed.
         unknown.retain(|u| !(calls.iter()).any(|c| c.line == u.line && c.path == u.path));
         if owner_type.is_none() {
             calls.extend(unknown);
         } else {
+            let names = accessors.iter().map(String::as_str).chain([symbol]);
+            let family = |o: &str, ci| {
+                set_contains(&exact_types, o, ci) || set_contains(&hierarchy_types, o, ci)
+            };
+            let rivals =
+                self.rival_langs(names, &defs, arg_types.is_some(), twins.as_ref(), family);
+            let only = |c: &MatchedCall| {
+                let lang = self.files.get(&c.path).map(|f| f.lang);
+                (rivals.as_ref().zip(lang)).is_some_and(|(r, l)| !r.iter().any(|&r| l.can_call(r)))
+            };
+            // A field without a definition is met as a call and as an access.
+            unknown.retain(|u| {
+                !(only(u) && (unresolved.iter()).any(|c| c.line == u.line && c.path == u.path))
+            });
             filtered_out += unknown.len();
-            unresolved_at.extend(unknown.into_iter().map(|u| (u.path, u.line)));
+            unresolved.extend(unknown);
+            // Past a screenful the name is a common one (a library's, a column's): such calls
+            // stay counted places, where rows would bury the answer under guesses.
+            let guesses = (unresolved.iter().filter(|c| only(c)).count())
+                + (calls.iter())
+                    .filter(|c| c.reason == UNKNOWN_RECEIVER && only(c))
+                    .count();
+            let only = |c: &MatchedCall| guesses <= MAX_SOLE_ROWS && only(c);
+            let (mut sole, rest): (Vec<_>, Vec<_>) = unresolved.into_iter().partition(only);
+            unresolved = rest;
+            filtered_out = filtered_out.saturating_sub(sole.len());
+            // The rules list some of these themselves.
+            let listed = (calls.iter_mut()).filter(|c| c.reason == UNKNOWN_RECEIVER && only(c));
+            for c in listed.chain(&mut sole) {
+                c.confidence = Confidence::Probable;
+                c.reason = format!("{UNKNOWN_RECEIVER}, no other type defines the name");
+                c.sort_rank = u8::MAX;
+            }
+            calls.extend(sole);
         }
 
         // `.user-card` asks for the class and `<user-card>` for the tag: in a template, the
@@ -504,6 +539,7 @@ impl QuerySession {
         calls.sort_by(|a, b| {
             a.confidence
                 .cmp(&b.confidence)
+                .then_with(|| a.sort_rank.cmp(&b.sort_rank))
                 .then_with(|| a.path.cmp(&b.path))
                 .then_with(|| a.line.cmp(&b.line))
         });
@@ -530,6 +566,8 @@ impl QuerySession {
                 ResultKind::Calls,
             )
             .with_callee_defs(callee_defs, domain_callees);
+        let unresolved_at: Vec<(PathBuf, usize)> =
+            (unresolved.into_iter()).map(|u| (u.path, u.line)).collect();
         res.unresolved_out = unresolved_at.len() + unplaced.len();
         let mut left = self.unclassified(symbol, &defs, &[], &calls);
         self.account_judged_calls(&mut left, symbol, &candidates, &defs);
@@ -560,6 +598,59 @@ impl QuerySession {
         })
         .or(res.uses_note.take());
         Ok(res)
+    }
+
+    /// The languages where a type outside the queried `family` has a member of one of `names`, so
+    /// that a receiver of unknown type may be one; none known when the files naming it were not
+    /// all read, a library's own type may be the receiver as well, or the query asks for one overload
+    /// (`typed_args`) and nothing tells which one the call means.
+    fn rival_langs<'n>(
+        &self,
+        names: impl Iterator<Item = &'n str> + Clone,
+        defs: &[MatchedDef],
+        typed_args: bool,
+        twins: Option<&Twins>,
+        family: impl Fn(&str, bool) -> bool,
+    ) -> Option<HashSet<LangId>> {
+        let member = defs.iter().any(|d| d.def.owner_type.is_some());
+        let unread = self.rules_unjudged || self.naming.1 || crate::search::cancelled();
+        if !member || unread || typed_args || names.clone().any(rules::library_member) {
+            return None;
+        }
+        let mut out = HashSet::new();
+        for (path, f) in &self.files {
+            let ci = f.lang.is_case_insensitive();
+            let named = |n: &str| names.clone().any(|m| eq_name(n, m, ci));
+            let twin = |o: &str, span: &Span| {
+                twins.is_some_and(|tw| {
+                    o == tw.owner
+                        && (self.owner_home(path, o, Some(span))).is_some_and(|h| h != tw.meant)
+                })
+            };
+            let other = |o: &str, span: &Span| !family(o, ci) || twin(o, span);
+            // An extension method is its static class's too, and one of the queried ones.
+            let queried = |s: &SymbolDef| {
+                (defs.iter()).any(|d| d.path == *path && d.def.span.start_byte == s.span.start_byte)
+            };
+            let methods = f.symbols.iter().any(|s| {
+                named(&s.name)
+                    && (s.owner_type.as_deref()).is_some_and(|o| other(o, &s.span))
+                    && !queried(s)
+            });
+            // A table's column and a configuration's key are no type's members.
+            let typed = f.lang != LangId::Sql && !f.lang.is_config();
+            if typed
+                && (methods
+                    || (f.types.iter()).any(|t| {
+                        t.fields
+                            .iter()
+                            .any(|x| named(&x.name) && other(&t.name, &x.span))
+                    }))
+            {
+                out.insert(f.lang);
+            }
+        }
+        Some(out)
     }
 
     /// `explore_symbol` of `owner.symbol`, written `term`. A nested object literal is recorded

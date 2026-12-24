@@ -78,7 +78,7 @@ class User {
     for (C1 x = new C1(); x != null; x = null) x.M(); // @ scope-3 C1.M=exact C2.M=absent
   }
   public static string NameOf() {
-    return nameof(C1.M); // @ nameof-1 C1.M=absent
+    return nameof(C1.M); // @ nameof-1 C1.M=unresolved
   }
 }
 static class Program {

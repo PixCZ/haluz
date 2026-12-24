@@ -54,6 +54,7 @@ pub(super) struct Sig {
 pub(super) struct Member {
     pub(super) name: String,
     pub(super) ty: Ty,
+    pub(super) optional: bool,
 }
 
 /// Where a text is written, and the type parameters in scope there with their bounds.
@@ -481,6 +482,7 @@ pub(super) fn object(body: &str, sc: &Scope<'_>, nest: u8) -> Ty {
                 out.push(Member {
                     name: "[]".to_string(),
                     ty: parse_at(val, sc, nest + 1),
+                    optional: false,
                 });
             }
             continue;
@@ -509,6 +511,7 @@ pub(super) fn object(body: &str, sc: &Scope<'_>, nest: u8) -> Ty {
         out.push(Member {
             name: name.to_string(),
             ty,
+            optional: m[end..].starts_with('?'),
         });
     }
     Ty::Obj(Rc::new(out))
@@ -572,6 +575,7 @@ fn subst_at(t: &Ty, env: &Env, nest: u8, left: &Cell<usize>) -> Ty {
                 .map(|m| Member {
                     name: m.name.clone(),
                     ty: go(&m.ty),
+                    optional: m.optional,
                 })
                 .collect(),
         )),

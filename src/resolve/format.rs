@@ -630,6 +630,7 @@ impl QuerySession {
                     .take_while(|(a, b)| a == b)
                     .count();
                 (
+                    c.reason.starts_with(UNKNOWN_RECEIVER),
                     c.path != *pref,
                     c.confidence,
                     c.sort_rank,
@@ -779,7 +780,7 @@ impl QuerySession {
                 .collect();
             // Rows of unknown receivers do not crowd out the tests' exact ones. Impact asks for
             // more rows than the default on its own, not on the caller's behalf.
-            let test_cap = if prod_calls.iter().all(|c| c.reason == UNKNOWN_RECEIVER)
+            let test_cap = if (prod_calls.iter()).all(|c| c.reason.starts_with(UNKNOWN_RECEIVER))
                 || (max_results > DEFAULT_MAX_RESULTS && !EXPLICIT_MEMBERS.get())
             {
                 max_results

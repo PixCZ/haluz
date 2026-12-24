@@ -7648,6 +7648,7 @@ fn header_admits_calls_whose_receiver_type_is_unknown() {
 fn unknown_receiver_calls_are_listed_by_file() {
     let fx = TempFixture::new("header_unknown_files");
     fx.write("a.ts", "export class A {\n  gone(x: number) {}\n}\n");
+    fx.write("z.ts", "export class Z {\n  gone() {}\n}\n");
     let calls = |n| {
         format!(
             "export function u(a: any) {{\n{}}}\n",
@@ -7670,10 +7671,42 @@ fn unknown_receiver_calls_are_listed_by_file() {
     // From a subdirectory the places are written from the repository root, as call rows are.
     fx.write(".git/HEAD", "ref: refs/heads/main\n");
     fx.write("src/a.ts", "export class S {\n  sub(x: number) {}\n}\n");
+    fx.write("src/z.ts", "export class Z {\n  sub() {}\n}\n");
     fx.write("src/u.ts", "export function u(a: any) {\n  a.sub(1);\n}\n");
     let text = run_explore(&fx.path().join("src"), "S.sub");
     let section = "## Receiver of unknown type\n- src/u.ts:2\n";
     assert!(text.contains(section), "{text}");
+}
+
+/// Rows listed only because no other type has the name fill what the stronger rows leave.
+#[test]
+fn unknown_receiver_rows_come_after_the_cap_of_stronger_ones() {
+    let fx = TempFixture::new("unknown_rows_cap");
+    fx.write(
+        "a.py",
+        "def a(x):\n    x.gone()\n    x.gone()\n    x.gone()\n",
+    );
+    fx.write(
+        "z.py",
+        "class A:\n    def gone(self): pass\n\ndef z(a: A):\n    a.gone()\n    a.gone()\n",
+    );
+    let rows = |max_results| {
+        let text = explore(&ExploreRequest {
+            query: "A.gone".to_string(),
+            path: fx.path().to_path_buf(),
+            max_results,
+            include_source: false,
+        })
+        .expect("query succeeds");
+        assert!(text.contains("5 call(s)"), "{text}");
+        (
+            text.matches("- z.py:").count(),
+            text.matches("- a.py:").count(),
+        )
+    };
+    // The definition is a `z.py` line too.
+    assert_eq!(rows(2), (3, 0));
+    assert_eq!(rows(3), (3, 1));
 }
 
 /// Lines that name the symbol and got no row are counted, so that `0 call(s)` never stands alone.
@@ -7785,16 +7818,28 @@ fn a_dropped_row_leaves_its_line_unclassified() {
 /// Calls on a receiver of unknown type may be callers: they raise the level as callers do.
 #[test]
 fn impact_level_counts_calls_whose_receiver_type_is_unknown() {
-    let level = |file: &str, calls: usize| {
+    let level_beside = |other: &str, file: &str, calls: usize| {
         let fx = TempFixture::new("impact_level_unknown");
         fx.write("a.ts", "export class A {\n  gone(x: number) {}\n}\n");
+        fx.write(
+            "z.ts",
+            &format!("export class Z {{\n  {other}() {{}}\n}}\n"),
+        );
         let body = "  a.gone(1);\n".repeat(calls);
         fx.write(file, &format!("export function u(a: any) {{\n{body}}}\n"));
         let res = haluz::impact::run_impact_query("impact A.gone", fx.path(), 50, None)
             .expect("impact query succeeds");
         let t = &res.targets[0];
-        assert_eq!((t.total_direct, t.unresolved_calls), (0, calls), "{res:?}");
-        res.blast_radius
+        (t.total_direct, t.unresolved_calls, res.blast_radius)
+    };
+    let level = |file: &str, calls: usize| {
+        let (direct, counted, level) = level_beside("gone", file, calls);
+        assert_eq!((direct, counted), (0, calls));
+        // Listed because no other type has the name, they weigh the same.
+        let (direct, counted, listed) = level_beside("other", file, calls);
+        let direct_calls = if file.contains(".test.") { 0 } else { calls };
+        assert_eq!((direct, counted, &listed), (direct_calls, 0, &level));
+        level
     };
     assert_eq!(level("u.ts", 5), "low");
     assert_eq!(level("u.ts", 6), "medium");
@@ -7816,11 +7861,26 @@ fn impact_level_counts_calls_whose_receiver_type_is_unknown() {
     assert_eq!(res.blast_radius, "low", "{res:?}");
 }
 
+/// A caller listed on a receiver of unknown type is a guess at every depth: its own are not.
+#[test]
+fn impact_does_not_follow_callers_with_an_unknown_receiver() {
+    let fx = TempFixture::new("impact_unknown_hops");
+    fx.write(
+        "a.py",
+        "class A:\n    def gone(self): pass\n\nclass B:\n    def pass_on(self, a: A):\n        a.gone()\n\ndef middle(x):\n    x.pass_on(1)\n\ndef outermost():\n    middle(2)\n",
+    );
+    let res = haluz::impact::run_impact_query("impact depth=3 A.gone", fx.path(), 50, None)
+        .expect("impact query succeeds");
+    let t = &res.targets[0];
+    assert_eq!((t.total_direct, t.total_transitive), (1, 1), "{res:?}");
+}
+
 /// `--json`, the worker and `--rows` give the places the text answer lists.
 #[test]
 fn unknown_receiver_places_reach_json_and_rows() {
     let fx = TempFixture::new("unknown_places_json");
     fx.write("a.ts", "export class A {\n  gone(x: number) {}\n}\n");
+    fx.write("z.ts", "export class Z {\n  gone() {}\n}\n");
     fx.write("a.test.ts", "function t(a: any) { a.gone(1); }\n");
     fx.write(
         "b.ts",

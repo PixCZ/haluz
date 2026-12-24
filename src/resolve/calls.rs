@@ -1,6 +1,5 @@
 //! Matching the calls, method references and field accesses of a symbol in candidate files.
 
-use super::session::Places;
 use super::*;
 
 /// What every call of the queried name is judged against.
@@ -47,7 +46,7 @@ impl QuerySession {
         hierarchy_types: &HashSet<String>,
         accessors: &[String],
         twins: Option<&Twins>,
-    ) -> (Vec<MatchedCall>, usize, Places) {
+    ) -> (Vec<MatchedCall>, usize, Vec<MatchedCall>) {
         let wanted = |name: &str, ci: bool| {
             eq_name(name, symbol, ci) || accessors.iter().any(|a| eq_name(name, a, ci))
         };
@@ -165,7 +164,9 @@ impl QuerySession {
                     CallVerdict::Drop(unresolved) => {
                         filtered_out += 1;
                         if unresolved {
-                            unresolved_out.push((path.clone(), call.line));
+                            let reason = UNKNOWN_RECEIVER.to_string();
+                            let row = self.call_row(&facts, call, Confidence::Unresolved, reason);
+                            unresolved_out.push(row);
                         }
                     }
                 }
@@ -216,7 +217,7 @@ impl QuerySession {
         calls: &mut Vec<MatchedCall>,
         arg_types: Option<&[String]>,
         meant: Option<&str>,
-    ) -> (usize, Places) {
+    ) -> (usize, Vec<MatchedCall>) {
         let (langs, headers) = self.rules_scope(defs);
         // One pass per family: a C header's calls go with C++'s.
         let mut fams: Vec<LangId> = (self.files.values())
@@ -290,7 +291,7 @@ impl QuerySession {
         calls: &mut Vec<MatchedCall>,
         arg_types: Option<&[String]>,
         meant: Option<&str>,
-    ) -> (usize, Places) {
+    ) -> (usize, Vec<MatchedCall>) {
         self.rules_cut |= self.rules_unjudged;
         // Java `X.X` with no written constructor: the query is answered as the type's.
         if lang == LangId::Java
@@ -879,20 +880,7 @@ impl QuerySession {
             }
         }
 
-        let enclosing = enclosing_label(facts, call);
-
-        let matched = MatchedCall {
-            path: path.clone(),
-            line: call.line,
-            enclosing,
-            confidence,
-            reason,
-            snippet: self.call_snippet(path, call.byte_offset, call.line),
-            sort_rank: 0,
-            arity: (!call.args.iter().any(|a| matches!(a, ArgExpr::Named { .. })))
-                .then_some(call.args.len()),
-        };
-        CallVerdict::Keep(matched)
+        CallVerdict::Keep(self.call_row(facts, call, confidence, reason))
     }
 
     /// C# and Java: what a signature query (`Ov.F(A)`) competes among: every same-named method

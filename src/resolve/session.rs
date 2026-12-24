@@ -785,37 +785,40 @@ impl QuerySession {
         symbol: &str,
         lang: LangId,
         only: rules::Only<'_>,
-    ) -> (Vec<(usize, MatchedCall)>, Places) {
+    ) -> (Vec<(usize, MatchedCall)>, Vec<MatchedCall>) {
         let (rows, unresolved) = self.rule_rows(owner, symbol, lang, only);
-        let calls: Vec<(usize, MatchedCall)> = (rows.into_iter())
-            .filter_map(|(path, ci, confidence, reason)| {
-                let f = self.files.get(&path)?;
-                // Go: a method value's index follows the calls'.
-                let call = (f.calls.get(ci))
-                    .or_else(|| f.method_refs.get(ci.checked_sub(f.calls.len())?))?;
-                let c = MatchedCall {
-                    path: f.path.clone(),
-                    line: call.line,
-                    enclosing: enclosing_label(f, call),
-                    confidence,
-                    reason,
-                    snippet: self.call_snippet(&f.path, call.byte_offset, call.line),
-                    sort_rank: 0,
-                    arity: (!call.args.iter().any(|a| matches!(a, ArgExpr::Named { .. })))
-                        .then_some(call.args.len()),
-                };
-                Some((ci, c))
-            })
-            .collect();
+        let row = |(path, ci, confidence, reason): RuleRow| {
+            let f = self.files.get(&path)?;
+            // Go: a method value's index follows the calls'.
+            let call =
+                (f.calls.get(ci)).or_else(|| f.method_refs.get(ci.checked_sub(f.calls.len())?))?;
+            Some((ci, self.call_row(f, call, confidence, reason)))
+        };
         let unresolved = (unresolved.into_iter())
-            .filter_map(|(path, ci)| {
-                let f = self.files.get(&path)?;
-                let call = (f.calls.get(ci))
-                    .or_else(|| f.method_refs.get(ci.checked_sub(f.calls.len())?))?;
-                Some((f.path.clone(), call.line))
-            })
+            .map(|(path, ci)| (path, ci, Confidence::Unresolved, UNKNOWN_RECEIVER.into()))
+            .filter_map(|r| Some(row(r)?.1))
             .collect();
-        (calls, unresolved)
+        (rows.into_iter().filter_map(row).collect(), unresolved)
+    }
+
+    pub(super) fn call_row(
+        &self,
+        f: &FileFacts,
+        call: &CallSite,
+        confidence: Confidence,
+        reason: String,
+    ) -> MatchedCall {
+        MatchedCall {
+            path: f.path.clone(),
+            line: call.line,
+            enclosing: enclosing_label(f, call),
+            confidence,
+            reason,
+            snippet: self.call_snippet(&f.path, call.byte_offset, call.line),
+            sort_rank: 0,
+            arity: (!call.args.iter().any(|a| matches!(a, ArgExpr::Named { .. })))
+                .then_some(call.args.len()),
+        }
     }
 
     /// The rules' rows for [`QuerySession::rule_calls`] or, with `only.asks`, the types

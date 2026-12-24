@@ -29,8 +29,8 @@ For five languages, every rule of the language specification that decides what a
 | Language   | Rules | Accounted for |
 | ---------- | ----- | ------------- |
 | Go         | 157   | 157           |
-| C#         | 192   | 191           |
-| TypeScript | 158   | 156           |
+| C#         | 192   | 192           |
+| TypeScript | 158   | 158           |
 | Java       | 147   | 147           |
 | Rust       | 113   | 109           |
 
@@ -173,7 +173,7 @@ A query of several names leaves out words it reads as part of a sentence (`find`
 
 Locations only (`--no-source`, `include_source: false`) print a call's source line only under `probable` and `unresolved` rows and under text matches, and the outline of a source file names a function or method by kind and name without its signature (constants, and files whose lines are the content — CSS, HTML, SQL, Markdown, Protobuf, configuration — keep the line). Definitions only (`--no-calls`, `include_calls: false`) leave out calls, usages, tests and callees; the heading still counts them, and a text search keeps its matches. `--rows` prints just the rows of calls, usages, tests and matches, one per line with their `[confidence: reason]`, then the places of calls on a receiver of unknown type (`path:line [receiver of unknown type]`), for `grep` and scripts.
 
-A `Type.method` answer lists the calls whose receiver is known to be that type. Calls of the same name on a receiver whose type could not be determined are not mixed in: the header counts them (`N on a receiver of unknown type`) and a `## Receiver of unknown type` section gives their places, one `path:line, line` row per file (`154 x2` for two calls on a line), so they can be checked by hand; `--json` and the worker give them as `unresolved_at` (`[{"path":..,"lines":[..]}]`) and their count as `unresolved_out`. Reads and writes of a `Type.field` are treated the same, one per line.
+A `Type.method` answer lists the calls whose receiver is known to be that type. Calls of the same name on a receiver whose type could not be determined follow them under `[probable: receiver of unknown type, no other type defines the name]` when no unrelated type in the repository has a member of that name and it is not a common library name (`close`, `push`). Otherwise they are not mixed in: the header counts them (`N on a receiver of unknown type`) and a `## Receiver of unknown type` section gives their places, one `path:line, line` row per file (`154 x2` for two calls on a line), so they can be checked by hand; `--json` and the worker give them as `unresolved_at` (`[{"path":..,"lines":[..]}]`) and their count as `unresolved_out`. Reads and writes of a `Type.field` are treated the same, one per line.
 
 For scripts running many queries without per-query spawn overhead, start the sandboxed NDJSON stdin/stdout worker (`haluz json /path/to/repo`, optionally locked to `<ROOT>`) and send one `{"id":1,"query":"...","max_results":20,"include_source":false}` line per query; `{"id":2,"query":"impact","diff":"<unified diff>"}` answers as `haluz impact --diff - --json` does for that diff.
 

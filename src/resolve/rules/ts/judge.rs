@@ -592,13 +592,26 @@ impl<'a> Ts<'a> {
         let owners: Vec<usize> = q.owners.iter().copied().filter(class).collect();
         for p in parts {
             let p = self.norm(&p);
-            // `{ m(): void }` written in place names no type: it lists no class either.
-            let Some(d) = self.member(&p, q.symbol).and_then(|m| m.decl) else {
+            let Some(m) = self.member(&p, q.symbol) else {
                 continue;
             };
+            let all_optional = |t: &Ty| matches!(t, Ty::Obj(m) if m.iter().all(|m| m.optional));
+            let weak = match &p {
+                Ty::Inter(v) => v.iter().all(|t| all_optional(&self.norm(t))),
+                t => all_optional(t),
+            };
+            let (name, conf) = match (&m.decl, &p) {
+                (Some(_), Ty::Inst(d, _)) | (Some(d), _) => (self.decls[*d].name, conf),
+                // One of optional members only fits next to any class.
+                (None, _) if weak => continue,
+                // `{ m(): void }` written in place names no type: a step weaker than an
+                // interface. An object literal's function is its own.
+                (None, Ty::Obj(_) | Ty::Inter(_)) if matches!(self.norm(&m.ty), Ty::Sig(s) if s.params[..] != [Ty::Any] || !s.rest) => {
+                    ("object type", Confidence::Probable)
+                }
+                (None, _) => continue,
+            };
             if owners.iter().any(|o| self.conforms(*o, &p)) {
-                let d = if let Ty::Inst(d, _) = p { d } else { d };
-                let name = self.decls[d].name;
                 return Verdict::Hit(conf, format!("{name} by structure ({how})"));
             }
         }
