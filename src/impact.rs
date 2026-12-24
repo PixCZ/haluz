@@ -661,7 +661,7 @@ fn analyze_at_root(
 }
 
 fn path_lang(path: &str) -> Option<LangId> {
-    for_path(Path::new(path)).map(|l| l.id())
+    for_path(Path::new(path)).map(|l| l.id)
 }
 
 fn caller_lang_compatible(caller_path: &str, target_langs: &[LangId]) -> bool {

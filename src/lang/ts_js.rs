@@ -1,8 +1,7 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 use std::sync::Arc;
 
-use tree_sitter::{Language, Node, Tree};
+use tree_sitter::{Node, Tree};
 
 use crate::ir::{
     ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LangId, LocalBinding, MOD_NO_BODY,
@@ -14,70 +13,25 @@ use crate::lang::web::{
     extract_angular_decorator, extract_class_values, extract_returned_locals, is_test_hook_attr,
 };
 use crate::lang::{
-    LanguageLayer, NESTED_FN_KINDS, bind_typed_params, body_returns, branch_region,
-    callback_param_locals, compact_signature, constructor_call, decl_type_params,
-    element_lambda_locals, field_chain, find_enclosing_scope, memo_receiver, method_ref, named,
-    named_child_count, node_span, node_text, project_element, reassign, receiver_link,
-    top_level_scope, unwrap_parens, written_params, written_type, written_type_args,
+    NESTED_FN_KINDS, bind_typed_params, body_returns, branch_region, callback_param_locals,
+    compact_signature, constructor_call, decl_type_params, element_lambda_locals, field_chain,
+    find_enclosing_scope, memo_receiver, method_ref, named, named_child_count, node_span,
+    node_text, project_element, reassign, receiver_link, top_level_scope, unwrap_parens,
+    written_params, written_type, written_type_args,
 };
 use crate::text::is_ident_dollar;
-
-pub struct TypeScriptLayer;
-pub struct JavaScriptLayer;
-
-impl LanguageLayer for TypeScriptLayer {
-    fn id(&self) -> LangId {
-        LangId::TypeScript
-    }
-
-    fn extensions(&self) -> &'static [&'static str] {
-        &["ts", "tsx", "mts", "cts"]
-    }
-
-    fn ts_language(&self, ext: &str) -> Option<Language> {
-        Some(if ext.eq_ignore_ascii_case("tsx") {
-            tree_sitter_typescript::LANGUAGE_TSX.into()
-        } else {
-            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()
-        })
-    }
-
-    fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
-        extract_ts_js(LangId::TypeScript, path, source, tree)
-    }
-}
-
-impl LanguageLayer for JavaScriptLayer {
-    fn id(&self) -> LangId {
-        LangId::JavaScript
-    }
-
-    fn extensions(&self) -> &'static [&'static str] {
-        &["js", "jsx", "mjs", "cjs"]
-    }
-
-    fn ts_language(&self, _ext: &str) -> Option<Language> {
-        Some(tree_sitter_javascript::LANGUAGE.into())
-    }
-
-    fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
-        extract_ts_js(LangId::JavaScript, path, source, tree)
-    }
-}
 
 /// Marks an [`Import`] made by `import X = N.m`: the rest of `module_path` is the namespace `N`.
 pub const TS_NAMESPACE: &str = "namespace ";
 
-fn extract_ts_js(lang: LangId, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
-    let mut facts = FileFacts::empty(path, lang);
-    walk(tree.root_node(), source, None, None, &mut facts);
-    late_values(tree.root_node(), source, &mut facts);
-    name_computed_calls(tree.root_node(), source, &mut facts);
-    extract_returned_locals(tree.root_node(), source, &mut facts);
-    facts
+pub(super) fn extract(tree: &Tree, source: &[u8], facts: &mut FileFacts) {
+    walk(tree.root_node(), source, None, None, facts);
+    late_values(tree.root_node(), source, facts);
+    name_computed_calls(tree.root_node(), source, facts);
+    extract_returned_locals(tree.root_node(), source, facts);
 }
 
-fn walk(
+pub(super) fn walk(
     node: Node<'_>,
     src: &[u8],
     cur_type: Option<&str>,

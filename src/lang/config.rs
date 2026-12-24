@@ -3,13 +3,11 @@
 //! class, bean or another key is a use. Meant for `@Value("${server.port}")` and mapper XML, not
 //! for resolving types.
 
-use std::path::Path;
+use tree_sitter::{Node, Tree};
 
-use tree_sitter::{Language, Node, Tree};
-
-use crate::ir::{CallSite, FileFacts, LangId, ReceiverExpr, Span, SymbolDef, SymbolKind};
+use crate::ir::{CallSite, FileFacts, ReceiverExpr, Span, SymbolDef, SymbolKind};
 use crate::lang::embedded_sql::mapper_sql;
-use crate::lang::{LanguageLayer, node_text};
+use crate::lang::node_text;
 
 /// Lockfiles and generated dumps are not worth parsing: a key lookup never needs them.
 pub const MAX_CONFIG_BYTES: usize = 400_000;
@@ -20,65 +18,15 @@ pub struct XmlLayer;
 pub struct TomlLayer;
 pub struct PropertiesLayer;
 
-macro_rules! layer {
-    ($ty:ident, $id:ident, $exts:expr, $lang:expr, $walk:ident) => {
-        impl LanguageLayer for $ty {
-            fn id(&self) -> LangId {
-                LangId::$id
-            }
-            fn extensions(&self) -> &'static [&'static str] {
-                $exts
-            }
-            fn ts_language(&self, _ext: &str) -> Option<Language> {
-                Some($lang.into())
-            }
-            fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
-                let mut facts = FileFacts::empty(path, LangId::$id);
-                if source.len() <= MAX_CONFIG_BYTES {
-                    $walk(tree.root_node(), source, &mut Vec::new(), &mut facts);
-                    note_placeholders(source, &mut facts);
-                }
-                facts
-            }
-        }
-    };
-}
+pub(super) type Walk = fn(Node<'_>, &[u8], &mut Vec<String>, &mut FileFacts);
 
-layer!(
-    YamlLayer,
-    Yaml,
-    &["yaml", "yml"],
-    tree_sitter_yaml::LANGUAGE,
-    walk_yaml
-);
-layer!(
-    JsonLayer,
-    Json,
-    &["json", "jsonc"],
-    tree_sitter_json::LANGUAGE,
-    walk_json
-);
-layer!(
-    XmlLayer,
-    Xml,
-    &["xml"],
-    tree_sitter_xml::LANGUAGE_XML,
-    walk_xml
-);
-layer!(
-    TomlLayer,
-    Toml,
-    &["toml"],
-    tree_sitter_toml_ng::LANGUAGE,
-    walk_toml
-);
-layer!(
-    PropertiesLayer,
-    Properties,
-    &["properties"],
-    tree_sitter_properties::LANGUAGE,
-    walk_properties
-);
+/// `walk` over a file worth parsing, with the path of keys above it.
+pub(super) fn extract(walk: Walk, tree: &Tree, source: &[u8], facts: &mut FileFacts) {
+    if source.len() <= MAX_CONFIG_BYTES {
+        walk(tree.root_node(), source, &mut Vec::new(), facts);
+        note_placeholders(source, facts);
+    }
+}
 
 /// `${server.port}` and `${server.port:8080}` inside any value read the key `server.port`.
 fn note_placeholders(source: &[u8], facts: &mut FileFacts) {
@@ -169,7 +117,7 @@ fn unquote(s: &str) -> &str {
 /// `depends_on`).
 const YAML_REFERENCE_KEYS: &[&str] = &["needs", "extends", "dependencies", "depends_on"];
 
-fn walk_yaml(node: Node<'_>, src: &[u8], path: &mut Vec<String>, facts: &mut FileFacts) {
+pub(super) fn walk_yaml(node: Node<'_>, src: &[u8], path: &mut Vec<String>, facts: &mut FileFacts) {
     match node.kind() {
         // `{alpha: 1, beta: {gamma: 2}}` pairs are keys like the block ones.
         "block_mapping_pair" | "flow_pair" => {
@@ -213,7 +161,7 @@ fn yaml_reference_values(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
 
 // --- JSON -------------------------------------------------------------------------------
 
-fn walk_json(node: Node<'_>, src: &[u8], path: &mut Vec<String>, facts: &mut FileFacts) {
+pub(super) fn walk_json(node: Node<'_>, src: &[u8], path: &mut Vec<String>, facts: &mut FileFacts) {
     if node.kind() == "pair" {
         let key = node
             .child_by_field_name("key")
@@ -235,7 +183,12 @@ fn walk_json(node: Node<'_>, src: &[u8], path: &mut Vec<String>, facts: &mut Fil
 
 // --- TOML -------------------------------------------------------------------------------
 
-fn walk_toml(node: Node<'_>, src: &[u8], _path: &mut Vec<String>, facts: &mut FileFacts) {
+pub(super) fn walk_toml(
+    node: Node<'_>,
+    src: &[u8],
+    _path: &mut Vec<String>,
+    facts: &mut FileFacts,
+) {
     let mut table: Vec<String> = Vec::new();
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
@@ -297,7 +250,12 @@ fn toml_pair(pair: Node<'_>, src: &[u8], table: &[String], facts: &mut FileFacts
 
 // --- .properties ------------------------------------------------------------------------
 
-fn walk_properties(node: Node<'_>, src: &[u8], _path: &mut Vec<String>, facts: &mut FileFacts) {
+pub(super) fn walk_properties(
+    node: Node<'_>,
+    src: &[u8],
+    _path: &mut Vec<String>,
+    facts: &mut FileFacts,
+) {
     let mut cursor = node.walk();
     for prop in node
         .named_children(&mut cursor)
@@ -336,7 +294,7 @@ const XML_REFERENCE_ATTRS: &[&str] = &[
 /// The MyBatis elements that hold SQL.
 const MAPPER_SQL_TAGS: &[&str] = &["select", "insert", "update", "delete", "sql"];
 
-fn walk_xml(node: Node<'_>, src: &[u8], path: &mut Vec<String>, facts: &mut FileFacts) {
+pub(super) fn walk_xml(node: Node<'_>, src: &[u8], path: &mut Vec<String>, facts: &mut FileFacts) {
     walk_xml_in(node, src, path, InMapper::default(), facts);
 }
 

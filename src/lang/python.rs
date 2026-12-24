@@ -1,43 +1,19 @@
-use std::path::Path;
 use std::sync::Arc;
 
-use tree_sitter::{Language, Node, Tree};
+use tree_sitter::Node;
 
 use crate::ir::{
-    ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LangId, LocalBinding, MOD_FIXTURE,
-    ParamDef, PrimitiveType, ReceiverExpr, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef,
-    TypeSource, UNION, normalize_type_name, split_top_level,
+    ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LocalBinding, MOD_FIXTURE, ParamDef,
+    PrimitiveType, ReceiverExpr, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
+    UNION, normalize_type_name, split_top_level,
 };
 use crate::lang::{
-    LanguageLayer, compact_signature, find_enclosing_scope, memo_receiver, named,
-    named_child_count, node_span, node_text, reassign, receiver_link, top_level_scope,
-    unwrap_parens,
+    compact_signature, find_enclosing_scope, memo_receiver, named, named_child_count, node_span,
+    node_text, reassign, receiver_link, top_level_scope, unwrap_parens,
 };
 use crate::text::is_ident;
 
-pub struct PythonLayer;
-
-impl LanguageLayer for PythonLayer {
-    fn id(&self) -> LangId {
-        LangId::Python
-    }
-
-    fn extensions(&self) -> &'static [&'static str] {
-        &["py", "pyi"]
-    }
-
-    fn ts_language(&self, _ext: &str) -> Option<Language> {
-        Some(tree_sitter_python::LANGUAGE.into())
-    }
-
-    fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
-        let mut facts = FileFacts::empty(path, LangId::Python);
-        walk(tree.root_node(), source, None, None, &mut facts);
-        facts
-    }
-}
-
-fn walk(
+pub(super) fn walk(
     node: Node<'_>,
     src: &[u8],
     cur_type: Option<&str>,

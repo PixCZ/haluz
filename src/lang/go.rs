@@ -1,40 +1,21 @@
-use std::path::Path;
 use std::sync::Arc;
 
-use tree_sitter::{Language, Node, Tree};
+use tree_sitter::{Node, Tree};
 
 use crate::ir::{
-    ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LangId, LocalBinding, ParamDef,
-    PrimitiveType, ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef,
-    TypeSource, TypeUse, normalize_type_name,
+    ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LocalBinding, ParamDef, PrimitiveType,
+    ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, TypeUse,
+    normalize_type_name,
 };
 use crate::lang::{
-    LanguageLayer, bind_typed_params, compact_signature, constructor_call, find_enclosing_scope,
-    memo_receiver, method_ref, named, named_child_count, node_span, node_text, receiver_link,
-    type_alias_import, unwrap_parens,
+    bind_typed_params, compact_signature, constructor_call, find_enclosing_scope, memo_receiver,
+    method_ref, named, named_child_count, node_span, node_text, receiver_link, type_alias_import,
+    unwrap_parens,
 };
 
-pub struct GoLayer;
-
-impl LanguageLayer for GoLayer {
-    fn id(&self) -> LangId {
-        LangId::Go
-    }
-
-    fn extensions(&self) -> &'static [&'static str] {
-        &["go"]
-    }
-
-    fn ts_language(&self, _ext: &str) -> Option<Language> {
-        Some(tree_sitter_go::LANGUAGE.into())
-    }
-
-    fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
-        let mut facts = FileFacts::empty(path, LangId::Go);
-        walk(tree.root_node(), source, None, None, None, &mut facts);
-        defined_over_local(&mut facts, source);
-        facts
-    }
+pub(super) fn extract(tree: &Tree, source: &[u8], facts: &mut FileFacts) {
+    walk(tree.root_node(), source, None, None, None, facts);
+    defined_over_local(facts, source);
 }
 
 /// `type J I` / `type D T` of a type this file declares: `J` keeps `I`'s methods, `D` the

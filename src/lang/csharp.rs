@@ -1,60 +1,33 @@
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::Arc;
 
-use tree_sitter::{Language, Node, Tree};
+use tree_sitter::{Node, Tree};
 
 use crate::ir::{
-    ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LangId, LocalBinding, MOD_EXPLICIT,
-    MOD_INTERNAL, MOD_OVERRIDE, MOD_PRIVATE, MOD_PROTECTED, MOD_PUBLIC, MOD_RECEIVER,
-    MOD_REF_RESULT, MOD_STATIC, MOD_VIRTUAL, ParamDef, PrimitiveType, ReceiverExpr, Span,
-    SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, cs_delegate_sig,
-    normalize_type_name, split_top_level,
+    ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LocalBinding, MOD_EXPLICIT, MOD_INTERNAL,
+    MOD_OVERRIDE, MOD_PRIVATE, MOD_PROTECTED, MOD_PUBLIC, MOD_RECEIVER, MOD_REF_RESULT, MOD_STATIC,
+    MOD_VIRTUAL, ParamDef, PrimitiveType, ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef,
+    TypeKind, TypeRef, TypeSource, cs_delegate_sig, normalize_type_name, split_top_level,
 };
 use crate::lang::java::push_type_use;
 use crate::lang::{
-    LanguageLayer, bind_typed_params, callback_param_locals, compact_signature, compact_text,
-    constructor_call, find_enclosing_scope, memo_receiver, method_ref, named, named_child_count,
-    no_ws, node_span, node_text, receiver_link, resolve_bounded_type_ref, unwrap_parens,
-    written_params, written_type,
+    bind_typed_params, callback_param_locals, compact_signature, compact_text, constructor_call,
+    find_enclosing_scope, memo_receiver, method_ref, named, named_child_count, no_ws, node_span,
+    node_text, receiver_link, resolve_bounded_type_ref, unwrap_parens, written_params,
+    written_type,
 };
 
-pub struct CSharpLayer;
-
-impl LanguageLayer for CSharpLayer {
-    fn id(&self) -> LangId {
-        LangId::CSharp
-    }
-
-    fn extensions(&self) -> &'static [&'static str] {
-        &["cs"]
-    }
-
-    fn ts_language(&self, _ext: &str) -> Option<Language> {
-        Some(tree_sitter_c_sharp::LANGUAGE.into())
-    }
-
-    fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
-        let mut facts = FileFacts::empty(path, LangId::CSharp);
-        let empty_bounds = HashMap::new();
-        walk(
-            tree.root_node(),
-            source,
-            None,
-            None,
-            &empty_bounds,
-            &mut facts,
-        );
-        if tree.root_node().has_error() {
-            let read = spaces_by_text(&String::from_utf8_lossy(source));
-            if read.len() != facts.generics.cs_spaces.len() {
-                facts.generics.cs_spaces = read;
-            }
+pub(super) fn extract(tree: &Tree, source: &[u8], facts: &mut FileFacts) {
+    let empty_bounds = HashMap::new();
+    walk(tree.root_node(), source, None, None, &empty_bounds, facts);
+    if tree.root_node().has_error() {
+        let read = spaces_by_text(&String::from_utf8_lossy(source));
+        if read.len() != facts.generics.cs_spaces.len() {
+            facts.generics.cs_spaces = read;
         }
-        keep_only_new(tree.root_node(), source, &mut facts);
-        collect_type_uses(tree.root_node(), source, &mut facts);
-        facts
     }
+    keep_only_new(tree.root_node(), source, facts);
+    collect_type_uses(tree.root_node(), source, facts);
 }
 
 /// The namespaces of a file the grammar misreads: `#if` branches that share a brace leave no

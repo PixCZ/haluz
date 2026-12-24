@@ -869,8 +869,8 @@ impl QuerySession {
         let (fam, flags) = rules::family(lang);
         let ex: Vec<&'static str> = crate::lang::all_languages()
             .iter()
-            .filter(|l| fam.contains(&l.id()))
-            .flat_map(|l| l.extensions().iter().copied())
+            .filter(|l| fam.contains(&l.id))
+            .flat_map(|l| l.extensions.iter().copied())
             .collect();
         let in_family = |p: &PathBuf| {
             p.extension()

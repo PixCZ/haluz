@@ -1,70 +1,19 @@
-use std::path::Path;
 use std::sync::Arc;
 
-use tree_sitter::{Language, Node, Tree};
+use tree_sitter::Node;
 
 use crate::ir::{
-    ArgExpr, CallSite, FieldDef, FileFacts, Import, LangId, LocalBinding, ParamDef, PrimitiveType,
+    ArgExpr, CallSite, FieldDef, FileFacts, Import, LocalBinding, ParamDef, PrimitiveType,
     ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
     normalize_type_name,
 };
 use crate::lang::{
-    LanguageLayer, compact_signature, constructor_call, field_chain, find_enclosing_scope,
-    memo_receiver, method_ref, named, named_child_count, node_span, node_text, path_receiver,
-    receiver_link, type_alias_import, unwrap_parens, written_type,
+    compact_signature, constructor_call, field_chain, find_enclosing_scope, memo_receiver,
+    method_ref, named, named_child_count, node_span, node_text, path_receiver, receiver_link,
+    type_alias_import, unwrap_parens, written_type,
 };
 
-pub struct CLayer;
-pub struct CppLayer;
-
-impl LanguageLayer for CLayer {
-    fn id(&self) -> LangId {
-        LangId::C
-    }
-
-    fn extensions(&self) -> &'static [&'static str] {
-        &["c", "h"]
-    }
-
-    fn ts_language(&self, ext: &str) -> Option<Language> {
-        // `.h` is shared by C and C++; the C++ grammar also parses C headers, while the C
-        // grammar loses every class and namespace in a C++ header.
-        if ext.eq_ignore_ascii_case("h") {
-            return Some(tree_sitter_cpp::LANGUAGE.into());
-        }
-        Some(tree_sitter_c::LANGUAGE.into())
-    }
-
-    fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
-        extract_c_cpp(LangId::C, path, source, tree)
-    }
-}
-
-impl LanguageLayer for CppLayer {
-    fn id(&self) -> LangId {
-        LangId::Cpp
-    }
-
-    fn extensions(&self) -> &'static [&'static str] {
-        &["cpp", "cc", "cxx", "hpp", "hh", "hxx"]
-    }
-
-    fn ts_language(&self, _ext: &str) -> Option<Language> {
-        Some(tree_sitter_cpp::LANGUAGE.into())
-    }
-
-    fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
-        extract_c_cpp(LangId::Cpp, path, source, tree)
-    }
-}
-
-fn extract_c_cpp(lang: LangId, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
-    let mut facts = FileFacts::empty(path, lang);
-    walk(tree.root_node(), source, None, None, &mut facts);
-    facts
-}
-
-fn walk(
+pub(super) fn walk(
     node: Node<'_>,
     src: &[u8],
     cur_type: Option<&str>,

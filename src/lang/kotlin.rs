@@ -1,54 +1,35 @@
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::Arc;
 
-use tree_sitter::{Language, Node, Tree};
+use tree_sitter::{Node, Tree};
 
 use crate::ir::{
-    ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LangId, LocalBinding, ParamDef,
-    PrimitiveType, ReceiverExpr, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
-    TypeUse, normalize_type_name,
+    ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LocalBinding, ParamDef, PrimitiveType,
+    ReceiverExpr, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, TypeUse,
+    normalize_type_name,
 };
 use crate::lang::{
-    LanguageLayer, compact_signature, find_enclosing_scope, memo_receiver, method_ref, named,
-    named_child_count, node_span, node_text, past_prefix, receiver_link, resolve_bounded_type_ref,
-    type_alias_import, unwrap_parens,
+    compact_signature, find_enclosing_scope, memo_receiver, method_ref, named, named_child_count,
+    node_span, node_text, past_prefix, receiver_link, resolve_bounded_type_ref, type_alias_import,
+    unwrap_parens,
 };
 
-pub struct KotlinLayer;
-
-impl LanguageLayer for KotlinLayer {
-    fn id(&self) -> LangId {
-        LangId::Kotlin
-    }
-
-    fn extensions(&self) -> &'static [&'static str] {
-        &["kt", "kts"]
-    }
-
-    fn ts_language(&self, _ext: &str) -> Option<Language> {
-        Some(tree_sitter_kotlin_ng::LANGUAGE.into())
-    }
-
-    fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
-        let mut facts = FileFacts::empty(path, LangId::Kotlin);
-        let empty_bounds = HashMap::new();
-        let patched = if tree.root_node().has_error() {
-            reparse_with_member_semis(source)
-        } else {
-            None
-        };
-        walk(
-            patched.as_ref().unwrap_or(tree).root_node(),
-            source,
-            None,
-            None,
-            &empty_bounds,
-            None,
-            &mut facts,
-        );
-        facts
-    }
+pub(super) fn extract(tree: &Tree, source: &[u8], facts: &mut FileFacts) {
+    let empty_bounds = HashMap::new();
+    let patched = if tree.root_node().has_error() {
+        reparse_with_member_semis(source)
+    } else {
+        None
+    };
+    walk(
+        patched.as_ref().unwrap_or(tree).root_node(),
+        source,
+        None,
+        None,
+        &empty_bounds,
+        None,
+        facts,
+    );
 }
 
 /// tree-sitter-kotlin-ng can wrap a whole file in one ERROR node when a one-line body ends

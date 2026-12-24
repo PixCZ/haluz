@@ -1,39 +1,24 @@
 use std::borrow::Cow;
-use std::path::Path;
 use std::sync::Arc;
 
 use crate::ir::{
-    ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LangId, LocalBinding, MOD_MODULE_MEMBER,
+    ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LocalBinding, MOD_MODULE_MEMBER,
     MOD_PRIVATE, ParamDef, PrimitiveType, REF_WRITE, ReceiverExpr, Span, SymbolDef, SymbolKind,
     TypeDef, TypeKind, TypeRef, TypeSource, normalize_type_name,
 };
-use crate::lang::{ELEMENT_LAMBDA_METHODS, LanguageLayer, receiver_link};
+use crate::lang::{ELEMENT_LAMBDA_METHODS, receiver_link};
 use crate::text::is_ident;
 
-pub struct VisualBasicLayer;
-
-impl LanguageLayer for VisualBasicLayer {
-    fn id(&self) -> LangId {
-        LangId::VisualBasic
-    }
-
-    fn extensions(&self) -> &'static [&'static str] {
-        &["vb"]
-    }
-
-    fn extract_source(&self, path: &Path, source: &[u8]) -> FileFacts {
-        let mut facts = FileFacts::empty(path, LangId::VisualBasic);
-        let text = std::str::from_utf8(source).unwrap_or("");
-        // Blanked, not cut: spans index the text as read.
-        let text = match text.strip_prefix('\u{feff}') {
-            Some(rest) => Cow::Owned(format!("   {rest}")),
-            None => Cow::Borrowed(text),
-        };
-        let line_starts = compute_line_starts(&text);
-        let stmts = collect_logical_statements(&text);
-        extract_statements(&line_starts, &stmts, &mut facts);
-        facts
-    }
+pub(super) fn extract(source: &[u8], facts: &mut FileFacts) {
+    let text = std::str::from_utf8(source).unwrap_or("");
+    // Blanked, not cut: spans index the text as read.
+    let text = match text.strip_prefix('\u{feff}') {
+        Some(rest) => Cow::Owned(format!("   {rest}")),
+        None => Cow::Borrowed(text),
+    };
+    let line_starts = compute_line_starts(&text);
+    let stmts = collect_logical_statements(&text);
+    extract_statements(&line_starts, &stmts, facts);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,39 +1,19 @@
-use std::path::Path;
-
-use tree_sitter::{Language, Node, Tree};
+use tree_sitter::{Node, Tree};
 
 use crate::ir::{
-    ArgExpr, CallSite, FieldDef, FileFacts, LangId, LocalBinding, PrimitiveType, ReceiverExpr,
-    SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, normalize_type_name,
+    ArgExpr, CallSite, FieldDef, FileFacts, LocalBinding, PrimitiveType, ReceiverExpr, SymbolDef,
+    SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, normalize_type_name,
 };
 use crate::lang::{
-    LanguageLayer, compact_signature, find_enclosing_scope, memo_receiver, named, named_params,
-    node_span, node_text, receiver_link, top_level_scope, unwrap_parens,
+    compact_signature, find_enclosing_scope, memo_receiver, named, named_params, node_span,
+    node_text, receiver_link, top_level_scope, unwrap_parens,
 };
 
-pub struct PascalLayer;
-
-impl LanguageLayer for PascalLayer {
-    fn id(&self) -> LangId {
-        LangId::Pascal
-    }
-
-    fn extensions(&self) -> &'static [&'static str] {
-        &["pas", "pp", "dpr", "lpr"]
-    }
-
-    fn ts_language(&self, _ext: &str) -> Option<Language> {
-        Some(tree_sitter_pascal::LANGUAGE.into())
-    }
-
-    fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
-        let mut facts = FileFacts::empty(path, LangId::Pascal);
-        walk(tree.root_node(), source, None, None, &mut facts);
-        facts
-    }
+pub(super) fn extract(tree: &Tree, source: &[u8], facts: &mut FileFacts) {
+    walk(tree.root_node(), source, None, None, facts);
 }
 
-fn walk(
+pub(super) fn walk(
     node: Node<'_>,
     src: &[u8],
     cur_type: Option<&str>,

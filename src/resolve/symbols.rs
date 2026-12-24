@@ -1168,7 +1168,7 @@ impl QuerySession {
             let dotnet: Vec<PathBuf> = scan
                 .symbol_only
                 .iter()
-                .filter(|p| for_path(p).is_some_and(|l| l.id().is_cs_vb()))
+                .filter(|p| for_path(p).is_some_and(|l| l.id.is_cs_vb()))
                 .cloned()
                 .collect();
             self.load_files_parallel(&dotnet);
@@ -1198,7 +1198,7 @@ impl QuerySession {
             let dotnet: Vec<PathBuf> = scan
                 .owner_only
                 .iter()
-                .filter(|p| for_path(p).is_some_and(|l| l.id().is_cs_vb()))
+                .filter(|p| for_path(p).is_some_and(|l| l.id.is_cs_vb()))
                 .cloned()
                 .collect();
             self.load_files_parallel(&dotnet);

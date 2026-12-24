@@ -2,11 +2,9 @@
 //! statement at constructs it does not know (`DATETIME2 (7)`, a parameter `@Type`, a body without
 //! BEGIN), and scripts mix the dialects.
 
-use std::path::Path;
-
 use crate::ir::{
-    CallSite, FieldDef, FileFacts, LangId, ParamDef, ReceiverExpr, Span, SymbolDef, SymbolKind,
-    TypeDef, TypeKind, TypeRef,
+    CallSite, FieldDef, FileFacts, ParamDef, ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef,
+    TypeKind, TypeRef,
 };
 use crate::lang::compact_text;
 use crate::lang::sql::{
@@ -1069,8 +1067,7 @@ impl<'a> Scan<'a> {
     }
 
     /// What the source defines and uses.
-    pub(super) fn facts(&self, path: &Path) -> FileFacts {
-        let mut facts = FileFacts::empty(path, LangId::Sql);
+    pub(super) fn facts(&self, facts: &mut FileFacts) {
         let lines = Lines::new(self.src);
         let span = |a: usize, b: usize| lines.span(self.toks[a].start, self.toks[b].end);
         let head = |a: usize, b: usize| compact_text(&self.slice(a, b));
@@ -1133,13 +1130,12 @@ impl<'a> Scan<'a> {
                 schema: d.schema,
             });
         }
-        let owners = Owners::new(&facts);
+        let owners = Owners::new(facts);
         for r in self.refs() {
             let receiver = r.schema.map(ReceiverExpr::Ident);
-            let site = owners.site(&facts, &lines, r.start, r.name, receiver);
+            let site = owners.site(facts, &lines, r.start, r.name, receiver);
             facts.calls.push(site);
         }
-        facts
     }
 
     /// Whether token `i`, outside parentheses, starts a statement.

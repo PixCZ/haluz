@@ -527,7 +527,7 @@ pub(super) fn explore_at_root(
     // of the same name (`a.version()`).
     if orig_file
         .and_then(for_path)
-        .is_some_and(|l| l.id().is_config())
+        .is_some_and(|l| l.id.is_config())
     {
         let mut session = QuerySession::new(root.to_path_buf());
         session.prefer_path = orig_file.map(Path::to_path_buf);

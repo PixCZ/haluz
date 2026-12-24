@@ -31,98 +31,258 @@ use crate::ir::{
 };
 use crate::search::MAX_FILE_BYTES;
 
-pub trait LanguageLayer: Send + Sync {
-    fn id(&self) -> LangId;
-    fn extensions(&self) -> &'static [&'static str];
-    fn ts_language(&self, _ext: &str) -> Option<Language> {
-        None
+/// How a file's facts are read.
+enum Read {
+    /// The grammar for a file extension, and the walk over its tree.
+    Tree(fn(&str) -> Language, fn(&Tree, &[u8], &mut FileFacts)),
+    /// The walk alone: node, source, type and symbol around it.
+    Walk(
+        fn(&str) -> Language,
+        fn(Node<'_>, &[u8], Option<&str>, Option<usize>, &mut FileFacts),
+    ),
+    /// A configuration format: the walk with the path of keys above the node.
+    Keys(fn(&str) -> Language, config::Walk),
+    Text(fn(&[u8], &mut FileFacts)),
+}
+
+pub struct LanguageLayer {
+    pub id: LangId,
+    pub extensions: &'static [&'static str],
+    read: Read,
+}
+
+impl LanguageLayer {
+    fn grammar(&self, ext: &str) -> Option<Language> {
+        match self.read {
+            Read::Tree(grammar, _) | Read::Walk(grammar, _) | Read::Keys(grammar, _) => {
+                Some(grammar(ext))
+            }
+            Read::Text(_) => None,
+        }
     }
-    fn extract(&self, path: &Path, _source: &[u8], _tree: &Tree) -> FileFacts {
-        FileFacts::empty(path, self.id())
-    }
-    fn extract_source(&self, path: &Path, _source: &[u8]) -> FileFacts {
-        FileFacts::empty(path, self.id())
+
+    /// `tree` is of the file's grammar, `None` for a language read from its text.
+    fn extract(&self, path: &Path, source: &[u8], tree: Option<&Tree>) -> FileFacts {
+        let mut facts = FileFacts::empty(path, self.id);
+        match (&self.read, tree) {
+            (Read::Tree(_, extract), Some(tree)) => extract(tree, source, &mut facts),
+            (Read::Walk(_, walk), Some(tree)) => {
+                walk(tree.root_node(), source, None, None, &mut facts);
+            }
+            (Read::Keys(_, walk), Some(tree)) => config::extract(*walk, tree, source, &mut facts),
+            (Read::Text(extract), _) => extract(source, &mut facts),
+            _ => {}
+        }
+        facts
     }
 }
 
-static JAVA_LAYER: java::JavaLayer = java::JavaLayer;
-static TS_LAYER: ts_js::TypeScriptLayer = ts_js::TypeScriptLayer;
-static JS_LAYER: ts_js::JavaScriptLayer = ts_js::JavaScriptLayer;
-static CSHARP_LAYER: csharp::CSharpLayer = csharp::CSharpLayer;
-static RUST_LAYER: rust::RustLayer = rust::RustLayer;
-static GO_LAYER: go::GoLayer = go::GoLayer;
-static C_LAYER: c_cpp::CLayer = c_cpp::CLayer;
-static CPP_LAYER: c_cpp::CppLayer = c_cpp::CppLayer;
-static PYTHON_LAYER: python::PythonLayer = python::PythonLayer;
-static PHP_LAYER: php::PhpLayer = php::PhpLayer;
-static KOTLIN_LAYER: kotlin::KotlinLayer = kotlin::KotlinLayer;
-static SCALA_LAYER: scala::ScalaLayer = scala::ScalaLayer;
-static PASCAL_LAYER: pascal::PascalLayer = pascal::PascalLayer;
-static VB_LAYER: vb::VisualBasicLayer = vb::VisualBasicLayer;
-static RUBY_LAYER: extra::RubyLayer = extra::RubyLayer;
-static SWIFT_LAYER: extra::SwiftLayer = extra::SwiftLayer;
-static DART_LAYER: extra::DartLayer = extra::DartLayer;
-static LUA_LAYER: extra::LuaLayer = extra::LuaLayer;
-static ELIXIR_LAYER: extra::ElixirLayer = extra::ElixirLayer;
-static ZIG_LAYER: extra::ZigLayer = extra::ZigLayer;
-static BASH_LAYER: extra::BashLayer = extra::BashLayer;
-static MARKDOWN_LAYER: extra::MarkdownLayer = extra::MarkdownLayer;
-static PROTO_LAYER: extra::ProtoLayer = extra::ProtoLayer;
-static HTML_LAYER: web::HtmlLayer = web::HtmlLayer;
-static CSS_LAYER: web::CssLayer = web::CssLayer;
-static SQL_LAYER: sql::SqlLayer = sql::SqlLayer;
-static YAML_LAYER: config::YamlLayer = config::YamlLayer;
-static JSON_LAYER: config::JsonLayer = config::JsonLayer;
-static XML_LAYER: config::XmlLayer = config::XmlLayer;
-static TOML_LAYER: config::TomlLayer = config::TomlLayer;
-static PROPERTIES_LAYER: config::PropertiesLayer = config::PropertiesLayer;
+const fn layer(id: LangId, extensions: &'static [&'static str], read: Read) -> LanguageLayer {
+    LanguageLayer {
+        id,
+        extensions,
+        read,
+    }
+}
 
-static ALL_LANGUAGES: [&dyn LanguageLayer; 31] = [
-    &JAVA_LAYER,
-    &TS_LAYER,
-    &JS_LAYER,
-    &CSHARP_LAYER,
-    &RUST_LAYER,
-    &GO_LAYER,
-    &C_LAYER,
-    &CPP_LAYER,
-    &PYTHON_LAYER,
-    &PHP_LAYER,
-    &KOTLIN_LAYER,
-    &SCALA_LAYER,
-    &PASCAL_LAYER,
-    &VB_LAYER,
-    &RUBY_LAYER,
-    &SWIFT_LAYER,
-    &DART_LAYER,
-    &LUA_LAYER,
-    &ELIXIR_LAYER,
-    &ZIG_LAYER,
-    &BASH_LAYER,
-    &MARKDOWN_LAYER,
-    &PROTO_LAYER,
-    &HTML_LAYER,
-    &CSS_LAYER,
-    &SQL_LAYER,
-    &YAML_LAYER,
-    &JSON_LAYER,
-    &XML_LAYER,
-    &TOML_LAYER,
-    &PROPERTIES_LAYER,
+static ALL_LANGUAGES: [LanguageLayer; 31] = [
+    layer(
+        LangId::Java,
+        &["java"],
+        Read::Tree(
+            |_| tree_sitter_java::LANGUAGE.into(),
+            |t, s, f| java::walk(t.root_node(), s, None, None, &HashMap::new(), f),
+        ),
+    ),
+    layer(
+        LangId::TypeScript,
+        &["ts", "tsx", "mts", "cts"],
+        Read::Tree(
+            |ext| match ext.eq_ignore_ascii_case("tsx") {
+                true => tree_sitter_typescript::LANGUAGE_TSX.into(),
+                false => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            },
+            ts_js::extract,
+        ),
+    ),
+    layer(
+        LangId::JavaScript,
+        &["js", "jsx", "mjs", "cjs"],
+        Read::Tree(|_| tree_sitter_javascript::LANGUAGE.into(), ts_js::extract),
+    ),
+    layer(
+        LangId::CSharp,
+        &["cs"],
+        Read::Tree(|_| tree_sitter_c_sharp::LANGUAGE.into(), csharp::extract),
+    ),
+    layer(
+        LangId::Rust,
+        &["rs"],
+        Read::Tree(|_| tree_sitter_rust::LANGUAGE.into(), rust::extract),
+    ),
+    layer(
+        LangId::Go,
+        &["go"],
+        Read::Tree(|_| tree_sitter_go::LANGUAGE.into(), go::extract),
+    ),
+    layer(
+        LangId::C,
+        &["c", "h"],
+        Read::Walk(
+            |ext| match ext.eq_ignore_ascii_case("h") {
+                // `.h` is shared by C and C++; the C++ grammar also parses C headers, while the C
+                // grammar loses every class and namespace in a C++ header.
+                true => tree_sitter_cpp::LANGUAGE.into(),
+                false => tree_sitter_c::LANGUAGE.into(),
+            },
+            c_cpp::walk,
+        ),
+    ),
+    layer(
+        LangId::Cpp,
+        &["cpp", "cc", "cxx", "hpp", "hh", "hxx"],
+        Read::Walk(|_| tree_sitter_cpp::LANGUAGE.into(), c_cpp::walk),
+    ),
+    layer(
+        LangId::Python,
+        &["py", "pyi"],
+        Read::Walk(|_| tree_sitter_python::LANGUAGE.into(), python::walk),
+    ),
+    layer(
+        LangId::Php,
+        &["php"],
+        Read::Walk(|_| tree_sitter_php::LANGUAGE_PHP.into(), php::walk),
+    ),
+    layer(
+        LangId::Kotlin,
+        &["kt", "kts"],
+        Read::Tree(|_| tree_sitter_kotlin_ng::LANGUAGE.into(), kotlin::extract),
+    ),
+    layer(
+        LangId::Scala,
+        &["scala", "sc"],
+        Read::Tree(|_| tree_sitter_scala::LANGUAGE.into(), scala::extract),
+    ),
+    layer(
+        LangId::Pascal,
+        &["pas", "pp", "dpr", "lpr"],
+        Read::Tree(|_| tree_sitter_pascal::LANGUAGE.into(), pascal::extract),
+    ),
+    layer(LangId::VisualBasic, &["vb"], Read::Text(vb::extract)),
+    layer(
+        LangId::Ruby,
+        &["rb", "rake", "gemspec", "ru"],
+        Read::Tree(|_| tree_sitter_ruby::LANGUAGE.into(), extra::extract_ruby),
+    ),
+    layer(
+        LangId::Swift,
+        &["swift"],
+        Read::Walk(|_| tree_sitter_swift::LANGUAGE.into(), extra::walk_swift),
+    ),
+    layer(
+        LangId::Dart,
+        &["dart"],
+        Read::Walk(|_| tree_sitter_dart::LANGUAGE.into(), extra::walk_dart),
+    ),
+    layer(
+        LangId::Lua,
+        &["lua"],
+        Read::Walk(|_| tree_sitter_lua::LANGUAGE.into(), extra::walk_lua),
+    ),
+    layer(
+        LangId::Elixir,
+        &["ex", "exs"],
+        Read::Walk(|_| tree_sitter_elixir::LANGUAGE.into(), extra::walk_elixir),
+    ),
+    layer(
+        LangId::Zig,
+        &["zig"],
+        Read::Walk(|_| tree_sitter_zig::LANGUAGE.into(), extra::walk_zig),
+    ),
+    layer(
+        LangId::Bash,
+        &["sh", "bash", "zsh"],
+        Read::Tree(
+            |_| tree_sitter_bash::LANGUAGE.into(),
+            |t, s, f| extra::walk_bash(t.root_node(), s, None, f),
+        ),
+    ),
+    layer(
+        LangId::Markdown,
+        &["md", "markdown"],
+        Read::Tree(
+            |_| tree_sitter_md::LANGUAGE.into(),
+            |t, s, f| extra::walk_markdown(t.root_node(), s, f),
+        ),
+    ),
+    layer(
+        LangId::Proto,
+        &["proto"],
+        Read::Tree(
+            |_| tree_sitter_proto::LANGUAGE.into(),
+            |t, s, f| extra::walk_proto(t.root_node(), s, f),
+        ),
+    ),
+    layer(
+        LangId::Html,
+        &["html", "htm", "vue", "svelte"],
+        Read::Tree(|_| tree_sitter_html::LANGUAGE.into(), web::extract_html),
+    ),
+    layer(
+        LangId::Css,
+        &["css", "scss", "sass", "less"],
+        Read::Tree(
+            |ext| match ext.eq_ignore_ascii_case("css") {
+                true => tree_sitter_css::LANGUAGE.into(),
+                false => tree_sitter_scss::language(),
+            },
+            web::extract_css,
+        ),
+    ),
+    layer(
+        LangId::Sql,
+        &["sql", "tsql", "psql", "ddl", "dml"],
+        Read::Text(sql::extract),
+    ),
+    layer(
+        LangId::Yaml,
+        &["yaml", "yml"],
+        Read::Keys(|_| tree_sitter_yaml::LANGUAGE.into(), config::walk_yaml),
+    ),
+    layer(
+        LangId::Json,
+        &["json", "jsonc"],
+        Read::Keys(|_| tree_sitter_json::LANGUAGE.into(), config::walk_json),
+    ),
+    layer(
+        LangId::Xml,
+        &["xml"],
+        Read::Keys(|_| tree_sitter_xml::LANGUAGE_XML.into(), config::walk_xml),
+    ),
+    layer(
+        LangId::Toml,
+        &["toml"],
+        Read::Keys(|_| tree_sitter_toml_ng::LANGUAGE.into(), config::walk_toml),
+    ),
+    layer(
+        LangId::Properties,
+        &["properties"],
+        Read::Keys(
+            |_| tree_sitter_properties::LANGUAGE.into(),
+            config::walk_properties,
+        ),
+    ),
 ];
 
-pub fn all_languages() -> &'static [&'static dyn LanguageLayer] {
+pub fn all_languages() -> &'static [LanguageLayer] {
     &ALL_LANGUAGES
 }
 
-pub fn for_path(path: &Path) -> Option<&'static dyn LanguageLayer> {
+pub fn for_path(path: &Path) -> Option<&'static LanguageLayer> {
     let ext = path.extension()?.to_str()?;
-    all_languages().iter().copied().find(|layer| {
-        layer
-            .extensions()
-            .iter()
-            .any(|e| e.eq_ignore_ascii_case(ext))
-    })
+    all_languages()
+        .iter()
+        .find(|layer| layer.extensions.iter().any(|e| e.eq_ignore_ascii_case(ext)))
 }
 
 /// Extensions scanned with the code. Configuration formats and Markdown are left out: every
@@ -132,25 +292,25 @@ pub fn for_path(path: &Path) -> Option<&'static dyn LanguageLayer> {
 pub fn all_extensions() -> Vec<&'static str> {
     all_languages()
         .iter()
-        .filter(|layer| !layer.id().is_config() && layer.id() != LangId::Markdown)
-        .flat_map(|layer| layer.extensions().iter().copied())
+        .filter(|layer| !layer.id.is_config() && layer.id != LangId::Markdown)
+        .flat_map(|layer| layer.extensions.iter().copied())
         .collect()
 }
 
 pub fn parse_file(path: &Path, source: &[u8]) -> Option<FileFacts> {
     let layer = for_path(path)?;
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    if let Some(lang) = layer.ts_language(ext) {
+    if let Some(lang) = layer.grammar(ext) {
         let mut parser = tree_sitter::Parser::new();
         parser.set_language(&lang).ok()?;
-        let parsed = grammar_bytes(layer.id(), source);
-        let tree = c_header_fallback(layer.id(), ext, &parsed, parser.parse(&*parsed, None)?);
-        let tree = ts_generic_line_fallback(layer.id(), ext, &parsed, tree);
-        let tree = export_macro_fallback(layer.id(), &parsed, tree);
-        let tree = pascal_conditional_fallback(layer.id(), &parsed, tree);
+        let parsed = grammar_bytes(layer.id, source);
+        let tree = c_header_fallback(layer.id, ext, &parsed, parser.parse(&*parsed, None)?);
+        let tree = ts_generic_line_fallback(layer.id, ext, &parsed, tree);
+        let tree = export_macro_fallback(layer.id, &parsed, tree);
+        let tree = pascal_conditional_fallback(layer.id, &parsed, tree);
         extract_tree(layer, path, source, &tree)
     } else {
-        Some(layer.extract_source(path, source))
+        Some(layer.extract(path, source, None))
     }
 }
 
@@ -1184,18 +1344,20 @@ pub(crate) fn parse_tree(path: &Path, source: &str) -> Option<Tree> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     let mut parser = tree_sitter::Parser::new();
     if web::is_component(path) {
-        parser.set_language(&TS_LAYER.ts_language("ts")?).ok()?;
+        parser
+            .set_language(&for_path(Path::new("a.ts"))?.grammar("ts")?)
+            .ok()?;
         return parse_bytes_bounded(
             &mut parser,
             LangId::TypeScript,
             &web::script_only(source.as_bytes()),
         );
     }
-    parser.set_language(&layer.ts_language(ext)?).ok()?;
+    parser.set_language(&layer.grammar(ext)?).ok()?;
     parse_bytes_bounded(
         &mut parser,
-        layer.id(),
-        &grammar_bytes(layer.id(), source.as_bytes()),
+        layer.id,
+        &grammar_bytes(layer.id, source.as_bytes()),
     )
 }
 
@@ -1233,7 +1395,7 @@ fn parse_read(
 ) -> Option<ParsedFile> {
     let layer = for_path(path)?;
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    let id = layer.id();
+    let id = layer.id;
     // Qt Linguist's translations are XML in a `.ts` file: a second each to recover from.
     let translation = id == LangId::TypeScript
         && ["<?xml", "<!DOCTYPE TS"]
@@ -1242,14 +1404,14 @@ fn parse_read(
     if translation || id.is_config() && content.len() > config::MAX_CONFIG_BYTES {
         return Some((path.to_path_buf(), content, FileFacts::empty(path, id)));
     }
-    let facts = if let Some(ts_lang) = layer.ts_language(ext) {
+    let facts = if let Some(ts_lang) = layer.grammar(ext) {
         // Reusing tree-sitter-xml across files triggers scanner state corruption/OOMs.
         let needs_set = id == LangId::Xml
             || !matches!(cur_lang, Some((prev_ext, prev_id)) if *prev_id == id && prev_ext.eq_ignore_ascii_case(ext));
         if needs_set {
             parser.set_language(&ts_lang).ok()?;
             let static_ext = layer
-                .extensions()
+                .extensions
                 .iter()
                 .copied()
                 .find(|e| e.eq_ignore_ascii_case(ext))
@@ -1277,7 +1439,7 @@ fn parse_read(
         });
         facts
     } else {
-        layer.extract_source(path, content.as_bytes())
+        layer.extract(path, content.as_bytes(), None)
     };
     Some((path.to_path_buf(), content, facts))
 }
@@ -1305,19 +1467,14 @@ static DEEP_STACK: Mutex<()> = Mutex::new(());
 /// chain of thousands of links, deeply nested arguments) is extracted on a thread whose stack
 /// grows with its depth; if that thread cannot run, the file yields no facts rather than abort.
 /// `None` past `MAX_TREE_DEPTH`.
-fn extract_tree(
-    layer: &dyn LanguageLayer,
-    path: &Path,
-    src: &[u8],
-    tree: &Tree,
-) -> Option<FileFacts> {
+fn extract_tree(layer: &LanguageLayer, path: &Path, src: &[u8], tree: &Tree) -> Option<FileFacts> {
     let run = || {
-        let mut facts = layer.extract(path, src, tree);
+        let mut facts = layer.extract(path, src, Some(tree));
         facts.prune_opaque_top_locals();
         facts
             .symbols
-            .extend(top_level_vars(layer.id(), tree.root_node(), src));
-        embedded_sql::add_embedded_sql(layer.id(), tree.root_node(), src, &mut facts);
+            .extend(top_level_vars(layer.id, tree.root_node(), src));
+        embedded_sql::add_embedded_sql(layer.id, tree.root_node(), src, &mut facts);
         facts
     };
     let depth = tree_depth(tree);
@@ -1337,7 +1494,7 @@ fn extract_tree(
             .join()
             .ok()
     });
-    Some(facts.unwrap_or_else(|| FileFacts::empty(path, layer.id())))
+    Some(facts.unwrap_or_else(|| FileFacts::empty(path, layer.id)))
 }
 
 /// The deepest level of `tree`, walked without recursion.

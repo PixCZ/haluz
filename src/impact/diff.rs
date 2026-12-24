@@ -895,7 +895,7 @@ pub(super) fn removed_in_hunks(key: &str, file: &FileDiff) -> Option<Compared> {
 }
 
 fn new_lang(path: &Path) -> LangId {
-    for_path(path).map_or(LangId::Markdown, |l| l.id())
+    for_path(path).map_or(LangId::Markdown, |l| l.id)
 }
 
 /// Pairs the old definitions with the new by key; `rb` tells moves.
@@ -1124,7 +1124,7 @@ fn push_range(ranges: &mut Vec<(usize, usize)>, (start, end): (usize, usize)) {
 }
 
 pub(super) fn is_code_path(path: &Path) -> bool {
-    for_path(path).is_some_and(|l| !l.id().is_config() && l.id() != LangId::Markdown)
+    for_path(path).is_some_and(|l| !l.id.is_config() && l.id != LangId::Markdown)
 }
 
 /// Path part of a `---` / `+++` line, without the tab-separated label.

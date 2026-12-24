@@ -1,42 +1,23 @@
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::Arc;
 
-use tree_sitter::{Language, Node, Tree};
+use tree_sitter::{Node, Tree};
 
 use crate::ir::{
-    ArgExpr, CallSite, FieldDef, FileFacts, Import, LangId, LocalBinding, ParamDef, PrimitiveType,
+    ArgExpr, CallSite, FieldDef, FileFacts, Import, LocalBinding, ParamDef, PrimitiveType,
     ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, TypeUse,
     normalize_type_name,
 };
 use crate::lang::{
-    LanguageLayer, compact_signature, compact_text, constructor_call, field_chain,
-    find_enclosing_scope, memo_receiver, method_ref, named, named_child_count, named_params,
-    node_span, node_text, receiver_link, unwrap_parens, written_type,
+    compact_signature, compact_text, constructor_call, field_chain, find_enclosing_scope,
+    memo_receiver, method_ref, named, named_child_count, named_params, node_span, node_text,
+    receiver_link, unwrap_parens, written_type,
 };
 
-pub struct ScalaLayer;
-
-impl LanguageLayer for ScalaLayer {
-    fn id(&self) -> LangId {
-        LangId::Scala
-    }
-
-    fn extensions(&self) -> &'static [&'static str] {
-        &["scala", "sc"]
-    }
-
-    fn ts_language(&self, _ext: &str) -> Option<Language> {
-        Some(tree_sitter_scala::LANGUAGE.into())
-    }
-
-    fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
-        let mut facts = FileFacts::empty(path, LangId::Scala);
-        let mut bare = Bare::default();
-        walk(tree.root_node(), source, None, None, &mut facts, &mut bare);
-        add_bare_reads(bare, &mut facts);
-        facts
-    }
+pub(super) fn extract(tree: &Tree, source: &[u8], facts: &mut FileFacts) {
+    let mut bare = Bare::default();
+    walk(tree.root_node(), source, None, None, facts, &mut bare);
+    add_bare_reads(bare, facts);
 }
 
 #[derive(Default)]

@@ -561,8 +561,8 @@ impl Matcher {
         let ci_exts = CI_EXTS.get_or_init(|| {
             crate::lang::all_languages()
                 .iter()
-                .filter(|l| l.id().is_case_insensitive())
-                .flat_map(|l| l.extensions().iter().copied())
+                .filter(|l| l.id.is_case_insensitive())
+                .flat_map(|l| l.extensions.iter().copied())
                 .collect()
         });
         if !path_has_ext(path, ci_exts) {
@@ -1238,7 +1238,7 @@ pub fn word_lines<'s>(
     };
     let mut searcher = SearcherBuilder::new().build();
     for path in files.iter().take_while(|_| !cancelled()) {
-        let Some(lang) = for_path(path).map(|l| l.id()) else {
+        let Some(lang) = for_path(path).map(|l| l.id) else {
             continue;
         };
         let src = loaded(path).map(Cow::Borrowed);

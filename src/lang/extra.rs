@@ -1,224 +1,64 @@
 use std::collections::HashSet;
-use std::path::Path;
 use std::sync::Arc;
 
-use tree_sitter::{Language, Node, Tree};
+use tree_sitter::{Node, Tree};
 
 use crate::ir::{
-    ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LangId, LocalBinding, MOD_STATIC,
-    ParamDef, PrimitiveType, ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef,
+    ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LocalBinding, MOD_STATIC, ParamDef,
+    PrimitiveType, ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef,
     TypeSource, normalize_type_name, split_top_level,
 };
 use crate::lang::{
-    LanguageLayer, callback_param_locals, compact_signature, element_lambda_locals_in,
-    find_enclosing_scope, memo_receiver, named, named_child_count, node_span, node_text,
-    past_prefix, reassign, type_alias_import, unwrap_parens, written_type,
+    callback_param_locals, compact_signature, element_lambda_locals_in, find_enclosing_scope,
+    memo_receiver, named, named_child_count, node_span, node_text, past_prefix, reassign,
+    type_alias_import, unwrap_parens, written_type,
 };
 use crate::text::is_ident;
 
-pub struct RubyLayer;
-pub struct SwiftLayer;
-pub struct DartLayer;
-pub struct LuaLayer;
-pub struct ElixirLayer;
-pub struct ZigLayer;
-pub struct BashLayer;
-pub struct MarkdownLayer;
-pub struct ProtoLayer;
-
-impl LanguageLayer for RubyLayer {
-    fn id(&self) -> LangId {
-        LangId::Ruby
-    }
-    fn extensions(&self) -> &'static [&'static str] {
-        &["rb", "rake", "gemspec", "ru"]
-    }
-    fn ts_language(&self, _ext: &str) -> Option<Language> {
-        Some(tree_sitter_ruby::LANGUAGE.into())
-    }
-    fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
-        let mut facts = FileFacts::empty(path, LangId::Ruby);
-        let mut bare = HashSet::new();
-        ruby_bare_calls(
-            tree.root_node(),
-            source,
-            &mut vec![(true, HashSet::new())],
-            &mut bare,
-        );
-        walk_ruby(tree.root_node(), source, None, None, &bare, &mut facts);
-        // A constant of another file is looked up through the modules around it and the
-        // ancestors, which one file does not show.
-        let own: HashSet<&str> = facts.symbols.iter().map(|s| s.name.as_str()).collect();
-        for c in &mut facts.calls {
-            if !is_ruby_constant(&c.callee_name)
-                || !matches!(c.receiver, None | Some(ReceiverExpr::This))
-            {
-                continue;
-            }
-            if !own.contains(c.callee_name.as_str()) {
-                c.receiver = Some(ReceiverExpr::Unknown);
-                continue;
-            }
-            // `self.class::MAX` asks the class alone, a bare `MAX` first the modules around it.
-            if source
-                .get(..c.byte_offset)
-                .is_some_and(|b| b.ends_with(b"::"))
-            {
-                continue;
-            }
-            let around = |s: &Span| s.start_byte <= c.byte_offset && c.byte_offset < s.end_byte;
-            let holder = (facts.types.iter())
-                .filter(|t| around(&t.span))
-                .filter(|t| {
-                    facts.symbols.iter().any(|s| {
-                        s.name == c.callee_name
-                            && s.owner_type.as_deref() == Some(t.name.as_str())
-                            && t.span.start_byte <= s.span.start_byte
-                            && s.span.end_byte <= t.span.end_byte
-                    })
-                })
-                .min_by_key(|t| t.span.end_byte - t.span.start_byte);
-            if let Some(t) = holder {
-                c.enclosing_type = Some(t.name.clone());
-            }
+pub(super) fn extract_ruby(tree: &Tree, source: &[u8], facts: &mut FileFacts) {
+    let mut bare = HashSet::new();
+    ruby_bare_calls(
+        tree.root_node(),
+        source,
+        &mut vec![(true, HashSet::new())],
+        &mut bare,
+    );
+    walk_ruby(tree.root_node(), source, None, None, &bare, facts);
+    // A constant of another file is looked up through the modules around it and the
+    // ancestors, which one file does not show.
+    let own: HashSet<&str> = facts.symbols.iter().map(|s| s.name.as_str()).collect();
+    for c in &mut facts.calls {
+        if !is_ruby_constant(&c.callee_name)
+            || !matches!(c.receiver, None | Some(ReceiverExpr::This))
+        {
+            continue;
         }
-        facts
-    }
-}
-
-impl LanguageLayer for SwiftLayer {
-    fn id(&self) -> LangId {
-        LangId::Swift
-    }
-    fn extensions(&self) -> &'static [&'static str] {
-        &["swift"]
-    }
-    fn ts_language(&self, _ext: &str) -> Option<Language> {
-        Some(tree_sitter_swift::LANGUAGE.into())
-    }
-    fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
-        let mut facts = FileFacts::empty(path, LangId::Swift);
-        walk_swift(tree.root_node(), source, None, None, &mut facts);
-        facts
-    }
-}
-
-impl LanguageLayer for DartLayer {
-    fn id(&self) -> LangId {
-        LangId::Dart
-    }
-    fn extensions(&self) -> &'static [&'static str] {
-        &["dart"]
-    }
-    fn ts_language(&self, _ext: &str) -> Option<Language> {
-        Some(tree_sitter_dart::LANGUAGE.into())
-    }
-    fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
-        let mut facts = FileFacts::empty(path, LangId::Dart);
-        walk_dart(tree.root_node(), source, None, None, &mut facts);
-        facts
-    }
-}
-
-impl LanguageLayer for LuaLayer {
-    fn id(&self) -> LangId {
-        LangId::Lua
-    }
-    fn extensions(&self) -> &'static [&'static str] {
-        &["lua"]
-    }
-    fn ts_language(&self, _ext: &str) -> Option<Language> {
-        Some(tree_sitter_lua::LANGUAGE.into())
-    }
-    fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
-        let mut facts = FileFacts::empty(path, LangId::Lua);
-        walk_lua(tree.root_node(), source, None, None, &mut facts);
-        facts
-    }
-}
-
-impl LanguageLayer for ElixirLayer {
-    fn id(&self) -> LangId {
-        LangId::Elixir
-    }
-    fn extensions(&self) -> &'static [&'static str] {
-        &["ex", "exs"]
-    }
-    fn ts_language(&self, _ext: &str) -> Option<Language> {
-        Some(tree_sitter_elixir::LANGUAGE.into())
-    }
-    fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
-        let mut facts = FileFacts::empty(path, LangId::Elixir);
-        walk_elixir(tree.root_node(), source, None, None, &mut facts);
-        facts
-    }
-}
-
-impl LanguageLayer for ZigLayer {
-    fn id(&self) -> LangId {
-        LangId::Zig
-    }
-    fn extensions(&self) -> &'static [&'static str] {
-        &["zig"]
-    }
-    fn ts_language(&self, _ext: &str) -> Option<Language> {
-        Some(tree_sitter_zig::LANGUAGE.into())
-    }
-    fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
-        let mut facts = FileFacts::empty(path, LangId::Zig);
-        walk_zig(tree.root_node(), source, None, None, &mut facts);
-        facts
-    }
-}
-
-impl LanguageLayer for BashLayer {
-    fn id(&self) -> LangId {
-        LangId::Bash
-    }
-    fn extensions(&self) -> &'static [&'static str] {
-        &["sh", "bash", "zsh"]
-    }
-    fn ts_language(&self, _ext: &str) -> Option<Language> {
-        Some(tree_sitter_bash::LANGUAGE.into())
-    }
-    fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
-        let mut facts = FileFacts::empty(path, LangId::Bash);
-        walk_bash(tree.root_node(), source, None, &mut facts);
-        facts
-    }
-}
-
-impl LanguageLayer for MarkdownLayer {
-    fn id(&self) -> LangId {
-        LangId::Markdown
-    }
-    fn extensions(&self) -> &'static [&'static str] {
-        &["md", "markdown"]
-    }
-    fn ts_language(&self, _ext: &str) -> Option<Language> {
-        Some(tree_sitter_md::LANGUAGE.into())
-    }
-    fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
-        let mut facts = FileFacts::empty(path, LangId::Markdown);
-        walk_markdown(tree.root_node(), source, &mut facts);
-        facts
-    }
-}
-
-impl LanguageLayer for ProtoLayer {
-    fn id(&self) -> LangId {
-        LangId::Proto
-    }
-    fn extensions(&self) -> &'static [&'static str] {
-        &["proto"]
-    }
-    fn ts_language(&self, _ext: &str) -> Option<Language> {
-        Some(tree_sitter_proto::LANGUAGE.into())
-    }
-    fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
-        let mut facts = FileFacts::empty(path, LangId::Proto);
-        walk_proto(tree.root_node(), source, &mut facts);
-        facts
+        if !own.contains(c.callee_name.as_str()) {
+            c.receiver = Some(ReceiverExpr::Unknown);
+            continue;
+        }
+        // `self.class::MAX` asks the class alone, a bare `MAX` first the modules around it.
+        if source
+            .get(..c.byte_offset)
+            .is_some_and(|b| b.ends_with(b"::"))
+        {
+            continue;
+        }
+        let around = |s: &Span| s.start_byte <= c.byte_offset && c.byte_offset < s.end_byte;
+        let holder = (facts.types.iter())
+            .filter(|t| around(&t.span))
+            .filter(|t| {
+                facts.symbols.iter().any(|s| {
+                    s.name == c.callee_name
+                        && s.owner_type.as_deref() == Some(t.name.as_str())
+                        && t.span.start_byte <= s.span.start_byte
+                        && s.span.end_byte <= t.span.end_byte
+                })
+            })
+            .min_by_key(|t| t.span.end_byte - t.span.start_byte);
+        if let Some(t) = holder {
+            c.enclosing_type = Some(t.name.clone());
+        }
     }
 }
 
@@ -1115,7 +955,7 @@ fn ruby_recv(n: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
 
 // --- Swift ---
 
-fn walk_swift(
+pub(super) fn walk_swift(
     node: Node<'_>,
     src: &[u8],
     cur_type: Option<&str>,
@@ -1642,7 +1482,7 @@ const DART_ELEMENT_METHODS: &[&str] = &[
     "skipWhile",
 ];
 
-fn walk_dart(
+pub(super) fn walk_dart(
     node: Node<'_>,
     src: &[u8],
     cur_type: Option<&str>,
@@ -2595,7 +2435,7 @@ fn dart_callee(call: Node<'_>) -> Option<Node<'_>> {
 
 // --- Lua ---
 
-fn walk_lua(
+pub(super) fn walk_lua(
     node: Node<'_>,
     src: &[u8],
     cur_type: Option<&str>,
@@ -2748,7 +2588,7 @@ fn lua_fn_def(node: Node<'_>) -> Option<(Node<'_>, Node<'_>, Node<'_>)> {
 
 // --- Elixir ---
 
-fn walk_elixir(
+pub(super) fn walk_elixir(
     node: Node<'_>,
     src: &[u8],
     cur_type: Option<&str>,
@@ -2921,7 +2761,7 @@ fn walk_elixir(
 
 // --- Zig ---
 
-fn walk_zig(
+pub(super) fn walk_zig(
     node: Node<'_>,
     src: &[u8],
     cur_type: Option<&str>,
@@ -3211,7 +3051,7 @@ const BASH_NOISE: &[&str] = &[
 
 /// Functions are defs; a command is a call, so `deploy` finds `deploy staging` call sites.
 // shortcut: no `source file` imports and no argument typing; add when scripts need it.
-fn walk_bash(node: Node<'_>, src: &[u8], cur_sym: Option<usize>, facts: &mut FileFacts) {
+pub(super) fn walk_bash(node: Node<'_>, src: &[u8], cur_sym: Option<usize>, facts: &mut FileFacts) {
     let mut cur_sym = cur_sym;
     match node.kind() {
         "function_definition" => {
@@ -3249,7 +3089,7 @@ fn walk_bash(node: Node<'_>, src: &[u8], cur_sym: Option<usize>, facts: &mut Fil
 /// Each heading is a def named by its text, so an outline of a README is its table of contents.
 // shortcut: flat list (no section nesting), no links or code-block languages; add when docs
 // queries need them.
-fn walk_markdown(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
+pub(super) fn walk_markdown(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
     if matches!(node.kind(), "atx_heading" | "setext_heading") {
         let name = node
             .child_by_field_name("heading_content")
@@ -3286,7 +3126,7 @@ fn walk_markdown(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
 /// Messages are classes, enums enums and a service an interface whose `rpc`s are methods, so a
 /// message name finds its definition next to the code that generated stubs use.
 // shortcut: no `import` resolution and no `extend` or `group` fields.
-fn walk_proto(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
+pub(super) fn walk_proto(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
     let name_of = |n: Node<'_>, kind: &str| {
         named(n)
             .into_iter()

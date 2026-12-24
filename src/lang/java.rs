@@ -3,16 +3,16 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use tree_sitter::{Language, Node, Tree};
+use tree_sitter::Node;
 
 use crate::ir::{
-    ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LangId, LocalBinding, MOD_DEFAULT,
-    MOD_NO_BODY, MOD_PRIVATE, MOD_PROTECTED, MOD_PUBLIC, MOD_STATIC, ParamDef, PrimitiveType,
-    ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, TypeUse,
+    ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LocalBinding, MOD_DEFAULT, MOD_NO_BODY,
+    MOD_PRIVATE, MOD_PROTECTED, MOD_PUBLIC, MOD_STATIC, ParamDef, PrimitiveType, ReceiverExpr,
+    Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, TypeUse,
     normalize_type_name, split_top_level,
 };
 use crate::lang::{
-    LanguageLayer, bind_typed_params, callback_param_locals, compact_signature, constructor_call,
+    bind_typed_params, callback_param_locals, compact_signature, constructor_call,
     decl_type_params, element_lambda_locals, field_chain, find_enclosing_scope, memo_receiver,
     method_ref, named, named_child_count, node_span, node_text, project_element, receiver_link,
     resolve_bounded_type_ref, unwrap_parens, written_params, written_type, written_type_args,
@@ -240,36 +240,6 @@ fn pattern_scopes(node: Node<'_>, src: &[u8]) -> Vec<Span> {
     spans
 }
 
-pub struct JavaLayer;
-
-impl LanguageLayer for JavaLayer {
-    fn id(&self) -> LangId {
-        LangId::Java
-    }
-
-    fn extensions(&self) -> &'static [&'static str] {
-        &["java"]
-    }
-
-    fn ts_language(&self, _ext: &str) -> Option<Language> {
-        Some(tree_sitter_java::LANGUAGE.into())
-    }
-
-    fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
-        let mut facts = FileFacts::empty(path, LangId::Java);
-        let empty_bounds = HashMap::new();
-        walk(
-            tree.root_node(),
-            source,
-            None,
-            None,
-            &empty_bounds,
-            &mut facts,
-        );
-        facts
-    }
-}
-
 fn extract_java_type_bounds(
     node: Node<'_>,
     src: &[u8],
@@ -334,7 +304,7 @@ fn implicit_class(program: Node<'_>, src: &[u8], path: &Path) -> Option<String> 
         .flatten()
 }
 
-fn walk(
+pub(super) fn walk(
     node: Node<'_>,
     src: &[u8],
     cur_type: Option<&str>,

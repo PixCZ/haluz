@@ -1,7 +1,6 @@
-use std::path::Path;
 use std::sync::Arc;
 
-use tree_sitter::{Language, Node, Tree};
+use tree_sitter::Node;
 
 use crate::ir::{
     ArgExpr, CallSite, FieldDef, FileFacts, Import, LangId, LocalBinding, ParamDef, PrimitiveType,
@@ -9,38 +8,15 @@ use crate::ir::{
     normalize_type_name,
 };
 use crate::lang::{
-    LanguageLayer, body_returns, compact_signature, constructor_call, memo_receiver, method_ref,
-    named, named_child_count, node_span, node_text, reassign, receiver_link, unwrap_parens,
-    written_type,
+    body_returns, compact_signature, constructor_call, memo_receiver, method_ref, named,
+    named_child_count, node_span, node_text, reassign, receiver_link, unwrap_parens, written_type,
 };
-
-pub struct PhpLayer;
-
-impl LanguageLayer for PhpLayer {
-    fn id(&self) -> LangId {
-        LangId::Php
-    }
-
-    fn extensions(&self) -> &'static [&'static str] {
-        &["php"]
-    }
-
-    fn ts_language(&self, _ext: &str) -> Option<Language> {
-        Some(tree_sitter_php::LANGUAGE_PHP.into())
-    }
-
-    fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
-        let mut facts = FileFacts::empty(path, LangId::Php);
-        walk(tree.root_node(), source, None, None, &mut facts);
-        facts
-    }
-}
 
 fn strip_dollar(s: &str) -> String {
     s.trim().trim_start_matches('$').to_string()
 }
 
-fn walk(
+pub(super) fn walk(
     node: Node<'_>,
     src: &[u8],
     cur_type: Option<&str>,

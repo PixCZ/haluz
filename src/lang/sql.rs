@@ -1,25 +1,10 @@
-use std::path::Path;
-
 use tree_sitter::{Language, Parser};
 
-use crate::ir::{FileFacts, LangId};
-use crate::lang::LanguageLayer;
+use crate::ir::FileFacts;
 use crate::lang::sql_scan::Scan;
 
-pub struct SqlLayer;
-
-impl LanguageLayer for SqlLayer {
-    fn id(&self) -> LangId {
-        LangId::Sql
-    }
-
-    fn extensions(&self) -> &'static [&'static str] {
-        &["sql", "tsql", "psql", "ddl", "dml"]
-    }
-
-    fn extract_source(&self, path: &Path, source: &[u8]) -> FileFacts {
-        Scan::new(source).facts(path)
-    }
+pub(super) fn extract(source: &[u8], facts: &mut FileFacts) {
+    Scan::new(source).facts(facts);
 }
 
 /// Whether the grammar reads all of a host-language string. It does not read prose ("Select a

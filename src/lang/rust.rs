@@ -1,56 +1,36 @@
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::Arc;
 
-use tree_sitter::{Language, Node, Tree};
+use tree_sitter::{Node, Tree};
 
 use crate::ir::{
-    ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LangId, LocalBinding, MOD_BLANKET,
-    MOD_CFG, MOD_NO_BODY, MOD_SELF, MOD_SELF_MUT, MOD_SELF_REF, ParamDef, PrimitiveType,
-    ReceiverExpr, RustImplied, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
-    TypeUse, normalize_type_name, split_top_level,
+    ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LocalBinding, MOD_BLANKET, MOD_CFG,
+    MOD_NO_BODY, MOD_SELF, MOD_SELF_MUT, MOD_SELF_REF, ParamDef, PrimitiveType, ReceiverExpr,
+    RustImplied, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, TypeUse,
+    normalize_type_name, split_top_level,
 };
 use crate::lang::{
-    COMPARATOR_METHODS, ELEMENT_LAMBDA_METHODS, LanguageLayer, bind_typed_params,
-    callback_param_locals, compact_signature, decl_type_params, element_lambda_locals_in,
-    find_enclosing_scope, memo_receiver, named, named_child_count, node_span, node_text,
-    path_receiver, reassign, receiver_link, type_alias_import, unwrap_parens, written_type,
-    written_type_args,
+    COMPARATOR_METHODS, ELEMENT_LAMBDA_METHODS, bind_typed_params, callback_param_locals,
+    compact_signature, decl_type_params, element_lambda_locals_in, find_enclosing_scope,
+    memo_receiver, named, named_child_count, node_span, node_text, path_receiver, reassign,
+    receiver_link, type_alias_import, unwrap_parens, written_type, written_type_args,
 };
 use crate::text::is_ident;
 
-pub struct RustLayer;
-
-impl LanguageLayer for RustLayer {
-    fn id(&self) -> LangId {
-        LangId::Rust
-    }
-
-    fn extensions(&self) -> &'static [&'static str] {
-        &["rs"]
-    }
-
-    fn ts_language(&self, _ext: &str) -> Option<Language> {
-        Some(tree_sitter_rust::LANGUAGE.into())
-    }
-
-    fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
-        let mut facts = FileFacts::empty(path, LangId::Rust);
-        walk(
-            tree.root_node(),
-            source,
-            None,
-            None,
-            None,
-            &mut facts,
-            &mut Vec::new(),
-        );
-        drop_identity_tries(&mut facts);
-        expected_pass(tree.root_node(), source, &mut facts);
-        expand_macros(tree.root_node(), source, &mut facts);
-        fn_values(tree.root_node(), source, &mut facts, &mut Vec::new());
-        facts
-    }
+pub(super) fn extract(tree: &Tree, source: &[u8], facts: &mut FileFacts) {
+    walk(
+        tree.root_node(),
+        source,
+        None,
+        None,
+        None,
+        facts,
+        &mut Vec::new(),
+    );
+    drop_identity_tries(facts);
+    expected_pass(tree.root_node(), source, facts);
+    expand_macros(tree.root_node(), source, facts);
+    fn_values(tree.root_node(), source, facts, &mut Vec::new());
 }
 
 /// `text` with `Self::N` and `<Self as Tr>::N` (whole words) replaced by the impl's `type N = T`.

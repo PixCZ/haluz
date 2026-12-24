@@ -647,8 +647,8 @@ impl QuerySession {
         let last = q.rsplit('.').next().unwrap_or(q);
         let exts: Vec<&str> = crate::lang::all_languages()
             .iter()
-            .filter(|l| l.id().is_config())
-            .flat_map(|l| l.extensions().iter().copied())
+            .filter(|l| l.id.is_config())
+            .flat_map(|l| l.extensions.iter().copied())
             .collect();
         let scan =
             find_candidate_files_in(&self.root, &regex_escape(last), &exts, MAX_SCAN_FILES, true)?;

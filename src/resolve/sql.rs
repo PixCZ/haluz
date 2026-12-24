@@ -91,7 +91,7 @@ pub(crate) fn is_sql_change(reason: &str) -> bool {
 }
 
 pub(super) fn is_sql_path(path: &Path) -> bool {
-    for_path(path).is_some_and(|l| l.id() == LangId::Sql)
+    for_path(path).is_some_and(|l| l.id == LangId::Sql)
 }
 
 impl QuerySession {

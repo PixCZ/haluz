@@ -7,79 +7,60 @@ use crate::ir::{
     CallSite, Decl, FileFacts, Import, LangId, MOD_RETURNED, MOD_SELECTOR, ReceiverExpr, Span,
     SymbolDef, SymbolKind, TypeRef, TypeUse,
 };
-use crate::lang::ts_js::TypeScriptLayer;
-use crate::lang::{LanguageLayer, compact_signature, node_span, node_text, top_level_vars};
+use crate::lang::{compact_signature, node_span, node_text, top_level_vars, ts_js};
 use crate::search::MAX_FILE_BYTES;
 
-pub struct HtmlLayer;
-pub struct CssLayer;
-
-impl LanguageLayer for HtmlLayer {
-    fn id(&self) -> LangId {
-        LangId::Html
-    }
-
-    fn extensions(&self) -> &'static [&'static str] {
-        &["html", "htm", "vue", "svelte"]
-    }
-
-    fn ts_language(&self, _ext: &str) -> Option<Language> {
-        Some(tree_sitter_html::LANGUAGE.into())
-    }
-
-    fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
-        let mut facts = FileFacts::empty(path, LangId::Html);
-        let companion = derive_angular_component_type(path);
-        let svelte = path
+pub(super) fn extract_html(tree: &Tree, source: &[u8], facts: &mut FileFacts) {
+    let path = &facts.path.clone();
+    let companion = derive_angular_component_type(path);
+    let svelte = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("svelte"));
+    let reparsed = svelte
+        .then(|| mask_svelte_braces(source))
+        .flatten()
+        .and_then(|masked| {
+            let mut parser = Parser::new();
+            let lang: Language = tree_sitter_html::LANGUAGE.into();
+            parser.set_language(&lang).ok()?;
+            parser.parse(&masked, None)
+        });
+    let root = reparsed.as_ref().unwrap_or(tree).root_node();
+    walk_template(path, source, root, companion.as_deref(), facts);
+    // A single-file component is defined by its file: `UserCard.vue` is `UserCard`, used as
+    // `<UserCard>` or, in Vue, `<user-card>` (Svelte reads that as a custom element).
+    if let Some(name) = sfc_component(path) {
+        let line_end = source
+            .iter()
+            .position(|&b| b == b'\n')
+            .unwrap_or(source.len());
+        let file = path
+            .file_name()
+            .and_then(|f| f.to_str())
+            .unwrap_or_default();
+        let vue = path
             .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("svelte"));
-        let reparsed = svelte
-            .then(|| mask_svelte_braces(source))
-            .flatten()
-            .and_then(|masked| {
-                let mut parser = Parser::new();
-                let lang: Language = tree_sitter_html::LANGUAGE.into();
-                parser.set_language(&lang).ok()?;
-                parser.parse(&masked, None)
+            .is_some_and(|e| e.eq_ignore_ascii_case("vue"));
+        let kebab = |n: &String| Some(kebab_case(n)).filter(|k| vue && k.contains('-'));
+        let names = std::iter::once(name.clone()).chain(nuxt_component(path).filter(|_| vue));
+        for (called, n) in names
+            .flat_map(|n| [Some(n.clone()), kebab(&n)].map(|k| (n.clone(), k)))
+            .filter_map(|(n, k)| Some((n, k.filter(|k| is_css_ident(k))?)))
+        {
+            facts.symbols.push(SymbolDef {
+                name: n,
+                kind: SymbolKind::Function,
+                return_type: Some(TypeRef::from_raw(&name)),
+                signature: format!("component {called} ({file})"),
+                span: Span {
+                    start_line: 1,
+                    end_line: 1,
+                    start_byte: 0,
+                    end_byte: line_end,
+                },
+                ..Default::default()
             });
-        let root = reparsed.as_ref().unwrap_or(tree).root_node();
-        walk_template(path, source, root, companion.as_deref(), &mut facts);
-        // A single-file component is defined by its file: `UserCard.vue` is `UserCard`, used as
-        // `<UserCard>` or, in Vue, `<user-card>` (Svelte reads that as a custom element).
-        if let Some(name) = sfc_component(path) {
-            let line_end = source
-                .iter()
-                .position(|&b| b == b'\n')
-                .unwrap_or(source.len());
-            let file = path
-                .file_name()
-                .and_then(|f| f.to_str())
-                .unwrap_or_default();
-            let vue = path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("vue"));
-            let kebab = |n: &String| Some(kebab_case(n)).filter(|k| vue && k.contains('-'));
-            let names = std::iter::once(name.clone()).chain(nuxt_component(path).filter(|_| vue));
-            for (called, n) in names
-                .flat_map(|n| [Some(n.clone()), kebab(&n)].map(|k| (n.clone(), k)))
-                .filter_map(|(n, k)| Some((n, k.filter(|k| is_css_ident(k))?)))
-            {
-                facts.symbols.push(SymbolDef {
-                    name: n,
-                    kind: SymbolKind::Function,
-                    return_type: Some(TypeRef::from_raw(&name)),
-                    signature: format!("component {called} ({file})"),
-                    span: Span {
-                        start_line: 1,
-                        end_line: 1,
-                        start_byte: 0,
-                        end_byte: line_end,
-                    },
-                    ..Default::default()
-                });
-            }
         }
-        facts
     }
 }
 
@@ -554,36 +535,11 @@ fn string_body(node: Node<'_>) -> Option<Range> {
     })
 }
 
-impl LanguageLayer for CssLayer {
-    fn id(&self) -> LangId {
-        LangId::Css
-    }
-
-    fn extensions(&self) -> &'static [&'static str] {
-        &["css", "scss", "sass", "less"]
-    }
-
-    fn ts_language(&self, ext: &str) -> Option<Language> {
-        if ext.eq_ignore_ascii_case("css") {
-            Some(tree_sitter_css::LANGUAGE.into())
-        } else {
-            Some(tree_sitter_scss::language())
-        }
-    }
-
-    fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
-        let mut facts = FileFacts::empty(path, LangId::Css);
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        extract_style(
-            source,
-            Dialect::from_name(ext),
-            Some(tree),
-            0,
-            0,
-            &mut facts,
-        );
-        facts
-    }
+pub(super) fn extract_css(tree: &Tree, source: &[u8], facts: &mut FileFacts) {
+    let path = &facts.path;
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let dialect = Dialect::from_name(ext);
+    extract_style(source, dialect, Some(tree), 0, 0, facts);
 }
 
 /// The class an external Angular template is guessed to belong to, from its file name:
@@ -700,7 +656,8 @@ fn extract_embedded_script(raw: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut Fil
     };
     let base_line = raw.start_position().row;
     let base_byte = raw.start_byte();
-    let mut sub = TypeScriptLayer.extract(ctx.path, script_bytes, &tree);
+    let mut sub = FileFacts::empty(ctx.path, LangId::TypeScript);
+    ts_js::extract(&tree, script_bytes, &mut sub);
     sub.symbols.extend(top_level_vars(
         LangId::TypeScript,
         tree.root_node(),
@@ -1388,7 +1345,8 @@ fn extract_ts_expr_calls(
     let Some(tree) = parser.parse(expr.as_bytes(), None) else {
         return;
     };
-    let sub = TypeScriptLayer.extract(ctx.path, expr.as_bytes(), &tree);
+    let mut sub = FileFacts::empty(ctx.path, LangId::TypeScript);
+    ts_js::extract(&tree, expr.as_bytes(), &mut sub);
 
     if !sub.calls.is_empty() {
         for mut call in sub.calls {
