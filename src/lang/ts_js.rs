@@ -16,7 +16,7 @@ use crate::lang::{
     NESTED_FN_KINDS, bind_typed_params, body_returns, bound_in, branch_region, call_at,
     callback_param_locals, compact_signature, constructor_call, decl_type_params,
     element_lambda_locals, field_chain, find_enclosing_scope, memo_receiver, method_ref, named,
-    named_child_count, node_span, node_text, project_element, reassign, receiver_link,
+    named_child_count, node_span, node_text, parse_literal, project_element, read_args, reassign,
     top_level_scope, unwrap_parens, written_params, written_type, written_type_args,
 };
 use crate::text::is_ident_dollar;
@@ -2601,9 +2601,6 @@ fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
 }
 
 fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
-    let Some(_link) = receiver_link() else {
-        return Some(ReceiverExpr::Unknown);
-    };
     let node = unwrap_await_and_parens(node);
     match node.kind() {
         // `(o as Storage).m()`, `(<Storage>o).m()`; `(s as any)` keeps the receiver `s`.
@@ -2705,62 +2702,45 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
     }
 }
 
-fn parse_args(args_node: Node<'_>, src: &[u8], ts: bool) -> Vec<ArgExpr> {
-    let mut out = Vec::new();
-    let mut cursor = args_node.walk();
-    for child in args_node.named_children(&mut cursor) {
-        let arg = unwrap_await_and_parens(child);
-        let parsed = match arg.kind() {
-            "identifier" => ArgExpr::Ident(node_text(arg, src).to_string()),
-            "new_expression" => {
-                created_type(arg, src).map_or(ArgExpr::Unknown, ArgExpr::Constructed)
-            }
-            "array" if ts => arg
-                .named_child(0)
-                .map(unwrap_await_and_parens)
-                .filter(|e| e.kind() == "new_expression")
-                .and_then(|e| created_type(e, src))
-                .map_or(ArgExpr::Unknown, |c| {
-                    ArgExpr::Constructed(format!("Array<{c}>"))
-                }),
-            "call_expression" => {
-                if let Some(func) = arg.child_by_field_name("function") {
-                    let func = call_function(func);
-                    let arg_count = named_child_count(arg.child_by_field_name("arguments"));
-                    match func.kind() {
-                        "member_expression" => func
-                            .child_by_field_name("property")
-                            .map(|p| ArgExpr::Call {
-                                receiver: func
-                                    .child_by_field_name("object")
-                                    .and_then(|o| parse_receiver(o, src))
-                                    .map(Arc::new),
-                                method: node_text(p, src).to_string(),
-                                arg_count,
-                            })
-                            .unwrap_or(ArgExpr::Unknown),
-                        "identifier" => ArgExpr::call(None, node_text(func, src), arg_count),
-                        _ => ArgExpr::Unknown,
-                    }
-                } else {
-                    ArgExpr::Unknown
-                }
-            }
-            "arrow_function" | "function_expression" => ArgExpr::Lambda {
-                params: match arg.child_by_field_name("parameters") {
-                    Some(p) => extract_params(p, src).len(),
-                    None => 1,
-                },
-                value: None,
-                at: arg.start_byte(),
-                body: lambda_value(arg)
-                    .and_then(|b| Some((b.start_byte(), Arc::new(parse_receiver(b, src)?)))),
+fn parse_args(args: Node<'_>, src: &[u8], ts: bool) -> Vec<ArgExpr> {
+    read_args(args, unwrap_await_and_parens, |arg| match arg.kind() {
+        "identifier" => Some(ArgExpr::Ident(node_text(arg, src).to_string())),
+        "new_expression" => created_type(arg, src).map(ArgExpr::Constructed),
+        "array" if ts => {
+            let first = unwrap_await_and_parens(arg.named_child(0)?);
+            let c = created_type(Some(first).filter(|e| e.kind() == "new_expression")?, src)?;
+            Some(ArgExpr::Constructed(format!("Array<{c}>")))
+        }
+        "call_expression" => {
+            let func = call_function(arg.child_by_field_name("function")?);
+            let (receiver, name) = match func.kind() {
+                "member_expression" => (
+                    func.child_by_field_name("object")
+                        .and_then(|o| parse_receiver(o, src)),
+                    func.child_by_field_name("property")?,
+                ),
+                "identifier" => (None, func),
+                _ => return None,
+            };
+            let arg_count = named_child_count(arg.child_by_field_name("arguments"));
+            Some(ArgExpr::call(
+                receiver.map(Arc::new),
+                node_text(name, src),
+                arg_count,
+            ))
+        }
+        "arrow_function" | "function_expression" => Some(ArgExpr::Lambda {
+            params: match arg.child_by_field_name("parameters") {
+                Some(p) => extract_params(p, src).len(),
+                None => 1,
             },
-            _ => parse_literal(arg).map_or(ArgExpr::Unknown, ArgExpr::Literal),
-        };
-        out.push(parsed);
-    }
-    out
+            value: None,
+            at: arg.start_byte(),
+            body: lambda_value(arg)
+                .and_then(|b| Some((b.start_byte(), Arc::new(parse_receiver(b, src)?)))),
+        }),
+        _ => None,
+    })
 }
 
 /// The callee of a call: `await a.m<T>(x)` parses as a call of `await a.m` with type arguments.
@@ -3413,19 +3393,6 @@ fn extract_prototype_owner(left: Node<'_>, src: &[u8]) -> Option<String> {
         Some(node_text(owner, src).to_string())
     } else {
         None
-    }
-}
-
-fn parse_literal(node: Node<'_>) -> Option<PrimitiveType> {
-    match node.kind() {
-        "number" => {
-            // Tree-sitter JS/TS merges int and float into `number`; resolved via canonical_primitive.
-            Some(PrimitiveType::Int)
-        }
-        "string" | "template_string" => Some(PrimitiveType::String),
-        "true" | "false" => Some(PrimitiveType::Bool),
-        "null" | "undefined" => Some(PrimitiveType::Null),
-        _ => None,
     }
 }
 

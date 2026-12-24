@@ -2129,9 +2129,9 @@ fn dart_infer(val: Node<'_>, src: &[u8]) -> Option<TypeSource> {
             dart_recv(a.named_child(0)?, src).map(TypeSource::Receiver)
         }
         // `new Order()`, `const Order()`.
-        "new_expression" | "const_object_expression" => Some(TypeSource::Constructed(
-            written_type(val.child_by_field_name("type")?, src),
-        )),
+        "new_expression" | "const_object_expression" | "call_expression" => {
+            dart_recv(val, src)?.value()
+        }
         "type_cast_expression" => {
             let t = named(val).into_iter().find(|k| k.kind() == "type_cast")?;
             let t = named(t).into_iter().find(|k| k.kind() == "type")?;
@@ -2142,30 +2142,6 @@ fn dart_infer(val: Node<'_>, src: &[u8]) -> Option<TypeSource> {
             dart_object(val, src)?,
             node_text(val.child_by_field_name("property")?, src),
         )),
-        "call_expression" => {
-            if let Some(lookup) = dart_lookup(val, src) {
-                return Some(TypeSource::Receiver(lookup));
-            }
-            let f = dart_callee(val)?;
-            let arg_count = named_child_count(val.child_by_field_name("arguments"));
-            match f.kind() {
-                // `Storage.create(5)`, `Foo.named()`, `p.Foo()`: the return type of a call on a
-                // receiver.
-                "member_expression" | "null_aware_member_expression" => Some(TypeSource::call(
-                    dart_object(f, src),
-                    node_text(f.child_by_field_name("property")?, src),
-                    arg_count,
-                )),
-                "identifier" => {
-                    let name = node_text(f, src);
-                    if name.chars().next().is_some_and(|c| c.is_uppercase()) {
-                        return Some(TypeSource::Constructed(dart_constructed(val, name, src)));
-                    }
-                    Some(TypeSource::call(None, name, arg_count))
-                }
-                _ => None,
-            }
-        }
         _ => None,
     }
 }

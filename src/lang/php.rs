@@ -9,7 +9,8 @@ use crate::ir::{
 };
 use crate::lang::{
     body_returns, bound_in, compact_signature, constructor_call, memo_receiver, method_ref, named,
-    named_child_count, node_span, node_text, reassign, receiver_link, unwrap_parens, written_type,
+    named_child_count, node_span, node_text, parse_literal, read_args, reassign, unwrap_kind,
+    unwrap_parens, written_type,
 };
 
 fn strip_dollar(s: &str) -> String {
@@ -535,26 +536,11 @@ fn returned_new_type(body: Node<'_>, src: &[u8], cur_type: Option<&str>) -> Opti
 fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
     let node = unwrap_parens(node);
     match node.kind() {
-        "object_creation_expression" => node
-            .named_child(0)
-            .map(|c| TypeSource::Constructed(written_type(c, src))),
-        "member_call_expression" | "nullsafe_member_call_expression" => Some(TypeSource::call(
-            node.child_by_field_name("object")
-                .and_then(|o| parse_receiver(o, src)),
-            node_text(node.child_by_field_name("name")?, src),
-            named_child_count(node.child_by_field_name("arguments")),
-        )),
-        "scoped_call_expression" => Some(TypeSource::call(
-            node.child_by_field_name("scope")
-                .map(|s| returning_scope(s, src)),
-            node_text(node.child_by_field_name("name")?, src),
-            named_child_count(node.child_by_field_name("arguments")),
-        )),
-        "function_call_expression" => Some(TypeSource::call(
-            None,
-            normalize_type_name(node_text(node.child_by_field_name("function")?, src)),
-            named_child_count(node.child_by_field_name("arguments")),
-        )),
+        "object_creation_expression"
+        | "member_call_expression"
+        | "nullsafe_member_call_expression"
+        | "scoped_call_expression"
+        | "function_call_expression" => parse_receiver(node, src)?.value(),
         "member_access_expression" | "nullsafe_member_access_expression" => {
             Some(TypeSource::field(
                 parse_receiver(node.child_by_field_name("object")?, src)?,
@@ -577,9 +563,6 @@ fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
 }
 
 fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
-    let Some(_link) = receiver_link() else {
-        return Some(ReceiverExpr::Unknown);
-    };
     let node = unwrap_parens(node);
     match node.kind() {
         "variable_name" => {
@@ -692,36 +675,13 @@ pub fn scope_path(head: &str) -> Option<&str> {
     Some(&head[start..]).filter(|p| p.contains('\\'))
 }
 
-fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
-    let mut out = Vec::new();
-    let mut cursor = args_node.walk();
-    for child in args_node.named_children(&mut cursor) {
-        let inner = if child.kind() == "argument" {
-            child.named_child(0).unwrap_or(child)
-        } else {
-            child
-        };
-        let arg = unwrap_parens(inner);
-        let parsed = match arg.kind() {
-            "variable_name" => ArgExpr::Ident(strip_dollar(node_text(arg, src))),
-            "object_creation_expression" => arg
-                .named_child(0)
-                .map(|c| ArgExpr::Constructed(written_type(c, src)))
-                .unwrap_or(ArgExpr::Unknown),
-            _ => parse_literal(arg).map_or(ArgExpr::Unknown, ArgExpr::Literal),
-        };
-        out.push(parsed);
-    }
-    out
-}
-
-fn parse_literal(node: Node<'_>) -> Option<PrimitiveType> {
-    match node.kind() {
-        "integer" => Some(PrimitiveType::Int),
-        "float" => Some(PrimitiveType::Float),
-        "string" | "encapsed_string" => Some(PrimitiveType::String),
-        "boolean" => Some(PrimitiveType::Bool),
-        "null" => Some(PrimitiveType::Null),
+fn parse_args(args: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
+    let value = |n| unwrap_parens(unwrap_kind(n, "argument"));
+    read_args(args, value, |arg| match arg.kind() {
+        "variable_name" => Some(ArgExpr::Ident(strip_dollar(node_text(arg, src)))),
+        "object_creation_expression" => arg
+            .named_child(0)
+            .map(|c| ArgExpr::Constructed(written_type(c, src))),
         _ => None,
-    }
+    })
 }

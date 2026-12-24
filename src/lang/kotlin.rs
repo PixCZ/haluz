@@ -4,14 +4,13 @@ use std::sync::Arc;
 use tree_sitter::{Node, Tree};
 
 use crate::ir::{
-    ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LocalBinding, ParamDef, PrimitiveType,
-    ReceiverExpr, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, TypeUse,
-    normalize_type_name,
+    ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LocalBinding, ParamDef, ReceiverExpr,
+    SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, TypeUse, normalize_type_name,
 };
 use crate::lang::{
     compact_signature, find_enclosing_scope, memo_receiver, method_ref, named, named_child_count,
-    node_span, node_text, past_prefix, receiver_link, resolve_bounded_type_ref, type_alias_import,
-    unwrap_parens,
+    node_span, node_text, parse_literal, past_prefix, read_args, resolve_bounded_type_ref,
+    type_alias_import, unwrap_kind, unwrap_parens,
 };
 
 pub(super) fn extract(tree: &Tree, source: &[u8], facts: &mut FileFacts) {
@@ -1150,26 +1149,7 @@ fn find_value_args(call: Node<'_>) -> Option<Node<'_>> {
 fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
     let node = unwrap_parens(node);
     match node.kind() {
-        "call_expression" => {
-            let callee = unwrap_parens(node.named_child(0)?);
-            let arg_count = named_child_count(find_value_args(node));
-            match callee.kind() {
-                "navigation_expression" => Some(TypeSource::call(
-                    callee.named_child(0).and_then(|o| parse_receiver(o, src)),
-                    node_text(callee.named_child(1)?, src).trim_start_matches('.'),
-                    arg_count,
-                )),
-                "identifier" => {
-                    let name = node_text(callee, src);
-                    if name.chars().next().is_some_and(|c| c.is_uppercase()) {
-                        Some(TypeSource::Constructed(name.to_string()))
-                    } else {
-                        Some(TypeSource::call(None, name, arg_count))
-                    }
-                }
-                _ => None,
-            }
-        }
+        "call_expression" => parse_receiver(node, src)?.value(),
         "navigation_expression" => Some(TypeSource::field(
             parse_receiver(node.named_child(0)?, src)?,
             node_text(node.named_child(1)?, src).trim_start_matches('.'),
@@ -1184,9 +1164,6 @@ fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
 }
 
 fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
-    let Some(_link) = receiver_link() else {
-        return Some(ReceiverExpr::Unknown);
-    };
     let node = operand(node);
     match node.kind() {
         "this_expression" => Some(ReceiverExpr::This),
@@ -1240,45 +1217,16 @@ fn collect_chain(node: Node<'_>, src: &[u8], out: &mut Vec<String>) {
     }
 }
 
-fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
-    let mut out = Vec::new();
-    let mut cursor = args_node.walk();
-    for child in args_node.named_children(&mut cursor) {
-        let inner = if child.kind() == "value_argument" {
-            child.named_child(0).unwrap_or(child)
-        } else {
-            child
-        };
-        let arg = unwrap_parens(inner);
-        let parsed = match arg.kind() {
-            "identifier" => ArgExpr::Ident(node_text(arg, src).to_string()),
-            "call_expression" => arg
-                .named_child(0)
-                .and_then(|c| {
-                    if c.kind() == "identifier" {
-                        let name = node_text(c, src);
-                        if name.chars().next().is_some_and(|ch| ch.is_uppercase()) {
-                            return Some(ArgExpr::Constructed(name.to_string()));
-                        }
-                    }
-                    None
-                })
-                .unwrap_or(ArgExpr::Unknown),
-            _ => parse_literal(arg).map_or(ArgExpr::Unknown, ArgExpr::Literal),
-        };
-        out.push(parsed);
-    }
-    out
-}
-
-fn parse_literal(node: Node<'_>) -> Option<PrimitiveType> {
-    match node.kind() {
-        "integer_literal" | "long_literal" => Some(PrimitiveType::Int),
-        "real_literal" => Some(PrimitiveType::Float),
-        "string_literal" => Some(PrimitiveType::String),
-        "boolean_literal" => Some(PrimitiveType::Bool),
-        "character_literal" => Some(PrimitiveType::Char),
-        "null_literal" => Some(PrimitiveType::Null),
+fn parse_args(args: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
+    let value = |n| unwrap_parens(unwrap_kind(n, "value_argument"));
+    read_args(args, value, |arg| match arg.kind() {
+        "identifier" => Some(ArgExpr::Ident(node_text(arg, src).to_string())),
+        "call_expression" => arg
+            .named_child(0)
+            .filter(|c| c.kind() == "identifier")
+            .map(|c| node_text(c, src))
+            .filter(|name| name.starts_with(char::is_uppercase))
+            .map(|name| ArgExpr::Constructed(name.to_string())),
         _ => None,
-    }
+    })
 }

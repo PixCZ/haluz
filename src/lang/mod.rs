@@ -27,7 +27,8 @@ use tree_sitter::{Language, Node, Tree};
 
 use crate::ir::{
     ArgExpr, CallSite, FileFacts, Import, LangId, LocalBinding, MOD_NAMESPACE, ParamDef,
-    ReceiverExpr, Span, SymbolDef, SymbolKind, TypeRef, TypeSource, normalize_type_name,
+    PrimitiveType, ReceiverExpr, Span, SymbolDef, SymbolKind, TypeRef, TypeSource,
+    normalize_type_name,
 };
 use crate::search::MAX_FILE_BYTES;
 
@@ -1567,7 +1568,10 @@ pub fn memo_receiver(
     if let Some(hit) = hit {
         return hit;
     }
-    let parsed = parse();
+    let parsed = match receiver_link() {
+        Some(_link) => parse(),
+        None => Some(ReceiverExpr::Unknown),
+    };
     RECEIVER_MEMO.with(|m| {
         if let Ok(mut m) = m.try_borrow_mut()
             && m.source == source
@@ -1595,6 +1599,60 @@ pub fn receiver_link() -> Option<ReceiverLink> {
             ReceiverLink
         })
     })
+}
+
+/// The literal a node is, in any of the grammars: none of these kinds means two things.
+fn parse_literal(node: Node<'_>) -> Option<PrimitiveType> {
+    Some(match node.kind() {
+        // C, C++, TS and JS have one kind for whole and real numbers.
+        "integer_literal"
+        | "int_literal"
+        | "long_literal"
+        | "decimal_integer_literal"
+        | "hex_integer_literal"
+        | "octal_integer_literal"
+        | "binary_integer_literal"
+        | "integer"
+        | "number_literal"
+        | "number" => PrimitiveType::Int,
+        "real_literal"
+        | "float_literal"
+        | "floating_point_literal"
+        | "decimal_floating_point_literal"
+        | "hex_floating_point_literal"
+        | "float" => PrimitiveType::Float,
+        "string_literal"
+        | "verbatim_string_literal"
+        | "raw_string_literal"
+        | "interpreted_string_literal"
+        | "interpolated_string_expression"
+        | "text_block"
+        | "encapsed_string"
+        | "template_string"
+        | "string" => PrimitiveType::String,
+        "boolean_literal" | "boolean" | "true" | "false" => PrimitiveType::Bool,
+        "character_literal" | "char_literal" | "rune_literal" => PrimitiveType::Char,
+        "null_literal" | "null" | "nullptr" | "nil" | "none" | "undefined" => PrimitiveType::Null,
+        _ => return None,
+    })
+}
+
+/// What a node of `kind` holds first; any other node itself.
+fn unwrap_kind<'t>(node: Node<'t>, kind: &str) -> Node<'t> {
+    (node.named_child(0).filter(|_| node.kind() == kind)).unwrap_or(node)
+}
+
+/// The arguments of a call, each read past the wrapping that `unwrap` strips; a literal is read
+/// here, for every language.
+fn read_args<'t>(
+    args: Node<'t>,
+    unwrap: impl Fn(Node<'t>) -> Node<'t>,
+    read: impl Fn(Node<'t>) -> Option<ArgExpr>,
+) -> Vec<ArgExpr> {
+    (args.named_children(&mut args.walk()).map(unwrap))
+        .map(|a| read(a).or_else(|| parse_literal(a).map(ArgExpr::Literal)))
+        .map(|a| a.unwrap_or(ArgExpr::Unknown))
+        .collect()
 }
 
 /// `xs.map(u -> u.getAddress())`, `xs.Select(x => x.Child)`: the mapped collection, read as the

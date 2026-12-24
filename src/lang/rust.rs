@@ -12,8 +12,8 @@ use crate::ir::{
 use crate::lang::{
     COMPARATOR_METHODS, ELEMENT_LAMBDA_METHODS, bind_typed_params, call_at, callback_param_locals,
     compact_signature, decl_type_params, element_lambda_locals_in, find_enclosing_scope,
-    memo_receiver, named, named_child_count, node_span, node_text, path_receiver, reassign,
-    receiver_link, type_alias_import, unwrap_parens, written_type, written_type_args,
+    memo_receiver, named, named_child_count, node_span, node_text, parse_literal, path_receiver,
+    read_args, reassign, type_alias_import, unwrap_parens, written_type, written_type_args,
 };
 use crate::text::is_ident;
 
@@ -4027,9 +4027,6 @@ fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
 }
 
 fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
-    let Some(_link) = receiver_link() else {
-        return Some(ReceiverExpr::Unknown);
-    };
     let node = unwrap_parens(node);
     // `v[i]` is an element of `v`, `v[a..b]` a slice of it.
     if node.kind() == "index_expression"
@@ -4160,64 +4157,43 @@ fn collect_field_chain(node: Node<'_>, src: &[u8], out: &mut Vec<String>) {
     }
 }
 
-fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
-    let mut out = Vec::new();
-    let mut cursor = args_node.walk();
-    for child in args_node.named_children(&mut cursor) {
-        let arg = unwrap_rust_wrappers(child);
-        let parsed = match arg.kind() {
-            "identifier" => ArgExpr::Ident(node_text(arg, src).to_string()),
-            "struct_expression" => arg
-                .child_by_field_name("name")
-                .map(|n| ArgExpr::Constructed(literal_type_name(n, src)))
-                .unwrap_or(ArgExpr::Unknown),
-            "call_expression" => {
-                if let Some(func) = arg.child_by_field_name("function") {
-                    let (func, _) = callee(unwrap_parens(func), src);
-                    let arg_count = named_child_count(arg.child_by_field_name("arguments"));
-                    match func.kind() {
-                        "field_expression" => func
-                            .child_by_field_name("field")
-                            .map(|f| ArgExpr::Call {
-                                receiver: func
-                                    .child_by_field_name("value")
-                                    .and_then(|v| parse_receiver(v, src))
-                                    .map(Arc::new),
-                                method: node_text(f, src).to_string(),
-                                arg_count,
-                            })
-                            .unwrap_or(ArgExpr::Unknown),
-                        "scoped_identifier" => func
-                            .child_by_field_name("name")
-                            .map(|n| {
-                                let method = node_text(n, src).to_string();
-                                if let Some(t) = ctor_type(func, src) {
-                                    return ArgExpr::Constructed(t);
-                                }
-                                ArgExpr::call(
-                                    func.child_by_field_name("path")
-                                        .and_then(|p| rust_path_receiver(p, src))
-                                        .map(Arc::new),
-                                    method,
-                                    arg_count,
-                                )
-                            })
-                            .unwrap_or(ArgExpr::Unknown),
-                        "identifier" if tuple_ctor(node_text(func, src)) => {
-                            ArgExpr::Constructed(node_text(func, src).to_string())
-                        }
-                        "identifier" => ArgExpr::call(None, node_text(func, src), arg_count),
-                        _ => ArgExpr::Unknown,
+fn parse_args(args: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
+    read_args(args, unwrap_rust_wrappers, |arg| match arg.kind() {
+        "identifier" => Some(ArgExpr::Ident(node_text(arg, src).to_string())),
+        "struct_expression" => arg
+            .child_by_field_name("name")
+            .map(|n| ArgExpr::Constructed(literal_type_name(n, src))),
+        "call_expression" => {
+            let (func, _) = callee(unwrap_parens(arg.child_by_field_name("function")?), src);
+            let (receiver, name) = match func.kind() {
+                "field_expression" => (
+                    func.child_by_field_name("value")
+                        .and_then(|v| parse_receiver(v, src)),
+                    func.child_by_field_name("field")?,
+                ),
+                "scoped_identifier" => {
+                    let name = func.child_by_field_name("name")?;
+                    if let Some(t) = ctor_type(func, src) {
+                        return Some(ArgExpr::Constructed(t));
                     }
-                } else {
-                    ArgExpr::Unknown
+                    let path = func.child_by_field_name("path");
+                    (path.and_then(|p| rust_path_receiver(p, src)), name)
                 }
-            }
-            _ => parse_literal(arg).map_or(ArgExpr::Unknown, ArgExpr::Literal),
-        };
-        out.push(parsed);
-    }
-    out
+                "identifier" if tuple_ctor(node_text(func, src)) => {
+                    return Some(ArgExpr::Constructed(node_text(func, src).to_string()));
+                }
+                "identifier" => (None, func),
+                _ => return None,
+            };
+            let arg_count = named_child_count(arg.child_by_field_name("arguments"));
+            Some(ArgExpr::call(
+                receiver.map(Arc::new),
+                node_text(name, src),
+                arg_count,
+            ))
+        }
+        _ => None,
+    })
 }
 
 /// `Amount(5)`: a CamelCase callee is a tuple struct's (or an imported tuple variant's)
@@ -4370,17 +4346,6 @@ fn literal_type(node: Node<'_>, src: &[u8]) -> Option<&'static str> {
         "string_literal" | "raw_string_literal" => Some("str"),
         "char_literal" => Some("char"),
         "boolean_literal" => Some("bool"),
-        _ => None,
-    }
-}
-
-fn parse_literal(node: Node<'_>) -> Option<PrimitiveType> {
-    match node.kind() {
-        "integer_literal" => Some(PrimitiveType::Int),
-        "float_literal" => Some(PrimitiveType::Float),
-        "string_literal" | "raw_string_literal" => Some(PrimitiveType::String),
-        "boolean_literal" => Some(PrimitiveType::Bool),
-        "char_literal" => Some(PrimitiveType::Char),
         _ => None,
     }
 }

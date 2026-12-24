@@ -7,16 +7,16 @@ use tree_sitter::Node;
 
 use crate::ir::{
     ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LocalBinding, MOD_DEFAULT, MOD_NO_BODY,
-    MOD_PRIVATE, MOD_PROTECTED, MOD_PUBLIC, MOD_STATIC, ParamDef, PrimitiveType, ReceiverExpr,
-    Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, TypeUse,
-    normalize_type_name, split_top_level,
+    MOD_PRIVATE, MOD_PROTECTED, MOD_PUBLIC, MOD_STATIC, ParamDef, ReceiverExpr, Span, SymbolDef,
+    SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, TypeUse, normalize_type_name,
+    split_top_level,
 };
 use crate::lang::{
     bind_typed_params, bound_in, call_at, callback_param_locals, compact_signature,
     constructor_call, decl_type_params, element_lambda_locals, field_chain, find_enclosing_scope,
-    memo_receiver, method_ref, named, named_child_count, node_span, node_text, project_element,
-    receiver_link, resolve_bounded_type_ref, unwrap_parens, written_params, written_type,
-    written_type_args,
+    memo_receiver, method_ref, named, named_child_count, node_span, node_text, parse_literal,
+    project_element, read_args, resolve_bounded_type_ref, unwrap_parens, written_params,
+    written_type, written_type_args,
 };
 
 /// Binds `name` in each of `spans`; `decl_byte` sits one byte before a span because visibility
@@ -1920,17 +1920,10 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
                 Some(Factory::Wrap(inner)) => return infer_expr_source(inner, src),
                 None => {}
             }
-            if let Some(r) = mapped_by_reference(node, src).or_else(|| {
-                parse_receiver(node, src).filter(|r| matches!(r, ReceiverExpr::Lookup { .. }))
-            }) {
+            if let Some(r) = mapped_by_reference(node, src) {
                 return Some(TypeSource::Receiver(r));
             }
-            let method = node_text(node.child_by_field_name("name")?, src).to_string();
-            let receiver = node
-                .child_by_field_name("object")
-                .and_then(|o| parse_receiver(o, src));
-            let arg_count = named_child_count(node.child_by_field_name("arguments"));
-            Some(TypeSource::call(receiver, method, arg_count))
+            parse_receiver(node, src)?.value()
         }
         "field_access" => {
             let obj = node.child_by_field_name("object")?;
@@ -2002,9 +1995,6 @@ fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
 }
 
 fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
-    let Some(_link) = receiver_link() else {
-        return Some(ReceiverExpr::Unknown);
-    };
     let node = unwrap_parens(node);
     match node.kind() {
         "this" => Some(ReceiverExpr::This),
@@ -2382,51 +2372,20 @@ fn lambda_param_names(lambda: Node<'_>, src: &[u8]) -> Vec<String> {
     }
 }
 
-fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
-    let mut out = Vec::new();
-    let mut cursor = args_node.walk();
-    for child in args_node.named_children(&mut cursor) {
-        let arg = unwrap_parens(child);
-        let parsed = match arg.kind() {
-            "identifier" => ArgExpr::Ident(node_text(arg, src).to_string()),
-            "class_literal" => ArgExpr::Constructed("Class".to_string()),
-            "object_creation_expression" => arg
-                .child_by_field_name("type")
-                .map(|t| ArgExpr::Constructed(written_type(t, src)))
-                .unwrap_or(ArgExpr::Unknown),
-            "method_invocation" => {
-                if let Some(name_node) = arg.child_by_field_name("name") {
-                    ArgExpr::call(
-                        arg.child_by_field_name("object")
-                            .and_then(|o| parse_receiver(o, src))
-                            .map(Arc::new),
-                        node_text(name_node, src),
-                        named_child_count(arg.child_by_field_name("arguments")),
-                    )
-                } else {
-                    ArgExpr::Unknown
-                }
-            }
-            _ => parse_literal(arg).map_or(ArgExpr::Unknown, ArgExpr::Literal),
-        };
-        out.push(parsed);
-    }
-    out
-}
-
-fn parse_literal(node: Node<'_>) -> Option<PrimitiveType> {
-    match node.kind() {
-        "decimal_integer_literal"
-        | "hex_integer_literal"
-        | "octal_integer_literal"
-        | "binary_integer_literal" => Some(PrimitiveType::Int),
-        "decimal_floating_point_literal" | "hex_floating_point_literal" => {
-            Some(PrimitiveType::Float)
-        }
-        "string_literal" | "text_block" => Some(PrimitiveType::String),
-        "true" | "false" => Some(PrimitiveType::Bool),
-        "character_literal" => Some(PrimitiveType::Char),
-        "null_literal" => Some(PrimitiveType::Null),
+fn parse_args(args: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
+    read_args(args, unwrap_parens, |arg| match arg.kind() {
+        "identifier" => Some(ArgExpr::Ident(node_text(arg, src).to_string())),
+        "class_literal" => Some(ArgExpr::Constructed("Class".to_string())),
+        "object_creation_expression" => arg
+            .child_by_field_name("type")
+            .map(|t| ArgExpr::Constructed(written_type(t, src))),
+        "method_invocation" => Some(ArgExpr::call(
+            arg.child_by_field_name("object")
+                .and_then(|o| parse_receiver(o, src))
+                .map(Arc::new),
+            node_text(arg.child_by_field_name("name")?, src),
+            named_child_count(arg.child_by_field_name("arguments")),
+        )),
         _ => None,
-    }
+    })
 }

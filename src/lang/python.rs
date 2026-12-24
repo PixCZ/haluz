@@ -4,12 +4,12 @@ use tree_sitter::Node;
 
 use crate::ir::{
     ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LocalBinding, MOD_FIXTURE, ParamDef,
-    PrimitiveType, ReceiverExpr, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
-    UNION, normalize_type_name, split_top_level,
+    ReceiverExpr, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, UNION,
+    normalize_type_name, split_top_level,
 };
 use crate::lang::{
     bound_in, call_at, compact_signature, find_enclosing_scope, memo_receiver, named,
-    named_child_count, node_span, node_text, reassign, receiver_link, top_level_scope,
+    named_child_count, node_span, node_text, parse_literal, read_args, reassign, top_level_scope,
     unwrap_parens,
 };
 use crate::text::is_ident;
@@ -857,23 +857,7 @@ fn constructed_class(func: Node<'_>, src: &[u8]) -> Option<String> {
 fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
     let node = unwrap_await(node);
     match node.kind() {
-        "call" => {
-            let func = unwrap_parens(node.child_by_field_name("function")?);
-            let arg_count = named_child_count(node.child_by_field_name("arguments"));
-            if let Some(t) = constructed_class(func, src) {
-                return Some(TypeSource::Constructed(t));
-            }
-            match func.kind() {
-                "attribute" => Some(TypeSource::call(
-                    func.child_by_field_name("object")
-                        .and_then(|o| parse_receiver(o, src)),
-                    node_text(func.child_by_field_name("attribute")?, src),
-                    arg_count,
-                )),
-                "identifier" => Some(TypeSource::call(None, node_text(func, src), arg_count)),
-                _ => None,
-            }
-        }
+        "call" => parse_receiver(node, src)?.value(),
         "attribute" => Some(TypeSource::field(
             parse_receiver(node.child_by_field_name("object")?, src)?,
             node_text(node.child_by_field_name("attribute")?, src),
@@ -897,9 +881,6 @@ fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
 }
 
 fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
-    let Some(_link) = receiver_link() else {
-        return Some(ReceiverExpr::Unknown);
-    };
     let node = unwrap_await(node);
     match node.kind() {
         // `for r in [Other()]`: a literal list, read as its first element.
@@ -962,23 +943,13 @@ fn collect_attr_chain(node: Node<'_>, src: &[u8], out: &mut Vec<String>) {
     }
 }
 
-fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
-    let mut out = Vec::new();
-    let mut cursor = args_node.walk();
-    for child in args_node.named_children(&mut cursor) {
-        let arg = unwrap_await(child);
-        let parsed = match arg.kind() {
-            "identifier" => ArgExpr::Ident(node_text(arg, src).to_string()),
-            "call" => arg
-                .child_by_field_name("function")
-                .and_then(|f| constructed_class(unwrap_parens(f), src))
-                .map(ArgExpr::Constructed)
-                .unwrap_or(ArgExpr::Unknown),
-            _ => parse_literal(arg).map_or(ArgExpr::Unknown, ArgExpr::Literal),
-        };
-        out.push(parsed);
-    }
-    out
+fn parse_args(args: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
+    read_args(args, unwrap_await, |arg| match arg.kind() {
+        "identifier" => Some(ArgExpr::Ident(node_text(arg, src).to_string())),
+        "call" => constructed_class(unwrap_parens(arg.child_by_field_name("function")?), src)
+            .map(ArgExpr::Constructed),
+        _ => None,
+    })
 }
 
 fn unwrap_await(mut node: Node<'_>) -> Node<'_> {
@@ -993,15 +964,4 @@ fn unwrap_await(mut node: Node<'_>) -> Node<'_> {
         break;
     }
     node
-}
-
-fn parse_literal(node: Node<'_>) -> Option<PrimitiveType> {
-    match node.kind() {
-        "integer" => Some(PrimitiveType::Int),
-        "float" => Some(PrimitiveType::Float),
-        "string" => Some(PrimitiveType::String),
-        "true" | "false" => Some(PrimitiveType::Bool),
-        "none" => Some(PrimitiveType::Null),
-        _ => None,
-    }
 }

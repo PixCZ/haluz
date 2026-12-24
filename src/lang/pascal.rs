@@ -6,7 +6,7 @@ use crate::ir::{
 };
 use crate::lang::{
     compact_signature, find_enclosing_scope, memo_receiver, named, named_params, node_span,
-    node_text, receiver_link, top_level_scope, unwrap_parens,
+    node_text, top_level_scope, unwrap_parens,
 };
 
 pub(super) fn extract(tree: &Tree, source: &[u8], facts: &mut FileFacts) {
@@ -348,9 +348,6 @@ fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
 }
 
 fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
-    let Some(_link) = receiver_link() else {
-        return Some(ReceiverExpr::Unknown);
-    };
     let node = unwrap_parens(node);
     match node.kind() {
         "identifier" => {

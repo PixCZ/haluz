@@ -3,14 +3,14 @@ use std::sync::Arc;
 use tree_sitter::{Node, Tree};
 
 use crate::ir::{
-    ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LocalBinding, ParamDef, PrimitiveType,
-    ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, TypeUse,
+    ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LocalBinding, ParamDef, ReceiverExpr,
+    Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, TypeUse,
     normalize_type_name,
 };
 use crate::lang::{
     bind_typed_params, bound_in, compact_signature, constructor_call, find_enclosing_scope,
-    memo_receiver, method_ref, named, named_child_count, node_span, node_text, receiver_link,
-    type_alias_import, unwrap_parens,
+    memo_receiver, method_ref, named, named_child_count, node_span, node_text, parse_literal,
+    read_args, type_alias_import, unwrap_parens,
 };
 
 pub(super) fn extract(tree: &Tree, source: &[u8], facts: &mut FileFacts) {
@@ -1071,9 +1071,7 @@ fn literal_type(t: Node<'_>, src: &[u8]) -> String {
 fn infer_expr_source(node: Node<'_>, src: &[u8], recv_var: Option<&str>) -> Option<TypeSource> {
     let node = unwrap_go_wrappers(node);
     match node.kind() {
-        "composite_literal" => node
-            .child_by_field_name("type")
-            .map(|t| TypeSource::Constructed(literal_type(t, src))),
+        "composite_literal" => parse_receiver(node, src, recv_var)?.value(),
         // `c := in.(*Command)`: the asserted type.
         "type_assertion_expression" => node
             .child_by_field_name("type")
@@ -1095,26 +1093,15 @@ fn infer_expr_source(node: Node<'_>, src: &[u8], recv_var: Option<&str>) -> Opti
         },
         "call_expression" => {
             let func = callee(node.child_by_field_name("function")?);
-            let arg_count = named_child_count(node.child_by_field_name("arguments"));
             if let Some(first) = builtin_like_first(node, func, src) {
                 return infer_expr_source(first, src, recv_var);
             }
-            match func.kind() {
-                "selector_expression" => {
-                    let method = node_text(func.child_by_field_name("field")?, src).to_string();
-                    let receiver = func
-                        .child_by_field_name("operand")
-                        .and_then(|o| parse_receiver(o, src, recv_var));
-                    Some(TypeSource::call(receiver, method, arg_count))
-                }
-                // `new(notify.Buffer)`, `make(chan *B)`: the type it allocates.
-                "identifier" if matches!(node_text(func, src), "new" | "make") => node
-                    .child_by_field_name("arguments")
-                    .and_then(|a| a.named_child(0))
-                    .map(|t| TypeSource::Constructed(literal_type(t, src))),
-                "identifier" => Some(TypeSource::call(None, node_text(func, src), arg_count)),
-                _ => None,
+            // `new(notify.Buffer)`, `make(chan *B)`: the type it allocates.
+            if func.kind() == "identifier" && matches!(node_text(func, src), "new" | "make") {
+                let t = node.child_by_field_name("arguments")?.named_child(0)?;
+                return Some(TypeSource::Constructed(literal_type(t, src)));
             }
+            parse_receiver(node, src, recv_var)?.value()
         }
         "selector_expression" => {
             let op = node.child_by_field_name("operand")?;
@@ -1149,9 +1136,6 @@ fn parse_receiver_uncached(
     src: &[u8],
     recv_var: Option<&str>,
 ) -> Option<ReceiverExpr> {
-    let Some(_link) = receiver_link() else {
-        return Some(ReceiverExpr::Unknown);
-    };
     let node = unwrap_go_wrappers(node);
     match node.kind() {
         "identifier" => {
@@ -1251,45 +1235,32 @@ fn collect_selector_chain(
     }
 }
 
-fn parse_args(args_node: Node<'_>, src: &[u8], recv_var: Option<&str>) -> Vec<ArgExpr> {
-    let mut out = Vec::new();
-    let mut cursor = args_node.walk();
-    for child in args_node.named_children(&mut cursor) {
-        let arg = unwrap_go_wrappers(child);
-        let parsed = match arg.kind() {
-            "identifier" => ArgExpr::Ident(node_text(arg, src).to_string()),
-            "composite_literal" => arg
-                .child_by_field_name("type")
-                .map(|t| ArgExpr::Constructed(literal_type(t, src)))
-                .unwrap_or(ArgExpr::Unknown),
-            "call_expression" => {
-                if let Some(func) = arg.child_by_field_name("function") {
-                    let func = callee(func);
-                    let arg_count = named_child_count(arg.child_by_field_name("arguments"));
-                    match func.kind() {
-                        "selector_expression" => func
-                            .child_by_field_name("field")
-                            .map(|f| ArgExpr::Call {
-                                receiver: func
-                                    .child_by_field_name("operand")
-                                    .and_then(|o| parse_receiver(o, src, recv_var))
-                                    .map(Arc::new),
-                                method: node_text(f, src).to_string(),
-                                arg_count,
-                            })
-                            .unwrap_or(ArgExpr::Unknown),
-                        "identifier" => ArgExpr::call(None, node_text(func, src), arg_count),
-                        _ => ArgExpr::Unknown,
-                    }
-                } else {
-                    ArgExpr::Unknown
-                }
-            }
-            _ => parse_literal(arg).map_or(ArgExpr::Unknown, ArgExpr::Literal),
-        };
-        out.push(parsed);
-    }
-    out
+fn parse_args(args: Node<'_>, src: &[u8], recv_var: Option<&str>) -> Vec<ArgExpr> {
+    read_args(args, unwrap_go_wrappers, |arg| match arg.kind() {
+        "identifier" => Some(ArgExpr::Ident(node_text(arg, src).to_string())),
+        "composite_literal" => arg
+            .child_by_field_name("type")
+            .map(|t| ArgExpr::Constructed(literal_type(t, src))),
+        "call_expression" => {
+            let func = callee(arg.child_by_field_name("function")?);
+            let (receiver, name) = match func.kind() {
+                "selector_expression" => (
+                    func.child_by_field_name("operand")
+                        .and_then(|o| parse_receiver(o, src, recv_var)),
+                    func.child_by_field_name("field")?,
+                ),
+                "identifier" => (None, func),
+                _ => return None,
+            };
+            let arg_count = named_child_count(arg.child_by_field_name("arguments"));
+            Some(ArgExpr::call(
+                receiver.map(Arc::new),
+                node_text(name, src),
+                arg_count,
+            ))
+        }
+        _ => None,
+    })
 }
 
 /// `(x)`, `&x`, `*x` as `x`; a receive `<-ch` is kept, it is the channel's element.
@@ -1306,18 +1277,6 @@ fn unwrap_go_wrappers(mut node: Node<'_>) -> Node<'_> {
         break;
     }
     node
-}
-
-fn parse_literal(node: Node<'_>) -> Option<PrimitiveType> {
-    match node.kind() {
-        "int_literal" => Some(PrimitiveType::Int),
-        "float_literal" => Some(PrimitiveType::Float),
-        "interpreted_string_literal" | "raw_string_literal" => Some(PrimitiveType::String),
-        "true" | "false" => Some(PrimitiveType::Bool),
-        "rune_literal" => Some(PrimitiveType::Char),
-        "nil" => Some(PrimitiveType::Null),
-        _ => None,
-    }
 }
 
 /// A function's type parameters with their constraints as written (`[K, V any]`: `K` and `V`

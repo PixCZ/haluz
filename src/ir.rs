@@ -1462,6 +1462,23 @@ impl CallSite {
 }
 
 impl ReceiverExpr {
+    /// What a variable holds that is given this call's or creation's value.
+    pub fn value(self) -> Option<TypeSource> {
+        match self {
+            ReceiverExpr::Constructed(t) => Some(TypeSource::Constructed(t)),
+            ReceiverExpr::CallChain {
+                receiver,
+                method,
+                arg_count,
+            } => {
+                let receiver = receiver.map(Arc::unwrap_or_clone);
+                Some(TypeSource::call(receiver, method, arg_count))
+            }
+            r @ ReceiverExpr::Lookup { .. } => Some(TypeSource::Receiver(r)),
+            _ => None,
+        }
+    }
+
     pub fn call(
         receiver: Option<Arc<ReceiverExpr>>,
         method: impl Into<String>,

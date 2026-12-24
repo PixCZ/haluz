@@ -4,14 +4,13 @@ use std::sync::Arc;
 use tree_sitter::{Node, Tree};
 
 use crate::ir::{
-    ArgExpr, CallSite, FieldDef, FileFacts, Import, LocalBinding, ParamDef, PrimitiveType,
-    ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, TypeUse,
-    normalize_type_name,
+    ArgExpr, CallSite, FieldDef, FileFacts, Import, LocalBinding, ParamDef, ReceiverExpr, Span,
+    SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, TypeUse, normalize_type_name,
 };
 use crate::lang::{
     compact_signature, compact_text, constructor_call, field_chain, find_enclosing_scope,
     memo_receiver, method_ref, named, named_child_count, named_params, node_span, node_text,
-    receiver_link, unwrap_parens, written_type,
+    parse_literal, unwrap_parens, written_type,
 };
 
 pub(super) fn extract(tree: &Tree, source: &[u8], facts: &mut FileFacts) {
@@ -760,29 +759,14 @@ fn created_type(new: Node<'_>) -> Option<Node<'_>> {
 fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
     let node = unwrap_parens(node);
     match node.kind() {
-        "instance_expression" => {
-            created_type(node).map(|t| TypeSource::Constructed(written_type(t, src)))
-        }
+        "instance_expression" => parse_receiver(node, src)?.value(),
         "call_expression" => {
             let func = callee_of(node)?;
-            let arg_count = named_child_count(node.child_by_field_name("arguments"));
-            match func.kind() {
-                "field_expression" => Some(TypeSource::call(
-                    func.child_by_field_name("value")
-                        .and_then(|v| parse_receiver(v, src)),
-                    node_text(func.child_by_field_name("field")?, src),
-                    arg_count,
-                )),
-                "identifier" => {
-                    let name = node_text(func, src);
-                    if name.chars().next().is_some_and(|c| c.is_uppercase()) {
-                        Some(TypeSource::Constructed(name.to_string()))
-                    } else {
-                        Some(TypeSource::call(None, name, arg_count))
-                    }
-                }
-                _ => None,
+            let name = node_text(func, src);
+            if func.kind() == "identifier" && name.starts_with(char::is_uppercase) {
+                return Some(TypeSource::Constructed(name.to_string()));
             }
+            parse_receiver(node, src)?.value()
         }
         "field_expression" => Some(TypeSource::field(
             parse_receiver(node.child_by_field_name("value")?, src)?,
@@ -798,9 +782,6 @@ fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
 }
 
 fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
-    let Some(_link) = receiver_link() else {
-        return Some(ReceiverExpr::Unknown);
-    };
     let node = unwrap_parens(node);
     match node.kind() {
         "this" => Some(ReceiverExpr::This),
@@ -846,17 +827,5 @@ fn parse_arg(node: Node<'_>, src: &[u8]) -> ArgExpr {
             .map(|t| ArgExpr::Constructed(written_type(t, src)))
             .unwrap_or(ArgExpr::Unknown),
         _ => parse_literal(arg).map_or(ArgExpr::Unknown, ArgExpr::Literal),
-    }
-}
-
-fn parse_literal(node: Node<'_>) -> Option<PrimitiveType> {
-    match node.kind() {
-        "integer_literal" => Some(PrimitiveType::Int),
-        "floating_point_literal" => Some(PrimitiveType::Float),
-        "string" => Some(PrimitiveType::String),
-        "boolean_literal" => Some(PrimitiveType::Bool),
-        "character_literal" => Some(PrimitiveType::Char),
-        "null_literal" => Some(PrimitiveType::Null),
-        _ => None,
     }
 }

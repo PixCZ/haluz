@@ -3,14 +3,13 @@ use std::sync::Arc;
 use tree_sitter::Node;
 
 use crate::ir::{
-    ArgExpr, CallSite, FieldDef, FileFacts, Import, LocalBinding, ParamDef, PrimitiveType,
-    ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
-    normalize_type_name,
+    ArgExpr, CallSite, FieldDef, FileFacts, Import, LocalBinding, ParamDef, ReceiverExpr, Span,
+    SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, normalize_type_name,
 };
 use crate::lang::{
     compact_signature, constructor_call, field_chain, find_enclosing_scope, memo_receiver,
-    method_ref, named, named_child_count, node_span, node_text, path_receiver, receiver_link,
-    type_alias_import, unwrap_parens, written_type,
+    method_ref, named, named_child_count, node_span, node_text, parse_literal, path_receiver,
+    read_args, type_alias_import, unwrap_parens, written_type,
 };
 
 pub(super) fn walk(
@@ -910,9 +909,6 @@ fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
 }
 
 fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
-    let Some(_link) = receiver_link() else {
-        return Some(ReceiverExpr::Unknown);
-    };
     let node = unwrap_parens(node);
     match node.kind() {
         "this" => Some(ReceiverExpr::This),
@@ -971,34 +967,12 @@ fn called(node: Node<'_>, src: &[u8]) -> Option<(Option<ReceiverExpr>, String, u
     Some((receiver, node_text(name, src).to_string(), args))
 }
 
-fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
-    let mut out = Vec::new();
-    let mut cursor = args_node.walk();
-    for child in args_node.named_children(&mut cursor) {
-        let arg = unwrap_parens(child);
-        let parsed = match arg.kind() {
-            "identifier" => ArgExpr::Ident(node_text(arg, src).to_string()),
-            "new_expression" => arg
-                .child_by_field_name("type")
-                .map(|t| ArgExpr::Constructed(written_type(t, src)))
-                .unwrap_or(ArgExpr::Unknown),
-            _ => parse_literal(arg).map_or(ArgExpr::Unknown, ArgExpr::Literal),
-        };
-        out.push(parsed);
-    }
-    out
-}
-
-fn parse_literal(node: Node<'_>) -> Option<PrimitiveType> {
-    match node.kind() {
-        "number_literal" => {
-            // C/C++ merges ints and floats under `number_literal`.
-            Some(PrimitiveType::Int)
-        }
-        "string_literal" => Some(PrimitiveType::String),
-        "true" | "false" => Some(PrimitiveType::Bool),
-        "char_literal" => Some(PrimitiveType::Char),
-        "null" | "nullptr" => Some(PrimitiveType::Null),
+fn parse_args(args: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
+    read_args(args, unwrap_parens, |arg| match arg.kind() {
+        "identifier" => Some(ArgExpr::Ident(node_text(arg, src).to_string())),
+        "new_expression" => arg
+            .child_by_field_name("type")
+            .map(|t| ArgExpr::Constructed(written_type(t, src))),
         _ => None,
-    }
+    })
 }

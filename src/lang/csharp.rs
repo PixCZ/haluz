@@ -13,7 +13,7 @@ use crate::lang::java::push_type_use;
 use crate::lang::{
     bind_typed_params, bound_in, call_at, callback_param_locals, compact_signature, compact_text,
     constructor_call, find_enclosing_scope, memo_receiver, method_ref, named, named_child_count,
-    no_ws, node_span, node_text, receiver_link, resolve_bounded_type_ref, unwrap_parens,
+    no_ws, node_span, node_text, parse_literal, resolve_bounded_type_ref, unwrap_parens,
     written_params, written_type,
 };
 
@@ -1570,24 +1570,7 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
         "object_creation_expression" => node
             .child_by_field_name("type")
             .map(|t| TypeSource::Constructed(node_text(t, src).trim().to_string())),
-        "invocation_expression" => {
-            if let Some(lookup @ ReceiverExpr::Lookup { .. }) = parse_receiver(node, src) {
-                return Some(TypeSource::Receiver(lookup));
-            }
-            let func = unwrap_parens(node.child_by_field_name("function")?);
-            let arg_count = named_child_count(node.child_by_field_name("arguments"));
-            match member_parts(func) {
-                Some((name, expr)) => Some(TypeSource::call(
-                    expr.and_then(|e| parse_receiver(e, src)),
-                    node_text(name, src),
-                    arg_count,
-                )),
-                None if func.kind() == "identifier" => {
-                    Some(TypeSource::call(None, node_text(func, src), arg_count))
-                }
-                None => None,
-            }
-        }
+        "invocation_expression" => parse_receiver(node, src)?.value(),
         // `var u = m["k"]`, `var u = m?["k"]`: the element, as the receiver form reads it.
         "element_access_expression" | "conditional_access_expression"
             if element_parts(node).is_some() =>
@@ -1684,9 +1667,6 @@ fn parse_receiver(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
 }
 
 fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
-    let Some(_link) = receiver_link() else {
-        return Some(ReceiverExpr::Unknown);
-    };
     let node = unwrap_await_and_parens(node);
     match node.kind() {
         "this" => Some(ReceiverExpr::This),
@@ -2768,21 +2748,6 @@ fn literal_suffix_type(node: Node<'_>, src: &[u8]) -> Option<&'static str> {
         "integer_literal" if text.ends_with('u') => Some("uint"),
         "real_literal" if text.ends_with('f') => Some("float"),
         "real_literal" if text.ends_with('m') => Some("decimal"),
-        _ => None,
-    }
-}
-
-fn parse_literal(node: Node<'_>) -> Option<PrimitiveType> {
-    match node.kind() {
-        "integer_literal" => Some(PrimitiveType::Int),
-        "real_literal" => Some(PrimitiveType::Float),
-        "string_literal"
-        | "verbatim_string_literal"
-        | "interpolated_string_expression"
-        | "raw_string_literal" => Some(PrimitiveType::String),
-        "boolean_literal" => Some(PrimitiveType::Bool),
-        "character_literal" => Some(PrimitiveType::Char),
-        "null_literal" => Some(PrimitiveType::Null),
         _ => None,
     }
 }
