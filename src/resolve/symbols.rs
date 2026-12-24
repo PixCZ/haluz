@@ -2,7 +2,7 @@
 //! type.
 
 use super::session::GoPkg;
-use super::sql::is_foreign_key;
+use super::sql::{CHANGE_RANK, is_foreign_key, is_sql_change, sql_change};
 use super::*;
 use crate::ir::{FieldDef, MOD_SELECTOR, fold_case};
 use crate::lang::compact_text;
@@ -672,8 +672,8 @@ impl QuerySession {
         }
 
         calls.sort_by(|a, b| {
-            a.confidence
-                .cmp(&b.confidence)
+            (is_sql_change(&a.reason).cmp(&is_sql_change(&b.reason)))
+                .then_with(|| a.confidence.cmp(&b.confidence))
                 .then_with(|| a.sort_rank.cmp(&b.sort_rank))
                 .then_with(|| a.path.cmp(&b.path))
                 .then_with(|| a.line.cmp(&b.line))
@@ -1494,6 +1494,7 @@ impl QuerySession {
         ident: &str,
     ) -> Vec<MatchedCall> {
         let mut usages: Vec<MatchedCall> = Vec::new();
+        let mut changes: Vec<MatchedCall> = Vec::new();
         let mut seen: HashSet<(PathBuf, usize)> = HashSet::new();
         let def_files: Vec<&Path> = self
             .files
@@ -1746,7 +1747,7 @@ impl QuerySession {
                     {
                         match facts.lang {
                             LangId::Sql if is_foreign_key(src, call) => Some("references"),
-                            LangId::Sql => Some("ref"),
+                            LangId::Sql => sql_change(src, call.byte_offset).or(Some("ref")),
                             LangId::Xml => Some("mapper XML"),
                             _ => Some("new"),
                         }
@@ -1767,7 +1768,8 @@ impl QuerySession {
                     "variable" => line_from_byte(src, call.byte_offset),
                     _ => call.line,
                 };
-                if seen.insert((path.clone(), line)) {
+                let change = facts.lang == LangId::Sql && is_sql_change(kind);
+                if change || seen.insert((path.clone(), line)) {
                     let table = (facts.types.iter())
                         .filter(|_| kind == "references")
                         .find(|t| (t.span.start_byte..t.span.end_byte).contains(&call.byte_offset));
@@ -1778,7 +1780,8 @@ impl QuerySession {
                         ("variable" | "mapper XML", _) => Confidence::Probable,
                         _ => Confidence::Exact,
                     };
-                    usages.push(MatchedCall {
+                    let rows = if change { &mut changes } else { &mut usages };
+                    rows.push(MatchedCall {
                         path: path.clone(),
                         line,
                         enclosing,
@@ -1786,7 +1789,11 @@ impl QuerySession {
                         reason: kind.to_string(),
                         snippet: self.call_snippet(path, call.byte_offset, call.line),
                         // Every table has one to a central table: after what uses the type.
-                        sort_rank: if kind == "references" { 4 } else { 3 },
+                        sort_rank: match kind {
+                            "references" => 4,
+                            _ if change => CHANGE_RANK,
+                            _ => 3,
+                        },
                         arity: None,
                     });
                 }
@@ -1828,8 +1835,11 @@ impl QuerySession {
             }
         }
 
+        // A use on the same line goes first.
         let strings = self.sql_string_uses(candidates, ident, None);
-        usages.extend((strings.into_iter()).filter(|r| seen.insert((r.path.clone(), r.line))));
+        usages.extend(
+            (strings.into_iter().chain(changes)).filter(|r| seen.insert((r.path.clone(), r.line))),
+        );
 
         self.sort_usages(&mut usages);
         usages

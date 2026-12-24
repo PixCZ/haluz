@@ -11,8 +11,8 @@ use crate::lang::{all_extensions, for_path, parse_file, parse_files_parallel};
 use crate::resolve::{
     CallResult, CalleeDef, DefResult, ExploreRequest, ExploreResult, UNKNOWN_RECEIVER,
     Unclassified, explore_in_root, find_repo_root, ident_boundary_pattern, is_broad_directory,
-    path_under, plain_path, resolve_callees, with_explicit_members, with_overload_misses,
-    with_removed_defs,
+    is_sql_change, path_under, plain_path, resolve_callees, with_explicit_members,
+    with_overload_misses, with_removed_defs,
 };
 use crate::sandbox::{missing_within_root, validate_path_within_root};
 use crate::search::{
@@ -688,7 +688,20 @@ fn run_lookup(query: &str, root: &Path) -> Result<ExploreResult, String> {
         max_results: PER_LOOKUP_MAX_RESULTS,
         include_source: false,
     };
-    with_explicit_members(|| explore_in_root(&req))
+    let mut res = with_explicit_members(|| explore_in_root(&req))?;
+    // `DROP PROCEDURE x` in a migration calls nothing.
+    let rows = |r: &ExploreResult| r.calls.len() + r.test_calls.len();
+    let listed = rows(&res);
+    res.calls.retain(|c| !is_sql_change(&c.reason));
+    res.test_calls.retain(|c| !is_sql_change(&c.reason));
+    let changes = listed - rows(&res);
+    res.total_calls = res.total_calls.saturating_sub(changes);
+    if changes > 0 && res.uses_note.is_none() {
+        res.uses_note = Some(format!(
+            "{changes} SQL statement(s) that drop, alter or truncate it are not counted as callers"
+        ));
+    }
+    Ok(res)
 }
 
 fn is_inside_seed(seed: &TargetSeed, path: &str, line: usize) -> bool {

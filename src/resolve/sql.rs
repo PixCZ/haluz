@@ -25,6 +25,67 @@ pub(super) fn is_foreign_key(src: &str, call: &CallSite) -> bool {
         .is_some_and(|w| w.eq_ignore_ascii_case(b"REFERENCES"))
 }
 
+/// The sort rank of a row that changes the object itself: after every use of it.
+pub(super) const CHANGE_RANK: u8 = 5;
+
+/// What the statement that names an object at `at` of `src` does to the object itself, where it
+/// is no use of it: `DROP TABLE x`, `ALTER TABLE x`, `CREATE INDEX i ON x`.
+pub(super) fn sql_change(src: &str, at: usize) -> Option<&'static str> {
+    // A host string escapes the quotes of `"x"`; a temp table's name starts after its `#`.
+    let before = src.get(..at)?.trim_end_matches(['#', '\\', '"']);
+    let mut words = (before.split_ascii_whitespace().rev())
+        .map(|w| w.rsplit(|c| !is_ident(c)).next().unwrap_or_default())
+        .map(str::to_ascii_uppercase)
+        .filter(|w| {
+            let skip = [
+                "CONCURRENTLY",
+                "EXISTS",
+                "IF",
+                "MATERIALIZED",
+                "NOT",
+                "ONLY",
+            ];
+            !skip.contains(&w.as_str())
+        });
+    let (what, verb) = (words.next()?, words.next()?);
+    match (what.as_str(), verb.as_str()) {
+        ("FUNCTION" | "PROC" | "PROCEDURE" | "TABLE" | "TRIGGER" | "VIEW", verb) => match verb {
+            "DROP" => Some("drops"),
+            "ALTER" => Some("alters"),
+            "TRUNCATE" => Some("truncates"),
+            _ => None,
+        },
+        // PostgreSQL may leave the index unnamed.
+        ("ON", "INDEX") => Some("alters"),
+        ("ON", _) => match words.next()?.as_str() {
+            "INDEX" => Some("alters"),
+            // A trigger that is created there runs on the table's writes: a use.
+            "TRIGGER" if words.next()? == "DROP" => Some("alters"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether the name at `at` stands in the string of `OBJECT_ID('dbo.x')` or `sp_rename 'dbo.x'`,
+/// which use nothing of the object.
+pub(super) fn is_checked_or_renamed(src: &str, at: usize) -> bool {
+    let before = src.get(..at).unwrap_or_default();
+    let before = before.trim_end_matches(|c| is_ident(c) || ".[]".contains(c));
+    before.strip_suffix('\'').is_some_and(|b| {
+        let call = b.trim_end_matches(['N', 'n', '(', ' ']);
+        let word = call.rsplit(|c| !is_ident(c)).next().unwrap_or_default();
+        ["OBJECT_ID", "SP_RENAME"]
+            .iter()
+            .any(|w| word.eq_ignore_ascii_case(w))
+    })
+}
+
+/// Whether a row's reason is one of [`sql_change`]'s.
+pub(crate) fn is_sql_change(reason: &str) -> bool {
+    matches!(reason, "drops" | "alters" | "truncates")
+}
+
 impl QuerySession {
     /// The rows of `symbol` (of schema `owner`) named in the strings of `candidates`. A string
     /// that may be prose or a plain key counts only where loaded SQL defines the name.
@@ -84,21 +145,26 @@ impl QuerySession {
                 } else {
                     Confidence::Unresolved
                 };
+                let src = self.sources.get(path).map_or("", String::as_str);
+                let change = sql_change(src, u.site.byte_offset);
                 rows.push(MatchedCall {
                     path: path.clone(),
                     line: u.site.line,
                     enclosing: enclosing_label(facts, &u.site),
                     confidence,
-                    reason: match (owner, written) {
-                        (Some(_), Some(w)) => format!("{w} (schema)"),
+                    reason: match (change, owner, written) {
+                        (Some(change), ..) => change.to_string(),
+                        (_, Some(_), Some(w)) => format!("{w} (schema)"),
                         _ => "ref".to_string(),
                     },
                     snippet: self.call_snippet(path, u.site.byte_offset, u.site.line),
-                    sort_rank: 3,
+                    sort_rank: change.map_or(3, |_| CHANGE_RANK),
                     arity: None,
                 });
             }
         }
+        // Of a line's rows the first is kept.
+        rows.sort_by_key(|r| r.sort_rank);
         rows
     }
 

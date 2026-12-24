@@ -10630,3 +10630,34 @@ fn a_file_named_like_a_repository_marker_is_not_a_repository_root() {
         assert!(out.contains("other.rs:1"), "{root} {added}: {out}");
     }
 }
+
+/// A migration that drops a procedure and creates it again calls nothing.
+#[test]
+fn impact_of_a_recreated_procedure_counts_its_callers_only() {
+    let fx = TempFixture::new("sql_recreated");
+    let create = "CREATE PROCEDURE dbo.Order_Close @Id INT AS\nSELECT @Id\nGO\n";
+    fx.write("m1.sql", create);
+    for n in 2..6 {
+        let drop = "IF OBJECT_ID('[dbo].[Order_Close]') IS NOT NULL\nBEGIN\n    DROP PROCEDURE [dbo].[Order_Close]\nEND\nGO\n";
+        fx.write(&format!("m{n}.sql"), &format!("{drop}{create}"));
+    }
+    fx.write(
+        "run.sql",
+        "CREATE PROCEDURE dbo.Order_Run AS\nEXEC dbo.Order_Close 1\nGO\n",
+    );
+    fx.write(
+        "A.cs",
+        "public class A { void B(Db db) { db.Proc(\"[dbo].[Order_Close]\"); } }\n",
+    );
+    let out = Command::new(haluz_bin())
+        .args(["impact", "Order_Close", "--path"])
+        .arg(fx.path())
+        .output()
+        .expect("run haluz");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("Direct callers: 2 "), "{text}");
+    assert!(text.contains("run.sql:2 `dbo.Order_Run`"), "{text}");
+    assert!(text.contains("A.cs:1 `B`"), "{text}");
+    assert!(!text.contains("DROP PROCEDURE"), "{text}");
+    assert!(text.contains("4 SQL statement(s) that drop"), "{text}");
+}

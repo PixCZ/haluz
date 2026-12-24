@@ -53,6 +53,7 @@ use args::*;
 pub use entry::*;
 use infer::*;
 pub(crate) use mentions::{Unclassified, path_under};
+pub(crate) use sql::is_sql_change;
 
 pub use callees::{CalleeDef, ChangedFile, MAX_CALLEE_LOOKUPS, resolve_callees};
 pub(crate) use callees::{short_name, write_located};

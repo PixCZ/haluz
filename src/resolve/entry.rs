@@ -950,7 +950,7 @@ pub(super) fn explore_at_root_once(
                 };
                 let mut tables = created(Some(Some(owner)));
                 let named_so = (res.calls.iter().chain(&res.test_calls))
-                    .any(|c| c.reason.ends_with("(schema)"));
+                    .any(|c| c.reason.ends_with("(schema)") || is_sql_change(&c.reason));
                 if tables.is_empty() && named_so {
                     tables = created(Some(None));
                 }

@@ -26307,6 +26307,61 @@ public class Use {
             Has("#Tmp.Id", "-- read", "exact"),
         ],
     },
+    Case {
+        lang: "sql-a-drop-or-an-alter-is-no-use",
+        files: &[
+            (
+                "a.sql",
+                "CREATE PROCEDURE dbo.Order_Close @Id INT AS\nUPDATE dbo.Orders SET Closed = 1 WHERE Id = @Id -- write\nGO\nCREATE TABLE dbo.Orders (Id INT, Closed BIT)\nGO\n",
+            ),
+            (
+                "b.sql",
+                "IF OBJECT_ID('dbo.Order_Close') IS NOT NULL -- guard-p\nBEGIN\n    DROP PROCEDURE [dbo].[Order_Close] -- drop-p\nEND\nGO\nCREATE PROCEDURE dbo.Order_Close @Id INT AS\nDELETE FROM dbo.Orders WHERE Id = @Id -- delete\nGO\nCREATE PROCEDURE dbo.Order_Run AS\nEXEC dbo.Order_Close 1 -- run\nGO\nIF OBJECT_ID(N'dbo.Orders') IS NOT NULL -- guard-t\nALTER TABLE dbo.Orders ADD Note INT -- alter-t\nGO\nTRUNCATE TABLE dbo.Orders -- truncate-t\nGO\nCREATE NONCLUSTERED INDEX [IX_Orders]\n    ON [dbo].[Orders] ([Id]) -- index-t\nGO\nDROP TABLE IF EXISTS dbo.Orders -- drop-t\nGO\nDROP TABLE IF EXISTS dbo.Orders; SELECT Id FROM dbo.Orders -- drop-and-read\nGO\nEXEC sp_rename 'dbo.Orders', 'Orders2' -- rename-t\nGO\n",
+            ),
+            (
+                "z/A.cs",
+                "public class A {\n    void B(Db db) {\n        db.Proc(\"[dbo].[Order_Close]\"); // cs-named\n        db.Exec(\"DROP TABLE dbo.Orders\"); // cs-drop\n        db.Exec(\"SELECT Id FROM dbo.Orders\"); // cs-read\n    }\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("Order_Close", "-- run", "dbo (schema)"),
+            Has("Order_Close", "// cs-named", "ref"),
+            Has("Order_Close", "-- drop-p", "exact: drops"),
+            Has("dbo.Order_Close", "-- drop-p", "exact: drops"),
+            Not("dbo.Order_Close", "-- guard-p", ""),
+            Def("Order_Close", "a.sql:1-"),
+            Def("Order_Close", "b.sql:6-"),
+            Has("Orders", "-- write", "exact: "),
+            Has("Orders", "-- delete", "exact: "),
+            Has("Orders", "// cs-read", "exact: ref"),
+            Has("Orders", "// cs-drop", "exact: drops"),
+            Has("Orders", "-- alter-t", "exact: alters"),
+            Has("Orders", "-- index-t", "exact: alters"),
+            Has("Orders", "-- truncate-t", "exact: truncates"),
+            Has("Orders", "-- drop-t", "exact: drops"),
+            Has("dbo.Orders", "-- drop-t", "exact: drops"),
+            Not("dbo.Orders", "-- guard-t", ""),
+            Not("dbo.Orders", "-- rename-t", ""),
+        ],
+    },
+    Case {
+        lang: "sql-postgres-drop-or-alter-is-no-use",
+        files: &[(
+            "a.sql",
+            "CREATE TABLE orders (id int);\nDROP FUNCTION IF EXISTS close_order(integer); -- drop-f\nCREATE FUNCTION close_order(i integer) RETURNS void AS $$\nBEGIN\n  DELETE FROM orders WHERE id = i; -- delete\nEND;\n$$ LANGUAGE plpgsql;\nCREATE FUNCTION run_all() RETURNS void AS $$\nBEGIN\n  PERFORM close_order(1); -- run\nEND;\n$$ LANGUAGE plpgsql;\nALTER TABLE ONLY orders ADD COLUMN note text; -- alter-t\nCREATE INDEX CONCURRENTLY IF NOT EXISTS ix ON orders (id); -- index-t\nCREATE TRIGGER trg AFTER INSERT ON orders FOR EACH ROW EXECUTE FUNCTION close_order(); -- fires\nTRUNCATE TABLE orders; -- truncate-t\nSELECT id FROM orders; -- read\nDROP TABLE IF EXISTS orders CASCADE; -- drop-t\n",
+        )],
+        checks: &[
+            Has("close_order", "-- run", "direct call"),
+            Has("close_order", "-- fires", "direct call"),
+            Has("close_order", "-- drop-f", "exact: drops"),
+            Has("orders", "-- delete", "exact: direct call"),
+            Has("orders", "-- read", "exact: direct call"),
+            Has("orders", "-- alter-t", "exact: alters"),
+            Has("orders", "-- index-t", "exact: alters"),
+            Has("orders", "-- truncate-t", "exact: truncates"),
+            Has("orders", "-- drop-t", "exact: drops"),
+        ],
+    },
 ];
 
 fn defs_section(out: &str) -> &str {

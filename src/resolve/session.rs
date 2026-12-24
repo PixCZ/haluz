@@ -1,6 +1,7 @@
 //! The query session's own work: budgets, loading and indexing files, and finding the files
 //! that may hold a name.
 
+use super::sql::{CHANGE_RANK, sql_change};
 use super::*;
 use std::cmp::Reverse;
 use std::collections::hash_map::Entry;
@@ -855,14 +856,17 @@ impl QuerySession {
         confidence: Confidence,
         reason: String,
     ) -> MatchedCall {
+        let change = (self.sources.get(&f.path))
+            .filter(|_| f.lang == LangId::Sql)
+            .and_then(|src| sql_change(src, call.byte_offset));
         MatchedCall {
             path: f.path.clone(),
             line: call.line,
             enclosing: enclosing_label(f, call),
             confidence,
-            reason,
+            reason: change.map_or(reason, str::to_string),
             snippet: self.call_snippet(&f.path, call.byte_offset, call.line),
-            sort_rank: 0,
+            sort_rank: change.map_or(0, |_| CHANGE_RANK),
             arity: (!call.args.iter().any(|a| matches!(a, ArgExpr::Named { .. })))
                 .then_some(call.args.len()),
         }

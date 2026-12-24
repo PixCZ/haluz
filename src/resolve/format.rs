@@ -647,7 +647,7 @@ impl QuerySession {
                     .take_while(|(a, b)| a == b)
                     .count();
                 (
-                    c.reason.starts_with(UNKNOWN_RECEIVER),
+                    c.reason.starts_with(UNKNOWN_RECEIVER) || is_sql_change(&c.reason),
                     c.path != *pref,
                     c.confidence,
                     c.sort_rank,

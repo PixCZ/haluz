@@ -1,7 +1,7 @@
 //! Query modes besides a symbol: identifiers, selectors, phrases, Lombok builders, MyBatis
 //! mappers, config keys, several terms and natural language.
 
-use super::sql::sql_statements;
+use super::sql::{sql_change, sql_statements};
 use super::*;
 
 impl QuerySession {
@@ -976,6 +976,9 @@ impl QuerySession {
                     continue;
                 }
                 let enclosing = enclosing_label(&facts, call);
+                let change = (self.sources.get(path))
+                    .filter(|_| facts.lang == LangId::Sql)
+                    .and_then(|src| sql_change(src, call.byte_offset));
                 let reason = call
                     .receiver
                     .as_ref()
@@ -994,7 +997,7 @@ impl QuerySession {
                     line: call.line,
                     enclosing,
                     confidence: Confidence::Probable,
-                    reason,
+                    reason: change.map_or(reason, str::to_string),
                     snippet: self.call_snippet(path, call.byte_offset, call.line),
                     sort_rank: 0,
                     arity: None,

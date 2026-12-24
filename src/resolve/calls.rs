@@ -1,6 +1,7 @@
 //! Matching the calls, method references and field accesses of a symbol in candidate files.
 
 use super::rules::ts::Meant;
+use super::sql::is_checked_or_renamed;
 use super::*;
 use crate::lang::go::FieldUse;
 use crate::lang::web::is_component;
@@ -1683,6 +1684,9 @@ impl QuerySession {
                 if facts.lang == LangId::VisualBasic {
                     sites.retain(|s| code(s.byte_offset));
                 }
+            }
+            if facts.lang == LangId::Sql {
+                sites.retain(|s| !is_checked_or_renamed(src, s.byte_offset));
             }
             sites.retain(|s| !(calls.iter()).any(|c| c.path == *path && c.line == s.line));
             if !sites.is_empty() {
