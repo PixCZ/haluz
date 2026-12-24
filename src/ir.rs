@@ -1204,6 +1204,11 @@ pub struct Generics {
     /// declaration as long as it lives, and the class `X` (a simple name that is no alias or
     /// type parameter of the file).
     pub cs_only_new: Vec<(usize, String)>,
+    /// C#: each `namespace` of the file, outer first: its start and end byte and its name as
+    /// written (`A.B`).
+    pub cs_spaces: Vec<(usize, usize, String)>,
+    /// C#: the namespaces its `using X;` open.
+    pub cs_usings: Vec<String>,
     /// TS: a name the module exports and the local declaration it names (`export { a as b }`:
     /// (b, a); `export default X`, `export default class X`: (default, X)).
     pub ts_exports: Vec<(String, String)>,
@@ -1337,6 +1342,25 @@ pub struct SqlUse {
     pub routine: bool,
 }
 
+impl Generics {
+    /// C#: the namespace of byte `at`, dotted; `None` outside any.
+    pub fn cs_space(&self, at: usize) -> Option<String> {
+        let around = (self.cs_spaces.iter()).filter(|(from, to, _)| (*from..*to).contains(&at));
+        let names: Vec<&str> = around.map(|s| s.2.as_str()).collect();
+        (!names.is_empty()).then(|| names.join("."))
+    }
+}
+
+/// An occurrence of a name in a file, no call of it.
+#[derive(Debug, Clone, Copy)]
+pub struct Spot {
+    pub at: usize,
+    /// Not in a comment or a string.
+    pub code: bool,
+    /// After a dot it can be a member read off a value.
+    pub member: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct FileFacts {
     pub path: PathBuf,
@@ -1368,6 +1392,8 @@ pub struct FileFacts {
     pub declared_from: HashMap<usize, usize>,
     /// Kept apart from `calls`: no host-language rule applies to them.
     pub sql_uses: Vec<SqlUse>,
+    /// Where the name the file was parsed for stands, read while the tree was there.
+    pub spots: Option<(String, Vec<Spot>)>,
 }
 
 impl SymbolDef {
@@ -1445,6 +1471,7 @@ impl FileFacts {
             type_uses: Vec::new(),
             declared_from: HashMap::new(),
             sql_uses: Vec::new(),
+            spots: None,
         }
     }
 }

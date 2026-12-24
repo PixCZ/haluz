@@ -341,7 +341,7 @@ impl QuerySession {
             .join(".")
     }
 
-    /// The namespace (C#, VB, PHP, C++), enclosing modules and classes (Ruby) or package (Java,
+    /// The namespace (VB, PHP, C++; C#: read off the tree), enclosing modules and classes (Ruby) or package (Java,
     /// Kotlin, Scala, Go) that declares the text at byte `at` of `path`, dotted; `None` outside
     /// any.
     // shortcut: the nearest declaration before `at` counts, nesting and closed blocks aside (but
@@ -360,6 +360,7 @@ impl QuerySession {
                     .and_then(|n| n.to_str())
                     .map(str::to_string);
             }
+            LangId::CSharp => return self.files.get(path)?.generics.cs_space(at),
             _ => {}
         }
         if lang == LangId::Ruby {
@@ -469,15 +470,13 @@ impl QuerySession {
     }
 
     /// C#: the namespace a name of unknown position is read in: the file's only one (`GLOBAL`
-    /// when it declares none); `None` when it declares several. Counts lines as `namespace_at`
-    /// reads them.
+    /// when it declares none); `None` when it declares several.
     fn cs_sole_namespace(&self, path: &Path) -> Option<String> {
-        let src = self.sources.get(path)?;
-        let n = src
-            .lines()
-            .filter(|l| l.trim_start().starts_with("namespace "))
-            .count();
-        (n < 2).then(|| self.home_at(path, LangId::CSharp, src.len()))
+        match self.files.get(path)?.generics.cs_spaces.as_slice() {
+            [] => Some(GLOBAL.to_string()),
+            [(.., name)] => Some(name.clone()),
+            _ => None,
+        }
     }
 
     /// Where a type declared at byte `at` of `path` lives: its package or namespace where the

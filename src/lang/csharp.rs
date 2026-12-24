@@ -141,8 +141,22 @@ fn walk(
 ) {
     match node.kind() {
         "using_directive" => {
-            extract_using(node, src, &mut facts.imports);
+            extract_using(node, src, facts);
             return;
+        }
+        "namespace_declaration" | "file_scoped_namespace_declaration" => {
+            if let Some(name) = node.child_by_field_name("name") {
+                // `namespace A.B;` goes to the end of the file.
+                let end = match node.kind() {
+                    "namespace_declaration" => node.end_byte(),
+                    _ => usize::MAX,
+                };
+                let name = node_text(name, src).split_whitespace().collect();
+                facts
+                    .generics
+                    .cs_spaces
+                    .push((node.start_byte(), end, name));
+            }
         }
         "class_declaration"
         | "interface_declaration"
@@ -876,7 +890,7 @@ fn walk(
     }
 }
 
-fn extract_using(node: Node<'_>, src: &[u8], out: &mut Vec<Import>) {
+fn extract_using(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
     let alias = node
         .child_by_field_name("name")
         .map(|n| node_text(n, src).to_string());
@@ -897,9 +911,9 @@ fn extract_using(node: Node<'_>, src: &[u8], out: &mut Vec<Import>) {
         let (local, module_path) = match alias {
             Some(local) => (local, path),
             None if is_static => (orig.clone(), format!("{STATIC_USING}{path}")),
-            None => return,
+            None => return facts.generics.cs_usings.push(path),
         };
-        out.push(Import {
+        facts.imports.push(Import {
             local_name: local,
             original_name: orig,
             module_path,
@@ -1127,8 +1141,10 @@ fn collect_type_uses(root: Node<'_>, src: &[u8], facts: &mut FileFacts) {
     let bodies: HashMap<usize, usize> = (facts.symbols.iter().enumerate())
         .map(|(i, s)| (s.span.start_byte, i))
         .collect();
-    let mut todo: Vec<(Node<'_>, Option<&str>, Option<usize>)> = vec![(root, None, None)];
-    while let Some((node, mut cur_type, mut cur_sym)) = todo.pop() {
+    // With each node whether it stands right in a call: `Node::parent` walks from the root.
+    let mut todo: Vec<(Node<'_>, bool, Option<&str>, Option<usize>)> =
+        vec![(root, false, None, None)];
+    while let Some((node, in_call, mut cur_type, mut cur_sym)) = todo.pop() {
         let field = |f: &str| node.child_by_field_name(f).into_iter().collect::<Vec<_>>();
         let (types, reason) = match node.kind() {
             "using_directive" => continue,
@@ -1160,17 +1176,12 @@ fn collect_type_uses(root: Node<'_>, src: &[u8], facts: &mut FileFacts) {
             "type_parameter_constraint" => (field("type"), "constraint"),
             "explicit_interface_specifier" => (named(node), "explicit implementation"),
             // (`T.Make()` is a call, recorded with its receiver.)
-            "member_access_expression"
-                if (node.parent()).is_none_or(|p| p.kind() != "invocation_expression") =>
+            "member_access_expression" if !in_call => (field("expression"), "static"),
+            "invocation_expression"
+                if (field("function").first()).is_some_and(|f| node_text(*f, src) == "nameof") =>
             {
-                (field("expression"), "static")
-            }
-            "argument"
-                if (node.parent().and_then(|l| l.parent()))
-                    .and_then(|call| call.child_by_field_name("function"))
-                    .is_some_and(|f| node_text(f, src) == "nameof") =>
-            {
-                (named(node), "nameof")
+                let args = field("arguments").into_iter().flat_map(named);
+                (args.flat_map(named).collect(), "nameof")
             }
             _ => (Vec::new(), ""),
         };
@@ -1195,7 +1206,8 @@ fn collect_type_uses(root: Node<'_>, src: &[u8], facts: &mut FileFacts) {
                 push_type_use(facts, t, src, cur_sym, cur_type, reason);
             }
         }
-        todo.extend((named(node).into_iter().rev()).map(|c| (c, cur_type, cur_sym)));
+        let call = node.kind() == "invocation_expression";
+        todo.extend((named(node).into_iter().rev()).map(|c| (c, call, cur_type, cur_sym)));
     }
 }
 
@@ -1378,11 +1390,10 @@ fn value_ref(
         _ => None,
     };
     // §10.8: the delegate type the group is converted to; `match_method_refs` reads it.
-    let target = group_target(v, src).map(ArgExpr::Constructed);
-    facts.method_refs.extend(site.map(|mut s| {
-        s.args.extend(target);
-        s
-    }));
+    if let Some(mut site) = site {
+        (site.args).extend(group_target(v, src).map(ArgExpr::Constructed));
+        facts.method_refs.push(site);
+    }
 }
 
 /// The delegate type a method group is converted to, where the code writes it:

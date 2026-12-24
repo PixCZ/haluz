@@ -973,7 +973,7 @@ pub fn parse_files_parallel(
         let mut cur_lang: Option<(&'static str, LangId)> = None;
         return paths
             .iter()
-            .filter_map(|p| parse_one_reusing(p, &mut parser, &mut cur_lang))
+            .filter_map(|p| parse_one_reusing(p, &mut parser, &mut cur_lang, focus))
             .map(trim)
             .collect();
     }
@@ -1027,7 +1027,8 @@ pub fn parse_files_parallel(
                     if crate::search::cancelled() {
                         break;
                     }
-                    if let Some(item) = parse_read(path, content, &mut parser, &mut cur_lang) {
+                    if let Some(item) = parse_read(path, content, &mut parser, &mut cur_lang, focus)
+                    {
                         out.push(trim(item));
                     }
                 }
@@ -1161,10 +1162,11 @@ fn parse_one_reusing(
     path: &Path,
     parser: &mut tree_sitter::Parser,
     cur_lang: &mut Option<(&'static str, LangId)>,
+    focus: Option<&str>,
 ) -> Option<(PathBuf, String, FileFacts)> {
     for_path(path)?;
     let content = read_source_utf8_or_cp1250(path)?;
-    parse_read(path, content, parser, cur_lang)
+    parse_read(path, content, parser, cur_lang, focus)
 }
 
 /// [`parse_one_reusing`] of a file already read.
@@ -1173,11 +1175,17 @@ fn parse_read(
     content: String,
     parser: &mut tree_sitter::Parser,
     cur_lang: &mut Option<(&'static str, LangId)>,
+    focus: Option<&str>,
 ) -> Option<(PathBuf, String, FileFacts)> {
     let layer = for_path(path)?;
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     let id = layer.id();
-    if id.is_config() && content.len() > config::MAX_CONFIG_BYTES {
+    // Qt Linguist's translations are XML in a `.ts` file: a second each to recover from.
+    let translation = id == LangId::TypeScript
+        && ["<?xml", "<!DOCTYPE TS"]
+            .iter()
+            .any(|start| content.trim_start_matches('\u{feff}').starts_with(start));
+    if translation || id.is_config() && content.len() > config::MAX_CONFIG_BYTES {
         return Some((path.to_path_buf(), content, FileFacts::empty(path, id)));
     }
     let facts = if let Some(ts_lang) = layer.ts_language(ext) {
@@ -1206,7 +1214,14 @@ fn parse_read(
         let tree = ts_generic_line_fallback(id, ext, &parsed, tree);
         let tree = export_macro_fallback(id, &parsed, tree);
         let tree = pascal_conditional_fallback(id, &parsed, tree);
-        extract_tree(layer, path, content.as_bytes(), &tree)?
+        let mut facts = extract_tree(layer, path, content.as_bytes(), &tree)?;
+        // (A component's tree is its markup's, not its scripts'.)
+        let name = focus.filter(|n| !n.is_empty() && !web::is_component(path));
+        facts.spots = name.map(|n| {
+            let spots = crate::resolve::spots(tree.root_node(), &content, n);
+            (n.to_string(), spots)
+        });
+        facts
     } else {
         layer.extract_source(path, content.as_bytes())
     };
@@ -2122,6 +2137,48 @@ mod tests {
         let parsed = parse_files_parallel(&paths, None);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(parsed.len(), paths.len());
+    }
+
+    #[test]
+    fn csharp_namespaces_and_usings() {
+        let read = |src: &str| {
+            let mut parser = tree_sitter::Parser::new();
+            let path = Path::new("a.cs");
+            let read = parse_read(path, src.to_string(), &mut parser, &mut None, Some("Two"));
+            read.unwrap().2
+        };
+        let nested = "global using X.Y;\nusing static X.Z;\nclass Top {}\nnamespace A.B {\n  namespace C { class In {} }\n  class Out {}\n}\nclass End {}\n";
+        let facts = read(nested);
+        let space = |word: &str| facts.generics.cs_space(nested.find(word).unwrap());
+        assert_eq!(space("In {").as_deref(), Some("A.B.C"));
+        assert_eq!(space("Out").as_deref(), Some("A.B"));
+        assert_eq!((space("Top"), space("End")), (None, None));
+        assert_eq!(facts.generics.cs_usings, ["X.Y"]);
+        // It holds past the first class that closes.
+        let whole = "namespace A.B;\nclass One {} // Two\nclass Two { int x = o.Two; }\n";
+        let facts = read(whole);
+        assert_eq!(
+            facts.generics.cs_space(whole.len() - 1).as_deref(),
+            Some("A.B")
+        );
+        let spots = facts.spots.unwrap().1;
+        assert_eq!(
+            spots.iter().map(|s| s.code).collect::<Vec<_>>(),
+            [false, true, true]
+        );
+    }
+
+    #[test]
+    fn a_qt_translation_is_no_typescript() {
+        let dir = std::env::temp_dir().join(format!("haluz_qt_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("app_da.ts");
+        let xml = "<?xml version=\"1.0\"?>\n<!DOCTYPE TS><TS><context><name>Main</name>\n<message><source>open(file)</source></message></context></TS>\n";
+        std::fs::write(&path, xml).unwrap();
+        let parsed = parse_files_parallel(&[path], None);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let facts = &parsed[0].2;
+        assert!(facts.calls.is_empty() && facts.symbols.is_empty() && facts.types.is_empty());
     }
 
     #[test]

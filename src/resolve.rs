@@ -9,9 +9,9 @@ use serde::Serialize;
 
 use crate::ir::{
     ArgExpr, CallSite, FileFacts, Import, LangId, LocalBinding, MOD_NAMESPACE, ParamDef,
-    ReceiverExpr, RulesMode, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
-    UNION, callback_param_type, canonical_primitive_name, cs_delegate_sig, dictionary_args,
-    eq_ignore_case, is_zero, normalize_type_name, split_top_level,
+    ReceiverExpr, RulesMode, Span, Spot, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef,
+    TypeSource, UNION, callback_param_type, canonical_primitive_name, cs_delegate_sig,
+    dictionary_args, eq_ignore_case, is_zero, normalize_type_name, split_top_level,
 };
 use crate::lang::{
     all_extensions, for_path, line_from_byte, line_snippet_1based, line_snippet_at,
@@ -38,6 +38,7 @@ mod mentions;
 mod modes;
 mod modules;
 mod names;
+pub(crate) use names::spots;
 mod origin;
 mod query;
 mod ruby;

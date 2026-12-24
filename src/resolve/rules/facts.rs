@@ -137,34 +137,6 @@ fn is_constant(n: &str) -> bool {
     n.starts_with(|c: char| c.is_uppercase()) && !n.contains(char::is_lowercase)
 }
 
-/// C#: the namespace of byte `at` of a file, dotted; `""` for the global one.
-// shortcut: braces in strings and comments are counted; read the tree if a namespace is missed.
-pub(super) fn cs_space(src: &str, at: usize) -> String {
-    let mut out: Vec<&str> = Vec::new();
-    let mut pos = 0;
-    for line in src.get(..at).unwrap_or(src).split_inclusive('\n') {
-        let from = pos;
-        pos += line.len();
-        let Some(rest) = line
-            .trim_start()
-            .trim_start_matches('\u{feff}')
-            .strip_prefix("namespace ")
-        else {
-            continue;
-        };
-        let end = rest.find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.')));
-        let mut depth = 0;
-        let closed = (src.get(from..at).unwrap_or("").bytes()).any(|b| {
-            depth += i32::from(b == b'{') - i32::from(b == b'}');
-            b == b'}' && depth <= 0
-        });
-        if !closed {
-            out.push(&rest[..end.unwrap_or(rest.len())]);
-        }
-    }
-    out.join(".")
-}
-
 /// C#: an argument of a call.
 #[derive(Clone, Copy)]
 pub(super) enum ArgV {
@@ -897,7 +869,7 @@ impl<'a> Builder<'a> {
     }
 
     /// C#: the method `s` (its symbol `id`) of the file `f`, for `terms`.
-    fn meth(&mut self, s: &'a SymbolDef, id: Id, owner: Id, ext: bool, src: &str) {
+    fn meth(&mut self, s: &'a SymbolDef, id: Id, owner: Id, ext: bool, space: Option<String>) {
         let squeezed = |t: &str| t.split_whitespace().collect::<String>();
         // The written text only where it differs by a type parameter's constraint: it has no
         // spaces, which a tuple's element names need.
@@ -924,10 +896,7 @@ impl<'a> Builder<'a> {
                 .collect(),
             ret,
             bound,
-            space: match ext {
-                true => cs_space(src, s.span.start_byte),
-                false => String::new(),
-            },
+            space: space.unwrap_or_default(),
         };
         self.i.meths.push(m);
     }
@@ -1666,13 +1635,8 @@ impl<'a> Builder<'a> {
                 }
             }
         }
-        for l in src.lines().filter(|_| cs) {
-            let l = l.trim_start().trim_start_matches('\u{feff}');
-            let l = l.strip_prefix("global ").unwrap_or(l);
-            if let Some((ns, _)) = l.strip_prefix("using ").and_then(|r| r.split_once(';')) {
-                self.i.usings.insert((fi, ns.trim().to_string()));
-            }
-        }
+        let usings = f.generics.cs_usings.iter().map(|ns| (fi, ns.clone()));
+        self.i.usings.extend(usings);
         // Dart: prefixes and visible libraries come with the file's context (`PkgRef`, `Sees`).
         let dart = self.dart;
         for im in f.imports.iter().filter(|_| !dart) {
@@ -1760,7 +1724,8 @@ impl<'a> Builder<'a> {
                     self.i.sym_owner.push((id, o));
                     if cs {
                         let cls = ext.map(|c| self.t(c));
-                        self.meth(s, id, cls.unwrap_or(o), ext.is_some(), src);
+                        let space = ext.and_then(|_| f.generics.cs_space(s.span.start_byte));
+                        self.meth(s, id, cls.unwrap_or(o), ext.is_some(), space);
                     }
                     self.i.method.push((o, name, ret, id));
                     // Java, C#: `T self()` of `Base<T extends Base<T>>` returns the bound, and what

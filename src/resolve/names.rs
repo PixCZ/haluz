@@ -1061,7 +1061,7 @@ fn module_tail_matches(module: &str, def_files: &HashSet<PathBuf>) -> bool {
 /// (`${n.value}`, `{n.Value}`) has its own identifier node.
 /// shortcut: by node-kind name, so a grammar that calls literal text neither `*string*`
 /// nor `*char*literal` (HTML `raw_text` of an inline script, JSX text) is not masked.
-pub(super) fn in_comment_or_string(root: Node<'_>, at: usize, end: usize) -> bool {
+fn in_comment_or_string(root: Node<'_>, at: usize, end: usize) -> bool {
     root.descendant_for_byte_range(at, end).is_some_and(|n| {
         let k = n.kind();
         k.contains("comment")
@@ -1070,9 +1070,25 @@ pub(super) fn in_comment_or_string(root: Node<'_>, at: usize, end: usize) -> boo
     })
 }
 
+/// The occurrences of `name` in `src` that may read a member, judged on the tree.
+pub(crate) fn spots(root: Node<'_>, src: &str, name: &str) -> Vec<Spot> {
+    (src.match_indices(name))
+        .map(|(at, _)| (at, at + name.len()))
+        .filter(|(_, end)| {
+            let after = &src[*end..];
+            !after.starts_with(is_ident_dollar) && !after.trim_start().starts_with('(')
+        })
+        .map(|(at, end)| Spot {
+            at,
+            code: !in_comment_or_string(root, at, end),
+            member: names_member(root, src, at, end),
+        })
+        .collect()
+}
+
 /// Whether the name at `at..end`, written after a dot, can be a member read off a value: no part
 /// of an import, package or type name, nor an operand PHP joins with `.`.
-pub(super) fn names_member(root: Node<'_>, src: &str, at: usize, end: usize) -> bool {
+fn names_member(root: Node<'_>, src: &str, at: usize, end: usize) -> bool {
     root.descendant_for_byte_range(at, end).is_none_or(|n| {
         let within = |p: Node<'_>| {
             let k = p.kind();

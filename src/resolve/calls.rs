@@ -1,5 +1,7 @@
 //! Matching the calls, method references and field accesses of a symbol in candidate files.
 
+use std::borrow::Cow;
+
 use super::rules::ts::Meant;
 use super::sql::is_checked_or_renamed;
 use super::*;
@@ -1418,7 +1420,6 @@ impl QuerySession {
         let (files, sources) = (&self.files, &self.sources);
         let listed: HashSet<(&Path, usize)> =
             (calls.iter()).map(|c| (c.path.as_path(), c.line)).collect();
-        // On all threads: telling an access from a comment parses the file once more.
         let in_file = |path: &PathBuf| {
             let (facts, src) = (files.get(path)?, sources.get(path)?);
             let mut sites = Vec::new();
@@ -1655,20 +1656,29 @@ impl QuerySession {
                 });
             }
             sites.retain(|s| !listed.contains(&(path.as_path(), s.line)));
+            if sites.is_empty() {
+                return None;
+            }
+            let read = (facts.spots.as_ref()).filter(|(name, _)| name == symbol);
+            let spots = match read {
+                Some((_, spots)) => Some(Cow::Borrowed(spots.as_slice())),
+                None => tree().map(|t| Cow::Owned(names::spots(t.root_node(), src, symbol))),
+            };
             // `Type.member` in a comment or a string is text, not an access. No tree (a cancelled
             // parse): the hits stay as they are, those of unknown receivers judged by their line.
-            if !sites.is_empty()
-                && let Some(tree) = tree()
-            {
-                let root = tree.root_node();
-                sites.retain(|s| {
-                    !names::in_comment_or_string(root, s.byte_offset, s.byte_offset + symbol.len())
-                });
-                dotted.retain(|&at| names::names_member(root, src, at, at + symbol.len()));
+            if let Some(spots) = spots {
+                let with = |is: fn(&Spot) -> bool| -> HashSet<usize> {
+                    spots.iter().filter(|s| is(s)).map(|s| s.at).collect()
+                };
+                let (code, member) = (with(|s| s.code), with(|s| s.member));
+                sites.retain(|s| code.contains(&s.byte_offset));
+                dotted.retain(|at| member.contains(at));
                 dotted.extend(&keywords);
                 // Go: read off the tree, which has the type of a literal around a key and tells
                 // the method's receiver (`b.Flushes` in `func (b *Buffer) Flush()`).
-                if facts.lang == LangId::Go {
+                if facts.lang == LangId::Go
+                    && let Some(root) = tree().map(|t| t.root_node())
+                {
                     sites.retain_mut(|s| {
                         let end = s.byte_offset + symbol.len();
                         match crate::lang::go::field_use(root, src.as_bytes(), s.byte_offset, end) {

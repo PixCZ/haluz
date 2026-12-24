@@ -351,6 +351,10 @@ pub(super) fn callers<'a>(
     let mut sym_base: Id = 0;
     let mut bases: Vec<Id> = Vec::with_capacity(files.len());
     let asks = only.and_then(|o| o.asks);
+    let mut asked: HashMap<&Path, Vec<(usize, &CallSite)>> = HashMap::new();
+    for (i, (path, c)) in asks.unwrap_or_default().iter().enumerate() {
+        asked.entry(path).or_default().push((i, c));
+    }
     // A top-level variable of the name: a bare call may mean it, so a shadowing one does not.
     let variable = files.iter().any(|(f, _)| {
         (f.symbols.iter())
@@ -396,10 +400,7 @@ pub(super) fn callers<'a>(
             .collect();
         let mut hot = vec![false; f.symbols.len()];
         let listed: Vec<(usize, &CallSite)> = match asks {
-            Some(asks) => (asks.iter().enumerate())
-                .filter(|(_, (p, _))| *p == f.path)
-                .map(|(i, (_, c))| (i, c))
-                .collect(),
+            Some(_) => asked.remove(f.path.as_path()).unwrap_or_default(),
             None => (f.calls.iter().chain(&f.method_refs).enumerate())
                 .filter(|(i, c)| (*i < f.calls.len() || judged(c)) && site(c))
                 .collect(),
@@ -482,7 +483,8 @@ pub(super) fn callers<'a>(
                 let r = c.receiver.as_ref().map(|r| b.recv(r, s, at));
                 let x = b.call_on(r, None, &c.callee_name, s, at, Some(c.args.len()));
                 b.i.call_expr.push((id, x));
-                b.i.call_space.insert(id, facts::cs_space(src, at));
+                let space = f.generics.cs_space(at).unwrap_or_default();
+                b.i.call_space.insert(id, space);
             }
             // Dart: a bare `m()` in a class or extension means what the lexical scope declares
             // first: the class's own member (not an inherited one), an extension's own member
