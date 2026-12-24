@@ -10063,21 +10063,26 @@ fn a_long_method_chain_is_read_once() {
 }
 
 /// Every callback looks up its call and its parameter: scanning all the file's calls and
-/// bindings for each made N callbacks cost N^2.
+/// bindings for each made N callbacks cost N^2. Judged by growth, as a CI runner may be four
+/// times slower than a desk: four times the callbacks cost about 4x, 16x when quadratic.
 #[test]
 fn many_callbacks_in_one_file_are_not_quadratic() {
-    let fx = TempFixture::new("many_callbacks");
     let head = "export class Repo { save(): Repo { return this } }\ndeclare function on(f: (r: Repo) => void): void\n";
-    fx.write(
-        "a.ts",
-        &format!("{head}{}", "on(r => { r.save() })\n".repeat(20_000)),
-    );
-    let start = std::time::Instant::now();
-    let out = run_explore(fx.path(), "Repo.save");
-    let took = start.elapsed();
-    let head = out.lines().next().unwrap_or_default();
-    assert!(head.contains("20000 call(s)"), "{head}");
-    assert!(took.as_secs() < 10, "{took:?}");
+    let best = |n: usize| {
+        let fx = TempFixture::new("many_callbacks");
+        let calls = "on(r => { r.save() })\n".repeat(n);
+        fx.write("a.ts", &format!("{head}{calls}"));
+        let run = || {
+            let start = std::time::Instant::now();
+            let out = run_explore(fx.path(), "Repo.save");
+            let took = start.elapsed();
+            assert!(out.contains(&format!("{n} call(s)")), "{n}");
+            took
+        };
+        run().min(run())
+    };
+    let (few, many) = (best(5_000), best(20_000));
+    assert!(many < few * 8, "{few:?} {many:?}");
 }
 
 /// A run of words that names an existing file is that file, beside names in either order and as
