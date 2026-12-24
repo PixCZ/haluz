@@ -474,11 +474,7 @@ fn walk(
                 return;
             };
             let name = node_text(name_node, src).to_string();
-            let kind = if cur_type.is_some() {
-                SymbolKind::Method
-            } else {
-                SymbolKind::Function
-            };
+            let kind = SymbolKind::function(cur_type.is_some());
             let params = node
                 .child_by_field_name("parameters")
                 .map(|p| named_params(p, src, "parameter"))

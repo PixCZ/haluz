@@ -6,7 +6,7 @@ use crate::ir::{
     MOD_PRIVATE, ParamDef, PrimitiveType, REF_WRITE, ReceiverExpr, Span, SymbolDef, SymbolKind,
     TypeDef, TypeKind, TypeRef, TypeSource, normalize_type_name,
 };
-use crate::lang::{ELEMENT_LAMBDA_METHODS, receiver_link};
+use crate::lang::{ELEMENT_LAMBDA_METHODS, receiver_link, web::compact_ws};
 use crate::text::is_ident;
 
 pub(super) fn extract(source: &[u8], facts: &mut FileFacts) {
@@ -543,6 +543,12 @@ fn extract_statements(line_starts: &[usize], stmts: &[LogicalStmt], facts: &mut 
         }
         let start_line = byte_to_line(line_starts, stmt.start_byte);
         let end_line = byte_to_line(line_starts, stmt.end_byte.max(stmt.start_byte));
+        let span = Span {
+            start_line,
+            end_line,
+            start_byte: stmt.start_byte,
+            end_byte: stmt.end_byte,
+        };
 
         // 1. Handle `End <Block>`
         if is_kw(&toks[0], "End") && toks.len() >= 2 {
@@ -621,7 +627,7 @@ fn extract_statements(line_starts: &[usize], stmts: &[LogicalStmt], facts: &mut 
         // Every line of an `Enum` is a member: `Alpha`, `Beta = 2`.
         if let Some(tf) = type_stack.last().filter(|t| t.kind_kw == "enum") {
             let td = &mut facts.types[tf.type_idx];
-            extract_field_decls(&toks[idx..], start_line, end_line, stmt, td);
+            extract_field_decls(&toks[idx..], span, td);
             if let Some(member) = td.fields.last_mut() {
                 member.type_ref = Some(TypeRef::from_raw(&tf.name));
             }
@@ -659,7 +665,7 @@ fn extract_statements(line_starts: &[usize], stmts: &[LogicalStmt], facts: &mut 
                 let td = &mut facts.types[tf.type_idx];
                 let custom = toks[mod_start..idx].iter().any(|t| is_kw(t, "Custom"));
                 open_event = custom.then_some(td.fields.len());
-                extract_field_decls(&toks[idx + 1..], start_line, end_line, stmt, td);
+                extract_field_decls(&toks[idx + 1..], span, td);
             }
             continue;
         }
@@ -671,12 +677,7 @@ fn extract_statements(line_starts: &[usize], stmts: &[LogicalStmt], facts: &mut 
                 facts.types.push(TypeDef {
                     name: name_tok.text.clone(),
                     kind: TypeKind::TypeAlias,
-                    span: Span {
-                        start_line,
-                        end_line,
-                        start_byte: stmt.start_byte,
-                        end_byte: stmt.end_byte,
-                    },
+                    span,
                     schema: (!namespaces.is_empty()).then(|| namespaces.join(".")),
                     ..Default::default()
                 });
@@ -712,12 +713,7 @@ fn extract_statements(line_starts: &[usize], stmts: &[LogicalStmt], facts: &mut 
             facts.types.push(TypeDef {
                 name: type_name.clone(),
                 kind: type_kind,
-                span: Span {
-                    start_line,
-                    end_line,
-                    start_byte: stmt.start_byte,
-                    end_byte: stmt.end_byte,
-                },
+                span,
                 schema: (!namespaces.is_empty()).then(|| namespaces.join(".")),
                 ..Default::default()
             });
@@ -764,12 +760,7 @@ fn extract_statements(line_starts: &[usize], stmts: &[LogicalStmt], facts: &mut 
                 facts.types[tf.type_idx].fields.push(FieldDef::new(
                     name_tok.text.clone(),
                     return_type.clone(),
-                    Span {
-                        start_line,
-                        end_line,
-                        start_byte: stmt.start_byte,
-                        end_byte: stmt.end_byte,
-                    },
+                    span,
                 ));
             }
 
@@ -780,10 +771,8 @@ fn extract_statements(line_starts: &[usize], stmts: &[LogicalStmt], facts: &mut 
                 SymbolKind::Constructor
             } else if is_member {
                 SymbolKind::Variable
-            } else if cur_type.is_some() {
-                SymbolKind::Method
             } else {
-                SymbolKind::Function
+                SymbolKind::function(cur_type.is_some())
             };
 
             // A module `<Extension()>` method extends its first parameter's type, like C# `this`.
@@ -802,13 +791,8 @@ fn extract_statements(line_starts: &[usize], stmts: &[LogicalStmt], facts: &mut 
                 kind: sym_kind,
                 params,
                 return_type,
-                signature: compact_raw(&stmt.raw),
-                span: Span {
-                    start_line,
-                    end_line,
-                    start_byte: stmt.start_byte,
-                    end_byte: stmt.end_byte,
-                },
+                signature: compact_ws(&stmt.raw),
+                span,
                 locals: Vec::new(),
                 decl: module_member(&type_stack, &toks[mod_start..idx], false),
             });
@@ -850,13 +834,7 @@ fn extract_statements(line_starts: &[usize], stmts: &[LogicalStmt], facts: &mut 
             && toks[idx].kind == TokKind::Ident
             && !is_control_or_block_kw(&toks[idx].text)
         {
-            extract_field_decls(
-                &toks[idx..],
-                start_line,
-                end_line,
-                stmt,
-                &mut facts.types[tf.type_idx],
-            );
+            extract_field_decls(&toks[idx..], span, &mut facts.types[tf.type_idx]);
             // Read by its bare name anywhere, so a symbol too, as other languages' globals.
             if tf.kind_kw == "module"
                 && let Some(f) = facts.types[tf.type_idx].fields.last()
@@ -866,7 +844,7 @@ fn extract_statements(line_starts: &[usize], stmts: &[LogicalStmt], facts: &mut 
                     owner_type: Some(tf.name.clone()),
                     kind: SymbolKind::Variable,
                     return_type: f.type_ref.clone(),
-                    signature: compact_raw(&stmt.raw),
+                    signature: compact_ws(&stmt.raw),
                     span: f.span,
                     decl: module_member(&type_stack, &toks[mod_start..idx], true),
                     ..Default::default()
@@ -1133,17 +1111,6 @@ fn close_matching_type(
     }
 }
 
-fn compact_raw(raw: &str) -> String {
-    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.len() > 140 {
-        let mut s: String = collapsed.chars().take(137).collect();
-        s.push_str("...");
-        s
-    } else {
-        collapsed
-    }
-}
-
 fn extract_imports(toks: &[Tok], facts: &mut FileFacts) {
     // Split on top-level `,` (outside `(...)`)
     let mut start = 0usize;
@@ -1394,13 +1361,7 @@ fn find_matching_paren(toks: &[Tok], open_idx: usize) -> Option<usize> {
     None
 }
 
-fn extract_field_decls(
-    toks: &[Tok],
-    start_line: usize,
-    end_line: usize,
-    stmt: &LogicalStmt,
-    td: &mut TypeDef,
-) {
+fn extract_field_decls(toks: &[Tok], span: Span, td: &mut TypeDef) {
     // Handle `FieldName As [New] Type` or `FieldName = New Type(...)`
     let Some(name_tok) = toks.first() else {
         return;
@@ -1425,16 +1386,8 @@ fn extract_field_decls(
     } else {
         None
     };
-    td.fields.push(FieldDef::new(
-        name_tok.text.clone(),
-        type_ref,
-        Span {
-            start_line,
-            end_line,
-            start_byte: stmt.start_byte,
-            end_byte: stmt.end_byte,
-        },
-    ));
+    td.fields
+        .push(FieldDef::new(name_tok.text.clone(), type_ref, span));
 }
 
 /// `Dim a, b As Order, c = New Cart`: each name with its type, `Opaque` where none is known.

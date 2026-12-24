@@ -184,10 +184,8 @@ pub(super) fn walk(
             let name = node_text(name_node, src).to_string();
             let kind = if name == "__construct" {
                 SymbolKind::Constructor
-            } else if cur_type.is_some() {
-                SymbolKind::Method
             } else {
-                SymbolKind::Function
+                SymbolKind::function(cur_type.is_some())
             };
             let params = node
                 .child_by_field_name("parameters")

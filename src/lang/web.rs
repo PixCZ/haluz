@@ -2644,7 +2644,7 @@ fn strip_css_comments(raw: &str, starts_in_line_comment: bool) -> String {
     out
 }
 
-fn compact_ws(raw: &str) -> String {
+pub(super) fn compact_ws(raw: &str) -> String {
     let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.len() > 140 {
         let mut s: String = collapsed.chars().take(137).collect();

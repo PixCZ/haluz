@@ -848,6 +848,14 @@ pub enum SymbolKind {
 }
 
 impl SymbolKind {
+    /// Of a function: a method when a type has it.
+    pub fn function(owned: bool) -> Self {
+        match owned {
+            true => SymbolKind::Method,
+            false => SymbolKind::Function,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             SymbolKind::Method => "method",

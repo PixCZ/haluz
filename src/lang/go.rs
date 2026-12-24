@@ -199,11 +199,7 @@ fn walk(
             } else {
                 (None, None)
             };
-            let kind = if owner_type.is_some() {
-                SymbolKind::Method
-            } else {
-                SymbolKind::Function
-            };
+            let kind = SymbolKind::function(owner_type.is_some());
             let params = node
                 .child_by_field_name("parameters")
                 .map(|p| extract_params(p, src))

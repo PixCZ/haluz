@@ -225,11 +225,7 @@ fn walk(
             };
             let name = node_text(name_node, src).to_string();
             let sym_bounds = extract_kotlin_type_bounds(node, src, type_bounds);
-            let kind = if cur_type.is_some() {
-                SymbolKind::Method
-            } else {
-                SymbolKind::Function
-            };
+            let kind = SymbolKind::function(cur_type.is_some());
             let mut params = Vec::new();
             let mut return_type = None;
             let mut extended = None;

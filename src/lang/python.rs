@@ -154,10 +154,8 @@ pub(super) fn walk(
                 && property_accessor(node, src).is_some()
             {
                 SymbolKind::Variable
-            } else if cur_type.is_some() {
-                SymbolKind::Method
             } else {
-                SymbolKind::Function
+                SymbolKind::function(cur_type.is_some())
             };
             let params = node
                 .child_by_field_name("parameters")
@@ -677,6 +675,10 @@ fn extract_assignment(
         return;
     }
 
+    let scope = match cur_sym {
+        None => top_level_scope(node),
+        Some(_) => find_enclosing_scope(node),
+    };
     if left.kind() != "identifier" {
         // `a, o = load()`: the names are bound with a type we do not know.
         let mut names = Vec::new();
@@ -686,16 +688,7 @@ fn extract_assignment(
                 facts,
                 cur_type,
                 cur_sym,
-                LocalBinding::new(
-                    name,
-                    node.start_byte(),
-                    if cur_sym.is_none() {
-                        top_level_scope(node)
-                    } else {
-                        find_enclosing_scope(node)
-                    },
-                    TypeSource::Opaque,
-                ),
+                LocalBinding::new(name, node.start_byte(), scope, TypeSource::Opaque),
             );
         }
         return;
@@ -722,16 +715,7 @@ fn extract_assignment(
         facts,
         cur_type,
         cur_sym,
-        LocalBinding::new(
-            name,
-            node.start_byte(),
-            if cur_sym.is_none() {
-                top_level_scope(node)
-            } else {
-                find_enclosing_scope(node)
-            },
-            source,
-        ),
+        LocalBinding::new(name, node.start_byte(), scope, source),
     );
 }
 

@@ -127,11 +127,7 @@ fn walk_ruby(
             facts.symbols.push(SymbolDef {
                 name: node_text(n, src).to_string(),
                 owner_type: cur_type.map(str::to_string),
-                kind: if cur_type.is_some() {
-                    SymbolKind::Method
-                } else {
-                    SymbolKind::Function
-                },
+                kind: SymbolKind::function(cur_type.is_some()),
                 signature: compact_signature(src, node, body.map(|b| b.start_byte())),
                 span: node_span(node),
                 decl,
@@ -1067,11 +1063,7 @@ pub(super) fn walk_swift(
             facts.symbols.push(SymbolDef {
                 name,
                 owner_type: cur_type.map(str::to_string),
-                kind: if cur_type.is_some() {
-                    SymbolKind::Method
-                } else {
-                    SymbolKind::Function
-                },
+                kind: SymbolKind::function(cur_type.is_some()),
                 params,
                 return_type,
                 signature: compact_signature(src, node, body.map(|b| b.start_byte())),
@@ -1921,11 +1913,7 @@ fn dart_symbol(
     facts.symbols.push(SymbolDef {
         name: node_text(n, src).to_string(),
         owner_type: cur_type.map(str::to_string),
-        kind: if cur_type.is_some() {
-            SymbolKind::Method
-        } else {
-            SymbolKind::Function
-        },
+        kind: SymbolKind::function(cur_type.is_some()),
         params,
         return_type,
         signature: compact_signature(src, node, body.map(|b| b.start_byte())),
@@ -2415,11 +2403,7 @@ pub(super) fn walk_lua(
                 facts.symbols.push(SymbolDef {
                     name,
                     owner_type: owner,
-                    kind: if owner_clone.is_some() {
-                        SymbolKind::Method
-                    } else {
-                        SymbolKind::Function
-                    },
+                    kind: SymbolKind::function(owner_clone.is_some()),
                     signature: compact_signature(src, stmt, body.map(|b| b.start_byte())),
                     span: node_span(stmt),
                     ..Default::default()
@@ -2847,11 +2831,7 @@ pub(super) fn walk_zig(
             facts.symbols.push(SymbolDef {
                 name,
                 owner_type: cur_type.map(str::to_string),
-                kind: if cur_type.is_some() {
-                    SymbolKind::Method
-                } else {
-                    SymbolKind::Function
-                },
+                kind: SymbolKind::function(cur_type.is_some()),
                 params,
                 return_type: ret,
                 signature: compact_signature(src, node, body.map(|b| b.start_byte())),

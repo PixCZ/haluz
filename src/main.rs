@@ -462,36 +462,30 @@ fn run_impact_cli(args: &[String]) {
         depth.map_or(String::new(), |d| format!(" --depth {d}"))
     );
     // Targets given with `--diff` single out its targets.
-    let focus = || focus_inputs(&targets, &path);
+    let of_diff = |text: &str, label: &str, raw_query: String, arg: &str| {
+        let (mut inputs, mut notes) = diff_inputs(text, label)?;
+        inputs.extend(focus_inputs(&targets, &path)?);
+        notes.extend(depth_note.clone());
+        let req = ImpactRequest {
+            raw_query,
+            inputs,
+            path: path.clone(),
+            depth: depth.unwrap_or(DEFAULT_DEPTH),
+            requested_depth,
+            max_results,
+            from_diff: true,
+            notes,
+        };
+        let mut r = analyze_impact_with_ceiling(&req, None)?;
+        r.focus = Some(format!("haluz impact --diff {arg}"));
+        Ok(r)
+    };
     let res = if let Some(df) = diff_file.as_ref().filter(|d| d.as_os_str() != "-") {
         let label = df.display().to_string();
-        let focus = focus();
-        read_diff_file(df, &label, None)
-            .and_then(|text| diff_inputs(&text, &label))
-            .and_then(|(mut inputs, mut notes)| {
-                inputs.extend(focus?);
-                notes.extend(depth_note);
-                analyze_impact_with_ceiling(
-                    &ImpactRequest {
-                        raw_query: format!("impact --diff {label}"),
-                        inputs,
-                        path: path.clone(),
-                        depth: depth.unwrap_or(DEFAULT_DEPTH),
-                        requested_depth,
-                        max_results,
-                        from_diff: true,
-                        notes,
-                    },
-                    None,
-                )
-                .map(|mut r| {
-                    r.focus = Some(format!(
-                        "haluz impact --diff {}",
-                        shell_quote(&label, cfg!(windows))
-                    ));
-                    r
-                })
-            })
+        read_diff_file(df, &label, None).and_then(|text| {
+            let arg = shell_quote(&label, cfg!(windows));
+            of_diff(&text, &label, format!("impact --diff {label}"), &arg)
+        })
     } else if diff_file.is_some() {
         // Only `--diff -` reads stdin: an implicit read blocks forever on a harness that
         // leaves stdin open.
@@ -501,28 +495,8 @@ fn run_impact_cli(args: &[String]) {
         } else if buf.len() as u64 > MAX_DIFF_BYTES {
             Err("diff on stdin is too large (max 64 MB)".to_string())
         } else {
-            let focus = focus();
-            diff_inputs(&decode_diff_bytes(buf), "stdin").and_then(|(mut inputs, mut notes)| {
-                inputs.extend(focus?);
-                notes.extend(depth_note);
-                analyze_impact_with_ceiling(
-                    &ImpactRequest {
-                        raw_query: "impact <stdin diff>".to_string(),
-                        inputs,
-                        path: path.clone(),
-                        depth: depth.unwrap_or(DEFAULT_DEPTH),
-                        requested_depth,
-                        max_results,
-                        from_diff: true,
-                        notes,
-                    },
-                    None,
-                )
-                .map(|mut r| {
-                    r.focus = Some("haluz impact --diff -".to_string());
-                    r
-                })
-            })
+            let text = decode_diff_bytes(buf);
+            of_diff(&text, "stdin", "impact <stdin diff>".to_string(), "-")
         }
     } else if targets.is_empty() {
         Err("impact requires a target symbol, file:lines, --diff <FILE>, or `--diff -` for a diff on stdin"

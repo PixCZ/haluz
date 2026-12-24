@@ -173,34 +173,7 @@ pub(super) fn raw_results(t: &Option<TypeRef>) -> &str {
 /// aliases (`byte`/`uint8`) in parameters; compare them if a wrong implementer shows up.
 /// A Go type reduced to its shape, see `go_sigs_compatible`.
 pub(super) fn go_type_shape(t: &str) -> String {
-    const BUILTIN: &[&str] = &[
-        "bool",
-        "string",
-        "byte",
-        "rune",
-        "int",
-        "int8",
-        "int16",
-        "int32",
-        "int64",
-        "uint",
-        "uint8",
-        "uint16",
-        "uint32",
-        "uint64",
-        "uintptr",
-        "float32",
-        "float64",
-        "complex64",
-        "complex128",
-        "error",
-        "any",
-        "func",
-        "map",
-        "chan",
-        "struct",
-        "interface",
-    ];
+    const KEYWORDS: [&str; 7] = ["error", "any", "func", "map", "chan", "struct", "interface"];
     let mut out = String::new();
     let mut word = String::new();
     let flush = |w: &mut String, out: &mut String| {
@@ -210,7 +183,7 @@ pub(super) fn go_type_shape(t: &str) -> String {
             // parameter or the same type seen from its own package, so it matches anything.
             out.push_str(if w.contains('.') {
                 "_"
-            } else if BUILTIN.contains(&last) {
+            } else if GO_BASIC.contains(&last) || KEYWORDS.contains(&last) {
                 last
             } else {
                 "?"

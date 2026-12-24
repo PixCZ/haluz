@@ -508,6 +508,13 @@ fn write_calls(out: &mut String, calls: &[CallResult], snippet: impl Fn(&CallRes
     }
 }
 
+/// The names of a file worth suggesting: headings are prose.
+fn suggestible(facts: &FileFacts) -> impl Iterator<Item = &str> {
+    let types = facts.types.iter().map(|t| t.name.as_str());
+    (types.chain(facts.symbols.iter().map(|s| s.name.as_str())))
+        .filter(|_| facts.lang != LangId::Markdown)
+}
+
 impl QuerySession {
     pub(super) fn suggest_similar_names(&mut self, ident: &str) -> Vec<String> {
         if ident.len() < 2 {
@@ -525,37 +532,25 @@ impl QuerySession {
         let mut ranked: Vec<(u8, String)> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
 
-        for p in &paths {
-            let Some(facts) = self.files.get(p) else {
+        let loaded = paths.iter().filter_map(|p| self.files.get(p));
+        for name in loaded.flat_map(suggestible) {
+            if name.len() < 2 {
+                continue;
+            }
+            let lower_n = name.to_lowercase();
+            let rank = if lower_n == lower_q {
+                0
+            } else if lower_n.starts_with(&lower_q) {
+                1
+            } else if lower_n.contains(&lower_q)
+                || (lower_n.len() >= 4 && lower_q.contains(&lower_n))
+            {
+                2
+            } else {
                 continue;
             };
-            if facts.lang == LangId::Markdown {
-                continue; // headings are prose, not names worth suggesting
-            }
-            let names = facts
-                .types
-                .iter()
-                .map(|t| t.name.as_str())
-                .chain(facts.symbols.iter().map(|s| s.name.as_str()));
-            for name in names {
-                if name.len() < 2 {
-                    continue;
-                }
-                let lower_n = name.to_lowercase();
-                let rank = if lower_n == lower_q {
-                    0
-                } else if lower_n.starts_with(&lower_q) {
-                    1
-                } else if lower_n.contains(&lower_q)
-                    || (lower_n.len() >= 4 && lower_q.contains(&lower_n))
-                {
-                    2
-                } else {
-                    continue;
-                };
-                if seen.insert(name.to_string()) {
-                    ranked.push((rank, name.to_string()));
-                }
+            if seen.insert(name.to_string()) {
+                ranked.push((rank, name.to_string()));
             }
         }
 
@@ -576,32 +571,20 @@ impl QuerySession {
                     self.load_files_parallel(&p_scan.files);
                     let max_dist = if ident.len() <= 8 { 2 } else { 3 };
                     let mut fuzzy: Vec<(usize, String)> = Vec::new();
-                    for p in &p_scan.files {
-                        let Some(facts) = self.files.get(p) else {
+                    let loaded = p_scan.files.iter().filter_map(|p| self.files.get(p));
+                    for name in loaded.flat_map(suggestible) {
+                        if name.len() < 3 || !seen.insert(name.to_string()) {
                             continue;
-                        };
-                        if facts.lang == LangId::Markdown {
-                            continue; // headings are prose, not names worth suggesting
                         }
-                        let names = facts
-                            .types
-                            .iter()
-                            .map(|t| t.name.as_str())
-                            .chain(facts.symbols.iter().map(|s| s.name.as_str()));
-                        for name in names {
-                            if name.len() < 3 || !seen.insert(name.to_string()) {
-                                continue;
-                            }
-                            // Distance 0 is otherwise impossible here: exact and substring
-                            // matches were handled above.
-                            let dist = if shares_name_token(&lower_q, name) {
-                                0
-                            } else {
-                                levenshtein(&lower_q, &name.to_lowercase())
-                            };
-                            if dist <= max_dist {
-                                fuzzy.push((dist, name.to_string()));
-                            }
+                        // Distance 0 is otherwise impossible here: exact and substring
+                        // matches were handled above.
+                        let dist = if shares_name_token(&lower_q, name) {
+                            0
+                        } else {
+                            levenshtein(&lower_q, &name.to_lowercase())
+                        };
+                        if dist <= max_dist {
+                            fuzzy.push((dist, name.to_string()));
                         }
                     }
                     fuzzy.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));

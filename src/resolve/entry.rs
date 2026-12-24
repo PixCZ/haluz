@@ -715,6 +715,14 @@ pub(super) fn explore_at_root_once(
         note_unread_file(&mut res, &safe);
         return Ok(res);
     }
+    let note_only = |note: String| {
+        let session = QuerySession::new(root.to_path_buf());
+        let (max, source) = (req.max_results, req.include_source);
+        let found = Answer::default();
+        let mut res = session.build_result(trimmed_q, trimmed_q, max, source, found);
+        res.scope_note = Some(note);
+        res
+    };
     // `client.py` for `pkg/client.py`: a bare file name finds the file.
     if !trimmed_q.contains(['/', '\\', ' '])
         && looks_like_file_path(trimmed_q)
@@ -728,23 +736,14 @@ pub(super) fn explore_at_root_once(
             }
             [] => {}
             many => {
-                let session = QuerySession::new(root.to_path_buf());
-                let mut res = session.build_result(
-                    trimmed_q,
-                    trimmed_q,
-                    req.max_results,
-                    req.include_source,
-                    Answer::default(),
-                );
-                res.scope_note = Some(format!(
+                return Ok(note_only(format!(
                     "`{trimmed_q}` is {} files; ask for one by its path: {}.",
                     many.len(),
                     many.iter()
                         .map(|p| slashed(p))
                         .collect::<Vec<_>>()
                         .join(", ")
-                ));
-                return Ok(res);
+                )));
             }
         }
     }
@@ -779,19 +778,10 @@ pub(super) fn explore_at_root_once(
             .map(|p| slashed(p))
             .collect();
         if !found.is_empty() {
-            let session = QuerySession::new(root.to_path_buf());
-            let mut res = session.build_result(
-                trimmed_q,
-                trimmed_q,
-                req.max_results,
-                req.include_source,
-                Answer::default(),
-            );
-            res.scope_note = Some(format!(
+            return Ok(note_only(format!(
                 "`{trimmed_q}` is not a language haluz parses (no outline). Found: {}. Read it directly.",
                 found.join(", ")
-            ));
-            return Ok(res);
+            )));
         }
     }
     if spaced_file || looks_like_file_path(trimmed_q) {

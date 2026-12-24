@@ -306,10 +306,8 @@ fn walk<'t>(
             let name = node_text(name_node, src).to_string();
             let kind = if in_test_code(node, src) {
                 SymbolKind::Test
-            } else if cur_type.is_some() {
-                SymbolKind::Method
             } else {
-                SymbolKind::Function
+                SymbolKind::function(cur_type.is_some())
             };
             let bounds = type_param_bounds(node, src, false);
             let mut params = node

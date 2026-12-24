@@ -3355,11 +3355,7 @@ fn function_member(
         name: name.to_string(),
         owner_type: owner.map(str::to_string),
         trait_name: None,
-        kind: if owner.is_some() {
-            SymbolKind::Method
-        } else {
-            SymbolKind::Function
-        },
+        kind: SymbolKind::function(owner.is_some()),
         locals: return_local(return_type.is_none(), body, node, src)
             .into_iter()
             .collect(),

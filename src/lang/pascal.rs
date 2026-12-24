@@ -93,11 +93,7 @@ pub(super) fn walk(
             facts.symbols.push(SymbolDef {
                 name,
                 owner_type: owner,
-                kind: if owner_clone.is_some() {
-                    SymbolKind::Method
-                } else {
-                    SymbolKind::Function
-                },
+                kind: SymbolKind::function(owner_clone.is_some()),
                 params,
                 return_type,
                 signature: sig,
