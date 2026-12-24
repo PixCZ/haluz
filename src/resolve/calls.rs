@@ -6,6 +6,7 @@ use super::*;
 use crate::lang::go::FieldUse;
 use crate::lang::php;
 use crate::lang::web::is_component;
+use crate::search::par_map;
 
 /// What every call of the queried name is judged against.
 pub(super) struct CallScope<'a> {
@@ -1414,11 +1415,12 @@ impl QuerySession {
                     .iter()
                     .any(|d| d.path == *h && d.def.owner_type.is_none())
         });
-        let mut found = Vec::new();
-        for path in candidates {
-            let (Some(facts), Some(src)) = (self.files.get(path), self.sources.get(path)) else {
-                continue;
-            };
+        let (files, sources) = (&self.files, &self.sources);
+        let listed: HashSet<(&Path, usize)> =
+            (calls.iter()).map(|c| (c.path.as_path(), c.line)).collect();
+        // On all threads: telling an access from a comment parses the file once more.
+        let in_file = |path: &PathBuf| {
+            let (facts, src) = (files.get(path)?, sources.get(path)?);
             let mut sites = Vec::new();
             let mut implicit_sites = Vec::new();
             // Python `C(name=1)`: the field a dataclass's constructor keyword sets.
@@ -1435,8 +1437,7 @@ impl QuerySession {
                 || !own_variable
                     && fields.iter().any(|d| {
                         d.def.owner_type.is_some()
-                            && (self.files.get(&d.path))
-                                .is_some_and(|f| facts.lang.can_call(f.lang))
+                            && (files.get(&d.path)).is_some_and(|f| facts.lang.can_call(f.lang))
                     });
             // Java/C#/Kotlin/C++/Scala/VB read members without `this.`.
             let implicit_this = matches!(
@@ -1655,6 +1656,7 @@ impl QuerySession {
                     byte_offset: at,
                 });
             }
+            sites.retain(|s| !listed.contains(&(path.as_path(), s.line)));
             // `Type.member` in a comment or a string is text, not an access. No tree (a cancelled
             // parse): the hits stay as they are, those of unknown receivers judged by their line.
             if !sites.is_empty()
@@ -1700,11 +1702,11 @@ impl QuerySession {
             if facts.lang == LangId::Sql {
                 sites.retain(|s| !is_checked_or_renamed(src, s.byte_offset));
             }
-            sites.retain(|s| !(calls.iter()).any(|c| c.path == *path && c.line == s.line));
-            if !sites.is_empty() {
-                found.push((path, sites, implicit_sites, dotted, keywords));
-            }
-        }
+            (!sites.is_empty()).then_some((sites, implicit_sites, dotted, keywords))
+        };
+        let found: Vec<_> = (candidates.iter().zip(par_map(candidates, in_file)))
+            .filter_map(|(path, hit)| hit.flatten().map(|hit| (path, hit)))
+            .collect();
         let as_value = |path: &PathBuf, s: &CallSite| {
             let receiver = Some(value_chain(self.files.get(path)?.lang, s)?);
             Some(CallSite {
@@ -1713,13 +1715,13 @@ impl QuerySession {
             })
         };
         let asks = (found.iter())
-            .flat_map(|(p, sites, ..)| sites.iter().map(move |s| (*p, s)))
+            .flat_map(|(p, (sites, ..))| sites.iter().map(move |s| (*p, s)))
             .flat_map(|(p, s)| {
                 (as_value(p, s).into_iter().chain([s.clone()])).map(|s| (p.clone(), s))
             })
             .collect();
         self.type_by_rules(asks);
-        for (path, sites, implicit_sites, dotted, keywords) in &found {
+        for (path, (sites, implicit_sites, dotted, keywords)) in &found {
             let path = *path;
             let Some(facts) = self.files.get(path).cloned() else {
                 continue;

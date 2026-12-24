@@ -2,6 +2,7 @@
 //! and the cap on how many are followed.
 
 use super::*;
+use crate::search::par_map;
 
 /// The request's inputs checked against the root, with notes on the paths skipped.
 pub(super) struct ResolvedInputs {
@@ -430,27 +431,6 @@ pub(super) fn removed_defs(
             }
         }
     }
-}
-
-/// `f` of each item on the worker threads; `None` where a worker panicked.
-pub(super) fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<Option<R>> {
-    let chunk = items
-        .len()
-        .div_ceil(crate::search::worker_threads().max(1))
-        .max(1);
-    std::thread::scope(|s| {
-        let handles: Vec<_> = (items.chunks(chunk))
-            .map(|c| {
-                (
-                    s.spawn(|| c.iter().map(&f).map(Some).collect::<Vec<_>>()),
-                    c.len(),
-                )
-            })
-            .collect();
-        (handles.into_iter())
-            .flat_map(|(h, n)| h.join().unwrap_or_else(|_| (0..n).map(|_| None).collect()))
-            .collect()
-    })
 }
 
 /// A target given with a diff: a name or path, and the lines of a `file:a-b`.

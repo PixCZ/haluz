@@ -35,6 +35,29 @@ pub fn worker_threads() -> usize {
         .clamp(1, MAX_WORKER_THREADS)
 }
 
+/// `f` of each item on the worker threads, in order; `None` where a worker panicked.
+pub(crate) fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<Option<R>> {
+    let next = AtomicUsize::new(0);
+    let mut out: Vec<Option<R>> = items.iter().map(|_| None).collect();
+    let work = || {
+        let mut done = Vec::new();
+        while let Some((i, item)) = Some(next.fetch_add(1, Ordering::Relaxed))
+            .and_then(|i| items.get(i).map(|item| (i, item)))
+        {
+            done.push((i, f(item)));
+        }
+        done
+    };
+    std::thread::scope(|scope| {
+        let threads = worker_threads().min(items.len());
+        let handles: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
+        for (i, r) in handles.into_iter().filter_map(|h| h.join().ok()).flatten() {
+            out[i] = Some(r);
+        }
+    });
+    out
+}
+
 struct FirstMatchSink {
     found: bool,
 }
