@@ -1391,7 +1391,8 @@ impl QuerySession {
                 let head = before
                     .strip_suffix("?.")
                     .or_else(|| before.strip_suffix('.'))
-                    .or_else(|| before.strip_suffix("->"));
+                    .or_else(|| before.strip_suffix("->"))
+                    .or_else(|| crate::lang::php::scope_head(before, facts.lang));
                 // Not the range `0..len` or the spread `...rest`.
                 if listable && head.is_some_and(|h| !h.ends_with('.')) {
                     dotted.insert(at);

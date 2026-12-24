@@ -5,12 +5,13 @@ use tree_sitter::{Language, Node, Tree};
 
 use crate::ir::{
     ArgExpr, CallSite, FieldDef, FileFacts, Import, LangId, LocalBinding, ParamDef, PrimitiveType,
-    ReceiverExpr, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
+    ReceiverExpr, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, TypeUse,
     normalize_type_name,
 };
 use crate::lang::{
-    LanguageLayer, body_returns, compact_signature, constructor_call, memo_receiver, named,
-    named_child_count, node_span, node_text, reassign, receiver_link, unwrap_parens, written_type,
+    LanguageLayer, body_returns, compact_signature, constructor_call, memo_receiver, method_ref,
+    named, named_child_count, node_span, node_text, reassign, receiver_link, unwrap_parens,
+    written_type,
 };
 
 pub struct PhpLayer;
@@ -116,7 +117,7 @@ fn walk(
                     } else if member.kind() == "property_declaration" {
                         let tr = member
                             .child_by_field_name("type")
-                            .map(|t| TypeRef::from_raw(node_text(t, src)));
+                            .map(|t| type_ref(t, src, Some(&type_name)));
                         let mut pcur = member.walk();
                         for sub in member.named_children(&mut pcur) {
                             if sub.kind() == "property_element"
@@ -129,6 +130,32 @@ fn walk(
                                     span: node_span(sub),
                                 });
                             }
+                        }
+                    } else if member.kind() == "const_declaration" {
+                        let tr = member
+                            .child_by_field_name("type")
+                            .map(|t| type_ref(t, src, Some(&type_name)));
+                        for el in named(member) {
+                            if el.kind() == "const_element"
+                                && let Some(n) = el.named_child(0)
+                            {
+                                fields.push(FieldDef {
+                                    init: el.named_child(1).and_then(|v| infer_expr_source(v, src)),
+                                    name: node_text(n, src).to_string(),
+                                    type_ref: tr.clone(),
+                                    span: node_span(el),
+                                });
+                            }
+                        }
+                    // A case is a constant of the enum's own type (`Suit::Hearts->label()`).
+                    } else if member.kind() == "enum_case" {
+                        if let Some(n) = member.child_by_field_name("name") {
+                            fields.push(FieldDef {
+                                init: None,
+                                name: node_text(n, src).to_string(),
+                                type_ref: Some(TypeRef::from_raw(&type_name)),
+                                span: node_span(member),
+                            });
                         }
                     } else if member.kind() == "method_declaration"
                         && member
@@ -146,7 +173,7 @@ fn walk(
                                     name: strip_dollar(node_text(vn, src)),
                                     type_ref: param
                                         .child_by_field_name("type")
-                                        .map(|t| TypeRef::from_raw(node_text(t, src))),
+                                        .map(|t| type_ref(t, src, Some(&type_name))),
                                     span: node_span(param),
                                 });
                             }
@@ -162,6 +189,9 @@ fn walk(
                 span: node_span(node),
                 schema: None,
             });
+            if let Some(attributes) = node.child_by_field_name("attributes") {
+                walk(attributes, src, Some(&type_name), None, facts);
+            }
             if let Some(body) = node.child_by_field_name("body") {
                 let mut bcur = body.walk();
                 for child in body.named_children(&mut bcur) {
@@ -184,13 +214,13 @@ fn walk(
             };
             let params = node
                 .child_by_field_name("parameters")
-                .map(|p| extract_params(p, src))
+                .map(|p| extract_params(p, src, cur_type))
                 .unwrap_or_default();
             let return_type = if kind == SymbolKind::Constructor {
                 cur_type.map(TypeRef::from_raw)
             } else {
                 node.child_by_field_name("return_type")
-                    .map(|t| TypeRef::from_raw(node_text(t, src)))
+                    .map(|t| type_ref(t, src, None))
                     .or_else(|| returned_new_type(node.child_by_field_name("body")?, src, cur_type))
             };
             let body = node.child_by_field_name("body");
@@ -208,8 +238,11 @@ fn walk(
                 locals: Vec::new(),
                 decl: Default::default(),
             });
-            if let Some(b) = body {
-                walk(b, src, cur_type, Some(sym_idx), facts);
+            // Attributes and parameter defaults (`Suit $s = Suit::Hearts`) name types too.
+            for field in ["attributes", "parameters", "body"] {
+                if let Some(n) = node.child_by_field_name(field) {
+                    walk(n, src, cur_type, Some(sym_idx), facts);
+                }
             }
             return;
         }
@@ -232,6 +265,13 @@ fn walk(
         }
         // `catch (Err $e)`: `$e` is typed unless several classes are listed.
         "catch_clause" => {
+            for t in node
+                .child_by_field_name("type")
+                .map(named)
+                .unwrap_or_default()
+            {
+                push_type_use(facts, t, src, cur_sym, cur_type, "catch");
+            }
             let ty = node
                 .child_by_field_name("type")
                 .filter(|t| t.named_child_count() == 1)
@@ -245,6 +285,64 @@ fn walk(
                     scope_span: node_span(node),
                     source: TypeSource::Explicit(TypeRef::from_raw(node_text(ty, src))),
                 });
+            }
+        }
+        "anonymous_function" | "arrow_function" => {
+            for p in (node.child_by_field_name("parameters").map(named)).unwrap_or_default() {
+                let ty = p.child_by_field_name("type");
+                for t in ty.map(class_names).unwrap_or_default() {
+                    push_type_use(facts, t, src, cur_sym, cur_type, "param");
+                }
+                // An untyped one still hides an outer variable of its name.
+                if let (Some(sym_idx), Some(name)) = (cur_sym, p.child_by_field_name("name")) {
+                    facts.symbols[sym_idx].locals.push(LocalBinding {
+                        name: strip_dollar(node_text(name, src)),
+                        decl_byte: p.start_byte(),
+                        scope_span: node_span(node),
+                        // Not `Explicit`: the body may assign it another class.
+                        source: ty
+                            .filter(|t| class_names(*t).len() < 2)
+                            .map_or(TypeSource::Opaque, |t| {
+                                TypeSource::Promoted(type_ref(t, src, cur_type))
+                            }),
+                    });
+                }
+            }
+            let ret = node.child_by_field_name("return_type");
+            for t in ret.map(class_names).unwrap_or_default() {
+                push_type_use(facts, t, src, cur_sym, cur_type, "return");
+            }
+        }
+        "class_constant_access_expression" => {
+            if let (Some(scope), Some(name)) = (node.named_child(0), node.named_child(1)) {
+                let reason = match node_text(name, src) {
+                    "class" => "class literal",
+                    _ => "static",
+                };
+                push_type_use(facts, scope, src, cur_sym, cur_type, reason);
+            }
+        }
+        "scoped_property_access_expression" => {
+            if let Some(scope) = node.child_by_field_name("scope") {
+                push_type_use(facts, scope, src, cur_sym, cur_type, "static");
+            }
+        }
+        "binary_expression"
+            if (node.child_by_field_name("operator")).is_some_and(|o| o.kind() == "instanceof") =>
+        {
+            if let Some(t) = node.child_by_field_name("right") {
+                push_type_use(facts, t, src, cur_sym, cur_type, "instanceof");
+            }
+        }
+        "attribute" => {
+            if let Some(t) = node.named_child(0) {
+                push_type_use(facts, t, src, cur_sym, cur_type, "attribute");
+            }
+        }
+        "array_creation_expression" => {
+            if let Some((recv, method)) = callable_array(node, src) {
+                let site = method_ref(node, method, Some(recv), src, cur_type, cur_sym);
+                facts.method_refs.push(site);
             }
         }
         "member_call_expression"
@@ -275,7 +373,75 @@ fn walk(
     }
 }
 
-fn extract_params(params: Node<'_>, src: &[u8]) -> Vec<ParamDef> {
+/// `?T`, `T|null` and `false|T` hold a `T`, `self` the class it is written in (`None` leaves it to
+/// the caller of a method returning it); `raw` stays as written.
+fn type_ref(node: Node<'_>, src: &[u8], cur_type: Option<&str>) -> TypeRef {
+    let mut tr = TypeRef::from_raw(node_text(node, src));
+    if let [t] = class_names(node)[..] {
+        tr.base = normalize_type_name(node_text(t, src));
+    }
+    if tr.base == "self"
+        && let Some(t) = cur_type
+    {
+        tr.base = t.to_string();
+    }
+    tr
+}
+
+/// Records `t`, when it names a class, as a use of it.
+fn push_type_use(
+    facts: &mut FileFacts,
+    t: Node<'_>,
+    src: &[u8],
+    cur_sym: Option<usize>,
+    cur_type: Option<&str>,
+    reason: &'static str,
+) {
+    if !matches!(
+        t.kind(),
+        "name" | "qualified_name" | "relative_name" | "named_type"
+    ) {
+        return;
+    }
+    facts.type_uses.push(TypeUse {
+        raw: node_text(t, src).to_string(),
+        line: t.start_position().row + 1,
+        enclosing: cur_sym
+            .and_then(|i| facts.symbols.get(i))
+            .map(SymbolDef::qualified_name)
+            .or_else(|| cur_type.map(str::to_string))
+            .unwrap_or_else(|| "<top-level>".to_string()),
+        reason,
+    });
+}
+
+/// The classes a written type names.
+fn class_names(t: Node<'_>) -> Vec<Node<'_>> {
+    match t.kind() {
+        "named_type" => vec![t],
+        _ => named(t).into_iter().flat_map(class_names).collect(),
+    }
+}
+
+/// `[Foo::class, 'index']`, `[$this, 'on']`: a method as a callable value: its receiver and the
+/// name's node.
+/// shortcut: `[$x, 'on']` of another variable reads like plain data and is left out.
+fn callable_array<'a>(node: Node<'a>, src: &[u8]) -> Option<(ReceiverExpr, Node<'a>)> {
+    let [of, method] = named(node).try_into().ok()?;
+    let only = |n: Node<'a>| n.named_child(0).filter(|_| n.named_child_count() == 1);
+    let of = only(of)?;
+    let recv = match of.kind() {
+        "class_constant_access_expression" if node_text(of.named_child(1)?, src) == "class" => {
+            scope_receiver(of.named_child(0)?, src)
+        }
+        "variable_name" if node_text(of, src) == "$this" => ReceiverExpr::This,
+        _ => return None,
+    };
+    let text = only(only(method)?)?;
+    (text.kind() == "string_content").then_some((recv, text))
+}
+
+fn extract_params(params: Node<'_>, src: &[u8], cur_type: Option<&str>) -> Vec<ParamDef> {
     let mut out = Vec::new();
     let mut cursor = params.walk();
     for child in params.named_children(&mut cursor) {
@@ -289,7 +455,7 @@ fn extract_params(params: Node<'_>, src: &[u8]) -> Vec<ParamDef> {
                 .unwrap_or_default();
             let type_ref = child
                 .child_by_field_name("type")
-                .map(|t| TypeRef::from_raw(node_text(t, src)));
+                .map(|t| type_ref(t, src, cur_type));
             out.push(ParamDef {
                 mode: "",
                 name,
@@ -329,7 +495,7 @@ fn extract_call(
             };
             let recv = node
                 .child_by_field_name("scope")
-                .map(|s| ReceiverExpr::Ident(normalize_type_name(node_text(s, src))));
+                .map(|s| scope_receiver(s, src));
             (
                 node_text(name_node, src).to_string(),
                 recv,
@@ -409,7 +575,7 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
         "scoped_call_expression" => Some(TypeSource::CallReturn {
             receiver: node
                 .child_by_field_name("scope")
-                .map(|s| ReceiverExpr::Ident(normalize_type_name(node_text(s, src)))),
+                .map(|s| returning_scope(s, src)),
             method: node_text(node.child_by_field_name("name")?, src).to_string(),
             arg_count: named_child_count(node.child_by_field_name("arguments")),
         }),
@@ -418,10 +584,18 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
             method: normalize_type_name(node_text(node.child_by_field_name("function")?, src)),
             arg_count: named_child_count(node.child_by_field_name("arguments")),
         }),
-        "member_access_expression" => Some(TypeSource::FieldAccess {
-            receiver: parse_receiver(node.child_by_field_name("object")?, src)?,
-            field: strip_dollar(node_text(node.child_by_field_name("name")?, src)),
-        }),
+        "member_access_expression" | "nullsafe_member_access_expression" => {
+            Some(TypeSource::FieldAccess {
+                receiver: parse_receiver(node.child_by_field_name("object")?, src)?,
+                field: strip_dollar(node_text(node.child_by_field_name("name")?, src)),
+            })
+        }
+        "class_constant_access_expression" | "scoped_property_access_expression" => {
+            Some(TypeSource::FieldAccess {
+                receiver: scope_receiver(node.named_child(0)?, src),
+                field: strip_dollar(node_text(node.named_child(1)?, src)),
+            })
+        }
         "variable_name" => Some(TypeSource::Alias(strip_dollar(node_text(node, src)))),
         _ => parse_literal(node).map(TypeSource::Literal),
     }
@@ -448,11 +622,33 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
         "object_creation_expression" => node
             .named_child(0)
             .map(|c| ReceiverExpr::Constructed(written_type(c, src))),
-        "member_access_expression" => {
-            let mut chain = Vec::new();
-            collect_chain(node, src, &mut chain);
-            (!chain.is_empty()).then_some(ReceiverExpr::FieldChain(chain))
+        "member_access_expression" | "nullsafe_member_access_expression" => {
+            let name = strip_dollar(node_text(node.child_by_field_name("name")?, src));
+            Some(
+                match parse_receiver(node.child_by_field_name("object")?, src)? {
+                    ReceiverExpr::This => ReceiverExpr::FieldChain(vec!["this".to_string(), name]),
+                    ReceiverExpr::Ident(v) => ReceiverExpr::FieldChain(vec![v, name]),
+                    ReceiverExpr::FieldChain(mut chain) => {
+                        chain.push(name);
+                        ReceiverExpr::FieldChain(chain)
+                    }
+                    of => ReceiverExpr::Field(Arc::new(of), name),
+                },
+            )
         }
+        "class_constant_access_expression" | "scoped_property_access_expression" => {
+            Some(ReceiverExpr::Field(
+                Arc::new(scope_receiver(node.named_child(0)?, src)),
+                strip_dollar(node_text(node.named_child(1)?, src)),
+            ))
+        }
+        "scoped_call_expression" => Some(ReceiverExpr::CallChain {
+            receiver: node
+                .child_by_field_name("scope")
+                .map(|s| Arc::new(returning_scope(s, src))),
+            method: node_text(node.child_by_field_name("name")?, src).to_string(),
+            arg_count: named_child_count(node.child_by_field_name("arguments")),
+        }),
         "member_call_expression" | "nullsafe_member_call_expression" => {
             Some(ReceiverExpr::CallChain {
                 receiver: node
@@ -472,19 +668,63 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
     }
 }
 
-fn collect_chain(node: Node<'_>, src: &[u8], out: &mut Vec<String>) {
-    let node = unwrap_parens(node);
-    match node.kind() {
-        "variable_name" => out.push(strip_dollar(node_text(node, src))),
-        "member_access_expression" => {
-            if let Some(obj) = node.child_by_field_name("object") {
-                collect_chain(obj, src, out);
-            }
-            if let Some(name) = node.child_by_field_name("name") {
-                out.push(strip_dollar(node_text(name, src)));
-            }
-        }
-        _ => {}
+/// What `X::` names. `static::m()` runs the called class's `m`, as `$this->m()` does.
+fn scope_receiver(scope: Node<'_>, src: &[u8]) -> ReceiverExpr {
+    let text = node_text(scope, src);
+    if scope.kind() == "qualified_name" {
+        // Its namespace tells it from a same-named class the file imports.
+        return ReceiverExpr::Ident(text.to_string());
+    }
+    if scope.kind() != "relative_scope" || text == "self" {
+        return ReceiverExpr::Ident(normalize_type_name(text));
+    }
+    let mut class = scope.parent();
+    while let Some(c) = class.filter(|c| {
+        !matches!(
+            c.kind(),
+            "class_declaration" | "enum_declaration" | "trait_declaration" | "anonymous_class"
+        )
+    }) {
+        class = c.parent();
+    }
+    // An anonymous class is no type of its own here, and a trait's parent is its user's.
+    match (text, class.map(|c| c.kind())) {
+        ("static", Some(k)) if k != "anonymous_class" => ReceiverExpr::This,
+        ("parent", Some("class_declaration")) => ReceiverExpr::Ident("super".to_string()),
+        _ => ReceiverExpr::Unknown,
+    }
+}
+
+/// `scope_receiver` of a call whose result is asked for: `parent::make()` that returns `static`
+/// gives the class running it, not the parent, and the result's type is left open.
+fn returning_scope(scope: Node<'_>, src: &[u8]) -> ReceiverExpr {
+    match node_text(scope, src) {
+        "parent" => ReceiverExpr::Unknown,
+        _ => scope_receiver(scope, src),
+    }
+}
+
+/// The text before the `::` of `X::NAME` or `X::$name`, `static` read as `self`; `before` ends
+/// where the name starts.
+pub fn scope_head(before: &str, lang: LangId) -> Option<&str> {
+    let head = (lang == LangId::Php)
+        .then_some(before)?
+        .strip_suffix("::$")
+        .or_else(|| before.strip_suffix("::"))?;
+    let path = head
+        .trim_end_matches(|c: char| c.is_alphanumeric() || matches!(c, '_' | '\\'))
+        .len();
+    // `\Vendor\Suit::X` where the file imports another `Suit`: which one is lost with the
+    // namespace, so the scope is given as nothing readable.
+    if let Some((_, name)) = head[path..].rsplit_once('\\')
+        && before.contains(&format!("\\{name};"))
+        && !before.contains(&format!("use {};", head[path..].trim_start_matches('\\')))
+    {
+        return Some("");
+    }
+    match head.strip_suffix("static") {
+        Some(h) if !h.ends_with(|c: char| c.is_alphanumeric() || c == '_') => Some("self"),
+        _ => Some(head),
     }
 }
 

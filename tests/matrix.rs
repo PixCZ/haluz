@@ -18321,6 +18321,245 @@ function run(Sub $s): void { $s->save(12); }
             Has("Base.save", "$s->save(12)", "Sub"),
         ],
     },
+    // `?T` and `null|T` hold a `T`; a closure's parameter is its own variable.
+    Case {
+        lang: "php-nullable",
+        files: &[(
+            "a.php",
+            r#"<?php
+class Song {
+    public function ping(): void {}
+    public function twin(?self $o): void { $o->ping(); } // self
+}
+class Rival { public function ping(): void {} }
+class Svc {
+    private ?Song $f = null;
+    public function p(?Song $s): void { $s->ping(); } // param
+    public function u(null|Song $s): void { $s->ping(); } // union
+    public function f(): void { $this->f?->ping(); } // field
+    public function r(): ?Song { return $this->f; }
+    public function v(): void { $this->r()->ping(); } // return
+    public function c(Rival $s): void {
+        $g = function (?Song $s) { $s->ping(); }; // closure
+        $h = fn ($s) => $s->ping(); // untyped
+        $s->ping(); // rival
+        $i = function (Song $t) { $t = new Rival(); $t->ping(); }; // reassigned
+        $j = fn (Song|Rival $t) => $t->ping(); // either
+        $k = fn (false|Song $t) => $t->ping(); // one-class
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Song.ping", "// self", "exact"),
+            Has("Song.ping", "// param", "exact"),
+            Has("Song.ping", "// union", "exact"),
+            Has("Song.ping", "// field", "exact"),
+            Has("Song.ping", "// return", "exact"),
+            Has("Song.ping", "// closure", "exact"),
+            Not("Song.ping", "// rival", ""),
+            Has("Rival.ping", "// rival", "exact"),
+            Not("Rival.ping", "// untyped", ""),
+            Not("Rival.ping", "// closure", ""),
+            Has("Rival.ping", "// reassigned", "exact"),
+            Not("Song.ping", "// reassigned", ""),
+            Has("Song.ping", "// one-class", "exact"),
+            Not("Song.ping", "// either", ""),
+            Out("Song.ping", "2 on a receiver of unknown type"),
+        ],
+    },
+    Case {
+        lang: "php-type-uses",
+        files: &[(
+            "a.php",
+            r#"<?php
+namespace App;
+class Boom extends \RuntimeException {}
+class Ctl {
+    const ZERO = 0;
+    public static int $count = 0;
+    public function index(): void {}
+    public function on(): void {}
+    public function reg(): array {
+        return [$this, 'on']; // this-callable
+    }
+}
+#[Ctl] // attribute
+class User {
+    public function a($x): bool { return $x instanceof Ctl; } // instanceof
+    public function b(int $n = Ctl::ZERO): int { return $n; } // default
+    public function c(): int { return Ctl::$count; } // static-prop
+    public function d($x): \Closure { return fn (): ?Ctl => $x; } // closure-return
+    public function e(): void {
+        try { $this->a(1); }
+        catch (Boom | \LogicException $e) {} // catch
+    }
+}
+Route::get('/a', [Ctl::class, 'index']); // callable
+Route::get('/b', \App\Ctl::class); // literal
+$data = ['index', 'on']; // data
+"#,
+        )],
+        checks: &[
+            Has("Ctl", "// callable", "exact: class literal"),
+            Has("Ctl", "// literal", "exact: class literal"),
+            Has("Ctl", "// attribute", "exact: attribute"),
+            Has("Ctl", "// instanceof", "exact: instanceof"),
+            Has("Ctl", "// default", "exact: static"),
+            Has("Ctl", "// static-prop", "exact: static"),
+            Has("Ctl", "// closure-return", "exact: return"),
+            Has("Boom", "// catch", "exact: catch"),
+            Has("Ctl.index", "// callable", "exact: method ref: Ctl"),
+            Has("Ctl.on", "// this-callable", "exact: method ref: Ctl"),
+            Not("Ctl.index", "// data", ""),
+            Not("Ctl.on", "// data", ""),
+        ],
+    },
+    Case {
+        lang: "php-constants",
+        files: &[(
+            "a.php",
+            r#"<?php
+enum Suit: string {
+    const Wild = self::Spades; // wild-def
+    case Hearts = 'h';
+    case Spades = 's'; // spades-def
+    public function label(): string { return ''; }
+    public static function pick(): self { return static::Hearts; } // pick
+}
+class Limits {
+    public const int MAX = 1, MIN = 0;
+    protected static ?int $cached = null;
+    public function get(): ?int { return static::$cached; } // cached
+}
+class Tight extends Limits {
+    public function low(): int { return self::MIN; } // inherited
+}
+class Other {
+    const MAX = 2;
+    public function label(): string { return ''; }
+    public function own(): int { return self::MAX; } // other
+}
+function run(): int {
+    $s = Suit::Spades;
+    $s->label(); // var
+    Suit::Hearts->label(); // case
+    Suit::Wild->label(); // const
+    return Limits::MAX; // max
+}
+"#,
+        )],
+        checks: &[
+            Def("Suit.Spades", "case Spades = 's'"),
+            Has("Suit.Spades", "// wild-def", "exact: access: Suit"),
+            Has("Suit.Hearts", "// pick", "exact: access: Suit"),
+            Has("Suit.Hearts", "// case", "exact: access: Suit"),
+            Has("Limits.MAX", "// max", "exact: access: Limits"),
+            Not("Limits.MAX", "// other", ""),
+            Has("Limits.MIN", "// inherited", "hierarchy: access: Tight"),
+            Has("Limits.cached", "// cached", "exact: access: Limits"),
+            Has("Suit.label", "// var", "exact: Suit"),
+            Has("Suit.label", "// case", "exact: Suit"),
+            Has("Suit.label", "// const", "exact: Suit"),
+            Not("Other.label", "// case", ""),
+        ],
+    },
+    // `static::` is the called class, `parent::` the base; a trait's parent is not known, nor is
+    // an anonymous class's here. A direct chain from a static call has that call's type.
+    Case {
+        lang: "php-static-scopes",
+        files: &[(
+            "a.php",
+            r#"<?php
+class Factory {
+    public static function create(): string { return static::find(); } // static
+    public static function find(): string { return ''; }
+}
+class Child extends Factory {
+    public static function create(): string { return parent::create(); } // parent
+}
+class Rival {
+    public static function create(): string { return ''; }
+    public static function find(): string { return ''; }
+}
+trait Makes {
+    public static function make(): string { return parent::create(); } // trait
+}
+class Builder { public function stored(): self { return $this; } }
+class Shelf { public function stored(): self { return $this; } }
+class Song { public static function query(): Builder { return new Builder(); } }
+class Repo {
+    public function a(): object { return Song::query()->stored(); } // chain
+    public function b(): object { return self::builder()->stored(); } // self-chain
+    public static function builder(): ?Builder { return null; }
+}
+"#,
+        )],
+        checks: &[
+            Has("Factory.find", "// static", "exact: Factory"),
+            Not("Rival.find", "// static", ""),
+            Has("Factory.create", "// parent", "exact: Factory (super)"),
+            Not("Child.create", "// parent", ""),
+            Not("Factory.create", "// trait", ""),
+            Out("Factory.create", "1 on a receiver of unknown type"),
+            Has("Builder.stored", "// chain", "exact: Builder"),
+            Has("Builder.stored", "// self-chain", "exact: Builder"),
+            Not("Shelf.stored", "// chain", ""),
+        ],
+    },
+    // `parent::make()` returning `static` gives the class that runs it, not the parent.
+    Case {
+        lang: "php-parent-result",
+        files: &[(
+            "a.php",
+            r#"<?php
+class Base {
+    public static function make(): static { return new static(); }
+    public function save(): void {}
+}
+class Kid extends Base {
+    public function save(): void {}
+    public static function make(): static {
+        $k = parent::make(); // make
+        $k->save(); // save
+        return $k;
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("Base.make", "// make", "exact: Base (super)"),
+            Has("Kid.save", "// save", "probable"),
+            Has("Base.save", "// save", "probable"),
+        ],
+    },
+    // A name written with its namespace is that class, whatever the file imports.
+    Case {
+        lang: "php-qualified-scope",
+        files: &[
+            (
+                "one.php",
+                "<?php\nnamespace App\\One;\nclass Ctl {\n  const MAX = 1;\n  public static function run(): void {}\n}\n",
+            ),
+            (
+                "two.php",
+                "<?php\nnamespace App\\Two;\nclass Ctl {\n  const MAX = 2;\n  public static function run(): void {}\n}\n",
+            ),
+            (
+                "use.php",
+                "<?php\nnamespace App;\nuse App\\One\\Ctl;\n\\App\\Two\\Ctl::run(); // two-call\n$a = [\\App\\Two\\Ctl::class, 'run']; // two-ref\necho \\App\\Two\\Ctl::MAX; // two-const\nCtl::run(); // one-call\necho Ctl::MAX; // one-const\n",
+            ),
+        ],
+        checks: &[
+            Has("two.php Ctl.run", "// two-call", "exact"),
+            Has("two.php Ctl.run", "// two-ref", "exact: method ref"),
+            Not("one.php Ctl.run", "// two-call", ""),
+            Not("one.php Ctl.run", "// two-ref", ""),
+            Has("one.php Ctl.run", "// one-call", "exact"),
+            Has("one.php Ctl.MAX", "// one-const", "exact"),
+            Not("one.php Ctl.MAX", "// two-const", ""),
+        ],
+    },
     Case {
         lang: "ruby",
         files: &[(
