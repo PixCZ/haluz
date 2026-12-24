@@ -42,7 +42,7 @@ pub(super) fn go_embedded<'s>(body: &'s str, sup: &str) -> Option<&'s str> {
 /// Go: the package of a file, as a key: its directory, `{dir}/_test` for an external test
 /// package (`package svc_test` beside `svc`); a file `//go:build ignore` keeps out of every
 /// build is one of its own.
-pub(super) fn go_pkg<'a>(f: &'a FileFacts, src: &str) -> Cow<'a, str> {
+pub(in crate::resolve) fn go_pkg<'a>(f: &'a FileFacts, src: &str) -> Cow<'a, str> {
     let dir = (f.path.parent().and_then(Path::to_str)).unwrap_or("");
     let Some(name) = go_package_clause(src) else {
         return f.path.to_string_lossy();
@@ -472,7 +472,7 @@ impl QuerySession {
                 if own_package && file.parent() != Some(key.0.as_path()) {
                     continue 'types;
                 }
-                let Some(m) = self.go_method_of(&key, name, &by_type, 0) else {
+                let Some(m) = self.go_method_of(&key, name, &by_type) else {
                     continue 'types;
                 };
                 let Some(have) = sym(self, &m) else {
@@ -611,26 +611,45 @@ impl QuerySession {
         Ok(known)
     }
 
-    /// The method `name` a value of the type has: its own, else the one an embedded type gives.
+    /// The method `name` a value of the type has: its own, else the one an embedded type gives at
+    /// the least depth; none where two do at that depth, or a field has the name.
     fn go_method_of(
         &self,
         key: &GoType,
         name: &str,
         by_type: &HashMap<GoType, Vec<GoMethod>>,
-        depth: usize,
     ) -> Option<GoMethod> {
-        let own = by_type.get(key).into_iter().flatten().find(|(p, i)| {
-            (self.files.get(p).and_then(|f| f.symbols.get(*i))).is_some_and(|s| s.name == name)
-        });
-        if own.is_some() || depth > 3 {
-            return own.cloned();
+        let mut level = vec![key.clone()];
+        let mut seen: HashSet<GoType> = HashSet::new();
+        for _ in 0..5 {
+            let (mut found, mut next) = (Vec::new(), Vec::new());
+            let mut field = false;
+            for key in &level {
+                let own = by_type.get(key).into_iter().flatten().find(|(p, i)| {
+                    let f = self.files.get(p);
+                    f.and_then(|f| f.symbols.get(*i))
+                        .is_some_and(|s| s.name == name)
+                });
+                found.extend(own.cloned());
+                let Some((file, t)) = self.go_type(key).filter(|_| own.is_none()) else {
+                    continue;
+                };
+                field |= t.fields.iter().any(|f| f.name == name);
+                let body = (self.sources.get(file))
+                    .and_then(|s| s.get(t.span.start_byte..t.span.end_byte))
+                    .unwrap_or_default();
+                let homes = (t.supertypes.iter())
+                    .filter_map(|sup| self.go_embedded_home(file, body, sup))
+                    .filter(|home| !seen.contains(home));
+                next.extend(homes);
+            }
+            if field || !found.is_empty() {
+                return found.pop().filter(|_| !field && found.is_empty());
+            }
+            seen.extend(level);
+            level = next;
         }
-        let (file, t) = self.go_type(key)?;
-        let body = (self.sources.get(file))?.get(t.span.start_byte..t.span.end_byte)?;
-        t.supertypes.iter().find_map(|sup| {
-            let home = self.go_embedded_home(file, body, sup)?;
-            self.go_method_of(&home, name, by_type, depth + 1)
-        })
+        None
     }
 
     /// A method's parameter and result types, each name with its package (`context.Context`,

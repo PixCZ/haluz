@@ -114,6 +114,18 @@ fn walk(
             }
         }
         "class_specifier" | "struct_specifier" | "union_specifier" | "enum_specifier" => {
+            // A local `enum { limit = 3 }` hides a function `limit`; `enum class` does not.
+            let scoped = (node.child(1)).is_some_and(|c| matches!(c.kind(), "class" | "struct"));
+            if let (Some(sym_idx), "enum_specifier", false) = (cur_sym, node.kind(), scoped) {
+                let scope = find_enclosing_scope(node);
+                let list = node.child_by_field_name("body").map(named);
+                for e in list.unwrap_or_default() {
+                    if let Some(n) = e.child_by_field_name("name") {
+                        let at = e.start_byte();
+                        bind(n, TypeSource::Opaque, at, scope, src, sym_idx, facts);
+                    }
+                }
+            }
             // `typedef struct { .. } Point;`: the anonymous body takes the typedef's name.
             let Some(name_node) = node.child_by_field_name("name").or_else(|| {
                 node.parent()
@@ -303,7 +315,6 @@ fn walk(
                 bind_params(params, node_span(node), &PARAMS, src, sym_idx, facts);
             }
         }
-        // shortcut: a lambda outside a function has no symbol to bind its parameters in.
         "lambda_expression" => {
             if let Some(sym_idx) = cur_sym {
                 let scope = node_span(node);
@@ -339,8 +350,6 @@ fn walk(
             }
         }
         // `connect(&Widget::onClick)`, `{"list", cmd_list}`, `.exec = cmd_exec`.
-        // shortcut: a bare `onTimer` naming a static method of the class around it is not
-        // listed; add it with a check that nothing nearer declares the name.
         "identifier" if is_value(node, src) => {
             (facts.method_refs).push(method_ref(node, node, None, src, cur_type, cur_sym));
         }
@@ -372,9 +381,37 @@ fn walk(
         _ => {}
     }
 
+    let refs = facts.method_refs.len();
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         walk(child, src, cur_type, cur_sym, facts);
+    }
+    let lambda = node.kind() == "lambda_expression";
+    if lambda && cur_sym.is_none() && facts.method_refs.len() > refs {
+        let mut own = Vec::new();
+        bound_names(node, src, &mut own);
+        super::drop_bound_refs(facts, refs, &own);
+    }
+}
+
+/// The parameters and locals `node` declares at any depth.
+fn bound_names(node: Node<'_>, src: &[u8], out: &mut Vec<String>) {
+    let field = match node.kind() {
+        "parameter_declaration"
+        | "optional_parameter_declaration"
+        | "declaration"
+        | "init_declarator"
+        | "for_range_loop" => "declarator",
+        "lambda_capture_initializer" => "left",
+        "enumerator" => "name",
+        _ => "",
+    };
+    let mut cursor = node.walk();
+    for d in node.children_by_field_name(field, &mut cursor) {
+        out.push(extract_declarator_ident(d, src));
+    }
+    for c in named(node) {
+        bound_names(c, src, out);
     }
 }
 

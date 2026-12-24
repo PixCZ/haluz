@@ -698,6 +698,16 @@ fn pascal_conditional_fallback(
     }
 }
 
+/// Drops the bare method refs from index `from` on that name one of `own`: names bound in a
+/// function literal outside any function, which no symbol's `locals` holds.
+fn drop_bound_refs(facts: &mut FileFacts, from: usize, own: &[String]) {
+    let mut i = 0;
+    facts.method_refs.retain(|r| {
+        i += 1;
+        i <= from || r.receiver.is_some() || !own.contains(&r.callee_name)
+    });
+}
+
 fn error_count(tree: &tree_sitter::Tree) -> usize {
     let mut n = 0;
     let mut c = tree.walk();

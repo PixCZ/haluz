@@ -984,7 +984,7 @@ impl<'a> Homes<'a> {
 
     /// A qualified name (`crate::a::Error`, `io::Error`): its module's declaration, another
     /// crate's (`std::`, an import from another crate), or an undecided twin.
-    fn pin_path(&self, fi: usize, path: &str) -> Option<String> {
+    pub(super) fn pin_path(&self, fi: usize, path: &str) -> Option<String> {
         memo(&self.pinned_paths, fi, path, || {
             self.pin_path_once(fi, path)
         })

@@ -307,9 +307,8 @@ fn walk(
                 extract_short_var(node, src, cur_recv_var, sym_idx, facts);
             }
             if let Some(right) = node.child_by_field_name("right") {
-                let bare = node.kind() == "assignment_statement";
                 for v in named(right) {
-                    value_ref(v, bare, src, cur_type, cur_recv_var, cur_sym, facts);
+                    value_ref(v, src, cur_type, cur_recv_var, cur_sym, facts);
                 }
             }
         }
@@ -442,7 +441,7 @@ fn walk(
                     type_names(t, src, &place, "new", facts);
                 }
                 for a in named(args) {
-                    value_ref(a, true, src, cur_type, cur_recv_var, cur_sym, facts);
+                    value_ref(a, src, cur_type, cur_recv_var, cur_sym, facts);
                 }
             }
         }
@@ -471,25 +470,20 @@ fn walk(
                 .child_by_field_name("value")
                 .and_then(|v| v.named_child(0))
             {
-                // A struct's field is a name; a map's string or number key is not.
-                let field = (node
-                    .child_by_field_name("key")
-                    .and_then(|k| k.named_child(0)))
-                .is_some_and(|k| k.kind() == "identifier");
-                value_ref(v, field, src, cur_type, cur_recv_var, cur_sym, facts);
+                value_ref(v, src, cur_type, cur_recv_var, cur_sym, facts);
             }
         }
         // `[]Fn{h.Ping, s.Serve}`
         "literal_value" => {
             for v in named(node).iter().filter(|e| e.kind() == "literal_element") {
                 if let Some(v) = v.named_child(0) {
-                    value_ref(v, false, src, cur_type, cur_recv_var, cur_sym, facts);
+                    value_ref(v, src, cur_type, cur_recv_var, cur_sym, facts);
                 }
             }
         }
         "return_statement" => {
             for v in named(node).into_iter().flat_map(named) {
-                value_ref(v, true, src, cur_type, cur_recv_var, cur_sym, facts);
+                value_ref(v, src, cur_type, cur_recv_var, cur_sym, facts);
             }
         }
         // `ch <- handle`, `var f Fn = handle`
@@ -512,7 +506,7 @@ fn walk(
                     _ => vec![v],
                 };
                 for v in list {
-                    value_ref(v, true, src, cur_type, cur_recv_var, cur_sym, facts);
+                    value_ref(v, src, cur_type, cur_recv_var, cur_sym, facts);
                 }
             }
         }
@@ -536,9 +530,38 @@ fn walk(
         _ => {}
     }
 
+    let refs = facts.method_refs.len();
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         walk(child, src, cur_type, cur_recv_var, cur_sym, facts);
+    }
+    if node.kind() == "func_literal" && cur_sym.is_none() && facts.method_refs.len() > refs {
+        let mut own = Vec::new();
+        bound_names(node, src, &mut own);
+        super::drop_bound_refs(facts, refs, &own);
+    }
+}
+
+/// The parameters and locals `node` declares at any depth.
+fn bound_names(node: Node<'_>, src: &[u8], out: &mut Vec<String>) {
+    let field = match node.kind() {
+        "parameter_declaration" | "variadic_parameter_declaration" | "var_spec" | "const_spec" => {
+            "name"
+        }
+        "short_var_declaration" | "range_clause" | "receive_statement" => "left",
+        "type_switch_statement" => "alias",
+        _ => "",
+    };
+    let mut cursor = node.walk();
+    for n in node.children_by_field_name(field, &mut cursor) {
+        let names = match n.kind() {
+            "identifier" => vec![n],
+            _ => named(n),
+        };
+        out.extend(names.iter().map(|n| node_text(*n, src).to_string()));
+    }
+    for c in named(node) {
+        bound_names(c, src, out);
     }
 }
 
@@ -958,12 +981,9 @@ fn is_local(v: Node<'_>, src: &[u8], cur_sym: Option<usize>, facts: &FileFacts) 
     })
 }
 
-/// A function or method named as a value. With `bare` also a lone name (`Run: handle`).
-/// shortcut: a lone name in `f := handle`, a slice literal or a map value is not listed, only
-/// counted as an unclassified line; pass `bare` there to list it.
+/// A function or method named as a value.
 fn value_ref(
     v: Node<'_>,
-    bare: bool,
     src: &[u8],
     cur_type: Option<&str>,
     recv_var: Option<&str>,
@@ -977,7 +997,9 @@ fn value_ref(
                 .and_then(|o| parse_receiver(o, src, recv_var));
             method_ref(v, name, receiver, src, cur_type, cur_sym)
         }),
-        "identifier" if bare && !is_local(v, src, cur_sym, facts) => {
+        "identifier"
+            if recv_var != Some(node_text(v, src)) && !is_local(v, src, cur_sym, facts) =>
+        {
             Some(method_ref(v, v, None, src, cur_type, cur_sym))
         }
         // `f := Map[int, int]`: an instantiated function as a value. shortcut: a one-argument

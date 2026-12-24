@@ -54,12 +54,29 @@ pub(super) fn mod_at(f: &FileFacts, at: usize) -> Option<(usize, usize)> {
         .copied()
 }
 
-/// The imports written in the module that holds byte `at` (not those of modules nested in it).
-pub(super) fn mod_imports(f: &FileFacts, at: usize) -> impl Iterator<Item = &Import> {
+/// The imports byte `at` sees in its module, the innermost first, each with whether a block holds
+/// it; not those of nested modules or other blocks, nor one an inner block's import hides.
+fn uses_at(f: &FileFacts, at: usize) -> Vec<(bool, &Import)> {
     let here = mod_at(f, at);
-    (f.generics.rust_use_at.iter())
-        .filter(move |&&(_, u)| mod_at(f, u) == here)
-        .filter_map(|&(i, _)| f.imports.get(i))
+    let mut seen: Vec<(usize, &Import)> = (f.generics.rust_use_at.iter())
+        .filter(|&&(_, _, (s, e))| s <= at && at < e)
+        .filter(|&&(_, u, _)| mod_at(f, u) == here)
+        .filter_map(|&(i, _, (s, e))| Some((e - s, f.imports.get(i)?)))
+        .collect();
+    if seen.iter().any(|(size, _)| *size != usize::MAX) {
+        seen.sort_by_key(|(size, _)| *size);
+        let all = seen.clone();
+        seen.retain(|(size, i)| {
+            i.local_name == "*"
+                || !(all.iter()).any(|(s, o)| s < size && o.local_name == i.local_name)
+        });
+    }
+    (seen.into_iter().map(|(size, i)| (size != usize::MAX, i))).collect()
+}
+
+/// The imports byte `at` sees in its module.
+pub(super) fn mod_imports(f: &FileFacts, at: usize) -> impl Iterator<Item = &Import> {
+    uses_at(f, at).into_iter().map(|(_, i)| i)
 }
 
 /// Whether `c` calls a function of the standard library by its path or an import
@@ -164,7 +181,8 @@ pub(super) fn is_free_fn(s: &SymbolDef, name: &str) -> bool {
         && matches!(s.kind, SymbolKind::Function | SymbolKind::Test)
 }
 
-/// The call `c` of file `fi`, for the free function `name` declared in files `defs`.
+/// The call `c` of file `fi`, for the free function `name` declared in files `defs`; `twins`:
+/// several loaded files declare one.
 /// FnRef(c, meant) <- CallPath(c, p), ModuleOf(fi, p, fj), FnAt(fj, m, fk), Def(fk, name).
 /// FnRef(c, meant) <- CallBare(c), ModFn(fi, at, m), Def(fi, name).
 /// FnRef(c, meant) <- CallBare(c), !ModFn(fi, at, m), ModImport(fi, at, m, p), (as a path).
@@ -177,31 +195,36 @@ pub(super) fn fn_ref<'a>(
     fi: usize,
     c: &'a CallSite,
     name: &str,
-    defs: &[usize],
+    (defs, twins): (&[usize], bool),
 ) -> FnRef {
     let Some(&(f, _)) = h.files.get(fi) else {
         return FnRef::Open;
     };
     let (at, m) = (c.byte_offset, c.callee_name.as_str());
     let mut out = Found::default();
-    let mut evidence = true;
+    let (mut evidence, mut by_glob) = (true, false);
     if let Some((_, p)) = f.generics.rust_path.iter().find(|(b, _)| *b == at) {
         fn_at_path(h, fi, &p.split("::").collect::<Vec<_>>(), m, &mut out);
     } else {
         let here = mod_at(f, at);
         let own = |s: &SymbolDef| is_free_fn(s, m) && mod_at(f, s.span.start_byte) == here;
+        let uses = uses_at(f, at);
         let imports = |n: &str| -> Vec<&'a Import> {
-            mod_imports(f, at).filter(|i| i.local_name == n).collect()
+            (uses.iter().filter(|(_, i)| i.local_name == n))
+                .map(|&(_, i)| i)
+                .collect()
         };
         let (named, globs) = (imports(m), imports("*"));
         evidence = !named.is_empty() || !globs.is_empty();
-        if f.symbols.iter().any(own) {
+        let in_block = uses.iter().any(|(b, i)| *b && i.local_name == m);
+        if !in_block && f.symbols.iter().any(own) {
             out.fns.push((fi, m));
         } else if named.is_empty() {
             for i in globs {
                 let segs: Vec<&str> = i.module_path.split("::").collect();
                 fn_at_path(h, fi, &segs, m, &mut out);
             }
+            by_glob = true;
             // A glob of the standard library or of an unknown crate may not hold the name.
             (out.std, out.lost) = (false, Vec::new());
         } else {
@@ -221,6 +244,8 @@ pub(super) fn fn_ref<'a>(
     match () {
         _ if (out.fns.iter()).any(|(d, n)| *n == name && defs.contains(d)) => FnRef::Meant,
         _ if out.std || !out.fns.is_empty() && !defs.is_empty() => FnRef::Other,
+        // What was not read may lead to another function of that name.
+        _ if (out.unread || by_glob) && twins => FnRef::Far,
         _ if out.unread => FnRef::Open,
         _ if !evidence || !out.lost.is_empty() && !out.lost.iter().any(of_def) => FnRef::Far,
         _ => FnRef::Open,
@@ -300,6 +325,18 @@ fn modules<'a>(
     let files = h.module_files(fi, segs);
     if !files.is_empty() {
         return files;
+    }
+    // `rules::callers(..)` after `use super::*`: a module beside this one.
+    if !matches!(first, "crate" | "self" | "super") && declared(fi, first).is_none() {
+        for i in h.imports_of(fi, "*") {
+            let full: Vec<&str> = (i.module_path.split("::"))
+                .chain(segs.iter().copied())
+                .collect();
+            let files = h.module_files(fi, &full);
+            if !files.is_empty() {
+                return files;
+            }
+        }
     }
     let mut found = Vec::new();
     if let Some((&last, up)) = segs.split_last() {

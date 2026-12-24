@@ -304,6 +304,24 @@ impl QuerySession {
         meant: Option<&str>,
     ) -> (usize, Vec<MatchedCall>) {
         self.rules_cut |= self.rules_unjudged;
+        // Rust: of several functions of the name, `pub use m::*` in a file that does not write it
+        // may decide which one a call means.
+        if lang == LangId::Rust && owner.is_none() {
+            let free = |f: &FileFacts| {
+                (f.lang == LangId::Rust)
+                    && (f.symbols.iter()).any(|s| s.name == symbol && s.owner_type.is_none())
+            };
+            if self.files.values().filter(|f| free(f)).nth(1).is_some()
+                && let Ok(scan) = find_candidate_files(
+                    &self.root,
+                    r"^\s*pub\b.*\buse\b.*\*",
+                    &["rs"],
+                    MAX_SCAN_FILES,
+                )
+            {
+                self.load_files_parallel(&scan.files);
+            }
+        }
         // Java `X.X` with no written constructor: the query is answered as the type's.
         if lang == LangId::Java
             && owner == Some(symbol)
@@ -467,6 +485,20 @@ impl QuerySession {
             .count();
         calls.extend(found.into_iter().map(|(_, c)| c));
         (named.saturating_sub(listed), unresolved)
+    }
+
+    /// C, C++: the function-like macros the loaded files define.
+    fn c_macros(&self) -> HashSet<String> {
+        (self.files.iter())
+            .filter(|(_, f)| matches!(f.lang, LangId::C | LangId::Cpp))
+            .filter_map(|(p, _)| self.sources.get(p))
+            .flat_map(|s| s.lines())
+            .filter_map(|l| {
+                let def = l.trim_start().strip_prefix('#')?.trim_start();
+                let (name, _) = def.strip_prefix("define")?.trim_start().split_once('(')?;
+                (!name.contains(char::is_whitespace)).then(|| name.to_string())
+            })
+            .collect()
     }
 
     /// C#: `n1 + n2` has a site per operand: one row per use, the surest.
@@ -1080,6 +1112,10 @@ impl QuerySession {
                 ((p.clone(), r.byte_offset), conf)
             })
             .collect();
+        let mut c_macros: Option<HashSet<String>> = None;
+        let c_tag = (self.files.values())
+            .filter(|f| matches!(f.lang, LangId::C | LangId::Cpp))
+            .any(|f| f.types.iter().any(|t| t.name == *symbol));
         for path in candidates {
             let Some(facts) = self.files.get(path) else {
                 continue;
@@ -1108,8 +1144,24 @@ impl QuerySession {
                 // C, C++: a bare name is this file's variable or the class's field before it is
                 // a function of another file.
                 let c_name = matches!(facts.lang, LangId::C | LangId::Cpp) && r.receiver.is_none();
+                // So is an enumerator at file scope; an `enum class` keeps its own to itself.
+                let enumerator = |f: &FileFacts, t: &TypeDef| {
+                    let (at, end) = (t.span.start_byte, t.span.end_byte);
+                    let within = |s: &Span| s.start_byte < at && end <= s.end_byte;
+                    t.kind == TypeKind::Enum
+                        && t.fields.iter().any(|e| e.name == *symbol)
+                        && !f.symbols.iter().any(|s| within(&s.span))
+                        && !f.types.iter().any(|o| within(&o.span))
+                        && !(self.sources.get(&f.path).and_then(|s| s.get(at..end))).is_some_and(
+                            |s| {
+                                let word = s.split_whitespace().nth(1);
+                                matches!(word, Some("class" | "struct"))
+                            },
+                        )
+                };
                 let variable = |f: &FileFacts| {
                     (f.symbols.iter()).any(|s| s.kind == SymbolKind::Variable && s.name == *symbol)
+                        || f.types.iter().any(|t| enumerator(f, t))
                 };
                 // Its class's own method (a static one), nearer than a free function.
                 let own_method = (r.enclosing_type.as_deref()).filter(|t| {
@@ -1151,6 +1203,12 @@ impl QuerySession {
                                     .any(|t| eq_name(t, symbol, ci))
                             })
                         });
+                // `RB_HEAD(tree, item)`: a macro may take a type's or a field's name.
+                let in_macro = c_name
+                    && called_around(src, r.byte_offset).is_some_and(|callee| {
+                        !callee.contains(|c: char| c.is_ascii_lowercase())
+                            || (c_macros.get_or_insert_with(|| self.c_macros())).contains(callee)
+                    });
                 let matched = match &r.receiver {
                     None if facts.lang.is_ts_js() => (meant.get(&(path.clone(), r.byte_offset)))
                         .copied()
@@ -1166,11 +1224,12 @@ impl QuerySession {
                     .then(|| (Confidence::Exact, format!("method ref: {t} (this/self)"))),
                     None => (owner_type.is_none()
                         && !shadowed
+                        && !(in_macro && r.enclosing_symbol.is_none() && c_tag)
                         && defs
                             .iter()
                             .filter(is_fn)
                             .any(|d| d.def.owner_type.is_none()))
-                    .then(|| match maybe_variable {
+                    .then(|| match maybe_variable || in_macro {
                         true => (Confidence::Probable, "function ref".to_string()),
                         false => (Confidence::Exact, "function ref".to_string()),
                     }),
@@ -1812,6 +1871,34 @@ impl QuerySession {
         }
         Ok(target)
     }
+}
+
+/// The name called where byte `at` of `src` stands in the argument list, by its text.
+fn called_around(src: &str, at: usize) -> Option<&str> {
+    let mut depth = 0;
+    let mut open = None;
+    for (i, b) in src
+        .as_bytes()
+        .get(..at)?
+        .iter()
+        .enumerate()
+        .rev()
+        .take(4096)
+    {
+        match b {
+            b')' => depth += 1,
+            b'(' if depth == 0 => {
+                open = Some(i);
+                break;
+            }
+            b'(' => depth -= 1,
+            b';' | b'{' | b'}' if depth == 0 => return None,
+            _ => {}
+        }
+    }
+    let before = src.get(..open?)?.trim_end();
+    let name = before.trim_end_matches(is_ident_dollar);
+    before.get(name.len()..).filter(|n| !n.is_empty())
 }
 
 /// Parameter types of the delegate type `raw` names: `Func<int, C1>`, `Action`, or a delegate

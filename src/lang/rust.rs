@@ -113,7 +113,10 @@ fn walk<'t>(
                     im.module_path = file_relative(&im.module_path, inline);
                 }
                 let at = node.start_byte();
-                (facts.generics.rust_use_at).extend((from..facts.imports.len()).map(|i| (i, at)));
+                let block = (up.last().filter(|p| p.kind() == "block"))
+                    .map_or((0, usize::MAX), |p| (p.start_byte(), p.end_byte()));
+                (facts.generics.rust_use_at)
+                    .extend((from..facts.imports.len()).map(|i| (i, at, block)));
             }
             return;
         }
@@ -879,9 +882,29 @@ fn macro_struct_fields(
 
 /// Free functions passed as values (`.map(parse)`, `.to(handlers::create)`), as method refs
 /// without a receiver; the rules decide what the name means.
-// shortcut: a name in a macro's tokens is not read.
+// shortcut: a name in a macro's tokens is not read, but for the elements of `vec![..]`.
 fn fn_values<'t>(node: Node<'t>, src: &[u8], facts: &mut FileFacts, up: &mut Vec<Node<'t>>) {
     match node.kind() {
+        "token_tree"
+            if (up.last().and_then(|p| p.child_by_field_name("macro")))
+                .is_some_and(|m| node_text(m, src) == "vec") =>
+        {
+            let mut cursor = node.walk();
+            let toks: Vec<Node<'t>> = node.children(&mut cursor).collect();
+            up.push(node);
+            for w in toks.windows(3) {
+                let ends = |n: Node<'_>| matches!(n.kind(), "[" | "]" | "," | ";" | "(" | ")");
+                if let [a, item, b] = w
+                    && item.kind() == "identifier"
+                    && ends(*a)
+                    && ends(*b)
+                {
+                    fn_values(*item, src, facts, up);
+                }
+            }
+            up.pop();
+            return;
+        }
         "use_declaration" | "token_tree" | "attribute_item" | "inner_attribute_item" => return,
         "identifier" | "scoped_identifier" => {
             let path = node.child_by_field_name("path");
@@ -933,13 +956,16 @@ fn fn_values<'t>(node: Node<'t>, src: &[u8], facts: &mut FileFacts, up: &mut Vec
     up.pop();
 }
 
-/// Whether `node` is passed to a call or put in a struct literal's field.
-// shortcut: `let f = parse;` and `[parse]` make no row; the answer counts their lines as
-// unclassified.
+/// Whether `node` stands where a value is passed, stored or returned.
 fn is_value(node: Node<'_>, up: &[Node<'_>]) -> bool {
     up.last().is_some_and(|p| match p.kind() {
-        "arguments" => true,
-        "field_initializer" => p.child_by_field_name("value") == Some(node),
+        // Of a token tree only an element of `vec![..]` comes here.
+        "arguments" | "array_expression" | "tuple_expression" | "return_expression" | "block"
+        | "token_tree" => true,
+        "field_initializer" | "let_declaration" | "const_item" | "static_item" | "match_arm" => {
+            p.child_by_field_name("value") == Some(node)
+        }
+        "assignment_expression" => p.child_by_field_name("right") == Some(node),
         _ => false,
     })
 }

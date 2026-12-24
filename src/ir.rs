@@ -1227,8 +1227,9 @@ pub struct Generics {
     pub ts_params: Vec<(usize, String, Option<String>, Option<String>)>,
     /// Rust: the byte span of each inline `mod m { .. }` item of the file.
     pub rust_mods: Vec<(usize, usize)>,
-    /// Rust: each import's index in `FileFacts::imports` and the byte its `use` starts at.
-    pub rust_use_at: Vec<(usize, usize)>,
+    /// Rust: each import's index in `FileFacts::imports`, the byte its `use` starts at and the
+    /// span of the block it is written in, outside which it names nothing (all bytes: no block).
+    pub rust_use_at: Vec<(usize, usize, (usize, usize))>,
     /// Rust: the byte of a call written through a module path and that path, from the file's own
     /// module (`io` of `io::stdout()`).
     pub rust_path: Vec<(usize, String)>,

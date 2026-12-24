@@ -7738,11 +7738,11 @@ fn lines_no_row_speaks_for_are_counted() {
     let fx = TempFixture::new("unclassified");
     fx.write(
         "a.go",
-        "package a\n\ntype Fn func(string)\n\n// handleReq in a comment\nfunc handleReq(s string) {}\n\nvar routes = map[string]Fn{\"a\": handleReq}\nvar list = []Fn{handleReq}\n\nfunc run() {\n\thandleReq(\"x\")\n\tf := handleReq\n\tf(\"y\")\n\tcalled()\n}\n\nfunc idleReq(s string) {}\n\nfunc called() {}\n",
+        "package a\n\ntype Fn func(string)\n\n// handleReq in a comment\nfunc handleReq(s string) {}\n\nvar routes = handleReq != nil\nvar list = handleReq == nil\n\nfunc run() {\n\thandleReq(\"x\")\n\tf := (handleReq)\n\tf(\"y\")\n\tcalled()\n}\n\nfunc idleReq(s string) {}\n\nfunc called() {}\n",
     );
     fx.write(
         "b.go",
-        "package a\n\nvar other = []Fn{handleReq}\nvar idles = []Fn{idleReq}\n",
+        "package a\n\nvar other = handleReq == nil\nvar idles = idleReq == nil\n",
     );
     let handle = "> Note: 4 more line(s) in 2 file(s) mention `handleReq`, unclassified; try \"handleReq\"\n";
     let idle =

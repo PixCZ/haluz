@@ -1161,7 +1161,7 @@ const GAPS: &[Case] = &[
         files: &[
             (
                 "a.rs",
-                "pub fn r_item(x: u32) -> u32 { x }\npub fn r_used(x: u32) -> u32 { x }\nstatic TABLE: &[fn(u32) -> u32] = &[r_item];\nfn r1() {\n    let f = r_item;\n    f(r_used(1));\n}\n",
+                "pub fn r_item(x: u32) -> u32 { x }\npub fn r_used(x: u32) -> u32 { x }\nfn r1() {\n    let f = r_item as fn(u32) -> u32;\n    f(r_used(1));\n    dbg!(r_item);\n}\n",
             ),
             (
                 "a.dart",
@@ -16508,6 +16508,56 @@ void Widget::init() { connect(this, &Widget::onClick); keep(on_free); }
             Has("Widget.onClick", "&Widget::onClick", "method ref"),
         ],
     },
+    // A macro may take a type's or a field's name; a file-scope lambda's parameter and a local
+    // enumerator are nearer than the function.
+    Case {
+        lang: "cpp-name-that-is-no-function",
+        files: &[
+            (
+                "n.c",
+                r#"#define HEAD(name, type) struct name { struct type *root; }
+#define FIELD(type, member) __builtin_offsetof(struct type, member)
+#define with_cb(f) set(f)
+struct item { int next; };
+struct item *item(int k) { return 0; }
+int next(int x) { return x; }
+void set(int (*f)(int));
+HEAD(tree, item);
+int off(void) { return FIELD(item, next); }
+void lower(void) { with_cb(next); }
+void plain(void) { set(next); }
+"#,
+            ),
+            (
+                "g.cpp",
+                r#"int limit(int x) { return x; }
+int apply(int x);
+int pass(int (*f)(int));
+auto glob = [](int limit) { return apply(limit); };
+auto inner = [] { int limit = 2; return apply(limit); };
+int local() { enum E { limit = 3 }; return apply(limit + 0) + apply(limit); }
+int scoped() { enum class S { limit }; return pass(limit); }
+auto uses = [](int n) { return pass(limit); };
+"#,
+            ),
+            (
+                "e.c",
+                "enum level { low, limit };\nint apply(int x);\nint lv(void) { return apply(limit); }\n",
+            ),
+        ],
+        checks: &[
+            Not("item", "HEAD(tree, item)", ""),
+            Has("next", "FIELD(item, next)", "probable: function ref"),
+            Has("next", "with_cb(next)", "probable: function ref"),
+            Has("next", "{ set(next); }", "exact: function ref"),
+            Not("limit", "auto glob", ""),
+            Not("limit", "int lv(void)", ""),
+            Not("limit", "auto inner", ""),
+            Not("limit", "int local()", ""),
+            Has("limit", "int scoped()", "exact: function ref"),
+            Has("limit", "auto uses", "exact: function ref"),
+        ],
+    },
     // What a neighbour of each rule above must not do: a repository type's own `second`, a
     // template returned with other arguments, a pointer, a loop macro, a nearer name.
     Case {
@@ -17271,6 +17321,46 @@ func main() {
             Not("store.Store", "api/api.go", ""),
         ],
     },
+    // `package store_test` in the same directory is another package.
+    Case {
+        lang: "go-external-test-package",
+        files: &[
+            ("go.mod", "module ex.com/m\n"),
+            (
+                "store/store.go",
+                "package store\n\nfunc New() int { return 1 }\n\nfunc own() { New() /*own*/ }\n",
+            ),
+            (
+                "store/in_test.go",
+                "package store\n\nfunc in() { New() /*inside*/ }\n",
+            ),
+            (
+                "store/s_test.go",
+                r#"package store_test
+
+import "ex.com/m/store"
+
+func New() int { return 2 }
+
+func run() {
+	New()       /*bare*/
+	store.New() /*qualified*/
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("store.New", "/*own*/", "exact"),
+            Has("store.New", "/*inside*/", "exact"),
+            Has("store.New", "/*qualified*/", "exact"),
+            Not("store.New", "/*bare*/", ""),
+            NoOut("store.New", "return 2"),
+            Def("store_test.New", "store/s_test.go"),
+            Has("store_test.New", "/*bare*/", "exact"),
+            Not("store_test.New", "/*own*/", ""),
+            NoOut("store_test.New", "return 1"),
+        ],
+    },
     // `T{Name: v}` writes the field, also where the literal's type is left out.
     Case {
         lang: "go-literal-key",
@@ -17375,6 +17465,66 @@ func bound(fs []Fn) Fn {
             Has("level", "/*read*/", "exact: read"),
         ],
     },
+    // A bare name in a literal or a short declaration; a name something nearer binds is not it.
+    Case {
+        lang: "go-function-value-in-a-literal",
+        files: &[(
+            "a.go",
+            r#"package a
+
+type Fn func(int) int
+
+type Route struct {
+	Path string
+	Fn   Fn
+}
+
+type T struct{}
+
+func handle(x int) int { return x }
+
+func apply(f Fn) int { return f(1) }
+
+func use(t T) {}
+
+var table = map[string]Fn{"a": handle} /*map*/
+var slice = []Fn{handle}               /*slice*/
+var routes = []Route{{"r", handle}}    /*unkeyed*/
+
+var g = func(handle Fn) int { return apply(handle) } /*package literal*/
+var h = func() Fn {
+	handle := slice[0]
+	return handle /*local of a package literal*/
+}
+
+func run() {
+	f := handle /*short*/
+	f(1)
+}
+
+func (handle T) own() {
+	use(handle) /*receiver*/
+}
+
+func hidden(handle Fn) []Fn {
+	x := handle /*param short*/
+	x(1)
+	return []Fn{handle} /*param slice*/
+}
+"#,
+        )],
+        checks: &[
+            Has("handle", "/*map*/", "exact: function ref"),
+            Has("handle", "/*slice*/", "exact: function ref"),
+            Has("handle", "/*unkeyed*/", "exact: function ref"),
+            Has("handle", "/*short*/", "exact: function ref"),
+            Not("handle", "/*package literal*/", ""),
+            Not("handle", "/*local of a package literal*/", ""),
+            Not("handle", "/*receiver*/", ""),
+            Not("handle", "/*param short*/", ""),
+            Not("handle", "/*param slice*/", ""),
+        ],
+    },
     // What satisfies an interface is listed at it, by its whole method set and its signatures.
     Case {
         lang: "go-implementers",
@@ -17457,6 +17607,59 @@ func (File) mark() {}
             Has("Stream", "/*File*/", "probable: may implement"),
             Has("sealed", "/*own*/", "exact: implements"),
             Not("sealed", "/*File*/", ""),
+        ],
+    },
+    // A method two embedded types give at one depth, or one a field hides, is not in the method set.
+    Case {
+        lang: "go-implementers-refused",
+        files: &[(
+            "p.go",
+            r#"package p
+
+type Doer interface {
+	Do() error
+	Undo() error
+}
+
+type A struct{}
+
+func (A) Do() error { return nil }
+
+type B struct{}
+
+func (B) Do() error { return nil }
+
+type Amb struct { /*Amb*/
+	A
+	B
+}
+
+func (Amb) Undo() error { return nil }
+
+type Hides struct { /*Hides*/
+	A
+	Do int
+}
+
+func (Hides) Undo() error { return nil }
+
+type Near struct { /*Near*/
+	A
+	Amb
+}
+
+func (Near) Undo() error { return nil }
+
+type Own struct{ Amb } /*Own*/
+
+func (Own) Do() error { return nil }
+"#,
+        )],
+        checks: &[
+            Not("Doer", "/*Amb*/", ""),
+            Not("Doer", "/*Hides*/", ""),
+            Has("Doer", "/*Near*/", "exact: implements"),
+            Has("Doer", "/*Own*/", "exact: implements"),
         ],
     },
     // `type A = B` is a type of its own name; its members are `B`'s.
@@ -17953,6 +18156,92 @@ fn local(create: fn(u32) -> u32) -> u32 {
             Not("create", "/*local*/", ""),
         ],
     },
+    // A function stored or returned is used there; a nearer name of the same text is not it.
+    Case {
+        lang: "rust-function-stored",
+        files: &[(
+            "src/main.rs",
+            r#"fn item(x: i32) -> i32 { x }
+static T: [fn(i32) -> i32; 1] = [item]; /*array*/
+const C: fn(i32) -> i32 = item; /*const*/
+fn a() -> fn(i32) -> i32 {
+    item /*tail*/
+}
+fn b() -> fn(i32) -> i32 {
+    return item; /*return*/
+}
+fn c() -> i32 {
+    let g = item; /*let*/
+    g(1)
+}
+fn d() -> Vec<fn(i32) -> i32> {
+    vec![item] /*vec*/
+}
+fn e(item: i32) -> Vec<i32> {
+    vec![item] /*param vec*/
+}
+fn f(v: Vec<i32>) -> [i32; 1] {
+    for item in v {
+        let x = item; /*loop let*/
+        return [item]; /*loop array*/
+    }
+    let item = 3;
+    [item] /*local array*/
+}
+fn g(o: Option<i32>) -> i32 {
+    match o {
+        Some(item) => item, /*arm*/
+        None => 0,
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("item", "/*array*/", "exact: function ref"),
+            Has("item", "/*const*/", "exact: function ref"),
+            Has("item", "/*tail*/", "exact: function ref"),
+            Has("item", "/*return*/", "exact: function ref"),
+            Has("item", "/*let*/", "exact: function ref"),
+            Has("item", "/*vec*/", "exact: function ref"),
+            Not("item", "/*param vec*/", ""),
+            Not("item", "/*loop let*/", ""),
+            Not("item", "/*loop array*/", ""),
+            Not("item", "/*local array*/", ""),
+            Not("item", "/*arm*/", ""),
+        ],
+    },
+    // `impl From<E> for io::Error` beside the repository's own `Error`.
+    Case {
+        lang: "rust-impl-for-foreign-path",
+        files: &[
+            (
+                "src/lib.rs",
+                r#"mod own;
+use std::io;
+pub struct Fault(String);
+impl From<Fault> for io::Error {
+    fn from(e: Fault) -> io::Error {
+        io::Error::new(io::ErrorKind::Other, e.0)
+    }
+}
+fn close(f: Fault) -> io::Result<()> {
+    Err(io::Error::from(f)) /*foreign*/
+}
+fn wrap() -> own::Error {
+    own::Error::from(1) /*own*/
+}
+"#,
+            ),
+            (
+                "src/own.rs",
+                "pub enum Error {\n    A,\n}\nimpl Error {\n    pub fn made() {}\n}\nimpl From<i32> for Error {\n    fn from(_: i32) -> Error {\n        Error::A\n    }\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("Error.from", "/*foreign*/", "probable"),
+            Has("Error.from", "/*own*/", "exact"),
+        ],
+    },
     // `module::function` as the sources write it, and a declaration's own words.
     Case {
         lang: "rust-module-function-query",
@@ -17989,6 +18278,71 @@ fn main() {
                 "/*inline*/",
                 "exact: direct call",
             ),
+        ],
+    },
+    // Two modules with one function name: a block's `use` ends with the block, and a module that
+    // was not read decides nothing.
+    Case {
+        lang: "rust-module-function-twins",
+        files: &[
+            (
+                "src/lib.rs",
+                "mod app;\nmod cache;\nmod disk;\nmod local;\nmod prelude;\nmod sub;\n",
+            ),
+            ("src/disk.rs", "pub fn load(k: &str) {}\n"),
+            ("src/cache.rs", "pub fn load(k: &str) {}\n"),
+            ("src/prelude.rs", "pub use crate::cache::*;\n"),
+            (
+                "src/app.rs",
+                r#"use crate::prelude::*;
+pub fn run() {
+    load("a"); /*glob*/
+    crate::prelude::load("b"); /*unread*/
+}
+"#,
+            ),
+            (
+                "src/local.rs",
+                r#"use crate::cache::load;
+pub fn top() {
+    load("1"); /*file*/
+}
+pub fn inner() {
+    use crate::disk::load;
+    load("2"); /*block*/
+}
+pub fn deep() {
+    {
+        use crate::disk::load;
+        load("3"); /*deep*/
+    }
+    load("4"); /*after*/
+}
+"#,
+            ),
+            ("src/sub.rs", "mod aa;\nmod bb;\nmod cc;\n"),
+            ("src/sub/aa.rs", "pub fn get() {}\n"),
+            ("src/sub/bb.rs", "pub fn get() {}\n"),
+            (
+                "src/sub/cc.rs",
+                "use super::*;\nfn f() {\n    aa::get(); /*beside*/\n}\n",
+            ),
+        ],
+        checks: &[
+            Not("disk::load", "/*glob*/", ""),
+            Not("disk::load", "/*unread*/", ""),
+            Has("cache::load", "/*glob*/", "exact"),
+            Has("cache::load", "/*unread*/", "exact"),
+            Not("disk::load", "/*file*/", ""),
+            Has("disk::load", "/*block*/", "exact"),
+            Has("disk::load", "/*deep*/", "exact"),
+            Not("disk::load", "/*after*/", ""),
+            Has("cache::load", "/*file*/", "exact"),
+            Not("cache::load", "/*block*/", ""),
+            Not("cache::load", "/*deep*/", ""),
+            Has("cache::load", "/*after*/", "exact"),
+            Has("aa::get", "/*beside*/", "exact"),
+            Not("bb::get", "/*beside*/", ""),
         ],
     },
     // A destructured parameter has the type its own type says.

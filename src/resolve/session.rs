@@ -157,7 +157,9 @@ impl DirIndex {
 
 /// Go: the package a query's owner names.
 pub(super) struct GoPkg {
-    pub(super) dirs: HashSet<PathBuf>,
+    /// Its own files that write the name; an external test package (`package x_test`) in the
+    /// same directory is another package.
+    own: HashSet<PathBuf>,
     /// The files that can name its members, each with the names it writes the package by; the
     /// empty one where a member is written bare.
     pub(super) quals: HashMap<PathBuf, Vec<String>>,
@@ -174,7 +176,7 @@ impl GoPkg {
     }
 
     pub(super) fn declares_in(&self, path: &Path) -> bool {
-        path.parent().is_some_and(|d| self.dirs.contains(d))
+        self.own.contains(path)
     }
 
     pub(super) fn files(&self) -> Vec<PathBuf> {
@@ -1280,6 +1282,7 @@ impl QuerySession {
         if go.is_empty() || go.iter().any(member) {
             return Ok(None);
         }
+        // By `go_pkg`'s key: the directory, but for an external test package.
         let homes: Vec<(PathBuf, bool)> = (go.iter())
             .filter(|f| {
                 (f.symbols.iter()).any(|s| s.name == symbol && s.owner_type.is_none())
@@ -1288,7 +1291,7 @@ impl QuerySession {
             .filter_map(|f| {
                 let src = self.sources.get(&f.path)?;
                 let named = origin::go_package_clause(src).as_deref() == Some(owner);
-                Some((f.path.parent()?.to_path_buf(), named))
+                Some((PathBuf::from(&*rules::go_pkg(f, src)), named))
             })
             .collect();
         let users: Vec<PathBuf> = (go.iter())
@@ -1322,24 +1325,28 @@ impl QuerySession {
         self.note_truncated(scan.total_matched.saturating_sub(scan.files.len()));
         self.load_files_parallel(&scan.files);
         let mut quals: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        let mut own = HashSet::new();
         for p in scan.files {
-            if self.files.get(&p).is_none_or(|f| f.lang != LangId::Go) {
+            let Some(f) = self.files.get(&p).filter(|f| f.lang == LangId::Go) else {
                 continue;
-            }
+            };
+            let src = self.sources.get(&p).map_or("", String::as_str);
+            let home = dirs.contains(Path::new(&*rules::go_pkg(f, src)));
             // An import no `go.mod` places (the empty path) may be the package.
             let named = |d: &Path| dirs.contains(d) || d.as_os_str().is_empty();
             let mut names: Vec<String> = (self.go_packages(&p).into_iter())
                 .filter(|(_, d)| d.as_deref().is_some_and(named))
                 .map(|(l, _)| if l == "." { String::new() } else { l })
                 .collect();
-            if p.parent().is_some_and(|d| dirs.contains(d)) {
+            if home {
                 names.push(String::new());
+                own.insert(p.clone());
             }
             if !names.is_empty() {
                 quals.insert(p, names);
             }
         }
-        Ok(Some(GoPkg { dirs, quals }))
+        Ok(Some(GoPkg { own, quals }))
     }
 
     /// Go: the package directory each import of the Go file `p` names, by its local name (`.`

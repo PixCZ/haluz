@@ -48,6 +48,7 @@ use crate::resolve::twins::match_ns;
 use crate::resolve::{Confidence, in_module, module_dir_name};
 
 pub(super) use self::dart::dart_combinator;
+pub(super) use self::go::go_pkg;
 pub(super) use self::homes::{ANY, DartLib, FileCtx, Homes, LIB};
 pub(super) use self::rust::{alias_home, calls_std, module_homes, names_variant};
 pub(super) use self::types::{tuple_elem, wrapper_arg};
@@ -1171,6 +1172,8 @@ pub(super) fn callers<'a>(
         // Not for a `static` holding a function, nor a name nothing here declares.
         let declared = (defs.iter().filter_map(|&d| files.get(d)))
             .any(|(f, _)| f.symbols.iter().any(|s| is_free_fn(s, name)));
+        let has = |(f, _): &&(&FileFacts, &str)| f.symbols.iter().any(|s| is_free_fn(s, name));
+        let twins = files.iter().filter(has).nth(1).is_some();
         for (c, &(fi, ci)) in sites.iter().enumerate().filter(|_| declared) {
             let (c, Some((f, _))) = (c as Id, files.get(fi)) else {
                 continue;
@@ -1188,7 +1191,7 @@ pub(super) fn callers<'a>(
                 continue;
             }
             let renamed = call.callee_name != name && !aliased_call(f, call, name);
-            match fn_ref(h, fi, call, name, &defs) {
+            match fn_ref(h, fi, call, name, (&defs, twins)) {
                 FnRef::Meant if !hits.iter().any(|x| x.0 == c) => {
                     hits.push((c, 0, consts.empty, How::Other));
                 }
@@ -1201,6 +1204,31 @@ pub(super) fn callers<'a>(
                     let own = hits.iter_mut().filter(|x| x.0 == c && x.1 == 0);
                     own.for_each(|x| x.1 = 3);
                 }
+            }
+        }
+    }
+    // Rust: `impl From<E> for io::Error`: a call through another crate's type may run it.
+    // Hit(c, 3) <- Flag(4), Query(o, m), PathCall(c, p), Pin(p, o@_lib), ImplFor(q, m), Pin(q, o@_lib).
+    if let (true, Some(h), Some(only)) = (rust && !owner.is_empty(), &homes, only) {
+        let foreign = |fi: usize, path: &str| {
+            path.contains("::") && h.pin_path(fi, path) == Some(format!("{owner}@{LIB}"))
+        };
+        let ours = only.def_files.iter().any(|(p, at)| {
+            let head = h.loaded(p).and_then(|fi| {
+                let before = files.get(fi)?.1.get(..*at)?;
+                let (_, of) = before.get(before.rfind("impl")?..)?.split_once(" for ")?;
+                Some((fi, of.split(['{', '<']).next()?.trim()))
+            });
+            head.is_some_and(|(fi, path)| foreign(fi, path))
+        });
+        for (c, &(fi, ci)) in sites.iter().enumerate().filter(|_| ours) {
+            let call = files.get(fi).and_then(|(f, _)| f.calls.get(ci));
+            let c = c as Id;
+            if let Some(ReceiverExpr::Ident(path)) = call.and_then(|c| c.receiver.as_ref())
+                && foreign(fi, path)
+                && !hits.iter().any(|x| x.0 == c)
+            {
+                hits.push((c, 3, consts.empty, How::Other));
             }
         }
     }
