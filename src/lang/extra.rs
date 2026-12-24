@@ -36,7 +36,7 @@ impl LanguageLayer for RubyLayer {
         Some(tree_sitter_ruby::LANGUAGE.into())
     }
     fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
-        let mut facts = empty_facts(path, LangId::Ruby);
+        let mut facts = FileFacts::empty(path, LangId::Ruby);
         walk_ruby(tree.root_node(), source, None, None, &mut facts);
         facts
     }
@@ -53,7 +53,7 @@ impl LanguageLayer for SwiftLayer {
         Some(tree_sitter_swift::LANGUAGE.into())
     }
     fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
-        let mut facts = empty_facts(path, LangId::Swift);
+        let mut facts = FileFacts::empty(path, LangId::Swift);
         walk_swift(tree.root_node(), source, None, None, &mut facts);
         facts
     }
@@ -70,7 +70,7 @@ impl LanguageLayer for DartLayer {
         Some(tree_sitter_dart::LANGUAGE.into())
     }
     fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
-        let mut facts = empty_facts(path, LangId::Dart);
+        let mut facts = FileFacts::empty(path, LangId::Dart);
         walk_dart(tree.root_node(), source, None, None, &mut facts);
         facts
     }
@@ -87,7 +87,7 @@ impl LanguageLayer for LuaLayer {
         Some(tree_sitter_lua::LANGUAGE.into())
     }
     fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
-        let mut facts = empty_facts(path, LangId::Lua);
+        let mut facts = FileFacts::empty(path, LangId::Lua);
         walk_lua(tree.root_node(), source, None, None, &mut facts);
         facts
     }
@@ -104,7 +104,7 @@ impl LanguageLayer for ElixirLayer {
         Some(tree_sitter_elixir::LANGUAGE.into())
     }
     fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
-        let mut facts = empty_facts(path, LangId::Elixir);
+        let mut facts = FileFacts::empty(path, LangId::Elixir);
         walk_elixir(tree.root_node(), source, None, None, &mut facts);
         facts
     }
@@ -121,7 +121,7 @@ impl LanguageLayer for ZigLayer {
         Some(tree_sitter_zig::LANGUAGE.into())
     }
     fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
-        let mut facts = empty_facts(path, LangId::Zig);
+        let mut facts = FileFacts::empty(path, LangId::Zig);
         walk_zig(tree.root_node(), source, None, None, &mut facts);
         facts
     }
@@ -138,7 +138,7 @@ impl LanguageLayer for BashLayer {
         Some(tree_sitter_bash::LANGUAGE.into())
     }
     fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
-        let mut facts = empty_facts(path, LangId::Bash);
+        let mut facts = FileFacts::empty(path, LangId::Bash);
         walk_bash(tree.root_node(), source, None, &mut facts);
         facts
     }
@@ -155,7 +155,7 @@ impl LanguageLayer for MarkdownLayer {
         Some(tree_sitter_md::LANGUAGE.into())
     }
     fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
-        let mut facts = empty_facts(path, LangId::Markdown);
+        let mut facts = FileFacts::empty(path, LangId::Markdown);
         walk_markdown(tree.root_node(), source, &mut facts);
         facts
     }
@@ -172,25 +172,9 @@ impl LanguageLayer for ProtoLayer {
         Some(tree_sitter_proto::LANGUAGE.into())
     }
     fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
-        let mut facts = empty_facts(path, LangId::Proto);
+        let mut facts = FileFacts::empty(path, LangId::Proto);
         walk_proto(tree.root_node(), source, &mut facts);
         facts
-    }
-}
-
-fn empty_facts(path: &Path, lang: LangId) -> FileFacts {
-    FileFacts {
-        path: path.to_path_buf(),
-        lang,
-        imports: Vec::new(),
-        types: Vec::new(),
-        symbols: Vec::new(),
-        calls: Vec::new(),
-        method_refs: Vec::new(),
-        top_locals: Vec::new(),
-        fn_aliases: Vec::new(),
-        generics: crate::ir::Generics::default(),
-        type_uses: Vec::new(),
     }
 }
 

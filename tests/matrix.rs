@@ -21398,6 +21398,153 @@ public class Take {
             Not("Item.ToString", "// outside-value", ""),
         ],
     },
+    Case {
+        lang: "sql-tsql-table-keeps-every-column",
+        files: &[(
+            "orders.sql",
+            "CREATE TABLE [dbo].[Orders] (\n    [Id]      INT IDENTITY(1,1) NOT NULL,\n    [Created] DATETIME2 (7)     NOT NULL,\n    [Notes]   NVARCHAR (MAX)    NULL, -- the last column\n    CONSTRAINT [PK_Orders] PRIMARY KEY CLUSTERED ([Id] ASC)\n);\nGO\n",
+        )],
+        checks: &[
+            Out("Orders", "orders.sql:1-6 "),
+            Def("Orders.Created", "orders.sql:3"),
+            Def("Orders.Notes", "orders.sql:4"),
+        ],
+    },
+    Case {
+        lang: "sql-tsql-routine-spans-its-batch",
+        files: &[(
+            "procs.sql",
+            "CREATE TYPE [dbo].[IdList] AS TABLE (\n    [Id] INT NOT NULL\n);\nGO\nCREATE PROCEDURE [dbo].[Order_Close]\n    @Type TINYINT,\n    @Ids [dbo].[IdList] READONLY,\n    @At DATETIME2(7) = NULL\nAS\n    SET NOCOUNT ON\n    IF @Type = 0 RETURN\n    UPDATE o SET o.Closed = @At FROM [dbo].[Orders] o -- closes\n    EXEC [dbo].[Audit_Write] @Type -- writes\nGO\nCREATE OR ALTER PROCEDURE dbo.Order_Reopen @Id INT\nAS\nBEGIN\n    BEGIN TRY\n        EXEC @rc = dbo.Audit_Write @Id -- again\n    END TRY\n    BEGIN CATCH\n        THROW\n    END CATCH\nEND\nGO\nCREATE TRIGGER dbo.Order_Audit ON dbo.Orders\nAFTER INSERT, UPDATE\nAS\nBEGIN\n    INSERT INTO dbo.Log (Id) SELECT Id FROM inserted\nEND\nGO\nCREATE PROCEDURE dbo.Audit_Write @Type INT AS SELECT 1\nGO\nCREATE TABLE dbo.Orders (Id INT);\n",
+        )],
+        checks: &[
+            Out("Order_Close", "# Order_Close — 1 def(s)"),
+            Out("Order_Close", "procs.sql:5-13 "),
+            Out("Order_Reopen", "# Order_Reopen — 1 def(s)"),
+            Out("Order_Reopen", "procs.sql:15-24 "),
+            Out("Order_Audit", "procs.sql:26-31 "),
+            Has("Audit_Write", "-- writes", "exact"),
+            Has("Audit_Write", "-- again", "exact"),
+            Out("Audit_Write", "`dbo.Order_Close`"),
+            Has("Orders", "-- closes", "exact"),
+            Has("Orders", "CREATE TRIGGER dbo.Order_Audit", "exact"),
+            Has("IdList", "@Ids [dbo].[IdList]", ""),
+        ],
+    },
+    Case {
+        lang: "sql-postgres-perform-call-assignment-trigger-function",
+        files: &[(
+            "fns.sql",
+            "CREATE FUNCTION write_audit(p bigint) RETURNS void LANGUAGE sql AS $$ SELECT 1 $$;\nCREATE FUNCTION next_no(p int) RETURNS int LANGUAGE sql AS 'SELECT 1';\nCREATE FUNCTION audit_row() RETURNS trigger AS $$\nDECLARE v int;\nBEGIN\n    v := next_no(5);\n    PERFORM write_audit(NEW.id);\n    RETURN NEW;\nEND;\n$$ LANGUAGE plpgsql;\nCREATE TRIGGER trg AFTER INSERT ON customers FOR EACH ROW EXECUTE FUNCTION audit_row();\nCREATE PROCEDURE rebuild(p int) LANGUAGE plpgsql AS $body$\nBEGIN\n    DELETE FROM x;\nEND;\n$body$;\nDO $$ BEGIN CALL rebuild(2); END $$;\n",
+        )],
+        checks: &[
+            Has("next_no", "v := next_no(5)", "exact"),
+            Has("write_audit", "PERFORM write_audit", "exact"),
+            Out("write_audit", "in `audit_row`"),
+            Has("audit_row", "EXECUTE FUNCTION audit_row", "exact"),
+            Has("rebuild", "CALL rebuild(2)", "exact"),
+            Out("rebuild", "fns.sql:12-16 "),
+        ],
+    },
+    Case {
+        lang: "sql-routine-named-in-host-strings",
+        files: &[
+            (
+                "schema.sql",
+                "CREATE TABLE dbo.Account (Id INT);\nGO\nCREATE PROCEDURE dbo.Account_Close @Id INT\nAS\nBEGIN\n    DELETE FROM dbo.Account WHERE Id = @Id\nEND\nGO\nCREATE PROCEDURE dbo.Refresh AS SELECT 1\nGO\n",
+            ),
+            (
+                "Repo.cs",
+                "class Repo {\n    void A(Db c) { c.Execute(\"[dbo].[Account_Close]\", new { Id = 1 }); }\n    void B(Db c) { c.Execute(\"EXEC dbo.Account_Close @Id\"); }\n    void C(Db c) { c.Execute($\"[{schema}].[Account_Close]\"); }\n    void D(Db c) { c.Execute(\"Account_Close\"); }\n    void E(Log l) { l.Info(\"Account_Close was slow\"); l.Info(\"Refresh\"); l.Info(\"x.Account_Close\"); }\n    void F(Log l) { l.Info(\"Please call Refresh or delete from Account_Close later\"); }\n}\n",
+            ),
+            (
+                "dao.py",
+                "def close(cur, i):\n    cur.callproc(\"dbo.Account_Close\", [i])\n    cur.execute(\"CALL Account_Close(%s)\", [i])\n",
+            ),
+        ],
+        checks: &[
+            Has("Account_Close", "\"[dbo].[Account_Close]\"", "exact"),
+            Has("Account_Close", "EXEC dbo.Account_Close @Id", "exact"),
+            Has("Account_Close", "[{schema}].[Account_Close]", "exact"),
+            Has("Account_Close", "c.Execute(\"Account_Close\")", "probable"),
+            Has("Account_Close", "callproc", "exact"),
+            Has("Account_Close", "CALL Account_Close(%s)", "exact"),
+            Not("Account_Close", "l.Info", ""),
+            Not("Refresh", "Info", ""),
+        ],
+    },
+    Case {
+        lang: "sql-tables-in-interpolated-and-verbatim-strings",
+        files: &[
+            ("schema.sql", "CREATE TABLE [dbo].[Orders] (Id INT);\nGO\n"),
+            (
+                "Repo.cs",
+                "class Repo {\n    void A(Db c) { c.Execute($\"SELECT * FROM Orders WHERE Id = {F(\"x\")}\"); }\n    void B(Db c) { c.Execute(@\"SELECT TOP 0 * INTO #T\n        FROM [dbo].[Orders] -- verbatim\"); }\n    void C(Db c) { c.Execute(@\"\n        DELETE o\n        FROM [dbo].[Orders] o -- alias\n        INNER JOIN #T t ON t.Id = o.Id\"); }\n    void D(Log l) { l.Info($\"Orders {1} selected from Orders\"); }\n}\n",
+            ),
+            (
+                "dao.py",
+                "def f(cur, i):\n    cur.execute(f\"SELECT Id FROM Orders WHERE Id = {i}\")\n    cur.execute(\"DELETE FROM Orders\")\n",
+            ),
+        ],
+        checks: &[
+            Has("Orders", "$\"SELECT * FROM Orders", "exact"),
+            Has("Orders", "-- verbatim", "exact"),
+            Has("Orders", "-- alias", "exact"),
+            Has("Orders", "f\"SELECT Id FROM Orders", "exact"),
+            Has("Orders", "\"DELETE FROM Orders\"", "exact"),
+            Not("Orders", "l.Info", ""),
+        ],
+    },
+    Case {
+        lang: "sql-column-of-a-table-in-its-statements",
+        files: &[(
+            "a.sql",
+            "CREATE TABLE dbo.Orders (Id INT, Status INT);\nGO\nCREATE TABLE dbo.Items (Id INT, OrderId INT REFERENCES dbo.Orders (Id), Status INT);\nGO\nCREATE PROCEDURE dbo.P @Status INT AS\nBEGIN\n    SELECT o.Status FROM dbo.Orders o JOIN dbo.Items i ON i.OrderId = o.Id -- alias\n    SELECT i.Status FROM dbo.Orders o JOIN dbo.Items i ON i.OrderId = o.Id -- items\n    SELECT Status FROM dbo.Orders o JOIN dbo.Items i ON i.OrderId = o.Id -- either\n    UPDATE dbo.Orders SET Status = @Status -- alone\n    INSERT INTO dbo.Items (Id, Status) SELECT Id, 1 FROM dbo.Orders -- insert\n    SELECT COUNT(*) Status FROM dbo.Orders -- named\nEND\nGO\n",
+        )],
+        checks: &[
+            Has("Orders.Status", "-- alias", "exact"),
+            Has("Orders.Status", "-- alone", "exact"),
+            Has("Orders.Status", "-- either", "probable"),
+            Has("Orders.Status", "-- named", "probable"),
+            Not("Orders.Status", "-- items", ""),
+            Not("Orders.Status", "-- insert", ""),
+            Has("Items.Status", "-- insert", "exact"),
+        ],
+    },
+    Case {
+        lang: "sql-names-that-only-look-like-uses",
+        files: &[
+            (
+                "schema.sql",
+                "CREATE TABLE orders (id INT, Status INT);\nCREATE TABLE users (id INT, Status INT);\nCREATE TABLE archive (id INT);\nCREATE PROCEDURE dbo.Refill AS BEGIN ALTER TABLE orders ADD Refill INT END\n",
+            ),
+            (
+                "lite.sql",
+                "CREATE TRIGGER [trg_items] AFTER UPDATE ON [items] BEGIN\n  UPDATE items SET n = (SELECT max(n) AS m FROM items);\nEND;\nINSERT INTO [other] VALUES (1);\n",
+            ),
+            (
+                "q.sql",
+                "SELECT id FROM orders WHERE id IN (SELECT id FROM @tmp WHERE Status = 1); -- variable\n",
+            ),
+            (
+                "cte.sql",
+                "WITH orders AS (SELECT Status FROM users) SELECT Status FROM orders; -- cte\n",
+            ),
+            (
+                "A.java",
+                "class Customer {\n    void orders() {}\n    void f(Db d) {\n        d.query(\"SELECT * FROM orders WHERE id = 1\");\n        log(\"select your items from orders\");\n        log(\"call archive\");\n    }\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("orders", "SELECT * FROM orders WHERE", "exact"),
+            Not("Customer.orders", "SELECT * FROM orders", "exact"),
+            Not("orders", "your items", "exact"),
+            Not("archive", "call archive", ""),
+            Def("orders.Refill", "schema.sql:4"),
+            Not("other", "INSERT INTO [other]", "trg_items"),
+            Has("orders.Status", "-- variable", "probable"),
+            Not("orders.Status", "-- cte", ""),
+        ],
+    },
 ];
 
 fn defs_section(out: &str) -> &str {

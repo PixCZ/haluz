@@ -20,7 +20,7 @@ Ask `code_explore` *"OrderService.save"* and it returns the definition with line
 
 Bash, C, C#, C++, CSS / SCSS / Sass / Less, Dart, Elixir, Go, HTML templates (Angular, Vue, Svelte), Java, JavaScript / JSX, Kotlin, Lua, Markdown (headings), Pascal / Delphi, PHP, Protobuf, Python, Ruby, Rust, SQL / T-SQL, Scala, Swift, TypeScript / TSX, Visual Basic .NET, and Zig.
 
-SQL inside string literals (JDBC, `@Query`, Python, Go, TypeScript and more) counts as a reference: querying a table or view name also lists the code that selects from, inserts into, updates or deletes from it.
+SQL inside string literals (JDBC, `@Query`, Python, Go, TypeScript and more) counts as a reference: querying a table or view name also lists the code that selects from, inserts into, updates or deletes from it. A string that is just the name of a routine, table or view the repository's SQL creates (`"[dbo].[Order_Close]"`) counts too, and `Orders.Status` lists the uses of a column in `.sql` files.
 
 Configuration files (YAML, JSON, XML, TOML, `.properties`) are searched by key, so `server.port` finds its definition and `@Value("${server.port}")`, and `UserMapper.selectById` also finds its `<select id>` in the mapper XML.
 

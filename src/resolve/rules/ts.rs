@@ -1880,7 +1880,7 @@ impl<'a> Ts<'a> {
             }
             ReceiverExpr::RustCall { call, .. } => self.expr(call, at)?,
             ReceiverExpr::Star(e, _) => self.expr(e, at)?,
-            ReceiverExpr::Implicit | ReceiverExpr::Sql | ReceiverExpr::Unknown => return None,
+            ReceiverExpr::Implicit | ReceiverExpr::Unknown => return None,
         })
     }
 

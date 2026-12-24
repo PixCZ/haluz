@@ -39,6 +39,7 @@ mod origin;
 mod query;
 mod rules;
 mod session;
+mod sql;
 mod symbols;
 mod tables;
 mod twins;

@@ -410,6 +410,10 @@ impl QuerySession {
             unresolved_at.extend(unresolved);
         }
 
+        if arg_types.is_none() {
+            calls.extend(self.sql_string_uses(&candidates, symbol, owner_type));
+        }
+
         // `getByTestId('login')`, `cy.get('[data-cy=login]')` use a `data-testid="login"` hook.
         let hook_def = defs.iter().any(|d| {
             ["data-test", "data-cy", "data-qa"]
@@ -453,6 +457,9 @@ impl QuerySession {
         // type and member queries pay nothing.
         let mut unsearched_lang = None;
         let mut unplaced = 0;
+        if field_query {
+            calls.extend(self.sql_column_uses(&candidates, symbol, owner_type, &field_defs));
+        }
         if field_query && owner_type.is_none() {
             let (unexplained, lang) =
                 self.match_module_name_uses(&candidates, symbol, &field_defs, &mut calls);
@@ -1269,6 +1276,9 @@ impl QuerySession {
                 }
             }
         }
+
+        let strings = self.sql_string_uses(candidates, ident, None);
+        usages.extend((strings.into_iter()).filter(|r| seen.insert((r.path.clone(), r.line))));
 
         usages.sort_by(|a, b| {
             let a_test = is_non_prod_path(Path::new(&self.rel_path(&a.path)));

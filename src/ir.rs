@@ -916,8 +916,6 @@ pub enum ReceiverExpr {
         arg_count: usize,
         class: String,
     },
-    /// A table, view or routine named by SQL inside a host-language string.
-    Sql,
     /// An expression the extractor did not follow: a chain past its link limit.
     Unknown,
 }
@@ -1263,6 +1261,31 @@ pub struct TypeUse {
     pub reason: &'static str,
 }
 
+/// How a host-language string names a table, view or routine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqlForm {
+    /// In a statement prose does not produce.
+    Statement,
+    /// Written as SQL writes it (`EXEC close`, `"[dbo].[Order_Close]"`): a use only of what the
+    /// repository's SQL defines.
+    Named,
+    /// The same, but prose or a key of the host's own may read so too (`delete from orders`,
+    /// `"close_order"`).
+    Weak,
+}
+
+/// A table, view or routine named in a host-language string.
+#[derive(Debug, Clone)]
+pub struct SqlUse {
+    /// The name's place; no receiver.
+    pub site: CallSite,
+    /// The schema written before the name; `?` where the code computes it.
+    pub schema: Option<String>,
+    pub form: SqlForm,
+    /// Run as a routine: `EXEC x`.
+    pub routine: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct FileFacts {
     pub path: PathBuf,
@@ -1287,6 +1310,8 @@ pub struct FileFacts {
     pub generics: Generics,
     /// Written type uses not recorded by a field, param, local or call (Java so far).
     pub type_uses: Vec<TypeUse>,
+    /// Kept apart from `calls`: no host-language rule applies to them.
+    pub sql_uses: Vec<SqlUse>,
 }
 
 impl SymbolDef {
@@ -1362,6 +1387,7 @@ impl FileFacts {
             fn_aliases: Vec::new(),
             generics: Generics::default(),
             type_uses: Vec::new(),
+            sql_uses: Vec::new(),
         }
     }
 }

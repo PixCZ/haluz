@@ -34,19 +34,7 @@ impl LanguageLayer for RustLayer {
     }
 
     fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
-        let mut facts = FileFacts {
-            path: path.to_path_buf(),
-            lang: LangId::Rust,
-            imports: Vec::new(),
-            types: Vec::new(),
-            symbols: Vec::new(),
-            calls: Vec::new(),
-            method_refs: Vec::new(),
-            top_locals: Vec::new(),
-            fn_aliases: Vec::new(),
-            generics: crate::ir::Generics::default(),
-            type_uses: Vec::new(),
-        };
+        let mut facts = FileFacts::empty(path, LangId::Rust);
         walk(
             tree.root_node(),
             source,

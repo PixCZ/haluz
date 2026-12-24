@@ -12,6 +12,7 @@ pub mod python;
 pub mod rust;
 pub mod scala;
 pub mod sql;
+pub(crate) mod sql_scan;
 pub mod ts_js;
 pub mod vb;
 pub mod web;
@@ -863,6 +864,7 @@ pub fn parse_files_parallel(
                     |a| matches!(a, crate::ir::ArgExpr::Lambda { at, .. } if lambdas.contains(at)),
                 )
             };
+            f.sql_uses.retain(|u| wanted(&u.site));
             f.calls.retain(|c| {
                 wanted(c)
                     || (follows && chain.contains(c.callee_name.as_str()))

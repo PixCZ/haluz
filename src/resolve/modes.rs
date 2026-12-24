@@ -1,6 +1,7 @@
 //! Query modes besides a symbol: identifiers, selectors, phrases, Lombok builders, MyBatis
 //! mappers, config keys, several terms and natural language.
 
+use super::sql::sql_statements;
 use super::*;
 
 impl QuerySession {
@@ -761,8 +762,8 @@ impl QuerySession {
         for path in &candidates {
             let has_match = self.files.get(path).is_some_and(|f| {
                 let ci = f.lang.is_case_insensitive();
-                f.calls
-                    .iter()
+                (f.calls.iter())
+                    .chain(sql_statements(f))
                     .any(|c| tokens.iter().any(|t| eq_name(&c.callee_name, t, ci)))
             });
             if !has_match {
@@ -772,7 +773,7 @@ impl QuerySession {
                 continue;
             };
             let ci = facts.lang.is_case_insensitive();
-            for call in &facts.calls {
+            for call in facts.calls.iter().chain(sql_statements(&facts)) {
                 if !tokens.iter().any(|t| eq_name(&call.callee_name, t, ci)) {
                     continue;
                 }

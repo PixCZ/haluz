@@ -1,11 +1,13 @@
 //! SQL inside host-language strings (`jdbc.query("SELECT .. FROM orders")`, `@Query("select ..")`):
-//! the tables and routines it names become calls of the enclosing method, so a table query finds
-//! its code users next to the DDL.
+//! the tables and routines it names are uses in the enclosing method, so a table query finds its
+//! code users next to the DDL. So is a string that is just such a name
+//! (`Execute("[dbo].[Order_Close]", CommandType.StoredProcedure)`).
 
 use tree_sitter::Node;
 
-use crate::ir::{CallSite, FileFacts, LangId, ReceiverExpr};
+use crate::ir::{CallSite, FileFacts, LangId, ReceiverExpr, SqlForm, SqlUse};
 use crate::lang::sql::embedded_calls;
+use crate::lang::sql_scan::{Scan, SqlRef};
 
 fn is_string(lang: LangId, kind: &str) -> bool {
     match lang {
@@ -13,7 +15,10 @@ fn is_string(lang: LangId, kind: &str) -> bool {
         LangId::Kotlin => matches!(kind, "string_literal" | "multiline_string_literal"),
         LangId::CSharp => matches!(
             kind,
-            "string_literal" | "verbatim_string_literal" | "raw_string_literal"
+            "string_literal"
+                | "verbatim_string_literal"
+                | "raw_string_literal"
+                | "interpolated_string_expression"
         ),
         LangId::Go => matches!(kind, "interpreted_string_literal" | "raw_string_literal"),
         LangId::Python | LangId::Scala => kind == "string",
@@ -68,6 +73,8 @@ impl Joined {
         // Raw strings (Go backticks, Rust `r".."`, C# `@".."`) have no escapes.
         let raw_kind = matches!(n.kind(), "raw_string_literal" | "verbatim_string_literal")
             || raw[..lead].iter().any(|b| matches!(b, b'r' | b'R' | b'@'));
+        // C# `$"{x}"`, Python `f"{x}"`.
+        let holes = raw[..lead].iter().any(|b| matches!(b, b'$' | b'f' | b'F'));
         let body = &raw[body_start..body_end];
         self.pieces.push((
             self.text.len(),
@@ -102,8 +109,8 @@ impl Joined {
             } else if b == b'%' && matches!(next, Some(b's' | b'd')) {
                 self.text.extend_from_slice(b"? ");
                 i += 2;
-            } else if matches!(b, b'$' | b'#')
-                && next == Some(b'{')
+            } else if (matches!(b, b'$' | b'#') && next == Some(b'{')
+                || holes && b == b'{' && next != Some(b'{'))
                 && let Some(end) = body[i..].iter().position(|&c| c == b'}')
             {
                 self.text.push(b'?');
@@ -140,6 +147,9 @@ fn flatten<'a>(
         }
     } else if is_string(lang, n.kind()) {
         joined.push_string(n, src);
+        // The code in `$"{Get("SELECT ..")}"` has strings of its own.
+        let mut c = n.walk();
+        others.extend((n.named_children(&mut c)).filter(|ch| ch.kind() == "interpolation"));
     } else {
         joined.push_other();
         others.push(n);
@@ -189,20 +199,103 @@ fn looks_like_sql(text: &[u8]) -> bool {
     }
 }
 
-fn emit(joined: &Joined, src: &[u8], facts: &mut FileFacts) {
-    if !looks_like_sql(&joined.text) {
-        return;
+/// The names in a host string: where, in which schema, and how sure the string is SQL.
+fn names(text: &[u8]) -> Vec<SqlUse> {
+    let strong = looks_like_sql(text);
+    // Neither a name nor a statement: most strings of a program.
+    let word = text.trim_ascii();
+    let single = word.starts_with(b"[") || !word.contains(&b' ');
+    if !strong && single && word.len() > MAX_NAME {
+        return Vec::new();
     }
-    for call in embedded_calls(&joined.text) {
+    let scan = Scan::new(text);
+    let named = |r: SqlRef, form: SqlForm| SqlUse {
+        site: CallSite {
+            callee_name: r.name,
+            receiver: None,
+            args: Vec::new(),
+            enclosing_symbol: None,
+            enclosing_type: None,
+            line: 0,
+            byte_offset: r.start,
+            type_args: Vec::new(),
+            ref_args: 0,
+        },
+        form: match form {
+            SqlForm::Weak if r.schema.is_some() => SqlForm::Named,
+            _ => form,
+        },
+        schema: r.schema,
+        routine: r.routine,
+    };
+    if !strong && single {
+        // `total` or `status` is a key or a label far more often than a table.
+        let compound = |n: &str| n.chars().skip(1).any(|c| c.is_uppercase() || c == '_');
+        return (scan.only_name().into_iter())
+            .filter(|(r, quoted)| {
+                *quoted || r.schema.as_deref().is_some_and(|s| s != "?") || compound(&r.name)
+            })
+            .map(|(r, _)| named(r, SqlForm::Weak))
+            .collect();
+    }
+    let form = match scan.verb() {
+        _ if strong => SqlForm::Statement,
+        Some((v, upper)) if VERBS.contains(&v.as_str()) => match upper {
+            true => SqlForm::Named,
+            false => SqlForm::Weak,
+        },
+        _ => return Vec::new(),
+    };
+    let mut out: Vec<_> = (scan.refs().into_iter())
+        .filter(|r| scan.ends_as_sql(r))
+        .map(|r| named(r, form))
+        .collect();
+    if strong {
+        for call in embedded_calls(text) {
+            if !(out.iter()).any(|u| u.site.byte_offset == call.byte_offset) {
+                let schema = match call.receiver {
+                    Some(ReceiverExpr::Ident(s)) => Some(s),
+                    _ => None,
+                };
+                out.push(SqlUse {
+                    site: CallSite {
+                        receiver: None,
+                        enclosing_symbol: None,
+                        enclosing_type: None,
+                        args: Vec::new(),
+                        ..call
+                    },
+                    schema,
+                    form,
+                    routine: false,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// The longest string read as an object's name: `[database].[schema].[name]`.
+const MAX_NAME: usize = 200;
+
+/// What starts a statement, or a batch that runs a routine.
+const VERBS: &[&str] = &[
+    "ALTER", "BEGIN", "CALL", "CREATE", "DECLARE", "DELETE", "DROP", "EXEC", "EXECUTE", "IF",
+    "INSERT", "MERGE", "SELECT", "SET", "TRUNCATE", "UPDATE", "WITH",
+];
+
+fn emit(joined: &Joined, src: &[u8], facts: &mut FileFacts) {
+    for found in names(&joined.text) {
+        let site = found.site;
         let Some(&(from, src_start, src_row)) = joined
             .pieces
             .iter()
             .rev()
-            .find(|(off, _, _)| *off <= call.byte_offset)
+            .find(|(off, _, _)| *off <= site.byte_offset)
         else {
             continue;
         };
-        let byte = src_start + (call.byte_offset - from);
+        let byte = src_start + (site.byte_offset - from);
         // Innermost real symbol or type around the string.
         let sym = facts
             .symbols
@@ -225,14 +318,16 @@ fn emit(joined: &Joined, src: &[u8], facts: &mut FileFacts) {
                     .min_by_key(|t| t.span.end_byte - t.span.start_byte)
                     .map(|t| t.name.clone())
             });
-        facts.calls.push(CallSite {
-            // Names a table or routine, never a host function that happens to share the name.
-            receiver: Some(ReceiverExpr::Sql),
-            enclosing_symbol: sym,
-            enclosing_type,
-            line: src_row + src[src_start..byte].iter().filter(|&&b| b == b'\n').count(),
-            byte_offset: byte,
-            ..call
+        let line = src_row + src[src_start..byte].iter().filter(|&&b| b == b'\n').count();
+        facts.sql_uses.push(SqlUse {
+            site: CallSite {
+                enclosing_symbol: sym,
+                enclosing_type,
+                line,
+                byte_offset: byte,
+                ..site
+            },
+            ..found
         });
     }
 }
@@ -265,9 +360,9 @@ fn visit(lang: LangId, root: Node<'_>, src: &[u8], facts: &mut FileFacts) {
 }
 
 /// Adds the calls of SQL strings found anywhere in `root`.
-// shortcut: no interpolation (`$name`, `{x}`) or escape handling beyond blanking, strings split
-// across statements are not joined, and only SELECT/INSERT/UPDATE/DELETE/MERGE/WITH shapes are
-// recognized; extend `looks_like_sql` when real code needs more.
+// shortcut: no interpolation (`$name`) or escape handling beyond blanking, strings split across
+// statements are not joined, and only the shapes of `looks_like_sql` and `VERBS` are recognized;
+// extend them when real code needs more.
 pub(crate) fn add_embedded_sql(lang: LangId, root: Node<'_>, src: &[u8], facts: &mut FileFacts) {
     if supported(lang) {
         visit(lang, root, src, facts);

@@ -4671,6 +4671,26 @@ fn impact_of_an_explicit_interface_member_keeps_the_interface_calls() {
 }
 
 #[test]
+fn impact_of_a_stored_procedure_counts_the_code_that_names_it() {
+    let fx = TempFixture::new("impact_sql_proc");
+    fx.write(
+        "p.sql",
+        "CREATE PROCEDURE dbo.Order_Close @Id INT\nAS\n    SELECT 1\nGO\n",
+    );
+    fx.write(
+        "Repo.cs",
+        "class Repo {\n    void Close(Db c) { c.Execute(\"[dbo].[Order_Close]\"); }\n}\n",
+    );
+    let res = haluz::impact::run_impact_query("impact p.sql:3-3", fx.path(), 50, None)
+        .unwrap()
+        .format_text();
+    assert!(
+        res.contains("Direct callers: 1") && res.contains("`Close`"),
+        "{res}"
+    );
+}
+
+#[test]
 fn impact_transitive_callers_and_indirect_tests() {
     let fx = TempFixture::new("impact_bfs");
     fx.write(

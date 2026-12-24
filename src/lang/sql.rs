@@ -6,6 +6,7 @@ use crate::ir::{
     ArgExpr, CallSite, FieldDef, FileFacts, LangId, ParamDef, ReceiverExpr, Span, SymbolDef,
     SymbolKind, TypeDef, TypeKind, TypeRef,
 };
+use crate::lang::sql_scan::Scan;
 use crate::lang::{LanguageLayer, compact_signature, node_span, node_text};
 
 pub struct SqlLayer;
@@ -30,17 +31,18 @@ impl LanguageLayer for SqlLayer {
             && has_go_batch_separator(text)
         {
             extract_go_batches(path, text, &mut facts);
-            return facts;
+        } else {
+            walk(tree.root_node(), source, None, None, &mut facts);
         }
-        walk(tree.root_node(), source, None, None, &mut facts);
+        Scan::new(source).complete(&mut facts);
         facts
     }
 }
 
 /// Calls (tables, views, routines referenced) of SQL embedded in a host-language string, with
-/// lines and bytes relative to `sql`. Text that does not parse cleanly is not SQL (prose such as
-/// "Select an option from the list") and yields nothing.
-pub(crate) fn embedded_calls(sql: &[u8]) -> Vec<CallSite> {
+/// lines and bytes relative to `sql`. Text that does not parse cleanly (prose such as "Select an
+/// option from the list", T-SQL the grammar lacks) yields nothing.
+pub(super) fn embedded_calls(sql: &[u8]) -> Vec<CallSite> {
     let mut parser = Parser::new();
     let lang: Language = tree_sitter_sequel_tsql::LANGUAGE.into();
     if parser.set_language(&lang).is_err() {
@@ -148,7 +150,7 @@ fn shift_span(span: &mut Span, base_line: usize, base_byte: usize) {
     span.end_byte += base_byte;
 }
 
-fn unquote_ident(raw: &str) -> String {
+pub(super) fn unquote_ident(raw: &str) -> String {
     let t = raw.trim();
     if t.len() >= 2
         && ((t.starts_with('[') && t.ends_with(']'))
@@ -643,7 +645,7 @@ fn extract_routine(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
     }
 }
 
-fn skip_sql_ws_and_comments(src: &[u8], mut pos: usize, limit: usize) -> usize {
+pub(super) fn skip_sql_ws_and_comments(src: &[u8], mut pos: usize, limit: usize) -> usize {
     while pos < limit {
         if src[pos].is_ascii_whitespace() {
             pos += 1;
@@ -705,6 +707,13 @@ fn match_create_or_alter_header(src: &[u8], start: usize, end: usize) -> Option<
 }
 
 fn read_sql_ident_segment(src: &[u8], pos: usize) -> Option<(String, usize)> {
+    let end = sql_ident_end(src, pos)?;
+    let ident = unquote_ident(std::str::from_utf8(&src[pos..end]).ok()?);
+    (!ident.is_empty()).then_some((ident, end))
+}
+
+/// Past the identifier at `pos`, written plain, `[x]`, `"x"` or `` `x` ``.
+pub(super) fn sql_ident_end(src: &[u8], pos: usize) -> Option<usize> {
     let b = *src.get(pos)?;
     if b == b'[' || b == b'"' || b == b'`' {
         let close = if b == b'[' { b']' } else { b };
@@ -712,14 +721,7 @@ fn read_sql_ident_segment(src: &[u8], pos: usize) -> Option<(String, usize)> {
         while end < src.len() && src[end] != close && src[end] != b'\n' {
             end += 1;
         }
-        if end < src.len() && src[end] == close {
-            let ident = std::str::from_utf8(&src[pos..=end])
-                .ok()
-                .map(unquote_ident)
-                .unwrap_or_default();
-            return (!ident.is_empty()).then_some((ident, end + 1));
-        }
-        return None;
+        return (src.get(end) == Some(&close)).then_some(end + 1);
     }
     // Bytes past ASCII are letters of a UTF-8 name (`dbo.Uložit`).
     if !(b.is_ascii_alphabetic() || b == b'_' || b == b'#' || b >= 0x80) {
@@ -734,8 +736,7 @@ fn read_sql_ident_segment(src: &[u8], pos: usize) -> Option<(String, usize)> {
     {
         end += 1;
     }
-    let ident = std::str::from_utf8(&src[pos..end]).ok()?.to_string();
-    Some((ident, end))
+    Some(end)
 }
 
 /// Parses `[db.][schema.]name` directly from source starting at `start`,
@@ -915,7 +916,7 @@ fn count_exec_args(exec_node: Node<'_>) -> usize {
     count
 }
 
-fn is_builtin_sql_fn(name: &str) -> bool {
+pub(super) fn is_builtin_sql_fn(name: &str) -> bool {
     matches!(
         name.to_ascii_uppercase().as_str(),
         "COUNT"

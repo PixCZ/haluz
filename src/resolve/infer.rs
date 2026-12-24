@@ -150,7 +150,6 @@ impl QuerySession {
             }
             ReceiverExpr::Either(..)
             | ReceiverExpr::Implicit
-            | ReceiverExpr::Sql
             // Only of languages the rules type.
             | ReceiverExpr::Lookup { .. }
             | ReceiverExpr::Unknown => None,
