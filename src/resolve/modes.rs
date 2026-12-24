@@ -64,6 +64,11 @@ impl QuerySession {
             }
         }
 
+        // `Option.None` is no enum's entry `None`.
+        if self.kotlin_outer(raw_query, ident).is_some() {
+            sym_defs.retain(|d| d.def.owner_type.as_deref() == Some(ident));
+        }
+
         // `Store` where `Store` is `import { Storage as Store }`: answer for `Storage`.
         if type_defs.is_empty()
             && sym_defs.is_empty()
@@ -118,6 +123,7 @@ impl QuerySession {
             }
             candidates.extend(self.mapper_xml_files(&candidates, ident));
             let mut usages = self.collect_type_usages(&candidates, ident);
+            self.keep_kotlin_nested(raw_query, ident, &mut usages);
             self.ts_class_uses(&candidates, ident, &type_defs, &mut usages);
             let classes: Vec<(PathBuf, usize)> = (type_defs.iter())
                 .filter(|(p, _)| self.files.get(p).is_some_and(|f| f.lang == LangId::Python))
@@ -204,11 +210,9 @@ impl QuerySession {
             }
             // Of a list already cut, the rest is not to come back as a weaker row.
             let cut = res.total_calls > res.calls.len() + res.test_calls.len();
-            let usages: Vec<MatchedCall> = self
-                .collect_type_usages(&candidates, ident)
-                .into_iter()
-                .filter(|u| u.reason != "new" && !(cut && u.reason == "variable"))
-                .collect();
+            let mut usages = self.collect_type_usages(&candidates, ident);
+            self.keep_kotlin_nested(raw_query, ident, &mut usages);
+            usages.retain(|u| u.reason != "new" && !(cut && u.reason == "variable"));
             for left in &mut res.unclassified {
                 usages.iter().for_each(|u| left.account(&u.path, u.line));
                 (type_defs.iter()).for_each(|(path, t)| left.account_def(path, &t.name, &t.span));

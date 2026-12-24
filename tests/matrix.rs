@@ -18286,6 +18286,220 @@ fun run(s: Sub) { s.save(12) }
             Has("Base.save", "s.save(12)", "Sub"),
         ],
     },
+    // Nested types of one simple name; the outer type, a qualifier or an import tells them apart.
+    Case {
+        lang: "kotlin",
+        files: &[
+            (
+                "a/Login.kt",
+                r#"package a
+interface LoginContract {
+    data class State(val busy: Boolean = false)
+    sealed interface Event { data object Submit : Event }
+}
+"#,
+            ),
+            (
+                "b/Mail.kt",
+                r#"package b
+interface MailContract {
+    data class State(val count: Int = 0)
+    sealed interface Event { data object Open : Event }
+}
+fun mail(e: MailContract.Event) = 1
+sealed interface Choice { data object Blank : Choice }
+enum class Mode { Blank, Full }
+fun pick(c: Choice) = c == Choice.Blank
+fun mode(m: Mode) = m == Mode.Blank
+fun fresh() = MailContract.State(2)
+"#,
+            ),
+            (
+                "a/Vm.kt",
+                r#"package a
+import a.LoginContract.Event
+import a.LoginContract.State
+fun login(e: Event): State = State(busy = true)
+"#,
+            ),
+            (
+                "c/Both.kt",
+                r#"package c
+import a.LoginContract
+import a.LoginContract.Event as LoginEvent
+import b.MailContract
+fun both(
+    m: MailContract.Event,
+    l: LoginContract.Event,
+) = 1
+fun renamed(e: LoginEvent) = 1
+fun later(e: MailContract.Event) = 1
+"#,
+            ),
+        ],
+        checks: &[
+            Has("LoginContract.Event", "fun login(e: Event)", "exact"),
+            Not("LoginContract.Event", "fun mail(", ""),
+            Has("LoginContract.Event", "m: MailContract.Event", "exact"),
+            Has("LoginContract.Event", "fun renamed(", "exact"),
+            Not("MailContract.Event", "fun renamed(", ""),
+            Def("MailContract.Event", "b/Mail.kt:4"),
+            Has("MailContract.Event", "fun mail(", "exact"),
+            Not("MailContract.Event", "fun login(", ""),
+            Def("MailContract.State", "b/Mail.kt:3"),
+            Has("Choice.Blank", "c == Choice.Blank", "exact"),
+            Not("Choice.Blank", "m == Mode.Blank", ""),
+            Has("MailContract.State", "MailContract.State(2)", "exact"),
+            Not("MailContract.State", "State(busy", ""),
+        ],
+    },
+    // An unqualified call in a lambda with a receiver is made on that receiver.
+    Case {
+        lang: "kotlin",
+        files: &[(
+            "App.kt",
+            r#"class Conf {
+    fun add(s: String) {}
+}
+class Screen(private val conf: Conf) {
+    fun add(s: String) {}
+    fun viaApply() = conf.apply { add("apply") }
+    fun viaWith() = with(conf) { add("with") }
+    fun viaBuilder() = build { add("builder") }
+    fun nested() { conf.run { this.add("run"); this@Screen.add("label") } }
+    fun plain() = conf.let { add("let") }
+    fun library() = someLibrary { add("library") }
+    fun parens() = build({ add("parens") })
+    fun named() = build(init = { add("named") })
+    fun own() = test { add("own test") }
+    fun Conf.extended() { add("extended") }
+}
+fun test(block: Conf.() -> Unit) {}
+fun build(init: Conf.() -> Unit) = Conf().apply(init)
+"#,
+        )],
+        checks: &[
+            Has("Conf.add", "add(\"apply\")", "exact"),
+            Has("Conf.add", "add(\"with\")", "exact"),
+            Has("Conf.add", "add(\"builder\")", "exact"),
+            Has("Conf.add", "this.add(\"run\")", "exact"),
+            Not("Screen.add", "add(\"apply\")", ""),
+            Not("Screen.add", "add(\"with\")", ""),
+            Not("Screen.add", "add(\"builder\")", ""),
+            Has("Screen.add", "this@Screen.add(\"label\")", "exact"),
+            Has("Screen.add", "add(\"let\")", "exact"),
+            Has("Screen.add", "add(\"library\")", "probable"),
+            Has("add", "add(\"library\")", "probable: Screen"),
+            Has("Conf.add", "add(\"parens\")", "exact"),
+            Has("Conf.add", "add(\"named\")", "exact"),
+            Has("Conf.add", "add(\"own test\")", "exact"),
+            Has("Conf.add", "add(\"extended\")", "exact"),
+            Not("Screen.add", "add(\"named\")", ""),
+        ],
+    },
+    // Companion properties, enum entries and type aliases are definitions.
+    Case {
+        lang: "kotlin",
+        files: &[(
+            "App.kt",
+            r#"class Home {
+    fun open() = put(EXTRA_REF)
+    private fun put(k: String) = k
+    companion object {
+        const val EXTRA_REF = "ref"
+    }
+}
+enum class Mode(val label: String) {
+    FAST("f"),
+    SLOW("s"),
+}
+typealias Labels = Map<String, Home>
+fun use(l: Labels) = Home.EXTRA_REF + Mode.FAST
+"#,
+        )],
+        checks: &[
+            Def("EXTRA_REF", "App.kt:5"),
+            Def("Home.EXTRA_REF", "App.kt:5"),
+            Has("Home.EXTRA_REF", "Home.EXTRA_REF", ""),
+            Def("FAST", "App.kt:9"),
+            Def("Labels", "App.kt:12"),
+            Has("Labels", "fun use(l: Labels)", "exact"),
+        ],
+    },
+    // A property by its bare name, whatever its default is, and in outlines.
+    Case {
+        lang: "kotlin",
+        files: &[(
+            "App.kt",
+            r#"class Settings(
+    val note: String? = null,
+    val quiet: Boolean = false,
+    val loud: Boolean = true,
+)
+class Repo(private val s: Settings) {
+    val lazily by lazy { 1 }
+    fun show() = if (s.quiet) s.note else s.loud
+}
+open class Page(protected val text: String)
+class Front(t: String) : Page(t) {
+    fun size() = text.length
+    fun hidden() = listOf("a").map { text -> text.lowercase() }
+    fun looped() { for (text in listOf("b")) text.reversed() }
+}
+fun late() = someLibrary { text.trim() }
+fun other(text: String) = text.uppercase()
+"#,
+        )],
+        checks: &[
+            Def("note", "App.kt:2"),
+            Def("quiet", "App.kt:3"),
+            Def("loud", "App.kt:4"),
+            Def("lazily", "App.kt:7"),
+            Has("note", "s.note", ""),
+            Has("Settings.quiet", "s.quiet", "Settings"),
+            Has("text", "text.length", "hierarchy"),
+            Has("text", "text.trim()", "unresolved"),
+            Not("text", "text.uppercase()", ""),
+            Not("text", "text.lowercase()", ""),
+            Not("text", "text.reversed()", ""),
+            Def("App.kt", "loud"),
+            Def("App.kt", "lazily"),
+        ],
+    },
+    // Every place a type is named in an expression or a delegation.
+    Case {
+        lang: "kotlin",
+        files: &[(
+            "App.kt",
+            r#"interface Shape
+open class Ref(val id: Int)
+class MyErr : RuntimeException()
+fun isRef(x: Any) = x is Ref
+fun asRef(x: Any) = x as? Ref
+fun branch(x: Any) = when (x) {
+    is Ref -> 1
+    else -> 0
+}
+fun literal() = Ref::class
+fun argument() = listOf<Ref>()
+fun guarded() {
+    try { println() } catch (e: MyErr) { println(e) }
+}
+val anonymous = object : Shape {}
+class Wrapped(s: Shape) : Shape by s { fun f() = 1 }
+"#,
+        )],
+        checks: &[
+            Has("Ref", "x is Ref", "exact"),
+            Has("Ref", "x as? Ref", "exact"),
+            Has("Ref", "is Ref -> 1", "exact"),
+            Has("Ref", "Ref::class", "exact"),
+            Has("Ref", "listOf<Ref>()", "exact"),
+            Has("MyErr", "catch (e: MyErr)", "exact"),
+            Has("Shape", "object : Shape", ""),
+            Has("Shape", "Shape by s", ""),
+        ],
+    },
     Case {
         lang: "csharp",
         files: &[(

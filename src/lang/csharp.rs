@@ -2047,6 +2047,7 @@ fn method_decl(
         type_params,
         written_params,
         written_return,
+        on_field: false,
     }
 }
 

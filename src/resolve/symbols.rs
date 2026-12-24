@@ -529,6 +529,7 @@ impl QuerySession {
         // A member no def declares any more (a field a diff removed): its accesses on the owner.
         let gone_member = defs.is_empty() && owner_type.is_some() && !exact_types.is_empty();
         let mut unknown = Vec::new();
+        let hierarchy_types = self.kotlin_heirs(owner_type, &field_defs, hierarchy_types);
         if field_query || gone_member {
             unknown = self.match_field_accesses(
                 &candidates,

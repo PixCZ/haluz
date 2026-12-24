@@ -33,6 +33,7 @@ mod entry;
 mod format;
 mod hierarchy;
 mod infer;
+mod kotlin;
 mod mentions;
 mod modes;
 mod modules;

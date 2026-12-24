@@ -1099,6 +1099,8 @@ pub struct Decl {
     pub written_params: Vec<String>,
     /// C#, Java: the result type as written (`T` where `return_type` holds its bound).
     pub written_return: Option<String>,
+    /// Kotlin: a member property, which its type's `fields` hold too.
+    pub on_field: bool,
 }
 
 pub const MOD_PUBLIC: u16 = 1;

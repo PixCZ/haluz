@@ -848,7 +848,13 @@ impl QuerySession {
                         {
                             confidence = Confidence::Probable;
                         }
-                        format!("{ty} ({how})")
+                        // Kotlin: the receiver of the lambda around may have the member.
+                        if facts.lang == LangId::Kotlin && pin_of(&ty) == Some(UNDECIDED) {
+                            confidence = Confidence::Probable;
+                            format!("{base} ({how})")
+                        } else {
+                            format!("{ty} ({how})")
+                        }
                     } else {
                         confidence = Confidence::Unresolved;
                         "unresolved receiver".to_string()
@@ -1690,7 +1696,9 @@ impl QuerySession {
                     });
                 let Some((ty, how)) = typed else {
                     let row = |c: &MatchedCall| c.line == site.line && c.path == *path;
-                    if dotted.contains(&site.byte_offset) && !unknown.last().is_some_and(row) {
+                    let listed = dotted.contains(&site.byte_offset)
+                        || kotlin::open_name(&facts, site, self.sources.get(path));
+                    if listed && !unknown.last().is_some_and(row) {
                         unknown.push(MatchedCall {
                             path: path.clone(),
                             line: site.line,

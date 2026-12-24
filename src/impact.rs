@@ -769,9 +769,10 @@ fn def_kind(d: &DefResult) -> &'static str {
     }
 }
 
-/// Lombok's generated members (`getName()` on the field's line, `log` on `@Slf4j`).
+/// A member its field stands for: Lombok's generated ones (`getName()` on the field's line, `log`
+/// on `@Slf4j`), a Kotlin property.
 fn is_synthetic(sym: &SymbolDef) -> bool {
-    sym.signature.ends_with("// lombok")
+    sym.decl.on_field || sym.signature.ends_with("// lombok")
 }
 
 /// Languages whose field accesses (`x.field`) the resolver types. Elsewhere, and for Rust enum

@@ -200,6 +200,9 @@ impl QuerySession {
                 }
                 self.resolve_receiver_type(file_path, facts, call, inner, depth + 1)
             }
+            ReceiverExpr::Either(on, around) if facts.lang == LangId::Kotlin => {
+                self.kotlin_implicit_type(file_path, facts, call, (on, around), depth)
+            }
             ReceiverExpr::Either(..)
             | ReceiverExpr::Implicit
             // Only of languages the rules type.

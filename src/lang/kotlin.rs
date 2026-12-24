@@ -5,9 +5,9 @@ use std::sync::Arc;
 use tree_sitter::{Language, Node, Tree};
 
 use crate::ir::{
-    ArgExpr, CallSite, FieldDef, FileFacts, Import, LangId, LocalBinding, ParamDef, PrimitiveType,
-    ReceiverExpr, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
-    normalize_type_name,
+    ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LangId, LocalBinding, ParamDef,
+    PrimitiveType, ReceiverExpr, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
+    TypeUse, normalize_type_name,
 };
 use crate::lang::{
     LanguageLayer, compact_signature, find_enclosing_scope, memo_receiver, method_ref, named,
@@ -44,6 +44,7 @@ impl LanguageLayer for KotlinLayer {
             None,
             None,
             &empty_bounds,
+            None,
             &mut facts,
         );
         facts
@@ -115,6 +116,8 @@ fn walk(
     cur_type: Option<&str>,
     cur_sym: Option<usize>,
     type_bounds: &HashMap<String, String>,
+    // Inside a lambda or an extension function: what an unqualified call may be made on.
+    scope: Option<&Arc<ReceiverExpr>>,
     facts: &mut FileFacts,
 ) {
     match node.kind() {
@@ -122,8 +125,31 @@ fn walk(
         "type_alias" => {
             let target = named(node).into_iter().next_back();
             if let (Some(n), Some(t)) = (node.child_by_field_name("type"), target) {
-                type_alias_import(facts, node_text(n, src), node_text(t, src));
+                let name = node_text(n, src);
+                type_alias_import(facts, name, node_text(t, src));
+                // `typealias Client = shop.Client` would be a rival of the type it names.
+                if name != normalize_type_name(node_text(t, src)) {
+                    facts.types.push(TypeDef {
+                        name: name.to_string(),
+                        kind: TypeKind::TypeAlias,
+                        supertypes: Vec::new(),
+                        fields: Vec::new(),
+                        span: node_span(node),
+                        schema: None,
+                    });
+                }
+                walk(t, src, cur_type, cur_sym, type_bounds, scope, facts);
             }
+            return;
+        }
+        // The name declared is no use of it.
+        "type_parameter" | "variable_declaration" => {
+            for child in named(node) {
+                if child.kind() != "identifier" {
+                    walk(child, src, cur_type, cur_sym, type_bounds, scope, facts);
+                }
+            }
+            return;
         }
         "import" => {
             let mut qname = String::new();
@@ -163,41 +189,27 @@ fn walk(
             let mut fields = Vec::new();
             let mut body_node = None;
 
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
+            for child in named(node) {
                 match child.kind() {
                     "delegation_specifiers" => {
-                        let mut dc = child.walk();
-                        for spec in child.named_children(&mut dc) {
-                            let norm = normalize_type_name(
-                                node_text(spec, src).split('(').next().unwrap_or(""),
-                            );
+                        for spec in named(child) {
+                            let (ty, body) = delegation(spec);
+                            let norm = normalize_type_name(node_text(ty, src));
                             if !norm.is_empty() && !supertypes.contains(&norm) {
                                 supertypes.push(norm);
                             }
+                            body_node = body_node.or(body);
                         }
                     }
                     "primary_constructor" => {
                         extract_ctor_fields(child, src, &class_bounds, &mut fields);
                     }
-                    "class_body" => body_node = Some(child),
+                    "class_body" | "enum_class_body" => body_node = Some(child),
                     _ => {}
                 }
             }
             if let Some(body) = body_node {
-                let mut bcur = body.walk();
-                for member in body.named_children(&mut bcur) {
-                    if member.kind() == "property_declaration"
-                        && let Some((name, tr, _)) = parse_property_decl(member, src, &class_bounds)
-                    {
-                        fields.push(FieldDef {
-                            init: None,
-                            name,
-                            type_ref: tr,
-                            span: node_span(member),
-                        });
-                    }
-                }
+                member_fields(body, src, &class_bounds, &type_name, &mut fields);
             }
 
             facts.types.push(TypeDef {
@@ -209,11 +221,23 @@ fn walk(
                 schema: None,
             });
 
-            if let Some(body) = body_node {
-                let mut bcur = body.walk();
-                for child in body.named_children(&mut bcur) {
-                    walk(child, src, Some(&type_name), None, &class_bounds, facts);
+            let ty = Some(type_name.as_str());
+            for child in named(node) {
+                match child.kind() {
+                    "modifiers" => walk(child, src, ty, None, &class_bounds, None, facts),
+                    "primary_constructor" => {
+                        walk_ctor_params(child, src, &type_name, &class_bounds, facts);
+                    }
+                    "delegation_specifiers" => {
+                        for spec in named(child) {
+                            walk_delegation(spec, src, ty, &class_bounds, facts);
+                        }
+                    }
+                    _ => {}
                 }
+            }
+            if let Some(body) = body_node {
+                walk_members(body, src, &type_name, &class_bounds, facts);
             }
             return;
         }
@@ -230,12 +254,19 @@ fn walk(
             };
             let mut params = Vec::new();
             let mut return_type = None;
+            let mut extended = None;
             let mut body = None;
 
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
                 match child.kind() {
                     "function_value_parameters" => params = extract_params(child, src, &sym_bounds),
+                    // `fun Ref.short()`: the receiver, not the result.
+                    "user_type" | "nullable_type"
+                        if child.start_byte() < name_node.start_byte() =>
+                    {
+                        extended = Some(child);
+                    }
                     "user_type" | "nullable_type" | "function_type" => {
                         return_type =
                             Some(resolve_bounded_type_ref(node_text(child, src), &sym_bounds));
@@ -259,8 +290,63 @@ fn walk(
                 locals: Vec::new(),
                 decl: Default::default(),
             });
-            if let Some(b) = body {
-                walk(b, src, cur_type, Some(sym_idx), &sym_bounds, facts);
+            let mut inner = scope.cloned();
+            if let Some(t) = extended {
+                push_type_use(t, src, cur_type, Some(sym_idx), "receiver", facts);
+                for args in named(t)
+                    .into_iter()
+                    .flat_map(|n| [vec![n], named(n)].concat())
+                {
+                    if args.kind() == "type_arguments" {
+                        walk(args, src, cur_type, Some(sym_idx), type_bounds, None, facts);
+                    }
+                }
+                let ty = ReceiverExpr::Cast(node_text(t, src).trim_end_matches('?').to_string());
+                inner = Some(implicit_receiver(ty, scope));
+            }
+            for child in named(node) {
+                match child.kind() {
+                    // The types are recorded with the symbol; a default value is an expression.
+                    "function_value_parameters" => {
+                        for value in named(child) {
+                            if value.kind() != "parameter" {
+                                walk(
+                                    value,
+                                    src,
+                                    cur_type,
+                                    Some(sym_idx),
+                                    type_bounds,
+                                    scope,
+                                    facts,
+                                );
+                            }
+                        }
+                    }
+                    "modifiers" | "type_parameters" => {
+                        walk(
+                            child,
+                            src,
+                            cur_type,
+                            Some(sym_idx),
+                            type_bounds,
+                            scope,
+                            facts,
+                        );
+                    }
+                    "function_body" => {
+                        let scope = inner.as_ref();
+                        walk(
+                            child,
+                            src,
+                            cur_type,
+                            Some(sym_idx),
+                            &sym_bounds,
+                            scope,
+                            facts,
+                        );
+                    }
+                    _ => {}
+                }
             }
             return;
         }
@@ -283,8 +369,45 @@ fn walk(
                 }
             }
         }
+        "catch_block" | "lambda_parameters" | "for_statement" | "multi_variable_declaration" => {
+            bind_names(node, src, cur_sym, facts);
+        }
         "call_expression" => {
-            extract_call(node, src, cur_type, cur_sym, facts);
+            extract_call(node, src, cur_type, cur_sym, scope, facts);
+            let children = named(node);
+            let inner = match children.last().map(Node::kind) {
+                Some("annotated_lambda") => lambda_scope(node, src, scope, None),
+                _ => scope.cloned(),
+            };
+            for child in children {
+                let scope = match child.kind() {
+                    "annotated_lambda" => inner.as_ref(),
+                    _ => scope,
+                };
+                if child.kind() != "value_arguments" {
+                    walk(child, src, cur_type, cur_sym, type_bounds, scope, facts);
+                    continue;
+                }
+                for (i, arg) in named(child).into_iter().enumerate() {
+                    let lambda = named(arg)
+                        .last()
+                        .is_some_and(|v| v.kind() == "lambda_literal");
+                    let inner = match lambda {
+                        true => lambda_scope(node, src, scope, Some((i, arg))),
+                        false => scope.cloned(),
+                    };
+                    walk(
+                        arg,
+                        src,
+                        cur_type,
+                        cur_sym,
+                        type_bounds,
+                        inner.as_ref(),
+                        facts,
+                    );
+                }
+            }
+            return;
         }
         // `Order::ship`: the grammar parses a callable reference as a navigation, `::` included.
         "navigation_expression" => {
@@ -303,14 +426,604 @@ fn walk(
                     cur_sym,
                 ));
             }
+            // `Outer.Inner.CONST`, `Ref::class`: the types named on the way.
+            if let Some((raw, class)) = type_chain(node, src) {
+                let reason = if class { "class literal" } else { "static" };
+                push_type_name(raw, node, cur_type, cur_sym, reason, facts);
+                // The links of the chain are plain names: nothing further is in them.
+                return;
+            }
+        }
+        // An object or an enum entry read by its own name: `state = Loading`.
+        "identifier" => {
+            let name = node_text(node, src);
+            if name.starts_with(char::is_uppercase) {
+                push_type_name(name, node, cur_type, cur_sym, "value", facts);
+            }
+            return;
+        }
+        "user_type" => {
+            push_type_use(node, src, cur_type, cur_sym, type_use_reason(node), facts);
+            for child in named(node) {
+                if child.kind() == "type_arguments" {
+                    walk(child, src, cur_type, cur_sym, type_bounds, scope, facts);
+                }
+            }
+            return;
         }
         _ => {}
     }
 
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        walk(child, src, cur_type, cur_sym, type_bounds, facts);
+        walk(child, src, cur_type, cur_sym, type_bounds, scope, facts);
     }
+}
+
+/// The names a `catch`, a lambda, a `for` or `val (a, b)` binds: they hide a property.
+fn bind_names(node: Node<'_>, src: &[u8], cur_sym: Option<usize>, facts: &mut FileFacts) {
+    let Some(sym) = cur_sym.and_then(|i| facts.symbols.get_mut(i)) else {
+        return;
+    };
+    let scope_span = match (node.kind(), node.parent()) {
+        ("lambda_parameters", Some(lambda)) => node_span(lambda),
+        ("multi_variable_declaration", Some(p)) if p.kind() == "property_declaration" => {
+            find_enclosing_scope(node)
+        }
+        ("multi_variable_declaration", Some(p)) => node_span(p.parent().unwrap_or(p)),
+        _ => node_span(node),
+    };
+    let catch = node.kind() == "catch_block";
+    for child in named(node) {
+        let name = match child.kind() {
+            "variable_declaration" => child.named_child(0),
+            "identifier" if catch => Some(child),
+            _ => None,
+        };
+        let Some(name) = name else { continue };
+        let ty = (child
+            .named_child(1)
+            .or(child.next_named_sibling().filter(|_| catch)))
+        .filter(|t| matches!(t.kind(), "user_type" | "nullable_type"));
+        sym.locals.push(LocalBinding {
+            name: node_text(name, src).to_string(),
+            // Before the name, which is no read of the property either.
+            decl_byte: match node.kind() {
+                "lambda_parameters" => scope_span.start_byte,
+                _ => node.start_byte(),
+            },
+            scope_span,
+            source: ty.map_or(TypeSource::Opaque, |t| {
+                TypeSource::Explicit(TypeRef::from_raw(node_text(t, src)))
+            }),
+        });
+        if catch {
+            break;
+        }
+    }
+}
+
+/// The type a delegation specifier names and, for `: Shape by s { .. }`, the class body: the
+/// grammar reads it as a lambda passed to `s`.
+fn delegation(spec: Node<'_>) -> (Node<'_>, Option<Node<'_>>) {
+    let Some(first) = spec.named_child(0) else {
+        return (spec, None);
+    };
+    let body = (first.kind() == "explicit_delegation")
+        .then(|| first.named_child(1))
+        .flatten()
+        .filter(|e| e.kind() == "call_expression")
+        .and_then(|e| named(e).pop())
+        .filter(|l| l.kind() == "annotated_lambda")
+        .and_then(|l| named(l).pop());
+    match first.kind() {
+        "constructor_invocation" | "explicit_delegation" => {
+            (first.named_child(0).unwrap_or(first), body)
+        }
+        _ => (first, body),
+    }
+}
+
+/// The arguments of `: Base(make())`, the delegate of `: Shape by s` and the type arguments of
+/// a supertype, which is itself recorded with the class.
+fn walk_delegation(
+    spec: Node<'_>,
+    src: &[u8],
+    cur_type: Option<&str>,
+    type_bounds: &HashMap<String, String>,
+    facts: &mut FileFacts,
+) {
+    let (ty, body) = delegation(spec);
+    for child in named(ty) {
+        if child.kind() == "type_arguments" {
+            walk(child, src, cur_type, None, type_bounds, None, facts);
+        }
+    }
+    if let Some(first) = spec.named_child(0).filter(|f| f.id() != ty.id()) {
+        for child in named(first).into_iter().skip(1) {
+            let delegate = body.and_then(|_| child.named_child(0)).unwrap_or(child);
+            walk(delegate, src, cur_type, None, type_bounds, None, facts);
+        }
+    }
+}
+
+/// The properties and enum entries `body` declares; a companion object's belong to its class
+/// (`Home.EXTRA_REF`), as its functions do.
+fn member_fields(
+    body: Node<'_>,
+    src: &[u8],
+    type_bounds: &HashMap<String, String>,
+    type_name: &str,
+    fields: &mut Vec<FieldDef>,
+) {
+    for member in named(body) {
+        let (name, type_ref) = match member.kind() {
+            "property_declaration" => match parse_property_decl(member, src, type_bounds) {
+                Some((name, type_ref, _)) => (name, type_ref),
+                None => continue,
+            },
+            "enum_entry" => match entry_name(member, src) {
+                Some(name) => (name, Some(TypeRef::from_raw(type_name))),
+                None => continue,
+            },
+            "companion_object" => {
+                for inner in named(member) {
+                    if inner.kind() == "class_body" {
+                        member_fields(inner, src, type_bounds, type_name, fields);
+                    }
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        fields.push(FieldDef {
+            init: None,
+            name,
+            type_ref,
+            span: node_span(member),
+        });
+    }
+}
+
+fn entry_name(entry: Node<'_>, src: &[u8]) -> Option<String> {
+    (named(entry).into_iter())
+        .find(|n| n.kind() == "identifier")
+        .map(|n| node_text(n, src).to_string())
+}
+
+/// Walks a class body: its properties and enum entries are symbols too, so a bare name finds
+/// them, an outline lists them and the calls in them have a place.
+fn walk_members(
+    body: Node<'_>,
+    src: &[u8],
+    type_name: &str,
+    type_bounds: &HashMap<String, String>,
+    facts: &mut FileFacts,
+) {
+    let ty = Some(type_name);
+    for member in named(body) {
+        let (name, type_ref, end) = match member.kind() {
+            "property_declaration" => {
+                let accessor = (named(member).into_iter())
+                    .find(|c| matches!(c.kind(), "getter" | "setter"))
+                    .map(|c| c.start_byte());
+                let Some((name, tr, _)) = parse_property_decl(member, src, type_bounds) else {
+                    continue;
+                };
+                (name, tr, accessor)
+            }
+            "enum_entry" => {
+                let Some(name) = entry_name(member, src) else {
+                    continue;
+                };
+                (name, Some(TypeRef::from_raw(type_name)), None)
+            }
+            "companion_object" => {
+                for inner in named(member) {
+                    match inner.kind() {
+                        "class_body" => walk_members(inner, src, type_name, type_bounds, facts),
+                        "identifier" => {}
+                        _ => walk(inner, src, ty, None, type_bounds, None, facts),
+                    }
+                }
+                continue;
+            }
+            _ => {
+                walk(member, src, ty, None, type_bounds, None, facts);
+                continue;
+            }
+        };
+        let idx = facts.symbols.len();
+        facts
+            .symbols
+            .push(member_symbol(name, type_name, type_ref, member, end, src));
+        let scope = extended_property(member, src, None);
+        for child in named(member) {
+            // The name, and a type the symbol already records.
+            if !matches!(child.kind(), "variable_declaration" | "identifier") {
+                walk(
+                    child,
+                    src,
+                    ty,
+                    Some(idx),
+                    type_bounds,
+                    scope.as_ref(),
+                    facts,
+                );
+            }
+        }
+    }
+}
+
+/// The scope of the accessors of `val Conf.size get() = ..`: its receiver in front of `scope`.
+fn extended_property(
+    decl: Node<'_>,
+    src: &[u8],
+    scope: Option<&Arc<ReceiverExpr>>,
+) -> Option<Arc<ReceiverExpr>> {
+    let on = (named(decl).into_iter())
+        .take_while(|c| c.kind() != "variable_declaration")
+        .find(|c| matches!(c.kind(), "user_type" | "nullable_type"))
+        .filter(|_| decl.kind() == "property_declaration");
+    match on {
+        Some(t) => {
+            let ty = node_text(t, src).trim_end_matches('?').to_string();
+            Some(implicit_receiver(ReceiverExpr::Cast(ty), scope))
+        }
+        None => scope.cloned(),
+    }
+}
+
+fn member_symbol(
+    name: String,
+    owner: &str,
+    return_type: Option<TypeRef>,
+    decl: Node<'_>,
+    signature_end: Option<usize>,
+    src: &[u8],
+) -> SymbolDef {
+    SymbolDef {
+        name,
+        owner_type: Some(owner.to_string()),
+        trait_name: None,
+        kind: SymbolKind::Variable,
+        params: Vec::new(),
+        return_type,
+        signature: compact_signature(src, decl, signature_end),
+        span: node_span(decl),
+        locals: Vec::new(),
+        decl: Decl {
+            on_field: true,
+            ..Default::default()
+        },
+    }
+}
+
+/// The `val` / `var` parameters of a primary constructor are properties of the class; any
+/// parameter's default value is an expression.
+fn walk_ctor_params(
+    ctor: Node<'_>,
+    src: &[u8],
+    type_name: &str,
+    type_bounds: &HashMap<String, String>,
+    facts: &mut FileFacts,
+) {
+    let params = named(ctor)
+        .into_iter()
+        .filter(|c| c.kind() == "class_parameters")
+        .flat_map(named);
+    for param in params.filter(|p| p.kind() == "class_parameter") {
+        let (name, tr, default) = ctor_param(param, src, type_bounds);
+        let mut cursor = param.walk();
+        let property = (param.children(&mut cursor)).any(|c| matches!(c.kind(), "val" | "var"));
+        if let Some(name) = name.filter(|_| property) {
+            let symbol = member_symbol(name, type_name, tr, param, None, src);
+            facts.symbols.push(symbol);
+        }
+        if let Some(value) = default {
+            walk(value, src, Some(type_name), None, type_bounds, None, facts);
+        }
+    }
+}
+
+type CtorParam<'a> = (Option<String>, Option<TypeRef>, Option<Node<'a>>);
+
+/// Name, type and default value of a primary constructor's parameter. The grammar reads the
+/// defaults `null`, `true` and `false` as identifiers: only the first one is the name.
+fn ctor_param<'a>(
+    param: Node<'a>,
+    src: &[u8],
+    type_bounds: &HashMap<String, String>,
+) -> CtorParam<'a> {
+    let (mut name, mut tr, mut default) = (None, None, None);
+    for sub in named(param) {
+        match sub.kind() {
+            "modifiers" => {}
+            "identifier" if name.is_none() => name = Some(node_text(sub, src).to_string()),
+            "user_type" | "nullable_type" | "function_type" if tr.is_none() => {
+                tr = Some(resolve_bounded_type_ref(node_text(sub, src), type_bounds));
+            }
+            _ => default = Some(sub),
+        }
+    }
+    (name, tr, default)
+}
+
+/// An implicit receiver `inner` in front of those of `scope` (the enclosing class at last).
+fn implicit_receiver(inner: ReceiverExpr, scope: Option<&Arc<ReceiverExpr>>) -> Arc<ReceiverExpr> {
+    let outer = scope.map_or_else(|| Arc::new(ReceiverExpr::This), Arc::clone);
+    Arc::new(ReceiverExpr::Either(Arc::new(inner), outer))
+}
+
+/// Library functions whose lambda has no receiver, or one (a coroutine scope) whose few members
+/// no class shares by accident.
+pub(crate) const PLAIN_LAMBDA: &[&str] = &[
+    "also",
+    "let",
+    "takeIf",
+    "takeUnless",
+    "repeat",
+    "lazy",
+    "require",
+    "requireNotNull",
+    "check",
+    "checkNotNull",
+    "synchronized",
+    "use",
+    "useLines",
+    "runCatching",
+    "getOrElse",
+    "getOrPut",
+    "getOrDefault",
+    "onSuccess",
+    "onFailure",
+    "recover",
+    "fold",
+    "foldIndexed",
+    "reduce",
+    "forEach",
+    "forEachIndexed",
+    "onEach",
+    "map",
+    "mapIndexed",
+    "mapNotNull",
+    "mapTo",
+    "mapValues",
+    "mapKeys",
+    "flatMap",
+    "filter",
+    "filterNot",
+    "filterIsInstance",
+    "filterKeys",
+    "filterValues",
+    "any",
+    "all",
+    "none",
+    "count",
+    "first",
+    "firstOrNull",
+    "last",
+    "lastOrNull",
+    "find",
+    "findLast",
+    "single",
+    "singleOrNull",
+    "indexOfFirst",
+    "indexOfLast",
+    "sortedBy",
+    "sortedByDescending",
+    "sortBy",
+    "sortByDescending",
+    "sortedWith",
+    "groupBy",
+    "associate",
+    "associateBy",
+    "associateWith",
+    "partition",
+    "sumOf",
+    "maxOf",
+    "minOf",
+    "maxBy",
+    "minBy",
+    "maxByOrNull",
+    "minByOrNull",
+    "distinctBy",
+    "joinToString",
+    "takeWhile",
+    "dropWhile",
+    "zip",
+    "ifEmpty",
+    "ifBlank",
+    "removeAll",
+    "removeIf",
+    "retainAll",
+    "computeIfAbsent",
+    "launch",
+    "async",
+    "runBlocking",
+    "withContext",
+    "withTimeout",
+    "withTimeoutOrNull",
+    "coroutineScope",
+    "supervisorScope",
+    "runTest",
+    "collect",
+    "collectLatest",
+    "combine",
+    "catch",
+    "update",
+    "invokeOnCompletion",
+    "remember",
+    "derivedStateOf",
+    "LaunchedEffect",
+    "SideEffect",
+    "Thread",
+    "thread",
+    "assertThrows",
+    "assertFailsWith",
+    "test",
+];
+
+/// The implicit receivers inside the lambda passed to `call`: behind it, or as `arg`, its
+/// `value_argument` of that index.
+fn lambda_scope(
+    call: Node<'_>,
+    src: &[u8],
+    scope: Option<&Arc<ReceiverExpr>>,
+    arg: Option<(usize, Node<'_>)>,
+) -> Option<Arc<ReceiverExpr>> {
+    let mut callee = operand(call.named_child(0)?);
+    // `with(conf) { .. }`: the call without its lambda is the callee.
+    let args = if callee.kind() == "call_expression" {
+        let args = find_value_args(callee);
+        callee = operand(callee.named_child(0)?);
+        args
+    } else {
+        find_value_args(call)
+    };
+    let (name, on) = match callee.kind() {
+        "navigation_expression" => (callee.named_child(1)?, callee.named_child(0)),
+        "identifier" => (callee, None),
+        _ => return Some(implicit_receiver(ReceiverExpr::Unknown, scope)),
+    };
+    let name = node_text(name, src);
+    let known = |of: Option<Node<'_>>| {
+        of.and_then(|n| parse_receiver(n, src))
+            .unwrap_or(ReceiverExpr::Unknown)
+    };
+    let made = |t: &str| ReceiverExpr::Constructed(t.to_string());
+    let inner = match (name, on) {
+        ("apply" | "run" | "runCatching", Some(_)) => known(on),
+        ("with", None) => known(
+            args.and_then(|a| a.named_child(0))
+                .map(|a| a.named_child(0).unwrap_or(a)),
+        ),
+        ("buildString", None) => made("StringBuilder"),
+        ("buildList", None) => made("MutableList"),
+        ("buildSet", None) => made("MutableSet"),
+        ("buildMap", None) => made("MutableMap"),
+        ("run" | "apply", None) => return scope.cloned(),
+        // What the callee's declaration says, when the query reads it, of the parameter of that
+        // name (`class`), of that place (`arg_count` - 1) or else of the last one.
+        _ => ReceiverExpr::Lookup {
+            receiver: None,
+            method: name.to_string(),
+            arg_count: arg.map_or(0, |(i, _)| i + 1),
+            class: (arg.map(|(_, a)| a).filter(|a| a.named_child_count() > 1))
+                .and_then(|a| a.named_child(0))
+                .map_or_else(String::new, |n| node_text(n, src).to_string()),
+        },
+    };
+    // A builder in a builder of the same name says nothing new.
+    if let (Some(s), ReceiverExpr::Lookup { .. }) = (scope, &inner)
+        && matches!(&**s, ReceiverExpr::Either(first, _) if **first == inner)
+    {
+        return scope.cloned();
+    }
+    Some(implicit_receiver(inner, scope))
+}
+
+/// The receiver of an unqualified call, or of one on a written `this`.
+fn this_receiver(
+    this: Option<Node<'_>>,
+    src: &[u8],
+    cur_type: Option<&str>,
+    scope: Option<&Arc<ReceiverExpr>>,
+) -> ReceiverExpr {
+    // `this@Screen`: the class of that name, whatever lambda it is written in.
+    let label = this
+        .and_then(|t| t.named_child(0))
+        .map(|l| node_text(l, src));
+    match (label, scope.map(|s| &**s)) {
+        (Some(l), _) if cur_type == Some(l) => ReceiverExpr::This,
+        (Some(l), _) if l.starts_with(char::is_uppercase) => ReceiverExpr::Cast(l.to_string()),
+        (_, None) => ReceiverExpr::This,
+        (_, Some(ReceiverExpr::Either(inner, _)))
+            if this.is_some() && !matches!(**inner, ReceiverExpr::Lookup { .. }) =>
+        {
+            (**inner).clone()
+        }
+        (_, Some(s)) => s.clone(),
+    }
+}
+
+/// The part of a member chain that names types (`a.Outer.Inner` of `a.Outer.Inner.make`), and
+/// whether the chain is a class literal; `None` for a chain that names none.
+fn type_chain<'a>(node: Node<'_>, src: &'a [u8]) -> Option<(&'a str, bool)> {
+    let mut links = Vec::new();
+    let mut head = node;
+    while head.kind() == "navigation_expression" {
+        links.push(head.named_child(1)?);
+        head = head.named_child(0)?;
+    }
+    if head.kind() != "identifier" {
+        return None;
+    }
+    links.push(head);
+    let last = (links.iter()).find(|l| node_text(**l, src).starts_with(char::is_uppercase))?;
+    let raw = src.get(head.start_byte()..last.end_byte())?;
+    let class = links.first().is_some_and(|l| node_text(*l, src) == "class");
+    Some((std::str::from_utf8(raw).ok()?, class))
+}
+
+fn type_use_reason(node: Node<'_>) -> &'static str {
+    let mut up = node.parent();
+    while let Some(p) = up {
+        return match p.kind() {
+            "nullable_type"
+            | "parenthesized_type"
+            | "constructor_invocation"
+            | "delegation_specifier"
+            | "explicit_delegation" => {
+                up = p.parent();
+                continue;
+            }
+            "is_expression" | "type_test" => "is",
+            "as_expression" => "cast",
+            "catch_block" => "catch",
+            "type_projection" | "type_arguments" => "type argument",
+            "type_parameter" | "type_constraint" => "bound",
+            "delegation_specifiers" => "implements",
+            "type_alias" => "typealias",
+            "annotation" => "annotation",
+            _ => "type",
+        };
+    }
+    "type"
+}
+
+fn push_type_use(
+    node: Node<'_>,
+    src: &[u8],
+    cur_type: Option<&str>,
+    cur_sym: Option<usize>,
+    reason: &'static str,
+    facts: &mut FileFacts,
+) {
+    let raw = node_text(node, src);
+    let raw = raw.split(['<', '?']).next().unwrap_or(raw).trim();
+    push_type_name(raw, node, cur_type, cur_sym, reason, facts);
+}
+
+fn push_type_name(
+    raw: &str,
+    node: Node<'_>,
+    cur_type: Option<&str>,
+    cur_sym: Option<usize>,
+    reason: &'static str,
+    facts: &mut FileFacts,
+) {
+    let enclosing = cur_sym
+        .and_then(|i| facts.symbols.get(i))
+        .map(SymbolDef::qualified_name)
+        .or_else(|| cur_type.map(str::to_string))
+        .unwrap_or_else(|| "<top-level>".to_string());
+    facts.type_uses.push(TypeUse {
+        raw: raw.to_string(),
+        line: node.start_position().row + 1,
+        enclosing,
+        reason,
+    });
 }
 
 fn extract_ctor_fields(
@@ -319,35 +1032,19 @@ fn extract_ctor_fields(
     type_bounds: &HashMap<String, String>,
     fields: &mut Vec<FieldDef>,
 ) {
-    let mut cursor = ctor.walk();
-    for child in ctor.named_children(&mut cursor) {
-        if child.kind() != "class_parameters" {
-            continue;
-        }
-        let mut pcur = child.walk();
-        for param in child.named_children(&mut pcur) {
-            if param.kind() == "class_parameter" {
-                let mut name = None;
-                let mut tr = None;
-                let mut sc = param.walk();
-                for sub in param.named_children(&mut sc) {
-                    match sub.kind() {
-                        "identifier" => name = Some(node_text(sub, src).to_string()),
-                        "user_type" | "nullable_type" => {
-                            tr = Some(resolve_bounded_type_ref(node_text(sub, src), type_bounds))
-                        }
-                        _ => {}
-                    }
-                }
-                if let Some(n) = name {
-                    fields.push(FieldDef {
-                        init: None,
-                        name: n,
-                        type_ref: tr,
-                        span: node_span(param),
-                    });
-                }
-            }
+    let params = named(ctor)
+        .into_iter()
+        .filter(|c| c.kind() == "class_parameters")
+        .flat_map(named);
+    for param in params.filter(|p| p.kind() == "class_parameter") {
+        let (name, type_ref, _) = ctor_param(param, src, type_bounds);
+        if let Some(name) = name {
+            fields.push(FieldDef {
+                init: None,
+                name,
+                type_ref,
+                span: node_span(param),
+            });
         }
     }
 }
@@ -419,6 +1116,7 @@ fn extract_call(
     src: &[u8],
     cur_type: Option<&str>,
     cur_sym: Option<usize>,
+    scope: Option<&Arc<ReceiverExpr>>,
     facts: &mut FileFacts,
 ) {
     let Some(callee) = node.named_child(0) else {
@@ -430,17 +1128,21 @@ fn extract_call(
             let obj = callee.named_child(0);
             let prop = callee.named_child(1);
             let Some(prop_node) = prop else { return };
+            let receiver = match obj.map(operand).filter(|o| o.kind() == "this_expression") {
+                Some(this) => Some(this_receiver(Some(this), src, cur_type, scope)),
+                None => obj.and_then(|o| parse_receiver(o, src)),
+            };
             (
                 node_text(prop_node, src)
                     .trim_start_matches('.')
                     .to_string(),
-                obj.and_then(|o| parse_receiver(o, src)),
+                receiver,
                 prop_node.start_position().row + 1,
             )
         }
         "identifier" => (
             node_text(callee, src).to_string(),
-            cur_type.map(|_| ReceiverExpr::This),
+            cur_type.map(|_| this_receiver(None, src, cur_type, scope)),
             callee.start_position().row + 1,
         ),
         _ => return,

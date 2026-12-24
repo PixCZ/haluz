@@ -956,7 +956,7 @@ pub(super) fn explore_at_root_once(
             }
             // `Storage.Builder`: a nested type, not a member.
             if res.total_defs == 0
-                && res.total_calls == 0
+                && (res.total_calls == 0 || session.kotlin_nested(owner_type.as_deref(), &symbol))
                 && arg_types.is_none()
                 && starts_uppercase(&symbol)
             {
