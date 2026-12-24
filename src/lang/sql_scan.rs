@@ -1,12 +1,12 @@
-//! A token scan of SQL beside the grammar, which loses the rest of a statement at constructs it
-//! does not know (`DATETIME2 (7)`, a parameter `@Type`, a body without BEGIN): the extent and
-//! columns of what a script creates, and the tables and routines it names.
+//! What a SQL script creates and names, read from its tokens: the grammar loses the rest of a
+//! statement at constructs it does not know (`DATETIME2 (7)`, a parameter `@Type`, a body without
+//! BEGIN), and scripts mix the dialects.
 
-use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use crate::ir::{
-    CallSite, FieldDef, FileFacts, ParamDef, ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef,
-    TypeKind, TypeRef,
+    CallSite, FieldDef, FileFacts, LangId, ParamDef, ReceiverExpr, Span, SymbolDef, SymbolKind,
+    TypeDef, TypeKind, TypeRef,
 };
 use crate::lang::compact_text;
 use crate::lang::sql::{
@@ -47,6 +47,9 @@ pub(super) struct SqlRef {
 
 #[derive(Clone, Copy, PartialEq)]
 enum DefKind {
+    /// `ALTER TABLE t ..`.
+    Alter,
+    Index,
     Table,
     TableType,
     Routine,
@@ -139,6 +142,31 @@ const RESERVED: &[&str] = &[
     "WITH",
 ];
 
+/// What joins another table.
+const JOINS: &[&str] = &[
+    "CROSS",
+    "INNER",
+    "JOIN",
+    "LEFT",
+    "NATURAL",
+    "RIGHT",
+    "STRAIGHT_JOIN",
+];
+
+/// What ends the tables of a FROM.
+const AFTER_FROM: &[&str] = &[
+    "FOR",
+    "GROUP",
+    "HAVING",
+    "LIMIT",
+    "ORDER",
+    "RETURNING",
+    "SET",
+    "UNION",
+    "WHERE",
+    "WINDOW",
+];
+
 /// What starts a table item that is no column.
 const TABLE_CONSTRAINT: &[&str] = &[
     "CHECK",
@@ -182,6 +210,10 @@ const AFTER_TYPE: &[&str] = &[
 pub(crate) struct Scan<'a> {
     src: &'a [u8],
     toks: Vec<Tok>,
+    /// The token closing the parenthesis at each token.
+    closes: Vec<Option<usize>>,
+    /// Whether this is T-SQL, which calls a function of one's own by `dbo.fn(..)` only.
+    tsql: bool,
 }
 
 impl<'a> Scan<'a> {
@@ -247,7 +279,48 @@ impl<'a> Scan<'a> {
             });
             pos = end;
         }
-        Self { src, toks }
+        let mut closes = vec![None; toks.len()];
+        let mut opened = Vec::new();
+        for (i, t) in toks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.kind == Kind::Punct)
+        {
+            match src[t.start] {
+                b'(' => opened.push(i),
+                b')' => {
+                    if let Some(at) = opened.pop() {
+                        closes[at] = Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Not PostgreSQL's `a[i]`, nor `@x`, a parameter of a host language and MySQL's variable.
+        let own = |(i, t): (usize, &Tok)| {
+            let word = |t: &Tok, words: &[&[u8]]| {
+                let text = &src[t.start..t.end];
+                t.kind == Kind::Word && words.iter().any(|w| text.eq_ignore_ascii_case(w))
+            };
+            let letter = src.get(t.start + 1).is_some_and(u8::is_ascii_alphabetic);
+            let indexed = t.start > 0 && src[t.start - 1].is_ascii_alphanumeric();
+            match t.kind {
+                Kind::Go => true,
+                Kind::Var => (toks[i.saturating_sub(5)..i].iter())
+                    .any(|t| word(t, &[b"DECLARE", b"FUNCTION", b"PROC", b"PROCEDURE"])),
+                Kind::Quoted => src[t.start] == b'[' && letter && !indexed,
+                _ => false,
+            }
+        };
+        // A backtick in a comment tells nothing.
+        let mysql = |t: &Tok| t.kind == Kind::Quoted && src[t.start] == b'`';
+        let tsql = !toks.iter().any(mysql) && toks.iter().enumerate().any(own);
+        Self {
+            src,
+            toks,
+            closes,
+            tsql,
+        }
     }
 
     fn kind(&self, i: usize) -> Option<Kind> {
@@ -372,37 +445,32 @@ impl<'a> Scan<'a> {
 
     /// The token closing the parenthesis at token `i`.
     fn close(&self, i: usize) -> Option<usize> {
-        let mut depth = 0usize;
-        for j in i..self.toks.len() {
-            if self.punct(j, b'(') {
-                depth += 1;
-            } else if self.punct(j, b')') {
-                depth = depth.checked_sub(1)?;
-            }
-            if depth == 0 {
-                return (j > i).then_some(j);
-            }
-        }
-        None
+        self.closes.get(i).copied().flatten()
     }
 
     /// Every table, view, type and routine named where a statement uses one.
     pub(super) fn refs(&self) -> Vec<SqlRef> {
         let mut out: Vec<SqlRef> = Vec::new();
-        // The statement whose clauses each open parenthesis holds: `EXTRACT(year FROM x)` has none.
-        let mut verbs: Vec<Option<usize>> = vec![None];
+        // The statement whose clauses each open parenthesis holds: `EXTRACT(year FROM x)` has none;
+        // and whether a comma goes on with its tables (`FROM a, b`).
+        let mut verbs: Vec<(Option<usize>, bool)> = vec![(None, false)];
         for i in 0..self.toks.len() {
             let routine;
             let at = match self.toks[i].kind {
                 Kind::Punct => {
                     if self.punct(i, b'(') {
-                        verbs.push(None);
+                        // `FROM (a, b)`
+                        let tables = verbs.last().is_some_and(|v| v.1) && self.before(i, &["FROM"]);
+                        verbs.push((None, tables));
                     } else if self.punct(i, b')') && verbs.len() > 1 {
                         verbs.pop();
                     } else if self.punct(i, b';')
                         && let Some(v) = verbs.last_mut()
                     {
-                        *v = None;
+                        *v = (None, false);
+                    } else if self.punct(i, b',') && verbs.last().is_some_and(|v| v.1) {
+                        let table = self.name(self.past(i + 1, &["ONLY", "LATERAL"]));
+                        out.extend(table.filter(|n| !self.punct(n.next, b'(')));
                     }
                     continue;
                 }
@@ -420,12 +488,16 @@ impl<'a> Scan<'a> {
                     continue;
                 }
                 Kind::Word => {
-                    if self.is(i, &["SELECT", "DELETE", "UPDATE", "MERGE"])
-                        && let Some(v) = verbs.last_mut()
-                    {
-                        *v = Some(i);
+                    if let Some(v) = verbs.last_mut() {
+                        if self.is(i, &["SELECT", "DELETE", "UPDATE", "MERGE"]) {
+                            *v = (Some(i), self.is(i, &["UPDATE"]) && self.updates_many(i));
+                        } else if self.is(i, &["FROM"]) {
+                            v.1 = v.0.is_some();
+                        } else if self.is(i, AFTER_FROM) {
+                            v.1 = false;
+                        }
                     }
-                    let verb = verbs.last().copied().flatten();
+                    let verb = verbs.last().and_then(|v| v.0);
                     routine = self.is(i, &["EXEC", "EXECUTE", "CALL", "PERFORM"])
                         || self.before(i, &["EXECUTE"]);
                     self.target(i, verb)
@@ -456,26 +528,71 @@ impl<'a> Scan<'a> {
         out
     }
 
-    /// `dbo.fn(..)` at token `i`, and `fn(..)` where only a call can stand.
+    /// `dbo.fn(..)` at token `i`, and `fn(..)` where an expression stands.
     fn invocation(&self, i: usize) -> Option<SqlRef> {
         const NAMED: &[&str] = &[
+            "AS",
+            "CONSTRAINT",
             "EXISTS",
             "FUNCTION",
+            "INDEX",
+            "INTO",
+            "KEY",
             "PROC",
             "PROCEDURE",
             "TABLE",
+            "TRIGGER",
             "TYPE",
+            "USING",
             "VIEW",
+            "WITH",
+        ];
+        // `CHECK (..)`, `OVER (..)`: no function.
+        const CLAUSE: &[&str] = &[
+            "ALL",
+            "ANY",
+            "ARRAY",
+            "CHECK",
+            "CONFLICT",
+            "ELSEIF",
+            "ELSIF",
+            "ENUM",
+            "FILTER",
+            "INDEX",
+            "KEY",
+            "OVER",
+            "PARTITION",
+            "ROW",
+            "SOME",
+            "UNIQUE",
         ];
         if i > 0 && self.punct(i - 1, b'.') || self.before(i, NAMED) {
             return None;
         }
-        let assigned = i > 1 && self.punct(i - 1, b'=') && self.punct(i - 2, b':');
         let n = self.name(i)?;
+        // `price money(3)`, `f(x) t(a)`: a type and an alias follow a name.
+        let assigned = i > 1 && self.punct(i - 1, b'=') && self.punct(i - 2, b':');
+        let selected = assigned || self.before(i, &["SELECT"]);
+        let expression = i > 0
+            && (selected || !self.tsql)
+            && match self.kind(i - 1) {
+                Some(Kind::Punct) => !self.punct(i - 1, b')'),
+                Some(Kind::Word) => self.is(i - 1, RESERVED),
+                _ => false,
+            };
         (self.punct(n.next, b'(')
             && (n.schema.is_some()
-                || (assigned || self.before(i, &["SELECT"])) && !is_builtin_sql_fn(&n.name)))
+                || expression && !self.is(i, CLAUSE) && !is_builtin_sql_fn(&n.name)))
         .then_some(SqlRef { routine: true, ..n })
+    }
+
+    /// The first table from token `i`: past `ONLY`, and `(` of `(a JOIN b ..)`.
+    fn first_table(&self, i: usize) -> usize {
+        let mut at = self.past(i, &["ONLY", "LATERAL"]);
+        while self.punct(at, b'(') && !self.is(at + 1, &["SELECT", "VALUES", "WITH"]) {
+            at += 1;
+        }
+        at
     }
 
     /// The token where the keyword at `i` puts an object's name; `verb` starts its statement.
@@ -486,8 +603,8 @@ impl<'a> Scan<'a> {
         match word.as_slice() {
             b"FROM" => (verb.is_some()
                 && !self.before(i, &["NEXT", "PRIOR", "FIRST", "LAST", "DISTINCT"]))
-            .then(|| self.past(next, &["ONLY", "LATERAL"])),
-            b"JOIN" | b"APPLY" => Some(self.past(next, &["LATERAL"])),
+            .then(|| self.first_table(next)),
+            b"JOIN" | b"APPLY" => Some(self.first_table(next)),
             b"USING" => verb
                 .filter(|&v| self.is(v, &["MERGE", "DELETE"]))
                 .map(|_| next),
@@ -512,9 +629,12 @@ impl<'a> Scan<'a> {
                 let n = self.name(at)?;
                 let mut set = self.past(n.next, &["WITH", "AS"]);
                 set = self.past_parens(set);
-                (self.is(set, &["SET"]) || self.is(set + 1, &["SET"])).then_some(at)
+                let goes_on = |i: usize| self.is(i, &["SET"]) || self.is(i, JOINS);
+                (goes_on(set) || goes_on(set + 1) || self.updates_many(i)).then_some(at)
             }
             b"DELETE" => (self.name(next)?.schema).map(|_| next),
+            // `TRUNCATE orders`, not `TRUNCATE TABLE orders` or `BEFORE TRUNCATE ON orders`.
+            b"TRUNCATE" => self.name(next).map(|_| next),
             b"MERGE" | b"REFERENCES" | b"CALL" | b"PERFORM" => Some(next),
             b"EXEC" | b"EXECUTE" => match self.kind(next) {
                 Some(Kind::Var) if self.punct(i + 2, b'=') => Some(i + 3),
@@ -522,12 +642,12 @@ impl<'a> Scan<'a> {
             },
             // `CREATE INDEX i ON t`, `CREATE TRIGGER t ON dbo.Orders`.
             b"ON" => {
-                let from = i.saturating_sub(8);
-                let head = (from..i)
+                let head = (i.saturating_sub(40)..i)
                     .rev()
+                    .take_while(|&j| !self.punct(j, b';') && !self.is(j, &["AS", "BEGIN", "ON"]))
                     .find(|&j| self.is(j, &["INDEX", "TRIGGER"]))?;
                 let at = self.past(head + 1, &["CONCURRENTLY", "IF", "NOT", "EXISTS"]);
-                (at == i || self.name(at)?.next == i).then_some(next)
+                (self.is(head, &["TRIGGER"]) || at == i || self.name(at)?.next == i).then_some(next)
             }
             _ if self.is(i, DROPPED) => {
                 let altered = self.before(i, &["ALTER"]) && word == b"TABLE";
@@ -540,35 +660,145 @@ impl<'a> Scan<'a> {
         }
     }
 
-    /// What `CREATE ..` at token `i` starts to define: its kind, its name, and whether it is
-    /// written `OR REPLACE`, which T-SQL has not.
+    /// Whether the UPDATE at token `i` is MySQL's `UPDATE a, b SET ..`.
+    fn updates_many(&self, i: usize) -> bool {
+        let Some(first) = self.name(i + 1).filter(|_| !self.is(i + 1, &["OF"])) else {
+            return false;
+        };
+        let alias = self.name(self.past(first.next, &["AS"]));
+        let next = alias.map_or(first.next, |a| a.next);
+        self.punct(next, b',')
+            && (next..next + 40)
+                .take_while(|&j| !self.punct(j, b';'))
+                .any(|j| self.is(j, &["SET"]))
+    }
+
+    /// What `CREATE ..` or `ALTER ..` at token `i` starts to define: its kind, its name, and
+    /// whether it is written `OR REPLACE`, which T-SQL has not.
     fn header(&self, i: usize) -> Option<(DefKind, SqlRef, bool)> {
+        const KINDS: &[&str] = &[
+            "FUNCTION",
+            "INDEX",
+            "PROC",
+            "PROCEDURE",
+            "TABLE",
+            "TRIGGER",
+            "TYPE",
+            "VIEW",
+        ];
         let altered = self.is(i, &["ALTER"]);
         // `CREATE OR ALTER` starts at its `CREATE`.
         if !altered && !self.is(i, &["CREATE"]) || altered && self.before(i, &["OR"]) {
             return None;
         }
-        let replace = self.is(i + 2, &["REPLACE"]);
-        let mut at = i + 1;
-        if self.is(at, &["OR"]) {
-            at += 2;
+        // `GRANT SELECT, CREATE TABLE TO x`
+        if self.before(i, &["DENY", "GRANT", "REVOKE"]) || i > 0 && self.punct(i - 1, b',') {
+            return None;
         }
-        let at = self.past(at, &["GLOBAL", "LOCAL", "TEMP", "TEMPORARY", "UNLOGGED"]);
-        let kind = if self.is(at, &["PROC", "PROCEDURE", "FUNCTION", "TRIGGER"]) {
-            DefKind::Routine
-        } else if altered {
-            return None;
-        } else if self.is(at, &["VIEW"]) {
-            DefKind::View
-        } else if self.is(at, &["TABLE"]) {
-            DefKind::Table
-        } else if self.is(at, &["TYPE"]) {
-            DefKind::TableType
-        } else {
-            return None;
+        // Past `UNIQUE CLUSTERED`, `TEMPORARY`, MySQL's `DEFINER=x@y SQL SECURITY INVOKER`.
+        let at = (i + 1..if altered { i + 2 } else { i + 14 })
+            .take_while(|&j| {
+                !self.punct(j, b';')
+                    && !self.punct(j, b'(')
+                    && !self.is(j, &["AS", "CREATE", "FOR", "ON"])
+            })
+            .find(|&j| self.is(j, KINDS))?;
+        let kind = match self.text(at).to_ascii_uppercase().as_slice() {
+            b"TABLE" if altered => DefKind::Alter,
+            b"INDEX" | b"TYPE" if altered => return None,
+            b"TABLE" => DefKind::Table,
+            b"INDEX" => DefKind::Index,
+            b"TYPE" => DefKind::TableType,
+            b"VIEW" => DefKind::View,
+            _ => DefKind::Routine,
         };
-        let name = self.name(self.past(at + 1, &["IF", "NOT", "EXISTS"]))?;
-        Some((kind, name, replace))
+        let skip = ["CONCURRENTLY", "IF", "NOT", "EXISTS", "ONLY"];
+        let at = self.past(at + 1, &skip);
+        // `CREATE TABLE commit (..)`
+        let reserved = || {
+            (kind == DefKind::Table && self.is(at, RESERVED) && self.punct(at + 1, b'(')).then(
+                || SqlRef {
+                    schema: None,
+                    name: self.slice(at, at),
+                    start: self.toks[at].start,
+                    routine: false,
+                    next: at + 1,
+                },
+            )
+        };
+        let name = self.name(at).or_else(reserved)?;
+        Some((kind, name, self.is(i + 2, &["REPLACE"])))
+    }
+
+    /// Past the statement that goes on at token `from`: its `;`, or where another starts.
+    fn statement_end(&self, from: usize, to: usize) -> usize {
+        const OBJECTS: &[&str] = &[
+            "DATABASE",
+            "FUNCTION",
+            "INDEX",
+            "OR",
+            "PROC",
+            "PROCEDURE",
+            "SCHEMA",
+            "SEQUENCE",
+            "TABLE",
+            "TRIGGER",
+            "TYPE",
+            "UNIQUE",
+            "VIEW",
+        ];
+        const OTHERS: &[&str] = &["COMMIT", "ELSE", "END", "PRINT", "RAISERROR", "THROW"];
+        let mut depth = 0usize;
+        (from..to)
+            .find(|&j| {
+                if self.punct(j, b'(') {
+                    depth += 1;
+                } else if self.punct(j, b')') {
+                    depth = depth.saturating_sub(1);
+                }
+                // `ALTER TABLE t DROP INDEX i, DROP COLUMN c`, `ON DELETE CASCADE`: its parts.
+                let part = j == from
+                    || self.punct(j - 1, b',')
+                    || self.before(j, &["ON"])
+                    || self.is(j, &["ALTER", "CREATE", "DROP", "WITH"]) && !self.is(j + 1, OBJECTS);
+                self.punct(j, b';')
+                    || self.kind(j) == Some(Kind::Go)
+                    || depth == 0 && (self.starts(j) && !part || self.is(j, OTHERS))
+            })
+            .unwrap_or(to)
+    }
+
+    /// Past a routine without a `$$` body: at the `END` of its block, or at its `;`.
+    fn block_end(&self, from: usize, to: usize) -> usize {
+        let begins = |j: &usize| self.is(*j, &["BEGIN"]);
+        let mut start = self.past_parens(from);
+        while start < to && !begins(&start) && !self.punct(start, b';') {
+            // Oracle's `IS n NUMBER; BEGIN`: declarations come first.
+            let declares = self.is(start, &["AS", "IS"])
+                && self.kind(start + 1) == Some(Kind::Word)
+                && !self.is(start + 1, RESERVED);
+            if declares && let Some(begin) = (start..to).find(begins) {
+                start = begin;
+                break;
+            }
+            start = self.past_parens(start + 1);
+        }
+        let mut depth = 0usize;
+        for j in start..to {
+            if self.is(j, &["BEGIN"]) && !self.is(j + 1, &["TRAN", "TRANSACTION"])
+                || self.is(j, &["CASE"]) && !self.before(j, &["END"])
+            {
+                depth += 1;
+            } else if self.is(j, &["END"])
+                && !self.is(j + 1, &["FOR", "IF", "LOOP", "REPEAT", "WHILE"])
+            {
+                depth = depth.saturating_sub(1);
+            }
+            if depth == 0 {
+                return j + usize::from(j > start);
+            }
+        }
+        to
     }
 
     /// The last token of a routine whose `$$` body opens after token `i`: clauses may follow it.
@@ -583,36 +813,59 @@ impl<'a> Scan<'a> {
         Some((close..n).find(stop).unwrap_or(n) - 1)
     }
 
-    /// The tables, PostgreSQL's `$$` routines, and T-SQL's routines and views: those reach to
-    /// the end of their batch. Others end where the grammar says.
+    /// What the source creates or alters. A routine or view of T-SQL reaches to the end of its
+    /// batch.
     fn defs(&self) -> Vec<Def> {
-        let all = 0..self.toks.len();
-        let batches = all.clone().any(|i| self.kind(i) == Some(Kind::Go));
-        let mysql = all.clone().any(|i| self.is(i, &["DELIMITER"]));
-        let starts: Vec<_> = all.filter_map(|i| self.header(i).map(|h| (i, h))).collect();
+        let n = self.toks.len();
+        let batches = (0..n).any(|i| self.kind(i) == Some(Kind::Go));
+        let mysql = (0..n).any(|i| self.is(i, &["DELIMITER"]));
+        let starts: Vec<_> = (0..n)
+            .filter_map(|i| self.header(i).map(|h| (i, h)))
+            .collect();
         let mut out = Vec::new();
-        for (k, (i, (kind, n, replace))) in starts.iter().enumerate() {
-            let last = match kind {
-                DefKind::Table => self.close(n.next),
-                DefKind::TableType => {
-                    let at = self.past(n.next, &["AS"]);
-                    (self.is(at, &["TABLE"]).then(|| self.close(at + 1))).flatten()
+        for (k, (i, (kind, name, replace))) in starts.iter().enumerate() {
+            let next = name.next;
+            // A parenthesis left open does not reach into the next definition.
+            let bound = starts.get(k + 1).map_or(n, |(j, _)| *j);
+            let end = match kind {
+                DefKind::Table => {
+                    let columns = self.past_parens(next);
+                    // `CREATE TABLE t WITH (..) AS SELECT ..`
+                    let query = match self.is(columns, &["WITH"]) {
+                        true => self.past_parens(columns + 1),
+                        false => columns,
+                    };
+                    if self.is(query, &["AS", "SELECT"]) {
+                        (query..bound)
+                            .find(|&j| self.punct(j, b';') || self.kind(j) == Some(Kind::Go))
+                            .unwrap_or(bound)
+                    } else if columns > next {
+                        columns
+                    } else {
+                        self.statement_end(next, bound)
+                    }
                 }
-                DefKind::Routine if let Some(end) = self.dollar_body(n.next) => Some(end),
+                DefKind::TableType => {
+                    let at = self.past(next, &["AS", "ENUM", "TABLE"]);
+                    self.close(at)
+                        .map_or_else(|| self.statement_end(next, bound), |c| c + 1)
+                }
+                DefKind::Alter | DefKind::Index => self.statement_end(next, bound),
+                DefKind::Routine if let Some(last) = self.dollar_body(next) => last + 1,
                 DefKind::Routine | DefKind::View => {
                     let other = (starts[k + 1..].iter())
                         .find(|(_, (k, ..))| matches!(k, DefKind::Routine | DefKind::View))
-                        .map_or(self.toks.len(), |(j, _)| *j);
+                        .map_or(n, |(j, _)| *j);
                     let view = *kind == DefKind::View;
-                    let end = (n.next..other)
+                    let end = (next..other)
                         .find(|&j| self.kind(j) == Some(Kind::Go) || view && self.punct(j, b';'))
                         .unwrap_or(other);
-                    let params = n.next + usize::from(self.punct(n.next, b'('));
+                    let params = next + usize::from(self.punct(next, b'('));
                     let tsql = batches
                         || self.kind(params) == Some(Kind::Var)
-                        || self.text(n.next - 1).starts_with(b"[");
+                        || self.text(next - 1).starts_with(b"[");
                     // SQLite's trigger goes to its `BEGIN` without one.
-                    let body = (n.next..end)
+                    let body = (next..end)
                         .take_while(|&j| !self.is(j, &["BEGIN"]))
                         .any(|j| {
                             self.is(j, &["AS"])
@@ -621,17 +874,24 @@ impl<'a> Scan<'a> {
                                     Some(Kind::Str | Kind::Dollar) | None
                                 )
                         });
-                    (tsql && body && !mysql && !replace).then_some(end - 1)
+                    if !body && self.is(*i, &["ALTER"]) {
+                        // PostgreSQL's `ALTER FUNCTION f OWNER TO x`.
+                        continue;
+                    }
+                    match view || tsql && body && !mysql && !replace {
+                        true => end,
+                        false => self.block_end(next, end),
+                    }
                 }
             };
-            out.extend(last.map(|last| Def {
+            out.push(Def {
                 kind: *kind,
-                schema: n.schema.clone(),
-                name: n.name.clone(),
+                schema: name.schema.clone(),
+                name: name.name.clone(),
                 first: *i,
-                last,
-                next: n.next,
-            }));
+                last: end - 1,
+                next,
+            });
         }
         out
     }
@@ -671,11 +931,12 @@ impl<'a> Scan<'a> {
     }
 
     fn columns(&self, d: &Def, lines: &Lines) -> Vec<FieldDef> {
-        let open = (d.next..d.last).find(|&j| self.punct(j, b'('));
-        let items = open.map(|o| self.items(o + 1, d.last)).unwrap_or_default();
-        (items.into_iter())
-            .filter(|&(a, _)| matches!(self.kind(a), Some(Kind::Word | Kind::Quoted)))
-            .filter(|&(a, _)| !self.is(a, TABLE_CONSTRAINT))
+        let open = self.past(d.next, &["AS", "TABLE"]);
+        let Some(close) = self.close(open) else {
+            return Vec::new();
+        };
+        (self.items(open + 1, close).into_iter())
+            .filter(|&(a, _)| self.is_column(a))
             .map(|(a, b)| FieldDef {
                 init: None,
                 name: unquote_ident(&self.slice(a, a)),
@@ -685,142 +946,194 @@ impl<'a> Scan<'a> {
             .collect()
     }
 
-    fn params(&self, d: &Def) -> Vec<ParamDef> {
-        let (from, to) = match self.close(d.next) {
-            Some(c) => (d.next + 1, c),
-            // `@K AS INT`: that AS is the parameter's.
-            None => {
-                let body = |j: &usize| {
-                    self.is(*j, &["AS", "WITH"]) && self.kind(*j - 1) != Some(Kind::Var)
-                };
-                (d.next, (d.next..d.last).find(body).unwrap_or(d.next))
+    /// Whether a table's item starting at token `i` is a column.
+    fn is_column(&self, i: usize) -> bool {
+        let names = |i: usize| matches!(self.kind(i), Some(Kind::Word | Kind::Quoted));
+        let constraint = match () {
+            _ if self.is(i, &["PERIOD"]) => self.is(i + 1, &["FOR"]),
+            // `KEY (a)`, `KEY ix (a)`, not `key varchar(20)`.
+            _ if self.is(i, &["KEY"]) => {
+                self.punct(i + 1, b'(')
+                    || self.is(i + 2, &["USING"])
+                    || self.punct(i + 2, b'(') && names(i + 3)
             }
+            // T-SQL's `ADD DEFAULT 0 FOR total`.
+            _ => self.is(i, &["DEFAULT"]) || self.is(i, TABLE_CONSTRAINT),
+        };
+        names(i) && !constraint
+    }
+
+    /// The columns `ALTER TABLE t ADD a int, b int` adds: the tokens of each.
+    fn added(&self, d: &Def) -> Vec<(usize, usize)> {
+        const ACTIONS: &[&str] = &[
+            "CHANGE", "CONVERT", "DISABLE", "ENABLE", "ENGINE", "MODIFY", "OWNER", "RENAME",
+            "VALIDATE",
+        ];
+        let mut adding = false;
+        (self.items(d.next, d.last + 1).into_iter())
+            .flat_map(|(a, b)| {
+                let add = self.is(a, &["ADD"]);
+                // MySQL and PostgreSQL write the action before each item.
+                let action = self.is(a, RESERVED) || self.is(a, ACTIONS);
+                adding = add || adding && !action;
+                match self.close(a + 1).filter(|_| add) {
+                    Some(close) => self.items(a + 2, close),
+                    None if adding => {
+                        let skip = ["COLUMN", "IF", "NOT", "EXISTS"];
+                        vec![(self.past(a + usize::from(add), &skip), b)]
+                    }
+                    None => Vec::new(),
+                }
+            })
+            .filter(|&(a, b)| a < b && self.is_column(a))
+            .collect()
+    }
+
+    /// Where a routine's parameters end and where its body starts.
+    fn head(&self, d: &Def) -> (usize, usize) {
+        let params = self.close(d.next);
+        let from = params.unwrap_or(d.next);
+        let body = (from..=d.last)
+            .find(|&j| {
+                self.kind(j) == Some(Kind::Dollar)
+                    || self.is(j, &["BEGIN", "IS", "RETURN"])
+                    // `@K AS INT`, `EXECUTE AS OWNER`: that AS is no body's.
+                    || self.is(j, &["AS"])
+                        && self.kind(j - 1) != Some(Kind::Var)
+                        && !self.before(j, &["EXEC", "EXECUTE"])
+            })
+            .unwrap_or(d.last + 1);
+        (params.unwrap_or(body), body)
+    }
+
+    fn params(&self, d: &Def, to: usize) -> Vec<ParamDef> {
+        // `f(double precision)` has a type of two words and no name.
+        const TYPES: &[&str] = &["BIT", "CHARACTER", "DOUBLE", "TIME", "TIMESTAMP"];
+        let from = d.next + usize::from(self.punct(d.next, b'('));
+        // T-SQL's `@a int WITH RECOMPILE` before the body.
+        let to = match from > d.next {
+            true => to,
+            false => (from..to).find(|&j| self.is(j, &["WITH"])).unwrap_or(to),
         };
         (self.items(from, to).into_iter())
-            .filter(|&(a, _)| self.kind(a) == Some(Kind::Var))
-            .map(|(a, b)| ParamDef {
-                mode: "",
-                name: self.slice(a, a),
-                type_ref: self.type_at(self.past(a + 1, &["AS"]), b),
-                is_variadic: false,
-                is_optional: false,
+            .map(|(a, b)| (self.past(a, &["IN", "INOUT", "OUT", "VARIADIC"]), b))
+            .filter(|&(a, b)| a < b)
+            .map(|(a, b)| {
+                let named = self.kind(a) == Some(Kind::Var)
+                    || matches!(self.kind(a + 1), Some(Kind::Word | Kind::Quoted))
+                        && a + 1 < b
+                        && !self.text(a + 1).starts_with(b"[")
+                        && !self.is(a, TYPES)
+                        && !self.is(a + 1, AFTER_TYPE);
+                let of = match named {
+                    true => self.past(a + 1, &["AS"]),
+                    false => a,
+                };
+                ParamDef {
+                    mode: "",
+                    name: if named {
+                        self.slice(a, a)
+                    } else {
+                        String::new()
+                    },
+                    type_ref: self.type_at(of, b),
+                    is_variadic: false,
+                    is_optional: false,
+                }
             })
             .collect()
     }
 
-    /// Adds to `facts` what the grammar lost of this source.
-    pub(super) fn complete(&self, facts: &mut FileFacts) {
-        // The grammar keeps the `#` of `[#Tmp]`, not of `#Tmp`.
-        let key = |name: &str| name.trim_start_matches('#').to_ascii_lowercase();
+    /// The type after `RETURNS` between a routine's parameters and its body.
+    fn returns(&self, from: usize, to: usize) -> Option<TypeRef> {
+        let at = (from..to).find(|&j| self.is(j, &["RETURNS"]))?;
+        let at = self.past(at + 1, &["SETOF"]);
+        if self.is(at, &["TABLE"]) {
+            // PostgreSQL's `RETURNS TABLE (a int)`.
+            let close = self.close(at + 1)?;
+            return Some(TypeRef::from_raw(&self.slice(at + 1, close)));
+        }
+        let words = self.past(self.name(at)?.next, &["PRECISION", "VARYING"]);
+        let end = self.past_parens(words);
+        Some(TypeRef::from_raw(&self.slice(at, end - 1)))
+    }
+
+    /// What the source defines and uses.
+    pub(super) fn facts(&self, path: &Path) -> FileFacts {
+        let mut facts = FileFacts::empty(path, LangId::Sql);
         let lines = Lines::new(self.src);
-        let mut types: HashMap<String, Vec<usize>> = HashMap::new();
-        for (i, t) in facts.types.iter().enumerate() {
-            types.entry(key(&t.name)).or_default().push(i);
-        }
-        let mut routines: HashMap<String, Vec<usize>> = HashMap::new();
-        for (i, s) in facts.symbols.iter().enumerate() {
-            if s.kind == SymbolKind::Function {
-                routines.entry(key(&s.name)).or_default().push(i);
-            }
-        }
-        let mut bodies = Vec::new();
-        let mut twins: Vec<(usize, usize)> = Vec::new();
+        let span = |a: usize, b: usize| lines.span(self.toks[a].start, self.toks[b].end);
+        let head = |a: usize, b: usize| compact_text(&self.slice(a, b));
+        let symbol = |name: &str, owner_type: Option<String>, kind, signature, span| SymbolDef {
+            name: name.to_string(),
+            owner_type,
+            trait_name: None,
+            kind,
+            params: Vec::new(),
+            return_type: None,
+            signature,
+            span,
+            locals: Vec::new(),
+            decl: Default::default(),
+        };
         for d in self.defs() {
-            let (start, end) = (self.toks[d.first].start, self.toks[d.last].end);
-            let span = lines.span(start, end);
-            let own = |s: &Span| start <= s.start_byte && s.start_byte < end;
-            if d.kind == DefKind::Routine {
-                let named = routines.entry(key(&d.name)).or_default();
-                let found = (named.iter().copied()).find(|&i| own(&facts.symbols[i].span));
-                let at = found.unwrap_or(facts.symbols.len());
-                if found.is_none() {
-                    named.push(at);
-                    let head = &self.src[start..end];
-                    facts.symbols.push(SymbolDef {
-                        name: d.name.clone(),
-                        owner_type: d.schema.clone(),
-                        trait_name: None,
-                        kind: SymbolKind::Function,
-                        params: Vec::new(),
-                        return_type: None,
-                        signature: compact_text(&String::from_utf8_lossy(head)),
-                        span,
-                        locals: Vec::new(),
-                        decl: Default::default(),
-                    });
-                }
-                // The grammar may read one routine as two, the second cut short.
-                named.retain(|&i| {
-                    let twin = i > at && own(&facts.symbols[i].span);
-                    if twin {
-                        twins.push((i, at));
+            let whole = span(d.first, d.last);
+            let kind = match d.kind {
+                DefKind::Alter => {
+                    let line = head(d.first, d.last);
+                    let variable = SymbolKind::Variable;
+                    facts
+                        .symbols
+                        .push(symbol(&d.name, None, variable, line, whole));
+                    for (a, b) in self.added(&d) {
+                        let column = unquote_ident(&self.slice(a, a));
+                        let line = format!("ADD {}", head(a, b - 1));
+                        let table = Some(d.name.clone());
+                        let column = symbol(&column, table, variable, line, span(a, b - 1));
+                        facts.symbols.push(column);
                     }
-                    !twin
-                });
-                let sym = &mut facts.symbols[at];
-                sym.name.clone_from(&d.name);
-                if sym.span.end_byte < end {
-                    sym.span = span;
+                    continue;
                 }
-                let params = self.params(&d);
-                if sym.params.len() < params.len() {
-                    sym.params = params;
+                DefKind::Index => {
+                    let head = head(d.first, d.last);
+                    let index = symbol(&d.name, None, SymbolKind::Function, head, whole);
+                    facts.symbols.push(index);
+                    continue;
                 }
-                bodies.push((at, start, end));
-                continue;
-            }
-            let fields = match d.kind {
-                DefKind::View => Vec::new(),
-                _ => self.columns(&d, &lines),
+                DefKind::Routine => {
+                    let (params, body) = self.head(&d);
+                    let head = head(d.first, body - 1);
+                    facts.symbols.push(SymbolDef {
+                        params: self.params(&d, params),
+                        return_type: self.returns(params, body),
+                        ..symbol(&d.name, d.schema, SymbolKind::Function, head, whole)
+                    });
+                    continue;
+                }
+                DefKind::View => TypeKind::Interface,
+                DefKind::TableType => TypeKind::TypeAlias,
+                DefKind::Table => TypeKind::Struct,
             };
-            let named = types.entry(key(&d.name)).or_default();
-            let found = (named.iter().copied()).find(|&i| own(&facts.types[i].span));
-            let at = found.unwrap_or_else(|| {
-                facts.types.push(TypeDef {
-                    name: d.name.clone(),
-                    kind: match d.kind {
-                        DefKind::View => TypeKind::Interface,
-                        DefKind::TableType => TypeKind::TypeAlias,
-                        _ => TypeKind::Struct,
-                    },
-                    supertypes: Vec::new(),
-                    fields: Vec::new(),
-                    span,
-                    schema: d.schema.clone(),
-                });
-                named.push(facts.types.len() - 1);
-                facts.types.len() - 1
+            facts.types.push(TypeDef {
+                fields: match d.kind {
+                    DefKind::View => Vec::new(),
+                    _ => self.columns(&d, &lines),
+                },
+                name: d.name,
+                kind,
+                // A foreign key inherits nothing: it is a use.
+                supertypes: Vec::new(),
+                span: whole,
+                schema: d.schema,
             });
-            let t = &mut facts.types[at];
-            t.name.clone_from(&d.name);
-            if t.span.end_byte < end {
-                t.span = span;
-            }
-            if t.fields.len() < fields.len() {
-                t.fields = fields;
-            }
         }
-        let bodies = Holders::new(bodies.into_iter());
-        for c in facts
-            .calls
-            .iter_mut()
-            .filter(|c| c.enclosing_symbol.is_none())
-        {
-            c.enclosing_symbol = bodies.first(c.byte_offset);
-        }
-        merge_symbols(facts, &twins);
-        for c in &mut facts.calls {
-            if c.callee_name.starts_with('#') {
-                c.callee_name = c.callee_name.trim_start_matches('#').to_string();
-            }
-        }
-        let known: HashSet<usize> = facts.calls.iter().map(|c| c.byte_offset).collect();
-        let owners = Owners::new(facts);
-        for r in (self.refs().into_iter()).filter(|r| !known.contains(&r.start)) {
+        let owners = Owners::new(&facts);
+        for r in self.refs() {
             let receiver = r.schema.map(ReceiverExpr::Ident);
-            let site = owners.site(facts, &lines, r.start, r.name, receiver);
+            let site = owners.site(&facts, &lines, r.start, r.name, receiver);
             facts.calls.push(site);
         }
+        facts
     }
 
     /// Whether token `i`, outside parentheses, starts a statement.
@@ -950,32 +1263,6 @@ impl<'a> Scan<'a> {
     }
 }
 
-/// Drops each first symbol of `twins`; its calls are the second's.
-fn merge_symbols(facts: &mut FileFacts, twins: &[(usize, usize)]) {
-    if twins.is_empty() {
-        return;
-    }
-    let mut kept = vec![true; facts.symbols.len()];
-    for (twin, _) in twins {
-        kept[*twin] = false;
-    }
-    let mut to: Vec<usize> = Vec::with_capacity(kept.len());
-    let mut next = 0;
-    for k in &kept {
-        to.push(next);
-        next += usize::from(*k);
-    }
-    // Backwards: the symbol a twin went to may itself be a later routine's twin.
-    for (twin, at) in twins.iter().rev() {
-        to[*twin] = to[*at];
-    }
-    let mut keep = kept.iter();
-    facts.symbols.retain(|_| keep.next() == Some(&true));
-    for c in &mut facts.calls {
-        c.enclosing_symbol = c.enclosing_symbol.map(|i| to[i]);
-    }
-}
-
 /// Spans of indexed definitions, to find the first that holds a byte without reading them all.
 struct Holders {
     /// Start, end and index, by start.
@@ -1021,7 +1308,8 @@ impl Owners {
             .filter(|(_, s)| s.kind == SymbolKind::Function)
             .map(|(i, s)| at(i, &s.span));
         let views = (facts.types.iter().enumerate())
-            .filter(|(_, t)| t.kind == TypeKind::Interface)
+            // A view, and a table made by a query.
+            .filter(|(_, t)| t.kind == TypeKind::Interface || t.fields.is_empty())
             .map(|(i, t)| at(i, &t.span));
         Self {
             routines: Holders::new(routines),

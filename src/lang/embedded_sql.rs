@@ -5,8 +5,8 @@
 
 use tree_sitter::Node;
 
-use crate::ir::{CallSite, FileFacts, LangId, ReceiverExpr, SqlForm, SqlUse};
-use crate::lang::sql::embedded_calls;
+use crate::ir::{CallSite, FileFacts, LangId, SqlForm, SqlUse};
+use crate::lang::sql::parses;
 use crate::lang::sql_scan::{Scan, SqlRef};
 
 fn is_string(lang: LangId, kind: &str) -> bool {
@@ -250,9 +250,9 @@ fn names(text: &[u8]) -> Vec<SqlUse> {
         return Vec::new();
     }
     // "Select a year, then a month from Report" has the shape, but is no statement.
-    let parsed = embedded_calls(text);
+    let parsed = parses(text);
     let form = match verb {
-        _ if parsed.is_none() => SqlForm::Weak,
+        _ if !parsed => SqlForm::Weak,
         _ if shaped => SqlForm::Statement,
         Some((_, true)) => SqlForm::Named,
         _ => SqlForm::Weak,
@@ -263,36 +263,13 @@ fn names(text: &[u8]) -> Vec<SqlUse> {
         SqlForm::Weak if called || r.schema.is_some() && text[r.start] == b'[' => SqlForm::Named,
         _ => form,
     };
-    let mut out: Vec<_> = (scan.refs().into_iter())
+    (scan.refs().into_iter())
         .filter(|r| scan.ends_as_sql(r))
         .map(|r| {
             let form = form_of(&r);
             named(r, form)
         })
-        .collect();
-    if shaped {
-        for call in parsed.unwrap_or_default() {
-            if !(out.iter()).any(|u| u.site.byte_offset == call.byte_offset) {
-                let schema = match call.receiver {
-                    Some(ReceiverExpr::Ident(s)) => Some(s),
-                    _ => None,
-                };
-                out.push(SqlUse {
-                    site: CallSite {
-                        receiver: None,
-                        enclosing_symbol: None,
-                        enclosing_type: None,
-                        args: Vec::new(),
-                        ..call
-                    },
-                    schema,
-                    form,
-                    routine: false,
-                });
-            }
-        }
-    }
-    out
+        .collect()
 }
 
 /// The longest string read as an object's name: `[database].[schema].[name]`.

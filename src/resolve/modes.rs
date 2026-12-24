@@ -98,8 +98,10 @@ impl QuerySession {
 
         if !type_defs.is_empty()
             && sym_defs.iter().all(|d| {
-                // A `describe('UserService')` test block is titled by the type but owns nothing.
+                // A `describe('UserService')` test block is titled by the type but owns nothing;
+                // `ALTER TABLE orders ..` is the table's.
                 d.def.kind == SymbolKind::Test
+                    || self.is_sql_alter(d)
                     || d.def
                         .owner_type
                         .as_deref()

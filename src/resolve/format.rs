@@ -1,3 +1,4 @@
+use super::sql::is_sql_path;
 use super::*;
 use crate::lang::sql_scan::Scan;
 
@@ -87,6 +88,10 @@ impl ExploreResult {
             let _ = writeln!(out, "> Note: {note}");
         }
 
+        // `ALTER TABLE orders ..` beside the table: what it changes, not a member.
+        let (altered, members): (Vec<_>, Vec<_>) = (self.defs.iter()).partition(|d| {
+            d.kind == "variable" && d.owner_type.is_none() && is_sql_path(Path::new(&d.path))
+        });
         if !self.types.is_empty()
             || (!self.defs.is_empty() && self.result_kind != ResultKind::TypeUsages)
         {
@@ -150,20 +155,26 @@ impl ExploreResult {
                         self.trunc_suffix(&self.truncated_defs)
                     );
                 }
-            } else if self.total_types > self.types.len() {
-                let _ = writeln!(
-                    out,
-                    "- ... ({} more defs truncated by max_results={}{})",
-                    self.total_types - self.types.len(),
-                    self.max_results,
-                    self.trunc_suffix(&self.truncated_defs)
-                );
+            } else {
+                for d in &altered {
+                    let place = lines(d.start_line, d.end_line);
+                    let _ = writeln!(out, "- {}{place} `{}`", at(&d.path), d.signature);
+                }
+                let shown = self.types.len() + altered.len();
+                if self.total_types > shown {
+                    let _ = writeln!(
+                        out,
+                        "- ... ({} more defs truncated by max_results={}{})",
+                        self.total_types - shown,
+                        self.max_results,
+                        self.trunc_suffix(&self.truncated_defs)
+                    );
+                }
             }
         }
-        if self.result_kind == ResultKind::TypeUsages && !self.defs.is_empty() {
+        if self.result_kind == ResultKind::TypeUsages && !members.is_empty() {
             out.push_str("\n## Members\n");
-            let shown: Vec<String> = self
-                .defs
+            let shown: Vec<String> = members
                 .iter()
                 .take(MAX_TYPE_COMPACT_MEMBERS)
                 .map(|d| format!("{}:{}", d.name, d.start_line))
@@ -630,6 +641,9 @@ impl QuerySession {
         result_kind: ResultKind,
     ) -> ExploreResult {
         let is_type_query = result_kind == ResultKind::TypeUsages;
+        let altered = (defs.iter())
+            .filter(|d| is_type_query && self.is_sql_alter(d))
+            .count();
         let mut total_lines = 0usize;
         let (mut defs, mut type_defs, mut calls) =
             (defs.to_vec(), type_defs.to_vec(), calls.to_vec());
@@ -848,7 +862,7 @@ impl QuerySession {
             query: raw_query.to_string(),
             symbol: symbol_label.to_string(),
             total_defs: defs.len() + type_defs.len(),
-            total_types: type_defs.len(),
+            total_types: type_defs.len() + altered,
             total_calls: calls.len(),
             filtered_out,
             unresolved_out: 0,

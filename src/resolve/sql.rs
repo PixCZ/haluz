@@ -47,7 +47,11 @@ pub(super) fn sql_change(src: &str, at: usize) -> Option<&'static str> {
             ];
             !skip.contains(&w.as_str())
         });
-    let (what, verb) = (words.next()?, words.next()?);
+    let what = words.next()?;
+    if what == "TRUNCATE" {
+        return Some("truncates");
+    }
+    let verb = words.next()?;
     match (what.as_str(), verb.as_str()) {
         ("FUNCTION" | "PROC" | "PROCEDURE" | "TABLE" | "TRIGGER" | "VIEW", verb) => match verb {
             "DROP" => Some("drops"),
@@ -86,7 +90,16 @@ pub(crate) fn is_sql_change(reason: &str) -> bool {
     matches!(reason, "drops" | "alters" | "truncates")
 }
 
+pub(super) fn is_sql_path(path: &Path) -> bool {
+    for_path(path).is_some_and(|l| l.id() == LangId::Sql)
+}
+
 impl QuerySession {
+    /// Whether `d` is an `ALTER TABLE` statement.
+    pub(super) fn is_sql_alter(&self, d: &MatchedDef) -> bool {
+        d.def.kind == SymbolKind::Variable && d.def.owner_type.is_none() && is_sql_path(&d.path)
+    }
+
     /// The rows of `symbol` (of schema `owner`) named in the strings of `candidates`. A string
     /// that may be prose or a plain key counts only where loaded SQL defines the name.
     pub(super) fn sql_string_uses(

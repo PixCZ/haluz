@@ -10661,3 +10661,21 @@ fn impact_of_a_recreated_procedure_counts_its_callers_only() {
     assert!(!text.contains("DROP PROCEDURE"), "{text}");
     assert!(text.contains("4 SQL statement(s) that drop"), "{text}");
 }
+
+/// `TRUNCATE` empties the table as a `DELETE` does; dropping the table is no use of it.
+#[test]
+fn impact_counts_a_truncate_as_a_caller() {
+    let fx = TempFixture::new("sql_truncate");
+    fx.write(
+        "a.sql",
+        "CREATE TABLE dbo.Orders (Id int)\nGO\nCREATE PROCEDURE dbo.Clear_All AS\nTRUNCATE TABLE dbo.Orders\nGO\nDROP TABLE dbo.Orders\nGO\n",
+    );
+    let out = Command::new(haluz_bin())
+        .args(["impact", "Orders", "--path"])
+        .arg(fx.path())
+        .output()
+        .expect("run haluz");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("Direct callers: 1 "), "{text}");
+    assert!(text.contains("a.sql:4 `dbo.Clear_All`"), "{text}");
+}

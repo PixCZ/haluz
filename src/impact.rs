@@ -689,16 +689,17 @@ fn run_lookup(query: &str, root: &Path) -> Result<ExploreResult, String> {
         include_source: false,
     };
     let mut res = with_explicit_members(|| explore_in_root(&req))?;
-    // `DROP PROCEDURE x` in a migration calls nothing.
+    // `DROP PROCEDURE x` in a migration calls nothing; `TRUNCATE TABLE x` writes its data.
+    let changes = |c: &CallResult| is_sql_change(&c.reason) && c.reason != "truncates";
     let rows = |r: &ExploreResult| r.calls.len() + r.test_calls.len();
     let listed = rows(&res);
-    res.calls.retain(|c| !is_sql_change(&c.reason));
-    res.test_calls.retain(|c| !is_sql_change(&c.reason));
+    res.calls.retain(|c| !changes(c));
+    res.test_calls.retain(|c| !changes(c));
     let changes = listed - rows(&res);
     res.total_calls = res.total_calls.saturating_sub(changes);
     if changes > 0 && res.uses_note.is_none() {
         res.uses_note = Some(format!(
-            "{changes} SQL statement(s) that drop, alter or truncate it are not counted as callers"
+            "{changes} SQL statement(s) that drop or alter it are not counted as callers"
         ));
     }
     Ok(res)
