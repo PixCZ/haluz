@@ -634,17 +634,11 @@ pub fn mentioned_words<'w>(
 }
 
 /// Source files of the active `with_scan_cache` corpus, walked once per cache; `None` outside one.
+/// Also those of other extensions than asked for: a TypeScript import may name a `.vue` file.
 pub fn cached_source_files(root: &Path, extensions: &[&str]) -> Option<Vec<PathBuf>> {
     let snapshot = cache_snapshot_for(root, extensions)?;
     let corpus = cache_ensure_corpus(root, &snapshot);
-    let filter = snapshot.ext_filter(extensions);
-    let files = corpus.files.iter().map(|(p, _)| p);
-    Some(
-        files
-            .filter(|p| filter.is_none_or(|exts| path_has_ext(p, exts)))
-            .cloned()
-            .collect(),
-    )
+    Some(corpus.files.iter().map(|(p, _)| p.clone()).collect())
 }
 
 /// Discovers source files (once per cache) and scans any uncached regex patterns in batched
@@ -828,6 +822,7 @@ pub fn scan_owner_and_symbol(
     let owner = find_candidate_files(root, owner_pat, extensions, usize::MAX)?.files;
     let mut symbol_only = find_candidate_files(root, symbol_pat, extensions, usize::MAX)?.files;
     let mut source_files = cached_source_files(root, extensions).unwrap_or_default();
+    source_files.retain(|p| path_has_ext(p, extensions));
     if let Some((file, _)) =
         pinned_unwalked(root, extensions, |f| source_files.iter().any(|p| p == f))
     {
@@ -890,6 +885,9 @@ pub fn filter_paths_matching(
     pattern: &str,
     max_files: usize,
 ) -> Result<Vec<PathBuf>, String> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
     let matcher = Matcher::new(pattern)?;
     let corpus = cache_current_corpus().unwrap_or_default();
     let state = |path: &PathBuf| {

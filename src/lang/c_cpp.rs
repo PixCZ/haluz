@@ -900,6 +900,8 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
             node_text(node.child_by_field_name("field")?, src),
         )),
         "identifier" => Some(TypeSource::Alias(node_text(node, src).to_string())),
+        // `R"(..)"` converts to more than the `String` the resolver would hold it to.
+        "raw_string_literal" => None,
         _ => parse_literal(node).map(TypeSource::Literal),
     }
 }
@@ -973,6 +975,7 @@ fn parse_args(args: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
         "new_expression" => arg
             .child_by_field_name("type")
             .map(|t| ArgExpr::Constructed(written_type(t, src))),
+        "raw_string_literal" => Some(ArgExpr::Unknown),
         _ => None,
     })
 }

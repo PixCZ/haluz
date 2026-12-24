@@ -18822,6 +18822,59 @@ class Loader {
             Has("user-card", ":id=\"1\"", "exact"),
         ],
     },
+    // What a string interpolator returns is its own business.
+    Case {
+        lang: "scala-interpolator-is-no-string",
+        files: &[(
+            "Db.scala",
+            "class Fragment {\n  def update(): Int = 1\n}\nclass Db {\n  def run(f: Fragment): Int = 1\n}\nclass Repo(db: Db) {\n  def go(id: Int): Unit = {\n    val q = sql\"delete $id\"\n    q.update() // s-value\n    db.run(sql\"select $id\") // s-arg\n  }\n}\n",
+        )],
+        checks: &[
+            Has("Fragment.update", "// s-value", ""),
+            Has("Db.run(Fragment)", "// s-arg", ""),
+        ],
+    },
+    // A number is an `Int`, a `Long` or an `Any` by its use.
+    Case {
+        lang: "kotlin-number-fits-many-types",
+        files: &[(
+            "Repo.kt",
+            "class Repo {\n    fun save(x: Any) {}\n    fun wait(ms: Long) {}\n}\nfun Int.toPx(): Int = this\nfun go(r: Repo) {\n    val n = 16\n    n.toPx() // k-value\n    r.save(5) // k-any\n    r.wait(5) // k-long\n    r.save(1.5) // k-float\n}\n",
+        )],
+        checks: &[
+            Has("toPx", "// k-value", ""),
+            Has("Repo.save(Any)", "// k-any", ""),
+            Has("Repo.save(Any)", "// k-float", ""),
+            Has("Repo.wait(Long)", "// k-long", ""),
+        ],
+    },
+    Case {
+        lang: "cpp-raw-string-is-a-char-pointer",
+        files: &[(
+            "p.cpp",
+            "class Parser {\npublic:\n  int parse(const char* s) { return 1; }\n};\nint go(Parser p) {\n  return p.parse(R\"({\"a\": 1})\"); // c-raw\n}\n",
+        )],
+        checks: &[Has("Parser.parse(const char*)", "// c-raw", "")],
+    },
+    // The files an import may name are not only those of the asking language.
+    Case {
+        lang: "ts-alias-import-of-a-vue-file",
+        files: &[
+            (
+                "src/Gate.vue",
+                "<script lang=\"ts\">\nexport class Door { open(): void {} }\nexport const gate = new Door();\n</script>\n",
+            ),
+            (
+                "src/other.ts",
+                "export class Lid { open(): void {} }\nexport const gate = new Lid();\n",
+            ),
+            (
+                "src/main.ts",
+                "import { gate } from '@/Gate';\ngate.open(); // v-alias\n",
+            ),
+        ],
+        checks: &[Has("Door.open", "// v-alias", "exact")],
+    },
 ];
 
 const HIERARCHY: &[Case] = &[

@@ -769,6 +769,8 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
             node_text(node.child_by_field_name("field")?, src),
         )),
         "identifier" => Some(TypeSource::Alias(node_text(node, src).to_string())),
+        // `sql"..."` is what its interpolator returns.
+        "interpolated_string_expression" => None,
         _ => parse_literal(node).map(TypeSource::Literal),
     }
 }
@@ -822,6 +824,7 @@ fn parse_arg(node: Node<'_>, src: &[u8]) -> ArgExpr {
             .named_child(0)
             .map(|t| ArgExpr::Constructed(written_type(t, src)))
             .unwrap_or(ArgExpr::Unknown),
+        "interpolated_string_expression" => ArgExpr::Unknown,
         _ => parse_literal(arg).map_or(ArgExpr::Unknown, ArgExpr::Literal),
     }
 }

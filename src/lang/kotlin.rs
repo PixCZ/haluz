@@ -1151,6 +1151,8 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
             node_text(node.named_child(1)?, src).trim_start_matches('.'),
         )),
         "identifier" => Some(TypeSource::Alias(node_text(node, src).to_string())),
+        // A number is an `Int` or a `Long` by its use, and also a `Number` or a `Comparable`.
+        "number_literal" | "float_literal" => None,
         _ => parse_literal(node).map(TypeSource::Literal),
     }
 }
@@ -1223,6 +1225,7 @@ fn parse_args(args: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
             .map(|c| node_text(c, src))
             .filter(|name| name.starts_with(char::is_uppercase))
             .map(|name| ArgExpr::Constructed(name.to_string())),
+        "number_literal" | "float_literal" => Some(ArgExpr::Unknown),
         _ => None,
     })
 }

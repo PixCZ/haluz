@@ -1601,7 +1601,8 @@ pub fn receiver_link() -> Option<ReceiverLink> {
     })
 }
 
-/// The literal a node is, in any of the grammars: none of these kinds means two things.
+/// The literal a node is, in any of the grammars. Where a kind does not settle the type in one
+/// language (Scala's `sql"..."`), that language's reader takes it before asking here.
 fn parse_literal(node: Node<'_>) -> Option<PrimitiveType> {
     Some(match node.kind() {
         // C, C++, TS and JS have one kind for whole and real numbers.
