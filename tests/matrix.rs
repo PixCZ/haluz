@@ -12953,6 +12953,196 @@ class Shipper {
         ],
     },
     Case {
+        lang: "scala-end-lines",
+        files: &[(
+            "Svc.scala",
+            r#"class Svc {
+  def getIssue(id: Int): Int =
+    id + 1
+
+  // Opens it.
+  def getOpen(id: Int): Int =
+    id + 2
+  def text(id: Int): String = s"""${id}
+    end"""
+}
+
+/** Uses it. */
+class User(s: Svc) { def a(): Int = s.getIssue(1) }
+"#,
+        )],
+        checks: &[
+            Def("Svc.getIssue", "Svc.scala:2-3 "),
+            Def("Svc.getOpen", "Svc.scala:6-7 "),
+            Def("Svc.text", "Svc.scala:8-9 "),
+            Def("Svc", "Svc.scala:1-10 "),
+        ],
+    },
+    Case {
+        lang: "scala-member-values",
+        files: &[(
+            "Dir.scala",
+            r#"object Directory {
+  val Home: String = "/home"
+  lazy val DatabaseHome = Home + "/data"
+  def dataFile(n: String): String = DatabaseHome + "/" + n // v-read
+}
+class Pool { def close(): Unit = () }
+class Other { def close(): Unit = () }
+class Holder {
+  private val pool: Pool = new Pool
+  var spare = new Other
+  def go(): Unit = {
+    pool.close() // v-typed
+    spare.close() // v-new
+  }
+}
+trait Audit { def log(): Unit = () }
+class Mixed {
+  val svc = new Pool with Audit
+  def go(): Unit = svc.log() // v-mixed
+}
+case class Row(
+  spareId: Int,
+  name: String
+)
+class Table { val spareId = 1 }
+"#,
+        )],
+        checks: &[
+            Def("Directory.DatabaseHome", "lazy val DatabaseHome"),
+            Def("Dir.scala", "`var spare = new Other`"),
+            Has("Directory.DatabaseHome", "// v-read", "Directory"),
+            Has("Pool.close", "// v-typed", "exact"),
+            Not("Other.close", "// v-typed", ""),
+            Has("Other.close", "// v-new", "exact"),
+            Not("Pool.close", "// v-new", ""),
+            // An object of several types is not of the first one alone.
+            Has("Audit.log", "// v-mixed", ""),
+            // A constructor parameter stays a definition beside a `val` of its name.
+            Def("spareId", "[Row]"),
+            Def("spareId", "[Table]"),
+        ],
+    },
+    Case {
+        lang: "scala-calls-without-parentheses",
+        files: &[(
+            "Main.scala",
+            r#"class Cart(items: List[Int]) {
+  def total: Int = items.sum
+  def load(id: Int): Int = id
+  def half: Int = total / 2 // n-bare
+}
+class Other { def total: Int = 0 }
+class Shop(c: Cart) {
+  def label(): String = s"total ${c.total}" // n-interp
+  def big: Boolean = c.total > 100 // n-cond
+  def infix: Int = c load 7 // n-infix
+  def all(cs: List[Cart]): Int = cs.map(_.total).sum // n-lambda
+  def local: Int = {
+    val total = 3
+    total + 1 // n-local
+  }
+}
+"#,
+        )],
+        checks: &[
+            Has("Cart.total", "// n-bare", "exact"),
+            Has("Cart.total", "// n-interp", "exact"),
+            Has("Cart.total", "// n-cond", "exact"),
+            Has("Cart.load", "// n-infix", "exact"),
+            Not("Cart.total", "// n-lambda", "exact"),
+            Not("Cart.total", "// n-local", ""),
+            Not("Other.total", "// n-cond", ""),
+        ],
+    },
+    Case {
+        lang: "scala-extensions-and-givens",
+        files: &[(
+            "Ext.scala",
+            r#"object Opts {
+  extension (opt: String) {
+    def noDashes: String = opt.stripPrefix("--")
+    def dashes(n: Int): String = "-" * n + opt
+  }
+  extension (n: Int)
+    def squared(): Int = n * n
+    def cubed(): Int = n * n * n
+  given byLength: Ordering[Array[Int]] = Ordering.by(_.length)
+}
+class Use {
+  import Opts.*
+  def a(s: String): String = s.dashes(2) // e-second
+  def b(s: String): String = s.noDashes // e-bare
+  def c(n: Int): Int = n.cubed() // e-indented
+}
+"#,
+        )],
+        checks: &[
+            Def("noDashes", "def noDashes"),
+            Def("dashes", "def dashes"),
+            Def("squared", "def squared"),
+            Def("cubed", "def cubed"),
+            Def("byLength", "given byLength"),
+            Has("dashes", "// e-second", ""),
+            Has("noDashes", "// e-bare", ""),
+            Has("cubed", "// e-indented", ""),
+        ],
+    },
+    Case {
+        lang: "scala-placeholder-receiver",
+        files: &[(
+            "Hook.scala",
+            r#"trait IssueHook { def created(id: Int): Unit = () }
+class Reg(hooks: List[IssueHook]) {
+  def one(): Unit = hooks.foreach(_.created(1)) // h-placeholder
+  def two(): Unit = hooks.foreach(h => h.created(2)) // h-named
+}
+"#,
+        )],
+        checks: &[
+            Has("IssueHook.created", "// h-placeholder", ""),
+            Has("IssueHook.created", "// h-named", ""),
+            Not("IssueHook.created", "// h-placeholder", "exact"),
+        ],
+    },
+    Case {
+        lang: "scala-patterns",
+        files: &[(
+            "Ev.scala",
+            r#"sealed trait Event
+case class Placed(id: Int, total: Int) extends Event { def ship(): Unit = () }
+case class Lost(id: Int) extends Event { def ship(): Unit = () }
+case object Closed extends Event
+object Even { def unapply(n: Int): Option[Int] = if (n % 2 == 0) Some(n / 2) else None }
+class Handler {
+  def a(e: Event): Int = e match {
+    case Placed(id, _) => id // m-extract
+    case Closed => 0 // m-object
+    case _ => 1
+  }
+  def b(e: Event): Unit = e match {
+    case p: Placed => // m-typed
+      p.ship() // m-call
+    case _ =>
+  }
+  def c(n: Int): Int = n match {
+    case Even(h) => h // m-unapply
+    case _ => n
+  }
+}
+"#,
+        )],
+        checks: &[
+            Has("Placed", "// m-extract", ""),
+            Has("Placed", "// m-typed", ""),
+            Has("Closed", "// m-object", ""),
+            Has("Even", "// m-unapply", ""),
+            Has("Placed.ship", "// m-call", "exact"),
+            Not("Lost.ship", "// m-call", ""),
+        ],
+    },
+    Case {
         lang: "kotlin-same-named-classes",
         files: &[
             (
