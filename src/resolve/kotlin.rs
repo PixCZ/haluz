@@ -19,6 +19,8 @@ enum LambdaOn {
     /// `(T) -> Unit`: none, `this` stays what it is outside.
     Nothing,
     Type(String),
+    /// Of a function of that name, not surely the one called.
+    Guess(String),
     Unknown,
 }
 
@@ -41,17 +43,42 @@ impl QuerySession {
                 method,
                 arg_count,
                 class,
-                ..
-            } => match self.kotlin_lambda_on(method, *arg_count, class) {
-                LambdaOn::Nothing => return around,
-                LambdaOn::Type(t) => Some((t, "lambda receiver".to_string())),
-                LambdaOn::Unknown => None,
-            },
+                receiver,
+            } => {
+                // The function is itself called on something: its receiver, else the scope around.
+                let callee = CallSite {
+                    callee_name: method.clone(),
+                    ..call.clone()
+                };
+                let on = receiver.as_deref().unwrap_or(outer);
+                let of = self.resolve_receiver_type(path, facts, &callee, on, depth + 1);
+                if let Some((t, _)) = &of {
+                    self.load_files_parallel(&self.files_named(t));
+                }
+                let free = receiver.is_none();
+                let of = of.as_ref().map(|(t, _)| t.as_str());
+                match self.kotlin_lambda_on(method, *arg_count, class, of, free) {
+                    LambdaOn::Nothing => return around,
+                    LambdaOn::Type(t) => {
+                        self.load_files_parallel(&self.files_named(&t));
+                        Some((t, "lambda receiver".to_string()))
+                    }
+                    LambdaOn::Guess(t) => {
+                        Some((format!("{UNDECIDED}.{t}"), "lambda receiver".to_string()))
+                    }
+                    LambdaOn::Unknown => None,
+                }
+            }
             _ => self.resolve_receiver_type(path, facts, call, inner, depth + 1),
         };
         let name = call.callee_name.as_str();
+        let called = (self.sources.get(path))
+            .and_then(|s| s.get(call.byte_offset..)?.strip_prefix(name))
+            .is_some_and(|rest| rest.trim_start_matches(' ').starts_with(['(', '{']));
         let has = |ty: &Option<(String, String)>| {
-            (ty.as_ref()).map_or(Member::Open, |(t, _)| self.kotlin_has_member(t, name))
+            (ty.as_ref()).map_or(Member::Open, |(t, _)| {
+                self.kotlin_has_member(t, name, called)
+            })
         };
         let (own, outside) = (has(&on), has(&around));
         match (own, outside) {
@@ -72,7 +99,24 @@ impl QuerySession {
         }
     }
 
-    fn kotlin_has_member(&self, ty: &str, name: &str) -> Member {
+    /// `called`: the name is written as `name(..)`, which a property answers only with a function.
+    fn kotlin_has_member(&self, ty: &str, name: &str, called: bool) -> Member {
+        let (family, mut open) = self.kotlin_family(ty);
+        let own = |s: &SymbolDef| s.owner_type.as_ref().is_some_and(|o| family.contains(o));
+        for (_, s) in self.named_members(name).filter(|(_, s)| own(s)) {
+            let ty = s.return_type.as_ref().map_or("", |t| t.raw.as_str());
+            if s.kind != SymbolKind::Variable || !called || ty.contains("->") {
+                return Member::Yes;
+            }
+            // Of any other type, `invoke` may be declared.
+            let plain = normalize_type_name(ty);
+            open |= plain != "String" && canonical_primitive_name(&plain).is_none();
+        }
+        if open { Member::Open } else { Member::No }
+    }
+
+    /// `ty` and its supertypes, and whether one of them is not the repository's.
+    fn kotlin_family(&self, ty: &str) -> (HashSet<String>, bool) {
         let mut todo = vec![normalize_type_name(ty)];
         let mut seen: HashSet<String> = HashSet::new();
         let mut open = false;
@@ -80,42 +124,76 @@ impl QuerySession {
             if !seen.insert(t.clone()) {
                 continue;
             }
-            if (self.named_members(name)).any(|(_, s)| s.owner_type.as_deref() == Some(&t)) {
-                return Member::Yes;
-            }
             let defs = self.named_type_defs(&t);
             open |= !(defs.iter()).any(|(_, d)| d.name == t && d.kind != TypeKind::TypeAlias);
             todo.extend((defs.iter()).flat_map(|(_, d)| &d.supertypes).cloned());
         }
-        if open { Member::Open } else { Member::No }
+        (seen, open)
     }
 
     /// The receiver of the lambda that the loaded functions named `function` take as the parameter
-    /// `name`, else as the `nth` one (from 1), else as the last.
-    fn kotlin_lambda_on(&self, function: &str, nth: usize, name: &str) -> LambdaOn {
-        let mut found: Vec<Option<String>> = (self.named_members(function))
-            .filter(|(f, s)| f.lang == LangId::Kotlin && s.kind != SymbolKind::Variable)
-            .filter_map(|(_, s)| {
-                let param = match (name, nth) {
-                    ("", 0) => s.params.last(),
-                    ("", n) => s.params.get(n - 1),
-                    _ => s.params.iter().find(|p| p.name == name),
-                };
-                let ty = param?.type_ref.as_ref()?;
-                let on = lambda_receiver(&ty.raw)?;
-                // `T.() -> Unit` of a generic function: the call decides.
-                Some(match is_type_param(on) {
-                    true => Some(UNDECIDED.to_string()),
-                    false => Some(on.to_string()).filter(|t| !t.is_empty()),
-                })
-            })
-            .collect();
+    /// `name`, else as the `nth` one (from 1), else as the last. Of the functions, those a call on
+    /// the type `of` may mean, and the ones of no type where `free`.
+    fn kotlin_lambda_on(
+        &self,
+        function: &str,
+        nth: usize,
+        name: &str,
+        of: Option<&str>,
+        free: bool,
+    ) -> LambdaOn {
+        let decided = of.is_some_and(|t| pin_of(t) != Some(UNDECIDED));
+        let family = of.map(|t| self.kotlin_family(t));
+        // Whether the call may mean a function of the type `owner`: surely, perhaps or not.
+        let on_owner = |owner: &str| match &family {
+            _ if is_type_param(owner) => Some(true),
+            Some((types, _)) if types.contains(owner) => Some(decided),
+            // A type outside the repository may extend another such one only.
+            Some((_, open)) if decided && !(*open && self.named_type_defs(owner).is_empty()) => {
+                None
+            }
+            _ => Some(false),
+        };
+        let mut found: Vec<Option<String>> = Vec::new();
+        let mut sure = true;
+        for (f, s) in self.named_members(function) {
+            if f.lang != LangId::Kotlin || s.kind == SymbolKind::Variable {
+                continue;
+            }
+            let param = match (name, nth) {
+                ("", 0) => s.params.last(),
+                ("", n) => s.params.get(n - 1),
+                _ => s.params.iter().find(|p| p.name == name),
+            };
+            let ty = param.and_then(|p| p.type_ref.as_ref());
+            let Some(on) = ty.and_then(|t| lambda_receiver(&t.raw)) else {
+                continue;
+            };
+            let meant = match (extended(s), s.owner_type.as_deref()) {
+                (Some(on), _) if !free => on_owner(on),
+                // An extension called alone is on any of the receivers around.
+                (_, None) => free.then_some(true),
+                (_, Some(owner)) => on_owner(owner),
+            };
+            let Some(meant) = meant else {
+                continue;
+            };
+            sure &= meant;
+            // `T.() -> Unit` of a generic function: the call decides.
+            found.push(match is_type_param(on) {
+                true => Some(UNDECIDED.to_string()),
+                false => Some(on.to_string()).filter(|t| !t.is_empty()),
+            });
+        }
         found.sort();
         found.dedup();
+        let library = PLAIN_LAMBDA.contains(&function);
         match found.as_slice() {
-            [] if PLAIN_LAMBDA.contains(&function) => LambdaOn::Nothing,
+            [] if library => LambdaOn::Nothing,
             [None] => LambdaOn::Nothing,
-            [Some(t)] if t != UNDECIDED => LambdaOn::Type(t.clone()),
+            [Some(t)] if t == UNDECIDED => LambdaOn::Unknown,
+            [Some(t)] if sure => LambdaOn::Type(t.clone()),
+            [Some(t)] if free || !library => LambdaOn::Guess(t.clone()),
             _ => LambdaOn::Unknown,
         }
     }
@@ -166,7 +244,7 @@ impl QuerySession {
         let Some(outer) = self.kotlin_outer(raw_query, ident) else {
             return;
         };
-        let mut starts: HashMap<PathBuf, Vec<usize>> = HashMap::new();
+        let mut by_file: HashMap<PathBuf, (Vec<usize>, Nesting)> = HashMap::new();
         usages.retain_mut(|u| {
             let (Some(facts), Some(src)) = (self.files.get(&u.path), self.sources.get(&u.path))
             else {
@@ -176,9 +254,10 @@ impl QuerySession {
             if !matches!(facts.lang, LangId::Kotlin | LangId::Java) {
                 return true;
             }
-            let starts = starts.entry(u.path.clone()).or_insert_with(|| {
+            let (starts, nesting) = by_file.entry(u.path.clone()).or_insert_with(|| {
                 let after = src.match_indices('\n').map(|(i, _)| i + 1);
-                std::iter::once(0).chain(after).collect()
+                let starts = std::iter::once(0).chain(after).collect();
+                (starts, Nesting::of(facts, src, outer, ident))
             });
             let Some(&start) = starts.get(u.line.saturating_sub(1)) else {
                 return true;
@@ -188,6 +267,7 @@ impl QuerySession {
                 src,
                 outer,
                 ident,
+                nesting,
             }
             .named_at(start, u.reason == "param");
             if meant.is_none() {
@@ -246,6 +326,17 @@ fn lambda_receiver(raw: &str) -> Option<&str> {
     Some(on.split(['<', '?']).next().unwrap_or(on))
 }
 
+/// `Storage` of `fun <T> Storage<T>.update(..)`.
+fn extended(s: &SymbolDef) -> Option<&str> {
+    let at = (s.signature.match_indices(s.name.as_str())).find(|(i, _)| {
+        let after = s.signature.get(i + s.name.len()..).unwrap_or("");
+        after.trim_start().starts_with('(')
+    })?;
+    let on = s.signature.get(..at.0)?.trim_end().strip_suffix('.')?;
+    let on = without_type_args(on.trim_end_matches('?'))?;
+    on.rsplit(|c| !is_ident(c)).next().filter(|o| !o.is_empty())
+}
+
 /// The type directly around `span`.
 fn outer_of<'a>(facts: &'a FileFacts, span: &Span) -> Option<&'a TypeDef> {
     (facts.types.iter())
@@ -254,12 +345,59 @@ fn outer_of<'a>(facts: &'a FileFacts, span: &Span) -> Option<&'a TypeDef> {
         .max_by_key(|t| t.span.start_byte)
 }
 
+/// What `Nested` asks of a file for each usage, read once: a file may hold thousands.
+struct Nesting<'a> {
+    /// The types by position, each with the index of the one directly around it.
+    types: Vec<(&'a TypeDef, Option<usize>)>,
+    /// Those directly around a type `ident`; `None` for one at the top level.
+    holders: HashSet<Option<usize>>,
+    /// `import a.LoginContract.*`
+    opened: bool,
+}
+
+impl<'a> Nesting<'a> {
+    fn of(facts: &'a FileFacts, src: &str, outer: &str, ident: &str) -> Self {
+        let mut sorted: Vec<&TypeDef> = facts.types.iter().collect();
+        sorted.sort_by_key(|t| (t.span.start_byte, std::cmp::Reverse(t.span.end_byte)));
+        let mut types: Vec<(&TypeDef, Option<usize>)> = Vec::new();
+        let mut holders = HashSet::new();
+        for t in sorted {
+            let mut up = types.len().checked_sub(1);
+            while let Some((o, next)) = up.and_then(|i| types.get(i))
+                && o.span.end_byte < t.span.end_byte
+            {
+                up = *next;
+            }
+            if t.name == ident {
+                holders.insert(up);
+            }
+            types.push((t, up));
+        }
+        let opened =
+            (wildcard_imports(src).into_iter()).any(|w| w.rsplit('.').next() == Some(outer));
+        Nesting {
+            types,
+            holders,
+            opened,
+        }
+    }
+
+    /// The types around byte `at` by their index, innermost first.
+    fn around(&self, at: usize) -> impl Iterator<Item = (usize, &'a TypeDef)> {
+        let last = self.types.partition_point(|(t, _)| t.span.start_byte <= at);
+        std::iter::successors(last.checked_sub(1), |&i| self.types.get(i)?.1)
+            .filter_map(|i| Some((i, self.types.get(i)?.0)))
+            .filter(move |(_, t)| at < t.span.end_byte)
+    }
+}
+
 /// The type `ident` nested in `outer`, looked for in one file.
 struct Nested<'a> {
     facts: &'a FileFacts,
     src: &'a str,
     outer: &'a str,
     ident: &'a str,
+    nesting: &'a Nesting<'a>,
 }
 
 impl Nested<'_> {
@@ -279,12 +417,10 @@ impl Nested<'_> {
         let line = rest.lines().next()?;
         if first(line).is_none() {
             // A constant of `enum State` itself; else the row starts a call that names it further on.
-            let own = (self.facts.types.iter())
-                .filter(|t| t.name == self.ident)
-                .filter(|t| t.span.start_byte <= start && start < t.span.end_byte)
-                .max_by_key(|t| t.span.start_byte);
-            if let Some(own) = own {
-                return Some(outer_of(self.facts, &own.span).is_some_and(|o| o.name == self.outer));
+            if let Some((i, _)) = (self.nesting.around(start)).find(|(_, t)| t.name == self.ident) {
+                let up = self.nesting.types.get(i).and_then(|(_, up)| *up);
+                let up = up.and_then(|i| self.nesting.types.get(i));
+                return Some(up.is_some_and(|(o, _)| o.name == self.outer));
             }
         }
         let from = first(rest)?;
@@ -311,9 +447,18 @@ impl Nested<'_> {
         let Some(head) = self.src[..at].trim_end().strip_suffix('.') else {
             return self.in_scope(at, import);
         };
-        let head = head.trim_end();
+        let mut head = without_type_args(head.trim_end())?;
+        // `Host.Companion.Event` is nested in the companion of `Host`.
+        if self.outer != "Companion"
+            && let Some(host) = head.strip_suffix(".Companion")
+        {
+            head = host;
+        }
         let from = head.rfind(|c| !is_ident(c)).map_or(0, |i| i + 1);
         let written = &head[from..];
+        if written.is_empty() {
+            return None;
+        }
         let alias = (self.facts.imports.iter()).find(|i| i.local_name == written);
         let written = alias.map_or(written, |i| i.original_name.as_str());
         // Kotlin takes neither a type alias nor a subclass of `outer` for one here.
@@ -322,39 +467,44 @@ impl Nested<'_> {
 
     /// Without a qualifier at byte `at`; `import` is the file's import of the name.
     fn in_scope(&self, at: usize, import: Option<&Import>) -> Option<bool> {
-        let types = &self.facts.types;
-        let mut around: Vec<&TypeDef> = (types.iter())
-            .filter(|t| t.span.start_byte <= at && at < t.span.end_byte)
-            .collect();
-        around.sort_by_key(|t| std::cmp::Reverse(t.span.start_byte));
-        let declared: Vec<Option<&TypeDef>> = (types.iter())
-            .filter(|t| t.name == self.ident)
-            .map(|t| outer_of(self.facts, &t.span))
-            .collect();
-        for t in &around {
-            let inside = |o: &&TypeDef| o.span.start_byte == t.span.start_byte && o.name == t.name;
-            if (declared.iter().flatten()).any(inside) {
-                return Some(t.name == self.outer);
-            }
+        let around: Vec<(usize, &TypeDef)> = self.nesting.around(at).collect();
+        let holder = (around.iter()).find(|(i, _)| self.nesting.holders.contains(&Some(*i)));
+        if let Some((_, t)) = holder {
+            return Some(t.name == self.outer);
         }
         // A superclass hands its nested types down.
-        if (around.iter()).any(|t| t.supertypes.iter().any(|s| s == self.outer)) {
+        if (around.iter()).any(|(_, t)| t.supertypes.iter().any(|s| s == self.outer)) {
             return None;
         }
         if let Some(i) = import {
             return Some(i.module_path.rsplit('.').nth(1) == Some(self.outer));
         }
-        if declared.iter().any(Option::is_none) {
+        if self.nesting.holders.contains(&None) {
             return Some(false);
         }
-        let opened = |w: &str| w.rsplit('.').next() == Some(self.outer);
-        if wildcard_imports(self.src).into_iter().any(opened) {
+        if self.nesting.opened {
             return Some(true);
         }
         // A superclass outside this file may declare or inherit the name.
-        let inherits = around.iter().any(|t| !t.supertypes.is_empty());
+        let inherits = around.iter().any(|(_, t)| !t.supertypes.is_empty());
         if inherits { None } else { Some(false) }
     }
+}
+
+/// `Box` of `Box<Map<String, Int>>`; `None` where the brackets do not close.
+fn without_type_args(text: &str) -> Option<&str> {
+    let mut depth = 0usize;
+    for (i, c) in text.char_indices().rev() {
+        match c {
+            '>' => depth += 1,
+            '<' => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+        if depth == 0 {
+            return Some(if c == '<' { text[..i].trim_end() } else { text });
+        }
+    }
+    None
 }
 
 /// How far the signature goes whose parameter list `text` starts in: to its body or the end of

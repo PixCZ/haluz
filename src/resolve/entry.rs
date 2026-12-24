@@ -972,8 +972,15 @@ pub(super) fn explore_at_root_once(
                     res.suggestions.clear();
                 }
             }
+            // Scala `lazy val Orders = TableQuery[Orders]` beside `class Orders`: a use names both.
+            let twin_val = res.total_calls == 0
+                && session.named_members(&symbol).any(|(f, s)| {
+                    f.lang == LangId::Scala
+                        && s.kind == SymbolKind::Variable
+                        && s.owner_type == owner_type
+                });
             // `Storage.Builder`: a nested type, not a member.
-            if res.total_defs == 0
+            if (res.total_defs == 0 || twin_val)
                 && (res.total_calls == 0 || session.kotlin_nested(owner_type.as_deref(), &symbol))
                 && arg_types.is_none()
                 && starts_uppercase(&symbol)
@@ -986,6 +993,7 @@ pub(super) fn explore_at_root_once(
                     req.include_source,
                 )?;
                 let mut nested = nested;
+                let mut rivals: HashSet<String> = HashSet::new();
                 // `StatusA.Converter`: only the `Converter` that sits inside `StatusA`.
                 if let Some(owner) = owner_type.as_deref() {
                     let mut owner_spans: Vec<(String, usize, usize)> = Vec::new();
@@ -1005,6 +1013,9 @@ pub(super) fn explore_at_root_once(
                             let kept = owner_spans.iter().any(|(p, from, to)| {
                                 *p == t.path && *from <= t.start_line && t.end_line <= *to
                             });
+                            if !kept {
+                                rivals.insert(t.path.clone());
+                            }
                             for left in nested.unclassified.iter_mut().filter(|_| !kept) {
                                 left.restore(&path_under(&session.root, &t.path), t.start_line);
                             }
@@ -1026,7 +1037,13 @@ pub(super) fn explore_at_root_once(
                         nested.truncated_defs.clear();
                     }
                 }
-                if !nested.types.is_empty() {
+                if !nested.types.is_empty() && twin_val {
+                    // A file with a type of the name of its own may mean that one.
+                    for c in (nested.calls.iter_mut()).filter(|c| rivals.contains(&c.path)) {
+                        c.confidence = "probable";
+                    }
+                    res.absorb(nested);
+                } else if !nested.types.is_empty() {
                     return Ok(nested);
                 }
             }

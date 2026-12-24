@@ -613,7 +613,10 @@ impl QuerySession {
                 return CallVerdict::Drop(false);
             };
             // `carts.Clear()` on a `List<Cart>` is the list's own member, not `Cart.Clear`.
-            if COLLECTION_OWN_METHODS.contains(&call.callee_name.as_str())
+            // Scala: `opt.isEmpty` on an `Option[Cart]` likewise.
+            let of_option = facts.lang == LangId::Scala
+                && SCALA_OPTION_METHODS.contains(&call.callee_name.as_str());
+            if (of_option || COLLECTION_OWN_METHODS.contains(&call.callee_name.as_str()))
                 && self
                     .receiver_declared_type(
                         facts,
@@ -623,7 +626,8 @@ impl QuerySession {
                         recv,
                     )
                     .is_some_and(|raw| {
-                        is_plain_collection(&raw)
+                        (is_plain_collection(&raw)
+                            || of_option && TypeRef::from_raw(&raw).base == "Option")
                             // A repo type named like the collection owns its members.
                             && !owner_type
                                 .is_some_and(|o| eq_name(o, &TypeRef::from_raw(&raw).base, ci))

@@ -25,7 +25,9 @@ use crate::ir::{
 };
 use crate::lang::RUST_PRIMITIVES;
 use crate::resolve::args::{cs_keyword_type, cs_private};
+use crate::resolve::infer::is_type_param;
 use crate::resolve::removed_type;
+use crate::text::is_ident;
 
 /// Java, C#: supertype `sup` as the header of type `name`, whose text is `body`, writes it with a
 /// qualifier (`Outer.Base`), if it does; type arguments and record components are no supertypes.
@@ -716,6 +718,23 @@ impl<'a> Builder<'a> {
         self.arg_depth -= 1;
     }
 
+    /// Dart: whether the repository declares `method<T>` with a result other than `T` (or a
+    /// future of it).
+    fn dart_generic(&self, method: &str) -> bool {
+        let files = self.homes.map_or(&[][..], |h| h.files);
+        let of_param = |raw: &str| {
+            (raw.split(|c: char| !is_ident(c)))
+                .filter(|w| !matches!(*w, "" | "Future" | "FutureOr"))
+                .all(is_type_param)
+        };
+        let generic = |sig: &str| {
+            (sig.split_once(&format!("{method}<"))).is_some_and(|(b, _)| !b.ends_with(is_ident))
+        };
+        (files.iter().flat_map(|(f, _)| &f.symbols))
+            .filter(|m| m.name == method && generic(&m.signature))
+            .any(|m| m.return_type.as_ref().is_none_or(|r| !of_param(&r.raw)))
+    }
+
     /// Whether the file being loaded is C# (in the rules-only mode).
     pub(super) fn is_cs(&self) -> bool {
         self.nominal
@@ -1016,6 +1035,21 @@ impl<'a> Builder<'a> {
                     }
                     None => e,
                 }
+            }
+            // Dart `context.read<T>()`: only a generic method can take the type argument, so one
+            // of the repository that gives anything but its parameter decides.
+            ReceiverExpr::Lookup {
+                receiver,
+                method,
+                arg_count,
+                ..
+            } if self.dart && self.dart_generic(method) => {
+                self.call(receiver.as_deref(), method, s, at, Some(*arg_count))
+            }
+            ReceiverExpr::Lookup { class: t, .. } if self.dart => {
+                let e = self.ty(t, s, at);
+                self.how_ty.insert(e, "type argument");
+                e
             }
             ReceiverExpr::Constructed(t) | ReceiverExpr::Lookup { class: t, .. } => {
                 let e = self.ty(t, s, at);

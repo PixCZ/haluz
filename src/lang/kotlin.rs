@@ -376,7 +376,7 @@ fn walk(
             extract_call(node, src, cur_type, cur_sym, scope, facts);
             let children = named(node);
             let inner = match children.last().map(Node::kind) {
-                Some("annotated_lambda") => lambda_scope(node, src, scope, None),
+                Some("annotated_lambda") => lambda_scope(node, src, cur_type, scope, None),
                 _ => scope.cloned(),
             };
             for child in children {
@@ -393,7 +393,7 @@ fn walk(
                         .last()
                         .is_some_and(|v| v.kind() == "lambda_literal");
                     let inner = match lambda {
-                        true => lambda_scope(node, src, scope, Some((i, arg))),
+                        true => lambda_scope(node, src, cur_type, scope, Some((i, arg))),
                         false => scope.cloned(),
                     };
                     walk(
@@ -869,6 +869,7 @@ pub(crate) const PLAIN_LAMBDA: &[&str] = &[
 fn lambda_scope(
     call: Node<'_>,
     src: &[u8],
+    cur_type: Option<&str>,
     scope: Option<&Arc<ReceiverExpr>>,
     arg: Option<(usize, Node<'_>)>,
 ) -> Option<Arc<ReceiverExpr>> {
@@ -887,12 +888,20 @@ fn lambda_scope(
         _ => return Some(implicit_receiver(ReceiverExpr::Unknown, scope)),
     };
     let name = node_text(name, src);
-    let known = |of: Option<Node<'_>>| {
-        of.and_then(|n| parse_receiver(n, src))
-            .unwrap_or(ReceiverExpr::Unknown)
+    let read = |n: Node<'_>| match operand(n) {
+        // The scope itself would double with each level.
+        this if this.kind() == "this_expression" => {
+            Some(this_receiver(Some(this), src, cur_type, scope))
+                .filter(|r| !matches!(r, ReceiverExpr::Either(..)))
+        }
+        n => parse_receiver(n, src),
     };
+    let known = |of: Option<Node<'_>>| of.and_then(read).unwrap_or(ReceiverExpr::Unknown);
     let made = |t: &str| ReceiverExpr::Constructed(t.to_string());
+    let same_this =
+        |n: Node<'_>| operand(n).kind() == "this_expression" && named(operand(n)).is_empty();
     let inner = match (name, on) {
+        ("apply" | "run" | "runCatching", Some(n)) if same_this(n) => return scope.cloned(),
         ("apply" | "run" | "runCatching", Some(_)) => known(on),
         ("with", None) => known(
             args.and_then(|a| a.named_child(0))
@@ -906,7 +915,7 @@ fn lambda_scope(
         // What the callee's declaration says, when the query reads it, of the parameter of that
         // name (`class`), of that place (`arg_count` - 1) or else of the last one.
         _ => ReceiverExpr::Lookup {
-            receiver: None,
+            receiver: (on.filter(|n| !same_this(*n))).map(|n| Arc::new(known(Some(n)))),
             method: name.to_string(),
             arg_count: arg.map_or(0, |(i, _)| i + 1),
             class: (arg.map(|(_, a)| a).filter(|a| a.named_child_count() > 1))
@@ -938,6 +947,12 @@ fn this_receiver(
         (Some(l), _) if cur_type == Some(l) => ReceiverExpr::This,
         (Some(l), _) if l.starts_with(char::is_uppercase) => ReceiverExpr::Cast(l.to_string()),
         (_, None) => ReceiverExpr::This,
+        // `this@run`: which of several receivers has the label is not read.
+        (Some(_), Some(ReceiverExpr::Either(_, around)))
+            if !matches!(**around, ReceiverExpr::This) =>
+        {
+            ReceiverExpr::Unknown
+        }
         (_, Some(ReceiverExpr::Either(inner, _)))
             if this.is_some() && !matches!(**inner, ReceiverExpr::Lookup { .. }) =>
         {

@@ -1542,15 +1542,8 @@ fn swift_bind(
     let [first, ..] = names else {
         return;
     };
-    // `guard let x = x`, `let x = self.x`: what `x` means without the binding.
-    let own = match &source {
-        Some(TypeSource::Alias(n)) => Some(n),
-        Some(TypeSource::FieldAccess { receiver, field }) => {
-            (*receiver == ReceiverExpr::This).then_some(field)
-        }
-        _ => None,
-    };
-    if own.is_some_and(|n| n == node_text(*first, src)) {
+    // `guard let x = x`: what `x` means without the binding.
+    if matches!(&source, Some(TypeSource::Alias(n)) if n == node_text(*first, src)) {
         return;
     }
     for n in names {
@@ -2192,28 +2185,33 @@ fn dart_type(t: Node<'_>, src: &[u8]) -> Option<TypeRef> {
     Some(TypeRef::from_raw(node_text(t, src)))
 }
 
-/// `ref.read(p)`: the resolver takes these method names for ones that return their receiver
-/// (Rust's `lock().unwrap()`), which no Dart library does.
-// shortcut: hides a repository's own `read()` too; drop this once `PASSTHROUGH` skips Dart.
-fn dart_untyped_lookup(f: Node<'_>, src: &[u8]) -> bool {
-    f.child_by_field_name("property")
-        .is_some_and(|m| matches!(node_text(m, src), "read" | "write" | "lock" | "unwrap"))
-}
-
-/// The type `context.read<T>()` gives: what provider, bloc and Riverpod look `T` up by.
-// shortcut: by name, `read`, `watch` and `of` only; other generic calls need a declaration.
-fn dart_lookup(call: Node<'_>, src: &[u8]) -> Option<String> {
+/// `context.read<T>()`: provider, bloc and Riverpod look `T` up by type; the rules read the call
+/// itself where the repository declares a generic method of that name.
+// shortcut: by name, `read`, `watch` and `Provider.of` only; other generic calls need a declaration.
+fn dart_lookup(call: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
     let f = call
         .child_by_field_name("function")
         .filter(|f| f.kind() == "instantiation_expression")?;
-    let method = f
-        .child_by_field_name("function")?
-        .child_by_field_name("property")?;
     let args = named(f.child_by_field_name("type_arguments")?);
-    match (node_text(method, src), args.as_slice()) {
-        ("read" | "watch" | "of", [one]) => Some(node_text(*one, src).to_string()),
-        _ => None,
-    }
+    let f = f.child_by_field_name("function")?;
+    let method = node_text(f.child_by_field_name("property")?, src);
+    let receiver = dart_object(f, src);
+    let by_type = match method {
+        "read" | "watch" => true,
+        // `ModalRoute.of<T>(context)` gives a `ModalRoute<T>`.
+        "of" => (f.child_by_field_name("object"))
+            .is_some_and(|o| node_text(o, src).ends_with("Provider")),
+        _ => false,
+    };
+    let [class] = args[..] else {
+        return None;
+    };
+    by_type.then(|| ReceiverExpr::Lookup {
+        receiver: receiver.map(Arc::new),
+        method: method.to_string(),
+        arg_count: named_child_count(call.child_by_field_name("arguments")),
+        class: node_text(class, src).to_string(),
+    })
 }
 
 /// Typed and untyped parameters, the optional `[..]` and named `{..}` ones included; a
@@ -2376,13 +2374,10 @@ fn dart_infer(val: Node<'_>, src: &[u8]) -> Option<TypeSource> {
             field: node_text(val.child_by_field_name("property")?, src).to_string(),
         }),
         "call_expression" => {
-            if let Some(t) = dart_lookup(val, src) {
-                return Some(TypeSource::Explicit(TypeRef::from_raw(&t)));
+            if let Some(lookup) = dart_lookup(val, src) {
+                return Some(TypeSource::Receiver(lookup));
             }
             let f = dart_callee(val)?;
-            if dart_untyped_lookup(f, src) {
-                return Some(TypeSource::Opaque);
-            }
             let arg_count = named_child_count(val.child_by_field_name("arguments"));
             match f.kind() {
                 // `Storage.create(5)`, `Foo.named()`, `p.Foo()`: the return type of a call on a
@@ -2455,13 +2450,10 @@ fn dart_recv_uncached(n: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
             Some(ReceiverExpr::Element(Arc::new(b)))
         }
         "call_expression" => {
-            if let Some(t) = dart_lookup(n, src) {
-                return Some(ReceiverExpr::Cast(normalize_type_name(&t)));
+            if let Some(lookup) = dart_lookup(n, src) {
+                return Some(lookup);
             }
             let f = dart_callee(n)?;
-            if dart_untyped_lookup(f, src) {
-                return Some(ReceiverExpr::Unknown);
-            }
             let arg_count = named_child_count(n.child_by_field_name("arguments"));
             let (receiver, method) = match f.kind() {
                 "member_expression" | "null_aware_member_expression" => {

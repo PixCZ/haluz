@@ -10727,6 +10727,31 @@ class SHost {
             Has("area", "s-case", "unresolved"),
         ],
     },
+    Case {
+        lang: "swift-self-property-over-parameter",
+        files: &[(
+            "a.swift",
+            r#"struct Store { func save() {} }
+struct Other { func save() {} }
+class Screen {
+  var opt: Store?
+  func a(opt: Other?) {
+    guard let opt = self.opt else { return }
+    opt.save() // s-self
+  }
+  func b(opt: Other?) {
+    guard let opt = opt else { return }
+    opt.save() // s-param
+  }
+}
+"#,
+        )],
+        checks: &[
+            Has("Store.save", "// s-self", "exact"),
+            Not("Other.save", "// s-self", ""),
+            Has("Other.save", "// s-param", "exact"),
+        ],
+    },
     // An enum's cases, properties, methods and nested types are its members.
     Case {
         lang: "swift-enum-members",
@@ -13235,6 +13260,57 @@ class Handler {
             Has("Even", "// m-unapply", ""),
             Has("Placed.ship", "// m-call", "exact"),
             Not("Lost.ship", "// m-call", ""),
+        ],
+    },
+    Case {
+        lang: "scala-members-of-option-and-local-defs",
+        files: &[
+            (
+                "Opt.scala",
+                r#"class Money { def get: Int = 1
+  def isDefined = true
+  def cents = 1 }
+class Shop {
+  def size: Int = 0
+  def a(o: Option[Money]) = o.isDefined // o-defined
+  def b(o: Option[Money]) = o.get // o-get
+  def c(m: Money) = m.get // o-own
+  def d = { def size = 7
+    size } // o-local
+  def e = new Runnable { def size = 3
+    def z = size } // o-anonymous
+  def f = size // o-member
+}
+"#,
+            ),
+            (
+                "Slick.scala",
+                r#"trait OrderComponent {
+  lazy val Orders = TableQuery[Orders]
+  class Orders(tag: Tag) extends Table(tag)
+}
+"#,
+            ),
+            (
+                "Service.scala",
+                "trait Service {\n  def all = Orders.filter(_.open) // o-slick\n}\n",
+            ),
+            (
+                "Url.scala",
+                "class A { val url = \"a\" }\nclass B { val url = \"b\" }\nclass U {\n  def f = m { form => g(form.url) }\n}\n",
+            ),
+        ],
+        checks: &[
+            Not("Money.isDefined", "// o-defined", ""),
+            Not("Money.get", "// o-get", ""),
+            Has("Money.get", "// o-own", "exact"),
+            Not("Shop.size", "// o-local", ""),
+            Not("Shop.size", "// o-anonymous", ""),
+            Has("Shop.size", "// o-member", "exact"),
+            Has("OrderComponent.Orders", "// o-slick", "exact"),
+            Def("OrderComponent.Orders", "lazy val Orders"),
+            Out("A.url", "Url.scala:4"),
+            NoOut("A.url", "x2"),
         ],
     },
     Case {
@@ -17869,6 +17945,57 @@ void l9() => lmake().lup(); // l-ret
             Has("lup", "l-ret", "unresolved"),
         ],
     },
+    // The repository's own `read<T>()` gives what it declares; one without type parameters does
+    // not count against `context.read<T>()`.
+    Case {
+        lang: "dart-own-lookup",
+        files: &[(
+            "a.dart",
+            r#"class User { void save() {} }
+class Order { void save() {} }
+class Holder<T> { void save() {}
+  static Holder<T> of<T>(Object c) => Holder<T>(); }
+class Repo {
+  Holder<T> read<T>() => Holder<T>();
+  T watch<T>(String k) => throw k;
+  Order write() => Order();
+}
+void a(Repo repo) => repo.read<User>().save(); // w-read
+void b(Repo repo) { final h = repo.read<User>(); h.save(); } // w-local
+void c() => Holder.of<User>(1).save(); // w-of
+void d(Repo repo) => repo.watch<User>('k').save(); // w-param
+void e(Repo repo) => repo.write().save(); // w-write
+void f(BuildContext c) => ModalRoute.of<User>(c).save(); // w-route
+"#,
+        )],
+        checks: &[
+            Has("Holder.save", "// w-read", "exact"),
+            Has("Holder.save", "// w-local", "exact"),
+            Has("Holder.save", "// w-of", "exact"),
+            Has("User.save", "// w-param", "exact"),
+            Has("Order.save", "// w-write", ""),
+            Not("User.save", "// w-read", ""),
+            Not("User.save", "// w-of", ""),
+            Not("User.save", "// w-route", "exact"),
+        ],
+    },
+    Case {
+        lang: "dart-lookup-beside-plain-read",
+        files: &[(
+            "a.dart",
+            r#"import 'package:provider/provider.dart';
+class User { void save() {} }
+class Order { void save() {} }
+class File2 { Order read() => Order(); }
+void a(BuildContext c) => c.read<User>().save(); // p-provider
+void b(File2 f) => f.read().save(); // p-own
+"#,
+        )],
+        checks: &[
+            Has("User.save", "// p-provider", "exact"),
+            Has("Order.save", "// p-own", "exact"),
+        ],
+    },
     // Typedefs and named extensions are defs.
     Case {
         lang: "dart-typedef-extension-defs",
@@ -18960,6 +19087,99 @@ class Wrapped(s: Shape) : Shape by s { fun f() = 1 }
             Has("MyErr", "catch (e: MyErr)", "exact"),
             Has("Shape", "object : Shape", ""),
             Has("Shape", "Shape by s", ""),
+        ],
+    },
+    // The function a lambda is passed to decides its receiver; a property is no function, and
+    // `this@label` of one of several receivers is not read.
+    Case {
+        lang: "kotlin-lambda-callee",
+        files: &[(
+            "Recv.kt",
+            r#"package z
+class Conf { fun render() {}
+  val status: String = "" }
+class Editor { fun update(block: Conf.() -> Unit) {} }
+class Invoice { fun render() {} }
+class ViewModel(val state: MutableStateFlow<Int>, val editor: Editor, val conf: Conf, val invoice: Invoice) {
+    fun render() {}
+    fun status() {}
+    fun load() {
+        state.update { render(); 1 } // r-library
+        editor.update { render() } // r-own
+        lost().update { render() } // r-lost
+        conf.apply { status() } // r-property
+        conf.run { invoice.apply { this@run.render() } } // r-label
+        conf.apply { this@apply.render() } // r-only-label
+        conf.run { this.apply { render() } } // r-this
+    }
+    fun Conf.close() { invoice.apply { this@close.render() } } // r-ext-label
+}
+"#,
+        )],
+        checks: &[
+            Has("ViewModel.render", "// r-library", "exact"),
+            Not("Conf.render", "// r-library", ""),
+            Has("Conf.render", "// r-own", "exact"),
+            Not("Conf.render", "// r-lost", "exact"),
+            Has("ViewModel.status", "// r-property", "exact"),
+            Not("Conf.status", "// r-property", ""),
+            Not("Invoice.render", "// r-label", "exact"),
+            Not("Invoice.render", "// r-ext-label", "exact"),
+            Has("Conf.render", "// r-only-label", "exact"),
+            Has("Conf.render", "// r-this", "exact"),
+            Not("ViewModel.render", "// r-this", ""),
+        ],
+    },
+    // The function is an extension the class declares, called in a lambda of a file no scan read
+    // (`Outer.kt` does not name `check`): weaker, not dropped.
+    Case {
+        lang: "kotlin-lambda-callee-extension",
+        files: &[
+            (
+                "Robot.kt",
+                r#"package z
+class Robot { fun check() {} }
+class Other { fun check() {} }
+class Screen {
+    fun plain(s: Storage) { s.edit { check() } } // x-extension
+    fun nested() = runOuter { robot { check() } } // x-member-extension
+    private fun Ctx.robot(block: suspend Robot.() -> Unit) {}
+}
+class Storage
+fun <T> Storage.edit(block: Robot.() -> T) {}
+"#,
+            ),
+            (
+                "Outer.kt",
+                "package z\ninterface Ctx { val n: Int }\nfun runOuter(body: Ctx.() -> Unit) {}\n",
+            ),
+        ],
+        checks: &[
+            Has("Robot.check", "// x-extension", "exact"),
+            Has(
+                "Robot.check",
+                "// x-member-extension",
+                "Robot (lambda receiver)",
+            ),
+            Not("Other.check", "// x-member-extension", ""),
+        ],
+    },
+    Case {
+        lang: "kotlin-nested-type-qualifiers",
+        files: &[(
+            "Nest.kt",
+            r#"package z
+class Box<T> { inner class Event(val v: T) }
+class Host { companion object { class Event } }
+fun boxed(e: Box<Map<String, Int>>.Event) {} // q-args
+fun other(e: Host.Companion.Event) {} // q-companion
+"#,
+        )],
+        checks: &[
+            Has("Box.Event", "// q-args", ""),
+            Not("Box.Event", "// q-companion", ""),
+            Has("Host.Event", "// q-companion", ""),
+            Not("Host.Event", "// q-args", "exact"),
         ],
     },
     Case {

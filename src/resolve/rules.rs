@@ -996,7 +996,9 @@ pub(super) fn callers<'a>(
         m,
         empty: b.s.id(""),
         // Java, C#: and the library methods the session's table says keep the element type.
+        // Rust's `lock().unwrap()`; no Dart library gives the receiver back so.
         passthrough: (PASSTHROUGH.iter())
+            .filter(|p| !flags.dart || !matches!(**p, "read" | "write" | "lock" | "unwrap"))
             .chain(
                 tables::ELEMENT_PRESERVING_METHODS
                     .iter()

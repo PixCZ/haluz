@@ -32,16 +32,23 @@ impl LanguageLayer for ScalaLayer {
 
     fn extract(&self, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
         let mut facts = FileFacts::empty(path, LangId::Scala);
-        let mut bare = Vec::new();
+        let mut bare = Bare::default();
         walk(tree.root_node(), source, None, None, &mut facts, &mut bare);
         add_bare_reads(bare, &mut facts);
         facts
     }
 }
 
+#[derive(Default)]
+struct Bare {
+    reads: Vec<CallSite>,
+    /// A `def` in another's body or in an anonymous class, and the block it hides the name in.
+    local_defs: Vec<(String, Span)>,
+}
+
 /// Lists the names read alone (`total` in `def big = total > 9`) as uses of a member, except
 /// those a local, a parameter or a field of the enclosing class binds.
-fn add_bare_reads(bare: Vec<CallSite>, facts: &mut FileFacts) {
+fn add_bare_reads(bare: Bare, facts: &mut FileFacts) {
     let mut bound: HashMap<&str, Vec<(usize, usize)>> = HashMap::new();
     let locals = facts.symbols.iter().flat_map(|s| &s.locals);
     for l in locals.chain(&facts.top_locals) {
@@ -50,11 +57,12 @@ fn add_bare_reads(bare: Vec<CallSite>, facts: &mut FileFacts) {
     }
     let params = (facts.symbols.iter()).flat_map(|s| s.params.iter().map(|p| (&p.name, s.span)));
     let fields = (facts.types.iter()).flat_map(|t| t.fields.iter().map(|f| (&f.name, t.span)));
-    for (name, span) in params.chain(fields) {
+    let local_defs = bare.local_defs.iter().map(|(n, span)| (n, *span));
+    for (name, span) in params.chain(fields).chain(local_defs) {
         let scope = (span.start_byte, span.end_byte);
         bound.entry(name).or_default().push(scope);
     }
-    let free: Vec<CallSite> = (bare.into_iter())
+    let free: Vec<CallSite> = (bare.reads.into_iter())
         .filter(|c| {
             !bound.get(c.callee_name.as_str()).is_some_and(|scopes| {
                 (scopes.iter()).any(|&(from, to)| from <= c.byte_offset && c.byte_offset <= to)
@@ -284,7 +292,7 @@ fn walk(
     cur_type: Option<&str>,
     cur_sym: Option<usize>,
     facts: &mut FileFacts,
-    bare: &mut Vec<CallSite>,
+    bare: &mut Bare,
 ) {
     match node.kind() {
         "package_clause" => {
@@ -517,6 +525,11 @@ fn walk(
                 .map(|t| TypeRef::from_raw(node_text(t, src)));
             let body = node.child_by_field_name("body");
             let sig = compact_signature(src, node, body.map(|b| b.start_byte()));
+            if cur_sym.is_some()
+                && let Some(block) = node.parent()
+            {
+                bare.local_defs.push((name.clone(), node_span(block)));
+            }
             let sym_idx = facts.symbols.len();
             facts.symbols.push(SymbolDef {
                 name,
@@ -678,7 +691,8 @@ fn walk(
                 && !matches!(node_text(node, src), "this" | "super") =>
         {
             let recv = cur_type.map(|_| ReceiverExpr::This);
-            bare.push(method_ref(node, node, recv, src, cur_type, cur_sym));
+            bare.reads
+                .push(method_ref(node, node, recv, src, cur_type, cur_sym));
         }
         "call_expression" => {
             extract_call(node, src, cur_type, cur_sym, facts);

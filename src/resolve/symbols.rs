@@ -621,10 +621,11 @@ impl QuerySession {
                 let lang = self.files.get(&c.path).map(|f| f.lang);
                 (rivals.as_ref().zip(lang)).is_some_and(|(r, l)| !r.iter().any(|&r| l.can_call(r)))
             };
-            // A field without a definition is met as a call and as an access.
-            unknown.retain(|u| {
-                !(only(u) && (unresolved.iter()).any(|c| c.line == u.line && c.path == u.path))
-            });
+            // A field without a definition, or a Scala `val`, is met as a call and as an access.
+            let met: HashSet<(&Path, usize)> = (unresolved.iter())
+                .map(|c| (c.path.as_path(), c.line))
+                .collect();
+            unknown.retain(|u| !met.contains(&(u.path.as_path(), u.line)));
             filtered_out += unknown.len();
             unresolved.extend(unknown);
             // Past a screenful the name is a common one (a library's, a column's): such calls

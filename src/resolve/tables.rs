@@ -629,6 +629,36 @@ pub(super) const COLLECTION_OWN_METHODS: &[&str] = &[
     "is_empty",
 ];
 
+/// The members of Scala's `Option` itself; any other name on one is read as its element's.
+pub(super) const SCALA_OPTION_METHODS: &[&str] = &[
+    "get",
+    "getOrElse",
+    "orElse",
+    "orNull",
+    "isEmpty",
+    "isDefined",
+    "nonEmpty",
+    "size",
+    "contains",
+    "exists",
+    "forall",
+    "foreach",
+    "map",
+    "flatMap",
+    "flatten",
+    "filter",
+    "filterNot",
+    "withFilter",
+    "collect",
+    "fold",
+    "toList",
+    "toSeq",
+    "toRight",
+    "toLeft",
+    "iterator",
+    "zip",
+];
+
 /// Library methods that keep a collection's element type (see `resolve_call_return_type`).
 pub(super) const ELEMENT_PRESERVING_METHODS: &[&str] = &[
     // Java streams / collections / Optional
