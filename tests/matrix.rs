@@ -16649,6 +16649,414 @@ func Use() {
             Not("clock", "/*param*/", ""),
         ],
     },
+    // A package-qualified name is that package's function or type alone.
+    Case {
+        lang: "go-package-qualified",
+        files: &[
+            ("go.mod", "module ex.com/q\n"),
+            (
+                "store/store.go",
+                r#"package store
+
+type Store struct{ n int }
+
+func New() *Store { return &Store{} }
+"#,
+            ),
+            (
+                "api/api.go",
+                r#"package api
+
+type Store struct{ s string }
+
+func New() *Store { return &Store{} }
+
+func local() { New() /*api*/ }
+"#,
+            ),
+            (
+                "main.go",
+                r#"package main
+
+import (
+	"ex.com/q/api"
+	"ex.com/q/store"
+)
+
+type maker interface{ New() maker }
+
+type opener func(path string) (*store.Store /*signature*/, error)
+
+type deps struct{ s any }
+
+func zero[T any]() {}
+
+func wire(d *deps, p *store.Store) {
+	d.s = new(store.Store) /*allocated*/
+	run(
+		(*store.Store)(p), /*converted*/
+		new(api.Store),    /*foreign*/
+	)
+	zero[store.Store]() /*argument*/
+	_ = d.s.(*store.Store) /*asserted*/
+	_ = struct{ s *store.Store /*unnamed*/ }{}
+}
+
+func run(s *store.Store /*param*/, a *api.Store) {}
+
+func unknown(m interface{ Get() maker }) {
+	m.Get().New() /*value*/
+}
+
+func main() {
+	run(
+		store.New(), /*store*/
+		api.New(), /*other*/
+	)
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Def("store.New", "store/store.go"),
+            Has("store.New", "/*store*/", "exact"),
+            Not("store.New", "/*other*/", ""),
+            Not("store.New", "/*api*/", ""),
+            Not("store.New", "/*value*/", ""),
+            Has("api.New", "/*api*/", "exact"),
+            Def("store.Store", "type Store"),
+            Has("store.Store", "/*param*/", "exact: param"),
+            Has("store.Store", "/*signature*/", "exact: func type"),
+            Has("store.Store", "/*allocated*/", "exact: new"),
+            Has("store.Store", "/*converted*/", "exact: new"),
+            Has("store.Store", "/*argument*/", "exact: type argument"),
+            Has("store.Store", "/*asserted*/", "exact: type assertion"),
+            Has("store.Store", "/*unnamed*/", "exact: field"),
+            Not("store.Store", "/*foreign*/", ""),
+            Not("store.Store", "api/api.go", ""),
+        ],
+    },
+    // `T{Name: v}` writes the field, also where the literal's type is left out.
+    Case {
+        lang: "go-literal-key",
+        files: &[(
+            "a.go",
+            r#"package a
+
+type Limits struct{ Max int }
+
+type Config struct {
+	Addr   string
+	Limits Limits
+}
+
+type Other struct{ Addr string }
+
+func one() Config {
+	return Config{
+		Addr:   "a", /*literal*/
+		Limits: Limits{Max: 1}, /*nested*/
+	}
+}
+
+func many() ([]Config, map[string]*Config, []Other) {
+	return []Config{
+			{Addr: "b"}, /*slice*/
+		}, map[string]*Config{
+			"x": {Addr: "c"}, /*map*/
+		}, []Other{
+			{Addr: "d"}, /*other*/
+		}
+}
+
+func plain() map[string]int {
+	const Addr = "k"
+	return map[string]int{
+		Addr: 1, /*key*/
+	}
+}
+"#,
+        )],
+        checks: &[
+            Has("Config.Addr", "/*literal*/", "exact"),
+            Has("Config.Addr", "/*slice*/", "exact"),
+            Has("Config.Addr", "/*map*/", "exact"),
+            Not("Config.Addr", "/*other*/", ""),
+            Not("Config.Addr", "/*key*/", ""),
+            Has("Limits.Max", "/*nested*/", "exact"),
+        ],
+    },
+    // A function set, returned or sent is a reference to it; a variable read so is a read.
+    Case {
+        lang: "go-function-value",
+        files: &[(
+            "a.go",
+            r#"package a
+
+type Fn func()
+
+type Cmd struct{ Run Fn }
+
+func handle() {}
+
+var level = 3
+
+func pick() Fn {
+	return handle /*return*/
+}
+
+func use(ch chan Fn) int {
+	c := Cmd{
+		Run: handle, /*field*/
+	}
+	c.Run = handle  /*assign*/
+	var g Fn = handle /*var*/
+	ch <- handle    /*send*/
+	g()
+	c.Run()
+	return level /*read*/
+}
+
+func hidden(handle Fn) Fn {
+	return handle /*param*/
+}
+
+func bound(fs []Fn) Fn {
+	for _, handle := range fs {
+		return handle /*range*/
+	}
+	return nil
+}
+"#,
+        )],
+        checks: &[
+            Has("handle", "/*return*/", "exact: function ref"),
+            Has("handle", "/*field*/", "exact: function ref"),
+            Has("handle", "/*assign*/", "exact: function ref"),
+            Has("handle", "/*var*/", "exact: function ref"),
+            Has("handle", "/*send*/", "exact: function ref"),
+            Not("handle", "/*param*/", ""),
+            Not("handle", "/*range*/", ""),
+            Has("level", "/*read*/", "exact: read"),
+        ],
+    },
+    // What satisfies an interface is listed at it, by its whole method set and its signatures.
+    Case {
+        lang: "go-implementers",
+        files: &[
+            ("go.mod", "module ex.com/i\n"),
+            (
+                "port/port.go",
+                r#"package port
+
+import "io"
+
+type Item struct{}
+
+type Store interface {
+	Find(id int) (item Item, err error)
+	Save(items ...Item) error
+}
+
+type Stream interface {
+	io.Closer
+	Next() bool
+}
+
+type sealed interface{ mark() }
+
+type own struct{} /*own*/
+
+func (own) mark() {}
+"#,
+            ),
+            (
+                "pg/pg.go",
+                r#"package pg
+
+import "ex.com/i/port"
+
+type DB struct{} /*DB*/
+
+func (*DB) Find(key int) (port.Item, error) { return port.Item{}, nil } /*DB.Find*/
+func (*DB) Save(_ ...port.Item) error       { return nil }
+
+type Cached struct{ *DB } /*Cached*/
+
+func (c Cached) Find(id int) (port.Item, error) { return c.DB.Find(id) } /*Cached.Find*/
+
+type Audit struct{} /*Audit*/
+
+func (Audit) Find(q string) (port.Item, error) { return port.Item{}, nil } /*Audit.Find*/
+func (Audit) Save(_ ...port.Item) error        { return nil }
+
+type Item struct{}
+
+type Twin struct{} /*Twin*/
+
+func (Twin) Find(id int) (Item, error) { return Item{}, nil }
+func (Twin) Save(_ ...Item) error      { return nil }
+
+type Half struct{} /*Half*/
+
+func (Half) Save(_ ...port.Item) error { return nil }
+
+type File struct{} /*File*/
+
+func (File) Close() error { return nil }
+func (File) Next() bool   { return false }
+
+func (File) mark() {}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Store", "/*DB*/", "exact: implements"),
+            Has("Store", "/*Cached*/", "exact: implements"),
+            Not("Store", "/*Audit*/", ""),
+            Not("Store", "/*Twin*/", ""),
+            Not("Store", "/*Half*/", ""),
+            Def("Store.Find", "[DB]"),
+            Def("Store.Find", "[Cached]"),
+            // `io.Closer` is not read: unsure.
+            Has("Stream", "/*File*/", "probable: may implement"),
+            Has("sealed", "/*own*/", "exact: implements"),
+            Not("sealed", "/*File*/", ""),
+        ],
+    },
+    // `type A = B` is a type of its own name; its members are `B`'s.
+    Case {
+        lang: "go-type-alias",
+        files: &[(
+            "a.go",
+            r#"package a
+
+type Payload[T any] struct{ Msg T }
+
+func (p Payload[T]) Send() {}
+
+type Route = Payload[int]
+
+type ID = string
+
+func patch(p Route) { /*alias*/
+	p.Send() /*send*/
+}
+
+func raw(p Payload[string]) {} /*target*/
+
+func conv(b []byte) string {
+	return string(b) /*string*/
+}
+
+func lookup(id ID) {} /*id*/
+"#,
+        )],
+        checks: &[
+            Def("Route", "type Route = Payload[int]"),
+            Has("Route", "/*alias*/", "exact: param"),
+            Not("Route", "/*target*/", ""),
+            Def("Route.Send", "func (p Payload[T]) Send()"),
+            Has("Route.Send", "/*send*/", "exact"),
+            Def("ID", "type ID = string"),
+            Has("ID", "/*id*/", "exact: param"),
+            Not("ID", "/*string*/", ""),
+        ],
+    },
+    // A variable named like a type is not the type, nor is a name in another package.
+    Case {
+        lang: "go-local-named-like-type",
+        files: &[
+            ("go.mod", "module ex.com/x\n"),
+            ("mem/mem.go", "package mem\n\ntype Mem struct{}\n"),
+            (
+                "a.go",
+                r#"package a
+
+type conn struct{}
+
+func (conn) Close() {}
+
+type pool struct{ conn func() }
+
+func (p *pool) get() {}
+
+func open() (int, *pool) { return 0, nil }
+
+func use(p *pool, all []*pool) {
+	conn.Close(conn{}) /*type*/
+	p.conn() /*member*/
+	for _, conn := range all {
+		conn.get() /*range*/
+	}
+	_, conn := open()
+	conn.get() /*local*/
+}
+
+func param(conn *pool) {
+	conn.get() /*param*/
+}
+"#,
+            ),
+            (
+                "b/b.go",
+                r#"package b
+
+import "ex.com/x/mem"
+
+type P struct{}
+
+func (P) Get() {}
+
+func use(p *P) {
+	conn := *p
+	conn.Get() /*elsewhere*/
+	_ = mem.Mem{} /*literal*/
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("conn", "/*type*/", "exact"),
+            Not("conn", "/*member*/", ""),
+            Not("conn", "/*range*/", ""),
+            Not("conn", "/*local*/", ""),
+            Not("conn", "/*param*/", ""),
+            Not("conn", "/*elsewhere*/", ""),
+            Has("Mem", "/*literal*/", "exact: new"),
+        ],
+    },
+    // A nested module may repeat a package's import path: each file means its own module's.
+    Case {
+        lang: "go-nested-module",
+        files: &[
+            ("go.mod", "module ex.com/m\n"),
+            (
+                "filter/filter.go",
+                "package filter\n\nfunc New() int { return 1 }\n",
+            ),
+            (
+                "main.go",
+                r#"package main
+
+import "ex.com/m/filter"
+
+func main() {
+	filter.New() /*root*/
+}
+"#,
+            ),
+            ("e2e/go.mod", "module ex.com/m\n"),
+            (
+                "e2e/filter/filter.go",
+                "package filter\n\nfunc Other() int { return 1 }\n",
+            ),
+        ],
+        checks: &[
+            Has("New", "/*root*/", "exact"),
+            Has("filter.New", "/*root*/", "exact"),
+        ],
+    },
     Case {
         lang: "rust-shadowed-static",
         files: &[(

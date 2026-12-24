@@ -622,6 +622,8 @@ struct QuerySession {
     ts_packages: Option<HashMap<String, PathBuf>>,
     /// Go: the root's modules and package names, for the receiver rules' imports.
     go_tree: Option<origin::GoTree>,
+    /// Go: the package the query's owner names (`store.New`), while its member is asked for.
+    go_pkg: Option<session::GoPkg>,
     /// Dart: the file a directive's URI names, by (directory, URI): a barrel's exports are
     /// followed for every file importing it.
     dart_uris: HashMap<(PathBuf, String), Option<PathBuf>>,

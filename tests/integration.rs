@@ -7835,15 +7835,23 @@ fn impact_level_counts_calls_whose_receiver_type_is_unknown() {
     let level = |file: &str, calls: usize| {
         let (direct, counted, level) = level_beside("gone", file, calls);
         assert_eq!((direct, counted), (0, calls));
-        // Listed because no other type has the name, they weigh the same.
+        // Listed because no other type has the name, they weigh the same. Past 20 they are
+        // counted places again.
         let (direct, counted, listed) = level_beside("other", file, calls);
-        let direct_calls = if file.contains(".test.") { 0 } else { calls };
-        assert_eq!((direct, counted, &listed), (direct_calls, 0, &level));
+        let expected = match calls {
+            21.. => (0, calls),
+            _ if file.contains(".test.") => (0, 0),
+            _ => (calls, 0),
+        };
+        assert_eq!((direct, counted), expected);
+        assert_eq!(listed, level);
         level
     };
     assert_eq!(level("u.ts", 5), "low");
     assert_eq!(level("u.ts", 6), "medium");
+    assert_eq!(level("u.ts", 20), "medium");
     assert_eq!(level("u.ts", 21), "high");
+    assert_eq!(level("u.test.ts", 20), "low");
     assert_eq!(level("u.test.ts", 21), "low");
 
     // Rust's tests sit in the source file.

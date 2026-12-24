@@ -178,6 +178,9 @@ pub(super) struct SeedSet {
     /// What each changed file lost, by its path: put back while targets are looked up
     /// (`with_removed_defs`), so a removed definition's uses resolve as they did.
     pub(super) removed_defs: HashMap<PathBuf, crate::ir::FileFacts>,
+    /// The old interface methods of each changed Go file: what satisfied the interface before a
+    /// signature changed must follow it.
+    pub(super) go_specs: HashMap<PathBuf, crate::ir::FileFacts>,
 }
 
 pub(super) fn build_seeds(
@@ -265,6 +268,17 @@ pub(super) fn build_seeds(
             let lost = (set.removed_defs.entry(path.to_path_buf()))
                 .or_insert_with(|| crate::ir::FileFacts::empty(path, old.lang));
             removed_defs(old, c.gone.iter().map(|g| g.entry.at), lost);
+            if old.lang == LangId::Go {
+                let spec = |s: &SymbolDef| {
+                    (old.types.iter()).any(|t| {
+                        t.kind == TypeKind::Interface && s.owner_type.as_deref() == Some(&t.name)
+                    })
+                };
+                let specs = (old.symbols.iter().enumerate()).filter(|(_, s)| spec(s));
+                let kept = (set.go_specs.entry(path.to_path_buf()))
+                    .or_insert_with(|| crate::ir::FileFacts::empty(path, old.lang));
+                removed_defs(old, specs.map(|(i, _)| At::Sym(i)), kept);
+            }
         }
     }
     let by_key: HashMap<&str, &Compared> = compared.iter().map(|c| (c.key.as_str(), c)).collect();

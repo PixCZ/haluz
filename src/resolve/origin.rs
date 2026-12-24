@@ -70,7 +70,7 @@ const NODE_MODULES: [&str; 37] = [
 /// package directory, with the package names read from them so far.
 pub(super) struct GoTree {
     pub(super) mods: Vec<(PathBuf, String)>,
-    file_of: HashMap<PathBuf, Vec<PathBuf>>,
+    pub(super) file_of: HashMap<PathBuf, Vec<PathBuf>>,
     names: HashMap<PathBuf, Option<String>>,
 }
 

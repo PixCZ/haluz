@@ -64,7 +64,7 @@ pub(super) fn implementors(
         return Default::default();
     };
     if path_lang(rel) == Some(LangId::Go) {
-        return go_implementors(root, owner, method, change, &types);
+        return go_implementors(root, rel, owner, method, change, &types);
     }
     let langs: Vec<LangId> = path_lang(rel).into_iter().collect();
     let mut out: Vec<ImplementorRef> = Vec::new();
@@ -101,6 +101,7 @@ pub(super) fn implementors(
 /// call of a function taking the interface).
 pub(super) fn go_implementors(
     root: &Path,
+    rel: &str,
     owner: &str,
     method: &str,
     change: Option<Change>,
@@ -114,7 +115,8 @@ pub(super) fn go_implementors(
         };
         (found.defs.into_iter())
             .filter(|d| d.signature.starts_with("func") && d.path.ends_with(".go"))
-            .filter(|d| d.owner_type.as_deref().is_some_and(|o| o != owner))
+            .filter(|d| d.owner_type.is_some())
+            .filter(|d| d.owner_type.as_deref() != Some(owner) || dir(&d.path) != dir(rel))
             .collect()
     };
     let key = |d: &DefResult| (d.owner_type.clone().unwrap_or_default(), dir(&d.path));
@@ -144,8 +146,18 @@ pub(super) fn go_implementors(
     }
     // Each type with a file declaring one of its methods.
     let mut types: Option<BTreeMap<(String, Option<PathBuf>), String>> = None;
-    for m in (iface.defs.iter()).filter(|d| d.owner_type.as_deref() == Some(owner)) {
-        if change == Some(Change::Added) && m.name == method {
+    let added = change == Some(Change::Added);
+    if !added {
+        types = Some(
+            (direct_subtypes(root, rel, owner).into_iter())
+                .map(|(path, name)| ((name, dir(&path)), path))
+                .collect(),
+        );
+    }
+    // The lookup knows no type that lacks the added method: matched by the others' names.
+    let specs = iface.defs.iter().filter(|_| added);
+    for m in specs.filter(|d| d.owner_type.as_deref() == Some(owner)) {
+        if m.name == method {
             continue;
         }
         let have: BTreeMap<_, _> = (methods(&m.name).iter())
@@ -173,7 +185,8 @@ pub(super) fn go_implementors(
             slots.iter().any(|u| {
                 let f = last(&u.enclosing);
                 let field = u.snippet.split_whitespace().next().unwrap_or("");
-                u.reason.contains("local") && (&u.path, u.line) == (&b.path, b.line)
+                matches!(u.reason.as_str(), "local" | "variable")
+                    && (&u.path, u.line) == (&b.path, b.line)
                     || u.reason.contains("param") && b.snippet.contains(&format!("{f}("))
                     || u.reason.contains("return")
                         && u.enclosing == b.enclosing
@@ -184,7 +197,7 @@ pub(super) fn go_implementors(
             })
         };
         let mut builds: Vec<CallResult> = (built.calls.iter().chain(&built.test_calls))
-            .filter(|b| b.reason == "new")
+            .filter(|b| matches!(b.reason.as_str(), "new" | "variable"))
             .cloned()
             .collect();
         // `func NewMem() *Mem`: its callers build one too.
@@ -211,6 +224,8 @@ pub(super) fn go_implementors(
             .collect();
         match (sites.is_empty(), built.types.iter().find(|t| t.name == ty)) {
             (false, _) => out.extend(sites),
+            // A changed signature is listed at the type's own method, by `overriders`.
+            (true, Some(_)) if change == Some(Change::Signature) => {}
             (true, Some(t)) => out.push(ImplementorRef {
                 path: t.path.clone(),
                 line: t.start_line,
@@ -575,8 +590,11 @@ pub(super) fn overriders(
     let Ok(defs) = run_lookup(&format!("{rel} {owner}.{method}"), root) else {
         return Vec::new();
     };
+    // A Go type's methods may be in any file of its package.
+    let go = path_lang(rel) == Some(LangId::Go);
+    let same = |a: &str, b: &str| a == b || go && Path::new(a).parent() == Path::new(b).parent();
     let sub_of = |d: &DefResult| {
-        (subs.iter()).find(|(p, s)| p == &d.path && d.owner_type.as_deref() == Some(s.as_str()))
+        (subs.iter()).find(|(p, s)| same(p, &d.path) && d.owner_type.as_deref() == Some(s.as_str()))
     };
     (defs.defs.iter())
         .filter_map(|d| {

@@ -17,8 +17,13 @@ impl QuerySession {
         self.set_focus(None);
         let scan = self.search_ident(ident, MAX_SCAN_FILES)?;
         self.note_truncated(scan.total_matched.saturating_sub(scan.files.len()));
+        let capped = scan.total_matched > scan.files.len();
         let mut candidates = scan.files;
         self.load_files_parallel(&candidates);
+        if let Some(pkg) = &self.go_pkg {
+            candidates.retain(|p| pkg.quals.contains_key(p));
+        }
+        let outside = |p: &Path| (self.go_pkg.as_ref()).is_some_and(|g| !g.declares_in(p));
 
         let mut type_defs: Vec<(PathBuf, TypeDef)> = Vec::new();
         let mut sym_defs: Vec<MatchedDef> = Vec::new();
@@ -34,6 +39,9 @@ impl QuerySession {
             if ci {
                 ci_any = true;
             }
+            if outside(path) {
+                continue;
+            }
             for td in &facts.types {
                 if eq_name(&td.name, ident, ci) {
                     type_defs.push((path.clone(), td.clone()));
@@ -41,6 +49,7 @@ impl QuerySession {
             }
             for (idx, sym) in facts.symbols.iter().enumerate() {
                 if eq_name(&sym.name, ident, ci)
+                    && (self.go_pkg.is_none() || sym.owner_type.is_none())
                     || sym
                         .owner_type
                         .as_deref()
@@ -119,13 +128,13 @@ impl QuerySession {
                 self.sort_usages(&mut usages);
             }
             let (callees, callee_defs, domain_callees) = self.collect_outgoing_callees(&sym_defs);
+            self.add_go_implementers(&type_defs, &mut usages)?;
             for (path, td) in &type_defs {
                 if let Some(facts) = self.files.get(path) {
                     sym_defs.extend(self.symbolless_members(facts, td));
                 }
             }
             // An import alias above has asked for another name.
-            let capped = scan.total_matched > candidates.len();
             self.naming = (candidates, capped);
             let left = self.unclassified(ident, &sym_defs, &type_defs, &usages);
             let mut res = self

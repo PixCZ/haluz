@@ -6,7 +6,7 @@ use tree_sitter::{Language, Node, Tree};
 use crate::ir::{
     ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LangId, LocalBinding, ParamDef,
     PrimitiveType, ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef,
-    TypeSource, normalize_type_name,
+    TypeSource, TypeUse, normalize_type_name,
 };
 use crate::lang::{
     LanguageLayer, compact_signature, constructor_call, find_enclosing_scope, memo_receiver,
@@ -132,7 +132,18 @@ fn walk(
                             schema: None,
                         })
                     }
-                    _ => type_alias_import(facts, node_text(n, src), node_text(t, src)),
+                    _ => {
+                        type_alias_import(facts, node_text(n, src), node_text(t, src));
+                        // Its own declaration, so a query for the alias is not one for `B`.
+                        facts.types.push(TypeDef {
+                            name: node_text(n, src).to_string(),
+                            kind: TypeKind::TypeAlias,
+                            supertypes: Vec::new(),
+                            fields: Vec::new(),
+                            span: node_span(node),
+                            schema: None,
+                        })
+                    }
                 }
             }
         }
@@ -175,6 +186,10 @@ fn walk(
                 "interface_type" => {
                     let supertypes = interface_members(ty, src, &name, facts);
                     (TypeKind::Interface, supertypes, Vec::new())
+                }
+                "function_type" => {
+                    type_names(ty, src, &name, "func type", facts);
+                    (TypeKind::TypeAlias, Vec::new(), Vec::new())
                 }
                 _ => (TypeKind::TypeAlias, Vec::new(), Vec::new()),
             };
@@ -292,8 +307,9 @@ fn walk(
                 extract_short_var(node, src, cur_recv_var, sym_idx, facts);
             }
             if let Some(right) = node.child_by_field_name("right") {
+                let bare = node.kind() == "assignment_statement";
                 for v in named(right) {
-                    value_ref(v, false, src, cur_type, cur_recv_var, cur_sym, facts);
+                    value_ref(v, bare, src, cur_type, cur_recv_var, cur_sym, facts);
                 }
             }
         }
@@ -353,10 +369,7 @@ fn walk(
             }
         }
         "var_declaration" | "const_declaration" => match cur_sym {
-            Some(sym_idx) if node.kind() == "var_declaration" => {
-                extract_var_decl(node, src, cur_recv_var, sym_idx, facts)
-            }
-            Some(_) => {}
+            Some(sym_idx) => extract_var_decl(node, src, cur_recv_var, sym_idx, facts),
             None => extract_package_vars(node, src, facts),
         },
         // `for k, v := range xs`: `v` is an element of `xs` (the value for maps), `k` what the
@@ -419,9 +432,37 @@ fn walk(
             extract_call(node, src, cur_type, cur_recv_var, cur_sym, facts);
             // Method values as callbacks: `r.Get(path, h.List)`, `http.HandleFunc(p, handle)`.
             if let Some(args) = node.child_by_field_name("arguments") {
+                // `d.Tokens = new(token.Store)`: no local's binding records the type.
+                if let Some(t) = args.named_child(0)
+                    && (node.child_by_field_name("function"))
+                        .is_some_and(|f| matches!(node_text(f, src), "new" | "make"))
+                {
+                    let place = (cur_sym.and_then(|i| facts.symbols.get(i)))
+                        .map_or_else(String::new, SymbolDef::qualified_name);
+                    type_names(t, src, &place, "new", facts);
+                }
                 for a in named(args) {
                     value_ref(a, true, src, cur_type, cur_recv_var, cur_sym, facts);
                 }
+            }
+        }
+        // Types only an expression names: `Compare[resource.Error]()`, `x.(T)`, `case T:`, and the
+        // fields of an unnamed struct. What a parameter or field has is listed there.
+        "type_arguments" | "type_assertion_expression" | "type_case" | "field_declaration" => {
+            let reason = match node.kind() {
+                "type_arguments" => "type argument",
+                "field_declaration" => "field",
+                _ => "type assertion",
+            };
+            let place = (cur_sym.and_then(|i| facts.symbols.get(i)))
+                .map_or_else(String::new, SymbolDef::qualified_name);
+            let mut cur = node.walk();
+            let types: Vec<_> = match node.kind() {
+                "type_arguments" => vec![node],
+                _ => node.children_by_field_name("type", &mut cur).collect(),
+            };
+            for t in types {
+                type_names(t, src, &place, reason, facts);
             }
         }
         // `f := m.View`, `x.cb = s.Handle`, `Handler{Serve: s.Serve}`.
@@ -430,7 +471,49 @@ fn walk(
                 .child_by_field_name("value")
                 .and_then(|v| v.named_child(0))
             {
-                value_ref(v, false, src, cur_type, cur_recv_var, cur_sym, facts);
+                // A struct's field is a name; a map's string or number key is not.
+                let field = (node
+                    .child_by_field_name("key")
+                    .and_then(|k| k.named_child(0)))
+                .is_some_and(|k| k.kind() == "identifier");
+                value_ref(v, field, src, cur_type, cur_recv_var, cur_sym, facts);
+            }
+        }
+        // `[]Fn{h.Ping, s.Serve}`
+        "literal_value" => {
+            for v in named(node).iter().filter(|e| e.kind() == "literal_element") {
+                if let Some(v) = v.named_child(0) {
+                    value_ref(v, false, src, cur_type, cur_recv_var, cur_sym, facts);
+                }
+            }
+        }
+        "return_statement" => {
+            for v in named(node).into_iter().flat_map(named) {
+                value_ref(v, true, src, cur_type, cur_recv_var, cur_sym, facts);
+            }
+        }
+        // `ch <- handle`, `var f Fn = handle`
+        "send_statement" | "var_spec" => {
+            // `var _ port.Store = (*pg.Store)(nil)`: a local's binding records its type itself.
+            if cur_sym.is_none()
+                && let Some(t) = node.child_by_field_name("type")
+            {
+                facts.type_uses.push(TypeUse {
+                    raw: node_text(t, src).to_string(),
+                    line: t.start_position().row + 1,
+                    enclosing: (node.child_by_field_name("name"))
+                        .map_or_else(String::new, |n| node_text(n, src).to_string()),
+                    reason: "variable",
+                });
+            }
+            if let Some(v) = node.child_by_field_name("value") {
+                let list = match v.kind() {
+                    "expression_list" => named(v),
+                    _ => vec![v],
+                };
+                for v in list {
+                    value_ref(v, true, src, cur_type, cur_recv_var, cur_sym, facts);
+                }
             }
         }
         // `Storage{}` / `&Storage{}`; slice and map literals are not constructions.
@@ -456,6 +539,104 @@ fn walk(
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         walk(child, src, cur_type, cur_recv_var, cur_sym, facts);
+    }
+}
+
+/// Records the types named within the type `t`, each on its own line.
+fn type_names(t: Node<'_>, src: &[u8], place: &str, reason: &'static str, facts: &mut FileFacts) {
+    if matches!(t.kind(), "type_identifier" | "qualified_type") {
+        facts.type_uses.push(TypeUse {
+            raw: node_text(t, src).to_string(),
+            line: t.start_position().row + 1,
+            enclosing: place.to_string(),
+            reason,
+        });
+        return;
+    }
+    for c in named(t) {
+        type_names(c, src, place, reason, facts);
+    }
+}
+
+/// What a name standing where a field may stand is.
+pub(crate) enum FieldUse {
+    /// `x.F`, with `x` where it can be told.
+    Access(Option<ReceiverExpr>),
+    /// `T{F: v}`, with a value of the literal's type.
+    Key(ReceiverExpr),
+    None,
+}
+
+pub(crate) fn field_use(root: Node<'_>, src: &[u8], at: usize, end: usize) -> FieldUse {
+    let Some(n) = root.descendant_for_byte_range(at, end) else {
+        return FieldUse::None;
+    };
+    match (n.kind(), n.parent()) {
+        ("field_identifier", Some(p)) if p.kind() == "selector_expression" => {
+            let method = std::iter::successors(Some(p), |n| n.parent())
+                .find(|n| n.kind() == "method_declaration");
+            let recv = method
+                .and_then(|m| m.child_by_field_name("receiver"))
+                .and_then(|r| extract_receiver_param(r, src));
+            let recv_var = recv.as_ref().map(|(v, _)| v.as_str());
+            let operand = p.child_by_field_name("operand");
+            FieldUse::Access(operand.and_then(|o| parse_receiver(o, src, recv_var)))
+        }
+        ("identifier", Some(p)) if p.kind() == "literal_element" => {
+            literal_of_key(p, src).map_or(FieldUse::None, FieldUse::Key)
+        }
+        _ => FieldUse::None,
+    }
+}
+
+/// A value of the type of the literal that `el` (`F` in `{F: v}`) is a key of, through the types
+/// inner literals leave out (`[]T{{F: 1}}`, `map[K]*T{"a": {F: 1}}`); `None` where the key
+/// names no field of a declared type (a map's key, an array's index, an unnamed struct).
+fn literal_of_key(el: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
+    let first = |kv: Node<'_>, el: Node<'_>| kv.named_child(0).is_some_and(|k| k.id() == el.id());
+    let kv = (el.parent()).filter(|kv| kv.kind() == "keyed_element" && first(*kv, el))?;
+    let mut value = kv.parent()?;
+    // From the inside out: whether each literal left without a type is a map's key.
+    let mut elided = Vec::new();
+    let mut ty = loop {
+        let p = value.parent()?;
+        if p.kind() == "composite_literal" {
+            break p.child_by_field_name("type")?;
+        }
+        let around = p.parent()?;
+        elided.push(around.kind() == "keyed_element" && first(around, p));
+        value = match around.kind() {
+            "keyed_element" => around.parent()?,
+            _ => around,
+        };
+    };
+    while let Some(&key) = elided.last() {
+        let part = match pointee(ty).kind() {
+            "slice_type" | "array_type" | "implicit_length_array_type" => "element",
+            "map_type" if key => "key",
+            "map_type" => "value",
+            // `Limits{{Max: 1}}` of a `type Limits []Limit`: the resolver knows its element.
+            _ if !elided.contains(&true) => break,
+            _ => return Some(ReceiverExpr::Unknown),
+        };
+        ty = pointee(ty).child_by_field_name(part)?;
+        elided.pop();
+    }
+    let ty = pointee(ty);
+    if !matches!(
+        ty.kind(),
+        "type_identifier" | "qualified_type" | "generic_type"
+    ) {
+        return None;
+    }
+    let base = ReceiverExpr::Constructed(literal_type(ty, src));
+    Some((elided.iter()).fold(base, |r, _| ReceiverExpr::Element(Arc::new(r))))
+}
+
+fn pointee(t: Node<'_>) -> Node<'_> {
+    match t.kind() {
+        "pointer_type" => t.named_child(0).unwrap_or(t),
+        _ => t,
     }
 }
 
@@ -650,13 +831,22 @@ fn extract_short_var(
         // Multi-return `svc, err := NewUserService()` binds `svc` to the primary return type.
         if let Some(first_name) = lhs_names.first()
             && first_name != "_"
-            && let Some(source) = infer_expr_source(rhs_exprs[0], src, recv_var)
         {
+            let source = infer_expr_source(rhs_exprs[0], src, recv_var);
             facts.symbols[sym_idx].locals.push(LocalBinding {
                 name: first_name.clone(),
                 decl_byte: node.start_byte(),
                 scope_span,
-                source,
+                source: source.unwrap_or(TypeSource::Opaque),
+            });
+        }
+        // `n, handle := parse()`: untyped here, `handle` still hides a function of its name.
+        for name in lhs_names.into_iter().skip(1).filter(|n| n != "_") {
+            facts.symbols[sym_idx].locals.push(LocalBinding {
+                name,
+                decl_byte: node.start_byte(),
+                scope_span,
+                source: TypeSource::Opaque,
             });
         }
     } else {
@@ -664,14 +854,13 @@ fn extract_short_var(
             if name == "_" {
                 continue;
             }
-            if let Some(source) = infer_expr_source(expr, src, recv_var) {
-                facts.symbols[sym_idx].locals.push(LocalBinding {
-                    name,
-                    decl_byte: node.start_byte(),
-                    scope_span,
-                    source,
-                });
-            }
+            let source = infer_expr_source(expr, src, recv_var);
+            facts.symbols[sym_idx].locals.push(LocalBinding {
+                name,
+                decl_byte: node.start_byte(),
+                scope_span,
+                source: source.unwrap_or(TypeSource::Opaque),
+            });
         }
     }
 }
@@ -747,7 +936,8 @@ fn spec_bindings<'t>(
                 (None, Some(v)) if own => infer_expr_source(*v, src, recv_var),
                 (None, _) => None,
             };
-            if let Some(source) = source.filter(|_| node_text(*n, src) != "_") {
+            if node_text(*n, src) != "_" {
+                let source = source.unwrap_or(TypeSource::Opaque);
                 out.push((spec, node_text(*n, src).to_string(), source));
             }
         }
@@ -755,9 +945,25 @@ fn spec_bindings<'t>(
     out
 }
 
+/// A variable of the enclosing function: `return err` names no function.
+fn is_local(v: Node<'_>, src: &[u8], cur_sym: Option<usize>, facts: &FileFacts) -> bool {
+    let (name, at) = (node_text(v, src), v.start_byte());
+    (cur_sym.and_then(|i| facts.symbols.get(i))).is_some_and(|s| {
+        s.params.iter().any(|p| p.name == name)
+            || (s.locals.iter()).any(|l| {
+                l.name == name
+                    && l.decl_byte < at
+                    && (l.scope_span.start_byte..=l.scope_span.end_byte).contains(&at)
+            })
+    })
+}
+
+/// A function or method named as a value. With `bare` also a lone name (`Run: handle`).
+/// shortcut: a lone name in `f := handle`, a slice literal or a map value is not listed, only
+/// counted as an unclassified line; pass `bare` there to list it.
 fn value_ref(
     v: Node<'_>,
-    allow_ident: bool,
+    bare: bool,
     src: &[u8],
     cur_type: Option<&str>,
     recv_var: Option<&str>,
@@ -771,7 +977,9 @@ fn value_ref(
                 .and_then(|o| parse_receiver(o, src, recv_var));
             method_ref(v, name, receiver, src, cur_type, cur_sym)
         }),
-        "identifier" if allow_ident => Some(method_ref(v, v, None, src, cur_type, cur_sym)),
+        "identifier" if bare && !is_local(v, src, cur_sym, facts) => {
+            Some(method_ref(v, v, None, src, cur_type, cur_sym))
+        }
         // `f := Map[int, int]`: an instantiated function as a value. shortcut: a one-argument
         // `Map[int]` parses as an index expression and is listed only as a call argument.
         "type_instantiation_expression" => v

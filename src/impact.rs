@@ -514,14 +514,16 @@ fn analyze_at_root(
         frontier_trimmed,
         ..
     } = run;
-    let totals = summarize_targets(
-        states,
-        &type_changes,
-        &set,
-        &inputs.changed_file_set,
-        root,
-        max_results,
-    );
+    let totals = with_removed_defs(std::mem::take(&mut set.go_specs), || {
+        summarize_targets(
+            states,
+            &type_changes,
+            &set,
+            &inputs.changed_file_set,
+            root,
+            max_results,
+        )
+    });
     let mut target_impacts = totals.targets;
     attach_change_lines(
         &mut target_impacts,

@@ -96,6 +96,8 @@ impl ExploreResult {
                 } else if td.path.ends_with(".sql") {
                     // A foreign key is a relation, not inheritance.
                     format!(" -> {}", td.supertypes.join(", "))
+                } else if td.kind == TypeKind::TypeAlias.as_str() && td.path.ends_with(".go") {
+                    format!(" = {}", td.supertypes.join(", "))
                 } else {
                     format!(" : {}", td.supertypes.join(", "))
                 };
@@ -597,6 +599,19 @@ impl QuerySession {
         ranked.into_iter().take(8).map(|(_, n)| n).collect()
     }
 
+    /// `B` of Go's `type A = B`, as written.
+    fn go_alias_target(&self, path: &Path, td: &TypeDef) -> Option<String> {
+        if td.kind != TypeKind::TypeAlias || self.files.get(path)?.lang != LangId::Go {
+            return None;
+        }
+        let decl = self
+            .sources
+            .get(path)?
+            .get(td.span.start_byte..td.span.end_byte)?;
+        let (_, target) = decl.split_once('=')?;
+        Some(target.trim().lines().next()?.to_string())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn build_result(
         &self,
@@ -669,7 +684,10 @@ impl QuerySession {
                 path: self.rel_path(path),
                 name: td.name.clone(),
                 kind: td.kind.as_str(),
-                supertypes: td.supertypes.clone(),
+                supertypes: match self.go_alias_target(path, td) {
+                    Some(target) => vec![target],
+                    None => td.supertypes.clone(),
+                },
                 start_line: td.span.start_line,
                 end_line: td.span.end_line,
                 source,

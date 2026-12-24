@@ -1,11 +1,18 @@
 //! Go-specific syntax helpers for embedding, generics, signatures, and call arguments.
 
 use std::borrow::Cow;
-use std::path::Path;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use super::types::closing;
-use crate::ir::{Decl, FileFacts, ParamDef, ReceiverExpr, TypeRef, split_top_level};
+use crate::ir::{
+    Decl, FileFacts, LangId, ParamDef, ReceiverExpr, SymbolDef, SymbolKind, TypeDef, TypeKind,
+    TypeRef, split_top_level,
+};
+use crate::lang::go::assumed_name;
 use crate::resolve::origin::go_package_clause;
+use crate::resolve::{MAX_SCAN_FILES, QuerySession};
+use crate::search::{find_candidate_files, regex_escape};
 
 /// Go: a function's first result type, what `x := f()` and `x, err := f()` bind `x` to:
 /// `(*T, error)` gives `*T`, a named `(t *T, err error)` gives `*T`.
@@ -342,4 +349,391 @@ pub(super) fn go_call_args<'s>(
             }
         })
         .collect()
+}
+
+/// A type whose method set has every method of a Go interface.
+pub(in crate::resolve) struct GoImpl {
+    pub(in crate::resolve) name: String,
+    /// Its declaration, or its first method's where that is not among the files read.
+    pub(in crate::resolve) path: PathBuf,
+    pub(in crate::resolve) line: usize,
+    /// Every signature is equal; else one of them could not be compared.
+    pub(in crate::resolve) sure: bool,
+    /// Its methods the interface has, promoted ones too: file and symbol index.
+    pub(in crate::resolve) methods: Vec<(PathBuf, usize)>,
+}
+
+/// A type by its package directory and name.
+type GoType = (PathBuf, String);
+
+/// A method set entry: file, symbol index.
+type GoMethod = (PathBuf, usize);
+
+impl QuerySession {
+    /// The concrete types that satisfy the interface `iface` of `file`. shortcut: a type with no
+    /// method of its own by any of these names (all promoted) is not found, nor one that gets a
+    /// method from an embedded type outside the repository.
+    pub(in crate::resolve) fn go_implementers(
+        &mut self,
+        file: &Path,
+        iface: &str,
+    ) -> Result<Vec<GoImpl>, String> {
+        let mut wanted: Vec<GoMethod> = Vec::new();
+        let known = self.go_interface_methods(file, iface, 0, &mut wanted)?;
+        let sym = |s: &Self, (p, i): &GoMethod| -> Option<SymbolDef> {
+            s.files.get(p)?.symbols.get(*i).cloned()
+        };
+        let specs: Vec<(SymbolDef, String)> = (wanted.iter())
+            .filter_map(|m| {
+                let spec = sym(self, m)?;
+                let sig = self.go_signature(&m.0, &spec);
+                Some((spec, sig))
+            })
+            .collect();
+        if specs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let distinct: BTreeSet<String> = specs.iter().map(|(s, _)| s.name.clone()).collect();
+        let names: Vec<String> = distinct.iter().map(|n| regex_escape(n)).collect();
+        self.go_load(&format!(
+            r"^func\s*\([^)]*\)\s*(?:{})\s*\(",
+            names.join("|")
+        ))?;
+
+        let mut types: HashSet<GoType> = HashSet::new();
+        for (path, i) in self.go_methods() {
+            let Some(s) = sym(self, &(path.clone(), i)) else {
+                continue;
+            };
+            if let (Some(dir), Some(owner)) = (path.parent(), s.owner_type)
+                && distinct.contains(&s.name)
+            {
+                types.insert((dir.to_path_buf(), owner));
+            }
+        }
+        // Their declarations: the line to show, and what each embeds.
+        let mut undeclared: Vec<&str> = (types.iter())
+            .filter(|t| self.go_type(t).is_none())
+            .map(|(_, n)| n.as_str())
+            .collect();
+        undeclared.sort_unstable();
+        undeclared.dedup();
+        if !undeclared.is_empty() {
+            let names = undeclared.join("|");
+            self.go_load(&format!(
+                r"^type\s+(?:{names})\b|^\s+(?:{names})\s+(?:struct|interface)\b"
+            ))?;
+        }
+        let mut by_type: HashMap<GoType, Vec<GoMethod>> = HashMap::new();
+        for (path, i) in self.go_methods() {
+            let owner = (self.files.get(&path))
+                .and_then(|f| f.symbols.get(i))
+                .and_then(|s| s.owner_type.clone());
+            if let (Some(dir), Some(owner)) = (path.parent(), owner) {
+                let key = (dir.to_path_buf(), owner);
+                by_type.entry(key).or_default().push((path, i));
+            }
+        }
+        let generic = self
+            .files
+            .get(file)
+            .and_then(|f| f.types.iter().find(|t| t.name == iface))
+            .is_some_and(|t| {
+                let decl = self
+                    .sources
+                    .get(file)
+                    .and_then(|s| s.get(t.span.start_byte..));
+                decl.is_some_and(|d| d.starts_with(&format!("{iface}[")))
+            });
+        let aliases: HashSet<&str> = (self.files.values())
+            .filter(|f| f.lang == LangId::Go)
+            .flat_map(|f| f.types.iter().filter(|t| t.kind == TypeKind::TypeAlias))
+            .map(|t| t.name.as_str())
+            .collect();
+        // What an equal text does not settle: a type parameter, an alias, a function type
+        // (whose parameters may be named on one side).
+        let open = |sig: &str| {
+            sig.contains("func(")
+                || (sig.split(|c: char| !(c.is_alphanumeric() || c == '_')))
+                    .any(|w| aliases.contains(w))
+        };
+        let mut out = Vec::new();
+        'types: for key in types {
+            if self
+                .go_type(&key)
+                .is_some_and(|(_, t)| t.kind == TypeKind::Interface)
+            {
+                continue;
+            }
+            let (mut sure, mut methods) = (known, Vec::new());
+            for name in &distinct {
+                // An unexported method is its package's own.
+                let own_package = !name.starts_with(char::is_uppercase);
+                if own_package && file.parent() != Some(key.0.as_path()) {
+                    continue 'types;
+                }
+                let Some(m) = self.go_method_of(&key, name, &by_type, 0) else {
+                    continue 'types;
+                };
+                let Some(have) = sym(self, &m) else {
+                    continue 'types;
+                };
+                let sig = self.go_signature(&m.0, &have);
+                // More than one where a diff changed it: the old and the new.
+                let mut wants = specs.iter().filter(|(s, _)| s.name == *name);
+                if !wants.clone().any(|(_, want)| sig == *want) {
+                    let shape = |s: &SymbolDef| {
+                        go_method_sig(&s.params, s.return_type.as_ref().map_or("", |t| &t.raw))
+                    };
+                    if !wants.any(|(spec, want)| {
+                        (generic || open(&sig) || open(want))
+                            && go_sigs_compatible(&shape(&have), &shape(spec))
+                    }) {
+                        continue 'types;
+                    }
+                    sure = false;
+                }
+                methods.push(m);
+            }
+            let declared = self
+                .go_type(&key)
+                .map(|(p, t)| (p.clone(), t.span.start_line));
+            let first = || {
+                let (p, i) = methods.first()?;
+                Some((
+                    p.clone(),
+                    self.files.get(p)?.symbols.get(*i)?.span.start_line,
+                ))
+            };
+            let Some((path, line)) = declared.or_else(first) else {
+                continue;
+            };
+            out.push(GoImpl {
+                name: key.1,
+                path,
+                line,
+                sure,
+                methods,
+            });
+        }
+        out.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
+        Ok(out)
+    }
+
+    fn go_load(&mut self, pattern: &str) -> Result<(), String> {
+        let scan = find_candidate_files(&self.root, pattern, &["go"], MAX_SCAN_FILES)?;
+        self.note_truncated(scan.total_matched.saturating_sub(scan.files.len()));
+        self.load_files_parallel(&scan.files);
+        Ok(())
+    }
+
+    /// Every loaded Go method.
+    fn go_methods(&self) -> Vec<GoMethod> {
+        (self.files.iter().filter(|(_, f)| f.lang == LangId::Go))
+            .flat_map(|(p, f)| {
+                (f.symbols.iter().enumerate())
+                    .filter(|(_, s)| s.kind == SymbolKind::Method && s.owner_type.is_some())
+                    .map(|(i, _)| (p.clone(), i))
+            })
+            .collect()
+    }
+
+    /// The loaded declaration of a type.
+    fn go_type(&self, (dir, name): &GoType) -> Option<(&PathBuf, &TypeDef)> {
+        (self.files.iter())
+            .filter(|(p, f)| f.lang == LangId::Go && p.parent() == Some(dir.as_path()))
+            .find_map(|(p, f)| Some((p, f.types.iter().find(|t| t.name == *name)?)))
+    }
+
+    /// The directory of the package `embedded` (`Base`, `pkg.Base`) names in `file`.
+    fn go_embedded_home(&self, file: &Path, body: &str, sup: &str) -> Option<GoType> {
+        let facts = self.files.get(file)?;
+        let Some((pkg, _)) = go_embedded(body, sup).and_then(|q| q.split_once('.')) else {
+            return Some((file.parent()?.to_path_buf(), sup.to_string()));
+        };
+        let import = facts.imports.iter().find(|i| i.local_name == pkg)?;
+        // The longest tail of the import path a loaded package's directory ends with.
+        let tail = |d: &Path| {
+            (d.iter().rev().zip(import.module_path.rsplit('/')))
+                .take_while(|(a, b)| a.to_str() == Some(*b))
+                .count()
+        };
+        let homes = self.files.iter().filter(|(_, f)| f.lang == LangId::Go);
+        (homes.filter(|(_, f)| f.types.iter().any(|t| t.name == sup)))
+            .filter_map(|(p, _)| p.parent())
+            .filter(|d| tail(d) > 0)
+            .max_by_key(|d| tail(d))
+            .map(|d| (d.to_path_buf(), sup.to_string()))
+    }
+
+    /// The methods of an interface with those of the interfaces it embeds; false when one of them
+    /// is not known (`io.Reader`).
+    fn go_interface_methods(
+        &mut self,
+        file: &Path,
+        iface: &str,
+        depth: usize,
+        out: &mut Vec<GoMethod>,
+    ) -> Result<bool, String> {
+        let Some(facts) = self.files.get(file) else {
+            return Ok(false);
+        };
+        let Some(t) = facts.types.iter().find(|t| t.name == iface).cloned() else {
+            return Ok(false);
+        };
+        if t.kind != TypeKind::Interface || depth > 4 {
+            return Ok(false);
+        }
+        out.extend(
+            (facts.symbols.iter().enumerate())
+                .filter(|(_, s)| s.owner_type.as_deref() == Some(iface))
+                .filter(|(_, s)| {
+                    // A diff's old spec, put back by `impact`, sits on line 0.
+                    s.span.start_line == 0
+                        || (t.span.start_byte..=t.span.end_byte).contains(&s.span.start_byte)
+                })
+                .map(|(i, _)| (file.to_path_buf(), i)),
+        );
+        let body = (self.sources.get(file))
+            .and_then(|s| s.get(t.span.start_byte..t.span.end_byte))
+            .unwrap_or_default()
+            .to_string();
+        let mut known = true;
+        for sup in &t.supertypes {
+            self.go_load(&format!(r"\b{}\b.*\binterface\b", regex_escape(sup)))?;
+            let home = self.go_embedded_home(file, &body, sup);
+            let at = home.and_then(|h| self.go_type(&h).map(|(p, _)| p.clone()));
+            known &= match at {
+                Some(at) => self.go_interface_methods(&at, sup, depth + 1, out)?,
+                None => false,
+            };
+        }
+        Ok(known)
+    }
+
+    /// The method `name` a value of the type has: its own, else the one an embedded type gives.
+    fn go_method_of(
+        &self,
+        key: &GoType,
+        name: &str,
+        by_type: &HashMap<GoType, Vec<GoMethod>>,
+        depth: usize,
+    ) -> Option<GoMethod> {
+        let own = by_type.get(key).into_iter().flatten().find(|(p, i)| {
+            (self.files.get(p).and_then(|f| f.symbols.get(*i))).is_some_and(|s| s.name == name)
+        });
+        if own.is_some() || depth > 3 {
+            return own.cloned();
+        }
+        let (file, t) = self.go_type(key)?;
+        let body = (self.sources.get(file))?.get(t.span.start_byte..t.span.end_byte)?;
+        t.supertypes.iter().find_map(|sup| {
+            let home = self.go_embedded_home(file, body, sup)?;
+            self.go_method_of(&home, name, by_type, depth + 1)
+        })
+    }
+
+    /// A method's parameter and result types, each name with its package (`context.Context`,
+    /// `store.Item` for `Item` in package `store`), so equal texts are equal types.
+    fn go_signature(&self, file: &Path, s: &SymbolDef) -> String {
+        let imports = self.files.get(file).map_or(&[][..], |f| &f.imports);
+        let dir = file.parent().and_then(Path::to_str).unwrap_or("");
+        let ty = |raw: &str| {
+            go_type_text(raw, |pkg| {
+                let path = match pkg {
+                    Some(p) => {
+                        (imports.iter().find(|i| i.local_name == p)).map_or(p, |i| &i.module_path)
+                    }
+                    None => dir,
+                };
+                assumed_name(path).to_string()
+            })
+        };
+        let params: Vec<String> = (s.params.iter())
+            .map(|p| {
+                let dots = if p.is_variadic { "..." } else { "" };
+                let raw = p.type_ref.as_ref().map_or("", |t| t.raw.as_str());
+                format!("{dots}{}", ty(raw.trim_start_matches("...")))
+            })
+            .collect();
+        let results = go_results(s.return_type.as_ref().map_or("", |t| t.raw.as_str()));
+        let results: Vec<String> = results.into_iter().map(ty).collect();
+        format!("{};{}", params.join(","), results.join(","))
+    }
+}
+
+/// Go: each result type of `(T, error)`, `(a, b T, err error)` or `T`.
+fn go_results(raw: &str) -> Vec<&str> {
+    let t = raw.trim();
+    let Some(inner) = t.strip_prefix('(').and_then(|r| r.strip_suffix(')')) else {
+        return (!t.is_empty()).then_some(t).into_iter().collect();
+    };
+    let parts: Vec<&str> = split_top_level(inner, ',')
+        .into_iter()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    let named = |p: &&str| -> Option<usize> {
+        let (n, _) = p.split_once(' ')?;
+        let keyword = matches!(n, "chan" | "func" | "map" | "struct" | "interface");
+        let word = n.chars().all(|c| c.is_alphanumeric() || c == '_');
+        (word && !keyword).then_some(n.len())
+    };
+    if !parts.iter().any(|p| named(p).is_some()) {
+        return parts;
+    }
+    // `a, b T`: a name alone has the next written type.
+    let mut last = "";
+    let mut out: Vec<&str> = (parts.iter().rev())
+        .map(|p| {
+            if let Some(at) = named(p) {
+                last = p[at..].trim();
+            }
+            last
+        })
+        .collect();
+    out.reverse();
+    out
+}
+
+/// Go: a type's text with every name put in its package (`home` of the qualifier, or of none).
+fn go_type_text(raw: &str, home: impl Fn(Option<&str>) -> String) -> String {
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
+    let (mut out, mut rest) = (String::new(), raw.trim());
+    while let Some(c) = rest.chars().next() {
+        if c.is_whitespace() {
+            rest = rest.trim_start();
+            continue;
+        }
+        let end = match word(c) {
+            true => rest.find(|c: char| !word(c)).unwrap_or(rest.len()),
+            false => c.len_utf8(),
+        };
+        let (w, tail) = rest.split_at(end);
+        rest = tail;
+        if !word(c) {
+            out.push(c);
+            continue;
+        }
+        if out.ends_with(word) {
+            out.push(' ');
+        }
+        match w.split_once('.') {
+            Some((p, n)) if !p.is_empty() => out.push_str(&format!("{}.{n}", home(Some(p)))),
+            _ => match w {
+                "byte" => out.push_str("uint8"),
+                "rune" => out.push_str("int32"),
+                "error" | "any" | "func" | "map" | "chan" | "struct" | "interface" => {
+                    out.push_str(w)
+                }
+                _ if GO_BASIC.contains(&w)
+                    || !w.starts_with(|c: char| c.is_alphabetic() || c == '_') =>
+                {
+                    out.push_str(w)
+                }
+                _ => out.push_str(&format!("{}.{w}", home(None))),
+            },
+        }
+    }
+    out.replace("interface{}", "any")
 }

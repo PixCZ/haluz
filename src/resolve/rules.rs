@@ -1294,6 +1294,12 @@ pub(super) fn callers<'a>(
         .filter(|h| !b.i.ref_site.contains(&h.0))
         .filter_map(|h| sites.get(h.0 as usize).and_then(line_of))
         .collect();
+    let variables: Vec<&FileFacts> = (files.iter().map(|(f, _)| *f))
+        .filter(|f| {
+            go && (f.symbols.iter())
+                .any(|s| s.name == name && s.owner_type.is_none() && s.kind == SymbolKind::Variable)
+        })
+        .collect();
     let out = (hits.into_iter())
         .filter_map(|(c, l, x, how)| {
             let &(fi, ci) = sites.get(c as usize)?;
@@ -1334,12 +1340,29 @@ pub(super) fn callers<'a>(
             let f = files.get(fi)?.0;
             let r = f.method_refs.get(ci - f.calls.len())?;
             // `handlers.List`: a function of an imported package.
-            let pkg = match &r.receiver {
+            let import = match &r.receiver {
                 Some(ReceiverExpr::Ident(p)) if matches!(how, How::Static) => {
-                    f.imports.iter().any(|i| i.local_name == *p).then_some(p)
+                    f.imports.iter().find(|i| i.local_name == *p)
                 }
                 _ => None,
             };
+            let pkg = import.map(|i| &i.local_name);
+            // `x := Level` reads the package's variable, worded as the reads the search finds.
+            if import.is_some() || r.receiver.is_none() {
+                let dir = f.path.parent();
+                let home = |v: &&&FileFacts| match import {
+                    Some(i) => (v.path.parent()).is_some_and(|d| d.ends_with(&i.original_name)),
+                    None => v.path.parent() == dir,
+                };
+                if let Some(v) = variables.iter().find(home) {
+                    let from = match pkg {
+                        Some(p) => format!("module {p}"),
+                        None if v.path == f.path => "same file".to_string(),
+                        None => "same package".to_string(),
+                    };
+                    return Some((fi, ci, label(l), format!("read ({from})")));
+                }
+            }
             let reason = match pkg {
                 Some(p) => format!("function ref: {p}"),
                 None if x == consts.empty => "function ref".to_string(),

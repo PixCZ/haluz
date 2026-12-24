@@ -1,6 +1,7 @@
 //! Exploring a symbol: a file's outline, a name's definitions and candidates, and the uses of a
 //! type.
 
+use super::session::GoPkg;
 use super::*;
 use crate::ir::{FieldDef, MOD_SELECTOR, fold_case};
 use crate::lang::compact_text;
@@ -228,6 +229,29 @@ impl QuerySession {
             (candidates, HashSet::new(), HashSet::new())
         };
 
+        // Go `store.New`, `state.Store`: the bare name's answer, within that package.
+        if let Some(owner) = owner_type
+            && let Some(pkg) = self.go_package_of(owner, symbol, &candidates)?
+        {
+            self.go_pkg = Some(pkg);
+            let res = match arg_types {
+                Some(_) => self.explore_symbol(
+                    raw_query,
+                    None,
+                    symbol,
+                    arg_types,
+                    false,
+                    max_results,
+                    include_source,
+                ),
+                None => {
+                    self.explore_single_ident(raw_query, symbol, false, max_results, include_source)
+                }
+            };
+            self.go_pkg = None;
+            return res;
+        }
+
         // `storage.Open` / `utils.parse`: the owner is a package or namespace import, so free
         // functions in that module are its members.
         let owner_module = owner_type.and_then(|owner| {
@@ -249,6 +273,10 @@ impl QuerySession {
             let ci = facts.lang.is_case_insensitive();
             for (idx, sym) in facts.symbols.iter().enumerate() {
                 if !eq_name(&sym.name, symbol, ci) {
+                    continue;
+                }
+                let elsewhere = |g: &GoPkg| sym.owner_type.is_some() || !g.declares_in(path);
+                if self.go_pkg.as_ref().is_some_and(elsewhere) {
                     continue;
                 }
                 if let Some(owner) = owner_type {
@@ -458,6 +486,14 @@ impl QuerySession {
             filtered_out += out;
             unresolved.extend(untyped);
         }
+        // No value has a package's function: `x.New()` is another `New`, whatever `x` is.
+        if let Some(g) = &self.go_pkg {
+            let listed = calls.len();
+            calls.retain(|c| {
+                c.confidence == Confidence::Exact || g.writes(&c.path, &c.snippet, symbol)
+            });
+            filtered_out += listed - calls.len();
+        }
 
         if arg_types.is_none() {
             calls.extend(self.sql_string_uses(&candidates, symbol, owner_type));
@@ -616,6 +652,9 @@ impl QuerySession {
         });
 
         let (callees, callee_defs, domain_callees) = self.collect_outgoing_callees(&defs);
+        if owner_type.is_some() {
+            self.add_go_implementations(&mut defs)?;
+        }
         let suggestions = if defs.is_empty() && calls.is_empty() && filtered_out == 0 {
             self.suggest_similar_names(symbol)
         } else {
@@ -1243,6 +1282,11 @@ impl QuerySession {
         symbol: &str,
         resolve_args: bool,
     ) -> Result<Vec<PathBuf>, String> {
+        if let Some(pkg) = &self.go_pkg {
+            let files = pkg.files();
+            self.naming = (files.clone(), false);
+            return Ok(files);
+        }
         // Only allow 1 helper lookup when overload argument types need resolving.
         self.extra_walks_remaining = usize::from(resolve_args);
         let scan = self.search_ident(symbol, MAX_SCAN_FILES)?;
@@ -1322,6 +1366,87 @@ impl QuerySession {
         found
     }
 
+    /// The types that satisfy a queried Go interface, which nothing at them says.
+    pub(super) fn add_go_implementers(
+        &mut self,
+        types: &[(PathBuf, TypeDef)],
+        usages: &mut Vec<MatchedCall>,
+    ) -> Result<(), String> {
+        for (path, td) in types {
+            if td.kind != TypeKind::Interface
+                || self.files.get(path).is_none_or(|f| f.lang != LangId::Go)
+            {
+                continue;
+            }
+            for i in self.go_implementers(path, &td.name)? {
+                if usages
+                    .iter()
+                    .any(|u| (&u.path, u.line) == (&i.path, i.line))
+                {
+                    continue;
+                }
+                let src = self.sources.get(&i.path).map_or("", String::as_str);
+                usages.push(MatchedCall {
+                    snippet: line_snippet_1based(src, i.line),
+                    path: i.path,
+                    line: i.line,
+                    enclosing: i.name,
+                    confidence: if i.sure {
+                        Confidence::Exact
+                    } else {
+                        Confidence::Probable
+                    },
+                    reason: if i.sure {
+                        "implements"
+                    } else {
+                        "may implement"
+                    }
+                    .to_string(),
+                    sort_rank: 0,
+                    arity: None,
+                });
+            }
+        }
+        usages.sort_by_cached_key(|u| {
+            (
+                is_non_prod_path(Path::new(&self.rel_path(&u.path))),
+                u.sort_rank,
+            )
+        });
+        Ok(())
+    }
+
+    /// Beside a Go interface's method, the methods that implement it.
+    fn add_go_implementations(&mut self, defs: &mut Vec<MatchedDef>) -> Result<(), String> {
+        for d in defs.clone() {
+            let Some(owner) = d.def.owner_type.as_deref() else {
+                continue;
+            };
+            let interface = |f: &FileFacts| {
+                f.lang == LangId::Go
+                    && (f.types.iter()).any(|t| t.name == owner && t.kind == TypeKind::Interface)
+            };
+            if !self.files.get(&d.path).is_some_and(interface) {
+                continue;
+            }
+            for (path, sym_idx) in (self.go_implementers(&d.path, owner)?.into_iter())
+                .filter(|i| i.sure)
+                .flat_map(|i| i.methods)
+            {
+                let Some(def) = (self.files.get(&path)).and_then(|f| f.symbols.get(sym_idx)) else {
+                    continue;
+                };
+                if def.name == d.def.name
+                    && !(defs.iter()).any(|o| o.path == path && o.def.span == def.span)
+                {
+                    let def = def.clone();
+                    defs.push(MatchedDef { path, sym_idx, def });
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn collect_type_usages(
         &self,
         candidates: &[PathBuf],
@@ -1355,8 +1480,18 @@ impl QuerySession {
             };
             let src = self.sources.get(path).map(String::as_str).unwrap_or("");
             let ci = facts.lang.is_case_insensitive();
+            // Go `store.Store`: the type text names that package's type.
+            let written = |t: &str| (self.go_pkg.as_ref()).is_none_or(|g| g.writes(path, t, ident));
+            let line_in = |from: usize, to: usize, names: &[&str]| match self.go_pkg {
+                None => find_token_line_in_span(src, from, to, names, ci),
+                Some(_) => (from.max(1)..=to)
+                    .find(|&n| written(src.lines().nth(n - 1).unwrap_or_default())),
+            };
             // `progress.Model` is another package's `Model` unless the queried one lives there.
             let mentions = |tr: &TypeRef, names: &[&str]| {
+                if self.go_pkg.is_some() {
+                    return written(&tr.raw);
+                }
                 type_ref_mentions(tr, names, ci)
                     && type_package(&qualified_type(facts, tr))
                         .is_none_or(|pkg| def_files.iter().any(|p| self.in_package(p, pkg)))
@@ -1371,9 +1506,12 @@ impl QuerySession {
                 }
             }
 
+            // `api.Store` is no part of the queried `store.Store`.
+            let own = (self.go_pkg.as_ref()).is_none_or(|g| g.declares_in(path));
+
             // 1. Supertypes (`implements` / `extends`)
             for td in &facts.types {
-                if eq_name(&td.name, ident, ci) {
+                if own && eq_name(&td.name, ident, ci) {
                     continue;
                 }
                 if td
@@ -1381,14 +1519,12 @@ impl QuerySession {
                     .iter()
                     .any(|s| local_names.iter().any(|n| eq_name(s, n, ci)))
                 {
-                    let line = find_token_line_in_span(
-                        src,
-                        td.span.start_line,
-                        td.span.end_line.min(td.span.start_line + 8),
-                        &local_names,
-                        ci,
-                    )
-                    .unwrap_or(td.span.start_line);
+                    let end = td.span.end_line.min(td.span.start_line + 8);
+                    let at = line_in(td.span.start_line, end, &local_names);
+                    if at.is_none() && self.go_pkg.is_some() {
+                        continue;
+                    }
+                    let line = at.unwrap_or(td.span.start_line);
                     if seen.insert((path.clone(), line)) {
                         usages.push(MatchedCall {
                             path: path.clone(),
@@ -1408,14 +1544,8 @@ impl QuerySession {
                     if let Some(tr) = &f.type_ref
                         && mentions(tr, &local_names)
                     {
-                        let line = find_token_line_in_span(
-                            src,
-                            f.span.start_line,
-                            f.span.end_line,
-                            &local_names,
-                            ci,
-                        )
-                        .unwrap_or(f.span.start_line);
+                        let line = line_in(f.span.start_line, f.span.end_line, &local_names)
+                            .unwrap_or(f.span.start_line);
                         if seen.insert((path.clone(), line)) {
                             usages.push(MatchedCall {
                                 path: path.clone(),
@@ -1438,7 +1568,7 @@ impl QuerySession {
                 let is_own_method = sym
                     .owner_type
                     .as_deref()
-                    .is_some_and(|o| eq_name(o, ident, ci));
+                    .is_some_and(|o| own && eq_name(o, ident, ci));
 
                 if !is_own_method {
                     let in_params = sym.params.iter().any(|p| {
@@ -1458,12 +1588,10 @@ impl QuerySession {
                         (false, true) => Some("return"),
                         (false, false) => None,
                     } {
-                        let line = find_token_line_in_span(
-                            src,
+                        let line = line_in(
                             sym.span.start_line,
                             sym.span.end_line.min(sym.span.start_line + 12),
                             &local_names,
-                            ci,
                         )
                         .unwrap_or(sym.span.start_line);
                         if seen.insert((path.clone(), line)) {
@@ -1486,9 +1614,10 @@ impl QuerySession {
                     let match_kind = match &loc.source {
                         TypeSource::Explicit(tr) if mentions(tr, &local_names) => Some("local"),
                         TypeSource::Constructed(t)
-                            if local_names
-                                .iter()
-                                .any(|n| eq_name(&normalize_type_name(t), n, ci)) =>
+                            if written(t)
+                                && local_names
+                                    .iter()
+                                    .any(|n| eq_name(&normalize_type_name(t), n, ci)) =>
                         {
                             Some("new")
                         }
@@ -1512,27 +1641,48 @@ impl QuerySession {
                 }
             }
 
+            // Go's bare `conn` names the type only in the type's package, and where no variable
+            // hides it; elsewhere `conn.Close()` is a call on a value.
+            let in_go_package =
+                facts.lang != LangId::Go || (def_files.iter()).any(|d| d.parent() == path.parent());
+            let local = |t: &str, call: &CallSite| {
+                (call.enclosing_symbol.and_then(|i| facts.symbols.get(i))).is_some_and(|s| {
+                    s.params.iter().any(|p| eq_name(&p.name, t, ci))
+                        || find_visible_local(&s.locals, t, call.byte_offset, ci).is_some()
+                })
+            };
+            let hidden = |t: &str, call: &CallSite| {
+                facts.lang == LangId::Go
+                    && !t.contains('.')
+                    && (t == ident && !in_go_package || local(t, call))
+            };
+            let variable =
+                |t: &str, call: &CallSite| def_files.is_empty() && names_variable(facts, call, t);
+
             // 4b. Static calls & constructor invocations
             for call in &facts.calls {
+                // The call's own text starts with the type it constructs or converts to.
+                let head = || {
+                    let head = src.get(call.byte_offset..).unwrap_or_default();
+                    // Go converts to a pointer type as `(*flags.Value)(p)`.
+                    let head = head.trim_start_matches(['(', '*']);
+                    let end = head.find(|c: char| !(is_ident_dollar(c) || c == '.'));
+                    &head[..end.unwrap_or(head.len())]
+                };
                 let reason = match &call.receiver {
                     Some(ReceiverExpr::Constructed(t))
-                        if local_names.iter().any(|n| eq_name(&normalize_type_name(t), n, ci)) =>
+                        if written(t) && local_names.iter().any(|n| eq_name(&normalize_type_name(t), n, ci)) =>
                     {
                         Some("new")
                     }
                     Some(ReceiverExpr::Ident(t))
-                        if local_names.iter().any(|n| eq_name(&normalize_type_name(t), n, ci)) =>
+                        if written(t) && (variable(t, call) || !hidden(t, call)) && local_names.iter().any(|n| eq_name(&normalize_type_name(t), n, ci)) =>
                     {
                         // `order.total()` of a variable `order`, where no type has the name; VB
                         // `order.Close()` where a parameter `order` hides `Order`.
-                        let sym = call.enclosing_symbol.and_then(|i| facts.symbols.get(i));
-                        let hidden = sym.is_some_and(|s| {
-                            s.params.iter().any(|p| eq_name(&p.name, t, ci))
-                                || find_visible_local(&s.locals, t, call.byte_offset, ci).is_some()
-                        });
-                        match def_files.is_empty() && names_variable(facts, call, t) {
+                        match variable(t, call) {
                             true => Some("variable"),
-                            false => (!hidden).then_some("static"),
+                            false => (!local(t, call)).then_some("static"),
                         }
                     }
                     _ if local_names.iter().any(|n| eq_name(&call.callee_name, n, ci))
@@ -1540,7 +1690,18 @@ impl QuerySession {
                             facts,
                             call,
                             self.files.values().flat_map(|f| &f.types),
-                        ) =>
+                        )
+                        && !match &call.receiver {
+                            // `mem.Conn{}` is written with its package.
+                            None => hidden(&call.callee_name, call) && !head().contains('.'),
+                            // `p.conn()` calls a member; only a package has a type.
+                            Some(ReceiverExpr::Ident(r)) => {
+                                facts.lang == LangId::Go
+                                    && !facts.imports.iter().any(|i| i.local_name == *r)
+                            }
+                            Some(_) => facts.lang == LangId::Go,
+                        }
+                        && written(head()) =>
                     {
                         match facts.lang {
                             LangId::Sql => Some("ref"),
@@ -1549,7 +1710,7 @@ impl QuerySession {
                         }
                     }
                     _ if call.args.iter().any(|a| {
-                        matches!(a, ArgExpr::Constructed(t) if local_names.iter().any(|n| eq_name(&normalize_type_name(t), n, ci)))
+                        matches!(a, ArgExpr::Constructed(t) if written(t) && local_names.iter().any(|n| eq_name(&normalize_type_name(t), n, ci)))
                     }) =>
                     {
                         Some("new")

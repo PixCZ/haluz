@@ -2,6 +2,7 @@
 
 use super::rules::ts::Meant;
 use super::*;
+use crate::lang::go::FieldUse;
 use crate::lang::web::is_component;
 
 /// What every call of the queried name is judged against.
@@ -1470,6 +1471,13 @@ impl QuerySession {
                     None if let Some(ty) = initializer_type(before, after) => {
                         Some(ReceiverExpr::Constructed(ty))
                     }
+                    // Go `T{F: v}`: the tree tells the literal's type below.
+                    None if facts.lang == LangId::Go
+                        && !before.ends_with(is_ident_dollar)
+                        && after.trim_start().starts_with(':') =>
+                    {
+                        Some(ReceiverExpr::Unknown)
+                    }
                     None => {
                         let line_start = before.rfind('\n').map_or(0, |i| i + 1);
                         let line_head = &before[line_start..];
@@ -1550,22 +1558,6 @@ impl QuerySession {
                         innermost(&mut facts.types.iter().enumerate().map(|(i, t)| (i, t.span)))
                             .map(|i| facts.types[i].name.clone())
                     });
-                // Go names a method's receiver: `b.Flushes` in `func (b *Buffer) Flush()`.
-                let receiver = match receiver {
-                    Some(ReceiverExpr::Ident(n))
-                        if facts.lang == LangId::Go
-                            && enclosing_symbol
-                                .and_then(|i| facts.symbols.get(i))
-                                .is_some_and(|s| {
-                                    (s.signature.strip_prefix("func ("))
-                                        .and_then(|r| r.split_whitespace().next())
-                                        == Some(n.as_str())
-                                }) =>
-                    {
-                        Some(ReceiverExpr::This)
-                    }
-                    r => r,
-                };
                 sites.push(CallSite {
                     type_args: Vec::new(),
                     ref_args: 0,
@@ -1589,6 +1581,24 @@ impl QuerySession {
                 });
                 dotted.retain(|&at| names::names_member(root, src, at, at + symbol.len()));
                 dotted.extend(&keywords);
+                // Go: read off the tree, which has the type of a literal around a key and tells
+                // the method's receiver (`b.Flushes` in `func (b *Buffer) Flush()`).
+                if facts.lang == LangId::Go {
+                    sites.retain_mut(|s| {
+                        let end = s.byte_offset + symbol.len();
+                        match crate::lang::go::field_use(root, src.as_bytes(), s.byte_offset, end) {
+                            FieldUse::Access(r) => s.receiver = r,
+                            FieldUse::Key(r) => {
+                                s.receiver = Some(r);
+                                if listable {
+                                    dotted.insert(s.byte_offset);
+                                }
+                            }
+                            FieldUse::None => return false,
+                        }
+                        true
+                    });
+                }
             } else {
                 let code = |at: usize| {
                     let head = src[..at].rsplit('\n').next().unwrap_or("");
@@ -1765,7 +1775,9 @@ impl QuerySession {
                 continue;
             };
             let ci = facts.lang.is_case_insensitive();
-            if facts.types.iter().any(|t| eq_name(&t.name, alias, ci))
+            // Go's `type A = B` is a declaration of its own, yet `A.Run` is `B`'s member.
+            let go_alias = |t: &TypeDef| facts.lang == LangId::Go && t.kind == TypeKind::TypeAlias;
+            if (facts.types.iter()).any(|t| eq_name(&t.name, alias, ci) && !go_alias(t))
                 || facts.symbols.iter().any(|s| eq_name(&s.name, alias, ci))
             {
                 return Ok(None);

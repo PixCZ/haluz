@@ -1755,6 +1755,37 @@ fn a_changed_interface_signature_lists_implementors_of_the_old_form() {
 }
 
 #[test]
+fn a_changed_go_interface_method_lists_what_satisfied_it() {
+    let port =
+        |ps: &str| format!("package port\n\ntype Store interface {{\n\tSave({ps}) error\n}}\n");
+    let pg = "package pg\n\ntype Store struct{}\n\nfunc (s *Store) Save(name string) error { return nil }\n\ntype Audit struct{}\n\nfunc (Audit) Save() {}\n";
+    let uses = "package use\n\nimport (\n\t\"ex.com/i/pg\"\n\t\"ex.com/i/port\"\n)\n\nvar _ port.Store = (*pg.Store)(nil)\n";
+    let (res, text) = impact_of(
+        "go_iface_sig",
+        &[
+            ("go.mod", "module ex.com/i\n", Some("module ex.com/i\n")),
+            (
+                "port/port.go",
+                &port("name string"),
+                Some(&port("name string, force bool")),
+            ),
+            ("pg/pg.go", pg, Some(pg)),
+            ("use/use.go", uses, Some(uses)),
+        ],
+        "impact diff:change.diff",
+    );
+    let t = target(&res, "Store.Save", "signature").expect(&text);
+    let rows: Vec<(&str, usize)> =
+        (t.implementors.iter().map(|i| (i.path.as_str(), i.line))).collect();
+    assert_eq!(rows, [("pg/pg.go", 5)], "{text}");
+    // The assertion that it still satisfies the interface no longer compiles.
+    assert!(
+        text.contains("use/use.go") && text.contains("8 `"),
+        "{text}"
+    );
+}
+
+#[test]
 fn a_config_key_is_used_by_placeholders_not_same_named_methods() {
     let a = "class A {\n  String version() {\n    return \"x\";\n  }\n  void run(A a) {\n    a.version();\n    String s = \"${version}\";\n  }\n}\n";
     let (res, text) = impact_of(
