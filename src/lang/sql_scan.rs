@@ -2,14 +2,16 @@
 //! does not know (`DATETIME2 (7)`, a parameter `@Type`, a body without BEGIN): the extent and
 //! columns of what a script creates, and the tables and routines it names.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::ir::{
     CallSite, FieldDef, FileFacts, ParamDef, ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef,
     TypeKind, TypeRef,
 };
 use crate::lang::compact_text;
-use crate::lang::sql::{is_builtin_sql_fn, skip_sql_ws_and_comments, sql_ident_end, unquote_ident};
+use crate::lang::sql::{
+    is_builtin_sql_fn, is_go_line, skip_sql_ws_and_comments, sql_ident_end, unquote_ident,
+};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -21,7 +23,7 @@ enum Kind {
     Str,
     /// The `$$` or `$tag$` around a PostgreSQL body; the body's own tokens lie between two.
     Dollar,
-    /// T-SQL's batch separator, alone on its line.
+    /// T-SQL's batch separator, with the rest of its line.
     Go,
     Punct,
 }
@@ -228,8 +230,11 @@ impl<'a> Scan<'a> {
                     }
                 }
                 _ => match sql_ident_end(src, pos) {
-                    Some(end) if is_go(&src[pos..end]) && alone_on_line(src, pos, end) => {
-                        (Kind::Go, end)
+                    Some(end) if src[pos..end].eq_ignore_ascii_case(b"GO") => {
+                        match go_line_end(src, pos) {
+                            Some(eol) => (Kind::Go, eol),
+                            None => (Kind::Word, end),
+                        }
                     }
                     Some(end) => (Kind::Word, end),
                     None => (Kind::Punct, pos + 1),
@@ -266,7 +271,8 @@ impl<'a> Scan<'a> {
         self.kind(i) == Some(Kind::Punct) && self.text(i) == [b]
     }
 
-    /// The object named at token `i`: `x`, `[s].[x]`, `db..x`.
+    /// The object named at token `i`: `x`, `[s].[x]`, `db..x`; `#x` is `x`, as the grammar and a
+    /// query have it.
     fn name(&self, i: usize) -> Option<SqlRef> {
         let mut parts: Vec<Option<String>> = Vec::new();
         let mut at = i;
@@ -292,13 +298,24 @@ impl<'a> Scan<'a> {
             at += 1;
         }
         let name = parts.pop()?.filter(|n| n != "?")?;
+        let name = name.trim_start_matches('#');
+        if name.is_empty() {
+            return None;
+        }
+        let hashes = self.text(i).iter().take_while(|b| **b == b'#').count();
         Some(SqlRef {
             schema: parts.pop().flatten(),
-            name,
-            start: self.toks.get(i)?.start,
+            name: name.to_string(),
+            start: self.toks.get(i)?.start + hashes,
             routine: false,
             next: at,
         })
+    }
+
+    /// Whether token `i` is a temp table's name: `#x`, `[#x]`.
+    fn is_temp(&self, i: usize) -> bool {
+        let text = self.text(i);
+        text.strip_prefix(b"[").unwrap_or(text).starts_with(b"#")
     }
 
     /// The whole text as one object name, and whether it is written with quotes (`[x]`).
@@ -306,6 +323,14 @@ impl<'a> Scan<'a> {
         let name = self.name(0).filter(|n| n.next == self.toks.len())?;
         let quoted = self.kind(name.next - 1) == Some(Kind::Quoted);
         Some((name, quoted))
+    }
+
+    /// Whether the whole text is `CALL x(..)`.
+    pub(super) fn is_call(&self) -> bool {
+        let close = (self.name(1)).and_then(|n| self.close(n.next));
+        self.text(0) == b"CALL"
+            && close
+                .is_some_and(|c| c + 1 + usize::from(self.punct(c + 1, b';')) == self.toks.len())
     }
 
     /// The first word and whether it is in capitals, unless prose writes it (`Delete`).
@@ -422,6 +447,15 @@ impl<'a> Scan<'a> {
         out
     }
 
+    /// The tables the foreign keys reference, each once.
+    pub(crate) fn foreign_keys(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for i in (0..self.toks.len()).filter(|&i| self.is(i, &["REFERENCES"])) {
+            out.extend((self.name(i + 1).map(|r| r.name)).filter(|n| !out.contains(n)));
+        }
+        out
+    }
+
     /// `dbo.fn(..)` at token `i`, and `fn(..)` where only a call can stand.
     fn invocation(&self, i: usize) -> Option<SqlRef> {
         const NAMED: &[&str] = &[
@@ -459,7 +493,7 @@ impl<'a> Scan<'a> {
                 .map(|_| next),
             b"INTO" => {
                 let n = self.name(next)?;
-                let named = n.schema.is_some() || n.name.starts_with('#');
+                let named = n.schema.is_some() || self.is_temp(n.next - 1);
                 // `INSERT TOP (5) INTO t`, not PL/pgSQL's `SELECT .. INTO v`.
                 let inserts =
                     (i.saturating_sub(5)..i).any(|j| self.is(j, &["INSERT", "MERGE", "REPLACE"]));
@@ -676,19 +710,31 @@ impl<'a> Scan<'a> {
 
     /// Adds to `facts` what the grammar lost of this source.
     pub(super) fn complete(&self, facts: &mut FileFacts) {
+        // The grammar keeps the `#` of `[#Tmp]`, not of `#Tmp`.
+        let key = |name: &str| name.trim_start_matches('#').to_ascii_lowercase();
         let lines = Lines::new(self.src);
-        let refs = self.refs();
+        let mut types: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, t) in facts.types.iter().enumerate() {
+            types.entry(key(&t.name)).or_default().push(i);
+        }
+        let mut routines: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, s) in facts.symbols.iter().enumerate() {
+            if s.kind == SymbolKind::Function {
+                routines.entry(key(&s.name)).or_default().push(i);
+            }
+        }
+        let mut bodies = Vec::new();
+        let mut twins: Vec<(usize, usize)> = Vec::new();
         for d in self.defs() {
             let (start, end) = (self.toks[d.first].start, self.toks[d.last].end);
             let span = lines.span(start, end);
-            let own = |name: &str, s: &Span| {
-                name.eq_ignore_ascii_case(&d.name) && start <= s.start_byte && s.start_byte < end
-            };
+            let own = |s: &Span| start <= s.start_byte && s.start_byte < end;
             if d.kind == DefKind::Routine {
-                let found = (facts.symbols.iter())
-                    .position(|s| s.kind == SymbolKind::Function && own(&s.name, &s.span));
+                let named = routines.entry(key(&d.name)).or_default();
+                let found = (named.iter().copied()).find(|&i| own(&facts.symbols[i].span));
                 let at = found.unwrap_or(facts.symbols.len());
                 if found.is_none() {
+                    named.push(at);
                     let head = &self.src[start..end];
                     facts.symbols.push(SymbolDef {
                         name: d.name.clone(),
@@ -703,7 +749,16 @@ impl<'a> Scan<'a> {
                         decl: Default::default(),
                     });
                 }
+                // The grammar may read one routine as two, the second cut short.
+                named.retain(|&i| {
+                    let twin = i > at && own(&facts.symbols[i].span);
+                    if twin {
+                        twins.push((i, at));
+                    }
+                    !twin
+                });
                 let sym = &mut facts.symbols[at];
+                sym.name.clone_from(&d.name);
                 if sym.span.end_byte < end {
                     sym.span = span;
                 }
@@ -711,33 +766,16 @@ impl<'a> Scan<'a> {
                 if sym.params.len() < params.len() {
                     sym.params = params;
                 }
-                // The grammar may read one routine as two, the second cut short.
-                while let Some(twin) = (at + 1..facts.symbols.len()).find(|&j| {
-                    let s = &facts.symbols[j];
-                    s.kind == SymbolKind::Function && own(&s.name, &s.span)
-                }) {
-                    facts.symbols.remove(twin);
-                    for c in &mut facts.calls {
-                        c.enclosing_symbol = match c.enclosing_symbol {
-                            Some(j) if j == twin => Some(at),
-                            Some(j) if j > twin => Some(j - 1),
-                            other => other,
-                        };
-                    }
-                }
-                for c in &mut facts.calls {
-                    if c.enclosing_symbol.is_none() && (start..end).contains(&c.byte_offset) {
-                        c.enclosing_symbol = Some(at);
-                    }
-                }
+                bodies.push((at, start, end));
                 continue;
             }
             let fields = match d.kind {
                 DefKind::View => Vec::new(),
                 _ => self.columns(&d, &lines),
             };
-            let at = (facts.types.iter()).position(|t| own(&t.name, &t.span));
-            let at = at.unwrap_or_else(|| {
+            let named = types.entry(key(&d.name)).or_default();
+            let found = (named.iter().copied()).find(|&i| own(&facts.types[i].span));
+            let at = found.unwrap_or_else(|| {
                 facts.types.push(TypeDef {
                     name: d.name.clone(),
                     kind: match d.kind {
@@ -750,30 +788,37 @@ impl<'a> Scan<'a> {
                     span,
                     schema: d.schema.clone(),
                 });
+                named.push(facts.types.len() - 1);
                 facts.types.len() - 1
             });
             let t = &mut facts.types[at];
+            t.name.clone_from(&d.name);
             if t.span.end_byte < end {
                 t.span = span;
             }
             if t.fields.len() < fields.len() {
                 t.fields = fields;
             }
-            if d.kind == DefKind::Table {
-                let keys = (refs.iter())
-                    .filter(|r| (start..end).contains(&r.start) && !r.routine)
-                    .map(|r| r.name.clone());
-                for k in keys {
-                    if !t.supertypes.contains(&k) {
-                        t.supertypes.push(k);
-                    }
-                }
+        }
+        let bodies = Holders::new(bodies.into_iter());
+        for c in facts
+            .calls
+            .iter_mut()
+            .filter(|c| c.enclosing_symbol.is_none())
+        {
+            c.enclosing_symbol = bodies.first(c.byte_offset);
+        }
+        merge_symbols(facts, &twins);
+        for c in &mut facts.calls {
+            if c.callee_name.starts_with('#') {
+                c.callee_name = c.callee_name.trim_start_matches('#').to_string();
             }
         }
         let known: HashSet<usize> = facts.calls.iter().map(|c| c.byte_offset).collect();
-        for r in refs.into_iter().filter(|r| !known.contains(&r.start)) {
+        let owners = Owners::new(facts);
+        for r in (self.refs().into_iter()).filter(|r| !known.contains(&r.start)) {
             let receiver = r.schema.map(ReceiverExpr::Ident);
-            let site = site(facts, &lines, r.start, r.name, receiver);
+            let site = owners.site(facts, &lines, r.start, r.name, receiver);
             facts.calls.push(site);
         }
     }
@@ -809,9 +854,13 @@ impl<'a> Scan<'a> {
         column: &str,
     ) -> Vec<(CallSite, bool)> {
         let lines = Lines::new(self.src);
+        let owners = Owners::new(facts);
         let refs = self.refs();
         let n = self.toks.len();
-        let text = |i: usize| unquote_ident(&String::from_utf8_lossy(self.text(i)));
+        let text = |i: usize| {
+            let name = unquote_ident(&String::from_utf8_lossy(self.text(i)));
+            name.trim_start_matches('#').to_string()
+        };
         // `WITH x AS (SELECT ..`: that `x` is no table.
         // shortcut: anywhere in the file; keep it to its statement if a table shares the name.
         let with: Vec<String> = (0..n)
@@ -890,7 +939,10 @@ impl<'a> Scan<'a> {
                 let line = lines.at(start);
                 match out.last_mut().filter(|(s, _)| s.line == line) {
                     Some(last) => last.1 |= sure,
-                    None => out.push((site(facts, &lines, start, column.to_string(), None), sure)),
+                    None => {
+                        let column = column.to_string();
+                        out.push((owners.site(facts, &lines, start, column, None), sure));
+                    }
                 }
             }
         }
@@ -898,28 +950,105 @@ impl<'a> Scan<'a> {
     }
 }
 
-/// The use at byte `at`, inside the routine or view that holds it.
-fn site(
-    facts: &FileFacts,
-    lines: &Lines,
-    at: usize,
-    callee_name: String,
-    receiver: Option<ReceiverExpr>,
-) -> CallSite {
-    let inside = |s: &Span| s.start_byte <= at && at < s.end_byte;
-    CallSite {
-        type_args: Vec::new(),
-        ref_args: 0,
-        callee_name,
-        receiver,
-        args: Vec::new(),
-        enclosing_symbol: (facts.symbols.iter())
-            .position(|s| s.kind == SymbolKind::Function && inside(&s.span)),
-        enclosing_type: (facts.types.iter())
-            .find(|t| t.kind == TypeKind::Interface && inside(&t.span))
-            .map(|t| t.name.clone()),
-        line: lines.at(at),
-        byte_offset: at,
+/// Drops each first symbol of `twins`; its calls are the second's.
+fn merge_symbols(facts: &mut FileFacts, twins: &[(usize, usize)]) {
+    if twins.is_empty() {
+        return;
+    }
+    let mut kept = vec![true; facts.symbols.len()];
+    for (twin, _) in twins {
+        kept[*twin] = false;
+    }
+    let mut to: Vec<usize> = Vec::with_capacity(kept.len());
+    let mut next = 0;
+    for k in &kept {
+        to.push(next);
+        next += usize::from(*k);
+    }
+    // Backwards: the symbol a twin went to may itself be a later routine's twin.
+    for (twin, at) in twins.iter().rev() {
+        to[*twin] = to[*at];
+    }
+    let mut keep = kept.iter();
+    facts.symbols.retain(|_| keep.next() == Some(&true));
+    for c in &mut facts.calls {
+        c.enclosing_symbol = c.enclosing_symbol.map(|i| to[i]);
+    }
+}
+
+/// Spans of indexed definitions, to find the first that holds a byte without reading them all.
+struct Holders {
+    /// Start, end and index, by start.
+    spans: Vec<(usize, usize, usize)>,
+    /// The furthest end of the spans up to each.
+    reach: Vec<usize>,
+}
+
+impl Holders {
+    fn new(of: impl Iterator<Item = (usize, usize, usize)>) -> Self {
+        let mut spans: Vec<_> = of.map(|(i, start, end)| (start, end, i)).collect();
+        spans.sort_unstable();
+        let reach = (spans.iter())
+            .scan(0, |far, s| {
+                *far = s.1.max(*far);
+                Some(*far)
+            })
+            .collect();
+        Self { spans, reach }
+    }
+
+    fn first(&self, byte: usize) -> Option<usize> {
+        let n = self.spans.partition_point(|s| s.0 <= byte);
+        (0..n)
+            .rev()
+            .take_while(|&i| self.reach[i] > byte)
+            .filter(|&i| self.spans[i].1 > byte)
+            .map(|i| self.spans[i].2)
+            .min()
+    }
+}
+
+/// The routines and views of a file.
+struct Owners {
+    routines: Holders,
+    views: Holders,
+}
+
+impl Owners {
+    fn new(facts: &FileFacts) -> Self {
+        let at = |i: usize, s: &Span| (i, s.start_byte, s.end_byte);
+        let routines = (facts.symbols.iter().enumerate())
+            .filter(|(_, s)| s.kind == SymbolKind::Function)
+            .map(|(i, s)| at(i, &s.span));
+        let views = (facts.types.iter().enumerate())
+            .filter(|(_, t)| t.kind == TypeKind::Interface)
+            .map(|(i, t)| at(i, &t.span));
+        Self {
+            routines: Holders::new(routines),
+            views: Holders::new(views),
+        }
+    }
+
+    /// The use at byte `at`, inside the routine or view that holds it.
+    fn site(
+        &self,
+        facts: &FileFacts,
+        lines: &Lines,
+        at: usize,
+        callee_name: String,
+        receiver: Option<ReceiverExpr>,
+    ) -> CallSite {
+        CallSite {
+            type_args: Vec::new(),
+            ref_args: 0,
+            callee_name,
+            receiver,
+            args: Vec::new(),
+            enclosing_symbol: self.routines.first(at),
+            enclosing_type: self.views.first(at).map(|i| facts.types[i].name.clone()),
+            line: lines.at(at),
+            byte_offset: at,
+        }
     }
 }
 
@@ -967,13 +1096,14 @@ fn string_end(src: &[u8], pos: usize, escapes: bool) -> usize {
     src.len()
 }
 
-fn is_go(word: &[u8]) -> bool {
-    word.eq_ignore_ascii_case(b"GO")
-}
-
-fn alone_on_line(src: &[u8], start: usize, end: usize) -> bool {
+/// The end of the line of the `GO` at `pos`, if that separates batches.
+fn go_line_end(src: &[u8], pos: usize) -> Option<usize> {
     let blank = |b: &&u8| matches!(b, b' ' | b'\t' | b'\r');
-    let before = src[..start].iter().rev().find(|b| !blank(b));
-    let after = src[end..].iter().find(|b| !blank(b));
-    before.is_none_or(|b| *b == b'\n') && after.is_none_or(|b| *b == b'\n')
+    let before = src[..pos].iter().rev().find(|b| !blank(b));
+    if before.is_some_and(|b| *b != b'\n') {
+        return None;
+    }
+    let rest = &src[pos..];
+    let end = pos + rest.iter().position(|b| *b == b'\n').unwrap_or(rest.len());
+    is_go_line(&src[pos..end]).then_some(end)
 }

@@ -1301,14 +1301,16 @@ pub struct TypeUse {
 /// How a host-language string names a table, view or routine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SqlForm {
-    /// In a statement prose does not produce.
+    /// In a statement: shaped as prose is not, and parsed without error.
     Statement,
     /// Written as SQL writes it (`EXEC close`, `"[dbo].[Order_Close]"`): a use only of what the
     /// repository's SQL defines.
     Named,
-    /// The same, but prose or a key of the host's own may read so too (`delete from orders`,
-    /// `"close_order"`).
+    /// The same, but prose may read so too (`delete from orders`).
     Weak,
+    /// The whole string, which may be a key of the host's own (`"close_order"`): a use only of
+    /// what is defined in the same case.
+    Key,
 }
 
 /// A table, view or routine named in a host-language string.

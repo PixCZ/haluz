@@ -2,6 +2,7 @@
 //! type.
 
 use super::session::GoPkg;
+use super::sql::is_foreign_key;
 use super::*;
 use crate::ir::{FieldDef, MOD_SELECTOR, fold_case};
 use crate::lang::compact_text;
@@ -1733,6 +1734,7 @@ impl QuerySession {
                         && written(head()) =>
                     {
                         match facts.lang {
+                            LangId::Sql if is_foreign_key(src, call) => Some("references"),
                             LangId::Sql => Some("ref"),
                             LangId::Xml => Some("mapper XML"),
                             _ => Some("new"),
@@ -1755,7 +1757,11 @@ impl QuerySession {
                     _ => call.line,
                 };
                 if seen.insert((path.clone(), line)) {
-                    let enclosing = enclosing_label(facts, call);
+                    let table = (facts.types.iter())
+                        .filter(|_| kind == "references")
+                        .find(|t| (t.span.start_byte..t.span.end_byte).contains(&call.byte_offset));
+                    let enclosing =
+                        table.map_or_else(|| enclosing_label(facts, call), |t| t.name.clone());
                     let confidence = match (kind, &call.enclosing_type) {
                         ("static", Some(t)) => maybe_value(t),
                         ("variable" | "mapper XML", _) => Confidence::Probable,
@@ -1768,7 +1774,8 @@ impl QuerySession {
                         confidence,
                         reason: kind.to_string(),
                         snippet: self.call_snippet(path, call.byte_offset, call.line),
-                        sort_rank: 3,
+                        // Every table has one to a central table: after what uses the type.
+                        sort_rank: if kind == "references" { 4 } else { 3 },
                         arity: None,
                     });
                 }

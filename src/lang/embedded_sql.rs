@@ -106,6 +106,13 @@ impl Joined {
                 self.text.push(b'?');
                 self.text.extend(std::iter::repeat_n(b' ', len));
                 i += len + 1;
+            } else if b == b'?' && next.is_some_and(|c| c.is_ascii_digit()) {
+                // JPQL's `?1`, which the grammar lacks.
+                let digits = (body[i + 1..].iter()).take_while(|c| c.is_ascii_digit());
+                let len = digits.count();
+                self.text.push(b'?');
+                self.text.extend(std::iter::repeat_n(b' ', len));
+                i += len + 1;
             } else if b == b'%' && matches!(next, Some(b's' | b'd')) {
                 self.text.extend_from_slice(b"? ");
                 i += 2;
@@ -201,11 +208,11 @@ fn looks_like_sql(text: &[u8]) -> bool {
 
 /// The names in a host string: where, in which schema, and how sure the string is SQL.
 fn names(text: &[u8]) -> Vec<SqlUse> {
-    let strong = looks_like_sql(text);
+    let shaped = looks_like_sql(text);
     // Neither a name nor a statement: most strings of a program.
     let word = text.trim_ascii();
     let single = word.starts_with(b"[") || !word.contains(&b' ');
-    if !strong && single && word.len() > MAX_NAME {
+    if !shaped && single && word.len() > MAX_NAME {
         return Vec::new();
     }
     let scan = Scan::new(text);
@@ -222,36 +229,49 @@ fn names(text: &[u8]) -> Vec<SqlUse> {
             ref_args: 0,
         },
         form: match form {
-            SqlForm::Weak if r.schema.is_some() => SqlForm::Named,
+            SqlForm::Key if r.schema.is_some() => SqlForm::Named,
             _ => form,
         },
         schema: r.schema,
         routine: r.routine,
     };
-    if !strong && single {
+    if !shaped && single {
         // `total` or `status` is a key or a label far more often than a table.
         let compound = |n: &str| n.chars().skip(1).any(|c| c.is_uppercase() || c == '_');
         return (scan.only_name().into_iter())
             .filter(|(r, quoted)| {
                 *quoted || r.schema.as_deref().is_some_and(|s| s != "?") || compound(&r.name)
             })
-            .map(|(r, _)| named(r, SqlForm::Weak))
+            .map(|(r, _)| named(r, SqlForm::Key))
             .collect();
     }
-    let form = match scan.verb() {
-        _ if strong => SqlForm::Statement,
-        Some((v, upper)) if VERBS.contains(&v.as_str()) => match upper {
-            true => SqlForm::Named,
-            false => SqlForm::Weak,
-        },
-        _ => return Vec::new(),
+    let verb = scan.verb().filter(|(v, _)| VERBS.contains(&v.as_str()));
+    if !shaped && verb.is_none() {
+        return Vec::new();
+    }
+    // "Select a year, then a month from Report" has the shape, but is no statement.
+    let parsed = embedded_calls(text);
+    let form = match verb {
+        _ if parsed.is_none() => SqlForm::Weak,
+        _ if shaped => SqlForm::Statement,
+        Some((_, true)) => SqlForm::Named,
+        _ => SqlForm::Weak,
+    };
+    // T-SQL the grammar lacks, and `CALL x(..)`: prose writes neither `[dbo].[x]` nor that.
+    let called = scan.is_call();
+    let form_of = |r: &SqlRef| match form {
+        SqlForm::Weak if called || r.schema.is_some() && text[r.start] == b'[' => SqlForm::Named,
+        _ => form,
     };
     let mut out: Vec<_> = (scan.refs().into_iter())
         .filter(|r| scan.ends_as_sql(r))
-        .map(|r| named(r, form))
+        .map(|r| {
+            let form = form_of(&r);
+            named(r, form)
+        })
         .collect();
-    if strong {
-        for call in embedded_calls(text) {
+    if shaped {
+        for call in parsed.unwrap_or_default() {
             if !(out.iter()).any(|u| u.site.byte_offset == call.byte_offset) {
                 let schema = match call.receiver {
                     Some(ReceiverExpr::Ident(s)) => Some(s),

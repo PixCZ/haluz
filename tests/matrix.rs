@@ -25572,6 +25572,101 @@ public class Use {
             Not("orders.Status", "-- cte", ""),
         ],
     },
+    Case {
+        lang: "sql-foreign-key-is-no-inheritance",
+        files: &[
+            (
+                "A.cs",
+                "public class User { public string Name; public void Save() {} }\npublic class Device { public string Name; public void Save() {} }\npublic class App {\n    User owner; // cs-field\n    void R(Device d) {\n        var a = d.Name; // cs-device\n        d.Save(); // cs-save-device\n    }\n    void S(User u) {\n        var b = u.Name; // cs-user\n        u.Save(); // cs-save-user\n    }\n}\n",
+            ),
+            (
+                "t.sql",
+                "CREATE TABLE [dbo].[User] ([Id] INT NOT NULL, [Name] VARCHAR(20));\nGO\nCREATE TABLE [dbo].[Device] (\n    [Id] INT IDENTITY(1,1) NOT NULL,\n    [Name] VARCHAR (20) NULL,\n    [CreationDate] DATETIME2 (7) NOT NULL,\n    CONSTRAINT [FK_Device_User] FOREIGN KEY ([UserId]) REFERENCES [dbo].[User] ([Id]) -- scanned\n);\nGO\n",
+            ),
+            (
+                "u.sql",
+                "CREATE TABLE Phone (Id INT, Name VARCHAR(20), UserId INT REFERENCES \"User\" (Id)); -- parsed\n",
+            ),
+        ],
+        checks: &[
+            Has("User.Name", "// cs-user", "exact"),
+            Not("User.Name", "// cs-device", ""),
+            Not("User.Save", "// cs-save-device", ""),
+            NoOut("User.Name", "hierarchy"),
+            NoOut("User.Name", "Device.Name"),
+            Has("User", "// cs-field", "exact: field"),
+            Has("User", "-- scanned", "exact: references"),
+            Has("User", "-- parsed", "exact: references"),
+            Out("User", "in `Phone`"),
+            NoOut("User", "implements"),
+            Def("Device", "type Device -> User"),
+            Def("Phone", "type Phone -> User"),
+        ],
+    },
+    Case {
+        lang: "sql-prose-in-a-string-is-no-statement",
+        files: &[(
+            "Ui.cs",
+            "public class Project { public int Id; }\npublic class Report { }\npublic class Ui {\n    void A(Db db) {\n        Show(\"Select a template (or create one) from Project\");\n        Show(\"Select a year, then a month from Report\");\n        Log(\"Delete entries from Project where expired\");\n        db.Query(\"SELECT p.Id FROM Project p WHERE p.Id = 1\");\n        db.Jpql(\"select p from Project p where p.Id = ?1\");\n    }\n}\n",
+        )],
+        checks: &[
+            Not("Project", "Show(", ""),
+            Not("Project", "Log(", ""),
+            Not("Report", "Show(", ""),
+            Has("Project", "db.Query", "exact"),
+            Has("Project", "db.Jpql", "exact"),
+        ],
+    },
+    Case {
+        lang: "sql-prose-and-keys-beside-tables",
+        files: &[
+            (
+                "Ui.cs",
+                "public class Ui {\n    void A() {\n        Log(\"Select items, remove them from Orders!\");\n        Log(\"DELETE failed, cannot JOIN Orders\");\n        Log(\"SET up: see REFERENCES Orders\");\n        Tag(\"apiKey\");\n        Run(\"api_key_create\");\n        Run(\"Api_Key_Create\");\n        Run(\"exec api_key_create\");\n    }\n}\n",
+            ),
+            (
+                "schema.sql",
+                "CREATE TABLE Orders (Id int);\nCREATE TABLE ApiKey (Id int);\nGO\nCREATE PROCEDURE Api_Key_Create AS SELECT 1\nGO\n",
+            ),
+        ],
+        checks: &[
+            Not("Orders", "Log(", "exact"),
+            Not("ApiKey", "Tag(", ""),
+            Has("Api_Key_Create", "Run(\"Api_Key_Create\")", "probable"),
+            Not("Api_Key_Create", "Run(\"api_key_create\")", ""),
+            Has("Api_Key_Create", "Run(\"exec api_key_create\")", "probable"),
+        ],
+    },
+    Case {
+        lang: "sql-go-with-a-count-or-a-comment-ends-a-batch",
+        files: &[(
+            "a.sql",
+            "CREATE PROCEDURE dbo.A1 @Id int\nAS\nSELECT 1 FROM dbo.X1\nGO -- end of A1\nCREATE TABLE dbo.X1 (Id int)\nGO 5\nINSERT INTO dbo.X1 VALUES (1) -- after\nGO /* done */\nCREATE PROCEDURE dbo.A2 AS SELECT 2\ngo\t2 -- twice\nEXEC dbo.A1 1 -- run\n",
+        )],
+        checks: &[
+            Out("A1", "a.sql:1-3 "),
+            Out("A2", "a.sql:9 "),
+            Has("X1", "-- after", "exact"),
+            Not("X1", "-- after", "A1"),
+            Has("A1", "-- run", "exact"),
+        ],
+    },
+    Case {
+        lang: "sql-temp-table-is-defined-once",
+        files: &[(
+            "a.sql",
+            "CREATE PROCEDURE dbo.A AS\nBEGIN\n  CREATE TABLE #Tmp (Id INT);\n  SELECT Id FROM #Tmp; -- read\n  SELECT Id FROM [#Tmp]; -- quoted\nEND\nGO\nCREATE TABLE dbo.X (Id INT);\nGO\n",
+        )],
+        checks: &[
+            Out("a.sql", "# a.sql — 3 def(s)"),
+            Out("a.sql", "type Tmp"),
+            NoOut("a.sql", "type #Tmp"),
+            Has("#Tmp", "-- read", "exact"),
+            Has("Tmp", "-- read", "exact"),
+            Has("#Tmp", "-- quoted", "exact"),
+            Has("#Tmp.Id", "-- read", "exact"),
+        ],
+    },
 ];
 
 fn defs_section(out: &str) -> &str {

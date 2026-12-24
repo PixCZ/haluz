@@ -4,11 +4,25 @@ use super::*;
 use crate::ir::SqlForm;
 use crate::lang::sql_scan::Scan;
 
+/// A table, view or routine that loaded SQL creates.
+struct SqlObject<'a> {
+    name: &'a str,
+    schema: Option<&'a str>,
+    routine: bool,
+}
+
 /// The uses in strings that are plainly SQL.
 pub(super) fn sql_statements(facts: &FileFacts) -> impl Iterator<Item = &CallSite> {
     (facts.sql_uses.iter())
         .filter(|u| u.form == SqlForm::Statement)
         .map(|u| &u.site)
+}
+
+/// Whether `call`, in the SQL `src`, is the table a foreign key references.
+pub(super) fn is_foreign_key(src: &str, call: &CallSite) -> bool {
+    let before = src.as_bytes().get(..call.byte_offset).unwrap_or_default();
+    (before.trim_ascii_end().last_chunk::<10>())
+        .is_some_and(|w| w.eq_ignore_ascii_case(b"REFERENCES"))
 }
 
 impl QuerySession {
@@ -22,7 +36,7 @@ impl QuerySession {
     ) -> Vec<MatchedCall> {
         let default = |s: &str| ["dbo", "public"].iter().any(|d| s.eq_ignore_ascii_case(d));
         let mut rows = Vec::new();
-        let mut objects: Option<Vec<(Option<&str>, bool)>> = None;
+        let mut objects: Option<Vec<SqlObject>> = None;
         for path in candidates {
             let Some(facts) = self.files.get(path) else {
                 continue;
@@ -40,7 +54,9 @@ impl QuerySession {
                     (None, _) => true,
                 };
                 let hits: Vec<_> = (objects.iter())
-                    .filter(|(of, routine)| fits(*of) && (*routine || !u.routine))
+                    .filter(|o| fits(o.schema) && (o.routine || !u.routine))
+                    // `"apiKey"` is a key of the host's own, not the table `ApiKey`.
+                    .filter(|o| u.form != SqlForm::Key || o.name == u.site.callee_name)
                     .collect();
                 let asked = |of: Option<&str>| match (owner, of) {
                     (Some(o), Some(of)) => o.eq_ignore_ascii_case(of),
@@ -50,9 +66,9 @@ impl QuerySession {
                     }
                     (None, _) => true,
                 };
-                let confidence = if hits.iter().any(|(of, _)| asked(*of)) {
-                    let sure = hits.iter().all(|(of, _)| asked(*of));
-                    if sure && u.form != SqlForm::Weak {
+                let confidence = if hits.iter().any(|o| asked(o.schema)) {
+                    let sure = hits.iter().all(|o| asked(o.schema));
+                    if sure && matches!(u.form, SqlForm::Statement | SqlForm::Named) {
                         Confidence::Exact
                     } else {
                         Confidence::Probable
@@ -99,7 +115,7 @@ impl QuerySession {
         let tables: Vec<&str> = (fields.iter())
             .filter(|d| sql(&d.path).is_some())
             .filter_map(|d| d.def.owner_type.as_deref())
-            // A table that references the owner is no part of it.
+            // The table of the owner's subclass is another one.
             .filter(|t| owner.is_none_or(|o| t.eq_ignore_ascii_case(o)))
             .collect();
         let mut rows = Vec::new();
@@ -130,15 +146,23 @@ impl QuerySession {
         rows
     }
 
-    /// What loaded SQL creates by `name`: the schema of each, and whether it is a routine.
-    fn sql_objects(&self, name: &str) -> Vec<(Option<&str>, bool)> {
+    /// What loaded SQL creates by `name`, in any case.
+    fn sql_objects(&self, name: &str) -> Vec<SqlObject<'_>> {
         let sql = || self.files.values().filter(|f| f.lang == LangId::Sql);
         let tables = (sql().flat_map(|f| &f.types))
             .filter(|t| t.name.eq_ignore_ascii_case(name))
-            .map(|t| (t.schema.as_deref(), false));
+            .map(|t| SqlObject {
+                name: &t.name,
+                schema: t.schema.as_deref(),
+                routine: false,
+            });
         let routines = (sql().flat_map(|f| &f.symbols))
             .filter(|s| s.kind == SymbolKind::Function && s.name.eq_ignore_ascii_case(name))
-            .map(|s| (s.owner_type.as_deref(), true));
+            .map(|s| SqlObject {
+                name: &s.name,
+                schema: s.owner_type.as_deref(),
+                routine: true,
+            });
         tables.chain(routines).collect()
     }
 }

@@ -40,27 +40,39 @@ impl LanguageLayer for SqlLayer {
 }
 
 /// Calls (tables, views, routines referenced) of SQL embedded in a host-language string, with
-/// lines and bytes relative to `sql`. Text that does not parse cleanly (prose such as "Select an
-/// option from the list", T-SQL the grammar lacks) yields nothing.
-pub(super) fn embedded_calls(sql: &[u8]) -> Vec<CallSite> {
+/// lines and bytes relative to `sql`. `None` for text that does not parse cleanly (prose such as
+/// "Select a template (or create one) from Project", T-SQL the grammar lacks).
+pub(super) fn embedded_calls(sql: &[u8]) -> Option<Vec<CallSite>> {
     let mut parser = Parser::new();
     let lang: Language = tree_sitter_sequel_tsql::LANGUAGE.into();
-    if parser.set_language(&lang).is_err() {
-        return Vec::new();
-    }
-    let Some(tree) = parser.parse(sql, None) else {
-        return Vec::new();
-    };
+    parser.set_language(&lang).ok()?;
+    let tree = parser.parse(sql, None)?;
     if tree.root_node().has_error() {
-        return Vec::new();
+        return None;
     }
     let mut sub = FileFacts::empty(Path::new(""), LangId::Sql);
     walk(tree.root_node(), sql, None, None, &mut sub);
-    sub.calls
+    Some(sub.calls)
 }
 
 fn has_go_batch_separator(text: &str) -> bool {
-    text.lines().any(|l| l.trim().eq_ignore_ascii_case("GO"))
+    text.lines().any(|l| is_go_line(l.as_bytes()))
+}
+
+/// T-SQL's batch separator: `GO`, `GO 5`, `GO -- done`. Not `GO;`, which its tools refuse.
+pub(super) fn is_go_line(line: &[u8]) -> bool {
+    let line = line.trim_ascii();
+    let Some((word, rest)) = line.split_at_checked(2) else {
+        return false;
+    };
+    let count = rest.trim_ascii_start();
+    let digits = count.iter().take_while(|b| b.is_ascii_digit()).count();
+    let tail = count[digits..].trim_ascii_start();
+    word.eq_ignore_ascii_case(b"GO")
+        && (digits == 0 || count.len() < rest.len())
+        && (tail.is_empty()
+            || tail.starts_with(b"--")
+            || tail.starts_with(b"/*") && tail.ends_with(b"*/"))
 }
 
 fn extract_go_batches(path: &Path, text: &str, facts: &mut FileFacts) {
@@ -75,7 +87,7 @@ fn extract_go_batches(path: &Path, text: &str, facts: &mut FileFacts) {
     let mut batch_start_line = 0usize;
 
     for (line_no, line) in text.split_inclusive('\n').enumerate() {
-        if line.trim().eq_ignore_ascii_case("GO") {
+        if is_go_line(line.as_bytes()) {
             parse_sql_batch(
                 path,
                 &text[batch_start..offset],
@@ -209,7 +221,7 @@ fn walk(
                 if !name.is_empty() {
                     let mut fields = Vec::new();
                     if let Some(cols) = find_first_kind(node, "column_definitions") {
-                        extract_columns(cols, src, &mut fields, &mut Vec::new(), facts);
+                        extract_columns(cols, src, &mut fields, facts);
                     }
                     facts.types.push(TypeDef {
                         name,
@@ -400,14 +412,14 @@ fn extract_create_table(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
     }
 
     let mut fields = Vec::new();
-    let mut supertypes = Vec::new();
     if let Some(cols) = find_first_kind(node, "column_definitions") {
-        extract_columns(cols, src, &mut fields, &mut supertypes, facts);
+        extract_columns(cols, src, &mut fields, facts);
     }
     facts.types.push(TypeDef {
         name: table_name.clone(),
         kind: TypeKind::Struct,
-        supertypes,
+        // A foreign key inherits nothing: it is a use (`collect_fk_references`).
+        supertypes: Vec::new(),
         fields,
         span: node_span(node),
         schema,
@@ -422,7 +434,6 @@ fn extract_columns(
     cols_node: Node<'_>,
     src: &[u8],
     fields: &mut Vec<FieldDef>,
-    supertypes: &mut Vec<String>,
     facts: &mut FileFacts,
 ) {
     let mut cursor = cols_node.walk();
@@ -441,10 +452,10 @@ fn extract_columns(
                         span: node_span(ch),
                     });
                 }
-                collect_fk_references(ch, src, supertypes, facts);
+                collect_fk_references(ch, src, facts);
             }
             "constraints" | "constraint" => {
-                collect_fk_references(ch, src, supertypes, facts);
+                collect_fk_references(ch, src, facts);
             }
             _ => {}
         }
@@ -516,18 +527,13 @@ fn extract_alter_table(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
                     });
                 }
             }
-            "add_constraint" => collect_fk_references(*child, src, &mut Vec::new(), facts),
+            "add_constraint" => collect_fk_references(*child, src, facts),
             _ => {}
         }
     }
 }
 
-fn collect_fk_references(
-    node: Node<'_>,
-    src: &[u8],
-    supertypes: &mut Vec<String>,
-    facts: &mut FileFacts,
-) {
+fn collect_fk_references(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
     let mut cursor = node.walk();
     let children: Vec<Node<'_>> = node.named_children(&mut cursor).collect();
     for (idx, ch) in children.iter().enumerate() {
@@ -538,9 +544,6 @@ fn collect_fk_references(
         {
             let (schema, target_name) = sql_obj_parts(*target, src);
             if !target_name.is_empty() {
-                if !supertypes.contains(&target_name) {
-                    supertypes.push(target_name.clone());
-                }
                 facts.calls.push(CallSite {
                     type_args: Vec::new(),
                     ref_args: 0,
@@ -554,7 +557,7 @@ fn collect_fk_references(
                 });
             }
         } else {
-            collect_fk_references(*ch, src, supertypes, facts);
+            collect_fk_references(*ch, src, facts);
         }
     }
 }

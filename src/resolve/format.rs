@@ -1,4 +1,5 @@
 use super::*;
+use crate::lang::sql_scan::Scan;
 
 impl ExploreResult {
     pub fn format_text(&self) -> String {
@@ -685,9 +686,14 @@ impl QuerySession {
                 path: self.rel_path(path),
                 name: td.name.clone(),
                 kind: td.kind.as_str(),
-                supertypes: match self.go_alias_target(path, td) {
-                    Some(target) => vec![target],
-                    None => td.supertypes.clone(),
+                supertypes: if let Some(target) = self.go_alias_target(path, td) {
+                    vec![target]
+                } else if self.files.get(path).is_some_and(|f| f.lang == LangId::Sql) {
+                    let src = self.sources.get(path).map_or("", String::as_str);
+                    let def = src.get(td.span.start_byte..td.span.end_byte);
+                    Scan::new(def.unwrap_or_default().as_bytes()).foreign_keys()
+                } else {
+                    td.supertypes.clone()
                 },
                 start_line: td.span.start_line,
                 end_line: td.span.end_line,
