@@ -99,8 +99,8 @@ thread_local! {
     /// Set by `impact` around the lookup of a removed overload or a changed signature: see
     /// `with_overload_misses`.
     static KEEP_OVERLOAD_MISSES: Cell<bool> = const { Cell::new(false) };
-    /// Set by `impact` around its lookups: see `with_explicit_members`.
-    static EXPLICIT_MEMBERS: Cell<bool> = const { Cell::new(false) };
+    /// Set by `impact` around its lookups: see `for_impact`.
+    static FOR_IMPACT: Cell<bool> = const { Cell::new(false) };
     /// Set by `impact` while it looks its targets up: see `with_removed_defs`.
     static REMOVED_DEFS: RefCell<HashMap<PathBuf, FileFacts>> = RefCell::new(HashMap::new());
 }
@@ -157,12 +157,13 @@ pub(crate) fn with_overload_misses<T>(f: impl FnOnce() -> T) -> T {
     out
 }
 
-/// Runs `f` with a C# `Ex.X` meaning the explicit `void IEx.X()` of `Ex` too where a public `X`
-/// stands beside it: the name `impact` asks by is that of both.
-pub(crate) fn with_explicit_members<T>(f: impl FnOnce() -> T) -> T {
-    EXPLICIT_MEMBERS.set(true);
+/// Runs `f` as a lookup of `impact`: a C# `Ex.X` means the explicit `void IEx.X()` of `Ex` too
+/// where a public `X` stands beside it (the name asked by is that of both), and what the
+/// definitions call is not looked up, as no one reads it.
+pub(crate) fn for_impact<T>(f: impl FnOnce() -> T) -> T {
+    FOR_IMPACT.set(true);
     let out = f();
-    EXPLICIT_MEMBERS.set(false);
+    FOR_IMPACT.set(false);
     out
 }
 

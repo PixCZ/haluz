@@ -6805,7 +6805,7 @@ fn excluded_files_reached_without_a_walk_stay_out_of_every_answer() {
         "up/sub/main.ts",
         "import { URepo } from \"../gen/repo\";\nexport function umain(r: URepo) { r.usave(); }\n",
     );
-    for query in ["umain", "URepo.usave", "impact umain"] {
+    for query in ["umain", "URepo.usave", "impact URepo.usave"] {
         let out = Command::new(haluz_bin())
             .args(["-q", query, "--exclude", "gen/", "--exclude", "*.json"])
             .arg("--path")
@@ -10678,4 +10678,25 @@ fn impact_counts_a_truncate_as_a_caller() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("Direct callers: 1 "), "{text}");
     assert!(text.contains("a.sql:4 `dbo.Clear_All`"), "{text}");
+}
+
+/// The callees belong to the definitions the answer lists, not to all of that name.
+#[test]
+fn callees_are_those_of_the_listed_definitions() {
+    let fx = TempFixture::new("listed_callees");
+    fx.write("a.py", "def run():\n    first()\n\ndef first(): pass\n");
+    fx.write("b.py", "def run():\n    second()\n\ndef second(): pass\n");
+    let callees = |max: &str| {
+        let out = Command::new(haluz_bin())
+            .args(["-q", "run", "--no-source", "--max-results", max, "--path"])
+            .arg(fx.path())
+            .output()
+            .expect("run haluz");
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        (text.contains("first()"), text.contains("second()"), text)
+    };
+    let (first, second, text) = callees("2");
+    assert!(first && second, "{text}");
+    let (first, second, text) = callees("1");
+    assert!(first && !second, "{text}");
 }

@@ -749,7 +749,7 @@ impl QuerySession {
         let mut located: Vec<CalleeDef> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         let mut located_calls: HashSet<(String, usize, Option<String>)> = HashSet::new();
-        if defs.is_empty() {
+        if defs.is_empty() || FOR_IMPACT.get() {
             return (repo_known, located, Vec::new());
         }
         let saved_walks = self.extra_walks_remaining;

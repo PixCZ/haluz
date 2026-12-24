@@ -847,134 +847,188 @@ fn arg_methods(a: &crate::ir::ArgExpr, out: &mut std::collections::HashSet<Strin
     }
 }
 
+type ParsedFile = (PathBuf, String, FileFacts);
+
+/// Source bytes whose parses one `impact` keeps.
+const MAX_KEPT_BYTES: usize = 16 * 1024 * 1024;
+
+/// The files an `impact` has parsed, untrimmed, and the size of their sources.
+#[derive(Default)]
+struct Kept(HashMap<PathBuf, ParsedFile>, usize);
+
+thread_local! {
+    static KEPT: Cell<Option<Kept>> = const { Cell::new(None) };
+}
+
+/// Runs `f`, the lookups of one `impact`, which ask for one name after another in much the same
+/// files: each file is parsed once (up to `MAX_KEPT_BYTES`).
+pub(crate) fn with_kept_parses<T>(f: impl FnOnce() -> T) -> T {
+    let outer = KEPT.replace(Some(Kept::default()));
+    let out = f();
+    KEPT.set(outer);
+    out
+}
+
 /// Reads and parses a batch of files in parallel using `std::thread::scope`,
 /// reusing one `tree_sitter::Parser` per worker thread with lock-free work stealing.
 /// With `focus`, only calls and method refs of that name, plus calls made inside symbols of
 /// that name or owner (their callees), are kept: one query looks up one name, and every call of
 /// a large repo would dominate memory.
-pub fn parse_files_parallel(
+pub fn parse_files_parallel(paths: &[PathBuf], focus: Option<&str>) -> Vec<ParsedFile> {
+    let Some(mut kept) = KEPT.take() else {
+        return parse_all(paths, focus, |item| trim(item, focus));
+    };
+    let (known, new): (Vec<PathBuf>, Vec<PathBuf>) =
+        paths.iter().cloned().partition(|p| kept.0.contains_key(p));
+    let known = crate::search::par_map(&known, |p| {
+        kept.0.get(p).map(|item| trim(item.clone(), focus))
+    });
+    let mut out: Vec<ParsedFile> = known.into_iter().flatten().flatten().collect();
+    let room = MAX_KEPT_BYTES.saturating_sub(kept.1);
+    let taken = AtomicUsize::new(0);
+    let parsed = parse_all(&new, focus, |item| {
+        let len = item.1.len();
+        let keep = taken.fetch_add(len, Ordering::Relaxed) + len <= room;
+        (keep.then(|| item.clone()), trim(item, focus))
+    });
+    for (whole, item) in parsed {
+        if let Some(whole) = whole {
+            kept.1 += whole.1.len();
+            kept.0.insert(whole.0.clone(), whole);
+        }
+        out.push(item);
+    }
+    KEPT.set(Some(kept));
+    out
+}
+
+/// Leaves of a parsed file the calls a query for `focus` reads.
+fn trim(mut item: ParsedFile, focus: Option<&str>) -> ParsedFile {
+    if let Some(name) = focus {
+        let f = &mut item.2;
+        let is = |s: &str| crate::ir::eq_ignore_case(s, name);
+        // `getLastName()` / `setLastName(x)` for a `lastName` field query.
+        let accessor = |s: &str| {
+            ["get", "is", "set"]
+                .iter()
+                .any(|p| s.strip_prefix(p).is_some_and(is))
+        };
+        let indexer = f.lang == LangId::CSharp;
+        let java = f.lang == LangId::Java;
+        let ts = matches!(
+            f.lang,
+            LangId::TypeScript | LangId::JavaScript | LangId::Html
+        );
+        let inside: Vec<bool> = f
+            .symbols
+            .iter()
+            .map(|s| is(&s.name) || s.owner_type.as_deref().is_some_and(is))
+            .collect();
+        let wanted = |c: &crate::ir::CallSite| {
+            is(&c.callee_name)
+                || accessor(&c.callee_name)
+                // C# `p[i]` sites: a subscript's types are read from them.
+                || (indexer && c.callee_name == "this")
+                || c.enclosing_symbol
+                    .is_some_and(|i| inside.get(i).copied().unwrap_or(false))
+        };
+        // Sites a kept call depends on stay too: the call its receiver is a result of (its
+        // arguments bind the type parameters), Java `run(c -> c.m())` and C#
+        // `Inf.Map(a, x => x.Cnt())`, the call whose lambda binds the receiver.
+        let follows = indexer || java || ts;
+        let mut chain = std::collections::HashSet::new();
+        let mut lambdas = std::collections::HashSet::new();
+        if follows {
+            for c in f.calls.iter().filter(|c| wanted(c)) {
+                (c.receiver.iter()).for_each(|r| chain_methods(r, ts, &mut chain));
+                if java && let Some(crate::ir::ReceiverExpr::Ident(n)) = &c.receiver {
+                    let locals = match c.enclosing_symbol.and_then(|i| f.symbols.get(i)) {
+                        Some(s) => s.locals.as_slice(),
+                        None => f.top_locals.as_slice(),
+                    };
+                    for l in locals.iter().filter(|l| l.name == *n) {
+                        if let crate::ir::TypeSource::CallbackParam { method, .. } = &l.source {
+                            chain.insert(method.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if indexer || ts {
+            for l in f
+                .symbols
+                .iter()
+                .flat_map(|s| &s.locals)
+                .chain(&f.top_locals)
+            {
+                source_methods(&l.source, ts, &mut chain);
+                if indexer
+                    && matches!(
+                        l.source,
+                        crate::ir::TypeSource::CallbackParam {
+                            param_index: Some(_),
+                            ..
+                        }
+                    )
+                {
+                    lambdas.insert(l.decl_byte);
+                }
+            }
+        }
+        if ts {
+            (f.types.iter().flat_map(|t| &t.fields))
+                .filter_map(|x| x.init.as_ref())
+                .for_each(|i| source_methods(i, ts, &mut chain));
+            // `wrap(list(new Repo()))`: an argument's type may take its own arguments.
+            let mut seen = vec![false; f.calls.len()];
+            loop {
+                let known = chain.len();
+                for (c, seen) in f.calls.iter().zip(&mut seen) {
+                    if !*seen && (wanted(c) || chain.contains(c.callee_name.as_str())) {
+                        *seen = true;
+                        c.args.iter().for_each(|a| arg_methods(a, &mut chain));
+                    }
+                }
+                if chain.len() == known {
+                    break;
+                }
+            }
+        }
+        // C# `Inf.Map(a, x => x.Cnt())`: `x` is typed from the other arguments of the call
+        // its lambda is passed to, so that site stays too.
+        let takes = |c: &crate::ir::CallSite| {
+            c.args
+                .iter()
+                .any(|a| matches!(a, crate::ir::ArgExpr::Lambda { at, .. } if lambdas.contains(at)))
+        };
+        f.sql_uses.retain(|u| wanted(&u.site));
+        f.calls.retain(|c| {
+            wanted(c)
+                || (follows && chain.contains(c.callee_name.as_str()))
+                || (indexer && takes(c))
+        });
+        f.method_refs.retain(|r| is(&r.callee_name));
+        f.generics.rust_implied.retain(|r| is(&r.callee));
+    }
+    item
+}
+
+/// `done` of each file, on the thread that parsed it.
+fn parse_all<T: Send>(
     paths: &[PathBuf],
     focus: Option<&str>,
-) -> Vec<(PathBuf, String, FileFacts)> {
+    done: impl Fn(ParsedFile) -> T + Sync,
+) -> Vec<T> {
     if paths.is_empty() {
         return Vec::new();
     }
-    let trim = |mut item: (PathBuf, String, FileFacts)| {
-        if let Some(name) = focus {
-            let f = &mut item.2;
-            let is = |s: &str| crate::ir::eq_ignore_case(s, name);
-            // `getLastName()` / `setLastName(x)` for a `lastName` field query.
-            let accessor = |s: &str| {
-                ["get", "is", "set"]
-                    .iter()
-                    .any(|p| s.strip_prefix(p).is_some_and(is))
-            };
-            let indexer = f.lang == LangId::CSharp;
-            let java = f.lang == LangId::Java;
-            let ts = matches!(
-                f.lang,
-                LangId::TypeScript | LangId::JavaScript | LangId::Html
-            );
-            let inside: Vec<bool> = f
-                .symbols
-                .iter()
-                .map(|s| is(&s.name) || s.owner_type.as_deref().is_some_and(is))
-                .collect();
-            let wanted = |c: &crate::ir::CallSite| {
-                is(&c.callee_name)
-                    || accessor(&c.callee_name)
-                    // C# `p[i]` sites: a subscript's types are read from them.
-                    || (indexer && c.callee_name == "this")
-                    || c.enclosing_symbol
-                        .is_some_and(|i| inside.get(i).copied().unwrap_or(false))
-            };
-            // Sites a kept call depends on stay too: the call its receiver is a result of (its
-            // arguments bind the type parameters), Java `run(c -> c.m())` and C#
-            // `Inf.Map(a, x => x.Cnt())`, the call whose lambda binds the receiver.
-            let follows = indexer || java || ts;
-            let mut chain = std::collections::HashSet::new();
-            let mut lambdas = std::collections::HashSet::new();
-            if follows {
-                for c in f.calls.iter().filter(|c| wanted(c)) {
-                    (c.receiver.iter()).for_each(|r| chain_methods(r, ts, &mut chain));
-                    if java && let Some(crate::ir::ReceiverExpr::Ident(n)) = &c.receiver {
-                        let locals = match c.enclosing_symbol.and_then(|i| f.symbols.get(i)) {
-                            Some(s) => s.locals.as_slice(),
-                            None => f.top_locals.as_slice(),
-                        };
-                        for l in locals.iter().filter(|l| l.name == *n) {
-                            if let crate::ir::TypeSource::CallbackParam { method, .. } = &l.source {
-                                chain.insert(method.clone());
-                            }
-                        }
-                    }
-                }
-            }
-            if indexer || ts {
-                for l in f
-                    .symbols
-                    .iter()
-                    .flat_map(|s| &s.locals)
-                    .chain(&f.top_locals)
-                {
-                    source_methods(&l.source, ts, &mut chain);
-                    if indexer
-                        && matches!(
-                            l.source,
-                            crate::ir::TypeSource::CallbackParam {
-                                param_index: Some(_),
-                                ..
-                            }
-                        )
-                    {
-                        lambdas.insert(l.decl_byte);
-                    }
-                }
-            }
-            if ts {
-                (f.types.iter().flat_map(|t| &t.fields))
-                    .filter_map(|x| x.init.as_ref())
-                    .for_each(|i| source_methods(i, ts, &mut chain));
-                // `wrap(list(new Repo()))`: an argument's type may take its own arguments.
-                let mut seen = vec![false; f.calls.len()];
-                loop {
-                    let known = chain.len();
-                    for (c, seen) in f.calls.iter().zip(&mut seen) {
-                        if !*seen && (wanted(c) || chain.contains(c.callee_name.as_str())) {
-                            *seen = true;
-                            c.args.iter().for_each(|a| arg_methods(a, &mut chain));
-                        }
-                    }
-                    if chain.len() == known {
-                        break;
-                    }
-                }
-            }
-            // C# `Inf.Map(a, x => x.Cnt())`: `x` is typed from the other arguments of the call
-            // its lambda is passed to, so that site stays too.
-            let takes = |c: &crate::ir::CallSite| {
-                c.args.iter().any(
-                    |a| matches!(a, crate::ir::ArgExpr::Lambda { at, .. } if lambdas.contains(at)),
-                )
-            };
-            f.sql_uses.retain(|u| wanted(&u.site));
-            f.calls.retain(|c| {
-                wanted(c)
-                    || (follows && chain.contains(c.callee_name.as_str()))
-                    || (indexer && takes(c))
-            });
-            f.method_refs.retain(|r| is(&r.callee_name));
-            f.generics.rust_implied.retain(|r| is(&r.callee));
-        }
-        item
-    };
     if paths.len() <= 2 {
         let mut parser = tree_sitter::Parser::new();
         let mut cur_lang: Option<(&'static str, LangId)> = None;
         return paths
             .iter()
             .filter_map(|p| parse_one_reusing(p, &mut parser, &mut cur_lang, focus))
-            .map(trim)
+            .map(&done)
             .collect();
     }
 
@@ -1029,7 +1083,7 @@ pub fn parse_files_parallel(
                     }
                     if let Some(item) = parse_read(path, content, &mut parser, &mut cur_lang, focus)
                     {
-                        out.push(trim(item));
+                        out.push(done(item));
                     }
                 }
                 out
@@ -1163,7 +1217,7 @@ fn parse_one_reusing(
     parser: &mut tree_sitter::Parser,
     cur_lang: &mut Option<(&'static str, LangId)>,
     focus: Option<&str>,
-) -> Option<(PathBuf, String, FileFacts)> {
+) -> Option<ParsedFile> {
     for_path(path)?;
     let content = read_source_utf8_or_cp1250(path)?;
     parse_read(path, content, parser, cur_lang, focus)
@@ -1176,7 +1230,7 @@ fn parse_read(
     parser: &mut tree_sitter::Parser,
     cur_lang: &mut Option<(&'static str, LangId)>,
     focus: Option<&str>,
-) -> Option<(PathBuf, String, FileFacts)> {
+) -> Option<ParsedFile> {
     let layer = for_path(path)?;
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     let id = layer.id();

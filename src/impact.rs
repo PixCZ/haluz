@@ -7,11 +7,11 @@ use serde::Serialize;
 use crate::ir::{
     FieldDef, LangId, MOD_RETURNED, Span, SymbolDef, SymbolKind, TypeKind, eq_ignore_case, is_zero,
 };
-use crate::lang::{all_extensions, for_path, parse_file, parse_files_parallel};
+use crate::lang::{all_extensions, for_path, parse_file, parse_files_parallel, with_kept_parses};
 use crate::resolve::{
     CallResult, CalleeDef, DefResult, ExploreRequest, ExploreResult, UNKNOWN_RECEIVER,
-    Unclassified, explore_in_root, find_repo_root, ident_boundary_pattern, is_broad_directory,
-    is_sql_change, path_under, plain_path, resolve_callees, with_explicit_members,
+    Unclassified, explore_in_root, find_repo_root, for_impact, ident_boundary_pattern,
+    is_broad_directory, is_sql_change, path_under, plain_path, resolve_callees,
     with_overload_misses, with_removed_defs,
 };
 use crate::sandbox::{missing_within_root, validate_path_within_root};
@@ -357,7 +357,8 @@ pub fn analyze_impact_with_ceiling(
     let exts = all_extensions();
     vfs::with_query_cache(|| {
         vfs::set_query_root(&root);
-        let run = || with_scan_cache(&root, &exts, || analyze_at_root(req, &root, ceiling));
+        let lookups = || with_kept_parses(|| analyze_at_root(req, &root, ceiling));
+        let run = || with_scan_cache(&root, &exts, lookups);
         // A `path` naming a file names it as a query does.
         let file = vfs::canonicalize(&req.path)
             .ok()
@@ -688,7 +689,7 @@ fn run_lookup(query: &str, root: &Path) -> Result<ExploreResult, String> {
         max_results: PER_LOOKUP_MAX_RESULTS,
         include_source: false,
     };
-    let mut res = with_explicit_members(|| explore_in_root(&req))?;
+    let mut res = for_impact(|| explore_in_root(&req))?;
     // `DROP PROCEDURE x` in a migration calls nothing; `TRUNCATE TABLE x` writes its data.
     let changes = |c: &CallResult| is_sql_change(&c.reason) && c.reason != "truncates";
     let rows = |r: &ExploreResult| r.calls.len() + r.test_calls.len();

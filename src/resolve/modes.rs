@@ -135,7 +135,8 @@ impl QuerySession {
                 self.python_name_uses(&candidates, ident, &classes, &mut usages);
                 self.sort_usages(&mut usages);
             }
-            let (callees, callee_defs, domain_callees) = self.collect_outgoing_callees(&sym_defs);
+            let (callees, callee_defs, domain_callees) =
+                self.collect_outgoing_callees(&sym_defs[..sym_defs.len().min(max_results)]);
             self.add_go_implementers(&type_defs, &mut usages)?;
             for (path, td) in &type_defs {
                 if let Some(facts) = self.files.get(path) {
@@ -1007,7 +1008,8 @@ impl QuerySession {
             }
         }
 
-        let (callees, callee_defs, domain_callees) = self.collect_outgoing_callees(&defs);
+        let (callees, callee_defs, domain_callees) =
+            self.collect_outgoing_callees(&defs[..defs.len().min(max_results)]);
         Ok(self
             .build_result(
                 raw_query,
