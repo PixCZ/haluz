@@ -10699,4 +10699,44 @@ fn callees_are_those_of_the_listed_definitions() {
     assert!(first && second, "{text}");
     let (first, second, text) = callees("1");
     assert!(first && !second, "{text}");
+    // The file the query names is listed first.
+    let out = Command::new(haluz_bin())
+        .args([
+            "-q",
+            "b.py run",
+            "--no-source",
+            "--max-results",
+            "1",
+            "--path",
+        ])
+        .arg(fx.path())
+        .output()
+        .expect("run haluz");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("second()") && !text.contains("first()"),
+        "{text}"
+    );
+}
+
+/// A name's places are judged without a climb to the root for each: minutes here before.
+#[test]
+fn a_name_repeated_in_a_deep_expression_is_read_fast() {
+    let fx = TempFixture::new("deep_names");
+    let cells: String = (0..1500)
+        .map(|i| format!(" + \"<td id='x'>\" + row.v{i}"))
+        .collect();
+    let text = format!(
+        "class N {{ id = 1; }}\nfunction f(n, row) {{ return \"\"{cells} + n.id; }}\nf(new N(), {{}});\n"
+    );
+    fx.write("a.js", &text);
+    let start = std::time::Instant::now();
+    let out = Command::new(haluz_bin())
+        .args(["-q", "N.id", "--no-source", "--path"])
+        .arg(fx.path())
+        .output()
+        .expect("run haluz");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("a.js"), "{text}");
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
 }

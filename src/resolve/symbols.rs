@@ -678,7 +678,7 @@ impl QuerySession {
         });
 
         let (callees, callee_defs, domain_callees) =
-            self.collect_outgoing_callees(&defs[..defs.len().min(max_results)]);
+            self.collect_outgoing_callees(&defs, max_results);
         if owner_type.is_some() {
             self.add_go_implementations(&mut defs)?;
         }

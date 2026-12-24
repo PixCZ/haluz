@@ -640,6 +640,13 @@ impl<'a> Scan<'a> {
                 Some(Kind::Var) if self.punct(i + 2, b'=') => Some(i + 3),
                 _ => Some(next),
             },
+            // `CREATE TABLE a (LIKE t)`, MySQL's `CREATE TABLE a LIKE t`.
+            b"LIKE" => {
+                let head = (i.saturating_sub(8)..i).rfind(|&j| self.is(j, &["TABLE"]));
+                let name = head.and_then(|h| self.name(self.past(h + 1, &["IF", "NOT", "EXISTS"])));
+                let listed = i > 0 && (self.punct(i - 1, b'(') || self.punct(i - 1, b','));
+                (listed || name.is_some_and(|n| n.next == i)).then_some(next)
+            }
             // `CREATE INDEX i ON t`, `CREATE TRIGGER t ON dbo.Orders`.
             b"ON" => {
                 let head = (i.saturating_sub(40)..i)
@@ -1009,7 +1016,12 @@ impl<'a> Scan<'a> {
     fn params(&self, d: &Def, to: usize) -> Vec<ParamDef> {
         // `f(double precision)` has a type of two words and no name.
         const TYPES: &[&str] = &["BIT", "CHARACTER", "DOUBLE", "TIME", "TIMESTAMP"];
-        let from = d.next + usize::from(self.punct(d.next, b'('));
+        let listed = self.punct(d.next, b'(');
+        // `CREATE TRIGGER t AFTER INSERT ON orders` has none.
+        if !listed && self.kind(d.next) != Some(Kind::Var) {
+            return Vec::new();
+        }
+        let from = d.next + usize::from(listed);
         // T-SQL's `@a int WITH RECOMPILE` before the body.
         let to = match from > d.next {
             true => to,

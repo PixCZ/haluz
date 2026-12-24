@@ -430,7 +430,7 @@ impl QuerySession {
                 if node.start_byte() != at
                     || node.end_byte() != end
                     || !(member || pattern || VALUE_KINDS.contains(&kind))
-                    || skipped_context(node, src, end)
+                    || skipped_context(root, node, src, end)
                     || def_spans.iter().any(|(p, sp)| {
                         p == path && sp.start_byte <= at && at < sp.end_byte.max(sp.start_byte + 1)
                     })
@@ -1078,10 +1078,13 @@ pub(crate) fn spots(root: Node<'_>, src: &str, name: &str) -> Vec<Spot> {
             let after = &src[*end..];
             !after.starts_with(is_ident_dollar) && !after.trim_start().starts_with('(')
         })
+        .take_while(|_| !crate::search::cancelled())
         .map(|(at, end)| Spot {
             at,
             code: !in_comment_or_string(root, at, end),
-            member: names_member(root, src, at, end),
+            // `.`, `->` or PHP's `::`; the climb is only for those.
+            member: src[..at].trim_end().ends_with(['.', '>', ':'])
+                && names_member(root, src, at, end),
         })
         .collect()
 }
@@ -1099,7 +1102,7 @@ fn names_member(root: Node<'_>, src: &str, at: usize, end: usize) -> bool {
         };
         n.kind() != "type_identifier"
             && !n.parent().is_some_and(within)
-            && !skipped_context(n, src, end)
+            && !skipped_context(root, n, src, end)
     })
 }
 
@@ -1113,7 +1116,7 @@ fn is_callee(node: Node<'_>) -> bool {
 }
 
 /// Imports, exports, `global X`, keyword arguments (`f(MAX=1)`): mentions, not uses.
-fn skipped_context(node: Node<'_>, src: &str, end: usize) -> bool {
+fn skipped_context<'t>(root: Node<'t>, node: Node<'t>, src: &str, end: usize) -> bool {
     if let Some(p) = node.parent()
         && p.kind().contains("argument")
         && (field_of(p, node) == Some("name") || {
@@ -1142,8 +1145,9 @@ fn skipped_context(node: Node<'_>, src: &str, end: usize) -> bool {
     {
         return true;
     }
-    let mut n = node.parent();
-    while let Some(p) = n {
+    // Down from the root: each `parent()` walks that way on its own.
+    let mut n = Some(root);
+    while let Some(p) = n.filter(|p| *p != node) {
         let k = p.kind();
         if k.contains("import")
             || k.contains("namespace_use")
@@ -1154,7 +1158,7 @@ fn skipped_context(node: Node<'_>, src: &str, end: usize) -> bool {
         {
             return true;
         }
-        n = p.parent();
+        n = p.child_with_descendant(node);
     }
     false
 }

@@ -26798,6 +26798,46 @@ public class Use {
         ],
     },
     Case {
+        lang: "sql-like-and-a-trigger-without-parameters",
+        files: &[(
+            "a.sql",
+            "CREATE TABLE orders (id int);\nCREATE TABLE copy1 (LIKE orders INCLUDING ALL);\nCREATE TABLE copy2 LIKE orders;\nSELECT 1 FROM z WHERE q LIKE orders; -- pattern\nCREATE TRIGGER tr AFTER INSERT ON orders FOR EACH ROW EXECUTE FUNCTION f();\n",
+        )],
+        checks: &[
+            Has("orders", "copy1", "exact: ref"),
+            Has("orders", "copy2", "exact: ref"),
+            Not("orders", "-- pattern", ""),
+            Has("orders", "CREATE TRIGGER", "exact: ref"),
+            NoOut("orders", "exact: param"),
+        ],
+    },
+    Case {
+        lang: "csharp-namespace-of-a-misread-file",
+        files: &[
+            (
+                "Core.cs",
+                "namespace Shop.Core\n{\n    public class Repo { public void Load() { } }\n    public class Tail\n    {\n        public void Work(int a)\n        {\n#if NET\n            if (a > 1) {\n#else\n            if (a > 2) {\n#endif\n                a++;\n            }\n        }\n    }\n}\n",
+            ),
+            (
+                "Other.cs",
+                "namespace Shop.Other\n{\n    public class Repo { public void Load() { } }\n}\n",
+            ),
+            (
+                "Use.cs",
+                "using Shop.Core;\nnamespace App { class U { void Go() { var r = new Repo(); r.Load(); /* core */ } } }\n",
+            ),
+            (
+                "Use2.cs",
+                "using Shop.Other;\nnamespace App { class U2 { void Go() { var r = new Repo(); r.Load(); /* other */ } } }\n",
+            ),
+        ],
+        checks: &[
+            Has("Shop.Core.Repo.Load", "/* core */", "exact"),
+            Not("Shop.Core.Repo.Load", "/* other */", ""),
+            NoOut("Shop.Core.Repo.Load", "Other.cs"),
+        ],
+    },
+    Case {
         lang: "sql-statements-of-each-dialect",
         files: &[
             (

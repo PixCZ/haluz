@@ -878,7 +878,7 @@ impl<'x, 'a> Terms<'x, 'a> {
             match a {
                 _ if bound => {}
                 ArgV::Lambda { .. } if sig.is_some() => {
-                    open.extend(ret.as_deref().map(&named).unwrap_or_default());
+                    open.extend(ret.as_deref().map(named).unwrap_or_default());
                 }
                 _ => open.extend(named(p)),
             }

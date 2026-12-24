@@ -1345,6 +1345,9 @@ pub struct SqlUse {
 impl Generics {
     /// C#: the namespace of byte `at`, dotted; `None` outside any.
     pub fn cs_space(&self, at: usize) -> Option<String> {
+        // A definition a diff removed has no place: the file's last namespace.
+        let last = self.cs_spaces.last().filter(|_| at >= usize::MAX / 2);
+        let at = last.map_or(at, |s| s.0);
         let around = (self.cs_spaces.iter()).filter(|(from, to, _)| (*from..*to).contains(&at));
         let names: Vec<&str> = around.map(|s| s.2.as_str()).collect();
         (!names.is_empty()).then(|| names.join("."))

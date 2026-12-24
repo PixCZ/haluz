@@ -1595,6 +1595,38 @@ fn removed_method_in_a_block_namespace_keeps_its_class() {
     assert!(has_caller(removed, "Shop.cs", 7), "{text}");
 }
 
+/// The place of a removed definition is gone; its namespace is still the file's.
+#[test]
+fn removed_method_in_a_block_namespace_is_not_its_twins() {
+    let repo = |space: &str, save: &str| {
+        format!(
+            "namespace {space}\n{{\n    public class Repo\n    {{\n        public void Load() {{ }}\n{save}    }}\n}}\n"
+        )
+    };
+    let save = "        public void Save() { }\n";
+    let user = |space: &str| {
+        format!(
+            "using {space};\nnamespace App\n{{\n    class U{space} {{ void Go() {{ var r = new Repo(); r.Save(); }} }}\n}}\n"
+        )
+    };
+    let (a, a_new, b) = (repo("A", save), repo("A", ""), repo("B", save));
+    let (use_a, use_b) = (user("A"), user("B"));
+    let (res, text) = impact_of(
+        "block_ns_twin",
+        &[
+            ("A.cs", &a, Some(&a_new)),
+            ("B.cs", &b, Some(&b)),
+            ("UseA.cs", &use_a, Some(&use_a)),
+            ("UseB.cs", &use_b, Some(&use_b)),
+        ],
+        "impact diff:change.diff",
+    );
+    let removed = target(&res, "Repo.Save", "removed").expect(&text);
+    assert!(has_caller(removed, "UseA.cs", 4), "{text}");
+    assert!(!has_caller(removed, "UseB.cs", 4), "{text}");
+    assert!(!text.contains("hierarchy"), "{text}");
+}
+
 #[test]
 fn extracted_method_named_like_an_old_local_is_added() {
     let old = "public class Cart {\n    public int total() {\n        int sub = 1;\n        return sub;\n    }\n}\n";

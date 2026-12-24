@@ -45,10 +45,76 @@ impl LanguageLayer for CSharpLayer {
             &empty_bounds,
             &mut facts,
         );
+        if tree.root_node().has_error() {
+            let read = spaces_by_text(&String::from_utf8_lossy(source));
+            if read.len() != facts.generics.cs_spaces.len() {
+                facts.generics.cs_spaces = read;
+            }
+        }
         keep_only_new(tree.root_node(), source, &mut facts);
         collect_type_uses(tree.root_node(), source, &mut facts);
         facts
     }
+}
+
+/// The namespaces of a file the grammar misreads: `#if` branches that share a brace leave no
+/// `namespace_declaration`.
+// shortcut: braces in strings and comments are counted; skip them if a namespace ends early.
+fn spaces_by_text(src: &str) -> Vec<(usize, usize, String)> {
+    let mut out: Vec<(usize, usize, String)> = Vec::new();
+    let mut open: Vec<(usize, i32)> = Vec::new();
+    let (mut depth, mut pos) = (0, 0);
+    // A name read whose `{` or `;` is still to come; in an `#else` branch.
+    let (mut named, mut other) = (false, false);
+    for line in src.split_inclusive('\n') {
+        let text = line.trim_start_matches('\u{feff}').trim_start();
+        if text.starts_with("#else") || text.starts_with("#elif") {
+            other = true;
+        } else if text.starts_with("#endif") {
+            other = false;
+        }
+        let name: String = (text
+            .strip_prefix("namespace ")
+            .unwrap_or("")
+            .trim_start()
+            .chars())
+        .take_while(|&c| c.is_alphanumeric() || matches!(c, '_' | '.'))
+        .collect();
+        if !name.is_empty() {
+            // `namespace A #else namespace B #endif {`: one brace, one namespace.
+            if named {
+                out.pop();
+            }
+            out.push((pos, usize::MAX, name));
+            named = true;
+        }
+        for (i, b) in line.bytes().enumerate() {
+            match b {
+                b';' => named = false,
+                // The other branch's brace is the one already counted.
+                b'{' if other => {
+                    if std::mem::take(&mut named) {
+                        out.pop();
+                    }
+                }
+                b'{' => {
+                    depth += 1;
+                    if std::mem::take(&mut named) {
+                        open.push((out.len() - 1, depth));
+                    }
+                }
+                b'}' if !other => {
+                    if let Some((space, _)) = open.pop_if(|(_, d)| *d == depth) {
+                        out[space].1 = pos + i + 1;
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        pos += line.len();
+    }
+    out
 }
 
 /// Every constraint of each type parameter of `node`, written order, with a constraint that is

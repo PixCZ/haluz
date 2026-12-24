@@ -741,7 +741,14 @@ impl QuerySession {
     pub(super) fn collect_outgoing_callees(
         &mut self,
         defs: &[MatchedDef],
+        max_results: usize,
     ) -> (Vec<String>, Vec<CalleeDef>, Vec<String>) {
+        // Those `build_result` lists, in its order.
+        let mut defs: Vec<&MatchedDef> = defs.iter().collect();
+        if let Some(pref) = &self.prefer_path {
+            defs.sort_by_key(|d| d.path != *pref);
+        }
+        defs.truncate(max_results);
         let mut repo_known = Vec::new();
         let mut domain_other = Vec::new();
         let mut builtin_noise = Vec::new();
@@ -757,7 +764,7 @@ impl QuerySession {
 
         let mut by_path: HashMap<&PathBuf, Vec<usize>> = HashMap::new();
         let mut ordered_paths: Vec<&PathBuf> = Vec::new();
-        for d in defs {
+        for d in &defs {
             let entry = by_path.entry(&d.path).or_insert_with(|| {
                 ordered_paths.push(&d.path);
                 Vec::new()
