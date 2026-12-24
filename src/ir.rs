@@ -817,6 +817,7 @@ pub struct TypeDef {
     pub fields: Vec<FieldDef>,
     pub span: Span,
     /// SQL: the schema a table or view is created in (`dbo` of `CREATE TABLE dbo.Orders`).
+    /// VB: the namespace written around the type.
     pub schema: Option<String>,
 }
 
@@ -1164,9 +1165,13 @@ pub struct CallSite {
     /// Type arguments written at the call, each without spaces (C# `G<int, string>()`, Java
     /// `o.<T>m()`, TS `f<T>()`); empty when none are.
     pub type_args: Vec<String>,
-    /// Bit `i`: argument `i` is written `ref x` or `out x` (C#).
+    /// Bit `i`: argument `i` is written `ref x` or `out x` (C#). VB: [`REF_WRITE`].
     pub ref_args: u32,
 }
+
+/// VB, in `CallSite::ref_args` of `FileFacts::method_refs`: a bare name assigned to (`Title = 1`),
+/// a field or a property but never a method.
+pub const REF_WRITE: u32 = 1;
 
 /// See `FileFacts::generics`.
 #[derive(Debug, Clone, Default)]

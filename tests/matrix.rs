@@ -1169,7 +1169,7 @@ const GAPS: &[Case] = &[
             ),
             (
                 "A.vb",
-                "Public Class Movie\n    Public Property VTitle As String\n    Public Sub V1()\n        vtitle = \"a\"\n    End Sub\nEnd Class\n",
+                "Public Class Movie\n    Public Property VTitle As String\n    Public Sub V1()\n        vtitle = \"a\"\n    End Sub\n    Public Sub V2()\n        Dim vtitle As String\n    End Sub\nEnd Class\n",
             ),
         ],
         checks: &[
@@ -1186,6 +1186,7 @@ const GAPS: &[Case] = &[
                 "Movie.VTitle",
                 "> Note: 1 more line(s) in 1 file(s) mention `VTitle`",
             ),
+            Has("Movie.VTitle", "vtitle = \"a\"", "exact"),
         ],
     },
     // `!` before a call or a field read is the whole expression's: the receiver stays the same.
@@ -19833,6 +19834,127 @@ End Class
         ],
     },
     Case {
+        lang: "vb-bare-name-is-not-the-modules-member",
+        files: &[
+            (
+                "Util.vb",
+                r#"Namespace Tools
+    Public Module Util
+        Public Total As Integer
+        Dim Hidden As Integer
+        Private Function Split(s As String, a As Integer) As String()
+            Return Split(s, 1) ' own
+        End Function
+        Friend Function Format(s As String) As String
+        End Function
+    End Module
+    Public Class Near
+        Sub Run()
+            Format("near")
+            Format(1, "near")
+        End Sub
+    End Class
+End Namespace
+Public Module Exts
+    <Extension()>
+    Public Function Dir(instance As String) As String
+    End Function
+    Public Function Parent() As String
+    End Function
+End Module
+"#,
+            ),
+            (
+                "Page.vb",
+                r#"Namespace Web
+    Public Class Page
+        Sub Run(s As String)
+            Dim a = Split(s, ",")
+            Dim b = Format("far")
+            Dim c = Hidden
+        End Sub
+        Sub Attr(<Name("F"), Description("x, y")> dir As String)
+            Use(dir)
+        End Sub
+        Sub Two(s As String)
+            Dim d = Dir(s)
+        End Sub
+    End Class
+End Namespace
+"#,
+            ),
+            (
+                "Imp.vb",
+                "Imports Root.Tools\nPublic Class Imp\n    Sub Run()\n        Format(\"imported\")\n    End Sub\nEnd Class\n",
+            ),
+            (
+                "Form1.vb",
+                "Public Class Form1\n    Sub Go()\n        Dim p = Parent()\n    End Sub\nEnd Class\n",
+            ),
+            (
+                "Form1.Designer.vb",
+                "Partial Class Form1\n    Inherits System.Windows.Forms.Form\nEnd Class\n",
+            ),
+        ],
+        checks: &[
+            Not("Util.Split", "Dim a = Split(s, \",\")", ""),
+            Has("Util.Split", "Return Split(s, 1)", "exact"),
+            Not("Util.Hidden", "Dim c = Hidden", ""),
+            Has("Util.Format", "Format(\"near\")", "exact: module Util"),
+            Has(
+                "Util.Format",
+                "Format(1, \"near\")",
+                "probable: module Util",
+            ),
+            Has("Util.Format", "Format(\"far\")", "probable: module Util"),
+            Has("Util.Format", "Format(\"imported\")", "exact: module Util"),
+            Not("Exts.Dir", "Use(dir)", ""),
+            Has("Exts.Dir", "Dim d = Dir(s)", "exact: module Exts"),
+            Has("Exts.Parent", "Dim p = Parent()", "probable: module Exts"),
+        ],
+    },
+    Case {
+        lang: "vb-property-beside-names-of-its-own",
+        files: &[(
+            "App.vb",
+            r#"Public Class Item
+    Public Property ID As Long
+    Public Property Title As String
+    Sub Decl(row As Object)
+        Dim ID As Long = Conv(row)
+        Use(ID)
+    End Sub
+    Sub Query()
+        Dim r = From x In items Let Title = x.Name
+        Dim q = From x In items Select x.Age, Title = x.Label
+        Use(Title:="named")
+    End Sub
+    Sub Bare()
+        ID = 3
+        id = 4
+        id += 1
+        If id = 5 Then title = "k"
+    End Sub
+    Function Total() As Integer
+        total = 7
+    End Function
+End Class
+"#,
+        )],
+        checks: &[
+            Not("Item.ID", "Dim ID As Long", ""),
+            Not("Item.ID", "Use(ID)", ""),
+            Not("Item.Title", "Let Title", ""),
+            Not("Item.Title", "Title = x.Label", ""),
+            Not("Item.Title", "Title:=", ""),
+            Has("Item.ID", "ID = 3", "exact"),
+            Has("Item.ID", "id = 4", "exact"),
+            Has("Item.ID", "id += 1", "exact"),
+            Has("Item.Title", "Then title = \"k\"", "exact"),
+            Not("Item.Total", "total = 7", ""),
+        ],
+    },
+    Case {
         lang: "csharp-using-static-inherited",
         files: &[(
             "App.cs",
@@ -20793,6 +20915,33 @@ class Uses {
             Not("BaseDao.byId", "b.byId(2)", ""),
             Has("BDaoImpl.byId", "b.byId(2)", "hierarchy"),
             Not("BDaoImpl.byId", "a.byId(1)", ""),
+        ],
+    },
+    // JLS 8.4.8: the inherited method implements only one of the same erased parameter types.
+    Case {
+        lang: "java-base-method-of-other-parameters",
+        files: &[(
+            "A.java",
+            r#"class BaseDao {
+  public void one(String s) {}
+  public void put(java.util.List<String> l) {}
+}
+abstract class GenBase<T> { public void add(T t) {} }
+interface IAbs { void one(int a); void put(List<String> l); void add(User u); }
+abstract class AbsDao extends BaseDao implements IAbs { }
+abstract class AbsGen extends GenBase<User> implements IAbs { }
+class User { }
+class Uses {
+  void a(IAbs o, User u) { o.one(1); }
+  void b(IAbs o, User u) { o.put(null); }
+  void c(IAbs o, User u) { o.add(u); }
+}
+"#,
+        )],
+        checks: &[
+            Not("BaseDao.one", "o.one(1)", ""),
+            Has("BaseDao.put", "o.put(null)", "hierarchy"),
+            Has("GenBase.add", "o.add(u)", "hierarchy"),
         ],
     },
     // Seven owners of an injected field; `order` is a variable and no type.
@@ -25229,6 +25378,51 @@ public class Handler {
             Has("Order.Max", "// c-qualified", "exact"),
             Has("Limits.Top", "// c-nested", "exact"),
             Has("Kind.Old", "// c-enum", "exact"),
+        ],
+    },
+    // C# 15.2.8: a class's primary constructor parameters are no members; a record's are.
+    Case {
+        lang: "csharp-primary-constructor-parameters",
+        files: &[(
+            "S.cs",
+            r#"namespace N;
+public class OrderService(IRepo repo, int max) : Base(repo)
+{
+    public string Title { get; set; } = "";
+    (int A, int B) pair;
+}
+public record Line(int Number);
+"#,
+        )],
+        checks: &[
+            NoOut("S.cs", "S.cs:2 [OrderService]"),
+            NoOut("OrderService", "repo:2"),
+            Out("OrderService", "Title"),
+            Out("OrderService", "pair"),
+            Out("Line.Number", "S.cs:7"),
+        ],
+    },
+    // A method of the name hides no property of it.
+    Case {
+        lang: "csharp-property-beside-a-method-of-its-name",
+        files: &[(
+            "A.cs",
+            r#"namespace N;
+public class Author { public string Name { get; set; } }
+public class Helper {
+    string Name(string x) => x;
+    string Q() => Name("h"); // m-call
+}
+public class Use {
+    public string C(Author a) => a.Name; // p-read
+}
+"#,
+        )],
+        checks: &[
+            Def("Name", "public string Name { get; set; }"),
+            Def("Name", "string Name(string x)"),
+            Has("Name", "// m-call", "exact: Helper"),
+            Has("Name", "// p-read", "exact: access: Author"),
         ],
     },
     Case {

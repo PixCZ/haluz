@@ -1529,9 +1529,9 @@ impl QuerySession {
                         {
                             continue;
                         }
-                        // VB `title` beside a `Title` is mostly a parameter's declaration or a
-                        // named argument: only what the extractor read as a use counts.
-                        if !src[at..].starts_with(symbol) && !vb_refs.contains_key(&at) {
+                        // VB `Title` may be a local's or a parameter's declaration or a named
+                        // argument: only what the extractor read as a use counts.
+                        if facts.lang == LangId::VisualBasic && !vb_refs.contains_key(&at) {
                             continue;
                         }
                         // Not the member's own declaration, not a local or parameter.

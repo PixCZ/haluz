@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use crate::ir::{
     ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LangId, LocalBinding, MOD_MODULE_MEMBER,
-    ParamDef, PrimitiveType, ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef,
-    TypeSource, normalize_type_name,
+    MOD_PRIVATE, ParamDef, PrimitiveType, REF_WRITE, ReceiverExpr, Span, SymbolDef, SymbolKind,
+    TypeDef, TypeKind, TypeRef, TypeSource, normalize_type_name,
 };
 use crate::lang::{ELEMENT_LAMBDA_METHODS, LanguageLayer, receiver_link};
 use crate::text::is_ident;
@@ -100,6 +100,8 @@ fn collect_logical_statements(text: &str) -> Vec<LogicalStmt> {
     let mut continuing = false;
     // Statements whose multi-line lambda is still open.
     let mut lambdas: Vec<usize> = Vec::new();
+    // Where in `acc` the last line that may hold a lambda's header begins.
+    let mut header: Option<usize> = None;
     let mut offset = 0usize;
 
     for raw_line in text.split_inclusive('\n') {
@@ -118,6 +120,7 @@ fn collect_logical_statements(text: &str) -> Vec<LogicalStmt> {
             acc.clear();
             acc_start = line_start;
             depth = 0;
+            header = None;
         }
 
         let code = line[..find_comment_start(line)].trim_end();
@@ -125,12 +128,23 @@ fn collect_logical_statements(text: &str) -> Vec<LogicalStmt> {
         let piece = &code[..code.len() - usize::from(explicit)];
         let (change, closed) = bracket_change(piece);
         depth = (depth + change).max(0);
+        if names_lambda(piece) {
+            header = Some(acc.len());
+        }
         acc.push_str(piece);
-        continuing = explicit
-            || (closed
-                && (piece.ends_with(',') || depth > 0)
-                && !(piece.ends_with(|c: char| !matches!(c, ',' | '(' | '{'))
-                    && ends_with_lambda_header(&tokenize_stmt(&acc, 0))));
+        continuing = explicit || (closed && (piece.ends_with(',') || depth > 0));
+        // Only from the header's line on, and once: a statement may be thousands of lines long.
+        if continuing
+            && !explicit
+            && piece.ends_with(|c: char| !matches!(c, ',' | '(' | '{'))
+            && let Some(from) = header
+        {
+            match ends_with_lambda_header(&tokenize_stmt(&acc[from..], 0)) {
+                Some(true) => continuing = false,
+                Some(false) => header = None,
+                None => {}
+            }
+        }
         if continuing {
             acc.extend(std::iter::repeat_n(' ', raw_line.len() - piece.len()));
         } else {
@@ -186,20 +200,27 @@ fn bracket_change(code: &str) -> (i32, bool) {
     (depth, true)
 }
 
+/// Whether the line holds the word `Sub` or `Function`.
+fn names_lambda(line: &str) -> bool {
+    (line.split(|c: char| !is_ident(c)))
+        .any(|w| w.eq_ignore_ascii_case("Sub") || w.eq_ignore_ascii_case("Function"))
+}
+
 /// Whether the tokens end with the header of a multi-line lambda: `Sub(..)`, or
-/// `Function(..) [As T]`. (A declared `Sub` has a name before its `(`.)
-fn ends_with_lambda_header(toks: &[Tok]) -> bool {
+/// `Function(..) [As T]`; None while its parameters are still open. (A declared `Sub` has a name
+/// before its `(`.)
+fn ends_with_lambda_header(toks: &[Tok]) -> Option<bool> {
     let Some(kw) = (0..toks.len().saturating_sub(1)).rev().find(|&i| {
         (is_kw(&toks[i], "Sub") || is_kw(&toks[i], "Function")) && is_punct(&toks[i + 1], "(")
     }) else {
-        return false;
+        return Some(false);
     };
-    find_matching_paren(toks, kw + 1).is_some_and(|close| {
-        let after = close + 1;
+    let after = find_matching_paren(toks, kw + 1)? + 1;
+    Some(
         after == toks.len()
             || is_kw(&toks[after], "As")
-                && read_vb_type(toks, after + 1).is_some_and(|(_, end)| end == toks.len())
-    })
+                && read_vb_type(toks, after + 1).is_some_and(|(_, end)| end == toks.len()),
+    )
 }
 
 fn is_line_continuation(trimmed_end: &str) -> bool {
@@ -291,7 +312,7 @@ fn push_statement(
     {
         let rest = tokens.split_off(2);
         // `End Sub, Sub()`: the rest opens the next one.
-        if ends_with_lambda_header(&rest) {
+        if ends_with_lambda_header(&rest) == Some(true) {
             lambdas.push(open);
         }
         stmt.tokens.extend(rest);
@@ -299,7 +320,7 @@ fn push_statement(
         return;
     }
     let in_lambda = !lambdas.is_empty();
-    if ends_with_lambda_header(&tokens) {
+    if ends_with_lambda_header(&tokens) == Some(true) {
         lambdas.push(out.len());
     }
     out.push(LogicalStmt {
@@ -528,6 +549,7 @@ fn extract_statements(line_starts: &[usize], stmts: &[LogicalStmt], facts: &mut 
     let mut with_stack: Vec<ReceiverExpr> = Vec::new();
     // The `Custom Event` whose accessors are being read: its index among the type's fields.
     let mut open_event: Option<usize> = None;
+    let mut namespaces: Vec<String> = Vec::new();
 
     for (n, stmt) in stmts.iter().enumerate() {
         let toks = &stmt.tokens;
@@ -547,6 +569,10 @@ fn extract_statements(line_starts: &[usize], stmts: &[LogicalStmt], facts: &mut 
                 }
                 "class" | "interface" | "structure" | "module" | "enum" => {
                     close_matching_type(&mut type_stack, &second, end_line, stmt.end_byte, facts);
+                    continue;
+                }
+                "namespace" => {
+                    namespaces.pop();
                     continue;
                 }
                 "event" => {
@@ -599,7 +625,11 @@ fn extract_statements(line_starts: &[usize], stmts: &[LogicalStmt], facts: &mut 
             continue;
         }
 
-        if is_kw(&toks[idx], "Namespace") || is_kw(&toks[idx], "Option") {
+        if is_kw(&toks[idx], "Namespace") {
+            namespaces.push(join_dotted_idents(&toks[idx + 1..]));
+            continue;
+        }
+        if is_kw(&toks[idx], "Option") {
             continue;
         }
 
@@ -664,7 +694,7 @@ fn extract_statements(line_starts: &[usize], stmts: &[LogicalStmt], facts: &mut 
                         start_byte: stmt.start_byte,
                         end_byte: stmt.end_byte,
                     },
-                    schema: None,
+                    schema: (!namespaces.is_empty()).then(|| namespaces.join(".")),
                 });
             }
             continue;
@@ -706,7 +736,7 @@ fn extract_statements(line_starts: &[usize], stmts: &[LogicalStmt], facts: &mut 
                     start_byte: stmt.start_byte,
                     end_byte: stmt.end_byte,
                 },
-                schema: None,
+                schema: (!namespaces.is_empty()).then(|| namespaces.join(".")),
             });
             type_stack.push(TypeFrame {
                 type_idx,
@@ -798,7 +828,7 @@ fn extract_statements(line_starts: &[usize], stmts: &[LogicalStmt], facts: &mut 
                     end_byte: stmt.end_byte,
                 },
                 locals: Vec::new(),
-                decl: module_member(&type_stack),
+                decl: module_member(&type_stack, &toks[mod_start..idx], false),
             });
 
             if !in_interface && !has_must_override && !is_declare && !is_auto {
@@ -859,7 +889,7 @@ fn extract_statements(line_starts: &[usize], stmts: &[LogicalStmt], facts: &mut 
                     signature: compact_raw(&stmt.raw),
                     span: f.span,
                     locals: Vec::new(),
-                    decl: module_member(&type_stack),
+                    decl: module_member(&type_stack, &toks[mod_start..idx], true),
                 });
             }
             continue;
@@ -1018,11 +1048,18 @@ fn extract_statements(line_starts: &[usize], stmts: &[LogicalStmt], facts: &mut 
     }
 }
 
-/// Marks a member of a `Module`, which code anywhere names without the module.
-fn module_member(types: &[TypeFrame]) -> Decl {
-    let module = types.last().is_some_and(|t| t.kind_kw == "module");
+/// Marks a member of a `Module`, which code anywhere names without the module, unless it is
+/// private: a field with no access modifier is.
+fn module_member(types: &[TypeFrame], written: &[Tok], field: bool) -> Decl {
+    let has = |k: &str| written.iter().any(|t| is_kw(t, k));
+    let open = ["Public", "Friend", "Protected"].into_iter().any(has);
+    let modifiers = match types.last().is_some_and(|t| t.kind_kw == "module") {
+        true if has("Private") || field && !open => MOD_MODULE_MEMBER | MOD_PRIVATE,
+        true => MOD_MODULE_MEMBER,
+        false => 0,
+    };
     Decl {
-        modifiers: if module { MOD_MODULE_MEMBER } else { 0 },
+        modifiers,
         ..Decl::default()
     }
 }
@@ -1220,9 +1257,12 @@ fn parse_member_params(toks: &[Tok], mut idx: usize) -> (Vec<ParamDef>, usize) {
     let mut params = Vec::new();
     let mut p_start = 0usize;
     let mut depth = 0i32;
+    // `<A("F"), B("x, y")> dir As String`: a comma between attributes parts no parameters.
+    let mut attrs_end = skip_leading_attributes(inner);
 
     for i in 0..=inner.len() {
-        let at_split = i == inner.len() || (depth == 0 && is_punct(&inner[i], ","));
+        let at_split =
+            i == inner.len() || (depth == 0 && i >= attrs_end && is_punct(&inner[i], ","));
         if i < inner.len() {
             if is_punct(&inner[i], "(") {
                 depth += 1;
@@ -1238,6 +1278,7 @@ fn parse_member_params(toks: &[Tok], mut idx: usize) -> (Vec<ParamDef>, usize) {
                 params.push(param);
             }
             p_start = i + 1;
+            attrs_end = p_start + inner.get(p_start..).map_or(0, skip_leading_attributes);
         }
     }
 
@@ -1957,10 +1998,12 @@ fn bare_ref(
         .iter()
         .any(|p| punct(at + 1, p));
     let assigned = punct(at + 1 + usize::from(operator), "=");
-    if assigned && (start == 0 || after_kw(&["Then", "Else"])) {
+    let write = assigned && (start == 0 || after_kw(&["Then", "Else"]));
+    let bare = start == at && !in_block;
+    if write && !bare || assigned && bare && names_query_result(toks, at) {
         return None;
     }
-    if start == at && !in_block {
+    if bare {
         let local = cur_sym.is_some_and(|i| is_local(&facts.symbols[i], name));
         // A query's later lines start with its operators: `Where x.Done`, `Skip 2`.
         let operand = (toks.get(at + 1)).is_some_and(|t| t.kind != TokKind::Punct);
@@ -1979,7 +2022,7 @@ fn bare_ref(
     };
     Some(CallSite {
         type_args: Vec::new(),
-        ref_args: 0,
+        ref_args: if write { REF_WRITE } else { 0 },
         callee_name: name.clone(),
         receiver,
         args: Vec::new(),
@@ -1988,6 +2031,30 @@ fn bare_ref(
         line: byte_to_line(line_starts, toks[at].byte),
         byte_offset: toks[at].byte,
     })
+}
+
+/// Whether the name before the `=` is one a query gives: `Let a = ..`, `Select x.B, a = ..`.
+fn names_query_result(toks: &[Tok], at: usize) -> bool {
+    let mut depth = 0i32;
+    if !(at > 0 && (toks[at - 1].kind == TokKind::Ident || is_punct(&toks[at - 1], ","))) {
+        return false;
+    }
+    let listed = is_punct(&toks[at - 1], ",");
+    for t in toks[..at].iter().rev() {
+        depth += i32::from(is_punct(t, ")")) - i32::from(is_punct(t, "("));
+        if depth < 0 {
+            return false;
+        }
+        if depth == 0 && t.kind == TokKind::Ident {
+            if ["Let", "Select", "Into", "By"].iter().any(|k| is_kw(t, k)) {
+                return true;
+            }
+            if !listed || is_kw(t, "Where") {
+                return false;
+            }
+        }
+    }
+    false
 }
 
 /// The type `T` whose member the `.` at `dot` starts in `New T(..) With {.A = 1, .B = 2}`.

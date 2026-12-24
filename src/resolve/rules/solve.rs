@@ -2493,6 +2493,34 @@ pub(super) fn solve(
     // Whether a class below both `o` and the type `x` of the call inherits its `m` from `o`:
     // `class ADao extends BaseDao implements IADao` (JLS 8.4.8, C# §19.6.5).
     // InheritedFor(o, x) <- !TraitDef(o), Sub(d, o), Sub(d, x), !TraitDef(d), First(d, o).
+    // Java: ... and it can be `f`'s: the erased parameter types are the same (JLS 8.4.2). Types
+    // not read, and a type parameter on either side, leave the row.
+    let erased_param = |t: Id| {
+        let t = strs.strs.get(t as usize).map_or("", |t| t.as_ref());
+        let head = t.split('<').next().unwrap_or(t);
+        let name = head.rsplit('.').find(|s| !s.is_empty()).unwrap_or(head);
+        let name = name.trim_end_matches(['[', ']']);
+        (
+            name.to_string(),
+            t.matches("[]").count() + t.matches("...").count(),
+        )
+    };
+    let implements_params = |c: Id, ow: Id, f: Id| {
+        let open = |y: Id, p: Id| {
+            get(&type_param_by_t, y).any(|(_, q)| q == p)
+                || inp.meth_tp.iter().any(|t| t.0 == m && t.1 == p)
+        };
+        let same = |a: &Vec<Id>, b: &Vec<Id>| {
+            a.len() == b.len()
+                && a.iter().zip(b).all(|(&a, &b)| {
+                    a == b || open(ow, a) || open(f, b) || erased_param(a) == erased_param(b)
+                })
+        };
+        let read = |t: Id| of_m(t).iter().filter(move |&&s| candidate(c, s, false));
+        read(ow).any(|s| {
+            read(f).any(|t| (inp.sig.get(s).zip(inp.sig.get(t))).is_none_or(|(a, b)| same(a, b)))
+        })
+    };
     let inherited_for = |c: Id, ow: Id, x: Id| {
         !set(&trait_def, ow)
             && get(&sub_by_s, ow)
@@ -2539,8 +2567,10 @@ pub(super) fn solve(
         let related = o_sub(x)
             || first.iter().any(|&t| os.iter().any(|&o| is_sub(t, o)))
             || !k.csharp
-                && first.iter().any(|&f| set(&trait_def, f))
-                && os.iter().any(|&o| inherited_for(c, o, x));
+                && (first.iter().filter(|&&f| set(&trait_def, f))).any(|&f| {
+                    os.iter()
+                        .any(|&o| implements_params(c, o, f) && inherited_for(c, o, x))
+                });
         let runs = match k.csharp {
             true => {
                 first.iter().all(virt)

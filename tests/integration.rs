@@ -10499,3 +10499,22 @@ fn json_worker_survives_broken_requests() {
     );
     assert_eq!(answers[6]["total_defs"], 1);
 }
+
+/// A bracketed statement of many lines is read once, not again for each of them; a lambda on one
+/// of its first lines changes nothing.
+#[test]
+fn a_long_vb_statement_is_read_in_linear_time() {
+    let fx = TempFixture::new("long_vb_statement");
+    let rows = "            \"row\" &\n".repeat(20_000);
+    fx.write(
+        "A.vb",
+        &format!(
+            "Public Class A\n    Sub Run()\n        Dim s = Join(Pick(Function(x) x.Name),\n{rows}            \"\")\n        Done()\n    End Sub\n    Sub Done()\n    End Sub\nEnd Class\n"
+        ),
+    );
+    let start = std::time::Instant::now();
+    let out = run_explore(fx.path(), "A.Done");
+    let took = start.elapsed();
+    assert!(out.contains("1 call(s)"), "{out}");
+    assert!(took.as_secs() < 5, "{took:?}");
+}

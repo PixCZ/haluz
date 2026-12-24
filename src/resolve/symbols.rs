@@ -201,8 +201,15 @@ impl QuerySession {
         let bodied: HashSet<usize> = facts.symbols.iter().map(|s| s.span.start_byte).collect();
         let lines: Vec<&str> =
             (self.sources.get(&facts.path)).map_or_else(Vec::new, |src| src.lines().collect());
+        // A class's primary constructor parameters stand before its body and are no members;
+        // a record's are properties (C# 15.2.8, 15.16.2).
+        let src = self.sources.get(&facts.path).map_or("", String::as_str);
+        let member = |f: &FieldDef| {
+            facts.declared_from.contains_key(&f.span.start_byte)
+                || (src.get(td.span.start_byte..f.span.start_byte)).is_none_or(|h| h.contains('{'))
+        };
         (td.fields.iter())
-            .filter(|f| !bodied.contains(&f.span.start_byte))
+            .filter(|f| !bodied.contains(&f.span.start_byte) && member(f))
             .map(|f| self.field_def(facts, &lines, td, f))
             .collect()
     }
@@ -335,7 +342,8 @@ impl QuerySession {
         let bodied = !defs.is_empty();
         let property = |facts: &FileFacts, at: usize| facts.declared_from.contains_key(&at);
         let mut bare_exact: HashSet<String> = HashSet::new();
-        if only_members && arg_types.is_none() {
+        let mut beside_methods = Vec::new();
+        if (only_members || bare_fields) && arg_types.is_none() {
             let mut found: Vec<MatchedDef> = Vec::new();
             for path in &candidates {
                 let Some(facts) = self.files.get(path) else {
@@ -372,6 +380,9 @@ impl QuerySession {
                     .filter_map(|d| d.def.owner_type.clone())
                     .collect();
             }
+            if !only_members {
+                beside_methods.clone_from(&found);
+            }
             defs.extend(found);
         }
         let mut exact_types = if bare_exact.is_empty() {
@@ -387,7 +398,7 @@ impl QuerySession {
         let mut field_defs = if field_query {
             defs.clone()
         } else {
-            Vec::new()
+            beside_methods
         };
         let mut accessors: Vec<String> = Vec::new();
         if field_query
@@ -530,7 +541,7 @@ impl QuerySession {
         let gone_member = defs.is_empty() && owner_type.is_some() && !exact_types.is_empty();
         let mut unknown = Vec::new();
         let hierarchy_types = self.kotlin_heirs(owner_type, &field_defs, hierarchy_types);
-        if field_query || gone_member {
+        if field_query || !field_defs.is_empty() || gone_member {
             unknown = self.match_field_accesses(
                 &candidates,
                 symbol,
