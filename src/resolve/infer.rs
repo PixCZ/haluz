@@ -17,7 +17,7 @@ impl QuerySession {
             .filter(|(ty, _)| !ty.contains(UNION))
     }
 
-    /// Python `x.m()` with `x: A | B`: the site read once per class, and the union; empty
+    /// Python, PHP: `x.m()` with `x: A | B`: the site read once per class, and the union; empty
     /// for any other receiver.
     pub(super) fn union_sites(
         &mut self,
@@ -26,7 +26,7 @@ impl QuerySession {
         site: &CallSite,
     ) -> (Vec<CallSite>, String) {
         let union = (site.receiver.as_ref())
-            .filter(|_| facts.lang == LangId::Python)
+            .filter(|_| matches!(facts.lang, LangId::Python | LangId::Php))
             .and_then(|recv| self.receiver_type_or_union(path, facts, site, recv, 0))
             .map(|(ty, _)| ty)
             .filter(|ty| ty.contains(UNION))
@@ -1262,6 +1262,10 @@ impl QuerySession {
             let resolved = self
                 .resolve_receiver_type(file_path, facts, &dummy, recv, depth + 1)
                 .map(|(ty, _)| ty);
+            // A library's class: no method of the repo's same-named one runs.
+            if resolved.as_deref().and_then(pin_of) == Some(LIBRARY) {
+                return None;
+            }
             owner_pin = resolved
                 .as_deref()
                 .and_then(pin_of)
@@ -2085,6 +2089,10 @@ pub(super) fn apply_subst(raw: &str, subst: &[(String, String)]) -> String {
 
 pub(super) fn resolve_import_alias(facts: &FileFacts, name: &str) -> String {
     let norm = normalize_type_name(name);
+    // PHP `\V\Suit`: an import names only a bare `Suit`.
+    if facts.lang == LangId::Php && name.contains('\\') {
+        return norm;
+    }
     let ci = facts.lang.is_case_insensitive();
     for imp in &facts.imports {
         // A whole-module import (Sass `@use 'x' as ns`) keeps its local name.

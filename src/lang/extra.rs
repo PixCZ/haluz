@@ -50,11 +50,36 @@ impl LanguageLayer for RubyLayer {
         // ancestors, which one file does not show.
         let own: HashSet<&str> = facts.symbols.iter().map(|s| s.name.as_str()).collect();
         for c in &mut facts.calls {
-            if is_ruby_constant(&c.callee_name)
-                && matches!(c.receiver, None | Some(ReceiverExpr::This))
-                && !own.contains(c.callee_name.as_str())
+            if !is_ruby_constant(&c.callee_name)
+                || !matches!(c.receiver, None | Some(ReceiverExpr::This))
             {
+                continue;
+            }
+            if !own.contains(c.callee_name.as_str()) {
                 c.receiver = Some(ReceiverExpr::Unknown);
+                continue;
+            }
+            // `self.class::MAX` asks the class alone, a bare `MAX` first the modules around it.
+            if source
+                .get(..c.byte_offset)
+                .is_some_and(|b| b.ends_with(b"::"))
+            {
+                continue;
+            }
+            let around = |s: &Span| s.start_byte <= c.byte_offset && c.byte_offset < s.end_byte;
+            let holder = (facts.types.iter())
+                .filter(|t| around(&t.span))
+                .filter(|t| {
+                    facts.symbols.iter().any(|s| {
+                        s.name == c.callee_name
+                            && s.owner_type.as_deref() == Some(t.name.as_str())
+                            && t.span.start_byte <= s.span.start_byte
+                            && s.span.end_byte <= t.span.end_byte
+                    })
+                })
+                .min_by_key(|t| t.span.end_byte - t.span.start_byte);
+            if let Some(t) = holder {
+                c.enclosing_type = Some(t.name.clone());
             }
         }
         facts
@@ -225,8 +250,10 @@ fn walk_ruby(
             }
             let mut supertypes = Vec::new();
             if let Some(sup) = node.child_by_field_name("superclass") {
-                let s = normalize_type_name(node_text(sup, src).trim_start_matches('<'));
+                let written = node_text(sup, src).trim_start_matches('<').trim();
+                let s = normalize_type_name(written);
                 if !s.is_empty() {
+                    (facts.generics.ruby_super).push((node.start_byte(), written.to_string()));
                     supertypes.push(s);
                 }
             }
@@ -453,6 +480,9 @@ fn walk_ruby(
                 });
                 let name = node_text(m, src);
                 let own_call = node.child_by_field_name("receiver").is_none();
+                if let Some(block) = ruby_block_of_class(node, name, src) {
+                    facts.generics.ruby_blocks.push(node_span(block));
+                }
                 for (sym, recv) in ruby_named_methods(node, name, src, cur_type, cur_sym) {
                     let text = node_text(sym, src).trim_matches([':', '"', '\'']);
                     ruby_site(sym, text, recv, cur_type, cur_sym, facts);
@@ -540,14 +570,7 @@ fn walk_ruby(
                     && let Some(block) = node.child_by_field_name("block")
                 {
                     ruby_extend(facts, owner, "ClassMethods");
-                    facts.types.push(TypeDef {
-                        name: "ClassMethods".to_string(),
-                        kind: TypeKind::Trait,
-                        supertypes: Vec::new(),
-                        fields: Vec::new(),
-                        span: node_span(node),
-                        schema: None,
-                    });
+                    facts.types.push(class_methods(node));
                     walk_ruby(block, src, Some("ClassMethods"), None, bare, facts);
                     return;
                 }
@@ -571,10 +594,13 @@ fn walk_ruby(
                                 facts.types.iter_mut().rev().find(|t| t.name == owner)
                                 && !td.supertypes.contains(&s)
                             {
+                                let written = (td.span.start_byte, node_text(a, src).to_string());
+                                facts.generics.ruby_super.push(written);
                                 td.supertypes.push(s);
                             }
                         }
                     }
+                    let own_class = in_singleton_class(node);
                     // `attr_reader :headers`: each name is a method of the class (`res.headers`).
                     // The writer half keeps the plain name: `res.status = 1` calls `status`.
                     // `has_many :stories, through: :taggings`: only the first name is one.
@@ -593,8 +619,16 @@ fn walk_ruby(
                         let member = node_text(*a, src).trim_start_matches(':');
                         let mut def = ruby_member(member, SymbolKind::Method, cur_type, node, src);
                         // A scope is called on the class.
-                        if name == "scope" {
+                        if name == "scope" || own_class {
                             def.decl.modifiers = MOD_STATIC;
+                        }
+                        // A concern's `included do scope :live` gives it to the including class,
+                        // as `class_methods` does.
+                        if name == "scope" && in_included(node, src) {
+                            def.decl = Decl::default();
+                            ruby_extend(facts, owner, "ClassMethods");
+                            def.owner_type = Some("ClassMethods".to_string());
+                            facts.types.push(class_methods(node));
                         }
                         facts.symbols.push(def);
                     }
@@ -604,7 +638,10 @@ fn walk_ruby(
                         _ => Vec::new(),
                     };
                     for member in made {
-                        let def = ruby_member(&member, SymbolKind::Method, cur_type, node, src);
+                        let mut def = ruby_member(&member, SymbolKind::Method, cur_type, node, src);
+                        if own_class {
+                            def.decl.modifiers = MOD_STATIC;
+                        }
                         facts.symbols.push(def);
                     }
                 }
@@ -612,10 +649,51 @@ fn walk_ruby(
         }
         _ => {}
     }
+    let anonymous = ruby_anonymous_class(node, src);
     let mut c = node.walk();
     for child in node.named_children(&mut c) {
-        walk_ruby(child, src, cur_type, cur_sym, bare, facts);
+        // `Struct.new(:x) do def m .. end`: `self` there is that class, which has no name.
+        let around = cur_type.filter(|_| anonymous != Some(child));
+        walk_ruby(child, src, around, cur_sym, bare, facts);
     }
+}
+
+/// The block without parameters that `call` gives to the method `name` of a class, which may run
+/// it on another object (`instance_eval`). ActiveRecord's `transaction` and Ruby's own classes
+/// only yield.
+fn ruby_block_of_class<'t>(call: Node<'t>, name: &str, src: &[u8]) -> Option<Node<'t>> {
+    const YIELDING: [&str; 8] = [
+        "Array",
+        "Benchmark",
+        "Dir",
+        "Fiber",
+        "File",
+        "Hash",
+        "Thread",
+        "Timeout",
+    ];
+    let on = call.child_by_field_name("receiver")?;
+    (call.child_by_field_name("block"))
+        .filter(|b| b.child_by_field_name("parameters").is_none() && name != "transaction")
+        .filter(|_| matches!(on.kind(), "constant" | "scope_resolution"))
+        .filter(|_| !YIELDING.contains(&node_text(on, src)))
+}
+
+/// The block of a `Struct.new` / `Class.new` / `Module.new` no constant names.
+fn ruby_anonymous_class<'t>(node: Node<'t>, src: &[u8]) -> Option<Node<'t>> {
+    let text = |field| {
+        node.child_by_field_name(field)
+            .map(|n| node_text(n, src).trim_start_matches("::"))
+    };
+    let made = node.kind() == "call"
+        && matches!(text("receiver"), Some("Struct" | "Class" | "Module"))
+        && text("method") == Some("new");
+    let named = |n: Node<'_>| {
+        n.kind() == "assignment"
+            && (n.child_by_field_name("left")).is_some_and(|l| l.kind() == "constant")
+    };
+    node.child_by_field_name("block")
+        .filter(|_| made && !node.parent().is_some_and(named))
 }
 
 /// A use of `name` at `node` that the grammar does not read as a call.
@@ -704,6 +782,27 @@ fn ruby_extend(facts: &mut FileFacts, owner: &str, module: &str) {
         let edge = (owner.to_string(), module.to_string());
         facts.generics.ruby_extends.push(edge);
     }
+}
+
+/// The module `ClassMethods` of a concern, declared by `node`.
+fn class_methods(node: Node<'_>) -> TypeDef {
+    TypeDef {
+        name: "ClassMethods".to_string(),
+        kind: TypeKind::Trait,
+        supertypes: Vec::new(),
+        fields: Vec::new(),
+        span: node_span(node),
+        schema: None,
+    }
+}
+
+/// Whether `node` stands in the `included do .. end` of a concern.
+fn in_included(node: Node<'_>, src: &[u8]) -> bool {
+    std::iter::successors(node.parent(), |n| n.parent())
+        .take_while(|n| !matches!(n.kind(), "class" | "module"))
+        .filter(|n| n.kind() == "call")
+        .filter_map(|n| n.child_by_field_name("method"))
+        .any(|m| node_text(m, src) == "included")
 }
 
 /// Whether the nearest class around `node` is a `class << self`.
@@ -921,6 +1020,21 @@ fn ruby_bare_calls<'a>(
             _ if skip == Some(child) => {}
             ("assignment" | "operator_assignment", _) if field("left") => {
                 ruby_bind(child, src, scopes, out);
+            }
+            // `/(?<year>\d+)/ =~ s` sets the local `year`.
+            ("binary", "regex")
+                if field("left")
+                    && (node.child_by_field_name("operator"))
+                        .is_some_and(|o| node_text(o, src) == "=~") =>
+            {
+                ruby_bare_calls(child, src, scopes, out);
+                let names = (node_text(child, src).split("(?<").skip(1))
+                    .filter_map(|r| r.split_once('>'))
+                    .map(|(name, _)| name)
+                    .filter(|n| n.chars().all(is_ident) && !n.is_empty());
+                if let Some((_, locals)) = scopes.last_mut() {
+                    locals.extend(names);
+                }
             }
             ("for" | "in_clause" | "match_pattern" | "test_pattern", _) if field("pattern") => {
                 ruby_bind(child, src, scopes, out);

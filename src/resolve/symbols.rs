@@ -1523,7 +1523,11 @@ impl QuerySession {
             let src = self.sources.get(path).map(String::as_str).unwrap_or("");
             let ci = facts.lang.is_case_insensitive();
             // Go `store.Store`: the type text names that package's type.
-            let written = |t: &str| (self.go_pkg.as_ref()).is_none_or(|g| g.writes(path, t, ident));
+            // PHP `use Vendor\Store;`: `Store` is the vendor's.
+            let written = |t: &str| match &self.go_pkg {
+                Some(g) => g.writes(path, t, ident),
+                None => !self.php_elsewhere(facts, t, ident),
+            };
             let line_in = |from: usize, to: usize, names: &[&str]| match self.go_pkg {
                 None => find_token_line_in_span(src, from, to, names, ci),
                 Some(_) => (from.max(1)..=to)
@@ -1535,6 +1539,7 @@ impl QuerySession {
                     return written(&tr.raw);
                 }
                 type_ref_mentions(tr, names, ci)
+                    && written(&tr.raw)
                     && type_package(&qualified_type(facts, tr))
                         .is_none_or(|pkg| def_files.iter().any(|p| self.in_package(p, pkg)))
             };
@@ -1559,7 +1564,7 @@ impl QuerySession {
                 if td
                     .supertypes
                     .iter()
-                    .any(|s| local_names.iter().any(|n| eq_name(s, n, ci)))
+                    .any(|s| written(s) && local_names.iter().any(|n| eq_name(s, n, ci)))
                 {
                     let end = td.span.end_line.min(td.span.start_line + 8);
                     let at = line_in(td.span.start_line, end, &local_names);
@@ -1708,7 +1713,9 @@ impl QuerySession {
                     let head = src.get(call.byte_offset..).unwrap_or_default();
                     // Go converts to a pointer type as `(*flags.Value)(p)`.
                     let head = head.trim_start_matches(['(', '*']);
-                    let end = head.find(|c: char| !(is_ident_dollar(c) || c == '.'));
+                    // PHP `new \Vendor\Store`.
+                    let head = head.strip_prefix("new ").unwrap_or(head);
+                    let end = head.find(|c: char| !(is_ident_dollar(c) || matches!(c, '.' | '\\')));
                     &head[..end.unwrap_or(head.len())]
                 };
                 let reason = match &call.receiver {

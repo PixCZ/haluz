@@ -53,6 +53,13 @@ pub(super) fn written_at(facts: &FileFacts, at: usize) -> Option<usize> {
     (facts.lang == LangId::CSharp).then_some(at)
 }
 
+/// `ty` as an answer writes it: [`GLOBAL`] is no name of the source.
+pub(super) fn shown(ty: &str) -> &str {
+    ty.strip_prefix(GLOBAL)
+        .and_then(|t| t.strip_prefix('.'))
+        .unwrap_or(ty)
+}
+
 /// A pin that names no home: undecided or a library.
 pub(super) fn is_marker(pin: &str) -> bool {
     pin == UNDECIDED || pin == LIBRARY
@@ -784,6 +791,16 @@ impl QuerySession {
         {
             return format!("{LIBRARY}.{resolved}");
         }
+        if self.php_elsewhere(facts, raw, &resolved) {
+            return format!("{LIBRARY}.{resolved}");
+        }
+        // The file imports another class of this name: the later checks go by it.
+        if raw.contains('\\')
+            && let Some(home) = self.php_home(facts, raw, &resolved)
+            && (self.php_home(facts, &resolved, &resolved)).is_some_and(|h| h != home)
+        {
+            return format!("{home}.{resolved}");
+        }
         let Some(cands) = self.twin_homes(&resolved, Some(facts)) else {
             return resolved;
         };
@@ -792,6 +809,45 @@ impl QuerySession {
             .decide_home(facts, qual.as_deref(), &local, &resolved, &cands, at)
             .unwrap_or_else(|| UNDECIDED.to_string());
         format!("{key}.{resolved}")
+    }
+
+    /// PHP: whether `raw` writes a class `name` of a namespace where the repository has none.
+    pub(super) fn php_elsewhere(&self, facts: &FileFacts, raw: &str, name: &str) -> bool {
+        facts.lang == LangId::Php
+            && self.php_home(facts, raw, name).is_some_and(|home| {
+                let homes: Vec<String> = (self.named_types.get(&fold_case(name)).into_iter())
+                    .flat_map(|e| &e.entries)
+                    .filter(|(.., lang)| *lang == LangId::Php)
+                    .filter_map(|(p, j, ..)| self.type_home(p, *j))
+                    .collect();
+                !homes.is_empty() && !homes.iter().any(|h| h.eq_ignore_ascii_case(&home))
+            })
+    }
+
+    /// PHP: the namespace, dotted, of the class `name` as `raw` writes it: `\V\X`, `Models\X`, or
+    /// an imported `X`; `None` for a bare name nothing imports.
+    fn php_home(&self, facts: &FileFacts, raw: &str, name: &str) -> Option<String> {
+        let import = |n: &str| (facts.imports.iter()).find(|i| i.local_name == n);
+        let tok = raw
+            .split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '\\')))
+            .find(|t| match t.rsplit_once('\\') {
+                Some((_, last)) => last == name,
+                None => import(t).map_or(*t == name, |i| i.original_name == name),
+            })?;
+        let full = match tok.split_once('\\') {
+            None => import(tok)?.module_path.clone(),
+            Some(("", rest)) => rest.to_string(),
+            Some((head, rest)) => match import(head) {
+                Some(i) => format!("{}\\{rest}", i.module_path),
+                None => {
+                    let src = self.sources.get(&facts.path)?;
+                    let below = if head == "namespace" { rest } else { tok };
+                    format!("{}\\{below}", source_package(src).unwrap_or_default())
+                }
+            },
+        };
+        let full = dotted(full.trim_start_matches('\\'));
+        Some((full.rsplit_once('.')).map_or(GLOBAL.to_string(), |(ns, _)| ns.to_string()))
     }
 
     /// The rules' pin ([`rules::Only::pin`]) of the type name `tok` (`T`, `Outer.T`, `a.b.T`)

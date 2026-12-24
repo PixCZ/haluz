@@ -4,6 +4,7 @@ use super::rules::ts::Meant;
 use super::sql::is_checked_or_renamed;
 use super::*;
 use crate::lang::go::FieldUse;
+use crate::lang::php;
 use crate::lang::web::is_component;
 
 /// What every call of the queried name is judged against.
@@ -725,7 +726,7 @@ impl QuerySession {
             }
             if set_contains(exact_types, &resolved_base, ci) {
                 let shown = if pin.is_some_and(|p| !is_marker(p)) {
-                    &resolved_ty
+                    shown(&resolved_ty)
                 } else {
                     &resolved_base
                 };
@@ -1275,11 +1276,14 @@ impl QuerySession {
                             } else if pin == Some(UNDECIDED) {
                                 Some((Confidence::Probable, format!("method ref: {base} ({how})")))
                             } else if owner_type.is_none() || set_contains(exact_types, &base, ci) {
-                                Some((Confidence::Exact, format!("method ref: {ty} ({how})")))
+                                Some((
+                                    Confidence::Exact,
+                                    format!("method ref: {} ({how})", shown(&ty)),
+                                ))
                             } else if set_contains(hierarchy_types, &base, ci) {
                                 Some((
                                     Confidence::Hierarchy,
-                                    format!("method ref: {ty} via hierarchy ({how})"),
+                                    format!("method ref: {} via hierarchy ({how})", shown(&ty)),
                                 ))
                             } else {
                                 None
@@ -1461,7 +1465,7 @@ impl QuerySession {
                     .strip_suffix("?.")
                     .or_else(|| before.strip_suffix('.'))
                     .or_else(|| before.strip_suffix("->"))
-                    .or_else(|| crate::lang::php::scope_head(before, facts.lang));
+                    .or_else(|| php::scope_head(before, facts.lang));
                 // Not the range `0..len` or the spread `...rest`.
                 if listable && head.is_some_and(|h| !h.ends_with('.')) {
                     dotted.insert(at);
@@ -1520,6 +1524,10 @@ impl QuerySession {
                             && !head.ends_with(|c: char| is_ident_dollar(c) || c == ')') =>
                     {
                         vb_refs.get(&at).and_then(|r| r.receiver.clone())
+                    }
+                    // PHP `\Vendor\Suit::X`: the namespace tells the class.
+                    Some(head) if facts.lang == LangId::Php && php::scope_path(head).is_some() => {
+                        php::scope_path(head).map(|p| ReceiverExpr::Ident(p.to_string()))
                     }
                     Some(head) => match text_receiver(head) {
                         None if !dotted.contains(&at) => continue,
@@ -1759,7 +1767,11 @@ impl QuerySession {
                     });
                 let Some((ty, how)) = typed else {
                     let row = |c: &MatchedCall| c.line == site.line && c.path == *path;
-                    let listed = dotted.contains(&site.byte_offset)
+                    // Ruby `m.name` is a call already met as one.
+                    let call = facts.lang == LangId::Ruby
+                        && (facts.calls.iter())
+                            .any(|c| c.callee_name == *symbol && c.line == site.line);
+                    let listed = dotted.contains(&site.byte_offset) && !call
                         || kotlin::open_name(&facts, site, self.sources.get(path));
                     if listed && !unknown.last().is_some_and(row) {
                         unknown.push(MatchedCall {
@@ -1796,7 +1808,23 @@ impl QuerySession {
                     }
                     _ => false,
                 };
+                // `Kid::MAX` is `Kid`'s own; `static::MAX` may be any subclass's.
+                let scope = (facts.lang == LangId::Php)
+                    .then(|| self.sources.get(path)?.get(..site.byte_offset))
+                    .flatten()
+                    .map(|b| b.strip_suffix('$').unwrap_or(b))
+                    .filter(|b| b.ends_with("::") && !exact_types.is_empty());
+                let elsewhere = scope.is_some_and(|b| {
+                    let mut owners = exact_types.iter().map(String::as_str);
+                    !(b.ends_with("static::") && owners.any(|o| self.is_subtype_of(o, &base)))
+                        && self.constant_elsewhere(
+                            &base,
+                            symbol,
+                            exact_types.iter().map(String::as_str),
+                        )
+                });
                 if other_twin
+                    || elsewhere
                     || (!set_contains(hierarchy_types, &base, ci)
                         && !set_contains(exact_types, &base, ci)
                         && !fields.iter().any(|d| {
@@ -1830,7 +1858,7 @@ impl QuerySession {
                     reason: if keyword {
                         format!("keyword: {base}")
                     } else if union.is_empty() {
-                        format!("access: {ty} ({how})")
+                        format!("access: {} ({how})", shown(&ty))
                     } else {
                         format!("access: one of {union}")
                     },

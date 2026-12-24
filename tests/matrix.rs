@@ -19393,8 +19393,8 @@ class Svc {
             Has("Rival.ping", "// reassigned", "exact"),
             Not("Song.ping", "// reassigned", ""),
             Has("Song.ping", "// one-class", "exact"),
-            Not("Song.ping", "// either", ""),
-            Out("Song.ping", "2 on a receiver of unknown type"),
+            Has("Song.ping", "// either", "probable: one of Song | Rival"),
+            Out("Song.ping", "1 on a receiver of unknown type"),
         ],
     },
     Case {
@@ -19614,6 +19614,98 @@ class Kid extends Base {
             Not("Route.index", "// vendor-ref", ""),
         ],
     },
+    // A class is the one its namespace names, written out or by the file's import, alias or group.
+    Case {
+        lang: "php-class-by-its-written-namespace",
+        files: &[
+            (
+                "Suit.php",
+                "<?php\nnamespace App\\Models;\nclass Suit {\n  const GOLD = 'g';\n  public static $all = [];\n  public static function make(): self { return new self; }\n  public function go(): void {}\n  public function index() {}\n}\n",
+            ),
+            (
+                "alias.php",
+                "<?php\nnamespace App\\Http;\nuse Vendor\\Cards\\Suit as VSuit;\nuse App\\Models\\Suit as Mine;\nuse App\\Models;\necho VSuit::GOLD; // v-const\necho Mine::GOLD; // own-const\n$r = [VSuit::class, 'index']; // v-ref\necho Models\\Suit::GOLD; // rel-const\nfunction q(?VSuit $s) { $s->go(); } // v-param\nfunction r(?Mine $t) { $t->go(); } // own-param\n",
+            ),
+            (
+                "same.php",
+                "<?php\nnamespace App\\Models;\necho \\Vendor\\Suit::GOLD; // fq-const\necho \\Vendor\\Suit::$all; // fq-static\n\\Vendor\\Suit::make()->go(); // fq-make\n$r = [\\Vendor\\Suit::class, 'index']; // fq-ref\nfunction s(?\\Vendor\\Suit $t) { $t->go(); } // fq-param\n$z = new \\Vendor\\Suit; // fq-new\n",
+            ),
+            (
+                "vendor.php",
+                "<?php\nnamespace App\\Http;\nuse Vendor\\Cards\\{Suit, Deck};\necho Suit::GOLD; // group-vendor\nfunction t(Suit $s) {} // vendor-type\necho \\App\\Models\\Suit::GOLD; // fq-own\n\\App\\Models\\Suit::make(); // fq-own-make\n",
+            ),
+            (
+                "group.php",
+                "<?php\nnamespace App\\Http;\nuse App\\Models\\{Song, Suit};\nSuit::make()->go(); // group-own\n",
+            ),
+            (
+                "group2.php",
+                "<?php\nnamespace App\\Http;\nuse App\\{Models\\Suit, Song};\nSuit::make(); // group-nested\n",
+            ),
+        ],
+        checks: &[
+            Not("Suit.GOLD", "// v-const", ""),
+            Has("Suit.GOLD", "// own-const", "exact"),
+            Has("Suit.GOLD", "// rel-const", "exact"),
+            Not("Suit.index", "// v-ref", ""),
+            Not("Suit.go", "// v-param", ""),
+            Has("Suit.go", "// own-param", "exact"),
+            Not("Suit.GOLD", "// fq-const", ""),
+            Not("Suit.all", "// fq-static", ""),
+            Not("Suit.make", "// fq-make", ""),
+            Not("Suit.go", "// fq-make", "exact"),
+            Not("Suit.index", "// fq-ref", ""),
+            Not("Suit.go", "// fq-param", ""),
+            Not("Suit.GOLD", "// group-vendor", ""),
+            Has("Suit.GOLD", "// fq-own", "exact"),
+            Has("Suit.make", "// fq-own-make", "exact"),
+            Has("Suit.make", "// group-own", "exact"),
+            Has("Suit.go", "// group-own", "exact"),
+            Has("Suit.make", "// group-nested", "exact"),
+            Not("Suit", "// v-const", ""),
+            Not("Suit", "// v-param", ""),
+            Not("Suit", "// fq-const", ""),
+            Not("Suit", "// fq-new", ""),
+            Not("Suit", "// vendor-type", ""),
+            Has("Suit", "// own-const", "exact"),
+            Has("Suit", "// fq-own", "exact"),
+            Has("Suit", "// group-own", "exact"),
+        ],
+    },
+    // A value of `A|B` may be either.
+    Case {
+        lang: "php-union-of-two-classes",
+        files: &[(
+            "a.php",
+            "<?php\nnamespace App;\nclass One { public function go() {} }\nclass Two { public function go() {} }\nclass U {\n  private One|Two $q;\n  public function f(One|Two $x, ?One $n) {\n    $x->go(); // param\n    $this->q->go(); // prop\n    $n->go(); // sole\n    $h = function (One|Two|null $z) { $z->go(); }; // closure\n  }\n}\n",
+        )],
+        checks: &[
+            Has("One.go", "// param", "probable: one of One | Two"),
+            Has("One.go", "// prop", "probable: one of One | Two"),
+            Has("One.go", "// closure", "probable: one of One | Two"),
+            Has("Two.go", "// param", "probable: one of One | Two"),
+            Has("Two.go", "// prop", "probable: one of One | Two"),
+            Has("Two.go", "// closure", "probable: one of One | Two"),
+            Has("One.go", "// sole", "exact"),
+            Not("Two.go", "// sole", ""),
+        ],
+    },
+    // A constant is the named class's own: only `static::` may read a subclass's.
+    Case {
+        lang: "php-overridden-constant",
+        files: &[(
+            "a.php",
+            "<?php\nclass Base {\n  const L = 1;\n  function d() { return static::L; } // dynamic\n}\nclass Kid extends Base { const L = 2; }\nclass Plain extends Base {}\necho Kid::L; // kid\necho Base::L; // base\necho Plain::L; // plain\n",
+        )],
+        checks: &[
+            Has("Base.L", "// base", "exact"),
+            Has("Base.L", "// plain", "hierarchy"),
+            Not("Base.L", "// kid", ""),
+            Has("Kid.L", "// kid", "exact"),
+            Not("Kid.L", "// base", ""),
+            Has("Kid.L", "// dynamic", "hierarchy"),
+        ],
+    },
     Case {
         lang: "ruby",
         files: &[(
@@ -19639,6 +19731,76 @@ end
             Has("Base.save", "save(13)", "Base"),
             Has("Base.save", "save(10)", "Sub"),
             Has("Base.save", "self.save(11)", "Sub"),
+        ],
+    },
+    // A constant is looked up in the modules around it and is not dispatched.
+    Case {
+        lang: "ruby-constant-of-the-named-class",
+        files: &[(
+            "c.rb",
+            "module Outer\n  SEP = ','\n  class Base\n    LIMIT = 10\n    def sep; SEP; end # outer-const\n    def dyn; self.class::LIMIT; end # dynamic\n  end\n  class Kid < Base\n    LIMIT = 20\n    def l; LIMIT; end # kid-bare\n  end\n  class User\n    def w; Kid::LIMIT; end # kid-scoped\n    def v; Base::LIMIT; end # base-scoped\n  end\nend\n",
+        )],
+        checks: &[
+            Has("Outer.SEP", "# outer-const", "exact"),
+            Not("Base.LIMIT", "# kid-bare", ""),
+            Not("Base.LIMIT", "# kid-scoped", ""),
+            Has("Base.LIMIT", "# base-scoped", "exact"),
+            Has("Kid.LIMIT", "# kid-bare", "exact"),
+            Has("Kid.LIMIT", "# kid-scoped", "exact"),
+            Not("Kid.LIMIT", "# base-scoped", ""),
+            Has("Kid.LIMIT", "# dynamic", "hierarchy"),
+            NoOut("Outer.SEP", "global."),
+        ],
+    },
+    // `B::Sub < B::Thing` inherits nothing from `A::Thing`.
+    Case {
+        lang: "ruby-superclass-of-another-module",
+        files: &[(
+            "ns.rb",
+            "module A\n  class Thing\n    def go; end\n  end\nend\nmodule B\n  class Thing\n    def go; end\n  end\nend\nclass B::Sub < B::Thing\n  def u; go; end # sub-use\nend\nclass A::Sib < A::Thing\n  def u; go; end # sib-use\nend\nmodule A\n  module Mix\n    def mx; end\n  end\nend\nmodule B\n  module Mix\n    def mx; end\n  end\n  class Own\n    include A::Mix\n    def v; mx; end # mix-use\n  end\nend\n",
+        )],
+        checks: &[
+            Not("A::Thing.go", "# sub-use", ""),
+            Has("B::Thing.go", "# sub-use", "hierarchy"),
+            Has("A::Thing.go", "# sib-use", "hierarchy"),
+            Has("A::Mix.mx", "# mix-use", "hierarchy"),
+            Not("B::Mix.mx", "# mix-use", ""),
+            NoOut("B::Thing.go", "global."),
+        ],
+    },
+    // A named capture is a local, a class without a name has its own `self`, a class's block may.
+    Case {
+        lang: "ruby-bare-word-of-another-self",
+        files: &[(
+            "m.rb",
+            "class Setting\n  def title; end\n  def go\n    data = Struct.new(:title) do\n      def show; title; end # struct\n    end\n    Class.new { def y; title; end } # anonymous\n    Foo.configure { title } # dsl\n    Thread.new { title } # thread\n    [1].each { title } # each\n    title # before\n    /(?<title>x)/ =~ \"x\"\n    title # captured\n  end\nend\n",
+        )],
+        checks: &[
+            Not("Setting.title", "# struct", "exact"),
+            Not("Setting.title", "# anonymous", "exact"),
+            Has("Setting.title", "# dsl", "probable"),
+            Has("Setting.title", "# thread", "exact"),
+            Has("Setting.title", "# each", "exact"),
+            Has("Setting.title", "# before", "exact"),
+            Not("Setting.title", "# captured", ""),
+        ],
+    },
+    // `self.class_name` is no `self.class`; macros in `class << self` and a concern's scope are the class's.
+    Case {
+        lang: "ruby-class-side-of-macros",
+        files: &[(
+            "a.rb",
+            "class Foo\n  class << self\n    attr_accessor :level\n    delegate :depth, to: :level\n  end\n  def class_name; end\n  def classify(x); end\n  def self.kind; end\n  def a\n    self.class_name # own-name\n    self.classify(1) # own-classify\n    self.class.kind # own-kind\n  end\nend\nmodule Pub\n  extend ActiveSupport::Concern\n  included do\n    scope :live, -> { where(1) }\n  end\nend\nclass Art\n  include Pub\nend\nclass Run\n  def go(m)\n    Foo.level # level\n    Foo.depth # depth\n    Art.live # live\n    m.new\n  end\nend\n",
+        )],
+        checks: &[
+            Has("Foo.class_name", "# own-name", "exact: Foo (this/self)]"),
+            Has("Foo.classify", "# own-classify", "exact"),
+            Has("Foo.kind", "# own-kind", "exact"),
+            Has("Foo.level", "# level", "exact"),
+            Has("Foo.depth", "# depth", "exact"),
+            Has("Pub.live", "# live", "hierarchy"),
+            Has("Art.live", "# live", "exact"),
+            NoOut("Foo.new", " x2"),
         ],
     },
     Case {

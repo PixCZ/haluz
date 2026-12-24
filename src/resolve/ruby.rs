@@ -88,7 +88,10 @@ impl QuerySession {
             ReceiverExpr::This => {
                 let on_class = (self.sources.get(path))
                     .and_then(|s| s.get(call.byte_offset..))
-                    .is_some_and(|s| s.starts_with("self.class"));
+                    .and_then(|s| s.strip_prefix("self.class"))
+                    .is_some_and(|s| {
+                        call.callee_name != "class" && s.trim_start().starts_with(['.', '&', ':'])
+                    });
                 let sym = facts.symbols.get(call.enclosing_symbol?)?;
                 (sym.kind != SymbolKind::Test).then(|| on_class || sym.decl.has(MOD_STATIC))
             }
@@ -96,6 +99,85 @@ impl QuerySession {
             ReceiverExpr::Constructed(_) | ReceiverExpr::FieldChain(_) => Some(false),
             _ => None,
         }
+    }
+
+    /// Whether `ty` descends from a class named like `owner`, but none of `defs`' home:
+    /// `B::Sub < B::Thing` beside the queried `A::Thing`.
+    fn ruby_other_super(&self, ty: &str, owner: &str, defs: &[MatchedDef]) -> bool {
+        if self.twin_homes(owner, None).is_none() {
+            return false;
+        }
+        let mut line = vec![ty.to_string()];
+        let mut at = 0;
+        let mut other = false;
+        while let Some(t) = line.get(at).cloned() {
+            at += 1;
+            for (f, td) in self.named_type_defs(&t) {
+                let start = td.span.start_byte;
+                for s in &td.supertypes {
+                    if s != owner {
+                        if !line.contains(s) {
+                            line.push(s.clone());
+                        }
+                        continue;
+                    }
+                    let written = (f.generics.ruby_super.iter())
+                        .find(|(b, w)| *b == start && normalize_type_name(w) == *s);
+                    let written = written.map_or(s, |(_, w)| w);
+                    let pinned = self.pin(f, written, s.clone(), Some(start));
+                    let queried = pin_of(&pinned).is_none_or(|p| {
+                        is_marker(p)
+                            || (defs.iter())
+                                .any(|d| self.in_home(&d.path, owner, Some(&d.def.span), p))
+                    });
+                    if queried {
+                        return false;
+                    }
+                    other = true;
+                }
+            }
+        }
+        other
+    }
+
+    /// Whether the constant `name` read through the class `ty` is none of what `owners` have: the
+    /// nearest class that sets it, from `ty` up, is another one.
+    pub(super) fn constant_elsewhere<'a>(
+        &self,
+        ty: &str,
+        name: &str,
+        mut owners: impl Iterator<Item = &'a str>,
+    ) -> bool {
+        self.constant_holder(ty, name)
+            .is_some_and(|h| owners.all(|o| self.constant_holder(o, name).is_some_and(|x| x != h)))
+    }
+
+    /// The nearest class, from `ty` up, that sets the constant `name`.
+    fn constant_holder(&self, ty: &str, name: &str) -> Option<String> {
+        let mut line = vec![normalize_type_name(ty)];
+        let mut at = 0;
+        while let Some(t) = line.get(at).cloned() {
+            at += 1;
+            let types = self.named_type_defs(&t);
+            let set = |s: &SymbolDef| {
+                s.name == name
+                    && s.kind == SymbolKind::Variable
+                    && s.owner_type.as_deref() == Some(t.as_str())
+            };
+            if (types.iter()).any(|(_, td)| td.fields.iter().any(|f| f.name == name))
+                || self.named_members(name).any(|(_, s)| set(s))
+            {
+                return Some(t);
+            }
+            for (_, td) in types {
+                for s in td.supertypes.iter().map(|s| normalize_type_name(s)) {
+                    if !line.contains(&s) {
+                        line.push(s);
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// The label of a Ruby call the matcher kept as `row`: weaker where the source only names
@@ -115,6 +197,19 @@ impl QuerySession {
         if facts.generics.ruby_named.contains(&call.byte_offset) {
             return Some((Confidence::Probable, format!("named by a symbol, {reason}")));
         }
+        // A `def` in the block has its own `self`.
+        let def = (call.enclosing_symbol.and_then(|i| facts.symbols.get(i)))
+            .map_or(0, |s| s.span.start_byte);
+        let in_block = matches!(call.receiver, None | Some(ReceiverExpr::This))
+            && (facts.generics.ruby_blocks.iter()).any(|b| {
+                def <= b.start_byte
+                    && b.start_byte <= call.byte_offset
+                    && call.byte_offset < b.end_byte
+            });
+        let (confidence, reason) = match in_block && confidence < Confidence::Probable {
+            true => (Confidence::Probable, format!("{reason}, in a block")),
+            false => (confidence, reason),
+        };
         let Some(owner) = owner else {
             // A constant found through the modules around the use, or a bare name of a script or
             // spec, where nothing says whose method it is.
@@ -135,6 +230,18 @@ impl QuerySession {
             return Some((confidence, reason));
         };
         let base = normalize_type_name(&ty);
+        if base != owner && self.ruby_other_super(&base, owner, defs) {
+            return None;
+        }
+        // `self.class::MAX` may read a subclass's; every other constant is the named class's.
+        let dynamic =
+            |s: &String| (s.get(..call.byte_offset)).is_some_and(|b| b.ends_with("self.class::"));
+        if (defs.iter()).any(|d| d.def.kind == SymbolKind::Variable)
+            && !(self.sources.get(path).is_some_and(dynamic) && self.is_subtype_of(owner, &base))
+            && self.constant_elsewhere(&base, &call.callee_name, [owner].into_iter())
+        {
+            return None;
+        }
         // `module_function`, `extend self`: a module's methods are on both sides.
         if defs.is_empty() || class_side && self.ruby_module(&base) {
             return Some((confidence, reason));

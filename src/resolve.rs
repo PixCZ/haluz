@@ -68,7 +68,7 @@ use tables::{
     ELEMENT_PRESERVING_METHODS, EXTRA_TEXT_EXTENSIONS, GENERIC_PRODUCER_NAMES,
     IGNORED_UNIVERSAL_TYPES, LIBRARY_GENERICS, MOCK_IDENTITY_METHODS, TRIVIAL_CALLEE_NAMES,
 };
-use twins::{LIBRARY, UNDECIDED, is_marker, pin_of, written_at};
+use twins::{LIBRARY, UNDECIDED, is_marker, pin_of, shown, written_at};
 
 const MAX_OWNER_FILES: usize = 1_000;
 const MAX_OWNER_ONLY_PARSE: usize = 100;

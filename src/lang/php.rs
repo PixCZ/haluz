@@ -5,7 +5,7 @@ use tree_sitter::{Language, Node, Tree};
 
 use crate::ir::{
     ArgExpr, CallSite, FieldDef, FileFacts, Import, LangId, LocalBinding, ParamDef, PrimitiveType,
-    ReceiverExpr, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, TypeUse,
+    ReceiverExpr, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, TypeUse, UNION,
     normalize_type_name,
 };
 use crate::lang::{
@@ -57,6 +57,13 @@ fn walk(
                 {
                     path = node_text(child, src).to_string();
                 }
+            }
+            // `use App\Models\{Song, Suit};`: the namespace before the braces.
+            if let Some(group) = node.parent().filter(|g| g.kind() == "namespace_use_group")
+                && let Some(prefix) = (group.parent().map(named).unwrap_or_default().iter())
+                    .find(|n| n.kind() == "namespace_name")
+            {
+                path = format!("{}\\{path}", node_text(*prefix, src));
             }
             let orig = normalize_type_name(&path);
             let alias = node
@@ -300,11 +307,9 @@ fn walk(
                         decl_byte: p.start_byte(),
                         scope_span: node_span(node),
                         // Not `Explicit`: the body may assign it another class.
-                        source: ty
-                            .filter(|t| class_names(*t).len() < 2)
-                            .map_or(TypeSource::Opaque, |t| {
-                                TypeSource::Promoted(type_ref(t, src, cur_type))
-                            }),
+                        source: ty.map_or(TypeSource::Opaque, |t| {
+                            TypeSource::Promoted(type_ref(t, src, cur_type))
+                        }),
                     });
                 }
             }
@@ -377,13 +382,24 @@ fn walk(
 /// the caller of a method returning it); `raw` stays as written.
 fn type_ref(node: Node<'_>, src: &[u8], cur_type: Option<&str>) -> TypeRef {
     let mut tr = TypeRef::from_raw(node_text(node, src));
-    if let [t] = class_names(node)[..] {
-        tr.base = normalize_type_name(node_text(t, src));
+    let mut classes: Vec<String> = Vec::new();
+    for t in class_names(node) {
+        let mut name = normalize_type_name(node_text(t, src));
+        if name == "self"
+            && let Some(t) = cur_type
+        {
+            name = t.to_string();
+        }
+        if !classes.contains(&name) {
+            classes.push(name);
+        }
     }
-    if tr.base == "self"
-        && let Some(t) = cur_type
-    {
-        tr.base = t.to_string();
+    // A value of `A&B` has the members of its first class; one of `A|B` may be either.
+    if !tr.raw.contains('|') || tr.raw.contains('&') {
+        classes.truncate(1);
+    }
+    if !classes.is_empty() {
+        tr.base = classes.join(UNION);
     }
     tr
 }
@@ -711,21 +727,18 @@ pub fn scope_head(before: &str, lang: LangId) -> Option<&str> {
         .then_some(before)?
         .strip_suffix("::$")
         .or_else(|| before.strip_suffix("::"))?;
-    let path = head
-        .trim_end_matches(|c: char| c.is_alphanumeric() || matches!(c, '_' | '\\'))
-        .len();
-    // `\Vendor\Suit::X` where the file imports another `Suit`: which one is lost with the
-    // namespace, so the scope is given as nothing readable.
-    if let Some((_, name)) = head[path..].rsplit_once('\\')
-        && before.contains(&format!("\\{name};"))
-        && !before.contains(&format!("use {};", head[path..].trim_start_matches('\\')))
-    {
-        return Some("");
-    }
     match head.strip_suffix("static") {
         Some(h) if !h.ends_with(|c: char| c.is_alphanumeric() || c == '_') => Some("self"),
         _ => Some(head),
     }
+}
+
+/// The qualified class name (`\Vendor\Suit`, `Models\Suit`) `head` ends with.
+pub fn scope_path(head: &str) -> Option<&str> {
+    let start = head
+        .trim_end_matches(|c: char| c.is_alphanumeric() || matches!(c, '_' | '\\'))
+        .len();
+    Some(&head[start..]).filter(|p| p.contains('\\'))
 }
 
 fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
