@@ -10,9 +10,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use haluz::impact::{
-    DEFAULT_DEPTH, ImpactRequest, MAX_DEPTH, MAX_DIFF_BYTES, analyze_impact_with_ceiling,
-    decode_diff_bytes, diff_inputs, focus_inputs, is_impact_query, parse_impact_query,
-    read_diff_file, run_impact_query,
+    DEFAULT_DEPTH, ImpactRequest, ImpactResult, MAX_DEPTH, MAX_DIFF_BYTES,
+    analyze_impact_with_ceiling, decode_diff_bytes, diff_inputs, focus_inputs, is_impact_query,
+    parse_impact_query, read_diff_file, run_impact_query,
 };
 use haluz::resolve::{
     CODE_EXPLORE_USAGE_HINT, ExploreRequest, ExploreResult, explore_structured_with_ceiling,
@@ -46,6 +46,8 @@ struct CodeExploreArgs {
 #[derive(Deserialize)]
 struct NdjsonRequest {
     id: Option<Value>,
+    /// A unified diff to run the impact analysis on, as `impact --diff -` reads from stdin.
+    diff: Option<String>,
     #[serde(flatten)]
     explore: CodeExploreArgs,
 }
@@ -559,7 +561,7 @@ fn shell_quote(s: &str, windows: bool) -> String {
 }
 
 fn print_impact_cli_result(
-    res: Result<haluz::impact::ImpactResult, String>,
+    res: Result<ImpactResult, String>,
     json_mode: bool,
     include_source: bool,
 ) {
@@ -635,6 +637,31 @@ fn build_explore_request(
     })
 }
 
+/// The impact of a `diff` sent to the JSON worker, as `haluz impact --diff -` answers it.
+fn impact_of_diff(
+    diff: &str,
+    req: &ExploreRequest,
+    ceiling: Option<&Path>,
+) -> Result<ImpactResult, String> {
+    let (inputs, mut notes) = diff_inputs(diff, "stdin")?;
+    if req.query.trim() != "impact" {
+        notes.push("`query` is not read beside `diff`: the whole diff is analyzed".to_string());
+    }
+    analyze_impact_with_ceiling(
+        &ImpactRequest {
+            raw_query: "impact <stdin diff>".to_string(),
+            inputs,
+            path: req.path.clone(),
+            depth: DEFAULT_DEPTH,
+            requested_depth: None,
+            max_results: req.max_results,
+            from_diff: true,
+            notes,
+        },
+        ceiling,
+    )
+}
+
 fn run_ndjson_stdio(locked_root: Option<&Path>) {
     warn_on_err(enter_readonly_sandbox(locked_root));
 
@@ -664,13 +691,16 @@ fn run_ndjson_stdio(locked_root: Option<&Path>) {
         let include_calls = req.explore.include_calls.unwrap_or(true);
         let resp =
             match build_explore_request(req.explore, locked_root, None).and_then(|explore_req| {
-                if is_impact_query(&explore_req.query) {
-                    run_impact_query(
-                        &explore_req.query,
-                        &explore_req.path,
-                        explore_req.max_results,
-                        locked_root,
-                    )
+                if req.diff.is_some() || is_impact_query(&explore_req.query) {
+                    match &req.diff {
+                        Some(diff) => impact_of_diff(diff, &explore_req, locked_root),
+                        None => run_impact_query(
+                            &explore_req.query,
+                            &explore_req.path,
+                            explore_req.max_results,
+                            locked_root,
+                        ),
+                    }
                     .and_then(|res| {
                         let res = match explore_req.include_source {
                             true => res,

@@ -6629,6 +6629,68 @@ fn exclude_flag_applies_to_json_worker_with_locked_root() {
     }
 }
 
+/// `{"query":"impact","diff":"..."}` answers what `impact --diff - --json` answers.
+#[test]
+fn json_worker_analyzes_an_inline_diff_as_the_cli_does() {
+    let fx = TempFixture::new("json_inline_diff");
+    let diff = write_diff(
+        &fx,
+        "lib.rs",
+        &["-pub fn target_fn() {}", "+pub fn target_fn(n: u8) {}"],
+    );
+    fx.write("user.rs", "pub fn user() {\n    target_fn();\n}\n");
+    let run = |args: &[&str], input: &str| -> Vec<u8> {
+        let mut child = Command::new(haluz_bin())
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn haluz");
+        let mut stdin = child.stdin.take().expect("stdin");
+        stdin.write_all(input.as_bytes()).expect("write");
+        drop(stdin);
+        child.wait_with_output().expect("wait").stdout
+    };
+    let root = fx.path().to_string_lossy().into_owned();
+    let cli = |input: &str| -> Value {
+        let out = run(&["impact", "--diff", "-", "--json", "--path", &root], input);
+        serde_json::from_slice(&out).expect("cli json")
+    };
+    let requests = [
+        json!({ "id": 1, "query": "impact", "diff": diff }),
+        json!({ "id": 2, "query": "impact", "diff": "" }),
+        json!({ "id": 3, "query": "impact", "diff": "not a diff" }),
+        json!({ "id": 4, "query": "impact depth=1 user", "diff": diff, "include_source": false }),
+        json!({ "id": 5, "query": "target_fn" }),
+    ];
+    let input: String = requests.iter().map(|r| format!("{r}\n")).collect();
+    let answers: Vec<Value> = String::from_utf8(run(&["json", &root], &input))
+        .expect("utf-8")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("json line"))
+        .collect();
+    assert_eq!(answers.len(), requests.len(), "{answers:?}");
+
+    for (answer, diff) in answers.iter().zip([diff.as_str(), "", "not a diff"]) {
+        let mut want = cli(diff);
+        want["id"] = answer["id"].clone();
+        assert_eq!(answer, &want);
+    }
+    assert_eq!(target_changes(&answers[0]).len(), 1, "{}", answers[0]);
+    assert_eq!(answers[0]["total_direct_callers"], 1);
+    assert_eq!(answers[1]["id"], 2);
+    assert!(answers[1]["error"].is_string() && answers[2]["error"].is_string());
+    // Words of `query` that are not read are said to be, and the source is left out.
+    assert!(
+        answers[3]["notes"].to_string().contains("not read"),
+        "{}",
+        answers[3]
+    );
+    assert!(answers[3]["targets"][0].get("change_lines").is_none());
+    assert_eq!(answers[4]["total_defs"], 1);
+}
+
 #[test]
 fn calls_with_a_file_hint_keep_the_nearest_callers_when_truncated() {
     let fx = TempFixture::new("proximity");
@@ -7041,6 +7103,69 @@ fn file_token_with_a_word_that_is_no_symbol_lists_its_text_matches() {
     // A name that resolves keeps its answer; the other word adds no text matches.
     let some = run_explore(fx.path(), "src/a.rs helper node_kind_x");
     assert!(!some.contains("literal match"), "{some}");
+}
+
+/// `path` a subdirectory: a file named from the repository root counts, after the
+/// subdirectory's own files and never outside a locked root.
+#[test]
+fn file_token_from_the_repository_root_counts_in_a_subdirectory() {
+    let fx = file_token_fixture("file_token_subdir");
+    fs::create_dir_all(fx.path().join(".git")).expect("mkdir .git");
+    let src = fx.path().join("src");
+    let whole = run_explore(fx.path(), "src/b.rs helper");
+    for q in ["src/b.rs helper", "helper src/b.rs"] {
+        assert_eq!(run_explore(&src, q), whole, "{q}");
+    }
+    // A leading filler word does not hide the file, wherever that is.
+    for dir in [fx.path(), &src] {
+        assert_eq!(
+            run_explore(dir, "Find helper src/b.rs"),
+            run_explore(dir, "src/b.rs Find helper")
+        );
+    }
+    // `helper.rs` exists at the root, but the subdirectory's own files win.
+    let spaced = run_explore(&src, "my helper.rs");
+    assert!(spaced.contains("spaced"), "{spaced}");
+    let own = run_explore(&src, "b.rs helper");
+    assert!(own.contains("src/b.rs:2 in `user`"), "{own}");
+
+    // Locked to `src`: the repository root above it is not looked at.
+    let locked = haluz::resolve::explore_structured_with_ceiling(
+        &ExploreRequest {
+            query: "helper.rs root_file".to_string(),
+            path: src.clone(),
+            max_results: 50,
+            include_source: true,
+        },
+        Some(&src),
+    )
+    .expect("explore succeeds");
+    assert_eq!(locked.total_defs, 0, "{}", locked.format_text());
+    let open = run_explore(&src, "helper.rs root_file");
+    assert!(open.contains("pub fn root_file()"), "{open}");
+}
+
+/// The file given as `path` lists its text matches like a file named in the query.
+#[test]
+fn file_path_with_a_word_that_is_no_symbol_lists_its_text_matches() {
+    let fx = file_token_fixture("file_path_text");
+    fx.write("src/empty.js", "// empty.js\n");
+    let res = run_explore(&fx.path().join("src/a.rs"), "node_kind_x");
+    assert!(
+        res.starts_with("# \"node_kind_x\" — 0 def(s), 1 match(s)")
+            && res.contains("a.rs:3 in `kind`")
+            && !res.contains("b.rs"),
+        "{res}"
+    );
+    let other = run_explore(&fx.path().join("src/a.rs"), "word-only-b");
+    assert!(other.contains("— 0 def(s), 0 call(s)"), "{other}");
+    // Only source and config files: `.env` given as `path` does not show its text.
+    fx.write("src/.env", "KEY=dotenv_value_x\n");
+    let env = run_explore(&fx.path().join("src/.env"), "dotenv_value_x");
+    assert!(!env.contains("KEY="), "{env}");
+    // The outline of a file without definitions stays its outline.
+    let outline = run_explore(&fx.path().join("src/empty.js"), "empty.js");
+    assert!(!outline.contains("literal match"), "{outline}");
 }
 
 /// A removed function whose name survives as another file's own function: that file's calls are

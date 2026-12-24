@@ -282,6 +282,9 @@ pub(super) fn explore_scoped(
         if is_broad_directory(parent) {
             // A file directly in `$HOME` or `/`: scan just that file, as before expansion existed.
             let mut res = explore_at_root(req, &canon, Some(&canon))?;
+            if !res.outline {
+                res = or_text_in_file(res, req, &canon, &canon)?;
+            }
             res.scope_note = Some(format!(
                 "searched only file `{file_label}` (its directory is too broad to scan)"
             ));
@@ -304,6 +307,10 @@ pub(super) fn explore_scoped(
         let mut res = crate::search::with_pinned_file(&canon, || {
             explore_at_root(req, &expanded_root, Some(&canon))
         })?;
+        // An outline without definitions is the answer to a file's name, not a miss.
+        if !res.outline {
+            res = or_text_in_file(res, req, &expanded_root, &canon)?;
+        }
         res.scope_note = Some(format!(
             "expanded from file `{file_label}` to `{}`",
             plain_path(&expanded_root)
@@ -326,6 +333,14 @@ pub(super) fn explore_scoped(
                 }
             })
             .unwrap_or_else(|_| req.path.display().to_string());
+        // `src/lang/go.rs go_tparams` in `src`: the file is named from the repository root. A
+        // file of the subdirectory comes first, also one with a space in its name.
+        if !crate::vfs::is_file(&canon.join(trimmed))
+            && split_file_token(trimmed, &canon).is_none()
+            && split_file_token(trimmed, &repo_root).is_some()
+        {
+            return explore_at_root(req, &repo_root, None);
+        }
         let mut res = match explore_at_root(req, &canon, None) {
             // A file path may be relative to the repository root rather than the subdirectory.
             Err(e) => return explore_at_root(req, &repo_root, None).map_err(|_| e),
@@ -510,6 +525,27 @@ pub(super) fn note_unread_file(res: &mut ExploreResult, file: &Path) {
     }
 }
 
+/// `res`, or when it found nothing, the lines of `file` with the query's text
+/// (`src/java.rs instanceof_expression`: no symbol, but text of the named file).
+fn or_text_in_file(
+    res: ExploreResult,
+    req: &ExploreRequest,
+    root: &Path,
+    file: &Path,
+) -> Result<ExploreResult, String> {
+    // A `path` like `.env` or `server.key` is no source file: its text is not shown.
+    if res.total_defs > 0 || res.total_calls > 0 || for_path(file).is_none() {
+        return Ok(res);
+    }
+    let text = QuerySession::new(root.to_path_buf()).try_literal_phrase_search(
+        &format!("\"{}\"", req.query.trim()),
+        Some(file),
+        req.max_results,
+        req.include_source,
+    )?;
+    Ok(text.unwrap_or(res))
+}
+
 /// The first word of `q` outside quotes that names an existing source file under `root`, and the
 /// rest of the query in its order. None when there is no such word or nothing beside it.
 fn split_file_token(q: &str, root: &Path) -> Option<(PathBuf, String)> {
@@ -566,21 +602,10 @@ pub(super) fn explore_at_root_once(
         };
         // Through `explore_at_root`, so a key in the named config file is found too. Pinned:
         // a named file counts even when `--exclude` or an ignore rule hides it.
-        let mut res = crate::search::with_pinned_file(&safe, || {
+        let res = crate::search::with_pinned_file(&safe, || {
             explore_at_root(&rest_req, root, Some(&safe))
         })?;
-        // `src/java.rs instanceof_expression`: no symbol, but text of the named file.
-        if res.total_defs == 0
-            && res.total_calls == 0
-            && let Some(lit) = QuerySession::new(root.to_path_buf()).try_literal_phrase_search(
-                &format!("\"{}\"", rest_req.query),
-                Some(&safe),
-                req.max_results,
-                req.include_source,
-            )?
-        {
-            res = lit;
-        }
+        let mut res = or_text_in_file(res, &rest_req, root, &safe)?;
         note_unread_file(&mut res, &safe);
         return Ok(res);
     }
