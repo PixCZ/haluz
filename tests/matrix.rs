@@ -18914,6 +18914,31 @@ class Kid extends Base {
         ],
     },
     Case {
+        lang: "php-vendor-same-name",
+        files: &[
+            (
+                "app/Route.php",
+                "<?php\nnamespace App;\nclass Route {\n  const GET = 'get';\n  public static array $all = [];\n  public function index(): void {}\n}\n",
+            ),
+            (
+                "own.php",
+                "<?php\nuse App\\Route;\necho Route::GET; // own-const\n$x = Route::$all; // own-static\n$r = [Route::class, 'index']; // own-ref\n",
+            ),
+            (
+                "vendor.php",
+                "<?php\nuse Illuminate\\Routing\\Route;\necho Route::GET; // vendor-const\n$x = Route::$all; // vendor-static\n$r = [Route::class, 'index']; // vendor-ref\n",
+            ),
+        ],
+        checks: &[
+            Has("Route.GET", "// own-const", "exact"),
+            Has("Route.all", "// own-static", "exact"),
+            Has("Route.index", "// own-ref", "exact: method ref"),
+            Not("Route.GET", "// vendor-const", ""),
+            Not("Route.all", "// vendor-static", ""),
+            Not("Route.index", "// vendor-ref", ""),
+        ],
+    },
+    Case {
         lang: "ruby",
         files: &[(
             "app.rb",

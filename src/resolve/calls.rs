@@ -1174,7 +1174,10 @@ impl QuerySession {
                             let base = normalize_type_name(&ty);
                             let pin = pin_of(&ty);
                             // A library's same-named type: none of the repo's methods.
-                            if pin == Some(LIBRARY) {
+                            if pin == Some(LIBRARY)
+                                || pin.is_none()
+                                    && self.names_repo_type(path, &facts, &base) == Some(false)
+                            {
                                 return None;
                             }
                             let home = pin.filter(|p| !is_marker(p));
@@ -1710,6 +1713,7 @@ impl QuerySession {
                 // Another twin's (or a library's same-named type's) field.
                 let other_twin = match pin {
                     Some(LIBRARY) => true,
+                    None => self.names_repo_type(path, &facts, &base) == Some(false),
                     Some(p) if !is_marker(p) && self.twin_homes(&base, Some(&facts)).is_some() => {
                         !fields.iter().any(|d| {
                             d.def
