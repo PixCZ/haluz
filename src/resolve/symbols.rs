@@ -438,8 +438,9 @@ impl QuerySession {
         );
         // A member no def declares any more (a field a diff removed): its accesses on the owner.
         let gone_member = defs.is_empty() && owner_type.is_some() && !exact_types.is_empty();
+        let mut unknown = Vec::new();
         if field_query || gone_member {
-            self.match_field_accesses(
+            unknown = self.match_field_accesses(
                 &candidates,
                 symbol,
                 &field_defs,
@@ -458,6 +459,15 @@ impl QuerySession {
             filtered_out += unexplained;
             unplaced = unexplained;
             unsearched_lang = lang;
+        }
+        // Accesses on a receiver of unknown type, as calls on one: rows of a bare name, only
+        // counted and placed for `Type.field`.
+        unknown.retain(|u| !(calls.iter()).any(|c| c.line == u.line && c.path == u.path));
+        if owner_type.is_none() {
+            calls.extend(unknown);
+        } else {
+            filtered_out += unknown.len();
+            unresolved_at.extend(unknown.into_iter().map(|u| (u.path, u.line)));
         }
 
         // `.user-card` asks for the class and `<user-card>` for the tag: in a template, the

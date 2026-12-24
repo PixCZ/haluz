@@ -1214,9 +1214,7 @@ impl QuerySession {
 
     /// Reads and writes of a field query's member (`s.name`, `this.name`, `a.b.name`,
     /// `$this->name`): found in the source text, then kept only when the receiver resolves to an
-    /// owner of one of `fields`. Accesses without a receiver are not listed.
-    /// shortcut: receivers ending in a call (`get().name`) are skipped; record field-access
-    /// sites in the extractors if those matter.
+    /// owner of one of `fields`. Returns the accesses, one per line, on a receiver of unknown type.
     pub(super) fn match_field_accesses(
         &mut self,
         candidates: &[PathBuf],
@@ -1225,7 +1223,8 @@ impl QuerySession {
         exact_types: &HashSet<String>,
         hierarchy_types: &HashSet<String>,
         calls: &mut Vec<MatchedCall>,
-    ) {
+    ) -> Vec<MatchedCall> {
+        let mut unknown: Vec<MatchedCall> = Vec::new();
         // C# `OrderStatus OrderStatus`: a bare `OrderStatus.Shipped` names the enum.
         let enum_files: Vec<PathBuf> = self
             .files_named(symbol)
@@ -1238,13 +1237,21 @@ impl QuerySession {
                 .iter()
                 .any(|t| t.name == symbol && t.kind == TypeKind::Enum)
         });
-        let mut found: Vec<(&PathBuf, Vec<CallSite>, Vec<usize>)> = Vec::new();
+        let mut found = Vec::new();
         for path in candidates {
             let (Some(facts), Some(src)) = (self.files.get(path), self.sources.get(path)) else {
                 continue;
             };
             let mut sites = Vec::new();
             let mut implicit_sites = Vec::new();
+            // Written `x.name`: listed though the type of `x` stays unknown.
+            let mut dotted = HashSet::new();
+            // (A module-level name has no owner: no value holds it.)
+            let listable = fields.is_empty()
+                || fields.iter().any(|d| {
+                    d.def.owner_type.is_some()
+                        && (self.files.get(&d.path)).is_some_and(|f| facts.lang.can_call(f.lang))
+                });
             // Java/C#/Kotlin/C++/Scala/VB read members without `this.`.
             let implicit_this = matches!(
                 facts.lang,
@@ -1264,6 +1271,10 @@ impl QuerySession {
                     .strip_suffix("?.")
                     .or_else(|| before.strip_suffix('.'))
                     .or_else(|| before.strip_suffix("->"));
+                // Not the range `0..len` or the spread `...rest`.
+                if listable && head.is_some_and(|h| !h.ends_with('.')) {
+                    dotted.insert(at);
+                }
                 // `case LUCENE ->`: a constant named without its enum, whose owner the defs give.
                 let case_owner = (head.is_none() && facts.lang == LangId::Java)
                     .then(|| {
@@ -1282,7 +1293,7 @@ impl QuerySession {
                     })
                     .flatten();
                 let receiver = match head {
-                    _ if let Some(owner) = case_owner => ReceiverExpr::Ident(owner),
+                    _ if let Some(owner) = case_owner => Some(ReceiverExpr::Ident(owner)),
                     // `ErrorResponse.ErrorCode.TOO_MANY`: a nested enum named by its last segment.
                     Some(head)
                         if head.contains('.')
@@ -1297,15 +1308,16 @@ impl QuerySession {
                         let from = head
                             .rfind(|c: char| !(is_ident_dollar(c) || c == '.'))
                             .map_or(0, |i| i + 1);
-                        ReceiverExpr::Ident(head[from..].trim_start_matches('.').to_string())
+                        let owner = head[from..].trim_start_matches('.').to_string();
+                        Some(ReceiverExpr::Ident(owner))
                     }
                     Some(head) => match text_receiver(head) {
-                        Some(r) => r,
-                        None => continue,
+                        None if !dotted.contains(&at) => continue,
+                        r => r,
                     },
                     // `new TodoItem { Title = x }` / `new TodoItem(1) { Title = x }`.
                     None if let Some(ty) = initializer_type(before, after) => {
-                        ReceiverExpr::Constructed(ty)
+                        Some(ReceiverExpr::Constructed(ty))
                     }
                     None => {
                         let line_start = before.rfind('\n').map_or(0, |i| i + 1);
@@ -1360,10 +1372,10 @@ impl QuerySession {
                             .find(|i| i.local_name == symbol)
                             .and_then(|i| i.module_path.rsplit('.').nth(1))
                         {
-                            ReceiverExpr::Ident(owner.to_string())
+                            Some(ReceiverExpr::Ident(owner.to_string()))
                         } else {
                             implicit_sites.push(at);
-                            ReceiverExpr::This
+                            Some(ReceiverExpr::This)
                         }
                     }
                 };
@@ -1384,7 +1396,7 @@ impl QuerySession {
                     });
                 // Go names a method's receiver: `b.Flushes` in `func (b *Buffer) Flush()`.
                 let receiver = match receiver {
-                    ReceiverExpr::Ident(n)
+                    Some(ReceiverExpr::Ident(n))
                         if facts.lang == LangId::Go
                             && enclosing_symbol
                                 .and_then(|i| facts.symbols.get(i))
@@ -1394,7 +1406,7 @@ impl QuerySession {
                                         == Some(n.as_str())
                                 }) =>
                     {
-                        ReceiverExpr::This
+                        Some(ReceiverExpr::This)
                     }
                     r => r,
                 };
@@ -1402,7 +1414,7 @@ impl QuerySession {
                     type_args: Vec::new(),
                     ref_args: 0,
                     callee_name: symbol.to_string(),
-                    receiver: Some(receiver),
+                    receiver,
                     args: Vec::new(),
                     enclosing_symbol,
                     enclosing_type,
@@ -1411,7 +1423,8 @@ impl QuerySession {
                 });
             }
             // `Type.member` in a comment or a string is text, not an access. No tree (VB, a
-            // cancelled parse): the hits stay as they are.
+            // cancelled parse): the hits stay as they are, those of unknown receivers judged by
+            // their line. shortcut: `$"{x.Name}"` counts as string text there.
             if !sites.is_empty()
                 && let Some(tree) = crate::lang::parse_tree(path, src)
             {
@@ -1419,26 +1432,30 @@ impl QuerySession {
                 sites.retain(|s| {
                     !names::in_comment_or_string(root, s.byte_offset, s.byte_offset + symbol.len())
                 });
+                dotted.retain(|&at| names::names_member(root, src, at, at + symbol.len()));
+            } else {
+                dotted.retain(|&at| {
+                    let head = src[..at].rsplit('\n').next().unwrap_or("");
+                    crate::lang::vb::find_comment_start(head) == head.len()
+                        && head.matches('"').count().is_multiple_of(2)
+                });
             }
             sites.retain(|s| !(calls.iter()).any(|c| c.path == *path && c.line == s.line));
             if !sites.is_empty() {
-                found.push((path, sites, implicit_sites));
+                found.push((path, sites, implicit_sites, dotted));
             }
         }
         let asks = (found.iter())
-            .flat_map(|(p, sites, _)| sites.iter().map(|s| ((*p).clone(), s.clone())))
+            .flat_map(|(p, sites, ..)| sites.iter().map(|s| ((*p).clone(), s.clone())))
             .collect();
         self.type_by_rules(asks);
-        for (path, sites, implicit_sites) in &found {
+        for (path, sites, implicit_sites, dotted) in &found {
             let path = *path;
             let Some(facts) = self.files.get(path).cloned() else {
                 continue;
             };
             let ci = facts.lang.is_case_insensitive();
             for site in sites {
-                let Some(recv) = &site.receiver else {
-                    continue;
-                };
                 if calls.iter().any(|c| c.path == *path && c.line == site.line) {
                     continue;
                 }
@@ -1453,8 +1470,23 @@ impl QuerySession {
                 if shadowed {
                     continue;
                 }
-                let Some((ty, how)) = self.resolve_receiver_type(path, &facts, site, recv, 0)
-                else {
+                let typed = (site.receiver.as_ref())
+                    .and_then(|recv| self.resolve_receiver_type(path, &facts, site, recv, 0));
+                let enclosing = enclosing_label(&facts, site);
+                let Some((ty, how)) = typed else {
+                    let row = |c: &MatchedCall| c.line == site.line && c.path == *path;
+                    if dotted.contains(&site.byte_offset) && !unknown.last().is_some_and(row) {
+                        unknown.push(MatchedCall {
+                            path: path.clone(),
+                            line: site.line,
+                            enclosing,
+                            confidence: Confidence::Unresolved,
+                            reason: "unresolved receiver".to_string(),
+                            snippet: self.call_snippet(path, site.byte_offset, site.line),
+                            sort_rank: 0,
+                            arity: None,
+                        });
+                    }
                     continue;
                 };
                 let base = normalize_type_name(&ty);
@@ -1492,7 +1524,6 @@ impl QuerySession {
                 } else {
                     Confidence::Exact
                 };
-                let enclosing = enclosing_label(&facts, site);
                 calls.push(MatchedCall {
                     path: path.clone(),
                     line: site.line,
@@ -1505,6 +1536,7 @@ impl QuerySession {
                 });
             }
         }
+        unknown
     }
 
     /// The original name behind an import alias (`Storage` for `import { Storage as Store }`),

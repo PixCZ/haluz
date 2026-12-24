@@ -1012,6 +1012,69 @@ test "saves" {
 /// Go interface methods and package-qualified types, module constants in outlines, and
 /// queries by an import alias.
 const GAPS: &[Case] = &[
+    // A field read or written on a receiver of unknown type is listed weak for the bare name and
+    // counted for `Type.field`, as a call is; another type's field stays out.
+    Case {
+        lang: "rust-field-unknown-receiver",
+        files: &[(
+            "src/lib.rs",
+            "pub struct Bind { pub scope_end: usize }\npub struct Other { pub width: usize }\nfn a(b: &Bind, o: &Other) -> usize {\n    b.scope_end; // typed\n    o.scope_end; // other\n    ext::load().iter().find(|x| x.scope_end > 1); // closure\n    ext::with(|x| x.scope_end = 2); // write\n    (*ext::get()).scope_end; // unparsed\n    // x.scope_end in a comment\n    let r = 0..scope_end; // range\n    let t = ext::load(); t.scope_end + b.scope_end // both\n}\n",
+        )],
+        checks: &[
+            Has("scope_end", "// typed", "exact: access: Bind (param)"),
+            Has("scope_end", "// closure", "unresolved receiver"),
+            Has("scope_end", "// write", "unresolved receiver"),
+            Has("scope_end", "// unparsed", "unresolved receiver"),
+            Has("scope_end", "// both", "exact"),
+            Not("scope_end", "// both", "unresolved"),
+            Not("scope_end", "// other", ""),
+            Not("scope_end", "in a comment", ""),
+            Not("scope_end", "// range", ""),
+            Has("Bind.scope_end", "// typed", "exact: access: Bind (param)"),
+            Not("Bind.scope_end", "// closure", ""),
+            Out("Bind.scope_end", "3 on a receiver of unknown type"),
+            Out(
+                "Bind.scope_end",
+                "## Receiver of unknown type\n- src/lib.rs:6, 7, 8\n",
+            ),
+        ],
+    },
+    Case {
+        lang: "ts-field-unknown-receiver",
+        files: &[(
+            "a.ts",
+            "import * as cfg from 'cfg';\nexport class Box { maxSize = 1; }\nexport class Other { maxLen = 1; }\nexport function f(b: Box, o: Other, u, xs: any[], t: cfg.maxSize /* type */) {\n  b.maxSize; // typed\n  o.maxSize; // other\n  u.maxSize = 2; // write\n  xs.map(x => x.maxSize); // closure\n  (u as any).maxSize; // cast\n  const s = 'u.maxSize'; // string\n  const c = [...maxSize]; // spread\n}\n",
+        )],
+        checks: &[
+            Has("maxSize", "// typed", "exact: access: Box (param)"),
+            Has("maxSize", "// write", "unresolved receiver"),
+            Has("maxSize", "// closure", "unresolved receiver"),
+            Has("maxSize", "// cast", "unresolved receiver"),
+            Not("maxSize", "// other", ""),
+            Not("maxSize", "// string", ""),
+            Not("maxSize", "// spread", ""),
+            Not("maxSize", "/* type */", "unresolved"),
+            Out("Box.maxSize", "3 on a receiver of unknown type"),
+            Out(
+                "Box.maxSize",
+                "## Receiver of unknown type\n- a.ts:7, 8, 9\n",
+            ),
+        ],
+    },
+    // No syntax tree to tell a comment or a string from code: the line does.
+    Case {
+        lang: "vb-field-unknown-receiver",
+        files: &[(
+            "a.vb",
+            "Class Box\n  Public MaxSize As Integer\n  Sub F(b As Box, u)\n    Dim a = b.MaxSize\n    Dim c = \"x\" & u.MaxSize\n    ' see u.MaxSize\n    Dim d = \"u.MaxSize\"\n  End Sub\nEnd Class\n",
+        )],
+        checks: &[
+            Has("MaxSize", "Dim a =", "exact"),
+            Has("MaxSize", "Dim c =", "unresolved receiver"),
+            Not("MaxSize", "' see", ""),
+            Not("MaxSize", "Dim d =", ""),
+        ],
+    },
     // `x = require('pkg')` is not the repository's `format`; a relative module still is.
     Case {
         lang: "js-package-receiver",

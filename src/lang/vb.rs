@@ -151,7 +151,7 @@ fn is_line_continuation(trimmed_end: &str) -> bool {
     before.is_empty() || before.ends_with(char::is_whitespace)
 }
 
-fn find_comment_start(line: &str) -> usize {
+pub(crate) fn find_comment_start(line: &str) -> usize {
     let bytes = line.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {

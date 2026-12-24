@@ -868,6 +868,23 @@ pub(super) fn in_comment_or_string(root: Node<'_>, at: usize, end: usize) -> boo
     })
 }
 
+/// Whether the name at `at..end`, written after a dot, can be a member read off a value: no part
+/// of an import, package or type name, nor an operand PHP joins with `.`.
+pub(super) fn names_member(root: Node<'_>, src: &str, at: usize, end: usize) -> bool {
+    root.descendant_for_byte_range(at, end).is_none_or(|n| {
+        let within = |p: Node<'_>| {
+            let k = p.kind();
+            k.ends_with("_type")
+                || ["qualified", "scoped", "package", "binary"]
+                    .iter()
+                    .any(|w| k.contains(w))
+        };
+        n.kind() != "type_identifier"
+            && !n.parent().is_some_and(within)
+            && !skipped_context(n, src, end)
+    })
+}
+
 /// Imports, exports, `global X`, keyword arguments (`f(MAX=1)`): mentions, not uses.
 fn skipped_context(node: Node<'_>, src: &str, end: usize) -> bool {
     if let Some(p) = node.parent()
