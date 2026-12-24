@@ -20145,6 +20145,314 @@ class B {
     },
     // C#: the call binds to the best of all overloads (§12.6.4), not to every one it can take.
     Case {
+        lang: "vue-component-state-is-its-own",
+        files: &[
+            (
+                "src/Login.vue",
+                r##"<script setup lang="ts">
+import { ref } from 'vue'
+const errors = ref<string[]>([])
+function submit() { errors.value = ['x'] }
+</script>
+<template><form id="l" @submit="submit">{{ errors }}</form></template>
+"##,
+            ),
+            (
+                "src/Settings.vue",
+                r##"<script setup lang="ts">
+const { submit, errors } = defineProps<{ submit: () => void; errors: string[] }>()
+</script>
+<template><form id="s" @submit="submit">{{ errors }}</form></template>
+"##,
+            ),
+            (
+                "src/Hides.vue",
+                r##"<script setup lang="ts">
+const { ...props } = defineProps<{ submit: string; errors: string }>()
+const { errors } = useThing(props)
+const submit = useThing(props)
+</script>
+<template><form id="h" @submit="submit">{{ errors }}</form></template>
+"##,
+            ),
+            (
+                "src/Box.vue",
+                "<template><b v-for=\"box in boxes\">{{ box.errors }}</b></template>\n",
+            ),
+            (
+                "src/Plain.vue",
+                r##"<template><form id="p" @submit="submit">{{ errors }}</form></template>
+"##,
+            ),
+        ],
+        checks: &[
+            // Another component's state is out of sight.
+            Has("src/Login.vue submit", "id=\"l\"", "exact"),
+            Not("src/Login.vue submit", "id=\"s\"", ""),
+            Not("src/Login.vue submit", "id=\"p\"", ""),
+            // A variable is no member, though a prop of the name is one.
+            Not("src/Login.vue errors", "box.errors", ""),
+            // The script's own name hides the prop.
+            Not("Hides.submit", "id=\"h\"", ""),
+            Not("Hides.errors", "id=\"h\"", ""),
+            Has("Settings.submit", "id=\"s\"", "exact"),
+            Not("Settings.submit", "id=\"l\"", ""),
+        ],
+    },
+    Case {
+        lang: "vue-component-named-by-its-file",
+        files: &[
+            (
+                "app.vue",
+                r##"<template><UserCard name="Ada" /><CommonDropdownItem /></template>
+"##,
+            ),
+            (
+                "components/common/UserCard.vue",
+                r##"<script setup lang="ts">
+defineProps<{ name: string }>()
+</script>
+<template><p>{{ name }}</p></template>
+"##,
+            ),
+            (
+                "components/common/dropdown/DropdownItem.vue",
+                r##"<template><p>x</p></template>
+"##,
+            ),
+        ],
+        checks: &[
+            // No import and no other mention of the name: Nuxt registers the files.
+            Def("UserCard", "component UserCard (UserCard.vue)"),
+            Has("UserCard", "<UserCard name", "exact"),
+            Def(
+                "CommonDropdownItem",
+                "component CommonDropdownItem (DropdownItem.vue)",
+            ),
+            Has("CommonDropdownItem", "<CommonDropdownItem />", "exact"),
+        ],
+    },
+    Case {
+        lang: "angular-class-uses",
+        files: &[
+            (
+                "src/if-admin.directive.ts",
+                r##"import { Directive, Input } from '@angular/core';
+@Directive({ selector: '[ifAdmin]', standalone: true })
+export class IfAdminDirective {
+  @Input() set ifAdmin(on: boolean) {}
+}
+"##,
+            ),
+            (
+                "src/money.pipe.ts",
+                r##"import { Pipe, PipeTransform } from '@angular/core';
+@Pipe({ name: 'money', standalone: true })
+export class MoneyPipe implements PipeTransform {
+  transform(value: number): string { return value + ' EUR'; }
+}
+"##,
+            ),
+            (
+                "src/util.ts",
+                "export function money(n: number) { return n }\nexport const one = () => money(1)\n",
+            ),
+            (
+                "src/cart.service.ts",
+                r##"import { Injectable } from '@angular/core';
+@Injectable({ providedIn: 'root' })
+export class CartService { add() {} }
+"##,
+            ),
+            (
+                "src/app.routes.ts",
+                r##"export const routes = [
+  { path: 'shop', loadComponent: () => import('./shop.component') },
+];
+"##,
+            ),
+            (
+                "src/shop.component.html",
+                r##"<p *ifAdmin="true">{{ total | money }}</p>
+"##,
+            ),
+            (
+                "src/shop.component.ts",
+                r##"import { Component, inject } from '@angular/core';
+import { MoneyPipe } from './money.pipe';
+import { IfAdminDirective } from './if-admin.directive';
+import { CartService } from './cart.service';
+@Component({ selector: 'app-shop', templateUrl: './shop.component.html',
+  imports: [MoneyPipe, IfAdminDirective] })
+export default class ShopComponent {
+  total = 3;
+  cart = inject(CartService);
+}
+"##,
+            ),
+        ],
+        checks: &[
+            // A class used by its selector, its pipe name, a decorator's list, `inject()` or a route.
+            Has("MoneyPipe", "imports: [MoneyPipe", "imports"),
+            Has("MoneyPipe", "total | money", "template"),
+            // A function named like the pipe is not the class.
+            Not("MoneyPipe", "money(1)", ""),
+            Has("MoneyPipe.transform", "total | money", "exact"),
+            Has("IfAdminDirective", "*ifAdmin=", "template"),
+            Has("IfAdminDirective.ifAdmin", "*ifAdmin=", "exact"),
+            Has("CartService", "inject(CartService)", "inject"),
+            Has("ShopComponent", "import('./shop.component')", "lazy import"),
+        ],
+    },
+    Case {
+        lang: "vue-props-by-named-type",
+        files: &[
+            (
+                "src/App.vue",
+                r##"<script setup lang="ts">
+import Named from './Named.vue'
+import Shape from './Shape.vue'
+function go(i: number) {}
+</script>
+<template>
+  <Named :count="1" @page-change="go" />
+  <Shape v-model:open="x" @page-change="go" />
+</template>
+"##,
+            ),
+            (
+                "src/Named.vue",
+                r##"<script setup lang="ts">
+interface Props { count: number; pageSize?: number }
+interface Emits { (e: 'page-change', index: number): void }
+const props = withDefaults(defineProps<Props>(), { pageSize: 10 })
+const emit = defineEmits<Emits>()
+</script>
+<template><a @click="emit('page-change', 1)">{{ count }}</a></template>
+"##,
+            ),
+            (
+                "src/Shape.vue",
+                r##"<script setup lang="ts">
+const emit = defineEmits<{ 'page-change': [index: number] }>()
+const open = defineModel<boolean>('open')
+</script>
+<template><a>{{ open }}</a></template>
+"##,
+            ),
+        ],
+        checks: &[
+            Def("Named.count", "count: number"),
+            Has("Named.count", "<Named :count", "exact"),
+            Has("Named.page-change", "<Named :count", "exact"),
+            Not("Named.page-change", "<Shape", ""),
+            Has("Shape.page-change", "<Shape", "exact"),
+            Has("Shape.open", "<Shape v-model:open", "exact"),
+        ],
+    },
+    Case {
+        lang: "vue-composable-returned-locals",
+        files: &[
+            (
+                "src/use-cart.ts",
+                r##"import { ref } from 'vue'
+export function useCart() {
+  const total = ref(0)
+  const addItem = (price: number) => { total.value += price }
+  return { total, addItem }
+}
+"##,
+            ),
+            (
+                "src/rows.ts",
+                "declare function make(): any\nexport function useRows(items: any[]) {\n  const row = make()\n  items.forEach((row) => row.go())\n  row.save()\n  function inner(row: () => void) { row() }\n  return { row, inner }\n}\n",
+            ),
+            (
+                "src/Cart.vue",
+                r##"<script setup lang="ts">
+import { useCart } from './use-cart'
+const { total, addItem } = useCart()
+function double() { addItem(total.value) }
+</script>
+<template>
+  <p @click="addItem(1)">{{ total }}</p>
+</template>
+"##,
+            ),
+            (
+                "src/other.ts",
+                "import { useThing } from 'some-package'\nconst { addItem } = useThing()\nexport function other() { addItem(1) }\n",
+            ),
+        ],
+        checks: &[
+            Def("addItem", "const addItem = (price: number)"),
+            Def("total", "const total = ref(0)"),
+            // A destructured function is followed to its composable; one of a package is not.
+            Has("addItem", "function double()", "exact"),
+            Has("addItem", "@click=\"addItem(1)\"", "exact"),
+            Has("addItem", "function other()", "probable"),
+            Has("row", "row.save()", "same file"),
+            Not("row", "row.go()", "exact"),
+            // A parameter of the name.
+            Not("row", "function inner(", ""),
+            Has("total", "return { total", "same file"),
+        ],
+    },
+    Case {
+        lang: "html-id-references",
+        files: &[
+            (
+                "app.js",
+                r##"document.getElementById('menu').hidden = true
+"##,
+            ),
+            (
+                "index.html",
+                r##"<a href="#menu">skip</a>
+<button data-target="#menu" onclick="boot()">toggle</button>
+<i aria-describedby="hint menu"></i>
+<nav id="menu"></nav>
+<label for="email">E</label>
+<input id="email">
+<p class="menu">c</p>
+<script>
+function boot() { document.getElementById('menu').focus() }
+</script>
+"##,
+            ),
+            (
+                "other.html",
+                r##"<a href="#menu">elsewhere</a>
+"##,
+            ),
+            (
+                "hook.html",
+                "<a href=\"#save\">s</a>\n<button data-testid=\"save\"></button>\n",
+            ),
+            (
+                "other.js",
+                r##"export function email() {}
+email()
+"##,
+            ),
+        ],
+        checks: &[
+            Has("#menu", "href=\"#menu\">skip", "exact: id reference"),
+            Has("#menu", "data-target", "exact: id reference"),
+            Has("#menu", "aria-describedby", "exact: id reference"),
+            Has("#menu", "focus()", "probable"),
+            Has("menu", "hidden = true", "probable"),
+            // One page has the id, the other may be a part of it.
+            Has("#menu", "elsewhere", "probable: id reference"),
+            Has("#email", "for=\"email\"", "exact"),
+            // The function of the same name is not the element.
+            Not("other.js email", "for=\"email\"", ""),
+            // A test hook is no id.
+            Not("save", "href=\"#save\"", "exact"),
+            Has("boot", "onclick", "exact"),
+        ],
+    },
+    Case {
         lang: "csharp-spec-better-member",
         files: &[(
             "P.cs",

@@ -94,6 +94,19 @@ impl QuerySession {
         {
             // Type-centric query: return type def + methods + semantic usages.
             sym_defs.retain(|d| d.def.kind != SymbolKind::Test);
+            let selectors = self.selectors(ident);
+            if !selectors.is_empty() {
+                // `loadComponent: () => import('./shop.component')` names the file only.
+                for (path, _) in &type_defs {
+                    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(ident);
+                    for p in self.search_ident(stem, MAX_SCAN_FILES)?.files {
+                        if !candidates.contains(&p) {
+                            candidates.push(p);
+                        }
+                    }
+                }
+                self.load_files_parallel(&candidates);
+            }
             candidates.extend(self.mapper_xml_files(&candidates, ident));
             let mut usages = self.collect_type_usages(&candidates, ident);
             self.ts_class_uses(&candidates, ident, &type_defs, &mut usages);
@@ -131,6 +144,35 @@ impl QuerySession {
                 )
                 .with_callee_defs(callee_defs, domain_callees);
             res.unclassified = vec![left];
+            // A template uses an Angular class by its selector or pipe name.
+            // Another function of that name is not the class.
+            let focus = self.prefer_path.take();
+            for sel in selectors {
+                self.prefer_path = type_defs.first().map(|(p, _)| p.clone());
+                let uses =
+                    self.explore_symbol(&sel, None, &sel, None, false, max_results, include_source);
+                self.prefer_path.clone_from(&focus);
+                let uses = uses?;
+                res.total_calls += uses.total_calls;
+                for (all, extra) in [
+                    (&mut res.calls, uses.calls),
+                    (&mut res.test_calls, uses.test_calls),
+                ] {
+                    for mut u in extra {
+                        if u.confidence == "unresolved"
+                            || all.iter().any(|c| c.path == u.path && c.line == u.line)
+                        {
+                            res.total_calls = res.total_calls.saturating_sub(1);
+                        } else {
+                            u.reason = match u.reason.as_str() {
+                                "direct call" => format!("template `{sel}`"),
+                                r => format!("`{sel}`: {r}"),
+                            };
+                            all.push(u);
+                        }
+                    }
+                }
+            }
             return Ok(res);
         }
 
@@ -202,7 +244,8 @@ impl QuerySession {
             let Some(facts) = self.files.get(path) else {
                 continue;
             };
-            if !facts.lang.is_ts_js() {
+            let page = facts.lang == LangId::Html;
+            if !facts.lang.is_ts_js() && !page {
                 continue;
             }
             let Some(src) = self.sources.get(path) else {
@@ -220,7 +263,12 @@ impl QuerySession {
                 if already.contains(&(path, line_num)) {
                     continue;
                 }
-                if hook_only && !["TestId", "data-"].iter().any(|h| line_txt.contains(h)) {
+                let has = |words: &[&str]| words.iter().any(|h| line_txt.contains(h));
+                if hook_only && !has(&["Id(", "data-", "'#", "\"#"]) {
+                    continue;
+                }
+                // A page's inline script; its markup gives calls.
+                if page && !has(&["Id(", "('#", "(\"#", "('.", "(\"."]) {
                     continue;
                 }
                 if line_contains_selector_in_string(line_txt, selector)

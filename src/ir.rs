@@ -1119,6 +1119,12 @@ pub const MOD_EXPLICIT: u16 = 1 << 8;
 /// C#: the first parameter is the receiver (`this T x`, or an instance member of an
 /// `extension(T x)` block).
 pub const MOD_RECEIVER: u16 = 1 << 9;
+/// TypeScript: the selector or pipe name an Angular decorator gives its class (a bit no TypeScript
+/// declaration needs for [`MOD_RECEIVER`]).
+pub const MOD_SELECTOR: u16 = MOD_RECEIVER;
+/// TypeScript, JavaScript: a local its function returns by name (`return { total }`), so used
+/// outside of it (a bit only Rust uses otherwise).
+pub const MOD_RETURNED: u16 = MOD_CFG;
 /// C#: returns by reference (`ref int M()`; a bit only Rust uses otherwise).
 pub const MOD_REF_RESULT: u16 = MOD_SELF;
 /// TypeScript: a `namespace`/`module` block (a symbol, not a type).

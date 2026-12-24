@@ -332,7 +332,7 @@ fn entries(facts: &FileFacts, src: &str) -> Vec<Entry> {
     let lang = facts.lang;
     let mut raw: Vec<(At, Span)> = Vec::new();
     for (i, s) in facts.symbols.iter().enumerate() {
-        if !is_synthetic(s) && !is_module_decl(s) {
+        if !is_synthetic(s) && !is_no_target(s) {
             raw.push((At::Sym(i), decorated(s.span, src)));
         }
     }

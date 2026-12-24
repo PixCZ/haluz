@@ -22,8 +22,8 @@ pub(in crate::resolve) use self::lib::array_own;
 use self::text::{Env, Member, Scope, Sig, Ty, close, ident, merged, parse, split, subst, union};
 use crate::ir::{
     ArgExpr, CallSite, FileFacts, LangId, LocalBinding, MOD_NAMESPACE, MOD_NO_BODY, MOD_PRIVATE,
-    MOD_PROTECTED, MOD_PUBLIC, MOD_STATIC, MODULE_VALUE, RETURN_LOCAL, ReceiverExpr, SymbolKind,
-    TypeKind, TypeSource, normalize_type_name,
+    MOD_PROTECTED, MOD_PUBLIC, MOD_RETURNED, MOD_STATIC, MODULE_VALUE, RETURN_LOCAL, ReceiverExpr,
+    SymbolKind, TypeKind, TypeSource, normalize_type_name,
 };
 use crate::lang::ts_js::TS_NAMESPACE;
 use crate::lang::web::is_component;
@@ -431,6 +431,7 @@ impl<'a> Ts<'a> {
                     .is_some_and(|r| r.trim_start().starts_with([':', '(', '<', ',']));
             if !matches!(s.kind, SymbolKind::Function | SymbolKind::Variable)
                 || member
+                || s.decl.has(MOD_RETURNED)
                 || !self.around(fi, at).is_empty()
             {
                 continue;

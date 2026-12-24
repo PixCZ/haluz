@@ -546,13 +546,20 @@ impl QuerySession {
             let shadowed = !qualified
                 && (hidden.iter().any(|(a, b)| *a <= u.at && u.at < *b)
                     || functions(u.at).any(|(i, s)| {
-                        decls.iter().any(|(at, scope)| {
+                        let local = find_visible_local(&s.locals, u.name, u.at, false);
+                        // The queried definition may be that local itself.
+                        let own = local.is_some_and(|b| {
+                            def_spans.iter().any(|(p, sp)| {
+                                p == path && (sp.start_byte..sp.end_byte).contains(&b.decl_byte)
+                            })
+                        });
+                        !own && (decls.iter().any(|(at, scope)| {
                             *scope == Some(i) && (lang == LangId::Python || *at < u.at)
                         }) || s.params.iter().any(|p| {
                             p.name
                                 .split(|c: char| !is_ident_dollar(c))
                                 .any(|t| t == u.name)
-                        }) || find_visible_local(&s.locals, u.name, u.at, false).is_some()
+                        }) || local.is_some())
                     }));
             if shadowed {
                 continue;

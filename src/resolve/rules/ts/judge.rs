@@ -5,9 +5,10 @@ use std::path::PathBuf;
 
 use super::{At, Binds, Decl, Home, Need, Sig, Ts, Ty, Typed, import_of};
 use crate::ir::{
-    CallSite, FileFacts, LangId, LocalBinding, MOD_NO_BODY, ReceiverExpr, Span, SymbolKind,
-    TypeDef, TypeKind, TypeSource,
+    CallSite, FileFacts, LangId, LocalBinding, MOD_NO_BODY, MOD_RETURNED, ReceiverExpr, Span,
+    SymbolKind, TypeDef, TypeKind, TypeSource,
 };
+use crate::lang::web::is_component;
 use crate::resolve::Confidence;
 use crate::resolve::rules::{Hit, Only, bare_written, decided};
 use crate::resolve::tables::BUILTIN_RECEIVER_TYPES;
@@ -33,6 +34,9 @@ struct Query<'q> {
     owner: Option<&'q str>,
     /// The queried functions and methods.
     syms: HashSet<(usize, usize)>,
+    /// The queried locals their functions return by name: their uses elsewhere come by
+    /// destructuring or as members, which the rules do not follow to them.
+    returned: Vec<(usize, usize)>,
     /// The declarations of the owner's name that have the member, and those declaring it.
     owners: HashSet<usize>,
     declaring: HashSet<usize>,
@@ -70,6 +74,15 @@ pub(in crate::resolve) fn callers<'a>(
 ) -> Judged {
     let mut ts = Ts::new(files, binds, asked, symbol);
     let q = ts.query_of(owner, symbol, only);
+    // Beside other definitions of the name, the returned locals are asked for apart.
+    let unnamed = (!q.returned.is_empty() && !q.syms.is_empty()).then(|| Query {
+        syms: HashSet::new(),
+        returned: q.returned.clone(),
+        owners: HashSet::new(),
+        declaring: HashSet::new(),
+        free: false,
+        ..q
+    });
     let of = (q.syms.len(), q.owners.len(), q.declaring.len());
     if settled.of != of || ts.lacked > 0 {
         settled.calls.clear();
@@ -99,7 +112,14 @@ pub(in crate::resolve) fn callers<'a>(
                 Some(v) => v.clone(),
                 None => {
                     let before = ts.lacked;
-                    let v = ts.judge(&q, fi, c, src);
+                    let v = match (ts.judge(&q, fi, c, src), &unnamed) {
+                        (Verdict::No, Some(q)) => {
+                            let v = ts.judge(q, fi, c, src);
+                            ts.of_returned(q, fi, c, v)
+                        }
+                        (v, None) => ts.of_returned(&q, fi, c, v),
+                        (v, _) => v,
+                    };
                     if sure && ts.lacked == before {
                         settled.calls.insert(key, v.clone());
                     }
@@ -174,6 +194,9 @@ impl<'a> Ts<'a> {
         if let Some(h) = only.home.and_then(|h| self.index.get(h)) {
             syms.retain(|(f, _)| f == h);
         }
+        let mut returned: Vec<_> = syms.iter().copied().collect();
+        returned.retain(|(f, s)| self.facts(*f).symbols[*s].decl.has(MOD_RETURNED));
+        syms.retain(|s| !returned.contains(s));
         // `N.f` is no function inside one of `N`'s.
         syms.retain(|(f, s)| {
             let s = &self.facts(*f).symbols[*s];
@@ -240,10 +263,51 @@ impl<'a> Ts<'a> {
             symbol,
             owner,
             syms,
+            returned,
             owners,
             declaring,
             free,
             pinned: only.home.is_some(),
+        }
+    }
+
+    /// A verdict on a returned local's use: sure inside its own function only.
+    fn of_returned(&self, q: &Query<'_>, fi: usize, c: &CallSite, v: Verdict) -> Verdict {
+        let Verdict::Hit(conf, reason) = v else {
+            return v;
+        };
+        if q.returned.is_empty() {
+            return Verdict::Hit(conf, reason);
+        }
+        let at = At {
+            f: fi,
+            byte: c.byte_offset,
+        };
+        let around = self.around(fi, at.byte);
+        let spans = (q.returned.iter())
+            .filter(|(f, _)| *f == fi)
+            .map(|(f, s)| self.facts(*f).symbols[*s].span);
+        let inside = spans.clone().any(|d| {
+            let home = self.around(fi, d.start_byte);
+            home.first().is_none_or(|h| around.contains(h))
+        });
+        let bare = c.receiver.is_none();
+        let held = self.held(&c.callee_name, at).map(|b| b.decl_byte);
+        let own = held.is_some_and(|b| spans.clone().any(|d| d.start_byte <= b && b < d.end_byte));
+        // A parameter of a function nearer than the local.
+        let given = (around.iter().map(|s| &self.facts(fi).symbols[*s]))
+            .take_while(|s| {
+                !spans
+                    .clone()
+                    .any(|d| s.span.start_byte <= d.start_byte && d.end_byte <= s.span.end_byte)
+            })
+            .any(|s| s.params.iter().any(|p| p.name == c.callee_name));
+        match inside && bare {
+            true if given => Verdict::No,
+            true if own => Verdict::Hit(conf, reason),
+            // `const { run } = useCart()` beside it may be the queried one.
+            true if self.literal(&c.callee_name, at) => Verdict::No,
+            _ => Verdict::Hit(conf.max(Confidence::Probable), reason),
         }
     }
 
@@ -652,9 +716,17 @@ impl<'a> Ts<'a> {
 
     /// `<user-card :count>`: a member of the component the tag names.
     fn judge_tag(&mut self, q: &Query<'_>, tag: &str, at: At) -> Verdict {
+        let name = tag.trim_matches(['<', '>']);
+        if name.starts_with('#') {
+            return self.judge_id(q, at);
+        }
+        // `*ifAdmin` is listed as a use of the name already.
+        let star = |src: &str| src.as_bytes().get(at.byte) == Some(&b'*');
+        if q.owner.is_none() && name == q.symbol && star(self.files[at.f].1) {
+            return Verdict::No;
+        }
         // A later round may load its component.
         self.lacked += 1;
-        let name = tag.trim_matches(['<', '>']);
         let mut homes = Vec::new();
         if let Some((spec, orig)) = self.import(at.f, name) {
             homes = self.bind(at.f, spec, orig).homes;
@@ -689,6 +761,24 @@ impl<'a> Ts<'a> {
             true => Verdict::Hit(Confidence::Exact, "direct call".to_string()),
             false => Verdict::No,
         }
+    }
+
+    /// `href="#menu"`, `for="email"`: an element of the page has the id, or one of a page this
+    /// one is a part of.
+    fn judge_id(&self, q: &Query<'_>, at: At) -> Verdict {
+        let is_id = |(f, s): &&(usize, usize)| {
+            let f = self.facts(*f);
+            f.lang == LangId::Html && f.symbols[*s].signature.contains(" id=\"")
+        };
+        let ids: Vec<_> = q.syms.iter().filter(is_id).collect();
+        if q.owner.is_some() || ids.is_empty() && !q.syms.is_empty() {
+            return Verdict::No;
+        }
+        let conf = match ids.iter().any(|(f, _)| *f == at.f) {
+            true => Confidence::Exact,
+            false => Confidence::Probable,
+        };
+        Verdict::Hit(conf, "id reference".to_string())
     }
 
     fn judge_new(&mut self, q: &Query<'_>, c: &'a CallSite, at: At) -> Verdict {
@@ -748,6 +838,17 @@ impl<'a> Ts<'a> {
         let renamed = name != q.symbol;
         let v = self.value(name, at);
         let ty = v.map(|(t, h): Typed| (self.norm(&t), h));
+        let theirs = matches!(&ty, Some((Ty::Fun(f, s, _), _)) if self.same(q, (*f, *s)));
+        if !renamed && !theirs {
+            match self.component_own(q, name, at) {
+                Some(true) => {
+                    let reason = (q.owner).map_or("direct call".into(), |o| format!("{o} (own)"));
+                    return Verdict::Hit(Confidence::Exact, reason);
+                }
+                Some(false) => return Verdict::No,
+                None => {}
+            }
+        }
         match ty {
             Some((Ty::Fun(f, s, _), how)) => {
                 if !self.same(q, (f, s)) {
@@ -785,6 +886,11 @@ impl<'a> Ts<'a> {
             }
             Some((Ty::Any, _)) | None => match self.bound(name, at) {
                 _ if renamed || q.owner.is_some() => Verdict::No,
+                // `extends: Login` and `mixins: [Login]` give a component another's methods.
+                Bind::None if self.closed(q, at) && self.imports_home(q, at) => {
+                    probable("direct call")
+                }
+                Bind::Local | Bind::None if self.closed(q, at) => Verdict::No,
                 // The name of no declaration in sight: a package's, or a function in a function.
                 Bind::Local | Bind::External if q.syms.is_empty() && !q.pinned => {
                     match self.given_to(name, at) {
@@ -813,6 +919,66 @@ impl<'a> Ts<'a> {
             }
             Some(_) => Verdict::No,
         }
+    }
+
+    /// A variable, prop or template variable a component file declares itself, read where no
+    /// nearer binding hides it: whether it is a queried one. `None`: the file has none.
+    fn component_own(&self, q: &Query<'_>, name: &str, at: At) -> Option<bool> {
+        let f = self.facts(at.f);
+        if !is_component(&f.path) {
+            return None;
+        }
+        let near = self.around(at.f, at.byte).iter().any(|s| {
+            let s = &f.symbols[*s];
+            super::local_with_branches(&s.locals, name, at.byte, false).is_some()
+                || s.params.iter().any(|p| p.name == name)
+        });
+        if near || self.top_binding(at.f, name, at.byte, true).is_some() {
+            return None;
+        }
+        // `const { status } = useStatus()` hides the prop `status`; the names a script takes from
+        // `defineProps()` are the props.
+        let hidden = self
+            .top_binding(at.f, name, usize::MAX, false)
+            .is_some_and(|b| {
+                let calls = f.calls.iter().filter(|c| c.byte_offset > b.decl_byte);
+                (calls.min_by_key(|c| c.byte_offset)).is_none_or(|c| {
+                    !matches!(c.callee_name.as_str(), "defineProps" | "withDefaults")
+                })
+            });
+        let mut own: Vec<usize> = (0..f.symbols.len())
+            .filter(|i| {
+                let s = &f.symbols[*i];
+                s.name == name
+                    && s.kind == SymbolKind::Variable
+                    && match s.owner_type {
+                        Some(_) => !hidden,
+                        None => self.around(at.f, s.span.start_byte).is_empty(),
+                    }
+            })
+            .collect();
+        if own.iter().any(|i| f.symbols[*i].owner_type.is_none()) {
+            own.retain(|i| f.symbols[*i].owner_type.is_none());
+        }
+        (!own.is_empty()).then(|| own.iter().any(|i| q.syms.contains(&(at.f, *i))))
+    }
+
+    /// Whether every queried definition is private to another component: what a single-file
+    /// component declares is in sight in that file only, unless imported. The component itself,
+    /// the file's first line, is not.
+    fn closed(&self, q: &Query<'_>, at: At) -> bool {
+        !q.syms.is_empty()
+            && (q.syms.iter()).all(|(f, s)| {
+                let d = self.facts(*f);
+                *f != at.f && is_component(&d.path) && d.symbols[*s].span.start_byte > 0
+            })
+    }
+
+    /// Whether the file imports a component that declares a queried definition.
+    fn imports_home(&self, q: &Query<'_>, at: At) -> bool {
+        (q.syms.iter())
+            .filter_map(|(f, _)| self.facts(*f).path.file_name()?.to_str())
+            .any(|n| (self.facts(at.f).imports.iter()).any(|i| i.module_path.ends_with(n)))
     }
 
     /// Whether a function is one of the queried ones or an overload beside one.

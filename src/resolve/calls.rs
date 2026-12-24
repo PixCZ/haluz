@@ -2,6 +2,7 @@
 
 use super::rules::ts::Meant;
 use super::*;
+use crate::lang::web::is_component;
 
 /// What every call of the queried name is judged against.
 pub(super) struct CallScope<'a> {
@@ -1291,6 +1292,14 @@ impl QuerySession {
                 .iter()
                 .any(|t| t.name == symbol && t.kind == TypeKind::Enum)
         });
+        // `src/Profile.vue username`: that component's own variable is no member of any value,
+        // whatever props of the name others declare.
+        let own_variable = self.prefer_path.as_ref().is_some_and(|h| {
+            is_component(h)
+                && fields
+                    .iter()
+                    .any(|d| d.path == *h && d.def.owner_type.is_none())
+        });
         let mut found = Vec::new();
         for path in candidates {
             let (Some(facts), Some(src)) = (self.files.get(path), self.sources.get(path)) else {
@@ -1309,10 +1318,12 @@ impl QuerySession {
             let mut dotted = HashSet::new();
             // (A module-level name has no owner: no value holds it.)
             let listable = fields.is_empty()
-                || fields.iter().any(|d| {
-                    d.def.owner_type.is_some()
-                        && (self.files.get(&d.path)).is_some_and(|f| facts.lang.can_call(f.lang))
-                });
+                || !own_variable
+                    && fields.iter().any(|d| {
+                        d.def.owner_type.is_some()
+                            && (self.files.get(&d.path))
+                                .is_some_and(|f| facts.lang.can_call(f.lang))
+                    });
             // Java/C#/Kotlin/C++/Scala/VB read members without `this.`.
             let implicit_this = matches!(
                 facts.lang,

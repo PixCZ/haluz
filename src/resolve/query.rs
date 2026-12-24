@@ -190,8 +190,11 @@ fn split_qualified_name(s: &str) -> Option<(String, String)> {
             let r = right.trim();
             // Only the member may end in `?`/`!` (`Foo.valid?`); `user!.save` is not an owner.
             // TS/JS private fields keep their leading `#` (`Base.#r`).
-            let valid_member =
-                is_identifier(r) || (sep == "." && r.strip_prefix('#').is_some_and(is_identifier));
+            // A component's event may be `AppPagination.page-change`.
+            let valid_member = is_identifier(r)
+                || sep == "."
+                    && (r.strip_prefix('#').is_some_and(is_identifier)
+                        || starts_uppercase(&l) && is_web_identifier(r));
             if is_identifier(&l) && !l.ends_with(['?', '!']) && valid_member {
                 return Some((l, r.to_string()));
             }

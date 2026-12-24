@@ -677,7 +677,7 @@ pub(super) fn seed_file(
         // Lombok's generated accessors sit on their field, whose target finds their calls. Rust
         // `mod foo;` / `mod foo { ... }` declarations are noise: edits inside hit the inner
         // functions directly.
-        if is_synthetic(sym) || is_module_decl(sym) {
+        if is_synthetic(sym) || is_no_target(sym) {
             continue;
         }
         let (kind, old) = match cmp {

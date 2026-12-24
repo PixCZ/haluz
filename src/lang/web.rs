@@ -1,10 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use tree_sitter::{Language, Node, Parser, Range, Tree};
 
 use crate::ir::{
-    CallSite, FileFacts, Import, LangId, ReceiverExpr, Span, SymbolDef, SymbolKind, TypeRef,
+    CallSite, Decl, FileFacts, Import, LangId, MOD_RETURNED, MOD_SELECTOR, ReceiverExpr, Span,
+    SymbolDef, SymbolKind, TypeRef, TypeUse,
 };
 use crate::lang::ts_js::TypeScriptLayer;
 use crate::lang::{LanguageLayer, compact_signature, node_span, node_text, top_level_vars};
@@ -46,7 +47,6 @@ impl LanguageLayer for HtmlLayer {
         // A single-file component is defined by its file: `UserCard.vue` is `UserCard`, used as
         // `<UserCard>` or, in Vue, `<user-card>` (Svelte reads that as a custom element).
         if let Some(name) = sfc_component(path) {
-            let kebab = kebab_case(&name);
             let line_end = source
                 .iter()
                 .position(|&b| b == b'\n')
@@ -58,10 +58,11 @@ impl LanguageLayer for HtmlLayer {
             let vue = path
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("vue"));
-            let kebab = (vue && kebab.contains('-')).then_some(kebab);
-            for n in std::iter::once(name.clone())
-                .chain(kebab)
-                .filter(|n| is_css_ident(n))
+            let kebab = |n: &String| Some(kebab_case(n)).filter(|k| vue && k.contains('-'));
+            let names = std::iter::once(name.clone()).chain(nuxt_component(path).filter(|_| vue));
+            for (called, n) in names
+                .flat_map(|n| [Some(n.clone()), kebab(&n)].map(|k| (n.clone(), k)))
+                .filter_map(|(n, k)| Some((n, k.filter(|k| is_css_ident(k))?)))
             {
                 facts.symbols.push(SymbolDef {
                     name: n,
@@ -70,7 +71,7 @@ impl LanguageLayer for HtmlLayer {
                     kind: SymbolKind::Function,
                     params: Vec::new(),
                     return_type: Some(TypeRef::from_raw(&name)),
-                    signature: format!("component {name} ({file})"),
+                    signature: format!("component {called} ({file})"),
                     span: Span {
                         start_line: 1,
                         end_line: 1,
@@ -92,6 +93,37 @@ fn sfc_component(path: &Path) -> Option<String> {
         return None;
     }
     Some(pascal_case(path.file_stem()?.to_str()?)).filter(|n| !n.is_empty())
+}
+
+/// The name Nuxt gives a component in a subdirectory of `components/`: the directories before it,
+/// less those the file name repeats (`components/common/dropdown/DropdownItem.vue` is
+/// `CommonDropdownItem`). `None` when that is the file's own name.
+fn nuxt_component(path: &Path) -> Option<String> {
+    let name = sfc_component(path)?;
+    let mut dirs: Vec<String> = (path.parent()?.iter().rev())
+        .map(|d| d.to_str().unwrap_or_default())
+        .take_while(|d| *d != "components")
+        .map(pascal_case)
+        .collect();
+    // No `components` above it: every directory was taken.
+    if dirs.len() == path.parent()?.iter().count() {
+        return None;
+    }
+    dirs.reverse();
+    let lower = name.to_ascii_lowercase();
+    let repeated = (0..dirs.len())
+        .find(|i| lower.starts_with(&dirs[*i..].concat().to_ascii_lowercase()))
+        .unwrap_or(dirs.len());
+    dirs.truncate(repeated);
+    (!dirs.is_empty()).then(|| dirs.concat() + &name)
+}
+
+/// Whether a template's `<name>` may be the component in the file.
+pub(crate) fn defines_component(path: &Path, name: &str) -> bool {
+    [sfc_component(path), nuxt_component(path)]
+        .into_iter()
+        .flatten()
+        .any(|n| n == name)
 }
 
 /// A Vue or Svelte single-file component.
@@ -327,7 +359,10 @@ pub fn extract_angular_decorator(deco: Node<'_>, src: &[u8], class: &str, facts:
                             signature: format!("{} -> class {class}", node_text(pair, src)),
                             span: node_span(pair),
                             locals: Vec::new(),
-                            decl: Default::default(),
+                            decl: Decl {
+                                modifiers: MOD_SELECTOR,
+                                ..Decl::default()
+                            },
                         });
                     }
                 }
@@ -336,6 +371,180 @@ pub fn extract_angular_decorator(deco: Node<'_>, src: &[u8], class: &str, facts:
         }
     }
 }
+
+/// Classes Angular (and Nest) code names as values, which no field, parameter or call records:
+/// `imports: [X]`, `component: X`, `inject(X)`; and the file of a lazy `import('./x.component')`,
+/// whose default export the route loads without naming it.
+pub fn extract_class_values(
+    node: Node<'_>,
+    src: &[u8],
+    cur_type: Option<&str>,
+    cur_sym: Option<usize>,
+    facts: &mut FileFacts,
+) {
+    let (reason, values) = match node.kind() {
+        "pair" => {
+            let (Some(key), Some(val)) = (
+                node.child_by_field_name("key"),
+                node.child_by_field_name("value"),
+            ) else {
+                return;
+            };
+            let Some(reason) = [
+                "imports",
+                "declarations",
+                "exports",
+                "providers",
+                "bootstrap",
+                "hostDirectives",
+                "component",
+                "provide",
+                "useClass",
+                "useExisting",
+            ]
+            .into_iter()
+            .find(|k| *k == node_text(key, src)) else {
+                return;
+            };
+            (reason, val)
+        }
+        "call_expression" => {
+            let callee = node
+                .child_by_field_name("function")
+                .map(|f| node_text(f, src));
+            let reason = match callee {
+                Some("inject" | "TestBed.inject") => "inject",
+                Some("import") => LAZY_IMPORT,
+                _ => return,
+            };
+            let Some(first) = node
+                .child_by_field_name("arguments")
+                .and_then(|a| a.named_child(0))
+            else {
+                return;
+            };
+            (reason, first)
+        }
+        _ => return,
+    };
+    let mut cursor = values.walk();
+    let listed: Vec<Node<'_>> = match values.kind() {
+        "array" => values.named_children(&mut cursor).collect(),
+        _ => vec![values],
+    };
+    let named = |n: &Node<'_>| match reason {
+        LAZY_IMPORT => string_body(*n).is_some(),
+        _ => n.kind() == "identifier" && node_text(*n, src).starts_with(char::is_uppercase),
+    };
+    for n in listed.into_iter().filter(named) {
+        facts.type_uses.push(TypeUse {
+            raw: node_text(n, src).trim_matches(['\'', '"', '`']).to_string(),
+            line: n.start_position().row + 1,
+            enclosing: (cur_sym.map(|s| facts.symbols[s].qualified_name()))
+                .or(cur_type.map(str::to_string))
+                .unwrap_or_else(|| "<top-level>".to_string()),
+            reason,
+        });
+    }
+}
+
+/// `const total = ref(0)`, `const add = () => ..` of a composable or a Pinia setup store that ends
+/// in `return { total, add }`: other files use them by name, so they are definitions.
+pub fn extract_returned_locals(root: Node<'_>, src: &[u8], facts: &mut FileFacts) {
+    let mut found: Vec<(&str, Node<'_>, Node<'_>)> = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let mut cursor = node.walk();
+        let kids: Vec<Node<'_>> = node.named_children(&mut cursor).collect();
+        let mut returned: HashSet<&str> = HashSet::new();
+        for ret in (kids.iter())
+            .filter(|n| n.kind() == "return_statement" && is_composable_body(node, src))
+        {
+            if let Some(object) = ret.named_child(0).filter(|o| o.kind() == "object") {
+                let mut cursor = object.walk();
+                returned.extend(
+                    (object.named_children(&mut cursor))
+                        .filter(|p| p.kind() == "shorthand_property_identifier")
+                        .map(|p| node_text(p, src)),
+                );
+            }
+        }
+        for decl in (kids.iter()).filter(|n| !returned.is_empty() && is_js_variables(n)) {
+            let mut cursor = decl.walk();
+            for d in decl.named_children(&mut cursor) {
+                let name = d.child_by_field_name("name").map(|n| node_text(n, src));
+                if let Some(name) = name.filter(|n| returned.contains(n)) {
+                    found.push((name, *decl, d));
+                }
+            }
+        }
+        stack.extend(kids);
+    }
+    // An arrow function of module-level code is a function already.
+    let names: HashSet<&str> = found.iter().map(|f| f.0).collect();
+    let mut known: HashMap<&str, Vec<Span>> = HashMap::new();
+    for s in facts
+        .symbols
+        .iter()
+        .filter(|s| names.contains(s.name.as_str()))
+    {
+        known.entry(&s.name).or_default().push(s.span);
+    }
+    found.retain(|(name, _, d)| {
+        !(known.get(name).into_iter().flatten())
+            .any(|s| s.start_byte <= d.start_byte() && d.end_byte() <= s.end_byte)
+    });
+    for (name, decl, d) in found {
+        let body = (d.child_by_field_name("value"))
+            .and_then(|v| v.child_by_field_name("body"))
+            .map(|b| b.start_byte());
+        facts.symbols.push(SymbolDef {
+            name: name.to_string(),
+            owner_type: None,
+            trait_name: None,
+            kind: SymbolKind::Variable,
+            params: Vec::new(),
+            return_type: None,
+            signature: compact_signature(src, decl, body),
+            span: node_span(d),
+            locals: Vec::new(),
+            decl: Decl {
+                modifiers: MOD_RETURNED,
+                ..Decl::default()
+            },
+        });
+    }
+}
+
+/// The body of `function useCart()`, `const useCart = () => ..` or `defineStore('cart', () => ..)`:
+/// by Vue's and React's convention, what they return is destructured by its name elsewhere. Any
+/// other function's `return { width }` is mostly plain data.
+fn is_composable_body(block: Node<'_>, src: &[u8]) -> bool {
+    let Some(function) = block.parent().filter(|_| block.kind() == "statement_block") else {
+        return false;
+    };
+    let holder = function.parent();
+    let name = (function.child_by_field_name("name"))
+        .or_else(|| {
+            let declarator = holder.filter(|h| h.kind() == "variable_declarator")?;
+            declarator.child_by_field_name("name")
+        })
+        .map(|n| node_text(n, src));
+    let store = || {
+        let call = holder.filter(|h| h.kind() == "arguments")?.parent()?;
+        call.child_by_field_name("function")
+    };
+    name.and_then(|n| n.strip_prefix("use"))
+        .is_some_and(|n| n.starts_with(char::is_uppercase))
+        || store().is_some_and(|f| node_text(f, src) == "defineStore")
+}
+
+fn is_js_variables(n: &Node<'_>) -> bool {
+    matches!(n.kind(), "lexical_declaration" | "variable_declaration")
+}
+
+/// The reason of a [`TypeUse`] whose `raw` is a module's path.
+pub(crate) const LAZY_IMPORT: &str = "lazy import";
 
 /// Inside of a string or template literal (quotes excluded).
 fn string_body(node: Node<'_>) -> Option<Range> {
@@ -504,13 +713,22 @@ fn extract_embedded_script(raw: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut Fil
     ));
     if let Some(comp) = sfc_component(ctx.path) {
         let mut members = Vec::new();
-        component_members(tree.root_node(), script_bytes, &mut members);
-        for (node, name) in members {
+        component_members(
+            tree.root_node(),
+            tree.root_node(),
+            script_bytes,
+            &mut members,
+        );
+        for (node, name, event) in members {
             sub.symbols.push(SymbolDef {
                 name,
                 owner_type: Some(comp.clone()),
                 trait_name: None,
-                kind: SymbolKind::Variable,
+                // A template reads its component's props by name, not its events.
+                kind: match event {
+                    true => SymbolKind::Method,
+                    false => SymbolKind::Variable,
+                },
                 params: Vec::new(),
                 return_type: None,
                 signature: compact_ws(node_text(node, script_bytes)),
@@ -542,9 +760,20 @@ fn extract_embedded_script(raw: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut Fil
     }
     facts.symbols.extend(sub.symbols);
     // Vue `<script setup>` declares its state at the top: `const a = useApi(); a.increment()`.
+    let program = node_span(tree.root_node());
+    let whole = is_component(ctx.path).then(|| Span {
+        start_line: 1,
+        end_line: ctx.src_text.lines().count(),
+        start_byte: 0,
+        end_byte: ctx.src.len(),
+    });
     for loc in &mut sub.top_locals {
         loc.decl_byte += base_byte;
-        shift_span(&mut loc.scope_span, base_line, base_byte);
+        // What a component's script declares at its top is in sight in its template.
+        match whole.filter(|_| loc.scope_span == program) {
+            Some(file) => loc.scope_span = file,
+            None => shift_span(&mut loc.scope_span, base_line, base_byte),
+        }
     }
     facts.top_locals.extend(sub.top_locals);
 
@@ -560,8 +789,15 @@ fn extract_embedded_script(raw: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut Fil
 
 /// Props and events a component script declares: Vue `defineProps<{ title: string }>()`,
 /// `defineProps({ title: String })` / `(['title'])`, `defineEmits<{ (e: 'save'): void }>()` /
-/// `<{ save: [] }>` / `(['save'])`, and Svelte 5 `let { title } = $props()`.
-fn component_members<'a>(node: Node<'a>, src: &[u8], out: &mut Vec<(Node<'a>, String)>) {
+/// `<{ save: [] }>` / `(['save'])`, either type also by the name of an `interface` or `type` of
+/// the script, `defineModel('open')`, and Svelte 5 `let { title } = $props()`. The flag: an event.
+/// shortcut: an imported type and the parts of `A & B` or `extends` are not followed.
+fn component_members<'a>(
+    node: Node<'a>,
+    root: Node<'a>,
+    src: &[u8],
+    out: &mut Vec<(Node<'a>, String, bool)>,
+) {
     let text = |n: Node<'_>| node_text(n, src).trim_matches(['\'', '"', '`']).to_string();
     let callee = |n: Node<'_>| n.child_by_field_name("function").map(|f| node_text(f, src));
     let mut cursor = node.walk();
@@ -571,10 +807,25 @@ fn component_members<'a>(node: Node<'a>, src: &[u8], out: &mut Vec<(Node<'a>, St
     };
     match node.kind() {
         "call_expression" if matches!(callee(node), Some("defineProps" | "defineEmits")) => {
+            let event = callee(node) == Some("defineEmits");
             let typed = node
                 .child_by_field_name("type_arguments")
                 .and_then(|t| t.named_child(0))
-                .filter(|t| t.kind() == "object_type");
+                .and_then(|t| match t.kind() {
+                    "type_identifier" => (kids(root).into_iter())
+                        .map(|d| d.child_by_field_name("declaration").unwrap_or(d))
+                        .find(|d| {
+                            matches!(d.kind(), "interface_declaration" | "type_alias_declaration")
+                                && d.child_by_field_name("name")
+                                    .is_some_and(|n| node_text(n, src) == node_text(t, src))
+                        })
+                        .and_then(|d| {
+                            d.child_by_field_name("body")
+                                .or_else(|| d.child_by_field_name("value"))
+                        }),
+                    _ => Some(t),
+                })
+                .filter(|t| matches!(t.kind(), "object_type" | "interface_body"));
             for m in typed.map(kids).unwrap_or_default() {
                 let name = match m.kind() {
                     "property_signature" => m.child_by_field_name("name"),
@@ -588,7 +839,7 @@ fn component_members<'a>(node: Node<'a>, src: &[u8], out: &mut Vec<(Node<'a>, St
                         .filter(|s| s.kind() == "string"),
                     _ => None,
                 };
-                out.extend(name.map(|n| (m, text(n))));
+                out.extend(name.map(|n| (m, text(n), event)));
             }
             let arg = node
                 .child_by_field_name("arguments")
@@ -600,8 +851,16 @@ fn component_members<'a>(node: Node<'a>, src: &[u8], out: &mut Vec<(Node<'a>, St
                     (Some("object"), "pair") => m.child_by_field_name("key"),
                     _ => None,
                 };
-                out.extend(name.map(|n| (m, text(n))));
+                out.extend(name.map(|n| (m, text(n), event)));
             }
+        }
+        // `defineModel<boolean>('open')`; without a name the prop is `modelValue`.
+        "call_expression" if callee(node) == Some("defineModel") => {
+            let name = node
+                .child_by_field_name("arguments")
+                .and_then(|a| a.named_child(0))
+                .filter(|a| a.kind() == "string");
+            out.push((node, name.map_or("modelValue".into(), text), false));
         }
         "variable_declarator"
             if node
@@ -618,13 +877,13 @@ fn component_members<'a>(node: Node<'a>, src: &[u8], out: &mut Vec<(Node<'a>, St
                     "object_assignment_pattern" => m.child_by_field_name("left"),
                     _ => None,
                 };
-                out.extend(name.map(|n| (m, text(n))));
+                out.extend(name.map(|n| (m, text(n), false)));
             }
         }
         _ => {}
     }
     for child in node.named_children(&mut cursor) {
-        component_members(child, src, out);
+        component_members(child, root, src, out);
     }
 }
 
@@ -698,6 +957,16 @@ fn extract_tag(tag_node: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut FileFacts)
                 ..bare_call(name, ctx.companion, attr_line, attr_byte)
             });
         }
+        // `*ifAdmin="x"`, `[ifAdmin]="x"` set the input a directive names like its selector.
+        let directive = (attr_name.strip_prefix('*'))
+            .or_else(|| attr_name.strip_prefix('[')?.strip_suffix(']'))
+            .filter(|n| !n.contains('-') && is_css_ident(n));
+        if let Some(name) = directive {
+            facts.calls.push(CallSite {
+                receiver: Some(ReceiverExpr::Constructed(format!("<{name}>"))),
+                ..bare_call(name, ctx.companion, attr_line, attr_byte)
+            });
+        }
 
         // `#ref`, `let-item`, and slot props `#item="{ row }"` / `v-slot="{ row }"` are locals.
         if let Some(name) = attr_name
@@ -730,6 +999,15 @@ fn extract_tag(tag_node: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut FileFacts)
         ) && let Some(vn) = val_node
         {
             extract_class_object_keys(ctx, vn, facts);
+        }
+
+        if let Some(vn) = val_node {
+            for id in id_references(attr_name, node_text(vn, ctx.src)) {
+                facts.calls.push(CallSite {
+                    receiver: Some(ReceiverExpr::Constructed(format!("<#{id}>"))),
+                    ..bare_call(id, ctx.companion, attr_line, attr_byte)
+                });
+            }
         }
 
         if attr_name.eq_ignore_ascii_case("id")
@@ -1025,12 +1303,13 @@ fn extract_pipes(
                 .count();
             if len > 0 && b[start].is_ascii_alphabetic() {
                 let line = base_line + expr[..start].matches('\n').count() + 1;
-                facts.calls.push(bare_call(
-                    &expr[start..start + len],
-                    ctx.companion,
-                    line,
-                    base_byte + start,
-                ));
+                let (pipe, at) = (&expr[start..start + len], base_byte + start);
+                (facts.calls).push(bare_call(pipe, ctx.companion, line, at));
+                // `x | money` calls the pipe class's `transform`.
+                facts.calls.push(CallSite {
+                    receiver: Some(ReceiverExpr::Constructed(format!("<{pipe}>"))),
+                    ..bare_call("transform", ctx.companion, line, at)
+                });
             }
         }
         i += 1;
@@ -1369,11 +1648,11 @@ fn component_binding(attr: &str, plain: bool) -> Option<String> {
         .find_map(|p| attr.strip_prefix(p))
     {
         return event(n).filter(|n| is_css_ident(n));
-    } else if let Some(n) = [":", "v-bind:", "bind:"]
+    } else if let Some(n) = [":", "v-bind:", "v-model:", "bind:"]
         .iter()
         .find_map(|p| attr.strip_prefix(p))
     {
-        camel_case(n)
+        camel_case(n.split('.').next().unwrap_or(n))
     } else if plain && !["v-", "data-", "aria-"].iter().any(|p| attr.starts_with(p)) {
         camel_case(attr)
     } else {
@@ -1420,7 +1699,37 @@ fn parse_event_binding_name(attr: &str) -> Option<&str> {
     if let Some(rest) = attr.strip_prefix("on:") {
         return Some(rest.split('|').next().unwrap_or(rest));
     }
-    None
+    // `onclick="boot()"`
+    (attr.len() > 4 && attr.starts_with("on") && attr.bytes().all(|b| b.is_ascii_alphabetic()))
+        .then_some(attr)
+}
+
+/// The ids an attribute refers to: `href="#menu"`, `data-target="#menu"`, `for="email"`,
+/// `aria-describedby="hint error"`.
+fn id_references<'v>(attr: &str, value: &'v str) -> impl Iterator<Item = &'v str> {
+    let hash = matches!(attr, "href" | "xlink:href") || attr.starts_with("data-");
+    let plain = matches!(
+        attr,
+        "for"
+            | "form"
+            | "list"
+            | "headers"
+            | "popovertarget"
+            | "aria-activedescendant"
+            | "aria-controls"
+            | "aria-describedby"
+            | "aria-details"
+            | "aria-errormessage"
+            | "aria-flowto"
+            | "aria-labelledby"
+            | "aria-owns"
+    );
+    (value.split_whitespace())
+        .filter_map(move |v| match hash {
+            true => v.strip_prefix('#'),
+            false => plain.then_some(v),
+        })
+        .filter(|v| is_css_ident(v))
 }
 
 fn is_template_expr_attr(attr: &str) -> bool {

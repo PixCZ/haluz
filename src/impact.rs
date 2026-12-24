@@ -4,7 +4,9 @@ use std::rc::Rc;
 
 use serde::Serialize;
 
-use crate::ir::{FieldDef, LangId, Span, SymbolDef, SymbolKind, TypeKind, eq_ignore_case, is_zero};
+use crate::ir::{
+    FieldDef, LangId, MOD_RETURNED, Span, SymbolDef, SymbolKind, TypeKind, eq_ignore_case, is_zero,
+};
 use crate::lang::{all_extensions, for_path, parse_file, parse_files_parallel};
 use crate::resolve::{
     CallResult, CalleeDef, DefResult, ExploreRequest, ExploreResult, UNKNOWN_RECEIVER,
@@ -654,8 +656,12 @@ fn caller_lang_compatible(caller_path: &str, target_langs: &[LangId]) -> bool {
     target_langs.iter().any(|&tl| cl.can_call(tl))
 }
 
-fn is_module_decl(sym: &SymbolDef) -> bool {
-    sym.kind == SymbolKind::Variable && sym.signature.split_whitespace().take(3).any(|w| w == "mod")
+/// A definition that is no change target by itself: `mod foo;`, and a local a TypeScript function
+/// returns, whose function is the target.
+fn is_no_target(sym: &SymbolDef) -> bool {
+    sym.kind == SymbolKind::Variable
+        && (sym.decl.has(MOD_RETURNED)
+            || sym.signature.split_whitespace().take(3).any(|w| w == "mod"))
 }
 
 fn run_lookup(query: &str, root: &Path) -> Result<ExploreResult, String> {

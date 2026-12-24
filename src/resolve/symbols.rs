@@ -2,8 +2,9 @@
 //! type.
 
 use super::*;
-use crate::ir::{FieldDef, fold_case};
+use crate::ir::{FieldDef, MOD_SELECTOR, fold_case};
 use crate::lang::compact_text;
+use crate::lang::web::{LAZY_IMPORT, defines_component, is_component};
 
 /// How many calls on a receiver of unknown type one answer lists as guesses of the asked member.
 const MAX_SOLE_ROWS: usize = 20;
@@ -462,9 +463,10 @@ impl QuerySession {
             calls.extend(self.sql_string_uses(&candidates, symbol, owner_type));
         }
 
-        // `getByTestId('login')`, `cy.get('[data-cy=login]')` use a `data-testid="login"` hook.
+        // `getByTestId('login')`, `cy.get('[data-cy=login]')` use a `data-testid="login"` hook,
+        // `getElementById('login')` an id.
         let hook_def = defs.iter().any(|d| {
-            ["data-test", "data-cy", "data-qa"]
+            ["data-test", "data-cy", "data-qa", " id=\""]
                 .iter()
                 .any(|h| d.def.signature.contains(h))
         });
@@ -1149,6 +1151,14 @@ impl QuerySession {
                 symbol_candidates.extend(companion_htmls);
             }
         }
+        // `x | money` calls `MoneyPipe.transform`, naming neither.
+        if symbol == "transform" {
+            for pipe in self.selectors(owner) {
+                let files = self.search_ident(&pipe, MAX_SCAN_FILES)?.files;
+                self.load_files_parallel(&files);
+                symbol_candidates.extend(files);
+            }
+        }
         // `utils.parse` with `import * as utils from './utils'`: `utils.ts` names `parse`
         // but not `utils`.
         let modules: HashSet<String> = symbol_candidates
@@ -1179,6 +1189,19 @@ impl QuerySession {
         symbol_candidates.sort();
         symbol_candidates.dedup();
         Ok((symbol_candidates, exact, hierarchy))
+    }
+
+    /// The selectors and pipe names Angular decorators in the loaded files give a class.
+    pub(super) fn selectors(&self, class: &str) -> Vec<String> {
+        let mut names: Vec<String> = (self.files.values())
+            .filter(|f| f.lang.is_ts_js())
+            .flat_map(|f| &f.symbols)
+            .filter(|s| s.decl.has(MOD_SELECTOR))
+            .filter(|s| s.return_type.as_ref().is_some_and(|t| t.base == class))
+            .map(|s| s.name.clone())
+            .collect();
+        names.sort();
+        names
     }
 
     /// `import UserCard from './UserCard.vue'`: a single-file component is named only by its
@@ -1229,12 +1252,21 @@ impl QuerySession {
         self.load_files_parallel(&candidates);
         let pascal = pascal_case(symbol);
         let mut sfc = self.sfc_imports(&candidates, &pascal);
+        // One a framework registers by its file name is imported nowhere, and its own file need
+        // not say its name either.
+        let mut registered = Vec::new();
+        if symbol == pascal && (candidates.is_empty() || candidates.iter().any(|p| is_component(p)))
+        {
+            registered =
+                find_candidate_files(&self.root, "", &["vue", "svelte"], usize::MAX)?.files;
+            registered.retain(|p| defines_component(p, &pascal));
+        }
         // A Vue component is written `<UserCard>` or `<user-card>`: where a Vue file is in
         // play, as a candidate or as the component imported, the files that spell it the other
         // way are too, with the component they import. Svelte's `<user-card>` is a custom
         // element, no component.
         let vue = |p: &PathBuf| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("vue"));
-        if candidates.iter().chain(&sfc).any(vue)
+        if candidates.iter().chain(&sfc).chain(&registered).any(vue)
             && let Some(other) = other_tag_spelling(symbol)
         {
             let more = self.search_ident(&other, MAX_SCAN_FILES)?.files;
@@ -1244,6 +1276,11 @@ impl QuerySession {
             self.load_files_parallel(&more);
             candidates.extend(more);
             sfc = self.sfc_imports(&candidates, &pascal);
+        }
+        for p in registered {
+            if !candidates.contains(&p) && !sfc.contains(&p) {
+                sfc.push(p);
+            }
         }
         self.load_files_parallel(&sfc);
         candidates.extend(sfc);
@@ -1412,7 +1449,9 @@ impl QuerySession {
                     let in_ret = sym
                         .return_type
                         .as_ref()
-                        .is_some_and(|tr| mentions(tr, &local_names));
+                        .is_some_and(|tr| mentions(tr, &local_names))
+                        // An Angular class's own decorator is no use of it.
+                        && !(facts.lang.is_ts_js() && sym.decl.has(MOD_SELECTOR));
                     if let Some(reason) = match (in_params, in_ret) {
                         (true, true) => Some("param, return"),
                         (true, false) => Some("param"),
@@ -1547,9 +1586,23 @@ impl QuerySession {
 
             // 5. Type names no other step records (Java `instanceof`, class literals, `permits`).
             for u in &facts.type_uses {
-                if mentions(&TypeRef::from_raw(&u.raw), &local_names)
-                    && seen.insert((path.clone(), u.line))
-                {
+                if u.reason == LAZY_IMPORT {
+                    let module = join_relative(path, &u.raw);
+                    let default = |f: &FileFacts| {
+                        (f.generics.ts_exports.iter()).any(|(e, l)| e == "default" && l == ident)
+                    };
+                    let loaded = u.raw.starts_with('.')
+                        && def_files.iter().any(|d| {
+                            d.with_extension("") == module
+                                && self.files.get(*d).is_some_and(default)
+                        });
+                    if !loaded {
+                        continue;
+                    }
+                } else if !mentions(&TypeRef::from_raw(&u.raw), &local_names) {
+                    continue;
+                }
+                if seen.insert((path.clone(), u.line)) {
                     usages.push(MatchedCall {
                         path: path.clone(),
                         line: u.line,

@@ -10,7 +10,9 @@ use crate::ir::{
     RETURN_LOCAL, ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef,
     TypeSource, normalize_type_name, ts_union_members,
 };
-use crate::lang::web::{extract_angular_decorator, is_test_hook_attr};
+use crate::lang::web::{
+    extract_angular_decorator, extract_class_values, extract_returned_locals, is_test_hook_attr,
+};
 use crate::lang::{
     LanguageLayer, NESTED_FN_KINDS, body_returns, branch_region, callback_param_locals,
     compact_signature, constructor_call, decl_type_params, element_lambda_locals,
@@ -71,6 +73,7 @@ fn extract_ts_js(lang: LangId, path: &Path, source: &[u8], tree: &Tree) -> FileF
     walk(tree.root_node(), source, None, None, &mut facts);
     late_values(tree.root_node(), source, &mut facts);
     name_computed_calls(tree.root_node(), source, &mut facts);
+    extract_returned_locals(tree.root_node(), source, &mut facts);
     facts
 }
 
@@ -125,6 +128,7 @@ fn walk(
         });
     }
     module_value(node, src, cur_sym, facts);
+    extract_class_values(node, src, cur_type, cur_sym, facts);
     // `export default X` / `export default class X`: `default` names the local declaration;
     // an anonymous value (`export default { .. }`) is exported under `default` itself, which
     // says that the module has a default export.
