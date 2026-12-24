@@ -236,14 +236,12 @@ fn walk(
             facts.symbols.push(SymbolDef {
                 name,
                 owner_type: cur_type.map(str::to_string),
-                trait_name: None,
                 kind,
                 params,
                 return_type,
                 signature: sig,
                 span: node_span(node),
-                locals: Vec::new(),
-                decl: Default::default(),
+                ..Default::default()
             });
             // Attributes and parameter defaults (`Suit $s = Suit::Hearts`) name types too.
             for field in ["attributes", "parameters", "body"] {
@@ -473,11 +471,10 @@ fn extract_params(params: Node<'_>, src: &[u8], cur_type: Option<&str>) -> Vec<P
                 .child_by_field_name("type")
                 .map(|t| type_ref(t, src, cur_type));
             out.push(ParamDef {
-                mode: "",
                 name,
                 type_ref,
                 is_variadic: child.kind() == "variadic_parameter",
-                is_optional: false,
+                ..Default::default()
             });
         }
     }
@@ -536,8 +533,6 @@ fn extract_call(
         .map(|a| parse_args(a, src))
         .unwrap_or_default();
     facts.calls.push(CallSite {
-        type_args: Vec::new(),
-        ref_args: 0,
         callee_name,
         receiver,
         args,
@@ -545,6 +540,7 @@ fn extract_call(
         enclosing_type: cur_type.map(str::to_string),
         line,
         byte_offset: node.start_byte(),
+        ..Default::default()
     });
 }
 

@@ -266,9 +266,8 @@ fn walk_ruby(
                     TypeKind::Class
                 },
                 supertypes,
-                fields: Vec::new(),
                 span: node_span(node),
-                schema: None,
+                ..Default::default()
             });
             if let Some(body) = node.child_by_field_name("body") {
                 walk_ruby(body, src, Some(&tname), None, bare, facts);
@@ -288,18 +287,15 @@ fn walk_ruby(
             facts.symbols.push(SymbolDef {
                 name: node_text(n, src).to_string(),
                 owner_type: cur_type.map(str::to_string),
-                trait_name: None,
                 kind: if cur_type.is_some() {
                     SymbolKind::Method
                 } else {
                     SymbolKind::Function
                 },
-                params: Vec::new(),
-                return_type: None,
                 signature: compact_signature(src, node, body.map(|b| b.start_byte())),
                 span: node_span(node),
-                locals: Vec::new(),
                 decl,
+                ..Default::default()
             });
             if let Some(p) = node.child_by_field_name("parameters") {
                 walk_ruby(p, src, cur_type, Some(sym_idx), bare, facts);
@@ -461,8 +457,6 @@ fn walk_ruby(
             if let Some(m) = node.child_by_field_name("method") {
                 let line = m.start_position().row + 1;
                 facts.calls.push(CallSite {
-                    type_args: Vec::new(),
-                    ref_args: 0,
                     callee_name: node_text(m, src).to_string(),
                     // An unrecognised receiver (`list[0].save`) stays unknown instead of `self`.
                     receiver: match node.child_by_field_name("receiver") {
@@ -477,6 +471,7 @@ fn walk_ruby(
                     enclosing_type: cur_type.map(str::to_string),
                     line,
                     byte_offset: node.start_byte(),
+                    ..Default::default()
                 });
                 let name = node_text(m, src);
                 let own_call = node.child_by_field_name("receiver").is_none();
@@ -546,15 +541,10 @@ fn walk_ruby(
                         .filter(|t| !t.is_empty());
                     facts.symbols.push(SymbolDef {
                         name: title.unwrap_or_else(|| name.to_string()),
-                        owner_type: None,
-                        trait_name: None,
                         kind: SymbolKind::Test,
-                        params: Vec::new(),
-                        return_type: None,
                         signature: compact_signature(src, node, Some(block.start_byte())),
                         span: node_span(node),
-                        locals: Vec::new(),
-                        decl: Default::default(),
+                        ..Default::default()
                     });
                     let mut c = node.walk();
                     for child in node.named_children(&mut c) {
@@ -706,15 +696,13 @@ fn ruby_site(
     facts: &mut FileFacts,
 ) {
     facts.calls.push(CallSite {
-        type_args: Vec::new(),
-        ref_args: 0,
         callee_name: name.to_string(),
         receiver,
-        args: Vec::new(),
         enclosing_symbol: cur_sym,
         enclosing_type: cur_type.map(str::to_string),
         line: node.start_position().row + 1,
         byte_offset: node.start_byte(),
+        ..Default::default()
     });
 }
 
@@ -729,14 +717,10 @@ fn ruby_member(
     SymbolDef {
         name: name.to_string(),
         owner_type: owner.map(str::to_string),
-        trait_name: None,
         kind,
-        params: Vec::new(),
-        return_type: None,
         signature: compact_signature(src, node, None),
         span: node_span(node),
-        locals: Vec::new(),
-        decl: Default::default(),
+        ..Default::default()
     }
 }
 
@@ -767,9 +751,8 @@ fn ruby_class_constant(
             .map(|b| normalize_type_name(node_text(b, src)))
             .filter(|b| b != name)
             .collect(),
-        fields: Vec::new(),
         span: node_span(node),
-        schema: None,
+        ..Default::default()
     });
 }
 
@@ -789,10 +772,8 @@ fn class_methods(node: Node<'_>) -> TypeDef {
     TypeDef {
         name: "ClassMethods".to_string(),
         kind: TypeKind::Trait,
-        supertypes: Vec::new(),
-        fields: Vec::new(),
         span: node_span(node),
-        schema: None,
+        ..Default::default()
     }
 }
 
@@ -1230,11 +1211,9 @@ fn walk_swift(
                             }
                         }
                         params.push(ParamDef {
-                            mode: "",
                             name: pname,
                             type_ref: ptr,
-                            is_variadic: false,
-                            is_optional: false,
+                            ..Default::default()
                         });
                     }
                     "type_parameters" | "type_constraints" => bounds.extend(swift_bounds(ch, src)),
@@ -1255,7 +1234,6 @@ fn walk_swift(
             facts.symbols.push(SymbolDef {
                 name,
                 owner_type: cur_type.map(str::to_string),
-                trait_name: None,
                 kind: if cur_type.is_some() {
                     SymbolKind::Method
                 } else {
@@ -1265,8 +1243,7 @@ fn walk_swift(
                 return_type,
                 signature: compact_signature(src, node, body.map(|b| b.start_byte())),
                 span: node_span(node),
-                locals: Vec::new(),
-                decl: Default::default(),
+                ..Default::default()
             });
             if let Some(b) = body {
                 walk_swift(b, src, cur_type, Some(sym_idx), facts);
@@ -1282,15 +1259,11 @@ fn walk_swift(
                 facts.symbols.push(SymbolDef {
                     name,
                     owner_type: cur_type.map(str::to_string),
-                    trait_name: None,
                     kind: SymbolKind::Variable,
-                    params: Vec::new(),
                     // The field has it: `Endpoint.method(.get)` calls the function `method`.
-                    return_type: None,
                     signature: compact_signature(src, node, cut.map(|c| c.start_byte())),
                     span: node_span(node),
-                    locals: Vec::new(),
-                    decl: Default::default(),
+                    ..Default::default()
                 });
             }
             let sym = (from < facts.symbols.len()).then_some(from);
@@ -1374,15 +1347,13 @@ fn walk_swift(
                 let line = suf.start_position().row + 1;
                 let recv = chain_receiver(obj, src, "target", "suffix");
                 facts.calls.push(CallSite {
-                    type_args: Vec::new(),
-                    ref_args: 0,
                     callee_name: callee,
                     receiver: recv,
-                    args: Vec::new(),
                     enclosing_symbol: cur_sym,
                     enclosing_type: cur_type.map(str::to_string),
                     line,
                     byte_offset: node.start_byte(),
+                    ..Default::default()
                 });
             } else if let Some(target) = callee
                 && target.kind() == "simple_identifier"
@@ -1780,10 +1751,8 @@ fn walk_dart(
                 facts.types.push(TypeDef {
                     name: name.clone(),
                     kind: TypeKind::Class,
-                    supertypes: Vec::new(),
-                    fields: Vec::new(),
                     span: node_span(node),
-                    schema: None,
+                    ..Default::default()
                 });
             }
             if let (Some(on), Some(body)) = (on, node.child_by_field_name("body")) {
@@ -1802,10 +1771,8 @@ fn walk_dart(
             facts.types.extend(name.map(|n| TypeDef {
                 name: node_text(n, src).to_string(),
                 kind: TypeKind::TypeAlias,
-                supertypes: Vec::new(),
-                fields: Vec::new(),
                 span: node_span(node),
-                schema: None,
+                ..Default::default()
             }));
         }
         "import_specification" | "library_export" | "part_directive" | "part_of_directive" => {
@@ -1968,8 +1935,6 @@ fn walk_dart(
                 ) && let Some(prop) = func.child_by_field_name("property")
                 {
                     facts.calls.push(CallSite {
-                        type_args: Vec::new(),
-                        ref_args: 0,
                         callee_name: node_text(prop, src).to_string(),
                         receiver: dart_object(func, src),
                         args: node
@@ -1980,6 +1945,7 @@ fn walk_dart(
                         enclosing_type: cur_type.map(str::to_string),
                         line: prop.start_position().row + 1,
                         byte_offset: node.start_byte(),
+                        ..Default::default()
                     });
                 } else if func.kind() == "identifier" {
                     // Inside a class a bare `save()` is an implicit `this.save()`, unless the
@@ -2136,7 +2102,6 @@ fn dart_symbol(
     facts.symbols.push(SymbolDef {
         name: node_text(n, src).to_string(),
         owner_type: cur_type.map(str::to_string),
-        trait_name: None,
         kind: if cur_type.is_some() {
             SymbolKind::Method
         } else {
@@ -2146,8 +2111,7 @@ fn dart_symbol(
         return_type,
         signature: compact_signature(src, node, body.map(|b| b.start_byte())),
         span: node_span(node),
-        locals: Vec::new(),
-        decl: Default::default(),
+        ..Default::default()
     });
     Some(sym_idx)
 }
@@ -2227,13 +2191,11 @@ fn dart_params(list: Node<'_>, src: &[u8], out: &mut Vec<ParamDef>) {
                     continue;
                 };
                 out.push(ParamDef {
-                    mode: "",
                     name: node_text(pn, src).to_string(),
                     type_ref: (p.named_child(0).filter(|c| c.kind() == "type"))
                         .filter(|t| node_text(*t, src).trim_end_matches('?') != "dynamic")
                         .and_then(|t| dart_type(t, src)),
-                    is_variadic: false,
-                    is_optional: false,
+                    ..Default::default()
                 });
             }
             "optional_formal_parameters" => {
@@ -2538,8 +2500,6 @@ fn dart_cascade_call(
     let args = cc.child_by_field_name("arguments");
     let method = node_text(prop, src).to_string();
     facts.calls.push(CallSite {
-        type_args: Vec::new(),
-        ref_args: 0,
         callee_name: method.clone(),
         receiver: recv.clone(),
         args: args.map(|a| ident_args(a, src)).unwrap_or_default(),
@@ -2548,6 +2508,7 @@ fn dart_cascade_call(
         line: prop.start_position().row + 1,
         // At the `.` of `..b()`: a call on a value, not a bare one.
         byte_offset: prop.start_byte().saturating_sub(1),
+        ..Default::default()
     });
     Some(ReceiverExpr::CallChain {
         receiver: recv.map(Arc::new),
@@ -2671,10 +2632,8 @@ fn walk_lua(
                     facts.types.push(TypeDef {
                         name: o.clone(),
                         kind: TypeKind::Class,
-                        supertypes: Vec::new(),
-                        fields: Vec::new(),
                         span: node_span(stmt),
-                        schema: None,
+                        ..Default::default()
                     });
                 }
                 let body = fn_node.child_by_field_name("body");
@@ -2683,18 +2642,14 @@ fn walk_lua(
                 facts.symbols.push(SymbolDef {
                     name,
                     owner_type: owner,
-                    trait_name: None,
                     kind: if owner_clone.is_some() {
                         SymbolKind::Method
                     } else {
                         SymbolKind::Function
                     },
-                    params: Vec::new(),
-                    return_type: None,
                     signature: compact_signature(src, stmt, body.map(|b| b.start_byte())),
                     span: node_span(stmt),
-                    locals: Vec::new(),
-                    decl: Default::default(),
+                    ..Default::default()
                 });
                 if let Some(b) = body {
                     walk_lua(b, src, owner_clone.as_deref(), Some(sym_idx), facts);
@@ -2749,15 +2704,13 @@ fn walk_lua(
             {
                 let line = meth.start_position().row + 1;
                 facts.calls.push(CallSite {
-                    type_args: Vec::new(),
-                    ref_args: 0,
                     callee_name: node_text(meth, src).to_string(),
                     receiver: chain_receiver(tbl, src, "table", "field"),
-                    args: Vec::new(),
                     enclosing_symbol: cur_sym,
                     enclosing_type: cur_type.map(str::to_string),
                     line,
                     byte_offset: node.start_byte(),
+                    ..Default::default()
                 });
             } else if let Some(n) = node.child_by_field_name("name")
                 && n.kind() == "identifier"
@@ -2825,10 +2778,8 @@ fn walk_elixir(
                     facts.types.push(TypeDef {
                         name: mod_name.clone(),
                         kind: TypeKind::Class,
-                        supertypes: Vec::new(),
-                        fields: Vec::new(),
                         span: node_span(node),
-                        schema: None,
+                        ..Default::default()
                     });
                     if let Some(b) = do_block {
                         walk_elixir(b, src, Some(&mod_name), None, facts);
@@ -2862,14 +2813,10 @@ fn walk_elixir(
                     facts.symbols.push(SymbolDef {
                         name: node_text(fn_name_node, src).to_string(),
                         owner_type: cur_type.map(str::to_string),
-                        trait_name: None,
                         kind: SymbolKind::Method,
-                        params: Vec::new(),
-                        return_type: None,
                         signature: compact_signature(src, node, do_block.map(|b| b.start_byte())),
                         span: node_span(node),
-                        locals: Vec::new(),
-                        decl: Default::default(),
+                        ..Default::default()
                     });
                     if let Some(g) = guard {
                         walk_elixir(g, src, cur_type, Some(sym_idx), facts);
@@ -2951,17 +2898,15 @@ fn walk_elixir(
                 ) {
                     let line = right.start_position().row + 1;
                     facts.calls.push(CallSite {
-                        type_args: Vec::new(),
-                        ref_args: 0,
                         callee_name: node_text(right, src).to_string(),
                         receiver: Some(ReceiverExpr::Ident(normalize_type_name(node_text(
                             left, src,
                         )))),
-                        args: Vec::new(),
                         enclosing_symbol: cur_sym,
                         enclosing_type: cur_type.map(str::to_string),
                         line,
                         byte_offset: node.start_byte(),
+                        ..Default::default()
                     });
                 }
             }
@@ -3029,10 +2974,9 @@ fn walk_zig(
                     } else {
                         TypeKind::Struct
                     },
-                    supertypes: Vec::new(),
                     fields,
                     span: node_span(node),
-                    schema: None,
+                    ..Default::default()
                 });
                 walk_zig(snode, src, Some(tname), None, facts);
                 return;
@@ -3086,14 +3030,10 @@ fn walk_zig(
             facts.symbols.push(SymbolDef {
                 name: title.unwrap_or_else(|| "test".to_string()),
                 owner_type: cur_type.map(str::to_string),
-                trait_name: None,
                 kind: SymbolKind::Test,
-                params: Vec::new(),
-                return_type: None,
                 signature: compact_signature(src, node, Some(block.start_byte())),
                 span: node_span(node),
-                locals: Vec::new(),
-                decl: Default::default(),
+                ..Default::default()
             });
             walk_zig(block, src, cur_type, Some(sym_idx), facts);
             return;
@@ -3115,13 +3055,11 @@ fn walk_zig(
                                 && let Some(pn) = p.child_by_field_name("name")
                             {
                                 params.push(ParamDef {
-                                    mode: "",
                                     name: node_text(pn, src).to_string(),
                                     type_ref: p
                                         .child_by_field_name("type")
                                         .map(|t| zig_type(node_text(t, src))),
-                                    is_variadic: false,
-                                    is_optional: false,
+                                    ..Default::default()
                                 });
                             }
                         }
@@ -3138,7 +3076,6 @@ fn walk_zig(
             facts.symbols.push(SymbolDef {
                 name,
                 owner_type: cur_type.map(str::to_string),
-                trait_name: None,
                 kind: if cur_type.is_some() {
                     SymbolKind::Method
                 } else {
@@ -3148,8 +3085,7 @@ fn walk_zig(
                 return_type: ret,
                 signature: compact_signature(src, node, body.map(|b| b.start_byte())),
                 span: node_span(node),
-                locals: Vec::new(),
-                decl: Default::default(),
+                ..Default::default()
             });
             if let Some(b) = body {
                 walk_zig(b, src, cur_type, Some(sym_idx), facts);
@@ -3167,15 +3103,13 @@ fn walk_zig(
                 let line = mem.start_position().row + 1;
                 let recv = chain_receiver(obj, src, "object", "member");
                 facts.calls.push(CallSite {
-                    type_args: Vec::new(),
-                    ref_args: 0,
                     callee_name: node_text(mem, src).to_string(),
                     receiver: recv,
-                    args: Vec::new(),
                     enclosing_symbol: cur_sym,
                     enclosing_type: cur_type.map(str::to_string),
                     line,
                     byte_offset: node.start_byte(),
+                    ..Default::default()
                 });
             } else if let Some(func) = node.child_by_field_name("function")
                 && func.kind() == "identifier"
@@ -3241,15 +3175,12 @@ fn plain_call(
     call: Node<'_>,
 ) -> CallSite {
     CallSite {
-        type_args: Vec::new(),
-        ref_args: 0,
         callee_name: node_text(callee, src).to_string(),
-        receiver: None,
-        args: Vec::new(),
         enclosing_symbol: cur_sym,
         enclosing_type: cur_type.map(str::to_string),
         line: callee.start_position().row + 1,
         byte_offset: call.start_byte(),
+        ..Default::default()
     }
 }
 
@@ -3289,15 +3220,10 @@ fn walk_bash(node: Node<'_>, src: &[u8], cur_sym: Option<usize>, facts: &mut Fil
                 cur_sym = Some(facts.symbols.len());
                 facts.symbols.push(SymbolDef {
                     name: node_text(n, src).to_string(),
-                    owner_type: None,
-                    trait_name: None,
                     kind: SymbolKind::Function,
-                    params: Vec::new(),
-                    return_type: None,
                     signature: compact_signature(src, node, body.map(|b| b.start_byte())),
                     span: node_span(node),
-                    locals: Vec::new(),
-                    decl: Default::default(),
+                    ..Default::default()
                 });
             }
         }
@@ -3336,11 +3262,7 @@ fn walk_markdown(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
             }
             facts.symbols.push(SymbolDef {
                 name: name.to_string(),
-                owner_type: None,
-                trait_name: None,
                 kind: SymbolKind::Variable,
-                params: Vec::new(),
-                return_type: None,
                 signature: node_text(node, src)
                     .lines()
                     .next()
@@ -3348,8 +3270,7 @@ fn walk_markdown(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
                     .trim()
                     .to_string(),
                 span,
-                locals: Vec::new(),
-                decl: Default::default(),
+                ..Default::default()
             });
         }
         return;
@@ -3430,16 +3351,13 @@ fn walk_proto(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
                                 facts.symbols.push(SymbolDef {
                                     name: rpc_name,
                                     owner_type: Some(name.clone()),
-                                    trait_name: None,
                                     kind: SymbolKind::Method,
-                                    params: Vec::new(),
                                     return_type: io
                                         .next()
                                         .map(|t| TypeRef::from_raw(node_text(t, src))),
                                     signature: compact_signature(src, member, None),
                                     span: node_span(member),
-                                    locals: Vec::new(),
-                                    decl: Default::default(),
+                                    ..Default::default()
                                 });
                             }
                         }
@@ -3450,10 +3368,9 @@ fn walk_proto(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
             facts.types.push(TypeDef {
                 name,
                 kind,
-                supertypes: Vec::new(),
                 fields,
                 span: node_span(node),
-                schema: None,
+                ..Default::default()
             });
             for n in nested {
                 walk_proto(n, src, facts);

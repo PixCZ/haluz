@@ -228,7 +228,7 @@ impl LangId {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Span {
     pub start_line: usize,
     pub end_line: usize,
@@ -776,7 +776,7 @@ pub struct Import {
     pub module_path: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct FieldDef {
     pub name: String,
     pub type_ref: Option<TypeRef>,
@@ -786,8 +786,9 @@ pub struct FieldDef {
     pub init: Option<TypeSource>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TypeKind {
+    #[default]
     Class,
     Interface,
     Struct,
@@ -809,7 +810,7 @@ impl TypeKind {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TypeDef {
     pub name: String,
     pub kind: TypeKind,
@@ -821,7 +822,7 @@ pub struct TypeDef {
     pub schema: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ParamDef {
     pub name: String,
     pub type_ref: Option<TypeRef>,
@@ -834,9 +835,10 @@ pub struct ParamDef {
     pub mode: &'static str,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SymbolKind {
     Method,
+    #[default]
     Function,
     Constructor,
     /// A function in test-only code (`#[test]`, `#[cfg(test)] mod`); its calls list as tests.
@@ -1070,7 +1072,7 @@ pub struct LocalBinding {
     pub source: TypeSource,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SymbolDef {
     pub name: String,
     pub owner_type: Option<String>,
@@ -1153,7 +1155,7 @@ impl Decl {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CallSite {
     pub callee_name: String,
     pub receiver: Option<ReceiverExpr>,

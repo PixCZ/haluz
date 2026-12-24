@@ -178,15 +178,10 @@ fn collect_top_level_var(lang: LangId, node: Node<'_>, src: &[u8], out: &mut Vec
         }
         out.push(SymbolDef {
             name: node_text(name, src).to_string(),
-            owner_type: None,
-            trait_name: None,
             kind: SymbolKind::Variable,
-            params: Vec::new(),
-            return_type: None,
             signature: format!("{keyword}{}", compact_signature(src, decl, None)),
             span,
-            locals: Vec::new(),
-            decl: Default::default(),
+            ..Default::default()
         });
     };
     match (lang, node.kind()) {
@@ -1619,15 +1614,13 @@ pub fn constructor_call(
         return None;
     }
     Some(CallSite {
-        type_args: Vec::new(),
-        ref_args: 0,
         callee_name: name,
-        receiver: None,
         args,
         enclosing_symbol: cur_sym,
         enclosing_type: cur_type.map(str::to_string),
         line: node.start_position().row + 1,
         byte_offset: node.start_byte(),
+        ..Default::default()
     })
 }
 
@@ -1641,15 +1634,13 @@ pub fn method_ref(
     cur_sym: Option<usize>,
 ) -> CallSite {
     CallSite {
-        type_args: Vec::new(),
-        ref_args: 0,
         callee_name: node_text(name, src).to_string(),
         receiver,
-        args: Vec::new(),
         enclosing_symbol: cur_sym,
         enclosing_type: cur_type.map(str::to_string),
         line: name.start_position().row + 1,
         byte_offset: node.start_byte(),
+        ..Default::default()
     }
 }
 
@@ -1834,6 +1825,55 @@ pub fn callback_param_locals(
             },
         })
         .collect()
+}
+
+/// The parts of `a.b.c`: an access holds what it reads from in its field `object`, the name in
+/// `field`.
+fn field_chain(node: Node<'_>, src: &[u8], object: &str, field: &str) -> Option<ReceiverExpr> {
+    let mut chain = Vec::new();
+    let mut next = Some(node);
+    while let Some(at) = next.map(unwrap_parens) {
+        next = None;
+        if at.kind() == node.kind() {
+            chain.extend(
+                at.child_by_field_name(field)
+                    .map(|f| node_text(f, src).to_string()),
+            );
+            next = at.child_by_field_name(object);
+        } else if matches!(at.kind(), "this" | "identifier") {
+            chain.push(node_text(at, src).to_string());
+        }
+    }
+    chain.reverse();
+    (!chain.is_empty()).then_some(ReceiverExpr::FieldChain(chain))
+}
+
+/// The children of `params` of the kind `kind`, each a `name` with a `type`.
+fn named_params(params: Node<'_>, src: &[u8], kind: &str) -> Vec<ParamDef> {
+    let text = |n: Node<'_>, field| n.child_by_field_name(field).map(|f| node_text(f, src));
+    (params.named_children(&mut params.walk()))
+        .filter(|p| p.kind() == kind)
+        .map(|p| ParamDef {
+            name: text(p, "name").unwrap_or_default().to_string(),
+            type_ref: text(p, "type").map(TypeRef::from_raw),
+            ..Default::default()
+        })
+        .collect()
+}
+
+/// Binds the typed parameters of the lambda `node` inside it.
+fn bind_typed_params(node: Node<'_>, params: Vec<ParamDef>, locals: &mut Vec<LocalBinding>) {
+    let typed = (params.into_iter()).filter_map(|p| Some((p.name, p.type_ref?)));
+    locals.extend(
+        typed
+            .filter(|(name, t)| !name.is_empty() && t.raw.trim() != "var")
+            .map(|(name, t)| LocalBinding {
+                name,
+                decl_byte: node.start_byte(),
+                scope_span: node_span(node),
+                source: TypeSource::Explicit(t),
+            }),
+    );
 }
 
 pub fn unwrap_parens<'a>(mut node: Node<'a>) -> Node<'a> {

@@ -132,9 +132,8 @@ fn walk(
                 name: type_name.clone(),
                 kind: TypeKind::Class,
                 supertypes,
-                fields: Vec::new(),
                 span: node_span(node),
-                schema: None,
+                ..Default::default()
             });
             if let Some(body) = node.child_by_field_name("body") {
                 let prev_syms = facts.symbols.len();
@@ -211,17 +210,16 @@ fn walk(
             facts.symbols.push(SymbolDef {
                 name,
                 owner_type: cur_type.map(str::to_string),
-                trait_name: None,
                 kind,
                 params,
                 return_type,
                 signature: sig,
                 span: node_span(node),
-                locals: Vec::new(),
                 decl: Decl {
                     modifiers: if fixture { MOD_FIXTURE } else { 0 },
                     ..Decl::default()
                 },
+                ..Default::default()
             });
             if (fixture || is_test) && cur_sym.is_none() {
                 let params = node.child_by_field_name("parameters");
@@ -529,15 +527,13 @@ fn push_fixture_use(
     facts: &mut FileFacts,
 ) {
     facts.method_refs.push(CallSite {
-        type_args: Vec::new(),
-        ref_args: 0,
         callee_name: node_text(name, src).to_string(),
         receiver: Some(ReceiverExpr::Implicit),
-        args: Vec::new(),
         enclosing_symbol: cur_sym,
         enclosing_type: cur_type.map(str::to_string),
         line: name.start_position().row + 1,
         byte_offset: name.start_byte(),
+        ..Default::default()
     });
 }
 
@@ -627,11 +623,8 @@ fn extract_params(params: Node<'_>, src: &[u8]) -> Vec<ParamDef> {
                 let name = node_text(child, src);
                 if name != "self" && name != "cls" {
                     out.push(ParamDef {
-                        mode: "",
                         name: name.to_string(),
-                        type_ref: None,
-                        is_variadic: false,
-                        is_optional: false,
+                        ..Default::default()
                     });
                 }
             }
@@ -645,11 +638,10 @@ fn extract_params(params: Node<'_>, src: &[u8]) -> Vec<ParamDef> {
                     let name = node_text(id, src);
                     if name != "self" && name != "cls" {
                         out.push(ParamDef {
-                            mode: "",
                             name: name.to_string(),
-                            type_ref: None,
                             is_variadic: child.kind() != "default_parameter",
                             is_optional: child.kind() == "default_parameter",
+                            ..Default::default()
                         });
                     }
                 }
@@ -686,11 +678,9 @@ fn extract_params(params: Node<'_>, src: &[u8]) -> Vec<ParamDef> {
                     .child_by_field_name("type")
                     .map(|t| type_ref(node_text(t, src)));
                 out.push(ParamDef {
-                    mode: "",
                     name,
                     type_ref,
-                    is_variadic: false,
-                    is_optional: false,
+                    ..Default::default()
                 });
             }
             _ => {}
@@ -894,8 +884,6 @@ fn extract_call(
         .map(|a| parse_args(a, src))
         .unwrap_or_default();
     facts.calls.push(CallSite {
-        type_args: Vec::new(),
-        ref_args: 0,
         callee_name,
         receiver,
         args,
@@ -903,6 +891,7 @@ fn extract_call(
         enclosing_type: cur_type.map(str::to_string),
         line,
         byte_offset: node.start_byte(),
+        ..Default::default()
     });
 }
 

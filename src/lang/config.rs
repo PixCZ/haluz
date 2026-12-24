@@ -99,15 +99,10 @@ fn note_placeholders(source: &[u8], facts: &mut FileFacts) {
                             .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '-'))
                     {
                         facts.calls.push(CallSite {
-                            type_args: Vec::new(),
-                            ref_args: 0,
                             callee_name: key.to_string(),
-                            receiver: None,
-                            args: Vec::new(),
-                            enclosing_symbol: None,
-                            enclosing_type: None,
                             line,
                             byte_offset: i,
+                            ..Default::default()
                         });
                     }
                 }
@@ -134,14 +129,10 @@ fn add_key(facts: &mut FileFacts, path: &[String], key: &str, node: Node<'_>, sr
     facts.symbols.push(SymbolDef {
         name: key.to_string(),
         owner_type: (!path.is_empty()).then(|| path.join(".")),
-        trait_name: None,
         kind: SymbolKind::Variable,
-        params: Vec::new(),
-        return_type: None,
         signature: text,
         span: line_span(node),
-        locals: Vec::new(),
-        decl: Default::default(),
+        ..Default::default()
     });
 }
 
@@ -161,15 +152,10 @@ fn add_use(facts: &mut FileFacts, name: &str, at: Node<'_>) {
         return;
     }
     facts.calls.push(CallSite {
-        type_args: Vec::new(),
-        ref_args: 0,
         callee_name: name.to_string(),
-        receiver: None,
-        args: Vec::new(),
-        enclosing_symbol: None,
-        enclosing_type: None,
         line: at.start_position().row + 1,
         byte_offset: at.start_byte(),
+        ..Default::default()
     });
 }
 
@@ -376,15 +362,12 @@ fn property_uses(
             if !method && !text[s..].starts_with(char::is_numeric) && after != Some('@') {
                 let class = class.filter(|_| after != Some('.'));
                 facts.method_refs.push(CallSite {
-                    type_args: Vec::new(),
-                    ref_args: 0,
                     callee_name: text[s..i].to_string(),
                     receiver: class.map(|c| ReceiverExpr::Cast(c.to_string())),
-                    args: Vec::new(),
                     enclosing_symbol: id,
-                    enclosing_type: None,
                     line: line + text[..s].matches('\n').count(),
                     byte_offset: from + s,
+                    ..Default::default()
                 });
             }
         }

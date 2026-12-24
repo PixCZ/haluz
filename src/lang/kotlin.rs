@@ -132,10 +132,8 @@ fn walk(
                     facts.types.push(TypeDef {
                         name: name.to_string(),
                         kind: TypeKind::TypeAlias,
-                        supertypes: Vec::new(),
-                        fields: Vec::new(),
                         span: node_span(node),
-                        schema: None,
+                        ..Default::default()
                     });
                 }
                 walk(t, src, cur_type, cur_sym, type_bounds, scope, facts);
@@ -281,14 +279,12 @@ fn walk(
             facts.symbols.push(SymbolDef {
                 name,
                 owner_type: cur_type.map(str::to_string),
-                trait_name: None,
                 kind,
                 params,
                 return_type,
                 signature: sig,
                 span: node_span(node),
-                locals: Vec::new(),
-                decl: Default::default(),
+                ..Default::default()
             });
             let mut inner = scope.cloned();
             if let Some(t) = extended {
@@ -685,17 +681,15 @@ fn member_symbol(
     SymbolDef {
         name,
         owner_type: Some(owner.to_string()),
-        trait_name: None,
         kind: SymbolKind::Variable,
-        params: Vec::new(),
         return_type,
         signature: compact_signature(src, decl, signature_end),
         span: node_span(decl),
-        locals: Vec::new(),
         decl: Decl {
             on_field: true,
             ..Default::default()
         },
+        ..Default::default()
     }
 }
 
@@ -1088,11 +1082,9 @@ fn extract_params(
             }
         }
         out.push(ParamDef {
-            mode: "",
             name,
             type_ref: tr,
-            is_variadic: false,
-            is_optional: false,
+            ..Default::default()
         });
     }
     out
@@ -1167,8 +1159,6 @@ fn extract_call(
         .map(|a| parse_args(a, src))
         .unwrap_or_default();
     facts.calls.push(CallSite {
-        type_args: Vec::new(),
-        ref_args: 0,
         callee_name,
         receiver,
         args,
@@ -1176,6 +1166,7 @@ fn extract_call(
         enclosing_type: cur_type.map(str::to_string),
         line,
         byte_offset: node.start_byte(),
+        ..Default::default()
     });
 }
 

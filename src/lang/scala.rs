@@ -10,9 +10,9 @@ use crate::ir::{
     normalize_type_name,
 };
 use crate::lang::{
-    LanguageLayer, compact_signature, compact_text, constructor_call, find_enclosing_scope,
-    memo_receiver, method_ref, named, named_child_count, node_span, node_text, receiver_link,
-    unwrap_parens, written_type,
+    LanguageLayer, compact_signature, compact_text, constructor_call, field_chain,
+    find_enclosing_scope, memo_receiver, method_ref, named, named_child_count, named_params,
+    node_span, node_text, receiver_link, unwrap_parens, written_type,
 };
 
 pub struct ScalaLayer;
@@ -204,15 +204,11 @@ fn value_symbol(name: String, owner: Option<&str>, signature: String, span: Span
     SymbolDef {
         name,
         owner_type: owner.map(str::to_string),
-        trait_name: None,
         kind: SymbolKind::Variable,
-        params: Vec::new(),
         // Its type stands on the field: a value is not a candidate for what `name(..)` returns.
-        return_type: None,
         signature,
         span,
-        locals: Vec::new(),
-        decl: Default::default(),
+        ..Default::default()
     }
 }
 
@@ -368,11 +364,9 @@ fn walk(
                     .and_then(|p| p.named_child(0))
                     .and_then(|p| {
                         Some(ParamDef {
-                            mode: "",
                             name: node_text(p.child_by_field_name("name")?, src).to_string(),
                             type_ref: Some(TypeRef::from_raw(&owner)),
-                            is_variadic: false,
-                            is_optional: false,
+                            ..Default::default()
                         })
                     });
                 if let Some(param) = param {
@@ -486,9 +480,8 @@ fn walk(
                             .map(|t| normalize_type_name(node_text(t, src)))
                             .into_iter()
                             .collect(),
-                        fields: Vec::new(),
                         span: code_span(node),
-                        schema: None,
+                        ..Default::default()
                     });
                     for child in named(body) {
                         walk(child, src, Some(&name), None, facts, bare);
@@ -518,7 +511,7 @@ fn walk(
             };
             let params = node
                 .child_by_field_name("parameters")
-                .map(|p| extract_params(p, src))
+                .map(|p| named_params(p, src, "parameter"))
                 .unwrap_or_default();
             let return_type = node
                 .child_by_field_name("return_type")
@@ -534,14 +527,12 @@ fn walk(
             facts.symbols.push(SymbolDef {
                 name,
                 owner_type: cur_type.map(str::to_string),
-                trait_name: None,
                 kind,
                 params,
                 return_type,
                 signature: sig,
                 span: code_span(node),
-                locals: Vec::new(),
-                decl: Default::default(),
+                ..Default::default()
             });
             // `(implicit s: Session)`: not among `params`, which arguments are counted against.
             let mut cursor = node.walk();
@@ -745,30 +736,6 @@ fn infix_args(node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
     }
 }
 
-fn extract_params(params: Node<'_>, src: &[u8]) -> Vec<ParamDef> {
-    let mut out = Vec::new();
-    let mut cursor = params.walk();
-    for child in params.named_children(&mut cursor) {
-        if child.kind() == "parameter" {
-            let name = child
-                .child_by_field_name("name")
-                .map(|n| node_text(n, src).to_string())
-                .unwrap_or_default();
-            let type_ref = child
-                .child_by_field_name("type")
-                .map(|t| TypeRef::from_raw(node_text(t, src)));
-            out.push(ParamDef {
-                mode: "",
-                name,
-                type_ref,
-                is_variadic: false,
-                is_optional: false,
-            });
-        }
-    }
-    out
-}
-
 fn extract_call(
     node: Node<'_>,
     src: &[u8],
@@ -803,8 +770,6 @@ fn extract_call(
         .map(|a| parse_args(a, src))
         .unwrap_or_default();
     facts.calls.push(CallSite {
-        type_args: Vec::new(),
-        ref_args: 0,
         callee_name,
         receiver,
         args,
@@ -812,6 +777,7 @@ fn extract_call(
         enclosing_type: cur_type.map(str::to_string),
         line,
         byte_offset: node.start_byte(),
+        ..Default::default()
     });
 }
 
@@ -881,11 +847,7 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
         "instance_expression" => {
             created_type(node).map(|t| ReceiverExpr::Constructed(written_type(t, src)))
         }
-        "field_expression" => {
-            let mut chain = Vec::new();
-            collect_chain(node, src, &mut chain);
-            (!chain.is_empty()).then_some(ReceiverExpr::FieldChain(chain))
-        }
+        "field_expression" => field_chain(node, src, "value", "field"),
         "call_expression" => {
             let func = callee_of(node)?;
             let arg_count = named_child_count(node.child_by_field_name("arguments"));
@@ -907,23 +869,6 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
             }
         }
         _ => None,
-    }
-}
-
-fn collect_chain(node: Node<'_>, src: &[u8], out: &mut Vec<String>) {
-    let node = unwrap_parens(node);
-    match node.kind() {
-        "this" => out.push("this".to_string()),
-        "identifier" => out.push(node_text(node, src).to_string()),
-        "field_expression" => {
-            if let Some(v) = node.child_by_field_name("value") {
-                collect_chain(v, src, out);
-            }
-            if let Some(f) = node.child_by_field_name("field") {
-                out.push(node_text(f, src).to_string());
-            }
-        }
-        _ => {}
     }
 }
 

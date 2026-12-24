@@ -9,9 +9,9 @@ use crate::ir::{
     TypeSource, TypeUse, normalize_type_name,
 };
 use crate::lang::{
-    LanguageLayer, compact_signature, constructor_call, find_enclosing_scope, memo_receiver,
-    method_ref, named, named_child_count, node_span, node_text, receiver_link, type_alias_import,
-    unwrap_parens,
+    LanguageLayer, bind_typed_params, compact_signature, constructor_call, find_enclosing_scope,
+    memo_receiver, method_ref, named, named_child_count, node_span, node_text, receiver_link,
+    type_alias_import, unwrap_parens,
 };
 
 pub struct GoLayer;
@@ -126,10 +126,8 @@ fn walk(
                         facts.types.push(TypeDef {
                             name: node_text(n, src).to_string(),
                             kind: TypeKind::TypeAlias,
-                            supertypes: Vec::new(),
-                            fields: Vec::new(),
                             span: node_span(node),
-                            schema: None,
+                            ..Default::default()
                         })
                     }
                     _ => {
@@ -138,10 +136,8 @@ fn walk(
                         facts.types.push(TypeDef {
                             name: node_text(n, src).to_string(),
                             kind: TypeKind::TypeAlias,
-                            supertypes: Vec::new(),
-                            fields: Vec::new(),
                             span: node_span(node),
-                            schema: None,
+                            ..Default::default()
                         })
                     }
                 }
@@ -157,9 +153,8 @@ fn walk(
                     name: name.to_string(),
                     kind: TypeKind::Interface,
                     supertypes,
-                    fields: Vec::new(),
                     span: node_span(node),
-                    schema: None,
+                    ..Default::default()
                 });
             }
         }
@@ -280,20 +275,8 @@ fn walk(
             if let Some(sym_idx) = cur_sym
                 && let Some(params_node) = node.child_by_field_name("parameters")
             {
-                let scope_span = node_span(node);
-                let decl_byte = node.start_byte();
-                for p in extract_params(params_node, src) {
-                    if !p.name.is_empty()
-                        && let Some(tr) = p.type_ref
-                    {
-                        facts.symbols[sym_idx].locals.push(LocalBinding {
-                            name: p.name,
-                            decl_byte,
-                            scope_span,
-                            source: TypeSource::Explicit(tr),
-                        });
-                    }
-                }
+                let params = extract_params(params_node, src);
+                bind_typed_params(node, params, &mut facts.symbols[sym_idx].locals);
             }
             if let (Some(sym_idx), Some(b)) = (cur_sym, node.child_by_field_name("body")) {
                 let rs = result_locals(node, b, src);
@@ -415,15 +398,12 @@ fn walk(
                 .filter(|n| n.kind() == "type_identifier")
             {
                 facts.calls.push(CallSite {
-                    type_args: Vec::new(),
-                    ref_args: 0,
                     callee_name: node_text(name, src).to_string(),
-                    receiver: None,
-                    args: Vec::new(),
                     enclosing_symbol: cur_sym,
                     enclosing_type: cur_type.map(str::to_string),
                     line: name.start_position().row + 1,
                     byte_offset: node.start_byte(),
+                    ..Default::default()
                 });
             }
         }
@@ -769,20 +749,18 @@ fn extract_params(params: Node<'_>, src: &[u8]) -> Vec<ParamDef> {
         }
         if names.is_empty() {
             out.push(ParamDef {
-                mode: "",
                 name: String::new(),
                 type_ref,
                 is_variadic,
-                is_optional: false,
+                ..Default::default()
             });
         } else {
             for name in names {
                 out.push(ParamDef {
-                    mode: "",
                     name,
                     type_ref: type_ref.clone(),
                     is_variadic,
-                    is_optional: false,
+                    ..Default::default()
                 });
             }
         }
@@ -1021,7 +999,6 @@ fn extract_interface_method(node: Node<'_>, src: &[u8], owner: &str, facts: &mut
     facts.symbols.push(SymbolDef {
         name: node_text(name_node, src).to_string(),
         owner_type: Some(owner.to_string()),
-        trait_name: None,
         kind: SymbolKind::Method,
         params: node
             .child_by_field_name("parameters")
@@ -1032,8 +1009,7 @@ fn extract_interface_method(node: Node<'_>, src: &[u8], owner: &str, facts: &mut
             .map(|r| TypeRef::from_raw(node_text(r, src))),
         signature: compact_signature(src, node, None),
         span: node_span(node),
-        locals: Vec::new(),
-        decl: Default::default(),
+        ..Default::default()
     });
 }
 
@@ -1077,8 +1053,6 @@ fn extract_call(
         .unwrap_or_default();
 
     facts.calls.push(CallSite {
-        type_args: Vec::new(),
-        ref_args: 0,
         callee_name,
         receiver,
         args,
@@ -1086,6 +1060,7 @@ fn extract_call(
         enclosing_type: cur_type.map(str::to_string),
         line,
         byte_offset: node.start_byte(),
+        ..Default::default()
     });
 }
 

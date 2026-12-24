@@ -11,10 +11,11 @@ use crate::ir::{
     TypeUse, normalize_type_name, split_top_level,
 };
 use crate::lang::{
-    COMPARATOR_METHODS, ELEMENT_LAMBDA_METHODS, LanguageLayer, callback_param_locals,
-    compact_signature, decl_type_params, element_lambda_locals_in, find_enclosing_scope,
-    memo_receiver, named, named_child_count, node_span, node_text, path_receiver, reassign,
-    receiver_link, type_alias_import, unwrap_parens, written_type, written_type_args,
+    COMPARATOR_METHODS, ELEMENT_LAMBDA_METHODS, LanguageLayer, bind_typed_params,
+    callback_param_locals, compact_signature, decl_type_params, element_lambda_locals_in,
+    find_enclosing_scope, memo_receiver, named, named_child_count, node_span, node_text,
+    path_receiver, reassign, receiver_link, type_alias_import, unwrap_parens, written_type,
+    written_type_args,
 };
 use crate::text::is_ident;
 
@@ -200,10 +201,9 @@ fn walk<'t>(
                         {
                             let vname = node_text(vn, src);
                             fields.push(FieldDef {
-                                init: None,
                                 name: vname.to_string(),
-                                type_ref: None,
                                 span: node_span(v),
+                                ..Default::default()
                             });
                             if let Some(vbody) = v.child_by_field_name("body") {
                                 push_variant_fields(
@@ -266,9 +266,8 @@ fn walk<'t>(
                         name: target_type.clone(),
                         kind: TypeKind::Struct,
                         supertypes: vec![tr.clone()],
-                        fields: Vec::new(),
                         span: node_span(node),
-                        schema: None,
+                        ..Default::default()
                     });
                 }
             }
@@ -411,20 +410,8 @@ fn walk<'t>(
             if let Some(sym_idx) = cur_sym
                 && let Some(params_node) = node.child_by_field_name("parameters")
             {
-                let scope_span = node_span(node);
-                let decl_byte = node.start_byte();
-                for p in extract_params(params_node, src) {
-                    if !p.name.is_empty()
-                        && let Some(tr) = p.type_ref
-                    {
-                        facts.symbols[sym_idx].locals.push(LocalBinding {
-                            name: p.name,
-                            decl_byte,
-                            scope_span,
-                            source: TypeSource::Explicit(tr),
-                        });
-                    }
-                }
+                let params = extract_params(params_node, src);
+                bind_typed_params(node, params, &mut facts.symbols[sym_idx].locals);
                 bind_params(node, node, src, cur_type, sym_idx, facts);
             }
         }
@@ -591,15 +578,13 @@ fn walk<'t>(
                 (node.child_by_field_name("path")).and_then(|p| rust_path_receiver(p, src)),
             ) {
                 facts.calls.push(CallSite {
-                    type_args: Vec::new(),
-                    ref_args: 0,
                     callee_name: node_text(name, src).to_string(),
                     receiver: Some(recv),
-                    args: Vec::new(),
                     enclosing_symbol: cur_sym,
                     enclosing_type: cur_type.map(str::to_string),
                     line: name.start_position().row + 1,
                     byte_offset: node.start_byte(),
+                    ..Default::default()
                 });
             }
             return;
@@ -614,15 +599,13 @@ fn walk<'t>(
                 });
             if let (Some(g), None) = (globs.next(), globs.next()) {
                 facts.calls.push(CallSite {
-                    type_args: Vec::new(),
-                    ref_args: 0,
                     callee_name: node_text(node, src).to_string(),
                     receiver: Some(ReceiverExpr::Ident(g.module_path.clone())),
-                    args: Vec::new(),
                     enclosing_symbol: cur_sym,
                     enclosing_type: cur_type.map(str::to_string),
                     line: node.start_position().row + 1,
                     byte_offset: node.start_byte(),
+                    ..Default::default()
                 });
             }
         }
@@ -931,15 +914,12 @@ fn fn_values<'t>(node: Node<'t>, src: &[u8], facts: &mut FileFacts, up: &mut Vec
                 .map(|(i, _)| i);
             facts.method_refs.push(CallSite {
                 callee_name: name.to_string(),
-                receiver: None,
-                args: Vec::new(),
                 enclosing_type: enclosing_symbol
                     .and_then(|i| facts.symbols.get(i)?.owner_type.clone()),
                 enclosing_symbol,
                 line: node.start_position().row + 1,
                 byte_offset: at,
-                type_args: Vec::new(),
-                ref_args: 0,
+                ..Default::default()
             });
             return;
         }
@@ -1157,11 +1137,9 @@ fn extract_params(params: Node<'_>, src: &[u8]) -> Vec<ParamDef> {
                 .child_by_field_name("type")
                 .map(|t| TypeRef::from_raw(node_text(t, src)));
             out.push(ParamDef {
-                mode: "",
                 name,
                 type_ref,
-                is_variadic: false,
-                is_optional: false,
+                ..Default::default()
             });
         }
     }
@@ -1767,13 +1745,11 @@ fn push_implied<'f>(
     facts.method_refs.push(CallSite {
         callee_name: callee.clone(),
         receiver: Some(receiver),
-        args: Vec::new(),
         enclosing_symbol: cur_sym,
         enclosing_type: cur_type.map(str::to_string),
         line,
         byte_offset,
-        type_args: Vec::new(),
-        ref_args: 0,
+        ..Default::default()
     });
     let list = &mut facts.generics.rust_implied;
     let n = list.len();
@@ -2577,19 +2553,14 @@ fn macro_closure_params(
             let end = toks.get(close).map(|n| n.end_byte());
             facts.symbols.push(SymbolDef {
                 name: node_text(*name, src).to_string(),
-                owner_type: None,
-                trait_name: None,
                 kind: if in_test_code(tt, src) {
                     SymbolKind::Test
                 } else {
                     SymbolKind::Function
                 },
-                params: Vec::new(),
-                return_type: None,
                 signature: compact_signature(src, inv, end),
                 span: node_span(tt),
-                locals: Vec::new(),
-                decl: Default::default(),
+                ..Default::default()
             });
             facts.symbols.len() - 1
         }
@@ -2662,8 +2633,6 @@ fn extract_macro_calls(
                     push_path(facts, children[k].start_byte(), &p);
                 }
                 facts.calls.push(CallSite {
-                    type_args: Vec::new(),
-                    ref_args: 0,
                     callee_name: callee.to_string(),
                     receiver,
                     args,
@@ -2671,6 +2640,7 @@ fn extract_macro_calls(
                     enclosing_type: cur_type.map(str::to_string),
                     line: children[k].start_position().row + 1,
                     byte_offset: children[k].start_byte(),
+                    ..Default::default()
                 });
             }
         }
@@ -3279,15 +3249,13 @@ fn expand_macros(root: Node<'_>, src: &[u8], facts: &mut FileFacts) {
                     };
                     if sure {
                         facts.calls.push(CallSite {
-                            type_args: Vec::new(),
-                            ref_args: 0,
                             callee_name: bc.method.clone(),
                             receiver: Some(receiver.clone()),
-                            args: Vec::new(),
                             enclosing_symbol: sym,
                             enclosing_type: owner.clone(),
                             line: inv.start_position().row + 1,
                             byte_offset: at,
+                            ..Default::default()
                         });
                     }
                     // The body site shows (and is found at) the body line, so a parameter passed on
@@ -3328,12 +3296,9 @@ fn expand_macros(root: Node<'_>, src: &[u8], facts: &mut FileFacts) {
                         },
                         owner_type,
                         trait_name: named("trait"),
-                        params: Vec::new(),
-                        return_type: None,
                         signature: compact_signature(src, inv, None),
                         span: node_span(inv),
-                        locals: Vec::new(),
-                        decl: Decl::default(),
+                        ..Default::default()
                     });
                 }
             }

@@ -9,9 +9,9 @@ use crate::ir::{
     normalize_type_name,
 };
 use crate::lang::{
-    LanguageLayer, compact_signature, constructor_call, find_enclosing_scope, memo_receiver,
-    method_ref, named, named_child_count, node_span, node_text, path_receiver, receiver_link,
-    type_alias_import, unwrap_parens, written_type,
+    LanguageLayer, compact_signature, constructor_call, field_chain, find_enclosing_scope,
+    memo_receiver, method_ref, named, named_child_count, node_span, node_text, path_receiver,
+    receiver_link, type_alias_import, unwrap_parens, written_type,
 };
 
 pub struct CLayer;
@@ -174,10 +174,9 @@ fn walk(
                         && let Some(n) = member.child_by_field_name("name")
                     {
                         fields.push(FieldDef {
-                            init: None,
                             name: node_text(n, src).to_string(),
-                            type_ref: None,
                             span: node_span(member),
+                            ..Default::default()
                         });
                     }
                 }
@@ -226,14 +225,12 @@ fn walk(
             facts.symbols.push(SymbolDef {
                 name,
                 owner_type: owner,
-                trait_name: None,
                 kind,
                 params,
                 return_type,
                 signature: sig,
                 span: node_span(node),
-                locals: Vec::new(),
-                decl: Default::default(),
+                ..Default::default()
             });
             let scope = node_span(node);
             for list in template_params(node) {
@@ -515,13 +512,11 @@ fn extract_field_or_proto(
             kind: fn_kind(owner.as_deref(), &name),
             name,
             owner_type: owner,
-            trait_name: None,
             params,
             return_type,
             signature: compact_signature(src, member, None),
             span: node_span(member),
-            locals: Vec::new(),
-            decl: Default::default(),
+            ..Default::default()
         });
     } else if !type_str.is_empty() {
         let name = extract_declarator_ident(decl, src);
@@ -684,11 +679,9 @@ fn extract_params(params: Node<'_>, src: &[u8]) -> Vec<ParamDef> {
             .map(|d| extract_declarator_ident(d, src))
             .unwrap_or_default();
         out.push(ParamDef {
-            mode: "",
             name,
             type_ref,
-            is_variadic: false,
-            is_optional: false,
+            ..Default::default()
         });
     }
     out
@@ -931,8 +924,6 @@ fn extract_call(
     };
 
     facts.calls.push(CallSite {
-        type_args: Vec::new(),
-        ref_args: 0,
         callee_name,
         receiver,
         args,
@@ -940,6 +931,7 @@ fn extract_call(
         enclosing_type: cur_type.map(str::to_string),
         line,
         byte_offset: node.start_byte(),
+        ..Default::default()
     });
 }
 
@@ -997,11 +989,7 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
             .child_by_field_name("type")
             .filter(|t| is_class_type(*t))
             .map(|t| ReceiverExpr::Constructed(written_type(t, src))),
-        "field_expression" => {
-            let mut chain = Vec::new();
-            collect_field_chain(node, src, &mut chain);
-            (!chain.is_empty()).then_some(ReceiverExpr::FieldChain(chain))
-        }
+        "field_expression" => field_chain(node, src, "argument", "field"),
         "call_expression" => {
             let (receiver, method, arg_count) = called(node, src)?;
             // shortcut: `F::make()->m()` stays a receiver of unknown type; type it by dropping
@@ -1046,23 +1034,6 @@ fn called(node: Node<'_>, src: &[u8]) -> Option<(Option<ReceiverExpr>, String, u
     };
     let args = named_child_count(node.child_by_field_name("arguments"));
     Some((receiver, node_text(name, src).to_string(), args))
-}
-
-fn collect_field_chain(node: Node<'_>, src: &[u8], out: &mut Vec<String>) {
-    let node = unwrap_parens(node);
-    match node.kind() {
-        "this" => out.push("this".to_string()),
-        "identifier" => out.push(node_text(node, src).to_string()),
-        "field_expression" => {
-            if let Some(arg) = node.child_by_field_name("argument") {
-                collect_field_chain(arg, src, out);
-            }
-            if let Some(field) = node.child_by_field_name("field") {
-                out.push(node_text(field, src).to_string());
-            }
-        }
-        _ => {}
-    }
 }
 
 fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {

@@ -13,10 +13,10 @@ use crate::ir::{
 };
 use crate::lang::java::push_type_use;
 use crate::lang::{
-    LanguageLayer, callback_param_locals, compact_signature, compact_text, constructor_call,
-    find_enclosing_scope, memo_receiver, method_ref, named, named_child_count, no_ws, node_span,
-    node_text, receiver_link, resolve_bounded_type_ref, unwrap_parens, written_params,
-    written_type,
+    LanguageLayer, bind_typed_params, callback_param_locals, compact_signature, compact_text,
+    constructor_call, find_enclosing_scope, memo_receiver, method_ref, named, named_child_count,
+    no_ws, node_span, node_text, receiver_link, resolve_bounded_type_ref, unwrap_parens,
+    written_params, written_type,
 };
 
 pub struct CSharpLayer;
@@ -327,16 +327,13 @@ fn walk(
             facts.symbols.push(SymbolDef {
                 name: node_text(name_node, src).to_string(),
                 owner_type: cur_type.map(str::to_string),
-                trait_name: None,
                 kind: SymbolKind::Variable,
-                params: Vec::new(),
                 return_type: node
                     .child_by_field_name("type")
                     .map(|t| resolve_bounded_type_ref(node_text(referent(t), src), type_bounds)),
                 signature: compact_signature(src, node, body_start),
                 span: node_span(node),
-                locals: Vec::new(),
-                decl: Default::default(),
+                ..Default::default()
             });
             for child in named(node) {
                 walk(child, src, cur_type, Some(sym_idx), type_bounds, facts);
@@ -405,11 +402,9 @@ fn walk(
                 params.insert(
                     0,
                     ParamDef {
-                        mode: "",
                         name: node_text(name, src).to_string(),
                         type_ref: Some(resolve_bounded_type_ref(node_text(t, src), &sym_bounds)),
-                        is_variadic: false,
-                        is_optional: false,
+                        ..Default::default()
                     },
                 );
             }
@@ -563,15 +558,10 @@ fn walk(
                 None => {
                     facts.symbols.push(SymbolDef {
                         name: "<top-level>".to_string(),
-                        owner_type: None,
-                        trait_name: None,
                         kind: SymbolKind::Function,
-                        params: Vec::new(),
-                        return_type: None,
                         signature: "top-level statements".to_string(),
                         span: node_span(node.parent().unwrap_or(node)),
-                        locals: Vec::new(),
-                        decl: Default::default(),
+                        ..Default::default()
                     });
                     facts.symbols.len() - 1
                 }
@@ -583,20 +573,8 @@ fn walk(
             if let Some(sym_idx) = cur_sym
                 && let Some(params_node) = node.child_by_field_name("parameters")
             {
-                let scope_span = node_span(node);
-                let decl_byte = node.start_byte();
-                for p in extract_params(params_node, src, type_bounds) {
-                    if !p.name.is_empty()
-                        && let Some(tr) = p.type_ref
-                    {
-                        facts.symbols[sym_idx].locals.push(LocalBinding {
-                            name: p.name,
-                            decl_byte,
-                            scope_span,
-                            source: TypeSource::Explicit(tr),
-                        });
-                    }
-                }
+                let params = extract_params(params_node, src, type_bounds);
+                bind_typed_params(node, params, &mut facts.symbols[sym_idx].locals);
             }
             // `Func<A, int> f = x => x.Cnt()`, `return x => ..` of a method returning one: an
             // untyped parameter has the type of the delegate's parameter in its place (§10.7.1),
@@ -778,8 +756,6 @@ fn walk(
                 && let Some(receiver) = parse_receiver(target, src)
             {
                 facts.calls.push(CallSite {
-                    type_args: Vec::new(),
-                    ref_args: 0,
                     callee_name: "this".to_string(),
                     receiver: Some(receiver),
                     args: subscript.map(|a| parse_args(a, src)).unwrap_or_default(),
@@ -787,6 +763,7 @@ fn walk(
                     enclosing_type: cur_type.map(str::to_string),
                     line: node.start_position().row + 1,
                     byte_offset: node.start_byte(),
+                    ..Default::default()
                 });
             }
         }
@@ -877,8 +854,6 @@ fn walk(
                     }
                     if let Some(receiver) = parse_receiver(operand, src) {
                         facts.calls.push(CallSite {
-                            type_args: Vec::new(),
-                            ref_args: 0,
                             callee_name: name.to_string(),
                             receiver: Some(receiver),
                             args: args.clone(),
@@ -886,6 +861,7 @@ fn walk(
                             enclosing_type: cur_type.map(str::to_string),
                             line: token.start_position().row + 1,
                             byte_offset: token.start_byte(),
+                            ..Default::default()
                         });
                     }
                 }
@@ -1942,8 +1918,6 @@ fn conversion_sites(
     };
     for name in names {
         facts.calls.push(CallSite {
-            type_args: Vec::new(),
-            ref_args: 0,
             callee_name: (*name).to_string(),
             receiver: Some(receiver.clone()),
             args: vec![ArgExpr::Constructed(target.clone())],
@@ -1951,6 +1925,7 @@ fn conversion_sites(
             enclosing_type: cur_type.map(str::to_string),
             line: source.start_position().row + 1,
             byte_offset: source.start_byte(),
+            ..Default::default()
         });
     }
 }
@@ -2134,8 +2109,6 @@ fn query_sites(
     let filtered = kinds(&["where_clause", "order_by_clause"]);
     let mut site = |cur: &mut ReceiverExpr, clause: Node<'_>, method: &str, args: Vec<ArgExpr>| {
         facts.calls.push(CallSite {
-            type_args: Vec::new(),
-            ref_args: 0,
             callee_name: method.to_string(),
             receiver: Some(cur.clone()),
             enclosing_symbol: cur_sym,
@@ -2143,6 +2116,7 @@ fn query_sites(
             line: clause.start_position().row + 1,
             byte_offset: clause.start_byte(),
             args: args.clone(),
+            ..Default::default()
         });
         *cur = ReceiverExpr::CallChain {
             receiver: Some(Arc::new(cur.clone())),

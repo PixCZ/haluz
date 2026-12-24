@@ -66,10 +66,7 @@ impl LanguageLayer for HtmlLayer {
             {
                 facts.symbols.push(SymbolDef {
                     name: n,
-                    owner_type: None,
-                    trait_name: None,
                     kind: SymbolKind::Function,
-                    params: Vec::new(),
                     return_type: Some(TypeRef::from_raw(&name)),
                     signature: format!("component {called} ({file})"),
                     span: Span {
@@ -78,8 +75,7 @@ impl LanguageLayer for HtmlLayer {
                         start_byte: 0,
                         end_byte: line_end,
                     },
-                    locals: Vec::new(),
-                    decl: Default::default(),
+                    ..Default::default()
                 });
             }
         }
@@ -351,19 +347,16 @@ pub fn extract_angular_decorator(deco: Node<'_>, src: &[u8], class: &str, facts:
                     if is_css_ident(name) {
                         facts.symbols.push(SymbolDef {
                             name: name.to_string(),
-                            owner_type: None,
-                            trait_name: None,
                             kind: SymbolKind::Function,
-                            params: Vec::new(),
                             // `<app-x [item]>` binds members of the class the selector yields.
                             return_type: Some(TypeRef::from_raw(class)),
                             signature: format!("{} -> class {class}", node_text(pair, src)),
                             span: node_span(pair),
-                            locals: Vec::new(),
                             decl: Decl {
                                 modifiers: MOD_SELECTOR,
                                 ..Decl::default()
                             },
+                            ..Default::default()
                         });
                     }
                 }
@@ -501,18 +494,14 @@ pub fn extract_returned_locals(root: Node<'_>, src: &[u8], facts: &mut FileFacts
             .map(|b| b.start_byte());
         facts.symbols.push(SymbolDef {
             name: name.to_string(),
-            owner_type: None,
-            trait_name: None,
             kind: SymbolKind::Variable,
-            params: Vec::new(),
-            return_type: None,
             signature: compact_signature(src, decl, body),
             span: node_span(d),
-            locals: Vec::new(),
             decl: Decl {
                 modifiers: MOD_RETURNED,
                 ..Decl::default()
             },
+            ..Default::default()
         });
     }
 }
@@ -729,18 +718,14 @@ fn extract_embedded_script(raw: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut Fil
             sub.symbols.push(SymbolDef {
                 name,
                 owner_type: Some(comp.clone()),
-                trait_name: None,
                 // A template reads its component's props by name, not its events.
                 kind: match event {
                     true => SymbolKind::Method,
                     false => SymbolKind::Variable,
                 },
-                params: Vec::new(),
-                return_type: None,
                 signature: compact_ws(node_text(node, script_bytes)),
                 span: node_span(node),
-                locals: Vec::new(),
-                decl: Default::default(),
+                ..Default::default()
             });
         }
     }
@@ -1033,27 +1018,19 @@ fn extract_tag(tag_node: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut FileFacts)
                 facts.symbols.push(SymbolDef {
                     name: val.to_string(),
                     owner_type: ctx.companion.map(str::to_string),
-                    trait_name: None,
                     kind: SymbolKind::Function,
-                    params: Vec::new(),
-                    return_type: None,
                     signature: format!("<{tag_name} id=\"{val}\">"),
                     span: node_span(attr),
-                    locals: Vec::new(),
-                    decl: Default::default(),
+                    ..Default::default()
                 });
             }
         } else if is_test_hook_attr(attr_name) {
             facts.calls.push(CallSite {
-                type_args: Vec::new(),
-                ref_args: 0,
                 callee_name: attr_name.to_string(),
-                receiver: None,
-                args: Vec::new(),
-                enclosing_symbol: None,
                 enclosing_type: ctx.companion.map(str::to_string),
                 line: attr_line,
                 byte_offset: attr_byte,
+                ..Default::default()
             });
             if let Some(vn) = val_node {
                 let val = node_text(vn, ctx.src).trim();
@@ -1061,28 +1038,20 @@ fn extract_tag(tag_node: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut FileFacts)
                     facts.symbols.push(SymbolDef {
                         name: val.to_string(),
                         owner_type: ctx.companion.map(str::to_string),
-                        trait_name: None,
                         kind: SymbolKind::Function,
-                        params: Vec::new(),
-                        return_type: None,
                         signature: format!("<{tag_name} {attr_name}=\"{val}\">"),
                         span: node_span(attr),
-                        locals: Vec::new(),
-                        decl: Default::default(),
+                        ..Default::default()
                     });
                 }
             }
         } else if attr_name.starts_with("aria-") {
             facts.calls.push(CallSite {
-                type_args: Vec::new(),
-                ref_args: 0,
                 callee_name: attr_name.to_string(),
-                receiver: None,
-                args: Vec::new(),
-                enclosing_symbol: None,
                 enclosing_type: ctx.companion.map(str::to_string),
                 line: attr_line,
                 byte_offset: attr_byte,
+                ..Default::default()
             });
         } else if attr_name.eq_ignore_ascii_case("class")
             && let Some(vn) = val_node
@@ -1091,30 +1060,22 @@ fn extract_tag(tag_node: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut FileFacts)
             for cls in val.split_whitespace() {
                 if !cls.contains('{') && !cls.contains('}') && is_css_ident(cls) {
                     facts.calls.push(CallSite {
-                        type_args: Vec::new(),
-                        ref_args: 0,
                         callee_name: cls.to_string(),
-                        receiver: None,
-                        args: Vec::new(),
-                        enclosing_symbol: None,
                         enclosing_type: ctx.companion.map(str::to_string),
                         line: vn.start_position().row + 1,
                         byte_offset: vn.start_byte(),
+                        ..Default::default()
                     });
                 }
             }
         } else if let Some(ev_name) = parse_event_binding_name(attr_name) {
             if ev_name.contains('-') && binding.is_none() {
                 facts.calls.push(CallSite {
-                    type_args: Vec::new(),
-                    ref_args: 0,
                     callee_name: ev_name.to_string(),
-                    receiver: None,
-                    args: Vec::new(),
-                    enclosing_symbol: None,
                     enclosing_type: ctx.companion.map(str::to_string),
                     line: attr_line,
                     byte_offset: attr_byte,
+                    ..Default::default()
                 });
             }
             if let Some(vn) = val_node {
@@ -1238,15 +1199,11 @@ fn extract_text_bindings(text_node: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut
 
 fn bare_call(name: &str, companion: Option<&str>, line: usize, byte_offset: usize) -> CallSite {
     CallSite {
-        type_args: Vec::new(),
-        ref_args: 0,
         callee_name: name.to_string(),
-        receiver: None,
-        args: Vec::new(),
-        enclosing_symbol: None,
         enclosing_type: companion.map(str::to_string),
         line,
         byte_offset,
+        ..Default::default()
     }
 }
 
@@ -1411,11 +1368,7 @@ fn extract_ts_expr_calls(
         }
         facts.symbols.push(SymbolDef {
             name: name.clone(),
-            owner_type: None,
-            trait_name: None,
             kind: SymbolKind::Variable,
-            params: Vec::new(),
-            return_type: None,
             signature: format!(
                 "template variable `{name}` ({})",
                 trimmed.chars().take(80).collect::<String>()
@@ -1426,8 +1379,7 @@ fn extract_ts_expr_calls(
                 start_byte: base_byte,
                 end_byte: base_byte,
             },
-            locals: Vec::new(),
-            decl: Default::default(),
+            ..Default::default()
         });
     }
     let Some(parser) = ctx.ts_parser.as_deref_mut() else {
@@ -1455,15 +1407,12 @@ fn extract_ts_expr_calls(
             find_bare_handler_in_cst(tree.root_node(), expr.as_bytes(), ctx.companion)
     {
         facts.calls.push(CallSite {
-            type_args: Vec::new(),
-            ref_args: 0,
             callee_name: name,
             receiver: recv,
-            args: Vec::new(),
-            enclosing_symbol: None,
             enclosing_type: ctx.companion.map(str::to_string),
             line: base_line + 1,
             byte_offset: base_byte,
+            ..Default::default()
         });
         return;
     }
@@ -1490,15 +1439,10 @@ fn extract_ts_expr_calls(
             && !(before.ends_with('|') && !before.ends_with("||"))
         {
             facts.calls.push(CallSite {
-                type_args: Vec::new(),
-                ref_args: 0,
                 callee_name: name.to_string(),
-                receiver: None,
-                args: Vec::new(),
-                enclosing_symbol: None,
-                enclosing_type: None,
                 line: base_line + n.start_position().row + 1,
                 byte_offset: base_byte + n.start_byte(),
+                ..Default::default()
             });
             continue;
         }
@@ -1510,15 +1454,12 @@ fn extract_ts_expr_calls(
             continue;
         }
         facts.calls.push(CallSite {
-            type_args: Vec::new(),
-            ref_args: 0,
             callee_name: name.to_string(),
             receiver: ctx.companion.map(|_| ReceiverExpr::This),
-            args: Vec::new(),
-            enclosing_symbol: None,
             enclosing_type: ctx.companion.map(str::to_string),
             line: base_line + n.start_position().row + 1,
             byte_offset: base_byte + n.start_byte(),
+            ..Default::default()
         });
     }
 }
@@ -2373,15 +2314,10 @@ fn walk_css(
                         if seen.insert(tok.clone()) {
                             facts.symbols.push(SymbolDef {
                                 name: tok,
-                                owner_type: None,
-                                trait_name: None,
                                 kind: SymbolKind::Function,
-                                params: Vec::new(),
-                                return_type: None,
                                 signature: sig.clone(),
                                 span,
-                                locals: Vec::new(),
-                                decl: Default::default(),
+                                ..Default::default()
                             });
                         }
                     }
@@ -2408,15 +2344,10 @@ fn walk_css(
                 let block_start = find_child_kind(node, "block").map(|b| b.start_byte());
                 facts.symbols.push(SymbolDef {
                     name,
-                    owner_type: None,
-                    trait_name: None,
                     kind: SymbolKind::Function,
-                    params: Vec::new(),
-                    return_type: None,
                     signature: compact_signature(src, node, block_start),
                     span,
-                    locals: Vec::new(),
-                    decl: Default::default(),
+                    ..Default::default()
                 });
             }
             if let Some(block) = find_child_kind(node, "block") {
@@ -2434,15 +2365,10 @@ fn walk_css(
                 shift_span(&mut span, base_line, 0);
                 facts.symbols.push(SymbolDef {
                     name,
-                    owner_type: None,
-                    trait_name: None,
                     kind: SymbolKind::Function,
-                    params: Vec::new(),
-                    return_type: None,
                     signature: compact_signature(src, node, None),
                     span,
-                    locals: Vec::new(),
-                    decl: Default::default(),
+                    ..Default::default()
                 });
             }
             return;
@@ -2457,15 +2383,10 @@ fn walk_css(
                     shift_span(&mut span, base_line, 0);
                     facts.symbols.push(SymbolDef {
                         name: name.to_string(),
-                        owner_type: None,
-                        trait_name: None,
                         kind: SymbolKind::Function,
-                        params: Vec::new(),
-                        return_type: None,
                         signature: compact_signature(src, node, None),
                         span,
-                        locals: Vec::new(),
-                        decl: Default::default(),
+                        ..Default::default()
                     });
                 }
             }

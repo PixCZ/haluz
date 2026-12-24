@@ -3,13 +3,12 @@ use std::path::Path;
 use tree_sitter::{Language, Node, Tree};
 
 use crate::ir::{
-    ArgExpr, CallSite, FieldDef, FileFacts, LangId, LocalBinding, ParamDef, PrimitiveType,
-    ReceiverExpr, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
-    normalize_type_name,
+    ArgExpr, CallSite, FieldDef, FileFacts, LangId, LocalBinding, PrimitiveType, ReceiverExpr,
+    SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, normalize_type_name,
 };
 use crate::lang::{
-    LanguageLayer, compact_signature, find_enclosing_scope, memo_receiver, named, node_span,
-    node_text, receiver_link, top_level_scope, unwrap_parens,
+    LanguageLayer, compact_signature, find_enclosing_scope, memo_receiver, named, named_params,
+    node_span, node_text, receiver_link, top_level_scope, unwrap_parens,
 };
 
 pub struct PascalLayer;
@@ -102,7 +101,7 @@ fn walk(
             };
             let params = header
                 .child_by_field_name("args")
-                .map(|a| extract_params(a, src))
+                .map(|a| named_params(a, src, "declArg"))
                 .unwrap_or_default();
             let return_type = header
                 .child_by_field_name("type")
@@ -114,7 +113,6 @@ fn walk(
             facts.symbols.push(SymbolDef {
                 name,
                 owner_type: owner,
-                trait_name: None,
                 kind: if owner_clone.is_some() {
                     SymbolKind::Method
                 } else {
@@ -124,8 +122,7 @@ fn walk(
                 return_type,
                 signature: sig,
                 span: node_span(node),
-                locals: Vec::new(),
-                decl: Default::default(),
+                ..Default::default()
             });
             if let Some(local) = node.child_by_field_name("local") {
                 extract_vars(local, src, find_enclosing_scope(node), sym_idx, facts);
@@ -237,19 +234,17 @@ fn collect_pascal_class(
                     facts.symbols.push(SymbolDef {
                         name: node_text(n, src).to_string(),
                         owner_type: Some(owner.to_string()),
-                        trait_name: None,
                         kind: SymbolKind::Method,
                         params: child
                             .child_by_field_name("args")
-                            .map(|a| extract_params(a, src))
+                            .map(|a| named_params(a, src, "declArg"))
                             .unwrap_or_default(),
                         return_type: child
                             .child_by_field_name("type")
                             .map(|t| TypeRef::from_raw(node_text(t, src))),
                         signature: compact_signature(src, child, None),
                         span: node_span(child),
-                        locals: Vec::new(),
-                        decl: Default::default(),
+                        ..Default::default()
                     });
                 }
             }
@@ -259,30 +254,6 @@ fn collect_pascal_class(
             _ => {}
         }
     }
-}
-
-fn extract_params(args: Node<'_>, src: &[u8]) -> Vec<ParamDef> {
-    let mut out = Vec::new();
-    let mut cursor = args.walk();
-    for child in args.named_children(&mut cursor) {
-        if child.kind() == "declArg" {
-            let name = child
-                .child_by_field_name("name")
-                .map(|n| node_text(n, src).to_string())
-                .unwrap_or_default();
-            let type_ref = child
-                .child_by_field_name("type")
-                .map(|t| TypeRef::from_raw(node_text(t, src)));
-            out.push(ParamDef {
-                mode: "",
-                name,
-                type_ref,
-                is_variadic: false,
-                is_optional: false,
-            });
-        }
-    }
-    out
 }
 
 fn extract_vars(
@@ -346,8 +317,6 @@ fn extract_call(
         .unwrap_or_default();
 
     facts.calls.push(CallSite {
-        type_args: Vec::new(),
-        ref_args: 0,
         callee_name,
         receiver,
         args,
@@ -355,6 +324,7 @@ fn extract_call(
         enclosing_type: cur_type.map(str::to_string),
         line,
         byte_offset: node.start_byte(),
+        ..Default::default()
     });
 }
 
@@ -394,15 +364,13 @@ fn bare_call(
 ) -> Option<CallSite> {
     let (callee_name, receiver, line) = callee(node, src, cur_type)?;
     Some(CallSite {
-        type_args: Vec::new(),
-        ref_args: 0,
         callee_name,
         receiver,
-        args: Vec::new(),
         enclosing_symbol: cur_sym,
         enclosing_type: cur_type.map(str::to_string),
         line,
         byte_offset: node.start_byte(),
+        ..Default::default()
     })
 }
 

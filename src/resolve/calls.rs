@@ -1645,15 +1645,13 @@ impl QuerySession {
                             .map(|i| facts.types[i].name.clone())
                     });
                 sites.push(CallSite {
-                    type_args: Vec::new(),
-                    ref_args: 0,
                     callee_name: symbol.to_string(),
                     receiver,
-                    args: Vec::new(),
                     enclosing_symbol,
                     enclosing_type,
                     line,
                     byte_offset: at,
+                    ..Default::default()
                 });
             }
             sites.retain(|s| !listed.contains(&(path.as_path(), s.line)));

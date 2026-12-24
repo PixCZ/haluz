@@ -219,14 +219,9 @@ fn names(text: &[u8]) -> Vec<SqlUse> {
     let named = |r: SqlRef, form: SqlForm| SqlUse {
         site: CallSite {
             callee_name: r.name,
-            receiver: None,
-            args: Vec::new(),
-            enclosing_symbol: None,
-            enclosing_type: None,
             line: 0,
             byte_offset: r.start,
-            type_args: Vec::new(),
-            ref_args: 0,
+            ..Default::default()
         },
         form: match form {
             SqlForm::Key if r.schema.is_some() => SqlForm::Named,
@@ -399,14 +394,10 @@ pub(super) fn mapper_sql(src: &[u8], element: Node<'_>, id: Option<usize>, facts
     facts.sql_uses.extend(refs.into_iter().map(|r| SqlUse {
         site: CallSite {
             callee_name: r.name,
-            receiver: None,
-            args: Vec::new(),
             enclosing_symbol: id,
-            enclosing_type: None,
             line: first_line + breaks.partition_point(|&b| b < r.start),
             byte_offset: element.start_byte() + r.start,
-            type_args: Vec::new(),
-            ref_args: 0,
+            ..Default::default()
         },
         schema: r.schema,
         form: SqlForm::Statement,

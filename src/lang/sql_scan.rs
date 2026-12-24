@@ -1030,15 +1030,13 @@ impl<'a> Scan<'a> {
                     false => a,
                 };
                 ParamDef {
-                    mode: "",
                     name: if named {
                         self.slice(a, a)
                     } else {
                         String::new()
                     },
                     type_ref: self.type_at(of, b),
-                    is_variadic: false,
-                    is_optional: false,
+                    ..Default::default()
                 }
             })
             .collect()
@@ -1067,14 +1065,10 @@ impl<'a> Scan<'a> {
         let symbol = |name: &str, owner_type: Option<String>, kind, signature, span| SymbolDef {
             name: name.to_string(),
             owner_type,
-            trait_name: None,
             kind,
-            params: Vec::new(),
-            return_type: None,
             signature,
             span,
-            locals: Vec::new(),
-            decl: Default::default(),
+            ..Default::default()
         };
         for d in self.defs() {
             let whole = span(d.first, d.last);
@@ -1327,15 +1321,13 @@ impl Owners {
         receiver: Option<ReceiverExpr>,
     ) -> CallSite {
         CallSite {
-            type_args: Vec::new(),
-            ref_args: 0,
             callee_name,
             receiver,
-            args: Vec::new(),
             enclosing_symbol: self.routines.first(at),
             enclosing_type: self.views.first(at).map(|i| facts.types[i].name.clone()),
             line: lines.at(at),
             byte_offset: at,
+            ..Default::default()
         }
     }
 }

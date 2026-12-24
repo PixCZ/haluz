@@ -181,14 +181,11 @@ impl QuerySession {
             def: SymbolDef {
                 name: f.name.clone(),
                 owner_type: Some(td.name.clone()),
-                trait_name: None,
                 kind: SymbolKind::Variable,
-                params: Vec::new(),
                 return_type: f.type_ref.clone(),
                 signature,
                 span: f.span,
-                locals: Vec::new(),
-                decl: Default::default(),
+                ..Default::default()
             },
         }
     }

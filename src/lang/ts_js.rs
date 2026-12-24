@@ -14,11 +14,11 @@ use crate::lang::web::{
     extract_angular_decorator, extract_class_values, extract_returned_locals, is_test_hook_attr,
 };
 use crate::lang::{
-    LanguageLayer, NESTED_FN_KINDS, body_returns, branch_region, callback_param_locals,
-    compact_signature, constructor_call, decl_type_params, element_lambda_locals,
-    find_enclosing_scope, memo_receiver, method_ref, named, named_child_count, node_span,
-    node_text, project_element, reassign, receiver_link, top_level_scope, unwrap_parens,
-    written_params, written_type, written_type_args,
+    LanguageLayer, NESTED_FN_KINDS, bind_typed_params, body_returns, branch_region,
+    callback_param_locals, compact_signature, constructor_call, decl_type_params,
+    element_lambda_locals, field_chain, find_enclosing_scope, memo_receiver, method_ref, named,
+    named_child_count, node_span, node_text, project_element, reassign, receiver_link,
+    top_level_scope, unwrap_parens, written_params, written_type, written_type_args,
 };
 use crate::text::is_ident_dollar;
 
@@ -250,9 +250,8 @@ fn walk(
                     name: node_text(alias, src).to_string(),
                     kind: TypeKind::TypeAlias,
                     supertypes: vec![name.to_string()],
-                    fields: Vec::new(),
                     span: node_span(node),
-                    schema: None,
+                    ..Default::default()
                 });
             }
             return;
@@ -733,18 +732,8 @@ fn walk(
                     let destructured =
                         destructured_param_locals(params_node, src, decl_byte, scope_span);
                     facts.symbols[sym_idx].locals.extend(destructured);
-                    for p in extract_params(params_node, src) {
-                        if !p.name.is_empty()
-                            && let Some(tr) = p.type_ref
-                        {
-                            facts.symbols[sym_idx].locals.push(LocalBinding {
-                                name: p.name,
-                                decl_byte,
-                                scope_span,
-                                source: TypeSource::Explicit(tr),
-                            });
-                        }
-                    }
+                    let params = extract_params(params_node, src);
+                    bind_typed_params(node, params, &mut facts.symbols[sym_idx].locals);
                 }
             }
         }
@@ -1073,18 +1062,14 @@ fn walk(
                     .filter(|t| !t.is_empty());
                 facts.symbols.push(SymbolDef {
                     name: title.unwrap_or_else(|| node_text(base, src).to_string()),
-                    owner_type: None,
-                    trait_name: None,
                     kind: SymbolKind::Test,
-                    params: Vec::new(),
-                    return_type: None,
                     signature: compact_signature(src, node, body_start),
                     span: node_span(node),
                     locals: cur_sym
                         .and_then(|i| facts.symbols.get(i))
                         .map(|s| s.locals.clone())
                         .unwrap_or_default(),
-                    decl: Default::default(),
+                    ..Default::default()
                 });
                 if let Some(a) = args {
                     walk(a, src, cur_type, Some(idx), facts);
@@ -1164,15 +1149,10 @@ fn walk(
                 {
                     facts.symbols.push(SymbolDef {
                         name: hook.to_string(),
-                        owner_type: None,
-                        trait_name: None,
                         kind: SymbolKind::Function,
-                        params: Vec::new(),
-                        return_type: None,
                         signature: node_text(attr, src).to_string(),
                         span: node_span(attr),
-                        locals: Vec::new(),
-                        decl: Default::default(),
+                        ..Default::default()
                     });
                 }
             }
@@ -1712,11 +1692,8 @@ fn extract_params(params: Node<'_>, src: &[u8]) -> Vec<ParamDef> {
             });
         } else if child.kind() == "identifier" {
             out.push(ParamDef {
-                mode: "",
                 name: node_text(child, src).to_string(),
-                type_ref: None,
-                is_variadic: false,
-                is_optional: false,
+                ..Default::default()
             });
         }
     }
@@ -1848,10 +1825,8 @@ fn walk_const_object(
     facts.types.push(TypeDef {
         name: name.to_string(),
         kind: TypeKind::Class,
-        supertypes: Vec::new(),
-        fields: Vec::new(),
         span: node_span(obj),
-        schema: None,
+        ..Default::default()
     });
     let mut c = obj.walk();
     for member in obj.named_children(&mut c) {
@@ -2441,15 +2416,13 @@ fn bare_decorator_call(
         _ => return,
     };
     facts.calls.push(CallSite {
-        type_args: Vec::new(),
-        ref_args: 0,
         callee_name,
         receiver,
-        args: Vec::new(),
         enclosing_symbol: cur_sym,
         enclosing_type: cur_type.map(str::to_string),
         line: child.start_position().row + 1,
         byte_offset: child.start_byte(),
+        ..Default::default()
     });
 }
 
@@ -2813,13 +2786,7 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
                     prop.to_string(),
                 ));
             }
-            let mut chain = Vec::new();
-            collect_member_chain(node, src, &mut chain);
-            if chain.is_empty() {
-                None
-            } else {
-                Some(ReceiverExpr::FieldChain(chain))
-            }
+            field_chain(node, src, "object", "property")
         }
         "call_expression" => {
             if let Some(lookup) = lookup_call(node, src) {
@@ -2862,23 +2829,6 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
         // `(<p/>).toString()`: as `(x as JSX.Element)`.
         k if is_jsx(k) => Some(ReceiverExpr::Cast(JSX_ELEMENT.to_string())),
         _ => None,
-    }
-}
-
-fn collect_member_chain(node: Node<'_>, src: &[u8], out: &mut Vec<String>) {
-    let node = unwrap_parens(node);
-    match node.kind() {
-        "this" => out.push("this".to_string()),
-        "identifier" => out.push(node_text(node, src).to_string()),
-        "member_expression" => {
-            if let Some(obj) = node.child_by_field_name("object") {
-                collect_member_chain(obj, src, out);
-            }
-            if let Some(prop) = node.child_by_field_name("property") {
-                out.push(node_text(prop, src).to_string());
-            }
-        }
-        _ => {}
     }
 }
 

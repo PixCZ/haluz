@@ -686,8 +686,6 @@ fn extract_statements(line_starts: &[usize], stmts: &[LogicalStmt], facts: &mut 
                 facts.types.push(TypeDef {
                     name: name_tok.text.clone(),
                     kind: TypeKind::TypeAlias,
-                    supertypes: Vec::new(),
-                    fields: Vec::new(),
                     span: Span {
                         start_line,
                         end_line,
@@ -695,6 +693,7 @@ fn extract_statements(line_starts: &[usize], stmts: &[LogicalStmt], facts: &mut 
                         end_byte: stmt.end_byte,
                     },
                     schema: (!namespaces.is_empty()).then(|| namespaces.join(".")),
+                    ..Default::default()
                 });
             }
             continue;
@@ -728,8 +727,6 @@ fn extract_statements(line_starts: &[usize], stmts: &[LogicalStmt], facts: &mut 
             facts.types.push(TypeDef {
                 name: type_name.clone(),
                 kind: type_kind,
-                supertypes: Vec::new(),
-                fields: Vec::new(),
                 span: Span {
                     start_line,
                     end_line,
@@ -737,6 +734,7 @@ fn extract_statements(line_starts: &[usize], stmts: &[LogicalStmt], facts: &mut 
                     end_byte: stmt.end_byte,
                 },
                 schema: (!namespaces.is_empty()).then(|| namespaces.join(".")),
+                ..Default::default()
             });
             type_stack.push(TypeFrame {
                 type_idx,
@@ -882,14 +880,12 @@ fn extract_statements(line_starts: &[usize], stmts: &[LogicalStmt], facts: &mut 
                 facts.symbols.push(SymbolDef {
                     name: f.name.clone(),
                     owner_type: Some(tf.name.clone()),
-                    trait_name: None,
                     kind: SymbolKind::Variable,
-                    params: Vec::new(),
                     return_type: f.type_ref.clone(),
                     signature: compact_raw(&stmt.raw),
                     span: f.span,
-                    locals: Vec::new(),
                     decl: module_member(&type_stack, &toks[mod_start..idx], true),
+                    ..Default::default()
                 });
             }
             continue;
@@ -1900,8 +1896,6 @@ fn extract_calls_from_tokens(
                     Vec::new()
                 };
                 facts.calls.push(CallSite {
-                    type_args: Vec::new(),
-                    ref_args: 0,
                     callee_name: "New".to_string(),
                     receiver: Some(ReceiverExpr::Constructed(tname)),
                     args,
@@ -1909,6 +1903,7 @@ fn extract_calls_from_tokens(
                     enclosing_type: cur_type.map(str::to_string),
                     line: byte_to_line(line_starts, toks[i].byte),
                     byte_offset: toks[i].byte,
+                    ..Default::default()
                 });
             }
             i += 1;
@@ -1937,8 +1932,6 @@ fn extract_calls_from_tokens(
                     let receiver = resolve_call_receiver(toks, i, cur_type, with_recv);
                     let args = parse_vb_args(&toks[open_idx + 1..close_idx]);
                     facts.calls.push(CallSite {
-                        type_args: Vec::new(),
-                        ref_args: 0,
                         callee_name: toks[i].text.clone(),
                         receiver,
                         args,
@@ -1946,6 +1939,7 @@ fn extract_calls_from_tokens(
                         enclosing_type: cur_type.map(str::to_string),
                         line: byte_to_line(line_starts, toks[i].byte),
                         byte_offset: toks[i].byte,
+                        ..Default::default()
                     });
                 }
             } else {
@@ -2021,15 +2015,14 @@ fn bare_ref(
         None => resolve_call_receiver(toks, at, cur_type, with_recv),
     };
     Some(CallSite {
-        type_args: Vec::new(),
         ref_args: if write { REF_WRITE } else { 0 },
         callee_name: name.clone(),
         receiver,
-        args: Vec::new(),
         enclosing_symbol: cur_sym,
         enclosing_type: cur_type.map(str::to_string),
         line: byte_to_line(line_starts, toks[at].byte),
         byte_offset: toks[at].byte,
+        ..Default::default()
     })
 }
 

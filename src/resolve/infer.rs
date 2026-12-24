@@ -724,15 +724,12 @@ impl QuerySession {
             }
             TypeSource::FieldAccess { receiver, field } => {
                 let dummy_call = CallSite {
-                    type_args: Vec::new(),
-                    ref_args: 0,
                     callee_name: String::new(),
-                    receiver: None,
-                    args: Vec::new(),
                     enclosing_symbol: enclosing_sym,
                     enclosing_type: enclosing_type.map(str::to_string),
                     line: 0,
                     byte_offset,
+                    ..Default::default()
                 };
                 let (base_ty, _) =
                     self.resolve_receiver_type(file_path, facts, &dummy_call, receiver, depth + 1)?;
@@ -805,29 +802,23 @@ impl QuerySession {
             TypeSource::Within { .. } => None,
             TypeSource::Receiver(receiver) => {
                 let dummy_call = CallSite {
-                    type_args: Vec::new(),
-                    ref_args: 0,
                     callee_name: String::new(),
-                    receiver: None,
-                    args: Vec::new(),
                     enclosing_symbol: enclosing_sym,
                     enclosing_type: enclosing_type.map(str::to_string),
                     line: 0,
                     byte_offset,
+                    ..Default::default()
                 };
                 self.resolve_receiver_type(file_path, facts, &dummy_call, receiver, depth + 1)
             }
             TypeSource::ElementOf(receiver) => {
                 let dummy_call = CallSite {
-                    type_args: Vec::new(),
-                    ref_args: 0,
                     callee_name: String::new(),
-                    receiver: None,
-                    args: Vec::new(),
                     enclosing_symbol: enclosing_sym,
                     enclosing_type: enclosing_type.map(str::to_string),
                     line: 0,
                     byte_offset,
+                    ..Default::default()
                 };
                 if let Some(raw) = self.receiver_declared_type(
                     facts,
@@ -995,15 +986,12 @@ impl QuerySession {
                     )) =>
             {
                 let dummy = CallSite {
-                    type_args: Vec::new(),
-                    ref_args: 0,
                     callee_name: method.to_string(),
-                    receiver: None,
-                    args: Vec::new(),
                     enclosing_symbol: enclosing_sym,
                     enclosing_type: enclosing_type.map(str::to_string),
                     line: 0,
                     byte_offset,
+                    ..Default::default()
                 };
                 // `var l = new List<Foo>(); l.ToList()`: the element comes from the declared type.
                 self.receiver_declared_type(facts, enclosing_sym, enclosing_type, byte_offset, recv)
@@ -1249,15 +1237,12 @@ impl QuerySession {
         let mut owner_pin: Option<String> = None;
         let target_owner = if let Some(recv) = receiver {
             let dummy = CallSite {
-                type_args: Vec::new(),
-                ref_args: 0,
                 callee_name: method.to_string(),
-                receiver: None,
-                args: Vec::new(),
                 enclosing_symbol: enclosing_sym,
                 enclosing_type: enclosing_type.map(str::to_string),
                 line: 0,
                 byte_offset,
+                ..Default::default()
             };
             let resolved = self
                 .resolve_receiver_type(file_path, facts, &dummy, recv, depth + 1)
@@ -2193,15 +2178,12 @@ pub(super) fn receiver_spine<'r>(
     recv: &'r ReceiverExpr,
 ) -> Vec<(CallSite, &'r ReceiverExpr)> {
     let mut ctx = CallSite {
-        type_args: Vec::new(),
-        ref_args: 0,
         callee_name: call.callee_name.clone(),
-        receiver: None,
-        args: Vec::new(),
         enclosing_symbol: call.enclosing_symbol,
         enclosing_type: call.enclosing_type.clone(),
         line: 0,
         byte_offset: call.byte_offset,
+        ..Default::default()
     };
     let mut out = Vec::new();
     let mut cur = recv;

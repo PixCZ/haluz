@@ -12,9 +12,9 @@ use crate::ir::{
     normalize_type_name, split_top_level,
 };
 use crate::lang::{
-    LanguageLayer, callback_param_locals, compact_signature, constructor_call, decl_type_params,
-    element_lambda_locals, find_enclosing_scope, memo_receiver, method_ref, named,
-    named_child_count, node_span, node_text, project_element, receiver_link,
+    LanguageLayer, bind_typed_params, callback_param_locals, compact_signature, constructor_call,
+    decl_type_params, element_lambda_locals, field_chain, find_enclosing_scope, memo_receiver,
+    method_ref, named, named_child_count, node_span, node_text, project_element, receiver_link,
     resolve_bounded_type_ref, unwrap_parens, written_params, written_type, written_type_args,
 };
 
@@ -452,18 +452,15 @@ fn walk(
                         }
                         // 8.9.1: a constant runs the enum's constructor.
                         facts.calls.push(CallSite {
-                            type_args: Vec::new(),
-                            ref_args: 0,
                             callee_name: type_name.clone(),
-                            receiver: None,
                             args: c
                                 .child_by_field_name("arguments")
                                 .map(|a| parse_args(a, src))
                                 .unwrap_or_default(),
-                            enclosing_symbol: None,
                             enclosing_type: Some(type_name.clone()),
                             line: c.start_position().row + 1,
                             byte_offset: c.start_byte(),
+                            ..Default::default()
                         });
                     }
                 }
@@ -521,17 +518,15 @@ fn walk(
                     facts.symbols.push(SymbolDef {
                         name: name.to_string(),
                         owner_type: Some(type_name.clone()),
-                        trait_name: None,
                         kind: SymbolKind::Method,
-                        params: Vec::new(),
                         return_type: Some(resolve_bounded_type_ref(ty, &class_bounds)),
                         signature: format!("{ty} {name}()"),
                         span: node_span(fp),
-                        locals: Vec::new(),
                         decl: Decl {
                             modifiers: MOD_PUBLIC,
                             ..Default::default()
                         },
+                        ..Default::default()
                     });
                 }
             }
@@ -650,14 +645,13 @@ fn walk(
             facts.symbols.push(SymbolDef {
                 name,
                 owner_type: cur_type.map(str::to_string),
-                trait_name: None,
                 kind,
                 params,
                 return_type,
                 signature: sig,
                 span: node_span(node),
-                locals: Vec::new(),
                 decl,
+                ..Default::default()
             });
             // Annotations on the method and its parameters (`@GetMapping(value = "/x")`).
             let mut parts = |kinds: &[&str], sym| {
@@ -675,21 +669,8 @@ fn walk(
             if let Some(sym_idx) = cur_sym
                 && let Some(params_node) = node.child_by_field_name("parameters")
             {
-                let scope_span = node_span(node);
-                let decl_byte = node.start_byte();
-                for p in extract_params(params_node, src, type_bounds) {
-                    if !p.name.is_empty()
-                        && let Some(tr) = p.type_ref
-                        && tr.raw.trim() != "var"
-                    {
-                        facts.symbols[sym_idx].locals.push(LocalBinding {
-                            name: p.name,
-                            decl_byte,
-                            scope_span,
-                            source: TypeSource::Explicit(tr),
-                        });
-                    }
-                }
+                let params = extract_params(params_node, src, type_bounds);
+                bind_typed_params(node, params, &mut facts.symbols[sym_idx].locals);
             }
         }
         // `for (Storage s : all)`, `try (Storage t = ...)`, `o instanceof Storage m`.
@@ -704,15 +685,13 @@ fn walk(
                 && let Some(name) = node.child_by_field_name("name")
             {
                 facts.calls.push(CallSite {
-                    type_args: Vec::new(),
-                    ref_args: 0,
                     callee_name: "close".to_string(),
                     receiver: Some(ReceiverExpr::Ident(node_text(name, src).to_string())),
-                    args: Vec::new(),
                     enclosing_symbol: cur_sym,
                     enclosing_type: cur_type.map(str::to_string),
                     line: name.start_position().row + 1,
                     byte_offset: name.end_byte(),
+                    ..Default::default()
                 });
             }
             let ty = node
@@ -1042,15 +1021,13 @@ fn walk(
                     };
                 for (callee_name, at) in keys {
                     facts.calls.push(CallSite {
-                        type_args: Vec::new(),
-                        ref_args: 0,
                         callee_name,
                         receiver: Some(owner.clone()),
-                        args: Vec::new(),
                         enclosing_symbol: cur_sym,
                         enclosing_type: cur_type.map(str::to_string),
                         line: at.start_position().row + 1,
                         byte_offset: at.start_byte(),
+                        ..Default::default()
                     });
                 }
             }
@@ -1393,14 +1370,12 @@ fn lombok_symbol(
     SymbolDef {
         name,
         owner_type: Some(owner.to_string()),
-        trait_name: None,
         kind: SymbolKind::Method,
         params,
         return_type: Some(TypeRef::from_raw(ret)),
         signature: format!("{sig} // lombok"),
         span,
-        locals: Vec::new(),
-        decl: Default::default(),
+        ..Default::default()
     }
 }
 
@@ -1408,9 +1383,7 @@ fn one_param(name: &str, ty: &TypeRef) -> Vec<ParamDef> {
     vec![ParamDef {
         name: name.to_string(),
         type_ref: Some(ty.clone()),
-        is_variadic: false,
-        is_optional: false,
-        mode: "",
+        ..Default::default()
     }]
 }
 
@@ -1442,9 +1415,8 @@ fn push_builder(b: LombokBuilder, declared: &[String], facts: &mut FileFacts) {
         name: name.to_string(),
         kind: TypeKind::Class,
         supertypes,
-        fields: Vec::new(),
         span: b.span,
-        schema: None,
+        ..Default::default()
     };
     let (made, setter_ret, built) = match &b.superbuilder {
         Some(parent) => {
@@ -1586,14 +1558,11 @@ fn lombok_members(
             facts.symbols.push(SymbolDef {
                 name: "log".to_string(),
                 owner_type: Some(type_name.to_string()),
-                trait_name: None,
                 kind: SymbolKind::Variable,
-                params: Vec::new(),
                 return_type: Some(ty),
                 signature: format!("private static final {log_ty} log // lombok"),
                 span,
-                locals: Vec::new(),
-                decl: Default::default(),
+                ..Default::default()
             });
         }
     }
@@ -1931,11 +1900,9 @@ fn extract_params(
                     .child_by_field_name("type")
                     .map(|t| resolve_bounded_type_ref(node_text(t, src), type_bounds));
                 out.push(ParamDef {
-                    mode: "",
                     name,
                     type_ref,
-                    is_variadic: false,
-                    is_optional: false,
+                    ..Default::default()
                 });
             }
             "spread_parameter" => {
@@ -1952,11 +1919,10 @@ fn extract_params(
                     }
                 }
                 out.push(ParamDef {
-                    mode: "",
                     name,
                     type_ref,
                     is_variadic: true,
-                    is_optional: false,
+                    ..Default::default()
                 });
             }
             _ => {}
@@ -2196,13 +2162,7 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
                     field.to_string(),
                 ));
             }
-            let mut chain = Vec::new();
-            collect_field_chain(node, src, &mut chain);
-            if chain.is_empty() {
-                None
-            } else {
-                Some(ReceiverExpr::FieldChain(chain))
-            }
+            field_chain(node, src, "object", "field")
         }
         "method_invocation" => {
             if let Some(mapped) = mapped_by_reference(node, src) {
@@ -2502,23 +2462,6 @@ fn lambda_param_names(lambda: Node<'_>, src: &[u8]) -> Vec<String> {
             .map(|n| node_text(n, src).to_string())
             .collect(),
         _ => Vec::new(),
-    }
-}
-
-fn collect_field_chain(node: Node<'_>, src: &[u8], out: &mut Vec<String>) {
-    let node = unwrap_parens(node);
-    match node.kind() {
-        "this" => out.push("this".to_string()),
-        "identifier" => out.push(node_text(node, src).to_string()),
-        "field_access" => {
-            if let Some(obj) = node.child_by_field_name("object") {
-                collect_field_chain(obj, src, out);
-            }
-            if let Some(field) = node.child_by_field_name("field") {
-                out.push(node_text(field, src).to_string());
-            }
-        }
-        _ => {}
     }
 }
 
