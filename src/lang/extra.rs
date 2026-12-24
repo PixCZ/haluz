@@ -6,7 +6,7 @@ use tree_sitter::{Language, Node, Tree};
 
 use crate::ir::{
     ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LangId, LocalBinding, MOD_STATIC,
-    ParamDef, PrimitiveType, ReceiverExpr, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef,
+    ParamDef, PrimitiveType, ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef,
     TypeSource, normalize_type_name, split_top_level,
 };
 use crate::lang::{
@@ -1054,29 +1054,28 @@ fn walk_swift(
                             supertypes.push(norm);
                         }
                     }
-                    "class_body" | "protocol_body" => body = Some(ch),
+                    "class_body" | "enum_class_body" | "protocol_body" => body = Some(ch),
                     _ => {}
                 }
             }
-            if let Some(b) = body {
-                let mut bc = b.walk();
-                for m in b.named_children(&mut bc) {
-                    if m.kind() == "property_declaration"
-                        && let Some((fn_name, tr, _)) = swift_prop(m, src)
-                    {
-                        fields.push(FieldDef {
+            for m in body.into_iter().flat_map(named) {
+                fields.extend(
+                    swift_members(m, src, &tname)
+                        .into_iter()
+                        .map(|(n, t)| FieldDef {
                             init: None,
-                            name: fn_name,
-                            type_ref: tr,
+                            name: n,
+                            type_ref: t,
                             span: node_span(m),
-                        });
-                    }
-                }
+                        }),
+                );
             }
             facts.types.push(TypeDef {
                 name: tname.clone(),
                 kind: if node.kind() == "protocol_declaration" {
                     TypeKind::Interface
+                } else if body.is_some_and(|b| b.kind() == "enum_class_body") {
+                    TypeKind::Enum
                 } else {
                     TypeKind::Class
                 },
@@ -1100,6 +1099,7 @@ fn walk_swift(
             };
             let mut params = Vec::new();
             let mut return_type = None;
+            let mut bounds = Vec::new();
             let mut body = None;
             let mut c = node.walk();
             for ch in node.named_children(&mut c) {
@@ -1111,8 +1111,8 @@ fn walk_swift(
                         for sub in ch.named_children(&mut pc) {
                             match sub.kind() {
                                 "simple_identifier" => pname = node_text(sub, src).to_string(),
-                                "user_type" => ptr = Some(TypeRef::from_raw(node_text(sub, src))),
-                                _ => {}
+                                "parameter_modifiers" => {}
+                                _ => ptr = Some(swift_type(sub, src)),
                             }
                         }
                         params.push(ParamDef {
@@ -1123,9 +1123,18 @@ fn walk_swift(
                             is_optional: false,
                         });
                     }
-                    "user_type" => return_type = Some(TypeRef::from_raw(node_text(ch, src))),
+                    "type_parameters" | "type_constraints" => bounds.extend(swift_bounds(ch, src)),
                     "function_body" => body = Some(ch),
+                    k if k.ends_with("_type") => return_type = Some(swift_type(ch, src)),
                     _ => {}
+                }
+            }
+            // `<S: Store>(s: S)`: used as a `Store`.
+            let types = params.iter_mut().map(|p| &mut p.type_ref);
+            for t in types.chain([&mut return_type]).flatten() {
+                let name = normalize_type_name(&t.raw);
+                if let Some((_, bound)) = bounds.iter().find(|(n, _)| *n == name) {
+                    *t = bound.clone();
                 }
             }
             let sym_idx = facts.symbols.len();
@@ -1150,23 +1159,92 @@ fn walk_swift(
             }
             return;
         }
+        // A type's property or enum case: a symbol its accessors, observers and closures run in,
+        // so that a closure parameter in SwiftUI's `body` hides a property.
+        "property_declaration" | "enum_entry" if cur_sym.is_none() && cur_type.is_some() => {
+            let from = facts.symbols.len();
+            let cut = node.child_by_field_name("computed_value");
+            for (name, _) in swift_members(node, src, cur_type.unwrap_or_default()) {
+                facts.symbols.push(SymbolDef {
+                    name,
+                    owner_type: cur_type.map(str::to_string),
+                    trait_name: None,
+                    kind: SymbolKind::Variable,
+                    params: Vec::new(),
+                    // The field has it: `Endpoint.method(.get)` calls the function `method`.
+                    return_type: None,
+                    signature: compact_signature(src, node, cut.map(|c| c.start_byte())),
+                    span: node_span(node),
+                    locals: Vec::new(),
+                    decl: Default::default(),
+                });
+            }
+            let sym = (from < facts.symbols.len()).then_some(from);
+            for ch in named(node) {
+                walk_swift(ch, src, cur_type, sym, facts);
+            }
+            return;
+        }
         "property_declaration" => {
-            if let Some(sym_idx) = cur_sym
-                && let Some((name, tr, val)) = swift_prop(node, src)
-            {
-                let source = if let Some(t) = tr {
-                    Some(TypeSource::Explicit(t))
-                } else {
-                    val.and_then(|v| swift_infer(v, src))
-                };
-                if let Some(s) = source {
-                    facts.symbols[sym_idx].locals.push(LocalBinding {
-                        name,
-                        decl_byte: node.start_byte(),
-                        scope_span: find_enclosing_scope(node),
-                        source: s,
-                    });
+            let scope = find_enclosing_scope(node);
+            for (pat, tr, val) in swift_props(node, src) {
+                let end = val.map_or(pat.end_byte(), |v| v.end_byte());
+                let source = tr
+                    .map(TypeSource::Explicit)
+                    .or_else(|| val.and_then(|v| swift_infer(v, src)));
+                swift_bind(
+                    facts,
+                    cur_sym,
+                    &swift_bound(pat, true),
+                    source,
+                    end,
+                    scope,
+                    src,
+                );
+            }
+        }
+        "if_statement" | "guard_statement" | "while_statement" => {
+            swift_conditions(node, src, cur_sym, facts);
+        }
+        "for_statement" | "switch_entry" | "catch_block" => {
+            let pats = named(node)
+                .into_iter()
+                .filter(|k| matches!(k.kind(), "pattern" | "switch_pattern"));
+            let ids: Vec<Node<'_>> = pats
+                .flat_map(|p| swift_bound(p, node.kind() == "for_statement"))
+                .collect();
+            let source = (named(node).into_iter())
+                .find(|k| k.kind() == "type_annotation")
+                .map(|t| TypeSource::Explicit(swift_type(t, src)));
+            // The collection is read before the variable is bound.
+            let from = (node.child_by_field_name("collection"))
+                .or(ids.last().copied())
+                .map_or(node.start_byte(), |n| n.end_byte());
+            swift_bind(facts, cur_sym, &ids, source, from, node_span(node), src);
+        }
+        "lambda_literal" => {
+            let (at, scope) = (node.start_byte(), node_span(node));
+            let mut c = node.walk();
+            let captures = (node.child_by_field_name("captures").into_iter()).flat_map(named);
+            for item in captures {
+                if let (Some(n), Some(_)) = (
+                    item.child_by_field_name("name"),
+                    item.child_by_field_name("value"),
+                ) {
+                    swift_bind(facts, cur_sym, &[n], None, at, scope, src);
                 }
+            }
+            let ty = node.child_by_field_name("type");
+            let params = ty.into_iter().flat_map(named);
+            for p in params
+                .flat_map(named)
+                .filter(|p| p.kind() == "lambda_parameter")
+            {
+                let mut names: Vec<Node<'_>> = p.children_by_field_name("name", &mut c).collect();
+                let ty = names.pop_if(|n| n.kind() != "simple_identifier");
+                let source = ty.map(|t| TypeSource::Explicit(swift_type(t, src)));
+                let name = names.pop();
+                swift_bind(facts, cur_sym, name.as_slice(), source, at, scope, src);
             }
         }
         "call_expression" => {
@@ -1195,18 +1273,30 @@ fn walk_swift(
             } else if let Some(target) = callee
                 && target.kind() == "simple_identifier"
             {
-                // Inside a type a bare `save()` is an implicit `self.save()`.
+                // Inside a type a bare `save()` is an implicit `self.save()`, unless a local or
+                // parameter has the name (`array[0]` parses as a call too).
                 let mut call = plain_call(target, src, cur_type, cur_sym, node);
+                let name = node_text(target, src);
+                let at = node.start_byte();
+                let local = cur_sym.and_then(|i| facts.symbols.get(i)).is_some_and(|s| {
+                    s.params.iter().any(|p| p.name == name)
+                        || s.locals.iter().any(|l| {
+                            l.name == name
+                                && l.decl_byte < at
+                                && (l.scope_span.start_byte..=l.scope_span.end_byte).contains(&at)
+                        })
+                });
                 call.receiver = cur_type.map(|_| ReceiverExpr::This);
                 // `Order(n: 1)` also calls `Order.init`.
-                let name = node_text(target, src);
                 if name.starts_with(|c: char| c.is_uppercase()) {
                     let mut init = call.clone();
                     init.callee_name = "init".to_string();
                     init.receiver = Some(ReceiverExpr::Cast(normalize_type_name(name)));
                     facts.calls.push(init);
                 }
-                facts.calls.push(call);
+                if !local {
+                    facts.calls.push(call);
+                }
             } else if let Some(target) = callee
                 && target.kind() == "prefix_expression"
                 && target.child_by_field_name("operation").map(|o| o.kind()) == Some(".")
@@ -1226,30 +1316,204 @@ fn walk_swift(
     }
 }
 
-fn swift_prop<'a>(
+/// Each `name[: T][ = value]` of a property declaration (`let a = 1, b: Int = 2`).
+fn swift_props<'a>(
     node: Node<'a>,
     src: &[u8],
-) -> Option<(String, Option<TypeRef>, Option<Node<'a>>)> {
-    let name = node
-        .child_by_field_name("name")
-        .map(|n| node_text(n, src).to_string())?;
-    let mut tr = None;
+) -> Vec<(Node<'a>, Option<TypeRef>, Option<Node<'a>>)> {
+    let mut out: Vec<(Node<'a>, Option<TypeRef>, Option<Node<'a>>)> = Vec::new();
     let mut c = node.walk();
-    for ch in node.named_children(&mut c) {
-        if ch.kind() == "type_annotation" {
-            tr = Some(TypeRef::from_raw(
-                node_text(ch, src).trim_start_matches(':').trim(),
-            ));
+    let mut more = c.goto_first_child();
+    while more {
+        let (n, field) = (c.node(), c.field_name());
+        if field == Some("name") && n.kind() == "pattern" {
+            out.push((n, None, None));
+        } else if let Some(last) = out.last_mut() {
+            if n.kind() == "type_annotation" {
+                last.1 = Some(swift_type(n, src));
+            } else if field == Some("value") {
+                last.2 = Some(n);
+            }
+        }
+        more = c.goto_next_sibling();
+    }
+    out
+}
+
+/// The members type-body item `node` declares, with their types: properties, and an enum's
+/// cases, which are values of `owner`.
+fn swift_members(node: Node<'_>, src: &[u8], owner: &str) -> Vec<(String, Option<TypeRef>)> {
+    let text = |n: Node<'_>| node_text(n, src).to_string();
+    match node.kind() {
+        "enum_entry" => {
+            let mut c = node.walk();
+            (node.children_by_field_name("name", &mut c))
+                .map(|n| (text(n), Some(TypeRef::from_raw(owner))))
+                .collect()
+        }
+        "property_declaration" => (swift_props(node, src).into_iter())
+            .flat_map(|(pat, tr, _)| {
+                let ids = swift_bound(pat, true);
+                // `let (a, b): (A, B)`: the written type is no single name's.
+                let tr = tr.filter(|_| ids.len() == 1);
+                ids.into_iter().map(move |n| (text(n), tr.clone()))
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// A written type; `any P` and `some P` are used as a `P`.
+fn swift_type(node: Node<'_>, src: &[u8]) -> TypeRef {
+    let t = node_text(node, src).trim_start_matches(':').trim();
+    let bare = t.trim_end_matches(['?', '!']).trim_matches(['(', ')']);
+    TypeRef::from_raw(
+        (bare.strip_prefix("any "))
+            .or_else(|| bare.strip_prefix("some "))
+            .unwrap_or(t),
+    )
+}
+
+/// The type parameters `node` (`<S: Store>`, `where S: Store`) bounds, each with its bound.
+fn swift_bounds(node: Node<'_>, src: &[u8]) -> Vec<(String, TypeRef)> {
+    (named(node).into_iter())
+        .flat_map(|c| match c.kind() {
+            "type_constraint" => named(c),
+            _ => vec![c],
+        })
+        .filter_map(|c| {
+            let bound = c.child_by_field_name("name")?;
+            let name = c.named_child(0).filter(|n| n.id() != bound.id())?;
+            Some((node_text(name, src).to_string(), swift_type(bound, src)))
+        })
+        .collect()
+}
+
+/// The names pattern `node` binds: `let x`, `(a, b)` and `let .f(x)` where `binds` or a `let`
+/// says so; the case name of `.f(..)` and a compared expression are none.
+fn swift_bound(node: Node<'_>, binds: bool) -> Vec<Node<'_>> {
+    if let Some(n) = node.child_by_field_name("bound_identifier") {
+        return vec![n];
+    }
+    let kids = named(node);
+    let binds = binds || kids.iter().any(|k| k.kind() == "value_binding_pattern");
+    if binds
+        && node
+            .child(0)
+            .is_some_and(|k| k.kind() == "simple_identifier")
+    {
+        return kids.into_iter().take(1).collect();
+    }
+    (kids.into_iter())
+        .filter(|k| k.kind() == "pattern")
+        .flat_map(|k| swift_bound(k, binds))
+        .collect()
+}
+
+/// Binds `names` from byte `at` to the end of `scope`: one of unknown type still hides a
+/// property of its name.
+fn swift_bind(
+    facts: &mut FileFacts,
+    cur_sym: Option<usize>,
+    names: &[Node<'_>],
+    source: Option<TypeSource>,
+    at: usize,
+    scope: Span,
+    src: &[u8],
+) {
+    let Some(sym) = cur_sym.and_then(|i| facts.symbols.get_mut(i)) else {
+        return;
+    };
+    let source = source.filter(|_| names.len() == 1);
+    let [first, ..] = names else {
+        return;
+    };
+    // `guard let x = x`, `let x = self.x`: what `x` means without the binding.
+    let own = match &source {
+        Some(TypeSource::Alias(n)) => Some(n),
+        Some(TypeSource::FieldAccess { receiver, field }) => {
+            (*receiver == ReceiverExpr::This).then_some(field)
+        }
+        _ => None,
+    };
+    if own.is_some_and(|n| n == node_text(*first, src)) {
+        return;
+    }
+    for n in names {
+        sym.locals.push(LocalBinding {
+            name: node_text(*n, src).to_string(),
+            decl_byte: at,
+            scope_span: scope,
+            source: source.clone().unwrap_or(TypeSource::Opaque),
+        });
+    }
+}
+
+/// The names the conditions of an `if`, `while` or `guard` bind, each from the end of its value:
+/// up to the `else`, or for a `guard` past it. `if let x` is the outer `x`, unwrapped.
+fn swift_conditions(node: Node<'_>, src: &[u8], cur_sym: Option<usize>, facts: &mut FileFacts) {
+    let kids: Vec<Node<'_>> = {
+        let mut c = node.walk();
+        node.children(&mut c).collect()
+    };
+    let guard = node.kind() == "guard_statement";
+    let own = Span {
+        end_byte: (kids.iter().find(|k| k.kind() == "else"))
+            .map_or(node.end_byte(), |e| e.start_byte()),
+        ..node_span(node)
+    };
+    let (mut names, mut binds, mut plain, mut ty) = (Vec::new(), false, true, None);
+    for (i, k) in kids.iter().enumerate() {
+        match k.kind() {
+            "case" => (binds, plain) = (false, false),
+            "value_binding_pattern" => binds = true,
+            "simple_identifier"
+                if node.field_name_for_child(i as u32) == Some("bound_identifier") =>
+            {
+                names.push(*k);
+            }
+            "pattern" => {
+                names.extend(swift_bound(*k, binds));
+                plain = false;
+            }
+            "type_annotation" => ty = Some(TypeSource::Explicit(swift_type(*k, src))),
+            "=" => {
+                let Some(v) = kids.get(i + 1) else { break };
+                let source = ty.take().or_else(|| swift_infer(*v, src)).filter(|_| plain);
+                let end = v.end_byte();
+                swift_bind(facts, cur_sym, &names, source.clone(), end, own, src);
+                if guard {
+                    let (at, scope) = (node.end_byte(), find_enclosing_scope(node));
+                    swift_bind(facts, cur_sym, &names, source, at, scope, src);
+                }
+                (binds, plain) = (false, true);
+                names.clear();
+            }
+            "," => names.clear(),
+            _ => {}
         }
     }
-    let val = node.child_by_field_name("value");
-    Some((name, tr, val))
 }
 
 fn swift_infer(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
     // `try Storage()` / `await Storage.make()` have the type of the wrapped call.
     if matches!(node.kind(), "try_expression" | "await_expression") {
         return swift_infer(node.child_by_field_name("expr")?, src);
+    }
+    if node.kind() == "simple_identifier" {
+        return Some(TypeSource::Alias(node_text(node, src).to_string()));
+    }
+    if node.kind() == "navigation_expression" {
+        let suffix = node.child_by_field_name("suffix")?;
+        return Some(TypeSource::FieldAccess {
+            receiver: chain_receiver(node.child_by_field_name("target")?, src, "target", "suffix")?,
+            field: node_text(suffix, src).trim_start_matches('.').to_string(),
+        });
+    }
+    // `x as? T`: a `T`.
+    if node.kind() == "as_expression" {
+        let ty = node.child_by_field_name("name")?;
+        return Some(TypeSource::Explicit(swift_type(ty, src)));
     }
     // `Storage.create(5)`: the return type of a call on a receiver.
     if node.kind() == "call_expression"
@@ -1405,6 +1669,16 @@ fn walk_dart(
             let on =
                 (node.child_by_field_name("class")).map(|t| normalize_type_name(node_text(t, src)));
             let ext = (node.child_by_field_name("name")).map(|n| node_text(n, src).to_string());
+            if let Some(name) = &ext {
+                facts.types.push(TypeDef {
+                    name: name.clone(),
+                    kind: TypeKind::Class,
+                    supertypes: Vec::new(),
+                    fields: Vec::new(),
+                    span: node_span(node),
+                    schema: None,
+                });
+            }
             if let (Some(on), Some(body)) = (on, node.child_by_field_name("body")) {
                 let from = facts.symbols.len();
                 walk_dart(body, src, Some(&on), None, facts);
@@ -1413,6 +1687,19 @@ fn walk_dart(
                 }
             }
             return;
+        }
+        "type_alias" => {
+            let name = named(node)
+                .into_iter()
+                .find(|k| k.kind() == "type_identifier");
+            facts.types.extend(name.map(|n| TypeDef {
+                name: node_text(n, src).to_string(),
+                kind: TypeKind::TypeAlias,
+                supertypes: Vec::new(),
+                fields: Vec::new(),
+                span: node_span(node),
+                schema: None,
+            }));
         }
         "import_specification" | "library_export" | "part_directive" | "part_of_directive" => {
             dart_directive(node, src, facts);
@@ -1469,7 +1756,9 @@ fn walk_dart(
                     if ch.kind() == "initialized_variable_declaration"
                         && let Some(n) = ch.child_by_field_name("name")
                         && let Some(s) = declared
-                            .map(|t| TypeSource::Explicit(TypeRef::from_raw(node_text(t, src))))
+                            .map(|t| {
+                                dart_type(t, src).map_or(TypeSource::Opaque, TypeSource::Explicit)
+                            })
                             .or_else(|| {
                                 ch.child_by_field_name("value")
                                     .and_then(|val| dart_infer(val, src))
@@ -1594,6 +1883,29 @@ fn walk_dart(
                 }
             }
         }
+        // `const X(..)`, `new X.named(..)`: the call `X(..)`, `X.named(..)` without the keyword.
+        "const_object_expression" | "new_expression" => {
+            if let Some(t) = node.child_by_field_name("type") {
+                let mut path: Vec<Node<'_>> = named(t);
+                path.extend(node.child_by_field_name("constructor"));
+                path.retain(|k| matches!(k.kind(), "type_identifier" | "identifier"));
+                if let Some(last) = path.pop() {
+                    let mut call = plain_call(last, src, cur_type, cur_sym, node);
+                    let of: Vec<String> = path
+                        .iter()
+                        .map(|k| node_text(*k, src).to_string())
+                        .collect();
+                    call.receiver = match of.as_slice() {
+                        [] => None,
+                        [one] => Some(ReceiverExpr::Ident(one.clone())),
+                        _ => Some(ReceiverExpr::FieldChain(of)),
+                    };
+                    let args = node.child_by_field_name("arguments");
+                    call.args = args.map(|a| ident_args(a, src)).unwrap_or_default();
+                    facts.calls.push(call);
+                }
+            }
+        }
         "cascade" => {
             // `a..b()..c()`: every section is called on `a`; `..b().c()` calls `c` on `b()`.
             let target = node.named_child(0).and_then(|t| dart_recv(t, src));
@@ -1709,9 +2021,9 @@ fn dart_symbol(
     }
     let return_type = match (ctor, cur_type) {
         (true, Some(t)) => Some(TypeRef::from_raw(t)),
-        _ => {
-            (fsig.child_by_field_name("return_type")).map(|t| TypeRef::from_raw(node_text(t, src)))
-        }
+        _ => (fsig.child_by_field_name("return_type"))
+            .filter(|t| node_text(*t, src) != "dynamic")
+            .map(|t| TypeRef::from_raw(node_text(t, src))),
     };
     let sym_idx = facts.symbols.len();
     facts.symbols.push(SymbolDef {
@@ -1739,6 +2051,57 @@ fn dart_param_list(node: Node<'_>) -> Option<Node<'_>> {
     (node.children_by_field_name("parameters", &mut c)).find(|p| p.kind() != "type_parameters")
 }
 
+/// The written type `t` of a variable: a type parameter in scope is its bound, or not known.
+fn dart_type(t: Node<'_>, src: &[u8]) -> Option<TypeRef> {
+    let name = node_text(t, src).trim_end_matches('?');
+    let mut up = t.parent().filter(|_| name.chars().all(is_ident));
+    while let Some(n) = up {
+        let mut c = n.walk();
+        let of_fn = dart_signature(n).into_iter().flat_map(named);
+        let own = n
+            .child_by_field_name("type_parameters")
+            .into_iter()
+            .chain(of_fn);
+        let param = (own.chain(n.children_by_field_name("parameters", &mut c)))
+            .filter(|k| k.kind() == "type_parameters")
+            .flat_map(named)
+            .find(|p| {
+                p.child_by_field_name("name")
+                    .is_some_and(|n| node_text(n, src) == name)
+            });
+        if let Some(p) = param {
+            let bound = named(p).into_iter().find(|k| k.kind() == "type")?;
+            return Some(TypeRef::from_raw(node_text(bound, src)));
+        }
+        up = n.parent();
+    }
+    Some(TypeRef::from_raw(node_text(t, src)))
+}
+
+/// `ref.read(p)`: the resolver takes these method names for ones that return their receiver
+/// (Rust's `lock().unwrap()`), which no Dart library does.
+// shortcut: hides a repository's own `read()` too; drop this once `PASSTHROUGH` skips Dart.
+fn dart_untyped_lookup(f: Node<'_>, src: &[u8]) -> bool {
+    f.child_by_field_name("property")
+        .is_some_and(|m| matches!(node_text(m, src), "read" | "write" | "lock" | "unwrap"))
+}
+
+/// The type `context.read<T>()` gives: what provider, bloc and Riverpod look `T` up by.
+// shortcut: by name, `read`, `watch` and `of` only; other generic calls need a declaration.
+fn dart_lookup(call: Node<'_>, src: &[u8]) -> Option<String> {
+    let f = call
+        .child_by_field_name("function")
+        .filter(|f| f.kind() == "instantiation_expression")?;
+    let method = f
+        .child_by_field_name("function")?
+        .child_by_field_name("property")?;
+    let args = named(f.child_by_field_name("type_arguments")?);
+    match (node_text(method, src), args.as_slice()) {
+        ("read" | "watch" | "of", [one]) => Some(node_text(*one, src).to_string()),
+        _ => None,
+    }
+}
+
 /// Typed and untyped parameters, the optional `[..]` and named `{..}` ones included; a
 /// `this.f` parameter is the field itself, left to the field.
 fn dart_params(list: Node<'_>, src: &[u8], out: &mut Vec<ParamDef>) {
@@ -1755,7 +2118,8 @@ fn dart_params(list: Node<'_>, src: &[u8], out: &mut Vec<ParamDef>) {
                     mode: "",
                     name: node_text(pn, src).to_string(),
                     type_ref: (p.named_child(0).filter(|c| c.kind() == "type"))
-                        .map(|t| TypeRef::from_raw(node_text(t, src))),
+                        .filter(|t| node_text(*t, src).trim_end_matches('?') != "dynamic")
+                        .and_then(|t| dart_type(t, src)),
                     is_variadic: false,
                     is_optional: false,
                 });
@@ -1898,7 +2262,13 @@ fn dart_infer(val: Node<'_>, src: &[u8]) -> Option<TypeSource> {
             field: node_text(val.child_by_field_name("property")?, src).to_string(),
         }),
         "call_expression" => {
+            if let Some(t) = dart_lookup(val, src) {
+                return Some(TypeSource::Explicit(TypeRef::from_raw(&t)));
+            }
             let f = dart_callee(val)?;
+            if dart_untyped_lookup(f, src) {
+                return Some(TypeSource::Opaque);
+            }
             let arg_count = named_child_count(val.child_by_field_name("arguments"));
             match f.kind() {
                 // `Storage.create(5)`, `Foo.named()`, `p.Foo()`: the return type of a call on a
@@ -1971,7 +2341,13 @@ fn dart_recv_uncached(n: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
             Some(ReceiverExpr::Element(Arc::new(b)))
         }
         "call_expression" => {
+            if let Some(t) = dart_lookup(n, src) {
+                return Some(ReceiverExpr::Cast(normalize_type_name(&t)));
+            }
             let f = dart_callee(n)?;
+            if dart_untyped_lookup(f, src) {
+                return Some(ReceiverExpr::Unknown);
+            }
             let arg_count = named_child_count(n.child_by_field_name("arguments"));
             let (receiver, method) = match f.kind() {
                 "member_expression" | "null_aware_member_expression" => {

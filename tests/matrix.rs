@@ -10686,6 +10686,100 @@ struct S {
             "",
         )],
     },
+    // A binding named like a property hides it, whether or not its type is known.
+    Case {
+        lang: "swift-shadowed-property",
+        files: &[(
+            "a.swift",
+            r#"struct SBox { func area() -> Int { 1 } }
+struct SDisc { func area() -> Int { 2 } }
+class SHost {
+    var box: SBox = SBox()
+    func own() -> Int { return box.area() } // s-own
+    func local(d: SDisc) -> Int { let box = d; return box.area() } // s-let
+    func ifLet(d: SDisc?) -> Int { if let box = d { return box.area() } // s-if
+        return box.area() } // s-after
+    func guardLet(d: SDisc?) -> Int { guard let box = d else { return 0 }
+        return box.area() } // s-guard
+    func forIn(ds: [SDisc]) { for box in ds { _ = box.area() } } // s-for
+    func closure(ds: [SDisc]) { ds.forEach { box in _ = box.area() } } // s-closure
+    func ifCase(r: Result<SDisc, Error>) {
+        if case .success(let box) = r { _ = box.area() } // s-case
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("SBox.area", "s-own", "exact: SBox"),
+            Has("SBox.area", "s-after", "exact: SBox"),
+            Has("SDisc.area", "s-let", "exact: SDisc"),
+            Has("SDisc.area", "s-if", "exact: SDisc"),
+            Has("SDisc.area", "s-guard", "exact: SDisc"),
+            Not("SBox.area", "s-let", ""),
+            Not("SBox.area", "s-if", ""),
+            Not("SBox.area", "s-guard", ""),
+            Not("SBox.area", "s-for", "exact"),
+            Not("SBox.area", "s-closure", "exact"),
+            Not("SBox.area", "s-case", "exact"),
+            Has("area", "s-for", "unresolved"),
+            Has("area", "s-closure", "unresolved"),
+            Has("area", "s-case", "unresolved"),
+        ],
+    },
+    // An enum's cases, properties, methods and nested types are its members.
+    Case {
+        lang: "swift-enum-members",
+        files: &[(
+            "a.swift",
+            r#"enum ERoute {
+    case home
+    case profile(id: String)
+    static let limit = 40
+    var title: String { return "t" }
+    func open() {}
+    static func parse(_ s: String) -> ERoute { return .profile(id: s) } // e-implicit
+    struct Options { func apply() {} }
+}
+func e1(r: ERoute) { r.open() } // e-open
+func e2(o: ERoute.Options) { o.apply() } // e-apply
+func e3() -> ERoute { return ERoute.profile(id: "2") } // e-case
+func e4() -> Int { return ERoute.limit } // e-limit
+"#,
+        )],
+        checks: &[
+            Def("ERoute.home", "a.swift:2"),
+            Def("ERoute.title", "a.swift:5"),
+            Has("ERoute.open", "e-open", "exact: ERoute"),
+            Def("ERoute.parse", "a.swift:7"),
+            Has("Options.apply", "e-apply", "exact"),
+            Has("ERoute.profile", "e-case", "exact"),
+            Has("ERoute.limit", "e-limit", "exact"),
+        ],
+    },
+    // Stored and computed properties are defs, and what `body` calls is called by `body`.
+    Case {
+        lang: "swift-property-defs",
+        files: &[(
+            "a.swift",
+            r#"struct PView {
+    let name: String
+    private var expanded = false
+    var body: String { return pbadge() } // p-body
+    private var header: String { return name }
+}
+func pbadge() -> String { return "" }
+"#,
+        )],
+        checks: &[
+            Out("a.swift", "PView"),
+            Out("a.swift", "let name: String"),
+            Out("a.swift", "var expanded"),
+            Out("a.swift", "var body: String"),
+            Def("body", "a.swift:4"),
+            Def("PView.header", "a.swift:5"),
+            Out("pbadge", "in `PView.body`"),
+        ],
+    },
     Case {
         lang: "ts-same-named-classes",
         files: &[
@@ -17431,6 +17525,75 @@ void use() {
             Has("ticker", "/*global*/", "exact"),
             Not("ticker", "/*param*/", ""),
             Not("ticker", "/*local*/", ""),
+        ],
+    },
+    // `context.read<T>()` is a `T`; an untyped `read` and `dynamic` name no type.
+    Case {
+        lang: "dart-provider-lookup",
+        files: &[(
+            "a.dart",
+            r#"import 'package:provider/provider.dart';
+class LCounter { void lup() {} }
+class LTimer { void lup() {} }
+void l1(BuildContext context) => context.read<LCounter>().lup(); // l-read
+void l2(BuildContext context) => context.watch<LCounter>().lup(); // l-watch
+void l3(BuildContext context) => Provider.of<LCounter>(context).lup(); // l-of
+void l4(BuildContext context) { final c = context.read<LCounter>(); c.lup(); } // l-local
+void l5(Ref ref) => ref.read(provider).lup(); // l-untyped
+void l6(dynamic d) => d.lup(); // l-dynamic
+void l8<T extends LCounter>(T t) => t.lup(); // l-bound
+dynamic lmake() => LCounter();
+void l9() => lmake().lup(); // l-ret
+"#,
+        )],
+        checks: &[
+            Has("LCounter.lup", "l-read", "exact: LCounter"),
+            Has("LCounter.lup", "l-watch", "exact: LCounter"),
+            Has("LCounter.lup", "l-of", "exact: LCounter"),
+            Has("LCounter.lup", "l-local", "exact: LCounter"),
+            Has("LCounter.lup", "l-bound", "exact: LCounter"),
+            Not("LTimer.lup", "l-read", ""),
+            Has("lup", "l-untyped", "unresolved"),
+            Has("lup", "l-dynamic", "unresolved"),
+            Has("lup", "l-ret", "unresolved"),
+        ],
+    },
+    // Typedefs and named extensions are defs.
+    Case {
+        lang: "dart-typedef-extension-defs",
+        files: &[(
+            "a.dart",
+            r#"typedef TReducer = int Function(int);
+extension TIntX on int { int twice() => this * 2; }
+int tApply(TReducer f) => f(1).twice(); // t-use
+"#,
+        )],
+        checks: &[
+            Def("TReducer", "a.dart:1"),
+            Has("TReducer", "t-use", "exact"),
+            Def("TIntX", "a.dart:2"),
+            Def("TIntX.twice", "a.dart:2"),
+            Out("a.dart", "TIntX"),
+        ],
+    },
+    // `const X()` and `new X.named()` construct X.
+    Case {
+        lang: "dart-const-construction",
+        files: &[(
+            "a.dart",
+            r#"class CDialog { const CDialog(); const CDialog.empty(); }
+void cshow(Object o) {}
+void c1() { cshow(const CDialog()); } // c-const
+void c2() { cshow(const CDialog.empty()); } // c-named
+void c3() { cshow(new CDialog()); } // c-new
+"#,
+        )],
+        checks: &[
+            Has("CDialog", "c-const", "exact"),
+            Has("CDialog", "c-named", "exact"),
+            Has("CDialog", "c-new", "exact"),
+            Has("CDialog.empty", "c-named", "exact: CDialog"),
+            Not("CDialog.empty", "c-const", ""),
         ],
     },
     // A blanket impl of a trait the call's file does not name hides no `Deref` step.
