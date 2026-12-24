@@ -743,6 +743,21 @@ pub(super) fn solve(
             .filter(|(_, (_, mm))| k.elem_methods.contains(mm))
             .map(|&(b, (e, _))| (b, e)),
     );
+    let need_made: Relation<(Id, Id)> = Relation::from_iter(
+        (need_call.iter())
+            .filter(|(_, (_, mm))| *mm == k.create)
+            .map(|&(b, (e, _))| (b, e)),
+    );
+    let with_args: Relation<Id> = Relation::from_iter(
+        (f.targ.iter())
+            .filter(|((_, i), _)| *i == 0)
+            .map(|((t, _), _)| *t),
+    );
+    let need_second: Relation<(Id, Id)> = Relation::from_iter(
+        (need_field.iter())
+            .filter(|(_, (_, fl))| *fl == k.second)
+            .map(|&(b, (e, _))| (b, e)),
+    );
     let need_pass: Relation<(Id, Id)> = Relation::from_iter(
         need_call
             .iter()
@@ -901,6 +916,11 @@ pub(super) fn solve(
     let declared_t: Relation<Id> = Relation::from_iter(
         (f.head.iter())
             .filter(|&&(_, h)| set(&type_decl, h))
+            .map(|&(t, _)| t),
+    );
+    let own_second: Relation<Id> = Relation::from_iter(
+        (f.head.iter())
+            .filter(|&&(_, h)| k.cxx && get(&field_t, (h, k.second)).next().is_some())
             .map(|&(t, _)| t),
     );
     let pairs: Relation<(Id, ())> = Relation::from_iter(
@@ -1126,6 +1146,10 @@ pub(super) fn solve(
     let cb_sym = it.variable::<((Id, usize, usize), Id)>("callback_of_method");
     let elem_field_at = it.variable::<(Id, Id)>("element_getter_of_type");
     let elem_field_out = it.variable::<(Id, Id)>("element_getter_of_outside_type");
+    let made_at = it.variable::<(Id, Id)>("create_at_type");
+    let second_at = it.variable::<(Id, Id)>("second_of_type");
+    let bare_ret = it.variable::<(Id, (Id, Id))>("returns_a_bare_type");
+    let same_at = it.variable::<((Id, Id), Id)>("returns_its_template");
     let pair_at = it.variable::<(Id, (Id, usize))>("pair_callback_on_type");
     let pair_arg = it.variable::<((Id, usize), Id)>("pair_callback_type_arg");
     // (C# is typed after the loop, by `terms`.)
@@ -1322,6 +1346,24 @@ pub(super) fn solve(
         });
         cb_sym.from_join(&cb_at_h, &method_sym, |_, &(e, i, j), &s| ((s, i, j), e));
         et.from_join(&cb_sym, &cb_arg, |_, &e, &t| (e, t));
+        // C++: `QSharedPointer<Db>::create()` of an outside template is one; `it->second` of a
+        // map's iterator or a pair, which has the map's or the pair's type here, is its value.
+        // ExprType(e, t) <- Flag(5), Need(e), ECall(e, b, "create"), ExprType(b, t),
+        //     !TypeDecl(head(t)).
+        // ExprType(e, t) <- Flag(5), Need(e), EField(e, b, "second"), ExprType(b, t),
+        //     !FieldT(head(t), "second", _).
+        // A template's method that gives the template (`static Ptr<T> create()`, whose result
+        // the extractor writes as a bare `Ptr`) keeps the receiver's arguments.
+        // ExprType(e, t) <- Flag(5), RetOf(e, t, r, _), (head(r) == head(t)), !Targ(r, 0, _).
+        if k.cxx {
+            bare_ret.from_antijoin(&ret_of_r, &with_args, |&r, &p| (r, p));
+            same_at.from_join(&bare_ret, &f.head, |_, &(e, t), &h| ((t, h), e));
+            et.from_join(&same_at, &f.head_pair, |&(t, _), &e, _| (e, t));
+            made_at.from_join(&et, &need_made, |_, &t, &e| (t, e));
+            et.from_antijoin(&made_at, &declared_t, |&t, &e| (e, t));
+            second_at.from_join(&et, &need_second, |_, &t, &e| (t, e));
+            et.from_antijoin(&second_at, &own_second, |&t, &e| (e, t));
+        }
         // Dart: `xs.first` (`.last`, `.single`) of an outside collection is an element.
         // ExprType(e, el) <- Flag(dart), Need(e), EField(e, b, f), ElemField(f), ExprType(b, t),
         //     !TypeDecl(head(t)), let Some(el) = elem(t).
@@ -1491,7 +1533,18 @@ pub(super) fn solve(
             import_in.contains(&(top, n))
         }),
     };
-    let undeclared_head = |b: Id| get(&expr_head, b).any(|h| !set(&type_decl, h));
+    // C++: what an outside template gives may be its argument (`v.begin()` of `vector<Db>`): not
+    // so for one of no repository type.
+    // OutsideOnly(t) <- !Flag(5) or !(Targ(t, _, a), TypeDecl(head(a))).
+    let holds_own = |b: Id| {
+        k.cxx
+            && get(&expr_type, b).any(|t| {
+                (0..4).any(|i| {
+                    get(&f.targ, (t, i)).any(|a| get(&f.head, a).any(|h| set(&type_decl, h)))
+                })
+            })
+    };
+    let undeclared_head = |b: Id| get(&expr_head, b).any(|h| !set(&type_decl, h)) && !holds_own(b);
     let mut ext_seed: Vec<(Id, ())> = Vec::new();
     // Ext(e) <- !Flag(only), Need(e), ECallFree(e, m), EAt(e, s, _), !LocalName(s, m),
     //     !ParamName(s, m), !FnDef(m, _), !TypeDecl(m).
@@ -1610,13 +1663,31 @@ pub(super) fn solve(
         Relation::from_iter(inp.call_recv.iter().map(|&(c, e)| (e, c)));
     let recv_t = Relation::from_join(&recv_by_e, &expr_type, |_, &c, &t| (t, c));
     let mut recv_ty: Vec<(Id, Id)> = Vec::new();
+    // C++: `p->m()` on a repository's own smart pointer (a template with an `operator->`) calls
+    // what it points to, read as its element. Without arguments (`this`, a plain class) it stays.
+    // no RecvTy(c, h) <- !DotCall(c), CallRecv(c, e), ExprType(e, t), (h == head(t)),
+    //     Targ(t, 0, _), Defines(h, "operator->").
+    let recv_of: HashMap<Id, Id> = inp.call_recv.iter().copied().collect();
+    let arrow = |c: Id, h: Id| {
+        k.cxx
+            && !k.dot_calls.contains(&c)
+            && set(&defines, (h, k.arrow))
+            && !set(&defines, (h, m))
+            && recv_of.get(&c).is_some_and(|&e| {
+                get(&expr_type, e).any(|t| set(&with_args, t) && get(&f.head, t).any(|x| x == h))
+            })
+    };
     for &(t, c) in recv_t.iter() {
         match get(&f.wrapper, t)
             .next()
             .filter(|_| k.own_clone || k.dot_calls.contains(&c))
         {
             Some(w) => recv_ty.push((c, w)),
-            None => recv_ty.extend(get(&f.head, t).filter(|&h| h != k.empty).map(|h| (c, h))),
+            None => recv_ty.extend(
+                get(&f.head, t)
+                    .filter(|&h| h != k.empty && !arrow(c, h))
+                    .map(|h| (c, h)),
+            ),
         }
     }
     // Rust facts drop `v[i]` (`let g = &self.globs[i]`): a receiver typed as a collection may
@@ -1626,7 +1697,6 @@ pub(super) fn solve(
     // Dart writes an element as one (`xs[i]`, `await f`, for-in): not so. Rust: a type name
     // (`Vec::<Order>::new()`) is no value to index.
     // RecvTy(c, h) <- Flag(only), CallRecv(c, e), !(Flag(4), TypeRef(e)), ExprType(e, t), ...
-    let recv_of: HashMap<Id, Id> = inp.call_recv.iter().copied().collect();
     let name_of: HashMap<Id, Id> = inp.e_name.iter().copied().collect();
     let type_ref =
         |e: Id| (name_of.get(&e)).is_some_and(|&n| bare_name(e) && is_type_name(ty_name(e, n)));
@@ -1636,7 +1706,7 @@ pub(super) fn solve(
     if k.only && !k.dart && !k.csharp {
         let rt = Relation::from_iter(
             (recv_t.iter().copied())
-                .filter(|&(t, _)| !get(&f.head, t).any(|h| set(&type_decl, h)))
+                .filter(|&(t, c)| !get(&f.head, t).any(|h| set(&type_decl, h) && !arrow(c, h)))
                 .filter(|&(_, c)| !k.own_coll.contains(&name_of_call(c)))
                 // Rust: an implied site's receiver is written out.
                 .filter(|&(_, c)| !k.trait_supers || !inp.implied.contains_key(&c))

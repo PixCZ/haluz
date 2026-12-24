@@ -356,10 +356,15 @@ fn collect_top_level_var(lang: LangId, node: Node<'_>, src: &[u8], out: &mut Vec
                     && (t.child_by_field_name("body").is_none()
                         || t.child_by_field_name("name").is_some())
             });
+            // `typedef struct item { .. } item;` is the type `item` already.
+            let tag = (node.child_by_field_name("type"))
+                .filter(|t| t.child_by_field_name("body").is_some())
+                .and_then(|t| t.child_by_field_name("name"));
             if plain
                 && let Some(name) = node
                     .child_by_field_name("declarator")
                     .filter(|d| d.kind() == "type_identifier")
+                    .filter(|d| tag.is_none_or(|t| node_text(t, src) != node_text(*d, src)))
             {
                 push(name, node, "");
             }
@@ -380,8 +385,31 @@ fn collect_top_level_var(lang: LangId, node: Node<'_>, src: &[u8], out: &mut Vec
             }
         }
         (LangId::C | LangId::Cpp, "preproc_def") => {
-            if let Some(name) = node.child_by_field_name("name") {
+            // An include guard (`#ifndef API_H` / `#define API_H`) is no constant.
+            let guard = (node.parent())
+                .filter(|p| {
+                    p.kind() == "preproc_ifdef" && node.child_by_field_name("value").is_none()
+                })
+                .and_then(|p| p.child_by_field_name("name"));
+            if let Some(name) = (node.child_by_field_name("name"))
+                .filter(|n| guard.is_none_or(|g| node_text(g, src) != node_text(*n, src)))
+            {
                 push(name, node, "");
+            }
+        }
+        // `#ifndef API_H .. #endif`, `extern "C" { .. }`: what they hold is top level.
+        (
+            LangId::C | LangId::Cpp,
+            "preproc_ifdef"
+            | "preproc_if"
+            | "preproc_else"
+            | "preproc_elif"
+            | "preproc_elifdef"
+            | "linkage_specification"
+            | "declaration_list",
+        ) => {
+            for child in named(node) {
+                collect_top_level_var(lang, child, src, out);
             }
         }
         (LangId::C | LangId::Cpp, "declaration") => {
@@ -389,14 +417,27 @@ fn collect_top_level_var(lang: LangId, node: Node<'_>, src: &[u8], out: &mut Vec
             for mut d in node.children_by_field_name("declarator", &mut c) {
                 // `int *p = 0;` nests the name under init/pointer/array declarators; a
                 // `function_declarator` is a prototype, not a variable.
-                while matches!(
-                    d.kind(),
-                    "init_declarator" | "pointer_declarator" | "array_declarator"
-                ) {
-                    match d.child_by_field_name("declarator") {
-                        Some(inner) => d = inner,
-                        None => break,
-                    }
+                loop {
+                    let inner = d.child_by_field_name("declarator");
+                    d = match (d.kind(), inner) {
+                        (
+                            "init_declarator" | "pointer_declarator" | "array_declarator",
+                            Some(i),
+                        ) => i,
+                        // `void (*on_free)(void *);`: a pointer to a function is a variable.
+                        ("function_declarator", Some(i))
+                            if i.kind() == "parenthesized_declarator" =>
+                        {
+                            match i
+                                .named_child(0)
+                                .filter(|p| p.kind() == "pointer_declarator")
+                            {
+                                Some(p) => p,
+                                None => break,
+                            }
+                        }
+                        _ => break,
+                    };
                 }
                 if d.kind() == "identifier" {
                     push(d, node, "");
@@ -491,6 +532,7 @@ fn ts_generic_line_fallback(
 
 /// `class TINYXML2_LIB XMLNode : public Base {`: tree-sitter has no rule for an export macro
 /// between the keyword and the name (`Q_CORE_EXPORT`, `FOO_API`) and loses the whole class body.
+/// Nor for one around a result type (`CJSON_PUBLIC(char *) cJSON_Print(..)`): only `char *` stays.
 /// Blanking the macro keeps every byte offset, so facts still slice the original source.
 // shortcut: one ALL_CAPS macro without arguments; `class ALIGN(8) Foo {` still misparses.
 fn export_macro_fallback(id: LangId, source: &[u8], tree: tree_sitter::Tree) -> tree_sitter::Tree {
@@ -499,6 +541,13 @@ fn export_macro_fallback(id: LangId, source: &[u8], tree: tree_sitter::Tree) -> 
     }
     let word = |i: usize| skip(source, i, |b| b.is_ascii_alphanumeric() || *b == b'_');
     let space = |i: usize| skip(source, i, u8::is_ascii_whitespace);
+    let caps = |a: usize, b: usize| {
+        source.get(a..b).is_some_and(|m| {
+            m.first().is_some_and(u8::is_ascii_uppercase)
+                && m.iter()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+        })
+    };
     let mut patched: Option<Vec<u8>> = None;
     let mut i = 0;
     while i < source.len() {
@@ -510,11 +559,6 @@ fn export_macro_fallback(id: LangId, source: &[u8], tree: tree_sitter::Tree) -> 
         let (m0, m1) = (space(end), word(space(end)));
         let (n0, n1) = (space(m1), word(space(m1)));
         let next = source.get(space(n1)..).unwrap_or_default();
-        let is_macro = source.get(m0..m1).is_some_and(|m| {
-            m.first().is_some_and(u8::is_ascii_uppercase)
-                && m.iter()
-                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
-        });
         if source
             .get(i..end)
             .is_some_and(|w| w == b"class" || w == b"struct")
@@ -523,12 +567,46 @@ fn export_macro_fallback(id: LangId, source: &[u8], tree: tree_sitter::Tree) -> 
             && n1 > n0
             // `struct POINT pt{0, 0}` / `struct RECT r : rects`: an ALL_CAPS type, not a macro.
             && source.get(n0).is_some_and(u8::is_ascii_uppercase)
-            && is_macro
+            && caps(m0, m1)
             && (next.starts_with(b"{") || (next.starts_with(b":") && !next.starts_with(b"::")))
         {
             let buf = patched.get_or_insert_with(|| source.to_vec());
             if let Some(m) = buf.get_mut(m0..m1) {
                 m.fill(b' ');
+            }
+        }
+        if caps(i, end)
+            && source.get(end) == Some(&b'(')
+            && source[..i]
+                .iter()
+                .rev()
+                .find(|b| !matches!(b, b' ' | b'\t'))
+                .is_none_or(|b| *b == b'\n')
+        {
+            // The type, `)`, and on the same line `name(`.
+            let close = skip(source, end + 1, |b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'_' | b' ' | b'*' | b'&' | b':')
+            });
+            let f0 = skip(source, close + 1, |b| *b == b' ');
+            let f1 = word(f0);
+            // `FOREACH(k) use(k);` in a body is a loop, not a declaration.
+            let in_body = || {
+                let at = tree.root_node().descendant_for_byte_range(i, end);
+                std::iter::successors(at, Node::parent).any(|n| n.kind() == "compound_statement")
+            };
+            if close > end + 1
+                && source.get(close) == Some(&b')')
+                && f1 > f0
+                && source.get(f1) == Some(&b'(')
+                && !in_body()
+            {
+                let buf = patched.get_or_insert_with(|| source.to_vec());
+                buf[i..=end].fill(b' ');
+                buf[close] = b' ';
+                // The declaration still starts at the macro, so its text is read whole.
+                if end - i >= 5 {
+                    buf[i..i + 5].copy_from_slice(b"const");
+                }
             }
         }
         i = end;

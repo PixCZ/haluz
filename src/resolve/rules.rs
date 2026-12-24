@@ -29,12 +29,14 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use self::cxx::{crtp_call, cxx_cast, dot_call, method_call, path_call, qualified_call};
+use self::cxx::{
+    crtp_call, cxx_cast, dot_call, foreign_ns, method_call, path_call, qualified_call, scope_of,
+};
 use self::facts::{Builder, Consts, Funcs, Id, Input, Strings, lambda_types};
 use self::go::{go_literal, go_method_sig, go_sigs_compatible};
 use self::rust::{FnRef, fn_ref, is_free_fn, mod_at, mod_imports};
 use self::solve::solve;
-use self::types::{ELEM_METHODS, JAVA_LANG, PASSTHROUGH, RUST_COLL_OWN};
+use self::types::{CXX_ELEM_METHODS, ELEM_METHODS, JAVA_LANG, PASSTHROUGH, RUST_COLL_OWN};
 use crate::ir::{
     ArgExpr, CallSite, FileFacts, LangId, ReceiverExpr, RustImplied, SymbolDef, SymbolKind,
     TypeDef, TypeKind,
@@ -362,6 +364,10 @@ pub(super) fn callers<'a>(
         .map(|i| i.local_name.as_str())
         .collect();
     let mut shadowed: HashSet<Id> = HashSet::new();
+    let foreign = match cxx && name == owner {
+        true => foreign_ns(files, owner),
+        false => HashSet::new(),
+    };
     for (fi, (f, src)) in files.iter().enumerate() {
         let decided = only.is_none_or(|o| decided(o.langs, o.headers, f));
         // Rust: a bare `g()` where the file imports `use p::m as g` (also a `pub use` that a glob
@@ -517,6 +523,19 @@ pub(super) fn callers<'a>(
             // Any other `new T(..)` is no call of a member `T`.
             if nominal && c.receiver.is_none() && !owner.is_empty() {
                 if name == owner {
+                    let e = b.ty(&c.callee_name, s, c.byte_offset);
+                    b.i.call_recv.push((id, e));
+                    b.i.go_new.insert(id);
+                }
+                sites.push((fi, ci));
+                continue;
+            }
+            // C++: `User(1)`, `new User(1)`, `User u(1)` construct the type the name means there.
+            // `Ui::User` of a namespace that has no such type here is another type.
+            // CallRecv(c, e), ETy(e, t), New(c) <- Flag(5), Query(o, o), CallName(c, o),
+            //     (!Recv(c) or This(c)), !ForeignNs(scope(c)).
+            if cxx && name == owner && matches!(c.receiver, None | Some(ReceiverExpr::This)) {
+                if scope_of(src, c.byte_offset, name).is_none_or(|q| !foreign.contains(q)) {
                     let e = b.ty(&c.callee_name, s, c.byte_offset);
                     b.i.call_recv.push((id, e));
                     b.i.go_new.insert(id);
@@ -992,7 +1011,13 @@ pub(super) fn callers<'a>(
         signed: only.is_some_and(|o| o.signed),
         explicit_too: only.is_some_and(|o| o.explicit_too),
         lib_heads: HashSet::new(),
-        elem_methods: ELEM_METHODS.iter().map(|p| b.s.id(p)).collect(),
+        elem_methods: (ELEM_METHODS.iter())
+            .chain(CXX_ELEM_METHODS.iter().filter(|_| cxx))
+            .map(|p| b.s.id(p))
+            .collect(),
+        create: b.s.id("create"),
+        second: b.s.id("second"),
+        arrow: b.s.id("operator->"),
         coll_own: flags.trait_supers
             && (b.s.strs.get(m as usize)).is_some_and(|t| {
                 [RUST_COLL_OWN, ELEM_METHODS, PASSTHROUGH]

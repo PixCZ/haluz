@@ -2105,6 +2105,10 @@ pub(super) struct Consts {
     /// Java, C#: the type names pinned outside the repository (`T@_lib`).
     pub(super) lib_heads: HashSet<Id>,
     pub(super) elem_methods: HashSet<Id>,
+    /// C++: the names `create`, `second` and `operator->`.
+    pub(super) create: Id,
+    pub(super) second: Id,
+    pub(super) arrow: Id,
     /// Rust: the queried method is one the std collections have themselves.
     pub(super) coll_own: bool,
     /// Rust: the queried method is `clone`, which `Rc` and `Arc` have themselves.

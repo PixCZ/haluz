@@ -1095,17 +1095,44 @@ impl QuerySession {
                 {
                     continue;
                 }
+                // C, C++: a bare name is this file's variable or the class's field before it is
+                // a function of another file.
+                let c_name = matches!(facts.lang, LangId::C | LangId::Cpp) && r.receiver.is_none();
+                let variable = |f: &FileFacts| {
+                    (f.symbols.iter()).any(|s| s.kind == SymbolKind::Variable && s.name == *symbol)
+                };
+                // Its class's own method (a static one), nearer than a free function.
+                let own_method = (r.enclosing_type.as_deref()).filter(|t| {
+                    c_name
+                        && self.files.values().any(|f| {
+                            (f.symbols.iter())
+                                .any(|s| s.name == *symbol && s.owner_type.as_deref() == Some(*t))
+                        })
+                });
+                // A header's variable may be the one meant when this file has no such function.
+                let maybe_variable = c_name
+                    && !(facts.symbols.iter())
+                        .any(|s| s.name == *symbol && s.kind == SymbolKind::Function)
+                    && (self.files.iter()).any(|(p, f)| {
+                        p.extension()
+                            .is_some_and(|x| x.to_string_lossy().starts_with('h'))
+                            && variable(f)
+                    });
+                let nearer = c_name
+                    && (variable(&facts)
+                        || (r.enclosing_type.as_deref())
+                            .is_some_and(|t| self.resolve_field_type(t, symbol, path).is_some()));
                 // `f(newElement)` where `newElement` is a local or parameter, not the function.
                 let src = self.sources.get(path).map_or("", String::as_str);
                 let nameof_operand = facts.lang == LangId::CSharp
                     && src
                         .get(..r.byte_offset)
                         .is_some_and(|b| b.trim_end().ends_with("nameof("));
-                let shadowed = r
-                    .enclosing_symbol
-                    .and_then(|i| facts.symbols.get(i))
-                    .is_some_and(|sym| {
-                        find_visible_local(&sym.locals, symbol, r.byte_offset, ci).is_some()
+                let shadowed = nearer
+                    || r.enclosing_symbol
+                        .and_then(|i| facts.symbols.get(i))
+                        .is_some_and(|sym| {
+                            find_visible_local(&sym.locals, symbol, r.byte_offset, ci).is_some()
                             || destructures(src, sym.span.start_byte, r.byte_offset, symbol)
                             // Destructured `({ newElement, scene }) =>` params too.
                             || sym.params.iter().any(|p| {
@@ -1113,7 +1140,7 @@ impl QuerySession {
                                     .split(|c: char| !is_ident_dollar(c))
                                     .any(|t| eq_name(t, symbol, ci))
                             })
-                    });
+                        });
                 let matched = match &r.receiver {
                     None if facts.lang.is_ts_js() => (meant.get(&(path.clone(), r.byte_offset)))
                         .copied()
@@ -1124,13 +1151,19 @@ impl QuerySession {
                                 .any(|d| d.def.owner_type.is_none())
                         })
                         .map(|conf| (conf, "function ref".to_string())),
+                    None if let Some(t) = own_method => (!shadowed
+                        && (owner_type.is_none() || set_contains(exact_types, t, ci)))
+                    .then(|| (Confidence::Exact, format!("method ref: {t} (this/self)"))),
                     None => (owner_type.is_none()
                         && !shadowed
                         && defs
                             .iter()
                             .filter(is_fn)
                             .any(|d| d.def.owner_type.is_none()))
-                    .then(|| (Confidence::Exact, "function ref".to_string())),
+                    .then(|| match maybe_variable {
+                        true => (Confidence::Probable, "function ref".to_string()),
+                        false => (Confidence::Exact, "function ref".to_string()),
+                    }),
                     Some(recv) => self
                         .resolve_receiver_type(path, &facts, r, recv, 0)
                         .and_then(|(ty, how)| {

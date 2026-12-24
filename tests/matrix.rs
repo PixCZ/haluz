@@ -15899,6 +15899,258 @@ template <class... T> void u(T... args) {
             Out("A.def", "1 on a receiver of unknown type"),
         ],
     },
+    // A function returning a reference is a definition like any other, and its body is read.
+    Case {
+        lang: "cpp-function-returning-a-reference",
+        files: &[(
+            "a.cpp",
+            r#"int helper(int n);
+struct Buf {
+    Buf& append(int n);
+    Buf& clear() { helper(1); return *this; }
+};
+Buf& Buf::append(int n) { helper(2); return *this; }
+Buf&& moved(Buf& b) { helper(3); return static_cast<Buf&&>(b); }
+"#,
+        )],
+        checks: &[
+            Def("Buf.append", "Buf& Buf::append(int n)"),
+            Def("Buf.clear", "Buf& clear()"),
+            Def("moved", "Buf&& moved(Buf& b)"),
+            Has("helper", "helper(1)", "[exact"),
+            Has("helper", "helper(2)", "[exact"),
+            Has("helper", "helper(3)", "[exact"),
+        ],
+    },
+    // A C header behind an include guard and `extern "C"` lists its macros and its prototypes,
+    // also those whose return type is an export macro's argument.
+    Case {
+        lang: "cpp-c-header-outline",
+        files: &[(
+            "api.h",
+            r#"#ifndef API_H
+#define API_H
+#ifdef __cplusplus
+extern "C" {
+#endif
+#define API_MAX 16
+#define API_PUBLIC(type) type
+struct item;
+extern int api_count;
+int api_open(const char *path);
+struct item *api_first(void);
+API_PUBLIC(char *) api_print(const struct item *it);
+#ifdef __cplusplus
+}
+#endif
+#endif
+"#,
+        )],
+        checks: &[
+            Def("API_MAX", "#define API_MAX 16"),
+            Def("api_count", "extern int api_count"),
+            Def("api_open", "int api_open(const char *path)"),
+            Def("api_first", "struct item *api_first(void)"),
+            Def("api_print", "API_PUBLIC(char *) api_print("),
+            NoOut("api.h", "`API_H`"),
+        ],
+    },
+    // `Outer::Inner::helper` is a method of `Inner`; the same name in `Outer` is another method.
+    Case {
+        lang: "cpp-nested-class-out-of-line",
+        files: &[(
+            "a.cpp",
+            r#"namespace ns {
+struct Outer {
+    struct Inner { void helper(); void run(); };
+    void helper();
+};
+}
+void ns::Outer::Inner::helper() {}
+void ns::Outer::helper() {}
+void ns::Outer::Inner::run() { helper(); }
+"#,
+        )],
+        checks: &[
+            Def("Inner.helper", "void ns::Outer::Inner::helper()"),
+            Def("Outer.helper", "void ns::Outer::helper()"),
+            Has("Inner.helper", "helper();", "[exact"),
+            Not("Outer.helper", "helper();", ""),
+        ],
+    },
+    // The element of a container and the value of a smart pointer keep the type written in the
+    // template's arguments, also when the template itself is not in the repository.
+    Case {
+        lang: "cpp-receiver-through-a-template",
+        files: &[(
+            "a.cpp",
+            r#"#include <map>
+#include <vector>
+struct Db { void save(int n); };
+struct Other { void save(int n); };
+void f(std::vector<Db>& v, std::map<int, Db>& m, std::vector<Other>& w) {
+    v.front().save(1);
+    auto it = m.find(1);
+    it->second.save(2);
+    auto p = QSharedPointer<Db>::create();
+    p->save(3);
+    w.back().save(4);
+}
+"#,
+        )],
+        checks: &[
+            Has("Db.save", "v.front().save(1)", "[exact"),
+            Has("Db.save", "it->second.save(2)", "[exact"),
+            Has("Db.save", "p->save(3)", "[exact"),
+            Not("Db.save", "w.back().save(4)", ""),
+            Has("Other.save", "w.back().save(4)", "[exact"),
+        ],
+    },
+    // `Type.Type` lists each way an object of the type is made.
+    Case {
+        lang: "cpp-constructor-uses",
+        files: &[(
+            "a.cpp",
+            r#"#include <memory>
+struct User { User(int id); };
+struct Admin : User { Admin() : User(1) {} };
+int id;
+void f() {
+    User a(2);
+    User b{3};
+    User c(id);
+    auto d = new User(4);
+    auto e = std::make_unique<User>(5);
+    auto g = User(6);
+}
+"#,
+        )],
+        checks: &[
+            Has("User.User", "Admin() : User(1)", "[exact"),
+            Has("User.User", "User a(2)", "[exact"),
+            Has("User.User", "User b{3}", "[exact"),
+            Has("User.User", "User c(id)", "[exact"),
+            Has("User.User", "new User(4)", "[exact"),
+            Has("User.User", "make_unique<User>(5)", "[exact"),
+            Has("User.User", "User(6)", "[exact"),
+        ],
+    },
+    // A function that is stored or passed is used there, under a label that says reference.
+    Case {
+        lang: "cpp-function-as-a-value",
+        files: &[
+            (
+                "cmd.c",
+                r#"struct cmd { const char *name; int (*exec)(int); };
+static int cmd_kill_exec(int n) { return n; }
+static void on_free(void *p) {}
+const struct cmd table[] = { { "kill", cmd_kill_exec }, { .name = "k", .exec = cmd_kill_exec } };
+void set(void (*cb)(void *));
+void init(void) { set(on_free); set(&on_free); }
+void shadow(void (*on_free)(void *)) { set(on_free); }
+int (*pick(int k))(int) { return k ? cmd_kill_exec : 0; }
+"#,
+            ),
+            (
+                "other.c",
+                "static void (*on_free)(void *);\nvoid other(void) { reset(on_free); }\n",
+            ),
+            (
+                "w.cpp",
+                r#"struct Widget { void onClick(); void init(); int on_free; };
+void Widget::init() { connect(this, &Widget::onClick); keep(on_free); }
+"#,
+            ),
+        ],
+        checks: &[
+            Has(
+                "cmd_kill_exec",
+                "{ \"kill\", cmd_kill_exec }",
+                "function ref",
+            ),
+            Has("on_free", "set(on_free); set(&on_free)", "function ref"),
+            Has(
+                "cmd_kill_exec",
+                "return k ? cmd_kill_exec : 0",
+                "function ref",
+            ),
+            Not("on_free", "void shadow(", ""),
+            Not("on_free", "reset(on_free)", ""),
+            Not("on_free", "keep(on_free)", ""),
+            Has("Widget.onClick", "&Widget::onClick", "method ref"),
+        ],
+    },
+    // What a neighbour of each rule above must not do: a repository type's own `second`, a
+    // template returned with other arguments, a pointer, a loop macro, a nearer name.
+    Case {
+        lang: "cpp-near-misses-of-templates-and-references",
+        files: &[
+            (
+                "t.cpp",
+                r#"struct Db { void clear(); void save(int n); };
+struct Span { std::string second; void clear(); };
+template <class T> struct Box { Box<std::string> other(); Box<T> same(); T* operator->(); };
+struct Usb { static Usb* one; Usb* get(); };
+Usb* Usb::one(NULL_PTR);
+Usb* Usb::get() { return one; }
+struct Base { void foo(); };
+struct D : Base { Db* operator->(); void k(); };
+void D::k() { this->foo(); }
+void f(Span s, Box<Db> b, D* d) {
+    s.second.clear();
+    b.other()->clear();
+    b.same()->save(1);
+    d->foo();
+}
+void g(Db& o) {
+    Db *p{nullptr};
+    Db &r{o};
+    Db made{};
+    FOREACH_ITEM(k) lost(k);
+}
+int lost(int n) { return n; }
+"#,
+            ),
+            (
+                "w.cpp",
+                r#"namespace Ui { class Widget; }
+namespace app { struct Tool { Tool(int); }; }
+struct Widget { static void onTimer(); void init(); Widget(); };
+Widget::Widget() : ui(new Ui::Widget()) {}
+auto made = new Widget();
+auto tool = new app::Tool(1);
+void onTimer();
+int size();
+void Widget::init() {
+    reg(onTimer);
+    auto l = [size = 3] { keep(size + 0, size); };
+}
+template <int size> void a() { use(size); }
+void d(int size = 0) { use2(size); }
+void e() { use3(size); }
+"#,
+            ),
+        ],
+        checks: &[
+            Not("Span.clear", "s.second.clear()", ""),
+            Not("Db.clear", "b.other()->clear()", ""),
+            Has("Db.save", "b.same()->save(1)", ""),
+            Not("Widget.Widget", "new Ui::Widget()", ""),
+            Has("Widget.Widget", "made = new Widget()", "[exact"),
+            Has("Tool.Tool", "new app::Tool(1)", "[exact"),
+            Has("Usb.one", "return one;", "[exact"),
+            Has("Base.foo", "this->foo()", "[exact"),
+            Has("Base.foo", "d->foo()", "[exact"),
+            Not("Db.Db", "Db *p{nullptr}", ""),
+            Not("Db.Db", "Db &r{o}", ""),
+            Has("lost", "lost(k)", "[exact"),
+            Has("Widget.onTimer", "reg(onTimer)", "method ref"),
+            Not("size", "keep(", ""),
+            Not("size", "use(size)", ""),
+            Not("size", "use2(size)", ""),
+            Has("size", "use3(size)", "function ref"),
+        ],
+    },
     // A receiver whose syntax says its type: a JSX value, an operator's result, the runtime's
     // `fetch`, a library error's message. Only `any` stays unknown.
     Case {

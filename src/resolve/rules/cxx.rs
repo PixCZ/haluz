@@ -1,5 +1,8 @@
 //! C++ namespace/scope scanner and call-site syntax helpers.
 
+use std::collections::HashSet;
+
+use crate::ir::{FileFacts, LangId};
 use crate::resolve::twins::GLOBAL;
 
 /// One C++ source's scopes, read once per file: its named `namespace` blocks (open byte, close
@@ -204,6 +207,35 @@ pub(super) fn common_ns(a: &str, b: &str) -> String {
         true => GLOBAL.to_string(),
         false => segs.join("."),
     }
+}
+
+/// The namespaces of `files` that hold no definition of type `name`, by their last segment.
+pub(super) fn foreign_ns(files: &[(&FileFacts, &str)], name: &str) -> HashSet<String> {
+    let (mut all, mut own) = (HashSet::new(), HashSet::new());
+    let c_files = files
+        .iter()
+        .filter(|(f, _)| matches!(f.lang, LangId::C | LangId::Cpp));
+    for (f, src) in c_files {
+        let scopes = cxx_scopes(src);
+        for t in f.types.iter().filter(|t| t.name == name) {
+            let ns = ns_in(Some(&scopes), t.span.start_byte);
+            own.extend(ns.split('.').map(str::to_string));
+        }
+        all.extend(
+            (scopes.blocks.iter()).map(|b| b.2.rsplit('.').next().unwrap_or("").to_string()),
+        );
+    }
+    all.retain(|n| !own.contains(n));
+    all
+}
+
+/// The scope written before the type `name` named from `at`: `Ui` of `new Ui::Form(1)`.
+pub(super) fn scope_of<'s>(src: &'s str, at: usize, name: &str) -> Option<&'s str> {
+    let rest = src.get(at..)?;
+    let before = rest.get(..rest.find(name)?)?.strip_suffix("::")?;
+    before
+        .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .next()
 }
 
 /// NamespaceAt(fi, at, k): the innermost named `namespace` block around byte `at` (its full

@@ -185,6 +185,24 @@ pub(super) const ELEM_METHODS: &[&str] = &[
     "shift",
     "iterator",
 ];
+/// C++: [`ELEM_METHODS`] of the standard library's and Qt's containers; an iterator reads as
+/// the element it points to.
+pub(super) const CXX_ELEM_METHODS: &[&str] = &[
+    "front",
+    "back",
+    "top",
+    "value",
+    "constFirst",
+    "constLast",
+    "takeFirst",
+    "takeLast",
+    "take",
+    "dequeue",
+    "begin",
+    "cbegin",
+    "constBegin",
+    "constFind",
+];
 /// Java: the types of `java.lang` a file names without an import: outside types, where a
 /// name no loaded file declares may otherwise be a type of the file's own package.
 pub(super) const JAVA_LANG: &[&str] = &[
