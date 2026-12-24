@@ -821,7 +821,8 @@ pub fn read_files_batch(paths: &[PathBuf], max_bytes: u64) -> Vec<Option<Vec<u8>
     read
 }
 
-/// `--exclude` globs, set once at startup; gitignore syntax relative to `exclude_prefix`'s base.
+/// `--exclude` globs, set once at startup; gitignore syntax relative to each base of
+/// `exclude_prefixes`.
 static EXCLUDES: std::sync::OnceLock<ignore::gitignore::Gitignore> = std::sync::OnceLock::new();
 /// The locked root (`haluz mcp <ROOT>`), when there is one: the base of every `--exclude`.
 static EXCLUDE_BASE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -885,21 +886,39 @@ pub fn set_exclude_base(root: &Path) {
     let _ = EXCLUDE_BASE.set(root.to_path_buf());
 }
 
-/// Where the walk root `abs_root` (canonical) sits below the `--exclude` base: the locked root,
-/// else the repository holding `abs_root`, else `abs_root` itself (an empty prefix).
-fn exclude_prefix(abs_root: &Path) -> PathBuf {
+/// Whether `dir` is the root of a git repository; a worktree or submodule has a `.git` file.
+pub fn is_git_root(dir: &Path) -> bool {
+    exists(&dir.join(".git"))
+}
+
+/// Whether `dir` looks like a Mercurial or Subversion checkout. A git commit can add such entries:
+/// they must not decide where git's repository starts.
+pub fn is_hg_or_svn_root(dir: &Path) -> bool {
+    is_dir(&dir.join(".hg")) || is_dir(&dir.join(".svn"))
+}
+
+/// Where the walk root `abs_root` (canonical) sits below each `--exclude` base: the locked root,
+/// else every repository holding `abs_root` (a marker added below the root a glob was written for
+/// must not switch it off, so all of them count), else `abs_root` itself (an empty prefix). None
+/// without `--exclude`.
+fn exclude_prefixes(abs_root: &Path) -> Vec<PathBuf> {
     if EXCLUDES.get().is_none() {
-        return PathBuf::new();
+        return Vec::new();
     }
-    let base = match EXCLUDE_BASE.get() {
-        Some(b) => Some(b.as_path()),
-        None => abs_root
-            .ancestors()
-            .find(|a| [".git", ".hg", ".svn"].iter().any(|d| exists(&a.join(d)))),
+    let bases = if let Some(b) = EXCLUDE_BASE.get() {
+        vec![b.as_path()]
+    } else {
+        (abs_root.ancestors())
+            .filter(|d| is_git_root(d) || is_hg_or_svn_root(d))
+            .collect()
     };
-    base.and_then(|b| abs_root.strip_prefix(b).ok())
-        .map(Path::to_path_buf)
-        .unwrap_or_default()
+    let mut prefixes: Vec<_> = (bases.iter())
+        .filter_map(|b| abs_root.strip_prefix(b).ok().map(Path::to_path_buf))
+        .collect();
+    if prefixes.is_empty() {
+        prefixes.push(PathBuf::new());
+    }
+    prefixes
 }
 
 /// The `--exclude` base of a walk root that sits at `prefix` below it.
@@ -923,6 +942,16 @@ fn topmost_excluded(rel: &Path, is_dir: bool) -> Option<&Path> {
         .map(|(_, a)| a)
 }
 
+/// The topmost directory, `abs_root` or above it, that `--exclude` matches, and its name there.
+fn excluded_root(abs_root: &Path, prefixes: &[PathBuf]) -> Option<(PathBuf, PathBuf)> {
+    (prefixes.iter())
+        .filter_map(|prefix| {
+            let top = topmost_excluded(prefix, true)?;
+            Some((exclude_base(abs_root, prefix).join(top), top.to_path_buf()))
+        })
+        .min()
+}
+
 /// The directory the running query searches: `--exclude` applies from it to a file read without a
 /// walk (an import's target) as it does to walked ones.
 pub fn set_query_root(root: &Path) {
@@ -930,14 +959,14 @@ pub fn set_query_root(root: &Path) {
         && let Ok(mut s) = QUERY_SKIPS.lock()
         && s.root.as_ref().is_none_or(|(r, _)| r != root)
     {
-        let prefix = exclude_prefix(root);
-        if let Some(top) = topmost_excluded(&prefix, true)
+        let prefixes = exclude_prefixes(root);
+        if let Some((top, name)) = excluded_root(root, &prefixes)
             && is_dir(root)
         {
-            s.excluded.insert(exclude_base(root, &prefix).join(top));
-            s.hidden_root = Some(top.to_path_buf());
+            s.excluded.insert(top);
+            s.hidden_root = Some(name);
         }
-        s.root = Some((root.to_path_buf(), prefix));
+        s.root = Some((root.to_path_buf(), prefixes));
     }
 }
 
@@ -963,20 +992,21 @@ pub fn check_named(asked: &Path, file: &Path, root: &Path) -> Result<bool, Strin
     let dir = current_dir().join(asked);
     let dir = dir.parent().and_then(|d| canonicalize(d).ok());
     for root in [Some(root), dir.as_deref()].into_iter().flatten() {
-        let prefix = exclude_prefix(root);
-        let base = exclude_base(root, &prefix);
-        let hidden = |rel| topmost_excluded(rel, false).is_some();
-        if !file.strip_prefix(base).is_ok_and(hidden) {
-            continue;
+        for prefix in exclude_prefixes(root) {
+            let base = exclude_base(root, &prefix);
+            let hidden = |rel| topmost_excluded(rel, false).is_some();
+            if !file.strip_prefix(base).is_ok_and(hidden) {
+                continue;
+            }
+            if !reached_without_link(asked, base) {
+                let asked = asked.strip_prefix(root).unwrap_or(asked);
+                return Err(format!(
+                    "`{}` links to a file `--exclude` hides",
+                    asked.display()
+                ));
+            }
+            excluded = true;
         }
-        if !reached_without_link(asked, base) {
-            let asked = asked.strip_prefix(root).unwrap_or(asked);
-            return Err(format!(
-                "`{}` links to a file `--exclude` hides",
-                asked.display()
-            ));
-        }
-        excluded = true;
     }
     Ok(excluded)
 }
@@ -1026,7 +1056,7 @@ fn hidden_by_exclude(path: &Path) -> bool {
     let Ok(mut s) = QUERY_SKIPS.lock() else {
         return true;
     };
-    let Some((root, prefix)) = &s.root else {
+    let Some((root, prefixes)) = &s.root else {
         return false;
     };
     // A guess at a file that does not exist: nothing to read, and no path the note should count.
@@ -1036,11 +1066,14 @@ fn hidden_by_exclude(path: &Path) -> bool {
     if s.named.contains(path) || s.named.contains(&real) {
         return false;
     }
-    let base = exclude_base(root, prefix);
     let top = [path, &real].into_iter().find_map(|p| {
-        // Outside the base too: the globs apply below the directory the two share.
-        let at = base.ancestors().find(|a| p.starts_with(a))?;
-        topmost_excluded(p.strip_prefix(at).ok()?, false).map(|t| at.join(t))
+        let tops = prefixes.iter().filter_map(|prefix| {
+            // Outside the base too: the globs apply below the directory the two share.
+            let mut shared = exclude_base(root, prefix).ancestors();
+            let at = shared.find(|a| p.starts_with(a))?;
+            topmost_excluded(p.strip_prefix(at).ok()?, false).map(|t| at.join(t))
+        });
+        tops.min()
     });
     let hidden = top.is_some();
     s.excluded.extend(top);
@@ -1068,10 +1101,9 @@ pub fn walk_builder(root: &Path, include_hidden: bool) -> ignore::WalkBuilder {
             .to_path_buf(),
         dirs: Mutex::default(),
     });
-    let prefix = exclude_prefix(&abs);
+    let prefixes = exclude_prefixes(&abs);
     // A root inside an excluded directory: nothing below it is walked.
-    let hidden_root =
-        topmost_excluded(&prefix, true).map(|top| exclude_base(&abs, &prefix).join(top));
+    let hidden_root = excluded_root(&abs, &prefixes).map(|(top, _)| top);
     builder.hidden(!include_hidden).filter_entry(move |e| {
         if e.file_name() == ".git" {
             return false;
@@ -1081,7 +1113,8 @@ pub fn walk_builder(root: &Path, include_hidden: bool) -> ignore::WalkBuilder {
         };
         let is_dir = e.file_type().is_some_and(|t| t.is_dir());
         let below = !rel.as_os_str().is_empty();
-        if below && (hidden_root.is_some() || is_excluded(&prefix.join(rel), is_dir)) {
+        let hidden = |prefix: &PathBuf| is_excluded(&prefix.join(rel), is_dir);
+        if below && (hidden_root.is_some() || prefixes.iter().any(hidden)) {
             note_excluded(hidden_root.as_deref().unwrap_or(e.path()));
             return false;
         }
@@ -1207,8 +1240,8 @@ static QUERY_CACHE: std::sync::Mutex<Option<QueryCache>> = std::sync::Mutex::new
 /// and files nested too deep to extract. Kept as long as `QUERY_CACHE`, so a cached walk counts.
 struct QuerySkips {
     active: usize,
-    /// The directory searched and where it sits below the `--exclude` base.
-    root: Option<(PathBuf, PathBuf)>,
+    /// The directory searched and where it sits below each `--exclude` base.
+    root: Option<(PathBuf, Vec<PathBuf>)>,
     /// Files the request names, read although excluded.
     named: BTreeSet<PathBuf>,
     /// The excluded directory a searched one is or lies in, below the `--exclude` base.
@@ -1365,7 +1398,7 @@ fn walk_files_cached(
     // shortcut: it still walks excluded subtrees and opens their files, if it ever costs, send
     // the globs to the broker.
     let abs = canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let prefix = exclude_prefix(&abs);
+    let prefixes = exclude_prefixes(&abs);
     let mut dropped = Vec::new();
     files.retain(|p| {
         let Some(rel) = p
@@ -1376,11 +1409,14 @@ fn walk_files_cached(
             return true;
         };
         // The topmost excluded directory counts once, as the local walk prunes it there.
-        let rel = prefix.join(rel);
-        let Some(top) = topmost_excluded(&rel, false) else {
+        let tops = prefixes.iter().filter_map(|prefix| {
+            let rel = prefix.join(rel);
+            topmost_excluded(&rel, false).map(|top| exclude_base(&abs, prefix).join(top))
+        });
+        let Some(top) = tops.min() else {
             return true;
         };
-        note_excluded(&exclude_base(&abs, &prefix).join(top));
+        note_excluded(&top);
         dropped.push(p.clone());
         false
     });

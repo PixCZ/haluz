@@ -10535,3 +10535,98 @@ fn a_long_vb_statement_is_read_in_linear_time() {
     assert!(out.contains("1 call(s)"), "{out}");
     assert!(took.as_secs() < 5, "{took:?}");
 }
+
+/// What a commit can add below the repository root (a file or directory named `.hg` or `.svn`,
+/// a nested repository) does not switch off an `--exclude` written relative to that root.
+#[test]
+fn an_exclude_glob_holds_whatever_repository_marker_the_tree_contains() {
+    // The root's own marker, then what is added below it.
+    for (root, added) in [
+        (".git/HEAD", "src/.hg"),
+        (".git/HEAD", "src/.svn"),
+        (".git/HEAD", "src/.hg/store"),
+        (".git/HEAD", "src/.svn/entries"),
+        // A worktree or submodule has a `.git` file.
+        (".git", "src/.hg"),
+        // A real Mercurial or Subversion checkout, without any `.git`.
+        (".hg/store", "src/.svn"),
+        (".svn/entries", "src/.hg"),
+        // Nested repositories.
+        (".git/HEAD", "src/.git/HEAD"),
+        (".git/HEAD", "src/.git"),
+        (".hg/store", "src/.git/HEAD"),
+    ] {
+        let fx = TempFixture::new("exclude_marker");
+        fx.write(root, "x\n");
+        fx.write(added, "x\n");
+        fx.write(
+            "src/secret/k.ts",
+            "export class HKey { hsave() {} } // MARKER\n",
+        );
+        fx.write("src/app.ts", "export function vis() { new HKey(); }\n");
+        let run = |args: &[&str], glob: &str| -> String {
+            let out = Command::new(haluz_bin())
+                .args(args)
+                .args(["--exclude", glob, "--path"])
+                .arg(fx.path().join("src"))
+                .output()
+                .expect("run haluz");
+            let err = String::from_utf8_lossy(&out.stderr);
+            String::from_utf8_lossy(&out.stdout).into_owned() + &err
+        };
+        for args in [
+            &["-q", "HKey"][..],
+            &["-q", "HKey.hsave"],
+            &["-q", "\"MARKER\""],
+            &["-q", "secret/"],
+            &["-q", "src/secret/"],
+            &["impact", "HKey"],
+            &["impact", "src/app.ts"],
+        ] {
+            let text = run(args, "src/secret/");
+            assert!(
+                !text.contains("k.ts") && !text.contains("class HKey"),
+                "{root} {added} {args:?}: {text}"
+            );
+        }
+        let text = run(&["-q", "HKey"], "src/secret/");
+        assert!(text.contains("`--exclude` hid "), "{root} {added}: {text}");
+        // Only the glob hides it.
+        let text = run(&["-q", "HKey"], "src/other/");
+        assert!(text.contains("k.ts:1"), "{root} {added}: {text}");
+        // A repository in the home directory is a root as well.
+        let out = Command::new(haluz_bin())
+            .args(["-q", "HKey", "--exclude", "src/secret/", "--path"])
+            .arg(fx.path().join("src"))
+            .env("HOME", fx.path())
+            .env("USERPROFILE", fx.path())
+            .output()
+            .expect("run haluz");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(!text.contains("k.ts"), "{root} {added}: {text}");
+        // Relative to the nested repository the glob works as well.
+        if !matches!(added, "src/.hg" | "src/.svn") {
+            let text = run(&["-q", "HKey"], "/secret/");
+            assert!(!text.contains("k.ts"), "{root} {added}: {text}");
+        }
+    }
+}
+
+/// The repository a search in a subdirectory names is the real one, not a directory that only
+/// holds a file named `.hg` or `.svn`.
+#[test]
+fn a_file_named_like_a_repository_marker_is_not_a_repository_root() {
+    for (root, added) in [
+        (".git/HEAD", "sub/.hg"),
+        (".git", "sub/.svn/entries"),
+        (".hg/store", "sub/.svn"),
+    ] {
+        let fx = TempFixture::new("marker_file");
+        fx.write(root, "x\n");
+        fx.write(added, "x\n");
+        fx.write("sub/s.rs", "pub fn inner() {}\n");
+        fx.write("other.rs", "pub fn outer() {}\n");
+        let out = run_explore(&fx.path().join("sub"), "outer");
+        assert!(out.contains("other.rs:1"), "{root} {added}: {out}");
+    }
+}

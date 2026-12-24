@@ -481,24 +481,21 @@ pub(crate) fn is_broad_directory(canon: &Path) -> bool {
 
 pub(crate) fn find_repo_root(start_dir: &Path, ceiling: Option<&Path>) -> Option<PathBuf> {
     let canon_ceiling = ceiling.and_then(|c| crate::vfs::canonicalize(c).ok());
-    let mut cur = start_dir.to_path_buf();
-    loop {
-        if is_broad_directory(&cur) {
-            return None;
+    let mut dirs = Vec::new();
+    for dir in start_dir.ancestors() {
+        if is_broad_directory(dir) {
+            break;
         }
-        if crate::vfs::exists(&cur.join(".git"))
-            || crate::vfs::exists(&cur.join(".hg"))
-            || crate::vfs::exists(&cur.join(".svn"))
-        {
-            return Some(cur);
+        dirs.push(dir);
+        if canon_ceiling.as_deref() == Some(dir) {
+            break;
         }
-        if let Some(ref ceil) = canon_ceiling
-            && &cur == ceil
-        {
-            return None;
-        }
-        cur = cur.parent()?.to_path_buf();
     }
+    // An outer git repository goes before a nearer `.hg` or `.svn`, which a commit can add.
+    let nearest = |is_root: fn(&Path) -> bool| dirs.iter().find(|d| is_root(d));
+    nearest(crate::vfs::is_git_root)
+        .or_else(|| nearest(crate::vfs::is_hg_or_svn_root))
+        .map(|d| d.to_path_buf())
 }
 
 pub(super) fn explore_at_root(
