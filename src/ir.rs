@@ -1123,6 +1123,8 @@ pub const MOD_RECEIVER: u16 = 1 << 9;
 pub const MOD_REF_RESULT: u16 = MOD_SELF;
 /// TypeScript: a `namespace`/`module` block (a symbol, not a type).
 pub const MOD_NAMESPACE: u16 = 1 << 10;
+/// VB: a member of a `Module`, which code names without the module's name.
+pub const MOD_MODULE_MEMBER: u16 = MOD_NAMESPACE;
 /// Rust: the item carries a `#[cfg(..)]` attribute.
 pub const MOD_CFG: u16 = 1 << 11;
 /// Rust: takes `self` (by value, `&self` or `&mut self`).

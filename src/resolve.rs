@@ -45,6 +45,7 @@ mod sql;
 mod symbols;
 mod tables;
 mod twins;
+mod vb;
 
 use args::*;
 pub use entry::*;

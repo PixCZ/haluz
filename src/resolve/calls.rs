@@ -4,11 +4,11 @@ use super::rules::ts::Meant;
 use super::*;
 
 /// What every call of the queried name is judged against.
-struct CallScope<'a> {
+pub(super) struct CallScope<'a> {
     owner_type: Option<&'a str>,
     arg_types: Option<&'a [String]>,
     overloads: &'a [CsOverload],
-    defs: &'a [MatchedDef],
+    pub(super) defs: &'a [MatchedDef],
     exact_types: &'a HashSet<String>,
     hierarchy_types: &'a HashSet<String>,
     twins: Option<&'a Twins>,
@@ -18,7 +18,7 @@ struct CallScope<'a> {
 }
 
 /// A call dropped (whether as an unresolved receiver) or kept.
-enum CallVerdict {
+pub(super) enum CallVerdict {
     Drop(bool),
     Keep(MatchedCall),
 }
@@ -173,7 +173,15 @@ impl QuerySession {
                 }
             }
         }
-        (calls, filtered_out, unresolved_out)
+        // (A name without `(` has no arguments to judge a signature by.)
+        let scope = CallScope {
+            arg_types: None,
+            ..scope
+        };
+        let (dropped, unresolved) =
+            self.match_vb_refs(candidates, symbol, &scope, &ext_types, &mut calls);
+        unresolved_out.extend(unresolved);
+        (calls, filtered_out + dropped, unresolved_out)
     }
 
     /// Whose call sites the receiver rules decide for a query of `defs`: the loaded rules-only
@@ -505,7 +513,7 @@ impl QuerySession {
 
     /// Judges one call of the queried name: dropped, with whether its receiver stayed
     /// unresolved, or kept with whether no queried overload can take it.
-    fn match_one_call(
+    pub(super) fn match_one_call(
         &mut self,
         scope: &CallScope,
         path: &PathBuf,
@@ -540,10 +548,11 @@ impl QuerySession {
         }
         let ci = facts.lang.is_case_insensitive();
         let mut confidence = Confidence::Exact;
+        let reason = if let Some((sure, module)) = self.vb_module_member(facts, call, defs) {
+            confidence = sure;
+            module
         // The contextual type of `.name()` is unknown: keep it only if the owner defines it.
-        let reason = if owner_type.is_some()
-            && matches!(call.receiver, Some(ReceiverExpr::Implicit))
-        {
+        } else if owner_type.is_some() && matches!(call.receiver, Some(ReceiverExpr::Implicit)) {
             if defs.is_empty() || !implicit_ok {
                 return CallVerdict::Drop(false);
             }
@@ -1065,8 +1074,9 @@ impl QuerySession {
                 continue;
             };
             // The rules judge Go's method values with its calls.
-            // Rust's method refs are implied calls (`for`), judged by the rules too.
-            if matches!(facts.lang, LangId::Rust | LangId::Go) {
+            // Rust's method refs are implied calls (`for`), judged by the rules too. VB's are
+            // calls without `()`, matched with its calls.
+            if matches!(facts.lang, LangId::Rust | LangId::Go | LangId::VisualBasic) {
                 continue;
             }
             let ci = facts.lang.is_case_insensitive();
@@ -1313,7 +1323,19 @@ impl QuerySession {
                     | LangId::Scala
                     | LangId::VisualBasic
             );
-            for (at, _) in src.match_indices(symbol) {
+            // VB `m.title` reads `Title`; lower case keeps every offset.
+            let folded = (facts.lang == LangId::VisualBasic)
+                .then(|| (src.to_ascii_lowercase(), symbol.to_ascii_lowercase()));
+            // The uses of the name the VB extractor read, by offset.
+            let vb_refs: HashMap<usize, &CallSite> = (facts.method_refs.iter())
+                .filter(|r| {
+                    facts.lang == LangId::VisualBasic && eq_name(&r.callee_name, symbol, true)
+                })
+                .map(|r| (r.byte_offset, r))
+                .collect();
+            let (text, word) =
+                (folded.as_ref()).map_or((src.as_str(), symbol), |(t, w)| (t.as_str(), w.as_str()));
+            for (at, _) in text.match_indices(word) {
                 let (before, after) = (&src[..at], &src[at + symbol.len()..]);
                 if after.starts_with(is_ident_dollar) || after.trim_start().starts_with('(') {
                     continue;
@@ -1367,6 +1389,13 @@ impl QuerySession {
                         let owner = text.rsplit('?').next().unwrap_or(&text);
                         let owner = owner.trim_start_matches('.').to_string();
                         Some(ReceiverExpr::Ident(owner))
+                    }
+                    // VB `With m : .Title = 1`: the extractor knows what the `.` stands on.
+                    Some(head)
+                        if facts.lang == LangId::VisualBasic
+                            && !head.ends_with(|c: char| is_ident_dollar(c) || c == ')') =>
+                    {
+                        vb_refs.get(&at).and_then(|r| r.receiver.clone())
                     }
                     Some(head) => match text_receiver(head) {
                         None if !dotted.contains(&at) => continue,
@@ -1427,6 +1456,11 @@ impl QuerySession {
                             || line_head.contains("//")
                             || line_head.trim_start().starts_with('*')
                         {
+                            continue;
+                        }
+                        // VB `title` beside a `Title` is mostly a parameter's declaration or a
+                        // named argument: only what the extractor read as a use counts.
+                        if !src[at..].starts_with(symbol) && !vb_refs.contains_key(&at) {
                             continue;
                         }
                         // Not the member's own declaration, not a local or parameter.
@@ -1494,9 +1528,8 @@ impl QuerySession {
                     byte_offset: at,
                 });
             }
-            // `Type.member` in a comment or a string is text, not an access. No tree (VB, a
-            // cancelled parse): the hits stay as they are, those of unknown receivers judged by
-            // their line. shortcut: `$"{x.Name}"` counts as string text there.
+            // `Type.member` in a comment or a string is text, not an access. No tree (a cancelled
+            // parse): the hits stay as they are, those of unknown receivers judged by their line.
             if !sites.is_empty()
                 && let Some(tree) = tree()
             {
@@ -1507,11 +1540,17 @@ impl QuerySession {
                 dotted.retain(|&at| names::names_member(root, src, at, at + symbol.len()));
                 dotted.extend(&keywords);
             } else {
-                dotted.retain(|&at| {
+                let code = |at: usize| {
                     let head = src[..at].rsplit('\n').next().unwrap_or("");
                     crate::lang::vb::find_comment_start(head) == head.len()
                         && head.matches('"').count().is_multiple_of(2)
-                });
+                        // VB `$"{x.Name}"`: the names in a hole are recorded.
+                        || vb_refs.contains_key(&at)
+                };
+                dotted.retain(|&at| code(at));
+                if facts.lang == LangId::VisualBasic {
+                    sites.retain(|s| code(s.byte_offset));
+                }
             }
             sites.retain(|s| !(calls.iter()).any(|c| c.path == *path && c.line == s.line));
             if !sites.is_empty() {
@@ -1553,6 +1592,20 @@ impl QuerySession {
                 if shadowed {
                     continue;
                 }
+                let enclosing = enclosing_label(&facts, site);
+                if let Some((confidence, module)) = self.vb_module_member(&facts, site, fields) {
+                    calls.push(MatchedCall {
+                        path: path.clone(),
+                        line: site.line,
+                        enclosing,
+                        confidence,
+                        reason: format!("access: {module}"),
+                        snippet: self.call_snippet(path, site.byte_offset, site.line),
+                        sort_rank: 0,
+                        arity: None,
+                    });
+                    continue;
+                }
                 let (members, union) = self.union_sites(path, &facts, site);
                 // Of `x: A | B`, the class that has the field.
                 let asked = (members.iter())
@@ -1568,7 +1621,6 @@ impl QuerySession {
                         let recv = asked.receiver.as_ref()?;
                         self.resolve_receiver_type(path, &facts, asked, recv, 0)
                     });
-                let enclosing = enclosing_label(&facts, site);
                 let Some((ty, how)) = typed else {
                     let row = |c: &MatchedCall| c.line == site.line && c.path == *path;
                     if dotted.contains(&site.byte_offset) && !unknown.last().is_some_and(row) {

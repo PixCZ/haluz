@@ -17478,6 +17478,369 @@ End Class
         ],
     },
     Case {
+        lang: "vb-multi-line-lambda",
+        files: &[(
+            "App.vb",
+            r#"Public Class Job
+    Private hook As Action = Sub()
+                                 Dim early = Step1(1)
+                             End Sub
+    Public Shared Function Step1(n As Integer) As String
+        Return ""
+    End Function
+    Public Sub Post(a As Action, n As String)
+    End Sub
+    Public Sub Work()
+        Dim a = Sub()
+                    Step1(2)
+                End Sub
+        Post(Sub()
+                 Dim f = Function(k As Integer) As String
+                             Return Step1(3)
+                         End Function
+             End Sub, Step1(4))
+        Dim w = Step1(5)
+    End Sub
+    Public Sub After()
+        Work()
+    End Sub
+End Class
+"#,
+        )],
+        checks: &[
+            Out("Job.Work", "App.vb:10-20"),
+            Out("Job.After", "App.vb:21-23"),
+            Has("Job.Step1", "Dim early = Step1(1)", "exact"),
+            Has("Job.Step1", "Return Step1(3)", "exact"),
+            Has("Job.Step1", "End Sub, Step1(4))", "exact"),
+            Has("Job.Step1", "Dim w = Step1(5)", "exact"),
+            Has("Job.Post", "Post(Sub()", "exact"),
+            Out("Job.Step1", "App.vb:19 in `Job.Work`"),
+            NoOut("Job.early", "1 def(s)"),
+        ],
+    },
+    Case {
+        lang: "vb-members-after-auto-property",
+        files: &[(
+            "App.vb",
+            r#"Public Class Movie
+    Public Property Files As New List(Of String)
+    Public AfterNew As String
+    Public Property Other As String
+    Public Const AfterPlain As Integer = 3
+    Public Property Dict() As New Dictionary(Of String, String) From {{"a", "b"}}
+    Public Event AfterFrom()
+    Public Property Full As String
+        <DebuggerHidden>
+        Private Get
+            Return AfterNew
+        End Get
+        Set(value As String)
+        End Set
+    End Property
+    Public Property LastOne As New List(Of String)
+    Public Enum AfterLast
+        One
+    End Enum
+End Class
+"#,
+        )],
+        checks: &[
+            Out("Movie.Files", "App.vb:2 ["),
+            Def("Movie.AfterNew", "Public AfterNew As String"),
+            Def("Movie.AfterPlain", "AfterPlain"),
+            Def("Movie.AfterFrom", "AfterFrom"),
+            Out("Movie.Full", "App.vb:8-15 ["),
+            Has("Movie.AfterNew", "Return AfterNew", "exact"),
+            Def("AfterLast", "type AfterLast"),
+        ],
+    },
+    Case {
+        lang: "vb-continued-argument-list",
+        files: &[(
+            "App.vb",
+            r#"Public Class Zml
+    Public Shared Function Combine(a As String, Optional b As String = "") As String
+        Return a
+    End Function
+    Sub Run()
+        Dim cs = Combine("one", ' the first
+            "b")
+        cs = Zml.Combine(
+            "two")
+        If cs = "(" Then cs = Combine("three", _
+            Combine("four"))
+        Dim doc = <p>an open ( bracket</p>
+        Dim last = Combine("five")
+        Dim made As New Zml(Combine("six")) With {.Tag = 1}
+    End Sub
+    Sub After()
+    End Sub
+End Class
+"#,
+        )],
+        checks: &[
+            Has("Zml.Combine", "Dim cs = Combine(\"one\",", "exact"),
+            Has("Zml.Combine", "cs = Zml.Combine(", "exact"),
+            Has("Zml.Combine", "Combine(\"three\", _", "exact"),
+            Has("Zml.Combine", "Combine(\"four\"))", "exact"),
+            Has("Zml.Combine", "Combine(\"five\")", "exact"),
+            Has("Zml.Combine", "Combine(\"six\")", "exact"),
+            Def("Zml.After", "After"),
+        ],
+    },
+    Case {
+        lang: "vb-enum-delegate-event",
+        files: &[(
+            "App.vb",
+            r#"Public Enum Level As Byte
+    <Description("low")>
+    Low
+    High = 2
+End Enum
+Public Class Bus
+    Public Delegate Sub Done(ok As Boolean)
+    Public Event Fired(level As Level)
+    Public Custom Event Closed As EventHandler
+        AddHandler(value As EventHandler)
+            Dim tmp = value
+        End AddHandler
+        RemoveHandler(value As EventHandler)
+        End RemoveHandler
+        RaiseEvent(sender As Object, e As EventArgs)
+        End RaiseEvent
+    End Event
+    Public Sub Go(d As Done)
+        RaiseEvent Fired(Level.High)
+    End Sub
+End Class
+Public Class Client
+    Public Sub Listen(b As Bus)
+        AddHandler b.Fired, Nothing
+    End Sub
+End Class
+"#,
+        )],
+        checks: &[
+            Out("Level", "App.vb:1-5 `type Level`"),
+            Out("Level.High", "App.vb:4 [Level]"),
+            Has("Level.High", "RaiseEvent Fired(Level.High)", "exact"),
+            Def("Done", "type Done"),
+            Out("Bus.Closed", "App.vb:9-17 [Bus]"),
+            Def("Bus.Fired", "Fired"),
+            Has("Bus.Fired", "RaiseEvent Fired(Level.High)", "exact"),
+            Has("Bus.Fired", "AddHandler b.Fired, Nothing", "exact"),
+        ],
+    },
+    Case {
+        lang: "vb-property-uses",
+        files: &[(
+            "App.vb",
+            r#"Public Class Movie
+    Public Property Title As String
+    Public ReadOnly Property Label As String
+        Get
+            Return Title & "!"
+        End Get
+    End Property
+    Default Public Property Item(i As Integer) As String
+        Get
+            Return ""
+        End Get
+        Set(value As String)
+        End Set
+    End Property
+End Class
+Public Class Other
+    Public Property Title As String
+End Class
+Public Class Client
+    Sub Run(m As Movie, o As Other, u As Object)
+        m.Title = "a"
+        o.Title = "b"
+        With m
+            .Title = "c"
+        End With
+        With u.Thing(0)
+            .Title = "d"
+        End With
+        Dim x = New Movie With {.Title = "e"}
+        Dim s = $"{m.Title} f" ' m.Title in a comment
+        ' Title of m
+        If m.Label = "" Then m.Item(0) = "g"
+        m.title = "h"
+        With m
+            If .Title = "i" Then Return .Title & "j"
+            Dim t = o?.Title & "k"
+        End With
+    End Sub
+    Sub Named(title As String)
+        Named(title:="l")
+    End Sub
+End Class
+"#,
+        )],
+        checks: &[
+            Has("Movie.Title", "Return Title & \"!\"", "exact"),
+            Has("Movie.Title", "m.Title = \"a\"", "exact"),
+            Has("Movie.Title", ".Title = \"c\"", "exact"),
+            Has("Movie.Title", "With {.Title = \"e\"}", "exact"),
+            Has("Movie.Title", "{m.Title} f", "exact"),
+            Not("Movie.Title", "o.Title = \"b\"", ""),
+            Not("Movie.Title", ".Title = \"d\"", "exact"),
+            Not("Movie.Title", "' Title of m", ""),
+            Has("Movie.Title", "m.title = \"h\"", "exact"),
+            Has("Movie.Title", "Return .Title & \"j\"", "exact"),
+            Not("Movie.Title", "o?.Title & \"k\"", ""),
+            Has("Other.Title", "o?.Title & \"k\"", "exact"),
+            Not("Title", "Named(title", ""),
+            Has("Movie.Label", "If m.Label = \"\"", "exact"),
+            Has("Movie.Item", "m.Item(0) = \"g\"", "exact"),
+        ],
+    },
+    Case {
+        lang: "vb-call-without-parentheses",
+        files: &[(
+            "App.vb",
+            r#"Public Class Svc
+    Public Function Names() As List(Of String)
+        Names = New List(Of String)
+        If Names Is Nothing Then Return Nothing
+    End Function
+    Public Sub Tick(sender As Object, e As EventArgs)
+    End Sub
+End Class
+Public Class SubSvc
+    Inherits Svc
+    Sub Again()
+        Dim own = Names.Count
+    End Sub
+End Class
+Public Class Row
+    Public Names As String
+    Sub Show(names As String)
+        Dim a = names.Length
+        Dim b = Me.Names.Length
+    End Sub
+End Class
+Public Class Client
+    Private svc As New Svc
+    Sub Run(r As Row, u As Object)
+        Dim n = svc.Names.Count
+        If svc.Names Is Nothing Then svc.Names
+        AddHandler u.Evt, AddressOf svc.Tick
+        AddHandler My.App.Tick, Nothing
+        Dim s = NameOf(svc.Tick)
+        Dim q = r.Names
+        Dim z = u.Thing.Names
+    End Sub
+End Class
+Public Module Ext
+    <Extension()>
+    Public Sub Dump(l As IEnumerable(Of String))
+    End Sub
+End Module
+Public Class Words
+    Function [Next]() As Integer
+    End Function
+    Function Where() As Integer
+    End Function
+    Function Item() As String
+    End Function
+    Sub Run(store As List(Of String))
+        For i = 0 To 3
+        Next
+        Dim picked = From item In store
+                     Where item.Length > 1
+                     Select item
+        Dim act = Sub(item)
+                      Trace(1, item)
+                  End Sub
+        Dim dump As Action = AddressOf store.Dump
+    End Sub
+End Class
+"#,
+        )],
+        checks: &[
+            Not("Words.Next", "in `Words.Run`", ""),
+            Not("Words.Where", "Where item.Length", ""),
+            Not("Words.Item", "item", "exact"),
+            Has("Ext.Dump", "AddressOf store.Dump", "probable"),
+            Not("Tick", "My.App.Tick", ""),
+            Has("Svc.Names", "Dim n = svc.Names.Count", "exact"),
+            Has(
+                "Svc.Names",
+                "If svc.Names Is Nothing Then svc.Names",
+                "exact",
+            ),
+            Has("Svc.Names", "Dim own = Names.Count", "hierarchy"),
+            Not("Svc.Names", "Names = New List(Of String)", ""),
+            Not("Svc.Names", "If Names Is Nothing Then Return", ""),
+            Not("Names", "names.Length", ""),
+            Not("Names", "Me.Names.Length", ""),
+            Not("Names", "Dim q = r.Names", ""),
+            Has("Names", "Dim z = u.Thing.Names", "unresolved receiver"),
+            Has("Svc.Tick", "AddressOf svc.Tick", "exact: method ref"),
+            Has("Svc.Tick", "NameOf(svc.Tick)", "unresolved receiver"),
+        ],
+    },
+    Case {
+        lang: "vb-module-members-by-bare-name",
+        files: &[(
+            "App.vb",
+            r#"Public Module Shortcuts
+    Public Const Limit As Integer = 5
+    Public Sub MsgInfo(text As String)
+    End Sub
+End Module
+Public Class Plain
+    Sub Run()
+        MsgInfo("plain")
+        Dim a = Limit
+    End Sub
+    Sub Local(counts As Integer())
+        Dim msgInfo(5) As String
+        Dim first = msgInfo(0)
+    End Sub
+End Class
+Public Class MainForm
+    Inherits Form
+    Sub Run()
+        MsgInfo("form")
+    End Sub
+End Class
+Public Class Own
+    Public Limit As Integer
+    Sub MsgInfo(text As String)
+    End Sub
+    Sub Run()
+        MsgInfo("own")
+        Dim b = Limit
+        Me.MsgInfo("me")
+    End Sub
+End Class
+"#,
+        )],
+        checks: &[
+            Has(
+                "Shortcuts.MsgInfo",
+                "MsgInfo(\"plain\")",
+                "exact: module Shortcuts",
+            ),
+            Has(
+                "Shortcuts.MsgInfo",
+                "MsgInfo(\"form\")",
+                "probable: module Shortcuts",
+            ),
+            Not("Shortcuts.MsgInfo", "MsgInfo(\"own\")", ""),
+            Not("Shortcuts.MsgInfo", "Me.MsgInfo(\"me\")", ""),
+            Not("Shortcuts.MsgInfo", "Dim first = msgInfo(0)", ""),
+            Has("Shortcuts.Limit", "Dim a = Limit", "exact"),
+            Not("Shortcuts.Limit", "Dim b = Limit", ""),
+            Has("MsgInfo", "MsgInfo(\"plain\")", "exact: module Shortcuts"),
+        ],
+    },
+    Case {
         lang: "csharp-using-static-inherited",
         files: &[(
             "App.cs",

@@ -1,10 +1,11 @@
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Arc;
 
 use crate::ir::{
-    ArgExpr, CallSite, FieldDef, FileFacts, Import, LangId, LocalBinding, ParamDef, PrimitiveType,
-    ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
-    normalize_type_name,
+    ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LangId, LocalBinding, MOD_MODULE_MEMBER,
+    ParamDef, PrimitiveType, ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef,
+    TypeSource, normalize_type_name,
 };
 use crate::lang::{ELEMENT_LAMBDA_METHODS, LanguageLayer, receiver_link};
 use crate::text::is_ident;
@@ -23,10 +24,14 @@ impl LanguageLayer for VisualBasicLayer {
     fn extract_source(&self, path: &Path, source: &[u8]) -> FileFacts {
         let mut facts = FileFacts::empty(path, LangId::VisualBasic);
         let text = std::str::from_utf8(source).unwrap_or("");
-        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-        let line_starts = compute_line_starts(text);
-        let stmts = collect_logical_statements(text);
-        extract_statements(text, &line_starts, &stmts, &mut facts);
+        // Blanked, not cut: spans index the text as read.
+        let text = match text.strip_prefix('\u{feff}') {
+            Some(rest) => Cow::Owned(format!("   {rest}")),
+            None => Cow::Borrowed(text),
+        };
+        let line_starts = compute_line_starts(&text);
+        let stmts = collect_logical_statements(&text);
+        extract_statements(&line_starts, &stmts, &mut facts);
         facts
     }
 }
@@ -51,6 +56,7 @@ struct LogicalStmt {
     start_byte: usize,
     end_byte: usize,
     raw: String,
+    in_lambda: bool,
 }
 
 struct TypeFrame {
@@ -62,7 +68,6 @@ struct TypeFrame {
 struct SymFrame {
     sym_idx: usize,
     kind_kw: &'static str,
-    saw_get_set: bool,
 }
 
 fn compute_line_starts(text: &str) -> Vec<usize> {
@@ -82,65 +87,119 @@ fn byte_to_line(line_starts: &[usize], byte: usize) -> usize {
     }
 }
 
-/// Joins VB line continuations (` _`), strips comments (`'` and standalone `REM`),
-/// skips `#preprocessor` directives, and splits logical statements on `:` outside strings/parens.
+/// Splits the text into logical statements: joins continued lines (` _`, an open bracket, a
+/// trailing comma), strips comments and `#preprocessor` lines, splits on `:`. The lines of a
+/// multi-line lambda are statements of their own, and what follows its `End Sub` is put back to
+/// the statement the lambda stands in.
 fn collect_logical_statements(text: &str) -> Vec<LogicalStmt> {
     let mut stmts = Vec::new();
-    let mut acc_code = String::new();
+    // Source text from `acc_start` on, what is not code blanked, so every token keeps its byte.
+    let mut acc = String::new();
     let mut acc_start = 0usize;
+    let mut depth = 0i32;
     let mut continuing = false;
+    // Statements whose multi-line lambda is still open.
+    let mut lambdas: Vec<usize> = Vec::new();
     let mut offset = 0usize;
 
     for raw_line in text.split_inclusive('\n') {
         let line_start = offset;
         offset += raw_line.len();
         let line = raw_line.trim_end_matches(['\r', '\n']);
-        let trimmed_start = line.trim_start();
-
-        if !continuing && trimmed_start.starts_with('#') {
-            continue;
+        // An open bracket that is none (XML literal text) must not take the rest of the file.
+        if continuing && depth > 0 && starts_statement(line) {
+            push_colon_split_statements(&acc, acc_start, &mut lambdas, &mut stmts);
+            continuing = false;
         }
-
-        let code_end = find_comment_start(line);
-        let code_slice = &line[..code_end];
-        let trimmed_end = code_slice.trim_end();
-        let has_cont = is_line_continuation(trimmed_end);
-        let piece = if has_cont {
-            trimmed_end[..trimmed_end.len() - 1].trim_end()
-        } else {
-            trimmed_end
-        };
-
         if !continuing {
-            let leading = piece.len() - piece.trim_start().len();
-            acc_start = line_start + leading;
-            acc_code.clear();
-            acc_code.push_str(piece.trim_start());
-        } else if !piece.trim().is_empty() {
-            if !acc_code.is_empty() {
-                acc_code.push(' ');
+            if line.trim_start().starts_with('#') {
+                continue;
             }
-            acc_code.push_str(piece.trim_start());
+            acc.clear();
+            acc_start = line_start;
+            depth = 0;
         }
 
-        if has_cont {
-            continuing = true;
+        let code = line[..find_comment_start(line)].trim_end();
+        let explicit = is_line_continuation(code);
+        let piece = &code[..code.len() - usize::from(explicit)];
+        let (change, closed) = bracket_change(piece);
+        depth = (depth + change).max(0);
+        acc.push_str(piece);
+        continuing = explicit
+            || (closed
+                && (piece.ends_with(',') || depth > 0)
+                && !(piece.ends_with(|c: char| !matches!(c, ',' | '(' | '{'))
+                    && ends_with_lambda_header(&tokenize_stmt(&acc, 0))));
+        if continuing {
+            acc.extend(std::iter::repeat_n(' ', raw_line.len() - piece.len()));
+        } else {
+            push_colon_split_statements(&acc, acc_start, &mut lambdas, &mut stmts);
+        }
+    }
+    if continuing {
+        push_colon_split_statements(&acc, acc_start, &mut lambdas, &mut stmts);
+    }
+    stmts
+}
+
+/// Whether the line opens with a keyword that no bracketed expression can continue with.
+fn starts_statement(line: &str) -> bool {
+    let line = line.trim_start();
+    let word = &line[..line.find(|c: char| !is_ident(c)).unwrap_or(line.len())];
+    [
+        "End",
+        "Dim",
+        "Return",
+        "Public",
+        "Private",
+        "Protected",
+        "Friend",
+    ]
+    .iter()
+    .any(|k| k.eq_ignore_ascii_case(word))
+}
+
+/// Opened minus closed brackets of a line, and whether its last string literal is closed.
+// shortcut: a string over several lines (VB 14) ends the statement at its first line, as a stray
+// quote in XML literal text would otherwise turn every later string inside out.
+fn bracket_change(code: &str) -> (i32, bool) {
+    let bytes = code.as_bytes();
+    let (mut i, mut depth) = (0usize, 0i32);
+    while i < bytes.len() {
+        if is_string_start(bytes, i) {
+            let end = string_end(bytes, i, &mut Vec::new());
+            // Escaped, nested and closing quotes come in pairs.
+            if code[i..end].matches('"').count() % 2 == 1 {
+                return (depth, false);
+            }
+            i = end;
             continue;
         }
-        continuing = false;
-
-        let line_end = line_start + code_end;
-        if !acc_code.trim().is_empty() {
-            push_colon_split_statements(&acc_code, acc_start, line_end, &mut stmts);
+        match bytes[i] {
+            b'(' | b'{' => depth += 1,
+            b')' | b'}' => depth -= 1,
+            _ => {}
         }
-        acc_code.clear();
+        i += 1;
     }
+    (depth, true)
+}
 
-    if continuing && !acc_code.trim().is_empty() {
-        push_colon_split_statements(&acc_code, acc_start, text.len(), &mut stmts);
-    }
-
-    stmts
+/// Whether the tokens end with the header of a multi-line lambda: `Sub(..)`, or
+/// `Function(..) [As T]`. (A declared `Sub` has a name before its `(`.)
+fn ends_with_lambda_header(toks: &[Tok]) -> bool {
+    let Some(kw) = (0..toks.len().saturating_sub(1)).rev().find(|&i| {
+        (is_kw(&toks[i], "Sub") || is_kw(&toks[i], "Function")) && is_punct(&toks[i + 1], "(")
+    }) else {
+        return false;
+    };
+    find_matching_paren(toks, kw + 1).is_some_and(|close| {
+        let after = close + 1;
+        after == toks.len()
+            || is_kw(&toks[after], "As")
+                && read_vb_type(toks, after + 1).is_some_and(|(_, end)| end == toks.len())
+    })
 }
 
 fn is_line_continuation(trimmed_end: &str) -> bool {
@@ -182,7 +241,7 @@ pub(crate) fn find_comment_start(line: &str) -> usize {
 fn push_colon_split_statements(
     code: &str,
     base_byte: usize,
-    end_byte: usize,
+    lambdas: &mut Vec<usize>,
     out: &mut Vec<LogicalStmt>,
 ) {
     let bytes = code.as_bytes();
@@ -190,48 +249,66 @@ fn push_colon_split_statements(
     let mut start = 0usize;
     let mut paren_depth = 0i32;
 
-    while i < bytes.len() {
+    while i <= bytes.len() {
         if is_string_start(bytes, i) {
             i = string_end(bytes, i, &mut Vec::new());
             continue;
         }
-        match bytes[i] {
-            b'(' => paren_depth += 1,
-            b')' => paren_depth = (paren_depth - 1).max(0),
-            b':' if paren_depth == 0 => {
-                let seg = code[start..i].trim();
-                if !seg.is_empty() {
-                    let seg_start = base_byte + start;
-                    let tokens = tokenize_stmt(seg, seg_start);
-                    if !tokens.is_empty() {
-                        out.push(LogicalStmt {
-                            tokens,
-                            start_byte: seg_start,
-                            end_byte: base_byte + i,
-                            raw: seg.to_string(),
-                        });
-                    }
-                }
+        match bytes.get(i) {
+            Some(b'(') => paren_depth += 1,
+            Some(b')') => paren_depth = (paren_depth - 1).max(0),
+            Some(b':') if paren_depth > 0 => {}
+            Some(b':') | None => {
+                push_statement(&code[start..i], base_byte + start, lambdas, out);
                 start = i + 1;
             }
             _ => {}
         }
         i += 1;
     }
+}
 
-    let tail = code[start..].trim();
-    if !tail.is_empty() {
-        let seg_start = base_byte + start;
-        let tokens = tokenize_stmt(tail, seg_start);
-        if !tokens.is_empty() {
-            out.push(LogicalStmt {
-                tokens,
-                start_byte: seg_start,
-                end_byte: end_byte.max(seg_start + tail.len()),
-                raw: tail.to_string(),
-            });
+fn push_statement(
+    code: &str,
+    base_byte: usize,
+    lambdas: &mut Vec<usize>,
+    out: &mut Vec<LogicalStmt>,
+) {
+    let mut tokens = tokenize_stmt(code, base_byte);
+    let (Some(start_byte), end_byte) = (
+        tokens.first().map(|t| t.byte),
+        base_byte + code.trim_end().len(),
+    ) else {
+        return;
+    };
+    // `End Sub, 2)`: closes the lambda, and the rest belongs to the call the lambda is given to.
+    if is_kw(&tokens[0], "End")
+        && tokens
+            .get(1)
+            .is_some_and(|t| is_kw(t, "Sub") || is_kw(t, "Function"))
+        && let Some(open) = lambdas.pop()
+        && let Some(stmt) = out.get_mut(open)
+    {
+        let rest = tokens.split_off(2);
+        // `End Sub, Sub()`: the rest opens the next one.
+        if ends_with_lambda_header(&rest) {
+            lambdas.push(open);
         }
+        stmt.tokens.extend(rest);
+        stmt.end_byte = end_byte;
+        return;
     }
+    let in_lambda = !lambdas.is_empty();
+    if ends_with_lambda_header(&tokens) {
+        lambdas.push(out.len());
+    }
+    out.push(LogicalStmt {
+        tokens,
+        start_byte,
+        end_byte,
+        raw: code.trim().to_string(),
+        in_lambda,
+    });
 }
 
 fn is_string_start(bytes: &[u8], i: usize) -> bool {
@@ -370,6 +447,11 @@ fn tokenize_stmt(seg: &str, base_byte: usize) -> Vec<Tok> {
                 continue;
             }
         }
+        // `o?.Save` reads the member `o.Save` does.
+        if b == b'?' && bytes.get(i + 1) == Some(&b'.') {
+            i += 1;
+            continue;
+        }
         // Punctuation
         toks.push(Tok {
             kind: TokKind::Punct,
@@ -438,19 +520,16 @@ fn is_modifier(s: &str) -> bool {
     )
 }
 
-fn extract_statements(
-    _text: &str,
-    line_starts: &[usize],
-    stmts: &[LogicalStmt],
-    facts: &mut FileFacts,
-) {
+fn extract_statements(line_starts: &[usize], stmts: &[LogicalStmt], facts: &mut FileFacts) {
     let mut type_stack: Vec<TypeFrame> = Vec::new();
     // `<Extension()>` on its own line applies to the next member.
     let mut pending_extension = false;
     let mut sym_stack: Vec<SymFrame> = Vec::new();
     let mut with_stack: Vec<ReceiverExpr> = Vec::new();
+    // The `Custom Event` whose accessors are being read: its index among the type's fields.
+    let mut open_event: Option<usize> = None;
 
-    for stmt in stmts {
+    for (n, stmt) in stmts.iter().enumerate() {
         let toks = &stmt.tokens;
         if toks.is_empty() {
             continue;
@@ -466,24 +545,18 @@ fn extract_statements(
                     close_matching_sym(&mut sym_stack, &second, end_line, stmt.end_byte, facts);
                     continue;
                 }
-                "class" | "interface" | "structure" | "module" => {
-                    // Auto-close any open auto-property before closing the enclosing type.
-                    while let Some(top) = sym_stack.last() {
-                        if top.kind_kw == "property" && !top.saw_get_set {
-                            let frame = sym_stack.pop();
-                            if let Some(f) = frame {
-                                finalize_sym(
-                                    f.sym_idx,
-                                    start_line.saturating_sub(1).max(1),
-                                    stmt.start_byte,
-                                    facts,
-                                );
-                            }
-                        } else {
-                            break;
-                        }
-                    }
+                "class" | "interface" | "structure" | "module" | "enum" => {
                     close_matching_type(&mut type_stack, &second, end_line, stmt.end_byte, facts);
+                    continue;
+                }
+                "event" => {
+                    if let Some(tf) = type_stack.last()
+                        && let Some(at) = open_event.take()
+                        && let Some(f) = facts.types[tf.type_idx].fields.get_mut(at)
+                    {
+                        f.span.end_line = end_line;
+                        f.span.end_byte = stmt.end_byte;
+                    }
                     continue;
                 }
                 "with" => {
@@ -526,8 +599,17 @@ fn extract_statements(
             continue;
         }
 
-        // `Namespace ...` / `Option ...` / `Enum ...` / `Delegate ...` / `Event ...`
         if is_kw(&toks[idx], "Namespace") || is_kw(&toks[idx], "Option") {
+            continue;
+        }
+
+        // Every line of an `Enum` is a member: `Alpha`, `Beta = 2`.
+        if let Some(tf) = type_stack.last().filter(|t| t.kind_kw == "enum") {
+            let td = &mut facts.types[tf.type_idx];
+            extract_field_decls(&toks[idx..], start_line, end_line, stmt, td);
+            if let Some(member) = td.fields.last_mut() {
+                member.type_ref = Some(TypeRef::from_raw(&tf.name));
+            }
             continue;
         }
 
@@ -556,16 +638,43 @@ fn extract_statements(
 
         let kw_lower = toks[idx].text.to_ascii_lowercase();
 
-        // Skip `Custom Event ...` / `Event ...` / `Delegate ...` / `Enum ...`
-        if matches!(kw_lower.as_str(), "event" | "delegate" | "enum") {
+        // `Event Fired(ok As Boolean)`, `Event Fired As Handler`: a member, as in C#.
+        if kw_lower == "event" {
+            if let Some(tf) = type_stack.last() {
+                let td = &mut facts.types[tf.type_idx];
+                let custom = toks[mod_start..idx].iter().any(|t| is_kw(t, "Custom"));
+                open_event = custom.then_some(td.fields.len());
+                extract_field_decls(&toks[idx + 1..], start_line, end_line, stmt, td);
+            }
+            continue;
+        }
+        // `Delegate Function Pick(o As Order) As Boolean`.
+        if kw_lower == "delegate" {
+            if let Some(name_tok) = toks.get(idx + 2)
+                && name_tok.kind == TokKind::Ident
+            {
+                facts.types.push(TypeDef {
+                    name: name_tok.text.clone(),
+                    kind: TypeKind::TypeAlias,
+                    supertypes: Vec::new(),
+                    fields: Vec::new(),
+                    span: Span {
+                        start_line,
+                        end_line,
+                        start_byte: stmt.start_byte,
+                        end_byte: stmt.end_byte,
+                    },
+                    schema: None,
+                });
+            }
             continue;
         }
 
-        // 3. Type declarations (`Class`, `Interface`, `Structure`, `Module`)
+        // 3. Type declarations (`Class`, `Interface`, `Structure`, `Module`, `Enum`)
         if toks[idx].kind == TokKind::Ident
             && matches!(
                 kw_lower.as_str(),
-                "class" | "interface" | "structure" | "module"
+                "class" | "interface" | "structure" | "module" | "enum"
             )
             && !is_end_or_exit(toks, mod_start)
             && let Some(name_tok) = toks.get(idx + 1)
@@ -574,12 +683,14 @@ fn extract_statements(
             let type_kind = match kw_lower.as_str() {
                 "interface" => TypeKind::Interface,
                 "structure" => TypeKind::Struct,
+                "enum" => TypeKind::Enum,
                 _ => TypeKind::Class,
             };
             let kind_kw = match kw_lower.as_str() {
                 "interface" => "interface",
                 "structure" => "structure",
                 "module" => "module",
+                "enum" => "enum",
                 _ => "class",
             };
             let type_name = name_tok.text.clone();
@@ -615,22 +726,6 @@ fn extract_statements(
             && let Some(name_tok) = toks.get(idx + 1)
             && name_tok.kind == TokKind::Ident
         {
-            // Close an unclosed auto-property before starting the next member.
-            if let Some(top) = sym_stack.last()
-                && top.kind_kw == "property"
-                && !top.saw_get_set
-            {
-                let frame = sym_stack.pop();
-                if let Some(f) = frame {
-                    finalize_sym(
-                        f.sym_idx,
-                        start_line.saturating_sub(1).max(1),
-                        stmt.start_byte,
-                        facts,
-                    );
-                }
-            }
-
             let kind_kw = match kw_lower.as_str() {
                 "function" => "function",
                 "property" => "property",
@@ -638,18 +733,25 @@ fn extract_statements(
                 _ => "sub",
             };
             let is_ctor = kind_kw == "sub" && name_tok.text.eq_ignore_ascii_case("New");
+            let in_interface = type_stack.last().is_some_and(|t| t.kind_kw == "interface");
+            // An auto-property has no body: no `Get` or `Set` comes next.
+            let is_auto = kind_kw == "property"
+                && !(stmts[n + 1..].iter())
+                    .map(|next| &next.tokens[skip_leading_attributes(&next.tokens)..])
+                    .find(|toks| !toks.is_empty())
+                    .and_then(|toks| toks.iter().find(|t| !is_modifier(&t.text)))
+                    .is_some_and(is_accessor);
             let cur_type = type_stack.last().map(|t| t.name.clone());
             let (params, after_params) = parse_member_params(toks, idx + 2);
             let return_type = parse_as_type_after(toks, after_params).map(|(tr, _)| tr);
 
             if kind_kw == "property"
                 && let Some(tf) = type_stack.last()
-                && let Some(rt) = &return_type
             {
                 facts.types[tf.type_idx].fields.push(FieldDef {
                     init: None,
                     name: name_tok.text.clone(),
-                    type_ref: Some(rt.clone()),
+                    type_ref: return_type.clone(),
                     span: Span {
                         start_line,
                         end_line,
@@ -659,8 +761,13 @@ fn extract_statements(
                 });
             }
 
+            // Read and written like a field; one with parameters is called: `Item(0)`.
+            let is_member = kind_kw == "property" && params.is_empty();
+
             let sym_kind = if is_ctor {
                 SymbolKind::Constructor
+            } else if is_member {
+                SymbolKind::Variable
             } else if cur_type.is_some() {
                 SymbolKind::Method
             } else {
@@ -691,31 +798,31 @@ fn extract_statements(
                     end_byte: stmt.end_byte,
                 },
                 locals: Vec::new(),
-                decl: Default::default(),
+                decl: module_member(&type_stack),
             });
 
-            let in_interface = type_stack.last().is_some_and(|t| t.kind_kw == "interface");
-            let has_eq_init = toks[after_params..].iter().any(|t| is_punct(t, "="));
-            if !in_interface
-                && !has_must_override
-                && !is_declare
-                && !(kind_kw == "property" && has_eq_init)
-            {
-                sym_stack.push(SymFrame {
-                    sym_idx,
-                    kind_kw,
-                    saw_get_set: false,
-                });
+            if !in_interface && !has_must_override && !is_declare && !is_auto {
+                sym_stack.push(SymFrame { sym_idx, kind_kw });
             }
             continue;
         }
 
-        // Track `Get` / `Set` inside a multi-line `Property`
-        if let Some(top) = sym_stack.last_mut()
-            && top.kind_kw == "property"
-            && (is_kw(&toks[idx], "Get") || is_kw(&toks[idx], "Set"))
+        // The accessor headers of a `Property`.
+        if let Some(top) = sym_stack.last().filter(|top| top.kind_kw == "property")
+            && is_accessor(&toks[idx])
         {
-            top.saw_get_set = true;
+            if is_kw(&toks[idx], "Set") {
+                let sym = &mut facts.symbols[top.sym_idx];
+                let ty = sym.return_type.clone();
+                let written = parse_member_params(toks, idx + 1).0;
+                let name = written.into_iter().next().map(|p| p.name);
+                sym.locals.push(LocalBinding {
+                    name: name.unwrap_or_else(|| "Value".to_string()),
+                    decl_byte: toks[idx].byte,
+                    scope_span: sym.span,
+                    source: ty.map_or(TypeSource::Opaque, TypeSource::Explicit),
+                });
+            }
             continue;
         }
 
@@ -726,6 +833,8 @@ fn extract_statements(
         if cur_sym.is_none()
             && let Some(tf) = type_stack.last()
             && idx > mod_start
+            && !stmt.in_lambda
+            && open_event.is_none()
             && toks[idx].kind == TokKind::Ident
             && !is_control_or_block_kw(&toks[idx].text)
         {
@@ -736,6 +845,23 @@ fn extract_statements(
                 stmt,
                 &mut facts.types[tf.type_idx],
             );
+            // Read by its bare name anywhere, so a symbol too, as other languages' globals.
+            if tf.kind_kw == "module"
+                && let Some(f) = facts.types[tf.type_idx].fields.last()
+            {
+                facts.symbols.push(SymbolDef {
+                    name: f.name.clone(),
+                    owner_type: Some(tf.name.clone()),
+                    trait_name: None,
+                    kind: SymbolKind::Variable,
+                    params: Vec::new(),
+                    return_type: f.type_ref.clone(),
+                    signature: compact_raw(&stmt.raw),
+                    span: f.span,
+                    locals: Vec::new(),
+                    decl: module_member(&type_stack),
+                });
+            }
             continue;
         }
 
@@ -745,49 +871,35 @@ fn extract_statements(
                 if is_kw(&toks[idx], "Using") {
                     idx += 1;
                 }
-                if idx < toks.len() {
-                    extract_local_decls(&toks[idx..], sym_idx, stmt, facts);
+                extract_local_decls(&toks[idx.min(toks.len())..], sym_idx, facts);
+            } else if is_kw(&toks[idx], "For") || is_kw(&toks[idx], "Catch") {
+                let each = toks.get(idx + 1).is_some_and(|t| is_kw(t, "Each"));
+                let var = idx + 1 + usize::from(each);
+                if let Some(var_tok) = toks.get(var)
+                    && var_tok.kind == TokKind::Ident
+                {
+                    let source = if let Some((tr, _)) = parse_as_type_after(toks, var + 1) {
+                        TypeSource::Explicit(tr)
+                    } else if each
+                        && toks.get(var + 1).is_some_and(|t| is_kw(t, "In"))
+                        && let Some(recv) = parse_expr_receiver(&toks[var + 2..], None)
+                    {
+                        // Untyped `For Each x In items`: `x` is an element of `items`.
+                        TypeSource::ElementOf(recv)
+                    } else {
+                        TypeSource::Opaque
+                    };
+                    // `For i = 0 To 9` may run a variable declared before.
+                    let sym = &mut facts.symbols[sym_idx];
+                    if !matches!(source, TypeSource::Opaque) || !is_local(sym, &var_tok.text) {
+                        sym.locals.push(LocalBinding {
+                            name: var_tok.text.clone(),
+                            decl_byte: var_tok.byte,
+                            scope_span: sym.span,
+                            source,
+                        });
+                    }
                 }
-            } else if is_kw(&toks[idx], "For")
-                && toks.get(idx + 1).is_some_and(|t| is_kw(t, "Each"))
-                && let Some(var_tok) = toks.get(idx + 2)
-                && var_tok.kind == TokKind::Ident
-                && let Some((tr, _)) = parse_as_type_after(toks, idx + 3)
-            {
-                let scope_span = facts.symbols[sym_idx].span;
-                facts.symbols[sym_idx].locals.push(LocalBinding {
-                    name: var_tok.text.clone(),
-                    decl_byte: var_tok.byte,
-                    scope_span,
-                    source: TypeSource::Explicit(tr),
-                });
-            } else if is_kw(&toks[idx], "For")
-                && toks.get(idx + 1).is_some_and(|t| is_kw(t, "Each"))
-                && let Some(var_tok) = toks.get(idx + 2)
-                && var_tok.kind == TokKind::Ident
-                && toks.get(idx + 3).is_some_and(|t| is_kw(t, "In"))
-                && let Some(recv) = parse_expr_receiver(&toks[idx + 4..], None)
-            {
-                // Untyped `For Each x In items`: `x` is an element of `items`.
-                let scope_span = facts.symbols[sym_idx].span;
-                facts.symbols[sym_idx].locals.push(LocalBinding {
-                    name: var_tok.text.clone(),
-                    decl_byte: var_tok.byte,
-                    scope_span,
-                    source: TypeSource::ElementOf(recv),
-                });
-            } else if is_kw(&toks[idx], "Catch")
-                && let Some(var_tok) = toks.get(idx + 1)
-                && var_tok.kind == TokKind::Ident
-                && let Some((tr, _)) = parse_as_type_after(toks, idx + 2)
-            {
-                let scope_span = facts.symbols[sym_idx].span;
-                facts.symbols[sym_idx].locals.push(LocalBinding {
-                    name: var_tok.text.clone(),
-                    decl_byte: var_tok.byte,
-                    scope_span,
-                    source: TypeSource::Explicit(tr),
-                });
             }
         }
 
@@ -833,15 +945,34 @@ fn extract_statements(
                             });
                             continue;
                         }
-                        if let Some(tr) = p.type_ref {
-                            facts.symbols[sym_idx].locals.push(LocalBinding {
-                                name: p.name,
-                                decl_byte: t.byte,
-                                scope_span,
-                                source: TypeSource::Explicit(tr),
-                            });
-                        }
+                        facts.symbols[sym_idx].locals.push(LocalBinding {
+                            name: p.name,
+                            decl_byte: t.byte,
+                            scope_span,
+                            source: (p.type_ref).map_or(TypeSource::Opaque, TypeSource::Explicit),
+                        });
                     }
+                }
+                // `From x In xs`, `Join y As Order In ys`, `Let z = ..`: the query's names.
+                let name = if is_kw(t, "Let") {
+                    toks.get(i + 1)
+                } else if is_kw(t, "In") {
+                    let typed = i >= 3 && is_kw(&toks[i - 2], "As");
+                    let at = i.checked_sub(if typed { 3 } else { 1 });
+                    // `For Each x In xs` is bound above, with its type.
+                    at.filter(|&at| at > 0 && !is_kw(&toks[at - 1], "Each"))
+                        .map(|at| &toks[at])
+                } else {
+                    None
+                };
+                if let Some(name) = name.filter(|t| t.kind == TokKind::Ident) {
+                    let sym = &mut facts.symbols[sym_idx];
+                    sym.locals.push(LocalBinding {
+                        name: name.text.clone(),
+                        decl_byte: name.byte,
+                        scope_span: sym.span,
+                        source: TypeSource::Opaque,
+                    });
                 }
             }
         }
@@ -852,7 +983,7 @@ fn extract_statements(
             if let Some(recv) = parse_expr_receiver(expr_toks, with_stack.last()) {
                 with_stack.push(recv);
             } else {
-                with_stack.push(ReceiverExpr::This);
+                with_stack.push(ReceiverExpr::Unknown);
             }
             extract_calls_from_tokens(
                 expr_toks,
@@ -866,15 +997,12 @@ fn extract_statements(
         }
 
         // 8. Extract call sites from executable statements (including RHS of Dim/Return/If/etc.)
-        if cur_sym.is_some() || !has_dim_or_const {
+        if cur_sym.is_some() || stmt.in_lambda || open_event.is_some() || !has_dim_or_const {
+            // `Dim x = F()`, `Dim x As New T(F()) With {.A = 1}`: the value, from the first of both.
+            let value = |t: &Tok| is_punct(t, "=") || is_kw(t, "New");
             let scan_slice = if has_dim_or_const {
-                if let Some(eq_pos) = toks[idx..].iter().position(|t| is_punct(t, "=")) {
-                    &toks[idx + eq_pos + 1..]
-                } else if let Some(new_pos) = toks[idx..].iter().position(|t| is_kw(t, "New")) {
-                    &toks[idx + new_pos..]
-                } else {
-                    &[]
-                }
+                let from = toks[idx..].iter().position(value);
+                from.map_or(&[][..], |at| &toks[idx + at..])
             } else {
                 toks
             };
@@ -888,6 +1016,19 @@ fn extract_statements(
             );
         }
     }
+}
+
+/// Marks a member of a `Module`, which code anywhere names without the module.
+fn module_member(types: &[TypeFrame]) -> Decl {
+    let module = types.last().is_some_and(|t| t.kind_kw == "module");
+    Decl {
+        modifiers: if module { MOD_MODULE_MEMBER } else { 0 },
+        ..Decl::default()
+    }
+}
+
+fn is_accessor(tok: &Tok) -> bool {
+    is_kw(tok, "Get") || is_kw(tok, "Set")
 }
 
 fn is_end_or_exit(toks: &[Tok], idx: usize) -> bool {
@@ -1284,35 +1425,57 @@ fn extract_field_decls(
     });
 }
 
-fn extract_local_decls(toks: &[Tok], sym_idx: usize, stmt: &LogicalStmt, facts: &mut FileFacts) {
-    let Some(name_tok) = toks.first() else {
-        return;
-    };
-    if name_tok.kind != TokKind::Ident {
-        return;
-    }
-    let mut j = 1usize;
-    if toks.get(j).is_some_and(|t| is_punct(t, "("))
-        && let Some(close) = find_matching_paren(toks, j)
-    {
-        j = close + 1;
-    }
-    let source = if let Some((tr, _)) = parse_as_type_after(toks, j) {
-        Some(TypeSource::Explicit(tr))
-    } else if let Some(eq_pos) = toks[j..].iter().position(|t| is_punct(t, "=")) {
-        infer_rhs_source(&toks[j + eq_pos + 1..])
-    } else {
-        None
-    };
-    if let Some(src) = source {
-        let scope_span = facts.symbols[sym_idx].span;
-        facts.symbols[sym_idx].locals.push(LocalBinding {
+/// `Dim a, b As Order, c = New Cart`: each name with its type, `Opaque` where none is known.
+fn extract_local_decls(toks: &[Tok], sym_idx: usize, facts: &mut FileFacts) {
+    let decls = split_commas(toks);
+    for (n, decl) in decls.iter().enumerate() {
+        let Some(name_tok) = decl.first().filter(|t| t.kind == TokKind::Ident) else {
+            continue;
+        };
+        let mut j = 1usize;
+        if decl.get(j).is_some_and(|t| is_punct(t, "("))
+            && let Some(close) = find_matching_paren(decl, j)
+        {
+            j = close + 1;
+        }
+        // `a` of `a, b As Order` has the type of the next name that writes one.
+        let typed = (decls[n..].iter())
+            .find(|d| d.iter().any(|t| is_kw(t, "As") || is_punct(t, "=")))
+            .and_then(|d| parse_as_type_after(d, 1));
+        let source = if let Some((tr, _)) = typed {
+            TypeSource::Explicit(tr)
+        } else {
+            (decl[j..].iter().position(|t| is_punct(t, "=")))
+                .and_then(|eq| infer_rhs_source(&decl[j + eq + 1..]))
+                .unwrap_or(TypeSource::Opaque)
+        };
+        let sym = &mut facts.symbols[sym_idx];
+        sym.locals.push(LocalBinding {
             name: name_tok.text.clone(),
-            decl_byte: stmt.start_byte,
-            scope_span,
-            source: src,
+            decl_byte: name_tok.byte,
+            scope_span: sym.span,
+            source,
         });
     }
+}
+
+fn split_commas(toks: &[Tok]) -> Vec<&[Tok]> {
+    let mut depth = 0i32;
+    toks.split(|t| {
+        depth += i32::from(is_punct(t, "(") || is_punct(t, "{"));
+        depth -= i32::from(is_punct(t, ")") || is_punct(t, "}"));
+        depth == 0 && is_punct(t, ",")
+    })
+    .collect()
+}
+
+/// Whether the method declares `name` as a local or parameter, or is the function `name`, whose
+/// bare name is its result inside it.
+fn is_local(sym: &SymbolDef, name: &str) -> bool {
+    (sym.locals.iter().map(|l| &l.name))
+        .chain(sym.params.iter().map(|p| &p.name))
+        .any(|n| n.eq_ignore_ascii_case(name))
+        || sym.return_type.is_some() && sym.name.eq_ignore_ascii_case(name)
 }
 
 fn infer_rhs_source(rhs: &[Tok]) -> Option<TypeSource> {
@@ -1504,7 +1667,7 @@ fn parse_expr_receiver(toks: &[Tok], with_recv: Option<&ReceiverExpr>) -> Option
         } else if let Some(ReceiverExpr::FieldChain(fc)) = with_recv {
             parts.extend(fc.iter().cloned());
         } else {
-            return None;
+            return Some(ReceiverExpr::Unknown);
         }
         i = 1;
     }
@@ -1590,6 +1753,64 @@ fn is_call_skip_kw(s: &str) -> bool {
             | "function"
             | "sub"
     )
+}
+
+/// Whether the token at `i` is a keyword no expression ends with, so that a `.` after it starts a
+/// member of the enclosing `With`. After a `.`, any word is a name.
+fn is_keyword(toks: &[Tok], i: usize) -> bool {
+    let s = &toks[i].text;
+    toks[i].kind == TokKind::Ident
+        && !(i > 0 && is_punct(&toks[i - 1], "."))
+        && (is_call_skip_kw(s) || is_control_or_block_kw(s) || is_word_kw(s))
+}
+
+/// Other reserved words: neither modifiers nor those that open a block or an expression.
+fn is_word_kw(s: &str) -> bool {
+    [
+        "Then",
+        "Until",
+        "End",
+        "Exit",
+        "Continue",
+        "Error",
+        "Resume",
+        "On",
+        "GoTo",
+        "Stop",
+        "Erase",
+        "When",
+        "Each",
+        "Let",
+        "Wend",
+        "ByVal",
+        "ByRef",
+        "Handles",
+        "Implements",
+    ]
+    .iter()
+    .any(|k| k.eq_ignore_ascii_case(s))
+}
+
+/// Words that are operators only inside a query (`From x In xs Where .. Skip 2`).
+fn is_query_kw(s: &str) -> bool {
+    [
+        "From",
+        "Aggregate",
+        "Where",
+        "Order",
+        "By",
+        "Ascending",
+        "Descending",
+        "Group",
+        "Join",
+        "Into",
+        "Equals",
+        "Skip",
+        "Take",
+        "Distinct",
+    ]
+    .iter()
+    .any(|k| k.eq_ignore_ascii_case(s))
 }
 
 fn extract_calls_from_tokens(
@@ -1686,10 +1907,118 @@ fn extract_calls_from_tokens(
                         byte_offset: toks[i].byte,
                     });
                 }
+            } else {
+                facts.method_refs.extend(bare_ref(
+                    toks,
+                    i,
+                    line_starts,
+                    cur_type,
+                    cur_sym,
+                    with_recv,
+                    facts,
+                ));
             }
         }
         i += 1;
     }
+}
+
+/// A name read without `(`: `svc.Save`, `AddressOf svc.Save` and a property's `svc.Title` look
+/// alike; the resolver keeps those whose receiver has a method of the name.
+fn bare_ref(
+    toks: &[Tok],
+    at: usize,
+    line_starts: &[usize],
+    cur_type: Option<&str>,
+    cur_sym: Option<usize>,
+    with_recv: Option<&ReceiverExpr>,
+    facts: &FileFacts,
+) -> Option<CallSite> {
+    let name = &toks[at].text;
+    let punct = |i: usize, p: &str| toks.get(i).is_some_and(|t| is_punct(t, p));
+    let mut start = at;
+    while start >= 2
+        && punct(start - 1, ".")
+        && toks[start - 2].kind == TokKind::Ident
+        && !is_keyword(toks, start - 2)
+    {
+        start -= 2;
+    }
+    let before = start.checked_sub(1).map(|i| &toks[i]);
+    let after_kw = |kws: &[&str]| before.is_some_and(|t| kws.iter().any(|k| is_kw(t, k)));
+    // A named argument (`name:=1`) or a type.
+    let declared = toks.get(at + 1).is_some_and(|t| is_kw(t, "As"));
+    if punct(at + 1, ":") || declared || after_kw(&["As", "Of", "New"]) {
+        return None;
+    }
+    let in_block = before.is_some_and(|t| is_punct(t, "."));
+    // `x.Title = 1`, `n += 1`: no method is assigned to.
+    let operator = ["+", "-", "*", "/", "\\", "^", "&"]
+        .iter()
+        .any(|p| punct(at + 1, p));
+    let assigned = punct(at + 1 + usize::from(operator), "=");
+    if assigned && (start == 0 || after_kw(&["Then", "Else"])) {
+        return None;
+    }
+    if start == at && !in_block {
+        let local = cur_sym.is_some_and(|i| is_local(&facts.symbols[i], name));
+        // A query's later lines start with its operators: `Where x.Done`, `Skip 2`.
+        let operand = (toks.get(at + 1)).is_some_and(|t| t.kind != TokKind::Punct);
+        let operator =
+            is_query_kw(name) && (operand || at > 0 && toks.iter().any(|t| is_kw(t, "In")));
+        if local || operator || is_keyword(toks, at) {
+            return None;
+        }
+    }
+    let receiver = match in_block
+        .then(|| initialized_type(toks, start - 1))
+        .flatten()
+    {
+        Some(ty) => Some(ReceiverExpr::Constructed(ty)),
+        None => resolve_call_receiver(toks, at, cur_type, with_recv),
+    };
+    Some(CallSite {
+        type_args: Vec::new(),
+        ref_args: 0,
+        callee_name: name.clone(),
+        receiver,
+        args: Vec::new(),
+        enclosing_symbol: cur_sym,
+        enclosing_type: cur_type.map(str::to_string),
+        line: byte_to_line(line_starts, toks[at].byte),
+        byte_offset: toks[at].byte,
+    })
+}
+
+/// The type `T` whose member the `.` at `dot` starts in `New T(..) With {.A = 1, .B = 2}`.
+fn initialized_type(toks: &[Tok], dot: usize) -> Option<String> {
+    // Index of the bracket that opens the group `end` closes or stands in.
+    let open_before = |end: usize| {
+        let mut depth = 0i32;
+        (0..end).rev().find(|&i| {
+            depth += i32::from(is_punct(&toks[i], ")") || is_punct(&toks[i], "}"));
+            depth -= i32::from(is_punct(&toks[i], "(") || is_punct(&toks[i], "{"));
+            depth < 0
+        })
+    };
+    if !(dot > 0 && (is_punct(&toks[dot - 1], "{") || is_punct(&toks[dot - 1], ","))) {
+        return None;
+    }
+    let mut i = open_before(dot)?.checked_sub(1)?;
+    if !is_kw(&toks[i], "With") {
+        return None;
+    }
+    while i > 0 {
+        i -= 1;
+        if is_punct(&toks[i], ")") {
+            i = open_before(i)?;
+        } else if is_kw(&toks[i], "New") {
+            return Some(read_vb_type(toks, i + 1)?.0.effective_type().to_string());
+        } else if toks[i].kind != TokKind::Ident && !is_punct(&toks[i], ".") {
+            return None;
+        }
+    }
+    None
 }
 
 fn resolve_call_receiver(
@@ -1707,8 +2036,9 @@ fn resolve_call_receiver(
         return with_recv.cloned();
     }
     let before_dot = &toks[dot_idx - 1];
-    let is_expr_end =
-        before_dot.kind == TokKind::Ident || is_punct(before_dot, ")") || is_punct(before_dot, "]");
+    let is_expr_end = before_dot.kind == TokKind::Ident && !is_keyword(toks, dot_idx - 1)
+        || is_punct(before_dot, ")")
+        || is_punct(before_dot, "]");
     if !is_expr_end {
         return with_recv.cloned();
     }
