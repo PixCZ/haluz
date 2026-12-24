@@ -346,6 +346,7 @@ pub fn analyze_impact_with_ceiling(
     let root = resolve_impact_root(&req.path, ceiling)?;
     let exts = all_extensions();
     vfs::with_query_cache(|| {
+        vfs::set_query_root(&root);
         let mut res = with_scan_cache(&root, &exts, || analyze_at_root(req, &root, ceiling))?;
         res.notes.extend(vfs::exclude_note());
         Ok(res)

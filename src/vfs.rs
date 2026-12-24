@@ -792,14 +792,16 @@ pub fn is_dir(path: &Path) -> bool {
     win::is_dir(path)
 }
 
-#[cfg(not(target_os = "windows"))]
+/// Every read of a file by its path; `None` also for one `--exclude` hides from the running query,
+/// however the query came to it. (Scans open only what a walk listed, already without those.)
 pub fn read_file_capped(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
-    local_read_file_capped(path, max_bytes)
-}
-
-#[cfg(target_os = "windows")]
-pub fn read_file_capped(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
-    win::read_file_capped(path, max_bytes)
+    if hidden_by_exclude(path) {
+        return None;
+    }
+    #[cfg(not(target_os = "windows"))]
+    return local_read_file_capped(path, max_bytes);
+    #[cfg(target_os = "windows")]
+    return win::read_file_capped(path, max_bytes);
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -887,7 +889,9 @@ fn exclude_prefix(abs_root: &Path) -> PathBuf {
     }
     let base = match EXCLUDE_BASE.get() {
         Some(b) => Some(b.as_path()),
-        None => abs_root.ancestors().find(|a| exists(&a.join(".git"))),
+        None => abs_root
+            .ancestors()
+            .find(|a| [".git", ".hg", ".svn"].iter().any(|d| exists(&a.join(d)))),
     };
     base.and_then(|b| abs_root.strip_prefix(b).ok())
         .map(Path::to_path_buf)
@@ -900,6 +904,72 @@ fn is_excluded(prefix: &Path, rel: &Path, is_dir: bool) -> bool {
     EXCLUDES.get().is_some_and(|ex| {
         !rel.as_os_str().is_empty() && ex.matched(prefix.join(rel), is_dir).is_ignore()
     })
+}
+
+/// The topmost part of `rel` (a file below a walk root at `prefix`) that `--exclude` matches: where
+/// a walk stops.
+fn topmost_excluded<'a>(prefix: &Path, rel: &'a Path) -> Option<&'a Path> {
+    (rel.ancestors().enumerate())
+        .filter(|(i, a)| is_excluded(prefix, a, *i > 0))
+        .last()
+        .map(|(_, a)| a)
+}
+
+/// The directory the running query searches: `--exclude` applies from it to a file read without a
+/// walk (an import's target) as it does to walked ones.
+pub fn set_query_root(root: &Path) {
+    if EXCLUDES.get().is_some()
+        && let Ok(mut s) = QUERY_SKIPS.lock()
+        && s.root.as_ref().is_none_or(|(r, _)| r != root)
+    {
+        s.root = Some((root.to_path_buf(), exclude_prefix(root)));
+    }
+}
+
+/// `file` is named by the request itself: read although `--exclude` matches it.
+pub fn name_file(file: &Path) {
+    if EXCLUDES.get().is_some()
+        && let Ok(mut s) = QUERY_SKIPS.lock()
+    {
+        s.named.insert(file.to_path_buf());
+    }
+}
+
+/// Whether `--exclude` hides `path` from the running query. Outside a query nothing is hidden: a
+/// diff file is read before one starts.
+fn hidden_by_exclude(path: &Path) -> bool {
+    if EXCLUDES.get().is_none() {
+        return false;
+    }
+    // A link or `a/../b` reaches a file by another name: neither name may be excluded.
+    let real = canonicalize(path);
+    let Ok(mut s) = QUERY_SKIPS.lock() else {
+        return true;
+    };
+    let Some((root, prefix)) = &s.root else {
+        return false;
+    };
+    // A guess at a file that does not exist: nothing to read, and no path the note should count.
+    let Ok(real) = real else {
+        return true;
+    };
+    if s.named.contains(path) || s.named.contains(&real) {
+        return false;
+    }
+    let base = (root.ancestors().nth(prefix.components().count())).unwrap_or(root);
+    let top = [path, &real].into_iter().find_map(|p| {
+        let below = |at: &Path, prefix: &Path| {
+            topmost_excluded(prefix, p.strip_prefix(at).ok()?).map(|t| at.join(t))
+        };
+        match p.starts_with(root) {
+            true => below(root, prefix),
+            // Outside the base too: the globs apply below the directory the two share.
+            false => below(base.ancestors().find(|a| p.starts_with(a))?, Path::new("")),
+        }
+    });
+    let hidden = top.is_some();
+    s.excluded.extend(top);
+    hidden
 }
 
 /// Every local walk: `.gitignore` applies even without a `.git` directory (SVN checkouts,
@@ -1058,12 +1128,18 @@ static QUERY_CACHE: std::sync::Mutex<Option<QueryCache>> = std::sync::Mutex::new
 /// and files nested too deep to extract. Kept as long as `QUERY_CACHE`, so a cached walk counts.
 struct QuerySkips {
     active: usize,
+    /// The directory searched and where it sits below the `--exclude` base.
+    root: Option<(PathBuf, PathBuf)>,
+    /// Files the request names, read although excluded.
+    named: BTreeSet<PathBuf>,
     excluded: BTreeSet<PathBuf>,
     too_deep: BTreeSet<PathBuf>,
 }
 
 static QUERY_SKIPS: Mutex<QuerySkips> = Mutex::new(QuerySkips {
     active: 0,
+    root: None,
+    named: BTreeSet::new(),
     excluded: BTreeSet::new(),
     too_deep: BTreeSet::new(),
 });
@@ -1112,6 +1188,8 @@ pub fn with_query_cache<R>(query: impl FnOnce() -> R) -> R {
     if let Ok(mut s) = QUERY_SKIPS.lock() {
         s.active = s.active.saturating_sub(1);
         if s.active == 0 {
+            s.root = None;
+            s.named.clear();
             s.excluded.clear();
             s.too_deep.clear();
         }
@@ -1205,12 +1283,7 @@ fn walk_files_cached(
             return true;
         };
         // The topmost excluded directory counts once, as the local walk prunes it there.
-        let Some((_, top)) = rel
-            .ancestors()
-            .enumerate()
-            .filter(|(i, a)| is_excluded(&prefix, a, *i > 0))
-            .last()
-        else {
+        let Some(top) = topmost_excluded(&prefix, rel) else {
             return true;
         };
         note_excluded(&root.join(top));

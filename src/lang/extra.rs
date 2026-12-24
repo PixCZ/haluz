@@ -10,8 +10,8 @@ use crate::ir::{
 };
 use crate::lang::{
     LanguageLayer, callback_param_locals, compact_signature, element_lambda_locals_in,
-    find_enclosing_scope, memo_receiver, named, named_child_count, node_span, node_text, reassign,
-    type_alias_import, unwrap_parens, written_type,
+    find_enclosing_scope, memo_receiver, named, named_child_count, node_span, node_text,
+    past_prefix, reassign, type_alias_import, unwrap_parens, written_type,
 };
 use crate::text::is_ident;
 
@@ -695,7 +695,8 @@ fn walk_swift(
             }
         }
         "call_expression" => {
-            if let Some(target) = node.named_child(0)
+            let callee = node.named_child(0).map(past_prefix);
+            if let Some(target) = callee
                 && target.kind() == "navigation_expression"
                 && let (Some(obj), Some(suf)) = (
                     target.child_by_field_name("target"),
@@ -716,7 +717,7 @@ fn walk_swift(
                     line,
                     byte_offset: node.start_byte(),
                 });
-            } else if let Some(target) = node.named_child(0)
+            } else if let Some(target) = callee
                 && target.kind() == "simple_identifier"
             {
                 // Inside a type a bare `save()` is an implicit `self.save()`.
@@ -731,7 +732,7 @@ fn walk_swift(
                     facts.calls.push(init);
                 }
                 facts.calls.push(call);
-            } else if let Some(target) = node.named_child(0)
+            } else if let Some(target) = callee
                 && target.kind() == "prefix_expression"
                 && target.child_by_field_name("operation").map(|o| o.kind()) == Some(".")
                 && let Some(name) = target.child_by_field_name("target")

@@ -11,7 +11,7 @@ use crate::ir::{
 };
 use crate::lang::{
     LanguageLayer, compact_signature, find_enclosing_scope, memo_receiver, method_ref, named,
-    named_child_count, node_span, node_text, receiver_link, resolve_bounded_type_ref,
+    named_child_count, node_span, node_text, past_prefix, receiver_link, resolve_bounded_type_ref,
     type_alias_import, unwrap_parens,
 };
 
@@ -436,7 +436,7 @@ fn extract_call(
     let Some(callee) = node.named_child(0) else {
         return;
     };
-    let callee = unwrap_parens(callee);
+    let callee = operand(callee);
     let (callee_name, receiver, line) = match callee.kind() {
         "navigation_expression" => {
             let obj = callee.named_child(0);
@@ -472,6 +472,11 @@ fn extract_call(
         line,
         byte_offset: node.start_byte(),
     });
+}
+
+/// What a call or a member access applies to.
+fn operand(node: Node<'_>) -> Node<'_> {
+    unwrap_parens(past_prefix(node))
 }
 
 fn find_value_args(call: Node<'_>) -> Option<Node<'_>> {
@@ -528,7 +533,7 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
     let Some(_link) = receiver_link() else {
         return Some(ReceiverExpr::Unknown);
     };
-    let node = unwrap_parens(node);
+    let node = operand(node);
     match node.kind() {
         "this_expression" => Some(ReceiverExpr::This),
         "identifier" => Some(ReceiverExpr::Ident(node_text(node, src).to_string())),
@@ -538,7 +543,7 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
             (!chain.is_empty()).then_some(ReceiverExpr::FieldChain(chain))
         }
         "call_expression" => {
-            let callee = unwrap_parens(node.named_child(0)?);
+            let callee = operand(node.named_child(0)?);
             let arg_count = named_child_count(find_value_args(node));
             match callee.kind() {
                 "navigation_expression" => Some(ReceiverExpr::CallChain {
@@ -571,7 +576,7 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
 }
 
 fn collect_chain(node: Node<'_>, src: &[u8], out: &mut Vec<String>) {
-    let node = unwrap_parens(node);
+    let node = operand(node);
     match node.kind() {
         "this_expression" => out.push("this".to_string()),
         "identifier" => out.push(node_text(node, src).to_string()),

@@ -1012,6 +1012,92 @@ test "saves" {
 /// Go interface methods and package-qualified types, module constants in outlines, and
 /// queries by an import alias.
 const GAPS: &[Case] = &[
+    // `!` before a call or a field read is the whole expression's: the receiver stays the same.
+    Case {
+        lang: "negated-call-and-field",
+        files: &[
+            (
+                "a.kt",
+                "class KBox {\n    var kflag = false\n    fun khit() = true\n    fun own() = !khit() // k-own\n}\nclass KHold(val box: KBox) { fun h() = !box.khit() } // k-field\nfun kfree() = true\nfun k0(): KBox = KBox()\nfun k1(x: KBox) = !x.khit() // k-call\nfun k2(b: Boolean) = b && !!kfree() // k-free\nfun k3() = !k0().khit() // k-chain\nfun k4(x: KHold) = !x.box.khit() // k-deep\nfun k5(x: KBox) = !x.kflag // k-read\nfun k6(x: KBox) = !(x.khit()) // k-paren\n",
+            ),
+            (
+                "a.swift",
+                "class SBox {\n    var sflag = false\n    func shot() -> Bool { return true }\n    func own() -> Bool { return !shot() } // s-own\n}\nfunc sfree() -> Bool { return true }\nfunc s1(x: SBox) -> Bool { return !x.shot() } // s-call\nfunc s2() -> Bool { return !sfree() } // s-free\nfunc s3(x: SBox) -> Bool { return !x.sflag } // s-read\n",
+            ),
+            (
+                "a.rs",
+                "pub struct RBox { rflag: bool }\nimpl RBox {\n    fn rhit(&self) -> bool { true }\n    fn own(&self) -> bool { !self.rflag } // r-own\n}\nfn r1(x: &RBox) -> bool { !x.rflag } // r-read\nfn r2(x: &RBox) -> bool { !x.rhit() } // r-call\nfn r3(x: &RBox) -> Vec<bool> { vec![x.rflag] } // r-macro\n",
+            ),
+            (
+                "A.java",
+                "class JBox {\n    boolean jflag;\n    boolean jhit() { return true; }\n    boolean own() { return !jhit(); } // j-own\n    boolean j1(JBox x) { return !x.jflag; } // j-read\n    boolean j2(JBox x) { return !x.jhit(); } // j-call\n}\n",
+            ),
+            (
+                "A.cs",
+                "class CBox {\n    public bool Cflag;\n    bool Chit() { return true; }\n    bool Own() { return !Chit(); } // c-own\n    bool C1(CBox x) { return !x.Cflag; } // c-read\n    bool C2(CBox x) { return !x.Chit(); } // c-call\n}\n",
+            ),
+            (
+                "a.ts",
+                "export class TBox { tflag = false; thit() { return true; } }\nexport const t1 = (x: TBox) => !x.tflag; // t-read\nexport const t2 = (x: TBox) => !x.thit(); // t-call\n",
+            ),
+            (
+                "a.dart",
+                "class DBox { bool dflag = false; bool dhit() => true; }\nbool d1(DBox x) => !x.dflag; // d-read\nbool d2(DBox x) => !x.dhit(); // d-call\n",
+            ),
+            (
+                "a.go",
+                "package a\n\ntype GBox struct{ gflag bool }\n\nfunc (b *GBox) ghit() bool { return true }\nfunc g1(x *GBox) bool { return !x.gflag } // g-read\nfunc g2(x *GBox) bool { return !x.ghit() } // g-call\n",
+            ),
+            (
+                "a.cpp",
+                "struct PBox { bool pflag; bool phit() { return true; } };\nbool p1(PBox* x) { return !x->pflag; } // p-read\nbool p2(PBox* x) { return !x->phit(); } // p-call\n",
+            ),
+            (
+                "a.scala",
+                "class LBox { val lflag = false; def lhit(): Boolean = true }\nobject L {\n  def l1(x: LBox): Boolean = !x.lflag // l-read\n  def l2(x: LBox): Boolean = !x.lhit() // l-call\n}\n",
+            ),
+            (
+                "a.py",
+                "class YBox:\n    def __init__(self):\n        self.yflag = False\n    def yhit(self): return True\ndef y1(x: YBox): return not x.yflag  # y-read\ndef y2(x: YBox): return not x.yhit()  # y-call\n",
+            ),
+        ],
+        checks: &[
+            Has("KBox.khit", "// k-own", "exact"),
+            Has("KBox.khit", "// k-field", "exact"),
+            Has("KBox.khit", "// k-call", "exact"),
+            Has("KBox.khit", "// k-chain", "exact"),
+            Has("KBox.khit", "// k-deep", "exact"),
+            Has("KBox.khit", "// k-paren", "exact"),
+            Has("kfree", "// k-free", "exact"),
+            Has("KBox.kflag", "// k-read", "exact"),
+            Has("SBox.shot", "// s-own", "exact"),
+            Has("SBox.shot", "// s-call", "exact"),
+            Has("sfree", "// s-free", "exact"),
+            Has("SBox.sflag", "// s-read", "exact"),
+            Has("RBox.rflag", "// r-own", "exact"),
+            Has("RBox.rflag", "// r-read", "exact"),
+            Has("RBox.rflag", "// r-macro", "exact"),
+            Has("RBox.rhit", "// r-call", "exact"),
+            Has("JBox.jhit", "// j-own", "exact"),
+            Has("JBox.jflag", "// j-read", "exact"),
+            Has("JBox.jhit", "// j-call", "exact"),
+            Has("CBox.Chit", "// c-own", "exact"),
+            Has("CBox.Cflag", "// c-read", "exact"),
+            Has("CBox.Chit", "// c-call", "exact"),
+            Has("TBox.tflag", "// t-read", "exact"),
+            Has("TBox.thit", "// t-call", "exact"),
+            Has("DBox.dflag", "// d-read", "exact"),
+            Has("DBox.dhit", "// d-call", "exact"),
+            Has("GBox.gflag", "// g-read", "exact"),
+            Has("GBox.ghit", "// g-call", "exact"),
+            Has("PBox.pflag", "// p-read", "exact"),
+            Has("PBox.phit", "// p-call", "exact"),
+            Has("LBox.lflag", "// l-read", "exact"),
+            Has("LBox.lhit", "// l-call", "exact"),
+            Has("YBox.yflag", "# y-read", "exact"),
+            Has("YBox.yhit", "# y-call", "exact"),
+        ],
+    },
     // A field read or written on a receiver of unknown type is listed weak for the bare name and
     // counted for `Type.field`, as a call is; another type's field stays out.
     Case {

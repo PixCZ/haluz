@@ -6642,6 +6642,171 @@ fn exclude_flag_applies_to_json_worker_with_locked_root() {
     }
 }
 
+/// A file `--exclude` matches gives nothing to any answer, also when an import, a link or a type
+/// lookup leads to it rather than a walk; one the request names is still read.
+#[test]
+fn excluded_files_reached_without_a_walk_stay_out_of_every_answer() {
+    let fx = TempFixture::new("exclude_reached");
+    fx.write(
+        "da/main.dart",
+        "import 'gen/a.dart';\nvoid dmain() { DRepo().dsave(); }\n",
+    );
+    fx.write(
+        "da/gen/a.dart",
+        "class DRepo { void dsave() {} void x() { dsave(); } } // MARKER\n",
+    );
+    fx.write(
+        "ts/main.ts",
+        "import { TRepo } from \"./gen/repo\";\nexport function tmain(r: TRepo) { r.tsave(); }\n",
+    );
+    fx.write(
+        "ts/gen/repo.ts",
+        "export class TRepo { tsave() {} x() { this.tsave(); } } // MARKER\n",
+    );
+    fx.write(
+        "py/main.py",
+        "from gen.repo import PRepo\ndef pmain(r: PRepo):\n    r.psave()\n",
+    );
+    fx.write(
+        "py/gen/repo.py",
+        "class PRepo:\n    def psave(self): return 'MARKER'\n    def x(self): self.psave() # MARKER\n",
+    );
+    fx.write(
+        "vue/App.vue",
+        "<script setup>\nimport VCard from './gen/VCard.vue';\n</script>\n<template>\n  <VCard/>\n</template>\n",
+    );
+    fx.write(
+        "vue/gen/VCard.vue",
+        "<template>\n  <VCard class=\"MARKER\"/>\n</template>\n",
+    );
+    fx.write(
+        "ja/Main.java",
+        "package app;\nimport app.gen.JRepo;\nclass Main { void jmain(JRepo r) { r.jsave(); } }\n",
+    );
+    fx.write(
+        "ja/gen/JRepo.java",
+        "package app.gen;\npublic class JRepo { public void jsave() {} void x() { jsave(); } } // MARKER\n",
+    );
+    let root = fx.path().to_string_lossy().into_owned();
+    let run = |args: &[&str]| -> String {
+        let out = Command::new(haluz_bin())
+            .args(args)
+            .args(["--exclude", "gen/", "--path", &root])
+            .output()
+            .expect("run haluz");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let hidden = |what: &str, text: &str| {
+        for l in text.lines() {
+            assert!(
+                !l.contains("gen/") && !l.contains("MARKER"),
+                "{what}: {text}"
+            );
+        }
+    };
+    for (query, caller) in [
+        ("DRepo.dsave", "da/main.dart"),
+        ("dsave", "da/main.dart"),
+        ("TRepo.tsave", "ts/main.ts"),
+        ("PRepo.psave", "py/main.py"),
+        ("pmain", "py/main.py"),
+        ("VCard", "vue/App.vue"),
+        ("JRepo.jsave", "ja/Main.java"),
+        ("jmain", "ja/Main.java"),
+    ] {
+        for args in [
+            &["-q", query][..],
+            &["-q", query, "--json"],
+            &["-q", query, "--rows"],
+        ] {
+            let text = run(args);
+            hidden(&format!("{args:?}"), &text);
+            // `--rows` prints calls only, and `pmain` and `jmain` have none.
+            let no_rows = args.contains(&"--rows") && query.ends_with("main");
+            assert!(no_rows || text.contains(caller), "{args:?}: {text}");
+        }
+        hidden(query, &run(&["impact", query]));
+        hidden(query, &run(&["impact", query, "--json"]));
+
+        let mut child = Command::new(haluz_bin())
+            .args(["json", &root, "--exclude", "gen/"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn haluz json");
+        let mut stdin = child.stdin.take().expect("stdin");
+        for q in [query.to_string(), format!("impact {query}")] {
+            writeln!(stdin, "{}", json!({ "id": 1, "query": q })).expect("write");
+        }
+        drop(stdin);
+        let out = child.wait_with_output().expect("wait");
+        let text = String::from_utf8_lossy(&out.stdout);
+        hidden(query, &text);
+        assert!(text.contains(caller), "{query}: {text}");
+    }
+
+    // The callees of a visible caller, its changed lines in a diff kept in an excluded directory.
+    fx.write(
+        "gen/c.diff",
+        "--- a/da/main.dart\n+++ b/da/main.dart\n@@ -1,2 +1,2 @@\n import 'gen/a.dart';\n-void dmain() {}\n+void dmain() { DRepo().dsave(); }\n",
+    );
+    let text = run(&["impact", "diff:gen/c.diff", "--json"]);
+    assert!(text.contains("dmain"), "{text}");
+    assert!(
+        !text.contains("a.dart\"") && !text.contains("MARKER"),
+        "{text}"
+    );
+
+    // An import that leaves the searched directory, outside a repository; the note counts what
+    // was hidden, not the guesses at files that do not exist.
+    fx.write(
+        "up/gen/repo.ts",
+        "export class URepo { usave() {} } // MARKER\n",
+    );
+    fx.write(
+        "up/sub/main.ts",
+        "import { URepo } from \"../gen/repo\";\nexport function umain(r: URepo) { r.usave(); }\n",
+    );
+    for query in ["umain", "URepo.usave", "impact umain"] {
+        let out = Command::new(haluz_bin())
+            .args(["-q", query, "--exclude", "gen/", "--exclude", "*.json"])
+            .arg("--path")
+            .arg(fx.path().join("up/sub"))
+            .output()
+            .expect("run haluz");
+        let text = String::from_utf8_lossy(&out.stdout);
+        hidden(query, &text);
+        assert!(text.contains("hid 1 path"), "{query}: {text}");
+    }
+
+    // Named by the request: read; the excluded file it leads to is not.
+    let text = run(&["-q", "da/gen/a.dart DRepo"]);
+    assert!(
+        text.contains("da/gen/a.dart:1") && text.contains("MARKER"),
+        "{text}"
+    );
+    let text = run(&["-q", "py/gen/repo.py:2-3"]);
+    assert!(text.contains("MARKER"), "{text}");
+    let text = run(&["impact", "ts/gen/repo.ts:1-1"]);
+    assert!(text.contains("TRepo") && !text.contains("a.dart"), "{text}");
+
+    // A visible link to an excluded file is that file by another name.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("gen/repo.ts", fx.path().join("ts/link.ts")).expect("link");
+        fx.write(
+            "ts/main.ts",
+            "import { TRepo } from \"./link\";\nexport function tmain(r: TRepo) { r.tsave(); }\n",
+        );
+        let text = run(&["-q", "TRepo.tsave"]);
+        assert!(
+            text.contains("ts/main.ts:2") && !text.contains("MARKER"),
+            "{text}"
+        );
+    }
+}
+
 /// `{"query":"impact","diff":"..."}` answers what `impact --diff - --json` answers.
 #[test]
 fn json_worker_analyzes_an_inline_diff_as_the_cli_does() {
@@ -9660,4 +9825,95 @@ fn many_callbacks_in_one_file_are_not_quadratic() {
     let head = out.lines().next().unwrap_or_default();
     assert!(head.contains("20000 call(s)"), "{head}");
     assert!(took.as_secs() < 10, "{took:?}");
+}
+
+/// A run of words that names an existing file is that file, beside names in either order and as
+/// an `impact` target; words that name none stay words.
+#[test]
+fn a_path_with_spaces_is_one_word_of_a_query() {
+    let fx = TempFixture::new("spaced_path");
+    fx.write(
+        "db/Stored Procedures/Find All/close.rs",
+        "pub fn close_it() {}\n\npub fn caller() {\n    close_it();\n}\n",
+    );
+    fx.write("All/close.rs", "pub fn close_it() {}\n");
+    fx.write(
+        "other.rs",
+        "pub fn close_it() {}\nfn o() {\n    close_it();\n}\n",
+    );
+    fx.write(
+        "mig.rs",
+        "pub struct Mig;\nimpl Mig {\n    pub fn Stored() {}\n    pub fn Find() {}\n}\nfn go() {\n    Mig::Stored();\n}\n",
+    );
+    let file = "db/Stored Procedures/Find All/close.rs";
+    let run = |args: &[&str]| {
+        let out = Command::new(haluz_bin())
+            .args(args)
+            .arg("--path")
+            .arg(fx.path())
+            .output()
+            .expect("run haluz");
+        assert!(out.status.success(), "{args:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    for query in [
+        format!("{file} close_it"),
+        format!("close_it {file}"),
+        format!("{file} close_it caller"),
+    ] {
+        let text = run(&["-q", &query]);
+        assert!(text.contains(&format!("{file}:1")), "{query}: {text}");
+        assert!(text.contains(&format!("{file}:4")), "{query}: {text}");
+        for other in ["mig.rs", "other.rs:3", "filler", "not found"] {
+            assert!(!text.contains(other), "{query}: {text}");
+        }
+    }
+    let text = run(&["-q", &format!("{file}:3-5")]);
+    assert!(
+        text.contains("caller") && !text.contains("mig.rs"),
+        "{text}"
+    );
+    for query in [
+        format!("{file}:1-1"),
+        file.to_string(),
+        format!("{file} close_it"),
+        format!("depth=1 {file}:1"),
+    ] {
+        let text = run(&["impact", &query]);
+        assert!(
+            text.contains(file) && text.contains("caller"),
+            "{query}: {text}"
+        );
+        for other in ["mig.rs", "other.rs", "All/close.rs:1 ", "not found"] {
+            assert!(!text.contains(other), "{query}: {text}");
+        }
+    }
+    // Several targets, one with spaces.
+    let text = run(&["impact", &format!("other.rs:1 {file}:1 Mig.Stored")]);
+    assert!(text.contains("Targets: 3"), "{text}");
+    // No such file: the words stay words.
+    let text = run(&["-q", "Stored Mig"]);
+    assert!(text.contains("mig.rs:3"), "{text}");
+
+    // From a subdirectory, the path as the repository root has it.
+    fx.write(".git/HEAD", "ref: refs/heads/main\n");
+    fx.write("sub/s.rs", "pub fn Stored() {}\n");
+    for query in [file.to_string(), format!("{file}:3-5")] {
+        let out = Command::new(haluz_bin())
+            .args(["-q", &query, "--path"])
+            .arg(fx.path().join("sub"))
+            .output()
+            .expect("run haluz");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("caller") && !text.contains("s.rs:"),
+            "{query}: {text}"
+        );
+    }
+
+    // A pasted text is searched for paths in time that grows with its length.
+    let words: Vec<String> = (0..3000).map(|i| format!("word{i}")).collect();
+    let started = std::time::Instant::now();
+    run(&["-q", &words.join(" ")]);
+    assert!(started.elapsed().as_secs() < 20);
 }

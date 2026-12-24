@@ -473,12 +473,7 @@ pub(super) fn expand_hops(
             }
             let cache_key = (caller_sym.clone(), caller_path.clone());
             if !hop_cache.contains_key(&cache_key) {
-                let hop_query = if !caller_path.contains(char::is_whitespace) {
-                    format!("{caller_path} {caller_sym}")
-                } else {
-                    caller_sym.clone()
-                };
-                match run_lookup(&hop_query, root) {
+                match run_lookup(&format!("{caller_path} {caller_sym}"), root) {
                     Ok(res) => {
                         run.hop_trimmed |= res.total_calls > res.calls.len() + res.test_calls.len();
                         run.unsearched_files = run.unsearched_files.max(res.truncated_files);
@@ -556,8 +551,8 @@ pub(super) fn init_target_bfs(
         .map(|o| o.key.as_str())
         .filter(|k| vfs::is_file(&root.join(k)));
     let hop1_query = match known_rel.as_deref().or(home) {
-        Some(rel) if !rel.contains(char::is_whitespace) => format!("{rel} {name}"),
-        _ => name.to_string(),
+        Some(rel) => format!("{rel} {name}"),
+        None => name.to_string(),
     };
     let ctor = ctor_owner.is_some();
     // A removed overload's calls include those no surviving sibling accepts; a changed

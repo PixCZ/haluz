@@ -1751,6 +1751,19 @@ pub fn unwrap_parens<'a>(mut node: Node<'a>) -> Node<'a> {
     node
 }
 
+/// The callee or receiver behind a prefix operator. The Kotlin and Swift grammars bind the prefix
+/// tighter than the call after it (`!a.b()` reads as `(!a.b)()`), so one found there belongs to
+/// the whole expression. Not Kotlin's `a!!`, where the operand comes first, nor Swift's `.b()`.
+pub fn past_prefix(mut node: Node<'_>) -> Node<'_> {
+    while matches!(node.kind(), "unary_expression" | "prefix_expression")
+        && let (Some(op), Some(operand)) = (node.child(0), node.child(1))
+        && matches!(op.kind(), "!" | "bang" | "-" | "+" | "++" | "--" | "~")
+    {
+        node = operand;
+    }
+    node
+}
+
 pub fn find_enclosing_scope(node: Node<'_>) -> Span {
     let mut cur = node.parent();
     while let Some(p) = cur {

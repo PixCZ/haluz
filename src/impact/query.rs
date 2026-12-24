@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::ir::split_top_level_by;
+use crate::resolve::MAX_PATH_WORDS;
 
 pub fn is_impact_query(query: &str) -> bool {
     let trimmed = query.trim();
@@ -65,8 +66,23 @@ pub fn parse_impact_query(
     let mut targets: Vec<ImpactInput> = Vec::new();
     let mut from_diff = false;
     // Spaces inside `()`/`<>` stay in a token: `Ov.Nm(int, int)`, `G<T, U>()`.
-    let toks = split_top_level_by(rest, char::is_whitespace).into_iter();
-    for tok in toks.filter(|t| !t.is_empty()) {
+    let mut words: Vec<(usize, usize)> = Vec::new();
+    let mut from = 0;
+    for word in split_top_level_by(rest, char::is_whitespace) {
+        let end = from + word.len();
+        if !word.is_empty() {
+            words.push((from, end));
+        }
+        from = end + rest[end..].chars().next().map_or(0, char::len_utf8);
+    }
+    let mut at = 0;
+    while let Some(&(from, end)) = words.get(at) {
+        // `db/Stored Procedures/a.sql:4-5`: the longest run of words that names an existing file.
+        let run = (at + 1..words.len().min(at + MAX_PATH_WORDS))
+            .rev()
+            .find(|&i| names_file(&rest[from..words[i].1], root));
+        let tok = &rest[from..run.map_or(end, |i| words[i].1)];
+        at = run.unwrap_or(at) + 1;
         // Before the flag and range checks: `diff:C:\x.diff` would read as a range.
         if let Some(raw) = tok.strip_prefix("diff:") {
             if raw.is_empty() {
@@ -287,6 +303,13 @@ pub fn focus_inputs(targets: &[String], root: &Path) -> Result<Vec<ImpactInput>,
         .iter()
         .map(|t| target_input(t, root).map(focus_input))
         .collect()
+}
+
+/// Whether `file` or `file:a-b` names an existing file.
+fn names_file(tok: &str, root: &Path) -> bool {
+    let ranged = (tok.rsplit_once(':')).filter(|(_, spec)| parse_line_ranges(spec).is_some());
+    let file = ranged.map_or(tok, |(file, _)| file);
+    (ranged.is_some() || for_path(Path::new(file)).is_some()) && vfs::is_file(&root.join(file))
 }
 
 pub(super) fn parse_file_or_range_token(tok: &str, root: &Path) -> Option<ImpactInput> {

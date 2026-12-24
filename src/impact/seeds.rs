@@ -152,6 +152,7 @@ pub(super) fn resolve_file(
     if !vfs::is_file(&safe) {
         return Err(Some(format!("skipped `{path}`: not a regular file")));
     }
+    vfs::name_file(&safe);
     Ok(ResolvedFileInput {
         rel: rel_path_slash(root, &safe),
         safe,

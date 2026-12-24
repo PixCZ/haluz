@@ -157,6 +157,7 @@ impl DirIndex {
 impl QuerySession {
     pub(super) fn new(root: PathBuf) -> Self {
         let all = all_extensions();
+        crate::vfs::set_query_root(&root);
         Self {
             scan_cache: (!scan_cached(&root, &all)).then(|| open_scan_cache(&root, &all)),
             root,

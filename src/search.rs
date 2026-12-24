@@ -810,6 +810,7 @@ thread_local! {
 
 /// Runs `f` with `file` pinned: the candidate searches inside it list `file` when it matches.
 pub fn with_pinned_file<R>(file: &Path, f: impl FnOnce() -> R) -> R {
+    crate::vfs::name_file(file);
     let prev = PINNED_FILE.replace(Some(file.to_path_buf()));
     let res = f();
     PINNED_FILE.set(prev);

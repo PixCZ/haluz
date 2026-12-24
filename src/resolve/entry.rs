@@ -70,19 +70,28 @@ pub(super) fn explore_with_retry(
         };
         res.defs.iter().any(|d| is(&d.name) && !member(d)) || res.types.iter().any(|t| is(&t.name))
     };
+    // A named file's path is no words of the query, with spaces either.
+    let root = crate::vfs::canonicalize(&req.path).unwrap_or_else(|_| req.path.clone());
+    let named_file = split_file_token(req.query.trim(), &root);
+    let query = (named_file.as_ref()).map_or(req.query.trim(), |(_, rest)| rest.as_str());
     let skipped: Vec<String> = match res.result_kind {
         ResultKind::TextMatches => Vec::new(),
-        _ => (skipped_fillers(req.query.trim()).into_iter())
+        _ => (skipped_fillers(query).into_iter())
             .filter(|w| !listed(w))
             .collect(),
     };
     // A capitalized stop word that names a definition was a name after all (`Execute ExecuteC
     // Find`): it is searched like the rest, beside the file the query prefers. A lower-case
     // one may be a word of a request (`save method`, `find callers of X`) and keeps the note.
-    let words = req.query.split_whitespace();
-    let file = (words.clone()).find(|w| w.contains(['/', '\\']) && w.contains('.'));
+    let words = query.split_whitespace();
+    let file = (named_file.as_ref())
+        .map(|(f, _)| f.strip_prefix(&root).unwrap_or(f).display().to_string())
+        .or_else(|| {
+            let path = |w: &&str| w.contains(['/', '\\']) && w.contains('.');
+            words.clone().find(path).map(str::to_string)
+        });
     let list = words.count() <= MAX_EXACT_TERMS
-        && !opens_with_filler(&req.query)
+        && !opens_with_filler(query)
         && res.total_defs + res.total_calls > 0;
     let mut unsearched = Vec::new();
     for w in skipped {
@@ -93,7 +102,7 @@ pub(super) fn explore_with_retry(
             .find(|o| res.types.iter().any(|t| t.name == *o));
         let name = of_listed.map_or_else(|| w.clone(), |o| format!("{o}.{w}"));
         let alone = ExploreRequest {
-            query: file.map_or_else(|| name.clone(), |f| format!("{f} {name}")),
+            query: (file.as_ref()).map_or_else(|| name.clone(), |f| format!("{f} {name}")),
             path: req.path.clone(),
             max_results: req.max_results,
             include_source: req.include_source,
@@ -375,9 +384,11 @@ pub(super) fn explore_scoped(
             .unwrap_or_else(|_| req.path.display().to_string());
         // `src/lang/go.rs go_tparams` in `src`: the file is named from the repository root. A
         // file of the subdirectory comes first, also one with a space in its name.
+        let whole =
+            for_path(Path::new(trimmed)).is_some() && crate::vfs::is_file(&repo_root.join(trimmed));
         if !crate::vfs::is_file(&canon.join(trimmed))
             && split_file_token(trimmed, &canon).is_none()
-            && split_file_token(trimmed, &repo_root).is_some()
+            && (whole || split_file_token(trimmed, &repo_root).is_some())
         {
             return explore_at_root(req, &repo_root, None);
         }
@@ -586,8 +597,12 @@ fn or_text_in_file(
     Ok(text.unwrap_or(res))
 }
 
-/// The first word of `q` outside quotes that names an existing source file under `root`, and the
-/// rest of the query in its order. None when there is no such word or nothing beside it.
+/// Words in the longest path tried as one: a pasted text costs time by its length, not its cube.
+pub(crate) const MAX_PATH_WORDS: usize = 32;
+
+/// The first word of `q` outside quotes, or run of words (`db/Stored Procedures/a.sql`), that
+/// names an existing source file under `root`, and the rest of the query in its order. None when
+/// there is no such word or nothing beside it.
 fn split_file_token(q: &str, root: &Path) -> Option<(PathBuf, String)> {
     let mut at = 0;
     while let Some(skip) = q[at..].find(|c: char| !c.is_whitespace()) {
@@ -605,15 +620,21 @@ fn split_file_token(q: &str, root: &Path) -> Option<(PathBuf, String)> {
             at = start + i + 1 + close + 1;
             continue;
         }
-        let rest = format!("{} {}", q[..start].trim_end(), q[end..].trim_start());
-        if looks_like_file_path(token)
-            && for_path(Path::new(token)).is_some()
-            && !rest.trim().is_empty()
-            && let file = root.join(token)
-            && crate::vfs::is_file(&file)
-            && let Ok(safe) = validate_path_within_root(&file, root)
-        {
-            return Some((safe, rest.trim().to_string()));
+        // The longest run first: `My Dir/a.rs` before `My`.
+        let gaps = q[start..].match_indices(char::is_whitespace);
+        let ends = (gaps.map(|(i, _)| start + i)).chain([q.len()]);
+        let ends: Vec<usize> = ends.take(MAX_PATH_WORDS).collect();
+        let named = ends.into_iter().rev().find_map(|e| {
+            let run = &q[start..e];
+            let file = root.join(run);
+            (for_path(Path::new(run)).is_some() && crate::vfs::is_file(&file))
+                .then(|| validate_path_within_root(&file, root).ok())
+                .flatten()
+                .map(|safe| (safe, e))
+        });
+        if let Some((safe, e)) = named {
+            let rest = format!("{} {}", q[..start].trim_end(), q[e..].trim_start());
+            return (!rest.trim().is_empty()).then(|| (safe, rest.trim().to_string()));
         }
         at = end;
     }
@@ -809,6 +830,7 @@ pub(super) fn explore_at_root_once(
         if crate::vfs::exists(&candidate) {
             let safe_path = validate_path_within_root(&candidate, root)?;
             if crate::vfs::is_file(&safe_path) && for_path(&safe_path).is_some() {
+                crate::vfs::name_file(&safe_path);
                 let mut session = QuerySession::new(root.to_path_buf());
                 return session.explore_file_outline(
                     &req.query,

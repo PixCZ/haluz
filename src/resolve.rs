@@ -894,7 +894,7 @@ fn text_receiver(head: &str) -> Option<ReceiverExpr> {
         .trim_end_matches(|c: char| is_ident_dollar(c) || c == '.')
         .len();
     let text = &head[start..];
-    if text.is_empty() || head[..start].ends_with([')', ']', '>', '?', '!']) {
+    if text.is_empty() || head[..start].ends_with([')', ']', '>', '?']) {
         return None;
     }
     let parts: Vec<String> = text
