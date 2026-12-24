@@ -355,17 +355,8 @@ impl QuerySession {
             }
             _ => {}
         }
-        // Ruby nests classes and modules as namespaces: the ones around `at`.
         if lang == LangId::Ruby {
-            let f = self.files.get(path)?;
-            let mut around: Vec<&TypeDef> = f
-                .types
-                .iter()
-                .filter(|t| t.span.start_byte < at && at < t.span.end_byte)
-                .collect();
-            around.sort_by_key(|t| t.span.start_byte);
-            let names: Vec<&str> = around.iter().map(|t| t.name.as_str()).collect();
-            return (!names.is_empty()).then(|| names.join("."));
+            return ruby::home(self.files.get(path)?, at);
         }
         let kw = "namespace ";
         let mut closed = 0usize;

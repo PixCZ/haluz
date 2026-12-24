@@ -39,6 +39,7 @@ mod modules;
 mod names;
 mod origin;
 mod query;
+mod ruby;
 mod rules;
 mod session;
 mod sql;

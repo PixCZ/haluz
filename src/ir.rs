@@ -1246,6 +1246,13 @@ pub struct Generics {
     /// Rust: symbol indices of the methods of an inherent `impl X<A>` whose self type has a
     /// written argument (`impl Wrap<u8>`).
     pub rust_spec: Vec<usize>,
+    /// Ruby: the byte `class Admin::X` starts at and the `Admin` written before its name, dotted.
+    pub ruby_outer: Vec<(usize, String)>,
+    /// Ruby: a class and a supertype that gives its methods to the class itself, not to its
+    /// instances (`extend M`, a concern's `ClassMethods`).
+    pub ruby_extends: Vec<(String, String)>,
+    /// Ruby: the byte of each call site that is a symbol naming the method (`before_action :m`).
+    pub ruby_named: Vec<usize>,
 }
 
 /// Rust: a call the source does not write: the entry of `FileFacts::method_refs` with this byte

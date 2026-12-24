@@ -121,7 +121,8 @@ impl QuerySession {
                 && !l.is_config()
                 && !matches!(
                     l,
-                    LangId::Markdown | LangId::Html | LangId::Css | LangId::Sql
+                    // Ruby: its uses are listed with the calls.
+                    LangId::Markdown | LangId::Html | LangId::Css | LangId::Sql | LangId::Ruby
                 )
         });
         targets.retain(|d| lang_of(&d.path).is_some_and(covered));

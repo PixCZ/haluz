@@ -583,6 +583,149 @@ end
             Def("Util.write_atomic", "write_atomic"),
         ],
     },
+    // `class Admin::PostsController` is the nested one, not a second `PostsController`.
+    Case {
+        lang: "ruby-compact-class-name",
+        files: &[(
+            "a.rb",
+            "module Admin; end\nclass PostsController\n  def index(x = 1) = 1 # public\nend\nclass Admin::PostsController\n  def index(x = 1) = 2 # admin\nend\ndef main\n  Admin::PostsController.new.index(1) # r-admin\n  PostsController.new.index(2) # r-public\nend\n",
+        )],
+        checks: &[
+            Def("Admin::PostsController.index", "a.rb:6"),
+            Def("Admin::PostsController", "a.rb:5-7"),
+            Has("Admin::PostsController.index", "# r-admin", "exact"),
+            Not("Admin::PostsController.index", "# r-public", ""),
+            Has("PostsController.index", "# r-public", "exact"),
+        ],
+    },
+    // `extend M`, `class << self; include M` and a concern's `ClassMethods` give the class its
+    // methods, not the instances; `def self.m` and `def m` are two methods.
+    Case {
+        lang: "ruby-class-and-instance-level",
+        files: &[(
+            "a.rb",
+            "module Finders\n  def lookup(x = 1) = 1\nend\nclass Dog\n  extend Finders\n  def lookup(x = 1) = 2\n  def go = lookup(1) # r-instance\nend\nmodule Types\n  extend ActiveSupport::Concern\n  module ClassMethods\n    def types(x = 1) = [1]\n  end\n  class_methods do\n    def kinds(x = 1) = [2]\n  end\nend\nclass Agent\n  include Types\n  def self.make(x = 1) = new\n  def scan(x = 1) = self.class.make(3) # r-self-class\n  def run(x = 1) = 1\nend\ndef main\n  Dog.lookup(1) # r-class\n  Agent.types(1) # r-types\n  Agent.kinds(1) # r-kinds\n  Agent.make(1) # r-make\n  Agent.new.make(2) # r-wrong-make\n  Agent.run(2) # r-wrong-run\nend\n",
+        )],
+        checks: &[
+            Has("Finders.lookup", "# r-class", "hierarchy"),
+            Not("Finders.lookup", "# r-instance", ""),
+            Has("Dog.lookup", "# r-instance", "exact"),
+            Def("Agent.types", "def types"),
+            Has("ClassMethods.types", "# r-types", "hierarchy"),
+            Has("Agent.types", "# r-types", "exact"),
+            Has("Types.kinds", "# r-kinds", "hierarchy"),
+            Has("Agent.make", "# r-make", "exact"),
+            Has("Agent.make", "# r-self-class", "exact"),
+            Has("Agent.make", "# r-wrong-make", "probable"),
+            Has("Agent.run", "# r-wrong-run", "probable"),
+        ],
+    },
+    // A name alone is a call unless it was assigned before or is a parameter.
+    Case {
+        lang: "ruby-bare-calls",
+        files: &[(
+            "gate.rb",
+            "class Gate\n  attr_reader :limit\n  def check\n  end\n  def statement\n    check # b-statement\n  end\n  def value\n    x = check # b-value\n    [limit, x] # b-reader\n  end\n  def condition(a = check) # b-default\n    return a if check # b-condition\n    check.to_s # b-receiver\n    \"#{check}\" # b-string\n  end\n  def shadowed\n    check = 5\n    check # n-assigned\n  end\n  def parameter(check)\n    check # n-parameter\n  end\n  def block(xs)\n    xs.each { |check| check } # n-block\n    xs.each { check } # b-block\n    a, check = xs\n    check # n-multiple\n  end\n  def pattern(x)\n    case x\n    in { check: }\n      check # n-pattern\n    end\n  end\n  def keyword\n    build(check:) # b-shorthand\n  end\nend\n",
+        )],
+        checks: &[
+            Has("Gate.check", "# b-statement", "exact"),
+            Has("Gate.check", "# b-value", "exact"),
+            Has("Gate.check", "# b-default", "exact"),
+            Has("Gate.check", "# b-condition", "exact"),
+            Has("Gate.check", "# b-receiver", "exact"),
+            Has("Gate.check", "# b-string", "exact"),
+            Has("Gate.check", "# b-block", "exact"),
+            Has("Gate.check", "# b-shorthand", "exact"),
+            Has("check", "# b-statement", "exact"),
+            Has("Gate.limit", "# b-reader", "exact"),
+            Not("Gate.check", "# n-assigned", ""),
+            Not("Gate.check", "# n-parameter", ""),
+            Not("Gate.check", "# n-block", ""),
+            Not("Gate.check", "# n-multiple", ""),
+            Not("Gate.check", "# n-pattern", ""),
+        ],
+    },
+    // Methods run by the name a symbol gives.
+    Case {
+        lang: "ruby-named-by-symbol",
+        files: &[
+            (
+                "app.rb",
+                "class ApplicationController\n  def require_login\n  end\nend\nclass PostsController < ApplicationController\n  before_action :require_login, only: [:show] # s-action\n  rescue_from ArgumentError, with: :oops # s-with\n  validates :title, if: %w[a], unless: [:draft?] # s-unless\n  def show\n  end\n  def oops\n  end\n  def draft?\n  end\nend\n",
+            ),
+            (
+                "run.rake",
+                "task old: :environment do\n  PostsController.new.send(:oops) # s-send\n  all.map(&:draft?) # s-block\nend\n",
+            ),
+        ],
+        checks: &[
+            Has(
+                "ApplicationController.require_login",
+                "# s-action",
+                "probable: named by a symbol",
+            ),
+            Has("require_login", "# s-action", "probable: named by a symbol"),
+            Has(
+                "PostsController.oops",
+                "# s-with",
+                "probable: named by a symbol",
+            ),
+            Has(
+                "PostsController.oops",
+                "# s-send",
+                "probable: named by a symbol",
+            ),
+            Has(
+                "PostsController.draft?",
+                "# s-unless",
+                "probable: named by a symbol",
+            ),
+            Has("draft?", "# s-block", "probable: named by a symbol"),
+            // `only:` names an action, not a method to run.
+            Not("PostsController.show", "# s-action", ""),
+        ],
+    },
+    // Constants, and the members `delegate` and `enum` define.
+    Case {
+        lang: "ruby-constants-and-macros",
+        files: &[
+            (
+                "post.rb",
+                "class Post < Base\n  MAX_AGE = 30\n  delegate :nickname, to: :author\n  delegate :email, to: :author, prefix: true\n  enum :state, {draft: 0, live: 1}\n  def old?\n    age > MAX_AGE # c-own\n  end\nend\n",
+            ),
+            (
+                "use.rb",
+                "class Use\n  def go(post)\n    a = Post::MAX_AGE # c-scoped\n    [a, post.nickname, post.draft?] # c-members\n  end\nend\nclass Rule < Post\n  def far = MAX_AGE # c-far\nend\n",
+            ),
+        ],
+        checks: &[
+            Def("Post.MAX_AGE", "MAX_AGE = 30"),
+            Def("MAX_AGE", "MAX_AGE = 30"),
+            Has("Post::MAX_AGE", "# c-own", "exact"),
+            Has("Post::MAX_AGE", "# c-scoped", "exact"),
+            Has("Post::MAX_AGE", "# c-far", "probable"),
+            Has("MAX_AGE", "# c-far", "probable"),
+            Def("Post.nickname", "delegate :nickname"),
+            Def("Post.author_email", "delegate :email"),
+            Def("Post.state", "enum :state"),
+            Has("Post.draft?", "# c-members", "probable"),
+        ],
+    },
+    Case {
+        lang: "ruby-class-constants",
+        files: &[(
+            "shapes.rb",
+            "class Base\n  def self.build = new\nend\nmodule Shapes\n  Pair = Struct.new(:l, :r) do\n    def total = l + r\n  end\n  Kid = Class.new(Base)\n  Alias = Base\nend\nclass Uses\n  def run\n    Shapes::Pair.new(1, 2).total # c-pair\n    Shapes::Kid.build # c-kid\n    Shapes::Alias.build # c-alias\n  end\nend\n",
+        )],
+        checks: &[
+            Def("Pair", "type Pair"),
+            Has("Pair", "# c-pair", "exact"),
+            Def("Pair.total", "def total"),
+            Has("Alias", "# c-alias", "exact"),
+            Has("Base.build", "# c-kid", "hierarchy"),
+            Has("Base.build", "# c-alias", "hierarchy"),
+        ],
+    },
     Case {
         lang: "php",
         files: &[(

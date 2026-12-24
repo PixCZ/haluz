@@ -715,15 +715,13 @@ impl QuerySession {
                     return CallVerdict::Drop(false);
                 }
                 // `Request.forwarded_priority` calls a class method; a module included
-                // in `Request` adds only instance methods.
-                // shortcut: `extend Mod` (class-level) is recorded like `include`, so its
-                // `Klass.mod_method` calls drop too; mark extend edges if that matters.
-                let module_owner = || {
-                    self.files
-                        .values()
-                        .flat_map(|f| &f.types)
-                        .any(|t| owner_type == Some(t.name.as_str()) && t.kind == TypeKind::Trait)
-                };
+                // in `Request` adds only instance methods, one it extends class methods.
+                let module_owner =
+                    || {
+                        self.files.values().flat_map(|f| &f.types).any(|t| {
+                            owner_type == Some(t.name.as_str()) && t.kind == TypeKind::Trait
+                        }) && !owner_type.is_some_and(|o| self.ruby_extended(&resolved_base, o))
+                    };
                 if (facts.lang == LangId::Ruby && how == "static" && module_owner())
                     || shadowed_supertype(
                         &self.files,
@@ -905,7 +903,12 @@ impl QuerySession {
             }
         }
 
-        CallVerdict::Keep(self.call_row(facts, call, confidence, reason))
+        match self.ruby_judge(path, facts, call, (owner_type, defs), (confidence, reason)) {
+            Some((confidence, reason)) => {
+                CallVerdict::Keep(self.call_row(facts, call, confidence, reason))
+            }
+            None => CallVerdict::Drop(false),
+        }
     }
 
     /// C# and Java: what a signature query (`Ov.F(A)`) competes among: every same-named method

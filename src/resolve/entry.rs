@@ -972,7 +972,9 @@ pub(super) fn explore_at_root_once(
                 if let Some(owner) = owner_type.as_deref() {
                     let mut owner_spans: Vec<(String, usize, usize)> = Vec::new();
                     for (path, facts) in &session.files {
-                        for t in facts.types.iter().filter(|t| t.name == owner) {
+                        let inside =
+                            |t: &&TypeDef| t.name == owner || ruby::written_in(facts, t, owner);
+                        for t in facts.types.iter().filter(inside) {
                             owner_spans.push((
                                 session.rel_path(path),
                                 t.span.start_line,
