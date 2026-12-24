@@ -6,9 +6,10 @@ use tree_sitter::{Language, Node, Tree};
 
 use crate::ir::{
     ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LangId, LocalBinding, MOD_EXPLICIT,
-    MOD_INTERNAL, MOD_OVERRIDE, MOD_PRIVATE, MOD_PROTECTED, MOD_PUBLIC, MOD_RECEIVER, MOD_STATIC,
-    MOD_VIRTUAL, ParamDef, PrimitiveType, ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef,
-    TypeKind, TypeRef, TypeSource, cs_delegate_sig, normalize_type_name, split_top_level,
+    MOD_INTERNAL, MOD_OVERRIDE, MOD_PRIVATE, MOD_PROTECTED, MOD_PUBLIC, MOD_RECEIVER,
+    MOD_REF_RESULT, MOD_STATIC, MOD_VIRTUAL, ParamDef, PrimitiveType, ReceiverExpr, Span,
+    SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, cs_delegate_sig,
+    normalize_type_name, split_top_level,
 };
 use crate::lang::{
     LanguageLayer, callback_param_locals, compact_signature, compact_text, constructor_call,
@@ -55,6 +56,7 @@ impl LanguageLayer for CSharpLayer {
             &empty_bounds,
             &mut facts,
         );
+        keep_only_new(tree.root_node(), source, &mut facts);
         facts
     }
 }
@@ -497,6 +499,12 @@ fn walk(
             let own: Vec<&str> = decl.type_params.iter().map(|t| t.0.as_str()).collect();
             for (tp, bound) in type_bounds.iter().filter(|b| !own.contains(&b.0.as_str())) {
                 (facts.generics.cs_constraints).push((sym_idx, tp.clone(), vec![bound.clone()]));
+            }
+            let explicit = (named(node).into_iter())
+                .find(|c| c.kind() == "explicit_interface_specifier")
+                .and_then(|c| c.named_child(0));
+            if let Some(i) = explicit {
+                (facts.generics.cs_explicit).push((sym_idx, no_ws(node_text(i, src))));
             }
             facts.symbols.push(SymbolDef {
                 name,
@@ -1122,7 +1130,69 @@ fn extract_local(
                 source,
             });
             facts.symbols[sym_idx].locals.extend(invoked);
+            let made = explicit_type.as_ref().and_then(|ty| {
+                let new = declarator_init(sub)
+                    .filter(|i| i.kind() == "object_creation_expression")?
+                    .child_by_field_name("type")
+                    .filter(|t| t.kind() == "identifier")?;
+                Some(node_text(new, src)).filter(|new| *new != ty.raw)
+            });
+            if let Some(made) = made {
+                (facts.generics.cs_only_new).push((sub.start_byte(), made.to_string()));
+            }
         }
+    }
+}
+
+/// Keeps in `cs_only_new` the locals nothing in their scope may write after the declaration.
+fn keep_only_new(root: Node<'_>, src: &[u8], facts: &mut FileFacts) {
+    let mut kept = std::mem::take(&mut facts.generics.cs_only_new);
+    if kept.is_empty() {
+        return;
+    }
+    let mut writes = HashMap::new();
+    maybe_writes(root, src, &mut writes);
+    let locals: HashMap<usize, &LocalBinding> = (facts.symbols.iter().flat_map(|s| &s.locals))
+        .filter(|l| !l.name.ends_with("()"))
+        .map(|l| (l.decl_byte, l))
+        .collect();
+    let renamed = |t: &str| {
+        facts.imports.iter().any(|i| i.local_name == t)
+            || (facts.generics.params.iter()).any(|(_, ps)| ps.iter().any(|p| p == t))
+            || (facts.symbols.iter()).any(|s| s.decl.type_params.iter().any(|(p, _)| p == t))
+    };
+    kept.retain(|(at, made)| {
+        locals.get(at).is_some_and(|l| {
+            let span = l.scope_span.start_byte..l.scope_span.end_byte;
+            let at = writes.get(l.name.trim_start_matches('@'));
+            !at.is_some_and(|at| at.iter().any(|b| span.contains(b))) && !renamed(made)
+        })
+    });
+    facts.generics.cs_only_new = kept;
+}
+
+/// The bytes of each identifier under `node` that is not surely a read: a receiver, an argument
+/// passed by value or the value of a declaration are.
+fn maybe_writes<'a>(node: Node<'_>, src: &'a [u8], out: &mut HashMap<&'a str, Vec<usize>>) {
+    if node.kind() != "identifier" {
+        for c in named(node) {
+            maybe_writes(c, src, out);
+        }
+        return;
+    }
+    let read = node.parent().is_some_and(|p| match p.kind() {
+        "member_access_expression" | "conditional_access_expression" | "variable_declarator" => {
+            true
+        }
+        // (`ref x` and `out x` have the keyword as a child.)
+        "argument" => {
+            p.child_count() == 1 && p.parent().is_some_and(|l| l.kind() == "argument_list")
+        }
+        _ => false,
+    });
+    if !read {
+        let name = node_text(node, src).trim_start_matches('@');
+        out.entry(name).or_default().push(node.start_byte());
     }
 }
 
@@ -1848,6 +1918,10 @@ fn method_decl(
     {
         modifiers |= MOD_EXPLICIT;
     }
+    let result = (node.child_by_field_name("returns")).or_else(|| node.child_by_field_name("type"));
+    if result.is_some_and(|r| r.kind() == "ref_type") {
+        modifiers |= MOD_REF_RESULT;
+    }
     // The first parameter, after its attribute lists, starts with `this`.
     let this_param = node
         .child_by_field_name("parameters")
@@ -1883,15 +1957,12 @@ fn method_decl(
     if has_receiver_param && let Some(t) = rtype {
         written_params.insert(0, no_ws(node_text(t, src)));
     }
-    let written_return = node
-        .child_by_field_name("returns")
-        .or_else(|| node.child_by_field_name("type"))
-        .map(|n| {
-            let t = node_text(n, src).trim();
-            let t = t.strip_prefix("ref ").map_or(t, str::trim_start);
-            let t = t.strip_prefix("readonly ").map_or(t, str::trim_start);
-            no_ws(t)
-        });
+    let written_return = result.map(|n| {
+        let t = node_text(n, src).trim();
+        let t = t.strip_prefix("ref ").map_or(t, str::trim_start);
+        let t = t.strip_prefix("readonly ").map_or(t, str::trim_start);
+        no_ws(t)
+    });
     Decl {
         modifiers,
         type_params,

@@ -2321,7 +2321,7 @@ pub(super) fn solve(
     let candidate = |c: Id, s: Id, below: bool| {
         takes(s, inp.call_argc.get(&c))
             && !(below && inp.private_sym.contains(&s))
-            && !inp.explicit_sym.contains(&s)
+            && !inp.explicit_of.contains_key(&s)
             && (!k.csharp || fits(c, s) != Some(false))
     };
     let declares_for = |c: Id, t: Id, below: bool| of_m(t).iter().any(|&s| candidate(c, s, below));
@@ -2332,7 +2332,7 @@ pub(super) fn solve(
         let bound = |s: Id| {
             // C# §19.4.4: `static abstract` is virtual.
             inp.static_sym.contains(&s) && !(k.csharp && inp.virtual_sym.contains(&s))
-                || inp.private_sym.contains(&s) && !inp.explicit_sym.contains(&s)
+                || inp.private_sym.contains(&s) && !inp.explicit_of.contains_key(&s)
                 || k.csharp && !inp.virtual_sym.contains(&s)
         };
         defines_m(t) && of_m(t).iter().all(|&s| bound(s))
@@ -2362,6 +2362,56 @@ pub(super) fn solve(
             .filter(|&t| !ifaces.iter().any(|&u| u != t && is_sub(u, t)))
             .collect()
     };
+    let names =
+        |t: Id, f: Id| (get(&supers, t)).any(|i| set(&trait_def, i) && (i == f || is_sub(i, f)));
+    // C#: whether another member implements `f`'s method in place of the `m` of `ow` found by its
+    // name: `ow`'s own explicit one (§19.6.2), or, on a local that holds a `new d(..)` all its
+    // life, that of a class from `d` up to `ow` which names the interface again (§19.6.7). Any
+    // doubt (a generic type, other parameters or result) leaves the row.
+    // Yields(c, o, f) <- Flag(csharp), !Flag(explicit_too), Method(o, m, _, s), !Explicit(s, _),
+    //     Explicit(t, f), Method(o, m, _, t), Shape(s, _, ps), Shape(t, _, ps).
+    // Yields(c, o, f) <- Flag(csharp), Method(o, m, r, s), !Explicit(s, _), CallRecv(c, e),
+    //     Bound(e, v), OnlyNew(v, d), (d == b or Sub(d, b)), Sub(b, o), Super(b, i), (i == f or
+    //     Sub(i, f)), Method(b, m, r, t), Shape(s, r, ps), Shape(t, r, ps),
+    //     (Explicit(t, f) or Public(t), !StaticSym(t), !Override(t)).
+    let yields = |c: Id, ow: Id, f: Id| {
+        let able = |s: Id| takes(s, inp.call_argc.get(&c)) && fits(c, s) != Some(false);
+        let own: Vec<Id> = (of_m(ow).iter().copied())
+            .filter(|s| !inp.explicit_of.contains_key(s))
+            .collect();
+        let generic = |t: Id| get(&type_param_by_t, t).next().is_some();
+        if own.is_empty() || generic(f) {
+            return false;
+        }
+        let explicit = |t: Id| inp.explicit_of.get(&t) == Some(&f);
+        let shape = |s: Id| inp.shape.get(&s);
+        // One of `by`'s methods implements what the call names, with the parameters of each of
+        // `own` the call may have.
+        let taken = |by: Id, implements: &dyn Fn(Id, Id) -> bool| {
+            let with = |s: Id, t: Id| {
+                able(t)
+                    && implements(s, t)
+                    && (shape(s).zip(shape(t))).is_some_and(|(a, b)| a.same_params(b))
+            };
+            of_m(by).iter().any(|&t| with(t, t))
+                && (own.iter().filter(|&&s| able(s))).all(|&s| of_m(by).iter().any(|&t| with(s, t)))
+        };
+        let anew = |s: Id, t: Id| {
+            let slot = inp.public_sym.contains(&t)
+                && !inp.static_sym.contains(&t)
+                && !inp.override_sym.contains(&t);
+            explicit(t) || slot && shape(s).map(|a| a.result) == shape(t).map(|b| b.result)
+        };
+        let made = (recv_of.get(&c))
+            .and_then(|&e| get(&bound, e).next())
+            .and_then(|v| inp.only_new.get(&v).copied());
+        !k.explicit_too && taken(ow, &|_, t| explicit(t))
+            || made.is_some_and(|d| {
+                (std::iter::once(d).chain(get(&sub, d))).any(|b| {
+                    is_sub(b, ow) && names(b, f) && !generic(b) && !generic(ow) && taken(b, &anew)
+                })
+            })
+    };
     // C#: whether `o`'s `m` runs for a call on `x` bound at `f`: an `override`, or for an
     // interface's method the class's own, unless a base class already implements the interface and
     // `o` does not name it again (§19.6.7).
@@ -2372,6 +2422,9 @@ pub(super) fn solve(
     // A class inherits its implementation too (§19.6.5):
     // Runs(o, x, f) <- Flag(csharp), TraitDef(f), Sub(d, o), Sub(d, x), !TraitDef(d), First(d, o).
     let runs_cs = |c: Id, ow: Id, x: Id, f: Id| {
+        if set(&trait_def, f) && yields(c, ow, f) {
+            return false;
+        }
         if is_sub(ow, x) && of_m(ow).iter().any(|s| inp.override_sym.contains(s)) {
             return true;
         }
@@ -2380,11 +2433,9 @@ pub(super) fn solve(
         if !own || !set(&trait_def, f) {
             return false;
         }
-        let names = |i: Id| i == f || is_sub(i, f);
         let base = |b: Id| !set(&trait_def, b) && is_sub(b, f) && defines_m(b);
         if is_sub(ow, x) {
-            return get(&supers, ow).any(|i| set(&trait_def, i) && names(i))
-                || !get(&sub, ow).any(base);
+            return names(ow, f) || !get(&sub, ow).any(base);
         }
         !set(&trait_def, ow)
             && get(&sub_by_s, ow)
@@ -2420,7 +2471,7 @@ pub(super) fn solve(
         // Hit(c, 1) <- Flag(csharp), Query(o, m), TraitDef(o), RecvTy(c, x), Sub(x, o), First(x, f),
         //     !TraitDef(f), Method(f, m, _, s), !StaticSym(s), !(Method(f, m, _, s2), Explicit(s2)).
         let implements = |o: Id| {
-            let own = |s: &Id| !inp.static_sym.contains(s) && !inp.explicit_sym.contains(s);
+            let own = |s: &Id| !inp.static_sym.contains(s) && !inp.explicit_of.contains_key(s);
             k.csharp
                 && set(&trait_def, o)
                 && is_sub(x, o)

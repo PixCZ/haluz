@@ -75,6 +75,7 @@ fn run_q(
         owners: &[],
         signed: false,
         any_count: false,
+        explicit_too: false,
         asks: None,
     });
     // The first file's language family: Rust, or C++ for `.cpp`/`.hpp` fixtures.
@@ -895,6 +896,7 @@ fn go_rows(
         owners: &[],
         signed: false,
         any_count: false,
+        explicit_too: false,
         asks: None,
     };
     let (_, flags) = family(LangId::Go);
@@ -1144,6 +1146,7 @@ fn dart_rows(
         owners: &[],
         signed: false,
         any_count: false,
+        explicit_too: false,
         asks: None,
     };
     let (_, flags) = family(LangId::Dart);

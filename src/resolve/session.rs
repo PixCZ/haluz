@@ -1060,6 +1060,7 @@ impl QuerySession {
             signed: false,
             fits: None,
             any_count: true,
+            explicit_too: false,
             asks: Some(&new),
         };
         // A cut here leaves receivers untyped; it says nothing about the listed callers.

@@ -182,6 +182,8 @@ pub(super) struct Only<'a> {
     /// Whether a call that passes another number of arguments still counts as maybe the
     /// queried method's: `impact` asks for the callers a new signature breaks.
     pub(super) any_count: bool,
+    /// C#: the queried `Ex.X` is also the explicit `void IEx.X()` of `Ex` beside a public `X`.
+    pub(super) explicit_too: bool,
     /// No query for callers: the type of each site's receiver, as a member of the site's name
     /// is looked up on it; with an empty name, of the receiver as a value (`List<Order>`). Each
     /// answer's call index is the ask's, its reason `T@home (how)`.
@@ -949,6 +951,7 @@ pub(super) fn callers<'a>(
             .collect(),
         types: asks.is_some(),
         signed: only.is_some_and(|o| o.signed),
+        explicit_too: only.is_some_and(|o| o.explicit_too),
         lib_heads: HashSet::new(),
         elem_methods: ELEM_METHODS.iter().map(|p| b.s.id(p)).collect(),
         coll_own: flags.trait_supers

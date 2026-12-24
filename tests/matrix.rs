@@ -19026,6 +19026,177 @@ class K
         ],
     },
     Case {
+        lang: "csharp-spec-explicit-beside-public",
+        files: &[(
+            "P.cs",
+            r#"interface IEx { void X(); void X(string s); }
+interface ISub : IEx {}
+interface IOther { void X(); }
+class Ex : ISub, IOther
+{
+    void IEx.X() {}
+    public void X() {}
+    public void X(string s) {}
+}
+class OnlyEx : IEx { void IEx.X() {} void IEx.X(string s) {} }
+interface IGen<T> { void G(); }
+class Gen : IGen<int>, IGen<string> { void IGen<int>.G() {} public void G() {} }
+class Panel
+{
+    void Run(IEx ie, ISub sub, IOther o, Ex ex, IGen<string> g)
+    {
+        ie.X(); // via-iface
+        sub.X(); // via-sub
+        ie.X("a"); // public-overload
+        o.X(); // via-other
+        ex.X(); // on-class
+        g.G(); // generic
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("IEx.X", "// via-iface", "exact"),
+            Not("Ex.X", "// via-iface", ""),
+            Not("Ex.X", "// via-sub", ""),
+            Has("Ex.X", "// public-overload", "hierarchy"),
+            Has("Ex.X", "// via-other", "hierarchy"),
+            Has("Ex.X", "// on-class", "exact"),
+            Has("OnlyEx.X", "// via-iface", "hierarchy"),
+            Has("Gen.G", "// generic", "hierarchy"),
+        ],
+    },
+    Case {
+        lang: "csharp-spec-reimplementation",
+        files: &[(
+            "P.cs",
+            r#"interface IR { void R(); }
+class RB : IR { public void R() {} }
+class RD : RB, IR { public new void R() {} }
+class RD2 : RB { public new void R() {} }
+class RE : RB, IR { void IR.R() {} }
+class RO : RB, IR { public new int R() { return 1; } }
+class RS : RD {}
+class Panel
+{
+    void Swap(ref IR r) { r = new RB(); }
+    void Look(IR r) {}
+    void Run(IR p)
+    {
+        IR a = new RD(); Look(a);
+        a.R(); // relisted
+        IR b = new RD2();
+        b.R(); // not-relisted
+        IR c = new RE();
+        c.R(); // explicit
+        IR d = new RO();
+        d.R(); // other-result
+        IR e = new RS();
+        System.Action f = () => e.R(); // below
+        IR g = new RD(); g = p;
+        g.R(); // assigned
+        IR h = new RD(); Swap(ref h);
+        h.R(); // by-ref
+        p.R(); // param
+    }
+}
+"#,
+        )],
+        checks: &[
+            Has("IR.R", "// relisted", "exact"),
+            Has("RD.R", "// relisted", "hierarchy"),
+            Not("RB.R", "// relisted", ""),
+            Has("RB.R", "// not-relisted", "hierarchy"),
+            Not("RB.R", "// explicit", ""),
+            Has("RB.R", "// other-result", "hierarchy"),
+            Not("RB.R", "// below", ""),
+            Has("RD.R", "// below", "hierarchy"),
+            Has("RB.R", "// assigned", "hierarchy"),
+            Has("RB.R", "// by-ref", "hierarchy"),
+            Has("RB.R", "// param", "hierarchy"),
+        ],
+    },
+    // The same where the new member is no implementation of the interface's, or the class made is
+    // not the one its name suggests.
+    Case {
+        lang: "csharp-spec-reimplementation-doubt",
+        files: &[
+            (
+                "A.cs",
+                r#"struct Big { public int A; }
+interface IS { void S(in Big a); int T(); }
+class SB : IS { public void S(in Big a) {} public int T() { return 1; } }
+class SD : SB, IS
+{
+    int[] f = new int[1];
+    public void S(Big a) {}
+    public new ref int T() { return ref f[0]; }
+}
+class RB : IS { public void S(in Big a) {} public int T() { return 1; } }
+class RD : RB, IS { public new void S(in Big a) {} public new int T() { return 2; } }
+class RQ : RB {}
+"#,
+            ),
+            (
+                "B.cs",
+                r#"using RD = RQ;
+class B
+{
+    void Run(Big v, IS p)
+    {
+        IS s = new SD();
+        s.S(v); // by-value
+        s.T(); // ref-result
+        IS a = new RD();
+        a.T(); // alias
+    }
+}
+"#,
+            ),
+            (
+                "N1.cs",
+                "using N1;\ninterface IN { void N(Foo f); }\nclass NB : IN { public void N(Foo f) {} }\n",
+            ),
+            (
+                "N2.cs",
+                "using N2;\nclass ND : NB, IN { public void N(Foo f) {} }\n",
+            ),
+            (
+                "Foo.cs",
+                "namespace N1 { class Foo {} }\nnamespace N2 { class Foo {} }\n",
+            ),
+            (
+                "N3.cs",
+                "class N { void Run(N1.Foo f) { IN n = new ND();\nn.N(f); // other-namespace\n} }\n",
+            ),
+            (
+                "C.cs",
+                r#"class C<T> where T : RB, new()
+{
+    void Run(IS p)
+    {
+        IS a = new T();
+        a.T(); // type-parameter
+        IS x = new RD(); @x = p;
+        x.T(); // verbatim
+        IS y = new RD();
+        y.T(); // plain
+    }
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("NB.N", "// other-namespace", "hierarchy"),
+            Has("SB.S", "// by-value", "hierarchy"),
+            Has("SB.T", "// ref-result", "hierarchy"),
+            Has("RB.T", "// alias", "hierarchy"),
+            Has("RB.T", "// type-parameter", "hierarchy"),
+            Has("RB.T", "// verbatim", "hierarchy"),
+            Not("RB.T", "// plain", ""),
+        ],
+    },
+    Case {
         lang: "csharp-spec-method-group-target",
         files: &[(
             "P.cs",

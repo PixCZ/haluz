@@ -1117,6 +1117,8 @@ pub const MOD_EXPLICIT: u16 = 1 << 8;
 /// C#: the first parameter is the receiver (`this T x`, or an instance member of an
 /// `extension(T x)` block).
 pub const MOD_RECEIVER: u16 = 1 << 9;
+/// C#: returns by reference (`ref int M()`; a bit only Rust uses otherwise).
+pub const MOD_REF_RESULT: u16 = MOD_SELF;
 /// TypeScript: a `namespace`/`module` block (a symbol, not a type).
 pub const MOD_NAMESPACE: u16 = 1 << 10;
 /// Rust: the item carries a `#[cfg(..)]` attribute.
@@ -1174,6 +1176,13 @@ pub struct Generics {
     pub cs_constraints: Vec<(usize, String, Vec<String>)>,
     /// C#: `interface IProd<out T>`: type name and each type parameter's `out`, `in` or empty.
     pub variance: Vec<(String, Vec<&'static str>)>,
+    /// C#: symbol index of an explicit interface member (`void I.M()`) and the interface as
+    /// written, without spaces.
+    pub cs_explicit: Vec<(usize, String)>,
+    /// C#: the byte of a local (`LocalBinding::decl_byte`) that holds the `new X(..)` of its
+    /// declaration as long as it lives, and the class `X` (a simple name that is no alias or
+    /// type parameter of the file).
+    pub cs_only_new: Vec<(usize, String)>,
     /// TS: a name the module exports and the local declaration it names (`export { a as b }`:
     /// (b, a); `export default X`, `export default class X`: (default, X)).
     pub ts_exports: Vec<(String, String)>,

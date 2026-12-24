@@ -351,6 +351,7 @@ impl QuerySession {
             owners: &owners,
             signed: arg_types.is_some(),
             any_count: self.overload_misses.is_some(),
+            explicit_too: EXPLICIT_MEMBERS.get(),
             asks: None,
         };
         let (mut found, unresolved) = self.rule_calls(owner, symbol, lang, q);

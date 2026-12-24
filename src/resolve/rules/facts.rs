@@ -19,12 +19,12 @@ use super::types::{
 };
 use crate::ir::{
     ArgExpr, CallSite, FileFacts, LangId, MOD_BLANKET, MOD_CFG, MOD_DEFAULT, MOD_EXPLICIT,
-    MOD_NO_BODY, MOD_OVERRIDE, MOD_PRIVATE, MOD_SELF, MOD_SELF_MUT, MOD_SELF_REF, MOD_STATIC,
-    MOD_VIRTUAL, ParamDef, RETURN_LOCAL, ReceiverExpr, SymbolDef, SymbolKind, TypeDef, TypeKind,
-    TypeSource, callback_param_type, normalize_type_name,
+    MOD_NO_BODY, MOD_OVERRIDE, MOD_PRIVATE, MOD_PUBLIC, MOD_REF_RESULT, MOD_SELF, MOD_SELF_MUT,
+    MOD_SELF_REF, MOD_STATIC, MOD_VIRTUAL, ParamDef, RETURN_LOCAL, ReceiverExpr, SymbolDef,
+    SymbolKind, TypeDef, TypeKind, TypeSource, callback_param_type, normalize_type_name,
 };
 use crate::lang::RUST_PRIMITIVES;
-use crate::resolve::args::cs_private;
+use crate::resolve::args::{cs_keyword_type, cs_private};
 use crate::resolve::removed_type;
 
 /// Java, C#: supertype `sup` as the header of type `name`, whose text is `body`, writes it with a
@@ -368,10 +368,15 @@ pub(super) struct Input {
     /// Java, C#: `Static(s)` too, and `Private(s)`: neither is inherited as an override.
     pub(super) private_sym: HashSet<Id>,
     /// C#: `Virtual(s)`: `virtual`, `abstract`, `override` or an interface's member;
-    /// `Override(s)`; `Explicit(s)`: an explicit interface member (`void I.M()`).
+    /// `Override(s)`; `Public(s)`, not returning by reference; `Explicit(s, i)`: an explicit
+    /// member of the interface `i` (`void I.M()`); `Shape(s, r, ps)`, see [`Shape`].
     pub(super) virtual_sym: HashSet<Id>,
     pub(super) override_sym: HashSet<Id>,
-    pub(super) explicit_sym: HashSet<Id>,
+    pub(super) public_sym: HashSet<Id>,
+    pub(super) shape: HashMap<Id, Shape>,
+    pub(super) explicit_of: HashMap<Id, Id>,
+    /// C#: `OnlyNew(v, t)`: the local bound to the value `v` holds a `new t(..)` all its life.
+    pub(super) only_new: HashMap<Id, Id>,
     /// Java, C#: `Lex(c, ts, is)`: call `c` is written bare inside the types `ts` (innermost
     /// first), in a file that imports the static members of the types `is`.
     pub(super) lex_bare: Vec<(Id, Vec<Id>, Vec<Id>)>,
@@ -1254,6 +1259,14 @@ impl<'a> Builder<'a> {
         false
     }
 
+    fn only_new(&mut self, f: &'a FileFacts, l: &crate::ir::LocalBinding, v: Id) {
+        let made = |(at, _): &&(usize, String)| *at == l.decl_byte && !l.name.ends_with("()");
+        if let Some((_, t)) = f.generics.cs_only_new.iter().find(made) {
+            let t = self.t(t);
+            self.i.only_new.insert(v, t);
+        }
+    }
+
     fn source(&mut self, src: &'a TypeSource, s: Id, at: usize) -> Id {
         match src {
             TypeSource::Explicit(t) => self.ty(&t.raw, s, at),
@@ -1579,6 +1592,11 @@ impl<'a> Builder<'a> {
             let n = self.s.id(n);
             self.i.bounds.insert((base + *i as Id, n), ts);
         }
+        for (i, t) in &f.generics.cs_explicit {
+            self.at = f.symbols.get(*i).map_or(0, |s| s.span.start_byte);
+            let t = self.t(t);
+            self.i.explicit_of.insert(base + *i as Id, t);
+        }
         for (i, p, bd) in &f.generics.sym_bounds {
             let (p, bd) = (self.s.id(p), self.t(bd));
             self.i.sym_bound.push((base + *i as Id, p, bd));
@@ -1811,8 +1829,22 @@ impl<'a> Builder<'a> {
                         if s.decl.has(MOD_OVERRIDE) {
                             self.i.override_sym.insert(id);
                         }
-                        if s.decl.has(MOD_EXPLICIT) {
-                            self.i.explicit_sym.insert(id);
+                        let result = s.decl.written_return.as_deref().unwrap_or("");
+                        let ps = (s.params.iter().zip(&s.decl.written_params))
+                            .map(|(p, w)| (p.mode, self.s.id(w)))
+                            .collect();
+                        let named = |t: &str| !cs_keyword_type(t.trim_end_matches(['?', '[', ']']));
+                        let by_name = (s.decl.written_params.iter().map(String::as_str))
+                            .chain([result])
+                            .any(named);
+                        let shape = Shape {
+                            file: by_name.then_some(self.fi),
+                            result: self.s.id(result),
+                            ps,
+                        };
+                        self.i.shape.insert(id, shape);
+                        if s.decl.has(MOD_PUBLIC) && !s.decl.has(MOD_REF_RESULT) {
+                            self.i.public_sym.insert(id);
                         }
                     }
                 }
@@ -1951,6 +1983,7 @@ impl<'a> Builder<'a> {
                     }
                     src => self.source(src, id, l.decl_byte),
                 };
+                self.only_new(f, l, v);
                 let n = self.s.id(&l.name);
                 // Java, C#: a pattern variable's scope may start at its first use (`x instanceof T p
                 // && p.m()`): the scope's first byte is in it (`Vis` reads `d < at`).
@@ -1995,6 +2028,7 @@ impl<'a> Builder<'a> {
                 let seen = |l: &&crate::ir::LocalBinding| l.name != RETURN_LOCAL && !own(&l.name);
                 for l in o.locals.iter().filter(seen) {
                     let v = self.source(&l.source, id, l.decl_byte);
+                    self.only_new(f, l, v);
                     let n = self.s.id(&l.name);
                     let from = l.decl_byte.max(l.scope_span.start_byte);
                     self.i.local.push((id, n, from, l.scope_span.end_byte, v));
@@ -2035,6 +2069,21 @@ pub(super) fn lambda_types<'a>(
         .collect()
 }
 
+/// C#: what a method that implements the same interface's repeats, types as written: a type that
+/// is no keyword is known to be the same one only in the same file.
+pub(super) struct Shape {
+    file: Option<usize>,
+    pub(super) result: Id,
+    ps: Vec<(&'static str, Id)>,
+}
+
+impl Shape {
+    /// Whether the parameters are surely those of `o`.
+    pub(super) fn same_params(&self, o: &Shape) -> bool {
+        self.file == o.file && self.ps == o.ps
+    }
+}
+
 pub(super) struct Consts {
     pub(super) o: Id,
     /// The queried owner's names: `o` and its pinned forms (rules-only mode).
@@ -2052,6 +2101,7 @@ pub(super) struct Consts {
     /// The answer is each call's receiver type, no hit of the query.
     pub(super) types: bool,
     pub(super) signed: bool,
+    pub(super) explicit_too: bool,
     /// Java, C#: the type names pinned outside the repository (`T@_lib`).
     pub(super) lib_heads: HashSet<Id>,
     pub(super) elem_methods: HashSet<Id>,

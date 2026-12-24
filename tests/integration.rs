@@ -4658,6 +4658,19 @@ def check():
 }
 
 #[test]
+fn impact_of_an_explicit_interface_member_keeps_the_interface_calls() {
+    let fx = TempFixture::new("impact_explicit_member");
+    fx.write(
+        "P.cs",
+        "interface IEx { void X(); }\nclass Ex : IEx\n{\n    void IEx.X() {}\n    public void X() {}\n}\nclass P { void Run(IEx ie) { ie.X(); } }\n",
+    );
+    let res = haluz::impact::run_impact_query("impact P.cs:4-4", fx.path(), 50, None).unwrap();
+    let out = res.format_text();
+    // `Ex.X` alone names the public member, but the changed one is what the call runs.
+    assert!(out.contains("P.cs:7"), "{out}");
+}
+
+#[test]
 fn impact_transitive_callers_and_indirect_tests() {
     let fx = TempFixture::new("impact_bfs");
     fx.write(

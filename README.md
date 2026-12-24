@@ -29,7 +29,7 @@ For five languages, every rule of the language specification that decides what a
 | Language   | Rules | Accounted for |
 | ---------- | ----- | ------------- |
 | Go         | 157   | 157           |
-| C#         | 192   | 189           |
+| C#         | 192   | 191           |
 | TypeScript | 158   | 153           |
 | Java       | 147   | 147           |
 | Rust       | 113   | 109           |

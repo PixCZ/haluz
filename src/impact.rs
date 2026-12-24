@@ -9,7 +9,7 @@ use crate::lang::{all_extensions, for_path, parse_file, parse_files_parallel};
 use crate::resolve::{
     CallResult, CalleeDef, DefResult, ExploreRequest, ExploreResult, UNKNOWN_RECEIVER,
     explore_in_root, find_repo_root, ident_boundary_pattern, is_broad_directory, plain_path,
-    resolve_callees, with_overload_misses, with_removed_defs,
+    resolve_callees, with_explicit_members, with_overload_misses, with_removed_defs,
 };
 use crate::sandbox::{missing_within_root, validate_path_within_root};
 use crate::search::{
@@ -655,7 +655,7 @@ fn run_lookup(query: &str, root: &Path) -> Result<ExploreResult, String> {
         max_results: PER_LOOKUP_MAX_RESULTS,
         include_source: false,
     };
-    explore_in_root(&req)
+    with_explicit_members(|| explore_in_root(&req))
 }
 
 fn is_inside_seed(seed: &TargetSeed, path: &str, line: usize) -> bool {
