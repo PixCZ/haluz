@@ -13,6 +13,7 @@ use crate::lang::{
     named_child_count, node_span, node_text, reassign, receiver_link, top_level_scope,
     unwrap_parens,
 };
+use crate::text::is_ident;
 
 pub struct PythonLayer;
 
@@ -224,13 +225,17 @@ fn walk(
             });
             if (fixture || is_test) && cur_sym.is_none() {
                 let params = node.child_by_field_name("parameters");
+                let given = parametrized(node, src);
                 for p in params.map(named).unwrap_or_default() {
                     let id = match p.kind() {
                         "identifier" => Some(p),
                         "typed_parameter" => p.named_child(0),
                         _ => None,
                     };
-                    if let Some(id) = id.filter(|n| n.kind() == "identifier") {
+                    if let Some(id) = id
+                        .filter(|n| n.kind() == "identifier")
+                        .filter(|n| !given.contains(&node_text(*n, src)))
+                    {
                         push_fixture_use(id, src, cur_type, Some(sym_idx), facts);
                     }
                 }
@@ -494,6 +499,24 @@ fn decorator_names<'s>(def: Node<'_>, src: &'s [u8]) -> Vec<&'s str> {
             };
             node_text(name, src).rsplit('.').next()
         })
+        .collect()
+}
+
+/// The parameters `@pytest.mark.parametrize("a, b", ..)` gives values, which are no fixtures
+/// unless it says `indirect`.
+fn parametrized<'s>(def: Node<'_>, src: &'s [u8]) -> Vec<&'s str> {
+    let decorated = def.parent().filter(|p| p.kind() == "decorated_definition");
+    (decorated.map(named).unwrap_or_default().into_iter())
+        .filter(|d| d.kind() == "decorator")
+        .filter_map(|d| d.named_child(0)?.child_by_field_name("arguments"))
+        .filter(|a| {
+            let call = a.parent().and_then(|c| c.child_by_field_name("function"));
+            call.is_some_and(|f| node_text(f, src).ends_with("parametrize"))
+                && !node_text(*a, src).contains("indirect")
+        })
+        .filter_map(|a| a.named_child(0))
+        .flat_map(|names| node_text(names, src).split(|c: char| !is_ident(c)))
+        .filter(|n| !n.is_empty())
         .collect()
 }
 

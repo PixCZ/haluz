@@ -2632,7 +2632,10 @@ impl<'a> Ts<'a> {
             self.member(t, "[]").is_none()
                 && (needs.iter()).all(|n| match (self.member(t, n), self.member(&me, n)) {
                     (Some(p), Some(a)) => {
-                        !a.index && self.open_member(&a.syms) && self.stands_for(&a.ty, &p.ty)
+                        !a.index
+                            && self.open_member(&a.syms)
+                            && !a.decl.is_some_and(|d| self.hidden_field(d, n))
+                            && self.stands_for(&a.ty, &p.ty)
                     }
                     (None, _) => true,
                     _ => false,
@@ -2660,8 +2663,23 @@ impl<'a> Ts<'a> {
         (!out.is_empty()).then_some(out)
     }
 
+    /// Whether a declaration keeps its field `name` to itself (`private size = 1`).
+    fn hidden_field(&self, d: usize, name: &str) -> bool {
+        (self.decls[d].parts.iter()).any(|(fi, ti)| {
+            let (f, src) = self.files[*fi];
+            (f.types[*ti].fields.iter())
+                .filter(|x| x.name == name)
+                .filter_map(|x| {
+                    src.get(x.span.start_byte..x.span.end_byte)?
+                        .split_once(name)
+                })
+                .any(|(head, _)| {
+                    (head.split_whitespace()).any(|w| matches!(w, "private" | "protected"))
+                })
+        })
+    }
+
     /// Whether a class's functions are its instances' and not kept to the class.
-    /// shortcut: a private field is not told apart, as `FieldDef` keeps no modifiers.
     fn open_member(&self, syms: &[(usize, usize)]) -> bool {
         const HIDDEN: u16 = MOD_STATIC | MOD_PRIVATE | MOD_PROTECTED;
         !(syms.iter()).any(|(f, s)| self.facts(*f).symbols[*s].decl.has(HIDDEN))
@@ -2693,11 +2711,48 @@ impl<'a> Ts<'a> {
         };
         let shared = if rest { own } else { own.min(most) };
         (rest || least <= most)
+            && self.results_fit(&a, &p)
             && (0..shared).all(|i| {
                 let (x, y) = (self.param_of(&a, i), self.param_of(&p, i));
                 self.accepts("", &x, &y, 0) != Some(false)
                     || self.accepts("", &y, &x, 0) != Some(false)
             })
+    }
+
+    /// Whether a function `a` may stand for `p` by the results both state.
+    fn results_fit(&mut self, a: &Ty, p: &Ty) -> bool {
+        let (Some((a, a_raw)), Some((p, p_raw))) = (self.stated(a), self.stated(p)) else {
+            return true;
+        };
+        // A promise is what it gives here (`lib::SAME`): the text tells one from a plain value.
+        let promise = |raw: &str| raw.starts_with("Promise<");
+        let plain = |raw: &str, t: &Ty| {
+            matches!(raw, "string" | "number" | "boolean" | "bigint" | "symbol")
+                || matches!(t, Ty::Inst(d, _) if self.decls[*d].name == raw
+                    && self.decls[*d].kind != TypeKind::TypeAlias)
+        };
+        if promise(a_raw) && plain(p_raw, &p) || promise(p_raw) && plain(a_raw, &a) {
+            return false;
+        }
+        self.accepts("", &p, &a, 0) != Some(false)
+    }
+
+    /// The result a function's type states and its text, unless a type parameter is left in it.
+    fn stated(&mut self, t: &Ty) -> Option<(Ty, &'a str)> {
+        let (t, raw) = match t {
+            Ty::Fun(f, s, env) => {
+                let raw = &self.facts(*f).symbols[*s].return_type.as_ref()?.raw;
+                (subst(&self.returned(*f, *s), env), raw.trim())
+            }
+            Ty::Sig(s) => (s.ret.clone(), ""),
+            _ => return None,
+        };
+        let open = |t: &Ty| matches!(t, Ty::Var(..));
+        let left = match &t {
+            Ty::Union(v) | Ty::Inter(v) => v.iter().any(open),
+            t => open(t),
+        };
+        (!left).then_some((t, raw))
     }
 
     /// The declared or inferred result of a function, in its own type parameters.

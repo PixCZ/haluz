@@ -570,9 +570,20 @@ impl QuerySession {
         if field_query {
             calls.extend(self.sql_column_uses(&candidates, symbol, owner_type, &field_defs));
         }
-        if field_query && owner_type.is_none() {
+        // JavaScript: a function of the name elsewhere does not end the uses of its variables.
+        let mut values = Vec::new();
+        if field_query {
+            values.clone_from(&field_defs);
+        } else if arg_types.is_none() {
+            // `src/app.js path` asks for that file's.
+            let home = (self.prefer_path.as_ref()).filter(|h| defs.iter().any(|d| d.path == **h));
+            let ts_js = |p: &PathBuf| self.files.get(p).is_some_and(|f| f.lang.is_ts_js());
+            let ours = |d: &&MatchedDef| ts_js(&d.path) && home.is_none_or(|h| d.path == *h);
+            values.extend(defs.iter().filter(ours).cloned());
+        }
+        if !values.is_empty() && owner_type.is_none() {
             let (unexplained, lang) =
-                self.match_module_name_uses(&candidates, symbol, &field_defs, &mut calls);
+                self.match_module_name_uses(&candidates, symbol, &values, &mut calls);
             filtered_out += unexplained.len();
             unplaced = unexplained;
             unsearched_lang = lang;

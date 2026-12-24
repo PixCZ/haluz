@@ -1214,6 +1214,9 @@ pub struct Generics {
     /// TS/JS: the byte of a call `obj[key]()` (`CallSite::byte_offset`) and the member that the
     /// constant `key` names, its callee.
     pub ts_computed: Vec<(usize, String)>,
+    /// Vue: a name a `v-for` or slot props declare, the byte its declaration starts at (a
+    /// `v-for`'s is that of its symbol) and the element it is in sight in.
+    pub ts_template: Vec<(String, usize, Span)>,
     /// TS: `declare module "./m" { .. }`: the specifier and the block's start and end byte;
     /// `declare global { .. }`: the specifier is `global`.
     pub ts_augments: Vec<(String, usize, usize)>,

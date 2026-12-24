@@ -2548,6 +2548,23 @@ fn cli_rows_and_locations_only_snippets() {
 }
 
 #[test]
+fn a_cut_list_keeps_calls_before_reads_of_a_variable_of_the_name() {
+    let fx = TempFixture::new("cut_calls_first");
+    fx.write(
+        "a.js",
+        "const request = require('@pkg/request');\nregister(request);\nregister(request);\n",
+    );
+    fx.write("z.js", "function request() {}\nrequest();\n");
+    let out = Command::new(haluz_bin())
+        .args(["-q", "request", "--rows", "--max-results", "1", "--path"])
+        .arg(fx.path())
+        .output()
+        .expect("run haluz");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.starts_with("z.js:2 "), "{stdout}");
+}
+
+#[test]
 fn cli_rows_truncation_impact_and_config_lines() {
     let fx = TempFixture::new("cli_rows_more");
     fx.write(

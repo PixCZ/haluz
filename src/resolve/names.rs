@@ -241,7 +241,15 @@ impl QuerySession {
         defs: &[MatchedDef],
         calls: &mut Vec<MatchedCall>,
     ) {
-        if !defs.iter().any(|d| d.def.decl.has(MOD_FIXTURE)) {
+        let mut defs: Vec<&MatchedDef> = (defs.iter())
+            .filter(|d| d.def.decl.has(MOD_FIXTURE))
+            .collect();
+        if let Some(home) = &self.prefer_path
+            && defs.iter().any(|d| d.path == *home)
+        {
+            defs.retain(|d| d.path == *home);
+        }
+        if defs.is_empty() {
             return;
         }
         let all: Vec<(&PathBuf, &SymbolDef)> = (self.files.iter())
@@ -253,8 +261,14 @@ impl QuerySession {
                 continue;
             };
             let imported = (facts.imports.iter()).any(|i| i.local_name == symbol);
+            let tests = is_non_prod_path(Path::new(&self.rel_path(path)));
             for site in &facts.method_refs {
                 if site.callee_name != symbol || site.receiver != Some(ReceiverExpr::Implicit) {
+                    continue;
+                }
+                // pytest collects no `def test_connection(db)` of the program itself.
+                let taker = (site.enclosing_symbol).and_then(|i| facts.symbols.get(i));
+                if !tests && taker.is_some_and(|s| !s.decl.has(MOD_FIXTURE)) {
                     continue;
                 }
                 let nearness = |p: &PathBuf, s: &SymbolDef| {
@@ -345,6 +359,7 @@ impl QuerySession {
         {
             names.push((symbol, Confidence::Exact, "same package".to_string()));
         }
+        let mut rebound = false;
         let mut glob = None;
         for imp in facts
             .imports
@@ -367,7 +382,14 @@ impl QuerySession {
                 let how = format!("import {}, path not resolved", imp.module_path);
                 names.push((imp.local_name.as_str(), Confidence::Probable, how));
             } else {
-                other |= imp.local_name == symbol;
+                rebound |= imp.local_name == symbol;
+            }
+        }
+        other |= rebound;
+        // Python: an import in one function, or a fallback, may bind the name to another module's.
+        if lang == LangId::Python && rebound {
+            for n in names.iter_mut().filter(|n| n.0 == symbol) {
+                n.1 = Confidence::Probable;
             }
         }
         // An explicit import or definition hides a glob's name.
@@ -600,7 +622,8 @@ impl QuerySession {
                 confidence: *confidence,
                 reason: format!("{verb} ({how})"),
                 snippet: self.call_snippet(path, u.at, u.line),
-                sort_rank: 0,
+                // A cut list keeps the calls of a function of the name.
+                sort_rank: u8::from(verb != "call"),
                 arity: None,
             });
         }
@@ -1158,6 +1181,21 @@ fn role(node: Node<'_>) -> Role {
     }
     let kind = parent.kind();
     let field = field_of(parent, child);
+    // Python `(x := ..)`, `except E as x`, `case x`, `case {"a": x}`, `case [*x]`, `case P() as x`.
+    let bound = match kind {
+        "named_expression" => field == Some("name"),
+        "as_pattern_target" | "splat_pattern" => true,
+        "as_pattern" => child.prev_sibling().is_some_and(|s| s.kind() == "as"),
+        "dotted_name" => {
+            parent.named_child_count() == 1
+                && (parent.parent())
+                    .is_some_and(|p| matches!(p.kind(), "case_pattern" | "union_pattern"))
+        }
+        _ => false,
+    };
+    if bound {
+        return Role::Assign;
+    }
     if kind.contains("parameter") {
         return if matches!(field, Some("value" | "default_value" | "default" | "type")) {
             Role::Read

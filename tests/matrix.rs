@@ -21330,6 +21330,35 @@ export function k() {
         ],
     },
     Case {
+        lang: "ts-structure-compares-results-and-private-fields",
+        files: &[(
+            "a.ts",
+            r#"interface Num { size: number; val(): number }
+interface Source<T> { get(k: string): T }
+class Fits { size = 1; val(): number { return 1; } }
+class Text { size = 1; val(): string { return "a"; } }
+class Later { size = 1; async val(): Promise<number> { return 1; } }
+class Hidden { private size = 1; val(): number { return 1; } }
+class Param { constructor(private size: number) {} val(): number { return 1; } }
+class Job { get(k: string): string { return k; } }
+class Bag { get<T>(k: string): T { return k as T; } }
+function v1(n: Num) { return n.val(); } // s-num
+function v2(r: Source<number>) { return r.get("a"); } // s-number
+function v3(r: Source<string>) { return r.get("a"); } // s-string
+"#,
+        )],
+        checks: &[
+            Has("Fits.val", "// s-num", "hierarchy: Num by structure"),
+            Not("Text.val", "// s-num", ""),
+            Not("Later.val", "// s-num", ""),
+            Not("Hidden.val", "// s-num", ""),
+            Not("Param.val", "// s-num", ""),
+            Not("Job.get", "// s-number", ""),
+            Has("Job.get", "// s-string", "hierarchy: Source by structure"),
+            Has("Bag.get", "// s-number", "hierarchy: Source by structure"),
+        ],
+    },
+    Case {
         lang: "js-local-and-package-names-are-not-the-queried",
         files: &[
             (
@@ -21539,6 +21568,86 @@ export const is = (x) => x instanceof SigninPage; // instanceof
             Has("SigninPage", "// argument", "exact"),
             Has("SigninPage", "// instanceof", "exact"),
             Not("SigninPage", "// package element", "exact"),
+        ],
+    },
+    Case {
+        lang: "js-variable-reads-beside-a-function-of-the-name",
+        files: &[
+            (
+                "app.js",
+                "const app = {};\napp.path = function path() { return 1; };\nmodule.exports = app;\n",
+            ),
+            (
+                "util.js",
+                "function labs() {}\nmodule.exports = { labs };\n",
+            ),
+            (
+                "res.js",
+                r#"var path = require('path');
+var labs = require('@pkg/labs');
+exports.ext = path.extname('a.b'); // v-member
+register(path); // v-argument
+register(labs); // v-package
+"#,
+            ),
+            (
+                "page.js",
+                "function f(path) { return path.x; } // v-parameter\n",
+            ),
+        ],
+        checks: &[
+            Has("path", "// v-member", "exact: read (same file)"),
+            Has("path", "// v-argument", "exact: read (same file)"),
+            Has("labs", "// v-package", "exact: read (same file)"),
+            Not("path", "// v-parameter", ""),
+            Not("util.js labs", "// v-package", ""),
+        ],
+    },
+    Case {
+        lang: "js-package-value-is-no-const-object",
+        files: &[
+            (
+                "a.js",
+                "const labs = { isSet: () => true };\nmodule.exports = labs;\nlabs.isSet(); // o-own\n",
+            ),
+            (
+                "b.js",
+                "const labs = require('@pkg/labs');\nlabs.isSet(); // o-package\n",
+            ),
+            (
+                "labs.ts",
+                "export function isSet(x: string) { return x; }\n",
+            ),
+            (
+                "c.ts",
+                "import * as labs from './labs';\nexport const u = labs.isSet('x'); // o-module\n",
+            ),
+        ],
+        checks: &[
+            Has("a.js labs", "// o-own", "exact"),
+            Not("a.js labs", "// o-package", ""),
+            Not("a.js labs", "// o-module", ""),
+        ],
+    },
+    Case {
+        lang: "js-module-value-through-a-chain",
+        files: &[
+            (
+                "tool.js",
+                "var tool = exports = module.exports = {};\ntool.fix = function () { return 1; };\n",
+            ),
+            (
+                "use.js",
+                "const tool = require('./tool');\ntool.fix(); // c-call\n",
+            ),
+            (
+                "pkg.js",
+                "const tool = require('@pkg/tool');\ntool.fix(); // c-package\n",
+            ),
+        ],
+        checks: &[
+            Has("fix", "// c-call", "exact"),
+            Not("fix", "// c-package", "exact"),
         ],
     },
     Case {
@@ -21891,6 +22000,109 @@ def build():
         ],
     },
     Case {
+        lang: "python-names-bound-by-walrus-case-except-and-local-import",
+        files: &[
+            ("deep.py", "def helper():\n    pass\n"),
+            ("other.py", "def helper():\n    pass\n"),
+            (
+                "use.py",
+                r#"from deep import helper
+
+def walrus(q):
+    if (helper := q.get()):
+        return [helper]  # n-walrus
+
+def matched(q):
+    match q:
+        case {"a": helper}:
+            return [helper]  # n-case
+        case helper.X:
+            return 1
+
+def star(q):
+    match q:
+        case [1, *helper] | helper:
+            return [helper]  # n-star
+
+def caught():
+    try:
+        pass
+    except ValueError as helper:
+        pass
+    return [helper]  # n-except
+
+def plain():
+    return [helper]  # n-plain
+
+def nested():
+    def helper():
+        pass
+"#,
+            ),
+            (
+                "late.py",
+                r#"def first():
+    from deep import helper
+    return [helper]  # n-first
+
+def second():
+    from other import helper
+    return [helper]  # n-second
+"#,
+            ),
+        ],
+        checks: &[
+            Not("deep.py helper", "# n-walrus", ""),
+            Not("deep.py helper", "# n-case", ""),
+            Not("deep.py helper", "# n-star", ""),
+            Not("deep.py helper", "# n-except", ""),
+            Has("deep.py helper", "# n-plain", "exact: reference"),
+            Has("deep.py helper", "# n-first", "probable: reference"),
+            Not("deep.py helper", "# n-second", "exact"),
+        ],
+    },
+    Case {
+        lang: "python-fixtures-only-where-pytest-gives-them",
+        files: &[
+            (
+                "conftest.py",
+                "import pytest\n\n@pytest.fixture\ndef store():\n    return 1\n",
+            ),
+            (
+                "app.py",
+                "def test_connection(store):  # p-program\n    return store\n",
+            ),
+            (
+                "test_a.py",
+                r#"import pytest
+
+@pytest.mark.parametrize("n, store", [(1, 2)])
+def test_values(n, store):  # p-values
+    assert store
+
+@pytest.mark.parametrize("store", [1], indirect=True)
+def test_indirect(store):  # p-indirect
+    assert store
+
+class TestX:
+    @pytest.fixture
+    def store(self):
+        return 2
+
+    def test_in(self, store):  # p-class
+        assert store
+"#,
+            ),
+        ],
+        checks: &[
+            Not("store", "# p-program", ""),
+            Not("store", "# p-values", ""),
+            Has("store", "# p-indirect", "probable: pytest fixture"),
+            Has("store", "# p-class", "probable: pytest fixture"),
+            Not("conftest.py store", "# p-class", ""),
+        ],
+    },
+    Case {
         lang: "blind-agreement-and-sibling",
         files: &[
             (
@@ -22195,6 +22407,35 @@ export default class ShopComponent {
         ],
     },
     Case {
+        lang: "angular-pipe-beside-a-function-of-its-name",
+        files: &[
+            (
+                "src/truncate.pipe.ts",
+                r##"import { Pipe, PipeTransform } from '@angular/core';
+export function truncate(s: string): string { return s.slice(0, 5); }
+@Pipe({ name: 'truncate' })
+export class TruncatePipe implements PipeTransform {
+  transform(s: string): string { return truncate(s); } // t-own
+}
+"##,
+            ),
+            (
+                "src/other.ts",
+                "import { truncate } from './truncate.pipe';\nexport const t = truncate('abc'); // t-other\n",
+            ),
+            (
+                "src/a.component.html",
+                "<p>{{ 'x' | truncate }}</p>\n<b>{{ truncate('y') }}</b>\n",
+            ),
+        ],
+        checks: &[
+            Has("TruncatePipe", "| truncate", "exact: template `truncate`"),
+            Not("TruncatePipe", "// t-own", ""),
+            Not("TruncatePipe", "// t-other", ""),
+            Not("TruncatePipe", "truncate('y')", ""),
+        ],
+    },
+    Case {
         lang: "vue-props-by-named-type",
         files: &[
             (
@@ -22286,6 +22527,51 @@ function double() { addItem(total.value) }
             // A parameter of the name.
             Not("row", "function inner(", ""),
             Has("total", "return { total", "same file"),
+        ],
+    },
+    Case {
+        lang: "vue-slot-props-and-loop-variables-end-with-their-element",
+        files: &[
+            (
+                "src/List.vue",
+                r##"<script setup lang="ts">
+defineProps<{ row: string, close: string }>()
+function pick() {}
+const items = [1]
+</script>
+<template>
+  <p id="own">{{ row }}</p>
+  <Table v-slot="{ row }"><b id="slot">{{ row }}</b></Table>
+  <Table><template #cell="{ x: close, y = 1 }">
+    <b id="cell">{{ close }}</b></template></Table>
+  <Table v-slot="{ pick }">
+    <b id="pick" @click="pick()">x</b></Table>
+  <i v-for="row in items">
+    <b id="loop">{{ row }}</b></i>
+  <p id="after" @click="pick()">{{ row }} {{ close }}</p>
+</template>
+"##,
+            ),
+            (
+                "src/Menu.vue",
+                "<script setup lang=\"ts\">\nfunction toggleVisible() {}\n</script>\n<template><slot :toggle-visible=\"toggleVisible\" /></template>\n",
+            ),
+            (
+                "src/More.vue",
+                "<template>\n  <Menu v-slot=\"{ toggleVisible }\">\n    <b id=\"handed\" @click=\"toggleVisible\">x</b></Menu>\n</template>\n",
+            ),
+        ],
+        checks: &[
+            Has("List.row", "id=\"own\"", "exact: List (own)"),
+            Has("List.row", "id=\"after\"", "exact: List (own)"),
+            Not("List.row", "id=\"slot\"", ""),
+            Not("List.row", "id=\"loop\"", ""),
+            Has("row", "id=\"loop\"", "exact"),
+            Has("List.close", "id=\"after\"", "exact: List (own)"),
+            Not("List.close", "id=\"cell\"", ""),
+            Has("pick", "id=\"after\"", "exact"),
+            Not("pick", "id=\"pick\"", ""),
+            Has("toggleVisible", "id=\"handed\"", "probable: slot prop"),
         ],
     },
     Case {

@@ -277,6 +277,7 @@ fn walk_template(
         companion,
         ts_parser: if has_ts { Some(&mut ts_parser) } else { None },
         locals: HashSet::new(),
+        element: None,
     };
     walk_html(root, &mut ctx, facts);
 }
@@ -659,6 +660,8 @@ struct HtmlCtx<'a> {
     /// Template-declared names (`@for (a of ..)`, `let a`, `as a`, `#ref`, `v-for="a in .."`),
     /// file-wide: a read of one is not a component member read.
     locals: HashSet<String>,
+    /// Vue: the element whose tag is being read, where the names its attributes declare live.
+    element: Option<Span>,
 }
 
 fn walk_html(node: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut FileFacts) {
@@ -679,7 +682,10 @@ fn walk_html(node: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut FileFacts) {
             return;
         }
         "start_tag" | "self_closing_tag" => {
+            let vue = (ctx.path.extension()).is_some_and(|e| e.eq_ignore_ascii_case("vue"));
+            ctx.element = node.parent().filter(|_| vue).map(node_span);
             extract_tag(node, ctx, facts);
+            ctx.element = None;
             return;
         }
         "text" => {
@@ -978,8 +984,17 @@ fn extract_tag(tag_node: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut FileFacts)
         if (attr_name.starts_with('#') || attr_name.starts_with("v-slot"))
             && let Some(vn) = val_node
         {
-            ctx.locals
-                .extend(idents(node_text(vn, ctx.src)).map(str::to_string));
+            let props = node_text(vn, ctx.src);
+            ctx.locals.extend(idents(props).map(str::to_string));
+            if let Some(element) = ctx.element {
+                let at = vn.start_byte();
+                let scope = Span {
+                    start_byte: at,
+                    ..element
+                };
+                (facts.generics.ts_template)
+                    .extend(slot_props(props).map(|n| (n.to_string(), at, scope)));
+            }
         }
 
         // Class names toggled by bindings: `[class.active]`, Svelte `class:active`, object keys
@@ -1384,9 +1399,14 @@ fn extract_ts_expr_calls(
     let declared = note_template_locals(&mut ctx.locals, expr);
     // `*ngIf="x$ | async as items"`, `let row of rows`: a variable the template declares.
     for name in &declared {
-        if facts.symbols.iter().any(|s| {
+        let known = facts.symbols.iter().find(|s| {
             s.kind == SymbolKind::Variable && s.name == *name && s.span.start_line == base_line + 1
-        }) {
+        });
+        if let Some(element) = ctx.element {
+            let at = known.map_or(base_byte, |s| s.span.start_byte);
+            (facts.generics.ts_template).push((name.clone(), at, element));
+        }
+        if known.is_some() {
             continue;
         }
         facts.symbols.push(SymbolDef {
@@ -1506,6 +1526,17 @@ fn extract_ts_expr_calls(
 fn idents(s: &str) -> impl Iterator<Item = &str> {
     s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
         .filter(|w| w.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_'))
+}
+
+/// The names slot props bind: `{ row, index: i, open = false }`, `props`.
+fn slot_props(s: &str) -> impl Iterator<Item = &str> {
+    // `{ row }: { row: Row }`, `props: Props`: the type binds nothing.
+    let bound = match s.trim_start().starts_with(['{', '[']) {
+        true => s.split("}:").next(),
+        false => s.split(':').next(),
+    };
+    (bound.unwrap_or(s).split(','))
+        .filter_map(|p| idents(p.split('=').next()?.rsplit(':').next()?).last())
 }
 
 /// Names a template expression declares: `let a`, `as a`, `@let a`, and loop variables before

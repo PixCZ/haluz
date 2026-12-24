@@ -175,6 +175,7 @@ impl QuerySession {
                 ] {
                     for mut u in extra {
                         if u.confidence == "unresolved"
+                            || self.plain_call(&u.path, u.line, &sel)
                             || all.iter().any(|c| c.path == u.path && c.line == u.line)
                         {
                             res.total_calls = res.total_calls.saturating_sub(1);
@@ -212,7 +213,13 @@ impl QuerySession {
             let cut = res.total_calls > res.calls.len() + res.test_calls.len();
             let mut usages = self.collect_type_usages(&candidates, ident);
             self.keep_kotlin_nested(raw_query, ident, &mut usages);
-            usages.retain(|u| u.reason != "new" && !(cut && u.reason == "variable"));
+            if !type_defs.is_empty() {
+                self.ts_class_uses(&candidates, ident, &type_defs, &mut usages);
+            }
+            usages.retain(|u| {
+                let weak = matches!(u.reason.as_str(), "variable" | "class ref");
+                u.reason != "new" && !(cut && weak)
+            });
             for left in &mut res.unclassified {
                 usages.iter().for_each(|u| left.account(&u.path, u.line));
                 (type_defs.iter()).for_each(|(path, t)| left.account_def(path, &t.name, &t.span));
@@ -235,6 +242,25 @@ impl QuerySession {
             }
         }
         Ok(res)
+    }
+
+    /// Whether the line uses `name` in code only, not as a template's tag, attribute or pipe.
+    fn plain_call(&self, path: &str, line: usize, name: &str) -> bool {
+        let path = self.root.join(path);
+        let (Some(f), Some(src)) = (self.files.get(&path), self.sources.get(&path)) else {
+            return false;
+        };
+        let mut sites = (f.calls.iter().chain(&f.method_refs))
+            .filter(|c| c.line == line && c.callee_name == name)
+            .peekable();
+        sites.peek().is_some() && sites.all(|c| {
+            let (before, at) = src.split_at_checked(c.byte_offset).unwrap_or_default();
+            let pipe = before.trim_end();
+            !(before.ends_with('<')
+                || pipe.ends_with('|') && !pipe.ends_with("||")
+                || at.starts_with(['<', '[', '*'])
+                || matches!(&c.receiver, Some(ReceiverExpr::Constructed(t)) if t.starts_with('<')))
+        })
     }
 
     pub(super) fn collect_string_selector_matches(

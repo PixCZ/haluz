@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use super::{At, Binds, Decl, Home, Need, Sig, Ts, Ty, Typed, import_of};
 use crate::ir::{
     CallSite, FileFacts, LangId, LocalBinding, MOD_NO_BODY, MOD_RETURNED, ReceiverExpr, Span,
-    SymbolKind, TypeDef, TypeKind, TypeSource,
+    SymbolDef, SymbolKind, TypeDef, TypeKind, TypeSource,
 };
 use crate::lang::web::is_component;
 use crate::resolve::Confidence;
@@ -839,6 +839,12 @@ impl<'a> Ts<'a> {
         let v = self.value(name, at);
         let ty = v.map(|(t, h): Typed| (self.norm(&t), h));
         let theirs = matches!(&ty, Some((Ty::Fun(f, s, _), _)) if self.same(q, (*f, *s)));
+        if !renamed
+            && !q.syms.is_empty()
+            && let Some(v) = self.template_own(q, name, at)
+        {
+            return v;
+        }
         if !renamed && !theirs {
             match self.component_own(q, name, at) {
                 Some(true) => {
@@ -921,6 +927,37 @@ impl<'a> Ts<'a> {
         }
     }
 
+    /// What a use of the innermost `v-for` variable or slot prop around it is.
+    fn template_own(&self, q: &Query<'_>, name: &str, at: At) -> Option<Verdict> {
+        let f = self.facts(at.f);
+        let (_, decl, _) = (f.generics.ts_template.iter())
+            .filter(|(n, _, s)| n == name && s.start_byte <= at.byte && at.byte < s.end_byte)
+            .min_by_key(|(_, _, s)| s.end_byte - s.start_byte)?;
+        let here =
+            |s: &SymbolDef| s.name == name && s.owner_type.is_none() && s.span.start_byte == *decl;
+        if f.symbols.iter().any(here) {
+            let ours = (q.syms.iter()).any(|(g, s)| *g == at.f && here(&f.symbols[*s]));
+            return Some(match ours {
+                true => Verdict::Hit(Confidence::Exact, "direct call".to_string()),
+                false => Verdict::No,
+            });
+        }
+        // `<slot :toggle="toggle" />`: another component may hand its function on by its name.
+        let handed = q.owner.is_none()
+            && (q.syms.iter()).any(|(g, s)| {
+                let (d, s) = (self.facts(*g), &self.facts(*g).symbols[*s]);
+                // Not a style's `.item` or the element of an id.
+                let script = !s.signature.starts_with(['.', '#', '<']);
+                *g != at.f
+                    && is_component(&d.path)
+                    && (s.kind == SymbolKind::Function && s.owner_type.is_none() && script)
+            });
+        Some(match handed {
+            true => probable("slot prop"),
+            false => Verdict::No,
+        })
+    }
+
     /// A variable, prop or template variable a component file declares itself, read where no
     /// nearer binding hides it: whether it is a queried one. `None`: the file has none.
     fn component_own(&self, q: &Query<'_>, name: &str, at: At) -> Option<bool> {
@@ -951,6 +988,9 @@ impl<'a> Ts<'a> {
                 let s = &f.symbols[*i];
                 s.name == name
                     && s.kind == SymbolKind::Variable
+                    // One of an element the use is not in.
+                    && !(f.generics.ts_template.iter())
+                        .any(|(n, d, _)| n == name && *d == s.span.start_byte)
                     && match s.owner_type {
                         Some(_) => !hidden,
                         None => self.around(at.f, s.span.start_byte).is_empty(),

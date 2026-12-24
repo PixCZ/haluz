@@ -2496,7 +2496,28 @@ fn module_value(node: Node<'_>, src: &[u8], cur_sym: Option<usize>, facts: &mut 
     let Some(value) = value else {
         return;
     };
+    let mut bind = |source| {
+        let mut root = node;
+        while let Some(p) = root.parent() {
+            root = p;
+        }
+        facts.top_locals.push(LocalBinding {
+            name: MODULE_VALUE.to_string(),
+            decl_byte: node.start_byte(),
+            scope_span: node_span(root),
+            source,
+        });
+    };
     if value.kind() == "object" {
+        // `var app = exports = module.exports = {}`: the module is `app`, filled later.
+        let holder = std::iter::successors(node.parent(), |n| n.parent())
+            .find(|n| n.kind() != "assignment_expression")
+            .filter(|n| n.kind() == "variable_declarator")
+            .and_then(|n| n.child_by_field_name("name"))
+            .filter(|n| n.kind() == "identifier");
+        if let Some(name) = holder {
+            bind(TypeSource::Alias(node_text(name, src).to_string()));
+        }
         for p in named(value) {
             let (key, to) = match p.kind() {
                 // `module.exports = { f() {}, g: () => {} }`: exported under its own name.
@@ -2534,16 +2555,7 @@ fn module_value(node: Node<'_>, src: &[u8], cur_sym: Option<usize>, facts: &mut 
         let name = (value.child_by_field_name("name")).filter(|_| is_fn_value(value))?;
         Some(TypeSource::Alias(node_text(name, src).to_string()))
     }) {
-        let mut root = node;
-        while let Some(p) = root.parent() {
-            root = p;
-        }
-        facts.top_locals.push(LocalBinding {
-            name: MODULE_VALUE.to_string(),
-            decl_byte: node.start_byte(),
-            scope_span: node_span(root),
-            source,
-        });
+        bind(source);
     }
 }
 
