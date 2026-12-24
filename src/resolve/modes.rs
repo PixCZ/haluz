@@ -236,6 +236,7 @@ impl QuerySession {
     pub(super) fn try_literal_phrase_search(
         &mut self,
         raw_query: &str,
+        only: Option<&Path>,
         max_results: usize,
         include_source: bool,
     ) -> Result<Option<ExploreResult>, String> {
@@ -264,24 +265,29 @@ impl QuerySession {
             .or(attribute)
             .unwrap_or_else(|| vec![phrase.to_string()]);
 
-        let mut exts = all_extensions();
-        exts.extend_from_slice(EXTRA_TEXT_EXTENSIONS);
-        let pat = format!(
-            "(?i)(?:{})",
-            variants
-                .iter()
-                .map(|v| regex_escape(v))
-                .collect::<Vec<_>>()
-                .join("|")
-        );
-        let scan = find_candidate_files(&self.root, &pat, &exts, MAX_SCAN_FILES)?;
-        if scan.files.is_empty() {
-            return Ok(None);
-        }
+        let files = if let Some(file) = only {
+            vec![file.to_path_buf()]
+        } else {
+            let mut exts = all_extensions();
+            exts.extend_from_slice(EXTRA_TEXT_EXTENSIONS);
+            let pat = format!(
+                "(?i)(?:{})",
+                variants
+                    .iter()
+                    .map(|v| regex_escape(v))
+                    .collect::<Vec<_>>()
+                    .join("|")
+            );
+            let scan = find_candidate_files(&self.root, &pat, &exts, MAX_SCAN_FILES)?;
+            if scan.files.is_empty() {
+                return Ok(None);
+            }
 
-        self.note_truncated(scan.total_matched.saturating_sub(scan.files.len()));
+            self.note_truncated(scan.total_matched.saturating_sub(scan.files.len()));
+            scan.files
+        };
         let mut code_files: Vec<PathBuf> = Vec::new();
-        for p in &scan.files {
+        for p in &files {
             if for_path(p).is_some() {
                 code_files.push(p.clone());
             } else if !self.sources.contains_key(p)
@@ -294,7 +300,7 @@ impl QuerySession {
 
         let variants_lower: Vec<String> = variants.iter().map(|v| v.to_lowercase()).collect();
         let mut phrase_matches: Vec<MatchedCall> = Vec::new();
-        for path in &scan.files {
+        for path in &files {
             let Some(src) = self.sources.get(path) else {
                 continue;
             };
@@ -525,7 +531,9 @@ impl QuerySession {
         } else {
             format!("'${{{q}}}' '${{{q}:' '\"{q}\"'")
         };
-        if let Some(lit) = self.try_literal_phrase_search(&text, max_results, include_source)? {
+        if let Some(lit) =
+            self.try_literal_phrase_search(&text, None, max_results, include_source)?
+        {
             res.absorb(lit);
         }
         Ok(Some(res))
@@ -638,7 +646,7 @@ impl QuerySession {
         let literal_first = looks_like_sentence(raw_query);
         if literal_first
             && let Some(res) =
-                self.try_literal_phrase_search(raw_query, max_results, include_source)?
+                self.try_literal_phrase_search(raw_query, None, max_results, include_source)?
         {
             return Ok(res);
         }
@@ -647,7 +655,7 @@ impl QuerySession {
             && res.total_defs == 0
             && res.total_calls == 0
             && let Some(lit) =
-                self.try_literal_phrase_search(raw_query, max_results, include_source)?
+                self.try_literal_phrase_search(raw_query, None, max_results, include_source)?
         {
             return Ok(lit);
         }

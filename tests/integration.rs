@@ -6964,6 +6964,85 @@ fn same_named_free_functions_in_other_files_keep_their_own_calls() {
     );
 }
 
+fn file_token_fixture(name: &str) -> TempFixture {
+    let fx = TempFixture::new(name);
+    fx.write(
+        "src/a.rs",
+        "pub fn helper() -> u8 { 1 }\npub fn other() -> u8 { helper() }\n\
+         pub fn kind() -> &'static str { \"node_kind_x\" }\n// see src/b.rs there\n",
+    );
+    fx.write(
+        "src/b.rs",
+        "pub fn helper() -> u8 { 2 }\npub fn user() -> u8 { helper() }\n\
+         pub fn text() -> &'static str { \"node_kind_x and word-only-b\" }\n",
+    );
+    fx.write("src/my helper.rs", "pub fn spaced() {}\n");
+    fx.write("helper.rs", "pub fn root_file() {}\n");
+    fx
+}
+
+/// The file of a query is the same preference before, between and after the names.
+#[test]
+fn file_token_scopes_the_query_wherever_it_stands() {
+    let fx = file_token_fixture("file_token_place");
+    let run = |q: &str| run_explore(fx.path(), q);
+    let first = run("src/b.rs helper");
+    assert!(
+        first.contains("src/b.rs:2 in `user`") && !first.contains("src/a.rs:2 in"),
+        "{first}"
+    );
+    assert_eq!(run("helper src/b.rs"), first);
+    let two = run("src/b.rs helper user");
+    assert!(two.starts_with("# helper user "), "{two}");
+    assert_eq!(run("helper src/b.rs user"), two);
+    assert_eq!(run("helper user src/b.rs"), two);
+    assert_eq!(
+        run("\"node_kind_x\" src/b.rs"),
+        run("src/b.rs \"node_kind_x\"")
+    );
+
+    // Inside quotes a path is text; the file after the quoted text still counts.
+    let text = run("\"see src/b.rs there\"");
+    assert!(
+        text.starts_with("# \"see src/b.rs there\" ") && text.contains("src/a.rs:4"),
+        "{text}"
+    );
+    assert_eq!(
+        run("\"see src/b.rs there\" src/a.rs"),
+        run("src/a.rs \"see src/b.rs there\"")
+    );
+    // Only an existing file is one, and a file whose own name has a space stays whole.
+    let missing = run("helper src/missing.rs");
+    assert!(missing.contains("src/missing.rs"), "{missing}");
+    let spaced = run("src/my helper.rs");
+    assert!(spaced.contains("spaced"), "{spaced}");
+}
+
+/// A word that is no symbol lists its text matches in the named file, and only there.
+#[test]
+fn file_token_with_a_word_that_is_no_symbol_lists_its_text_matches() {
+    let fx = file_token_fixture("file_token_text");
+    for q in ["src/a.rs node_kind_x", "node_kind_x src/a.rs"] {
+        let res = run_explore(fx.path(), q);
+        assert!(
+            res.starts_with("# \"node_kind_x\" — 0 def(s), 1 match(s)")
+                && res.contains("[exact: literal match]")
+                && res.contains("src/a.rs:3 in `kind`")
+                && !res.contains("src/b.rs")
+                && !res.contains("Did you mean"),
+            "{res}"
+        );
+    }
+    // In the other file only, or nowhere: still nothing.
+    for q in ["src/a.rs word-only-b", "src/a.rs nowhere_at_all"] {
+        let res = run_explore(fx.path(), q);
+        assert!(res.contains("— 0 def(s), 0 call(s)"), "{res}");
+    }
+    // A name that resolves keeps its answer; the other word adds no text matches.
+    let some = run_explore(fx.path(), "src/a.rs helper node_kind_x");
+    assert!(!some.contains("literal match"), "{some}");
+}
+
 /// A removed function whose name survives as another file's own function: that file's calls are
 /// to its own one, so they are no breakage.
 #[test]

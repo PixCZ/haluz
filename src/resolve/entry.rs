@@ -510,6 +510,40 @@ pub(super) fn note_unread_file(res: &mut ExploreResult, file: &Path) {
     }
 }
 
+/// The first word of `q` outside quotes that names an existing source file under `root`, and the
+/// rest of the query in its order. None when there is no such word or nothing beside it.
+fn split_file_token(q: &str, root: &Path) -> Option<(PathBuf, String)> {
+    let mut at = 0;
+    while let Some(skip) = q[at..].find(|c: char| !c.is_whitespace()) {
+        let start = at + skip;
+        let len = q[start..].find(char::is_whitespace);
+        let end = len.map_or(q.len(), |l| start + l);
+        let token = &q[start..end];
+        // `"in src/a.rs"`, `[title='in src/a.rs']`: quoted text; the `'` of `don't` opens none.
+        let quote = token
+            .char_indices()
+            .find(|&(i, c)| c == '"' || c == '\'' && (i == 0 || token[..i].ends_with('=')));
+        if let Some((i, c)) = quote
+            && let Some(close) = q[start + i + 1..].find(c)
+        {
+            at = start + i + 1 + close + 1;
+            continue;
+        }
+        let rest = format!("{} {}", q[..start].trim_end(), q[end..].trim_start());
+        if looks_like_file_path(token)
+            && for_path(Path::new(token)).is_some()
+            && !rest.trim().is_empty()
+            && let file = root.join(token)
+            && crate::vfs::is_file(&file)
+            && let Ok(safe) = validate_path_within_root(&file, root)
+        {
+            return Some((safe, rest.trim().to_string()));
+        }
+        at = end;
+    }
+    None
+}
+
 pub(super) fn explore_at_root_once(
     req: &ExploreRequest,
     root: &Path,
@@ -517,30 +551,38 @@ pub(super) fn explore_at_root_once(
 ) -> Result<ExploreResult, String> {
     let orig_parent = orig_file.and_then(Path::parent);
     let trimmed_q = req.query.trim();
-    // `src/app.go Type.run Type.stop`: an existing source file, then what to look up in it.
-    if let Some((first, rest)) = trimmed_q.split_once(char::is_whitespace)
-        && !rest.trim().is_empty()
-        && looks_like_file_path(first)
-        && for_path(Path::new(first)).is_some()
-    {
-        let file = root.join(first);
-        if crate::vfs::is_file(&file)
-            && let Ok(safe) = validate_path_within_root(&file, root)
+    // A path with spaces counts only when that file exists, before any of its words does.
+    let spaced_file = trimmed_q.contains(char::is_whitespace)
+        && for_path(Path::new(trimmed_q)).is_some()
+        && (crate::vfs::is_file(&root.join(trimmed_q))
+            || orig_parent.is_some_and(|p| crate::vfs::is_file(&p.join(trimmed_q))));
+    // `src/app.go Type.run Type.stop`: an existing source file and what to look up in it.
+    if !spaced_file && let Some((safe, rest)) = split_file_token(trimmed_q, root) {
+        let rest_req = ExploreRequest {
+            query: rest,
+            path: req.path.clone(),
+            max_results: req.max_results,
+            include_source: req.include_source,
+        };
+        // Through `explore_at_root`, so a key in the named config file is found too. Pinned:
+        // a named file counts even when `--exclude` or an ignore rule hides it.
+        let mut res = crate::search::with_pinned_file(&safe, || {
+            explore_at_root(&rest_req, root, Some(&safe))
+        })?;
+        // `src/java.rs instanceof_expression`: no symbol, but text of the named file.
+        if res.total_defs == 0
+            && res.total_calls == 0
+            && let Some(lit) = QuerySession::new(root.to_path_buf()).try_literal_phrase_search(
+                &format!("\"{}\"", rest_req.query),
+                Some(&safe),
+                req.max_results,
+                req.include_source,
+            )?
         {
-            let rest_req = ExploreRequest {
-                query: rest.trim().to_string(),
-                path: req.path.clone(),
-                max_results: req.max_results,
-                include_source: req.include_source,
-            };
-            // Through `explore_at_root`, so a key in the named config file is found too. Pinned:
-            // a named file counts even when `--exclude` or an ignore rule hides it.
-            let mut res = crate::search::with_pinned_file(&safe, || {
-                explore_at_root(&rest_req, root, Some(&safe))
-            })?;
-            note_unread_file(&mut res, &safe);
-            return Ok(res);
+            res = lit;
         }
+        note_unread_file(&mut res, &safe);
+        return Ok(res);
     }
     // `client.py` for `pkg/client.py`: a bare file name finds the file.
     if !trimmed_q.contains(['/', '\\', ' '])
@@ -680,11 +722,6 @@ pub(super) fn explore_at_root_once(
             return Ok(res);
         }
     }
-    // A path with spaces counts only when that file exists, so prose like `read src/a.rs` stays a query.
-    let spaced_file = trimmed_q.contains(char::is_whitespace)
-        && for_path(Path::new(trimmed_q)).is_some()
-        && (crate::vfs::is_file(&root.join(trimmed_q))
-            || orig_parent.is_some_and(|p| crate::vfs::is_file(&p.join(trimmed_q))));
     if spaced_file || looks_like_file_path(trimmed_q) {
         let q_path = Path::new(trimmed_q);
         let candidate = if q_path.is_absolute() {
@@ -724,8 +761,12 @@ pub(super) fn explore_at_root_once(
     let mut session = QuerySession::new(root.to_path_buf());
     session.prefer_path = orig_file.map(Path::to_path_buf);
     if attribute_phrases(&req.query).is_some()
-        && let Some(lit) =
-            session.try_literal_phrase_search(&req.query, req.max_results, req.include_source)?
+        && let Some(lit) = session.try_literal_phrase_search(
+            &req.query,
+            None,
+            req.max_results,
+            req.include_source,
+        )?
     {
         return Ok(lit);
     }
@@ -881,6 +922,7 @@ pub(super) fn explore_at_root_once(
                 && req.query.trim().contains(char::is_whitespace)
                 && let Some(lit) = session.try_literal_phrase_search(
                     &req.query,
+                    None,
                     req.max_results,
                     req.include_source,
                 )?
