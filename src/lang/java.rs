@@ -1282,7 +1282,7 @@ fn type_use<'t>(leaf: Node<'t>, src: &[u8]) -> Option<(Node<'t>, &'static str)> 
     Some((node, reason))
 }
 
-fn push_type_use(
+pub(super) fn push_type_use(
     facts: &mut FileFacts,
     t: Node<'_>,
     src: &[u8],

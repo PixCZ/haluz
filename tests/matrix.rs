@@ -22292,6 +22292,282 @@ public class Take {
             Not("Item.ToString", "// outside-value", ""),
         ],
     },
+    // A property without a body is a member like one with it, found by its bare name.
+    Case {
+        lang: "csharp-auto-properties",
+        files: &[
+            (
+                "Order.cs",
+                r#"using System;
+using System.Text.Json.Serialization;
+namespace Shop {
+public class Order {
+    public int KindId { get; set; }
+    [JsonIgnore]
+    [Obsolete("StoreId")]
+    public int StoreId
+    {
+        get;
+        set;
+    }
+    private readonly int _limit = 5;
+    public event EventHandler Closed;
+    public bool Hosted { get; set; }
+    public decimal Total => _limit * 2;
+    public string Uri() => Hosted ? "a" : "b";
+}
+public class Cart { public decimal Total { get; set; } }
+public record Line(string Sku, int Count);
+public enum State { Open, Shut }
+}
+"#,
+            ),
+            (
+                "Repo.cs",
+                r#"namespace Shop {
+public class Repo {
+    public bool Is(Order o) => o.Hosted; // hosted
+    public decimal Sum(Order o) => o.Total; // of order
+    public decimal Add(Cart c) => c.Total; // of cart
+}
+}
+"#,
+            ),
+            // More owners than a bare field name may have.
+            (
+                "Many.cs",
+                "namespace Shop {\nclass A1 { public int RowKey { get; set; } }\nclass A2 { public int RowKey { get; set; } }\nclass A3 { public int RowKey { get; set; } }\nclass A4 { public int RowKey { get; set; } }\nclass A5 { public int RowKey { get; set; } }\nclass A6 { public int RowKey { get; set; } }\nclass A7 { public int RowKey { get; set; } }\nclass Reads { int R(A7 a) => a.RowKey; }\n}\n",
+            ),
+        ],
+        checks: &[
+            Out("Order.cs", "- 5 `public int KindId { get; set; }`"),
+            Out("Order.cs", "- 6-12 `public int StoreId { get; set; }`"),
+            Out("Order.cs", "`public event EventHandler Closed;`"),
+            Out("Order.cs", "`private readonly int _limit = 5;`"),
+            Out("Order.cs", "[Line]\n- 20 `(string Sku, int Count)`"),
+            Def("Sku", "[Line] `(string Sku, int Count)`"),
+            Out("Order.cs", "`public decimal Total`"),
+            Out("Order", "KindId:5, StoreId:6"),
+            Out("Order", "Closed:14, Hosted:15"),
+            Out("State", "Open:21, Shut:21"),
+            Def(
+                "Order.StoreId",
+                "[Order] `public int StoreId { get; set; }`",
+            ),
+            Def("Hosted", "[Order] `public bool Hosted"),
+            Has("Hosted", "Hosted ? \"a\"", "exact: access: Order"),
+            Has("Hosted", "// hosted", "exact: access: Order"),
+            Def("Total", "[Order] `public decimal Total`"),
+            Def("Total", "[Cart] `public decimal Total { get; set; }`"),
+            Has("Total", "// of order", "exact: access: Order"),
+            Has("Total", "// of cart", "exact: access: Cart"),
+            Def("RowKey", "[A7] `public int RowKey"),
+            Has("RowKey", "a.RowKey", "exact: access: A7"),
+        ],
+    },
+    // A member of any class may be named like a type; the type's own uses stay.
+    Case {
+        lang: "csharp-type-and-member-of-one-name",
+        files: &[
+            (
+                "Order.cs",
+                r#"namespace Shop {
+public class Order { public int Id { get; set; } public static int Max = 1; public void Close() {} }
+public class Repo {
+    private Order _last = new Order(); // f-field
+    public Order Load(int id) => _last; // f-return
+    public void Save(Order order) { } // f-param
+    public int Top() => Order.Max; // f-static
+}
+}
+"#,
+            ),
+            (
+                "Startup.cs",
+                "namespace Shop {\npublic class Startup { public int Order => 1; }\npublic class Paid {\n    public Order Order { get; set; }\n    public void End() { Order.Close(); } // f-color\n}\npublic class Late : Paid { public int No() => Order.Id; } // f-below\n}\n",
+            ),
+        ],
+        checks: &[
+            Def("Order", "type Order"),
+            Def("Order", "[Startup] `public int Order`"),
+            Has("Order", "// f-field", "exact"),
+            Has("Order", "// f-return", "exact: return"),
+            Has("Order", "// f-param", "exact: param"),
+            Has("Order", "// f-static", "exact: static"),
+            // Color Color (§12.8.7.2): the property, or the type through it.
+            Has("Order", "// f-color", "exact: access: Paid"),
+            Has("Order", "// f-below", "probable: static"),
+        ],
+    },
+    // Where a value, a constant or another enum's member goes by the type's name.
+    Case {
+        lang: "csharp-names-that-only-look-like-the-type",
+        files: &[(
+            "Link.cs",
+            r#"namespace Shop {
+public class Order { public int Id { get; set; } }
+public enum Kind { Order, Item }
+public class Other { public int Zed; }
+public class Line {
+    [ForeignKey(nameof(Order))] // n-nameof
+    public int OrderId { get; set; }
+    public Order Order { get; set; }
+    public class Inner { int K() => Order.Id; } // n-nested
+}
+public class Use {
+    int A(Kind k) => k switch { Kind.Order => 1, _ => 0 }; // n-arm
+    bool B(Kind k) => k is Kind.Order; // n-enum
+    bool C(string s) => s is "Order"; // n-string
+    int D(Other Order) { return Order.Zed; } // n-param
+    string E(int Order) => nameof(Order); // n-nameof-param
+}
+public class Codes { const int Order = 3; bool F(int x) => x is Order; } // n-const
+}
+"#,
+        )],
+        checks: &[
+            Has("Order", "// n-nameof", "probable: nameof"),
+            Has("Order", "// n-nested", "probable: static"),
+            Not("Order", "// n-arm", ""),
+            Not("Order", "// n-enum", ""),
+            Not("Order", "// n-string", ""),
+            Not("Order", "// n-param", ""),
+            Not("Order", "// n-nameof-param", ""),
+            Has("Order", "// n-const", "probable: is"),
+            Has("Kind", "// n-arm", "exact: param"),
+        ],
+    },
+    Case {
+        lang: "vb-type-and-member-of-one-name",
+        files: &[(
+            "Paid.vb",
+            r#"Public Class Order
+    Public Sub Close()
+    End Sub
+    Public Shared Sub Make()
+    End Sub
+End Class
+Public Class Startup
+    Public ReadOnly Property Order As Integer
+        Get
+            Return 1
+        End Get
+    End Property
+End Class
+Public Class Paid
+    Public Property Order As Order ' v-field
+    Public Sub Finish()
+        Order.Close() ' v-color
+    End Sub
+End Class
+Public Class Uses
+    Public Sub Other(order As Paid)
+        order.Finish() ' v-param
+    End Sub
+    Public Function Load() As Order ' v-return
+        Order.Make() ' v-static
+    End Function
+End Class
+"#,
+        )],
+        checks: &[
+            Has("Order", "' v-field", "exact"),
+            Not("Order", "' v-color", "exact: static"),
+            Not("Order", "' v-param", ""),
+            Has("Order", "' v-return", "exact: return"),
+            Has("Order", "' v-static", "exact: static"),
+        ],
+    },
+    // A type named where nothing declares a value of it: a registration, an operand, a pattern.
+    Case {
+        lang: "csharp-type-uses-outside-declarations",
+        files: &[(
+            "Startup.cs",
+            r#"using System;
+using System.Collections.Generic;
+namespace Shop {
+public interface IStore { void Place(); }
+public class Store : IStore { void IStore.Place() {} public static int Max = 3; }
+public class Late : List<Store> {} // u-base
+public class Startup {
+    [Plug(typeof(Store))] // u-attribute
+    public void Run(Services s, object o) {
+        s.AddScoped<IStore, Store>(); // u-generic
+        s.AddScoped(typeof(IStore), typeof(Store)); // u-typeof
+        s.Get<IStore>().Place(); // u-resolve
+        if (o is Store) { } // u-is
+        var d = default(Store); // u-default
+        var n = nameof(Store); // u-nameof
+        var m = Store.Max; // u-static
+        var q = o switch { Store { } => 1, _ => 0 }; // u-pattern
+        Other(o); // u-none
+    }
+    void Other<T>(T t) where T : Store {} // u-where
+    void Other(object store) {}
+}
+}
+"#,
+        )],
+        checks: &[
+            Has("IStore", "// u-generic", "exact: type argument"),
+            Has("IStore", "// u-typeof", "exact: typeof"),
+            Has("IStore", "// u-resolve", "exact: type argument"),
+            Has("Store", "// u-base", "exact: type argument"),
+            Has("Store", "// u-attribute", "exact: typeof"),
+            Has("Store", "// u-generic", "exact: type argument"),
+            Has("Store", "// u-is", "exact: is"),
+            Has("Store", "// u-default", "exact: default"),
+            Has("Store", "// u-nameof", "exact: nameof"),
+            Has("Store", "// u-static", "exact: static"),
+            Has("Store", "// u-pattern", "exact: pattern"),
+            Has("Store", "// u-where", "exact"),
+            Not("Store", "// u-none", ""),
+        ],
+    },
+    // `e.Order.Status`: `Order` is the property's value there, not the type it is named like.
+    Case {
+        lang: "csharp-property-named-like-its-type",
+        files: &[(
+            "Paid.cs",
+            r#"namespace Shop {
+public enum Kind { New, Old }
+public class Order {
+    public int Status { get; set; }
+    public static int Max = 1;
+    public class Limits { public static int Top = 2; }
+}
+public class Paid { public Order Order { get; } = new(); }
+public class Other { public Shut Order { get; } = new(); }
+public class Shut { public int Status { get; set; } }
+public class Handler {
+    private readonly Paid _last = new();
+    public bool A(Paid e) => e.Order.Status == 1; // c-param
+    public bool B() => _last.Order.Status == 2; // c-field
+    public bool C() => _last?.Order?.Status == 2; // c-conditional
+    public void D(Paid e) { e.Order.Status = 5; } // c-write
+    public bool E(Other o) => o.Order.Status == 1; // c-other
+    public int F() => Shop.Order.Max; // c-qualified
+    public int G() => Order.Limits.Top; // c-nested
+    public bool H(object o) => o is Shop.Kind.Old; // c-enum
+}
+}
+"#,
+        )],
+        checks: &[
+            Has("Order.Status", "// c-param", "exact: access: Order (field"),
+            Has("Order.Status", "// c-field", "exact: access: Order (field"),
+            Has(
+                "Order.Status",
+                "// c-conditional",
+                "exact: access: Order (field",
+            ),
+            Has("Order.Status", "// c-write", "exact: access: Order (field"),
+            Not("Order.Status", "// c-other", ""),
+            Has("Order.Max", "// c-qualified", "exact"),
+            Has("Limits.Top", "// c-nested", "exact"),
+            Has("Kind.Old", "// c-enum", "exact"),
+        ],
+    },
     Case {
         lang: "sql-tsql-table-keeps-every-column",
         files: &[(

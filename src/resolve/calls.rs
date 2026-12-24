@@ -1356,10 +1356,16 @@ impl QuerySession {
                             }) =>
                     {
                         // The qualifier stays: `shop.shipping.Invoice.MAX` names its twin.
+                        // C#, VB: `a?.Invoice?.MAX` is a chain; `ok?Invoice.MAX:0` begins after `?`.
+                        let chained = facts.lang.is_cs_vb();
                         let from = head
-                            .rfind(|c: char| !(is_ident_dollar(c) || c == '.'))
+                            .rfind(|c: char| {
+                                !(is_ident_dollar(c) || c == '.' || (c == '?' && chained))
+                            })
                             .map_or(0, |i| i + 1);
-                        let owner = head[from..].trim_start_matches('.').to_string();
+                        let text = head[from..].replace("?.", ".");
+                        let owner = text.rsplit('?').next().unwrap_or(&text);
+                        let owner = owner.trim_start_matches('.').to_string();
                         Some(ReceiverExpr::Ident(owner))
                     }
                     Some(head) => match text_receiver(head) {
@@ -1512,8 +1518,18 @@ impl QuerySession {
                 found.push((path, sites, implicit_sites, dotted, keywords));
             }
         }
+        let as_value = |path: &PathBuf, s: &CallSite| {
+            let receiver = Some(value_chain(self.files.get(path)?.lang, s)?);
+            Some(CallSite {
+                receiver,
+                ..s.clone()
+            })
+        };
         let asks = (found.iter())
-            .flat_map(|(p, sites, ..)| sites.iter().map(|s| ((*p).clone(), s.clone())))
+            .flat_map(|(p, sites, ..)| sites.iter().map(move |s| (*p, s)))
+            .flat_map(|(p, s)| {
+                (as_value(p, s).into_iter().chain([s.clone()])).map(|s| (p.clone(), s))
+            })
             .collect();
         self.type_by_rules(asks);
         for (path, sites, implicit_sites, dotted, keywords) in &found {
@@ -1546,8 +1562,12 @@ impl QuerySession {
                     })
                     .or(members.first())
                     .unwrap_or(site);
-                let typed = (asked.receiver.as_ref())
-                    .and_then(|recv| self.resolve_receiver_type(path, &facts, asked, recv, 0));
+                let typed = value_chain(facts.lang, site)
+                    .and_then(|recv| self.resolve_receiver_type(path, &facts, site, &recv, 0))
+                    .or_else(|| {
+                        let recv = asked.receiver.as_ref()?;
+                        self.resolve_receiver_type(path, &facts, asked, recv, 0)
+                    });
                 let enclosing = enclosing_label(&facts, site);
                 let Some((ty, how)) = typed else {
                     let row = |c: &MatchedCall| c.line == site.line && c.path == *path;
@@ -1679,4 +1699,15 @@ fn cs_group_params(facts: &FileFacts, raw: &str) -> Option<Vec<String>> {
             .map(str::to_string)
             .collect(),
     )
+}
+
+/// C#, VB: `e.Order.Status` read as members of the value `e`, where a type named `Order` had
+/// [`QuerySession::match_field_accesses`] take `e.Order` for a qualified type.
+fn value_chain(lang: LangId, site: &CallSite) -> Option<ReceiverExpr> {
+    match &site.receiver {
+        Some(ReceiverExpr::Ident(path)) if lang.is_cs_vb() && path.contains('.') => Some(
+            ReceiverExpr::FieldChain(path.split('.').map(str::to_string).collect()),
+        ),
+        _ => None,
+    }
 }

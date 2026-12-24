@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -1254,7 +1255,8 @@ pub struct RustImplied {
 pub type TypeAlias = (String, String, usize, Option<(usize, usize)>);
 
 /// A type named where no field, parameter, local or call records it (Java `o instanceof T`,
-/// `T.class`, `permits T`): a usage of that type for `collect_type_usages`.
+/// `T.class`, `permits T`; C# `AddScoped<T>()`, `typeof(T)`, `T.Max`): a usage of that type for
+/// `collect_type_usages`.
 #[derive(Debug, Clone)]
 pub struct TypeUse {
     /// The type as written (`A`, `p.A`, `A[]`).
@@ -1262,7 +1264,7 @@ pub struct TypeUse {
     pub line: usize,
     /// What the row names as its place: the enclosing symbol's `qualified_name`, else the type.
     pub enclosing: String,
-    /// The row's reason: `instanceof`, `cast`, `type argument`, ..
+    /// The row's reason: `instanceof`, `cast`, `type argument`, `static`, ..
     pub reason: &'static str,
 }
 
@@ -1314,8 +1316,11 @@ pub struct FileFacts {
     /// Type parameters and generic supertypes of this file's types (Java and C# so far); lets a
     /// return type `T` of an inherited method become `User` for `extends BaseService<User, Long>`.
     pub generics: Generics,
-    /// Written type uses not recorded by a field, param, local or call (Java so far).
+    /// Written type uses not recorded by a field, param, local or call (Java and C# so far).
     pub type_uses: Vec<TypeUse>,
+    /// C#: the first byte of the span of each property (a positional record's: its parameter
+    /// list) and `event`, and where its text starts behind the attributes.
+    pub declared_from: HashMap<usize, usize>,
     /// Kept apart from `calls`: no host-language rule applies to them.
     pub sql_uses: Vec<SqlUse>,
 }
@@ -1393,6 +1398,7 @@ impl FileFacts {
             fn_aliases: Vec::new(),
             generics: Generics::default(),
             type_uses: Vec::new(),
+            declared_from: HashMap::new(),
             sql_uses: Vec::new(),
         }
     }

@@ -92,6 +92,11 @@ impl QuerySession {
                 self.sort_usages(&mut usages);
             }
             let (callees, callee_defs, domain_callees) = self.collect_outgoing_callees(&sym_defs);
+            for (path, td) in &type_defs {
+                if let Some(facts) = self.files.get(path) {
+                    sym_defs.extend(self.symbolless_members(facts, td));
+                }
+            }
             // An import alias above has asked for another name.
             let capped = scan.total_matched > candidates.len();
             self.naming = (candidates, capped);
@@ -125,9 +130,13 @@ impl QuerySession {
             max_results,
             include_source,
         )?;
-        // A type no file defines any more (deleted with its file) is still named by the
-        // declarations using it; its calls (`new X()`, `X()`) the search above judged.
-        if type_defs.is_empty() && sym_defs.is_empty() {
+        // The type's own uses, whatever else shares its name (`Order Order { get; }`, a method
+        // `Handler()`, a UI component), and those of a type no file defines any more (deleted with
+        // its file). Its calls (`new X()`, `X()`) the search above judged.
+        if !type_defs.is_empty() || sym_defs.is_empty() {
+            if !type_defs.is_empty() {
+                candidates.extend(self.mapper_xml_files(&candidates, ident));
+            }
             // Of a list already cut, the rest is not to come back as a weaker row.
             let cut = res.total_calls > res.calls.len() + res.test_calls.len();
             let usages: Vec<MatchedCall> = self
@@ -137,39 +146,9 @@ impl QuerySession {
                 .collect();
             for left in &mut res.unclassified {
                 usages.iter().for_each(|u| left.account(&u.path, u.line));
+                (type_defs.iter()).for_each(|(path, t)| left.account_def(path, &t.name, &t.span));
             }
             let uses = self.build_result(
-                raw_query,
-                ident,
-                &[],
-                &[],
-                &usages,
-                0,
-                &[],
-                &[],
-                max_results,
-                include_source,
-                ResultKind::TypeUsages,
-            );
-            for (all, extra) in [
-                (&mut res.calls, uses.calls),
-                (&mut res.test_calls, uses.test_calls),
-            ] {
-                for u in extra {
-                    if !all.iter().any(|c| c.path == u.path && c.line == u.line) {
-                        all.push(u);
-                        res.total_calls += 1;
-                    }
-                }
-            }
-        }
-        if !type_defs.is_empty() {
-            // A same-named method elsewhere (`Handler()`) or a UI component of that name must not
-            // hide `class Handler` or its uses; its `new Handler()` the search above judged.
-            candidates.extend(self.mapper_xml_files(&candidates, ident));
-            let mut usages = self.collect_type_usages(&candidates, ident);
-            usages.retain(|u| u.reason != "new");
-            let types = self.build_result(
                 raw_query,
                 ident,
                 &[],
@@ -182,11 +161,9 @@ impl QuerySession {
                 include_source,
                 ResultKind::TypeUsages,
             );
-            for left in &mut res.unclassified {
-                (type_defs.iter()).for_each(|(path, t)| left.account_def(path, &t.name, &t.span));
-                usages.iter().for_each(|u| left.account(&u.path, u.line));
+            if !uses.is_empty() {
+                res.absorb(uses);
             }
-            res.absorb(types);
         }
         Ok(res)
     }

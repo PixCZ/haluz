@@ -11,6 +11,7 @@ use crate::ir::{
     SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, cs_delegate_sig,
     normalize_type_name, split_top_level,
 };
+use crate::lang::java::push_type_use;
 use crate::lang::{
     LanguageLayer, callback_param_locals, compact_signature, compact_text, constructor_call,
     find_enclosing_scope, memo_receiver, method_ref, named, named_child_count, no_ws, node_span,
@@ -45,6 +46,7 @@ impl LanguageLayer for CSharpLayer {
             &mut facts,
         );
         keep_only_new(tree.root_node(), source, &mut facts);
+        collect_type_uses(tree.root_node(), source, &mut facts);
         facts
     }
 }
@@ -196,6 +198,10 @@ fn walk(
                     }
                     // Primary constructor / positional record parameters are members.
                     "parameter_list" if kind != TypeKind::TypeAlias => {
+                        if node.kind() == "record_declaration" {
+                            let at = child.start_byte();
+                            facts.declared_from.insert(at, at);
+                        }
                         for p in extract_params(child, src, &class_bounds) {
                             fields.push(FieldDef {
                                 init: None,
@@ -261,6 +267,13 @@ fn walk(
                                         &class_bounds,
                                     )
                                 });
+                                let mut c = member.walk();
+                                let text = (member.named_children(&mut c))
+                                    .find(|k| !matches!(k.kind(), "attribute_list" | "comment"));
+                                facts.declared_from.insert(
+                                    member.start_byte(),
+                                    text.map_or(member.start_byte(), |k| k.start_byte()),
+                                );
                                 fields.push(FieldDef {
                                     init: None,
                                     name: node_text(pname, src).to_string(),
@@ -1129,6 +1142,84 @@ fn extract_local(
                 (facts.generics.cs_only_new).push((sub.start_byte(), made.to_string()));
             }
         }
+    }
+}
+
+/// The types named where no field, parameter, local or call records them: a type argument
+/// (`AddScoped<IStore, Store>()`), `typeof(T)`, a pattern, `T.Max`.
+fn collect_type_uses(root: Node<'_>, src: &[u8], facts: &mut FileFacts) {
+    let bodies: HashMap<usize, usize> = (facts.symbols.iter().enumerate())
+        .map(|(i, s)| (s.span.start_byte, i))
+        .collect();
+    let mut todo: Vec<(Node<'_>, Option<&str>, Option<usize>)> = vec![(root, None, None)];
+    while let Some((node, mut cur_type, mut cur_sym)) = todo.pop() {
+        let field = |f: &str| node.child_by_field_name(f).into_iter().collect::<Vec<_>>();
+        let (types, reason) = match node.kind() {
+            "using_directive" => continue,
+            "class_declaration"
+            | "interface_declaration"
+            | "struct_declaration"
+            | "record_declaration" => {
+                (cur_type, cur_sym) = (field("name").first().map(|n| node_text(*n, src)), None);
+                (Vec::new(), "")
+            }
+            k if k.ends_with("_declaration") || k == "local_function_statement" => {
+                cur_sym = bodies.get(&node.start_byte()).copied().or(cur_sym);
+                (Vec::new(), "")
+            }
+            "type_argument_list" => (named(node), "type argument"),
+            "typeof_expression" => (field("type"), "typeof"),
+            "default_expression" => (field("type"), "default"),
+            "cast_expression" => (field("type"), "cast"),
+            "as_expression" => (field("right"), "as"),
+            "is_expression" => (field("right"), "pattern"),
+            "declaration_pattern" | "recursive_pattern" | "type_pattern" => {
+                (field("type"), "pattern")
+            }
+            // `o is T`, `case T:`: a type or a constant.
+            "constant_pattern" => (named(node), "is"),
+            "catch_declaration" => (field("type"), "catch"),
+            "tuple_element" => (field("type"), "tuple"),
+            "array_creation_expression" => (field("type"), "array"),
+            "type_parameter_constraint" => (field("type"), "constraint"),
+            "explicit_interface_specifier" => (named(node), "explicit implementation"),
+            // (`T.Make()` is a call, recorded with its receiver.)
+            "member_access_expression"
+                if (node.parent()).is_none_or(|p| p.kind() != "invocation_expression") =>
+            {
+                (field("expression"), "static")
+            }
+            "argument"
+                if (node.parent().and_then(|l| l.parent()))
+                    .and_then(|call| call.child_by_field_name("function"))
+                    .is_some_and(|f| node_text(f, src) == "nameof") =>
+            {
+                (named(node), "nameof")
+            }
+            _ => (Vec::new(), ""),
+        };
+        for t in types {
+            // Of an expression only a name, and no local's or parameter's: a type begins with a
+            // capital by convention.
+            let name = node_text(t, src);
+            let is_value = || {
+                let sym = cur_sym.and_then(|i| facts.symbols.get(i));
+                sym.is_some_and(|s| {
+                    s.params.iter().any(|p| p.name == name)
+                        || (s.locals.iter()).any(|l| {
+                            let scope = l.scope_span.start_byte..=l.scope_span.end_byte;
+                            l.name == name && scope.contains(&t.start_byte())
+                        })
+                })
+            };
+            let named_like_type = matches!(t.kind(), "identifier" | "generic_name")
+                && name.starts_with(char::is_uppercase)
+                && !is_value();
+            if named_like_type || !matches!(reason, "static" | "nameof" | "is") {
+                push_type_use(facts, t, src, cur_sym, cur_type, reason);
+            }
+        }
+        todo.extend((named(node).into_iter().rev()).map(|c| (c, cur_type, cur_sym)));
     }
 }
 

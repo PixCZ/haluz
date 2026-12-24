@@ -2,6 +2,8 @@
 //! type.
 
 use super::*;
+use crate::ir::{FieldDef, fold_case};
+use crate::lang::compact_text;
 
 /// How many calls on a receiver of unknown type one answer lists as guesses of the asked member.
 const MAX_SOLE_ROWS: usize = 20;
@@ -44,6 +46,13 @@ impl QuerySession {
                 def: sym.clone(),
             })
             .collect();
+        // An enum's own row stands for its values; a positional record's line for its parameters.
+        for td in facts.types.iter().filter(|t| t.kind != TypeKind::Enum) {
+            defs.extend(self.symbolless_members(facts, td).into_iter().filter(|d| {
+                let at = (d.def.span.start_line, d.def.span.end_line);
+                seen_defs.insert((at.0, at.1, d.def.signature.clone()))
+            }));
+        }
         // Read top to bottom: module constants are appended after the extractor's symbols.
         defs.sort_by_key(|d| d.def.span.start_line);
         // A configuration file lists its top two levels; the leaves are found by key.
@@ -144,6 +153,58 @@ impl QuerySession {
         Ok(res)
     }
 
+    /// A field, property or enum member as a definition of its own.
+    /// `lines`: the file's.
+    fn field_def(
+        &self,
+        facts: &FileFacts,
+        lines: &[&str],
+        td: &TypeDef,
+        f: &FieldDef,
+    ) -> MatchedDef {
+        let src = self.sources.get(&facts.path).map_or("", String::as_str);
+        let signature = (facts.declared_from.get(&f.span.start_byte))
+            .and_then(|&from| src.get(from..f.span.end_byte))
+            .map(compact_text)
+            .or_else(|| {
+                let line = lines.get(f.span.start_line.saturating_sub(1))?;
+                Some(line.trim().to_string())
+            })
+            .unwrap_or_else(|| f.name.clone());
+        MatchedDef {
+            path: facts.path.clone(),
+            // No symbol: a field has no body to collect callees from.
+            sym_idx: usize::MAX,
+            def: SymbolDef {
+                name: f.name.clone(),
+                owner_type: Some(td.name.clone()),
+                trait_name: None,
+                kind: SymbolKind::Variable,
+                params: Vec::new(),
+                return_type: f.type_ref.clone(),
+                signature,
+                span: f.span,
+                locals: Vec::new(),
+                decl: Default::default(),
+            },
+        }
+    }
+
+    /// The members of `td` its file has no symbol for: a C# entity is made of them.
+    // shortcut: C# only; other languages' outlines and `## Members` still leave fields out.
+    pub(super) fn symbolless_members(&self, facts: &FileFacts, td: &TypeDef) -> Vec<MatchedDef> {
+        if facts.lang != LangId::CSharp {
+            return Vec::new();
+        }
+        let bodied: HashSet<usize> = facts.symbols.iter().map(|s| s.span.start_byte).collect();
+        let lines: Vec<&str> =
+            (self.sources.get(&facts.path)).map_or_else(Vec::new, |src| src.lines().collect());
+        (td.fields.iter())
+            .filter(|f| !bodied.contains(&f.span.start_byte))
+            .map(|f| self.field_def(facts, &lines, td, f))
+            .collect()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn explore_symbol(
         &mut self,
@@ -235,10 +296,14 @@ impl QuerySession {
         let only_members = defs.iter().all(|d| d.def.kind == SymbolKind::Variable);
         // A bare `vlastniNazev` names a field when no method does. Only a compound name
         // (camelCase, snake_case): `size` or `id` is in half the classes.
+        // A C# property goes by any name, beside those with a body (`Total => ..`): how it is
+        // written must not decide whether it is found.
         let compound = symbol.chars().skip(1).any(|c| c.is_uppercase() || c == '_');
-        let bare_fields = owner_type.is_none() && defs.is_empty() && compound;
+        let bare_fields = owner_type.is_none();
+        let bodied = !defs.is_empty();
+        let property = |facts: &FileFacts, at: usize| facts.declared_from.contains_key(&at);
         let mut bare_exact: HashSet<String> = HashSet::new();
-        if only_members && arg_types.is_none() && (owner_type.is_some() || bare_fields) {
+        if only_members && arg_types.is_none() {
             let mut found: Vec<MatchedDef> = Vec::new();
             for path in &candidates {
                 let Some(facts) = self.files.get(path) else {
@@ -256,6 +321,9 @@ impl QuerySession {
                 for (td, f) in owners.flat_map(|td| td.fields.iter().map(move |f| (td, f))) {
                     // A property with accessor bodies is already listed as a symbol.
                     if !eq_name(&f.name, symbol, ci)
+                        || (bare_fields
+                            && (bodied || !compound)
+                            && !property(facts, f.span.start_byte))
                         || defs
                             .iter()
                             .chain(&found)
@@ -263,31 +331,11 @@ impl QuerySession {
                     {
                         continue;
                     }
-                    let signature = self
-                        .sources
-                        .get(path)
-                        .and_then(|s| s.lines().nth(f.span.start_line.saturating_sub(1)))
-                        .map_or_else(|| f.name.clone(), |l| l.trim().to_string());
-                    found.push(MatchedDef {
-                        path: path.clone(),
-                        // No symbol: a field has no body to collect callees from.
-                        sym_idx: usize::MAX,
-                        def: SymbolDef {
-                            name: f.name.clone(),
-                            owner_type: Some(td.name.clone()),
-                            trait_name: None,
-                            kind: SymbolKind::Variable,
-                            params: Vec::new(),
-                            return_type: f.type_ref.clone(),
-                            signature,
-                            span: f.span,
-                            locals: Vec::new(),
-                            decl: Default::default(),
-                        },
-                    });
+                    let lines = self.sources.get(path).map_or("", String::as_str).lines();
+                    found.push(self.field_def(facts, &lines.collect::<Vec<_>>(), td, f));
                 }
             }
-            if bare_fields {
+            if bare_fields && !bodied {
                 bare_exact = (found.iter())
                     .filter_map(|d| d.def.owner_type.clone())
                     .collect();
@@ -1169,6 +1217,41 @@ impl QuerySession {
         Ok(candidates)
     }
 
+    /// C#, VB `Order Order { get; }`: the types in which a bare `Order` may be that member's
+    /// value, not the type (Color Color): its class, those below and those nested in them, by
+    /// their case-folded names.
+    fn types_with_member(&self, candidates: &[PathBuf], ident: &str) -> HashSet<String> {
+        let mut found: HashSet<String> = HashSet::new();
+        for f in (candidates.iter().filter_map(|p| self.files.get(p))).filter(|f| f.lang.is_cs_vb())
+        {
+            let ci = f.lang.is_case_insensitive();
+            let has = |t: &&TypeDef| t.fields.iter().any(|m| eq_name(&m.name, ident, ci));
+            found.extend(f.types.iter().filter(has).map(|t| fold_case(&t.name)));
+        }
+        while !found.is_empty() {
+            let mut more = Vec::new();
+            for f in self.files.values().filter(|f| f.lang.is_cs_vb()) {
+                let hit: Vec<&TypeDef> = (f.types.iter())
+                    .filter(|t| found.contains(&fold_case(&t.name)))
+                    .collect();
+                more.extend(
+                    (f.types.iter())
+                        .filter(|t| {
+                            t.supertypes.iter().any(|s| found.contains(&fold_case(s)))
+                                || hit.iter().any(|o| span_within(&t.span, &o.span))
+                        })
+                        .map(|t| fold_case(&t.name)),
+                );
+            }
+            let before = found.len();
+            found.extend(more);
+            if found.len() == before {
+                break;
+            }
+        }
+        found
+    }
+
     pub(super) fn collect_type_usages(
         &self,
         candidates: &[PathBuf],
@@ -1185,6 +1268,16 @@ impl QuerySession {
             })
             .map(|(p, _)| p.as_path())
             .collect();
+
+        let member_of = self.types_with_member(candidates, ident);
+        // `enclosing`: a type, or a symbol by its qualified name.
+        let maybe_value = |enclosing: &str| {
+            let ty = enclosing.split('.').next().unwrap_or(enclosing);
+            match member_of.contains(&fold_case(ty)) {
+                true => Confidence::Probable,
+                false => Confidence::Exact,
+            }
+        };
 
         for path in candidates {
             let Some(facts) = self.files.get(path) else {
@@ -1358,10 +1451,16 @@ impl QuerySession {
                     Some(ReceiverExpr::Ident(t))
                         if local_names.iter().any(|n| eq_name(&normalize_type_name(t), n, ci)) =>
                     {
-                        // `order.total()` of a variable `order`, where no type has the name.
+                        // `order.total()` of a variable `order`, where no type has the name; VB
+                        // `order.Close()` where a parameter `order` hides `Order`.
+                        let sym = call.enclosing_symbol.and_then(|i| facts.symbols.get(i));
+                        let hidden = sym.is_some_and(|s| {
+                            s.params.iter().any(|p| eq_name(&p.name, t, ci))
+                                || find_visible_local(&s.locals, t, call.byte_offset, ci).is_some()
+                        });
                         match def_files.is_empty() && names_variable(facts, call, t) {
                             true => Some("variable"),
-                            false => Some("static"),
+                            false => (!hidden).then_some("static"),
                         }
                     }
                     _ if local_names.iter().any(|n| eq_name(&call.callee_name, n, ci)) => {
@@ -1389,14 +1488,16 @@ impl QuerySession {
                 };
                 if seen.insert((path.clone(), line)) {
                     let enclosing = enclosing_label(facts, call);
+                    let confidence = match (kind, &call.enclosing_type) {
+                        ("static", Some(t)) => maybe_value(t),
+                        ("variable" | "mapper XML", _) => Confidence::Probable,
+                        _ => Confidence::Exact,
+                    };
                     usages.push(MatchedCall {
                         path: path.clone(),
                         line,
                         enclosing,
-                        confidence: match kind {
-                            "variable" | "mapper XML" => Confidence::Probable,
-                            _ => Confidence::Exact,
-                        },
+                        confidence,
                         reason: kind.to_string(),
                         snippet: self.call_snippet(path, call.byte_offset, call.line),
                         sort_rank: 3,
@@ -1414,7 +1515,10 @@ impl QuerySession {
                         path: path.clone(),
                         line: u.line,
                         enclosing: u.enclosing.clone(),
-                        confidence: Confidence::Exact,
+                        confidence: match u.reason {
+                            "static" | "nameof" | "is" => maybe_value(&u.enclosing),
+                            _ => Confidence::Exact,
+                        },
                         reason: u.reason.to_string(),
                         snippet: line_snippet_1based(src, u.line),
                         sort_rank: 3,
