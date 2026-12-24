@@ -7491,6 +7491,191 @@ fn unknown_receiver_calls_are_listed_by_file() {
     assert!(text.contains(section), "{text}");
 }
 
+/// `--json`, the worker and `--rows` give the places the text answer lists.
+#[test]
+fn unknown_receiver_places_reach_json_and_rows() {
+    let fx = TempFixture::new("unknown_places_json");
+    fx.write("a.ts", "export class A {\n  gone(x: number) {}\n}\n");
+    fx.write("a.test.ts", "function t(a: any) { a.gone(1); }\n");
+    fx.write(
+        "b.ts",
+        "export function u(a: any) {\n  a.gone(1); a.gone(2);\n  a.gone(3);\n}\n",
+    );
+    let run = |args: &[&str], stdin: &str| {
+        let mut child = Command::new(haluz_bin())
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn haluz");
+        (child.stdin.take().expect("stdin"))
+            .write_all(stdin.as_bytes())
+            .expect("write stdin");
+        let out = child.wait_with_output().expect("run haluz");
+        String::from_utf8(out.stdout).expect("utf-8")
+    };
+    let root = fx.path().display().to_string();
+    let places =
+        json!([{ "path": "b.ts", "lines": [2, 3] }, { "path": "a.test.ts", "lines": [1] }]);
+    let cli = run(&["-q", "A.gone", "--json", "--path", &root], "");
+    let worker = run(
+        &["json", &root],
+        "{\"query\":\"A.gone\",\"include_source\":false}\n",
+    );
+    for out in [cli, worker] {
+        let val: Value = serde_json::from_str(&out).expect("json");
+        assert_eq!(val["unresolved_at"], places, "{val}");
+        assert_eq!(val["unresolved_out"], 4, "{val}");
+        assert_eq!(val["filtered_out"], 4, "{val}");
+    }
+    assert_eq!(
+        run(&["-q", "A.gone", "--rows", "--path", &root], ""),
+        "b.ts:2 [receiver of unknown type]\nb.ts:3 [receiver of unknown type]\na.test.ts:1 [receiver of unknown type]\n"
+    );
+}
+
+/// Beside production callers tests get 8 rows by default, and as many as a larger `max_results`.
+#[test]
+fn test_rows_follow_a_raised_max_results() {
+    let fx = TempFixture::new("test_rows_cap");
+    fx.write(
+        "a.py",
+        "def price(x):\n    return x\n\ndef go():\n    price(1)\n",
+    );
+    fx.write(
+        "test_a.py",
+        &format!(
+            "from a import price\n\ndef test_a():\n{}",
+            "    price(2)\n".repeat(30)
+        ),
+    );
+    let tests = |max_results| {
+        let res = haluz::resolve::explore_structured(&ExploreRequest {
+            query: "price".to_string(),
+            path: fx.path().to_path_buf(),
+            max_results,
+            include_source: false,
+        })
+        .expect("query succeeds");
+        let more = res.format_text().contains("more test calls");
+        (res.calls.len(), res.test_calls.len(), more)
+    };
+    assert_eq!(tests(20), (1, 8, true));
+    assert_eq!(tests(5), (1, 5, true));
+    assert_eq!(tests(25), (1, 25, true));
+    assert_eq!(tests(50), (1, 30, false));
+}
+
+/// `haluz .. | head`: the reader closes the pipe before the whole answer is written.
+#[test]
+fn a_closed_stdout_ends_the_run_quietly() {
+    let fx = TempFixture::new("closed_pipe");
+    // More than a pipe holds.
+    let calls = format!("        this.run({}1);\n", "1 + ".repeat(200)).repeat(400);
+    fx.write(
+        "a.ts",
+        &format!("class A {{\n    run(x: number) {{}}\n    go() {{\n{calls}    }}\n}}\n"),
+    );
+    for args in [
+        &["-q", "A.run", "-n", "200"][..],
+        &["-q", "A.run", "-n", "200", "--json"],
+        &["-q", "A.run", "-n", "200", "--rows"],
+        &["impact", "A.run", "--json"],
+        &["impact", "A.run"],
+        &["--version"],
+    ] {
+        let mut child = Command::new(haluz_bin())
+            .args(args)
+            .arg("--path")
+            .arg(fx.path())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn haluz");
+        drop(child.stdout.take());
+        let out = child.wait_with_output().expect("run haluz");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {stderr}");
+        // An old kernel's sandbox warning aside.
+        let quiet = (stderr.lines()).all(|l| l.starts_with("warning: running WITHOUT"));
+        assert!(quiet, "{args:?}: {stderr}");
+    }
+}
+
+/// What a name alone gets beyond the plain lookup it gets in a list too: the repository around
+/// the subdirectory, the only similar name; and no odd word spoils the others.
+#[test]
+fn a_list_answers_each_name_as_it_would_be_alone() {
+    let fx = TempFixture::new("list_alone");
+    fx.write(".git/HEAD", "ref: refs/heads/main\n");
+    fx.write(
+        "sub/a.py",
+        "class A:\n    def inner(self): pass\n\ndef price(): pass\n",
+    );
+    fx.write(
+        "other/b.py",
+        "class B:\n    def outer(self): pass\n\nclass ClickUpClient: pass\n",
+    );
+    fx.write("sub/J.java", "class J {\n    void f(int a) {}\n}\n");
+    fx.write("c.py", "# Oops! page not found\ndef page(): pass\n");
+    let sub = fx.path().join("sub");
+    let out = run_explore(&sub, "A.inner B.outer A.nope");
+    assert!(
+        out.contains("2 def(s)")
+            && out.contains("- sub/a.py:2 [A]")
+            && out.contains("- other/b.py:2 [B]")
+            && out.contains("> Note: `B.outer`: no matches in subdirectory `sub`, expanded")
+            && out.contains("> Note: not found: `A.nope`\n"),
+        "{out}"
+    );
+    let out = run_explore(fx.path(), "ClickUp A.inner");
+    assert!(
+        out.contains("2 def(s)")
+            && out.contains("`type ClickUpClient`")
+            && out.contains("no `ClickUp`; showing `ClickUpClient`"),
+        "{out}"
+    );
+    // A file beside names without its path is neither outlined nor called missing.
+    for dir in [fx.path(), sub.as_path()] {
+        let out = run_explore(dir, "b.py A.inner");
+        assert!(
+            out.contains("> Note: `b.py` is a file")
+                && out.contains("1 def(s)")
+                && !out.contains("not found"),
+            "{out}"
+        );
+    }
+    // A name missing in the named file is said with it.
+    let out = run_explore(fx.path(), "sub/a.py A.inner nope");
+    assert!(
+        out.contains("- sub/a.py:2 [A]") && out.contains("not found: `sub/a.py nope`"),
+        "{out}"
+    );
+    // A path that does not exist, a comma without a space.
+    let out = run_explore(fx.path(), "Views/index.py A.inner");
+    assert!(
+        out.contains("- sub/a.py:2 [A]") && out.contains("not found: `Views`, `index.py`"),
+        "{out}"
+    );
+    let out = run_explore(fx.path(), "ClickUpClient,price A.inner");
+    assert!(
+        out.contains("3 def(s)") && !out.contains("not found"),
+        "{out}"
+    );
+    // A signature alone without its overload stays in the subdirectory.
+    let out = run_explore(&sub, "J.f(int, String)");
+    assert!(
+        out.contains("not found: `J.f(int, String)`") && !out.contains("expanded"),
+        "{out}"
+    );
+    // A message is still searched as text.
+    let out = run_explore(fx.path(), "Oops! page not found");
+    assert!(
+        out.contains("## Matches") && out.contains("c.py:1"),
+        "{out}"
+    );
+}
+
 /// A script beside a Java method calls something else, whatever its receiver is.
 #[test]
 fn header_does_not_admit_calls_of_a_language_that_cannot_call_the_method() {

@@ -52,8 +52,8 @@ pub(crate) use callees::{short_name, write_located};
 
 use query::{
     ParsedQuery, attribute_phrases, extract_query_tokens, extract_quoted_phrases, is_identifier,
-    looks_like_file_path, looks_like_sentence, opens_with_filler, parse_query, skipped_fillers,
-    starts_uppercase,
+    looks_like_file_path, looks_like_sentence, opens_with_filler, parse_query, query_names,
+    skipped_fillers, starts_uppercase,
 };
 use tables::{
     BUILTIN_RECEIVER_TYPES, COLLECTION_OWN_METHODS, CS_FRAMEWORK_TYPES, CsFramework,
@@ -74,7 +74,9 @@ const MAX_TOTAL_SOURCE_LINES: usize = 200;
 const MAX_TYPE_SOURCE_PREVIEW_LINES: usize = 15;
 const MAX_TYPE_COMPACT_MEMBERS: usize = 30;
 const MAX_SHOWN_CALLEES: usize = 20;
+/// Test rows beside production ones, unless a request asks for more rows than the default.
 const MAX_TEST_RESULTS: usize = 8;
+pub const DEFAULT_MAX_RESULTS: usize = 20;
 /// Caps of the section listing calls on a receiver of unknown type.
 const MAX_UNKNOWN_FILES: usize = 10;
 const MAX_UNKNOWN_LINES: usize = 8;
@@ -206,6 +208,16 @@ pub struct CallResult {
     pub arity: Option<usize>,
 }
 
+impl ExploreRequest {
+    fn with_query(&self, query: String) -> Self {
+        Self {
+            query,
+            path: self.path.clone(),
+            ..*self
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResultKind {
     Calls,
@@ -221,10 +233,12 @@ pub struct ExploreResult {
     pub total_calls: usize,
     pub filtered_out: usize,
     /// Of `filtered_out`, the calls whose receiver's type was not resolved: maybe calls after all.
-    #[serde(skip)]
     pub unresolved_out: usize,
     /// Where those calls are (path as call rows print it, line); name matches have no place.
-    #[serde(skip)]
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "format::serialize_places"
+    )]
     pub unresolved_at: Vec<(String, usize)>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub truncated_files: usize,
@@ -236,6 +250,9 @@ pub struct ExploreResult {
     /// What the caller should know about how the query was read (words left out, a line range).
     #[serde(skip)]
     pub notes: Vec<String>,
+    /// Names of a query of several that match nothing.
+    #[serde(skip)]
+    missing: Vec<String>,
     pub types: Vec<TypeResult>,
     pub defs: Vec<DefResult>,
     pub calls: Vec<CallResult>,
@@ -288,6 +305,10 @@ pub struct ExploreResult {
 }
 
 impl ExploreResult {
+    fn is_empty(&self) -> bool {
+        self.total_defs == 0 && self.total_calls == 0
+    }
+
     /// `include_calls=false`: the definitions and their source alone. The heading still counts
     /// the uses; the matches of a text search are the answer and stay.
     // shortcut: the uses are still searched (definitions and uses share one candidate scan);
@@ -336,6 +357,12 @@ impl ExploreResult {
     /// (`save UserService.save`), so repeated entries are dropped and not counted twice.
     // shortcut: overlap beyond the shown entries (truncated by max_results) still counts twice.
     fn absorb(&mut self, other: ExploreResult) {
+        // A term that matched nothing does not decide how the other's rows are shown.
+        if self.is_empty() {
+            self.result_kind = other.result_kind;
+        } else if !other.is_empty() && self.result_kind != other.result_kind {
+            self.result_kind = ResultKind::Calls;
+        }
         // `other_list` is the sibling call list: one term may split prod/test calls while
         // another keeps them all in `calls`, so a call must not land in both.
         fn add<T>(
@@ -391,6 +418,7 @@ impl ExploreResult {
         self.truncated_files = self.truncated_files.max(other.truncated_files);
         self.uses_note = self.uses_note.take().or(other.uses_note);
         self.notes.extend(other.notes);
+        self.missing.extend(other.missing);
         self.total_prod_calls += other.total_prod_calls.saturating_sub(dup_calls);
         self.total_test_calls += other.total_test_calls.saturating_sub(dup_tests);
         merge_term_counts(&mut self.filtered_terms, other.filtered_terms);
@@ -426,9 +454,6 @@ impl ExploreResult {
             {
                 self.overload_misses.push(c);
             }
-        }
-        if self.result_kind != other.result_kind {
-            self.result_kind = ResultKind::Calls;
         }
     }
 

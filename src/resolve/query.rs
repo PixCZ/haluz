@@ -329,6 +329,56 @@ pub(super) fn extract_query_tokens(raw: &str) -> Vec<String> {
     out
 }
 
+/// The names of a query of several, each as written (`gone?`, `.card`, `A.f(int, String)`), so it
+/// is read as it would be alone; a word that is no name falls apart as [`extract_query_tokens`]
+/// splits it.
+pub(super) fn query_names(raw: &str) -> Vec<String> {
+    let mut depth = 0usize;
+    let words = raw.split(|c: char| {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth == 0 && c.is_whitespace()
+    });
+    let mut out: Vec<String> = Vec::new();
+    for word in words {
+        // `load() save()` lists methods; it does not ask for the overloads without parameters.
+        let word = word.strip_suffix("()").unwrap_or(word);
+        let tokens = extract_query_tokens(word);
+        // `src/a.rs` and `A,b` are several words.
+        let written = |c: char| is_ident_dollar(c) || ".:#<>?!-".contains(c);
+        let whole = !tokens.is_empty()
+            && word
+                .split('(')
+                .next()
+                .is_some_and(|w| w.chars().all(written))
+            && match parse_query(word) {
+                ParsedQuery::SingleIdent { ident, .. } => {
+                    word.trim_start_matches(['.', '#', '<'])
+                        .trim_end_matches('>')
+                        == ident
+                }
+                ParsedQuery::Qualified { symbol, .. } => {
+                    word.ends_with(&symbol) || word.ends_with(')')
+                }
+                ParsedQuery::Natural(_) => false,
+            };
+        let names = if whole {
+            vec![word.to_string()]
+        } else {
+            tokens
+        };
+        for name in names {
+            if !out.contains(&name) {
+                out.push(name);
+            }
+        }
+    }
+    out
+}
+
 pub(super) fn extract_quoted_phrases(trimmed: &str) -> Option<Vec<String>> {
     let mut s = trimmed;
     let mut out = Vec::new();
@@ -369,7 +419,10 @@ pub(super) fn looks_like_sentence(raw: &str) -> bool {
         return true;
     }
     let words: Vec<&str> = t.split_whitespace().collect();
+    // `valid? save! run` lists Ruby methods; a message has one such word (`Oops! not found`).
+    let marked = words.iter().filter(|w| w.ends_with(['?', '!'])).count();
     words.len() >= 3
+        && marked < 2
         && words[1..].iter().all(|w| {
             w.chars()
                 .all(|c| c.is_lowercase() || c.is_ascii_punctuation() && c != '_')

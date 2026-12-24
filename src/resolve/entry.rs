@@ -16,6 +16,11 @@ pub fn explore_structured_with_ceiling(
 ) -> Result<ExploreResult, String> {
     crate::vfs::with_query_cache(|| {
         let mut res = explore_with_retry(req, ceiling)?;
+        // `save Repo.save`: the bare name lists such a call itself.
+        let (calls, tests) = (&res.calls, &res.test_calls);
+        res.unresolved_at.retain(|(path, line)| {
+            !(calls.iter().chain(tests)).any(|c| c.path == *path && c.line == *line)
+        });
         if let Some(note) = crate::vfs::exclude_note() {
             res.scope_note = Some(match res.scope_note.take() {
                 Some(prev) => format!("{prev}; {note}"),
@@ -35,6 +40,26 @@ pub(super) fn explore_with_retry(
         return in_range;
     }
     let mut res = explore_retried(req, ceiling)?;
+    // What a name alone gets beyond the lookup where the others were found: the repository
+    // around a subdirectory, a component's other spelling, the only similar name.
+    for name in std::mem::take(&mut res.missing) {
+        match explore_retried(&req.with_query(name.clone()), ceiling) {
+            Ok(found) if found.outline => res.notes.push(file_among_names(&name)),
+            // Text of the named file is no definition or use of the name.
+            Ok(found) if found.result_kind == ResultKind::TextMatches => res.missing.push(name),
+            Ok(found) => {
+                if found.is_empty() {
+                    res.missing.push(name);
+                } else if let Some(note) = &found.scope_note
+                    && found.scope_note != res.scope_note
+                {
+                    res.notes.push(format!("`{name}`: {note}"));
+                }
+                res.absorb(found);
+            }
+            Err(e) => res.notes.push(format!("`{name}`: {e}")),
+        }
+    }
     // A word the answer lists was searched after all (`src/app.go find`); a text match read
     // the query as its words.
     // A member row of a listed type (`Repo Find`) is not that word searched.
@@ -88,15 +113,30 @@ pub(super) fn explore_with_retry(
             None => unsearched.push(w),
         }
     }
-    let skipped = unsearched;
-    if !skipped.is_empty() {
-        let words: Vec<String> = skipped.iter().map(|w| format!("`{w}`")).collect();
+    if !res.missing.is_empty() {
+        res.notes.push(not_found(&res.missing));
+    }
+    if !unsearched.is_empty() {
         res.notes.push(format!(
             "not searched, read as filler: {}; ask for one alone or as `Type.name`",
-            words.join(", ")
+            quoted(&unsearched)
         ));
     }
     Ok(res)
+}
+
+fn quoted(names: &[String]) -> String {
+    let names: Vec<String> = names.iter().map(|n| format!("`{n}`")).collect();
+    names.join(", ")
+}
+
+pub(super) fn not_found(names: &[String]) -> String {
+    format!("not found: {}", quoted(names))
+}
+
+/// A bare file name in a list: its outline would bury the names' answers.
+pub(super) fn file_among_names(name: &str) -> String {
+    format!("`{name}` is a file: ask for it alone, or by its path beside names")
 }
 
 /// `src/app.go:25-33` (what an outline's rows and a cut source invite): the file's definitions
@@ -606,6 +646,11 @@ pub(super) fn explore_at_root_once(
             explore_at_root(&rest_req, root, Some(&safe))
         })?;
         let mut res = or_text_in_file(res, &rest_req, root, &safe)?;
+        // A name not found is asked for again alone, in this file as here.
+        let file = safe.strip_prefix(root).unwrap_or(&safe).display();
+        for name in &mut res.missing {
+            *name = format!("{file} {name}");
+        }
         note_unread_file(&mut res, &safe);
         return Ok(res);
     }
@@ -932,27 +977,22 @@ pub(super) fn explore_at_root_once(
             if res.total_defs == 0
                 && res.total_calls == 0
                 && req.query.trim().contains(char::is_whitespace)
-                && let Some(joined) = session.explore_terms(
-                    &req.query,
-                    &extract_query_tokens(&req.query),
-                    req.max_results,
-                    req.include_source,
-                    true,
-                )?
             {
-                return Ok(joined);
-            }
-            if res.total_defs == 0
-                && res.total_calls == 0
-                && req.query.trim().contains(char::is_whitespace)
-                && let Some(lit) = session.try_literal_phrase_search(
+                let joined = match session.explore_terms(req)? {
+                    Some(joined) if !joined.is_empty() => return Ok(joined),
+                    joined => joined,
+                };
+                if let Some(lit) = session.try_literal_phrase_search(
                     &req.query,
                     None,
                     req.max_results,
                     req.include_source,
-                )?
-            {
-                return Ok(lit);
+                )? {
+                    return Ok(lit);
+                }
+                if let Some(joined) = joined.filter(|j| j.missing.len() > 1) {
+                    return Ok(joined);
+                }
             }
             Ok(res)
         }
@@ -967,16 +1007,35 @@ pub(super) fn explore_at_root_once(
             req.include_source,
         ),
         ParsedQuery::Natural(tokens) => {
-            if let Some(res) = session.explore_terms(
+            let joined = match session.explore_terms(req)? {
+                Some(joined) if !joined.is_empty() => return Ok(joined),
+                joined => joined,
+            };
+            // No name matched: plain words (`request context`) are scored instead.
+            let mut res = session.explore_natural(
                 &req.query,
                 &tokens,
                 req.max_results,
                 req.include_source,
-                false,
-            )? {
+            )?;
+            let Some(mut joined) = joined else {
                 return Ok(res);
+            };
+            if res.is_empty() {
+                return Ok(joined);
             }
-            session.explore_natural(&req.query, &tokens, req.max_results, req.include_source)
+            if res.result_kind != ResultKind::TextMatches {
+                let listed = |n: &str| {
+                    (res.defs.iter()).any(|d| d.name.eq_ignore_ascii_case(n))
+                        || res.types.iter().any(|t| t.name.eq_ignore_ascii_case(n))
+                };
+                joined.missing.retain(|n| !listed(n));
+                if !joined.missing.is_empty() {
+                    joined.notes.push(not_found(&joined.missing));
+                }
+                res.notes.extend(joined.notes);
+            }
+            Ok(res)
         }
     }
 }

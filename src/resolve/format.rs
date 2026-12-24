@@ -231,16 +231,8 @@ impl ExploreResult {
             out.push_str("- (call snippets left out for the source below)\n");
         }
 
-        // `save Repo.save`: the bare name lists such a call itself.
-        let listed = |p: &str, l: usize| {
-            (self.calls.iter().chain(&self.test_calls)).any(|c| c.path == p && c.line == l)
-        };
-        let unknown: Vec<(String, usize)> = (self.unresolved_at.iter())
-            .filter(|(p, l)| !listed(p, *l))
-            .cloned()
-            .collect();
-        if admits_unknown && !unknown.is_empty() {
-            write_unknown(&mut out, &unknown);
+        if admits_unknown && !self.unresolved_at.is_empty() {
+            write_unknown(&mut out, &self.unresolved_at);
         }
 
         if !self.callees.is_empty() {
@@ -374,12 +366,18 @@ impl ExploreResult {
         out
     }
 
-    /// `--rows`: the listed uses alone, one per line, for scripts that want only those; and the
-    /// notes on rows left out, which the text answer prints after them.
+    /// `--rows`: the listed uses alone, one per line, for scripts that want only those, then the
+    /// places of calls on a receiver of unknown type; and the notes on rows left out, which the
+    /// text answer prints after them.
     pub fn format_rows(&self) -> (String, String) {
-        let rows = (self.calls.iter().chain(&self.test_calls))
+        let mut rows: String = (self.calls.iter().chain(&self.test_calls))
             .map(|c| c.row() + "\n")
             .collect();
+        for ((_, path), lines) in places_by_file(&self.unresolved_at) {
+            for line in lines.keys() {
+                let _ = writeln!(rows, "{path}:{line} [{UNKNOWN_RECEIVER}]");
+            }
+        }
         let (prod, test) = self.truncation_notes();
         (rows, prod + &test)
     }
@@ -776,8 +774,11 @@ impl QuerySession {
                 .take(max_results)
                 .map(|c| to_call_result(c, false))
                 .collect();
-            // Rows of unknown receivers do not crowd out the tests' exact ones.
-            let test_cap = if prod_calls.iter().all(|c| c.reason == UNKNOWN_RECEIVER) {
+            // Rows of unknown receivers do not crowd out the tests' exact ones. Impact asks for
+            // more rows than the default on its own, not on the caller's behalf.
+            let test_cap = if prod_calls.iter().all(|c| c.reason == UNKNOWN_RECEIVER)
+                || (max_results > DEFAULT_MAX_RESULTS && !EXPLICIT_MEMBERS.get())
+            {
                 max_results
             } else {
                 max_results.min(MAX_TEST_RESULTS)
@@ -823,6 +824,7 @@ impl QuerySession {
             unresolved_out: 0,
             unresolved_at: Vec::new(),
             notes: Vec::new(),
+            missing: Vec::new(),
             truncated_files: self.truncated_files,
             scope_note: None,
             uses_note: self.resolve_budget_note(),
@@ -861,7 +863,6 @@ impl QuerySession {
     }
 }
 
-/// The places of calls on a receiver of unknown type: a line per file, non-test files first.
 /// A definition's lines: `12-40`, or `12` for one line.
 fn lines(start: usize, end: usize) -> String {
     match start == end {
@@ -870,13 +871,40 @@ fn lines(start: usize, end: usize) -> String {
     }
 }
 
-fn write_unknown(out: &mut String, at: &[(String, usize)]) {
-    // Per line, how many calls: the header counts calls, so two on a line read `154 x2`.
+/// Per file, non-test files first, and per line, how many calls.
+fn places_by_file(at: &[(String, usize)]) -> BTreeMap<(bool, &str), BTreeMap<usize, usize>> {
     let mut files: BTreeMap<(bool, &str), BTreeMap<usize, usize>> = BTreeMap::new();
     for (path, line) in at {
         let key = (is_non_prod_path(Path::new(path)), path.as_str());
         *files.entry(key).or_default().entry(*line).or_default() += 1;
     }
+    files
+}
+
+/// `[{"path": .., "lines": [..]}]`, a line once however many calls it has.
+pub(super) fn serialize_places<S: serde::Serializer>(
+    at: &[(String, usize)],
+    out: S,
+) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct Places<'a> {
+        path: &'a str,
+        lines: Vec<usize>,
+    }
+    out.collect_seq(
+        places_by_file(at)
+            .into_iter()
+            .map(|((_, path), lines)| Places {
+                path,
+                lines: lines.into_keys().collect(),
+            }),
+    )
+}
+
+/// The places of calls on a receiver of unknown type: a line per file, non-test files first.
+fn write_unknown(out: &mut String, at: &[(String, usize)]) {
+    // The header counts calls, so two on a line read `154 x2`.
+    let files = places_by_file(at);
     out.push_str("\n## Receiver of unknown type\n");
     for ((_, path), lines) in files.iter().take(MAX_UNKNOWN_FILES) {
         let shown: Vec<String> = (lines.iter().take(MAX_UNKNOWN_LINES))

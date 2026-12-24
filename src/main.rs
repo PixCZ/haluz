@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Mutex, mpsc};
 use std::thread;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use haluz::impact::{
@@ -15,7 +15,8 @@ use haluz::impact::{
     parse_impact_query, read_diff_file, run_impact_query,
 };
 use haluz::resolve::{
-    CODE_EXPLORE_USAGE_HINT, ExploreRequest, ExploreResult, explore_structured_with_ceiling,
+    CODE_EXPLORE_USAGE_HINT, DEFAULT_MAX_RESULTS, ExploreRequest, ExploreResult,
+    explore_structured_with_ceiling,
 };
 use haluz::sandbox::{
     bootstrap_windows_appcontainer, enter_readonly_sandbox, run_sandbox_self_check,
@@ -73,7 +74,7 @@ fn run() {
 
     match args.first().map(String::as_str) {
         Some("--version" | "-V") => {
-            println!("haluz {}", env!("CARGO_PKG_VERSION"));
+            print_out(concat!("haluz ", env!("CARGO_PKG_VERSION"), "\n"));
             return;
         }
         Some("--help" | "-h") => {
@@ -116,7 +117,7 @@ fn run() {
 
     if is_sandbox_check {
         let out = fail_on_err(run_sandbox_self_check());
-        print!("{out}");
+        print_out(&out);
         return;
     }
     if is_impact_cli {
@@ -143,6 +144,33 @@ fn run() {
 fn warn_on_err(res: Result<(), String>) {
     if let Err(e) = res {
         eprintln!("warning: running WITHOUT the OS sandbox: {e}");
+    }
+}
+
+/// Prints an answer. A reader that has gone away (`haluz .. | head`) ends the run quietly;
+/// `print!` would panic.
+fn print_out(text: &str) {
+    let mut out = io::stdout().lock();
+    if let Err(e) = (out.write_all(text.as_bytes())).and_then(|()| out.flush()) {
+        if e.kind() == io::ErrorKind::BrokenPipe {
+            process::exit(0);
+        }
+        eprintln!("error: cannot write to stdout: {e}");
+        process::exit(1);
+    }
+}
+
+/// Prints `val` as the answer of `--json`, an error as `{"error": ..}` with exit status 1.
+fn print_json(val: Result<impl Serialize, String>) {
+    let text = val.and_then(|v| {
+        serde_json::to_string_pretty(&v).map_err(|e| format!("JSON serialization failed: {e}"))
+    });
+    match text {
+        Ok(s) => print_out(&(s + "\n")),
+        Err(err) => {
+            print_out(&format!("{}\n", json!({ "error": err })));
+            process::exit(1);
+        }
     }
 }
 
@@ -234,7 +262,7 @@ fn run_cli(args: &[String]) {
 
     let mut query: Option<String> = None;
     let mut path = vfs::current_dir();
-    let mut max_results = 20usize;
+    let mut max_results = DEFAULT_MAX_RESULTS;
     let mut include_source = true;
     let mut include_calls = true;
     let mut json_mode = false;
@@ -303,31 +331,17 @@ fn run_cli(args: &[String]) {
         return;
     }
     if json_mode {
-        match explore(&req, include_calls, None) {
-            Ok(res) => match serde_json::to_string_pretty(&res) {
-                Ok(s) => println!("{s}"),
-                Err(e) => {
-                    println!(
-                        "{}",
-                        json!({ "error": format!("JSON serialization failed: {e}") })
-                    );
-                    process::exit(1);
-                }
-            },
-            Err(err) => {
-                println!("{}", json!({ "error": err }));
-                process::exit(1);
-            }
-        }
+        print_json(explore(&req, include_calls, None));
     } else {
         match explore(&req, include_calls, None) {
             Ok(res) if rows => {
                 // stdout keeps the rows alone; a script still learns that more exist.
                 let (rows, notes) = res.format_rows();
-                print!("{rows}");
-                eprint!("{notes}");
+                print_out(&rows);
+                // `2>&1 | head` may have closed stderr too.
+                let _ = io::stderr().write_all(notes.as_bytes());
             }
-            Ok(res) => print!("{}", res.format_text()),
+            Ok(res) => print_out(&res.format_text()),
             Err(err) => {
                 eprintln!("error: {err}");
                 process::exit(1);
@@ -349,7 +363,7 @@ fn run_impact_cli(args: &[String]) {
     let mut depth: Option<usize> = None;
     let mut requested_depth: Option<usize> = None;
     let mut depth_note: Option<String> = None;
-    let mut max_results = 20usize;
+    let mut max_results = DEFAULT_MAX_RESULTS;
     let mut diff_file: Option<PathBuf> = None;
     let mut include_source = true;
     let mut json_mode = false;
@@ -566,32 +580,16 @@ fn print_impact_cli_result(
     include_source: bool,
 ) {
     if json_mode {
-        let res = res.map(|r| {
+        print_json(res.map(|r| {
             if include_source {
                 r
             } else {
                 r.without_source()
             }
-        });
-        match res {
-            Ok(r) => match serde_json::to_string_pretty(&r) {
-                Ok(s) => println!("{s}"),
-                Err(e) => {
-                    println!(
-                        "{}",
-                        json!({ "error": format!("JSON serialization failed: {e}") })
-                    );
-                    process::exit(1);
-                }
-            },
-            Err(err) => {
-                println!("{}", json!({ "error": err }));
-                process::exit(1);
-            }
-        }
+        }));
     } else {
         match res {
-            Ok(r) => print!("{}", r.format_text_with_options(include_source)),
+            Ok(r) => print_out(&r.format_text_with_options(include_source)),
             Err(err) => {
                 eprintln!("error: {err}");
                 process::exit(1);
@@ -632,7 +630,10 @@ fn build_explore_request(
     Ok(ExploreRequest {
         query: args.query,
         path: root,
-        max_results: args.max_results.unwrap_or(20).clamp(1, 200),
+        max_results: args
+            .max_results
+            .unwrap_or(DEFAULT_MAX_RESULTS)
+            .clamp(1, 200),
         include_source: args.include_source.unwrap_or(true),
     })
 }
@@ -803,7 +804,9 @@ fn run_mcp_stdio(locked_root: Option<&Path>) {
                     "id": Value::Null,
                     "error": { "code": -32700, "message": format!("Parse error: {e}") }
                 });
-                let _ = write_json_line(&mut out, &err_resp);
+                if write_json_line(&mut out, &err_resp).is_err() {
+                    break;
+                }
                 continue;
             }
         };

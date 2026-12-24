@@ -539,98 +539,102 @@ impl QuerySession {
         Ok(Some(res))
     }
 
-    /// `load_json save_json`, `Limiter.process soft_limit`: each term gets the exact lookup it
-    /// would get alone, and the results are joined. Sentences and terms that match nothing
-    /// fall through to the scored search.
+    /// `load_json save_json`, `Limiter.process soft_limit`: each name gets the lookup it would get
+    /// alone, in a session of its own, and the results are joined; `missing` has the names that
+    /// match nothing. None for a sentence, which the scored search reads.
     pub(super) fn explore_terms(
         &mut self,
-        raw_query: &str,
-        tokens: &[String],
-        max_results: usize,
-        include_source: bool,
-        // Skip a term that matches nothing (`MyEnum enum`) instead of giving up the query.
-        lenient: bool,
+        req: &ExploreRequest,
     ) -> Result<Option<ExploreResult>, String> {
-        // Many terms would mean one repo walk each.
-        if looks_like_sentence(raw_query) || tokens.len() > MAX_EXACT_TERMS {
+        let mut names = query_names(&req.query);
+        // `A.f(int, String)` without such an overload: its words.
+        let overload = names.len() == 1 && names[0].ends_with(')');
+        if names.len() == 1 {
+            names = extract_query_tokens(&req.query);
+        }
+        // Many names would mean one repo walk each.
+        if looks_like_sentence(&req.query) || names.len() > MAX_EXACT_TERMS {
             return Ok(None);
         }
         // Two capitalized words (`UserService Save` in C#/Go) first read as owner + member;
         // otherwise they are two independent names (`Scan Finding`).
-        if let [owner, member] = tokens
+        if let [owner, member] = names.as_slice()
             && [owner, member]
                 .iter()
                 .all(|t| is_identifier(t) && starts_uppercase(t))
         {
             let res = self.explore_symbol(
-                raw_query,
+                &req.query,
                 Some(owner),
                 member,
                 None,
                 false,
-                max_results,
-                include_source,
+                req.max_results,
+                req.include_source,
             )?;
             if res.total_defs > 0 {
                 return Ok(Some(res));
             }
         }
-        let mut merged: Option<ExploreResult> = None;
-        for tok in tokens {
-            let mut res = match parse_query(tok) {
-                ParsedQuery::Qualified {
-                    owner_type,
-                    symbol,
-                    arg_types,
-                } => self.explore_qualified(
-                    raw_query,
-                    tok,
-                    owner_type.as_deref(),
-                    &symbol,
-                    arg_types.as_deref(),
-                    max_results,
-                    include_source,
-                )?,
-                ParsedQuery::SingleIdent {
-                    ident,
-                    selector_hint,
-                } => self.explore_single_ident(
-                    raw_query,
-                    &ident,
-                    selector_hint,
-                    max_results,
-                    include_source,
-                )?,
-                ParsedQuery::Natural(_) => {
-                    if let Some(cfg) =
-                        self.config_key_lookup(raw_query, tok, max_results, include_source)?
-                    {
-                        cfg
-                    } else {
-                        return Ok(None);
-                    }
-                }
+        let mut joined: Option<ExploreResult> = None;
+        let mut query = req.query.clone();
+        let (mut scope, mut notes, mut missing) = (Vec::new(), Vec::new(), Vec::new());
+        for name in &names {
+            let alone = req.with_query(name.clone());
+            let Ok(mut res) = explore_at_root(&alone, &self.root, self.prefer_path.as_deref())
+            else {
+                missing.push(name.clone());
+                continue;
             };
-            if res.total_defs == 0
-                && res.total_calls == 0
-                && let Some(cfg) =
-                    self.config_key_lookup(raw_query, tok, max_results, include_source)?
-            {
-                res = cfg;
+            let scope_note = res.scope_note.take();
+            if res.outline {
+                notes.push(file_among_names(name));
+                continue;
             }
-            // A term with no exact hit is likely a plain word (`request context`): score instead.
-            if res.total_defs == 0 && res.total_calls == 0 {
-                if lenient {
-                    continue;
+            if res.is_empty() {
+                // `a.py` that is several files, `pom.xml`: the note says so.
+                match scope_note {
+                    Some(note) => notes.push(note),
+                    None => missing.push(name.clone()),
                 }
-                return Ok(None);
+                continue;
             }
-            match &mut merged {
-                Some(m) => m.absorb(res),
-                None => merged = Some(res),
+            scope.extend(scope_note);
+            // "(`Store` is an import alias of `Storage`)"
+            query.push_str(res.query.strip_prefix(name.as_str()).unwrap_or(""));
+            match &mut joined {
+                Some(j) => j.absorb(res),
+                None => joined = Some(res),
             }
         }
-        Ok(merged)
+        if overload {
+            missing.clear();
+            if joined.is_some() {
+                notes.push(not_found(&[req.query.trim().to_string()]));
+            }
+        }
+        let mut joined = joined.unwrap_or_else(|| {
+            self.build_result(
+                &req.query,
+                &names.join(" "),
+                &[],
+                &[],
+                &[],
+                0,
+                &[],
+                &[],
+                req.max_results,
+                req.include_source,
+                ResultKind::Calls,
+            )
+        });
+        joined.query = query;
+        if !scope.is_empty() {
+            joined.scope_note = Some(scope.join("; "));
+        }
+        joined.notes.extend(notes);
+        joined.missing = missing;
+        Ok(Some(joined))
     }
 
     /// Sentence-like or quoted queries search the literal phrase first; identifier-like ones

@@ -15831,6 +15831,71 @@ export function c() { return C().render() /*component*/ }
             NoOut("save A.save", "## Receiver of unknown type"),
         ],
     },
+    // Each name of a list is answered as it would be alone, and the ones not found are said.
+    Case {
+        lang: "a-list-with-a-name-that-is-not-found",
+        files: &[
+            (
+                "m.py",
+                "class Order:\n    def total(self): pass\n\ndef price(order: Order) -> int:\n    order.total() # known\n\ndef ship(o) -> Order:\n    return Order() # built\n",
+            ),
+            (
+                "post.rb",
+                "class Post\n  def gone?(x) = x\n  def title = 1\n  def save! = 2\n  def show\n    gone?(1) # mark\n    title() # plain\n    save!\n  end\nend\n",
+            ),
+        ],
+        checks: &[
+            // A `Type.member` beside a bare name.
+            Def("Order.total nosuch", "def total(self)"),
+            Has("Order.total nosuch", "# known", "exact: Order"),
+            Out("nosuch Order.total", "\n> Note: not found: `nosuch`\n"),
+            // Two qualified names.
+            Has("Order.total Nope.gone", "# known", "exact: Order"),
+            Out(
+                "Order.total Nope.gone",
+                "\n> Note: not found: `Nope.gone`\n",
+            ),
+            // Bare names keep the rows and labels of their own: no word score.
+            Has(
+                "Order price Shipment",
+                "price(order: Order)",
+                "exact: param",
+            ),
+            Has("Order price Shipment", "# built", "exact: new"),
+            NoOut("Order price Shipment", "probable"),
+            Out(
+                "Order Shipment price Parcel",
+                "\n> Note: not found: `Shipment`, `Parcel`\n",
+            ),
+            NoOut("Order price", "not found"),
+            // No name of the list is there.
+            Out(
+                "Nope.gone Nada.x",
+                "\n> Note: not found: `Nope.gone`, `Nada.x`\n",
+            ),
+            // Ruby names keep their mark.
+            Has("Post.gone? Post.title", "# mark", "exact: Post"),
+            Has("Post.gone? Post.title", "# plain", "exact: Post"),
+            Def("title gone? save!", "def save!"),
+            Has("gone? save! title", "# mark", "exact: Post"),
+            Def("Post.save! Post.none?", "def save!"),
+            Out("Post.save! Post.none?", "not found: `Post.none?`"),
+        ],
+    },
+    // A signature among names selects its overload; `()` after a name selects none.
+    Case {
+        lang: "a-list-with-signatures",
+        files: &[(
+            "A.java",
+            "class A {\n    void f(int a) {}\n    void f(String a, int b) {}\n    void g(int a) {}\n}\n",
+        )],
+        checks: &[
+            Out("A.f(String, int) A.g", "2 def(s)"),
+            Def("A.f(String, int) A.g", "f(String a, int b)"),
+            Out("A.f() A.g()", "3 def(s)"),
+            NoOut("A.f() A.g()", "not found"),
+        ],
+    },
     // A constraint written over several lines stays on the call's one row.
     Case {
         lang: "go-multi-line-constraint-label",
