@@ -1,8 +1,6 @@
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs::File;
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -161,6 +159,7 @@ enum CachedFile {
     OnDisk,
 }
 
+#[derive(Default)]
 struct CachedCorpus {
     files: Vec<(PathBuf, CachedFile)>,
     chunks: Vec<Vec<u8>>,
@@ -254,6 +253,13 @@ struct CacheStateSnapshot {
     known_keys: HashSet<String>,
 }
 
+impl CacheStateSnapshot {
+    /// What to filter the corpus by: nothing when all of it was asked for.
+    fn ext_filter<'e>(&self, extensions: &'e [&'e str]) -> Option<&'e [&'e str]> {
+        (!self.ext_key.is_empty()).then_some(extensions)
+    }
+}
+
 fn cache_snapshot_for(root: &Path, extensions: &[&str]) -> Option<CacheStateSnapshot> {
     let tid = std::thread::current().id();
     let req_norm = normalize_exts(extensions);
@@ -340,18 +346,17 @@ fn cache_ensure_corpus(root: &Path, snapshot: &CacheStateSnapshot) -> Arc<Cached
     cache_store_corpus(root, loaded)
 }
 
-fn collect_source_files(root: &Path, extensions: &[&str]) -> Vec<PathBuf> {
+fn collect_source_files(root: &Path, extensions: &[&str], hidden: bool) -> Vec<PathBuf> {
     let mut files = if crate::vfs::is_broker_active() {
-        crate::vfs::walk_files_to_read(root, false, extensions)
+        crate::vfs::walk_files_to_read(root, hidden, extensions)
     } else {
-        let collected: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
-        let walker = crate::vfs::walk_builder(root, false)
+        let collected: Mutex<Vec<PathBuf>> = Mutex::default();
+        let walker = crate::vfs::walk_builder(root, hidden)
             .threads(worker_threads())
             .build_parallel();
 
         walker.run(|| {
-            let collected = Arc::clone(&collected);
-            Box::new(move |entry| {
+            Box::new(|entry| {
                 if cancelled() {
                     return WalkState::Quit;
                 }
@@ -366,13 +371,25 @@ fn collect_source_files(root: &Path, extensions: &[&str]) -> Vec<PathBuf> {
                 WalkState::Continue
             })
         });
-        collected
-            .lock()
-            .map(|mut v| std::mem::take(&mut *v))
-            .unwrap_or_default()
+        collected.into_inner().unwrap_or_default()
     };
     files.sort();
     files
+}
+/// How many files a worker takes at once: over the Windows broker each read is a round trip.
+fn batch_len() -> usize {
+    if crate::vfs::is_broker_active() {
+        256
+    } else {
+        16
+    }
+}
+
+fn searcher() -> Searcher {
+    SearcherBuilder::new()
+        .binary_detection(BinaryDetection::quit(b'\x00'))
+        .heap_limit(Some(MAX_FILE_BYTES as usize))
+        .build()
 }
 
 fn reserve_cache_budget(budget_used: &AtomicUsize, len: usize) -> bool {
@@ -389,9 +406,6 @@ fn append_cached_bytes(
     bytes: &[u8],
     budget_used: &AtomicUsize,
 ) -> CachedFile {
-    if bytes.len() as u64 > MAX_FILE_BYTES {
-        return CachedFile::Skip;
-    }
     let start = local_bytes.len();
     let Some(end) = start.checked_add(bytes.len()) else {
         return CachedFile::OnDisk;
@@ -415,124 +429,30 @@ fn append_cached_bytes(
 }
 
 fn load_corpus(root: &Path, extensions: &[&str]) -> Arc<CachedCorpus> {
-    let paths = collect_source_files(root, extensions);
-    if paths.is_empty() {
-        return Arc::new(CachedCorpus {
-            files: Vec::new(),
-            chunks: Vec::new(),
-        });
-    }
-
+    let paths = collect_source_files(root, extensions, false);
     let budget_used = AtomicUsize::new(0);
-    if crate::vfs::is_broker_active() {
-        const BATCH: usize = 256;
-        let n_batches = paths.len().div_ceil(BATCH);
-        let threads = worker_threads().min(n_batches).max(1);
-        let next = AtomicUsize::new(0);
-        let worker_outputs = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(threads);
-            for chunk_idx in 0..threads {
-                let paths_ref = &paths;
-                let budget_ref = &budget_used;
-                let next_ref = &next;
-                handles.push(scope.spawn(move || {
-                    let mut local_bytes: Vec<u8> = Vec::new();
-                    let mut local_entries: Vec<(usize, CachedFile)> = Vec::new();
-                    loop {
-                        let b = next_ref.fetch_add(1, Ordering::Relaxed);
-                        if b >= n_batches {
-                            break;
-                        }
-                        let start = b * BATCH;
-                        let batch_paths = &paths_ref[start..(start + BATCH).min(paths_ref.len())];
-                        if cancelled() {
-                            for i in 0..batch_paths.len() {
-                                local_entries.push((start + i, CachedFile::OnDisk));
-                            }
-                            continue;
-                        }
-                        let contents = crate::vfs::read_files_batch(batch_paths, MAX_FILE_BYTES);
-                        for (i, bytes_opt) in contents.into_iter().enumerate() {
-                            let state = match bytes_opt {
-                                Some(bytes) => append_cached_bytes(
-                                    &mut local_bytes,
-                                    chunk_idx,
-                                    &bytes,
-                                    budget_ref,
-                                ),
-                                None => CachedFile::Skip,
-                            };
-                            local_entries.push((start + i, state));
-                        }
-                    }
-                    (local_bytes, local_entries)
-                }));
-            }
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap_or_default())
-                .collect::<Vec<_>>()
-        });
-
-        let mut chunks: Vec<Vec<u8>> = Vec::with_capacity(threads);
-        let mut states = vec![CachedFile::OnDisk; paths.len()];
-        for (local_bytes, local_entries) in worker_outputs {
-            chunks.push(local_bytes);
-            for (idx, state) in local_entries {
-                if let Some(slot) = states.get_mut(idx) {
-                    *slot = state;
-                }
+    let batches: Vec<(usize, &[PathBuf])> = paths.chunks(batch_len()).enumerate().collect();
+    let read = par_map(&batches, |(chunk_idx, batch)| {
+        let mut bytes = Vec::new();
+        let mut states = vec![CachedFile::OnDisk; batch.len()];
+        if !cancelled() {
+            let contents = crate::vfs::read_files_batch(batch, MAX_FILE_BYTES);
+            for (state, file) in states.iter_mut().zip(contents) {
+                *state = file.map_or(CachedFile::Skip, |f| {
+                    append_cached_bytes(&mut bytes, *chunk_idx, &f, &budget_used)
+                });
             }
         }
-        let files = paths.into_iter().zip(states).collect();
-        return Arc::new(CachedCorpus { files, chunks });
-    }
-
-    let n_threads = worker_threads().min(paths.len()).max(1);
-    let chunk_size = paths.len().div_ceil(n_threads);
-    let worker_outputs = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(n_threads);
-        for (chunk_idx, path_chunk) in paths.chunks(chunk_size).enumerate() {
-            let budget_ref = &budget_used;
-            handles.push(scope.spawn(move || {
-                let mut local_bytes: Vec<u8> = Vec::new();
-                let mut local_files: Vec<(PathBuf, CachedFile)> =
-                    Vec::with_capacity(path_chunk.len());
-                let mut buf: Vec<u8> = Vec::new();
-                for path in path_chunk {
-                    if cancelled() {
-                        local_files.push((path.clone(), CachedFile::OnDisk));
-                        continue;
-                    }
-                    buf.clear();
-                    let state = match File::open(path) {
-                        Ok(file) => {
-                            if file.take(MAX_FILE_BYTES + 1).read_to_end(&mut buf).is_err() {
-                                CachedFile::Skip
-                            } else {
-                                append_cached_bytes(&mut local_bytes, chunk_idx, &buf, budget_ref)
-                            }
-                        }
-                        Err(_) => CachedFile::Skip,
-                    };
-                    local_files.push((path.clone(), state));
-                }
-                (local_bytes, local_files)
-            }));
-        }
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_default())
-            .collect::<Vec<_>>()
+        (bytes, states)
     });
-
-    let mut chunks = Vec::with_capacity(n_threads);
-    let mut files = Vec::with_capacity(paths.len());
-    for (local_bytes, local_files) in worker_outputs {
-        chunks.push(local_bytes);
-        files.extend(local_files);
+    let mut corpus = CachedCorpus::default();
+    for ((_, batch), out) in batches.iter().zip(read) {
+        let (bytes, states) =
+            out.unwrap_or_else(|| (Vec::new(), vec![CachedFile::OnDisk; batch.len()]));
+        corpus.chunks.push(bytes);
+        corpus.files.extend(batch.iter().cloned().zip(states));
     }
-    Arc::new(CachedCorpus { files, chunks })
+    Arc::new(corpus)
 }
 
 /// A search pattern. VB, Pascal and SQL name things in any case, so their files are matched
@@ -603,6 +523,7 @@ fn match_slice_groups(
     matched
 }
 
+/// For each of the patterns of `groups`, the files that match it, production code first.
 fn scan_corpus_groups(
     corpus: &CachedCorpus,
     ext_filter: Option<&[&str]>,
@@ -624,99 +545,62 @@ fn scan_corpus_groups(
             }
         }
     }
+    for paths in &mut merged {
+        sort_paths_prod_first(paths);
+    }
     merged
 }
 
-/// Runs `classify` over the bytes of every corpus file `ext_filter` admits, on all worker
-/// threads, and keeps what it returns, in corpus order (broker-read files last).
+/// [`scan_files`] over every corpus file `ext_filter` admits.
 fn scan_corpus<T: Send>(
     corpus: &CachedCorpus,
     ext_filter: Option<&[&str]>,
     classify: impl Fn(&mut Searcher, &Path, &[u8]) -> Option<T> + Sync,
 ) -> Vec<(PathBuf, T)> {
-    if corpus.files.is_empty() {
-        return Vec::new();
-    }
-    let broker_active = crate::vfs::is_broker_active();
-    let n_threads = worker_threads().min(corpus.files.len()).max(1);
-    let chunk_size = corpus.files.len().div_ceil(n_threads);
-    let classify = &classify;
+    let files: Vec<(&Path, CachedFile)> = (corpus.files.iter())
+        .filter(|(p, _)| ext_filter.is_none_or(|exts| path_has_ext(p, exts)))
+        .map(|(p, state)| (p.as_path(), *state))
+        .collect();
+    scan_files(&files, &corpus.chunks, classify)
+}
 
-    let (mut found, on_disk_broker) = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(n_threads);
-        for chunk in corpus.files.chunks(chunk_size) {
-            handles.push(scope.spawn(move || {
-                let mut searcher = SearcherBuilder::new()
-                    .binary_detection(BinaryDetection::quit(b'\x00'))
-                    .heap_limit(Some(MAX_FILE_BYTES as usize))
-                    .build();
-                let mut buf: Vec<u8> = Vec::new();
-                let mut local: Vec<(PathBuf, T)> = Vec::new();
-                let mut local_on_disk: Vec<PathBuf> = Vec::new();
-                for (path, state) in chunk {
-                    if cancelled() {
-                        break;
-                    }
-                    if let Some(exts) = ext_filter
-                        && !path_has_ext(path, exts)
-                    {
-                        continue;
-                    }
-                    let slice = match state {
-                        CachedFile::Skip => continue,
-                        CachedFile::InMem { chunk, start, end } => {
-                            let Some(slice) = corpus
-                                .chunks
-                                .get(*chunk as usize)
-                                .and_then(|c| c.get(*start as usize..*end as usize))
-                            else {
-                                continue;
-                            };
-                            slice
-                        }
-                        CachedFile::OnDisk if broker_active => {
-                            local_on_disk.push(path.clone());
-                            continue;
-                        }
-                        CachedFile::OnDisk => {
-                            buf.clear();
-                            let Ok(file) = File::open(path) else {
-                                continue;
-                            };
-                            if file.take(MAX_FILE_BYTES + 1).read_to_end(&mut buf).is_err()
-                                || buf.len() as u64 > MAX_FILE_BYTES
-                            {
-                                continue;
-                            }
-                            &buf[..]
-                        }
-                    };
-                    if let Some(t) = classify(&mut searcher, path, slice) {
-                        local.push((path.clone(), t));
-                    }
+/// Runs `classify` over the bytes of `files` on all worker threads and keeps what it returns, in
+/// the order of `files`.
+fn scan_files<T: Send>(
+    files: &[(&Path, CachedFile)],
+    chunks: &[Vec<u8>],
+    classify: impl Fn(&mut Searcher, &Path, &[u8]) -> Option<T> + Sync,
+) -> Vec<(PathBuf, T)> {
+    let batches: Vec<_> = files.chunks(batch_len()).collect();
+    let found = par_map(&batches, |batch| {
+        let mut found = Vec::new();
+        if cancelled() {
+            return found;
+        }
+        let mut searcher = searcher();
+        let on_disk: Vec<PathBuf> = (batch.iter())
+            .filter(|(_, state)| matches!(state, CachedFile::OnDisk))
+            .map(|(p, _)| p.to_path_buf())
+            .collect();
+        let mut read = crate::vfs::read_files_batch(&on_disk, MAX_FILE_BYTES).into_iter();
+        for (path, state) in *batch {
+            let from_disk;
+            let bytes = match state {
+                CachedFile::Skip => None,
+                CachedFile::InMem { chunk, start, end } => (chunks.get(*chunk as usize))
+                    .and_then(|c| c.get(*start as usize..*end as usize)),
+                CachedFile::OnDisk => {
+                    from_disk = read.next().flatten();
+                    from_disk.as_deref()
                 }
-                (local, local_on_disk)
-            }));
-        }
-        let mut found: Vec<(PathBuf, T)> = Vec::new();
-        let mut on_disk_all: Vec<PathBuf> = Vec::new();
-        for h in handles {
-            if let Ok((part, part_disk)) = h.join() {
-                found.extend(part);
-                on_disk_all.extend(part_disk);
+            };
+            if let Some(t) = bytes.and_then(|b| classify(&mut searcher, path, b)) {
+                found.push((path.to_path_buf(), t));
             }
         }
-        (found, on_disk_all)
+        found
     });
-
-    if broker_active && !on_disk_broker.is_empty() && !cancelled() {
-        for (file_idx, t) in broker_scan(&on_disk_broker, classify) {
-            if let Some(path) = on_disk_broker.get(file_idx) {
-                found.push((path.clone(), t));
-            }
-        }
-    }
-    found
+    found.into_iter().flatten().flatten().collect()
 }
 
 /// Of `words`, those some file of the active `with_scan_cache` corpus has as a whole word, in any
@@ -730,9 +614,8 @@ pub fn mentioned_words<'w>(
 ) -> Option<HashSet<&'w str>> {
     let snapshot = cache_snapshot_for(root, extensions)?;
     let corpus = cache_ensure_corpus(root, &snapshot);
-    let ext_filter = (!snapshot.ext_key.is_empty()).then_some(extensions);
     let longest = words.iter().map(String::len).max().unwrap_or(0);
-    let found = scan_corpus(&corpus, ext_filter, |_, _, slice| {
+    let found = scan_corpus(&corpus, snapshot.ext_filter(extensions), |_, _, slice| {
         let mut here: HashSet<&'w str> = HashSet::new();
         let mut token = String::new();
         for w in slice.split(|b| !(b.is_ascii_alphanumeric() || *b == b'_')) {
@@ -754,7 +637,14 @@ pub fn mentioned_words<'w>(
 pub fn cached_source_files(root: &Path, extensions: &[&str]) -> Option<Vec<PathBuf>> {
     let snapshot = cache_snapshot_for(root, extensions)?;
     let corpus = cache_ensure_corpus(root, &snapshot);
-    Some(corpus.files.iter().map(|(p, _)| p.clone()).collect())
+    let filter = snapshot.ext_filter(extensions);
+    let files = corpus.files.iter().map(|(p, _)| p);
+    Some(
+        files
+            .filter(|p| filter.is_none_or(|exts| path_has_ext(p, exts)))
+            .cloned()
+            .collect(),
+    )
 }
 
 /// Discovers source files (once per cache) and scans any uncached regex patterns in batched
@@ -787,44 +677,22 @@ pub fn prescan_patterns(
     let mut groups: Vec<PatternGroup> = Vec::new();
     let mut flat_pats: Vec<String> = Vec::new();
     for chunk in pending.chunks(16) {
+        let first = flat_pats.len();
         let mut matchers: Vec<(usize, Matcher)> = Vec::with_capacity(chunk.len());
-        let mut valid_pats: Vec<String> = Vec::with_capacity(chunk.len());
         for pat in chunk {
             if let Ok(m) = Matcher::new(pat) {
-                let idx = flat_pats.len();
+                matchers.push((flat_pats.len(), m));
                 flat_pats.push(pat.clone());
-                valid_pats.push(pat.clone());
-                matchers.push((idx, m));
             }
         }
-        if matchers.is_empty() {
-            continue;
-        }
-        let combined_matcher = if valid_pats.len() > 1 {
-            let combined = valid_pats
-                .iter()
-                .map(|p| format!("(?:{p})"))
-                .collect::<Vec<_>>()
-                .join("|");
-            Matcher::new(&combined).ok()
-        } else {
-            None
-        };
-        groups.push((combined_matcher, matchers));
+        let any_of = format!("(?:{})", flat_pats[first..].join(")|(?:"));
+        let combined = (matchers.len() > 1).then(|| Matcher::new(&any_of).ok());
+        groups.push((combined.flatten(), matchers));
     }
 
-    if flat_pats.is_empty() {
-        return Ok(());
-    }
-
-    let ext_filter = (!snapshot.ext_key.is_empty()).then_some(extensions);
+    let ext_filter = snapshot.ext_filter(extensions);
     let per_pat_hits = scan_corpus_groups(&corpus, ext_filter, &groups, flat_pats.len());
-    let mut stored: Vec<(String, Vec<PathBuf>)> = Vec::with_capacity(flat_pats.len());
-    for (pat, mut paths) in flat_pats.into_iter().zip(per_pat_hits) {
-        sort_paths_prod_first(&mut paths);
-        stored.push((pat, paths));
-    }
-
+    let stored = flat_pats.into_iter().zip(per_pat_hits).collect();
     cache_store_hits(root, extensions, stored);
     Ok(())
 }
@@ -925,301 +793,62 @@ fn all_candidate_files(
     if !hidden && let Some(files) = cache_get_hit(root, extensions, pattern) {
         return Ok(files);
     }
-
-    let matcher = Matcher::new(pattern)?;
-
-    if !hidden && let Some(snapshot) = cache_snapshot_for(root, extensions) {
+    let groups = [(None, vec![(0, Matcher::new(pattern)?)])];
+    let snapshot = (!hidden).then(|| cache_snapshot_for(root, extensions));
+    let mut hits = if let Some(snapshot) = snapshot.flatten() {
         let corpus = cache_ensure_corpus(root, &snapshot);
-        let ext_filter = (!snapshot.ext_key.is_empty()).then_some(extensions);
-        let groups = vec![(None, vec![(0, matcher)])];
-        let mut files = scan_corpus_groups(&corpus, ext_filter, &groups, 1)
-            .into_iter()
-            .next()
-            .unwrap_or_default();
-        sort_paths_prod_first(&mut files);
+        scan_corpus_groups(&corpus, snapshot.ext_filter(extensions), &groups, 1)
+    } else {
+        let walked = collect_source_files(root, extensions, hidden).into_iter();
+        let corpus = CachedCorpus {
+            files: walked.map(|p| (p, CachedFile::OnDisk)).collect(),
+            chunks: Vec::new(),
+        };
+        scan_corpus_groups(&corpus, None, &groups, 1)
+    };
+    let files = hits.pop().unwrap_or_default();
+    if !hidden {
         cache_store_hits(root, extensions, vec![(pattern.to_string(), files.clone())]);
-        return Ok(files);
     }
-
-    if crate::vfs::is_broker_active() {
-        let candidates = crate::vfs::walk_files_to_read(root, hidden, extensions);
-        let mut files = filter_paths_matching_matcher(&candidates, &matcher);
-        sort_paths_prod_first(&mut files);
-        return Ok(files);
-    }
-
-    let results: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
-
-    let walker = crate::vfs::walk_builder(root, hidden)
-        .threads(worker_threads())
-        .build_parallel();
-
-    walker.run(|| {
-        let matcher = matcher.clone();
-        let results = Arc::clone(&results);
-        let mut searcher = SearcherBuilder::new()
-            .binary_detection(BinaryDetection::quit(b'\x00'))
-            .heap_limit(Some(MAX_FILE_BYTES as usize))
-            .build();
-
-        Box::new(move |entry| {
-            if cancelled() {
-                return WalkState::Quit;
-            }
-            let Ok(entry) = entry else {
-                return WalkState::Continue;
-            };
-            if !is_supported_source_file(&entry, extensions) {
-                return WalkState::Continue;
-            }
-            let path = entry.path();
-
-            if path_match(&mut searcher, &matcher, path)
-                && let Ok(mut guard) = results.lock()
-            {
-                guard.push(path.to_path_buf());
-            }
-            WalkState::Continue
-        })
-    });
-
-    let mut files = results
-        .lock()
-        .map_err(|_| "search results lock poisoned".to_string())?
-        .clone();
-    sort_paths_prod_first(&mut files);
     Ok(files)
 }
 
-/// Performs ONE single parallel ripgrep walk over `root`, partitioning matching files into
-/// `owner_and_symbol`, `owner_only`, and `symbol_only` in a single pass.
+/// The files that match `owner_pat`, `symbol_pat` or both, from one walk over `root`.
 pub fn scan_owner_and_symbol(
     root: &Path,
     owner_pat: &str,
     symbol_pat: &str,
-    combined_pat: &str,
     extensions: &[&str],
     max_owner: usize,
     max_symbol_only: usize,
 ) -> Result<TwoPhaseScan, String> {
-    let mut scan = scan_owner_and_symbol_walk(
-        root,
-        owner_pat,
-        symbol_pat,
-        combined_pat,
-        extensions,
-        max_owner,
-        max_symbol_only,
-    )?;
-    if let Some((file, bytes)) = pinned_unwalked(root, extensions, |f| {
-        scan.source_files.iter().any(|p| p == f)
-    }) && let (Ok(m_owner), Ok(m_symbol)) = (Matcher::new(owner_pat), Matcher::new(symbol_pat))
+    let _cache = (!scan_cached(root, extensions)).then(|| open_scan_cache(root, extensions));
+    let pats = [owner_pat.to_string(), symbol_pat.to_string()];
+    prescan_patterns(root, &pats, extensions)?;
+    let owner = find_candidate_files(root, owner_pat, extensions, usize::MAX)?.files;
+    let mut symbol_only = find_candidate_files(root, symbol_pat, extensions, usize::MAX)?.files;
+    let mut source_files = cached_source_files(root, extensions).unwrap_or_default();
+    if let Some((file, _)) =
+        pinned_unwalked(root, extensions, |f| source_files.iter().any(|p| p == f))
     {
-        let mut searcher = SearcherBuilder::new().build();
-        let list = match (
-            has_match(&mut searcher, &m_owner, &file, &bytes),
-            has_match(&mut searcher, &m_symbol, &file, &bytes),
-        ) {
-            (true, true) => Some(&mut scan.owner_and_symbol),
-            (true, false) => Some(&mut scan.owner_only),
-            (false, true) => Some(&mut scan.symbol_only),
-            (false, false) => None,
-        };
-        if let Some(list) = list {
-            list.insert(0, file.clone());
-        }
-        scan.source_files.push(file);
-    }
-    Ok(scan)
-}
-
-fn scan_owner_and_symbol_walk(
-    root: &Path,
-    owner_pat: &str,
-    symbol_pat: &str,
-    combined_pat: &str,
-    extensions: &[&str],
-    max_owner: usize,
-    max_symbol_only: usize,
-) -> Result<TwoPhaseScan, String> {
-    if let Some(snapshot) = cache_snapshot_for(root, extensions) {
-        let pats = [owner_pat.to_string(), symbol_pat.to_string()];
-        prescan_patterns(root, &pats, extensions)?;
-        if let (Some(owner_hits), Some(sym_hits)) = (
-            cache_get_hit(root, extensions, owner_pat),
-            cache_get_hit(root, extensions, symbol_pat),
-        ) {
-            let corpus = cache_current_corpus();
-            let is_full = snapshot.ext_key.is_empty();
-            let source_files = corpus
-                .as_ref()
-                .map(|c| {
-                    c.files
-                        .iter()
-                        .filter(|(p, _)| is_full || path_has_ext(p, extensions))
-                        .map(|(p, _)| p.clone())
-                        .collect()
-                })
-                .unwrap_or_default();
-            let sym_set: HashSet<&PathBuf> = sym_hits.iter().collect();
-            let owner_set: HashSet<&PathBuf> = owner_hits.iter().collect();
-            let mut oas = Vec::new();
-            let mut oo = Vec::new();
-            let mut so = Vec::new();
-            for p in &owner_hits {
-                if sym_set.contains(p) {
-                    oas.push(p.clone());
-                } else {
-                    oo.push(p.clone());
-                }
-            }
-            for p in &sym_hits {
-                if !owner_set.contains(p) {
-                    so.push(p.clone());
-                }
-            }
-            let truncated_files =
-                oas.len().saturating_sub(max_owner) + so.len().saturating_sub(max_symbol_only);
-            oas.truncate(max_owner);
-            oo.truncate(max_owner);
-            so.truncate(max_symbol_only);
-            return Ok(TwoPhaseScan {
-                owner_and_symbol: oas,
-                owner_only: oo,
-                symbol_only: so,
-                source_files,
-                truncated_files,
-            });
-        }
+        source_files.push(file);
     }
 
-    let m_combined = Matcher::new(combined_pat)?;
-    let m_owner = Matcher::new(owner_pat)?;
-    let m_symbol = Matcher::new(symbol_pat)?;
-
-    if crate::vfs::is_broker_active() {
-        return scan_owner_and_symbol_broker(
-            root,
-            &m_combined,
-            &m_owner,
-            &m_symbol,
-            extensions,
-            max_owner,
-            max_symbol_only,
-        );
-    }
-
-    let owner_and_symbol = Arc::new(Mutex::new(Vec::new()));
-    let owner_only = Arc::new(Mutex::new(Vec::new()));
-    let symbol_only = Arc::new(Mutex::new(Vec::new()));
-    let source_files = Arc::new(Mutex::new(Vec::new()));
-
-    let walker = crate::vfs::walk_builder(root, false)
-        .threads(worker_threads())
-        .build_parallel();
-
-    walker.run(|| {
-        let m_combined = m_combined.clone();
-        let m_owner = m_owner.clone();
-        let m_symbol = m_symbol.clone();
-        let owner_and_symbol = Arc::clone(&owner_and_symbol);
-        let owner_only = Arc::clone(&owner_only);
-        let symbol_only = Arc::clone(&symbol_only);
-        let source_files = Arc::clone(&source_files);
-        let mut searcher = SearcherBuilder::new()
-            .binary_detection(BinaryDetection::quit(b'\x00'))
-            .heap_limit(Some(MAX_FILE_BYTES as usize))
-            .build();
-        let mut buf: Vec<u8> = Vec::new();
-
-        Box::new(move |entry| {
-            if cancelled() {
-                return WalkState::Quit;
-            }
-            let Ok(entry) = entry else {
-                return WalkState::Continue;
-            };
-            if !is_supported_source_file(&entry, extensions) {
-                return WalkState::Continue;
-            }
-            let path = entry.path();
-            if let Ok(mut g) = source_files.lock() {
-                g.push(path.to_path_buf());
-            }
-
-            if !path_match(&mut searcher, &m_combined, path) {
-                return WalkState::Continue;
-            }
-
-            // Read matched file once in memory for the owner/symbol split.
-            buf.clear();
-            let Ok(file) = File::open(path) else {
-                return WalkState::Continue;
-            };
-            if file.take(MAX_FILE_BYTES + 1).read_to_end(&mut buf).is_err()
-                || buf.len() as u64 > MAX_FILE_BYTES
-            {
-                return WalkState::Continue;
-            }
-
-            let has_owner = has_match(&mut searcher, &m_owner, path, &buf);
-            let has_sym = has_match(&mut searcher, &m_symbol, path, &buf);
-
-            match (has_owner, has_sym) {
-                (true, true) => {
-                    if let Ok(mut g) = owner_and_symbol.lock() {
-                        g.push(path.to_path_buf());
-                    }
-                }
-                (true, false) => {
-                    if let Ok(mut g) = owner_only.lock() {
-                        g.push(path.to_path_buf());
-                    }
-                }
-                (false, true) => {
-                    if let Ok(mut g) = symbol_only.lock() {
-                        g.push(path.to_path_buf());
-                    }
-                }
-                (false, false) => {}
-            }
-            WalkState::Continue
-        })
-    });
-
-    let mut oas = owner_and_symbol
-        .lock()
-        .map_err(|_| "search lock poisoned".to_string())?
-        .clone();
-    let mut oo = owner_only
-        .lock()
-        .map_err(|_| "search lock poisoned".to_string())?
-        .clone();
-    let mut so = symbol_only
-        .lock()
-        .map_err(|_| "search lock poisoned".to_string())?
-        .clone();
-
-    sort_paths_prod_first(&mut oas);
-    sort_paths_prod_first(&mut oo);
-    sort_paths_prod_first(&mut so);
+    let named: HashSet<&PathBuf> = symbol_only.iter().collect();
+    let (mut owner_and_symbol, mut owner_only): (Vec<_>, Vec<_>) =
+        owner.iter().cloned().partition(|p| named.contains(p));
+    let owners: HashSet<&PathBuf> = owner.iter().collect();
+    symbol_only.retain(|p| !owners.contains(p));
     // Owner-only overflow is not counted: callers parse only a small prefix of that list anyway.
-    let truncated_files =
-        oas.len().saturating_sub(max_owner) + so.len().saturating_sub(max_symbol_only);
-    oas.truncate(max_owner);
-    oo.truncate(max_owner);
-    so.truncate(max_symbol_only);
-
-    let mut source_files = source_files
-        .lock()
-        .map_err(|_| "search lock poisoned".to_string())?
-        .clone();
-    source_files.sort();
-
+    let truncated_files = owner_and_symbol.len().saturating_sub(max_owner)
+        + symbol_only.len().saturating_sub(max_symbol_only);
+    owner_and_symbol.truncate(max_owner);
+    owner_only.truncate(max_owner);
+    symbol_only.truncate(max_symbol_only);
     Ok(TwoPhaseScan {
-        owner_and_symbol: oas,
-        owner_only: oo,
-        symbol_only: so,
+        owner_and_symbol,
+        owner_only,
+        symbol_only,
         source_files,
         truncated_files,
     })
@@ -1255,193 +884,26 @@ pub fn word_lines<'s>(
     lines
 }
 
-/// Filters an already-discovered list of paths in parallel using `pattern` (zero directory traversal).
+/// Those of `paths` that match `pattern`, production code first, `max_files` at most.
 pub fn filter_paths_matching(
     paths: &[PathBuf],
     pattern: &str,
     max_files: usize,
 ) -> Result<Vec<PathBuf>, String> {
-    if paths.is_empty() {
-        return Ok(Vec::new());
-    }
     let matcher = Matcher::new(pattern)?;
-
-    let mut out = if let Some(corpus) = cache_current_corpus() {
-        filter_paths_matching_corpus(paths, &corpus, &matcher)
-    } else if crate::vfs::is_broker_active() {
-        filter_paths_matching_matcher(paths, &matcher)
-    } else {
-        filter_paths_matching_local(paths, &matcher)
+    let corpus = cache_current_corpus().unwrap_or_default();
+    let state = |path: &PathBuf| {
+        let at = corpus.files.binary_search_by(|(p, _)| p.cmp(path));
+        at.map_or(CachedFile::OnDisk, |i| corpus.files[i].1)
     };
-
+    let files: Vec<_> = paths.iter().map(|p| (p.as_path(), state(p))).collect();
+    let found = scan_files(&files, &corpus.chunks, |s, path, buf| {
+        has_match(s, &matcher, path, buf).then_some(())
+    });
+    let mut out: Vec<PathBuf> = found.into_iter().map(|(p, ())| p).collect();
     sort_paths_prod_first(&mut out);
     out.truncate(max_files);
     Ok(out)
-}
-
-fn filter_paths_matching_corpus(
-    paths: &[PathBuf],
-    corpus: &CachedCorpus,
-    matcher: &Matcher,
-) -> Vec<PathBuf> {
-    let broker_active = crate::vfs::is_broker_active();
-    let n_threads = worker_threads().min(paths.len()).max(1);
-    let chunk_size = paths.len().div_ceil(n_threads);
-
-    let (mut matched, broker_fallback) = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(n_threads);
-        for chunk in paths.chunks(chunk_size) {
-            let matcher = matcher.clone();
-            handles.push(scope.spawn(move || {
-                let mut searcher = SearcherBuilder::new()
-                    .binary_detection(BinaryDetection::quit(b'\x00'))
-                    .heap_limit(Some(MAX_FILE_BYTES as usize))
-                    .build();
-                let mut matched = Vec::new();
-                let mut fallback = Vec::new();
-                for path in chunk {
-                    if cancelled() {
-                        break;
-                    }
-                    match corpus
-                        .files
-                        .binary_search_by(|(p, _)| p.as_path().cmp(path.as_path()))
-                    {
-                        Ok(idx) => match corpus.files.get(idx).map(|(_, s)| s) {
-                            Some(CachedFile::Skip) => {}
-                            Some(CachedFile::InMem { chunk, start, end }) => {
-                                if let Some(slice) = corpus
-                                    .chunks
-                                    .get(*chunk as usize)
-                                    .and_then(|c| c.get(*start as usize..*end as usize))
-                                    && has_match(&mut searcher, &matcher, path, slice)
-                                {
-                                    matched.push(path.clone());
-                                }
-                            }
-                            Some(CachedFile::OnDisk) | None => {
-                                if broker_active {
-                                    fallback.push(path.clone());
-                                } else if path_match(&mut searcher, &matcher, path) {
-                                    matched.push(path.clone());
-                                }
-                            }
-                        },
-                        Err(_) => {
-                            if broker_active {
-                                fallback.push(path.clone());
-                            } else if path_match(&mut searcher, &matcher, path) {
-                                matched.push(path.clone());
-                            }
-                        }
-                    }
-                }
-                (matched, fallback)
-            }));
-        }
-        let mut all = Vec::new();
-        let mut all_fallback = Vec::new();
-        for h in handles {
-            if let Ok((part, fb)) = h.join() {
-                all.extend(part);
-                all_fallback.extend(fb);
-            }
-        }
-        (all, all_fallback)
-    });
-
-    if broker_active && !broker_fallback.is_empty() && !cancelled() {
-        matched.extend(filter_paths_matching_matcher(&broker_fallback, matcher));
-    }
-    matched
-}
-
-fn filter_paths_matching_local(paths: &[PathBuf], matcher: &Matcher) -> Vec<PathBuf> {
-    if paths.is_empty() {
-        return Vec::new();
-    }
-    let n_threads = worker_threads().min(paths.len()).max(1);
-    let chunk_size = paths.len().div_ceil(n_threads);
-
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(n_threads);
-        for chunk in paths.chunks(chunk_size) {
-            let matcher = matcher.clone();
-            handles.push(scope.spawn(move || {
-                let mut searcher = SearcherBuilder::new()
-                    .binary_detection(BinaryDetection::quit(b'\x00'))
-                    .heap_limit(Some(MAX_FILE_BYTES as usize))
-                    .build();
-                let mut matched = Vec::new();
-                for path in chunk {
-                    if cancelled() {
-                        break;
-                    }
-                    if path_match(&mut searcher, &matcher, path) {
-                        matched.push(path.clone());
-                    }
-                }
-                matched
-            }));
-        }
-        let mut all = Vec::new();
-        for h in handles {
-            if let Ok(part) = h.join() {
-                all.extend(part);
-            }
-        }
-        all
-    })
-}
-
-/// Broker mode: reads `paths` in batches on all worker threads and keeps what `classify` returns
-/// for each file's bytes, in the order of `paths`.
-fn broker_scan<T: Send>(
-    paths: &[PathBuf],
-    classify: impl Fn(&mut Searcher, &Path, &[u8]) -> Option<T> + Sync,
-) -> Vec<(usize, T)> {
-    const BATCH: usize = 256;
-    let n_batches = paths.len().div_ceil(BATCH);
-    let next = AtomicUsize::new(0);
-    let threads = worker_threads().min(n_batches).max(1);
-    let mut out: Vec<(usize, T)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..threads)
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut searcher = SearcherBuilder::new()
-                        .binary_detection(BinaryDetection::quit(b'\x00'))
-                        .heap_limit(Some(MAX_FILE_BYTES as usize))
-                        .build();
-                    let mut found = Vec::new();
-                    loop {
-                        let b = next.fetch_add(1, Ordering::Relaxed);
-                        if b >= n_batches || cancelled() {
-                            break;
-                        }
-                        let start = b * BATCH;
-                        let chunk = &paths[start..(start + BATCH).min(paths.len())];
-                        let contents = crate::vfs::read_files_batch(chunk, MAX_FILE_BYTES);
-                        for (i, bytes) in contents.into_iter().enumerate() {
-                            if let Some(bytes) = bytes
-                                && let Some(path) = chunk.get(i)
-                                && let Some(t) = classify(&mut searcher, path, &bytes)
-                            {
-                                found.push((start + i, t));
-                            }
-                        }
-                    }
-                    found
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .filter_map(|h| h.join().ok())
-            .flatten()
-            .collect()
-    });
-    out.sort_unstable_by_key(|(i, _)| *i);
-    out
 }
 
 fn has_match(searcher: &mut Searcher, matcher: &Matcher, path: &Path, buf: &[u8]) -> bool {
@@ -1450,74 +912,6 @@ fn has_match(searcher: &mut Searcher, matcher: &Matcher, path: &Path, buf: &[u8]
         .search_slice(matcher.at(path), buf, &mut sink)
         .is_ok()
         && sink.found
-}
-
-fn path_match(searcher: &mut Searcher, matcher: &Matcher, path: &Path) -> bool {
-    let mut sink = FirstMatchSink { found: false };
-    searcher
-        .search_path(matcher.at(path), path, &mut sink)
-        .is_ok()
-        && sink.found
-}
-
-fn filter_paths_matching_matcher(paths: &[PathBuf], matcher: &Matcher) -> Vec<PathBuf> {
-    broker_scan(paths, |s, path, buf| {
-        has_match(s, matcher, path, buf).then_some(())
-    })
-    .into_iter()
-    .map(|(i, ())| paths[i].clone())
-    .collect()
-}
-
-fn scan_owner_and_symbol_broker(
-    root: &Path,
-    m_combined: &Matcher,
-    m_owner: &Matcher,
-    m_symbol: &Matcher,
-    extensions: &[&str],
-    max_owner: usize,
-    max_symbol_only: usize,
-) -> Result<TwoPhaseScan, String> {
-    let mut source_files = crate::vfs::walk_files_to_read(root, false, extensions);
-    source_files.sort();
-    let mut oas = Vec::new();
-    let mut oo = Vec::new();
-    let mut so = Vec::new();
-
-    let hits = broker_scan(&source_files, |s, path, buf| {
-        has_match(s, m_combined, path, buf).then(|| {
-            (
-                has_match(s, m_owner, path, buf),
-                has_match(s, m_symbol, path, buf),
-            )
-        })
-    });
-    for (i, kind) in hits {
-        let path = source_files[i].clone();
-        match kind {
-            (true, true) => oas.push(path),
-            (true, false) => oo.push(path),
-            (false, true) => so.push(path),
-            (false, false) => {}
-        }
-    }
-
-    sort_paths_prod_first(&mut oas);
-    sort_paths_prod_first(&mut oo);
-    sort_paths_prod_first(&mut so);
-    let truncated_files =
-        oas.len().saturating_sub(max_owner) + so.len().saturating_sub(max_symbol_only);
-    oas.truncate(max_owner);
-    oo.truncate(max_owner);
-    so.truncate(max_symbol_only);
-
-    Ok(TwoPhaseScan {
-        owner_and_symbol: oas,
-        owner_only: oo,
-        symbol_only: so,
-        source_files,
-        truncated_files,
-    })
 }
 
 fn path_has_ext(path: &Path, extensions: &[&str]) -> bool {

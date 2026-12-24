@@ -931,13 +931,10 @@ impl QuerySession {
             _ => word_pattern(owner),
         };
         let sym_pat = ident_boundary_pattern(symbol);
-        let combined_pat = format!("{owner_pat}|{sym_pat}");
-
         let scan = scan_owner_and_symbol(
             &self.root,
             &owner_pat,
             &sym_pat,
-            &combined_pat,
             &exts,
             MAX_OWNER_FILES,
             MAX_SYMBOL_ONLY_FILES,
