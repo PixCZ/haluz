@@ -7312,7 +7312,13 @@ fn file_token_from_the_repository_root_counts_in_a_subdirectory() {
     let src = fx.path().join("src");
     let whole = run_explore(fx.path(), "src/b.rs helper");
     for q in ["src/b.rs helper", "helper src/b.rs"] {
-        assert_eq!(run_explore(&src, q), whole, "{q}");
+        // The same answer, and that it is not of the subdirectory alone.
+        let (scope, rest): (Vec<_>, Vec<_>) = run_explore(&src, q)
+            .lines()
+            .map(str::to_string)
+            .partition(|l| l.starts_with("> Scope: "));
+        assert!(scope[0].contains("named from the repository root"), "{q}");
+        assert_eq!(rest, whole.lines().collect::<Vec<_>>(), "{q}");
     }
     // A leading filler word does not hide the file, wherever that is.
     for dir in [fx.path(), &src] {
@@ -10349,4 +10355,147 @@ fn an_excluded_file_leaves_a_receiver_of_unknown_type_unlisted() {
     std::fs::remove_dir_all(fx.path().join("gen")).expect("remove");
     let text = run("gen/");
     assert!(text.contains(sole), "{text}");
+}
+
+/// `path` on a package: a bare file name is the package's file, and an answer that left the
+/// package says so.
+#[test]
+fn a_subdirectory_keeps_its_scope() {
+    let fx = TempFixture::new("sub_scope");
+    fx.write(".git/HEAD", "ref: refs/heads/main\n");
+    fx.write("index.ts", "export function mount() { return 2; }\n");
+    fx.write("ui/src/index.ts", "export function mount() { return 1; }\n");
+    fx.write(
+        "ui/src/app.ts",
+        "import { mount } from './index';\nexport function start() { return mount(); }\n",
+    );
+    fx.write(
+        "core/repo.py",
+        "class Repo:\n    def persist(self, x): pass\n\ndef one(r):\n    r.persist(1)\n",
+    );
+    fx.write(
+        "other/o.py",
+        "class Other:\n    def persist(self, x): pass\n",
+    );
+    let ui = fx.path().join("ui");
+    let out = run_explore(&ui, "index.ts mount");
+    assert!(
+        out.contains("1 def(s), 1 call(s)")
+            && out.contains("- ui/src/app.ts:2")
+            && out.contains("> Scope: searched subdirectory `ui`"),
+        "{out}"
+    );
+    let out = run_explore(&ui, "index.ts");
+    assert!(out.contains("# ui/src/index.ts"), "{out}");
+    // Named from the root, or in no file of the package: the whole repository, and said.
+    for (dir, query) in [("ui", "ui/src/index.ts mount"), ("core", "index.ts mount")] {
+        let out = run_explore(&fx.path().join(dir), query);
+        assert!(
+            out.contains("- index.ts:1") && out.contains("named from the repository root"),
+            "{query}: {out}"
+        );
+    }
+    // `Other.persist` lies outside the subdirectory: the call is no row of `Repo.persist`.
+    for dir in [fx.path().join("core"), fx.path().to_path_buf()] {
+        let out = run_explore(&dir, "Repo.persist");
+        assert!(
+            out.contains("0 call(s)") && out.contains("1 on a receiver of unknown type"),
+            "{out}"
+        );
+    }
+}
+
+/// The text beside a file's name is looked for in that file.
+#[test]
+fn a_quoted_text_beside_a_file_is_searched_in_the_file() {
+    let fx = TempFixture::new("text_in_file");
+    fx.write("main.rs", "pub fn boot() {}\n");
+    fx.write("http.ts", "export const note = 'boot';\n");
+    let out = run_explore(fx.path(), "main.rs \"boot\"");
+    assert!(
+        out.contains("- main.rs:1") && !out.contains("http.ts"),
+        "{out}"
+    );
+    let out = run_explore(fx.path(), "main.rs \"const note\"");
+    assert!(out.contains("- http.ts:1"), "{out}");
+}
+
+/// What the text notes say, JSON and `--rows` say too.
+#[test]
+fn json_and_rows_carry_the_notes() {
+    let fx = TempFixture::new("notes_json");
+    fx.write("c.py", "RATE = 3\n\ndef g():\n    return RATE\n");
+    let run = |args: &[&str]| {
+        let out = Command::new(haluz_bin())
+            .args(["-q", args[0], args[1], "--path"])
+            .arg(fx.path())
+            .output()
+            .expect("run haluz");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let json: Value = serde_json::from_str(&run(&["RATE nosuch", "--json"]).0).expect("json");
+    assert_eq!(json["notes"], json!(["not found: `nosuch`"]));
+    let json: Value = serde_json::from_str(&run(&["RATE", "--json"]).0).expect("json");
+    assert!(json.get("notes").is_none(), "{json}");
+    let (rows, notes) = run(&["RATE nosuch", "--rows"]);
+    assert!(
+        rows.starts_with("c.py:4 ") && !rows.contains("nosuch"),
+        "{rows}"
+    );
+    assert!(notes.contains("not found: `nosuch`"), "{notes}");
+}
+
+/// A broken request is an error of its own, with its `id`: the worker answers the next one.
+#[test]
+fn json_worker_survives_broken_requests() {
+    let fx = TempFixture::new("json_broken");
+    fx.write("repo.py", "def gone_now():\n    pass\n");
+    fx.write("use.py", "from repo import lost_def\n\nlost_def()\n");
+    let hunk = |n: &str| {
+        format!(
+            "--- a/repo.py\n+++ b/repo.py\n@@ -{n},2 +{n},2 @@\n-def lost_def():\n-    pass\n+y\n+z\n"
+        )
+    };
+    let mut input: Vec<u8> = Vec::new();
+    for line in [
+        json!({"id": 1, "query": "impact", "diff": hunk("1000000000")}).to_string(),
+        json!({"id": 2, "query": "impact", "diff": hunk("18446744073709551615")}).to_string(),
+        json!({"id": 3, "diff": "x"}).to_string(),
+        json!({"id": 4, "query": "impact", "diff": 5}).to_string(),
+        // Past the file's end, yet a number a file may have: stale, and no memory by the number.
+        json!({"id": 5, "query": "impact", "diff": hunk("90000000")}).to_string(),
+    ] {
+        input.extend(line.as_bytes());
+        input.push(b'\n');
+    }
+    input.extend(b"{\"id\":6,\"query\":\"\xff\xfe\"}\n");
+    input.extend(b"{\"id\":7,\"query\":\"gone_now\"}\n");
+    let mut child = Command::new(haluz_bin())
+        .arg("json")
+        .arg(fx.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn haluz json");
+    (child.stdin.take().expect("stdin").write_all(&input)).expect("write");
+    let out = child.wait_with_output().expect("wait");
+    let answers: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("json line"))
+        .collect();
+    let ids: Vec<i64> = answers.iter().filter_map(|a| a["id"].as_i64()).collect();
+    assert_eq!(ids, [1, 2, 3, 4, 5, 6, 7], "{answers:?}");
+    for a in &answers {
+        let broken = a["id"] != 5 && a["id"] != 7;
+        assert_eq!(a.get("error").is_some(), broken, "{a}");
+    }
+    let text = answers[4].to_string();
+    assert!(
+        text.contains("lost_def") && text.contains("90000000"),
+        "{text}"
+    );
+    assert_eq!(answers[6]["total_defs"], 1);
 }

@@ -677,17 +677,23 @@ fn run_ndjson_stdio(locked_root: Option<&Path>) {
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
 
-    for line in stdin.lock().lines() {
+    // Bytes, not `lines()`: a line that is not UTF-8 is an error of its own request.
+    for line in stdin.lock().split(b'\n') {
         let Ok(line) = line else { break };
-        let trimmed = line.trim();
+        let trimmed = line.trim_ascii();
         if trimmed.is_empty() {
             continue;
         }
 
-        let req: NdjsonRequest = match serde_json::from_str(trimmed) {
+        let req: NdjsonRequest = match serde_json::from_slice(trimmed) {
             Ok(r) => r,
             Err(e) => {
-                let err_val = json!({ "error": format!("Invalid JSON: {e}") });
+                let mut err_val = json!({ "error": format!("Invalid JSON: {e}") });
+                // A request with a field missing or of another type still has its `id`.
+                let read = serde_json::from_str::<Value>(&String::from_utf8_lossy(trimmed));
+                if let Some(id) = read.ok().and_then(|v| v.get("id").cloned()) {
+                    err_val["id"] = id;
+                }
                 if write_json_line(&mut out, &err_val).is_err() {
                     break;
                 }
@@ -762,8 +768,10 @@ static CANCEL_STATE: Mutex<CancelState> = Mutex::new(CancelState {
 fn spawn_stdin_reader() -> mpsc::Receiver<String> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        for line in io::stdin().lock().lines() {
+        // Bytes, not `lines()`: a line that is not UTF-8 must not end the server.
+        for line in io::stdin().lock().split(b'\n') {
             let Ok(line) = line else { break };
+            let line = String::from_utf8_lossy(&line).into_owned();
             if let Ok(req) = serde_json::from_str::<JsonRpcRequest>(line.trim())
                 && req.id.is_none()
                 && req.method == "notifications/cancelled"

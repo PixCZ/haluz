@@ -270,6 +270,7 @@ pub(super) fn cpp_builds(root: &Path, name: &str) -> Vec<CallResult> {
                     snippet: format::trim_snippet(row),
                     is_test,
                     arity: None,
+                    asked: String::new(),
                 }),
         );
     }

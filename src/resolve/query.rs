@@ -297,6 +297,11 @@ const ASKING: &[&str] = &[
     "an", "kde", "jak", "co", "kdo", "se", "je", "jsou",
 ];
 
+/// Of `STOPWORDS`, the ones that join the words of a lower-case request (`send mail with file`).
+const JOINING: &[&str] = &[
+    "in", "on", "of", "to", "for", "with", "from", "by", "and", "or",
+];
+
 /// The stop words dropped from a list of names (`Execute ExecuteC Find`, `Emitter on off`),
 /// where one may be a name the caller meant; none for a question, quoted text or a signature.
 /// The caller leaves out the ones its answer lists after all.
@@ -318,6 +323,15 @@ pub(super) fn skipped_fillers(raw: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Whether a query shaped like a sentence is one (or quoted text), not lower-case names.
+pub(super) fn is_prose(raw: &str) -> bool {
+    let of_prose = |w: &str| {
+        let w = w.to_ascii_lowercase();
+        ASKING.contains(&w.as_str()) || JOINING.contains(&w.as_str())
+    };
+    raw.contains(['"', '\'']) || raw.split_whitespace().any(of_prose)
 }
 
 /// A request (`find callers of X`) opens with a stop word; a list of names does not.

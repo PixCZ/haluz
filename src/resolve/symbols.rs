@@ -732,6 +732,19 @@ impl QuerySession {
         if !member || unread || typed_args || names.clone().any(rules::library_member) {
             return None;
         }
+        // A `path` below the repository root hides the types outside it.
+        if find_repo_root(&self.root, None).is_some_and(|repo| repo != self.root) {
+            return None;
+        }
+        let python =
+            |d: &MatchedDef| (self.files.get(&d.path)).is_some_and(|f| f.lang == LangId::Python);
+        if names
+            .clone()
+            .any(|n| tables::PY_BUILTIN_METHODS.contains(&n))
+            && defs.iter().any(python)
+        {
+            return None;
+        }
         let mut out = HashSet::new();
         for (path, f) in &self.files {
             let ci = f.lang.is_case_insensitive();

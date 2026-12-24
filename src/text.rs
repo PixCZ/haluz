@@ -60,7 +60,15 @@ pub(crate) fn is_comment(t: &str, lang: LangId) -> bool {
         Pascal => starts(&["//", "{", "(*"]) && !starts(&["{$", "(*$"]),
         Sql => t.starts_with("--") || block(),
         Lua => t.starts_with("--"),
-        Python | Ruby | Elixir => t.starts_with('#'),
+        Python | Ruby | Elixir | Bash => t.starts_with('#'),
+        // `<!-- note --> <b>` holds markup; a `<script>` has comments of its own.
+        Html => {
+            block()
+                || (t.strip_prefix("<!--")).is_some_and(|c| {
+                    c.split_once("-->")
+                        .is_none_or(|(_, after)| after.is_empty())
+                })
+        }
         // PHP 8 attributes are `#[..]`.
         Php => block() || (t.starts_with('#') && !t.starts_with("#[")),
         // C-like: `#` starts a directive or an attribute.

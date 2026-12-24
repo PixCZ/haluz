@@ -693,20 +693,35 @@ impl QuerySession {
 
     /// `load_json save_json`, `Limiter.process soft_limit`: each name gets the lookup it would get
     /// alone, in a session of its own, and the results are joined; `missing` has the names that
-    /// match nothing. None for a sentence, which the scored search reads.
+    /// match nothing. None for a question, a quoted text or a sentence that names fewer than two
+    /// things, which the scored search reads.
     pub(super) fn explore_terms(
         &mut self,
         req: &ExploreRequest,
     ) -> Result<Option<ExploreResult>, String> {
         let mut names = query_names(&req.query);
-        // `A.f(int, String)` without such an overload: its words.
-        let overload = names.len() == 1 && names[0].ends_with(')');
-        if names.len() == 1 {
+        // `A.f(int, String)` without such an overload: its words. Beside a filler (`A.f(int)
+        // find`) it was not looked up yet.
+        let signature = names.len() == 1 && names[0].ends_with(')');
+        let overload = signature && names[0] == req.query.trim();
+        if names.len() == 1 && signature == overload {
             names = extract_query_tokens(&req.query);
         }
         // Many names would mean one repo walk each.
-        if looks_like_sentence(&req.query) || names.len() > MAX_EXACT_TERMS {
+        let sentence = looks_like_sentence(&req.query);
+        if sentence && is_prose(&req.query) || names.len() > MAX_EXACT_TERMS {
             return Ok(None);
+        }
+        // `load run stop` or `page not found`: a message stands in the code as written.
+        if sentence
+            && let Some(text) = self.try_literal_phrase_search(
+                &req.query,
+                None,
+                req.max_results,
+                req.include_source,
+            )?
+        {
+            return Ok(Some(text));
         }
         // Two capitalized words (`UserService Save` in C#/Go) first read as owner + member;
         // otherwise they are two independent names (`Scan Finding`).
@@ -731,6 +746,7 @@ impl QuerySession {
         let mut joined: Option<ExploreResult> = None;
         let mut query = req.query.clone();
         let (mut scope, mut notes, mut missing) = (Vec::new(), Vec::new(), Vec::new());
+        let mut found = 0;
         for name in &names {
             let alone = req.with_query(name.clone());
             let Ok(mut res) = explore_at_root(&alone, &self.root, self.prefer_path.as_deref())
@@ -751,6 +767,8 @@ impl QuerySession {
                 }
                 continue;
             }
+            found += 1;
+            let res = res.of_one_name();
             scope.extend(scope_note);
             // "(`Store` is an import alias of `Storage`)"
             query.push_str(res.query.strip_prefix(name.as_str()).unwrap_or(""));
@@ -758,6 +776,9 @@ impl QuerySession {
                 Some(j) => j.absorb(res),
                 None => joined = Some(res),
             }
+        }
+        if sentence && found < 2 {
+            return Ok(None);
         }
         if overload {
             missing.clear();

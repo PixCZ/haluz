@@ -37,8 +37,8 @@ use seeds::*;
 use summary::*;
 
 use diff::{
-    At, Change, Compared, FileDiff, Label, OldSpan, body_opener, compare_file, is_code_path,
-    old_side, pair_across, removed_in_hunks,
+    At, Change, Compared, FileDiff, Label, OldSpan, absurd_hunk, body_opener, compare_file,
+    is_code_path, old_side, pair_across, removed_in_hunks,
 };
 pub use diff::{ChangeLine, DiffDetail, parse_unified_diff};
 use overloads::{Arity, Overloads, arity_of, constructs, declared_arities, declared_params};

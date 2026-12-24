@@ -372,8 +372,8 @@ impl ExploreResult {
     }
 
     /// `--rows`: the listed uses alone, one per line, for scripts that want only those, then the
-    /// places of calls on a receiver of unknown type; and the notes on rows left out, which the
-    /// text answer prints after them.
+    /// places of calls on a receiver of unknown type; and what the text answer says beside them:
+    /// how the query was read, and the rows left out.
     pub fn format_rows(&self) -> (String, String) {
         let mut rows: String = (self.calls.iter().chain(&self.test_calls))
             .map(|c| c.row() + "\n")
@@ -383,8 +383,9 @@ impl ExploreResult {
                 let _ = writeln!(rows, "{path}:{line} [{UNKNOWN_RECEIVER}]");
             }
         }
+        let read = self.notes.iter().map(|n| format!("> Note: {n}\n"));
         let (prod, test) = self.truncation_notes();
-        (rows, prod + &test)
+        (rows, read.collect::<String>() + &prod + &test)
     }
 
     /// A multi-term query's terms whose rows a cap left out.
@@ -754,6 +755,7 @@ impl QuerySession {
             snippet: c.snippet.clone(),
             is_test,
             arity: c.arity,
+            asked: String::new(),
         };
 
         let mut prod_calls: Vec<&MatchedCall> = Vec::new();

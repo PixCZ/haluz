@@ -230,6 +230,11 @@ pub fn diff_inputs(text: &str, label: &str) -> Result<(Vec<ImpactInput>, Vec<Str
     if !looks_like_unified_diff(text) {
         return Err(format!("diff `{label}` is not a unified diff"));
     }
+    if let Some(hunk) = absurd_hunk(text) {
+        return Err(format!(
+            "diff `{label}` has a hunk past the end of any file: `{hunk}`"
+        ));
+    }
     let (inputs, notes) = parse_unified_diff(text);
     if inputs.is_empty() && notes.is_empty() {
         return Err(format!("no changed files or hunks found in `{label}`"));

@@ -15,12 +15,7 @@ pub fn explore_structured_with_ceiling(
     ceiling: Option<&Path>,
 ) -> Result<ExploreResult, String> {
     crate::vfs::with_query_cache(|| {
-        let mut res = explore_with_retry(req, ceiling)?;
-        // `save Repo.save`: the bare name lists such a call itself.
-        let (calls, tests) = (&res.calls, &res.test_calls);
-        res.unresolved_at.retain(|(path, line)| {
-            !(calls.iter().chain(tests)).any(|c| c.path == *path && c.line == *line)
-        });
+        let mut res = explore_with_retry(req, ceiling)?.of_one_name();
         res.count_unclassified();
         if let Some(note) = crate::vfs::exclude_note() {
             res.scope_note = Some(match res.scope_note.take() {
@@ -40,7 +35,7 @@ pub(super) fn explore_with_retry(
     if let Some(in_range) = explore_line_range(req, ceiling) {
         return in_range;
     }
-    let mut res = explore_retried(req, ceiling)?;
+    let mut res = explore_retried(req, ceiling)?.of_one_name();
     // What a name alone gets beyond the lookup where the others were found: the repository
     // around a subdirectory, a component's other spelling, the only similar name.
     for name in std::mem::take(&mut res.missing) {
@@ -56,7 +51,7 @@ pub(super) fn explore_with_retry(
                 {
                     res.notes.push(format!("`{name}`: {note}"));
                 }
-                res.absorb(found);
+                res.absorb(found.of_one_name());
             }
             Err(e) => res.notes.push(format!("`{name}`: {e}")),
         }
@@ -119,7 +114,7 @@ pub(super) fn explore_with_retry(
                     && (n.defs.iter().any(|d| is(&d.name)) || n.types.iter().any(|t| is(&t.name)))
             });
         match named {
-            Some(named) => res.absorb(named),
+            Some(named) => res.absorb(named.of_one_name()),
             None => unsearched.push(w),
         }
     }
@@ -385,19 +380,41 @@ pub(super) fn explore_scoped(
                 }
             })
             .unwrap_or_else(|_| req.path.display().to_string());
+        let at_repo_root = || {
+            let mut res = explore_at_root(req, &repo_root, None)?;
+            let note = format!(
+                "the file is named from the repository root: searched `{}`, not only `{sub_rel}`",
+                plain_path(&repo_root)
+            );
+            res.scope_note = Some(match res.scope_note.take() {
+                Some(prev) => format!("{note}; {prev}"),
+                None => note,
+            });
+            Ok(res)
+        };
         // `src/lang/go.rs go_tparams` in `src`: the file is named from the repository root. A
         // file of the subdirectory comes first, also one with a space in its name.
-        let whole =
-            for_path(Path::new(trimmed)).is_some() && crate::vfs::is_file(&repo_root.join(trimmed));
+        let whole = for_path(Path::new(trimmed))
+            .is_some()
+            .then(|| repo_root.join(trimmed))
+            .filter(|f| crate::vfs::is_file(f));
         if !crate::vfs::is_file(&canon.join(trimmed))
             && split_file_token(trimmed, &canon).is_none()
-            && (whole || split_file_token(trimmed, &repo_root).is_some())
+            && let Some(named) =
+                whole.or_else(|| split_file_token(trimmed, &repo_root).map(|(asked, ..)| asked))
         {
-            return explore_at_root(req, &repo_root, None);
+            // A bare `index.ts` of a package is not the one at the repository root.
+            let name = (named.file_name()).map_or_else(String::new, |n| n.to_string_lossy().into());
+            let bare = !["/", "\\"]
+                .iter()
+                .any(|s| trimmed.contains(&format!("{s}{name}")));
+            if !bare || files_named(&canon, &name, true).is_empty() {
+                return at_repo_root();
+            }
         }
         let mut res = match explore_at_root(req, &canon, None) {
             // A file path may be relative to the repository root rather than the subdirectory.
-            Err(e) => return explore_at_root(req, &repo_root, None).map_err(|_| e),
+            Err(e) => return at_repo_root().map_err(|_: String| e),
             Ok(r) => r,
         };
         let is_outline = looks_like_file_path(req.query.trim()) && {
@@ -567,6 +584,13 @@ pub(super) fn explore_at_root(
             // The code may still name it (`settings.retries`); of `server.port` only `port`.
             if req.query.trim().chars().all(is_ident) {
                 cfg.unclassified = res.unclassified;
+                let rows = cfg.calls.iter().chain(&cfg.test_calls);
+                let told: Vec<_> = (rows.map(|c| (path_under(root, &c.path), c.line)))
+                    .chain((cfg.defs.iter()).map(|d| (path_under(root, &d.path), d.start_line)))
+                    .collect();
+                for left in &mut cfg.unclassified {
+                    told.iter().for_each(|(p, line)| left.account(p, *line));
+                }
             }
             return Ok(cfg);
         }
@@ -603,6 +627,27 @@ fn or_text_in_file(
         req.include_source,
     )?;
     Ok(text.unwrap_or(res))
+}
+
+/// Up to 20 files called `name` under `root`, relative to it: source files, or also those haluz
+/// does not parse.
+fn files_named(root: &Path, name: &str, source_only: bool) -> Vec<PathBuf> {
+    let rel = |p: &Path| p.strip_prefix(root).unwrap_or(p).to_path_buf();
+    if crate::vfs::is_broker_active() {
+        (crate::vfs::walk_files(root, source_only, &[]).iter())
+            .filter(|p| p.file_name() == Some(std::ffi::OsStr::new(name)))
+            .take(20)
+            .map(|p| rel(p))
+            .collect()
+    } else {
+        (crate::vfs::walk_builder(root, source_only).build())
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+            .filter(|e| e.file_name() == name)
+            .take(20)
+            .map(|e| rel(e.path()))
+            .collect()
+    }
 }
 
 /// Words in the longest path tried as one: a pasted text costs time by its length, not its cube.
@@ -670,6 +715,21 @@ pub(super) fn explore_at_root_once(
             max_results: req.max_results,
             include_source: req.include_source,
         };
+        // `src/a.rs "boot"`: the text of the named file; elsewhere only when it has none.
+        let quoted = ['"', '\''].iter().any(|&q| {
+            rest_req.query.len() > 1 && rest_req.query.starts_with(q) && rest_req.query.ends_with(q)
+        });
+        if quoted
+            && let Some(mut res) = QuerySession::new(root.to_path_buf()).try_literal_phrase_search(
+                &rest_req.query,
+                Some(&safe),
+                req.max_results,
+                req.include_source,
+            )?
+        {
+            note_unread_file(&mut res, &safe);
+            return Ok(res);
+        }
         // Through `explore_at_root`, so a key in the named config file is found too. Pinned:
         // a named file counts even when `--exclude` or an ignore rule hides it.
         let res = crate::search::with_pinned_file(&safe, || {
@@ -690,29 +750,7 @@ pub(super) fn explore_at_root_once(
         && !crate::vfs::exists(&root.join(trimmed_q))
         && orig_parent.is_none_or(|p| !crate::vfs::exists(&p.join(trimmed_q)))
     {
-        let found: Vec<PathBuf> = if crate::vfs::is_broker_active() {
-            crate::vfs::walk_files(root, true, &[])
-                .into_iter()
-                .filter(|p| p.file_name() == Some(std::ffi::OsStr::new(trimmed_q)))
-                .take(20)
-                .map(|p| p.strip_prefix(root).unwrap_or(&p).to_path_buf())
-                .collect()
-        } else {
-            crate::vfs::walk_builder(root, true)
-                .build()
-                .filter_map(Result::ok)
-                .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
-                .filter(|e| e.file_name() == trimmed_q)
-                .take(20)
-                .map(|e| {
-                    e.path()
-                        .strip_prefix(root)
-                        .unwrap_or(e.path())
-                        .to_path_buf()
-                })
-                .collect()
-        };
-        match found.as_slice() {
+        match files_named(root, trimmed_q, true).as_slice() {
             [one] => {
                 let rel = ExploreRequest {
                     query: one.display().to_string(),
@@ -777,29 +815,9 @@ pub(super) fn explore_at_root_once(
                 | "tf"
         )
     {
-        let found: Vec<String> = if crate::vfs::is_broker_active() {
-            crate::vfs::walk_files(root, false, &[])
-                .into_iter()
-                .filter(|p| p.file_name() == Some(std::ffi::OsStr::new(trimmed_q)))
-                .take(20)
-                .map(|p| p.strip_prefix(root).unwrap_or(&p).display().to_string())
-                .collect()
-        } else {
-            crate::vfs::walk_builder(root, false)
-                .build()
-                .filter_map(Result::ok)
-                .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
-                .filter(|e| e.file_name() == trimmed_q)
-                .take(20)
-                .map(|e| {
-                    e.path()
-                        .strip_prefix(root)
-                        .unwrap_or(e.path())
-                        .display()
-                        .to_string()
-                })
-                .collect()
-        };
+        let found: Vec<String> = (files_named(root, trimmed_q, false).iter())
+            .map(|p| p.display().to_string())
+            .collect();
         if !found.is_empty() {
             let session = QuerySession::new(root.to_path_buf());
             let mut res = session.build_result(
@@ -1061,6 +1079,14 @@ pub(super) fn explore_at_root_once(
                 req.include_source,
             )?;
             let Some(mut joined) = joined else {
+                if res.result_kind != ResultKind::TextMatches
+                    && !is_prose(&req.query)
+                    && query_names(&req.query).len() > MAX_EXACT_TERMS
+                {
+                    res.notes.push(format!(
+                        "more than {MAX_EXACT_TERMS} names: scored together, not looked up one by one; ask for at most {MAX_EXACT_TERMS} at a time"
+                    ));
+                }
                 return Ok(res);
             };
             if res.is_empty() {

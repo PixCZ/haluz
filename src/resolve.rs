@@ -59,8 +59,8 @@ pub(crate) use callees::{short_name, write_located};
 
 use query::{
     ParsedQuery, attribute_phrases, extract_query_tokens, extract_quoted_phrases, is_identifier,
-    looks_like_file_path, looks_like_sentence, opens_with_filler, parse_query, query_names,
-    skipped_fillers, starts_uppercase,
+    is_prose, looks_like_file_path, looks_like_sentence, opens_with_filler, parse_query,
+    query_names, skipped_fillers, starts_uppercase,
 };
 use tables::{
     BUILTIN_RECEIVER_TYPES, COLLECTION_OWN_METHODS, CS_FRAMEWORK_TYPES, CsFramework,
@@ -213,6 +213,9 @@ pub struct CallResult {
     /// See `MatchedCall::arity`.
     #[serde(skip)]
     pub arity: Option<usize>,
+    /// Of a query of several names, the one this row answers.
+    #[serde(skip)]
+    pub(crate) asked: String,
 }
 
 impl ExploreRequest {
@@ -264,7 +267,7 @@ pub struct ExploreResult {
     #[serde(skip)]
     pub uses_note: Option<String>,
     /// What the caller should know about how the query was read (words left out, a line range).
-    #[serde(skip)]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
     /// Names of a query of several that match nothing.
     #[serde(skip)]
@@ -369,10 +372,40 @@ fn merge_term_counts(into: &mut Vec<(String, usize)>, from: Vec<(String, usize)>
 }
 
 impl ExploreResult {
+    /// The answer to one name, its rows marked as that name's for `absorb`. A place with a row
+    /// of its own needs no listing.
+    fn of_one_name(mut self) -> Self {
+        if !self.symbol.contains(' ') {
+            for c in self.calls.iter_mut().chain(&mut self.test_calls) {
+                c.asked.clone_from(&self.symbol);
+            }
+            let rows = self.places_of(&self.symbol);
+            self.unresolved_at.retain(|at| !rows.contains(at));
+        }
+        self
+    }
+
+    /// Where the rows of the asked `name` are.
+    fn places_of(&self, name: &str) -> HashSet<(String, usize)> {
+        (self.calls.iter().chain(&self.test_calls))
+            .filter(|c| c.asked == name)
+            .map(|c| (c.path.clone(), c.line))
+            .collect()
+    }
+
     /// Joins the result of another term of the same multi-term query. Terms can overlap
-    /// (`save UserService.save`), so repeated entries are dropped and not counted twice.
+    /// (`save UserService.save`), so repeated entries are dropped and not counted twice; two
+    /// names used on one line keep a row each, unless both would read the same.
     // shortcut: overlap beyond the shown entries (truncated by max_results) still counts twice.
-    fn absorb(&mut self, other: ExploreResult) {
+    fn absorb(&mut self, mut other: ExploreResult) {
+        // `save Repo.save`: the bare name lists a call the other only places.
+        // shortcut: a place of a third name's join (`Repo.save load save`) stays beside its row.
+        let rows = self.places_of(&other.symbol);
+        other.unresolved_at.retain(|at| !rows.contains(at));
+        if self.symbol == other.symbol {
+            let rows = other.places_of(&other.symbol);
+            self.unresolved_at.retain(|at| !rows.contains(at));
+        }
         // A term that matched nothing does not decide how the other's rows are shown.
         if self.is_empty() {
             self.result_kind = other.result_kind;
@@ -385,11 +418,13 @@ impl ExploreResult {
             into: &mut Vec<T>,
             other_list: &[T],
             from: Vec<T>,
-            key: impl Fn(&T) -> (String, usize),
+            repeats: bool,
+            same: impl Fn(&T, &T) -> bool,
         ) -> usize {
+            let had = if repeats { into.len() } else { usize::MAX };
             let mut dropped = 0;
             for item in from {
-                if into.iter().chain(other_list).any(|x| key(x) == key(&item)) {
+                if (into.iter().take(had).chain(other_list)).any(|x| same(x, &item)) {
                     dropped += 1;
                 } else {
                     into.push(item);
@@ -397,18 +432,33 @@ impl ExploreResult {
             }
             dropped
         }
-        let dup_types = add(&mut self.types, &[], other.types, |t| {
-            (t.path.clone(), t.start_line)
+        let dup_types = add(&mut self.types, &[], other.types, false, |a, b| {
+            a.start_line == b.start_line && a.path == b.path && a.name == b.name
         });
-        let dup_syms = add(&mut self.defs, &[], other.defs, |d| {
-            (d.path.clone(), d.start_line)
+        let dup_syms = add(&mut self.defs, &[], other.defs, false, |a, b| {
+            a.start_line == b.start_line && a.path == b.path && a.name == b.name
         });
-        let dup_calls = add(&mut self.calls, &self.test_calls, other.calls, |c| {
-            (c.path.clone(), c.line)
-        });
-        let dup_tests = add(&mut self.test_calls, &self.calls, other.test_calls, |c| {
-            (c.path.clone(), c.line)
-        });
+        let same = |a: &CallResult, b: &CallResult| {
+            let label = |c: &CallResult| (c.confidence, c.reason.clone());
+            a.line == b.line && a.path == b.path && (a.asked == b.asked || label(a) == label(b))
+        };
+        // Two calls of one name on one line are two rows, as they are when it is asked alone.
+        let named = |calls: &[CallResult]| calls.iter().all(|c| !c.asked.is_empty());
+        let (named_calls, named_tests) = (named(&other.calls), named(&other.test_calls));
+        let dup_calls = add(
+            &mut self.calls,
+            &self.test_calls,
+            other.calls,
+            named_calls,
+            same,
+        );
+        let dup_tests = add(
+            &mut self.test_calls,
+            &self.calls,
+            other.test_calls,
+            named_tests,
+            same,
+        );
         if !self.symbol.split(' ').any(|t| t == other.symbol) {
             self.unresolved_out += other.unresolved_out;
             self.unresolved_at.extend(other.unresolved_at);

@@ -16857,6 +16857,113 @@ export function c() { return C().render() /*component*/ }
             NoOut("A.f() A.g()", "not found"),
         ],
     },
+    // The signature beside a filler was found: no "not found", and its types are no names.
+    Case {
+        lang: "a-signature-beside-a-filler",
+        files: &[(
+            "k.ts",
+            "class Card { open(a: string) { return a; }\n  close() { this.open('x'); /*use*/ }\n}\n",
+        )],
+        checks: &[
+            Def("Card.open(string) find", "open(a: string)"),
+            Has("Card.open(string) find", "/*use*/", "exact: Card"),
+            Out("Card.open(string) find", "1 def(s), 1 call(s)"),
+            NoOut("Card.open(string) find", "not found"),
+            NoOut("Card.open(string) and", "not found"),
+        ],
+    },
+    // Two names used or defined on one line: each keeps its row, its label and its place.
+    Case {
+        lang: "two-names-on-one-line",
+        files: &[
+            (
+                "a.py",
+                "class Repo:\n    def persist(self, x): pass\n\nclass Other:\n    def persist(self, x): pass\n\ndef load():\n    return 1\n\ndef one(r):\n    r.persist(load())  # both\n\ndef two(r):\n    r.persist(2)\n",
+            ),
+            (
+                "b.ts",
+                "export const lo = 1, hi = 2;\nexport function use() { return hi + lo; /*read*/ }\n",
+            ),
+        ],
+        checks: &[
+            Has("persist load", "# both", "unresolved receiver"),
+            Has("persist load", "# both", "exact: direct call"),
+            Has("load persist", "# both", "unresolved receiver"),
+            Has("load persist", "# both", "exact: direct call"),
+            // The place of one name stays beside the other's row on that line.
+            Out("Repo.persist load", "2 on a receiver of unknown type"),
+            Out("Repo.persist load", "- a.py:11, 14\n"),
+            Out("load Repo.persist", "- a.py:11, 14\n"),
+            NoOut("persist Repo.persist", "## Receiver of unknown type"),
+            Def("lo hi", "const lo"),
+            Out("lo hi", "2 def(s)"),
+            // One label, one row.
+            Out("lo hi", "1 call(s)"),
+        ],
+    },
+    // Lower-case names are a list too; a message, a question and one known word are not.
+    Case {
+        lang: "a-list-of-lower-case-names",
+        files: &[
+            (
+                "a.py",
+                "def load(p): return p\n\ndef persist(p): return p\n\ndef run():\n    persist(1)  # save\n    load(2)  # read\n",
+            ),
+            (
+                "m.ts",
+                "export const s = 'load failed badly';\nexport const t = 'run persist load';\n",
+            ),
+        ],
+        checks: &[
+            Has("load persist nosuch", "# save", "exact: direct call"),
+            Has("load persist nosuch", "# read", "exact: direct call"),
+            Out("load persist nosuch", "> Note: not found: `nosuch`\n"),
+            NoOut("load persist nosuch", "failed badly"),
+            Out("run persist load", "## Matches"),
+            NoOut("how does load persist run", "not found"),
+            NoOut("load persist with nosuch", "not found"),
+            Out(
+                "load persist run aa bb cc dd",
+                "> Note: more than 6 names: scored together",
+            ),
+        ],
+    },
+    // A line the answer lists, and a whole-line comment, are no lines left unsaid.
+    Case {
+        lang: "unclassified-lines-that-are-told-or-comments",
+        files: &[
+            ("app.yaml", "retries: 3\nother: ${retries}\n"),
+            ("r.py", "def retry(cfg):\n    return cfg[\"retries\"]\n"),
+            (
+                "a.sh",
+                "total_up() {\n  echo 1\n}\n# total_up is called below\ntotal_up\n",
+            ),
+            (
+                "p.html",
+                "<!-- grand -->\n<p>grand</p>\n<!-- a --> <b>grand</b>\n",
+            ),
+            ("g.ts", "export function grand() { return 1; }\n"),
+        ],
+        checks: &[
+            Has("retries", "cfg[\"retries\"]", "exact: literal match"),
+            NoOut("retries", "unclassified"),
+            NoOut("total_up", "unclassified"),
+            Out("grand", "2 more line(s) in 1 file(s) mention `grand`"),
+        ],
+    },
+    // Python: a receiver of unknown type may be a `str` or a `dict`.
+    Case {
+        lang: "python-sole-type-with-a-builtins-method",
+        files: &[(
+            "a.py",
+            "class Repo:\n    def strip(self): pass\n    def rename(self): pass\n\ndef one(session):\n    session.strip()  # maybe-str\n    session.rename()  # sole\n",
+        )],
+        checks: &[
+            Not("Repo.strip", "# maybe-str", ""),
+            Out("Repo.strip", "1 on a receiver of unknown type"),
+            Has("Repo.rename", "# sole", "no other type defines the name"),
+        ],
+    },
     // A constraint written over several lines stays on the call's one row.
     Case {
         lang: "go-multi-line-constraint-label",

@@ -114,33 +114,37 @@ impl FileDiff {
 }
 
 impl FileDiff {
-    /// The hunks' old side (as a `Rebuilt`) and new side alone, each line at its number with
-    /// blank lines between hunks.
-    fn sides(&self) -> Option<(Rebuilt, String)> {
+    /// The hunks' old side (as a `Rebuilt`) and new side alone, a blank line for whatever lies
+    /// between hunks, and the old file's line of each line of the old side: a hunk's numbers
+    /// cost no memory.
+    fn sides(&self) -> Option<(Rebuilt, String, Vec<usize>)> {
         let mut old = Rebuilt {
             text: String::new(),
             removed: Vec::new(),
             added: Vec::new(),
         };
         let mut new = String::new();
+        let mut old_lines: Vec<usize> = Vec::new();
         let (mut old_no, mut new_no) = (0usize, 0usize);
         for (old_before, new_before, body) in &self.hunks {
-            while old_no < *old_before {
+            if old_no < *old_before {
                 old.text.push('\n');
-                old_no += 1;
+                old_no = *old_before;
+                old_lines.push(old_no);
             }
-            while new_no < *new_before {
+            if new_no < *new_before {
                 new.push('\n');
-                new_no += 1;
+                new_no = *new_before;
             }
             for line in body.lines() {
                 let (op, text) = line.split_at_checked(1)?;
                 if op != "+" {
                     old_no += 1;
+                    old_lines.push(old_no);
                     old.text.push_str(text);
                     old.text.push('\n');
                     if op == "-" {
-                        old.removed.push((old_no, new_no + 1));
+                        old.removed.push((old_lines.len(), new_no + 1));
                     }
                 }
                 if op != "-" {
@@ -153,7 +157,7 @@ impl FileDiff {
                 }
             }
         }
-        Some((old, new))
+        Some((old, new, old_lines))
     }
 }
 
@@ -869,7 +873,7 @@ pub(super) fn compare_file(
 /// For a diff that does not match its file: the definitions whose first line its hunks remove
 /// and whose new side lacks them, read from the hunks alone.
 pub(super) fn removed_in_hunks(key: &str, file: &FileDiff) -> Option<Compared> {
-    let (rb, new_text) = file.sides()?;
+    let (rb, new_text, old_lines) = file.sides()?;
     let path = Path::new(file.old_path.as_deref().unwrap_or(key));
     let parse = |text: &str| crate::lang::parse_file(path, text.as_bytes());
     let (old, new) = (parse(&rb.text)?, parse(&new_text)?);
@@ -881,6 +885,10 @@ pub(super) fn removed_in_hunks(key: &str, file: &FileDiff) -> Option<Compared> {
             .is_ok()
     };
     c.gone.retain(header);
+    let real = |line: usize| old_lines.get(line.wrapping_sub(1)).copied().unwrap_or(line);
+    for g in &mut c.gone {
+        (g.old.start, g.old.end) = (real(g.old.start), real(g.old.end));
+    }
     c.labels.clear();
     c.added.clear();
     Some(c)
@@ -1496,6 +1504,17 @@ pub(super) fn normalize_diff_header_path(raw: &str, strip: bool) -> Option<Strin
         s.to_string()
     };
     (!norm.is_empty()).then_some(norm)
+}
+
+/// Past any file haluz parses.
+const MAX_HUNK_LINE: usize = 100_000_000;
+
+/// The header of a hunk whose line numbers no source file reaches: the diff is broken.
+pub(super) fn absurd_hunk(diff: &str) -> Option<&str> {
+    diff.lines().find(|l| {
+        parse_hunk_header(l)
+            .is_some_and(|(a, b, c, d)| [a, b, c, d].iter().any(|n| *n > MAX_HUNK_LINE))
+    })
 }
 
 /// Old start, old count, new start and new count.

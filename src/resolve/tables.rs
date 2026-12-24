@@ -77,6 +77,29 @@ pub(super) const TRIVIAL_CALLEE_NAMES: &[&str] = &[
     "as_deref",
 ];
 
+/// The methods of Python's built-in `str`, `dict`, `list` and `set` (library reference, "Built-in
+/// Types"): a receiver of unknown type may be one of them.
+#[rustfmt::skip]
+pub(super) const PY_BUILTIN_METHODS: &[&str] = &[
+    // str
+    "capitalize", "casefold", "center", "count", "encode", "endswith", "expandtabs", "find",
+    "format", "format_map", "index", "isalnum", "isalpha", "isascii", "isdecimal", "isdigit",
+    "isidentifier", "islower", "isnumeric", "isprintable", "isspace", "istitle", "isupper",
+    "join", "ljust", "lower", "lstrip", "maketrans", "partition", "removeprefix",
+    "removesuffix", "replace", "rfind", "rindex", "rjust", "rpartition", "rsplit", "rstrip",
+    "split", "splitlines", "startswith", "strip", "swapcase", "title", "translate", "upper",
+    "zfill",
+    // dict
+    "clear", "copy", "fromkeys", "get", "items", "keys", "pop", "popitem", "setdefault",
+    "update", "values",
+    // list
+    "append", "extend", "insert", "remove", "reverse", "sort",
+    // set
+    "add", "difference", "difference_update", "discard", "intersection",
+    "intersection_update", "isdisjoint", "issubset", "issuperset", "symmetric_difference",
+    "symmetric_difference_update", "union",
+];
+
 /// Spring Data / MyBatis-Plus repositories: the library's own methods are not in the repo, so
 /// `interface Users extends JpaRepository<User, Long>` would leave `users.findById(1).get()`
 /// untyped. (type names, type parameters, (method, return type) over those parameters.)
