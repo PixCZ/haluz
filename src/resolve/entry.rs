@@ -81,7 +81,7 @@ pub(super) fn explore_with_retry(
     // one may be a word of a request (`save method`, `find callers of X`) and keeps the note.
     let words = query.split_whitespace();
     let file = (named_file.as_ref())
-        .map(|(_, f, _)| f.strip_prefix(&root).unwrap_or(f).display().to_string())
+        .map(|(_, f, _)| slashed(f.strip_prefix(&root).unwrap_or(f)))
         .or_else(|| {
             let path = |w: &&str| w.contains(['/', '\\']) && w.contains('.');
             words.clone().find(path).map(str::to_string)
@@ -371,14 +371,7 @@ pub(super) fn explore_scoped(
     {
         let sub_rel = canon
             .strip_prefix(&repo_root)
-            .map(|p| {
-                let s = p.display().to_string();
-                if cfg!(windows) {
-                    s.replace('\\', "/")
-                } else {
-                    s
-                }
-            })
+            .map(slashed)
             .unwrap_or_else(|_| req.path.display().to_string());
         let at_repo_root = || {
             let mut res = explore_at_root(req, &repo_root, None)?;
@@ -451,6 +444,16 @@ pub(super) fn explore_scoped(
 /// it, with no repository-root expansion or prefixing.
 pub(crate) fn explore_in_root(req: &ExploreRequest) -> Result<ExploreResult, String> {
     explore_at_root(req, &req.path, None)
+}
+
+/// One output format on every OS; on Unix `\\` is a legal file-name byte, so it stays.
+pub(crate) fn slashed(path: &Path) -> String {
+    let s = path.display().to_string();
+    if cfg!(windows) {
+        s.replace('\\', "/")
+    } else {
+        s
+    }
 }
 
 /// Path for messages: Windows canonical paths carry a `\\?\` prefix that means nothing to a user.
@@ -734,7 +737,7 @@ pub(super) fn explore_at_root_once(
         })?;
         let mut res = or_text_in_file(res, &rest_req, root, &safe)?;
         // A name not found is asked for again alone, in this file as here.
-        let file = safe.strip_prefix(root).unwrap_or(&safe).display();
+        let file = slashed(safe.strip_prefix(root).unwrap_or(&safe));
         for name in &mut res.missing {
             *name = format!("{file} {name}");
         }
@@ -777,7 +780,7 @@ pub(super) fn explore_at_root_once(
                     "`{trimmed_q}` is {} files; ask for one by its path: {}.",
                     many.len(),
                     many.iter()
-                        .map(|p| p.display().to_string())
+                        .map(|p| slashed(p))
                         .collect::<Vec<_>>()
                         .join(", ")
                 ));
@@ -813,7 +816,7 @@ pub(super) fn explore_at_root_once(
         )
     {
         let found: Vec<String> = (files_named(root, trimmed_q, false).iter())
-            .map(|p| p.display().to_string())
+            .map(|p| slashed(p))
             .collect();
         if !found.is_empty() {
             let session = QuerySession::new(root.to_path_buf());

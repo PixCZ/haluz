@@ -11,7 +11,7 @@ use crate::lang::{all_extensions, for_path, parse_file, parse_files_parallel, wi
 use crate::resolve::{
     CallResult, CalleeDef, DefResult, ExploreRequest, ExploreResult, UNKNOWN_RECEIVER,
     Unclassified, explore_in_root, find_repo_root, for_impact, ident_boundary_pattern,
-    is_broad_directory, is_sql_change, path_under, plain_path, resolve_callees,
+    is_broad_directory, is_sql_change, path_under, plain_path, resolve_callees, slashed,
     with_overload_misses, with_removed_defs,
 };
 use crate::sandbox::{missing_within_root, validate_path_within_root};
@@ -833,13 +833,7 @@ fn change_rank(change: Option<Change>) -> u8 {
 }
 
 fn rel_path_slash(root: &Path, path: &Path) -> String {
-    let rel = path.strip_prefix(root).unwrap_or(path);
-    let s = rel.display().to_string();
-    if cfg!(windows) {
-        s.replace('\\', "/")
-    } else {
-        s
-    }
+    slashed(path.strip_prefix(root).unwrap_or(path))
 }
 
 #[cfg(test)]

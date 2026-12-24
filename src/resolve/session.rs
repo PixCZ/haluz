@@ -744,32 +744,13 @@ impl QuerySession {
     }
 
     pub(super) fn rel_path(&self, path: &Path) -> String {
-        let rel = self.rel_path_native(path);
-        // One output format on every OS; on Unix `\\` is a legal file-name byte, so keep it.
-        if cfg!(windows) {
-            rel.replace('\\', "/")
-        } else {
-            rel
-        }
-    }
-
-    pub(super) fn rel_path_native(&self, path: &Path) -> String {
         if let Ok(rel) = path.strip_prefix(&self.root) {
-            if rel.as_os_str().is_empty() {
-                // The root is a single file.
-                return path.file_name().map_or_else(
-                    || path.to_string_lossy().into_owned(),
-                    |n| n.to_string_lossy().into_owned(),
-                );
-            }
-            return rel.to_string_lossy().into_owned();
+            // The root is a single file.
+            let file = path.file_name().filter(|_| rel.as_os_str().is_empty());
+            return slashed(file.map_or(rel, Path::new));
         }
-        if let Ok(canon_root) = crate::vfs::canonicalize(&self.root)
-            && let Ok(rel) = path.strip_prefix(&canon_root)
-        {
-            return rel.to_string_lossy().into_owned();
-        }
-        path.to_string_lossy().into_owned()
+        let canon = crate::vfs::canonicalize(&self.root).ok();
+        slashed((canon.and_then(|r| path.strip_prefix(r).ok())).unwrap_or(path))
     }
 
     pub(super) fn call_snippet(&self, path: &Path, byte_offset: usize, line: usize) -> String {

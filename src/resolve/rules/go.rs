@@ -11,7 +11,7 @@ use crate::ir::{
 };
 use crate::lang::go::assumed_name;
 use crate::resolve::origin::go_package_clause;
-use crate::resolve::{MAX_SCAN_FILES, QuerySession};
+use crate::resolve::{MAX_SCAN_FILES, QuerySession, slashed};
 use crate::search::{find_candidate_files, regex_escape};
 
 /// Go: a function's first result type, what `x := f()` and `x, err := f()` bind `x` to:
@@ -656,14 +656,14 @@ impl QuerySession {
     /// `store.Item` for `Item` in package `store`), so equal texts are equal types.
     fn go_signature(&self, file: &Path, s: &SymbolDef) -> String {
         let imports = self.files.get(file).map_or(&[][..], |f| &f.imports);
-        let dir = file.parent().and_then(Path::to_str).unwrap_or("");
+        let dir = file.parent().map_or_else(String::new, slashed);
         let ty = |raw: &str| {
             go_type_text(raw, |pkg| {
                 let path = match pkg {
                     Some(p) => {
                         (imports.iter().find(|i| i.local_name == p)).map_or(p, |i| &i.module_path)
                     }
-                    None => dir,
+                    None => &dir,
                 };
                 assumed_name(path).to_string()
             })
