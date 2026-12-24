@@ -10147,3 +10147,206 @@ fn a_path_with_spaces_is_one_word_of_a_query() {
     run(&["-q", &words.join(" ")]);
     assert!(started.elapsed().as_secs() < 20);
 }
+
+/// A link to a file `--exclude` hides opens it to no request that names the link, by whatever
+/// way: a change that only adds a link must not show a reviewer's hidden file. The file named by
+/// its own path is still read.
+#[cfg(unix)]
+#[test]
+fn a_link_named_by_a_request_does_not_open_an_excluded_file() {
+    use std::os::unix::fs::symlink;
+    let fx = TempFixture::new("exclude_named_link");
+    fx.write(".git/HEAD", "");
+    fx.write("priv/a.ts", "export class HRepo { hsave() {} } // MARKER\n");
+    fx.write("src/ok.ts", "export function okFn() {}\n");
+    symlink("../priv/a.ts", fx.path().join("src/flink.ts")).expect("link");
+    symlink("../priv", fx.path().join("src/plink")).expect("link");
+    symlink(".", fx.path().join("self")).expect("link");
+    symlink("ok.ts", fx.path().join("src/oklink.ts")).expect("link");
+    fx.write(
+        "link.diff",
+        "diff --git a/src/flink.ts b/src/flink.ts\nnew file mode 120000\n--- /dev/null\n+++ b/src/flink.ts\n@@ -0,0 +1 @@\n+../priv/a.ts\n\\ No newline at end of file\n",
+    );
+    let diff = fx.path().join("link.diff").display().to_string();
+    let run = |args: &[&str], path: &str| -> String {
+        let out = Command::new(haluz_bin())
+            .args(args)
+            .args(["--exclude", "/priv/", "--path"])
+            .arg(fx.path().join(path))
+            .output()
+            .expect("run haluz");
+        let err = String::from_utf8_lossy(&out.stderr);
+        String::from_utf8_lossy(&out.stdout).into_owned() + &err
+    };
+    for (args, path) in [
+        (&["-q", "src/flink.ts"][..], ""),
+        (&["-q", "src/flink.ts", "--json"], ""),
+        (&["-q", "src/flink.ts:1-2"], ""),
+        (&["-q", "src/flink.ts HRepo"], ""),
+        (&["-q", "src/plink/a.ts:1-1"], ""),
+        (&["-q", "self/priv/a.ts:1-1"], ""),
+        (&["-q", "HRepo"], "src/flink.ts"),
+        (&["-q", "HRepo"], "src/plink/a.ts"),
+        (&["impact", "--diff", &diff], ""),
+        (&["impact", "src/flink.ts:1-1"], ""),
+        (&["impact", "src/plink/a.ts"], ""),
+        (&["impact", "src/flink.ts HRepo"], ""),
+        (&["impact", "HRepo"], "src/flink.ts"),
+    ] {
+        let text = run(args, path).replace("self/priv/a.ts", "");
+        assert!(
+            !text.contains("MARKER") && !text.contains("hsave") && !text.contains("priv/a.ts"),
+            "{args:?} {path}: {text}"
+        );
+        assert!(
+            text.contains("links to a file `--exclude` hides"),
+            "{args:?} {path}: {text}"
+        );
+    }
+    // The file by its own name, and a link to a visible one.
+    for (args, path, shown) in [
+        (&["-q", "priv/a.ts:1-1"][..], "", "MARKER"),
+        (&["-q", "src/../priv/a.ts:1-1"], "", "MARKER"),
+        (&["-q", "HRepo"], "priv/a.ts", "hsave"),
+        (&["impact", "priv/a.ts"], "", "HRepo.hsave"),
+        (&["impact", "HRepo"], "priv/a.ts", "`HRepo` [class]"),
+        (&["-q", "src/oklink.ts:1-1"], "", "okFn"),
+        (&["impact", "src/oklink.ts"], "", "okFn"),
+    ] {
+        let text = run(args, path);
+        assert!(text.contains(shown), "{args:?} {path}: {text}");
+    }
+    // A locked root resolves `path` before the search does.
+    for (path, open) in [
+        ("src/flink.ts", false),
+        ("src/plink/a.ts", false),
+        ("priv/a.ts", true),
+    ] {
+        for query in ["HRepo", "impact HRepo"] {
+            let mut child = Command::new(haluz_bin())
+                .args(["json", "--exclude", "/priv/"])
+                .arg(fx.path())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn haluz json");
+            let mut stdin = child.stdin.take().expect("stdin");
+            let path = fx.path().join(path).display().to_string();
+            writeln!(
+                stdin,
+                "{}",
+                json!({ "id": 1, "query": query, "path": path })
+            )
+            .expect("write");
+            drop(stdin);
+            let out = child.wait_with_output().expect("wait");
+            let text = String::from_utf8_lossy(&out.stdout);
+            let refused = text.contains("links to a file `--exclude` hides");
+            let shown = text.contains("a.ts\"");
+            assert!(refused != open && shown == open, "{query} {path}: {text}");
+        }
+    }
+    // Outside a repository the globs apply from the link's directory, not its target's.
+    std::fs::remove_dir_all(fx.path().join(".git")).expect("remove");
+    symlink("priv/a.ts", fx.path().join("top.ts")).expect("link");
+    for args in [&["-q", "HRepo"][..], &["impact", "HRepo"]] {
+        let text = run(args, "top.ts");
+        assert!(
+            text.contains("links to a file") && !text.contains("hsave"),
+            "{args:?}: {text}"
+        );
+    }
+}
+
+/// A `path` inside an excluded directory shows nothing of it however the glob is written, with a
+/// locked root too, and the answer says why; only a file the request names is read.
+#[test]
+fn a_path_inside_an_excluded_directory_gives_nothing() {
+    let fx = TempFixture::new("exclude_inside");
+    fx.write(".git/HEAD", "");
+    fx.write(
+        "ts/priv/one.ts",
+        "export class HOne { hsave() {} } // MARKER\n",
+    );
+    fx.write("ts/priv/deep/d.ts", "export class HDeep { hsave() {} }\n");
+    fx.write("ts/main.ts", "export function vis() {}\n");
+    let globs = ["priv/", "priv", "/ts/priv/", "ts/priv", "**/priv/**", "ts/"];
+    for glob in globs {
+        for path in ["ts/priv", "ts/priv/deep"] {
+            let dir = fx.path().join(path).display().to_string();
+            for query in ["HOne", "HDeep", "hsave", "impact HOne", "impact HDeep"] {
+                let out = Command::new(haluz_bin())
+                    .args(["-q", query, "--exclude", glob, "--path", &dir])
+                    .output()
+                    .expect("run haluz");
+                let cli = String::from_utf8_lossy(&out.stdout).into_owned()
+                    + &String::from_utf8_lossy(&out.stderr);
+                let mut child = Command::new(haluz_bin())
+                    .args(["json", "--exclude", glob])
+                    .arg(fx.path())
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn haluz json");
+                let mut stdin = child.stdin.take().expect("stdin");
+                writeln!(stdin, "{}", json!({ "id": 1, "query": query, "path": dir }))
+                    .expect("write");
+                drop(stdin);
+                let out = child.wait_with_output().expect("wait");
+                let locked = String::from_utf8_lossy(&out.stdout).into_owned();
+                for text in [cli, locked] {
+                    assert!(
+                        !text.contains("MARKER")
+                            && !text.contains("one.ts")
+                            && !text.contains("d.ts"),
+                        "{glob} {path} {query}: {text}"
+                    );
+                    let why = match glob {
+                        "**/priv/**" => "`--exclude` hid ",
+                        _ => ", where `path` points",
+                    };
+                    assert!(text.contains(why), "{glob} {path} {query}: {text}");
+                }
+            }
+        }
+    }
+    let out = Command::new(haluz_bin())
+        .args(["-q", "one.ts:1-1", "--exclude", "priv/", "--path"])
+        .arg(fx.path().join("ts/priv"))
+        .output()
+        .expect("run haluz");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("MARKER"), "{text}");
+}
+
+/// "No other type defines the name" is not claimed when `--exclude` hid files: one of them may.
+#[test]
+fn an_excluded_file_leaves_a_receiver_of_unknown_type_unlisted() {
+    let fx = TempFixture::new("exclude_sole");
+    fx.write("Mine.java", "class Mine { void save(int n) {} }\n");
+    fx.write(
+        "gen/Client.java",
+        "class Client { void save(int n) {} static Client make() { return null; } }\n",
+    );
+    fx.write(
+        "Use.java",
+        "class Use {\n    void a() {\n        var c = Client.make();\n        c.save(1);\n    }\n}\n",
+    );
+    let run = |exclude: &str| {
+        let out = Command::new(haluz_bin())
+            .args(["-q", "Mine.save", "--exclude", exclude, "--path"])
+            .arg(fx.path())
+            .output()
+            .expect("run haluz");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let sole = "no other type defines the name";
+    let text = run("gen/");
+    assert!(!text.contains(sole), "{text}");
+    // Nothing hidden and no such type anywhere: the row stands.
+    std::fs::remove_dir_all(fx.path().join("gen")).expect("remove");
+    let text = run("gen/");
+    assert!(text.contains(sole), "{text}");
+}

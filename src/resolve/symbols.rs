@@ -588,8 +588,12 @@ impl QuerySession {
             let family = |o: &str, ci| {
                 set_contains(&exact_types, o, ci) || set_contains(&hierarchy_types, o, ci)
             };
-            let rivals =
-                self.rival_langs(names, &defs, arg_types.is_some(), twins.as_ref(), family);
+            // A type `--exclude` hides may define the name too.
+            let rivals = (crate::vfs::exclude_note().is_none())
+                .then(|| {
+                    self.rival_langs(names, &defs, arg_types.is_some(), twins.as_ref(), family)
+                })
+                .flatten();
             let only = |c: &MatchedCall| {
                 let lang = self.files.get(&c.path).map(|f| f.lang);
                 (rivals.as_ref().zip(lang)).is_some_and(|(r, l)| !r.iter().any(|&r| l.can_call(r)))

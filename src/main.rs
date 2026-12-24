@@ -624,7 +624,14 @@ fn build_explore_request(
                 None => vfs::current_dir(),
             });
     let root = match locked_root {
-        Some(locked) => validate_path_within_root(&target, locked)?,
+        Some(locked) => {
+            let safe = validate_path_within_root(&target, locked)?;
+            // Resolved, `safe` no longer tells that a link named it.
+            if vfs::is_file(&safe) {
+                vfs::check_named(&target, &safe, locked)?;
+            }
+            safe
+        }
         None => target,
     };
     Ok(ExploreRequest {

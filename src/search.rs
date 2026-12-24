@@ -812,9 +812,9 @@ thread_local! {
     static PINNED_FILE: Cell<Option<PathBuf>> = const { Cell::new(None) };
 }
 
-/// Runs `f` with `file` pinned: the candidate searches inside it list `file` when it matches.
+/// Runs `f` with `file` pinned: the candidate searches inside it list `file` when it matches,
+/// one `--exclude` hides only when `vfs::name_file` took it.
 pub fn with_pinned_file<R>(file: &Path, f: impl FnOnce() -> R) -> R {
-    crate::vfs::name_file(file);
     let prev = PINNED_FILE.replace(Some(file.to_path_buf()));
     let res = f();
     PINNED_FILE.set(prev);

@@ -74,7 +74,7 @@ pub(super) fn explore_with_retry(
     // A named file's path is no words of the query, with spaces either.
     let root = crate::vfs::canonicalize(&req.path).unwrap_or_else(|_| req.path.clone());
     let named_file = split_file_token(req.query.trim(), &root);
-    let query = (named_file.as_ref()).map_or(req.query.trim(), |(_, rest)| rest.as_str());
+    let query = (named_file.as_ref()).map_or(req.query.trim(), |(.., rest)| rest.as_str());
     let skipped: Vec<String> = match res.result_kind {
         ResultKind::TextMatches => Vec::new(),
         _ => (skipped_fillers(query).into_iter())
@@ -86,7 +86,7 @@ pub(super) fn explore_with_retry(
     // one may be a word of a request (`save method`, `find callers of X`) and keeps the note.
     let words = query.split_whitespace();
     let file = (named_file.as_ref())
-        .map(|(f, _)| f.strip_prefix(&root).unwrap_or(f).display().to_string())
+        .map(|(_, f, _)| f.strip_prefix(&root).unwrap_or(f).display().to_string())
         .or_else(|| {
             let path = |w: &&str| w.contains(['/', '\\']) && w.contains('.');
             words.clone().find(path).map(str::to_string)
@@ -330,6 +330,7 @@ pub(super) fn explore_scoped(
             .unwrap_or("file")
             .to_string();
         if is_broad_directory(parent) {
+            crate::vfs::name_file(&req.path, &canon, &canon)?;
             // A file directly in `$HOME` or `/`: scan just that file, as before expansion existed.
             let mut res = explore_at_root(req, &canon, Some(&canon))?;
             if !res.outline {
@@ -354,6 +355,7 @@ pub(super) fn explore_scoped(
             expanded_root = parent.to_path_buf();
         }
         // Pinned: the named file counts even when `--exclude` or an ignore rule hides it.
+        crate::vfs::name_file(&req.path, &canon, &expanded_root)?;
         let mut res = crate::search::with_pinned_file(&canon, || {
             explore_at_root(req, &expanded_root, Some(&canon))
         })?;
@@ -607,9 +609,9 @@ fn or_text_in_file(
 pub(crate) const MAX_PATH_WORDS: usize = 32;
 
 /// The first word of `q` outside quotes, or run of words (`db/Stored Procedures/a.sql`), that
-/// names an existing source file under `root`, and the rest of the query in its order. None when
-/// there is no such word or nothing beside it.
-fn split_file_token(q: &str, root: &Path) -> Option<(PathBuf, String)> {
+/// names an existing source file under `root` (as named and resolved), and the rest of the query
+/// in its order. None when there is no such word or nothing beside it.
+fn split_file_token(q: &str, root: &Path) -> Option<(PathBuf, PathBuf, String)> {
     let mut at = 0;
     while let Some(skip) = q[at..].find(|c: char| !c.is_whitespace()) {
         let start = at + skip;
@@ -636,11 +638,11 @@ fn split_file_token(q: &str, root: &Path) -> Option<(PathBuf, String)> {
             (for_path(Path::new(run)).is_some() && crate::vfs::is_file(&file))
                 .then(|| validate_path_within_root(&file, root).ok())
                 .flatten()
-                .map(|safe| (safe, e))
+                .map(|safe| (file, safe, e))
         });
-        if let Some((safe, e)) = named {
+        if let Some((file, safe, e)) = named {
             let rest = format!("{} {}", q[..start].trim_end(), q[e..].trim_start());
-            return (!rest.trim().is_empty()).then(|| (safe, rest.trim().to_string()));
+            return (!rest.trim().is_empty()).then(|| (file, safe, rest.trim().to_string()));
         }
         at = end;
     }
@@ -660,7 +662,8 @@ pub(super) fn explore_at_root_once(
         && (crate::vfs::is_file(&root.join(trimmed_q))
             || orig_parent.is_some_and(|p| crate::vfs::is_file(&p.join(trimmed_q))));
     // `src/app.go Type.run Type.stop`: an existing source file and what to look up in it.
-    if !spaced_file && let Some((safe, rest)) = split_file_token(trimmed_q, root) {
+    if !spaced_file && let Some((asked, safe, rest)) = split_file_token(trimmed_q, root) {
+        crate::vfs::name_file(&asked, &safe, root)?;
         let rest_req = ExploreRequest {
             query: rest,
             path: req.path.clone(),
@@ -836,7 +839,7 @@ pub(super) fn explore_at_root_once(
         if crate::vfs::exists(&candidate) {
             let safe_path = validate_path_within_root(&candidate, root)?;
             if crate::vfs::is_file(&safe_path) && for_path(&safe_path).is_some() {
-                crate::vfs::name_file(&safe_path);
+                crate::vfs::name_file(&candidate, &safe_path, root)?;
                 let mut session = QuerySession::new(root.to_path_buf());
                 return session.explore_file_outline(
                     &req.query,

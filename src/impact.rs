@@ -17,7 +17,7 @@ use crate::resolve::{
 use crate::sandbox::{missing_within_root, validate_path_within_root};
 use crate::search::{
     cancelled, find_candidate_files, is_non_prod_path, mentioned_words, prescan_patterns,
-    with_scan_cache, word_pattern,
+    with_pinned_file, with_scan_cache, word_pattern,
 };
 use crate::text::{has_word, is_ident, word_hits};
 use crate::vfs;
@@ -357,7 +357,22 @@ pub fn analyze_impact_with_ceiling(
     let exts = all_extensions();
     vfs::with_query_cache(|| {
         vfs::set_query_root(&root);
-        let mut res = with_scan_cache(&root, &exts, || analyze_at_root(req, &root, ceiling))?;
+        let run = || with_scan_cache(&root, &exts, || analyze_at_root(req, &root, ceiling));
+        // A `path` naming a file names it as a query does.
+        let file = vfs::canonicalize(&req.path)
+            .ok()
+            .filter(|p| vfs::is_file(p));
+        let res = match &file {
+            Some(file) => {
+                vfs::name_file(&req.path, file, &root)?;
+                with_pinned_file(file, run)
+            }
+            None => run(),
+        };
+        let mut res = res.map_err(|e| match vfs::exclude_note() {
+            Some(note) => format!("{e} ({note})"),
+            None => e,
+        })?;
         res.notes.extend(vfs::exclude_note());
         Ok(res)
     })
