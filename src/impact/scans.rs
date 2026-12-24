@@ -321,17 +321,7 @@ pub(super) fn own_literals(seed: &TargetSeed, root: &Path, lang: Option<LangId>)
     let name = seed.query_name.as_str();
     (literal_lines(&src, name, rust).into_iter())
         .filter(|&(line, _)| !is_inside_seed(seed, rel, line))
-        .map(|(line, l)| CallerRef {
-            path: rel.clone(),
-            line,
-            enclosing: String::new(),
-            depth: 1,
-            via: None,
-            confidence: "exact",
-            reason: "new".to_string(),
-            snippet: format::trim_snippet(l),
-            outside_diff: false,
-        })
+        .map(|(line, l)| CallerRef::at(rel, line, "new", l))
         .collect()
 }
 
@@ -422,15 +412,14 @@ pub(super) fn member_literals(
                 continue;
             }
             out.push(CallerRef {
-                path: path.clone(),
-                line: at,
                 enclosing: enclosing.clone(),
-                depth: 1,
-                via: None,
-                confidence: "exact",
-                reason: "literal key".to_string(),
-                snippet: format::trim_snippet(src.lines().nth(at - 1).unwrap_or("")),
-                outside_diff: !changed.is_empty() && !changed.contains(&path),
+                outside_diff: outside(changed, &path),
+                ..CallerRef::at(
+                    &path,
+                    at,
+                    "literal key",
+                    src.lines().nth(at - 1).unwrap_or(""),
+                )
             });
         }
     }
@@ -559,15 +548,8 @@ pub(super) fn use_lines(
             within |= t.starts_with("use ");
             if within && has_word(l, name) {
                 out.push(CallerRef {
-                    path: path.clone(),
-                    line: i + 1,
-                    enclosing: String::new(),
-                    depth: 1,
-                    via: None,
-                    confidence: "exact",
-                    reason: "import".to_string(),
-                    snippet: format::trim_snippet(l),
-                    outside_diff: !changed.is_empty() && !changed.contains(&path),
+                    outside_diff: outside(changed, &path),
+                    ..CallerRef::at(&path, i + 1, "import", l)
                 });
             }
             within &= !l.contains(';');

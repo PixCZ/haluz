@@ -160,6 +160,57 @@ pub struct TestRef {
     pub snippet: String,
 }
 
+impl CallerRef {
+    /// A use at `path:line` found by its text.
+    fn at(path: &str, line: usize, reason: &str, row: &str) -> Self {
+        Self {
+            path: path.to_string(),
+            line,
+            enclosing: String::new(),
+            depth: 1,
+            via: None,
+            confidence: "exact",
+            reason: reason.to_string(),
+            snippet: format::trim_snippet(row),
+            outside_diff: false,
+        }
+    }
+
+    /// A call `depth` hops from the change, reached through `via`.
+    fn of(c: CallResult, depth: usize, via: Option<&str>, changed: &HashSet<String>) -> Self {
+        Self {
+            outside_diff: outside(changed, &c.path),
+            path: c.path,
+            line: c.line,
+            enclosing: c.enclosing,
+            depth,
+            via: via.map(str::to_string),
+            confidence: c.confidence,
+            reason: c.reason,
+            snippet: c.snippet,
+        }
+    }
+}
+
+/// Whether `path` is none of the `changed` files, when there are any.
+fn outside(changed: &HashSet<String>, path: &str) -> bool {
+    !changed.is_empty() && !changed.contains(path)
+}
+
+impl From<CallerRef> for TestRef {
+    fn from(c: CallerRef) -> Self {
+        Self {
+            path: c.path,
+            line: c.line,
+            enclosing: c.enclosing,
+            depth: c.depth,
+            via: c.via,
+            confidence: c.confidence,
+            snippet: c.snippet,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ChangedTestRef {
     pub path: String,

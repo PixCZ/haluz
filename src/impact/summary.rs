@@ -183,32 +183,20 @@ fn add_implementors(
                 continue;
             }
             sites.push((true, (c.path.clone(), c.line)));
-            impact.tests.push(TestRef {
-                path: c.path,
-                line: c.line,
-                enclosing: c.enclosing,
-                depth: 1,
-                via: None,
+            impact.tests.push(TestRef::from(CallerRef {
                 confidence: "possible",
-                snippet: c.snippet,
-            });
+                ..CallerRef::of(c, 1, None, changed_file_set)
+            }));
         } else {
             impact.total_direct += 1;
             if impact.direct_callers.len() >= max_results {
                 continue;
             }
             sites.push((false, (c.path.clone(), c.line)));
-            let outside_diff = !changed_file_set.is_empty() && !changed_file_set.contains(&c.path);
             impact.direct_callers.push(CallerRef {
-                path: c.path,
-                line: c.line,
-                enclosing: c.enclosing,
-                depth: 1,
-                via: None,
                 confidence: "possible",
                 reason: MAY_CONVERT.to_string(),
-                snippet: c.snippet,
-                outside_diff,
+                ..CallerRef::of(c, 1, None, changed_file_set)
             });
         }
     }

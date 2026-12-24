@@ -75,15 +75,7 @@ pub(super) fn init_targets(
                 for c in keys {
                     let key = (c.path.clone(), c.line, String::new());
                     if is_non_prod_path(Path::new(&c.path)) {
-                        state.test_map.entry(key).or_insert_with(|| TestRef {
-                            path: c.path,
-                            line: c.line,
-                            enclosing: c.enclosing,
-                            depth: 1,
-                            via: None,
-                            confidence: c.confidence,
-                            snippet: c.snippet,
-                        });
+                        state.test_map.entry(key).or_insert_with(|| c.into());
                     } else {
                         state.prod_map.entry(key).or_insert(c);
                     }
@@ -416,33 +408,20 @@ pub(super) fn add_mentions(
                 continue;
             }
             left -= 1;
-            let snippet = format::trim_snippet(row);
+            let reason = match home_accesses {
+                true => "read off its owner in its own file",
+                false => UNRESOLVED_MENTION,
+            };
+            let mention = CallerRef {
+                confidence: "possible",
+                outside_diff: outside(changed, &path),
+                ..CallerRef::at(&path, line, reason, row)
+            };
             let key = (path.clone(), line, String::new());
             if is_non_prod_path(Path::new(&path)) {
-                state.test_map.entry(key).or_insert_with(|| TestRef {
-                    path: path.clone(),
-                    line,
-                    enclosing: String::new(),
-                    depth: 1,
-                    via: None,
-                    confidence: "possible",
-                    snippet,
-                });
+                (state.test_map.entry(key)).or_insert_with(|| mention.into());
             } else {
-                state.prod_map.entry(key).or_insert_with(|| CallerRef {
-                    path: path.clone(),
-                    line,
-                    enclosing: String::new(),
-                    depth: 1,
-                    via: None,
-                    confidence: "possible",
-                    reason: match home_accesses {
-                        true => "read off its owner in its own file".to_string(),
-                        false => UNRESOLVED_MENTION.to_string(),
-                    },
-                    snippet,
-                    outside_diff: !changed.is_empty() && !changed.contains(&path),
-                });
+                state.prod_map.entry(key).or_insert(mention);
             }
         }
     }
@@ -774,17 +753,10 @@ pub(super) fn init_target_bfs(
         }
         let key = (c.path.clone(), c.line, c.enclosing.clone());
         if c.is_test {
-            test_map.entry(key).or_insert_with(|| TestRef {
-                path: c.path,
-                line: c.line,
-                enclosing: c.enclosing,
-                depth: 1,
-                via: None,
-                confidence: c.confidence,
-                snippet: c.snippet,
-            });
+            test_map
+                .entry(key)
+                .or_insert_with(|| CallerRef::of(c, 1, None, changed_file_set).into());
         } else {
-            let outside_diff = !changed_file_set.is_empty() && !changed_file_set.contains(&c.path);
             let passive_type_mention =
                 is_type_target && matches!(c.reason.as_str(), "return" | "param" | "local");
             // A receiver of unknown type is a guess: its callers are not the change's.
@@ -795,17 +767,9 @@ pub(super) fn init_target_bfs(
             if can_expand {
                 frontier.push((c.enclosing.clone(), c.path.clone()));
             }
-            prod_map.entry(key).or_insert_with(|| CallerRef {
-                path: c.path,
-                line: c.line,
-                enclosing: c.enclosing,
-                depth: 1,
-                via: None,
-                confidence: c.confidence,
-                reason: c.reason,
-                snippet: c.snippet,
-                outside_diff,
-            });
+            prod_map
+                .entry(key)
+                .or_insert_with(|| CallerRef::of(c, 1, None, changed_file_set));
         }
     }
 
@@ -918,15 +882,8 @@ fn removed_type_receivers(
         };
         if !(receivers.iter()).any(|r| (&r.path, r.line) == (&d.path, line)) {
             receivers.push(CallerRef {
-                path: d.path.clone(),
-                line,
                 enclosing,
-                depth: 1,
-                via: None,
-                confidence: "exact",
-                reason: reason.to_string(),
-                snippet: format::trim_snippet(&snippet),
-                outside_diff: false,
+                ..CallerRef::at(&d.path, line, reason, &snippet)
             });
         }
     }
@@ -1009,17 +966,10 @@ pub(super) fn apply_hop_calls(
         }
         let key = (c2.path.clone(), c2.line, c2.enclosing.clone());
         if c2.is_test {
-            state.test_map.entry(key).or_insert_with(|| TestRef {
-                path: c2.path.clone(),
-                line: c2.line,
-                enclosing: c2.enclosing.clone(),
-                depth: hop,
-                via: Some(caller_sym.to_string()),
-                confidence: c2.confidence,
-                snippet: c2.snippet.clone(),
+            state.test_map.entry(key).or_insert_with(|| {
+                CallerRef::of(c2.clone(), hop, Some(caller_sym), changed_file_set).into()
             });
         } else {
-            let outside_diff = !changed_file_set.is_empty() && !changed_file_set.contains(&c2.path);
             let can_expand = hop < max_depth
                 && !c2.reason.starts_with(UNKNOWN_RECEIVER)
                 && is_expandable_caller(&c2.enclosing, c2.confidence)
@@ -1029,16 +979,8 @@ pub(super) fn apply_hop_calls(
             if can_expand {
                 state.frontier.push((c2.enclosing.clone(), c2.path.clone()));
             }
-            state.prod_map.entry(key).or_insert_with(|| CallerRef {
-                path: c2.path.clone(),
-                line: c2.line,
-                enclosing: c2.enclosing.clone(),
-                depth: hop,
-                via: Some(caller_sym.to_string()),
-                confidence: c2.confidence,
-                reason: c2.reason.clone(),
-                snippet: c2.snippet.clone(),
-                outside_diff,
+            state.prod_map.entry(key).or_insert_with(|| {
+                CallerRef::of(c2.clone(), hop, Some(caller_sym), changed_file_set)
             });
         }
     }
