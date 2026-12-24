@@ -456,14 +456,14 @@ impl QuerySession {
         // A module-level constant or variable (`RATE`, `conf.MAX_RETRY`): only then, so function,
         // type and member queries pay nothing.
         let mut unsearched_lang = None;
-        let mut unplaced = 0;
+        let mut unplaced = Vec::new();
         if field_query {
             calls.extend(self.sql_column_uses(&candidates, symbol, owner_type, &field_defs));
         }
         if field_query && owner_type.is_none() {
             let (unexplained, lang) =
                 self.match_module_name_uses(&candidates, symbol, &field_defs, &mut calls);
-            filtered_out += unexplained;
+            filtered_out += unexplained.len();
             unplaced = unexplained;
             unsearched_lang = lang;
         }
@@ -484,6 +484,7 @@ impl QuerySession {
             Some('.') => Some(false),
             _ => None,
         };
+        let mut other_kind = Vec::new();
         if let Some(want_tag) = want_tag.filter(|_| owner_type.is_none()) {
             calls.retain(|c| {
                 let template = self.files.get(&c.path).filter(|f| f.lang == LangId::Html);
@@ -492,7 +493,11 @@ impl QuerySession {
                     .filter(|s| s.line == c.line && s.callee_name == symbol)
                     .map(|s| src.and_then(|b| b.get(s.byte_offset.wrapping_sub(1))) == Some(&b'<'))
                     .peekable();
-                tags.peek().is_none() || tags.any(|tag| tag == want_tag)
+                let keep = tags.peek().is_none() || tags.any(|tag| tag == want_tag);
+                if !keep {
+                    other_kind.push((c.path.clone(), c.line));
+                }
+                keep
             });
         }
 
@@ -525,8 +530,26 @@ impl QuerySession {
                 ResultKind::Calls,
             )
             .with_callee_defs(callee_defs, domain_callees);
-        res.unresolved_out = unresolved_at.len() + unplaced;
+        res.unresolved_out = unresolved_at.len() + unplaced.len();
+        let mut left = self.unclassified(symbol, &defs, &[], &calls);
+        self.account_judged_calls(&mut left, symbol, &candidates, &defs);
+        for (path, line) in unresolved_at.iter().chain(&unplaced) {
+            left.account(path, *line);
+        }
+        for (path, line) in &other_kind {
+            left.restore(path, *line);
+        }
+        res.unclassified = vec![left];
         res.unresolved_at = (unresolved_at.iter())
+            .map(|(p, line)| (self.rel_path(p), *line))
+            .collect();
+        let in_test = |(path, line): &&(PathBuf, usize)| {
+            let symbols = self.files.get(path).map_or(&[][..], |f| &f.symbols);
+            symbols.iter().any(|s| {
+                s.kind == SymbolKind::Test && (s.span.start_line..=s.span.end_line).contains(line)
+            })
+        };
+        res.unresolved_in_tests = (unresolved_at.iter().filter(in_test))
             .map(|(p, line)| (self.rel_path(p), *line))
             .collect();
         res.uses_note = unsearched_lang.map(|l| {
@@ -649,6 +672,8 @@ impl QuerySession {
             MAX_SYMBOL_ONLY_FILES,
         )?;
         self.note_truncated(scan.truncated_files);
+        let naming = scan.owner_and_symbol.iter().chain(&scan.symbol_only);
+        self.naming = (naming.cloned().collect(), scan.truncated_files > 0);
         let both = scan.owner_and_symbol.iter();
         self.rule_scan = Some(both.chain(&scan.owner_only).cloned().collect());
         self.index_source_files(scan.source_files);
@@ -1009,6 +1034,7 @@ impl QuerySession {
         self.extra_walks_remaining = usize::from(resolve_args);
         let scan = self.search_ident(symbol, MAX_SCAN_FILES)?;
         self.note_truncated(scan.total_matched.saturating_sub(scan.files.len()));
+        self.naming = (scan.files.clone(), scan.total_matched > scan.files.len());
         let mut candidates = scan.files;
         self.load_files_parallel(&candidates);
         let pascal = pascal_case(symbol);

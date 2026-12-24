@@ -359,9 +359,12 @@ impl ImpactResult {
                 format!("; {n} more call(s) of that name on a receiver of unknown type not counted")
             }
         };
+        let unclassified = (t.unclassified.as_ref())
+            .and_then(|u| u.note("that name"))
+            .map_or(String::new(), |note| format!("; {note}"));
         let _ = writeln!(
             out,
-            "\n## Target: `{}` [{}{change}]{loc} — {} direct, {} transitive, {tests}{unresolved}",
+            "\n## Target: `{}` [{}{change}]{loc} — {} direct, {} transitive, {tests}{unresolved}{unclassified}",
             t.target, t.kind, t.total_direct, t.total_transitive
         );
         let mark = |c: &CallerRef| match in_change {

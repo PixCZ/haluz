@@ -7676,6 +7676,146 @@ fn unknown_receiver_calls_are_listed_by_file() {
     assert!(text.contains(section), "{text}");
 }
 
+/// Lines that name the symbol and got no row are counted, so that `0 call(s)` never stands alone.
+#[test]
+fn lines_no_row_speaks_for_are_counted() {
+    let fx = TempFixture::new("unclassified");
+    fx.write(
+        "a.go",
+        "package a\n\ntype Fn func(string)\n\n// handleReq in a comment\nfunc handleReq(s string) {}\n\nvar routes = map[string]Fn{\"a\": handleReq}\nvar list = []Fn{handleReq}\n\nfunc run() {\n\thandleReq(\"x\")\n\tf := handleReq\n\tf(\"y\")\n\tcalled()\n}\n\nfunc idleReq(s string) {}\n\nfunc called() {}\n",
+    );
+    fx.write(
+        "b.go",
+        "package a\n\nvar other = []Fn{handleReq}\nvar idles = []Fn{idleReq}\n",
+    );
+    let handle = "> Note: 4 more line(s) in 2 file(s) mention `handleReq`, unclassified; try \"handleReq\"\n";
+    let idle =
+        "> Note: 1 more line(s) in 1 file(s) mention `idleReq`, unclassified; try \"idleReq\"\n";
+    let text = run_explore(fx.path(), "idleReq");
+    assert!(
+        text.contains("1 def(s), 0 call(s)") && text.contains(idle),
+        "{text}"
+    );
+    // The definition, the call and the comment are no part of the count.
+    let text = run_explore(fx.path(), "handleReq");
+    assert!(
+        text.contains("1 def(s), 1 call(s)") && text.contains(handle),
+        "{text}"
+    );
+    let text = run_explore(fx.path(), "called");
+    assert!(
+        text.contains("1 call(s)") && !text.contains("unclassified"),
+        "{text}"
+    );
+    // A list has a note per name.
+    let text = run_explore(fx.path(), "handleReq idleReq");
+    assert!(text.contains(&format!("{handle}{idle}")), "{text}");
+
+    let res = haluz::impact::run_impact_query("impact idleReq", fx.path(), 50, None)
+        .expect("impact query succeeds");
+    let t = &res.targets[0];
+    assert_eq!(
+        (t.unclassified_lines, t.unclassified_files),
+        (1, 1),
+        "{res:?}"
+    );
+    assert_eq!(res.blast_radius, "low", "{res:?}");
+    let text = res.format_text();
+    let said = "; 1 more line(s) in 1 file(s) mention that name, unclassified; try \"idleReq\"\n";
+    assert!(text.contains(said), "{text}");
+}
+
+/// A place under `## Receiver of unknown type` and a call counted as another type's are said
+/// already; `--json` and the worker have the count of the rest.
+#[test]
+fn a_place_already_told_is_not_unclassified() {
+    let fx = TempFixture::new("unclassified_json");
+    fx.write(
+        "a.ts",
+        "export class A {\n  gone(x: number) {}\n}\nexport class B {\n  gone(x: number) {}\n}\n",
+    );
+    fx.write(
+        "u.ts",
+        "import { B } from \"./a\";\nexport function u(a: any, b: B) {\n  a.gone(1);\n  b.gone(2);\n  log(\"gone\");\n}\n",
+    );
+    let root = fx.path().display().to_string();
+    let cli = Command::new(haluz_bin())
+        .args(["-q", "A.gone", "--json", "--path", &root])
+        .output()
+        .expect("run haluz");
+    let val: Value = serde_json::from_slice(&cli.stdout).expect("json");
+    assert_eq!(val["unresolved_out"], 1, "{val}");
+    assert_eq!(val["filtered_out"], 2, "{val}");
+    // The string; `B.gone` where it is defined is B's own member, not a use left unsaid.
+    assert_eq!(val["unclassified_out"], 1, "{val}");
+    assert_eq!(val["unclassified_files"], 1, "{val}");
+}
+
+/// Only what the answer shows or counts is accounted for: not a mention in the definition's body,
+/// a template's row of the other kind, nor code beside a configuration key.
+#[test]
+fn a_dropped_row_leaves_its_line_unclassified() {
+    let fx = TempFixture::new("unclassified_dropped");
+    fx.write(
+        "m.py",
+        "def shadow_it():\n    print(\"shadow_it\")\n\ndef go(settings):\n    return settings.retry_max\n",
+    );
+    fx.write("conf/app.yml", "retry_max: 3\n");
+    fx.write(
+        "a.html",
+        "<user-card></user-card>\n<div class=\"user-card\"></div>\n",
+    );
+    fx.write(
+        "t.ts",
+        "export class A {\n  save() {}\n}\nexport class B {\n  save() {}\n}\nlog(\"save\");\n",
+    );
+    for (query, lines) in [
+        ("shadow_it", 1),
+        ("retry_max", 1),
+        (".user-card", 1),
+        ("A.save", 1),
+        ("A.save B.save", 1),
+    ] {
+        let text = run_explore(fx.path(), query);
+        let note = format!("> Note: {lines} more line(s) in 1 file(s) mention `");
+        assert!(text.contains(&note), "{query}: {text}");
+    }
+}
+
+/// Calls on a receiver of unknown type may be callers: they raise the level as callers do.
+#[test]
+fn impact_level_counts_calls_whose_receiver_type_is_unknown() {
+    let level = |file: &str, calls: usize| {
+        let fx = TempFixture::new("impact_level_unknown");
+        fx.write("a.ts", "export class A {\n  gone(x: number) {}\n}\n");
+        let body = "  a.gone(1);\n".repeat(calls);
+        fx.write(file, &format!("export function u(a: any) {{\n{body}}}\n"));
+        let res = haluz::impact::run_impact_query("impact A.gone", fx.path(), 50, None)
+            .expect("impact query succeeds");
+        let t = &res.targets[0];
+        assert_eq!((t.total_direct, t.unresolved_calls), (0, calls), "{res:?}");
+        res.blast_radius
+    };
+    assert_eq!(level("u.ts", 5), "low");
+    assert_eq!(level("u.ts", 6), "medium");
+    assert_eq!(level("u.ts", 21), "high");
+    assert_eq!(level("u.test.ts", 21), "low");
+
+    // Rust's tests sit in the source file.
+    let fx = TempFixture::new("impact_level_inline_tests");
+    let calls = "        x.gone_by();\n".repeat(21);
+    fx.write(
+        "src/lib.rs",
+        &format!(
+            "pub struct A;\nimpl A {{\n    pub fn gone_by(&self) {{}}\n}}\npub struct B;\nimpl B {{\n    pub fn gone_by(&self) {{}}\n}}\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn t() {{\n        let x = other::make();\n{calls}    }}\n}}\n"
+        ),
+    );
+    let res = haluz::impact::run_impact_query("impact A.gone_by", fx.path(), 50, None)
+        .expect("impact query succeeds");
+    assert_eq!(res.targets[0].unresolved_calls, 21, "{res:?}");
+    assert_eq!(res.blast_radius, "low", "{res:?}");
+}
+
 /// `--json`, the worker and `--rows` give the places the text answer lists.
 #[test]
 fn unknown_receiver_places_reach_json_and_rows() {
@@ -7712,6 +7852,8 @@ fn unknown_receiver_places_reach_json_and_rows() {
         assert_eq!(val["unresolved_at"], places, "{val}");
         assert_eq!(val["unresolved_out"], 4, "{val}");
         assert_eq!(val["filtered_out"], 4, "{val}");
+        assert_eq!(val["unclassified_out"], 0, "{val}");
+        assert_eq!(val["unclassified_files"], 0, "{val}");
     }
     assert_eq!(
         run(&["-q", "A.gone", "--rows", "--path", &root], ""),

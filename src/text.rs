@@ -1,6 +1,6 @@
 //! Plain-text helpers shared by the resolver and impact analysis: whole-word hits and lines.
 
-use crate::ir::eq_ignore_case;
+use crate::ir::{LangId, eq_ignore_case};
 
 /// A character of an identifier: a letter of any script, a digit or `_`.
 pub fn is_ident(c: char) -> bool {
@@ -44,6 +44,28 @@ pub fn word_hits<'t>(
 /// Whether `line` holds `name` as a whole word.
 pub fn has_word(line: &str, name: &str) -> bool {
     word_hits(line, name, false, false).next().is_some()
+}
+
+/// Whether the trimmed line `t` is a whole comment line in `lang`.
+pub(crate) fn is_comment(t: &str, lang: LangId) -> bool {
+    use LangId::*;
+    let starts = |ps: &[&str]| ps.iter().any(|p| t.starts_with(p));
+    // A block comment's ` * text`, `*/`; `*x = 5;` dereferences.
+    let block = || starts(&["//", "/*", "* ", "*\t", "*/"]) || t == "*";
+    match lang {
+        VisualBasic => {
+            t.starts_with('\'') || t.get(..4).is_some_and(|w| w.eq_ignore_ascii_case("rem "))
+        }
+        // `{$IFDEF X}` and `(*$R+*)` are compiler directives.
+        Pascal => starts(&["//", "{", "(*"]) && !starts(&["{$", "(*$"]),
+        Sql => t.starts_with("--") || block(),
+        Lua => t.starts_with("--"),
+        Python | Ruby | Elixir => t.starts_with('#'),
+        // PHP 8 attributes are `#[..]`.
+        Php => block() || (t.starts_with('#') && !t.starts_with("#[")),
+        // C-like: `#` starts a directive or an attribute.
+        _ => block(),
+    }
 }
 
 /// The byte offset where 1-based `line` starts in `src`.

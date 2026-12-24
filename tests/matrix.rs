@@ -1012,6 +1012,39 @@ test "saves" {
 /// Go interface methods and package-qualified types, module constants in outlines, and
 /// queries by an import alias.
 const GAPS: &[Case] = &[
+    // A use no row speaks for is counted: values, getter reads, a property's accesses.
+    Case {
+        lang: "unclassified-lines",
+        files: &[
+            (
+                "a.rs",
+                "pub fn r_item(x: u32) -> u32 { x }\npub fn r_used(x: u32) -> u32 { x }\nstatic TABLE: &[fn(u32) -> u32] = &[r_item];\nfn r1() {\n    let f = r_item;\n    f(r_used(1));\n}\n",
+            ),
+            (
+                "a.dart",
+                "enum DKind {\n  phone;\n  String get dicon => name;\n}\nString d1(DKind k) => k.dicon;\nString d2() => DKind.phone.dicon;\n",
+            ),
+            (
+                "A.vb",
+                "Public Class Movie\n    Public Property VTitle As String\n    Public Sub V1()\n        vtitle = \"a\"\n    End Sub\nEnd Class\n",
+            ),
+        ],
+        checks: &[
+            Out(
+                "r_item",
+                "> Note: 2 more line(s) in 1 file(s) mention `r_item`",
+            ),
+            NoOut("r_used", "unclassified"),
+            Out(
+                "DKind.dicon",
+                "> Note: 2 more line(s) in 1 file(s) mention `dicon`",
+            ),
+            Out(
+                "Movie.VTitle",
+                "> Note: 1 more line(s) in 1 file(s) mention `VTitle`",
+            ),
+        ],
+    },
     // `!` before a call or a field read is the whole expression's: the receiver stays the same.
     Case {
         lang: "negated-call-and-field",

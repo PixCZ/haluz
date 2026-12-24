@@ -1,5 +1,6 @@
+use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -8,8 +9,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::ThreadId;
 
 use grep_regex::RegexMatcherBuilder;
-use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkMatch};
+use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkMatch, sinks::UTF8};
 use ignore::WalkState;
+
+use crate::lang::{for_path, read_source_utf8_or_cp1250};
+use crate::text::{is_comment, word_hits};
 
 /// Set by the MCP reader thread when the client cancels the running request: walks and parses
 /// stop early, and the (partial) answer is dropped.
@@ -1196,6 +1200,36 @@ fn scan_owner_and_symbol_walk(
         source_files,
         truncated_files,
     })
+}
+
+/// The 1-based lines of `files` that hold `name` as a whole word (in any case where the
+/// language ignores it), whole-line comments left out. `loaded` has the sources already read.
+pub fn word_lines<'s>(
+    files: &[PathBuf],
+    name: &str,
+    loaded: impl Fn(&Path) -> Option<&'s str>,
+) -> BTreeSet<(PathBuf, usize)> {
+    let mut lines = BTreeSet::new();
+    let Ok(matcher) = Matcher::new(&word_pattern(name)) else {
+        return lines;
+    };
+    let mut searcher = SearcherBuilder::new().build();
+    for path in files.iter().take_while(|_| !cancelled()) {
+        let Some(lang) = for_path(path).map(|l| l.id()) else {
+            continue;
+        };
+        let src = loaded(path).map(Cow::Borrowed);
+        let src = src.or_else(|| read_source_utf8_or_cp1250(path).map(Cow::Owned));
+        let sink = UTF8(|n, row| {
+            let mut hits = word_hits(row, name, false, lang.is_case_insensitive());
+            if hits.next().is_some() && !is_comment(row.trim(), lang) {
+                lines.insert((path.clone(), n as usize));
+            }
+            Ok(true)
+        });
+        let _ = searcher.search_slice(matcher.at(path), src.unwrap_or_default().as_bytes(), sink);
+    }
+    lines
 }
 
 /// Filters an already-discovered list of paths in parallel using `pattern` (zero directory traversal).

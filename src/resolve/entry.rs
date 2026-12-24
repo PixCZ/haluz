@@ -21,6 +21,7 @@ pub fn explore_structured_with_ceiling(
         res.unresolved_at.retain(|(path, line)| {
             !(calls.iter().chain(tests)).any(|c| c.path == *path && c.line == *line)
         });
+        res.count_unclassified();
         if let Some(note) = crate::vfs::exclude_note() {
             res.scope_note = Some(match res.scope_note.take() {
                 Some(prev) => format!("{prev}; {note}"),
@@ -560,6 +561,11 @@ pub(super) fn explore_at_root(
             req.max_results,
             req.include_source,
         )? {
+            let mut cfg = cfg;
+            // The code may still name it (`settings.retries`); of `server.port` only `port`.
+            if req.query.trim().chars().all(is_ident) {
+                cfg.unclassified = res.unclassified;
+            }
             return Ok(cfg);
         }
     }
@@ -937,6 +943,11 @@ pub(super) fn explore_at_root_once(
                 types.retain(|t| tables.contains(&at(t)));
                 types.truncate(req.max_results);
                 if !types.is_empty() && (only_sql || res.total_calls > 0) {
+                    for left in &mut res.unclassified {
+                        for t in &types {
+                            left.account(&path_under(&session.root, &t.path), t.start_line);
+                        }
+                    }
                     res.total_types = types.len();
                     res.total_defs += types.len();
                     res.types = types;
@@ -971,9 +982,13 @@ pub(super) fn explore_at_root_once(
                     }
                     if !owner_spans.is_empty() {
                         nested.types.retain(|t| {
-                            owner_spans.iter().any(|(p, from, to)| {
+                            let kept = owner_spans.iter().any(|(p, from, to)| {
                                 *p == t.path && *from <= t.start_line && t.end_line <= *to
-                            })
+                            });
+                            for left in nested.unclassified.iter_mut().filter(|_| !kept) {
+                                left.restore(&path_under(&session.root, &t.path), t.start_line);
+                            }
+                            kept
                         });
                         // The members and usages listed belong to the kept types only.
                         let kept: Vec<(String, usize, usize)> = nested

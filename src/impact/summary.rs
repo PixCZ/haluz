@@ -12,6 +12,9 @@ pub(super) struct Totals {
     pub(super) transitive: usize,
     pub(super) tests: usize,
     pub(super) outside_diff_callers: usize,
+    /// Calls outside tests on a receiver of unknown type, and their files not affected already.
+    pub(super) uncounted: usize,
+    pub(super) uncounted_files: usize,
 }
 
 pub(super) fn summarize_targets(
@@ -29,6 +32,7 @@ pub(super) fn summarize_targets(
     let mut affected_map: HashMap<String, (HashSet<usize>, bool)> = HashMap::new();
     let [mut direct, mut transitive, mut tests, mut outside]: [HashSet<Site>; 4] =
         Default::default();
+    let mut uncounted: HashSet<Site> = HashSet::new();
     for mut state in states {
         for (key, c) in type_changes {
             if (&state.seed.query_name, &state.seed.rel_path) == (&key.0, &key.1)
@@ -66,6 +70,13 @@ pub(super) fn summarize_targets(
             };
         }
         tests.extend(state.test_map.values().map(|t| (t.path.clone(), t.line)));
+        uncounted.extend(std::mem::take(&mut state.unresolved_at));
+        if let Some(left) = &mut state.unclassified {
+            let prod = state.prod_map.values().map(|c| (&c.path, c.line));
+            for (path, line) in prod.chain(state.test_map.values().map(|t| (&t.path, t.line))) {
+                left.account(&path_under(root, path), line);
+            }
+        }
         let abstract_owner = state.seed.rel_path.as_ref().and_then(|rel| {
             let key = (state.seed.query_name.clone(), rel.clone());
             Some((rel.clone(), set.abstract_added.get(&key)?.clone()))
@@ -116,8 +127,20 @@ pub(super) fn summarize_targets(
                 }
             }
         }
+        if let Some(left) = &mut impact.unclassified {
+            for o in &impact.implementors {
+                left.account(&path_under(root, &o.path), o.line);
+            }
+            (impact.unclassified_lines, impact.unclassified_files) = left.count();
+        }
         target_impacts.push(impact);
     }
+    uncounted.retain(|site| !(direct.contains(site) || transitive.contains(site)));
+    let files: HashSet<&String> = uncounted.iter().map(|(path, _)| path).collect();
+    let uncounted_files = files
+        .iter()
+        .filter(|f| !affected_map.contains_key(**f))
+        .count();
     Totals {
         targets: target_impacts,
         affected_files: sorted_affected(affected_map),
@@ -125,6 +148,8 @@ pub(super) fn summarize_targets(
         transitive: transitive.len(),
         tests: tests.len(),
         outside_diff_callers: outside.len(),
+        uncounted: uncounted.len(),
+        uncounted_files,
     }
 }
 

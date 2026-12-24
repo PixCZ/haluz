@@ -5,6 +5,7 @@
 
 use tree_sitter::Node;
 
+use super::session::Places;
 use super::*;
 use crate::ir::MODULE_VALUE;
 
@@ -105,7 +106,7 @@ impl QuerySession {
         symbol: &str,
         defs: &[MatchedDef],
         calls: &mut Vec<MatchedCall>,
-    ) -> (usize, Option<LangId>) {
+    ) -> (Places, Option<LangId>) {
         let lang_of = |p: &PathBuf| self.files.get(p).map(|f| code_lang(f.lang));
         let mut targets: Vec<&MatchedDef> = defs.iter().filter(|d| is_value_def(&d.def)).collect();
         // `src/calc.ts RATE` and impact's lookups mean that file's definition, not its namesakes.
@@ -124,7 +125,7 @@ impl QuerySession {
         });
         targets.retain(|d| lang_of(&d.path).is_some_and(covered));
         if targets.is_empty() {
-            return (0, unsearched);
+            return (Vec::new(), unsearched);
         }
         let def_files: HashSet<PathBuf> = targets.iter().map(|d| d.path.clone()).collect();
         let spans: Vec<(PathBuf, Span)> = targets
@@ -137,9 +138,10 @@ impl QuerySession {
             self.index_source_files(candidates.to_vec());
         }
         let via = self.name_sources(candidates, symbol, &def_files);
-        let mut unexplained = 0;
+        let mut unexplained = Vec::new();
         for path in candidates {
-            unexplained += self.module_name_uses_in(path, symbol, &def_files, &via, &spans, calls);
+            let lines = self.module_name_uses_in(path, symbol, &def_files, &via, &spans, calls);
+            unexplained.extend(lines.into_iter().map(|line| (path.clone(), line)));
         }
         if temp_index {
             self.files_by_name.clear();
@@ -156,13 +158,13 @@ impl QuerySession {
         via: &HashSet<PathBuf>,
         def_spans: &[(PathBuf, Span)],
         calls: &mut Vec<MatchedCall>,
-    ) -> usize {
+    ) -> Vec<usize> {
         let (Some(facts), Some(src)) = (self.files.get(path), self.sources.get(path)) else {
-            return 0;
+            return Vec::new();
         };
         let lang = code_lang(facts.lang);
         if !covered(lang) {
-            return 0;
+            return Vec::new();
         }
         // How the bare name and import aliases reach a definition in this file.
         let mut names: Vec<(&str, Confidence, String)> = Vec::new();
@@ -217,10 +219,10 @@ impl QuerySession {
             .iter()
             .any(|sep| src.contains(&format!("{sep}{symbol}")));
         if names.is_empty() && other && !qualified {
-            return 0;
+            return Vec::new();
         }
         let Some(tree) = crate::lang::parse_tree(path, src) else {
-            return 0;
+            return Vec::new();
         };
         let root = tree.root_node();
         // `$x` is another name than `x` in PHP and JS, while Bash's `$MAX` reads `MAX`.
@@ -363,7 +365,7 @@ impl QuerySession {
             .filter(|c| c.path == *path)
             .map(|c| c.line)
             .collect();
-        let mut unexplained = 0;
+        let mut unexplained = Vec::new();
         for u in &uses {
             if decl_ats.contains(&u.at) {
                 continue;
@@ -387,7 +389,7 @@ impl QuerySession {
                 continue;
             }
             let Some((confidence, how)) = &u.how else {
-                unexplained += usize::from(u.name == symbol && !other);
+                unexplained.extend((u.name == symbol && !other).then_some(u.line));
                 continue;
             };
             if !call_lines.insert(u.line) {

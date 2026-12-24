@@ -82,7 +82,11 @@ impl QuerySession {
             sym_defs.retain(|d| d.def.kind != SymbolKind::Test);
             let usages = self.collect_type_usages(&candidates, ident);
             let (callees, callee_defs, domain_callees) = self.collect_outgoing_callees(&sym_defs);
-            return Ok(self
+            // An import alias above has asked for another name.
+            let capped = scan.total_matched > candidates.len();
+            self.naming = (candidates, capped);
+            let left = self.unclassified(ident, &sym_defs, &type_defs, &usages);
+            let mut res = self
                 .build_result(
                     raw_query,
                     ident,
@@ -96,7 +100,9 @@ impl QuerySession {
                     include_source,
                     ResultKind::TypeUsages,
                 )
-                .with_callee_defs(callee_defs, domain_callees));
+                .with_callee_defs(callee_defs, domain_callees);
+            res.unclassified = vec![left];
+            return Ok(res);
         }
 
         // Otherwise run full symbol search (finds defs + calls).
@@ -117,6 +123,9 @@ impl QuerySession {
                 .into_iter()
                 .filter(|u| u.reason != "new")
                 .collect();
+            for left in &mut res.unclassified {
+                usages.iter().for_each(|u| left.account(&u.path, u.line));
+            }
             let uses = self.build_result(
                 raw_query,
                 ident,
@@ -160,6 +169,9 @@ impl QuerySession {
             res.total_defs += types.total_defs;
             res.total_types += types.total_types;
             res.types = types.types;
+            for left in &mut res.unclassified {
+                (type_defs.iter()).for_each(|(path, t)| left.account_def(path, &t.name, &t.span));
+            }
             merge_term_counts(&mut res.truncated_defs, types.truncated_defs);
         }
         Ok(res)

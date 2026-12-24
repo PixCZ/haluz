@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -21,7 +21,7 @@ use crate::sandbox::validate_path_within_root;
 use crate::search::{
     CandidateScan, ScanCacheGuard, cached_source_files, filter_paths_matching,
     find_candidate_files, find_candidate_files_in, is_non_prod_path, open_scan_cache, regex_escape,
-    scan_cached, scan_owner_and_symbol, word_pattern,
+    scan_cached, scan_owner_and_symbol, word_lines, word_pattern,
 };
 use crate::text::{has_word, is_ident, is_ident_dollar, line_of};
 
@@ -32,6 +32,7 @@ mod entry;
 mod format;
 mod hierarchy;
 mod infer;
+mod mentions;
 mod modes;
 mod modules;
 mod names;
@@ -47,6 +48,7 @@ mod twins;
 use args::*;
 pub use entry::*;
 use infer::*;
+pub(crate) use mentions::{Unclassified, path_under};
 
 pub use callees::{CalleeDef, ChangedFile, MAX_CALLEE_LOOKUPS, resolve_callees};
 pub(crate) use callees::{short_name, write_located};
@@ -241,6 +243,15 @@ pub struct ExploreResult {
         serialize_with = "format::serialize_places"
     )]
     pub unresolved_at: Vec<(String, usize)>,
+    /// Those of them inside a test function.
+    #[serde(skip)]
+    pub(crate) unresolved_in_tests: Vec<(String, usize)>,
+    /// Lines naming the symbol that no row, place or count above speaks for, and their files.
+    pub unclassified_out: usize,
+    pub unclassified_files: usize,
+    /// Those lines, per name asked.
+    #[serde(skip)]
+    pub(crate) unclassified: Vec<Unclassified>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub truncated_files: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -416,6 +427,8 @@ impl ExploreResult {
         self.total_types += other.total_types.saturating_sub(dup_types);
         self.total_calls += other.total_calls.saturating_sub(dup_calls + dup_tests);
         self.filtered_out += other.filtered_out;
+        self.absorb_unclassified(other.unclassified);
+        self.unresolved_in_tests.extend(other.unresolved_in_tests);
         self.truncated_files = self.truncated_files.max(other.truncated_files);
         self.uses_note = self.uses_note.take().or(other.uses_note);
         self.notes.extend(other.notes);
@@ -563,6 +576,8 @@ struct QuerySession {
     /// The same files by parent directory, for package imports (Go, Java, Kotlin).
     files_by_dir: session::DirIndex,
     truncated_files: usize,
+    /// The files the scan for the asked name found, and whether it stopped at its cap.
+    naming: (Vec<PathBuf>, bool),
     /// File passed as `path`; its matches sort first, before results are truncated.
     prefer_path: Option<PathBuf>,
     /// Declaration patterns callee lookups already scanned for: one scan per type or name.

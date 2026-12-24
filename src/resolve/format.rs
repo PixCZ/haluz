@@ -82,6 +82,9 @@ impl ExploreResult {
                 self.truncated_files
             );
         }
+        for note in self.unclassified_notes() {
+            let _ = writeln!(out, "> Note: {note}");
+        }
 
         if !self.types.is_empty()
             || (!self.defs.is_empty() && self.result_kind != ResultKind::TypeUsages)
@@ -823,6 +826,10 @@ impl QuerySession {
             filtered_out,
             unresolved_out: 0,
             unresolved_at: Vec::new(),
+            unresolved_in_tests: Vec::new(),
+            unclassified_out: 0,
+            unclassified_files: 0,
+            unclassified: Vec::new(),
             notes: Vec::new(),
             missing: Vec::new(),
             truncated_files: self.truncated_files,

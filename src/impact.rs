@@ -8,8 +8,9 @@ use crate::ir::{FieldDef, LangId, Span, SymbolDef, SymbolKind, TypeKind, eq_igno
 use crate::lang::{all_extensions, for_path, parse_file, parse_files_parallel};
 use crate::resolve::{
     CallResult, CalleeDef, DefResult, ExploreRequest, ExploreResult, UNKNOWN_RECEIVER,
-    explore_in_root, find_repo_root, ident_boundary_pattern, is_broad_directory, plain_path,
-    resolve_callees, with_explicit_members, with_overload_misses, with_removed_defs,
+    Unclassified, explore_in_root, find_repo_root, ident_boundary_pattern, is_broad_directory,
+    path_under, plain_path, resolve_callees, with_explicit_members, with_overload_misses,
+    with_removed_defs,
 };
 use crate::sandbox::{missing_within_root, validate_path_within_root};
 use crate::search::{
@@ -207,6 +208,13 @@ pub struct TargetImpact {
     /// maybe callers after all.
     #[serde(skip_serializing_if = "is_zero")]
     pub unresolved_calls: usize,
+    /// Lines that name the target and that nothing here speaks for, and their files.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub unclassified_lines: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub unclassified_files: usize,
+    #[serde(skip)]
+    pub(crate) unclassified: Option<Unclassified>,
     pub direct_callers: Vec<CallerRef>,
     pub transitive_callers: Vec<CallerRef>,
     pub tests: Vec<TestRef>,
@@ -591,9 +599,10 @@ fn analyze_at_root(
         .collect();
 
     // How much production code reaches the targets, as listed: files with callers and call
-    // sites, direct and transitive. A capped expansion means more than was followed.
-    let files = totals.affected_files.len();
-    let callers = totals.direct + totals.transitive;
+    // sites, direct and transitive, and the calls on a receiver of unknown type, which may be
+    // callers. A capped expansion means more than was followed.
+    let files = totals.affected_files.len() + totals.uncounted_files;
+    let callers = totals.direct + totals.transitive + totals.uncounted;
     let capped = expansion_capped || frontier_trimmed || hop_trimmed;
     let blast_radius = if files > 8 || callers > 20 || capped {
         "high"

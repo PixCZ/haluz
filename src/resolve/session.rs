@@ -171,6 +171,7 @@ impl QuerySession {
             files_by_name: HashMap::new(),
             files_by_dir: DirIndex::default(),
             truncated_files: 0,
+            naming: (Vec::new(), false),
             prefer_path: None,
             declaring_scanned: HashSet::new(),
             overload_misses: KEEP_OVERLOAD_MISSES.with(Cell::get).then(Vec::new),

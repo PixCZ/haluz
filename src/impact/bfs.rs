@@ -511,6 +511,9 @@ pub(super) struct TargetBfsState {
     /// Definitions still carrying the name of a removed target.
     pub(super) homonyms: usize,
     pub(super) unresolved_calls: usize,
+    /// The places of those outside tests.
+    pub(super) unresolved_at: Vec<(String, usize)>,
+    pub(super) unclassified: Option<Unclassified>,
     /// The lookup did not search uses of the name (`ExploreResult::uses_note`).
     pub(super) uses_note: Option<String>,
     /// Calls left out because their argument count fits only an overload the change left alone.
@@ -677,6 +680,9 @@ pub(super) fn init_target_bfs(
     ));
     let unsearched_files = hop1.truncated_files;
     let unresolved_calls = hop1.unresolved_out;
+    let mut unresolved_at = hop1.unresolved_at;
+    unresolved_at
+        .retain(|at| !is_non_prod_path(Path::new(&at.0)) && !hop1.unresolved_in_tests.contains(at));
     let mut frontier: Vec<(String, String)> = Vec::new();
     let lookup_total =
         (hop1.total_calls > hop1.calls.len() + hop1.test_calls.len()).then_some(hop1.total_calls);
@@ -785,6 +791,8 @@ pub(super) fn init_target_bfs(
         unsearched_files,
         homonyms,
         unresolved_calls,
+        unresolved_at,
+        unclassified: hop1.unclassified.pop(),
         uses_note: hop1.uses_note,
         overload_calls,
     })))
@@ -1060,6 +1068,9 @@ pub(super) fn finalize_target_bfs(state: TargetBfsState, max_results: usize) -> 
         total_transitive,
         total_tests,
         unresolved_calls: state.unresolved_calls,
+        unclassified_lines: 0,
+        unclassified_files: 0,
+        unclassified: state.unclassified,
         direct_callers,
         transitive_callers,
         tests,

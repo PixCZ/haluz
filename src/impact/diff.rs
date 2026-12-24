@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::ir::{FileFacts, TypeDef, fold_case};
+use crate::text::is_comment;
 use overloads::squeeze;
 use std::cmp::Reverse;
 
@@ -1093,28 +1094,6 @@ fn is_suppression(t: &str) -> bool {
             });
             names.contains(&name) && end.is_some_and(|e| body[e..].trim() == close)
         })
-}
-
-/// Whether the trimmed line `t` is a whole comment line in `lang`.
-fn is_comment(t: &str, lang: LangId) -> bool {
-    use LangId::*;
-    let starts = |ps: &[&str]| ps.iter().any(|p| t.starts_with(p));
-    // A block comment's ` * text`, `*/`; `*x = 5;` dereferences.
-    let block = || starts(&["//", "/*", "* ", "*\t", "*/"]) || t == "*";
-    match lang {
-        VisualBasic => {
-            t.starts_with('\'') || t.get(..4).is_some_and(|w| w.eq_ignore_ascii_case("rem "))
-        }
-        // `{$IFDEF X}` and `(*$R+*)` are compiler directives.
-        Pascal => starts(&["//", "{", "(*"]) && !starts(&["{$", "(*$"]),
-        Sql => t.starts_with("--") || block(),
-        Lua => t.starts_with("--"),
-        Python | Ruby | Elixir => t.starts_with('#'),
-        // PHP 8 attributes are `#[..]`.
-        Php => block() || (t.starts_with('#') && !t.starts_with("#[")),
-        // C-like: `#` starts a directive or an attribute.
-        _ => block(),
-    }
 }
 
 fn collapse_ws(s: &str) -> String {
