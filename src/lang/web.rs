@@ -870,16 +870,18 @@ fn extract_tag(tag_node: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut FileFacts)
         );
         facts
             .calls
-            .push(bare_call(tag_name, ctx.companion, line, byte));
+            .push(CallSite::new(tag_name, ctx.companion, None, line, byte));
         if comp != tag_name {
-            facts.calls.push(bare_call(comp, ctx.companion, line, byte));
+            facts
+                .calls
+                .push(CallSite::new(comp, ctx.companion, None, line, byte));
         }
         // `<UserCard>` is `<user-card>` too: a use is found under either spelling.
         let kebab = kebab_case(tag_name);
         if vue && upper && kebab.contains('-') {
             facts
                 .calls
-                .push(bare_call(&kebab, ctx.companion, line, byte));
+                .push(CallSite::new(&kebab, ctx.companion, None, line, byte));
         }
     }
 
@@ -902,7 +904,7 @@ fn extract_tag(tag_node: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut FileFacts)
         if let Some(name) = &binding {
             facts.calls.push(CallSite {
                 receiver: Some(ReceiverExpr::Constructed(format!("<{tag_name}>"))),
-                ..bare_call(name, ctx.companion, attr_line, attr_byte)
+                ..CallSite::new(name, ctx.companion, None, attr_line, attr_byte)
             });
         }
         // `*ifAdmin="x"`, `[ifAdmin]="x"` set the input a directive names like its selector.
@@ -912,7 +914,7 @@ fn extract_tag(tag_node: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut FileFacts)
         if let Some(name) = directive {
             facts.calls.push(CallSite {
                 receiver: Some(ReceiverExpr::Constructed(format!("<{name}>"))),
-                ..bare_call(name, ctx.companion, attr_line, attr_byte)
+                ..CallSite::new(name, ctx.companion, None, attr_line, attr_byte)
             });
         }
 
@@ -947,9 +949,13 @@ fn extract_tag(tag_node: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut FileFacts)
             .or_else(|| attr_name.strip_prefix("class:"))
             .or_else(|| attr_name.strip_prefix('*'));
         if let Some(name) = toggled.filter(|n| is_css_ident(n)) {
-            facts
-                .calls
-                .push(bare_call(name, ctx.companion, attr_line, attr_byte));
+            facts.calls.push(CallSite::new(
+                name,
+                ctx.companion,
+                None,
+                attr_line,
+                attr_byte,
+            ));
         } else if matches!(
             attr_name,
             "[ngClass]" | "[class]" | ":class" | "v-bind:class"
@@ -962,7 +968,7 @@ fn extract_tag(tag_node: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut FileFacts)
             for id in id_references(attr_name, node_text(vn, ctx.src)) {
                 facts.calls.push(CallSite {
                     receiver: Some(ReceiverExpr::Constructed(format!("<#{id}>"))),
-                    ..bare_call(id, ctx.companion, attr_line, attr_byte)
+                    ..CallSite::new(id, ctx.companion, None, attr_line, attr_byte)
                 });
             }
         }
@@ -1154,16 +1160,6 @@ fn extract_text_bindings(text_node: Node<'_>, ctx: &mut HtmlCtx<'_>, facts: &mut
     }
 }
 
-fn bare_call(name: &str, companion: Option<&str>, line: usize, byte_offset: usize) -> CallSite {
-    CallSite {
-        callee_name: name.to_string(),
-        enclosing_type: companion.map(str::to_string),
-        line,
-        byte_offset,
-        ..Default::default()
-    }
-}
-
 /// Keys of a class-toggle object literal, `{ active: x, 'btn btn-lg': y }`, as class uses.
 fn extract_class_object_keys(ctx: &mut HtmlCtx<'_>, vn: Node<'_>, facts: &mut FileFacts) {
     let Some(parser) = ctx.ts_parser.as_deref_mut() else {
@@ -1186,7 +1182,9 @@ fn extract_class_object_keys(ctx: &mut HtmlCtx<'_>, vn: Node<'_>, facts: &mut Fi
                 .split_whitespace()
                 .filter(|c| is_css_ident(c))
             {
-                facts.calls.push(bare_call(cls, ctx.companion, line, byte));
+                facts
+                    .calls
+                    .push(CallSite::new(cls, ctx.companion, None, line, byte));
             }
         }
         let mut cursor = n.walk();
@@ -1233,11 +1231,11 @@ fn extract_pipes(
             if len > 0 && b[start].is_ascii_alphabetic() {
                 let line = base_line + expr[..start].matches('\n').count() + 1;
                 let (pipe, at) = (&expr[start..start + len], base_byte + start);
-                (facts.calls).push(bare_call(pipe, ctx.companion, line, at));
+                (facts.calls).push(CallSite::new(pipe, ctx.companion, None, line, at));
                 // `x | money` calls the pipe class's `transform`.
                 facts.calls.push(CallSite {
                     receiver: Some(ReceiverExpr::Constructed(format!("<{pipe}>"))),
-                    ..bare_call("transform", ctx.companion, line, at)
+                    ..CallSite::new("transform", ctx.companion, None, line, at)
                 });
             }
         }
@@ -1745,7 +1743,7 @@ fn extract_style(
     for (at, row, name) in refs {
         facts
             .calls
-            .push(bare_call(&name, None, base_line + row + 1, at));
+            .push(CallSite::new(&name, None, None, base_line + row + 1, at));
     }
     // `ns.$x`, `@include ns.m`, `ns.f()` read the module `@use 'x' as ns` imported.
     for c in facts.calls.iter_mut().skip(first_call) {
@@ -1796,11 +1794,7 @@ fn style_imports(masked: &[u8]) -> Vec<Import> {
             let file = module.rsplit(['/', ':']).next().unwrap_or(module);
             let local = alias.unwrap_or_else(|| file.trim_start_matches('_'));
             if !module.is_empty() && local != "*" {
-                out.push(Import {
-                    local_name: local.to_string(),
-                    original_name: "*".to_string(),
-                    module_path: module.to_string(),
-                });
+                out.push(Import::new(local, "*", module));
             }
         }
     }
@@ -2536,7 +2530,7 @@ fn collect_var_calls(node: Node<'_>, src: &[u8], base_line: usize, facts: &mut F
             let name = node_text(t, src).trim();
             facts
                 .calls
-                .push(bare_call(name, None, line, t.start_byte()));
+                .push(CallSite::new(name, None, None, line, t.start_byte()));
         }
     }
     let mut cursor = node.walk();

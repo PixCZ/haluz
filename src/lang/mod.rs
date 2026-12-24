@@ -1622,11 +1622,7 @@ pub fn project_element(
             receiver,
             method,
             arg_count,
-        } => ReceiverExpr::CallChain {
-            receiver: inner(receiver)?,
-            method,
-            arg_count,
-        },
+        } => ReceiverExpr::call(inner(receiver)?, method, arg_count),
         ReceiverExpr::Field(r, f) => ReceiverExpr::Field(
             Arc::new(project_element(base, param, ReceiverExpr::clone(&r))?),
             f,
@@ -1665,6 +1661,32 @@ pub fn resolve_bounded_type_ref(raw: &str, bounds: &HashMap<String, String>) -> 
     } else {
         TypeRef::from_raw(raw)
     }
+}
+
+/// A call of `name` at `node`.
+pub(crate) fn call_at(
+    node: Node<'_>,
+    name: impl Into<String>,
+    enclosing_type: Option<&str>,
+    enclosing_symbol: Option<usize>,
+) -> CallSite {
+    let line = node.start_position().row + 1;
+    CallSite::new(
+        name,
+        enclosing_type,
+        enclosing_symbol,
+        line,
+        node.start_byte(),
+    )
+}
+
+/// `name` bound from the start of `scope` to its end.
+pub(crate) fn bound_in(
+    scope: Node<'_>,
+    name: impl Into<String>,
+    source: TypeSource,
+) -> LocalBinding {
+    LocalBinding::new(name, scope.start_byte(), node_span(scope), source)
 }
 
 pub fn node_span(node: Node<'_>) -> Span {
@@ -1817,11 +1839,9 @@ pub fn type_alias_import(facts: &mut FileFacts, name: &str, target: &str) {
     let name = name.trim();
     let target = normalize_type_name(target);
     if !name.is_empty() && !target.is_empty() && name != target {
-        facts.imports.push(Import {
-            local_name: name.to_string(),
-            original_name: target.clone(),
-            module_path: target,
-        });
+        facts
+            .imports
+            .push(Import::new(name, target.clone(), target));
     }
 }
 
@@ -1840,13 +1860,8 @@ pub fn constructor_call(
         return None;
     }
     Some(CallSite {
-        callee_name: name,
         args,
-        enclosing_symbol: cur_sym,
-        enclosing_type: cur_type.map(str::to_string),
-        line: node.start_position().row + 1,
-        byte_offset: node.start_byte(),
-        ..Default::default()
+        ..call_at(node, name, cur_type, cur_sym)
     })
 }
 
@@ -1860,13 +1875,14 @@ pub fn method_ref(
     cur_sym: Option<usize>,
 ) -> CallSite {
     CallSite {
-        callee_name: node_text(name, src).to_string(),
         receiver,
-        enclosing_symbol: cur_sym,
-        enclosing_type: cur_type.map(str::to_string),
-        line: name.start_position().row + 1,
-        byte_offset: node.start_byte(),
-        ..Default::default()
+        ..CallSite::new(
+            node_text(name, src),
+            cur_type,
+            cur_sym,
+            name.start_position().row + 1,
+            node.start_byte(),
+        )
     }
 }
 
@@ -2314,12 +2330,12 @@ pub fn reassign(
         Some(region) => (region, TypeSource::Branch(Box::new(source))),
     };
     // At its end: the value is read before the variable holds it (`x = x.next`).
-    facts.symbols[sym_idx].locals.push(LocalBinding {
-        name: name.to_string(),
-        decl_byte: node.end_byte(),
+    facts.symbols[sym_idx].locals.push(LocalBinding::new(
+        name,
+        node.end_byte(),
         scope_span,
         source,
-    });
+    ));
 }
 
 pub fn named_child_count(node: Option<Node<'_>>) -> usize {

@@ -83,7 +83,8 @@ impl QuerySession {
 
     /// Whether a call is on a class (`Post.m`, `self` in `def self.m`) or on an instance; `None`
     /// where the source does not say (a class body's block may run as either).
-    fn ruby_class_side(&self, path: &Path, facts: &FileFacts, call: &CallSite) -> Option<bool> {
+    fn ruby_class_side(&self, facts: &FileFacts, call: &CallSite) -> Option<bool> {
+        let path = facts.path.as_path();
         match call.receiver.as_ref()? {
             ReceiverExpr::This => {
                 let on_class = (self.sources.get(path))
@@ -185,12 +186,12 @@ impl QuerySession {
     /// `None` when it cannot be the queried one. Other languages' rows stay.
     pub(super) fn ruby_judge(
         &mut self,
-        path: &Path,
         facts: &FileFacts,
         call: &CallSite,
         (owner, defs): (Option<&str>, &[MatchedDef]),
         (confidence, reason): (Confidence, String),
     ) -> Option<(Confidence, String)> {
+        let path = facts.path.as_path();
         if facts.lang != LangId::Ruby {
             return Some((confidence, reason));
         }
@@ -222,11 +223,11 @@ impl QuerySession {
                 _ => (confidence, reason),
             });
         };
-        let Some(class_side) = self.ruby_class_side(path, facts, call) else {
+        let Some(class_side) = self.ruby_class_side(facts, call) else {
             return Some((confidence, reason));
         };
         let recv = call.receiver.as_ref()?;
-        let Some((ty, _)) = self.resolve_receiver_type(path, facts, call, recv, 0) else {
+        let Some((ty, _)) = self.resolve_receiver_type(facts, call, recv, 0) else {
             return Some((confidence, reason));
         };
         let base = normalize_type_name(&ty);

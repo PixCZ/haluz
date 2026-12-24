@@ -216,7 +216,7 @@ impl QuerySession {
                 }
                 if self.vb_module_member(&facts, r, scope.defs).is_none()
                     && let Some(recv) = &r.receiver
-                    && let Some((ty, _)) = self.resolve_receiver_type(path, &facts, r, recv, 0)
+                    && let Some((ty, _)) = self.resolve_receiver_type(&facts, r, recv, 0)
                 {
                     match self.vb_member(&facts, &ty, symbol) {
                         // A field or a property is no use of a method.

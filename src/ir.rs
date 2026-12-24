@@ -1399,6 +1399,118 @@ pub struct FileFacts {
     pub spots: Option<(String, Vec<Spot>)>,
 }
 
+impl Import {
+    pub fn new(
+        local_name: impl Into<String>,
+        original_name: impl Into<String>,
+        module_path: impl Into<String>,
+    ) -> Self {
+        Self {
+            local_name: local_name.into(),
+            original_name: original_name.into(),
+            module_path: module_path.into(),
+        }
+    }
+}
+
+impl LocalBinding {
+    pub fn new(
+        name: impl Into<String>,
+        decl_byte: usize,
+        scope_span: Span,
+        source: TypeSource,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            decl_byte,
+            scope_span,
+            source,
+        }
+    }
+}
+
+impl FieldDef {
+    /// A field without a value the type could be read from.
+    pub fn new(name: impl Into<String>, type_ref: Option<TypeRef>, span: Span) -> Self {
+        Self {
+            name: name.into(),
+            type_ref,
+            span,
+            init: None,
+        }
+    }
+}
+
+impl CallSite {
+    /// A bare call of `name` without arguments, in the type and the symbol it stands in.
+    pub fn new(
+        name: impl Into<String>,
+        enclosing_type: Option<&str>,
+        enclosing_symbol: Option<usize>,
+        line: usize,
+        byte_offset: usize,
+    ) -> Self {
+        Self {
+            callee_name: name.into(),
+            enclosing_symbol,
+            enclosing_type: enclosing_type.map(str::to_string),
+            line,
+            byte_offset,
+            ..Default::default()
+        }
+    }
+}
+
+impl ReceiverExpr {
+    pub fn call(
+        receiver: Option<Arc<ReceiverExpr>>,
+        method: impl Into<String>,
+        arg_count: usize,
+    ) -> Self {
+        let method = method.into();
+        Self::CallChain {
+            receiver,
+            method,
+            arg_count,
+        }
+    }
+}
+
+impl ArgExpr {
+    pub fn call(
+        receiver: Option<Arc<ReceiverExpr>>,
+        method: impl Into<String>,
+        arg_count: usize,
+    ) -> Self {
+        let method = method.into();
+        Self::Call {
+            receiver,
+            method,
+            arg_count,
+        }
+    }
+}
+
+impl TypeSource {
+    pub fn call(
+        receiver: Option<ReceiverExpr>,
+        method: impl Into<String>,
+        arg_count: usize,
+    ) -> Self {
+        let method = method.into();
+        Self::CallReturn {
+            receiver,
+            method,
+            arg_count,
+        }
+    }
+
+    pub fn field(receiver: ReceiverExpr, field: impl Into<String>) -> Self {
+        let field = field.into();
+        Self::FieldAccess { receiver, field }
+    }
+}
+
 impl SymbolDef {
     /// `Owner.name`, or the bare name of a free symbol.
     pub fn qualified_name(&self) -> String {

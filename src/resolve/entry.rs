@@ -97,12 +97,8 @@ pub(super) fn explore_with_retry(
             .filter_map(|d| d.owner_type.as_deref())
             .find(|o| res.types.iter().any(|t| t.name == *o));
         let name = of_listed.map_or_else(|| w.clone(), |o| format!("{o}.{w}"));
-        let alone = ExploreRequest {
-            query: (file.as_ref()).map_or_else(|| name.clone(), |f| format!("{f} {name}")),
-            path: req.path.clone(),
-            max_results: req.max_results,
-            include_source: req.include_source,
-        };
+        let alone =
+            req.with_query((file.as_ref()).map_or_else(|| name.clone(), |f| format!("{f} {name}")));
         let named = (list && starts_uppercase(&w))
             .then(|| explore_retried(&alone, ceiling).ok())
             .flatten()
@@ -228,12 +224,7 @@ fn explore_retried(req: &ExploreRequest, ceiling: Option<&Path>) -> Result<Explo
         && is_identifier(only)
         && only.to_lowercase().starts_with(&q.to_lowercase())
     {
-        let retry_req = ExploreRequest {
-            query: only.clone(),
-            path: req.path.clone(),
-            max_results: req.max_results,
-            include_source: req.include_source,
-        };
+        let retry_req = req.with_query(only.clone());
         if let Ok(mut retry) = explore_scoped(&retry_req, ceiling)
             && (retry.total_defs > 0 || retry.total_calls > 0)
         {
@@ -255,12 +246,7 @@ fn explore_retried(req: &ExploreRequest, ceiling: Option<&Path>) -> Result<Explo
         && (tag.chars()).all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
     {
         let pascal = crate::lang::web::pascal_case(tag);
-        let retry_req = ExploreRequest {
-            query: pascal.clone(),
-            path: req.path.clone(),
-            max_results: req.max_results,
-            include_source: req.include_source,
-        };
+        let retry_req = req.with_query(pascal.clone());
         // Only a component: `max-results` is no spelling of a class `MaxResults`.
         let sfc = |p: &String| p.ends_with(".vue") || p.ends_with(".svelte");
         if let Ok(mut retry) = explore_scoped(&retry_req, ceiling)
@@ -515,12 +501,7 @@ pub(super) fn explore_at_root(
         && stripped.starts_with(|c: char| c.is_uppercase())
         && is_identifier(stripped)
     {
-        let bare = ExploreRequest {
-            query: stripped.to_string(),
-            path: req.path.clone(),
-            max_results: req.max_results,
-            include_source: req.include_source,
-        };
+        let bare = req.with_query(stripped.to_string());
         return explore_at_root_once(&bare, root, orig_file);
     }
     // `gradle.properties version`: the key of the named configuration file, not a code symbol
@@ -541,12 +522,7 @@ pub(super) fn explore_at_root(
         && let Some(stripped) = q.strip_suffix(['?', '!'])
         && !stripped.is_empty()
     {
-        let retry = ExploreRequest {
-            query: stripped.to_string(),
-            path: req.path.clone(),
-            max_results: req.max_results,
-            include_source: req.include_source,
-        };
+        let retry = req.with_query(stripped.to_string());
         return explore_at_root_once(&retry, root, orig_file);
     }
     // `UserMapper.selectById`: the Java method, plus its `<select id>` in the mapper XML.
@@ -709,12 +685,7 @@ pub(super) fn explore_at_root_once(
     // `src/app.go Type.run Type.stop`: an existing source file and what to look up in it.
     if !spaced_file && let Some((asked, safe, rest)) = split_file_token(trimmed_q, root) {
         crate::vfs::name_file(&asked, &safe, root)?;
-        let rest_req = ExploreRequest {
-            query: rest,
-            path: req.path.clone(),
-            max_results: req.max_results,
-            include_source: req.include_source,
-        };
+        let rest_req = req.with_query(rest);
         // `src/a.rs "boot"`: the text of the named file; elsewhere only when it has none.
         let quoted = ['"', '\''].iter().any(|&q| {
             rest_req.query.len() > 1 && rest_req.query.starts_with(q) && rest_req.query.ends_with(q)
@@ -752,12 +723,7 @@ pub(super) fn explore_at_root_once(
     {
         match files_named(root, trimmed_q, true).as_slice() {
             [one] => {
-                let rel = ExploreRequest {
-                    query: one.display().to_string(),
-                    path: req.path.clone(),
-                    max_results: req.max_results,
-                    include_source: req.include_source,
-                };
+                let rel = req.with_query(one.display().to_string());
                 return explore_at_root_once(&rel, root, orig_file);
             }
             [] => {}
@@ -766,15 +732,9 @@ pub(super) fn explore_at_root_once(
                 let mut res = session.build_result(
                     trimmed_q,
                     trimmed_q,
-                    &[],
-                    &[],
-                    &[],
-                    0,
-                    &[],
-                    &[],
                     req.max_results,
                     req.include_source,
-                    ResultKind::Calls,
+                    Answer::default(),
                 );
                 res.scope_note = Some(format!(
                     "`{trimmed_q}` is {} files; ask for one by its path: {}.",
@@ -823,15 +783,9 @@ pub(super) fn explore_at_root_once(
             let mut res = session.build_result(
                 trimmed_q,
                 trimmed_q,
-                &[],
-                &[],
-                &[],
-                0,
-                &[],
-                &[],
                 req.max_results,
                 req.include_source,
-                ResultKind::Calls,
+                Answer::default(),
             );
             res.scope_note = Some(format!(
                 "`{trimmed_q}` is not a language haluz parses (no outline). Found: {}. Read it directly.",

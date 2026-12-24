@@ -308,16 +308,13 @@ impl QuerySession {
                 if calls.iter().any(|c| c.path == *path && c.line == site.line) {
                     continue;
                 }
-                calls.push(MatchedCall {
-                    path: path.clone(),
-                    line: site.line,
-                    enclosing: enclosing_label(facts, site),
+                calls.push(self.match_at(
+                    path,
+                    site,
+                    enclosing_label(facts, site),
                     confidence,
-                    reason: reason.to_string(),
-                    snippet: self.call_snippet(path, site.byte_offset, site.line),
-                    sort_rank: 0,
-                    arity: None,
-                });
+                    reason,
+                ));
             }
         }
     }
@@ -915,11 +912,7 @@ impl QuerySession {
                         Some(i) => format!("{}{}", i.module_path, &head[first.len()..]),
                         None => head.to_string(),
                     };
-                    hits(&Import {
-                        local_name: symbol.to_string(),
-                        original_name: symbol.to_string(),
-                        module_path: format!("{full}::{symbol}"),
-                    })
+                    hits(&Import::new(symbol, symbol, format!("{full}::{symbol}")))
                 }
             }
             lang => facts

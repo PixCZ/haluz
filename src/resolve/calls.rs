@@ -460,12 +460,12 @@ impl QuerySession {
                     }
                     return true;
                 }
-                let Some(conf) = self.match_call_args(&c.path, f, call, expected, variadic) else {
+                let Some(conf) = self.match_call_args(f, call, expected, variadic) else {
                     return false;
                 };
                 c.confidence = c.confidence.max(conf);
                 if overloads.len() >= 2 {
-                    match self.java_binds(&c.path, f, call, &overloads) {
+                    match self.java_binds(f, call, &overloads) {
                         Some(false) => return false,
                         None => c.confidence = c.confidence.max(Confidence::Probable),
                         Some(true) => {}
@@ -572,7 +572,7 @@ impl QuerySession {
             ref home,
             ref elsewhere,
         } = scope;
-        let (sites, union) = self.union_sites(path, facts, call);
+        let (sites, union) = self.union_sites(facts, call);
         if !sites.is_empty() {
             for site in &sites {
                 if let CallVerdict::Keep(mut c) =
@@ -599,9 +599,7 @@ impl QuerySession {
             "implicit member".to_string()
         } else if !ext_types.is_empty()
             && let Some(recv) = &call.receiver
-            && self
-                .resolve_receiver_type(path, facts, call, recv, 0)
-                .is_none()
+            && self.resolve_receiver_type(facts, call, recv, 0).is_none()
         {
             confidence = Confidence::Unresolved;
             "unresolved receiver (extension)".to_string()
@@ -621,13 +619,7 @@ impl QuerySession {
                 && SCALA_OPTION_METHODS.contains(&call.callee_name.as_str());
             if (of_option || COLLECTION_OWN_METHODS.contains(&call.callee_name.as_str()))
                 && self
-                    .receiver_declared_type(
-                        facts,
-                        call.enclosing_symbol,
-                        call.enclosing_type.as_deref(),
-                        call.byte_offset,
-                        recv,
-                    )
+                    .receiver_declared_type(call.scope(facts), recv)
                     .is_some_and(|raw| {
                         (is_plain_collection(&raw)
                             || of_option && TypeRef::from_raw(&raw).base == "Option")
@@ -639,8 +631,7 @@ impl QuerySession {
                 return CallVerdict::Drop(false);
             }
             let blind_hits = self.blind_hits;
-            let Some((resolved_ty, how)) = self.resolve_receiver_type(path, facts, call, recv, 0)
-            else {
+            let Some((resolved_ty, how)) = self.resolve_receiver_type(facts, call, recv, 0) else {
                 return CallVerdict::Drop(self.reachable_from(facts.lang, defs));
             };
             // The type came from every loaded `send()` agreeing on its return type; the
@@ -688,7 +679,7 @@ impl QuerySession {
             {
                 return CallVerdict::Drop(false);
             }
-            if self.hidden_nested_owner(path, facts, defs, &resolved_base) {
+            if self.hidden_nested_owner(facts, defs, &resolved_base) {
                 return CallVerdict::Drop(false);
             }
             // Another package's same-named type is not the queried one; an undecided
@@ -723,7 +714,7 @@ impl QuerySession {
                 && (set_contains(exact_types, &resolved_base, ci)
                     || set_contains(hierarchy_types, &resolved_base, ci))
             {
-                match self.names_repo_type(path, facts, &resolved_base) {
+                match self.names_repo_type(facts, &resolved_base) {
                     Some(false) => {
                         return CallVerdict::Drop(false);
                     }
@@ -845,8 +836,7 @@ impl QuerySession {
                     return CallVerdict::Drop(false);
                 }
                 Some(recv) => {
-                    if let Some((ty, how)) = self.resolve_receiver_type(path, facts, call, recv, 0)
-                    {
+                    if let Some((ty, how)) = self.resolve_receiver_type(facts, call, recv, 0) {
                         // A bare name lists every same-named call, but a built-in type
                         // (`string.match`, `JSON.stringify`, `Map.set`) the repo does not
                         // define itself cannot be calling a repo definition.
@@ -935,7 +925,7 @@ impl QuerySession {
             let variadic = defs
                 .iter()
                 .any(|d| d.def.params.last().is_some_and(|p| p.is_variadic));
-            match self.match_call_args(path, facts, call, expected_args, variadic) {
+            match self.match_call_args(facts, call, expected_args, variadic) {
                 Some(arg_conf) => {
                     if arg_conf > confidence {
                         confidence = arg_conf;
@@ -950,7 +940,7 @@ impl QuerySession {
             }
         }
 
-        match self.ruby_judge(path, facts, call, (owner_type, defs), (confidence, reason)) {
+        match self.ruby_judge(facts, call, (owner_type, defs), (confidence, reason)) {
             Some((confidence, reason)) => {
                 CallVerdict::Keep(self.call_row(facts, call, confidence, reason))
             }
@@ -1242,60 +1232,70 @@ impl QuerySession {
                         true => (Confidence::Probable, "function ref".to_string()),
                         false => (Confidence::Exact, "function ref".to_string()),
                     }),
-                    Some(recv) => self
-                        .resolve_receiver_type(path, &facts, r, recv, 0)
-                        .and_then(|(ty, how)| {
-                            let base = normalize_type_name(&ty);
-                            let pin = pin_of(&ty);
-                            // A library's same-named type: none of the repo's methods.
-                            if pin == Some(LIBRARY)
-                                || pin.is_none()
-                                    && self.names_repo_type(path, &facts, &base) == Some(false)
-                            {
-                                return None;
-                            }
-                            let home = pin.filter(|p| !is_marker(p));
-                            let defined_in = |d: &MatchedDef| {
-                                d.def
-                                    .owner_type
-                                    .as_deref()
-                                    .is_some_and(|o| eq_name(o, &base, ci))
-                                    && home.is_none_or(|p| {
-                                        self.in_home(&d.path, &base, Some(&d.def.span), p)
+                    Some(recv) => {
+                        self.resolve_receiver_type(&facts, r, recv, 0)
+                            .and_then(|(ty, how)| {
+                                let base = normalize_type_name(&ty);
+                                let pin = pin_of(&ty);
+                                // A library's same-named type: none of the repo's methods.
+                                if pin == Some(LIBRARY)
+                                    || pin.is_none()
+                                        && self.names_repo_type(&facts, &base) == Some(false)
+                                {
+                                    return None;
+                                }
+                                let home = pin.filter(|p| !is_marker(p));
+                                let defined_in = |d: &MatchedDef| {
+                                    d.def
+                                        .owner_type
+                                        .as_deref()
+                                        .is_some_and(|o| eq_name(o, &base, ci))
+                                        && home.is_none_or(|p| {
+                                            self.in_home(&d.path, &base, Some(&d.def.span), p)
+                                        })
+                                };
+                                // `handlers.List`: a package function (lowercase import, not a class).
+                                let module = facts
+                                    .imports
+                                    .iter()
+                                    .find(|i| {
+                                        i.local_name == base
+                                            && base.starts_with(|c: char| c.is_lowercase())
                                     })
-                            };
-                            // `handlers.List`: a package function (lowercase import, not a class).
-                            let module = facts
-                                .imports
-                                .iter()
-                                .find(|i| {
-                                    i.local_name == base
-                                        && base.starts_with(|c: char| c.is_lowercase())
-                                })
-                                .map(module_dir_name);
-                            if let Some(m) = module {
-                                defs.iter()
-                                    .filter(is_fn)
-                                    .any(|d| d.def.owner_type.is_none() && in_module(&d.path, &m))
-                                    .then(|| (Confidence::Exact, format!("function ref: {base}")))
-                            } else if !defs.iter().filter(is_fn).any(defined_in) {
-                                None
-                            } else if pin == Some(UNDECIDED) {
-                                Some((Confidence::Probable, format!("method ref: {base} ({how})")))
-                            } else if owner_type.is_none() || set_contains(exact_types, &base, ci) {
-                                Some((
-                                    Confidence::Exact,
-                                    format!("method ref: {} ({how})", shown(&ty)),
-                                ))
-                            } else if set_contains(hierarchy_types, &base, ci) {
-                                Some((
-                                    Confidence::Hierarchy,
-                                    format!("method ref: {} via hierarchy ({how})", shown(&ty)),
-                                ))
-                            } else {
-                                None
-                            }
-                        }),
+                                    .map(module_dir_name);
+                                if let Some(m) = module {
+                                    defs.iter()
+                                        .filter(is_fn)
+                                        .any(|d| {
+                                            d.def.owner_type.is_none() && in_module(&d.path, &m)
+                                        })
+                                        .then(|| {
+                                            (Confidence::Exact, format!("function ref: {base}"))
+                                        })
+                                } else if !defs.iter().filter(is_fn).any(defined_in) {
+                                    None
+                                } else if pin == Some(UNDECIDED) {
+                                    Some((
+                                        Confidence::Probable,
+                                        format!("method ref: {base} ({how})"),
+                                    ))
+                                } else if owner_type.is_none()
+                                    || set_contains(exact_types, &base, ci)
+                                {
+                                    Some((
+                                        Confidence::Exact,
+                                        format!("method ref: {} ({how})", shown(&ty)),
+                                    ))
+                                } else if set_contains(hierarchy_types, &base, ci) {
+                                    Some((
+                                        Confidence::Hierarchy,
+                                        format!("method ref: {} via hierarchy ({how})", shown(&ty)),
+                                    ))
+                                } else {
+                                    None
+                                }
+                            })
+                    }
                 };
                 // Pascal `A := X.Foo` calls a known routine even when `X`'s type has no def
                 // (RTL `TQueue<T>`), so a bare-name query lists it like a `()` call.
@@ -1311,7 +1311,7 @@ impl QuerySession {
                             // A bare `Helper` inside a method may read a free routine.
                             (matches!(recv, ReceiverExpr::This)
                                 && defs.iter().filter(is_fn).any(|d| d.def.owner_type.is_none()))
-                                || self.resolve_receiver_type(path, &facts, r, recv, 0)
+                                || self.resolve_receiver_type(&facts, r, recv, 0)
                                 .is_none_or(|(ty, _)| {
                                     let base = normalize_type_name(&ty);
                                     !self.files.values().any(|f| {
@@ -1370,16 +1370,7 @@ impl QuerySession {
                     continue;
                 };
                 let enclosing = enclosing_label(&facts, r);
-                calls.push(MatchedCall {
-                    path: path.clone(),
-                    line: r.line,
-                    enclosing,
-                    confidence,
-                    reason,
-                    snippet: self.call_snippet(path, r.byte_offset, r.line),
-                    sort_rank: 0,
-                    arity: None,
-                });
+                calls.push(self.match_at(path, r, enclosing, confidence, reason));
             }
         }
     }
@@ -1752,19 +1743,16 @@ impl QuerySession {
                 }
                 let enclosing = enclosing_label(&facts, site);
                 if let Some((confidence, module)) = self.vb_module_member(&facts, site, fields) {
-                    calls.push(MatchedCall {
-                        path: path.clone(),
-                        line: site.line,
+                    calls.push(self.match_at(
+                        path,
+                        site,
                         enclosing,
                         confidence,
-                        reason: format!("access: {module}"),
-                        snippet: self.call_snippet(path, site.byte_offset, site.line),
-                        sort_rank: 0,
-                        arity: None,
-                    });
+                        format!("access: {module}"),
+                    ));
                     continue;
                 }
-                let (members, union) = self.union_sites(path, &facts, site);
+                let (members, union) = self.union_sites(&facts, site);
                 // Of `x: A | B`, the class that has the field.
                 let asked = (members.iter())
                     .find(|m| {
@@ -1774,10 +1762,10 @@ impl QuerySession {
                     .or(members.first())
                     .unwrap_or(site);
                 let typed = value_chain(facts.lang, site)
-                    .and_then(|recv| self.resolve_receiver_type(path, &facts, site, &recv, 0))
+                    .and_then(|recv| self.resolve_receiver_type(&facts, site, &recv, 0))
                     .or_else(|| {
                         let recv = asked.receiver.as_ref()?;
-                        self.resolve_receiver_type(path, &facts, asked, recv, 0)
+                        self.resolve_receiver_type(&facts, asked, recv, 0)
                     });
                 let Some((ty, how)) = typed else {
                     let row = |c: &MatchedCall| c.line == site.line && c.path == *path;
@@ -1788,16 +1776,13 @@ impl QuerySession {
                     let listed = dotted.contains(&site.byte_offset) && !call
                         || kotlin::open_name(&facts, site, self.sources.get(path));
                     if listed && !unknown.last().is_some_and(row) {
-                        unknown.push(MatchedCall {
-                            path: path.clone(),
-                            line: site.line,
+                        unknown.push(self.match_at(
+                            path,
+                            site,
                             enclosing,
-                            confidence: Confidence::Unresolved,
-                            reason: "unresolved receiver".to_string(),
-                            snippet: self.call_snippet(path, site.byte_offset, site.line),
-                            sort_rank: 0,
-                            arity: None,
-                        });
+                            Confidence::Unresolved,
+                            "unresolved receiver",
+                        ));
                     }
                     continue;
                 };
@@ -1810,7 +1795,7 @@ impl QuerySession {
                 // Another twin's (or a library's same-named type's) field.
                 let other_twin = match pin {
                     Some(LIBRARY) => true,
-                    None => self.names_repo_type(path, &facts, &base) == Some(false),
+                    None => self.names_repo_type(&facts, &base) == Some(false),
                     Some(p) if !is_marker(p) && self.twin_homes(&base, Some(&facts)).is_some() => {
                         !fields.iter().any(|d| {
                             d.def
@@ -1864,22 +1849,19 @@ impl QuerySession {
                 } else {
                     Confidence::Exact
                 };
-                calls.push(MatchedCall {
-                    path: path.clone(),
-                    line: site.line,
+                calls.push(self.match_at(
+                    path,
+                    site,
                     enclosing,
                     confidence,
-                    reason: if keyword {
+                    if keyword {
                         format!("keyword: {base}")
                     } else if union.is_empty() {
                         format!("access: {} ({how})", shown(&ty))
                     } else {
                         format!("access: one of {union}")
                     },
-                    snippet: self.call_snippet(path, site.byte_offset, site.line),
-                    sort_rank: 0,
-                    arity: None,
-                });
+                ));
             }
         }
         unknown

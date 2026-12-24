@@ -26,11 +26,7 @@ pub(super) fn walk(
             if let Some(last) = txt.split_whitespace().last() {
                 let short = normalize_type_name(last);
                 if !short.is_empty() {
-                    facts.imports.push(Import {
-                        local_name: short.clone(),
-                        original_name: short,
-                        module_path: last.to_string(),
-                    });
+                    facts.imports.push(Import::new(short.clone(), short, last));
                 }
             }
             return;
@@ -470,12 +466,11 @@ fn extract_field_or_proto(
     } else if !type_str.is_empty() {
         let name = extract_declarator_ident(decl, src);
         if !name.is_empty() {
-            fields.push(FieldDef {
-                init: None,
+            fields.push(FieldDef::new(
                 name,
-                type_ref: Some(TypeRef::from_raw(type_str)),
-                span: node_span(member),
-            });
+                Some(TypeRef::from_raw(type_str)),
+                node_span(member),
+            ));
         }
     }
 }
@@ -873,14 +868,9 @@ fn extract_call(
     };
 
     facts.calls.push(CallSite {
-        callee_name,
         receiver,
         args,
-        enclosing_symbol: cur_sym,
-        enclosing_type: cur_type.map(str::to_string),
-        line,
-        byte_offset: node.start_byte(),
-        ..Default::default()
+        ..CallSite::new(callee_name, cur_type, cur_sym, line, node.start_byte())
     });
 }
 
@@ -900,20 +890,16 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
                 return Some(TypeSource::Explicit(TypeRef::from_raw(node_text(to, src))));
             }
             let (receiver, method, arg_count) = called(node, src)?;
-            Some(TypeSource::CallReturn {
-                receiver,
-                method,
-                arg_count,
-            })
+            Some(TypeSource::call(receiver, method, arg_count))
         }
         "compound_literal_expression" => node
             .child_by_field_name("type")
             .filter(|t| is_class_type(*t))
             .map(|t| TypeSource::Constructed(written_type(t, src))),
-        "field_expression" => Some(TypeSource::FieldAccess {
-            receiver: parse_receiver(node.child_by_field_name("argument")?, src)?,
-            field: node_text(node.child_by_field_name("field")?, src).to_string(),
-        }),
+        "field_expression" => Some(TypeSource::field(
+            parse_receiver(node.child_by_field_name("argument")?, src)?,
+            node_text(node.child_by_field_name("field")?, src),
+        )),
         "identifier" => Some(TypeSource::Alias(node_text(node, src).to_string())),
         _ => parse_literal(node).map(TypeSource::Literal),
     }
@@ -950,11 +936,11 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
             {
                 return None;
             }
-            Some(ReceiverExpr::CallChain {
-                receiver: receiver.map(Arc::new),
+            Some(ReceiverExpr::call(
+                receiver.map(Arc::new),
                 method,
                 arg_count,
-            })
+            ))
         }
         _ => None,
     }

@@ -308,7 +308,7 @@ impl<'a> Ts<'a> {
                     Some(t) => {
                         let (f, c) = site?;
                         let byte = c.byte_offset;
-                        self.written(t, At { f, byte })
+                        self.written(t, At::new(f, byte))
                     }
                     None if site.is_some_and(|c| c.1.args.len() > 1) => arg(self, 1),
                     None => (**e).clone(),
@@ -379,7 +379,7 @@ impl<'a> Ts<'a> {
         let (f, c) = site?;
         let byte = c.byte_offset;
         let of = match c.type_args.first() {
-            Some(t) => self.written(t, At { f, byte }),
+            Some(t) => self.written(t, At::new(f, byte)),
             None => match self.arg(f, c, 0) {
                 // `useRef(null)` in JavaScript: assigned later.
                 Ty::Nil => Ty::Any,

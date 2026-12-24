@@ -122,12 +122,12 @@ pub(super) fn walk(
                 && let Some(meth) = rhs.child_by_field_name("rhs")
                 && node_text(meth, src).eq_ignore_ascii_case("Create")
             {
-                facts.symbols[sym_idx].locals.push(LocalBinding {
-                    name: node_text(lhs, src).to_string(),
-                    decl_byte: node.start_byte(),
-                    scope_span: find_enclosing_scope(node),
-                    source: TypeSource::Constructed(normalize_type_name(node_text(obj, src))),
-                });
+                facts.symbols[sym_idx].locals.push(LocalBinding::new(
+                    node_text(lhs, src),
+                    node.start_byte(),
+                    find_enclosing_scope(node),
+                    TypeSource::Constructed(normalize_type_name(node_text(obj, src))),
+                ));
             }
             // `A := X.Foo` is a field/property read or a parameterless call; resolver decides.
             if let Some(site) = node
@@ -157,12 +157,12 @@ pub(super) fn walk(
                     child.child_by_field_name("name"),
                     child.child_by_field_name("type"),
                 ) {
-                    facts.top_locals.push(LocalBinding {
-                        name: node_text(n, src).to_string(),
-                        decl_byte: child.start_byte(),
+                    facts.top_locals.push(LocalBinding::new(
+                        node_text(n, src),
+                        child.start_byte(),
                         scope_span,
-                        source: TypeSource::Explicit(TypeRef::from_raw(node_text(t, src))),
-                    });
+                        TypeSource::Explicit(TypeRef::from_raw(node_text(t, src))),
+                    ));
                 }
             }
         }
@@ -199,14 +199,13 @@ fn collect_pascal_class(
         match child.kind() {
             "declField" | "declProp" => {
                 if let Some(n) = child.child_by_field_name("name") {
-                    fields.push(FieldDef {
-                        init: None,
-                        name: node_text(n, src).to_string(),
-                        type_ref: child
+                    fields.push(FieldDef::new(
+                        node_text(n, src),
+                        child
                             .child_by_field_name("type")
                             .map(|t| TypeRef::from_raw(node_text(t, src))),
-                        span: node_span(child),
-                    });
+                        node_span(child),
+                    ));
                 }
             }
             "declProc" => {
@@ -249,12 +248,12 @@ fn extract_vars(
             && let Some(n) = child.child_by_field_name("name")
             && let Some(t) = child.child_by_field_name("type")
         {
-            facts.symbols[sym_idx].locals.push(LocalBinding {
-                name: node_text(n, src).to_string(),
-                decl_byte: child.start_byte(),
+            facts.symbols[sym_idx].locals.push(LocalBinding::new(
+                node_text(n, src),
+                child.start_byte(),
                 scope_span,
-                source: TypeSource::Explicit(TypeRef::from_raw(node_text(t, src))),
-            });
+                TypeSource::Explicit(TypeRef::from_raw(node_text(t, src))),
+            ));
         }
     }
 }
@@ -297,14 +296,9 @@ fn extract_call(
         .unwrap_or_default();
 
     facts.calls.push(CallSite {
-        callee_name,
         receiver,
         args,
-        enclosing_symbol: cur_sym,
-        enclosing_type: cur_type.map(str::to_string),
-        line,
-        byte_offset: node.start_byte(),
-        ..Default::default()
+        ..CallSite::new(callee_name, cur_type, cur_sym, line, node.start_byte())
     });
 }
 
@@ -344,13 +338,8 @@ fn bare_call(
 ) -> Option<CallSite> {
     let (callee_name, receiver, line) = callee(node, src, cur_type)?;
     Some(CallSite {
-        callee_name,
         receiver,
-        enclosing_symbol: cur_sym,
-        enclosing_type: cur_type.map(str::to_string),
-        line,
-        byte_offset: node.start_byte(),
-        ..Default::default()
+        ..CallSite::new(callee_name, cur_type, cur_sym, line, node.start_byte())
     })
 }
 

@@ -6,7 +6,6 @@ use crate::ir::{MOD_EXPLICIT, MOD_INTERNAL, MOD_PROTECTED, MOD_PUBLIC, cs_delega
 impl QuerySession {
     pub(super) fn match_call_args(
         &mut self,
-        file_path: &Path,
         facts: &FileFacts,
         call: &CallSite,
         expected: &[String],
@@ -33,7 +32,7 @@ impl QuerySession {
                 idx
             };
             let exp = &expected[exp_idx];
-            match self.call_arg_type(file_path, facts, call, arg) {
+            match self.call_arg_type(facts, call, arg) {
                 Some(actual) => {
                     if !types_compatible(&actual, exp) {
                         if self.is_subtype_of(&actual, exp) {
@@ -70,7 +69,6 @@ impl QuerySession {
 
     fn call_arg_type(
         &mut self,
-        file_path: &Path,
         facts: &FileFacts,
         call: &CallSite,
         arg: &ArgExpr,
@@ -84,19 +82,13 @@ impl QuerySession {
         // A declared `Set<String> all` passes the set, not the `String` it holds.
         let wrapper = match arg {
             ArgExpr::Ident(n) => self
-                .receiver_declared_type(
-                    facts,
-                    call.enclosing_symbol,
-                    call.enclosing_type.as_deref(),
-                    call.byte_offset,
-                    &ReceiverExpr::Ident(n.clone()),
-                )
+                .receiver_declared_type(call.scope(facts), &ReceiverExpr::Ident(n.clone()))
                 .map(|raw| TypeRef::from_raw(&raw))
                 .filter(|t| t.unwrapped.is_some())
                 .map(|t| t.base),
             _ => None,
         };
-        wrapper.or_else(|| self.resolve_arg_type(file_path, facts, call, arg))
+        wrapper.or_else(|| self.resolve_arg_type(facts, call, arg))
     }
 
     /// JLS 5.3: whether a Java value of type `actual` converts to parameter type `param` in a
@@ -162,7 +154,6 @@ impl QuerySession {
     // inherited overloads are not collected.
     pub(super) fn java_binds(
         &mut self,
-        path: &Path,
         facts: &FileFacts,
         call: &CallSite,
         overloads: &[CsOverload],
@@ -172,7 +163,7 @@ impl QuerySession {
             if matches!(arg, ArgExpr::Named { .. }) {
                 return None;
             }
-            args.push(self.call_arg_type(path, facts, call, arg)?);
+            args.push(self.call_arg_type(facts, call, arg)?);
         }
         fn param_raw(def: &SymbolDef, idx: usize, varargs: bool) -> Option<&str> {
             let p = if varargs && idx >= def.params.len() {
@@ -290,7 +281,6 @@ impl QuerySession {
 
     pub(super) fn resolve_arg_type(
         &mut self,
-        file_path: &Path,
         facts: &FileFacts,
         call: &CallSite,
         arg: &ArgExpr,
@@ -303,33 +293,21 @@ impl QuerySession {
             }
             ArgExpr::Constructed(t) => Some(self.pinned_name(facts, t)),
             ArgExpr::Ident(name) => self
-                .resolve_ident_type(
-                    file_path,
-                    facts,
-                    call.enclosing_symbol,
-                    call.enclosing_type.as_deref(),
-                    call.byte_offset,
-                    name,
-                    0,
-                )
+                .resolve_ident_type(call.scope(facts), name, 0)
                 .map(|(ty, _)| ty),
             ArgExpr::Call {
                 receiver,
                 method,
                 arg_count,
             } => self.resolve_call_return_type(
-                file_path,
-                facts,
-                call.enclosing_symbol,
-                call.enclosing_type.as_deref(),
-                call.byte_offset,
+                call.scope(facts),
                 receiver.as_deref(),
                 method,
                 *arg_count,
                 0,
             ),
             ArgExpr::Lambda { .. } | ArgExpr::Member { .. } | ArgExpr::Unknown => None,
-            ArgExpr::Named { value, .. } => self.resolve_arg_type(file_path, facts, call, value),
+            ArgExpr::Named { value, .. } => self.resolve_arg_type(facts, call, value),
         }
     }
 }
@@ -343,11 +321,7 @@ pub(super) fn java_arg_site(call: &CallSite, arg: &ArgExpr) -> Option<CallSite> 
             receiver,
             method,
             arg_count,
-        } => ReceiverExpr::CallChain {
-            receiver: receiver.clone(),
-            method: method.clone(),
-            arg_count: *arg_count,
-        },
+        } => ReceiverExpr::call(receiver.clone(), method.clone(), *arg_count),
         _ => return None,
     };
     Some(CallSite {

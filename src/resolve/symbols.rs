@@ -120,21 +120,19 @@ impl QuerySession {
         let label = self.rel_path(file_path);
         let mut res = self.build_result(
             raw_query,
-            &label,
-            &defs,
-            &type_defs,
-            &outline_calls,
-            0,
-            &[],
-            &[],
-            // Config outlines can be huge (`package-lock.json`): they keep `max_results`.
+            &label, // Config outlines can be huge (`package-lock.json`): they keep `max_results`.
             if facts.lang.is_config() {
                 max_results
             } else {
                 max_results.max(MIN_OUTLINE_RESULTS)
             },
             false,
-            ResultKind::Calls,
+            Answer {
+                defs: &defs,
+                type_defs: &type_defs,
+                calls: &outline_calls,
+                ..Answer::default()
+            },
         );
         // The outline's defs carry no source; its rows keep their lines unless asked for
         // locations only.
@@ -308,11 +306,7 @@ impl QuerySession {
                 {
                     continue;
                 }
-                defs.push(MatchedDef {
-                    path: path.clone(),
-                    sym_idx: idx,
-                    def: sym.clone(),
-                });
+                defs.push(MatchedDef::new(path, idx, sym));
             }
         }
         // C# and Java: a signature that spells one overload's parameter types as written names that
@@ -451,11 +445,7 @@ impl QuerySession {
                         exact_types.extend(builders.iter().cloned());
                     }
                     if (owned && accessors.contains(&sym.name)) || builder {
-                        defs.push(MatchedDef {
-                            path: path.clone(),
-                            sym_idx: idx,
-                            def: sym.clone(),
-                        });
+                        defs.push(MatchedDef::new(path, idx, sym));
                     }
                 }
             }
@@ -692,15 +682,16 @@ impl QuerySession {
             .build_result(
                 raw_query,
                 symbol,
-                &defs,
-                &[],
-                &calls,
-                filtered_out,
-                &callees,
-                &suggestions,
                 max_results,
                 include_source,
-                ResultKind::Calls,
+                Answer {
+                    defs: &defs,
+                    calls: &calls,
+                    filtered_out,
+                    callees: &callees,
+                    suggestions: &suggestions,
+                    ..Answer::default()
+                },
             )
             .with_callee_defs(callee_defs, domain_callees);
         let unresolved_at: Vec<(PathBuf, usize)> =

@@ -88,12 +88,7 @@ fn bind(
     cur_sym: Option<usize>,
     facts: &mut FileFacts,
 ) {
-    let binding = LocalBinding {
-        name: node_text(name, src).to_string(),
-        decl_byte,
-        scope_span,
-        source,
-    };
+    let binding = LocalBinding::new(node_text(name, src), decl_byte, scope_span, source);
     match cur_sym {
         Some(i) => facts.symbols[i].locals.push(binding),
         None => facts.top_locals.push(binding),
@@ -296,11 +291,9 @@ fn walk(
             };
             for n in plain.into_iter().filter(|n| n.kind() == "identifier") {
                 let name = node_text(n, src).to_string();
-                facts.imports.push(Import {
-                    local_name: name.clone(),
-                    original_name: name,
-                    module_path: node_text(node, src).to_string(),
-                });
+                facts
+                    .imports
+                    .push(Import::new(name.clone(), name, node_text(node, src)));
             }
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
@@ -314,11 +307,11 @@ fn walk(
                             )
                         {
                             let orig = node_text(n, src).to_string();
-                            facts.imports.push(Import {
-                                local_name: node_text(a, src).to_string(),
-                                original_name: orig.clone(),
-                                module_path: node_text(node, src).to_string(),
-                            });
+                            facts.imports.push(Import::new(
+                                node_text(a, src),
+                                orig.clone(),
+                                node_text(node, src),
+                            ));
                         }
                     }
                 }
@@ -386,14 +379,12 @@ fn walk(
                     if p.kind() == "class_parameter"
                         && let Some(n) = p.child_by_field_name("name")
                     {
-                        fields.push(FieldDef {
-                            init: None,
-                            name: node_text(n, src).to_string(),
-                            type_ref: p
-                                .child_by_field_name("type")
+                        fields.push(FieldDef::new(
+                            node_text(n, src),
+                            p.child_by_field_name("type")
                                 .map(|t| TypeRef::from_raw(node_text(t, src))),
-                            span: node_span(p),
-                        });
+                            node_span(p),
+                        ));
                         // A one-line header stays whole, so that `impact` counts a changed
                         // parameter as a change of the constructor.
                         if p.start_position().row > node.start_position().row {
@@ -417,12 +408,11 @@ fn walk(
                     .flat_map(named)
                 {
                     if let Some(n) = case.child_by_field_name("name") {
-                        fields.push(FieldDef {
-                            init: None,
-                            name: node_text(n, src).to_string(),
-                            type_ref: Some(TypeRef::from_raw(&type_name)),
-                            span: code_span(case),
-                        });
+                        fields.push(FieldDef::new(
+                            node_text(n, src),
+                            Some(TypeRef::from_raw(&type_name)),
+                            code_span(case),
+                        ));
                     }
                 }
             }
@@ -751,14 +741,9 @@ fn extract_call(
         .map(|a| parse_args(a, src))
         .unwrap_or_default();
     facts.calls.push(CallSite {
-        callee_name,
         receiver,
         args,
-        enclosing_symbol: cur_sym,
-        enclosing_type: cur_type.map(str::to_string),
-        line,
-        byte_offset: node.start_byte(),
-        ..Default::default()
+        ..CallSite::new(callee_name, cur_type, cur_sym, line, node.start_byte())
     });
 }
 
@@ -782,32 +767,27 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
             let func = callee_of(node)?;
             let arg_count = named_child_count(node.child_by_field_name("arguments"));
             match func.kind() {
-                "field_expression" => Some(TypeSource::CallReturn {
-                    receiver: func
-                        .child_by_field_name("value")
+                "field_expression" => Some(TypeSource::call(
+                    func.child_by_field_name("value")
                         .and_then(|v| parse_receiver(v, src)),
-                    method: node_text(func.child_by_field_name("field")?, src).to_string(),
+                    node_text(func.child_by_field_name("field")?, src),
                     arg_count,
-                }),
+                )),
                 "identifier" => {
                     let name = node_text(func, src);
                     if name.chars().next().is_some_and(|c| c.is_uppercase()) {
                         Some(TypeSource::Constructed(name.to_string()))
                     } else {
-                        Some(TypeSource::CallReturn {
-                            receiver: None,
-                            method: name.to_string(),
-                            arg_count,
-                        })
+                        Some(TypeSource::call(None, name, arg_count))
                     }
                 }
                 _ => None,
             }
         }
-        "field_expression" => Some(TypeSource::FieldAccess {
-            receiver: parse_receiver(node.child_by_field_name("value")?, src)?,
-            field: node_text(node.child_by_field_name("field")?, src).to_string(),
-        }),
+        "field_expression" => Some(TypeSource::field(
+            parse_receiver(node.child_by_field_name("value")?, src)?,
+            node_text(node.child_by_field_name("field")?, src),
+        )),
         "identifier" => Some(TypeSource::Alias(node_text(node, src).to_string())),
         _ => parse_literal(node).map(TypeSource::Literal),
     }
@@ -833,19 +813,14 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
             let func = callee_of(node)?;
             let arg_count = named_child_count(node.child_by_field_name("arguments"));
             match func.kind() {
-                "field_expression" => Some(ReceiverExpr::CallChain {
-                    receiver: func
-                        .child_by_field_name("value")
+                "field_expression" => Some(ReceiverExpr::call(
+                    func.child_by_field_name("value")
                         .and_then(|v| parse_receiver(v, src))
                         .map(Arc::new),
-                    method: node_text(func.child_by_field_name("field")?, src).to_string(),
+                    node_text(func.child_by_field_name("field")?, src),
                     arg_count,
-                }),
-                "identifier" => Some(ReceiverExpr::CallChain {
-                    receiver: None,
-                    method: node_text(func, src).to_string(),
-                    arg_count,
-                }),
+                )),
+                "identifier" => Some(ReceiverExpr::call(None, node_text(func, src), arg_count)),
                 _ => None,
             }
         }

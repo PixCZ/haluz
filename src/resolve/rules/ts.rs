@@ -108,6 +108,12 @@ struct At {
     byte: usize,
 }
 
+impl At {
+    fn new(f: usize, byte: usize) -> Self {
+        Self { f, byte }
+    }
+}
+
 /// A member of a receiver's type.
 struct Found {
     ty: Ty,
@@ -116,6 +122,17 @@ struct Found {
     syms: Vec<(usize, usize)>,
     /// Read off an index signature.
     index: bool,
+}
+
+impl Found {
+    fn new(ty: Ty, syms: Vec<(usize, usize)>) -> Self {
+        Self {
+            ty,
+            decl: None,
+            syms,
+            index: false,
+        }
+    }
 }
 
 struct Ts<'a> {
@@ -635,7 +652,7 @@ impl<'a> Ts<'a> {
         let mut t = t.clone();
         for _ in 0..MAX_WALK {
             t = match t {
-                Ty::Ref(f, at, name, args) => self.meant(At { f, byte: at }, &name, args),
+                Ty::Ref(f, at, name, args) => self.meant(At::new(f, at), &name, args),
                 Ty::Var(_, Some(b)) => *b,
                 Ty::Inst(d, ref args) if self.decls[d].kind == TypeKind::TypeAlias => {
                     // `type Flat<T> = T extends (infer U)[] ? Flat<U> : T` has no end here.
@@ -663,10 +680,7 @@ impl<'a> Ts<'a> {
         let (fi, ti) = *self.decls[d].parts.first()?;
         let f = self.facts(fi);
         let t = &f.types[ti];
-        let at = At {
-            f: fi,
-            byte: t.span.start_byte + 1,
-        };
+        let at = At::new(fi, t.span.start_byte + 1);
         let text = (f.fn_aliases.iter())
             .find(|(n, _)| *n == t.name)
             .map(|(_, v)| v.as_str())
@@ -699,10 +713,7 @@ impl<'a> Ts<'a> {
             let t = match (args.get(out.len()), def) {
                 (Some(t), _) => t.clone(),
                 (None, Some(def)) => {
-                    let at = At {
-                        f: fi,
-                        byte: start + 1,
-                    };
+                    let at = At::new(fi, start + 1);
                     let t = self.written(def, at);
                     subst(&t, &out)
                 }
@@ -912,7 +923,7 @@ impl<'a> Ts<'a> {
         (self.type_of(self.file_home[fi], &"".into(), name))
             // `export { A }` of an imported `A`.
             .unwrap_or_else(|| match self.import(fi, name) {
-                Some(_) => self.type_name(At { f: fi, byte: 0 }, name),
+                Some(_) => self.type_name(At::new(fi, 0), name),
                 None => Ty::Any,
             })
     }
@@ -962,7 +973,7 @@ impl<'a> Ts<'a> {
                     return Ty::Space(self.file_home[fi], n.as_str().into());
                 }
                 if self.import(fi, &n).is_some() {
-                    return self.space_name(At { f: fi, byte: 0 }, &n);
+                    return self.space_name(At::new(fi, 0), &n);
                 }
             }
             return Ty::Any;
@@ -1020,7 +1031,7 @@ impl<'a> Ts<'a> {
             return Ty::Space(self.file_home[fi], name.as_str().into());
         }
         match self.import(fi, name) {
-            Some(_) => self.space_name(At { f: fi, byte: 0 }, name),
+            Some(_) => self.space_name(At::new(fi, 0), name),
             None => Ty::Any,
         }
     }
@@ -1043,8 +1054,8 @@ impl<'a> Ts<'a> {
             let start = f.types[ti].span.start_byte;
             for (_, text) in f.generics.ts_heritage.iter().filter(|(b, _)| *b == start) {
                 // The header is read outside the declaration: `namespace N { class A extends A`.
-                let vars = self.vars(At { f: fi, byte: start });
-                let at = At { f: fi, byte: start };
+                let vars = self.vars(At::new(fi, start));
+                let at = At::new(fi, start);
                 self.heritage(text, at, &vars, &mut out);
             }
         }
@@ -1323,10 +1334,7 @@ impl<'a> Ts<'a> {
                 if t.kind == TypeKind::Enum {
                     return Some(found(Ty::Inst(d, Vec::new()), all));
                 }
-                let at = At {
-                    f: fi,
-                    byte: field.span.start_byte.max(t.span.start_byte + 1),
-                };
+                let at = At::new(fi, field.span.start_byte.max(t.span.start_byte + 1));
                 let ty = self.field_type(at, (ti, i));
                 return Some(found(subst(&ty, env), all));
             }
@@ -1375,10 +1383,7 @@ impl<'a> Ts<'a> {
                     && m[1..i].contains(':')
                     && let Some(v) = m[i + 1..].trim_start().strip_prefix(':')
                 {
-                    let at = At {
-                        f: fi,
-                        byte: t.span.start_byte + 1,
-                    };
+                    let at = At::new(fi, t.span.start_byte + 1);
                     return Some(self.written(v, at));
                 }
             }
@@ -1408,7 +1413,7 @@ impl<'a> Ts<'a> {
         let var = || {
             let &(f, s) = syms.first()?;
             let at = self.facts(f).symbols[s].span.start_byte;
-            Some(At { f, byte: at })
+            Some(At::new(f, at))
         };
         let at = var();
         let ty = match (fun, class) {
@@ -1423,12 +1428,7 @@ impl<'a> Ts<'a> {
                 None => Ty::Any,
             },
         };
-        Found {
-            ty,
-            decl: None,
-            syms,
-            index: false,
-        }
+        Found::new(ty, syms)
     }
 
     // ---- Values ----
@@ -1437,12 +1437,7 @@ impl<'a> Ts<'a> {
     fn exported(&mut self, (path, name): &(PathBuf, String)) -> Option<Found> {
         let fi = *self.index.get(path.as_path())?;
         if name == "*" {
-            return Some(Found {
-                ty: Ty::Module(fi, "".into()),
-                decl: None,
-                syms: Vec::new(),
-                index: false,
-            });
+            return Some(Found::new(Ty::Module(fi, "".into()), Vec::new()));
         }
         if let Some(m) = self.in_space(self.file_home[fi], &"".into(), name) {
             return Some(m);
@@ -1455,24 +1450,14 @@ impl<'a> Ts<'a> {
                 && s.decl.has(MOD_PUBLIC)
         });
         if let Some(s) = inline {
-            return Some(Found {
-                ty: Ty::Fun(fi, s, Rc::default()),
-                decl: None,
-                syms: vec![(fi, s)],
-                index: false,
-            });
+            return Some(Found::new(Ty::Fun(fi, s, Rc::default()), vec![(fi, s)]));
         }
         let (ty, _) = (self.top_value(fi, name, usize::MAX)).or_else(|| self.imported(fi, name))?;
         let syms = match &ty {
             Ty::Fun(f, s, _) => vec![(*f, *s)],
             _ => Vec::new(),
         };
-        Some(Found {
-            ty,
-            decl: None,
-            syms,
-            index: false,
-        })
+        Some(Found::new(ty, syms))
     }
 
     /// `ValueOf(scope, name, t)`: the innermost binding of a name.
@@ -1616,7 +1601,7 @@ impl<'a> Ts<'a> {
         let (spec, orig) = self.import(fi, name)?;
         let import = "import".to_string();
         if let Some(ns) = spec.strip_prefix(TS_NAMESPACE) {
-            let at = At { f: fi, byte: 0 };
+            let at = At::new(fi, 0);
             let mut segs = ns.split('.').chain([orig]);
             let mut t = match self.space_name(at, segs.next()?) {
                 Ty::Any => return None,
@@ -1756,10 +1741,7 @@ impl<'a> Ts<'a> {
         if !self.enter(5, fi, b.decl_byte, &b.name) {
             return None;
         }
-        let at = At {
-            f: fi,
-            byte: b.decl_byte,
-        };
+        let at = At::new(fi, b.decl_byte);
         let t = self.source(&b.source, at);
         self.leave(5, fi, b.decl_byte, &b.name);
         self.locals
@@ -1769,10 +1751,7 @@ impl<'a> Ts<'a> {
 
     fn param(&mut self, fi: usize, si: usize, i: usize) -> Ty {
         let s = &self.facts(fi).symbols[si];
-        let at = At {
-            f: fi,
-            byte: s.span.start_byte + 1,
-        };
+        let at = At::new(fi, s.span.start_byte + 1);
         match self.param_text(fi, si, i) {
             Some(t) => {
                 let t = t.trim().trim_start_matches("...").to_string();
@@ -2053,10 +2032,7 @@ impl<'a> Ts<'a> {
         };
         let f = self.facts(fi);
         let start = f.types[ti].span.start_byte;
-        let at = At {
-            f: fi,
-            byte: start + 1,
-        };
+        let at = At::new(fi, start + 1);
         let names: Vec<&String> = (f.generics.ts_params.iter())
             .filter(|p| p.0 == start)
             .map(|p| &p.1)
@@ -2375,10 +2351,7 @@ impl<'a> Ts<'a> {
         let sym = &self.facts(f).symbols[s];
         if let Some((sf, call)) = site {
             for ((n, _), a) in sym.decl.type_params.iter().zip(&call.type_args) {
-                let at = At {
-                    f: sf,
-                    byte: call.byte_offset,
-                };
+                let at = At::new(sf, call.byte_offset);
                 let t = self.written(a, at);
                 own.push((n.as_str().into(), t));
             }
@@ -2763,10 +2736,7 @@ impl<'a> Ts<'a> {
         }
         let before = self.lacked;
         let sym = &self.facts(f).symbols[s];
-        let at = At {
-            f,
-            byte: sym.span.start_byte + 1,
-        };
+        let at = At::new(f, sym.span.start_byte + 1);
         let t = match &sym.return_type {
             Some(t) if t.raw.trim() == "this" => Ty::Var("this".into(), None),
             Some(t) => self.written(&t.raw, at),
@@ -2907,7 +2877,7 @@ impl<'a> Ts<'a> {
         let before = self.lacked;
         self.within.push((f, call, i));
         let byte = call.byte_offset;
-        let t = self.arg_of(a, At { f, byte });
+        let t = self.arg_of(a, At::new(f, byte));
         self.within.pop();
         self.leave(2, key, 0, "");
         self.args
@@ -2931,7 +2901,7 @@ impl<'a> Ts<'a> {
             }
             ArgExpr::Lambda { params, body, .. } => {
                 let ret = match body {
-                    Some((b, e)) => self.expr(e, At { f: at.f, byte: *b }),
+                    Some((b, e)) => self.expr(e, At::new(at.f, *b)),
                     None => None,
                 };
                 return Ty::Sig(Rc::new(Sig {

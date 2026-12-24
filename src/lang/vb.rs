@@ -761,17 +761,16 @@ fn extract_statements(line_starts: &[usize], stmts: &[LogicalStmt], facts: &mut 
             if kind_kw == "property"
                 && let Some(tf) = type_stack.last()
             {
-                facts.types[tf.type_idx].fields.push(FieldDef {
-                    init: None,
-                    name: name_tok.text.clone(),
-                    type_ref: return_type.clone(),
-                    span: Span {
+                facts.types[tf.type_idx].fields.push(FieldDef::new(
+                    name_tok.text.clone(),
+                    return_type.clone(),
+                    Span {
                         start_line,
                         end_line,
                         start_byte: stmt.start_byte,
                         end_byte: stmt.end_byte,
                     },
-                });
+                ));
             }
 
             // Read and written like a field; one with parameters is called: `Item(0)`.
@@ -829,12 +828,12 @@ fn extract_statements(line_starts: &[usize], stmts: &[LogicalStmt], facts: &mut 
                 let ty = sym.return_type.clone();
                 let written = parse_member_params(toks, idx + 1).0;
                 let name = written.into_iter().next().map(|p| p.name);
-                sym.locals.push(LocalBinding {
-                    name: name.unwrap_or_else(|| "Value".to_string()),
-                    decl_byte: toks[idx].byte,
-                    scope_span: sym.span,
-                    source: ty.map_or(TypeSource::Opaque, TypeSource::Explicit),
-                });
+                sym.locals.push(LocalBinding::new(
+                    name.unwrap_or_else(|| "Value".to_string()),
+                    toks[idx].byte,
+                    sym.span,
+                    ty.map_or(TypeSource::Opaque, TypeSource::Explicit),
+                ));
             }
             continue;
         }
@@ -903,12 +902,12 @@ fn extract_statements(line_starts: &[usize], stmts: &[LogicalStmt], facts: &mut 
                     // `For i = 0 To 9` may run a variable declared before.
                     let sym = &mut facts.symbols[sym_idx];
                     if !matches!(source, TypeSource::Opaque) || !is_local(sym, &var_tok.text) {
-                        sym.locals.push(LocalBinding {
-                            name: var_tok.text.clone(),
-                            decl_byte: var_tok.byte,
-                            scope_span: sym.span,
+                        sym.locals.push(LocalBinding::new(
+                            var_tok.text.clone(),
+                            var_tok.byte,
+                            sym.span,
                             source,
-                        });
+                        ));
                     }
                 }
             }
@@ -948,20 +947,20 @@ fn extract_statements(line_starts: &[usize], stmts: &[LogicalStmt], facts: &mut 
                         if p.type_ref.is_none()
                             && let Some(recv) = &element_of
                         {
-                            facts.symbols[sym_idx].locals.push(LocalBinding {
-                                name: p.name,
-                                decl_byte: t.byte,
+                            facts.symbols[sym_idx].locals.push(LocalBinding::new(
+                                p.name,
+                                t.byte,
                                 scope_span,
-                                source: TypeSource::ElementOf(recv.clone()),
-                            });
+                                TypeSource::ElementOf(recv.clone()),
+                            ));
                             continue;
                         }
-                        facts.symbols[sym_idx].locals.push(LocalBinding {
-                            name: p.name,
-                            decl_byte: t.byte,
+                        facts.symbols[sym_idx].locals.push(LocalBinding::new(
+                            p.name,
+                            t.byte,
                             scope_span,
-                            source: (p.type_ref).map_or(TypeSource::Opaque, TypeSource::Explicit),
-                        });
+                            (p.type_ref).map_or(TypeSource::Opaque, TypeSource::Explicit),
+                        ));
                     }
                 }
                 // `From x In xs`, `Join y As Order In ys`, `Let z = ..`: the query's names.
@@ -978,12 +977,12 @@ fn extract_statements(line_starts: &[usize], stmts: &[LogicalStmt], facts: &mut 
                 };
                 if let Some(name) = name.filter(|t| t.kind == TokKind::Ident) {
                     let sym = &mut facts.symbols[sym_idx];
-                    sym.locals.push(LocalBinding {
-                        name: name.text.clone(),
-                        decl_byte: name.byte,
-                        scope_span: sym.span,
-                        source: TypeSource::Opaque,
-                    });
+                    sym.locals.push(LocalBinding::new(
+                        name.text.clone(),
+                        name.byte,
+                        sym.span,
+                        TypeSource::Opaque,
+                    ));
                 }
             }
         }
@@ -1165,21 +1164,13 @@ fn extract_imports(toks: &[Tok], facts: &mut FileFacts) {
                 let path = join_dotted_idents(&slice[2..]);
                 let orig = normalize_type_name(&path);
                 if !orig.is_empty() {
-                    facts.imports.push(Import {
-                        local_name: alias,
-                        original_name: orig,
-                        module_path: path,
-                    });
+                    facts.imports.push(Import::new(alias, orig, path));
                 }
             } else if !slice.is_empty() {
                 let path = join_dotted_idents(slice);
                 let orig = normalize_type_name(&path);
                 if !orig.is_empty() {
-                    facts.imports.push(Import {
-                        local_name: orig.clone(),
-                        original_name: orig,
-                        module_path: path,
-                    });
+                    facts.imports.push(Import::new(orig.clone(), orig, path));
                 }
             }
             start = i + 1;
@@ -1434,17 +1425,16 @@ fn extract_field_decls(
     } else {
         None
     };
-    td.fields.push(FieldDef {
-        init: None,
-        name: name_tok.text.clone(),
+    td.fields.push(FieldDef::new(
+        name_tok.text.clone(),
         type_ref,
-        span: Span {
+        Span {
             start_line,
             end_line,
             start_byte: stmt.start_byte,
             end_byte: stmt.end_byte,
         },
-    });
+    ));
 }
 
 /// `Dim a, b As Order, c = New Cart`: each name with its type, `Opaque` where none is known.
@@ -1472,12 +1462,12 @@ fn extract_local_decls(toks: &[Tok], sym_idx: usize, facts: &mut FileFacts) {
                 .unwrap_or(TypeSource::Opaque)
         };
         let sym = &mut facts.symbols[sym_idx];
-        sym.locals.push(LocalBinding {
-            name: name_tok.text.clone(),
-            decl_byte: name_tok.byte,
-            scope_span: sym.span,
+        sym.locals.push(LocalBinding::new(
+            name_tok.text.clone(),
+            name_tok.byte,
+            sym.span,
             source,
-        });
+        ));
     }
 }
 
@@ -1576,11 +1566,7 @@ fn infer_rhs_source(rhs: &[Tok]) -> Option<TypeSource> {
             } else {
                 None
             };
-            return Some(TypeSource::CallReturn {
-                receiver: recv,
-                method: callee_tok.text.clone(),
-                arg_count,
-            });
+            return Some(TypeSource::call(recv, callee_tok.text.clone(), arg_count));
         }
     }
     None
@@ -1671,11 +1657,11 @@ fn parse_expr_receiver(toks: &[Tok], with_recv: Option<&ReceiverExpr>) -> Option
             .into_iter()
             .rev()
             .fold(base, |receiver, (method, arg_count)| {
-                Some(ReceiverExpr::CallChain {
-                    receiver: receiver.map(Arc::new),
+                Some(ReceiverExpr::call(
+                    receiver.map(Arc::new),
                     method,
                     arg_count,
-                })
+                ))
             });
     }
     // Dotted chain `a.b.c` or `.field` inside With
@@ -1881,14 +1867,15 @@ fn extract_calls_from_tokens(
                     Vec::new()
                 };
                 facts.calls.push(CallSite {
-                    callee_name: "New".to_string(),
                     receiver: Some(ReceiverExpr::Constructed(tname)),
                     args,
-                    enclosing_symbol: cur_sym,
-                    enclosing_type: cur_type.map(str::to_string),
-                    line: byte_to_line(line_starts, toks[i].byte),
-                    byte_offset: toks[i].byte,
-                    ..Default::default()
+                    ..CallSite::new(
+                        "New",
+                        cur_type,
+                        cur_sym,
+                        byte_to_line(line_starts, toks[i].byte),
+                        toks[i].byte,
+                    )
                 });
             }
             i += 1;
@@ -1917,14 +1904,15 @@ fn extract_calls_from_tokens(
                     let receiver = resolve_call_receiver(toks, i, cur_type, with_recv);
                     let args = parse_vb_args(&toks[open_idx + 1..close_idx]);
                     facts.calls.push(CallSite {
-                        callee_name: toks[i].text.clone(),
                         receiver,
                         args,
-                        enclosing_symbol: cur_sym,
-                        enclosing_type: cur_type.map(str::to_string),
-                        line: byte_to_line(line_starts, toks[i].byte),
-                        byte_offset: toks[i].byte,
-                        ..Default::default()
+                        ..CallSite::new(
+                            toks[i].text.clone(),
+                            cur_type,
+                            cur_sym,
+                            byte_to_line(line_starts, toks[i].byte),
+                            toks[i].byte,
+                        )
                     });
                 }
             } else {
@@ -2001,13 +1989,14 @@ fn bare_ref(
     };
     Some(CallSite {
         ref_args: if write { REF_WRITE } else { 0 },
-        callee_name: name.clone(),
         receiver,
-        enclosing_symbol: cur_sym,
-        enclosing_type: cur_type.map(str::to_string),
-        line: byte_to_line(line_starts, toks[at].byte),
-        byte_offset: toks[at].byte,
-        ..Default::default()
+        ..CallSite::new(
+            name.clone(),
+            cur_type,
+            cur_sym,
+            byte_to_line(line_starts, toks[at].byte),
+            toks[at].byte,
+        )
     })
 }
 

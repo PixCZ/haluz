@@ -11,10 +11,10 @@ use crate::ir::{
 };
 use crate::lang::java::push_type_use;
 use crate::lang::{
-    bind_typed_params, callback_param_locals, compact_signature, compact_text, constructor_call,
-    find_enclosing_scope, memo_receiver, method_ref, named, named_child_count, no_ws, node_span,
-    node_text, receiver_link, resolve_bounded_type_ref, unwrap_parens, written_params,
-    written_type,
+    bind_typed_params, bound_in, call_at, callback_param_locals, compact_signature, compact_text,
+    constructor_call, find_enclosing_scope, memo_receiver, method_ref, named, named_child_count,
+    no_ws, node_span, node_text, receiver_link, resolve_bounded_type_ref, unwrap_parens,
+    written_params, written_type,
 };
 
 pub(super) fn extract(tree: &Tree, source: &[u8], facts: &mut FileFacts) {
@@ -256,12 +256,7 @@ fn walk(
                             facts.declared_from.insert(at, at);
                         }
                         for p in extract_params(child, src, &class_bounds) {
-                            fields.push(FieldDef {
-                                init: None,
-                                name: p.name,
-                                type_ref: p.type_ref,
-                                span: node_span(child),
-                            });
+                            fields.push(FieldDef::new(p.name, p.type_ref, node_span(child)));
                         }
                     }
                     // `delegate C1 Maker(int x)`: recorded as the `Func<int, C1>` it is shaped
@@ -304,12 +299,11 @@ fn walk(
                         }
                         "enum_member_declaration" => {
                             if let Some(n) = member.child_by_field_name("name") {
-                                fields.push(FieldDef {
-                                    init: None,
-                                    name: node_text(n, src).to_string(),
-                                    type_ref: Some(TypeRef::from_raw(&type_name)),
-                                    span: node_span(member),
-                                });
+                                fields.push(FieldDef::new(
+                                    node_text(n, src),
+                                    Some(TypeRef::from_raw(&type_name)),
+                                    node_span(member),
+                                ));
                             }
                         }
                         "property_declaration" | "event_declaration" => {
@@ -327,12 +321,11 @@ fn walk(
                                     member.start_byte(),
                                     text.map_or(member.start_byte(), |k| k.start_byte()),
                                 );
-                                fields.push(FieldDef {
-                                    init: None,
-                                    name: node_text(pname, src).to_string(),
+                                fields.push(FieldDef::new(
+                                    node_text(pname, src),
                                     type_ref,
-                                    span: node_span(member),
-                                });
+                                    node_span(member),
+                                ));
                             }
                         }
                         _ => {}
@@ -499,12 +492,12 @@ fn walk(
                         .params
                         .iter()
                         .filter_map(|p| {
-                            Some(LocalBinding {
-                                name: p.name.clone(),
-                                decl_byte: span.start_byte,
-                                scope_span: span,
-                                source: TypeSource::Explicit(p.type_ref.clone()?),
-                            })
+                            Some(LocalBinding::new(
+                                p.name.clone(),
+                                span.start_byte,
+                                span,
+                                TypeSource::Explicit(p.type_ref.clone()?),
+                            ))
                         })
                         .chain(outer.locals.iter().cloned())
                         .collect()
@@ -654,12 +647,9 @@ fn walk(
                             index,
                         },
                     };
-                    facts.symbols[sym_idx].locals.push(LocalBinding {
-                        name,
-                        decl_byte,
-                        scope_span,
-                        source,
-                    });
+                    facts.symbols[sym_idx]
+                        .locals
+                        .push(LocalBinding::new(name, decl_byte, scope_span, source));
                 }
             }
         }
@@ -682,12 +672,12 @@ fn walk(
             if let (Some(sym_idx), Some(name), Some(source)) =
                 (cur_sym, node.child_by_field_name("name"), source)
             {
-                facts.symbols[sym_idx].locals.push(LocalBinding {
-                    name: node_text(name, src).to_string(),
-                    decl_byte: node.start_byte(),
-                    scope_span: node_span(node.parent().unwrap_or(node)),
+                facts.symbols[sym_idx].locals.push(LocalBinding::new(
+                    node_text(name, src),
+                    node.start_byte(),
+                    node_span(node.parent().unwrap_or(node)),
                     source,
-                });
+                ));
             }
         }
         // `foreach (Storage s in xs)`, `foreach (var s in xs)`, `o is Storage m`, `catch (E e)`,
@@ -730,12 +720,12 @@ fn walk(
                 } else {
                     expr_var_scope(node)
                 };
-                facts.symbols[sym_idx].locals.push(LocalBinding {
-                    name: node_text(name, src).to_string(),
-                    decl_byte: node.start_byte(),
+                facts.symbols[sym_idx].locals.push(LocalBinding::new(
+                    node_text(name, src),
+                    node.start_byte(),
                     scope_span,
                     source,
-                });
+                ));
             } else if let (Some(sym_idx), Some(pattern), Some(right)) = (
                 cur_sym,
                 node.child_by_field_name("left")
@@ -749,24 +739,21 @@ fn walk(
                 let pair = node_text(pattern, src).to_string();
                 let scope_span = node_span(node);
                 let locals = &mut facts.symbols[sym_idx].locals;
-                locals.push(LocalBinding {
-                    name: pair.clone(),
-                    decl_byte: node.start_byte(),
+                locals.push(LocalBinding::new(
+                    pair.clone(),
+                    node.start_byte(),
                     scope_span,
-                    source: TypeSource::ElementOf(right),
-                });
+                    TypeSource::ElementOf(right),
+                ));
                 for (n, field) in [(key, "Key"), (value, "Value")] {
                     if n.kind() == "identifier" {
                         // Declared after the pair, which their type is read from.
-                        locals.push(LocalBinding {
-                            name: node_text(n, src).to_string(),
-                            decl_byte: n.start_byte(),
+                        locals.push(LocalBinding::new(
+                            node_text(n, src),
+                            n.start_byte(),
                             scope_span,
-                            source: TypeSource::FieldAccess {
-                                receiver: ReceiverExpr::Ident(pair.clone()),
-                                field: field.to_string(),
-                            },
-                        });
+                            TypeSource::field(ReceiverExpr::Ident(pair.clone()), field),
+                        ));
                     }
                 }
             }
@@ -777,12 +764,12 @@ fn walk(
                 && name.kind() == "identifier"
                 && let Some(source) = infer_expr_source(*value, src)
             {
-                facts.symbols[sym_idx].locals.push(LocalBinding {
-                    name: node_text(*name, src).to_string(),
-                    decl_byte: node.start_byte(),
-                    scope_span: node_span(node.parent().unwrap_or(node)),
+                facts.symbols[sym_idx].locals.push(LocalBinding::new(
+                    node_text(*name, src),
+                    node.start_byte(),
+                    node_span(node.parent().unwrap_or(node)),
                     source,
-                });
+                ));
             }
         }
         "local_declaration_statement" | "using_statement" | "for_statement" => {
@@ -809,14 +796,9 @@ fn walk(
                 && let Some(receiver) = parse_receiver(target, src)
             {
                 facts.calls.push(CallSite {
-                    callee_name: "this".to_string(),
                     receiver: Some(receiver),
                     args: subscript.map(|a| parse_args(a, src)).unwrap_or_default(),
-                    enclosing_symbol: cur_sym,
-                    enclosing_type: cur_type.map(str::to_string),
-                    line: node.start_position().row + 1,
-                    byte_offset: node.start_byte(),
-                    ..Default::default()
+                    ..call_at(node, "this", cur_type, cur_sym)
                 });
             }
         }
@@ -907,14 +889,9 @@ fn walk(
                     }
                     if let Some(receiver) = parse_receiver(operand, src) {
                         facts.calls.push(CallSite {
-                            callee_name: name.to_string(),
                             receiver: Some(receiver),
                             args: args.clone(),
-                            enclosing_symbol: cur_sym,
-                            enclosing_type: cur_type.map(str::to_string),
-                            line: token.start_position().row + 1,
-                            byte_offset: token.start_byte(),
-                            ..Default::default()
+                            ..call_at(token, name, cur_type, cur_sym)
                         });
                     }
                 }
@@ -952,11 +929,7 @@ fn extract_using(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
             None if is_static => (orig.clone(), format!("{STATIC_USING}{path}")),
             None => return facts.generics.cs_usings.push(path),
         };
-        facts.imports.push(Import {
-            local_name: local,
-            original_name: orig,
-            module_path,
-        });
+        facts.imports.push(Import::new(local, orig, module_path));
     }
 }
 
@@ -1028,12 +1001,11 @@ fn extract_field_decl(
             if sub.kind() == "variable_declarator"
                 && let Some(name_node) = sub.child_by_field_name("name")
             {
-                fields.push(FieldDef {
-                    init: None,
-                    name: node_text(name_node, src).to_string(),
-                    type_ref: type_ref.clone(),
-                    span: node_span(sub),
-                });
+                fields.push(FieldDef::new(
+                    node_text(name_node, src),
+                    type_ref.clone(),
+                    node_span(sub),
+                ));
             }
         }
     }
@@ -1153,12 +1125,12 @@ fn extract_local(
             let invoked = explicit_type.as_ref().and_then(|tr| {
                 invoked_local(&name, &tr.raw, sub.start_byte(), scope_span, type_bounds)
             });
-            facts.symbols[sym_idx].locals.push(LocalBinding {
+            facts.symbols[sym_idx].locals.push(LocalBinding::new(
                 name,
-                decl_byte: sub.start_byte(),
+                sub.start_byte(),
                 scope_span,
                 source,
-            });
+            ));
             facts.symbols[sym_idx].locals.extend(invoked);
             let made = explicit_type.as_ref().and_then(|ty| {
                 let new = declarator_init(sub)
@@ -1353,12 +1325,12 @@ fn deconstructed(
                     param_index: None,
                 },
             };
-            Some(LocalBinding {
-                name: node_text(*t, src).to_string(),
+            Some(LocalBinding::new(
+                node_text(*t, src),
                 decl_byte,
                 scope_span,
                 source,
-            })
+            ))
         })
         .collect()
 }
@@ -1391,10 +1363,7 @@ fn var_pattern_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
         Some(t) => ReceiverExpr::Cast(normalize_type_name(node_text(t, src))),
         None => parse_receiver(is.child_by_field_name("expression")?, src)?,
     };
-    Some(TypeSource::FieldAccess {
-        receiver,
-        field: node_text(name, src).to_string(),
-    })
+    Some(TypeSource::field(receiver, node_text(name, src)))
 }
 
 /// `out var x` / `o is Foo x` in an `if` condition outlive the `if`:
@@ -1469,12 +1438,12 @@ fn invoked_local(
     bounds: &HashMap<String, String>,
 ) -> Option<LocalBinding> {
     let (_, ret) = cs_delegate_sig(ty)?;
-    Some(LocalBinding {
-        name: format!("{name}()"),
+    Some(LocalBinding::new(
+        format!("{name}()"),
         decl_byte,
         scope_span,
-        source: TypeSource::Explicit(resolve_bounded_type_ref(ret?, bounds)),
-    })
+        TypeSource::Explicit(resolve_bounded_type_ref(ret?, bounds)),
+    ))
 }
 
 fn extract_invocation(
@@ -1534,12 +1503,11 @@ fn extract_invocation(
                 && let Some([ty]) = options.as_deref()
                 && let [p] = params.as_slice()
             {
-                locals.push(LocalBinding {
-                    name: p.clone(),
-                    decl_byte: lambda.start_byte(),
-                    scope_span: node_span(lambda),
-                    source: TypeSource::Explicit(TypeRef::from_raw(node_text(*ty, src))),
-                });
+                locals.push(bound_in(
+                    lambda,
+                    p.clone(),
+                    TypeSource::Explicit(TypeRef::from_raw(node_text(*ty, src))),
+                ));
             }
             if locals.is_empty() {
                 locals = callback_param_locals(
@@ -1564,18 +1532,18 @@ fn extract_invocation(
                 decl.child_by_field_name("name"),
             ) && (ty.kind() == "implicit_type" || node_text(ty, src) == "var")
             {
-                facts.symbols[sym_idx].locals.push(LocalBinding {
-                    name: node_text(name, src).to_string(),
-                    decl_byte: decl.start_byte(),
-                    scope_span: expr_var_scope(decl),
-                    source: TypeSource::CallbackParam {
+                facts.symbols[sym_idx].locals.push(LocalBinding::new(
+                    node_text(name, src),
+                    decl.start_byte(),
+                    expr_var_scope(decl),
+                    TypeSource::CallbackParam {
                         receiver: Some(r.clone()),
                         method: callee_name.clone(),
                         arg_count: args.len(),
                         arg_index,
                         param_index: None,
                     },
-                });
+                ));
             }
         }
     }
@@ -1590,13 +1558,9 @@ fn extract_invocation(
         ref_args: node
             .child_by_field_name("arguments")
             .map_or(0, ref_arg_mask),
-        callee_name,
         receiver,
         args,
-        enclosing_symbol: cur_sym,
-        enclosing_type: cur_type.map(str::to_string),
-        line,
-        byte_offset: node.start_byte(),
+        ..CallSite::new(callee_name, cur_type, cur_sym, line, node.start_byte())
     });
 }
 
@@ -1613,16 +1577,14 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
             let func = unwrap_parens(node.child_by_field_name("function")?);
             let arg_count = named_child_count(node.child_by_field_name("arguments"));
             match member_parts(func) {
-                Some((name, expr)) => Some(TypeSource::CallReturn {
-                    receiver: expr.and_then(|e| parse_receiver(e, src)),
-                    method: node_text(name, src).to_string(),
+                Some((name, expr)) => Some(TypeSource::call(
+                    expr.and_then(|e| parse_receiver(e, src)),
+                    node_text(name, src),
                     arg_count,
-                }),
-                None if func.kind() == "identifier" => Some(TypeSource::CallReturn {
-                    receiver: None,
-                    method: node_text(func, src).to_string(),
-                    arg_count,
-                }),
+                )),
+                None if func.kind() == "identifier" => {
+                    Some(TypeSource::call(None, node_text(func, src), arg_count))
+                }
                 None => None,
             }
         }
@@ -1634,10 +1596,10 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
         }
         "member_access_expression" | "conditional_access_expression" => {
             let (name, expr) = member_parts(node)?;
-            Some(TypeSource::FieldAccess {
-                receiver: parse_receiver(expr?, src)?,
-                field: node_text(name, src).to_string(),
-            })
+            Some(TypeSource::field(
+                parse_receiver(expr?, src)?,
+                node_text(name, src),
+            ))
         }
         "identifier" => Some(TypeSource::Alias(node_text(node, src).to_string())),
         "cast_expression" | "as_expression" => {
@@ -1662,11 +1624,11 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
         // shortcut: the type comes from the left operand's operator only (`1 + n` stays untyped).
         "binary_expression" | "prefix_unary_expression" | "postfix_unary_expression" => {
             let (method, _, operands) = operator_use(node)?;
-            Some(TypeSource::CallReturn {
-                receiver: parse_receiver(operands[0], src),
-                method: method.to_string(),
-                arg_count: operands.len(),
-            })
+            Some(TypeSource::call(
+                parse_receiver(operands[0], src),
+                method,
+                operands.len(),
+            ))
         }
         // `(First: new C1(), Second: x)`: a tuple, written as its type (§8.3.11).
         // shortcut: an element is typed only where its expression writes the type (`new T()`,
@@ -1791,11 +1753,7 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
                     arg_count,
                     class,
                 },
-                None => ReceiverExpr::CallChain {
-                    receiver,
-                    method,
-                    arg_count,
-                },
+                None => ReceiverExpr::call(receiver, method, arg_count),
             })
         }
         "cast_expression" | "as_expression" => {
@@ -1968,14 +1926,9 @@ fn conversion_sites(
     };
     for name in names {
         facts.calls.push(CallSite {
-            callee_name: (*name).to_string(),
             receiver: Some(receiver.clone()),
             args: vec![ArgExpr::Constructed(target.clone())],
-            enclosing_symbol: cur_sym,
-            enclosing_type: cur_type.map(str::to_string),
-            line: source.start_position().row + 1,
-            byte_offset: source.start_byte(),
-            ..Default::default()
+            ..call_at(source, (*name).to_string(), cur_type, cur_sym)
         });
     }
 }
@@ -2159,20 +2112,11 @@ fn query_sites(
     let filtered = kinds(&["where_clause", "order_by_clause"]);
     let mut site = |cur: &mut ReceiverExpr, clause: Node<'_>, method: &str, args: Vec<ArgExpr>| {
         facts.calls.push(CallSite {
-            callee_name: method.to_string(),
             receiver: Some(cur.clone()),
-            enclosing_symbol: cur_sym,
-            enclosing_type: cur_type.map(str::to_string),
-            line: clause.start_position().row + 1,
-            byte_offset: clause.start_byte(),
             args: args.clone(),
-            ..Default::default()
+            ..call_at(clause, method, cur_type, cur_sym)
         });
-        *cur = ReceiverExpr::CallChain {
-            receiver: Some(Arc::new(cur.clone())),
-            method: method.to_string(),
-            arg_count: args.len(),
-        };
+        *cur = ReceiverExpr::call(Some(Arc::new(cur.clone())), method, args.len());
     };
     for clause in rest {
         let lambda = |at: Node<'_>| ArgExpr::Lambda {
@@ -2762,16 +2706,14 @@ fn parse_arg(inner: Node<'_>, src: &[u8]) -> ArgExpr {
                 let func = unwrap_parens(func);
                 let arg_count = named_child_count(arg.child_by_field_name("arguments"));
                 match member_parts(func) {
-                    Some((n, expr)) => ArgExpr::Call {
-                        receiver: expr.and_then(|e| parse_receiver(e, src)).map(Arc::new),
-                        method: node_text(n, src).to_string(),
+                    Some((n, expr)) => ArgExpr::call(
+                        expr.and_then(|e| parse_receiver(e, src)).map(Arc::new),
+                        node_text(n, src),
                         arg_count,
-                    },
-                    None if func.kind() == "identifier" => ArgExpr::Call {
-                        receiver: None,
-                        method: node_text(func, src).to_string(),
-                        arg_count,
-                    },
+                    ),
+                    None if func.kind() == "identifier" => {
+                        ArgExpr::call(None, node_text(func, src), arg_count)
+                    }
                     None => ArgExpr::Unknown,
                 }
             } else {

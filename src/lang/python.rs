@@ -8,8 +8,9 @@ use crate::ir::{
     UNION, normalize_type_name, split_top_level,
 };
 use crate::lang::{
-    compact_signature, find_enclosing_scope, memo_receiver, named, named_child_count, node_span,
-    node_text, reassign, receiver_link, top_level_scope, unwrap_parens,
+    bound_in, call_at, compact_signature, find_enclosing_scope, memo_receiver, named,
+    named_child_count, node_span, node_text, reassign, receiver_link, top_level_scope,
+    unwrap_parens,
 };
 use crate::text::is_ident;
 
@@ -35,11 +36,9 @@ pub(super) fn walk(
                 };
                 if let (Some(path), Some(local)) = (path, local) {
                     let full = node_text(path, src).to_string();
-                    facts.imports.push(Import {
-                        local_name: node_text(local, src).to_string(),
-                        original_name: full.clone(),
-                        module_path: full,
-                    });
+                    facts
+                        .imports
+                        .push(Import::new(node_text(local, src), full.clone(), full));
                 }
             }
             return;
@@ -61,28 +60,18 @@ pub(super) fn walk(
                         .map(|a| node_text(a, src).to_string())
                         .unwrap_or_else(|| orig.clone());
                     if !orig.is_empty() {
-                        facts.imports.push(Import {
-                            local_name: alias,
-                            original_name: orig,
-                            module_path: module.clone(),
-                        });
+                        facts.imports.push(Import::new(alias, orig, module.clone()));
                     }
                 } else if child.kind() == "wildcard_import" {
-                    facts.imports.push(Import {
-                        local_name: "*".to_string(),
-                        original_name: "*".to_string(),
-                        module_path: module.clone(),
-                    });
+                    facts.imports.push(Import::new("*", "*", module.clone()));
                 } else if child.kind() == "dotted_name"
                     && node.child_by_field_name("module_name").map(|m| m.id()) != Some(child.id())
                 {
                     let orig = normalize_type_name(node_text(child, src));
                     if !orig.is_empty() {
-                        facts.imports.push(Import {
-                            local_name: orig.clone(),
-                            original_name: orig,
-                            module_path: module.clone(),
-                        });
+                        facts
+                            .imports
+                            .push(Import::new(orig.clone(), orig, module.clone()));
                     }
                 }
             }
@@ -127,28 +116,25 @@ pub(super) fn walk(
                         && left.kind() == "identifier"
                     {
                         // `MAX = 3` is a class attribute too, just untyped.
-                        facts.types[type_idx].fields.push(FieldDef {
-                            init: None,
-                            name: node_text(left, src).to_string(),
-                            type_ref: assign
+                        facts.types[type_idx].fields.push(FieldDef::new(
+                            node_text(left, src),
+                            assign
                                 .child_by_field_name("type")
                                 .map(|ty| type_ref(node_text(ty, src))),
-                            span: node_span(assign),
-                        });
+                            node_span(assign),
+                        ));
                     }
                     // A property is read like an attribute, so it types one too.
                     if let Some(def) = child.child_by_field_name("definition")
                         && let Some(name) = def.child_by_field_name("name")
                         && property_accessor(def, src) == Some(true)
                     {
-                        facts.types[type_idx].fields.push(FieldDef {
-                            init: None,
-                            name: node_text(name, src).to_string(),
-                            type_ref: def
-                                .child_by_field_name("return_type")
+                        facts.types[type_idx].fields.push(FieldDef::new(
+                            node_text(name, src),
+                            def.child_by_field_name("return_type")
                                 .map(|t| type_ref(node_text(t, src))),
-                            span: node_span(def),
-                        });
+                            node_span(def),
+                        ));
                     }
                 }
                 let _ = prev_syms;
@@ -239,12 +225,11 @@ pub(super) fn walk(
                 push_local(
                     facts,
                     cur_sym,
-                    LocalBinding {
-                        name: node_text(alias, src).to_string(),
-                        decl_byte: node.start_byte(),
-                        scope_span: node_span(node),
-                        source: TypeSource::Explicit(type_ref(node_text(ty, src))),
-                    },
+                    bound_in(
+                        node,
+                        node_text(alias, src),
+                        TypeSource::Explicit(type_ref(node_text(ty, src))),
+                    ),
                 );
             }
         }
@@ -256,16 +241,7 @@ pub(super) fn walk(
                 let mut names = Vec::new();
                 opaque_targets(left, src, &mut names);
                 for name in names {
-                    push_local(
-                        facts,
-                        cur_sym,
-                        LocalBinding {
-                            name,
-                            decl_byte: node.start_byte(),
-                            scope_span: node_span(node),
-                            source: TypeSource::Opaque,
-                        },
-                    );
+                    push_local(facts, cur_sym, bound_in(node, name, TypeSource::Opaque));
                 }
             }
             // Bound even when the iterable is not followed: the loop variable still shadows an
@@ -280,12 +256,11 @@ pub(super) fn walk(
                 push_local(
                     facts,
                     cur_sym,
-                    LocalBinding {
-                        name: node_text(left, src).to_string(),
-                        decl_byte: node.start_byte(),
-                        scope_span: node_span(node),
-                        source: right.map_or(TypeSource::Opaque, TypeSource::ElementOf),
-                    },
+                    bound_in(
+                        node,
+                        node_text(left, src),
+                        right.map_or(TypeSource::Opaque, TypeSource::ElementOf),
+                    ),
                 );
             }
         }
@@ -298,16 +273,16 @@ pub(super) fn walk(
                 push_local(
                     facts,
                     cur_sym,
-                    LocalBinding {
-                        name: node_text(name, src).to_string(),
-                        decl_byte: node.start_byte(),
-                        scope_span: if cur_sym.is_none() {
+                    LocalBinding::new(
+                        node_text(name, src),
+                        node.start_byte(),
+                        if cur_sym.is_none() {
                             top_level_scope(node)
                         } else {
                             find_enclosing_scope(node)
                         },
-                        source: TypeSource::Opaque,
-                    },
+                        TypeSource::Opaque,
+                    ),
                 );
             }
         }
@@ -325,12 +300,12 @@ pub(super) fn walk(
                 push_local(
                     facts,
                     cur_sym,
-                    LocalBinding {
+                    LocalBinding::new(
                         name,
-                        decl_byte: node.parent().map_or(node.start_byte(), |p| p.start_byte()),
-                        scope_span: node.parent().map_or_else(|| node_span(node), node_span),
-                        source: TypeSource::Opaque,
-                    },
+                        node.parent().map_or(node.start_byte(), |p| p.start_byte()),
+                        node.parent().map_or_else(|| node_span(node), node_span),
+                        TypeSource::Opaque,
+                    ),
                 );
             }
         }
@@ -364,16 +339,16 @@ pub(super) fn walk(
                 push_local(
                     facts,
                     cur_sym,
-                    LocalBinding {
-                        name: node_text(alias, src).to_string(),
-                        decl_byte: node.start_byte(),
-                        scope_span: if cur_sym.is_none() {
+                    LocalBinding::new(
+                        node_text(alias, src),
+                        node.start_byte(),
+                        if cur_sym.is_none() {
                             top_level_scope(node)
                         } else {
                             find_enclosing_scope(node)
                         },
                         source,
-                    },
+                    ),
                 );
             }
         }
@@ -385,16 +360,7 @@ pub(super) fn walk(
                     opaque_targets(p, src, &mut names);
                 }
                 for name in names {
-                    push_local(
-                        facts,
-                        cur_sym,
-                        LocalBinding {
-                            name,
-                            decl_byte: node.start_byte(),
-                            scope_span: node_span(node),
-                            source: TypeSource::Opaque,
-                        },
-                    );
+                    push_local(facts, cur_sym, bound_in(node, name, TypeSource::Opaque));
                 }
             }
         }
@@ -503,13 +469,8 @@ fn push_fixture_use(
     facts: &mut FileFacts,
 ) {
     facts.method_refs.push(CallSite {
-        callee_name: node_text(name, src).to_string(),
         receiver: Some(ReceiverExpr::Implicit),
-        enclosing_symbol: cur_sym,
-        enclosing_type: cur_type.map(str::to_string),
-        line: name.start_position().row + 1,
-        byte_offset: name.start_byte(),
-        ..Default::default()
+        ..call_at(name, node_text(name, src), cur_type, cur_sym)
     });
 }
 
@@ -710,12 +671,8 @@ fn extract_assignment(
         if let Some(td) = facts.types.iter_mut().rfind(|t| t.name == owner)
             && !td.fields.iter().any(|f| f.name == fname)
         {
-            td.fields.push(FieldDef {
-                init: None,
-                name: fname,
-                type_ref: field_ty,
-                span: node_span(node),
-            });
+            td.fields
+                .push(FieldDef::new(fname, field_ty, node_span(node)));
         }
         return;
     }
@@ -729,16 +686,16 @@ fn extract_assignment(
                 facts,
                 cur_type,
                 cur_sym,
-                LocalBinding {
+                LocalBinding::new(
                     name,
-                    decl_byte: node.start_byte(),
-                    scope_span: if cur_sym.is_none() {
+                    node.start_byte(),
+                    if cur_sym.is_none() {
                         top_level_scope(node)
                     } else {
                         find_enclosing_scope(node)
                     },
-                    source: TypeSource::Opaque,
-                },
+                    TypeSource::Opaque,
+                ),
             );
         }
         return;
@@ -765,16 +722,16 @@ fn extract_assignment(
         facts,
         cur_type,
         cur_sym,
-        LocalBinding {
+        LocalBinding::new(
             name,
-            decl_byte: node.start_byte(),
-            scope_span: if cur_sym.is_none() {
+            node.start_byte(),
+            if cur_sym.is_none() {
                 top_level_scope(node)
             } else {
                 find_enclosing_scope(node)
             },
             source,
-        },
+        ),
     );
 }
 
@@ -860,14 +817,9 @@ fn extract_call(
         .map(|a| parse_args(a, src))
         .unwrap_or_default();
     facts.calls.push(CallSite {
-        callee_name,
         receiver,
         args,
-        enclosing_symbol: cur_sym,
-        enclosing_type: cur_type.map(str::to_string),
-        line,
-        byte_offset: node.start_byte(),
-        ..Default::default()
+        ..CallSite::new(callee_name, cur_type, cur_sym, line, node.start_byte())
     });
 }
 
@@ -912,25 +864,20 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
                 return Some(TypeSource::Constructed(t));
             }
             match func.kind() {
-                "attribute" => Some(TypeSource::CallReturn {
-                    receiver: func
-                        .child_by_field_name("object")
+                "attribute" => Some(TypeSource::call(
+                    func.child_by_field_name("object")
                         .and_then(|o| parse_receiver(o, src)),
-                    method: node_text(func.child_by_field_name("attribute")?, src).to_string(),
+                    node_text(func.child_by_field_name("attribute")?, src),
                     arg_count,
-                }),
-                "identifier" => Some(TypeSource::CallReturn {
-                    receiver: None,
-                    method: node_text(func, src).to_string(),
-                    arg_count,
-                }),
+                )),
+                "identifier" => Some(TypeSource::call(None, node_text(func, src), arg_count)),
                 _ => None,
             }
         }
-        "attribute" => Some(TypeSource::FieldAccess {
-            receiver: parse_receiver(node.child_by_field_name("object")?, src)?,
-            field: node_text(node.child_by_field_name("attribute")?, src).to_string(),
-        }),
+        "attribute" => Some(TypeSource::field(
+            parse_receiver(node.child_by_field_name("object")?, src)?,
+            node_text(node.child_by_field_name("attribute")?, src),
+        )),
         "identifier" => Some(TypeSource::Alias(node_text(node, src).to_string())),
         // `A() if c else B()`: either value.
         "conditional_expression" => {
@@ -977,19 +924,14 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
                 return Some(ReceiverExpr::Constructed(t));
             }
             match func.kind() {
-                "attribute" => Some(ReceiverExpr::CallChain {
-                    receiver: func
-                        .child_by_field_name("object")
+                "attribute" => Some(ReceiverExpr::call(
+                    func.child_by_field_name("object")
                         .and_then(|o| parse_receiver(o, src))
                         .map(Arc::new),
-                    method: node_text(func.child_by_field_name("attribute")?, src).to_string(),
+                    node_text(func.child_by_field_name("attribute")?, src),
                     arg_count,
-                }),
-                "identifier" => Some(ReceiverExpr::CallChain {
-                    receiver: None,
-                    method: node_text(func, src).to_string(),
-                    arg_count,
-                }),
+                )),
+                "identifier" => Some(ReceiverExpr::call(None, node_text(func, src), arg_count)),
                 _ => None,
             }
         }

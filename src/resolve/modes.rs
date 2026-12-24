@@ -55,11 +55,7 @@ impl QuerySession {
                         .as_deref()
                         .is_some_and(|o| eq_name(o, ident, ci))
                 {
-                    sym_defs.push(MatchedDef {
-                        path: path.clone(),
-                        sym_idx: idx,
-                        def: sym.clone(),
-                    });
+                    sym_defs.push(MatchedDef::new(path, idx, sym));
                 }
             }
         }
@@ -150,15 +146,16 @@ impl QuerySession {
                 .build_result(
                     raw_query,
                     ident,
-                    &sym_defs,
-                    &type_defs,
-                    &usages,
-                    0,
-                    &callees,
-                    &[],
                     max_results,
                     include_source,
-                    ResultKind::TypeUsages,
+                    Answer {
+                        defs: &sym_defs,
+                        type_defs: &type_defs,
+                        calls: &usages,
+                        callees: &callees,
+                        kind: ResultKind::TypeUsages,
+                        ..Answer::default()
+                    },
                 )
                 .with_callee_defs(callee_defs, domain_callees);
             res.unclassified = vec![left];
@@ -230,15 +227,14 @@ impl QuerySession {
             let uses = self.build_result(
                 raw_query,
                 ident,
-                &[],
-                &type_defs,
-                &usages,
-                0,
-                &[],
-                &[],
                 max_results,
                 include_source,
-                ResultKind::TypeUsages,
+                Answer {
+                    type_defs: &type_defs,
+                    calls: &usages,
+                    kind: ResultKind::TypeUsages,
+                    ..Answer::default()
+                },
             );
             if !uses.is_empty() {
                 res.absorb(uses);
@@ -447,15 +443,13 @@ impl QuerySession {
         Ok(Some(self.build_result(
             raw_query,
             phrase,
-            &[],
-            &[],
-            &phrase_matches,
-            0,
-            &[],
-            &[],
             max_results,
             include_source,
-            ResultKind::TextMatches,
+            Answer {
+                calls: &phrase_matches,
+                kind: ResultKind::TextMatches,
+                ..Answer::default()
+            },
         )))
     }
 
@@ -485,11 +479,7 @@ impl QuerySession {
                 let own = sym.owner_type.as_deref() == Some(name);
                 let factory = sym.owner_type.as_deref() == Some(base) && sym.name == "builder";
                 if (own || factory) && sym.signature.ends_with("// lombok") {
-                    defs.push(MatchedDef {
-                        path: path.clone(),
-                        sym_idx: idx,
-                        def: sym.clone(),
-                    });
+                    defs.push(MatchedDef::new(path, idx, sym));
                 }
             }
         }
@@ -499,15 +489,12 @@ impl QuerySession {
         Ok(Some(self.build_result(
             &req.query,
             name,
-            &defs,
-            &[],
-            &[],
-            0,
-            &[],
-            &[],
             req.max_results,
             req.include_source,
-            ResultKind::Calls,
+            Answer {
+                defs: &defs,
+                ..Answer::default()
+            },
         )))
     }
 
@@ -528,11 +515,7 @@ impl QuerySession {
             };
             for (idx, sym) in facts.symbols.iter().enumerate() {
                 if sym.name == member && sym.owner_type.as_deref() == Some(owner) {
-                    defs.push(MatchedDef {
-                        path: path.clone(),
-                        sym_idx: idx,
-                        def: sym.clone(),
-                    });
+                    defs.push(MatchedDef::new(path, idx, sym));
                 }
             }
         }
@@ -542,15 +525,12 @@ impl QuerySession {
         Ok(Some(self.build_result(
             &req.query,
             member,
-            &defs,
-            &[],
-            &[],
-            0,
-            &[],
-            &[],
             req.max_results,
             req.include_source,
-            ResultKind::Calls,
+            Answer {
+                defs: &defs,
+                ..Answer::default()
+            },
         )))
     }
 
@@ -665,24 +645,17 @@ impl QuerySession {
                     || full.ends_with(&format!(".{q}"))
                     || (!q.contains('.') && sym.name == q)
                 {
-                    defs.push(MatchedDef {
-                        path: path.clone(),
-                        sym_idx: idx,
-                        def: sym.clone(),
-                    });
+                    defs.push(MatchedDef::new(path, idx, sym));
                 }
             }
             for call in facts.calls.iter().filter(|c| c.callee_name == q) {
-                calls.push(MatchedCall {
-                    path: path.clone(),
-                    line: call.line,
-                    enclosing: "<config>".to_string(),
-                    confidence: Confidence::Exact,
-                    reason: "config reference".to_string(),
-                    snippet: self.call_snippet(path, call.byte_offset, call.line),
-                    sort_rank: 0,
-                    arity: None,
-                });
+                calls.push(self.match_at(
+                    path,
+                    call,
+                    "<config>".to_string(),
+                    Confidence::Exact,
+                    "config reference",
+                ));
             }
         }
         if defs.is_empty() && calls.is_empty() {
@@ -695,15 +668,13 @@ impl QuerySession {
         let mut res = self.build_result(
             raw_query,
             q,
-            &defs,
-            &[],
-            &calls,
-            0,
-            &[],
-            &[],
             max_results,
             include_source,
-            ResultKind::Calls,
+            Answer {
+                defs: &defs,
+                calls: &calls,
+                ..Answer::default()
+            },
         );
         // `@Value("${server.port}")`: the key as text in the code; a plain word (`version`) only
         // as a placeholder or a whole string.
@@ -819,15 +790,9 @@ impl QuerySession {
             self.build_result(
                 &req.query,
                 &names.join(" "),
-                &[],
-                &[],
-                &[],
-                0,
-                &[],
-                &[],
                 req.max_results,
                 req.include_source,
-                ResultKind::Calls,
+                Answer::default(),
             )
         });
         joined.query = query;
@@ -880,15 +845,9 @@ impl QuerySession {
             return Ok(self.build_result(
                 raw_query,
                 "",
-                &[],
-                &[],
-                &[],
-                0,
-                &[],
-                &[],
                 max_results,
                 include_source,
-                ResultKind::Calls,
+                Answer::default(),
             ));
         }
         let scan = self.search_any_ident(tokens, MAX_SCAN_FILES)?;
@@ -925,14 +884,7 @@ impl QuerySession {
                     }
                 }
                 if score > 0 {
-                    scored_syms.push((
-                        score,
-                        MatchedDef {
-                            path: path.clone(),
-                            sym_idx: idx,
-                            def: sym.clone(),
-                        },
-                    ));
+                    scored_syms.push((score, MatchedDef::new(path, idx, sym)));
                 }
             }
         }
@@ -985,7 +937,7 @@ impl QuerySession {
                 let reason = call
                     .receiver
                     .as_ref()
-                    .and_then(|r| self.resolve_receiver_type(path, &facts, call, r, 0))
+                    .and_then(|r| self.resolve_receiver_type(&facts, call, r, 0))
                     .map_or_else(
                         || "call".to_string(),
                         |(ty, how)| match pin_of(&ty) {
@@ -995,16 +947,13 @@ impl QuerySession {
                             _ => format!("{ty} ({how})"),
                         },
                     );
-                calls.push(MatchedCall {
-                    path: path.clone(),
-                    line: call.line,
+                calls.push(self.match_at(
+                    path,
+                    call,
                     enclosing,
-                    confidence: Confidence::Probable,
-                    reason: change.map_or(reason, str::to_string),
-                    snippet: self.call_snippet(path, call.byte_offset, call.line),
-                    sort_rank: 0,
-                    arity: None,
-                });
+                    Confidence::Probable,
+                    change.map_or(reason, str::to_string),
+                ));
             }
         }
 
@@ -1014,15 +963,15 @@ impl QuerySession {
             .build_result(
                 raw_query,
                 &tokens.join(" "),
-                &defs,
-                &type_defs,
-                &calls,
-                0,
-                &callees,
-                &[],
                 max_results,
                 include_source,
-                ResultKind::Calls,
+                Answer {
+                    defs: &defs,
+                    type_defs: &type_defs,
+                    calls: &calls,
+                    callees: &callees,
+                    ..Answer::default()
+                },
             )
             .with_callee_defs(callee_defs, domain_callees))
     }

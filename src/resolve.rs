@@ -232,14 +232,15 @@ impl ExploreRequest {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum ResultKind {
+    #[default]
     Calls,
     TypeUsages,
     TextMatches,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct ExploreResult {
     pub query: String,
     pub symbol: String,
@@ -598,6 +599,16 @@ struct MatchedDef {
     def: SymbolDef,
 }
 
+impl MatchedDef {
+    fn new(path: &Path, sym_idx: usize, def: &SymbolDef) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            sym_idx,
+            def: def.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct MatchedCall {
     path: PathBuf,
@@ -609,6 +620,45 @@ struct MatchedCall {
     sort_rank: u8,
     /// Arguments of the call, when counted (no named arguments): tells overloads apart.
     arity: Option<usize>,
+}
+
+/// Where an expression stands: its file, the function and the type around it, its byte.
+#[derive(Clone, Copy)]
+struct Scope<'a> {
+    facts: &'a FileFacts,
+    sym: Option<usize>,
+    owner: Option<&'a str>,
+    byte: usize,
+}
+
+impl<'a> Scope<'a> {
+    fn new(facts: &'a FileFacts, sym: Option<usize>, owner: Option<&'a str>, byte: usize) -> Self {
+        Self {
+            facts,
+            sym,
+            owner,
+            byte,
+        }
+    }
+}
+
+impl CallSite {
+    fn scope<'a>(&'a self, facts: &'a FileFacts) -> Scope<'a> {
+        let owner = self.enclosing_type.as_deref();
+        Scope::new(facts, self.enclosing_symbol, owner, self.byte_offset)
+    }
+}
+
+/// Everything an answer is built from; what a lookup does not have stays empty.
+#[derive(Clone, Copy, Default)]
+struct Answer<'a> {
+    defs: &'a [MatchedDef],
+    type_defs: &'a [(PathBuf, TypeDef)],
+    calls: &'a [MatchedCall],
+    filtered_out: usize,
+    callees: &'a [String],
+    suggestions: &'a [String],
+    kind: ResultKind,
 }
 
 /// Candidate files of a qualified query, the owner's exact types and its hierarchy.
@@ -963,11 +1013,7 @@ fn text_receiver(head: &str) -> Option<ReceiverExpr> {
         } else {
             commas + 1
         };
-        return Some(ReceiverExpr::CallChain {
-            receiver,
-            method: method.to_string(),
-            arg_count,
-        });
+        return Some(ReceiverExpr::call(receiver, method, arg_count));
     }
     let start = head
         .trim_end_matches(|c: char| is_ident_dollar(c) || c == '.')

@@ -9,9 +9,9 @@ use crate::ir::{
     TypeSource, normalize_type_name, split_top_level,
 };
 use crate::lang::{
-    callback_param_locals, compact_signature, element_lambda_locals_in, find_enclosing_scope,
-    memo_receiver, named, named_child_count, node_span, node_text, past_prefix, reassign,
-    type_alias_import, unwrap_parens, written_type,
+    bound_in, call_at, callback_param_locals, compact_signature, element_lambda_locals_in,
+    find_enclosing_scope, memo_receiver, named, named_child_count, node_span, node_text,
+    past_prefix, reassign, type_alias_import, unwrap_parens, written_type,
 };
 use crate::text::is_ident;
 
@@ -157,12 +157,11 @@ fn walk_ruby(
                 && let Some(class) = ex.named_child(0)
                 && matches!(class.kind(), "constant" | "scope_resolution")
             {
-                facts.symbols[sym_idx].locals.push(LocalBinding {
-                    name: node_text(var, src).to_string(),
-                    decl_byte: node.start_byte(),
-                    scope_span: node_span(node),
-                    source: TypeSource::Explicit(TypeRef::from_raw(node_text(class, src))),
-                });
+                facts.symbols[sym_idx].locals.push(bound_in(
+                    node,
+                    node_text(var, src),
+                    TypeSource::Explicit(TypeRef::from_raw(node_text(class, src))),
+                ));
             }
         }
         // `foo(name:)` reads `name` as `name` alone does.
@@ -227,15 +226,15 @@ fn walk_ruby(
                     == Some("new")
                 && let Some(class) = first.child_by_field_name("receiver")
             {
-                facts.symbols[sym_idx].locals.push(LocalBinding {
-                    name: node_text(l, src).to_string(),
-                    decl_byte: node.start_byte(),
-                    scope_span: find_enclosing_scope(node),
-                    source: TypeSource::Explicit(TypeRef::from_raw(&format!(
+                facts.symbols[sym_idx].locals.push(LocalBinding::new(
+                    node_text(l, src),
+                    node.start_byte(),
+                    find_enclosing_scope(node),
+                    TypeSource::Explicit(TypeRef::from_raw(&format!(
                         "Array<{}>",
                         node_text(class, src)
                     ))),
-                });
+                ));
                 typed_array = true;
             }
             // `@store = Storage.new`: the instance variable becomes a typed field of the class.
@@ -251,12 +250,11 @@ fn walk_ruby(
             {
                 let name = node_text(l, src).to_string();
                 if !td.fields.iter().any(|f| f.name == name) {
-                    td.fields.push(FieldDef {
-                        init: None,
+                    td.fields.push(FieldDef::new(
                         name,
-                        type_ref: Some(TypeRef::from_raw(node_text(rc, src))),
-                        span: node_span(node),
-                    });
+                        Some(TypeRef::from_raw(node_text(rc, src))),
+                        node_span(node),
+                    ));
                 }
             }
             if let Some(sym_idx) = cur_sym
@@ -536,13 +534,8 @@ fn ruby_site(
     facts: &mut FileFacts,
 ) {
     facts.calls.push(CallSite {
-        callee_name: name.to_string(),
         receiver,
-        enclosing_symbol: cur_sym,
-        enclosing_type: cur_type.map(str::to_string),
-        line: node.start_position().row + 1,
-        byte_offset: node.start_byte(),
-        ..Default::default()
+        ..call_at(node, name, cur_type, cur_sym)
     });
 }
 
@@ -1187,13 +1180,8 @@ pub(super) fn walk_swift(
                 let line = suf.start_position().row + 1;
                 let recv = chain_receiver(obj, src, "target", "suffix");
                 facts.calls.push(CallSite {
-                    callee_name: callee,
                     receiver: recv,
-                    enclosing_symbol: cur_sym,
-                    enclosing_type: cur_type.map(str::to_string),
-                    line,
-                    byte_offset: node.start_byte(),
-                    ..Default::default()
+                    ..CallSite::new(callee, cur_type, cur_sym, line, node.start_byte())
                 });
             } else if let Some(target) = callee
                 && target.kind() == "simple_identifier"
@@ -1358,12 +1346,12 @@ fn swift_bind(
         return;
     }
     for n in names {
-        sym.locals.push(LocalBinding {
-            name: node_text(*n, src).to_string(),
-            decl_byte: at,
-            scope_span: scope,
-            source: source.clone().unwrap_or(TypeSource::Opaque),
-        });
+        sym.locals.push(LocalBinding::new(
+            node_text(*n, src),
+            at,
+            scope,
+            source.clone().unwrap_or(TypeSource::Opaque),
+        ));
     }
 }
 
@@ -1423,10 +1411,10 @@ fn swift_infer(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
     }
     if node.kind() == "navigation_expression" {
         let suffix = node.child_by_field_name("suffix")?;
-        return Some(TypeSource::FieldAccess {
-            receiver: chain_receiver(node.child_by_field_name("target")?, src, "target", "suffix")?,
-            field: node_text(suffix, src).trim_start_matches('.').to_string(),
-        });
+        return Some(TypeSource::field(
+            chain_receiver(node.child_by_field_name("target")?, src, "target", "suffix")?,
+            node_text(suffix, src).trim_start_matches('.'),
+        ));
     }
     // `x as? T`: a `T`.
     if node.kind() == "as_expression" {
@@ -1442,11 +1430,11 @@ fn swift_infer(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
             nav.child_by_field_name("suffix"),
         )
     {
-        return Some(TypeSource::CallReturn {
-            receiver: chain_receiver(obj, src, "target", "suffix"),
-            method: node_text(suf, src).trim_start_matches('.').to_string(),
-            arg_count: 0,
-        });
+        return Some(TypeSource::call(
+            chain_receiver(obj, src, "target", "suffix"),
+            node_text(suf, src).trim_start_matches('.'),
+            0,
+        ));
     }
     if node.kind() == "call_expression"
         && let Some(first) = node.named_child(0)
@@ -1456,11 +1444,7 @@ fn swift_infer(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
         if name.chars().next().is_some_and(|c| c.is_uppercase()) {
             return Some(TypeSource::Constructed(name.to_string()));
         }
-        return Some(TypeSource::CallReturn {
-            receiver: None,
-            method: name.to_string(),
-            arg_count: 0,
-        });
+        return Some(TypeSource::call(None, name, 0));
     }
     None
 }
@@ -1550,12 +1534,11 @@ pub(super) fn walk_dart(
                     if member.kind() == "enum_entry"
                         && let Some(en) = member.child_by_field_name("name")
                     {
-                        fields.push(FieldDef {
-                            init: None,
-                            name: node_text(en, src).to_string(),
-                            type_ref: Some(TypeRef::from_raw(&tname)),
-                            span: node_span(member),
-                        });
+                        fields.push(FieldDef::new(
+                            node_text(en, src),
+                            Some(TypeRef::from_raw(&tname)),
+                            node_span(member),
+                        ));
                         continue;
                     }
                     let Some(decl) = member.named_child(0) else {
@@ -1630,12 +1613,12 @@ pub(super) fn walk_dart(
                     (None, Some(s)) => s,
                     (None, None) => TypeSource::Opaque,
                 };
-                facts.top_locals.push(LocalBinding {
-                    name: v.name,
-                    decl_byte: v.span.start_byte,
-                    scope_span: node_span(node.parent().unwrap_or(node)),
+                facts.top_locals.push(LocalBinding::new(
+                    v.name,
+                    v.span.start_byte,
+                    node_span(node.parent().unwrap_or(node)),
                     source,
-                });
+                ));
             }
         }
         "method_declaration" | "function_declaration" | "declaration" => {
@@ -1653,12 +1636,12 @@ pub(super) fn walk_dart(
                 .find(|k| k.kind() == "function_signature"))
             .and_then(|s| s.child_by_field_name("name"));
             if let (Some(n), Some(sym)) = (n, cur_sym.and_then(|i| facts.symbols.get_mut(i))) {
-                sym.locals.push(LocalBinding {
-                    name: node_text(n, src).to_string(),
-                    decl_byte: node.start_byte(),
-                    scope_span: find_enclosing_scope(node),
-                    source: TypeSource::Opaque,
-                });
+                sym.locals.push(LocalBinding::new(
+                    node_text(n, src),
+                    node.start_byte(),
+                    find_enclosing_scope(node),
+                    TypeSource::Opaque,
+                ));
             }
         }
         "local_variable_declaration" => {
@@ -1680,12 +1663,12 @@ pub(super) fn walk_dart(
                             .or(Some(TypeSource::Opaque))
                         && let Some(sym) = facts.symbols.get_mut(sym_idx)
                     {
-                        sym.locals.push(LocalBinding {
-                            name: node_text(n, src).to_string(),
-                            decl_byte: ch.start_byte(),
-                            scope_span: find_enclosing_scope(node),
-                            source: s,
-                        });
+                        sym.locals.push(LocalBinding::new(
+                            node_text(n, src),
+                            ch.start_byte(),
+                            find_enclosing_scope(node),
+                            s,
+                        ));
                     }
                 }
             }
@@ -1702,12 +1685,12 @@ pub(super) fn walk_dart(
                     None => dart_recv(v, src).map(TypeSource::ElementOf),
                 };
                 if let (Some(source), Some(sym)) = (source, facts.symbols.get_mut(i)) {
-                    sym.locals.push(LocalBinding {
-                        name: node_text(n, src).to_string(),
-                        decl_byte: n.start_byte(),
-                        scope_span: node_span(node),
+                    sym.locals.push(LocalBinding::new(
+                        node_text(n, src),
+                        n.start_byte(),
+                        node_span(node),
                         source,
-                    });
+                    ));
                 }
             }
         }
@@ -1753,12 +1736,8 @@ pub(super) fn walk_dart(
                     Some(Some(_)) => Some(TypeSource::Promoted(t)),
                 };
                 if let Some(source) = source {
-                    sym.locals.push(LocalBinding {
-                        name: n.to_string(),
-                        decl_byte: at,
-                        scope_span: node_span(then),
-                        source,
-                    });
+                    sym.locals
+                        .push(LocalBinding::new(n, at, node_span(then), source));
                 }
             }
         }
@@ -1775,17 +1754,18 @@ pub(super) fn walk_dart(
                 ) && let Some(prop) = func.child_by_field_name("property")
                 {
                     facts.calls.push(CallSite {
-                        callee_name: node_text(prop, src).to_string(),
                         receiver: dart_object(func, src),
                         args: node
                             .child_by_field_name("arguments")
                             .map(|a| ident_args(a, src))
                             .unwrap_or_default(),
-                        enclosing_symbol: cur_sym,
-                        enclosing_type: cur_type.map(str::to_string),
-                        line: prop.start_position().row + 1,
-                        byte_offset: node.start_byte(),
-                        ..Default::default()
+                        ..CallSite::new(
+                            node_text(prop, src),
+                            cur_type,
+                            cur_sym,
+                            prop.start_position().row + 1,
+                            node.start_byte(),
+                        )
                     });
                 } else if func.kind() == "identifier" {
                     // Inside a class a bare `save()` is an implicit `this.save()`, unless the
@@ -1843,13 +1823,12 @@ pub(super) fn walk_dart(
 fn dart_fields(decl: Node<'_>, src: &[u8], untyped: bool, out: &mut Vec<FieldDef>) {
     if let Some(g) = dart_signature(decl).filter(|s| s.kind() == "getter_signature") {
         if let Some(name) = g.child_by_field_name("name") {
-            out.push(FieldDef {
-                init: None,
-                name: node_text(name, src).to_string(),
-                type_ref: (g.child_by_field_name("return_type"))
+            out.push(FieldDef::new(
+                node_text(name, src),
+                (g.child_by_field_name("return_type"))
                     .map(|t| TypeRef::from_raw(node_text(t, src))),
-                span: node_span(decl),
-            });
+                node_span(decl),
+            ));
         }
         return;
     }
@@ -2060,12 +2039,7 @@ fn dart_closure_params(lambda: Node<'_>, src: &[u8]) -> Vec<LocalBinding> {
     }
     for p in params {
         if !out.iter().any(|l| l.name == p.name) {
-            out.push(LocalBinding {
-                name: p.name,
-                decl_byte: lambda.start_byte(),
-                scope_span: node_span(lambda),
-                source: TypeSource::Opaque,
-            });
+            out.push(bound_in(lambda, p.name, TypeSource::Opaque));
         }
     }
     out
@@ -2087,14 +2061,7 @@ fn dart_closure_typed(lambda: Node<'_>, src: &[u8]) -> Vec<LocalBinding> {
         .collect();
     let count = params.len();
     let mut out: Vec<LocalBinding> = (params.into_iter())
-        .filter_map(|p| {
-            Some(LocalBinding {
-                name: p.name,
-                decl_byte: lambda.start_byte(),
-                scope_span: node_span(lambda),
-                source: TypeSource::Explicit(p.type_ref?),
-            })
-        })
+        .filter_map(|p| Some(bound_in(lambda, p.name, TypeSource::Explicit(p.type_ref?))))
         .collect();
     // The call the closure is an argument of.
     let Some(args) = lambda.parent().filter(|a| a.kind() == "arguments") else {
@@ -2171,10 +2138,10 @@ fn dart_infer(val: Node<'_>, src: &[u8]) -> Option<TypeSource> {
             Some(TypeSource::Explicit(TypeRef::from_raw(node_text(t, src))))
         }
         "identifier" => Some(TypeSource::Alias(node_text(val, src).to_string())),
-        "member_expression" | "null_aware_member_expression" => Some(TypeSource::FieldAccess {
-            receiver: dart_object(val, src)?,
-            field: node_text(val.child_by_field_name("property")?, src).to_string(),
-        }),
+        "member_expression" | "null_aware_member_expression" => Some(TypeSource::field(
+            dart_object(val, src)?,
+            node_text(val.child_by_field_name("property")?, src),
+        )),
         "call_expression" => {
             if let Some(lookup) = dart_lookup(val, src) {
                 return Some(TypeSource::Receiver(lookup));
@@ -2184,23 +2151,17 @@ fn dart_infer(val: Node<'_>, src: &[u8]) -> Option<TypeSource> {
             match f.kind() {
                 // `Storage.create(5)`, `Foo.named()`, `p.Foo()`: the return type of a call on a
                 // receiver.
-                "member_expression" | "null_aware_member_expression" => {
-                    Some(TypeSource::CallReturn {
-                        receiver: dart_object(f, src),
-                        method: node_text(f.child_by_field_name("property")?, src).to_string(),
-                        arg_count,
-                    })
-                }
+                "member_expression" | "null_aware_member_expression" => Some(TypeSource::call(
+                    dart_object(f, src),
+                    node_text(f.child_by_field_name("property")?, src),
+                    arg_count,
+                )),
                 "identifier" => {
                     let name = node_text(f, src);
                     if name.chars().next().is_some_and(|c| c.is_uppercase()) {
                         return Some(TypeSource::Constructed(dart_constructed(val, name, src)));
                     }
-                    Some(TypeSource::CallReturn {
-                        receiver: None,
-                        method: name.to_string(),
-                        arg_count,
-                    })
+                    Some(TypeSource::call(None, name, arg_count))
                 }
                 _ => None,
             }
@@ -2269,11 +2230,11 @@ fn dart_recv_uncached(n: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
                 "identifier" => (None, f),
                 _ => return None,
             };
-            Some(ReceiverExpr::CallChain {
-                receiver: receiver.map(Arc::new),
-                method: node_text(method, src).to_string(),
+            Some(ReceiverExpr::call(
+                receiver.map(Arc::new),
+                node_text(method, src),
                 arg_count,
-            })
+            ))
         }
         "member_expression" | "null_aware_member_expression" => {
             let b = dart_object(n, src)?;
@@ -2350,11 +2311,11 @@ fn dart_cascade_call(
         byte_offset: prop.start_byte().saturating_sub(1),
         ..Default::default()
     });
-    Some(ReceiverExpr::CallChain {
-        receiver: recv.map(Arc::new),
+    Some(ReceiverExpr::call(
+        recv.map(Arc::new),
         method,
-        arg_count: named_child_count(args),
-    })
+        named_child_count(args),
+    ))
 }
 
 /// `import 'u' as p show A hide B;`, `export 'u';`, `part 'u';`, `part of 'u';` as imports:
@@ -2397,21 +2358,17 @@ fn dart_directive(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
     // `part of old;` names its library, not its file: the session finds the file whose `part`
     // names this one.
     if uris.is_empty() && node.kind() == "part_of_directive" {
-        facts.imports.push(Import {
-            local_name,
-            original_name,
-            module_path: String::new(),
-        });
+        facts
+            .imports
+            .push(Import::new(local_name, original_name, String::new()));
         return;
     }
     for uri in uris {
-        facts.imports.push(Import {
-            local_name: local_name.clone(),
-            original_name: original_name.clone(),
-            module_path: node_text(uri, src)
-                .trim_matches(|c| c == '\'' || c == '"')
-                .to_string(),
-        });
+        facts.imports.push(Import::new(
+            local_name.clone(),
+            original_name.clone(),
+            node_text(uri, src).trim_matches(|c| c == '\'' || c == '"'),
+        ));
     }
 }
 
@@ -2524,12 +2481,12 @@ pub(super) fn walk_lua(
                     _ => None,
                 };
                 if let Some(s) = source {
-                    facts.symbols[sym_idx].locals.push(LocalBinding {
-                        name: node_text(var, src).to_string(),
-                        decl_byte: node.start_byte(),
-                        scope_span: find_enclosing_scope(node),
-                        source: s,
-                    });
+                    facts.symbols[sym_idx].locals.push(LocalBinding::new(
+                        node_text(var, src),
+                        node.start_byte(),
+                        find_enclosing_scope(node),
+                        s,
+                    ));
                 }
             }
         }
@@ -2544,13 +2501,14 @@ pub(super) fn walk_lua(
             {
                 let line = meth.start_position().row + 1;
                 facts.calls.push(CallSite {
-                    callee_name: node_text(meth, src).to_string(),
                     receiver: chain_receiver(tbl, src, "table", "field"),
-                    enclosing_symbol: cur_sym,
-                    enclosing_type: cur_type.map(str::to_string),
-                    line,
-                    byte_offset: node.start_byte(),
-                    ..Default::default()
+                    ..CallSite::new(
+                        node_text(meth, src),
+                        cur_type,
+                        cur_sym,
+                        line,
+                        node.start_byte(),
+                    )
                 });
             } else if let Some(n) = node.child_by_field_name("name")
                 && n.kind() == "identifier"
@@ -2724,11 +2682,7 @@ pub(super) fn walk_elixir(
                             }
                         }
                     }
-                    facts.imports.push(Import {
-                        local_name: alias_name,
-                        original_name: orig,
-                        module_path: full,
-                    });
+                    facts.imports.push(Import::new(alias_name, orig, full));
                 }
             }
             "dot" => {
@@ -2738,15 +2692,16 @@ pub(super) fn walk_elixir(
                 ) {
                     let line = right.start_position().row + 1;
                     facts.calls.push(CallSite {
-                        callee_name: node_text(right, src).to_string(),
                         receiver: Some(ReceiverExpr::Ident(normalize_type_name(node_text(
                             left, src,
                         )))),
-                        enclosing_symbol: cur_sym,
-                        enclosing_type: cur_type.map(str::to_string),
-                        line,
-                        byte_offset: node.start_byte(),
-                        ..Default::default()
+                        ..CallSite::new(
+                            node_text(right, src),
+                            cur_type,
+                            cur_sym,
+                            line,
+                            node.start_byte(),
+                        )
                     });
                 }
             }
@@ -2834,21 +2789,21 @@ pub(super) fn walk_zig(
                     && val.kind() == "call_expression"
                     && let Some(f) = val.child_by_field_name("function")
                 {
-                    Some(TypeSource::CallReturn {
-                        receiver: None,
-                        method: normalize_type_name(node_text(f, src)),
-                        arg_count: 0,
-                    })
+                    Some(TypeSource::call(
+                        None,
+                        normalize_type_name(node_text(f, src)),
+                        0,
+                    ))
                 } else {
                     None
                 };
                 if let Some(s) = source {
-                    facts.symbols[sym_idx].locals.push(LocalBinding {
-                        name: vname,
-                        decl_byte: node.start_byte(),
-                        scope_span: find_enclosing_scope(node),
-                        source: s,
-                    });
+                    facts.symbols[sym_idx].locals.push(LocalBinding::new(
+                        vname,
+                        node.start_byte(),
+                        find_enclosing_scope(node),
+                        s,
+                    ));
                 }
             }
         }
@@ -2943,13 +2898,14 @@ pub(super) fn walk_zig(
                 let line = mem.start_position().row + 1;
                 let recv = chain_receiver(obj, src, "object", "member");
                 facts.calls.push(CallSite {
-                    callee_name: node_text(mem, src).to_string(),
                     receiver: recv,
-                    enclosing_symbol: cur_sym,
-                    enclosing_type: cur_type.map(str::to_string),
-                    line,
-                    byte_offset: node.start_byte(),
-                    ..Default::default()
+                    ..CallSite::new(
+                        node_text(mem, src),
+                        cur_type,
+                        cur_sym,
+                        line,
+                        node.start_byte(),
+                    )
                 });
             } else if let Some(func) = node.child_by_field_name("function")
                 && func.kind() == "identifier"
@@ -3014,14 +2970,13 @@ fn plain_call(
     cur_sym: Option<usize>,
     call: Node<'_>,
 ) -> CallSite {
-    CallSite {
-        callee_name: node_text(callee, src).to_string(),
-        enclosing_symbol: cur_sym,
-        enclosing_type: cur_type.map(str::to_string),
-        line: callee.start_position().row + 1,
-        byte_offset: call.start_byte(),
-        ..Default::default()
-    }
+    CallSite::new(
+        node_text(callee, src),
+        cur_type,
+        cur_sym,
+        callee.start_position().row + 1,
+        call.start_byte(),
+    )
 }
 
 fn ident_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
@@ -3170,15 +3125,14 @@ pub(super) fn walk_proto(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
                             if let Some(id) =
                                 named(member).into_iter().find(|c| c.kind() == "identifier")
                             {
-                                fields.push(FieldDef {
-                                    init: None,
-                                    name: node_text(id, src).to_string(),
-                                    type_ref: named(member)
+                                fields.push(FieldDef::new(
+                                    node_text(id, src),
+                                    named(member)
                                         .into_iter()
                                         .find(|c| c.kind() == "type")
                                         .map(|t| TypeRef::from_raw(node_text(t, src))),
-                                    span: node_span(member),
-                                });
+                                    node_span(member),
+                                ));
                             }
                         }
                         "message" | "enum" => nested.push(member),

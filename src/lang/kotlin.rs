@@ -143,11 +143,11 @@ fn walk(
             }
             let orig = normalize_type_name(&qname);
             if !orig.is_empty() {
-                facts.imports.push(Import {
-                    local_name: alias.unwrap_or_else(|| orig.clone()),
-                    original_name: orig,
-                    module_path: qname,
-                });
+                facts.imports.push(Import::new(
+                    alias.unwrap_or_else(|| orig.clone()),
+                    orig,
+                    qname,
+                ));
             }
             return;
         }
@@ -337,12 +337,12 @@ fn walk(
                     val_node.and_then(|v| infer_expr_source(v, src))
                 };
                 if let Some(src_val) = source {
-                    facts.symbols[sym_idx].locals.push(LocalBinding {
+                    facts.symbols[sym_idx].locals.push(LocalBinding::new(
                         name,
-                        decl_byte: node.start_byte(),
-                        scope_span: find_enclosing_scope(node),
-                        source: src_val,
-                    });
+                        node.start_byte(),
+                        find_enclosing_scope(node),
+                        src_val,
+                    ));
                 }
             }
         }
@@ -553,12 +553,7 @@ fn member_fields(
             }
             _ => continue,
         };
-        fields.push(FieldDef {
-            init: None,
-            name,
-            type_ref,
-            span: node_span(member),
-        });
+        fields.push(FieldDef::new(name, type_ref, node_span(member)));
     }
 }
 
@@ -1029,12 +1024,7 @@ fn extract_ctor_fields(
     for param in params.filter(|p| p.kind() == "class_parameter") {
         let (name, type_ref, _) = ctor_param(param, src, type_bounds);
         if let Some(name) = name {
-            fields.push(FieldDef {
-                init: None,
-                name,
-                type_ref,
-                span: node_span(param),
-            });
+            fields.push(FieldDef::new(name, type_ref, node_span(param)));
         }
     }
 }
@@ -1140,14 +1130,9 @@ fn extract_call(
         .map(|a| parse_args(a, src))
         .unwrap_or_default();
     facts.calls.push(CallSite {
-        callee_name,
         receiver,
         args,
-        enclosing_symbol: cur_sym,
-        enclosing_type: cur_type.map(str::to_string),
-        line,
-        byte_offset: node.start_byte(),
-        ..Default::default()
+        ..CallSite::new(callee_name, cur_type, cur_sym, line, node.start_byte())
     });
 }
 
@@ -1169,34 +1154,26 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
             let callee = unwrap_parens(node.named_child(0)?);
             let arg_count = named_child_count(find_value_args(node));
             match callee.kind() {
-                "navigation_expression" => Some(TypeSource::CallReturn {
-                    receiver: callee.named_child(0).and_then(|o| parse_receiver(o, src)),
-                    method: node_text(callee.named_child(1)?, src)
-                        .trim_start_matches('.')
-                        .to_string(),
+                "navigation_expression" => Some(TypeSource::call(
+                    callee.named_child(0).and_then(|o| parse_receiver(o, src)),
+                    node_text(callee.named_child(1)?, src).trim_start_matches('.'),
                     arg_count,
-                }),
+                )),
                 "identifier" => {
                     let name = node_text(callee, src);
                     if name.chars().next().is_some_and(|c| c.is_uppercase()) {
                         Some(TypeSource::Constructed(name.to_string()))
                     } else {
-                        Some(TypeSource::CallReturn {
-                            receiver: None,
-                            method: name.to_string(),
-                            arg_count,
-                        })
+                        Some(TypeSource::call(None, name, arg_count))
                     }
                 }
                 _ => None,
             }
         }
-        "navigation_expression" => Some(TypeSource::FieldAccess {
-            receiver: parse_receiver(node.named_child(0)?, src)?,
-            field: node_text(node.named_child(1)?, src)
-                .trim_start_matches('.')
-                .to_string(),
-        }),
+        "navigation_expression" => Some(TypeSource::field(
+            parse_receiver(node.named_child(0)?, src)?,
+            node_text(node.named_child(1)?, src).trim_start_matches('.'),
+        )),
         "identifier" => Some(TypeSource::Alias(node_text(node, src).to_string())),
         _ => parse_literal(node).map(TypeSource::Literal),
     }
@@ -1223,26 +1200,20 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
             let callee = operand(node.named_child(0)?);
             let arg_count = named_child_count(find_value_args(node));
             match callee.kind() {
-                "navigation_expression" => Some(ReceiverExpr::CallChain {
-                    receiver: callee
+                "navigation_expression" => Some(ReceiverExpr::call(
+                    callee
                         .named_child(0)
                         .and_then(|o| parse_receiver(o, src))
                         .map(Arc::new),
-                    method: node_text(callee.named_child(1)?, src)
-                        .trim_start_matches('.')
-                        .to_string(),
+                    node_text(callee.named_child(1)?, src).trim_start_matches('.'),
                     arg_count,
-                }),
+                )),
                 "identifier" => {
                     let name = node_text(callee, src);
                     if name.chars().next().is_some_and(|c| c.is_uppercase()) {
                         Some(ReceiverExpr::Constructed(name.to_string()))
                     } else {
-                        Some(ReceiverExpr::CallChain {
-                            receiver: None,
-                            method: name.to_string(),
-                            arg_count,
-                        })
+                        Some(ReceiverExpr::call(None, name, arg_count))
                     }
                 }
                 _ => None,

@@ -30,14 +30,14 @@ impl QuerySession {
     /// `probable`) where the scope around has the member and the receiver may have it too.
     pub(super) fn kotlin_implicit_type(
         &mut self,
-        path: &Path,
         facts: &FileFacts,
         call: &CallSite,
         (inner, outer): (&ReceiverExpr, &ReceiverExpr),
         depth: u8,
     ) -> Option<(String, String)> {
+        let path = facts.path.as_path();
         // The source's own nesting bounds this, not `depth`: a long chain of lambdas stays typed.
-        let around = self.resolve_receiver_type(path, facts, call, outer, depth);
+        let around = self.resolve_receiver_type(facts, call, outer, depth);
         let on = match inner {
             ReceiverExpr::Lookup {
                 method,
@@ -51,7 +51,7 @@ impl QuerySession {
                     ..call.clone()
                 };
                 let on = receiver.as_deref().unwrap_or(outer);
-                let of = self.resolve_receiver_type(path, facts, &callee, on, depth + 1);
+                let of = self.resolve_receiver_type(facts, &callee, on, depth + 1);
                 if let Some((t, _)) = &of {
                     self.load_files_parallel(&self.files_named(t));
                 }
@@ -69,7 +69,7 @@ impl QuerySession {
                     LambdaOn::Unknown => None,
                 }
             }
-            _ => self.resolve_receiver_type(path, facts, call, inner, depth + 1),
+            _ => self.resolve_receiver_type(facts, call, inner, depth + 1),
         };
         let name = call.callee_name.as_str();
         let called = (self.sources.get(path))

@@ -279,10 +279,7 @@ impl<'a> Ts<'a> {
         if q.returned.is_empty() {
             return Verdict::Hit(conf, reason);
         }
-        let at = At {
-            f: fi,
-            byte: c.byte_offset,
-        };
+        let at = At::new(fi, c.byte_offset);
         let around = self.around(fi, at.byte);
         let spans = (q.returned.iter())
             .filter(|(f, _)| *f == fi)
@@ -313,10 +310,7 @@ impl<'a> Ts<'a> {
 
     /// Where a call stands; remembers the type it belongs to when it is written outside of one.
     pub(super) fn stands(&mut self, fi: usize, c: &'a CallSite) -> At {
-        let at = At {
-            f: fi,
-            byte: c.byte_offset,
-        };
+        let at = At::new(fi, c.byte_offset);
         let f = self.facts(fi);
         let around = |t: &TypeDef| t.span.start_byte <= at.byte && at.byte < t.span.end_byte;
         self.outside = (c.enclosing_type.as_deref())
@@ -418,10 +412,7 @@ impl<'a> Ts<'a> {
             .and_then(|(b, _)| b)
             .or_else(|| self.top_binding(at.f, name, usize::MAX, false))?;
         let (_, class) = (f.generics.ts_const_new.iter()).find(|(d, _)| *d == b.decl_byte)?;
-        let at = At {
-            f: at.f,
-            byte: b.decl_byte,
-        };
+        let at = At::new(at.f, b.decl_byte);
         Some(self.construct(class, at)?.0)
     }
 

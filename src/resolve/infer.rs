@@ -7,13 +7,12 @@ impl QuerySession {
     /// [`QuerySession::union_sites`] tells apart.
     pub(super) fn resolve_receiver_type(
         &mut self,
-        file_path: &Path,
         facts: &FileFacts,
         call: &CallSite,
         recv: &ReceiverExpr,
         depth: u8,
     ) -> Option<(String, String)> {
-        self.receiver_type_or_union(file_path, facts, call, recv, depth)
+        self.receiver_type_or_union(facts, call, recv, depth)
             .filter(|(ty, _)| !ty.contains(UNION))
     }
 
@@ -21,13 +20,12 @@ impl QuerySession {
     /// for any other receiver.
     pub(super) fn union_sites(
         &mut self,
-        path: &Path,
         facts: &FileFacts,
         site: &CallSite,
     ) -> (Vec<CallSite>, String) {
         let union = (site.receiver.as_ref())
             .filter(|_| matches!(facts.lang, LangId::Python | LangId::Php))
-            .and_then(|recv| self.receiver_type_or_union(path, facts, site, recv, 0))
+            .and_then(|recv| self.receiver_type_or_union(facts, site, recv, 0))
             .map(|(ty, _)| ty)
             .filter(|ty| ty.contains(UNION))
             .unwrap_or_default();
@@ -42,12 +40,12 @@ impl QuerySession {
 
     fn receiver_type_or_union(
         &mut self,
-        file_path: &Path,
         facts: &FileFacts,
         call: &CallSite,
         recv: &ReceiverExpr,
         depth: u8,
     ) -> Option<(String, String)> {
+        let file_path = facts.path.as_path();
         if names::typed(facts) {
             return self.rule_type(facts, call, recv);
         }
@@ -86,13 +84,13 @@ impl QuerySession {
             if spine.len() > 4 {
                 self.warming = true;
                 for (ctx, inner) in spine.iter().rev() {
-                    self.resolve_receiver_type(file_path, facts, ctx, inner, depth);
+                    self.resolve_receiver_type(facts, ctx, inner, depth);
                 }
                 self.warming = false;
             }
         }
         let (cutoffs, blind_hits) = (self.depth_cutoffs, self.blind_hits);
-        let found = self.resolve_receiver_type_uncached(file_path, facts, call, recv, depth);
+        let found = self.resolve_receiver_type_uncached(facts, call, recv, depth);
         let from = if self.depth_cutoffs == cutoffs {
             0
         } else {
@@ -105,17 +103,17 @@ impl QuerySession {
 
     pub(super) fn resolve_receiver_type_uncached(
         &mut self,
-        file_path: &Path,
         facts: &FileFacts,
         call: &CallSite,
         recv: &ReceiverExpr,
         depth: u8,
     ) -> Option<(String, String)> {
+        let file_path = facts.path.as_path();
         match recv {
             // `*w` of an owned value is what its `deref` gives, not `w`'s type.
             ReceiverExpr::Star(_, at) if facts.generics.rust_star.contains(&(*at, true)) => None,
             ReceiverExpr::RustCall { call: inner, .. } | ReceiverExpr::Star(inner, _) => {
-                self.resolve_receiver_type_uncached(file_path, facts, call, inner, depth)
+                self.resolve_receiver_type_uncached(facts, call, inner, depth)
             }
             ReceiverExpr::This => {
                 let inner = call.enclosing_type.as_ref()?;
@@ -146,32 +144,20 @@ impl QuerySession {
                 if facts.lang == LangId::Rust && field.parse::<usize>().is_ok() =>
             {
                 let raw = self
-                    .receiver_declared_type(
-                        facts,
-                        call.enclosing_symbol,
-                        call.enclosing_type.as_deref(),
-                        call.byte_offset,
-                        base,
-                    )
+                    .receiver_declared_type(call.scope(facts), base)
                     .and_then(|raw| self.member_raw(facts, &raw, field))?;
                 let ty = self.pinned_type(facts, &TypeRef::from_raw(&raw), None);
                 Some((ty, format!("field .{field}")))
             }
             ReceiverExpr::Field(base, field) => {
                 let (ty, _) =
-                    self.resolve_receiver_type(file_path, facts, call, base, depth + 1)?;
+                    self.resolve_receiver_type(facts, call, base, depth + 1)?;
                 let ty = self.resolve_field_type(&ty, field, file_path)?;
                 Some((ty, format!("field .{field}")))
             }
             ReceiverExpr::Element(inner) => {
                 let declared = |this: &Self, r: &ReceiverExpr| {
-                    this.receiver_declared_type(
-                        facts,
-                        call.enclosing_symbol,
-                        call.enclosing_type.as_deref(),
-                        call.byte_offset,
-                        r,
-                    )
+                    this.receiver_declared_type(call.scope(facts), r)
                 };
                 // A dictionary yields its value type, a collection its element.
                 if let Some(raw) = declared(self, recv) {
@@ -184,24 +170,14 @@ impl QuerySession {
                 // shortcut: the argument count is assumed to be 1. An undeclared receiver is
                 // skipped: its resolved type may be a collection's element, not the collection.
                 if declared(self, inner).is_some()
-                    && let Some(ret) = self.resolve_call_return_type(
-                        file_path,
-                        facts,
-                        call.enclosing_symbol,
-                        call.enclosing_type.as_deref(),
-                        call.byte_offset,
-                        Some(inner),
-                        "this",
-                        1,
-                        depth + 1,
-                    )
+                    && let Some(ret) = self.resolve_call_return_type(call.scope(facts), Some(inner), "this", 1, depth + 1)
                 {
                     return Some((ret, "indexer".to_string()));
                 }
-                self.resolve_receiver_type(file_path, facts, call, inner, depth + 1)
+                self.resolve_receiver_type(facts, call, inner, depth + 1)
             }
             ReceiverExpr::Either(on, around) if facts.lang == LangId::Kotlin => {
-                self.kotlin_implicit_type(file_path, facts, call, (on, around), depth)
+                self.kotlin_implicit_type(facts, call, (on, around), depth)
             }
             ReceiverExpr::Either(..)
             | ReceiverExpr::Implicit
@@ -209,27 +185,13 @@ impl QuerySession {
             | ReceiverExpr::Lookup { .. }
             | ReceiverExpr::Unknown => None,
             ReceiverExpr::Ident(name) => {
-                let (ty, how) = self.resolve_ident_type(
-                    file_path,
-                    facts,
-                    call.enclosing_symbol,
-                    call.enclosing_type.as_deref(),
-                    call.byte_offset,
-                    name,
-                    depth,
-                )?;
+                let (ty, how) = self.resolve_ident_type(call.scope(facts), name, depth)?;
                 if how == "super" && !call.callee_name.is_empty() {
                     return Some((self.nearest_declaring(&ty, &call.callee_name, facts), how));
                 }
                 // A field typed by a type parameter of a generic base (`T Sut` of `TestBase<T>`).
                 if is_type_param(&ty)
-                    && let Some(raw) = self.receiver_declared_type(
-                        facts,
-                        call.enclosing_symbol,
-                        call.enclosing_type.as_deref(),
-                        call.byte_offset,
-                        recv,
-                    )
+                    && let Some(raw) = self.receiver_declared_type(call.scope(facts), recv)
                     && let found = self.pinned_type(facts, &TypeRef::from_raw(&raw), None)
                     && !is_type_param(&found)
                 {
@@ -243,13 +205,7 @@ impl QuerySession {
                 let rust = facts.lang == LangId::Rust;
                 if (matches!(parts.last().map(String::as_str), Some("Keys" | "Values"))
                     || rust && parts.iter().any(|p| p.parse::<usize>().is_ok()))
-                    && let Some(raw) = self.receiver_declared_type(
-                        facts,
-                        call.enclosing_symbol,
-                        call.enclosing_type.as_deref(),
-                        call.byte_offset,
-                        recv,
-                    )
+                    && let Some(raw) = self.receiver_declared_type(call.scope(facts), recv)
                 {
                     let ty = self.pinned_type(facts, &TypeRef::from_raw(&raw), None);
                     return Some((ty, format!("field .{}", parts[parts.len() - 1])));
@@ -261,15 +217,7 @@ impl QuerySession {
                     let t = call.enclosing_type.as_ref()?.clone();
                     (t, "this".to_string())
                 } else {
-                    self.resolve_ident_type(
-                        file_path,
-                        facts,
-                        call.enclosing_symbol,
-                        call.enclosing_type.as_deref(),
-                        call.byte_offset,
-                        &parts[0],
-                        depth,
-                    )?
+                    self.resolve_ident_type(call.scope(facts), &parts[0], depth)?
                 };
                 let mut declared: Option<(usize, String)> = None;
                 for (i, field) in parts.iter().enumerate().skip(1) {
@@ -298,13 +246,7 @@ impl QuerySession {
                     if is_type_param(&cur_type) {
                         let raw = match declared.take() {
                             Some((j, prev)) if j + 1 == i => self.member_raw(facts, &prev, field),
-                            _ => self.receiver_declared_type(
-                                facts,
-                                call.enclosing_symbol,
-                                call.enclosing_type.as_deref(),
-                                call.byte_offset,
-                                &ReceiverExpr::FieldChain(parts[..=i].to_vec()),
-                            ),
+                            _ => self.receiver_declared_type(call.scope(facts), &ReceiverExpr::FieldChain(parts[..=i].to_vec())),
                         };
                         if let Some(raw) = raw {
                             cur_type = self.pinned_type(facts, &TypeRef::from_raw(&raw), None);
@@ -320,17 +262,7 @@ impl QuerySession {
                 method,
                 arg_count,
             } => {
-                let ret = self.resolve_call_return_type(
-                    file_path,
-                    facts,
-                    call.enclosing_symbol,
-                    call.enclosing_type.as_deref(),
-                    call.byte_offset,
-                    receiver.as_deref(),
-                    method,
-                    *arg_count,
-                    depth + 1,
-                )?;
+                let ret = self.resolve_call_return_type(call.scope(facts), receiver.as_deref(), method, *arg_count, depth + 1)?;
                 Some((ret, format!("inferred via {method}()")))
             }
         }
@@ -437,7 +369,8 @@ impl QuerySession {
             };
             let (source, decl) = (b.source.clone(), b.decl_byte);
             let other = other.clone();
-            let found = self.resolve_type_source(&p, &other, None, None, decl, &source, depth + 1);
+            let found =
+                self.resolve_type_source(Scope::new(&other, None, None, decl), &source, depth + 1);
             if let Some((ty, _)) = found {
                 return Some((ty, "import".to_string()));
             }
@@ -448,20 +381,17 @@ impl QuerySession {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn resolve_ident_type(
         &mut self,
-        file_path: &Path,
-        facts: &FileFacts,
-        enclosing_sym: Option<usize>,
-        enclosing_type: Option<&str>,
-        byte_offset: usize,
+        at: Scope<'_>,
         name: &str,
         depth: u8,
     ) -> Option<(String, String)> {
+        let facts = at.facts;
         if self.too_deep(depth) {
             return None;
         }
         let ci = facts.lang.is_case_insensitive();
         if name.eq_ignore_ascii_case("this") || name.eq_ignore_ascii_case("self") {
-            return enclosing_type.map(|t| (t.to_string(), "this/self".to_string()));
+            return at.owner.map(|t| (t.to_string(), "this/self".to_string()));
         }
         // `super.m()`, VB `MyBase.M()`: the base class, the first supertype the
         // class names.
@@ -471,28 +401,18 @@ impl QuerySession {
             let sup = facts
                 .types
                 .iter()
-                .find(|t| Some(t.name.as_str()) == enclosing_type)?
+                .find(|t| Some(t.name.as_str()) == at.owner)?
                 .supertypes
                 .first()?;
             return Some((self.pinned_name(facts, sup), "super".to_string()));
         }
 
-        if let Some(sym_idx) = enclosing_sym
+        if let Some(sym_idx) = at.sym
             && let Some(sym) = facts.symbols.get(sym_idx)
         {
             // 1. Local bindings (prefer latest visible binding before `byte_offset`).
-            if let Some((chosen, branches)) =
-                local_with_branches(&sym.locals, name, byte_offset, ci)
-            {
-                return self.resolve_local(
-                    file_path,
-                    facts,
-                    enclosing_sym,
-                    enclosing_type,
-                    chosen,
-                    &branches,
-                    depth,
-                );
+            if let Some((chosen, branches)) = local_with_branches(&sym.locals, name, at.byte, ci) {
+                return self.resolve_local(at, chosen, &branches, depth);
             }
 
             // 2. Method/function parameters.
@@ -501,7 +421,7 @@ impl QuerySession {
                     && let Some(tr) = &param.type_ref
                 {
                     return Some((
-                        self.pinned_type(facts, tr, written_at(facts, byte_offset)),
+                        self.pinned_type(facts, tr, written_at(facts, at.byte)),
                         "param".to_string(),
                     ));
                 }
@@ -511,24 +431,19 @@ impl QuerySession {
         // 3. Fields on enclosing type (and supertypes).
         let bare_fields = !facts.lang.fields_need_receiver();
         if bare_fields
-            && let Some(owner) = enclosing_type
-            && let Some(field_ty) = self.resolve_field_type(owner, name, file_path)
+            && let Some(owner) = at.owner
+            && let Some(field_ty) = self.resolve_field_type(owner, name, &facts.path)
         {
             return Some((field_ty, "field".to_string()));
         }
         // A local or parameter of an enclosing function, captured by a method of an anonymous
         // class (`new TypeAdapter<T>() { void write(..) { delegate.write(..); } }`).
-        let mut outer = enclosing_sym.and_then(|i| enclosing_function(facts, i));
+        let mut outer = at.sym.and_then(|i| enclosing_function(facts, i));
         while let Some(o) = outer {
             let sym = &facts.symbols[o];
-            if let Some((chosen, branches)) =
-                local_with_branches(&sym.locals, name, byte_offset, ci)
-            {
+            if let Some((chosen, branches)) = local_with_branches(&sym.locals, name, at.byte, ci) {
                 return self.resolve_local(
-                    file_path,
-                    facts,
-                    Some(o),
-                    sym.owner_type.as_deref(),
+                    Scope::new(facts, Some(o), sym.owner_type.as_deref(), 0),
                     chosen,
                     &branches,
                     depth,
@@ -541,16 +456,16 @@ impl QuerySession {
                 .and_then(|p| p.type_ref.as_ref())
             {
                 return Some((
-                    self.pinned_type(facts, tr, written_at(facts, byte_offset)),
+                    self.pinned_type(facts, tr, written_at(facts, at.byte)),
                     "param".to_string(),
                 ));
             }
             outer = enclosing_function(facts, o);
         }
         // A field of an enclosing class is in scope in a nested one (a JUnit `@Nested` class).
-        if bare_fields && let Some(inner) = enclosing_type {
+        if bare_fields && let Some(inner) = at.owner {
             for outer in lexical_outers(facts, inner) {
-                if let Some(field_ty) = self.resolve_field_type(&outer, name, file_path) {
+                if let Some(field_ty) = self.resolve_field_type(&outer, name, &facts.path) {
                     return Some((field_ty, "field".to_string()));
                 }
             }
@@ -558,7 +473,8 @@ impl QuerySession {
 
         // Module-level variables are visible inside functions after their own locals, params
         // and fields; a same-named parameter hides them even when its type is unknown.
-        let param_shadows = enclosing_sym
+        let param_shadows = at
+            .sym
             .and_then(|i| facts.symbols.get(i))
             .is_some_and(|sym| {
                 // A destructured parameter's name is its pattern text (`{ o }`, `[a, o]`).
@@ -569,13 +485,12 @@ impl QuerySession {
                 })
             });
         if !param_shadows
-            && let Some(binding) = facts.top_local(name, byte_offset, ci)
+            && let Some(binding) = facts.top_local(name, at.byte, ci)
             && let Some(found) = self.resolve_type_source(
-                file_path,
-                facts,
-                enclosing_sym,
-                enclosing_type,
-                binding.decl_byte,
+                Scope {
+                    byte: binding.decl_byte,
+                    ..at
+                },
                 &binding.source,
                 depth + 1,
             )
@@ -605,7 +520,7 @@ impl QuerySession {
                 .any(|i| eq_name(&i.local_name, name, ci))
             || starts_uppercase(&unaliased)
         {
-            let pinned = self.pin(facts, name, unaliased, Some(byte_offset));
+            let pinned = self.pin(facts, name, unaliased, Some(at.byte));
             return Some((pinned, "static".to_string()));
         }
 
@@ -618,10 +533,7 @@ impl QuerySession {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn resolve_local(
         &mut self,
-        file_path: &Path,
-        facts: &FileFacts,
-        enclosing_sym: Option<usize>,
-        enclosing_type: Option<&str>,
+        at: Scope<'_>,
         chosen: Option<&LocalBinding>,
         branches: &[&LocalBinding],
         depth: u8,
@@ -638,11 +550,10 @@ impl QuerySession {
         let mut found: Option<(String, String)> = None;
         for b in values {
             let (ty, how) = self.resolve_type_source(
-                file_path,
-                facts,
-                enclosing_sym,
-                enclosing_type,
-                b.decl_byte,
+                Scope {
+                    byte: b.decl_byte,
+                    ..at
+                },
                 &b.source,
                 depth + 1,
             )?;
@@ -664,20 +575,17 @@ impl QuerySession {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn resolve_type_source(
         &mut self,
-        file_path: &Path,
-        facts: &FileFacts,
-        enclosing_sym: Option<usize>,
-        enclosing_type: Option<&str>,
-        byte_offset: usize,
+        at: Scope<'_>,
         source: &TypeSource,
         depth: u8,
     ) -> Option<(String, String)> {
+        let facts = at.facts;
         if self.too_deep(depth) {
             return None;
         }
         match source {
             TypeSource::Explicit(tr) | TypeSource::Promoted(tr) => Some((
-                self.pinned_type(facts, tr, written_at(facts, byte_offset)),
+                self.pinned_type(facts, tr, written_at(facts, at.byte)),
                 "local".to_string(),
             )),
             TypeSource::Constructed(t) => Some((
@@ -685,7 +593,7 @@ impl QuerySession {
                     facts,
                     t,
                     resolve_import_alias(facts, t),
-                    written_at(facts, byte_offset),
+                    written_at(facts, at.byte),
                 ),
                 "inferred new".to_string(),
             )),
@@ -695,11 +603,7 @@ impl QuerySession {
                 arg_count,
             } => {
                 let ret = self.resolve_call_return_type(
-                    file_path,
-                    facts,
-                    enclosing_sym,
-                    enclosing_type,
-                    byte_offset,
+                    at,
                     receiver.as_ref(),
                     method,
                     *arg_count,
@@ -711,77 +615,34 @@ impl QuerySession {
                 if facts.lang == LangId::Rust && field.parse::<usize>().is_ok() =>
             {
                 let raw = self
-                    .receiver_declared_type(
-                        facts,
-                        enclosing_sym,
-                        enclosing_type,
-                        byte_offset,
-                        receiver,
-                    )
+                    .receiver_declared_type(at, receiver)
                     .and_then(|raw| self.member_raw(facts, &raw, field))?;
                 let ty = self.pinned_type(facts, &TypeRef::from_raw(&raw), None);
                 Some((ty, format!("inferred field .{field}")))
             }
             TypeSource::FieldAccess { receiver, field } => {
-                let dummy_call = CallSite {
-                    callee_name: String::new(),
-                    enclosing_symbol: enclosing_sym,
-                    enclosing_type: enclosing_type.map(str::to_string),
-                    line: 0,
-                    byte_offset,
-                    ..Default::default()
-                };
+                let dummy_call = CallSite::new(String::new(), at.owner, at.sym, 0, at.byte);
                 let (base_ty, _) =
-                    self.resolve_receiver_type(file_path, facts, &dummy_call, receiver, depth + 1)?;
-                let mut field_ty = self.resolve_field_type(&base_ty, field, file_path)?;
+                    self.resolve_receiver_type(facts, &dummy_call, receiver, depth + 1)?;
+                let mut field_ty = self.resolve_field_type(&base_ty, field, &facts.path)?;
                 if is_type_param(&field_ty)
                     && let Some(raw) = self
-                        .receiver_declared_type(
-                            facts,
-                            enclosing_sym,
-                            enclosing_type,
-                            byte_offset,
-                            receiver,
-                        )
+                        .receiver_declared_type(at, receiver)
                         .and_then(|raw| self.member_raw(facts, &raw, field))
                 {
                     field_ty = self.pinned_type(facts, &TypeRef::from_raw(&raw), None);
                 }
                 Some((field_ty, format!("inferred field .{field}")))
             }
-            TypeSource::Alias(other) => self.resolve_ident_type(
-                file_path,
-                facts,
-                enclosing_sym,
-                enclosing_type,
-                byte_offset,
-                other,
-                depth + 1,
-            ),
+            TypeSource::Alias(other) => self.resolve_ident_type(at, other, depth + 1),
             TypeSource::Literal(p) => Some((p.canonical_name().to_string(), "literal".to_string())),
             // Only Go's rules type a range key.
             TypeSource::Opaque | TypeSource::KeyOf(_) => None,
-            TypeSource::Branch(inner) => self.resolve_type_source(
-                file_path,
-                facts,
-                enclosing_sym,
-                enclosing_type,
-                byte_offset,
-                inner,
-                depth,
-            ),
+            TypeSource::Branch(inner) => self.resolve_type_source(at, inner, depth),
             TypeSource::OneOf(all) => {
                 let mut found: Option<(String, String)> = None;
                 for s in all.iter().filter(|s| !s.is_null()) {
-                    let (ty, how) = self.resolve_type_source(
-                        file_path,
-                        facts,
-                        enclosing_sym,
-                        enclosing_type,
-                        byte_offset,
-                        s,
-                        depth + 1,
-                    )?;
+                    let (ty, how) = self.resolve_type_source(at, s, depth + 1)?;
                     match &found {
                         Some((t, _)) if normalize_type_name(t) != normalize_type_name(&ty) => {
                             return None;
@@ -801,32 +662,12 @@ impl QuerySession {
             // TypeScript and JavaScript are typed by the rules.
             TypeSource::Within { .. } => None,
             TypeSource::Receiver(receiver) => {
-                let dummy_call = CallSite {
-                    callee_name: String::new(),
-                    enclosing_symbol: enclosing_sym,
-                    enclosing_type: enclosing_type.map(str::to_string),
-                    line: 0,
-                    byte_offset,
-                    ..Default::default()
-                };
-                self.resolve_receiver_type(file_path, facts, &dummy_call, receiver, depth + 1)
+                let dummy_call = CallSite::new(String::new(), at.owner, at.sym, 0, at.byte);
+                self.resolve_receiver_type(facts, &dummy_call, receiver, depth + 1)
             }
             TypeSource::ElementOf(receiver) => {
-                let dummy_call = CallSite {
-                    callee_name: String::new(),
-                    enclosing_symbol: enclosing_sym,
-                    enclosing_type: enclosing_type.map(str::to_string),
-                    line: 0,
-                    byte_offset,
-                    ..Default::default()
-                };
-                if let Some(raw) = self.receiver_declared_type(
-                    facts,
-                    enclosing_sym,
-                    enclosing_type,
-                    byte_offset,
-                    receiver,
-                ) {
+                let dummy_call = CallSite::new(String::new(), at.owner, at.sym, 0, at.byte);
+                if let Some(raw) = self.receiver_declared_type(at, receiver) {
                     // `foreach (var kv in dict)`: a pair whose `.Key`/`.Value` `resolve_field_type`
                     // reads.
                     if let Some((k, v)) = dictionary_args(&raw) {
@@ -848,7 +689,7 @@ impl QuerySession {
                 }
                 // Collections unwrap to their element (`List<Storage>` -> `Storage`).
                 let (ty, _) =
-                    self.resolve_receiver_type(file_path, facts, &dummy_call, receiver, depth + 1)?;
+                    self.resolve_receiver_type(facts, &dummy_call, receiver, depth + 1)?;
                 Some((ty, "element".to_string()))
             }
             TypeSource::CallbackParam {
@@ -859,11 +700,7 @@ impl QuerySession {
                 param_index,
             } => {
                 let ty = self.resolve_declared_return_type(
-                    file_path,
-                    facts,
-                    enclosing_sym,
-                    enclosing_type,
-                    byte_offset,
+                    at,
                     receiver.as_ref(),
                     method,
                     *arg_count,
@@ -887,20 +724,17 @@ impl QuerySession {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn resolve_call_return_type(
         &mut self,
-        file_path: &Path,
-        facts: &FileFacts,
-        enclosing_sym: Option<usize>,
-        enclosing_type: Option<&str>,
-        byte_offset: usize,
+        at: Scope<'_>,
         receiver: Option<&ReceiverExpr>,
         method: &str,
         arg_count: usize,
         depth: u8,
     ) -> Option<String> {
+        let facts = at.facts;
         // VB `Get(1)`, `Me.Get(1)`, `MyBase.Get(1)` in a `Repo(Of Customer)`: the own or inherited
         // method, the base's type arguments filled in, not a same-named one of another class.
         if facts.lang == LangId::VisualBasic
-            && let Some(own) = enclosing_type
+            && let Some(own) = at.owner
             && match receiver {
                 None | Some(ReceiverExpr::This) => true,
                 Some(ReceiverExpr::Ident(b)) => b.eq_ignore_ascii_case("mybase"),
@@ -917,41 +751,23 @@ impl QuerySession {
                 return Some(ty);
             }
         }
-        let ret = self.resolve_declared_return_type(
-            file_path,
-            facts,
-            enclosing_sym,
-            enclosing_type,
-            byte_offset,
-            receiver,
-            method,
-            arg_count,
-            None,
-            depth,
-        );
+        let ret = self.resolve_declared_return_type(at, receiver, method, arg_count, None, depth);
         let Some(recv) = receiver else {
             if ret.is_some() {
                 return ret;
             }
             // `const make = () => new Repo(); make().save()`: a local arrow's return.
-            let factory = enclosing_sym
+            let factory = at
+                .sym
                 .and_then(|i| facts.symbols.get(i))
                 .and_then(|s| {
                     let name = format!("{method}()");
-                    find_visible_local(&s.locals, &name, byte_offset, false)
+                    find_visible_local(&s.locals, &name, at.byte, false)
                 })
                 .map(|b| (b.decl_byte, b.source.clone()));
             if let Some((decl, source)) = factory {
                 return self
-                    .resolve_type_source(
-                        file_path,
-                        facts,
-                        enclosing_sym,
-                        enclosing_type,
-                        decl,
-                        &source,
-                        depth + 1,
-                    )
+                    .resolve_type_source(Scope { byte: decl, ..at }, &source, depth + 1)
                     .map(|(t, _)| t);
             }
             return None;
@@ -960,15 +776,9 @@ impl QuerySession {
             // A method's own `T` (`T Get<T>(..)`) is not the receiver's type argument.
             Some(t) if is_type_param(&t) && self.method_type_param(facts, method, &t).is_none() => {
                 Some(
-                    self.receiver_declared_type(
-                        facts,
-                        enclosing_sym,
-                        enclosing_type,
-                        byte_offset,
-                        recv,
-                    )
-                    .and_then(|raw| self.type_arg_of(facts, &raw, &t))
-                    .unwrap_or(t),
+                    self.receiver_declared_type(at, recv)
+                        .and_then(|raw| self.type_arg_of(facts, &raw, &t))
+                        .unwrap_or(t),
                 )
             }
             Some(t) => Some(t),
@@ -977,24 +787,11 @@ impl QuerySession {
             None if (facts.lang.is_cs_vb() && MOCK_IDENTITY_METHODS.contains(&method))
                 || (ELEMENT_PRESERVING_METHODS.contains(&method)
                     && depth <= MAX_RESOLVE_DEPTH
-                    && self.is_collection_receiver(
-                        facts,
-                        enclosing_sym,
-                        enclosing_type,
-                        byte_offset,
-                        recv,
-                    )) =>
+                    && self.is_collection_receiver(at, recv)) =>
             {
-                let dummy = CallSite {
-                    callee_name: method.to_string(),
-                    enclosing_symbol: enclosing_sym,
-                    enclosing_type: enclosing_type.map(str::to_string),
-                    line: 0,
-                    byte_offset,
-                    ..Default::default()
-                };
+                let dummy = CallSite::new(method, at.owner, at.sym, 0, at.byte);
                 // `var l = new List<Foo>(); l.ToList()`: the element comes from the declared type.
-                self.receiver_declared_type(facts, enclosing_sym, enclosing_type, byte_offset, recv)
+                self.receiver_declared_type(at, recv)
                     .map(|raw| match map_value(&raw).filter(|_| method == "get") {
                         // `handlers.get(key)` on a `Map<K, V>`: the value.
                         Some(v) => TypeRef::from_raw(&format!("List<{v}>")),
@@ -1003,7 +800,7 @@ impl QuerySession {
                     .filter(|tr| tr.unwrapped.is_some())
                     .map(|tr| self.pinned_type(facts, &tr, None))
                     .or_else(|| {
-                        self.resolve_receiver_type(file_path, facts, &dummy, recv, depth + 1)
+                        self.resolve_receiver_type(facts, &dummy, recv, depth + 1)
                             .map(|(t, _)| t)
                     })
             }
@@ -1015,14 +812,8 @@ impl QuerySession {
     /// `Storage[]`, or a chain of element-keeping calls on one), so an element-keeping method
     /// without a definition may pass its element type on. A repo type whose method is merely
     /// not loaded must not.
-    pub(super) fn is_collection_receiver(
-        &self,
-        facts: &FileFacts,
-        enclosing_sym: Option<usize>,
-        enclosing_type: Option<&str>,
-        byte_offset: usize,
-        recv: &ReceiverExpr,
-    ) -> bool {
+    pub(super) fn is_collection_receiver(&self, at: Scope<'_>, recv: &ReceiverExpr) -> bool {
+        let facts = at.facts;
         // Element-keeping links pass the question to their receiver; walked in a loop, as a
         // fluent chain may run to thousands of links.
         let mut recv = recv;
@@ -1051,19 +842,9 @@ impl QuerySession {
             }
             // `xs.Select(x => x.Child)`, read as `xs.Child` (`project_element`): still a
             // collection, of children.
-            ReceiverExpr::Field(inner, _)
-                if self.is_collection_receiver(
-                    facts,
-                    enclosing_sym,
-                    enclosing_type,
-                    byte_offset,
-                    inner,
-                ) =>
-            {
-                true
-            }
+            ReceiverExpr::Field(inner, _) if self.is_collection_receiver(at, inner) => true,
             _ => self
-                .receiver_declared_type(facts, enclosing_sym, enclosing_type, byte_offset, recv)
+                .receiver_declared_type(at, recv)
                 .is_some_and(|raw| is_collection(&raw)),
         }
     }
@@ -1072,12 +853,10 @@ impl QuerySession {
     /// generic arguments.
     pub(super) fn receiver_declared_type(
         &self,
-        facts: &FileFacts,
-        enclosing_sym: Option<usize>,
-        enclosing_type: Option<&str>,
-        byte_offset: usize,
+        at: Scope<'_>,
         recv: &ReceiverExpr,
     ) -> Option<String> {
+        let facts = at.facts;
         let ci = facts.lang.is_case_insensitive();
         let field_raw = |owner: &str, field: &str| {
             std::iter::once(facts)
@@ -1096,15 +875,9 @@ impl QuerySession {
                 let (first, rest) = parts.split_first()?;
                 let own = facts.lang == LangId::Rust && first == "self";
                 let mut raw = if own || first == "this" {
-                    enclosing_type?.to_string()
+                    at.owner?.to_string()
                 } else {
-                    self.receiver_declared_type(
-                        facts,
-                        enclosing_sym,
-                        enclosing_type,
-                        byte_offset,
-                        &ReceiverExpr::Ident(first.clone()),
-                    )?
+                    self.receiver_declared_type(at, &ReceiverExpr::Ident(first.clone()))?
                 };
                 for part in rest {
                     raw = match (part.as_str(), dictionary_args(&raw)) {
@@ -1118,27 +891,25 @@ impl QuerySession {
             // `n[0]`, `d["k"]`: one level of the indexed receiver's declared type.
             ReceiverExpr::Element(inner) => {
                 return self
-                    .receiver_declared_type(
-                        facts,
-                        enclosing_sym,
-                        enclosing_type,
-                        byte_offset,
-                        inner,
-                    )
+                    .receiver_declared_type(at, inner)
                     .and_then(|raw| element_raw(&raw));
             }
             // `new List<Invoice> { inv }`: the type as written.
             ReceiverExpr::Constructed(t) if !t.starts_with('<') => return Some(t.clone()),
             _ => return None,
         };
-        let sym = enclosing_sym.and_then(|i| facts.symbols.get(i));
+        let sym = at.sym.and_then(|i| facts.symbols.get(i));
         let declared = |this: &Self, b: &LocalBinding| match &b.source {
             TypeSource::Explicit(tr) | TypeSource::Promoted(tr) => Some(tr.raw.clone()),
             TypeSource::Constructed(t) => Some(t.clone()),
             // `var u = n[0]`; the declaration offset keeps the lookup finite.
-            TypeSource::Receiver(r) => {
-                this.receiver_declared_type(facts, enclosing_sym, enclosing_type, b.decl_byte, r)
-            }
+            TypeSource::Receiver(r) => this.receiver_declared_type(
+                Scope {
+                    byte: b.decl_byte,
+                    ..at
+                },
+                r,
+            ),
             // `var p = GetSutProvider()`: an own method's declared return type.
             TypeSource::CallReturn {
                 receiver: receiver @ (None | Some(ReceiverExpr::This)),
@@ -1155,18 +926,24 @@ impl QuerySession {
                         && s.kind != SymbolKind::Test;
                     eq_name(&s.name, method, ci)
                         && (s.owner_type.is_some() || free)
-                        && (s.owner_type.as_deref() == enclosing_type || free)
+                        && (s.owner_type.as_deref() == at.owner || free)
                 })
                 .and_then(|s| s.return_type.as_ref())
                 .map(|tr| tr.raw.clone()),
             // `var s = provider.Sut`: the member's type, the receiver's type arguments filled in.
             TypeSource::FieldAccess { receiver, field } => this
-                .receiver_declared_type(facts, enclosing_sym, enclosing_type, b.decl_byte, receiver)
+                .receiver_declared_type(
+                    Scope {
+                        byte: b.decl_byte,
+                        ..at
+                    },
+                    receiver,
+                )
                 .and_then(|raw| this.member_raw(facts, &raw, field)),
             _ => None,
         };
         if let Some((b, branches)) =
-            sym.and_then(|s| local_with_branches(&s.locals, name, byte_offset, ci))
+            sym.and_then(|s| local_with_branches(&s.locals, name, at.byte, ci))
         {
             return b
                 .filter(|_| branches.is_empty())
@@ -1178,20 +955,17 @@ impl QuerySession {
             return p.type_ref.as_ref().map(|tr| tr.raw.clone());
         }
         if !facts.lang.fields_need_receiver()
-            && let Some(raw) = field_raw(enclosing_type.unwrap_or_default(), name)
-                .or_else(|| self.member_raw(facts, enclosing_type?, name))
+            && let Some(raw) = field_raw(at.owner.unwrap_or_default(), name)
+                .or_else(|| self.member_raw(facts, at.owner?, name))
         {
             return Some(raw);
         }
-        let mut outer = enclosing_sym.and_then(|i| enclosing_function(facts, i));
+        let mut outer = at.sym.and_then(|i| enclosing_function(facts, i));
         while let Some(o) = outer {
             let sym = &facts.symbols[o];
-            if find_visible_local(&sym.locals, name, byte_offset, ci).is_some() {
+            if find_visible_local(&sym.locals, name, at.byte, ci).is_some() {
                 return self.receiver_declared_type(
-                    facts,
-                    Some(o),
-                    sym.owner_type.as_deref(),
-                    byte_offset,
+                    Scope::new(facts, Some(o), sym.owner_type.as_deref(), at.byte),
                     recv,
                 );
             }
@@ -1201,13 +975,13 @@ impl QuerySession {
             outer = enclosing_function(facts, o);
         }
         if !facts.lang.fields_need_receiver()
-            && let Some(raw) = lexical_outers(facts, enclosing_type.unwrap_or_default())
+            && let Some(raw) = lexical_outers(facts, at.owner.unwrap_or_default())
                 .iter()
                 .find_map(|o| field_raw(o, name))
         {
             return Some(raw);
         }
-        if let Some(b) = facts.top_local(name, byte_offset, ci) {
+        if let Some(b) = facts.top_local(name, at.byte, ci) {
             return declared(self, b);
         }
         None
@@ -1216,11 +990,7 @@ impl QuerySession {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn resolve_declared_return_type(
         &mut self,
-        file_path: &Path,
-        facts: &FileFacts,
-        enclosing_sym: Option<usize>,
-        enclosing_type: Option<&str>,
-        byte_offset: usize,
+        at: Scope<'_>,
         receiver: Option<&ReceiverExpr>,
         method: &str,
         arg_count: usize,
@@ -1229,6 +999,7 @@ impl QuerySession {
         callback: Option<(usize, Option<usize>)>,
         depth: u8,
     ) -> Option<String> {
+        let facts = at.facts;
         if self.too_deep(depth) {
             return None;
         }
@@ -1236,16 +1007,9 @@ impl QuerySession {
         // The twin a pinned receiver type means: only its declarations answer.
         let mut owner_pin: Option<String> = None;
         let target_owner = if let Some(recv) = receiver {
-            let dummy = CallSite {
-                callee_name: method.to_string(),
-                enclosing_symbol: enclosing_sym,
-                enclosing_type: enclosing_type.map(str::to_string),
-                line: 0,
-                byte_offset,
-                ..Default::default()
-            };
+            let dummy = CallSite::new(method, at.owner, at.sym, 0, at.byte);
             let resolved = self
-                .resolve_receiver_type(file_path, facts, &dummy, recv, depth + 1)
+                .resolve_receiver_type(facts, &dummy, recv, depth + 1)
                 .map(|(ty, _)| ty);
             // A library's class: no method of the repo's same-named one runs.
             if resolved.as_deref().and_then(pin_of) == Some(LIBRARY) {
@@ -1416,16 +1180,12 @@ impl QuerySession {
         // A field holding a callable whose call signature is its type's own-named member.
         if found.is_none()
             && let Some(owner) = target_owner.as_deref()
-            && let Some(ty) = self.resolve_field_type(owner, method, file_path)
+            && let Some(ty) = self.resolve_field_type(owner, method, &facts.path)
             && let ty = normalize_type_name(&ty)
             && ty != method
         {
             found = self.resolve_declared_return_type(
-                file_path,
-                facts,
-                enclosing_sym,
-                enclosing_type,
-                byte_offset,
+                at,
                 Some(&ReceiverExpr::Cast(ty.clone())),
                 &ty,
                 arg_count,
@@ -1766,7 +1526,7 @@ impl QuerySession {
         self.field_type_cache.insert(cache_key.clone(), None);
         let facts = self.files.get(&path)?.clone();
         let mut found = self
-            .resolve_type_source(&path, &facts, None, Some(owner_type), at, &source, 1)
+            .resolve_type_source(Scope::new(&facts, None, Some(owner_type), at), &source, 1)
             .map(|(t, _)| t);
         if found.is_none() {
             // `this.router = options.router` in a subclass assigns the field a supertype declares.

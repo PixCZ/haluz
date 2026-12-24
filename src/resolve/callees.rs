@@ -189,7 +189,7 @@ impl QuerySession {
         let Some(recv) = &call.receiver else {
             return Ok(None);
         };
-        if let Some((ty, _)) = self.resolve_receiver_type(&facts.path, facts, call, recv, 0) {
+        if let Some((ty, _)) = self.resolve_receiver_type(facts, call, recv, 0) {
             let base = normalize_type_name(&ty);
             // A library's type named like the repo's runs none of its methods.
             return match super::pin_of(&ty) {
@@ -199,7 +199,7 @@ impl QuerySession {
                 {
                     Ok(Some(format!("{p}.{base}")))
                 }
-                _ if self.names_repo_type(&facts.path, facts, &base) == Some(false) => Err(()),
+                _ if self.names_repo_type(facts, &base) == Some(false) => Err(()),
                 _ => Ok(Some(base)),
             };
         }
@@ -809,9 +809,7 @@ impl QuerySession {
                     && crate::lang::csharp::is_operator_name(&call.callee_name);
                 let (tier, label) = match &call.receiver {
                     Some(recv) => {
-                        if let Some((ty, _)) =
-                            self.resolve_receiver_type(path, &facts, call, recv, 0)
-                        {
+                        if let Some((ty, _)) = self.resolve_receiver_type(&facts, call, recv, 0) {
                             // A twin's pin picks its callee; the name itself is compared below.
                             let base = normalize_type_name(&ty);
                             let twin_pin = pin_of(&ty)
@@ -823,11 +821,8 @@ impl QuerySession {
                             // `import { Logger } from '@nestjs/common'` beside a repo `Logger`.
                             library = twin_pin.as_deref() == Some(LIBRARY)
                                 || (twin_pin.is_none()
-                                    && self.names_repo_type(
-                                        path,
-                                        &facts,
-                                        &normalize_type_name(&ty),
-                                    ) == Some(false));
+                                    && self.names_repo_type(&facts, &normalize_type_name(&ty))
+                                        == Some(false));
                             pin = twin_pin.filter(|p| !is_marker(p));
                             // `items.push(x)` on an `Item[]` is the array's method, not `Item.push`.
                             let on_element = self.files.values().any(|f| {
@@ -848,37 +843,25 @@ impl QuerySession {
                             });
                             let collection = (!on_element
                                 && !asked
-                                && self.is_collection_receiver(
-                                    &facts,
-                                    call.enclosing_symbol,
-                                    call.enclosing_type.as_deref(),
-                                    call.byte_offset,
-                                    recv,
-                                ))
+                                && self.is_collection_receiver(call.scope(&facts), recv))
                             .then(|| {
-                                self.receiver_declared_type(
-                                    &facts,
-                                    call.enclosing_symbol,
-                                    call.enclosing_type.as_deref(),
-                                    call.byte_offset,
-                                    recv,
-                                )
-                                // `svc.ids().includes(x)`: the chained method's declared return.
-                                .or_else(|| match recv {
-                                    ReceiverExpr::CallChain { method, .. } => {
-                                        std::iter::once(&facts)
-                                            .chain(self.files.values())
-                                            .flat_map(|f| f.symbols.iter())
-                                            .filter(|s| s.name == *method)
-                                            .filter_map(|s| s.return_type.as_ref())
-                                            .map(|tr| tr.raw.clone())
-                                            .find(|raw| {
-                                                TypeRef::from_raw(raw).unwrapped.is_some()
-                                                    || raw.trim_end().ends_with("[]")
-                                            })
-                                    }
-                                    _ => None,
-                                })
+                                self.receiver_declared_type(call.scope(&facts), recv)
+                                    // `svc.ids().includes(x)`: the chained method's declared return.
+                                    .or_else(|| match recv {
+                                        ReceiverExpr::CallChain { method, .. } => {
+                                            std::iter::once(&facts)
+                                                .chain(self.files.values())
+                                                .flat_map(|f| f.symbols.iter())
+                                                .filter(|s| s.name == *method)
+                                                .filter_map(|s| s.return_type.as_ref())
+                                                .map(|tr| tr.raw.clone())
+                                                .find(|raw| {
+                                                    TypeRef::from_raw(raw).unwrapped.is_some()
+                                                        || raw.trim_end().ends_with("[]")
+                                                })
+                                        }
+                                        _ => None,
+                                    })
                             })
                             .flatten()
                             .or_else(|| value.filter(|raw| infer::is_collection(raw)));

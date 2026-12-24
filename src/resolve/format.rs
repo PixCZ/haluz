@@ -625,28 +625,25 @@ impl QuerySession {
         Some(target.trim().lines().next()?.to_string())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn build_result(
         &self,
         raw_query: &str,
         symbol_label: &str,
-        defs: &[MatchedDef],
-        type_defs: &[(PathBuf, TypeDef)],
-        calls: &[MatchedCall],
-        filtered_out: usize,
-        callees: &[String],
-        suggestions: &[String],
         max_results: usize,
         include_source: bool,
-        result_kind: ResultKind,
+        found: Answer<'_>,
     ) -> ExploreResult {
-        let is_type_query = result_kind == ResultKind::TypeUsages;
+        let defs = found.defs;
+        let is_type_query = found.kind == ResultKind::TypeUsages;
         let altered = (defs.iter())
             .filter(|d| is_type_query && self.is_sql_alter(d))
             .count();
         let mut total_lines = 0usize;
-        let (mut defs, mut type_defs, mut calls) =
-            (defs.to_vec(), type_defs.to_vec(), calls.to_vec());
+        let (mut defs, mut type_defs, mut calls) = (
+            defs.to_vec(),
+            found.type_defs.to_vec(),
+            found.calls.to_vec(),
+        );
         if let Some(pref) = &self.prefer_path {
             defs.sort_by_key(|d| d.path != *pref);
             type_defs.sort_by_key(|(p, _)| p != pref);
@@ -864,26 +861,15 @@ impl QuerySession {
             total_defs: defs.len() + type_defs.len(),
             total_types: type_defs.len() + altered,
             total_calls: calls.len(),
-            filtered_out,
-            unresolved_out: 0,
-            unresolved_at: Vec::new(),
-            unresolved_in_tests: Vec::new(),
-            unclassified_out: 0,
-            unclassified_files: 0,
-            unclassified: Vec::new(),
-            notes: Vec::new(),
-            missing: Vec::new(),
+            filtered_out: found.filtered_out,
             truncated_files: self.truncated_files,
-            scope_note: None,
             uses_note: self.resolve_budget_note(),
             types: type_results,
             defs: def_results,
             calls: call_results,
             test_calls: test_call_results,
-            callees: callees.to_vec(),
-            callee_defs: Vec::new(),
-            domain_callees: Vec::new(),
-            suggestions: suggestions.to_vec(),
+            callees: found.callees.to_vec(),
+            suggestions: found.suggestions.to_vec(),
             overload_misses: self
                 .overload_misses
                 .iter()
@@ -896,17 +882,14 @@ impl QuerySession {
                 .collect(),
             max_results,
             include_source,
-            outline: false,
-            outline_file: None,
-            lines: Vec::new(),
-            names_only: false,
-            result_kind,
+            result_kind: found.kind,
             total_prod_calls,
             total_test_calls,
-            filtered_terms: term_count(filtered_out),
+            filtered_terms: term_count(found.filtered_out),
             truncated_defs: term_count(trunc_defs),
             truncated_prod_calls: term_count(trunc_prod),
             truncated_test_calls: term_count(trunc_test),
+            ..ExploreResult::default()
         }
     }
 }

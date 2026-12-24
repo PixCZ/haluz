@@ -8,7 +8,7 @@ use crate::ir::{
     normalize_type_name,
 };
 use crate::lang::{
-    body_returns, compact_signature, constructor_call, memo_receiver, method_ref, named,
+    body_returns, bound_in, compact_signature, constructor_call, memo_receiver, method_ref, named,
     named_child_count, node_span, node_text, reassign, receiver_link, unwrap_parens, written_type,
 };
 
@@ -47,11 +47,7 @@ pub(super) fn walk(
                 .map(|a| node_text(a, src).to_string())
                 .unwrap_or_else(|| orig.clone());
             if !orig.is_empty() {
-                facts.imports.push(Import {
-                    local_name: alias,
-                    original_name: orig,
-                    module_path: path,
-                });
+                facts.imports.push(Import::new(alias, orig, path));
             }
             return;
         }
@@ -106,12 +102,11 @@ pub(super) fn walk(
                             if sub.kind() == "property_element"
                                 && let Some(vn) = sub.child_by_field_name("name")
                             {
-                                fields.push(FieldDef {
-                                    init: None,
-                                    name: strip_dollar(node_text(vn, src)),
-                                    type_ref: tr.clone(),
-                                    span: node_span(sub),
-                                });
+                                fields.push(FieldDef::new(
+                                    strip_dollar(node_text(vn, src)),
+                                    tr.clone(),
+                                    node_span(sub),
+                                ));
                             }
                         }
                     } else if member.kind() == "const_declaration" {
@@ -133,12 +128,11 @@ pub(super) fn walk(
                     // A case is a constant of the enum's own type (`Suit::Hearts->label()`).
                     } else if member.kind() == "enum_case" {
                         if let Some(n) = member.child_by_field_name("name") {
-                            fields.push(FieldDef {
-                                init: None,
-                                name: node_text(n, src).to_string(),
-                                type_ref: Some(TypeRef::from_raw(&type_name)),
-                                span: node_span(member),
-                            });
+                            fields.push(FieldDef::new(
+                                node_text(n, src),
+                                Some(TypeRef::from_raw(&type_name)),
+                                node_span(member),
+                            ));
                         }
                     } else if member.kind() == "method_declaration"
                         && member
@@ -151,14 +145,13 @@ pub(super) fn walk(
                             if param.kind() == "property_promotion_parameter"
                                 && let Some(vn) = param.child_by_field_name("name")
                             {
-                                fields.push(FieldDef {
-                                    init: None,
-                                    name: strip_dollar(node_text(vn, src)),
-                                    type_ref: param
+                                fields.push(FieldDef::new(
+                                    strip_dollar(node_text(vn, src)),
+                                    param
                                         .child_by_field_name("type")
                                         .map(|t| type_ref(t, src, Some(&type_name))),
-                                    span: node_span(param),
-                                });
+                                    node_span(param),
+                                ));
                             }
                         }
                     }
@@ -260,12 +253,11 @@ pub(super) fn walk(
             if let (Some(sym_idx), Some(ty), Some(name)) =
                 (cur_sym, ty, node.child_by_field_name("name"))
             {
-                facts.symbols[sym_idx].locals.push(LocalBinding {
-                    name: strip_dollar(node_text(name, src)),
-                    decl_byte: node.start_byte(),
-                    scope_span: node_span(node),
-                    source: TypeSource::Explicit(TypeRef::from_raw(node_text(ty, src))),
-                });
+                facts.symbols[sym_idx].locals.push(bound_in(
+                    node,
+                    strip_dollar(node_text(name, src)),
+                    TypeSource::Explicit(TypeRef::from_raw(node_text(ty, src))),
+                ));
             }
         }
         "anonymous_function" | "arrow_function" => {
@@ -509,14 +501,9 @@ fn extract_call(
         .map(|a| parse_args(a, src))
         .unwrap_or_default();
     facts.calls.push(CallSite {
-        callee_name,
         receiver,
         args,
-        enclosing_symbol: cur_sym,
-        enclosing_type: cur_type.map(str::to_string),
-        line,
-        byte_offset: node.start_byte(),
-        ..Default::default()
+        ..CallSite::new(callee_name, cur_type, cur_sym, line, node.start_byte())
     });
 }
 
@@ -551,38 +538,34 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
         "object_creation_expression" => node
             .named_child(0)
             .map(|c| TypeSource::Constructed(written_type(c, src))),
-        "member_call_expression" | "nullsafe_member_call_expression" => {
-            Some(TypeSource::CallReturn {
-                receiver: node
-                    .child_by_field_name("object")
-                    .and_then(|o| parse_receiver(o, src)),
-                method: node_text(node.child_by_field_name("name")?, src).to_string(),
-                arg_count: named_child_count(node.child_by_field_name("arguments")),
-            })
-        }
-        "scoped_call_expression" => Some(TypeSource::CallReturn {
-            receiver: node
-                .child_by_field_name("scope")
+        "member_call_expression" | "nullsafe_member_call_expression" => Some(TypeSource::call(
+            node.child_by_field_name("object")
+                .and_then(|o| parse_receiver(o, src)),
+            node_text(node.child_by_field_name("name")?, src),
+            named_child_count(node.child_by_field_name("arguments")),
+        )),
+        "scoped_call_expression" => Some(TypeSource::call(
+            node.child_by_field_name("scope")
                 .map(|s| returning_scope(s, src)),
-            method: node_text(node.child_by_field_name("name")?, src).to_string(),
-            arg_count: named_child_count(node.child_by_field_name("arguments")),
-        }),
-        "function_call_expression" => Some(TypeSource::CallReturn {
-            receiver: None,
-            method: normalize_type_name(node_text(node.child_by_field_name("function")?, src)),
-            arg_count: named_child_count(node.child_by_field_name("arguments")),
-        }),
+            node_text(node.child_by_field_name("name")?, src),
+            named_child_count(node.child_by_field_name("arguments")),
+        )),
+        "function_call_expression" => Some(TypeSource::call(
+            None,
+            normalize_type_name(node_text(node.child_by_field_name("function")?, src)),
+            named_child_count(node.child_by_field_name("arguments")),
+        )),
         "member_access_expression" | "nullsafe_member_access_expression" => {
-            Some(TypeSource::FieldAccess {
-                receiver: parse_receiver(node.child_by_field_name("object")?, src)?,
-                field: strip_dollar(node_text(node.child_by_field_name("name")?, src)),
-            })
+            Some(TypeSource::field(
+                parse_receiver(node.child_by_field_name("object")?, src)?,
+                strip_dollar(node_text(node.child_by_field_name("name")?, src)),
+            ))
         }
         "class_constant_access_expression" | "scoped_property_access_expression" => {
-            Some(TypeSource::FieldAccess {
-                receiver: scope_receiver(node.named_child(0)?, src),
-                field: strip_dollar(node_text(node.named_child(1)?, src)),
-            })
+            Some(TypeSource::field(
+                scope_receiver(node.named_child(0)?, src),
+                strip_dollar(node_text(node.named_child(1)?, src)),
+            ))
         }
         "variable_name" => Some(TypeSource::Alias(strip_dollar(node_text(node, src)))),
         _ => parse_literal(node).map(TypeSource::Literal),
@@ -630,28 +613,24 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
                 strip_dollar(node_text(node.named_child(1)?, src)),
             ))
         }
-        "scoped_call_expression" => Some(ReceiverExpr::CallChain {
-            receiver: node
-                .child_by_field_name("scope")
+        "scoped_call_expression" => Some(ReceiverExpr::call(
+            node.child_by_field_name("scope")
                 .map(|s| Arc::new(returning_scope(s, src))),
-            method: node_text(node.child_by_field_name("name")?, src).to_string(),
-            arg_count: named_child_count(node.child_by_field_name("arguments")),
-        }),
-        "member_call_expression" | "nullsafe_member_call_expression" => {
-            Some(ReceiverExpr::CallChain {
-                receiver: node
-                    .child_by_field_name("object")
-                    .and_then(|o| parse_receiver(o, src))
-                    .map(Arc::new),
-                method: node_text(node.child_by_field_name("name")?, src).to_string(),
-                arg_count: named_child_count(node.child_by_field_name("arguments")),
-            })
-        }
-        "function_call_expression" => Some(ReceiverExpr::CallChain {
-            receiver: None,
-            method: normalize_type_name(node_text(node.child_by_field_name("function")?, src)),
-            arg_count: named_child_count(node.child_by_field_name("arguments")),
-        }),
+            node_text(node.child_by_field_name("name")?, src),
+            named_child_count(node.child_by_field_name("arguments")),
+        )),
+        "member_call_expression" | "nullsafe_member_call_expression" => Some(ReceiverExpr::call(
+            node.child_by_field_name("object")
+                .and_then(|o| parse_receiver(o, src))
+                .map(Arc::new),
+            node_text(node.child_by_field_name("name")?, src),
+            named_child_count(node.child_by_field_name("arguments")),
+        )),
+        "function_call_expression" => Some(ReceiverExpr::call(
+            None,
+            normalize_type_name(node_text(node.child_by_field_name("function")?, src)),
+            named_child_count(node.child_by_field_name("arguments")),
+        )),
         _ => None,
     }
 }

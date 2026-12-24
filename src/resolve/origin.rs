@@ -78,12 +78,8 @@ impl QuerySession {
     /// `Some(true)` when `name` as `path`'s file uses it is a repo type (or nothing says
     /// otherwise), `Some(false)` when the file takes it from a library, `None` when it cannot
     /// tell.
-    pub(super) fn names_repo_type(
-        &mut self,
-        path: &Path,
-        facts: &FileFacts,
-        name: &str,
-    ) -> Option<bool> {
+    pub(super) fn names_repo_type(&mut self, facts: &FileFacts, name: &str) -> Option<bool> {
+        let path = facts.path.as_path();
         if facts.types.iter().any(|t| t.name == name) {
             return Some(true);
         }
@@ -91,17 +87,13 @@ impl QuerySession {
         if let Some(hit) = self.origins.get(&key) {
             return *hit;
         }
-        let found = self.names_repo_type_uncached(path, facts, name);
+        let found = self.names_repo_type_uncached(facts, name);
         self.origins.insert(key, found);
         found
     }
 
-    fn names_repo_type_uncached(
-        &mut self,
-        path: &Path,
-        facts: &FileFacts,
-        name: &str,
-    ) -> Option<bool> {
+    fn names_repo_type_uncached(&mut self, facts: &FileFacts, name: &str) -> Option<bool> {
+        let path = facts.path.as_path();
         let lang = code_lang(facts.lang);
         let imp = facts
             .imports
@@ -121,9 +113,7 @@ impl QuerySession {
         }
         let module = imp.module_path.trim_matches(['"', '\'', '`']).to_string();
         match lang {
-            LangId::TypeScript | LangId::JavaScript => {
-                self.npm_names_repo_type(path, facts, &module)
-            }
+            LangId::TypeScript | LangId::JavaScript => self.npm_names_repo_type(facts, &module),
             LangId::Java | LangId::Kotlin | LangId::Scala | LangId::Php => {
                 let sep = if lang == LangId::Php { '\\' } else { '.' };
                 let text = module.trim_start_matches("import ").trim();
@@ -243,12 +233,8 @@ impl QuerySession {
     /// the nearest `package.json` depends on is a library; a tsconfig `paths` alias or a
     /// workspace package is the repo's when its file is found. A scope no alias declares is a
     /// package.
-    fn npm_names_repo_type(
-        &mut self,
-        path: &Path,
-        facts: &FileFacts,
-        module: &str,
-    ) -> Option<bool> {
+    fn npm_names_repo_type(&mut self, facts: &FileFacts, module: &str) -> Option<bool> {
+        let path = facts.path.as_path();
         if module.starts_with(['.', '/']) {
             return Some(true);
         }

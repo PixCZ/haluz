@@ -347,11 +347,7 @@ impl QuerySession {
             for (_, c, home) in named.iter().filter(|(p, ..)| p == t) {
                 if !owners.contains(c) {
                     owners.push(c.clone());
-                    homes.push(Import {
-                        local_name: c.clone(),
-                        original_name: c.clone(),
-                        module_path: relative_module(t, home),
-                    });
+                    homes.push(Import::new(c.clone(), c.clone(), relative_module(t, home)));
                 }
             }
             let (Some(first), Some(facts)) = (owners.first(), self.files.get_mut(t)) else {
@@ -673,11 +669,11 @@ impl QuerySession {
     // shortcut: a subclass of a subclass of `Outer` sees `ty` too; read supertypes if that shows up.
     pub(super) fn hidden_nested_owner(
         &self,
-        path: &Path,
         facts: &FileFacts,
         defs: &[MatchedDef],
         ty: &str,
     ) -> bool {
+        let path = facts.path.as_path();
         if facts.lang != LangId::Java {
             return false;
         }
@@ -751,6 +747,26 @@ impl QuerySession {
         }
         let canon = crate::vfs::canonicalize(&self.root).ok();
         slashed((canon.and_then(|r| path.strip_prefix(r).ok())).unwrap_or(path))
+    }
+
+    pub(super) fn match_at(
+        &self,
+        path: &Path,
+        site: &CallSite,
+        enclosing: String,
+        confidence: Confidence,
+        reason: impl Into<String>,
+    ) -> MatchedCall {
+        MatchedCall {
+            path: path.to_path_buf(),
+            line: site.line,
+            enclosing,
+            confidence,
+            reason: reason.into(),
+            snippet: self.call_snippet(path, site.byte_offset, site.line),
+            sort_rank: 0,
+            arity: None,
+        }
     }
 
     pub(super) fn call_snippet(&self, path: &Path, byte_offset: usize, line: usize) -> String {
@@ -841,15 +857,16 @@ impl QuerySession {
             .filter(|_| f.lang == LangId::Sql)
             .and_then(|src| sql_change(src, call.byte_offset));
         MatchedCall {
-            path: f.path.clone(),
-            line: call.line,
-            enclosing: enclosing_label(f, call),
-            confidence,
-            reason: change.map_or(reason, str::to_string),
-            snippet: self.call_snippet(&f.path, call.byte_offset, call.line),
             sort_rank: change.map_or(0, |_| CHANGE_RANK),
             arity: (!call.args.iter().any(|a| matches!(a, ArgExpr::Named { .. })))
                 .then_some(call.args.len()),
+            ..self.match_at(
+                &f.path,
+                call,
+                enclosing_label(f, call),
+                confidence,
+                change.map_or(reason, str::to_string),
+            )
         }
     }
 
@@ -1191,7 +1208,7 @@ impl QuerySession {
                     let root = im.module_path.split("::").next().unwrap_or("");
                     if matches!(root, "std" | "core" | "alloc")
                         || (declared.contains(&im.original_name)
-                            && self.names_repo_type(p, &f, &im.local_name) == Some(false))
+                            && self.names_repo_type(&f, &im.local_name) == Some(false))
                     {
                         external.insert(im.local_name.clone());
                     }

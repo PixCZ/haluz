@@ -283,11 +283,7 @@ impl QuerySession {
 
     /// The files a relative specifier names.
     fn ts_module(&mut self, from: &Path, spec: &str) -> Vec<PathBuf> {
-        let imp = Import {
-            local_name: String::new(),
-            original_name: String::new(),
-            module_path: spec.to_string(),
-        };
+        let imp = Import::new(String::new(), String::new(), spec);
         self.imported_files(from, LangId::TypeScript, &imp)
     }
 

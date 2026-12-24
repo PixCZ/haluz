@@ -161,18 +161,18 @@ impl QuerySession {
                 let src = self.sources.get(path).map_or("", String::as_str);
                 let change = sql_change(src, u.site.byte_offset);
                 rows.push(MatchedCall {
-                    path: path.clone(),
-                    line: u.site.line,
-                    enclosing: enclosing_label(facts, &u.site),
-                    confidence,
-                    reason: match (change, owner, written) {
-                        (Some(change), ..) => change.to_string(),
-                        (_, Some(_), Some(w)) => format!("{w} (schema)"),
-                        _ => "ref".to_string(),
-                    },
-                    snippet: self.call_snippet(path, u.site.byte_offset, u.site.line),
                     sort_rank: change.map_or(3, |_| CHANGE_RANK),
-                    arity: None,
+                    ..self.match_at(
+                        path,
+                        &u.site,
+                        enclosing_label(facts, &u.site),
+                        confidence,
+                        match (change, owner, written) {
+                            (Some(change), ..) => change.to_string(),
+                            (_, Some(_), Some(w)) => format!("{w} (schema)"),
+                            _ => "ref".to_string(),
+                        },
+                    )
                 });
             }
         }
@@ -208,17 +208,17 @@ impl QuerySession {
             };
             for (site, sure) in Scan::new(src.as_bytes()).column_uses(facts, &tables, column) {
                 rows.push(MatchedCall {
-                    path: path.clone(),
-                    line: site.line,
-                    enclosing: enclosing_label(facts, &site),
-                    confidence: match sure && !shared {
-                        true => Confidence::Exact,
-                        false => Confidence::Probable,
-                    },
-                    reason: "column".to_string(),
-                    snippet: self.call_snippet(path, site.byte_offset, site.line),
                     sort_rank: 3,
-                    arity: None,
+                    ..self.match_at(
+                        path,
+                        &site,
+                        enclosing_label(facts, &site),
+                        match sure && !shared {
+                            true => Confidence::Exact,
+                            false => Confidence::Probable,
+                        },
+                        "column",
+                    )
                 });
             }
         }
