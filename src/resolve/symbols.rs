@@ -532,6 +532,82 @@ impl QuerySession {
         Ok(res)
     }
 
+    /// `explore_symbol` of `owner.symbol`, written `term`. A nested object literal is recorded
+    /// under its path: `api.users.list` asks for `list` of `api.users`, and so does `users.list`
+    /// where nothing else has it.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn explore_qualified(
+        &mut self,
+        raw_query: &str,
+        term: &str,
+        owner: Option<&str>,
+        symbol: &str,
+        arg_types: Option<&[String]>,
+        max_results: usize,
+        include_source: bool,
+    ) -> Result<ExploreResult, String> {
+        let explore = |s: &mut Self, owner: Option<&str>| {
+            s.explore_symbol(
+                raw_query,
+                owner,
+                symbol,
+                arg_types,
+                false,
+                max_results,
+                include_source,
+            )
+        };
+        let res = explore(self, owner)?;
+        let Some(owner) = owner else {
+            return Ok(res);
+        };
+        let (written, mut paths) = self.literal_paths(term, owner, symbol);
+        if !written && res.total_defs > 0 {
+            return Ok(res);
+        }
+        let more = paths.len().saturating_sub(MAX_EXACT_TERMS);
+        paths.truncate(MAX_EXACT_TERMS);
+        let mut found = (!written && res.total_calls > 0).then(|| res.clone());
+        for path in paths {
+            let of = explore(self, Some(&path))?;
+            match &mut found {
+                Some(f) => f.absorb(of),
+                None => found = Some(of),
+            }
+        }
+        let mut found = found.unwrap_or(res);
+        if more > 0 {
+            found.scope_note = Some(format!(
+                "{more} more object(s) under another path have `{owner}.{symbol}`; ask by the whole path."
+            ));
+        }
+        Ok(found)
+    }
+
+    /// The nested object literals with the member that `term` names: by the whole path (then
+    /// `true`), or by its end.
+    fn literal_paths(&self, term: &str, owner: &str, symbol: &str) -> (bool, Vec<String>) {
+        let member = format!("{owner}.{symbol}");
+        let path = (term.split(|c: char| !is_ident_dollar(c) && c != '.'))
+            .find(|w| w.ends_with(&member))
+            .and_then(|w| w.strip_suffix(symbol)?.strip_suffix('.'))
+            .unwrap_or(owner);
+        let end = format!(".{path}");
+        let mut out: Vec<String> = (self.files.values())
+            .filter(|f| matches!(f.lang, LangId::TypeScript | LangId::Html))
+            .flat_map(|f| &f.symbols)
+            .filter(|s| s.name == symbol)
+            .filter_map(|s| s.owner_type.as_ref())
+            .filter(|o| o.contains('.') && (*o == path || o.ends_with(&end)))
+            .cloned()
+            .collect();
+        let written = out.iter().any(|o| o == path);
+        out.retain(|o| !written || o == path);
+        out.sort_unstable();
+        out.dedup();
+        (written, out)
+    }
+
     /// Qualified queries mostly resolve from the files that mention the owner or member;
     /// a helper's type in another file (`repo.find(1).save()` with `Repo` elsewhere) is
     /// found by file name (`files_named`), as a content walk would double the query time.

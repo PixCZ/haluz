@@ -802,12 +802,12 @@ pub(super) fn explore_at_root_once(
             symbol,
             arg_types,
         } => {
-            let mut res = session.explore_symbol(
+            let mut res = session.explore_qualified(
+                &req.query,
                 &req.query,
                 owner_type.as_deref(),
                 &symbol,
                 arg_types.as_deref(),
-                false,
                 req.max_results,
                 req.include_source,
             )?;

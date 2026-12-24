@@ -1490,7 +1490,11 @@ impl QuerySession {
                     }
                     continue;
                 };
-                let base = normalize_type_name(&ty);
+                // A nested object literal goes by its whole path (`api.users`).
+                let base = match self.declaring_facts(&ty, LangId::TypeScript).is_empty() {
+                    true => normalize_type_name(&ty),
+                    false => ty.clone(),
+                };
                 let pin = pin_of(&ty);
                 // Another twin's (or a library's same-named type's) field.
                 let other_twin = match pin {

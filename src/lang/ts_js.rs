@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -5,8 +6,9 @@ use tree_sitter::{Language, Node, Tree};
 
 use crate::ir::{
     ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LangId, LocalBinding, MOD_NO_BODY,
-    MOD_PUBLIC, MODULE_VALUE, ParamDef, PrimitiveType, RETURN_LOCAL, ReceiverExpr, Span, SymbolDef,
-    SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, normalize_type_name, ts_union_members,
+    MOD_PRIVATE, MOD_PROTECTED, MOD_PUBLIC, MOD_STATIC, MODULE_VALUE, ParamDef, PrimitiveType,
+    RETURN_LOCAL, ReceiverExpr, Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef,
+    TypeSource, normalize_type_name, ts_union_members,
 };
 use crate::lang::web::{extract_angular_decorator, is_test_hook_attr};
 use crate::lang::{
@@ -79,6 +81,7 @@ fn extract_ts_js(lang: LangId, path: &Path, source: &[u8], tree: &Tree) -> FileF
         type_uses: Vec::new(),
     };
     walk(tree.root_node(), source, None, None, &mut facts);
+    name_computed_calls(tree.root_node(), source, &mut facts);
     facts
 }
 
@@ -512,7 +515,7 @@ fn walk(
             let sig = compact_signature(src, node, body.map(|b| b.start_byte()));
             let bodiless = if body.is_none() { MOD_NO_BODY } else { 0 };
             let decl = Decl {
-                modifiers: exported(node) | bodiless,
+                modifiers: exported(node) | bodiless | member_modifiers(node, src),
                 type_params: decl_type_params(node.child_by_field_name("type_parameters"), src),
                 written_params: written_ts_params(node, src),
                 ..Decl::default()
@@ -559,7 +562,7 @@ fn walk(
             };
             let owner = cur_type.filter(|_| {
                 node.kind() != "pair"
-                    || (facts.lang == LangId::TypeScript && is_direct_const_object_member(node))
+                    || (facts.lang == LangId::TypeScript && is_const_object_member(node, src))
             });
             let name = node_text(name_node, src).trim_matches(['\'', '"']);
             function_member(node, name, val, src, (owner, cur_type), facts);
@@ -1441,7 +1444,8 @@ fn extract_params(params: Node<'_>, src: &[u8]) -> Vec<ParamDef> {
                 name,
                 type_ref,
                 is_variadic,
-                is_optional: false,
+                is_optional: child.kind() == "optional_parameter"
+                    || child.child_by_field_name("value").is_some(),
             });
         } else if child.kind() == "identifier" {
             out.push(ParamDef {
@@ -1521,12 +1525,31 @@ fn ts_const_object_literal<'a>(
     if obj.kind() != "object" {
         return None;
     }
-    let mut c = obj.walk();
-    let has_fn = obj.named_children(&mut c).any(is_const_object_fn_member);
-    has_fn.then(|| (node_text(name, src).to_string(), obj))
+    has_fn_member(obj, src).then(|| (node_text(name, src).to_string(), obj))
 }
 
-fn is_direct_const_object_member(pair: Node<'_>) -> bool {
+/// Whether an object literal, or one nested in it under a plain key, has a function member.
+fn has_fn_member(obj: Node<'_>, src: &[u8]) -> bool {
+    let mut c = obj.walk();
+    (obj.named_children(&mut c))
+        .any(|m| is_const_object_fn_member(m) || nested_const_object(m, src).is_some())
+}
+
+/// `child: { deep() {} }`: the key and the literal.
+fn nested_const_object<'a>(pair: Node<'a>, src: &'a [u8]) -> Option<(&'a str, Node<'a>)> {
+    let key = plain_key(pair, src)?;
+    let obj = unwrap_satisfies_and_parens(pair.child_by_field_name("value")?);
+    (obj.kind() == "object" && has_fn_member(obj, src)).then_some((key, obj))
+}
+
+/// The key of a `pair` a dotted path can name.
+fn plain_key<'a>(pair: Node<'_>, src: &'a [u8]) -> Option<&'a str> {
+    let key = (pair.child_by_field_name("key")).filter(|_| pair.kind() == "pair")?;
+    let key = node_text(key, src).trim_matches(['\'', '"']);
+    (!key.is_empty() && key.chars().all(is_ident_dollar)).then_some(key)
+}
+
+fn is_const_object_member(pair: Node<'_>, src: &[u8]) -> bool {
     let Some(obj) = pair.parent().filter(|p| p.kind() == "object") else {
         return false;
     };
@@ -1537,6 +1560,9 @@ fn is_direct_const_object_member(pair: Node<'_>) -> bool {
             "parenthesized_expression" | "satisfies_expression"
         ) {
             p = n.parent();
+        } else if plain_key(n, src).is_some() {
+            // The object around the one this is a member of.
+            p = n.parent().and_then(|o| o.parent());
         } else {
             break;
         }
@@ -1552,6 +1578,8 @@ fn is_direct_const_object_member(pair: Node<'_>) -> bool {
             .is_some_and(|n| n.kind() == "identifier")
 }
 
+/// Records a `const` object literal with function members, a value with members, under its path
+/// (`obj`, `obj.child`), and walks it.
 fn walk_const_object(
     obj: Node<'_>,
     name: &str,
@@ -1559,14 +1587,38 @@ fn walk_const_object(
     outer_type: Option<&str>,
     facts: &mut FileFacts,
 ) {
+    facts.types.push(TypeDef {
+        name: name.to_string(),
+        kind: TypeKind::Class,
+        supertypes: Vec::new(),
+        fields: Vec::new(),
+        span: node_span(obj),
+        schema: None,
+    });
     let mut c = obj.walk();
     for member in obj.named_children(&mut c) {
         if is_const_object_fn_member(member) {
             walk(member, src, Some(name), None, facts);
+        } else if let Some((key, child)) = nested_const_object(member, src) {
+            walk_const_object(child, &format!("{name}.{key}"), src, outer_type, facts);
         } else {
             walk(member, src, outer_type, None, facts);
         }
     }
+}
+
+/// `static`, `private` and `protected` of a class member.
+fn member_modifiers(node: Node<'_>, src: &[u8]) -> u16 {
+    let mut c = node.walk();
+    (node.children(&mut c))
+        .take_while(|k| k.kind() != "property_identifier")
+        .map(|k| match node_text(k, src) {
+            "static" => MOD_STATIC,
+            "private" => MOD_PRIVATE,
+            "protected" => MOD_PROTECTED,
+            _ => 0,
+        })
+        .fold(0, |a, b| a | b)
 }
 
 /// `MOD_PUBLIC` for a declaration under `export`.
@@ -1821,17 +1873,7 @@ fn extract_var_decls(
             } else {
                 None
             };
-            let source = if let Some((_, obj)) = const_obj {
-                // A `const` object literal with function members: a value with members, named by
-                // its binding.
-                facts.types.push(TypeDef {
-                    name: name.clone(),
-                    kind: TypeKind::Class,
-                    supertypes: Vec::new(),
-                    fields: Vec::new(),
-                    span: node_span(obj),
-                    schema: None,
-                });
+            let source = if const_obj.is_some() {
                 TypeSource::Constructed(name.clone())
             } else if let Some(ann) = child.child_by_field_name("type") {
                 TypeSource::Explicit(TypeRef::from_raw(strip_type_colon(node_text(ann, src))))
@@ -2020,6 +2062,17 @@ fn extract_call(
             None,
             func.start_position().row + 1,
         ),
+        // `obj[key]()` with `const key = "om"`: a call of `obj.om`.
+        "subscript_expression" => {
+            let key = func.child_by_field_name("index");
+            let Some(key) = key.filter(|k| k.kind() == "identifier") else {
+                return;
+            };
+            let recv = (func.child_by_field_name("object")).and_then(|o| parse_receiver(o, src));
+            // Named once the whole file is read, by `name_computed_calls`.
+            let name = format!("[{}]", node_text(key, src));
+            (name, recv, key.start_position().row + 1)
+        }
         _ => return,
     };
 
@@ -2039,6 +2092,107 @@ fn extract_call(
         line,
         byte_offset: node.start_byte(),
     });
+}
+
+/// Names each call `obj[key]()` by the string `key` holds, where the innermost declaration of
+/// `key` is a `const` with a string literal; other such calls name no member and go.
+fn name_computed_calls(root: Node<'_>, src: &[u8], facts: &mut FileFacts) {
+    let key = |c: &CallSite| {
+        let name = c.callee_name.strip_prefix('[')?.strip_suffix(']')?;
+        Some(name.to_string())
+    };
+    let mut held: HashMap<String, Vec<Declared>> = (facts.calls.iter().filter_map(key))
+        .map(|k| (k, Vec::new()))
+        .collect();
+    if held.is_empty() {
+        return;
+    }
+    declared_strings(root, src, &mut held);
+    let computed = &mut facts.generics.ts_computed;
+    facts.calls.retain_mut(|c| {
+        let Some(key) = key(c) else {
+            return true;
+        };
+        let around = (held.get(&key).into_iter().flatten())
+            .filter(|((start, end), _)| (*start..*end).contains(&c.byte_offset));
+        let inner = around.min_by_key(|((start, end), _)| end - start);
+        let Some(name) = inner.and_then(|(_, v)| v.clone()) else {
+            return false;
+        };
+        computed.push((c.byte_offset, name.clone()));
+        c.callee_name = name;
+        true
+    });
+}
+
+/// The span a name is declared for, and the string it holds as a `const`.
+type Declared = ((usize, usize), Option<String>);
+
+/// Collects the declarations of the names in `held`.
+fn declared_strings(root: Node<'_>, src: &[u8], held: &mut HashMap<String, Vec<Declared>>) {
+    let span = |n: Node<'_>| (n.start_byte(), n.end_byte());
+    let mut declare = |pattern: Option<Node<'_>>, scope, value: Option<Node<'_>>| {
+        let mut names = Vec::new();
+        if let Some(p) = pattern {
+            pattern_names(p, src, &mut names);
+        }
+        for n in names {
+            if let Some(v) = held.get_mut(&n) {
+                let text = value
+                    .filter(|v| {
+                        v.kind() == "string" && pattern.is_some_and(|p| p.kind() == "identifier")
+                    })
+                    .map(|v| node_text(v, src).trim_matches(['\'', '"']).to_string())
+                    .filter(|v| !v.is_empty() && v.chars().all(is_ident_dollar));
+                v.push((scope, text));
+            }
+        }
+    };
+    // Each node with the block and the function around it, the scopes of `const` and `var`.
+    let mut todo = vec![(root, span(root), span(root))];
+    while let Some((node, outer, outer_fn)) = todo.pop() {
+        let me = span(node);
+        let field = |f: &str| node.child_by_field_name(f);
+        let (mut block, mut func) = (outer, outer_fn);
+        match node.kind() {
+            "lexical_declaration" | "variable_declaration" => {
+                let var = node.kind() == "variable_declaration";
+                let is_const = node.child(0).is_some_and(|k| k.kind() == "const");
+                for d in named(node) {
+                    let value = d.child_by_field_name("value").filter(|_| is_const);
+                    let scope = if var { outer_fn } else { outer };
+                    let value = value.map(unwrap_satisfies_and_parens);
+                    declare(d.child_by_field_name("name"), scope, value);
+                }
+            }
+            "for_in_statement" => {
+                let var = field("kind").is_some_and(|k| k.kind() == "var");
+                declare(field("left"), if var { outer_fn } else { me }, None);
+                block = me;
+            }
+            "catch_clause" => {
+                declare(field("parameter"), me, None);
+                block = me;
+            }
+            "statement_block" | "switch_body" | "for_statement" | "class_static_block" => {
+                block = me;
+            }
+            k if NESTED_FN_KINDS.contains(&k) => {
+                // A declaration's name is known around it, an expression's within.
+                let within = !k.ends_with("_declaration");
+                declare(field("name"), if within { me } else { outer }, None);
+                declare(field("parameter"), me, None);
+                for p in field("parameters").map(named).into_iter().flatten() {
+                    declare(p.child_by_field_name("pattern").or(Some(p)), me, None);
+                }
+                (block, func) = (me, me);
+            }
+            "enum_declaration" => declare(field("name"), outer, None),
+            _ => {}
+        }
+        let mut c = node.walk();
+        todo.extend(node.named_children(&mut c).map(|n| (n, block, func)));
+    }
 }
 
 fn bare_decorator_call(

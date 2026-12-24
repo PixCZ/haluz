@@ -318,7 +318,15 @@ impl<'a> Ts<'a> {
             }
             _ => how,
         };
-        match (self.judge_type(q, &ty, &how), recv) {
+        // `obj[key]()`: the key is a value of the running program, its constant's string likely.
+        let computed =
+            (f.generics.ts_computed.iter()).any(|(b, n)| *b == at.byte && *n == c.callee_name);
+        let v = match self.judge_type(q, &ty, &how) {
+            Verdict::No => self.judge_structure(q, &ty, &how),
+            v => v,
+        };
+        match (v, recv) {
+            (Verdict::Hit(l, r), _) if computed => Verdict::Hit(l.max(Confidence::Probable), r),
             // `util.save()` of `import * as util`.
             (Verdict::Hit(l, r), ReceiverExpr::Ident(n)) if r.starts_with("module (") => {
                 Verdict::Hit(l, r.replacen("module", n, 1))
@@ -566,6 +574,35 @@ impl<'a> Ts<'a> {
             Some(o) if self.decls[o].kind == TypeKind::Interface => via(),
             _ => Verdict::No,
         }
+    }
+
+    /// `x: HasM` takes an instance of any class that has all of `HasM`, named or not.
+    fn judge_structure(&mut self, q: &Query<'_>, ty: &Ty, how: &str) -> Verdict {
+        if q.owner.is_none() {
+            return Verdict::No;
+        }
+        let (parts, conf) = match self.norm(ty) {
+            Ty::Union(v) | Ty::Computed(v) => (v, Confidence::Probable),
+            t => (vec![t], Confidence::Hierarchy),
+        };
+        let class = |o: &usize| {
+            let d = &self.decls[*o];
+            d.kind == TypeKind::Class && !d.parts.is_empty()
+        };
+        let owners: Vec<usize> = q.owners.iter().copied().filter(class).collect();
+        for p in parts {
+            let p = self.norm(&p);
+            // `{ m(): void }` written in place names no type: it lists no class either.
+            let Some(d) = self.member(&p, q.symbol).and_then(|m| m.decl) else {
+                continue;
+            };
+            if owners.iter().any(|o| self.conforms(*o, &p)) {
+                let d = if let Ty::Inst(d, _) = p { d } else { d };
+                let name = self.decls[d].name;
+                return Verdict::Hit(conf, format!("{name} by structure ({how})"));
+            }
+        }
+        Verdict::No
     }
 
     /// `interface Host { label: { grab(x: number): boolean } }`: the owner of a queried method an

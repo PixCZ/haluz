@@ -582,12 +582,12 @@ impl QuerySession {
                     owner_type,
                     symbol,
                     arg_types,
-                } => self.explore_symbol(
+                } => self.explore_qualified(
                     raw_query,
+                    tok,
                     owner_type.as_deref(),
                     &symbol,
                     arg_types.as_deref(),
-                    false,
                     max_results,
                     include_source,
                 )?,

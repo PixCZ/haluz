@@ -1192,6 +1192,9 @@ pub struct Generics {
     /// TS: a `const` declarator's byte (`LocalBinding::decl_byte`) and the class `X` of its
     /// `new X(..)` initializer.
     pub ts_const_new: Vec<(usize, String)>,
+    /// TS/JS: the byte of a call `obj[key]()` (`CallSite::byte_offset`) and the member that the
+    /// constant `key` names, its callee.
+    pub ts_computed: Vec<(usize, String)>,
     /// TS: `declare module "./m" { .. }`: the specifier and the block's start and end byte;
     /// `declare global { .. }`: the specifier is `global`.
     pub ts_augments: Vec<(String, usize, usize)>,

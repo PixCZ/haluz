@@ -20,9 +20,9 @@ pub(in crate::resolve) use self::ask::{Answer, Place, types};
 pub(in crate::resolve) use self::judge::{Settled, callers, may_alias};
 use self::text::{Env, Member, Scope, Sig, Ty, close, ident, merged, parse, split, subst, union};
 use crate::ir::{
-    ArgExpr, CallSite, FileFacts, LangId, LocalBinding, MOD_NAMESPACE, MOD_NO_BODY, MOD_PUBLIC,
-    MODULE_VALUE, RETURN_LOCAL, ReceiverExpr, SymbolKind, TypeKind, TypeSource,
-    normalize_type_name,
+    ArgExpr, CallSite, FileFacts, LangId, LocalBinding, MOD_NAMESPACE, MOD_NO_BODY, MOD_PRIVATE,
+    MOD_PROTECTED, MOD_PUBLIC, MOD_STATIC, MODULE_VALUE, RETURN_LOCAL, ReceiverExpr, SymbolKind,
+    TypeKind, TypeSource, normalize_type_name,
 };
 use crate::lang::ts_js::TS_NAMESPACE;
 use crate::lang::web::is_component;
@@ -141,6 +141,8 @@ struct Ts<'a> {
     given: HashMap<(Ty, usize, Option<usize>), (Ty, usize)>,
     /// The types of call chains, by the place and a hash of the chain.
     chains: HashMap<(usize, usize, u64), (Typed, usize)>,
+    /// Whether a class has all that an object type requires.
+    conforming: HashMap<(usize, Ty), (bool, usize)>,
     /// The type texts read at a place.
     read: HashMap<(usize, usize), HashMap<String, Ty>>,
     /// The call being judged when no type is around it, and the type it belongs to.
@@ -308,6 +310,7 @@ impl<'a> Ts<'a> {
                 })
                 .collect(),
             chains: HashMap::new(),
+            conforming: HashMap::new(),
         };
         for (f, src) in files {
             s.trees.push(tree(f));
@@ -348,14 +351,16 @@ impl<'a> Ts<'a> {
             if passed && is_ts(f) {
                 continue;
             }
-            let (home, chain) = self.place(fi, at);
+            let (home, place) = self.place(fi, at);
             let inside = self.around(fi, at).first().copied();
-            let key = (home, chain.clone(), t.name.as_str(), inside);
+            // `obj.child`, a `const` object in another: a member of `obj`, as of a namespace.
+            let (chain, name) = match t.name.rsplit_once('.') {
+                Some((of, own)) => (join(&place, of), own),
+                None => (place.clone(), t.name.as_str()),
+            };
+            let key = (home, chain.clone(), name, inside);
             let merged = keys.get(&key).copied().or_else(|| {
-                let items = self
-                    .items
-                    .get(&(home, chain.clone()))?
-                    .get(t.name.as_str())?;
+                let items = self.items.get(&(home, chain.clone()))?.get(name)?;
                 (items.iter())
                     .find_map(|i| match i {
                         Item::Type(d) => Some(*d),
@@ -367,14 +372,14 @@ impl<'a> Ts<'a> {
                 self.decls.push(Decl {
                     name: &t.name,
                     home,
-                    chain: chain.clone(),
+                    chain: place,
                     parts: Vec::new(),
                     kind: t.kind,
                     inside: inside.map(|s| (fi, s)),
                 });
                 let d = self.decls.len() - 1;
                 if inside.is_none() {
-                    self.item(home, chain, &t.name, Item::Type(d));
+                    self.item(home, chain, name, Item::Type(d));
                 }
                 d
             });
@@ -2507,10 +2512,17 @@ impl<'a> Ts<'a> {
 
     /// `Some(false)` when a type does not have a member that a declaration requires.
     fn lacks(&mut self, d: usize, a: &Ty) -> Option<bool> {
+        let needs = self.required(d);
+        let missing = (needs.iter()).any(|n| self.member(a, n).is_none());
+        missing.then_some(false)
+    }
+
+    /// The members a declaration itself requires.
+    fn required(&self, d: usize) -> Vec<String> {
         let mut needs: Vec<String> = Vec::new();
-        for (fi, ti) in self.decls[d].parts.clone() {
-            let (f, src) = self.files[fi];
-            for x in &f.types[ti].fields {
+        for (fi, ti) in &self.decls[d].parts {
+            let (f, src) = self.files[*fi];
+            for x in &f.types[*ti].fields {
                 let text = src.get(x.span.start_byte..x.span.end_byte).unwrap_or("");
                 let at = text.find(x.name.as_str()).map(|i| i + x.name.len());
                 if !at.is_some_and(|i| text[i..].trim_start().starts_with('?')) {
@@ -2529,8 +2541,110 @@ impl<'a> Ts<'a> {
                 needs.push(name.to_string());
             }
         }
-        let missing = (needs.iter()).any(|n| self.member(a, n).is_none());
-        missing.then_some(false)
+        needs
+    }
+
+    /// Whether a class that does not name the object type `t` has all it requires, so that its
+    /// instances may stand behind it.
+    fn conforms(&mut self, class: usize, t: &Ty) -> bool {
+        let key = (class, t.clone());
+        if let Some((v, open)) = self.conforming.get(&key) {
+            self.lacked += open;
+            return *v;
+        }
+        let before = self.lacked;
+        let needs = match t {
+            Ty::Obj(m) => Some(m.iter().map(|m| m.name.clone()).collect()),
+            Ty::Inst(d, _)
+                if matches!(
+                    self.decls[*d].kind,
+                    TypeKind::Interface | TypeKind::TypeAlias
+                ) =>
+            {
+                self.required_all(*d)
+            }
+            Ty::Inter(v) => v
+                .iter()
+                .all(|t| {
+                    let t = self.norm(t);
+                    self.conforms(class, &t)
+                })
+                .then(Vec::new),
+            _ => None,
+        };
+        let me = Ty::Inst(class, Vec::new());
+        let v = needs.is_some_and(|mut needs: Vec<String>| {
+            // The queried member may be an optional one; no class has an index signature unsaid.
+            needs.push(self.symbol.to_string());
+            self.member(t, "[]").is_none()
+                && (needs.iter()).all(|n| match (self.member(t, n), self.member(&me, n)) {
+                    (Some(p), Some(a)) => {
+                        !a.index && self.open_member(&a.syms) && self.stands_for(&a.ty, &p.ty)
+                    }
+                    (None, _) => true,
+                    _ => false,
+                })
+        });
+        let open = usize::from(self.lacked > before);
+        self.conforming.insert(key, (v, open));
+        v
+    }
+
+    /// The members an interface and those it extends require; none when one is out of sight or
+    /// it is called itself, which no class instance is.
+    fn required_all(&mut self, d: usize) -> Option<Vec<String>> {
+        let mut out = Vec::new();
+        for d in self.ancestors(d).into_iter().chain([d]) {
+            let supers = self.supers(d);
+            if supers.iter().any(|s| !matches!(self.norm(s), Ty::Inst(..)))
+                || self.methods.contains_key(&(d, self.decls[d].name))
+            {
+                return None;
+            }
+            out.extend(self.required(d));
+        }
+        // One of optional members only fits next to any class.
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// Whether a class's functions are its instances' and not kept to the class.
+    /// shortcut: a private field is not told apart, as `FieldDef` keeps no modifiers.
+    fn open_member(&self, syms: &[(usize, usize)]) -> bool {
+        const HIDDEN: u16 = MOD_STATIC | MOD_PRIVATE | MOD_PROTECTED;
+        !(syms.iter()).any(|(f, s)| self.facts(*f).symbols[*s].decl.has(HIDDEN))
+    }
+
+    /// Whether a member of type `a` may be one of type `p`; a method takes parameters both ways.
+    fn stands_for(&mut self, a: &Ty, p: &Ty) -> bool {
+        let takes = |s: &Self, t: &Ty| match t {
+            Ty::Fun(f, i, _) => {
+                let v = &s.facts(*f).symbols[*i].params;
+                let own = || v.iter().filter(|p| p.name != "this" && !p.is_variadic);
+                let least = own().filter(|p| !p.is_optional).count();
+                Some((
+                    least,
+                    own().count(),
+                    v.last().is_some_and(|p| p.is_variadic),
+                ))
+            }
+            Ty::Sig(s) => {
+                let n = s.params.len() - usize::from(s.rest);
+                Some((0, n, s.rest))
+            }
+            _ => None,
+        };
+        let (a, p) = (self.norm(a), self.norm(p));
+        let (Some((least, own, _)), Some((_, most, rest))) = (takes(self, &a), takes(self, &p))
+        else {
+            return self.accepts("", &p, &a, 0) != Some(false);
+        };
+        let shared = if rest { own } else { own.min(most) };
+        (rest || least <= most)
+            && (0..shared).all(|i| {
+                let (x, y) = (self.param_of(&a, i), self.param_of(&p, i));
+                self.accepts("", &x, &y, 0) != Some(false)
+                    || self.accepts("", &y, &x, 0) != Some(false)
+            })
     }
 
     /// The declared or inferred result of a function, in its own type parameters.
