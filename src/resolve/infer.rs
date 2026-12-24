@@ -142,6 +142,21 @@ impl QuerySession {
                 );
                 Some((resolved, "cast".to_string()))
             }
+            ReceiverExpr::Field(base, field)
+                if facts.lang == LangId::Rust && field.parse::<usize>().is_ok() =>
+            {
+                let raw = self
+                    .receiver_declared_type(
+                        facts,
+                        call.enclosing_symbol,
+                        call.enclosing_type.as_deref(),
+                        call.byte_offset,
+                        base,
+                    )
+                    .and_then(|raw| self.member_raw(facts, &raw, field))?;
+                let ty = self.pinned_type(facts, &TypeRef::from_raw(&raw), None);
+                Some((ty, format!("field .{field}")))
+            }
             ReceiverExpr::Field(base, field) => {
                 let (ty, _) =
                     self.resolve_receiver_type(file_path, facts, call, base, depth + 1)?;
@@ -221,7 +236,10 @@ impl QuerySession {
             }
             ReceiverExpr::FieldChain(parts) => {
                 // `dict.Values` / `dict.Keys`: only the declared type keeps the type arguments.
-                if matches!(parts.last().map(String::as_str), Some("Keys" | "Values"))
+                // So does a positional field (`j.0`).
+                let rust = facts.lang == LangId::Rust;
+                if (matches!(parts.last().map(String::as_str), Some("Keys" | "Values"))
+                    || rust && parts.iter().any(|p| p.parse::<usize>().is_ok()))
                     && let Some(raw) = self.receiver_declared_type(
                         facts,
                         call.enclosing_symbol,
@@ -686,6 +704,21 @@ impl QuerySession {
                 )?;
                 Some((ret, format!("inferred via {method}()")))
             }
+            TypeSource::FieldAccess { receiver, field }
+                if facts.lang == LangId::Rust && field.parse::<usize>().is_ok() =>
+            {
+                let raw = self
+                    .receiver_declared_type(
+                        facts,
+                        enclosing_sym,
+                        enclosing_type,
+                        byte_offset,
+                        receiver,
+                    )
+                    .and_then(|raw| self.member_raw(facts, &raw, field))?;
+                let ty = self.pinned_type(facts, &TypeRef::from_raw(&raw), None);
+                Some((ty, format!("inferred field .{field}")))
+            }
             TypeSource::FieldAccess { receiver, field } => {
                 let dummy_call = CallSite {
                     type_args: Vec::new(),
@@ -1070,7 +1103,8 @@ impl QuerySession {
             // `this.items`, `_context.TodoItems`, `this.ctx.Orders`: follow declared field types.
             ReceiverExpr::FieldChain(parts) if parts.len() >= 2 => {
                 let (first, rest) = parts.split_first()?;
-                let mut raw = if first == "this" {
+                let own = facts.lang == LangId::Rust && first == "self";
+                let mut raw = if own || first == "this" {
                     enclosing_type?.to_string()
                 } else {
                     self.receiver_declared_type(
@@ -1488,6 +1522,24 @@ impl QuerySession {
         self.member_raw_in(facts, owner_raw, member, None)
     }
 
+    /// Rust: the type of `.0`, `.1` of a tuple, a tuple struct, or a wrapper declared elsewhere.
+    fn positional_raw(&self, facts: &FileFacts, raw: &str, i: &str) -> Option<String> {
+        if let Some(e) = rules::tuple_elem(raw, i.parse().ok()?) {
+            return Some(e.to_string());
+        }
+        let name = normalize_type_name(raw);
+        let files = || std::iter::once(facts).chain(self.files.values());
+        if !files().flat_map(|f| &f.types).any(|t| t.name == name) {
+            return rules::wrapper_arg(raw)
+                .filter(|_| i == "0")
+                .map(str::to_string);
+        }
+        let mut fields = files().flat_map(|f| &f.generics.variant_fields);
+        let (_, _, ty) = fields.find(|(t, f, _)| *t == name && f == i)?;
+        let ty = apply_subst(ty, &self.generic_subst(facts, raw));
+        (!is_type_param(&ty)).then_some(ty)
+    }
+
     /// `member_raw`, or with `args` the return type of a method taking that many arguments.
     pub(super) fn member_raw_in(
         &self,
@@ -1496,6 +1548,9 @@ impl QuerySession {
         member: &str,
         args: Option<usize>,
     ) -> Option<String> {
+        if facts.lang == LangId::Rust && member.starts_with(|c: char| c.is_ascii_digit()) {
+            return self.positional_raw(facts, owner_raw, member);
+        }
         let ci = facts.lang.is_case_insensitive();
         let mut queue = vec![owner_raw.to_string()];
         let mut seen = HashSet::new();

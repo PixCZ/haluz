@@ -583,6 +583,8 @@ struct QuerySession {
     naming: (Vec<PathBuf>, bool),
     /// File passed as `path`; its matches sort first, before results are truncated.
     prefer_path: Option<PathBuf>,
+    /// Rust `module::function` and an alias: only the definitions in `prefer_path` are asked for.
+    only_home: bool,
     /// Declaration patterns callee lookups already scanned for: one scan per type or name.
     declaring_scanned: HashSet<String>,
     /// `Some` under `with_overload_misses`: the calls kept aside.
@@ -920,10 +922,9 @@ fn text_receiver(head: &str) -> Option<ReceiverExpr> {
         .split('.')
         .map(|p| p.trim_start_matches('$').to_string())
         .collect();
-    if parts
-        .iter()
-        .any(|p| p.is_empty() || p.starts_with(|c: char| c.is_ascii_digit()))
-    {
+    // A number is no receiver; Rust's `j.0` is one.
+    let number = |p: &String| p.starts_with(|c: char| c.is_ascii_digit());
+    if parts.iter().any(String::is_empty) || parts.first().is_some_and(number) {
         return None;
     }
     Some(match parts.as_slice() {

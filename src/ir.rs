@@ -1213,6 +1213,14 @@ pub struct Generics {
     pub rust_mods: Vec<(usize, usize)>,
     /// Rust: each import's index in `FileFacts::imports` and the byte its `use` starts at.
     pub rust_use_at: Vec<(usize, usize)>,
+    /// Rust: the byte of a call written through a module path and that path, from the file's own
+    /// module (`io` of `io::stdout()`).
+    pub rust_path: Vec<(usize, String)>,
+    /// Rust: the modules the file declares, and whether inline (`mod m { .. }`, not `mod m;`).
+    pub rust_mod_names: Vec<(String, bool)>,
+    /// Rust: the byte of each field name a struct literal or pattern writes (`Config { limit, .. }`)
+    /// and the struct's type.
+    pub rust_struct_fields: Vec<(usize, String)>,
     /// Rust: `impl Tr for X { type N = T; }`: X, Tr, N, T.
     pub rust_assoc: Vec<(String, String, String, String)>,
     /// Rust: the calls the source does not write (see [`RustImplied`]).
@@ -1266,7 +1274,7 @@ pub struct TypeUse {
     pub line: usize,
     /// What the row names as its place: the enclosing symbol's `qualified_name`, else the type.
     pub enclosing: String,
-    /// The row's reason: `instanceof`, `cast`, `type argument`, `static`, ..
+    /// The row's reason: `instanceof`, `cast`, `type argument`, `static`, `pattern`, ..
     pub reason: &'static str,
 }
 
@@ -1318,7 +1326,8 @@ pub struct FileFacts {
     /// Type parameters and generic supertypes of this file's types (Java and C# so far); lets a
     /// return type `T` of an inherited method become `User` for `extends BaseService<User, Long>`.
     pub generics: Generics,
-    /// Written type uses not recorded by a field, param, local or call (Java and C# so far).
+    /// Written type uses not recorded by a field, param, local or call (Java and C#; Rust: literals
+    /// and patterns of a struct).
     pub type_uses: Vec<TypeUse>,
     /// C#: the first byte of the span of each property (a positional record's: its parameter
     /// list) and `event`, and where its text starts behind the attributes.

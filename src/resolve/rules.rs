@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use self::cxx::{crtp_call, cxx_cast, dot_call, method_call, path_call, qualified_call};
 use self::facts::{Builder, Consts, Funcs, Id, Input, Strings, lambda_types};
 use self::go::{go_literal, go_method_sig, go_sigs_compatible};
-use self::rust::{mod_at, mod_imports};
+use self::rust::{FnRef, fn_ref, is_free_fn, mod_at, mod_imports};
 use self::solve::solve;
 use self::types::{ELEM_METHODS, JAVA_LANG, PASSTHROUGH, RUST_COLL_OWN};
 use crate::ir::{
@@ -47,6 +47,8 @@ use crate::resolve::{Confidence, in_module, module_dir_name};
 
 pub(super) use self::dart::dart_combinator;
 pub(super) use self::homes::{ANY, DartLib, FileCtx, Homes, LIB};
+pub(super) use self::rust::{alias_home, calls_std, module_homes, names_variant};
+pub(super) use self::types::{tuple_elem, wrapper_arg};
 
 /// Whether a collection, optional, string or the like of a language's library has a member of
 /// this name, by the lists kept for the element types; a list kept for one language stands for
@@ -352,26 +354,35 @@ pub(super) fn callers<'a>(
             .any(|s| s.name == name && s.owner_type.is_none() && s.kind == SymbolKind::Variable)
             || f.top_locals.iter().any(|l| l.name == name)
     });
+    // Rust: the other names files give the queried function.
+    let free_fn = rust && owner.is_empty();
+    let aliases: HashSet<&str> = (files.iter().filter(|_| free_fn))
+        .flat_map(|(f, _)| &f.imports)
+        .filter(|i| i.original_name == name && i.local_name != name && i.local_name != "_")
+        .map(|i| i.local_name.as_str())
+        .collect();
+    let mut shadowed: HashSet<Id> = HashSet::new();
     for (fi, (f, src)) in files.iter().enumerate() {
         let decided = only.is_none_or(|o| decided(o.langs, o.headers, f));
         // Rust: a bare `g()` where the file imports `use p::m as g` (also a `pub use` that a glob
         // re-exports) calls `m`.
         // Site(c) <- Flag(4), CallBare(c), CallName(c, g), CallFile(c, fi), Import(fi, g, m), Query(_, m).
-        // shortcut: the alias must be in the calling file's imports; one made in another file
-        // and reached through a glob is not followed, and a file that never writes `m` is no
-        // candidate; upgrade with `Homes::means` and a candidate scan of the alias.
+        // An alias made in another file (`pub use inner::m as g`) counts where `fn_ref` leads
+        // from the call to it.
+        // shortcut: a file that never writes `m` is no candidate; upgrade with a candidate scan
+        // of the alias.
         let site = |c: &&CallSite| {
             decided
-                && (c.callee_name == name || rust && aliased_call(f, c, name))
+                && (c.callee_name == name
+                    || rust && aliased_call(f, c, name)
+                    || c.receiver.is_none() && aliases.contains(c.callee_name.as_str()))
                 && !skip.contains(&(f.path.clone(), c.line))
         };
         // Go: a method value (`f := t.M`, `r.Get(p, h.List)`) is judged as a call of it; its
         // index follows the calls'.
         // Rust: an implied call (`for` loop) is a method ref the source does not write.
-        let refs = f
-            .method_refs
-            .iter()
-            .filter(|_| go || rust && !owner.is_empty());
+        // A function used as a value (`.map(parse)`) is one with no receiver.
+        let judged = |r: &&CallSite| go || rust && r.receiver.is_none() == owner.is_empty();
         let implied: HashMap<usize, &RustImplied> = (f.generics.rust_implied.iter())
             .filter(|r| r.callee == name)
             .map(|r| (r.at, r))
@@ -382,8 +393,8 @@ pub(super) fn callers<'a>(
                 .filter(|(_, (p, _))| *p == f.path)
                 .map(|(i, (_, c))| (i, c))
                 .collect(),
-            None => (f.calls.iter().chain(refs).enumerate())
-                .filter(|(_, c)| site(c))
+            None => (f.calls.iter().chain(&f.method_refs).enumerate())
+                .filter(|(i, c)| (*i < f.calls.len() || judged(c)) && site(c))
                 .collect(),
         };
         for (_, c) in &listed {
@@ -496,6 +507,7 @@ pub(super) fn callers<'a>(
                 && (only.and_then(|o| o.bare))
                     .is_some_and(|(owners, free)| owners.is_empty() && !free);
             if (dart || go || rust) && bare && is_local(c, name) && !undeclared {
+                shadowed.insert(id);
                 sites.push((fi, ci));
                 continue;
             }
@@ -1109,13 +1121,64 @@ pub(super) fn callers<'a>(
         sym().unwrap_or(true)
     };
     let Solved {
-        hits,
+        mut hits,
         by,
         mut arg_types,
         wants,
         aliases,
         unresolved,
     } = solve(&mut b.s, &b.i, &funcs, &consts, &fits, &counts);
+    // Rust: a call of a free function is judged by where its path and the imports lead.
+    // Hit(c, 0) <- Flag(4), Query("", m), FnRef(c, meant).
+    // Drop Hit(c, _) <- Flag(4), Query("", m), FnRef(c, other).
+    // Hit(c, 3) <- Flag(4), Query("", m), Hit(c, 0), FnRef(c, far).
+    // Drop Hit(c, _) <- Flag(4), Query("", m), CallRecv(c, _), !Method(_, m, _, _).
+    if let Some(h) = homes.as_ref().filter(|_| free_fn && asks.is_none()) {
+        let defs: Vec<usize> = match home {
+            Some(d) => vec![d],
+            None => (only.map_or(&[][..], |o| o.def_files).iter())
+                .filter_map(|(p, _)| h.loaded(p))
+                .collect(),
+        };
+        let bare: HashSet<Id> = b.i.call_bare.iter().copied().collect();
+        let methods = (files.iter().flat_map(|(f, _)| &f.symbols))
+            .any(|s| s.name == name && s.owner_type.is_some());
+        // Not for a `static` holding a function, nor a name nothing here declares.
+        let declared = (defs.iter().filter_map(|&d| files.get(d)))
+            .any(|(f, _)| f.symbols.iter().any(|s| is_free_fn(s, name)));
+        for (c, &(fi, ci)) in sites.iter().enumerate().filter(|_| declared) {
+            let (c, Some((f, _))) = (c as Id, files.get(fi)) else {
+                continue;
+            };
+            let of_ref = ci.checked_sub(f.calls.len());
+            let call = (f.calls.get(ci)).or_else(|| f.method_refs.get(of_ref?));
+            let Some(call) = call.filter(|_| !shadowed.contains(&c)) else {
+                continue;
+            };
+            if !bare.contains(&c) && !consts.path_calls.contains(&c) {
+                // `Instant::now()` is no call of a free `now`.
+                if call.receiver.is_some() && !methods {
+                    hits.retain(|x| x.0 != c);
+                }
+                continue;
+            }
+            let renamed = call.callee_name != name && !aliased_call(f, call, name);
+            match fn_ref(h, fi, call, name, &defs) {
+                FnRef::Meant if !hits.iter().any(|x| x.0 == c) => {
+                    hits.push((c, 0, consts.empty, How::Other));
+                }
+                FnRef::Meant => {}
+                FnRef::Other => hits.retain(|x| x.0 != c),
+                _ if renamed => hits.retain(|x| x.0 != c),
+                // A name used as a value may be a constant's.
+                FnRef::Open if of_ref.is_none() => {}
+                FnRef::Far | FnRef::Open => {
+                    let own = hits.iter_mut().filter(|x| x.0 == c && x.1 == 0);
+                    own.for_each(|x| x.1 = 3);
+                }
+            }
+        }
+    }
     let arg_types = (hits.iter())
         .filter_map(|h| Some((*sites.get(h.0 as usize)?, arg_types.remove(&h.0)?)))
         .collect();

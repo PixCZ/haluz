@@ -242,6 +242,9 @@ impl QuerySession {
             let Some(facts) = self.files.get(path) else {
                 continue;
             };
+            if self.only_home && self.prefer_path.as_ref() != Some(path) {
+                continue;
+            }
             let ci = facts.lang.is_case_insensitive();
             for (idx, sym) in facts.symbols.iter().enumerate() {
                 if !eq_name(&sym.name, symbol, ci) {
@@ -748,6 +751,36 @@ impl QuerySession {
         let Some(owner) = owner else {
             return Ok(res);
         };
+        if res.total_defs == 0 && !starts_uppercase(owner) && arg_types.is_none() {
+            // Rust `messages::errored`: a function of a module.
+            let scan = self.search_ident(symbol, MAX_SCAN_FILES)?;
+            self.load_files_parallel(&scan.files);
+            let mut homes = rules::module_homes(self.files.values(), symbol, |m| m == owner);
+            homes.truncate(MAX_EXACT_TERMS);
+            let given = self.prefer_path.clone();
+            let mut found: Option<ExploreResult> = None;
+            for home in homes {
+                self.prefer_path = Some(home);
+                self.only_home = true;
+                let of = explore(self, None);
+                self.only_home = false;
+                self.prefer_path = given.clone();
+                let mut of = of?;
+                // shortcut: same-named functions of two inline modules of one file are listed
+                // together; tell them apart by span when a real file needs it.
+                if of.total_defs > 1 {
+                    let note = "several modules of one file declare";
+                    (of.notes).push(format!("{note} `{symbol}`; rows are of all of them"));
+                }
+                match &mut found {
+                    Some(f) => f.absorb(of),
+                    None => found = Some(of),
+                }
+            }
+            if let Some(found) = found {
+                return Ok(found);
+            }
+        }
         let (written, mut paths) = self.literal_paths(term, owner, symbol);
         if !written && res.total_defs > 0 {
             return Ok(res);
@@ -1463,7 +1496,13 @@ impl QuerySession {
                             false => (!hidden).then_some("static"),
                         }
                     }
-                    _ if local_names.iter().any(|n| eq_name(&call.callee_name, n, ci)) => {
+                    _ if local_names.iter().any(|n| eq_name(&call.callee_name, n, ci))
+                        && !rules::names_variant(
+                            facts,
+                            call,
+                            self.files.values().flat_map(|f| &f.types),
+                        ) =>
+                    {
                         match facts.lang {
                             LangId::Sql => Some("ref"),
                             LangId::Xml => Some("mapper XML"),

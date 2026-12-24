@@ -228,6 +228,9 @@ impl QuerySession {
         owner: Option<&str>,
         load: bool,
     ) -> Vec<CalleeHit> {
+        if facts.lang == LangId::Rust && rules::calls_std(facts, call) {
+            return Vec::new();
+        }
         let arity = call.args.len();
         // `utils.parse()`, `storage.Open()`: a module, whose free functions qualify.
         let module = owner.and_then(|o| module_of(facts, o));

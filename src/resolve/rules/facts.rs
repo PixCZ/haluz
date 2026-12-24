@@ -15,7 +15,7 @@ use super::go::{
 use super::homes::{Homes, readded};
 use super::types::{
     CXX_WRAPPERS, assoc_arg, base_name, elem, head, key, parts, self_proj, sole_targ, targ_raw,
-    tuple_elem,
+    tuple_elem, wrapper_arg,
 };
 use crate::ir::{
     ArgExpr, CallSite, FileFacts, LangId, MOD_BLANKET, MOD_CFG, MOD_DEFAULT, MOD_EXPLICIT,
@@ -2164,7 +2164,8 @@ pub(super) struct Funcs {
     pub(super) head: Relation<(Id, Id)>,
     pub(super) head_pair: ByPair<()>,
     pub(super) targ: Relation<((Id, usize), Id)>,
-    /// Rust: `Tuple(t, i, ti)`: element `i` (as the field name `"i"`) of tuple type `t` is `ti`.
+    /// Rust: `Tuple(t, i, ti)`: element `i` (as the field name `"i"`) of tuple type `t` is `ti`;
+    /// field `0` of a wrapper `W<ti>`, for a `W` nothing declares.
     pub(super) tuple: Relation<((Id, Id), Id)>,
     pub(super) elem: Relation<(Id, Id)>,
     pub(super) held: Relation<(Id, Id)>,
@@ -2219,6 +2220,10 @@ impl Funcs {
                         tuple_v.push(((id, s.cow(Cow::Owned(f))), s.cow(Cow::Owned(e))));
                     }
                 }
+            }
+            if rust && let Some(x) = wrapper_arg(&t) {
+                let x = x.to_string();
+                tuple_v.push(((id, s.id("0")), s.cow(Cow::Owned(x))));
             }
             if let Some(el) = t.trim_end().strip_suffix("[]") {
                 array_v.push((id, s.cow(Cow::Owned(el.trim_end().to_string()))));

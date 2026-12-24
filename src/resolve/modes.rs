@@ -27,6 +27,9 @@ impl QuerySession {
             let Some(facts) = self.files.get(path) else {
                 continue;
             };
+            if self.only_home && self.prefer_path.as_ref() != Some(path) {
+                continue;
+            }
             let ci = facts.lang.is_case_insensitive();
             if ci {
                 ci_any = true;
@@ -57,13 +60,24 @@ impl QuerySession {
             && sym_defs.is_empty()
             && let Some(orig) = self.import_alias_target(ident)?
         {
-            let mut res = self.explore_single_ident(
+            // Rust: the one function the alias names, of several called `orig`.
+            let given = self.prefer_path.clone();
+            if given.is_none() {
+                let found = self.search_ident(&orig, MAX_SCAN_FILES)?;
+                self.load_files_parallel(&found.files);
+                self.prefer_path = rules::alias_home(self.files.values(), ident, &orig);
+                self.only_home = self.prefer_path.is_some();
+            }
+            let res = self.explore_single_ident(
                 raw_query,
                 &orig,
                 selector_hint,
                 max_results,
                 include_source,
-            )?;
+            );
+            self.prefer_path = given;
+            self.only_home = false;
+            let mut res = res?;
             res.query = format!("{raw_query} (`{ident}` is an import alias of `{orig}`)");
             return Ok(res);
         }

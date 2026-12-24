@@ -16516,6 +16516,257 @@ pub fn f(c: &Cart) -> Cart {
         ],
         checks: &[Has("Cart.clone", "/*rust*/", "exact")],
     },
+    // A variant's path is no use of the struct that shares its name.
+    Case {
+        lang: "rust-variant-named-like-struct",
+        files: &[(
+            "src/lib.rs",
+            r#"pub mod api {
+    pub struct Comment { pub body: String }
+}
+pub mod act {
+    pub enum Act { Comment(u32), Gone }
+}
+use crate::act::Act;
+use crate::api::Comment;
+pub fn queue(id: u32) -> Act { Act::Comment(id) /*built*/ }
+pub fn handle(a: Act) -> u32 {
+    match a {
+        Act::Comment(id) => id, /*matched*/
+        Act::Gone => 0,
+    }
+}
+pub fn sample() -> Comment {
+    Comment { body: String::new() } /*struct*/
+}
+"#,
+        )],
+        checks: &[
+            Has("Comment", "/*struct*/", "exact: new"),
+            Not("Comment", "/*built*/", ""),
+            Not("Comment", "/*matched*/", ""),
+        ],
+    },
+    // The path or the import says whose function a call means.
+    Case {
+        lang: "rust-same-named-function-elsewhere",
+        files: &[(
+            "src/lib.rs",
+            r#"use std::io::{self, Write};
+pub mod wtr {
+    pub struct Out;
+    pub fn stdout() -> Out { Out }
+}
+pub fn a() {
+    io::stdout().flush().ok(); /*import*/
+    std::io::stdout().flush().ok(); /*path*/
+    let _o = wtr::stdout(); /*own*/
+}
+pub fn now() -> u32 { 3 }
+pub fn b() -> u32 {
+    let t = std::time::Instant::now(); /*type*/
+    let _ = t.elapsed();
+    now() /*bare*/
+}
+"#,
+        )],
+        checks: &[
+            Has("stdout", "/*own*/", "exact"),
+            Not("stdout", "/*import*/", ""),
+            Not("stdout", "/*path*/", ""),
+            Has("now", "/*bare*/", "exact"),
+            Not("now", "/*type*/", ""),
+            NoOut("a", "wtr"),
+        ],
+    },
+    // `launch` names one crate's `start`.
+    Case {
+        lang: "rust-renamed-reexport",
+        files: &[
+            (
+                "core/Cargo.toml",
+                "[package]\nname = \"core-a\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "core/src/lib.rs",
+                "mod inner;\npub use inner::start as launch;\n",
+            ),
+            ("core/src/inner.rs", "pub fn start() -> u32 { 1 }\n"),
+            (
+                "store/Cargo.toml",
+                "[package]\nname = \"store\"\nversion = \"0.1.0\"\n",
+            ),
+            ("store/src/lib.rs", "pub fn start() -> u32 { 2 }\n"),
+            (
+                "app/src/main.rs",
+                r#"use core_a::launch;
+fn main() {
+    store::start(); /*store*/
+    launch(); /*core*/
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("launch", "/*core*/", "exact"),
+            Not("launch", "/*store*/", ""),
+            NoOut("launch", "store/src/lib.rs"),
+            Has("start", "/*store*/", "exact"),
+        ],
+    },
+    // A literal writes a field, a pattern reads it.
+    Case {
+        lang: "rust-struct-literal-field",
+        files: &[(
+            "src/lib.rs",
+            r#"pub struct Config { pub limit: usize, pub name: String }
+pub struct Rate { pub limit: usize }
+pub fn short(limit: usize) -> Config {
+    Config { limit, name: String::new() } /*short*/
+}
+pub fn long() -> Config {
+    Config { limit: 3, name: String::new() } /*long*/
+}
+pub fn param(Config { limit, .. }: &Config) -> usize { *limit } /*param*/
+pub fn arm(c: Config) -> usize {
+    match c {
+        Config { limit: l, .. } => l, /*arm*/
+    }
+}
+pub fn list() -> Vec<Config> {
+    vec![Config { limit: 1, name: String::new() }] /*macro*/
+}
+impl Config {
+    pub fn new(limit: usize) -> Self {
+        Self { limit, name: String::new() } /*self*/
+    }
+}
+pub fn other() -> Rate { Rate { limit: 1 } } /*other*/
+"#,
+        )],
+        checks: &[
+            Has("Config.limit", "/*short*/", "exact: access: Config"),
+            Has("Config.limit", "/*long*/", "exact: access: Config"),
+            Has("Config.limit", "/*param*/", "exact: access: Config"),
+            Has("Config.limit", "/*arm*/", "exact: access: Config"),
+            Has("Config.limit", "/*macro*/", "exact: access: Config"),
+            Has("Config.limit", "/*self*/", "exact: access: Config"),
+            Not("Config.limit", "/*other*/", ""),
+            Has("Config", "/*arm*/", "exact: pattern"),
+        ],
+    },
+    // A handler passed by name is a use of it, a local of that name is not.
+    Case {
+        lang: "rust-function-as-value",
+        files: &[
+            (
+                "src/handlers.rs",
+                "pub fn create(x: u32) -> u32 { x + 1 }\n",
+            ),
+            (
+                "src/main.rs",
+                r#"mod handlers;
+use handlers::create;
+fn to(f: fn(u32) -> u32) -> u32 { f(1) }
+fn main() {
+    to(create); /*bare*/
+    to(handlers::create); /*path*/
+    let v: Vec<u32> = vec![1].into_iter().map(create).collect(); /*map*/
+    let n = create(3); /*call*/
+    println!("{} {}", v.len(), n);
+}
+fn local(create: fn(u32) -> u32) -> u32 {
+    to(create) /*local*/
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("create", "/*bare*/", "exact: function ref"),
+            Has("create", "/*path*/", "exact: function ref"),
+            Has("create", "/*map*/", "exact: function ref"),
+            Has("create", "/*call*/", "exact: direct call"),
+            Not("create", "/*local*/", ""),
+        ],
+    },
+    // `module::function` as the sources write it, and a declaration's own words.
+    Case {
+        lang: "rust-module-function-query",
+        files: &[
+            (
+                "src/main.rs",
+                r#"mod messages;
+mod other;
+mod inline {
+    pub fn only() {}
+}
+fn main() {
+    messages::reset(); /*messages*/
+    other::reset(); /*other*/
+    inline::only(); /*inline*/
+}
+"#,
+            ),
+            ("src/messages.rs", "pub fn reset() {}\n"),
+            ("src/other/mod.rs", "pub fn reset() {}\n"),
+        ],
+        checks: &[
+            Def("messages::reset", "src/messages.rs"),
+            Has("messages::reset", "/*messages*/", "exact"),
+            Not("messages::reset", "/*other*/", ""),
+            NoOut("messages::reset", "other/mod.rs"),
+            Has("crate::other::reset", "/*other*/", "exact"),
+            Not("crate::other::reset", "/*messages*/", ""),
+            Has("inline::only", "/*inline*/", "exact"),
+            Has("fn only", "/*inline*/", "exact: direct call"),
+            Has("pub fn only", "/*inline*/", "exact: direct call"),
+            Has(
+                "pub(crate) async fn only",
+                "/*inline*/",
+                "exact: direct call",
+            ),
+        ],
+    },
+    // A destructured parameter has the type its own type says.
+    Case {
+        lang: "rust-destructured-parameter",
+        files: &[(
+            "src/lib.rs",
+            r#"use axum::Json;
+pub struct Item { pub title: String }
+impl Item { pub fn len(&self) -> usize { self.title.len() } }
+pub struct Page<T>(pub Vec<T>);
+pub struct Held<T>(pub T);
+pub fn outside(Json(data): Json<Item>) -> usize {
+    data.len(); /*json call*/
+    data.title.len() /*json field*/
+}
+pub fn own(Held(data): Held<Item>) -> usize { data.len() } /*held*/
+pub fn local(j: Held<Item>) -> usize {
+    let Held(data) = j;
+    data.len() /*let*/
+}
+pub fn dotted(j: Held<Item>) -> usize {
+    j.0.title.len() /*dotted*/
+}
+pub fn page(Page(items): Page<Item>) -> usize { items.len() } /*page*/
+pub fn tuple((a, n): (Item, usize)) -> usize { a.len() + n } /*tuple*/
+pub fn each(v: Vec<(Item, u8)>) -> usize {
+    v.iter().map(|(i, _): &(Item, u8)| i.len()).sum() /*closure*/
+}
+"#,
+        )],
+        checks: &[
+            Has("Item.len", "/*json call*/", "exact"),
+            Has("Item.title", "/*json field*/", "exact"),
+            Has("Item.len", "/*held*/", "exact"),
+            Has("Item.len", "/*let*/", "exact"),
+            Has("Item.title", "/*dotted*/", "exact"),
+            Not("Item.len", "/*page*/", ""),
+            Has("Item.len", "/*tuple*/", "exact"),
+            Has("Item.len", "/*closure*/", "exact"),
+        ],
+    },
     // Each language's pass counts only its own files' left-out calls.
     Case {
         lang: "mixed-filtered-count",

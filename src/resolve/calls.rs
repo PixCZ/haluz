@@ -1367,6 +1367,12 @@ impl QuerySession {
                     .flatten();
                 let receiver = match head {
                     _ if let Some(owner) = case_owner => Some(ReceiverExpr::Ident(owner)),
+                    // Rust `Config { limit, .. }`, a literal or a pattern.
+                    _ if let Some((_, ty)) =
+                        (facts.generics.rust_struct_fields.iter()).find(|(b, _)| *b == at) =>
+                    {
+                        Some(ReceiverExpr::Constructed(ty.clone()))
+                    }
                     // `ErrorResponse.ErrorCode.TOO_MANY`: a nested enum named by its last segment.
                     Some(head)
                         if head.contains('.')

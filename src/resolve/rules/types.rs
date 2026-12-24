@@ -362,7 +362,7 @@ pub(super) fn sole_targ(t: &str) -> Option<&str> {
 
 /// Rust: the `i`-th element of a tuple type `(T0, T1, ..)`, `None` when `t` is no tuple or the
 /// element is missing or `_`.
-pub(super) fn tuple_elem(t: &str, i: usize) -> Option<&str> {
+pub(in crate::resolve) fn tuple_elem(t: &str, i: usize) -> Option<&str> {
     let t = t.trim().trim_start_matches('&').trim_start();
     let t = t.strip_prefix("mut ").unwrap_or(t);
     if closing(t, 0)? + 1 != t.len() {
@@ -370,6 +370,13 @@ pub(super) fn tuple_elem(t: &str, i: usize) -> Option<&str> {
     }
     let e = split_top_level(t.get(1..t.len() - 1)?, ',').get(i)?.trim();
     (!e.is_empty() && e != "_").then_some(e)
+}
+
+/// Rust: `T` of `W<T>`, what a wrapper declared elsewhere (`Json<T>`) holds as its field `0`.
+pub(in crate::resolve) fn wrapper_arg(t: &str) -> Option<&str> {
+    let t = t.trim_start_matches('&');
+    let named = t.starts_with(|c: char| c.is_alphabetic()) && t.ends_with('>');
+    targ_raw(t, 0).filter(|a| named && !a.contains('=') && targ_raw(t, 1).is_none())
 }
 
 /// Rust: a type argument written `N = X` (a bound's associated type) gives `(N, X)`.

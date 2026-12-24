@@ -66,6 +66,12 @@ pub(super) fn init_targets(
             keys.extend(use_lines(&seed, root, changed_file_set));
             let mut outcome = init_target_bfs(seed, root, changed_file_set);
             if let Ok(TargetInitOutcome::Active(state)) = &mut outcome {
+                // Rust: the lookup of the field lists its literal keys itself.
+                let listed: HashSet<(String, usize)> = (state.prod_map.keys())
+                    .chain(state.test_map.keys())
+                    .map(|(path, line, _)| (path.clone(), *line))
+                    .collect();
+                keys.retain(|c| !listed.contains(&(c.path.clone(), c.line)));
                 for c in keys {
                     let key = (c.path.clone(), c.line, String::new());
                     if is_non_prod_path(Path::new(&c.path)) {
@@ -102,14 +108,20 @@ pub(super) fn init_targets(
                 }
             }
             // No access of the field resolved (an untyped receiver, `Mode::Fast`): its type
-            // stands for it rather than a false zero.
+            // stands for it rather than a false zero. A Rust literal that sets the field is none,
+            // and the type's own uses hold it.
             // Keywords alone (Python `C(field=1)`) are kept beside the type's, whose other
             // constructions pass the field by position.
+            let literal = |c: &CallerRef| {
+                !removed && c.reason.ends_with(" (new)") && path_lang(&c.path) == Some(LangId::Rust)
+            };
             if let Ok(TargetInitOutcome::Active(state)) = &mut outcome
-                && (state.keywords_only || state.prod_map.is_empty() && state.test_map.is_empty())
+                && (state.keywords_only
+                    || state.prod_map.values().all(literal) && state.test_map.is_empty())
                 && let Some(mut ty) = fallback
             {
-                let prod = std::mem::take(&mut state.prod_map);
+                let mut prod = std::mem::take(&mut state.prod_map);
+                prod.retain(|_, c| !literal(c));
                 let tests = std::mem::take(&mut state.test_map);
                 let key = (ty.query_name.clone(), ty.rel_path.clone());
                 if !seed_keys.insert(key.clone()) {

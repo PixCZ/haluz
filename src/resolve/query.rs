@@ -21,6 +21,17 @@ pub(super) enum ParsedQuery {
 
 pub(super) fn parse_query(raw: &str) -> ParsedQuery {
     let trimmed = raw.trim();
+    // Rust `pub async fn name`: the declaration's own words are no names.
+    let trimmed = match trimmed.split_once("fn ") {
+        Some((head, name))
+            if head.split_whitespace().all(|w| {
+                matches!(w, "async" | "const" | "unsafe") || w == "pub" || w.starts_with("pub(")
+            }) && !head.ends_with(is_ident_dollar) =>
+        {
+            name.trim()
+        }
+        _ => trimmed,
+    };
 
     // Check for `Owner.method(Arg1, Arg2)` / `Owner::method(...)` / `method(Arg1)`
     if let Some((head, args_part)) = split_call_signature(trimmed) {

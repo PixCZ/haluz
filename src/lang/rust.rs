@@ -8,7 +8,7 @@ use crate::ir::{
     ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LangId, LocalBinding, MOD_BLANKET,
     MOD_CFG, MOD_NO_BODY, MOD_SELF, MOD_SELF_MUT, MOD_SELF_REF, ParamDef, PrimitiveType,
     ReceiverExpr, RustImplied, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource,
-    normalize_type_name, split_top_level,
+    TypeUse, normalize_type_name, split_top_level,
 };
 use crate::lang::{
     COMPARATOR_METHODS, ELEMENT_LAMBDA_METHODS, LanguageLayer, callback_param_locals,
@@ -47,6 +47,7 @@ impl LanguageLayer for RustLayer {
         drop_identity_tries(&mut facts);
         expected_pass(tree.root_node(), source, &mut facts);
         expand_macros(tree.root_node(), source, &mut facts);
+        fn_values(tree.root_node(), source, &mut facts, &mut Vec::new());
         facts
     }
 }
@@ -390,7 +391,14 @@ fn walk<'t>(
                 },
             });
             if let Some(b) = body {
+                bind_params(node, b, src, cur_type, sym_idx, facts);
                 up.push(node);
+                // `Config { limit, .. }: &Config` uses the type and its field.
+                for p in node.child_by_field_name("parameters").map_or(vec![], named) {
+                    if let Some(pat) = p.child_by_field_name("pattern") {
+                        walk(pat, src, cur_type, cur_trait, Some(sym_idx), facts, up);
+                    }
+                }
                 walk(b, src, cur_type, cur_trait, Some(sym_idx), facts, up);
                 up.pop();
             }
@@ -414,6 +422,7 @@ fn walk<'t>(
                         });
                     }
                 }
+                bind_params(node, node, src, cur_type, sym_idx, facts);
             }
         }
         "const_item" | "static_item" => {
@@ -614,6 +623,9 @@ fn walk<'t>(
                 });
             }
         }
+        "struct_expression" | "struct_pattern" => {
+            struct_fields(node, src, (cur_sym, cur_type), facts);
+        }
         "field_expression" if !is_callee(node, up) => {
             if let (Some(field), Some(recv)) = (
                 node.child_by_field_name("field"),
@@ -703,8 +715,14 @@ fn walk<'t>(
                 r.member = callee;
             }
         }
-        "mod_item" if node.child_by_field_name("body").is_some() => {
-            (facts.generics.rust_mods).push((node.start_byte(), node.end_byte()));
+        "mod_item" => {
+            if let Some(n) = node.child_by_field_name("name") {
+                let inline = node.child_by_field_name("body").is_some();
+                (facts.generics.rust_mod_names).push((node_text(n, src).to_string(), inline));
+            }
+            if node.child_by_field_name("body").is_some() {
+                (facts.generics.rust_mods).push((node.start_byte(), node.end_byte()));
+            }
         }
         "macro_invocation" => {
             let mac = node
@@ -748,6 +766,227 @@ fn walk<'t>(
         walk(child, src, cur_type, cur_trait, cur_sym, facts, up);
     }
     up.pop();
+}
+
+/// Records a use of struct `raw` at `node`, and of the fields named at `fields`.
+fn push_struct_use(
+    facts: &mut FileFacts,
+    (cur_sym, cur_type): (Option<usize>, Option<&str>),
+    raw: &str,
+    (line, reason): (usize, &'static str),
+    fields: impl Iterator<Item = usize>,
+) {
+    // `Order { .. }` after `use Event::Order`: a value of the enum.
+    let variant = (facts.imports.iter())
+        .find(|i| i.local_name == raw)
+        .and_then(|i| i.module_path.rsplit("::").nth(1))
+        .filter(|e| e.starts_with(|c: char| c.is_uppercase()));
+    let raw = match (raw, cur_type, variant) {
+        ("Self", Some(t), _) => t.to_string(),
+        (_, _, Some(e)) => e.to_string(),
+        _ => raw.to_string(),
+    };
+    (facts.generics.rust_struct_fields).extend(fields.map(|at| (at, raw.clone())));
+    let enclosing = cur_sym.and_then(|i| facts.symbols.get(i)).map_or_else(
+        || cur_type.unwrap_or("<top-level>").to_string(),
+        SymbolDef::qualified_name,
+    );
+    facts.type_uses.push(TypeUse {
+        raw,
+        line,
+        enclosing,
+        reason,
+    });
+}
+
+/// `Config { limit, name: n }` as a literal or a pattern.
+fn struct_fields(
+    node: Node<'_>,
+    src: &[u8],
+    scope: (Option<usize>, Option<&str>),
+    facts: &mut FileFacts,
+) {
+    let literal = node.kind() == "struct_expression";
+    let Some(name) = node.child_by_field_name(if literal { "name" } else { "type" }) else {
+        return;
+    };
+    let list = match literal {
+        true => node.child_by_field_name("body").map(named),
+        false => Some(named(node)),
+    };
+    let fields = (list.into_iter().flatten()).filter_map(|c| {
+        let n = match c.kind() {
+            "shorthand_field_initializer" => {
+                named(c).into_iter().find(|n| n.kind() == "identifier")
+            }
+            "field_initializer" => c.child_by_field_name("field"),
+            "field_pattern" => c.child_by_field_name("name"),
+            _ => None,
+        };
+        n.map(|n| n.start_byte())
+    });
+    let at = (
+        name.start_position().row + 1,
+        if literal { "new" } else { "pattern" },
+    );
+    push_struct_use(facts, scope, &literal_type_name(name, src), at, fields);
+}
+
+/// `Config { limit, name: n }` in a macro's tokens: `toks[at]` is the braced group.
+fn macro_struct_fields(
+    toks: &[Node<'_>],
+    at: usize,
+    src: &[u8],
+    scope: (Option<usize>, Option<&str>),
+    facts: &mut FileFacts,
+) {
+    let text = |i: usize| toks.get(i).map_or("", |n| node_text(*n, src));
+    let upper = |s: &str| s.starts_with(|c: char| c.is_ascii_uppercase());
+    let Some(n) = at.checked_sub(1).filter(|&n| upper(text(n))) else {
+        return;
+    };
+    let path = n >= 2 && text(n - 1) == "::";
+    let before = n.checked_sub(1).map_or("", text);
+    if matches!(
+        before,
+        "struct" | "enum" | "union" | "trait" | "impl" | "for" | "mod" | "->" | "==" | "!=" | ">"
+    ) {
+        return;
+    }
+    let name = match path && upper(text(n - 2)) {
+        true => text(n - 2),
+        false => text(n),
+    };
+    let mut cursor = toks[at].walk();
+    let inner: Vec<Node<'_>> = toks[at].children(&mut cursor).collect();
+    let mut fields = Vec::new();
+    // Each item of the list starts after `{` or `,`.
+    for w in inner.windows(3) {
+        let (sep, item, next) = (node_text(w[0], src), w[1], node_text(w[2], src));
+        if matches!(sep, "{" | ",")
+            && item.kind() == "identifier"
+            && matches!(next, ":" | "," | "}")
+        {
+            fields.push(item.start_byte());
+        }
+    }
+    let first = inner.get(1).map_or("", |n| node_text(*n, src));
+    if fields.first() == inner.get(1).map(|n| n.start_byte()).as_ref() || first == ".." {
+        let at = (toks[n].start_position().row + 1, "new");
+        push_struct_use(facts, scope, name, at, fields.into_iter());
+    }
+}
+
+/// Free functions passed as values (`.map(parse)`, `.to(handlers::create)`), as method refs
+/// without a receiver; the rules decide what the name means.
+// shortcut: a name in a macro's tokens is not read.
+fn fn_values<'t>(node: Node<'t>, src: &[u8], facts: &mut FileFacts, up: &mut Vec<Node<'t>>) {
+    match node.kind() {
+        "use_declaration" | "token_tree" | "attribute_item" | "inner_attribute_item" => return,
+        "identifier" | "scoped_identifier" => {
+            let path = node.child_by_field_name("path");
+            let name = node_text(node.child_by_field_name("name").unwrap_or(node), src);
+            let lower = |s: &str| s.starts_with(|c: char| c.is_ascii_lowercase() || c == '_');
+            let module = path.is_none_or(|p| path_receiver(p, src).is_none());
+            if !lower(name) || !module || !is_value(node, up) {
+                return;
+            }
+            // A bare name is a function's if the file declares, imports or globs it.
+            let known = path.is_some()
+                || (facts.symbols.iter()).any(|s| s.name == name && s.owner_type.is_none())
+                || (facts.imports.iter()).any(|i| i.local_name == name || i.local_name == "*");
+            if !known || path.is_none() && is_bound(node, name, src, up) {
+                return;
+            }
+            let at = node.start_byte();
+            if let Some(p) = path {
+                push_path(facts, at, node_text(p, src));
+            }
+            let enclosing_symbol = (facts.symbols.iter().enumerate())
+                .filter(|(_, s)| s.span.start_byte <= at && at < s.span.end_byte)
+                .max_by_key(|(_, s)| s.span.start_byte)
+                .map(|(i, _)| i);
+            facts.method_refs.push(CallSite {
+                callee_name: name.to_string(),
+                receiver: None,
+                args: Vec::new(),
+                enclosing_type: enclosing_symbol
+                    .and_then(|i| facts.symbols.get(i)?.owner_type.clone()),
+                enclosing_symbol,
+                line: node.start_position().row + 1,
+                byte_offset: at,
+                type_args: Vec::new(),
+                ref_args: 0,
+            });
+            return;
+        }
+        _ => {}
+    }
+    if node.child_count() == 0 {
+        return;
+    }
+    let mut cursor = node.walk();
+    up.push(node);
+    for child in node.named_children(&mut cursor) {
+        fn_values(child, src, facts, up);
+    }
+    up.pop();
+}
+
+/// Whether `node` is passed to a call or put in a struct literal's field.
+// shortcut: `let f = parse;` and `[parse]` make no row; the answer counts their lines as
+// unclassified.
+fn is_value(node: Node<'_>, up: &[Node<'_>]) -> bool {
+    up.last().is_some_and(|p| match p.kind() {
+        "arguments" => true,
+        "field_initializer" => p.child_by_field_name("value") == Some(node),
+        _ => false,
+    })
+}
+
+/// Whether a parameter, pattern or `let` around `node` (`up`: the nodes above it) binds `name`.
+fn is_bound(node: Node<'_>, name: &str, src: &[u8], up: &[Node<'_>]) -> bool {
+    fn binds(pat: Node<'_>, name: &str, src: &[u8]) -> bool {
+        matches!(pat.kind(), "identifier" | "shorthand_field_identifier")
+            && node_text(pat, src) == name
+            || named(pat).into_iter().any(|c| binds(c, name, src))
+    }
+    // `if let P = v`, `while let`, a match guard: any pattern of the condition.
+    fn condition(c: Node<'_>, name: &str, src: &[u8]) -> bool {
+        match c.kind() {
+            "let_condition" => {
+                (c.child_by_field_name("pattern")).is_some_and(|p| binds(p, name, src))
+            }
+            "let_chain" => named(c).into_iter().any(|c| condition(c, name, src)),
+            _ => false,
+        }
+    }
+    let at = node.start_byte();
+    for a in up.iter().rev() {
+        let field = |f| a.child_by_field_name(f);
+        let bound = match a.kind() {
+            "block" => (named(*a).into_iter())
+                .take_while(|s| s.end_byte() <= at)
+                .filter(|s| s.kind() == "let_declaration")
+                .filter_map(|s| s.child_by_field_name("pattern"))
+                .any(|p| binds(p, name, src)),
+            "closure_expression" | "function_item" => {
+                field("parameters").is_some_and(|p| binds(p, name, src))
+            }
+            "for_expression" | "match_arm" => field("pattern").is_some_and(|p| binds(p, name, src)),
+            "if_expression" | "while_expression" => {
+                field("condition").is_some_and(|c| condition(c, name, src))
+            }
+            _ => false,
+        };
+        if bound {
+            return true;
+        }
+        if a.kind() == "function_item" {
+            return false;
+        }
+    }
+    false
 }
 
 /// Whether path `node` names an enum variant as a value or pattern (`Mode::Fast`, or a bare
@@ -798,6 +1037,15 @@ fn file_relative(path: &str, inline: usize) -> String {
     }
 }
 
+/// Records module path `path` of the call at byte `at`.
+fn push_path(facts: &mut FileFacts, at: usize, path: &str) {
+    let inline = (facts.generics.rust_mods.iter())
+        .filter(|&&(s, e)| s <= at && at < e)
+        .count();
+    let path = file_relative(path.trim_start_matches("::"), inline);
+    facts.generics.rust_path.push((at, path));
+}
+
 /// `prefix`: the path of the enclosing `use` groups, so `use crate::{a::{B}}` records `crate::a::B`.
 fn extract_use(node: Node<'_>, src: &[u8], prefix: &str, out: &mut Vec<Import>) {
     let join = |p: &str| {
@@ -809,11 +1057,10 @@ fn extract_use(node: Node<'_>, src: &[u8], prefix: &str, out: &mut Vec<Import>) 
     };
     match node.kind() {
         "use_as_clause" => {
-            let path = join(
-                node.child_by_field_name("path")
-                    .map(|p| node_text(p, src))
-                    .unwrap_or_default(),
-            );
+            let path = match node.child_by_field_name("path").map(|p| node_text(p, src)) {
+                Some("self") if !prefix.is_empty() => prefix.to_string(),
+                p => join(p.unwrap_or_default()),
+            };
             let orig = path.rsplit("::").next().unwrap_or(&path).to_string();
             let alias = node
                 .child_by_field_name("alias")
@@ -837,6 +1084,15 @@ fn extract_use(node: Node<'_>, src: &[u8], prefix: &str, out: &mut Vec<Import>) 
                     module_path: path,
                 });
             }
+        }
+        // `use std::io::{self}`: the module itself.
+        "self" if !prefix.is_empty() => {
+            let name = prefix.rsplit("::").next().unwrap_or(prefix).to_string();
+            out.push(Import {
+                local_name: name.clone(),
+                original_name: name,
+                module_path: prefix.to_string(),
+            });
         }
         // `use super::*`: every public name of the module.
         "use_wildcard" => {
@@ -884,6 +1140,41 @@ fn extract_params(params: Node<'_>, src: &[u8]) -> Vec<ParamDef> {
         }
     }
     out
+}
+
+/// Binds the names a destructured parameter of `f` declares (`Json(data): Json<CreateItem>`,
+/// `(a, b): (Id, u32)`), visible in `scope`.
+fn bind_params(
+    f: Node<'_>,
+    scope: Node<'_>,
+    src: &[u8],
+    cur_type: Option<&str>,
+    sym_idx: usize,
+    facts: &mut FileFacts,
+) {
+    let Some(params) = f.child_by_field_name("parameters") else {
+        return;
+    };
+    let mut bound = Vec::new();
+    for p in named(params) {
+        if let (Some(pat), Some(ty)) = (
+            p.child_by_field_name("pattern"),
+            p.child_by_field_name("type"),
+        ) && !matches!(pat.kind(), "identifier" | "mut_pattern" | "self")
+        {
+            let whole = TypeSource::Explicit(TypeRef::from_raw(node_text(ty, src)));
+            let imports = &facts.imports;
+            bind_pattern(pat, Some(whole), cur_type, src, imports, false, &mut bound);
+        }
+    }
+    let of = |(name, source)| LocalBinding {
+        name,
+        decl_byte: f.start_byte(),
+        scope_span: node_span(scope),
+        source,
+    };
+    let locals = &mut facts.symbols[sym_idx].locals;
+    locals.extend(bound.into_iter().map(of));
 }
 
 /// Records struct-variant (`Variant.field`), tuple-variant (`Variant.0`), and tuple-struct (`0`)
@@ -1282,6 +1573,13 @@ fn bind_pattern(
             else {
                 return;
             };
+            // `Json(data): Json<CreateItem>`: the written type keeps the argument the name drops.
+            let receiver = match &incoming {
+                Some(TypeSource::Explicit(t)) if variant.is_none() && t.base == owner => {
+                    ReceiverExpr::Constructed(t.raw.clone())
+                }
+                _ => ReceiverExpr::Constructed(owner),
+            };
             // Use `children` (not `named_children`): wildcard `_` is an unnamed node in
             // tree-sitter-rust, so skipping it shifts subsequent positional indices.
             let mut cursor = pat.walk();
@@ -1306,7 +1604,7 @@ fn bind_pattern(
                     None => i.to_string(),
                 };
                 let fsrc = TypeSource::FieldAccess {
-                    receiver: ReceiverExpr::Constructed(owner.clone()),
+                    receiver: receiver.clone(),
                     field,
                 };
                 bind_pattern(child, Some(fsrc), cur_type, src, imports, require_held, out);
@@ -1362,6 +1660,21 @@ fn extract_let(
                 (val.kind() == "closure_expression").then_some(TypeSource::Opaque)
             })
         })
+    };
+    // `let Json(data) = j;`: the written type of `j` keeps the argument.
+    let source = match source {
+        Some(TypeSource::Alias(n)) if pat.kind() == "tuple_struct_pattern" => {
+            let sym = &facts.symbols[sym_idx];
+            let local = sym.locals.iter().rfind(|l| l.name == n).map(|l| &l.source);
+            let param = sym.params.iter().find(|p| p.name == n);
+            let param = || {
+                param
+                    .and_then(|p| p.type_ref.clone())
+                    .map(TypeSource::Explicit)
+            };
+            local.cloned().or_else(param).or(Some(TypeSource::Alias(n)))
+        }
+        s => s,
     };
     let mut bindings = Vec::new();
     bind_pattern(
@@ -1744,6 +2057,9 @@ fn extract_call(
                 Some(b) => Some(ReceiverExpr::Constructed(b)),
                 None => path.and_then(|p| rust_path_receiver(p, src)),
             };
+            if let (None, Some(p)) = (&recv, path) {
+                push_path(facts, node.start_byte(), node_text(p, src));
+            }
             (
                 node_text(name_node, src).to_string(),
                 recv,
@@ -2279,6 +2595,9 @@ fn extract_macro_calls(
     for (j, child) in children.iter().enumerate() {
         if child.kind() == "token_tree" {
             extract_macro_calls(*child, src, cur_type, cur_sym, facts);
+            if node_text(*child, src).starts_with('{') {
+                macro_struct_fields(&children, j, src, (cur_sym, cur_type), facts);
+            }
             if j >= 1
                 && node_text(*child, src).starts_with('(')
                 && children[j - 1].kind() == "identifier"
@@ -2313,6 +2632,9 @@ fn extract_macro_calls(
                 let k = j - 1;
                 let receiver = parse_macro_receiver(&children, k, src);
                 let args = parse_macro_args(*child, src);
+                if let Some(p) = macro_module_path(&children, k, src) {
+                    push_path(facts, children[k].start_byte(), &p);
+                }
                 facts.calls.push(CallSite {
                     type_args: Vec::new(),
                     ref_args: 0,
@@ -2466,6 +2788,24 @@ fn format_sites(
             false,
         );
     }
+}
+
+/// The module path before the callee of a macro's tokens (`a::b` of `a::b::f(x)`).
+fn macro_module_path(children: &[Node<'_>], callee_idx: usize, src: &[u8]) -> Option<String> {
+    let mut segs = Vec::new();
+    let mut i = callee_idx;
+    while i >= 2 && node_text(children[i - 1], src) == "::" {
+        let seg = node_text(children[i - 2], src);
+        if !seg.starts_with(|c: char| c.is_ascii_lowercase())
+            || crate::lang::RUST_PRIMITIVES.contains(&seg)
+        {
+            return None;
+        }
+        segs.push(seg);
+        i -= 2;
+    }
+    segs.reverse();
+    (!segs.is_empty()).then(|| segs.join("::"))
 }
 
 fn parse_macro_receiver(
@@ -3552,7 +3892,7 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
         }
         "struct_expression" => node
             .child_by_field_name("name")
-            .map(|n| TypeSource::Constructed(written_type(n, src))),
+            .map(|n| TypeSource::Constructed(literal_type_name(n, src))),
         // `Priority::High`: a value of its enum.
         "scoped_identifier" if variant_path(node, src) => {
             ctor_type(node, src).map(TypeSource::Constructed)
@@ -3813,7 +4153,7 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
         }
         "struct_expression" => node
             .child_by_field_name("name")
-            .map(|n| ReceiverExpr::Constructed(written_type(n, src))),
+            .map(|n| ReceiverExpr::Constructed(literal_type_name(n, src))),
         "unary_expression" if node.child(0).is_some_and(|c| c.kind() == "*") => {
             let x = parse_receiver(node.named_child(0)?, src)?;
             Some(ReceiverExpr::Star(Arc::new(x), node.start_byte()))
@@ -3943,7 +4283,7 @@ fn parse_args(args_node: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
             "identifier" => ArgExpr::Ident(node_text(arg, src).to_string()),
             "struct_expression" => arg
                 .child_by_field_name("name")
-                .map(|n| ArgExpr::Constructed(written_type(n, src)))
+                .map(|n| ArgExpr::Constructed(literal_type_name(n, src)))
                 .unwrap_or(ArgExpr::Unknown),
             "call_expression" => {
                 if let Some(func) = arg.child_by_field_name("function") {
@@ -4042,6 +4382,14 @@ fn ctor_type(func: Node<'_>, src: &[u8]) -> Option<String> {
         }
     });
     ctor_of(path, name)
+}
+
+/// The type of a struct literal written `n { .. }`: `Shape::Circle { r }` is a `Shape`.
+fn literal_type_name(n: Node<'_>, src: &[u8]) -> String {
+    let owner = (n.child_by_field_name("path"))
+        .map(|p| written_type(path_type(p).0, src))
+        .filter(|p| normalize_type_name(p).starts_with(|c: char| c.is_uppercase()));
+    owner.unwrap_or_else(|| written_type(n, src))
 }
 
 /// The type a call of `name` constructs, from its written `path` (`None`: not a constructor).

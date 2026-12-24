@@ -1070,6 +1070,12 @@ pub(super) fn solve(
     let field_tp_at = it.variable::<((Id, usize), Id)>("field_type_param");
     let field_v_at = it.variable::<(Id, Id)>("field_value");
     let tuple_by_t = it.variable::<((Id, Id), Id)>("field_of_tuple");
+    // A declared wrapper's own `Field` rows say what its `0` is.
+    let declared: HashSet<Id> = inp.type_decl.iter().copied().collect();
+    let tuple: Relation<((Id, Id), Id)> = Relation::from_iter(
+        (f.tuple.iter().copied())
+            .filter(|&((t, _), _)| !get(&f.head, t).any(|h| declared.contains(&h))),
+    );
     let elem_at = it.variable::<(Id, Id)>("element_of_type");
     let key_at = it.variable::<(Id, Id)>("key_of_type");
     let call_val_at = it.variable::<(Id, Id)>("call_of_value_type");
@@ -1167,7 +1173,7 @@ pub(super) fn solve(
         // ExprType(e, ti) <- Flag(trait_supers), Need(e), EField(e, b, i), ExprType(b, t), Tuple(t, i, ti).
         if k.trait_supers {
             tuple_by_t.from_map(&field_at, |&(t, (e, fl))| ((t, fl), e));
-            et.from_join(&tuple_by_t, &f.tuple, |_, &e, &ti| (e, ti));
+            et.from_join(&tuple_by_t, &tuple, |_, &e, &ti| (e, ti));
         }
         // ExprType(e, el) <- Need(e), EElem(e, b), ExprType(b, t), let Some(el) = elem(t),
         //     (!Flag(only) or held(t).is_none()).
@@ -1551,6 +1557,8 @@ pub(super) fn solve(
     for &(e, n) in inp.e_name.iter().filter(|(e, _)| needed(e)) {
         let outside = match k.go || k.dart {
             true => inp.pkg_out.contains(&e),
+            // Rust: a module's name is no value, so a receiver written like it is a local.
+            false if k.trait_supers && !is_type_name(ty_name(e, n)) => false,
             false => imported(e, n) && !set(&type_decl, n) && !own_const.contains(&e),
         };
         if bare_name(e) && outside {

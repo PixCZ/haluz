@@ -763,7 +763,7 @@ impl<'a> Homes<'a> {
     }
 
     /// The loaded files of module path `segs` written in file `fi`.
-    fn module_files(&self, fi: usize, segs: &[&str]) -> Vec<usize> {
+    pub(super) fn module_files(&self, fi: usize, segs: &[&str]) -> Vec<usize> {
         // shortcut: a crate-root re-export (`pub extern crate grep_searcher as searcher;`) is
         // not followed, so `grep::searcher::T` stays probable; follow it when the loader also
         // loads the crate roots a path names.
@@ -773,7 +773,13 @@ impl<'a> Homes<'a> {
                 d.push(s);
             }
             let cands = match rest.is_empty() {
-                true => vec![d.join("mod.rs"), d.join("lib.rs"), d.join("main.rs")],
+                // `super` of `shapes/circle.rs` is `shapes.rs` too.
+                true => vec![
+                    d.join("mod.rs"),
+                    d.join("lib.rs"),
+                    d.join("main.rs"),
+                    d.with_extension("rs"),
+                ],
                 false => vec![d.with_extension("rs"), d.join("mod.rs")],
             };
             cands.iter().filter_map(|c| self.loaded(c)).collect()
@@ -943,7 +949,7 @@ impl<'a> Homes<'a> {
     }
 
     /// The imports of `fi` naming `n`, in order.
-    fn imports_of(&self, fi: usize, n: &str) -> &[&'a Import] {
+    pub(super) fn imports_of(&self, fi: usize, n: &str) -> &[&'a Import] {
         (self.imports.get(fi).and_then(|m| m.get(n))).map_or(&[], Vec::as_slice)
     }
 
