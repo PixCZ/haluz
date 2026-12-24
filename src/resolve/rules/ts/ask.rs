@@ -28,6 +28,61 @@ pub(in crate::resolve) struct Answer {
     pub(in crate::resolve) how: String,
 }
 
+/// What a written name (`errors.NotFound`, `new Svc`, `save` as a value) stands for.
+#[derive(Clone)]
+pub(in crate::resolve) enum Meant {
+    /// Classes and functions of the repository: the file and the start of each.
+    Decl(Vec<(PathBuf, usize)>),
+    /// Something else for sure: a package's, the runtime's, a value.
+    Other,
+    /// A variable or parameter of unknown value.
+    Local,
+    /// An import that leads to no declaration in sight.
+    Unknown,
+    /// Nothing in sight binds the name.
+    Unbound,
+}
+
+/// A round over `asks`: an answer for each and what the round lacked. `done` keeps the answers
+/// that lacked nothing.
+pub(in crate::resolve) type Round<T> = for<'a> fn(
+    &'a [(&'a FileFacts, &'a str)],
+    &'a Binds,
+    &'a HashSet<String>,
+    &'a [Ask],
+    &mut [Option<Option<T>>],
+) -> (Vec<Option<T>>, HashSet<Need>);
+
+/// What the receivers of `asks` stand for.
+pub(in crate::resolve) fn meanings<'a>(
+    files: &'a [(&'a FileFacts, &'a str)],
+    binds: &'a Binds,
+    asked: &'a HashSet<String>,
+    asks: &'a [Ask],
+    done: &mut [Option<Option<Meant>>],
+) -> (Vec<Option<Meant>>, HashSet<Need>) {
+    let mut ts = Ts::new(files, binds, asked, "");
+    let mut out = Vec::new();
+    for ((path, site), done) in asks.iter().zip(done) {
+        if done.is_none() {
+            let before = ts.lacked;
+            let a = (site.receiver.as_ref())
+                .zip(ts.index.get(path.as_path()).copied())
+                .map(|(e, fi)| {
+                    let at = ts.stands(fi, site);
+                    ts.meant_by(e, at)
+                });
+            if ts.lacked > before {
+                out.push(a);
+                continue;
+            }
+            *done = Some(a);
+        }
+        out.push(done.clone().flatten());
+    }
+    (out, ts.needs)
+}
+
 /// Types the receivers of `asks`, each with the member its site names (none: the value's own
 /// type), and says what the round lacked. `done` keeps the answers that lacked nothing.
 pub(in crate::resolve) fn types<'a>(
@@ -62,6 +117,63 @@ pub(in crate::resolve) fn types<'a>(
 }
 
 impl Ts<'_> {
+    fn meant_by(&mut self, e: &ReceiverExpr, at: At) -> Meant {
+        let (root, made) = match e {
+            ReceiverExpr::Ident(n) => (n.as_str(), false),
+            ReceiverExpr::FieldChain(v) => (v.first().map_or("", String::as_str), false),
+            ReceiverExpr::Constructed(t) => (t.split(['.', '<']).next().unwrap_or(t), true),
+            _ => return Meant::Local,
+        };
+        if let Some((t, _)) = self.expr(e, at) {
+            let parts = match self.norm(&t) {
+                Ty::Union(v) | Ty::Computed(v) | Ty::Inter(v) => v,
+                t => vec![t],
+            };
+            let mut found = Vec::new();
+            let mut unknown = false;
+            for p in parts {
+                match self.norm(&p) {
+                    // A class is named, an instance is made.
+                    Ty::Static(d) if !made => found.extend(self.places(d)),
+                    Ty::Inst(d, _) if made => found.extend(self.places(d)),
+                    Ty::Fun(f, s, _) => {
+                        let s = &self.facts(f).symbols[s];
+                        found.push((self.facts(f).path.clone(), s.span.start_byte));
+                    }
+                    Ty::Any | Ty::Foreign(_) => unknown = true,
+                    _ => {}
+                }
+            }
+            if !found.is_empty() {
+                return Meant::Decl(found);
+            }
+            if !unknown {
+                return Meant::Other;
+            }
+        }
+        match self.bound(root, at) {
+            Bind::Local => Meant::Local,
+            Bind::External | Bind::Import => match self.import(at.f, root) {
+                Some((spec, orig)) if self.bind(at.f, spec, orig).foreign => Meant::Other,
+                _ => Meant::Unknown,
+            },
+            // A module-level variable of unknown value.
+            Bind::None if self.value(root, at).is_some() => Meant::Local,
+            Bind::None if lib::is_value(root) || lib::is_global(root) => Meant::Other,
+            Bind::None => Meant::Unbound,
+        }
+    }
+
+    /// Where the parts of a declaration are written.
+    fn places(&self, d: usize) -> Vec<(PathBuf, usize)> {
+        (self.decls[d].parts.iter())
+            .map(|(f, i)| {
+                let f = self.facts(*f);
+                (f.path.clone(), f.types[*i].span.start_byte)
+            })
+            .collect()
+    }
+
     /// `import { fireEvent } from "pkg"`: known by its name only.
     fn outside_name(&mut self, recv: &ReceiverExpr, at: At) -> Option<Answer> {
         let ReceiverExpr::Ident(n) = recv else {

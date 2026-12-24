@@ -258,9 +258,16 @@ fn collect_top_level_var(lang: LangId, node: Node<'_>, src: &[u8], out: &mut Vec
         }
         // CommonJS `exports.LIMIT = 5`, `module.exports.LIMIT = 5`.
         (LangId::TypeScript | LangId::JavaScript, "assignment_expression") => {
+            // `exports.f = function () {}` is already a function symbol.
+            let is_fn = (node.child_by_field_name("right")).is_some_and(|r| {
+                matches!(
+                    r.kind(),
+                    "arrow_function" | "function_expression" | "generator_function"
+                )
+            });
             if let Some(name) = node
                 .child_by_field_name("left")
-                .filter(|l| l.kind() == "member_expression")
+                .filter(|l| l.kind() == "member_expression" && !is_fn)
                 .filter(|l| {
                     l.child_by_field_name("object")
                         .is_some_and(|o| matches!(node_text(o, src), "exports" | "module.exports"))
@@ -287,7 +294,10 @@ fn collect_top_level_var(lang: LangId, node: Node<'_>, src: &[u8], out: &mut Vec
                 let is_fn = d.child_by_field_name("value").is_some_and(|v| {
                     matches!(
                         v.kind(),
-                        "arrow_function" | "function_expression" | "function"
+                        "arrow_function"
+                            | "function_expression"
+                            | "generator_function"
+                            | "function"
                     )
                 });
                 if let Some(name) = d

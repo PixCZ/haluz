@@ -484,6 +484,13 @@ impl<'a> Ts<'a> {
             _ => None,
         };
         let Some(m) = self.member(t, q.symbol) else {
+            // `var app = function () {}; mixin(app, proto)`: JavaScript's functions take members.
+            if let Ty::Fun(f, ..) = t
+                && self.facts(*f).lang == LangId::JavaScript
+                && !matches!(q.symbol, "bind" | "call" | "apply")
+            {
+                return self.unknown(q);
+            }
             return match (d, q.owner) {
                 // No declaration in sight has it: the type may be extended out of sight.
                 (Some(d), None) => probable(&format!("{} ({how})", self.decls[d].name)),

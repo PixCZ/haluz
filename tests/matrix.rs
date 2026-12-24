@@ -18826,6 +18826,218 @@ export function k() {
         ],
     },
     Case {
+        lang: "js-local-and-package-names-are-not-the-queried",
+        files: &[
+            (
+                "lib/fetch-data.js",
+                r#"async function fetchData(q) { return q; }
+module.exports = fetchData;
+"#,
+            ),
+            (
+                "ctl.js",
+                r#"const fetchData = require('./lib/fetch-data');
+function run() { return wrap(fetchData); } // required
+module.exports = run;
+"#,
+            ),
+            (
+                "lib/index.js",
+                "module.exports = { fetchData: require('./fetch-data') };\n",
+            ),
+            (
+                "page.js",
+                r#"const data = require('./lib/index');
+data.fetchData(1); // through an index
+"#,
+            ),
+            (
+                "other.js",
+                r#"function b() { const fetchData = {}; return use(fetchData); } // local object
+const errors = require('@some/errors');
+function f() { throw new errors.NotFoundError('x'); } // package class
+function post() {}
+function show({ post }) { return use(post); } // destructured parameter
+"#,
+            ),
+            (
+                "t.test.js",
+                r#"class NotFoundError extends Error {}
+it('x', () => { throw new NotFoundError('y'); }); // own class
+"#,
+            ),
+        ],
+        checks: &[
+            Has("fetchData", "// required", "exact: function ref"),
+            Has("fetchData", "// through an index", "exact"),
+            Not("fetchData", "// local object", ""),
+            Not("NotFoundError", "// package class", "exact"),
+            Not("post", "// destructured parameter", ""),
+            InTests("NotFoundError", "// own class"),
+        ],
+    },
+    Case {
+        lang: "js-function-expressions-are-definitions",
+        files: &[
+            (
+                "a.js",
+                r#"const f1 = function () { return 1; };
+const obj = {};
+obj.m1 = function () { return f1(); }; // in m1
+function K() {}
+K.stat = function stat() {};
+function outer() {
+  const inner = (x) => x + 1;
+  return inner(2); // nested arrow
+}
+obj.m1(); // member
+K.stat(); // static
+const app = function () { app.run(); }; // members mixed in
+"#,
+            ),
+            (
+                "b.js",
+                r#"module.exports = function bmain(req) { return helper(req); }; // in bmain
+function helper(x) { return x; }
+"#,
+            ),
+            (
+                "api.js",
+                "module.exports = class Api { go() {} };\nconst proto = { run() {} };\n",
+            ),
+            (
+                "c.js",
+                r#"const bmain = require('./b');
+const Api = require('./api');
+bmain(1); // required fn
+new Api().go(); // required class
+"#,
+            ),
+        ],
+        checks: &[
+            Def("f1", "const f1 = function"),
+            Has("f1", "// in m1", "exact"),
+            Def("m1", "obj.m1 = function"),
+            Has("m1", "// member", "exact"),
+            Has("K.stat", "// static", "exact"),
+            Has("run", "// members mixed in", "unresolved"),
+            Def("inner", "const inner"),
+            Has("inner", "// nested arrow", "exact"),
+            Def("bmain", "module.exports = function bmain"),
+            Has("bmain", "// required fn", "exact"),
+            Has("helper", "// in bmain", "exact"),
+            Def("Api", "type Api"),
+            Has("Api.go", "// required class", "exact"),
+        ],
+    },
+    Case {
+        lang: "js-inline-module-exports-members",
+        files: &[
+            (
+                "m.js",
+                "module.exports = {\n  go() {},\n  stop: function () {},\n  halt: () => 1\n};\n",
+            ),
+            (
+                "use.js",
+                r#"const m = require('./m');
+const { go } = require('./m');
+m.go(); // method
+m.stop(); // function
+m.halt(); // arrow
+go(); // destructured
+"#,
+            ),
+            ("n.js", "module.exports = { go() {} };\n"),
+        ],
+        checks: &[
+            Has("go", "// method", "exact"),
+            Has("go", "// destructured", "exact"),
+            Has("stop", "// function", "exact"),
+            Has("halt", "// arrow", "exact"),
+        ],
+    },
+    Case {
+        lang: "js-variable-assigned-later",
+        files: &[
+            (
+                "svc.js",
+                "class Svc { handle() {} }\nmodule.exports = Svc;\n",
+            ),
+            (
+                "s.test.js",
+                r#"const Svc = require('./svc');
+describe('s', () => {
+  let service;
+  beforeEach(() => { service = new Svc(); });
+  it('a', () => { service.handle(); }); // hook
+});
+"#,
+            ),
+            (
+                "lazy.js",
+                r#"const Svc = require('./svc');
+let one = null;
+function init() { one = new Svc(); }
+function use() { one.handle(); } // module variable
+"#,
+            ),
+        ],
+        checks: &[
+            InTests("Svc.handle", "// hook"),
+            Has("Svc.handle", "// module variable", "exact"),
+        ],
+    },
+    Case {
+        lang: "js-calls-in-fields-defaults-and-bound-methods",
+        files: &[(
+            "p.js",
+            r#"function pick() { return 1; }
+class Page {
+  constructor() { this.onLoad = this.onLoad.bind(this); } // bound
+  onLoad() {}
+  label() {}
+  show = () => { this.label(); }; // arrow field
+  size(n = pick()) { return n; } // default value
+}
+"#,
+        )],
+        checks: &[
+            Has("Page.onLoad", "// bound", "exact"),
+            Has("Page.label", "// arrow field", "exact"),
+            Has("pick", "// default value", "exact"),
+        ],
+    },
+    Case {
+        lang: "js-class-used-as-a-value",
+        files: &[
+            (
+                "page.jsx",
+                "export default class SigninPage { render() {} }\n",
+            ),
+            (
+                "app.jsx",
+                r#"import SigninPage from './page';
+import { Other } from 'pkg';
+export const pages = { signin: SigninPage }; // in an object
+export const App = () => <SigninPage a="1" />; // element
+register(SigninPage); // argument
+export const is = (x) => x instanceof SigninPage; // instanceof
+"#,
+            ),
+            (
+                "pkg.jsx",
+                "import { SigninPage } from 'pkg';\nexport const A = () => <SigninPage />; // package element\n",
+            ),
+        ],
+        checks: &[
+            Has("SigninPage", "// in an object", "exact"),
+            Has("SigninPage", "// element", "exact"),
+            Has("SigninPage", "// argument", "exact"),
+            Has("SigninPage", "// instanceof", "exact"),
+            Not("SigninPage", "// package element", "exact"),
+        ],
+    },
+    Case {
         lang: "vue-script-setup-state",
         files: &[
             (

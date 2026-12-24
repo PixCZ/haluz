@@ -2,7 +2,7 @@
 //! module specifier names: a file, a tsconfig alias, a workspace package or a registry one.
 
 use super::origin::npm_package_name;
-use super::rules::ts::{self, Bound, Need};
+use super::rules::ts::{self, Bound, Meant, Need};
 use super::session::{MAX_RULE_FILES, MAX_RULE_ROUNDS, Places, RuleRow};
 use super::*;
 use crate::search::{cached_source_files, open_scan_cache, scan_cached};
@@ -68,18 +68,163 @@ impl QuerySession {
 
     /// The types of the receivers of `asks`, as `rule_type` gives them: (type, how).
     pub(super) fn ts_types(&mut self, asks: &[rules::Ask]) -> Vec<Option<(String, String)>> {
+        let found = self.ts_asked(asks, ts::types);
+        (asks.iter().zip(found))
+            .map(|((p, _), a)| Some(self.ts_typed(p, a?)))
+            .collect()
+    }
+
+    /// What the names used as values in `asks` stand for.
+    pub(super) fn ts_meanings(&mut self, asks: &[rules::Ask]) -> Vec<Option<Meant>> {
+        match asks.is_empty() {
+            true => Vec::new(),
+            false => self.ts_asked(asks, ts::meanings),
+        }
+    }
+
+    /// Settles by the rules which `new X`, static calls and values named after the class
+    /// `ident` are the queried ones', and adds its uses as a value (`<X />`, `[X]`).
+    pub(super) fn ts_class_uses(
+        &mut self,
+        candidates: &[PathBuf],
+        ident: &str,
+        defs: &[(PathBuf, TypeDef)],
+        usages: &mut Vec<MatchedCall>,
+    ) {
+        let ident_expr = |s: &CallSite| match &s.receiver {
+            None => Some(ReceiverExpr::Ident(s.callee_name.clone())),
+            Some(ReceiverExpr::Ident(o)) => {
+                let path = vec![o.clone(), s.callee_name.clone()];
+                Some(ReceiverExpr::FieldChain(path))
+            }
+            Some(ReceiverExpr::FieldChain(v)) => {
+                let mut path = v.clone();
+                path.push(s.callee_name.clone());
+                Some(ReceiverExpr::FieldChain(path))
+            }
+            _ => None,
+        };
+        let mut asks: Vec<rules::Ask> = Vec::new();
+        // Whether the ask is of a value, which no usage lists yet.
+        let mut values = Vec::new();
+        for path in candidates {
+            let Some(f) = self.files.get(path).filter(|f| f.lang.is_ts_js()) else {
+                continue;
+            };
+            let src = self.sources.get(path).map_or("", String::as_str);
+            let named = |n: &str| {
+                n == ident
+                    || (f.imports.iter()).any(|i| i.local_name == n && i.original_name == ident)
+            };
+            let mut ask = |site: &CallSite, e: Option<ReceiverExpr>, value| {
+                if let Some(e) = e {
+                    let site = CallSite {
+                        receiver: Some(e),
+                        ..site.clone()
+                    };
+                    asks.push((path.clone(), site));
+                    values.push(value);
+                }
+            };
+            for c in &f.calls {
+                match &c.receiver {
+                    None if named(&c.callee_name) => {
+                        let made = (src.get(c.byte_offset..))
+                            .and_then(|s| s.strip_prefix("new"))
+                            .and_then(|s| s.trim_start().split(['(', ';', ')', ',', '\n']).next())
+                            .map(|t| ReceiverExpr::Constructed(t.trim().to_string()));
+                        // `super(..)` calls the class as the `extends` clause names it.
+                        let made = made.or_else(|| {
+                            let class = c.enclosing_type.as_deref()?;
+                            let t = f.types.iter().find(|t| t.name == class)?;
+                            let up = (t.supertypes.iter())
+                                .find(|s| normalize_type_name(s) == c.callee_name)?;
+                            Some(ReceiverExpr::Constructed(up.clone()))
+                        });
+                        ask(c, made, false);
+                    }
+                    Some(ReceiverExpr::Ident(n)) if named(n) => ask(c, c.receiver.clone(), false),
+                    _ => {}
+                }
+            }
+            for r in f.method_refs.iter().filter(|r| named(&r.callee_name)) {
+                ask(r, ident_expr(r), true);
+            }
+        }
+        let is_def = |(p, at): &(PathBuf, usize)| {
+            (defs.iter()).any(|(q, t)| q == p && t.span.start_byte == *at)
+        };
+        // Of several on a line, the surest.
+        let mut lines: BTreeMap<(PathBuf, usize), Option<Confidence>> = BTreeMap::new();
+        let mut added = Vec::new();
+        for (((path, site), value), m) in asks.iter().zip(values).zip(self.ts_meanings(&asks)) {
+            let conf = match m {
+                Some(Meant::Decl(v)) if v.iter().any(is_def) => Some(Confidence::Exact),
+                Some(Meant::Decl(_) | Meant::Other) => None,
+                Some(Meant::Local) if value => None,
+                Some(Meant::Unbound) if !value => Some(Confidence::Exact),
+                _ => Some(Confidence::Probable),
+            };
+            let key = (path.clone(), site.line);
+            if value {
+                if let Some(conf) = conf {
+                    added.push((key, site, conf));
+                }
+                continue;
+            }
+            let best = lines.entry(key).or_insert(conf);
+            *best = match (*best, conf) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+        }
+        usages.retain_mut(|u| {
+            let judged = matches!(u.reason.as_str(), "new" | "static");
+            // A row of `next(\n new X())` stands on the line of the call: that `new` follows.
+            let at = lines.range((u.path.clone(), u.line)..).next();
+            match at
+                .filter(|((p, _), _)| judged && *p == u.path)
+                .map(|(_, c)| c)
+            {
+                Some(Some(conf)) => {
+                    u.confidence = *conf;
+                    true
+                }
+                Some(None) => false,
+                None => true,
+            }
+        });
+        for ((path, line), site, conf) in added {
+            if usages.iter().any(|u| u.path == path && u.line == line) {
+                continue;
+            }
+            let Some(f) = self.files.get(&path) else {
+                continue;
+            };
+            usages.push(MatchedCall {
+                line,
+                enclosing: enclosing_label(f, site),
+                confidence: conf,
+                reason: "class ref".to_string(),
+                snippet: self.call_snippet(&path, site.byte_offset, line),
+                sort_rank: 3,
+                arity: None,
+                path,
+            });
+        }
+    }
+
+    fn ts_asked<T: Clone>(&mut self, asks: &[rules::Ask], solve: ts::Round<T>) -> Vec<Option<T>> {
         self.ts_scan();
         let mut asked: HashSet<String> = HashSet::new();
         let mut done = vec![None; asks.len()];
         let first = self.files.len();
         for round in 1.. {
             let facts = self.ts_facts();
-            let (found, needs) = ts::types(&facts, &self.ts_binds, &asked, asks, &mut done);
+            let (found, needs) = solve(&facts, &self.ts_binds, &asked, asks, &mut done);
             let full = round >= MAX_RULE_ROUNDS || self.files.len() - first >= MAX_RULE_FILES;
             if needs.is_empty() || full {
-                return (asks.iter().zip(found))
-                    .map(|((p, _), a)| Some(self.ts_typed(p, a?)))
-                    .collect();
+                return found;
             }
             self.ts_load(needs, &mut asked);
         }

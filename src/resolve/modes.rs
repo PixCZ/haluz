@@ -82,6 +82,7 @@ impl QuerySession {
             sym_defs.retain(|d| d.def.kind != SymbolKind::Test);
             candidates.extend(self.mapper_xml_files(&candidates, ident));
             let mut usages = self.collect_type_usages(&candidates, ident);
+            self.ts_class_uses(&candidates, ident, &type_defs, &mut usages);
             let classes: Vec<(PathBuf, usize)> = (type_defs.iter())
                 .filter(|(p, _)| self.files.get(p).is_some_and(|f| f.lang == LangId::Python))
                 .map(|(p, t)| (p.clone(), t.span.start_byte))

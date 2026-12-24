@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -69,6 +69,7 @@ pub const TS_NAMESPACE: &str = "namespace ";
 fn extract_ts_js(lang: LangId, path: &Path, source: &[u8], tree: &Tree) -> FileFacts {
     let mut facts = FileFacts::empty(path, lang);
     walk(tree.root_node(), source, None, None, &mut facts);
+    late_values(tree.root_node(), source, &mut facts);
     name_computed_calls(tree.root_node(), source, &mut facts);
     facts
 }
@@ -503,7 +504,7 @@ fn walk(
             let sig = compact_signature(src, node, body.map(|b| b.start_byte()));
             let bodiless = if body.is_none() { MOD_NO_BODY } else { 0 };
             let decl = Decl {
-                modifiers: exported(node) | bodiless | member_modifiers(node, src),
+                modifiers: exported(node, src) | bodiless | member_modifiers(node, src),
                 type_params: decl_type_params(node.child_by_field_name("type_parameters"), src),
                 written_params: written_ts_params(node, src),
                 ..Decl::default()
@@ -528,6 +529,9 @@ fn walk(
                 locals,
                 decl,
             });
+            if let Some(p) = node.child_by_field_name("parameters") {
+                walk_defaults(p, src, cur_type, Some(sym_idx), facts);
+            }
             if let Some(b) = body {
                 walk(b, src, cur_type, Some(sym_idx), facts);
             }
@@ -538,20 +542,17 @@ fn walk(
         "public_field_definition" | "field_definition" | "pair"
             if cur_sym.is_none()
                 && (cur_type.is_some() || node.kind() == "pair")
-                && node.child_by_field_name("value").is_some_and(|v| {
-                    matches!(v.kind(), "arrow_function" | "function_expression")
-                }) =>
+                && node.child_by_field_name("value").is_some_and(is_fn_value) =>
         {
             let (Some(name_node), Some(val)) = (
-                node.child_by_field_name(if node.kind() == "pair" { "key" } else { "name" }),
+                // JavaScript's `field_definition` names it `property`.
+                (["key", "name", "property"].iter()).find_map(|f| node.child_by_field_name(f)),
                 node.child_by_field_name("value"),
             ) else {
                 return;
             };
-            let owner = cur_type.filter(|_| {
-                node.kind() != "pair"
-                    || (facts.lang == LangId::TypeScript && is_const_object_member(node, src))
-            });
+            let owner =
+                cur_type.filter(|_| node.kind() != "pair" || is_const_object_member(node, src));
             let name = node_text(name_node, src).trim_matches(['\'', '"']);
             function_member(node, name, val, src, (owner, cur_type), facts);
             return;
@@ -583,7 +584,7 @@ fn walk(
                 && let Some(right) = node.child_by_field_name("right")
                 && let Some(proto_owner) = extract_prototype_owner(left, src)
             {
-                let function = matches!(right.kind(), "arrow_function" | "function_expression");
+                let function = is_fn_value(right);
                 if let Some(name) = left.child_by_field_name("property").filter(|_| function) {
                     let (name, owner) = (node_text(name, src), Some(proto_owner.as_str()));
                     function_member(node, name, right, src, (owner, owner), facts);
@@ -592,8 +593,49 @@ fn walk(
                 walk(right, src, Some(&proto_owner), cur_sym, facts);
                 return;
             }
+            // `exports.f = function`, `app.use = function`, `module.exports = function f`.
+            if let (None, Some(left), Some(right)) = (
+                cur_sym,
+                node.child_by_field_name("left"),
+                node.child_by_field_name("right")
+                    .filter(|r| is_fn_value(*r)),
+            ) {
+                let object = left.child_by_field_name("object");
+                let member = (left.child_by_field_name("property"))
+                    .zip(object)
+                    .filter(|_| {
+                        left.kind() == "member_expression" && !is_module_exports(left, src)
+                    });
+                if let Some((name, object)) = member {
+                    let name = node_text(name, src);
+                    if is_module_exports(object, src) {
+                        function_member(node, name, right, src, (None, cur_type), facts);
+                        return;
+                    }
+                    if object.kind() == "identifier" {
+                        let owner = Some(node_text(object, src));
+                        let idx = facts.symbols.len();
+                        function_member(node, name, right, src, (owner, owner), facts);
+                        if let Some(s) = facts.symbols.get_mut(idx) {
+                            s.decl.modifiers |= MOD_STATIC;
+                        }
+                        return;
+                    }
+                } else if is_module_exports(left, src)
+                    && let Some(name) = right.child_by_field_name("name")
+                {
+                    let name = node_text(name, src);
+                    function_member(node, name, right, src, (None, cur_type), facts);
+                    return;
+                }
+            }
             if let Some(v) = node.child_by_field_name("right") {
-                value_ref(v, false, src, cur_type, cur_sym, facts);
+                let export = node.child_by_field_name("left").is_some_and(|l| {
+                    is_module_exports(l, src)
+                        || (l.child_by_field_name("object"))
+                            .is_some_and(|o| is_module_exports(o, src))
+                });
+                value_ref(v, !export, src, cur_type, cur_sym, facts);
             }
             if let (Some(sym_idx), Some(left), Some(right)) = (
                 cur_sym,
@@ -706,23 +748,22 @@ fn walk(
             extract_var_decls(node, src, cur_type, cur_sym, facts);
             if cur_sym.is_none() {
                 extract_requires(node, src, facts);
-                // Arrow-function bodies were walked as their own symbols above; walking them
-                // again here would list each call twice, once as `<top-level>`.
-                for d in named(node) {
-                    let is_fn_def = d
-                        .child_by_field_name("value")
-                        .is_some_and(|v| v.kind() == "arrow_function");
-                    if is_fn_def {
-                        continue;
-                    }
-                    if let Some((name, obj)) = ts_const_object_literal(node, d, src, facts.lang) {
-                        walk_const_object(obj, &name, src, cur_type, facts);
-                    } else {
-                        walk(d, src, cur_type, cur_sym, facts);
-                    }
-                }
-                return;
             }
+            // Function bodies were walked as their own symbols above; walking them again here
+            // would list each call twice, once in the function around.
+            for d in named(node) {
+                if d.child_by_field_name("value").is_some_and(is_fn_value) {
+                    continue;
+                }
+                if cur_sym.is_none()
+                    && let Some((name, obj)) = const_object_literal(node, d, src)
+                {
+                    walk_const_object(obj, &name, src, cur_type, facts);
+                } else {
+                    walk(d, src, cur_type, cur_sym, facts);
+                }
+            }
+            return;
         }
         // `for (const s of xs)`: `s` is an element of `xs` (`for ... in` yields keys).
         "for_in_statement" => {
@@ -960,6 +1001,15 @@ fn walk(
                     value_ref(a, true, src, cur_type, cur_sym, facts);
                 }
             }
+            // `el.on('x', this.onClick.bind(this))`, `save.call(null, x)`.
+            if let Some(f) = node.child_by_field_name("function")
+                && f.kind() == "member_expression"
+                && f.child_by_field_name("property")
+                    .is_some_and(|p| matches!(node_text(p, src), "bind" | "call" | "apply"))
+                && let Some(of) = f.child_by_field_name("object")
+            {
+                value_ref(of, true, src, cur_type, cur_sym, facts);
+            }
             // `describe(...)`/`test(...)` blocks, also the `it(...)` nested in one, become a test
             // scope so their locals resolve and their calls count as tests.
             let in_test_scope = cur_sym.is_none()
@@ -1038,16 +1088,52 @@ fn walk(
                 return;
             }
         }
-        // `const f = s.save`, `{ onClick: this.handle }`, JSX
-        // `onClick={this.handle}`; a bare identifier there is too often a plain value.
+        // `const f = s.save`, `{ onClick: this.handle }`; what a bare identifier there is, the
+        // rules tell.
         "variable_declarator" | "pair" => {
             if let Some(v) = node.child_by_field_name("value") {
-                value_ref(v, false, src, cur_type, cur_sym, facts);
+                let export = node.parent().is_some_and(|o| is_exported_object(o, src));
+                value_ref(v, !export, src, cur_type, cur_sym, facts);
             }
         }
-        "jsx_expression" => {
-            if let Some(v) = node.named_child(0) {
-                value_ref(v, false, src, cur_type, cur_sym, facts);
+        "shorthand_property_identifier" => {
+            if !node.parent().is_some_and(|o| is_exported_object(o, src)) {
+                value_ref(node, true, src, cur_type, cur_sym, facts);
+            }
+        }
+        // JSX `onClick={this.handle}`, `[auth, log]`, `return Page`.
+        "jsx_expression" | "array" | "return_statement" => {
+            for v in named(node) {
+                value_ref(v, true, src, cur_type, cur_sym, facts);
+            }
+        }
+        "ternary_expression" => {
+            for v in ["consequence", "alternative"] {
+                if let Some(v) = node.child_by_field_name(v) {
+                    value_ref(v, true, src, cur_type, cur_sym, facts);
+                }
+            }
+        }
+        // `e instanceof NotFound`, `given || fallback`.
+        "binary_expression" => {
+            if let (Some(op), Some(v)) = (
+                node.child_by_field_name("operator"),
+                node.child_by_field_name("right"),
+            ) && matches!(op.kind(), "instanceof" | "||" | "??" | "&&")
+            {
+                value_ref(v, true, src, cur_type, cur_sym, facts);
+            }
+        }
+        // `Model.table`: a static member read; a call of one is a call site.
+        "member_expression" => {
+            let called = (node.parent())
+                .is_some_and(|p| matches!(p.kind(), "call_expression" | "new_expression"));
+            if !called
+                && let Some(of) = node.child_by_field_name("object")
+                && of.kind() == "identifier"
+                && node_text(of, src).starts_with(char::is_uppercase)
+            {
+                value_ref(of, true, src, cur_type, cur_sym, facts);
             }
         }
         // `<Button />`, `<Ui.Card>` use a component; lowercase `<div>` is an intrinsic element.
@@ -1096,6 +1182,9 @@ fn walk(
             facts
                 .calls
                 .extend(constructor_call(node, ty, args, src, cur_type, cur_sym));
+            for a in (node.child_by_field_name("arguments").map(named)).unwrap_or_default() {
+                value_ref(a, true, src, cur_type, cur_sym, facts);
+            }
         }
         _ => {}
     }
@@ -1134,10 +1223,186 @@ fn value_ref(
                 .and_then(|o| parse_receiver(o, src));
             method_ref(v, name, receiver, src, cur_type, cur_sym)
         }),
-        "identifier" if allow_ident => Some(method_ref(v, v, None, src, cur_type, cur_sym)),
+        "identifier" | "shorthand_property_identifier"
+            if allow_ident && !(cur_sym.is_none() && bound_inside(v, src)) =>
+        {
+            Some(method_ref(v, v, None, src, cur_type, cur_sym))
+        }
         _ => None,
     };
     facts.method_refs.extend(site);
+}
+
+/// Whether a function or a block around a name in module-level code declares it: such code has
+/// no symbol to keep its locals.
+fn bound_inside(name: Node<'_>, src: &[u8]) -> bool {
+    let text = node_text(name, src);
+    std::iter::successors(name.parent(), |n| n.parent()).any(|n| {
+        let mut names = Vec::new();
+        let patterns = match n.kind() {
+            "statement_block" => (named(n).into_iter())
+                .filter(|d| d.kind().ends_with("_declaration"))
+                .flat_map(|d| match d.child_by_field_name("name") {
+                    Some(own) => vec![own],
+                    None => (named(d).into_iter())
+                        .filter_map(|v| v.child_by_field_name("name"))
+                        .collect(),
+                })
+                .collect(),
+            k if NESTED_FN_KINDS.contains(&k) => (n.child_by_field_name("parameters"))
+                .map(named)
+                .into_iter()
+                .flatten()
+                .map(|p| p.child_by_field_name("pattern").unwrap_or(p))
+                .chain(n.child_by_field_name("parameter"))
+                .collect(),
+            _ => Vec::new(),
+        };
+        for p in patterns {
+            pattern_names(p, src, &mut names);
+        }
+        names.iter().any(|n| n == text)
+    })
+}
+
+fn is_fn_value(v: Node<'_>) -> bool {
+    matches!(
+        v.kind(),
+        "arrow_function" | "function_expression" | "generator_function"
+    )
+}
+
+/// `module.exports` or `exports`.
+fn is_module_exports(n: Node<'_>, src: &[u8]) -> bool {
+    matches!(node_text(n, src), "module.exports" | "exports")
+}
+
+/// The object of `module.exports = { .. }`.
+fn is_exported_object(obj: Node<'_>, src: &[u8]) -> bool {
+    obj.kind() == "object"
+        && obj.parent().is_some_and(|p| {
+            p.kind() == "assignment_expression"
+                && (p.child_by_field_name("left")).is_some_and(|l| is_module_exports(l, src))
+        })
+}
+
+/// Walks the default values of parameters: `f(a = this.label(), { b = make() } = {})`.
+fn walk_defaults(
+    pattern: Node<'_>,
+    src: &[u8],
+    cur_type: Option<&str>,
+    cur_sym: Option<usize>,
+    facts: &mut FileFacts,
+) {
+    let value = match pattern.kind() {
+        "required_parameter" | "optional_parameter" => pattern.child_by_field_name("value"),
+        "assignment_pattern" | "object_assignment_pattern" => pattern.child_by_field_name("right"),
+        _ => None,
+    };
+    for c in named(pattern) {
+        if Some(c) == value {
+            walk(c, src, cur_type, cur_sym, facts);
+        } else if c.kind().ends_with("_pattern") || c.kind().ends_with("_parameter") {
+            walk_defaults(c, src, cur_type, cur_sym, facts);
+        }
+    }
+}
+
+/// `let svc; beforeEach(() => { svc = new Svc() })`: a variable declared without a value holds
+/// what the functions in its scope give it, each of them maybe.
+fn late_values(root: Node<'_>, src: &[u8], facts: &mut FileFacts) {
+    let empty: HashSet<String> = (facts.symbols.iter().flat_map(|s| &s.locals))
+        .chain(&facts.top_locals)
+        .filter(|b| b.source.is_null())
+        .map(|b| b.name.clone())
+        .collect();
+    if empty.is_empty() {
+        return;
+    }
+    // What each name is given: the assignment, the function around it, the value.
+    let mut given: HashMap<String, Vec<(Span, Span, TypeSource)>> = HashMap::new();
+    let mut todo = vec![(root, node_span(root))];
+    while let Some((n, func)) = todo.pop() {
+        let func = match NESTED_FN_KINDS.contains(&n.kind()) {
+            true => node_span(n),
+            false => func,
+        };
+        let assigned = matches!(
+            n.kind(),
+            "assignment_expression" | "augmented_assignment_expression" | "for_in_statement"
+        );
+        if let Some(left) = n.child_by_field_name("left").filter(|_| assigned) {
+            let mut names = Vec::new();
+            pattern_names(left, src, &mut names);
+            names.retain(|n| empty.contains(n));
+            for name in names {
+                // Read at the declaration: only a value that names no local means the same there.
+                let source = n
+                    .child_by_field_name("right")
+                    .filter(|_| left.kind() == "identifier" && n.kind() == "assignment_expression")
+                    .and_then(|r| infer_expr_source(r, src))
+                    .filter(|s| matches!(s, TypeSource::Constructed(_)) || class_scoped(s))
+                    .unwrap_or(TypeSource::Opaque);
+                given
+                    .entry(name)
+                    .or_default()
+                    .push((node_span(n), func, source));
+            }
+        }
+        let mut c = n.walk();
+        todo.extend(n.named_children(&mut c).map(|c| (c, func)));
+    }
+    if given.is_empty() {
+        return;
+    }
+    // By offset, to bisect: minified code gives one name thousands of values.
+    for v in given.values_mut() {
+        v.sort_by_key(|(at, _, _)| at.start_byte);
+    }
+    let holds = |s: &Span, at: usize| s.start_byte <= at && at < s.end_byte;
+    // Every binding of each name: its scope and, but for a parameter, where it is declared.
+    let mut all: HashMap<String, Vec<(Span, Option<usize>)>> = HashMap::new();
+    let bound = (facts.symbols.iter().flat_map(|s| &s.locals))
+        .chain(&facts.top_locals)
+        .map(|b| (&b.name, b.scope_span, Some(b.decl_byte)))
+        .chain(
+            (facts.symbols.iter()).flat_map(|s| s.params.iter().map(|p| (&p.name, s.span, None))),
+        )
+        .filter(|(n, ..)| given.contains_key(*n));
+    for (name, scope, decl) in bound {
+        all.entry(name.clone()).or_default().push((scope, decl));
+    }
+    for v in all.values_mut() {
+        v.sort_by_key(|(scope, _)| scope.start_byte);
+    }
+    // In a function, `reassign` follows the assignments beside the declaration.
+    let bindings = (facts.symbols.iter_mut().flat_map(|s| &mut s.locals))
+        .map(|b| (b, false))
+        .chain(facts.top_locals.iter_mut().map(|b| (b, true)))
+        .filter(|(b, _)| b.source.is_null());
+    for (b, top) in bindings {
+        let Some(given) = given.get(&b.name) else {
+            continue;
+        };
+        let all = all.get(&b.name).map_or(&[][..], Vec::as_slice);
+        let inner = all.partition_point(|(s, _)| s.start_byte <= b.scope_span.start_byte);
+        let hidden = |at: usize| {
+            (all[inner..].iter().take_while(|(s, _)| s.start_byte <= at)).any(|(s, decl)| {
+                holds(s, at)
+                    && decl.is_none_or(|d| {
+                        // An earlier assignment is no declaration.
+                        d < at && !given.iter().any(|(a, _, _)| a.end_byte == d)
+                    })
+            })
+        };
+        let from = given.partition_point(|(at, _, _)| at.start_byte < b.scope_span.start_byte);
+        let inside = (given[from..].iter()).take_while(|g| holds(&b.scope_span, g.0.start_byte));
+        for (at, func, source) in inside {
+            if (top || !holds(func, b.decl_byte)) && !hidden(at.start_byte) {
+                b.source = TypeSource::either(b.source.clone(), source.clone());
+            }
+        }
+    }
 }
 
 fn extract_imports(node: Node<'_>, src: &[u8], out: &mut Vec<Import>, ts: bool) {
@@ -1215,6 +1480,20 @@ fn dynamic_import_path(node: Node<'_>, src: &[u8]) -> Option<String> {
     })
 }
 
+/// The module `require('./calc')` names.
+fn required(value: Node<'_>, src: &[u8]) -> Option<String> {
+    let f = value.child_by_field_name("function")?;
+    let module = value.child_by_field_name("arguments")?.named_child(0)?;
+    (value.kind() == "call_expression"
+        && node_text(f, src) == "require"
+        && module.kind() == "string")
+        .then(|| {
+            node_text(module, src)
+                .trim_matches(['"', '\'', '`'])
+                .to_string()
+        })
+}
+
 /// `const { RATE, b: c } = require('./calc')`, `const calc = require('./calc')`.
 fn extract_requires(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
     for d in named(node) {
@@ -1232,17 +1511,9 @@ fn extract_requires(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
             Some(_) => value.child_by_field_name("object").unwrap_or(value),
             None => value,
         };
-        let module = (value.kind() == "call_expression"
-            && value
-                .child_by_field_name("function")
-                .is_some_and(|f| node_text(f, src) == "require"))
-        .then(|| value.child_by_field_name("arguments")?.named_child(0))
-        .flatten()
-        .filter(|a| a.kind() == "string");
-        let Some(module) = module else {
+        let Some(module_path) = required(value, src) else {
             continue;
         };
-        let module_path = node_text(module, src).trim_matches(['"', '\'', '`']);
         if name.kind() == "identifier" && member.is_none() {
             (facts.generics.ts_whole).push((node_text(name, src).to_string(), "*"));
         }
@@ -1250,7 +1521,7 @@ fn extract_requires(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
             facts.imports.push(Import {
                 local_name: node_text(local, src).to_string(),
                 original_name: node_text(orig, src).to_string(),
-                module_path: module_path.to_string(),
+                module_path: module_path.clone(),
             });
         };
         match name.kind() {
@@ -1487,20 +1758,15 @@ fn unwrap_satisfies_and_parens(mut node: Node<'_>) -> Node<'_> {
 
 fn is_const_object_fn_member(member: Node<'_>) -> bool {
     member.kind() == "method_definition"
-        || (member.kind() == "pair"
-            && member
-                .child_by_field_name("value")
-                .is_some_and(|v| matches!(v.kind(), "arrow_function" | "function_expression")))
+        || (member.kind() == "pair" && member.child_by_field_name("value").is_some_and(is_fn_value))
 }
 
-fn ts_const_object_literal<'a>(
+fn const_object_literal<'a>(
     decl_list: Node<'a>,
     declarator: Node<'a>,
     src: &[u8],
-    lang: LangId,
 ) -> Option<(String, Node<'a>)> {
-    if lang != LangId::TypeScript
-        || decl_list.kind() != "lexical_declaration"
+    if decl_list.kind() != "lexical_declaration"
         || !decl_list.child(0).is_some_and(|k| k.kind() == "const")
         || declarator.child_by_field_name("type").is_some()
     {
@@ -1609,11 +1875,11 @@ fn member_modifiers(node: Node<'_>, src: &[u8]) -> u16 {
         .fold(0, |a, b| a | b)
 }
 
-/// `MOD_PUBLIC` for a declaration under `export`.
-fn exported(node: Node<'_>) -> u16 {
+/// `MOD_PUBLIC` for a declaration under `export` and a function in `module.exports = { .. }`.
+fn exported(node: Node<'_>, src: &[u8]) -> u16 {
     match node
         .parent()
-        .is_some_and(|p| p.kind() == "export_statement")
+        .is_some_and(|p| p.kind() == "export_statement" || is_exported_object(p, src))
     {
         true => MOD_PUBLIC,
         false => 0,
@@ -1671,14 +1937,11 @@ fn extract_var_decls(
             continue;
         }
 
-        // Top-level or nested `const foo = (a: User) => ...` arrow function definitions.
-        if let Some(val) = value
-            && val.kind() == "arrow_function"
-            && cur_sym.is_none()
-        {
+        // Top-level or nested `const foo = (a: User) => ...`, `const foo = function () {..}`.
+        if let Some(val) = value.filter(|v| is_fn_value(*v)) {
             let name = node_text(name_node, src).to_string();
-            let params = val
-                .child_by_field_name("parameters")
+            let params_node = val.child_by_field_name("parameters");
+            let params = params_node
                 .map(|p| extract_params(p, src))
                 .unwrap_or_default();
             let body = val.child_by_field_name("body");
@@ -1687,28 +1950,32 @@ fn extract_var_decls(
                 .child_by_field_name("return_type")
                 .map(|t| TypeRef::from_raw(strip_type_colon(node_text(t, src))))
                 .or_else(|| body.and_then(|b| constructed_type(b, src)));
-            let sig = compact_signature(src, node, body.map(|b| b.start_byte()));
+            // `const a = () => 1, b = () => 2`: each its own.
+            let whole = if named(node).len() == 1 { node } else { child };
+            let sig = compact_signature(src, whole, body.map(|b| b.start_byte()));
             let idx = facts.symbols.len();
-            let mut locals = val
-                .child_by_field_name("parameters")
-                .map_or_else(Vec::new, |p| {
-                    destructured_param_locals(p, src, val.start_byte(), node_span(val))
-                });
-            locals.extend(return_local(return_type.is_none(), body, node, src));
+            let mut locals = params_node.map_or_else(Vec::new, |p| {
+                destructured_param_locals(p, src, val.start_byte(), node_span(val))
+            });
+            locals.extend(return_local(return_type.is_none(), body, whole, src));
             locals.extend(given_params(val, src));
             facts.symbols.push(SymbolDef {
                 name,
-                owner_type: cur_type.map(str::to_string),
+                owner_type: cur_type.filter(|_| cur_sym.is_none()).map(str::to_string),
                 trait_name: None,
                 kind: SymbolKind::Function,
                 params,
                 return_type,
                 signature: sig,
-                span: node_span(node),
+                span: node_span(whole),
                 locals,
-                decl: arrow_decl(val, exported(node), src),
+                decl: arrow_decl(val, exported(node, src), src),
             });
+            if let Some(p) = params_node {
+                walk_defaults(p, src, cur_type, Some(idx), facts);
+            }
             if let Some(b) = body {
+                value_ref(b, true, src, cur_type, Some(idx), facts);
                 walk(b, src, cur_type, Some(idx), facts);
             }
             continue;
@@ -1819,45 +2086,10 @@ fn extract_var_decls(
             }
             continue;
         }
-        // A local `const make = () => new Repo()`: its return under `make()`, a name no variable
-        // has.
-        if let (Some(val), Some(sym_idx)) =
-            (value.filter(|v| v.kind() == "arrow_function"), cur_sym)
-        {
-            let mut locals = Vec::new();
-            // The variable itself hides an outer function of its name.
-            if facts.lang == LangId::TypeScript && name_node.kind() == "identifier" {
-                locals.push(LocalBinding {
-                    name: node_text(name_node, src).to_string(),
-                    decl_byte: child.start_byte(),
-                    scope_span,
-                    source: TypeSource::Opaque,
-                });
-            }
-            let body = val.child_by_field_name("body");
-            let ret = match val.child_by_field_name("return_type") {
-                Some(t) => Some((
-                    val.start_byte(),
-                    TypeSource::Explicit(TypeRef::from_raw(strip_type_colon(node_text(t, src)))),
-                )),
-                None => body
-                    .and_then(|b| body_return(b, src))
-                    .map(|(e, s)| (e.start_byte(), s)),
-            };
-            let (decl_byte, source) = ret.unwrap_or((child.start_byte(), TypeSource::Opaque));
-            locals.push(LocalBinding {
-                name: format!("{}()", node_text(name_node, src)),
-                decl_byte,
-                scope_span,
-                source,
-            });
-            facts.symbols[sym_idx].locals.extend(locals);
-            continue;
-        }
         if name_node.kind() == "identifier" {
             let name = node_text(name_node, src).to_string();
             let const_obj = if cur_sym.is_none() {
-                ts_const_object_literal(node, child, src, facts.lang)
+                const_object_literal(node, child, src)
             } else {
                 None
             };
@@ -1869,16 +2101,11 @@ fn extract_var_decls(
                 match infer_expr_source(val, src) {
                     Some(s) => s,
                     // Of unknown type, it still hides an outer name.
-                    None if facts.lang == LangId::TypeScript && cur_sym.is_some() => {
-                        TypeSource::Opaque
-                    }
-                    None => continue,
+                    None => TypeSource::Opaque,
                 }
-            } else if cur_sym.is_some() {
+            } else {
                 // `let x;`: no value yet; what is assigned later decides.
                 TypeSource::Literal(PrimitiveType::Null)
-            } else {
-                continue;
             };
             let binding = LocalBinding {
                 name,
@@ -2268,16 +2495,41 @@ fn module_value(node: Node<'_>, src: &[u8], cur_sym: Option<usize>, facts: &mut 
     if value.kind() == "object" {
         for p in named(value) {
             let (key, to) = match p.kind() {
+                // `module.exports = { f() {}, g: () => {} }`: exported under its own name.
+                _ if is_const_object_fn_member(p) => {
+                    let key = (p.child_by_field_name("key")).or(p.child_by_field_name("name"));
+                    let key = key.map(|k| node_text(k, src).trim_matches(['"', '\'']).to_string());
+                    (facts.generics.ts_exports).extend(key.map(|k| (k.clone(), k)));
+                    continue;
+                }
                 "pair" => (p.child_by_field_name("key"), p.child_by_field_name("value")),
                 "shorthand_property_identifier" => (Some(p), Some(p)),
                 _ => continue,
             };
+            // `{ save: require('./save') }`: the module passed on under this name.
+            if let (Some(k), Some(module)) = (key, to.and_then(|v| required(v, src))) {
+                let name = node_text(k, src).to_string();
+                if !facts.imports.iter().any(|i| i.local_name == name) {
+                    (facts.generics.ts_exports).push((name.clone(), name.clone()));
+                    (facts.generics.ts_whole).push((name.clone(), "*"));
+                    facts.imports.push(Import {
+                        local_name: name.clone(),
+                        original_name: name,
+                        module_path: module,
+                    });
+                }
+                continue;
+            }
             if let (Some(k), Some(v)) = (key, to.filter(|v| v.kind().contains("identifier"))) {
                 let text = |n| node_text(n, src).to_string();
                 facts.generics.ts_exports.push((text(k), text(v)));
             }
         }
-    } else if let Some(source) = infer_expr_source(value, src) {
+    } else if let Some(source) = infer_expr_source(value, src).or_else(|| {
+        // `module.exports = function f() {}`.
+        let name = (value.child_by_field_name("name")).filter(|_| is_fn_value(value))?;
+        Some(TypeSource::Alias(node_text(name, src).to_string()))
+    }) {
         let mut root = node;
         while let Some(p) = root.parent() {
             root = p;
@@ -2310,7 +2562,9 @@ fn class_expr_name(node: Node<'_>, src: &[u8]) -> Option<String> {
         "variable_declarator" => text(at.child_by_field_name("name")?),
         "assignment_expression" => {
             let left = at.child_by_field_name("left")?;
-            text(left.child_by_field_name("property").unwrap_or(left))
+            // `module.exports = class Api {}`.
+            (own().filter(|_| is_module_exports(left, src)))
+                .or_else(|| text(left.child_by_field_name("property").unwrap_or(left)))
         }
         "return_statement" | "arrow_function" => own().or_else(|| {
             let func = std::iter::successors(Some(at), |n| n.parent()).find(|n| {
@@ -2766,6 +3020,21 @@ fn destructured_param_locals(
 ) -> Vec<LocalBinding> {
     let mut out = Vec::new();
     for p in named(params) {
+        // JavaScript's `({ app })`, `(app = make())`: bound, to something unknown.
+        if matches!(
+            p.kind(),
+            "object_pattern" | "array_pattern" | "assignment_pattern"
+        ) {
+            let mut names = Vec::new();
+            pattern_names(p, src, &mut names);
+            out.extend(names.into_iter().map(|name| LocalBinding {
+                name,
+                decl_byte,
+                scope_span,
+                source: TypeSource::Opaque,
+            }));
+            continue;
+        }
         let (Some(pat), Some(ann)) = (
             p.child_by_field_name("pattern"),
             p.child_by_field_name("type"),
@@ -3289,7 +3558,7 @@ fn function_member(
         return_type,
         signature: compact_signature(src, node, body.map(|b| b.start_byte())),
         span: node_span(node),
-        decl: arrow_decl(val, 0, src),
+        decl: arrow_decl(val, exported(node, src), src),
     });
     walk(val, src, cur_type, Some(idx), facts);
 }

@@ -1,5 +1,6 @@
 //! Matching the calls, method references and field accesses of a symbol in candidate files.
 
+use super::rules::ts::Meant;
 use super::*;
 
 /// What every call of the queried name is judged against.
@@ -1027,6 +1028,38 @@ impl QuerySession {
             })
             .collect();
         self.type_by_rules(asks);
+        // TypeScript and JavaScript: what a bare name used as a value is, the rules tell.
+        let names: Vec<rules::Ask> = (candidates.iter())
+            .filter_map(|p| self.files.get(p).filter(|f| f.lang.is_ts_js()))
+            .filter(|_| owner_type.is_none())
+            .flat_map(|f| f.method_refs.iter().map(|r| (f.path.clone(), r)))
+            .filter(|(_, r)| r.receiver.is_none() && r.callee_name == symbol)
+            .map(|(p, r)| {
+                let receiver = Some(ReceiverExpr::Ident(symbol.to_string()));
+                (
+                    p,
+                    CallSite {
+                        receiver,
+                        ..r.clone()
+                    },
+                )
+            })
+            .collect();
+        let meant: HashMap<(PathBuf, usize), Option<Confidence>> = (names.iter())
+            .zip(self.ts_meanings(&names))
+            .map(|((p, r), m)| {
+                let conf = match m {
+                    Some(Meant::Decl(v)) => (defs.iter().filter(is_fn))
+                        .any(|d| {
+                            (v.iter()).any(|(p, at)| *p == d.path && *at == d.def.span.start_byte)
+                        })
+                        .then_some(Confidence::Exact),
+                    Some(Meant::Other | Meant::Local) | None => None,
+                    Some(Meant::Unknown | Meant::Unbound) => Some(Confidence::Probable),
+                };
+                ((p.clone(), r.byte_offset), conf)
+            })
+            .collect();
         for path in candidates {
             let Some(facts) = self.files.get(path) else {
                 continue;
@@ -1071,6 +1104,15 @@ impl QuerySession {
                             })
                     });
                 let matched = match &r.receiver {
+                    None if facts.lang.is_ts_js() => (meant.get(&(path.clone(), r.byte_offset)))
+                        .copied()
+                        .flatten()
+                        .filter(|_| {
+                            defs.iter()
+                                .filter(is_fn)
+                                .any(|d| d.def.owner_type.is_none())
+                        })
+                        .map(|conf| (conf, "function ref".to_string())),
                     None => (owner_type.is_none()
                         && !shadowed
                         && defs

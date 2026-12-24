@@ -16,7 +16,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-pub(in crate::resolve) use self::ask::{Answer, Place, types};
+pub(in crate::resolve) use self::ask::{Answer, Meant, Place, Round, meanings, types};
 pub(in crate::resolve) use self::judge::{Settled, callers, may_alias};
 pub(in crate::resolve) use self::lib::array_own;
 use self::text::{Env, Member, Scope, Sig, Ty, close, ident, merged, parse, split, subst, union};
@@ -1162,7 +1162,21 @@ impl<'a> Ts<'a> {
                 }
                 let sym = &self.facts(*f).symbols[*s];
                 let (home, chain) = self.place(*f, sym.span.start_byte);
-                self.in_space(home, &join(&chain, &sym.name), name)
+                if let Some(m) = self.in_space(home, &join(&chain, &sym.name), name) {
+                    return Some(m);
+                }
+                // `function K() {}  K.make = function ..`: listed with its prototype's methods.
+                let own = self.items.get(&(self.file_home[*f], "".into()))?;
+                let d = (own.get(sym.name.as_str())?.iter()).find_map(|i| match i {
+                    Item::Type(d) if self.decls[*d].parts.is_empty() => Some(*d),
+                    _ => None,
+                })?;
+                let mut m = self.own(d, name, &Env::default())?;
+                m.syms
+                    .retain(|(f, s)| self.facts(*f).symbols[*s].decl.has(MOD_STATIC));
+                let &(f, s) = m.syms.first()?;
+                m.ty = Ty::Fun(f, s, Rc::default());
+                Some(m)
             }
             Ty::Obj(m) => {
                 let by = |n: &str| m.iter().find(|m| m.name == n).map(|m| m.ty.clone());
@@ -1432,6 +1446,21 @@ impl<'a> Ts<'a> {
         if let Some(m) = self.in_space(self.file_home[fi], &"".into(), name) {
             return Some(m);
         }
+        // `module.exports = { f() {} }`: a member of the exported object.
+        let inline = (self.facts(fi).symbols.iter()).position(|s| {
+            s.name == *name
+                && s.owner_type.is_none()
+                && s.kind != SymbolKind::Variable
+                && s.decl.has(MOD_PUBLIC)
+        });
+        if let Some(s) = inline {
+            return Some(Found {
+                ty: Ty::Fun(fi, s, Rc::default()),
+                decl: None,
+                syms: vec![(fi, s)],
+                index: false,
+            });
+        }
         let (ty, _) = (self.top_value(fi, name, usize::MAX)).or_else(|| self.imported(fi, name))?;
         let syms = match &ty {
             Ty::Fun(f, s, _) => vec![(*f, *s)],
@@ -1474,13 +1503,18 @@ impl<'a> Ts<'a> {
             if sym.params.iter().any(|p| bound(&p.name)) {
                 return Some((Ty::Any, "param".to_string()));
             }
-            let nested = (f.symbols.iter().enumerate()).find(|(i, n)| {
-                n.name == name
-                    && n.owner_type.is_none()
-                    && n.kind == SymbolKind::Function
-                    && self.around(at.f, n.span.start_byte).first() == Some(&s)
-                    && *i != s
-            });
+            // Of several (one a block), the last one declared before the use.
+            let named = self.groups.get(&(at.f, name, None));
+            let nested = (named.into_iter().flatten().map(|i| (*i, &f.symbols[*i])))
+                .filter(|(i, n)| {
+                    n.kind == SymbolKind::Function
+                        && self.around(at.f, n.span.start_byte).first() == Some(&s)
+                        && *i != s
+                })
+                .max_by_key(|(_, n)| match n.span.start_byte {
+                    b if b <= at.byte => (true, b),
+                    b => (false, usize::MAX - b),
+                });
             if let Some((i, _)) = nested {
                 return Some((Ty::Fun(at.f, i, Rc::default()), "local".to_string()));
             }
@@ -1523,6 +1557,20 @@ impl<'a> Ts<'a> {
                 // `const m = require('./m')` is a variable and an import.
                 if m.ty == Ty::Any && self.import(at.f, name).is_some() {
                     break;
+                }
+                // `const app = express(); app.use = function ..`: the value it was given, and
+                // the functions added to it.
+                if let Ty::Static(d) = m.ty
+                    && self.decls[d].parts.is_empty()
+                    && home == self.file_home[at.f]
+                {
+                    let given = match self.import(at.f, name) {
+                        Some(_) => self.imported(at.f, name),
+                        None => self.top_value(at.f, name, usize::MAX),
+                    };
+                    if let Some((t, how)) = given.filter(|(t, _)| !matches!(t, Ty::Any)) {
+                        return Some((Ty::Inter(vec![t, m.ty]), how));
+                    }
                 }
                 let how = match m.ty {
                     Ty::Static(_) => "static",
