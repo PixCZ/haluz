@@ -7,7 +7,8 @@ use std::path::Path;
 
 use tree_sitter::{Language, Node, Tree};
 
-use crate::ir::{CallSite, FileFacts, LangId, Span, SymbolDef, SymbolKind};
+use crate::ir::{CallSite, FileFacts, LangId, ReceiverExpr, Span, SymbolDef, SymbolKind};
+use crate::lang::embedded_sql::mapper_sql;
 use crate::lang::{LanguageLayer, node_text};
 
 /// Lockfiles and generated dumps are not worth parsing: a key lookup never needs them.
@@ -342,26 +343,83 @@ const XML_REFERENCE_ATTRS: &[&str] = &[
     "resultType",
     "parameterType",
     "resultMap",
+    "ofType",
+    "javaType",
     "factory-bean",
 ];
+/// The MyBatis elements that hold SQL.
+const MAPPER_SQL_TAGS: &[&str] = &["select", "insert", "update", "delete", "sql"];
 
 fn walk_xml(node: Node<'_>, src: &[u8], path: &mut Vec<String>, facts: &mut FileFacts) {
-    walk_xml_in(node, src, path, None, facts);
+    walk_xml_in(node, src, path, InMapper::default(), facts);
 }
 
-/// `namespace`: the simple name of the enclosing `<mapper namespace="a.b.UserMapper">`, which
-/// owns the ids inside it (`UserMapper.selectById`).
+/// The properties an expression at `(byte, line)` reads (`tenantCode != null and row.id > 0`), as
+/// uses of the members of `class`, in the element `id`; of an unknown one behind a `.` or where
+/// the class is not written.
+fn property_uses(
+    text: &str,
+    (from, line): (usize, usize),
+    (class, id): (Option<&str>, Option<usize>),
+    facts: &mut FileFacts,
+) {
+    let mut quote = None;
+    let mut start = None;
+    for (i, c) in text.char_indices().chain([(text.len(), ' ')]) {
+        if quote.is_none() && (c.is_alphanumeric() || c == '_') {
+            start = start.or(Some(i));
+            continue;
+        }
+        if let Some(s) = start.take() {
+            let after = text[..s].chars().next_back();
+            let method = c == '(';
+            if !method && !text[s..].starts_with(char::is_numeric) && after != Some('@') {
+                let class = class.filter(|_| after != Some('.'));
+                facts.method_refs.push(CallSite {
+                    type_args: Vec::new(),
+                    ref_args: 0,
+                    callee_name: text[s..i].to_string(),
+                    receiver: class.map(|c| ReceiverExpr::Cast(c.to_string())),
+                    args: Vec::new(),
+                    enclosing_symbol: id,
+                    enclosing_type: None,
+                    line: line + text[..s].matches('\n').count(),
+                    byte_offset: from + s,
+                });
+            }
+        }
+        match quote {
+            Some(q) if q == c => quote = None,
+            None if matches!(c, '\'' | '"') => quote = Some(c),
+            _ => {}
+        }
+    }
+}
+
+/// What a MyBatis mapper file says around an element.
+#[derive(Clone, Copy, Default)]
+struct InMapper<'a> {
+    /// The simple name of the enclosing `<mapper namespace="a.b.UserMapper">`, which owns the
+    /// ids inside it (`UserMapper.selectById`).
+    namespace: Option<&'a str>,
+    /// Whose properties the element names: the class of the innermost `<resultMap type>`,
+    /// `<association javaType>`, `<collection ofType>` or statement's `parameterType`.
+    class: Option<&'a str>,
+    /// The symbol of the innermost element with an `id`.
+    id: Option<usize>,
+}
+
 fn walk_xml_in(
     node: Node<'_>,
     src: &[u8],
     path: &mut Vec<String>,
-    namespace: Option<&str>,
+    mapper: InMapper<'_>,
     facts: &mut FileFacts,
 ) {
     if node.kind() != "element" {
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
-            walk_xml_in(child, src, path, namespace, facts);
+            walk_xml_in(child, src, path, mapper, facts);
         }
         return;
     }
@@ -406,7 +464,10 @@ fn walk_xml_in(
         .iter()
         .find(|(n, _, _)| n == "namespace")
         .map(|(_, v, _)| v.rsplit('.').next().unwrap_or(v).to_string());
-    let namespace = own_namespace.as_deref().or(namespace);
+    let namespace = own_namespace.as_deref().or(mapper.namespace);
+    let (first_key, first_use) = (facts.symbols.len(), facts.calls.len());
+    let mut class = mapper.class.map(str::to_string);
+    let mut id = mapper.id;
     for (name, value, at) in &attrs {
         if XML_NAME_ATTRS.contains(&name.as_str()) {
             let owner = match (name.as_str(), namespace) {
@@ -421,10 +482,60 @@ fn walk_xml_in(
             add_use(facts, value.rsplit('.').next().unwrap_or(value), *at);
         }
     }
+    if namespace.is_some() {
+        if attrs.iter().any(|(n, _, _)| n == "id" || n == "namespace") {
+            id = Some(first_key);
+        }
+        for u in &mut facts.calls[first_use..] {
+            u.enclosing_symbol = id;
+        }
+        let typed = match tag.as_str() {
+            "resultMap" => Some("type"),
+            "association" => Some("javaType"),
+            "collection" => Some("ofType"),
+            "select" | "insert" | "update" | "delete" => Some("parameterType"),
+            _ => None,
+        };
+        if let Some(typed) = typed {
+            class = (attrs.iter().find(|(n, _, _)| n == typed))
+                .map(|(_, v, _)| v.rsplit('.').next().unwrap_or(v).to_string());
+        }
+        for (name, value, at) in &attrs {
+            // `<association property="x">` names a property of the class around it.
+            let of = match name.as_str() {
+                "property" => mapper.class,
+                "keyProperty" | "test" | "collection" => class.as_deref(),
+                _ => continue,
+            };
+            let v = at.named_child(1).unwrap_or(*at);
+            let place = (v.start_byte() + 1, v.start_position().row + 1);
+            property_uses(value, place, (of, id), facts);
+        }
+        if MAPPER_SQL_TAGS.contains(&tag.as_str()) {
+            mapper_sql(src, node, id, facts);
+            // `#{tenantCode,jdbcType=VARCHAR}`, `${row.id}`.
+            let (mut from, mut line) = (node.start_byte(), node.start_position().row + 1);
+            for part in node_text(node, src).split_inclusive(['#', '$']) {
+                if let Some((inner, _)) = part
+                    .strip_prefix('{')
+                    .and_then(|p| p.split_once([',', '}']))
+                {
+                    property_uses(inner, (from + 1, line), (class.as_deref(), id), facts);
+                }
+                from += part.len();
+                line += part.matches('\n').count();
+            }
+        }
+    }
+    let inside = InMapper {
+        namespace,
+        class: class.as_deref(),
+        id,
+    };
     path.push(tag);
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        walk_xml_in(child, src, path, namespace, facts);
+        walk_xml_in(child, src, path, inside, facts);
     }
     path.pop();
 }

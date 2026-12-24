@@ -234,7 +234,7 @@ impl QuerySession {
         // `Storage.Name`, `Color.Red`: a field, property, constant or enum member.
         let only_members = defs.iter().all(|d| d.def.kind == SymbolKind::Variable);
         // A bare `vlastniNazev` names a field when no method does. Only a compound name
-        // (camelCase, snake_case) and a few owners: `size` or `id` is in half the classes.
+        // (camelCase, snake_case): `size` or `id` is in half the classes.
         let compound = symbol.chars().skip(1).any(|c| c.is_uppercase() || c == '_');
         let bare_fields = owner_type.is_none() && defs.is_empty() && compound;
         let mut bare_exact: HashSet<String> = HashSet::new();
@@ -288,17 +288,11 @@ impl QuerySession {
                 }
             }
             if bare_fields {
-                let owners: HashSet<&str> = found
-                    .iter()
-                    .filter_map(|d| d.def.owner_type.as_deref())
+                bare_exact = (found.iter())
+                    .filter_map(|d| d.def.owner_type.clone())
                     .collect();
-                if owners.len() <= 6 {
-                    bare_exact = owners.iter().map(|o| (*o).to_string()).collect();
-                    defs.extend(found);
-                }
-            } else {
-                defs.extend(found);
             }
+            defs.extend(found);
         }
         let mut exact_types = if bare_exact.is_empty() {
             exact_types
@@ -455,6 +449,17 @@ impl QuerySession {
                 &hierarchy_types,
                 &mut calls,
             );
+        }
+        if field_query || defs.is_empty() {
+            let xml = self.mapper_xml_files(&candidates, symbol);
+            calls.extend(self.sql_string_uses(&xml, symbol, owner_type));
+            let owners = exact_types.union(&hierarchy_types).cloned().collect();
+            let (named, open): (Vec<_>, Vec<_>) = (self
+                .mapper_xml_members(&xml, symbol, &field_defs, &owners)
+                .into_iter())
+            .partition(|r| r.confidence != Confidence::Unresolved);
+            calls.extend(named);
+            unknown.extend(open);
         }
         // A module-level constant or variable (`RATE`, `conf.MAX_RETRY`): only then, so function,
         // type and member queries pay nothing.
@@ -1353,13 +1358,17 @@ impl QuerySession {
                     Some(ReceiverExpr::Ident(t))
                         if local_names.iter().any(|n| eq_name(&normalize_type_name(t), n, ci)) =>
                     {
-                        Some("static")
+                        // `order.total()` of a variable `order`, where no type has the name.
+                        match def_files.is_empty() && names_variable(facts, call, t) {
+                            true => Some("variable"),
+                            false => Some("static"),
+                        }
                     }
                     _ if local_names.iter().any(|n| eq_name(&call.callee_name, n, ci)) => {
-                        if facts.lang == LangId::Sql {
-                            Some("ref")
-                        } else {
-                            Some("new")
+                        match facts.lang {
+                            LangId::Sql => Some("ref"),
+                            LangId::Xml => Some("mapper XML"),
+                            _ => Some("new"),
                         }
                     }
                     _ if call.args.iter().any(|a| {
@@ -1373,13 +1382,21 @@ impl QuerySession {
                 let Some(kind) = reason else {
                     continue;
                 };
-                if seen.insert((path.clone(), call.line)) {
+                // `shopConf / .port()`: the field search lists the variable where it stands.
+                let line = match kind {
+                    "variable" => line_from_byte(src, call.byte_offset),
+                    _ => call.line,
+                };
+                if seen.insert((path.clone(), line)) {
                     let enclosing = enclosing_label(facts, call);
                     usages.push(MatchedCall {
                         path: path.clone(),
-                        line: call.line,
+                        line,
                         enclosing,
-                        confidence: Confidence::Exact,
+                        confidence: match kind {
+                            "variable" | "mapper XML" => Confidence::Probable,
+                            _ => Confidence::Exact,
+                        },
                         reason: kind.to_string(),
                         snippet: self.call_snippet(path, call.byte_offset, call.line),
                         sort_rank: 3,
@@ -1425,4 +1442,12 @@ impl QuerySession {
                 .then_with(|| a.line.cmp(&b.line))
         });
     }
+}
+
+/// Whether `name` is a parameter or local where `call` is, or a field of the file's types.
+fn names_variable(facts: &FileFacts, call: &CallSite, name: &str) -> bool {
+    let sym = call.enclosing_symbol.and_then(|i| facts.symbols.get(i));
+    sym.is_some_and(|s| {
+        s.params.iter().any(|p| p.name == name) || s.locals.iter().any(|l| l.name == name)
+    }) || (facts.types.iter()).any(|t| t.fields.iter().any(|f| f.name == name))
 }

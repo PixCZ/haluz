@@ -18416,6 +18416,199 @@ class Sink { void only(Strm s) { } void only(String s) { } void u(Strm s) { only
             Has("Sink.only(Strm)", "only(s.stream())", "exact"),
         ],
     },
+    // `ADao extends BaseDao implements IADao`: a call on the sub-interface runs the base method.
+    Case {
+        lang: "java-base-method-through-sub-interface",
+        files: &[(
+            "A.java",
+            r#"interface IDao { int byId(int id); }
+interface ADao extends IDao { }
+interface BDao extends IDao { }
+abstract class BaseDao implements IDao { public int byId(int id) { return id; } }
+class ADaoImpl extends BaseDao implements ADao { }
+class BDaoImpl extends BaseDao implements BDao { public int byId(int id) { return 0; } }
+class Uses {
+  int a(ADao a) { return a.byId(1); }
+  int b(BDao b) { return b.byId(2); }
+}
+"#,
+        )],
+        checks: &[
+            Has("BaseDao.byId", "a.byId(1)", "hierarchy"),
+            Not("BaseDao.byId", "b.byId(2)", ""),
+            Has("BDaoImpl.byId", "b.byId(2)", "hierarchy"),
+            Not("BDaoImpl.byId", "a.byId(1)", ""),
+        ],
+    },
+    // Seven owners of an injected field; `order` is a variable and no type.
+    Case {
+        lang: "java-bare-field-of-many-owners",
+        files: &[(
+            "A.java",
+            r#"class Conf { int port() { return 1; } }
+class S1 { Conf shopConf; int go() { return shopConf.port(); } }
+class S2 { Conf shopConf; int go() { return shopConf.port(); } }
+class S3 { Conf shopConf; int go() { return shopConf.port(); } }
+class S4 { Conf shopConf; int go() { return shopConf.port(); } }
+class S5 { Conf shopConf; int go() { return shopConf.port(); } }
+class S6 { Conf shopConf; int go() { return shopConf.port(); } }
+class S7 { Conf shopConf; Object give() { return java.util.List.of(shopConf); } }
+class S8 { Conf shopConf; int go() { return shopConf
+    .port(); } }
+class P { int read(Conf order) { return order.port(); } }
+"#,
+        )],
+        checks: &[
+            Def("shopConf", "class S7"),
+            Has("shopConf", "List.of(shopConf)", "exact"),
+            NoOut("shopConf", "static"),
+            NoOut("shopConf", "variable"),
+            Has("order", "order.port()", "probable"),
+            NoOut("order", "static"),
+        ],
+    },
+    Case {
+        lang: "java-type-uses-in-expressions-and-headers",
+        files: &[
+            (
+                "p/Order.java",
+                "package p;\npublic class Order {\n  public static int MAX = 3;\n  public int code() { return 1; }\n  public interface Visitor { }\n  public static class Line { }\n  public enum State { OPEN }\n}\n",
+            ),
+            (
+                "p/Uses.java",
+                r#"package p;
+import java.util.*;
+class Uses {
+  int max = Order.MAX;
+  Object line = new Order.Line();
+  Object state = Order.State.OPEN;
+  Object ref(List<Order> l) {
+    return l.stream().map(Order::code); }
+  Object cast(Object o) { return (Order) o; }
+  Object array() { return new Order[3]; }
+  Object arg() { return new ArrayList<Order>(); }
+  Object witness() { return Uses.<Order>id(null); }
+  static <T> T id(T t) { return t; }
+  <T extends Order> void bound() { }
+}
+class Impl implements Order.Visitor { }
+abstract class Box implements Comparable<Order> { }
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Order", "Order.MAX", "exact"),
+            Has("Order", "new Order.Line()", "exact"),
+            Has("Order", "Order.State.OPEN", "exact"),
+            Has("State", "Order.State.OPEN", "exact"),
+            Has("Order", "Order::code", "exact"),
+            Has("Order", "(Order) o", "exact"),
+            Has("Order", "new Order[3]", "exact"),
+            Has("Order", "new ArrayList<Order>()", "exact"),
+            Has("Order", "Uses.<Order>id", "exact"),
+            Has("Order", "<T extends Order>", "exact"),
+            Has("Order", "implements Order.Visitor", "exact"),
+            Has("Order", "Comparable<Order>", "exact"),
+        ],
+    },
+    // MyBatis: the SQL of a statement names tables, its markup classes and properties.
+    Case {
+        lang: "java-mybatis-mapper-xml",
+        files: &[
+            (
+                "schema.sql",
+                "CREATE TABLE t_tenant (\n  id int,\n  tenant_code varchar(64)\n);\nCREATE TABLE t_user (id int);\n",
+            ),
+            (
+                "shop/Tenant.java",
+                "package shop;\n@TableName(\"t_tenant\")\npublic class Tenant { private String tenantCode; }\n",
+            ),
+            (
+                "shop/User.java",
+                "package shop;\npublic class User { private String tenantCode; }\n",
+            ),
+            (
+                "mapper/TenantMapper.xml",
+                r##"<?xml version="1.0" encoding="UTF-8"?>
+<mapper namespace="shop.TenantMapper">
+  <resultMap id="base" type="shop.Tenant">
+    <result column="tenant_code" property="tenantCode"/>
+    <collection property="users" ofType="shop.User">
+      <result column="user_code" property="tenantCode"/>
+    </collection>
+  </resultMap>
+  <sql id="visible">
+    from t_tenant v where v.id &lt; 3
+  </sql>
+  <select id="list" resultMap="base">
+    select <include refid="columns"/>, <![CDATA[ a < 3 as low, (select max(id) from t_user) ]]>
+    from t_tenant t
+    <where><if test="code > 1 and tenantCode != null">tenant_code = #{row.tenantCode}</if></where>
+  </select>
+  <!-- select * from t_tenant gone -->
+  <update id="rename" parameterType="shop.Tenant">
+    update t_tenant
+    <set>tenant_code = #{tenantCode,jdbcType=VARCHAR}</set>
+  </update>
+  <insert id="put" parameterType="shop.User">
+    REPLACE INTO t_user (tenant_code) values (#{tenantCode, jdbcType=CHAR})
+  </insert>
+</mapper>
+"##,
+            ),
+            (
+                "pom.xml",
+                "<project><name>t_tenant</name><type>Tenant</type></project>\n",
+            ),
+        ],
+        checks: &[
+            Has("t_tenant", "from t_tenant v", "exact"),
+            Has("t_tenant", "from t_tenant t", "exact"),
+            Has("t_tenant", "update t_tenant", "exact"),
+            Has("t_tenant", "@TableName", "probable"),
+            Not("t_tenant", "gone", ""),
+            Has("t_user", "REPLACE INTO t_user", "exact"),
+            Has("t_user", "CDATA", "exact"),
+            Has("tenant_code", "column=\"tenant_code\"", "unresolved"),
+            Has("Tenant", "type=\"shop.Tenant\"", "probable"),
+            Has("Tenant", "parameterType=\"shop.Tenant\"", "probable"),
+            Not("Tenant", "shop.User", ""),
+            Has("Tenant.tenantCode", "column=\"tenant_code\"", "probable"),
+            Has("Tenant.tenantCode", "jdbcType=VARCHAR", "probable"),
+            Out("Tenant.tenantCode", "TenantMapper.xml:15"),
+            Not("Tenant.tenantCode", "user_code", ""),
+            Not("Tenant.tenantCode", "jdbcType=CHAR", ""),
+            Has("User.tenantCode", "user_code", "probable"),
+        ],
+    },
+    // A UI component named like the class does not hide the uses of the class.
+    Case {
+        lang: "java-type-uses-beside-a-ui-component",
+        files: &[
+            (
+                "A.java",
+                r#"class Order { }
+class Service {
+  java.util.List<Order> cache;
+  void save(Order order) { }
+  Order make() {
+    return new Order(); }
+}
+"#,
+            ),
+            (
+                "ui/index.tsx",
+                "const Order = defineComponent({ name: 'order' })\nexport default Order\n",
+            ),
+        ],
+        checks: &[
+            Has("Order", "cache", "exact"),
+            Has("Order", "void save(Order order)", "exact"),
+            Has("Order", "Order make()", "exact"),
+            Has("Order", "new Order()", "exact"),
+            Has("Order", "export default Order", "exact"),
+        ],
+    },
     Case {
         lang: "csharp-query-syntax-select-first-and-moq",
         files: &[(

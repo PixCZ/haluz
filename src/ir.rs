@@ -1262,7 +1262,7 @@ pub struct TypeUse {
     pub line: usize,
     /// What the row names as its place: the enclosing symbol's `qualified_name`, else the type.
     pub enclosing: String,
-    /// The row's reason: `instanceof`, `class literal`, `permits`.
+    /// The row's reason: `instanceof`, `cast`, `type argument`, ..
     pub reason: &'static str,
 }
 

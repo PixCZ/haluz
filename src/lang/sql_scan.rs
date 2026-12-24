@@ -461,7 +461,8 @@ impl<'a> Scan<'a> {
                 let n = self.name(next)?;
                 let named = n.schema.is_some() || n.name.starts_with('#');
                 // `INSERT TOP (5) INTO t`, not PL/pgSQL's `SELECT .. INTO v`.
-                let inserts = (i.saturating_sub(5)..i).any(|j| self.is(j, &["INSERT", "MERGE"]));
+                let inserts =
+                    (i.saturating_sub(5)..i).any(|j| self.is(j, &["INSERT", "MERGE", "REPLACE"]));
                 (inserts || named).then_some(next)
             }
             b"INSERT" => {

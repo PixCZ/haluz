@@ -17,7 +17,7 @@ impl QuerySession {
         self.set_focus(None);
         let scan = self.search_ident(ident, MAX_SCAN_FILES)?;
         self.note_truncated(scan.total_matched.saturating_sub(scan.files.len()));
-        let candidates = scan.files;
+        let mut candidates = scan.files;
         self.load_files_parallel(&candidates);
 
         let mut type_defs: Vec<(PathBuf, TypeDef)> = Vec::new();
@@ -80,6 +80,7 @@ impl QuerySession {
         {
             // Type-centric query: return type def + methods + semantic usages.
             sym_defs.retain(|d| d.def.kind != SymbolKind::Test);
+            candidates.extend(self.mapper_xml_files(&candidates, ident));
             let mut usages = self.collect_type_usages(&candidates, ident);
             let classes: Vec<(PathBuf, usize)> = (type_defs.iter())
                 .filter(|(p, _)| self.files.get(p).is_some_and(|f| f.lang == LangId::Python))
@@ -126,10 +127,12 @@ impl QuerySession {
         // A type no file defines any more (deleted with its file) is still named by the
         // declarations using it; its calls (`new X()`, `X()`) the search above judged.
         if type_defs.is_empty() && sym_defs.is_empty() {
+            // Of a list already cut, the rest is not to come back as a weaker row.
+            let cut = res.total_calls > res.calls.len() + res.test_calls.len();
             let usages: Vec<MatchedCall> = self
                 .collect_type_usages(&candidates, ident)
                 .into_iter()
-                .filter(|u| u.reason != "new")
+                .filter(|u| u.reason != "new" && !(cut && u.reason == "variable"))
                 .collect();
             for left in &mut res.unclassified {
                 usages.iter().for_each(|u| left.account(&u.path, u.line));
@@ -160,13 +163,17 @@ impl QuerySession {
             }
         }
         if !type_defs.is_empty() {
-            // A same-named method elsewhere (`Handler()`) must not hide `class Handler`.
+            // A same-named method elsewhere (`Handler()`) or a UI component of that name must not
+            // hide `class Handler` or its uses; its `new Handler()` the search above judged.
+            candidates.extend(self.mapper_xml_files(&candidates, ident));
+            let mut usages = self.collect_type_usages(&candidates, ident);
+            usages.retain(|u| u.reason != "new");
             let types = self.build_result(
                 raw_query,
                 ident,
                 &[],
                 &type_defs,
-                &[],
+                &usages,
                 0,
                 &[],
                 &[],
@@ -174,13 +181,11 @@ impl QuerySession {
                 include_source,
                 ResultKind::TypeUsages,
             );
-            res.total_defs += types.total_defs;
-            res.total_types += types.total_types;
-            res.types = types.types;
             for left in &mut res.unclassified {
                 (type_defs.iter()).for_each(|(path, t)| left.account_def(path, &t.name, &t.span));
+                usages.iter().for_each(|u| left.account(&u.path, u.line));
             }
-            merge_term_counts(&mut res.truncated_defs, types.truncated_defs);
+            res.absorb(types);
         }
         Ok(res)
     }
@@ -465,6 +470,79 @@ impl QuerySession {
             req.include_source,
             ResultKind::Calls,
         )))
+    }
+
+    /// The MyBatis mapper files that name `word`, a Java class or field, or a table; loaded.
+    pub(super) fn mapper_xml_files(&mut self, named_in: &[PathBuf], word: &str) -> Vec<PathBuf> {
+        let mapped = (named_in.iter().filter_map(|p| self.files.get(p)))
+            .any(|f| matches!(f.lang, LangId::Java | LangId::Kotlin | LangId::Sql));
+        if !mapped {
+            return Vec::new();
+        }
+        let files = find_candidate_files(&self.root, &word_pattern(word), &["xml"], MAX_SCAN_FILES)
+            .and_then(|scan| filter_paths_matching(&scan.files, r"<mapper\s", MAX_SCAN_FILES))
+            .unwrap_or_default();
+        self.load_files_parallel(&files);
+        files
+    }
+
+    /// Where the mapper files `xml` name the property `name` of one of `classes` or, where SQL
+    /// defines it in `fields`, the column `name` of those tables.
+    pub(super) fn mapper_xml_members(
+        &self,
+        xml: &[PathBuf],
+        name: &str,
+        fields: &[MatchedDef],
+        classes: &HashSet<String>,
+    ) -> Vec<MatchedCall> {
+        let mut rows: Vec<MatchedCall> = Vec::new();
+        let owners: HashSet<&str> = (fields.iter())
+            .filter_map(|d| d.def.owner_type.as_deref())
+            .chain(classes.iter().map(String::as_str))
+            .collect();
+        let column =
+            (fields.iter().filter_map(|d| self.files.get(&d.path))).any(|f| f.lang == LangId::Sql);
+        for path in xml {
+            let (Some(facts), Some(src)) = (self.files.get(path), self.sources.get(path)) else {
+                continue;
+            };
+            // `#{id}` of a class not written is another's where the file never names an owner.
+            if !owners.iter().any(|o| has_word(src, o)) {
+                continue;
+            }
+            let mut row = |line: usize, enclosing, sure: bool, reason: &str| {
+                if rows.iter().any(|x| x.path == *path && x.line == line) {
+                    return;
+                }
+                rows.push(MatchedCall {
+                    path: path.clone(),
+                    line,
+                    enclosing,
+                    confidence: match sure {
+                        true => Confidence::Probable,
+                        false => Confidence::Unresolved,
+                    },
+                    reason: reason.to_string(),
+                    snippet: line_snippet_1based(src, line),
+                    sort_rank: 3,
+                    arity: None,
+                });
+            };
+            for r in facts.method_refs.iter().filter(|r| r.callee_name == name) {
+                let sure = match &r.receiver {
+                    Some(ReceiverExpr::Cast(c)) if owners.contains(c.as_str()) => true,
+                    Some(_) => continue,
+                    None => false,
+                };
+                row(r.line, enclosing_label(facts, r), sure, "mapper property");
+            }
+            if column {
+                for (i, _) in src.lines().enumerate().filter(|(_, l)| has_word(l, name)) {
+                    row(i + 1, "<mapper>".to_string(), false, "mapper column");
+                }
+            }
+        }
+        rows
     }
 
     /// `server.port`, `build-app`, `UserMapper`: definitions in configuration files (the key, a

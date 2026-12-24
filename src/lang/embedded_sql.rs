@@ -332,6 +332,91 @@ fn emit(joined: &Joined, src: &[u8], facts: &mut FileFacts) {
     }
 }
 
+/// The tables the MyBatis statement or fragment `element` names; `id` is its symbol's index.
+pub(super) fn mapper_sql(src: &[u8], element: Node<'_>, id: Option<usize>, facts: &mut FileFacts) {
+    // Same-length rewrites keep offsets: markup becomes blanks, `#{x}` a parameter.
+    let mut text = src[element.byte_range()].to_vec();
+    let mut i = 0;
+    let mut cdata = false;
+    while i < text.len() {
+        let rest = &text[i..];
+        let past = |end: &[u8]| {
+            (rest.windows(end.len()).position(|w| w == end)).map_or(rest.len(), |n| n + end.len())
+        };
+        let (len, put): (usize, &[u8]) = match rest {
+            _ if rest.starts_with(b"]]>") => {
+                cdata = false;
+                (3, b"")
+            }
+            // `<![CDATA[ a < 3 ]]>`: there it is an operator.
+            [b'<', ..] if cdata => {
+                i += 1;
+                continue;
+            }
+            _ if rest.starts_with(b"<![CDATA[") => {
+                cdata = true;
+                (9, b"")
+            }
+            _ if rest.starts_with(b"<!--") => (past(b"-->"), b""),
+            _ if rest.starts_with(b"<set") => (past(b">"), b" set"),
+            _ if rest.starts_with(b"<where") => (past(b">"), b" where"),
+            // The fragment may start at its `FROM`; one included may be a list of columns.
+            _ if rest.starts_with(b"<sql ") => (past(b">"), b"select ?"),
+            _ if rest.starts_with(b"<include") => (past(b">"), b"?"),
+            _ if rest.starts_with(b"&lt;") => (4, b"<"),
+            _ if rest.starts_with(b"&gt;") => (4, b">"),
+            _ if rest.starts_with(b"#{") || rest.starts_with(b"${") => (past(b"}"), b"?"),
+            // A `>` may stand in a quoted `test="a > 1"`.
+            [b'<', ..] => {
+                let mut quote = None;
+                let end = rest.iter().position(|&b| {
+                    match quote {
+                        Some(q) if q == b => quote = None,
+                        None if matches!(b, b'"' | b'\'') => quote = Some(b),
+                        _ => {}
+                    }
+                    quote.is_none() && b == b'>'
+                });
+                (end.map_or(rest.len(), |e| e + 1), b"")
+            }
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        for (at, b) in text[i..i + len].iter_mut().enumerate() {
+            *b = match put.get(at) {
+                Some(p) => *p,
+                None if *b == b'\n' => b'\n',
+                None => b' ',
+            };
+        }
+        i += len;
+    }
+    let first_line = element.start_position().row + 1;
+    let breaks: Vec<usize> = (text.iter().enumerate())
+        .filter(|(_, b)| **b == b'\n')
+        .map(|(at, _)| at)
+        .collect();
+    let refs = Scan::new(&text).refs();
+    facts.sql_uses.extend(refs.into_iter().map(|r| SqlUse {
+        site: CallSite {
+            callee_name: r.name,
+            receiver: None,
+            args: Vec::new(),
+            enclosing_symbol: id,
+            enclosing_type: None,
+            line: first_line + breaks.partition_point(|&b| b < r.start),
+            byte_offset: element.start_byte() + r.start,
+            type_args: Vec::new(),
+            ref_args: 0,
+        },
+        schema: r.schema,
+        form: SqlForm::Statement,
+        routine: r.routine,
+    }));
+}
+
 /// Every string or concatenation in `root`, in pre-order through named children; a
 /// concatenation's other operands are visited next. One cursor and an explicit stack: a cursor
 /// per node was most of this walk over every node of every file.

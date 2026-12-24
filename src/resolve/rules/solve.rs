@@ -2302,7 +2302,7 @@ pub(super) fn solve(
     // below `x`, and overrides those above its declaration.
     // Hit(c, 0) <- Flag(nominal), Query(o, m), RecvTy(c, x), First(x, o).
     // Hit(c, 1) <- Flag(nominal), Query(o, m), RecvTy(c, x), First(x, f), !NonVirt(f), !NonVirt(o),
-    //     !SuperCall(c), (Sub(o, x) or Sub(f, o)).
+    //     !SuperCall(c), (Sub(o, x) or Sub(f, o) or TraitDef(f), InheritedFor(o, x)).
     // An owner declaring no `m` means the one it inherits: a call on a type above it that binds
     // to that same declaration is listed too, static or through the owner's (or a subtype's)
     // `super`.
@@ -2412,6 +2412,14 @@ pub(super) fn solve(
                 })
             })
     };
+    // Whether a class below both `o` and the type `x` of the call inherits its `m` from `o`:
+    // `class ADao extends BaseDao implements IADao` (JLS 8.4.8, C# §19.6.5).
+    // InheritedFor(o, x) <- !TraitDef(o), Sub(d, o), Sub(d, x), !TraitDef(d), First(d, o).
+    let inherited_for = |c: Id, ow: Id, x: Id| {
+        !set(&trait_def, ow)
+            && get(&sub_by_s, ow)
+                .any(|d| is_sub(d, x) && !set(&trait_def, d) && first_decls(c, d).contains(&ow))
+    };
     // C#: whether `o`'s `m` runs for a call on `x` bound at `f`: an `override`, or for an
     // interface's method the class's own, unless a base class already implements the interface and
     // `o` does not name it again (§19.6.7).
@@ -2420,7 +2428,7 @@ pub(super) fn solve(
     //     !(Sub(o, b), !TraitDef(b), Sub(b, f), Defines(b, m), !(Super(o, i), (i == f or
     //     Sub(i, f)))).
     // A class inherits its implementation too (§19.6.5):
-    // Runs(o, x, f) <- Flag(csharp), TraitDef(f), Sub(d, o), Sub(d, x), !TraitDef(d), First(d, o).
+    // Runs(o, x, f) <- Flag(csharp), TraitDef(f), InheritedFor(o, x).
     let runs_cs = |c: Id, ow: Id, x: Id, f: Id| {
         if set(&trait_def, f) && yields(c, ow, f) {
             return false;
@@ -2437,9 +2445,7 @@ pub(super) fn solve(
         if is_sub(ow, x) {
             return names(ow, f) || !get(&sub, ow).any(base);
         }
-        !set(&trait_def, ow)
-            && get(&sub_by_s, ow)
-                .any(|d| is_sub(d, x) && !set(&trait_def, d) && first_decls(c, d).contains(&ow))
+        inherited_for(c, ow, x)
     };
     let nominal_hit = |c: Id, x: Id, first: &[Id]| -> Option<u8> {
         if first.iter().any(|&t| is_o(t)) {
@@ -2452,7 +2458,11 @@ pub(super) fn solve(
             return Some(u8::from(via));
         }
         let virt = |t: &Id| !non_virt(*t);
-        let related = o_sub(x) || first.iter().any(|&t| os.iter().any(|&o| is_sub(t, o)));
+        let related = o_sub(x)
+            || first.iter().any(|&t| os.iter().any(|&o| is_sub(t, o)))
+            || !k.csharp
+                && first.iter().any(|&f| set(&trait_def, f))
+                && os.iter().any(|&o| inherited_for(c, o, x));
         let runs = match k.csharp {
             true => {
                 first.iter().all(virt)

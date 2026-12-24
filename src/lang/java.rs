@@ -537,9 +537,11 @@ fn walk(
             }
 
             // Annotations of the type itself (`@Marker(value = "x") class A`).
-            for child in named(node).into_iter().filter(|c| c.kind() == "modifiers") {
-                walk(child, src, cur_type, cur_sym, &class_bounds, facts);
-            }
+            let mut parts = |kinds: &[&str], ty: Option<&str>, sym| {
+                walk_parts(node, kinds, src, (ty, sym), &class_bounds, facts);
+            };
+            parts(&["modifiers"], cur_type, cur_sym);
+            parts(TYPE_HEADER, Some(&type_name), None);
             if let Some(body) = node.child_by_field_name("body") {
                 let mut bcursor = body.walk();
                 for child in body.named_children(&mut bcursor) {
@@ -657,12 +659,12 @@ fn walk(
                 decl,
             });
             // Annotations on the method and its parameters (`@GetMapping(value = "/x")`).
-            for child in named(node).into_iter().filter(|c| c.kind() == "modifiers") {
-                walk(child, src, cur_type, cur_sym, &sym_bounds, facts);
-            }
-            if let Some(params) = node.child_by_field_name("parameters") {
-                walk(params, src, cur_type, cur_sym, &sym_bounds, facts);
-            }
+            let mut parts = |kinds: &[&str], sym| {
+                walk_parts(node, kinds, src, (cur_type, sym), &sym_bounds, facts);
+            };
+            parts(&["modifiers"], cur_sym);
+            parts(&["formal_parameters"], cur_sym);
+            parts(&["type_parameters", "throws"], Some(sym_idx));
             if let Some(b) = body {
                 walk(b, src, cur_type, Some(sym_idx), &sym_bounds, facts);
             }
@@ -1178,6 +1180,9 @@ fn walk(
                 push_type_use(facts, t, src, cur_sym, cur_type, "class literal");
             }
         }
+        "type_identifier" | "identifier" => {
+            written_type_use(node, src, cur_sym, cur_type, facts);
+        }
         _ => {}
     }
 
@@ -1185,6 +1190,96 @@ fn walk(
     for child in node.named_children(&mut cursor) {
         walk(child, src, cur_type, cur_sym, type_bounds, facts);
     }
+}
+
+/// What a type declaration writes before its body.
+const TYPE_HEADER: &[&str] = &[
+    "type_parameters",
+    "superclass",
+    "super_interfaces",
+    "extends_interfaces",
+];
+
+/// Walks the children of `node` of `kinds`. (Apart from `walk`, whose stack frame a deep tree
+/// repeats.)
+fn walk_parts(
+    node: Node<'_>,
+    kinds: &[&str],
+    src: &[u8],
+    (cur_type, cur_sym): (Option<&str>, Option<usize>),
+    type_bounds: &HashMap<String, String>,
+    facts: &mut FileFacts,
+) {
+    for child in named(node) {
+        if kinds.contains(&child.kind()) {
+            walk(child, src, cur_type, cur_sym, type_bounds, facts);
+        }
+    }
+}
+
+fn written_type_use(
+    leaf: Node<'_>,
+    src: &[u8],
+    cur_sym: Option<usize>,
+    cur_type: Option<&str>,
+    facts: &mut FileFacts,
+) {
+    if let Some((name, reason)) = type_use(leaf, src) {
+        push_type_use(facts, name, src, cur_sym, cur_type, reason);
+    }
+}
+
+/// A type name (`type_identifier`, or the `identifier` qualifying a member) written where no
+/// field, parameter, local, call or supertype records it: the node naming the type, its own
+/// qualifiers included, and what the row calls the use.
+fn type_use<'t>(leaf: Node<'t>, src: &[u8]) -> Option<(Node<'t>, &'static str)> {
+    // JLS 6.5.2: a name before a `.` may be a variable; by convention that is not capitalised.
+    if !node_text(leaf, src).starts_with(char::is_uppercase) {
+        return None;
+    }
+    // `p.Order.MAX`, `Order.State::valueOf`: the name ends where the leaf does.
+    let (mut node, mut parent) = (leaf, leaf.parent()?);
+    while matches!(parent.kind(), "field_access" | "scoped_type_identifier")
+        && parent.end_byte() == leaf.end_byte()
+    {
+        (node, parent) = (parent, parent.parent()?);
+    }
+    if leaf.kind() == "identifier" {
+        let first = parent.named_child(0) == Some(node);
+        return match parent.kind() {
+            "field_access" | "method_invocation" if first => Some((node, "static")),
+            "method_reference" if first => Some((node, "method ref")),
+            _ => None,
+        };
+    }
+    // What the recorded name would lose: the outer type of `new Order.Line()`, the argument of
+    // `new Box<Order>()`.
+    let mut inner = None;
+    let mut at = parent;
+    loop {
+        match at.kind() {
+            "scoped_type_identifier" => inner = inner.or(Some("qualifier")),
+            "type_arguments" => inner = inner.or(Some("type argument")),
+            "generic_type" | "array_type" | "annotated_type" | "wildcard" | "type_list" => {}
+            _ => break,
+        }
+        at = at.parent()?;
+    }
+    let reason = match at.kind() {
+        "cast_expression" => "cast",
+        "array_creation_expression" => "new array",
+        "type_bound" => "bound",
+        "throws" => "throws",
+        "method_reference" => "method ref",
+        "object_creation_expression"
+        | "method_invocation"
+        | "explicit_constructor_invocation"
+        | "superclass"
+        | "super_interfaces"
+        | "extends_interfaces" => inner?,
+        _ => return None,
+    };
+    Some((node, reason))
 }
 
 fn push_type_use(
