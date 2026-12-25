@@ -29,6 +29,38 @@ use crate::resolve::infer::is_type_param;
 use crate::resolve::removed_type;
 use crate::text::is_ident;
 
+/// Whether `name` is the extractor's for a Java anonymous class: `Outer$1`.
+fn anonymous(name: &str) -> bool {
+    (name.rsplit_once('$'))
+        .is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The text of type `t` of `src`; a Java anonymous class's from the type its `new` names on, as
+/// its span holds only the body.
+pub(in crate::resolve) fn type_source<'s>(src: &'s str, t: &TypeDef) -> &'s str {
+    let (start_byte, end_byte) = (t.span.start_byte, t.span.end_byte);
+    let base = || {
+        let before = src.get(..start_byte)?.trim_end();
+        let before = before.ends_with(')').then_some(before)?;
+        let mut depth = 0usize;
+        let open = before.bytes().rposition(|b| {
+            match b {
+                b')' => depth += 1,
+                b'(' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            depth == 0
+        })?;
+        let new = before[..open].rfind("new ")? + "new ".len();
+        (!before[new..open].contains(['(', ')', '{', '}', ';', '='])).then_some(new)
+    };
+    let from = match anonymous(&t.name) {
+        true => base().unwrap_or(start_byte),
+        false => start_byte,
+    };
+    src.get(from..end_byte).unwrap_or("")
+}
+
 /// Java, C#: supertype `sup` as the header of type `name`, whose text is `body`, writes it with a
 /// qualifier (`Outer.Base`), if it does; type arguments and record components are no supertypes.
 pub(in crate::resolve) fn written_super<'s>(
@@ -40,9 +72,12 @@ pub(in crate::resolve) fn written_super<'s>(
     let at = (body.match_indices(name))
         .find(|(i, _)| {
             let before = &body[..*i];
-            (["class ", "interface ", "record ", "enum "].iter()).any(|k| before.ends_with(k))
+            (["class ", "interface ", "record ", "enum ", "struct "].iter())
+                .any(|k| before.ends_with(k))
         })
-        .map(|(i, _)| i + name.len())?;
+        .map(|(i, _)| i + name.len())
+        // The text of an anonymous class (`type_source`) starts at its supertype.
+        .or_else(|| anonymous(name).then_some(0))?;
     let head = body.get(at..)?.split('{').next()?;
     let mut depth = 0i32;
     head.split_inclusive(['<', '>', '(', ')']).find_map(|seg| {
@@ -471,9 +506,7 @@ impl<'a> Builder<'a> {
 
     /// The source text of type `t` of the file being loaded.
     fn type_text(&self, t: &TypeDef) -> &'a str {
-        (self.homes.and_then(|h| h.files.get(self.fi)))
-            .and_then(|x| x.1.get(t.span.start_byte..t.span.end_byte))
-            .unwrap_or("")
+        (self.homes.and_then(|h| h.files.get(self.fi))).map_or("", |x| type_source(x.1, t))
     }
 
     /// The head of a supertype text written in the file being loaded, pinned.

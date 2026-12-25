@@ -48,7 +48,7 @@ use crate::resolve::twins::match_ns;
 use crate::resolve::{Confidence, in_module, module_dir_name};
 
 pub(super) use self::dart::dart_combinator;
-pub(super) use self::facts::written_super;
+pub(super) use self::facts::{type_source, written_super};
 pub(super) use self::go::go_pkg;
 pub(super) use self::homes::{ANY, DartLib, FileCtx, Homes, LIB};
 pub(super) use self::rust::{alias_home, calls_std, module_homes, names_variant};
@@ -1277,18 +1277,20 @@ pub(super) fn callers<'a>(
                 Some(c) => format!("{}.{n}", c.key),
                 // C++: the namespace the pin names (`billing.Client`).
                 None if cxx && h != LIB && h != ANY => format!("{h}.{n}"),
-                // Java, C#: the package (the pin's part before `/`: the classes a nested type is
-                // in), of a name two packages declare.
+                // Java, C#: the package and the classes a nested type is in, of a name declared
+                // twice.
                 None if nominal && h != LIB && h != ANY => {
                     // The type arguments of the text follow the home (`T@pkg<User>`).
-                    let pkg = |h: &'_ str| h.split(['/', '<', '[']).next().unwrap_or(h).to_string();
+                    let pkg = |h: &'_ str| h.split(['<', '[']).next().unwrap_or(h).to_string();
                     let twin = strs.iter().any(|o| {
                         (o.split_once('@')).is_some_and(|(n2, h2)| {
                             n2 == n && pkg(h2) != pkg(h) && h2 != LIB && h2 != ANY
                         })
                     });
+                    let of = pkg(h);
+                    let of = of.strip_prefix("global.").unwrap_or(&of);
                     match twin {
-                        true => format!("{}.{n}", pkg(h)),
+                        true => format!("{of}.{n}"),
                         false => n.to_string(),
                     }
                 }

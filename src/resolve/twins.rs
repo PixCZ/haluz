@@ -176,6 +176,15 @@ fn written_parts(facts: &FileFacts, raw: &str, name: &str) -> (Option<String>, S
     (None, name.to_string())
 }
 
+/// The directory of the C# project file nearest above `path`.
+fn cs_project(path: &Path) -> Option<&Path> {
+    path.ancestors().skip(1).find(|d| {
+        std::fs::read_dir(d).is_ok_and(|mut all| {
+            all.any(|e| e.is_ok_and(|e| e.path().extension().is_some_and(|x| x == "csproj")))
+        })
+    })
+}
+
 /// Whether a type of `lang` lives in its package or namespace, not in its file.
 fn namespaced(lang: LangId) -> bool {
     matches!(
@@ -245,14 +254,14 @@ impl QuerySession {
                         continue;
                     }
                     let src = self.sources.get(path).map_or("", String::as_str);
-                    let text = src.get(t.span.start_byte..t.span.end_byte).unwrap_or("");
+                    let text = rules::type_source(src, t);
                     let sub = (fold_case(&t.name), self.type_home(path, i));
                     let raw = match rules::written_super(text, &t.name, sup) {
-                        Some(raw) => raw,
+                        Some(raw) if f.lang != LangId::Dart => raw,
                         None if head => sup,
-                        // Ruby's `include A::Mix`, Go's embedded `store.Base`: which one of the
-                        // name is not told.
-                        None => {
+                        // Ruby's `include A::Mix`, Go's embedded `store.Base`, the import prefix
+                        // of Dart's `p.Base`: which one of the name is not told.
+                        _ => {
                             links.push((sub, (fold_case(&name), None)));
                             continue;
                         }
@@ -278,15 +287,21 @@ impl QuerySession {
                 }
             }
         }
+        // Importers of one directory read a specifier alike; a package's scans the repo.
+        let mut bound: HashMap<(PathBuf, String, String), Vec<Option<String>>> = HashMap::new();
         for (sub, name, from, spec, export) in imported {
-            let bound = self.ts_bind(&from, &spec, &export);
-            let mut homes: Vec<Option<String>> = (bound.homes.iter())
-                .map(|(file, _)| Some(self.file_key(file)))
-                .collect();
-            if homes.is_empty() && !bound.external {
-                homes.push(None);
-            }
-            links.extend(homes.into_iter().map(|h| (sub.clone(), (name.clone(), h))));
+            let dir = from.parent().unwrap_or(&from).to_path_buf();
+            let homes = (bound.entry((dir, spec.clone(), export.clone()))).or_insert_with(|| {
+                let bound = self.ts_bind(&from, &spec, &export);
+                let mut homes: Vec<Option<String>> = (bound.homes.iter())
+                    .map(|(file, _)| Some(self.file_key(file)))
+                    .collect();
+                if homes.is_empty() && !bound.foreign {
+                    homes.push(None);
+                }
+                homes
+            });
+            links.extend((homes.iter()).map(|h| (sub.clone(), (name.clone(), h.clone()))));
         }
         let meets =
             |a: &Node, b: &Node| a.0 == b.0 && (a.1.is_none() || b.1.is_none() || a.1 == b.1);
@@ -539,8 +554,8 @@ impl QuerySession {
             return None;
         }
         let lang = code_lang(f.lang);
-        if lang == LangId::CSharp {
-            return Some(self.cs_scope(f, at));
+        if matches!(lang, LangId::CSharp | LangId::Java) {
+            return Some(self.type_scope(f, lang, at));
         }
         if lang == LangId::TypeScript
             && let Some(home) = self.ts_augmented_home(f, at)
@@ -578,14 +593,14 @@ impl QuerySession {
     /// C#: the namespace and the types around byte `at` of `f`'s file, dotted (`Ns.Outer`,
     /// `global.Outer`): where a simple name written there is looked up from, innermost first
     /// (§7.8.2), and the home of a type declared there (a nested type is not its namespace's twin).
-    fn cs_scope(&self, f: &FileFacts, at: usize) -> String {
+    fn type_scope(&self, f: &FileFacts, lang: LangId, at: usize) -> String {
         let mut around: Vec<&TypeDef> = f
             .types
             .iter()
             .filter(|t| t.span.start_byte < at && at < t.span.end_byte)
             .collect();
         around.sort_by_key(|t| t.span.start_byte);
-        let mut scope = self.home_at(&f.path, LangId::CSharp, at);
+        let mut scope = self.home_at(&f.path, lang, at);
         for t in around {
             scope.push('.');
             scope.push_str(&t.name);
@@ -756,7 +771,7 @@ impl QuerySession {
                 }
             }
             // Java (JLS 6.5.5.2): the qualifier `ListOptions` of `ListOptions.Builder` is itself a
-            // type name; its member is declared in its package.
+            // type name, whose own home says which one.
             let outer = || {
                 let e =
                     (self.named_types.get(&fold_case(head))).filter(|_| lang == LangId::Java)?;
@@ -766,11 +781,34 @@ impl QuerySession {
                         .filter_map(|(p, j, ..)| self.type_home(p, *j))
                         .collect()),
                 };
-                home.filter(in_cands)
+                home.map(|h| format!("{h}.{q}")).filter(in_cands)
             };
-            return match_ns(q, cands).or_else(outer);
+            return outer().or_else(|| match_ns(q, cands));
         }
         let own_at = at.unwrap_or(0);
+        // Java (JLS 6.4.1): a member type of a class around the name, declared there or
+        // inherited, hides an import's and the package's.
+        if let Some(a) = at.filter(|_| lang == LangId::Java) {
+            let mut around: Vec<usize> = (facts.types.iter().enumerate())
+                .filter(|(_, t)| t.span.start_byte <= a && a < t.span.end_byte)
+                .map(|(i, _)| i)
+                .collect();
+            around.sort_by_key(|i| std::cmp::Reverse(facts.types[*i].span.start_byte));
+            for i in around {
+                let t = &facts.types[i];
+                let home = self.type_home(&facts.path, i)?;
+                if t.name == local && cands.contains(&home) {
+                    return Some(home);
+                }
+                let inner = format!("{home}.{}", t.name);
+                if cands.contains(&inner) {
+                    return Some(inner);
+                }
+                if let Some(k) = self.inherited_home(&t.supertypes, cands) {
+                    return Some(k);
+                }
+            }
+        }
         let own: Vec<String> = facts
             .types
             .iter()
@@ -780,7 +818,7 @@ impl QuerySession {
             .collect();
         // C# §7.8.2 decides by scope below: the file's own type counts only where the name is
         // written inside its namespace or containing type.
-        if !own.is_empty() && lang != LangId::CSharp {
+        if !own.is_empty() && lang != LangId::CSharp && (lang != LangId::Java || at.is_none()) {
             if let Some(k) = one(own.clone()) {
                 return Some(k);
             }
@@ -849,7 +887,7 @@ impl QuerySession {
             // stays undecided: probable), and `using` inside a namespace block ranks after the
             // outer namespaces; walk the base types and rank per block if misses show up.
             let here = match (lang, at) {
-                (LangId::CSharp, Some(a)) => Some(self.cs_scope(facts, a)),
+                (LangId::CSharp, Some(a)) => Some(self.type_scope(facts, lang, a)),
                 // A name without a position may be text read from another file (a generic
                 // argument): only a type this file declares is placed by its namespace.
                 (LangId::CSharp, None) if !own.is_empty() => self.cs_sole_namespace(&facts.path),
@@ -866,21 +904,41 @@ impl QuerySession {
                 }
             }
         }
-        // C#: the walk outward ends in the global namespace, before the file's own `using`s.
-        if lang == LangId::CSharp && at.is_some() && cands.iter().any(|k| k == GLOBAL) {
-            return Some(GLOBAL.to_string());
-        }
         // Namespaces the file opens whole: Java/Kotlin `.*`, Scala `._`, C# `using`, VB
         // `Imports`, C++ `using namespace`.
-        let mut opened: Vec<String> = wildcard_imports(src)
-            .into_iter()
-            .chain(src.lines().take(200).filter_map(|l| {
-                l.trim()
-                    .strip_prefix("using namespace ")
-                    .map(|r| r.trim_end_matches(';').trim())
-            }))
-            .filter_map(|w| match_ns(w, cands))
-            .collect();
+        let opened = |src: &str| -> Vec<String> {
+            (wildcard_imports(src).into_iter())
+                .chain(src.lines().take(200).filter_map(|l| {
+                    l.trim()
+                        .strip_prefix("using namespace ")
+                        .map(|r| r.trim_end_matches(';').trim())
+                }))
+                .filter_map(|w| match_ns(w, cands))
+                .collect()
+        };
+        // C# §7.8.2: a namespace's own `using`s come before the global namespace, and that before
+        // the file's.
+        if lang == LangId::CSharp && at.is_some() && cands.iter().any(|k| k == GLOBAL) {
+            let ns = (src.match_indices("namespace "))
+                .map(|(i, _)| i)
+                .find(|i| src[..*i].ends_with('\n') || *i == 0)
+                .unwrap_or(src.len());
+            let inside = opened(&src[ns..]);
+            if !inside.is_empty() {
+                return one(inside);
+            }
+            // Another project's global type is seen only where that project is referenced.
+            let sees = || {
+                let project = cs_project(&facts.path);
+                let (e, global) = (self.named_types.get(&fold_case(name)), GLOBAL.to_string());
+                e.is_some_and(|e| {
+                    (e.entries.iter())
+                        .any(|x| x.2.as_ref() == Some(&global) && cs_project(&x.0) == project)
+                })
+            };
+            return (opened(&src[..ns]).is_empty() || sees()).then(|| GLOBAL.to_string());
+        }
+        let mut opened = opened(src);
         if lang == LangId::VisualBasic {
             opened.extend(
                 facts
@@ -997,9 +1055,6 @@ impl QuerySession {
             Some((home, _)) => Some(home),
             None => None,
         };
-        if let Some(nested) = self.java_nested_pin(facts, tok, name, at, home) {
-            return Some(nested);
-        }
         match home {
             Some(home) => Some(format!("{name}@{home}")),
             None if rules::is_wrapper(name) => {
@@ -1032,93 +1087,32 @@ impl QuerySession {
             && !homes.iter().any(|h| h.rsplit('.').next() == Some(last))
     }
 
-    /// Java: `name` pinned among same-named types of one package that differ by the classes
-    /// they are nested in (`Finder.Query` beside a top-level `Query`): `T@pkg/Outer`, `T@pkg`
-    /// for the top-level one. JLS 6.4.1: a member type of a class around the name, else the
-    /// file's own, an import's, the package's top-level type. `None` with no such twins.
-    // shortcut: a member type inherited from a supertype is not in scope here.
-    fn java_nested_pin(
-        &self,
-        facts: &FileFacts,
-        tok: &str,
-        name: &str,
-        at: usize,
-        home: Option<&str>,
-    ) -> Option<String> {
-        let e = self.named_types.get(&fold_case(name))?;
-        // The packages first, as `index_types` recorded them once two types shared the name: a
-        // common name (`Builder`) has hundreds of declarations and is written in most files.
-        fn pkg_of(h: &Option<String>) -> &str {
-            h.as_deref().unwrap_or(GLOBAL)
+    /// Of the homes `cands` of a nested type, the one in a class above: `supers` or theirs.
+    // shortcut: classes above go by their bare names, so two of a name leave it open.
+    fn inherited_home(&self, supers: &[String], cands: &[String]) -> Option<String> {
+        let mut todo: Vec<String> = supers.to_vec();
+        let mut seen: HashSet<String> = HashSet::new();
+        while let Some(sup) = todo.pop() {
+            let bare = normalize_type_name(&sup);
+            if !seen.insert(bare.clone()) {
+                continue;
+            }
+            let tail = format!(".{bare}");
+            let mut of = cands.iter().filter(|k| k.ends_with(&tail));
+            if let Some(k) = of.next() {
+                return of.next().is_none().then(|| k.clone());
+            }
+            for (p, j, ..) in
+                (self.named_types.get(&fold_case(&bare)).into_iter()).flat_map(|e| &e.entries)
+            {
+                todo.extend(
+                    (self.files.get(p).and_then(|f| f.types.get(*j)))
+                        .into_iter()
+                        .flat_map(|t| t.supertypes.iter().cloned()),
+                );
+            }
         }
-        let kept = || (e.entries.iter()).filter(|x| home.is_none_or(|h| pkg_of(&x.2) == h));
-        let pkg = pkg_of(&kept().next()?.2);
-        if kept().count() < 2 || kept().any(|x| pkg_of(&x.2) != pkg) {
-            return None;
-        }
-        let java = |p: &PathBuf| self.files.get(p).filter(|f| f.lang == LangId::Java);
-        if !e.entries.iter().all(|x| java(&x.0).is_some()) {
-            return None;
-        }
-        let mut at_pkg: Vec<(&FileFacts, &TypeDef)> = Vec::new();
-        for (p, j, ..) in kept() {
-            let f = java(p)?;
-            at_pkg.push((f, f.types.get(*j)?));
-        }
-        // Each declaration: its file, its package, the classes around it (outermost first).
-        let mut decls: Vec<(&Path, String, Vec<&str>, &Span)> = Vec::new();
-        for (f, td) in at_pkg {
-            let mut outers: Vec<&TypeDef> = (f.types.iter())
-                .filter(|o| !std::ptr::eq(*o, td) && span_within(&td.span, &o.span))
-                .collect();
-            outers.sort_by_key(|o| o.span.start_byte);
-            let outers = outers.into_iter().map(|o| o.name.as_str()).collect();
-            decls.push((f.path.as_path(), pkg.to_string(), outers, &td.span));
-        }
-        if decls.iter().all(|d| d.2.is_empty()) {
-            return None;
-        }
-        let key = |d: &(&Path, String, Vec<&str>, &Span)| match d.2.is_empty() {
-            true => format!("{name}@{pkg}"),
-            false => format!("{name}@{pkg}/{}", d.2.join(".")),
-        };
-        if let Some((q, _)) = tok.rsplit_once('.') {
-            let q = q.rsplit('.').next().unwrap_or(q);
-            let lower = q.starts_with(|c: char| c.is_ascii_lowercase());
-            return (decls.iter())
-                .find(|d| match lower {
-                    true => d.2.is_empty(),
-                    false => d.2.last() == Some(&q),
-                })
-                .map(key);
-        }
-        let here = |d: &&(&Path, String, Vec<&str>, &Span)| d.0 == facts.path.as_path();
-        // In scope at `at`: inside the type itself, or inside the class declaring it.
-        let scope = |d: &(&Path, String, Vec<&str>, &Span)| -> Option<usize> {
-            let own = d.3.start_byte <= at && at < d.3.end_byte;
-            let around = (facts.types.iter())
-                .filter(|o| d.2.last() == Some(&o.name.as_str()) && span_within(d.3, &o.span))
-                .filter(|o| o.span.start_byte <= at && at < o.span.end_byte)
-                .map(|o| o.span.end_byte - o.span.start_byte)
-                .min();
-            around.or(own.then(|| d.3.end_byte - d.3.start_byte))
-        };
-        let inner = (decls.iter().filter(here))
-            .filter_map(|d| Some((scope(d)?, d)))
-            .min_by_key(|x| x.0)
-            .map(|x| x.1);
-        let imported = || {
-            let imp = facts.imports.iter().find(|i| i.local_name == name)?;
-            let (path, _) = imp.module_path.rsplit_once('.')?;
-            let outer = path.rsplit('.').next()?;
-            decls.iter().find(|d| d.2.last() == Some(&outer))
-        };
-        inner
-            .or_else(|| decls.iter().filter(here).find(|d| d.2.is_empty()))
-            .or_else(imported)
-            .or_else(|| decls.iter().find(|d| d.2.is_empty()))
-            .map(key)
-            .or_else(|| Some(format!("{name}@{}", rules::ANY)))
+        None
     }
 
     /// The type `tr` of `facts`' file names, as [`qualified_type`] reads it, pinned.

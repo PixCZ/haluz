@@ -1140,7 +1140,7 @@ impl QuerySession {
                         rules::LIB => LIBRARY,
                         rules::ANY => UNDECIDED,
                         _ if !twin(n) => "",
-                        h => h.split('/').next().unwrap_or(h),
+                        h => h,
                     };
                     let dot = if home.is_empty() { "" } else { "." };
                     format!("{home}{dot}{n}{}", unpinned(args))

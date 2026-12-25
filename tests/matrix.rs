@@ -3734,7 +3734,7 @@ void hidden(Sub s) { s.first()->go(5); }
             ),
         ],
         checks: &[
-            Has("Query.page", "return q.page();", "exact: Query"),
+            Has("Query.page", "return q.page();", "exact: Finder.Query"),
             Not("Query.page", "q.page() + 1", ""),
         ],
     },
@@ -13818,10 +13818,10 @@ class D {
             ),
         ],
         checks: &[
-            Has("Builder.name(Object)", "// a-call", "probable"),
-            Not("Builder.name(String)", "// a-call", "exact"),
-            Has("Maker.name(Object)", "// c-call", "probable"),
-            Not("Maker.name(String)", "// c-call", "exact"),
+            Has("Builder.name(Object)", "// a-call", "exact"),
+            Not("Builder.name(String)", "// a-call", ""),
+            Has("Maker.name(Object)", "// c-call", "exact"),
+            Not("Maker.name(String)", "// c-call", ""),
         ],
     },
     Case {
@@ -20124,6 +20124,200 @@ end
             Not("alpha.Item.save", "// on-beta-item", ""),
             Not("beta.Item.save", "// on-alpha-repo", ""),
         ],
+    },
+    // `Foo.Builder` and `Bar.Builder` of one package are two types.
+    Case {
+        lang: "java-nested-twins-of-one-package",
+        files: &[
+            (
+                "a/Foo.java",
+                "package a;\npublic class Foo {\n    public static Builder builder() { return new Builder(); }\n    public static class Builder {\n        public Builder name(String n) { return this; }\n        public Foo build() { return new Foo(); } // foo-def\n    }\n}\n",
+            ),
+            (
+                "a/Bar.java",
+                "package a;\npublic class Bar {\n    public static Builder builder() { return new Builder(); }\n    public static class Builder {\n        public Builder name(String n) { return this; }\n        public Bar build() { return new Bar(); } // bar-def\n    }\n}\n",
+            ),
+            (
+                "a/SubFoo.java",
+                "package a;\npublic class SubFoo extends Foo {\n    Foo inherited(Builder b) {\n        return b.build(); // inherited-foo\n    }\n}\n",
+            ),
+            (
+                "app/Use.java",
+                "package app;\nimport a.Bar;\nimport a.Foo;\nimport a.Bar.Builder;\npublic class Use {\n    void go(Foo.Builder f, Builder b) {\n        f.build(); // on-foo\n        b.build(); // on-bar\n        Foo.builder().name(\"x\").build(); // chain-foo\n        Bar.builder().name(\"x\").build(); // chain-bar\n        new Foo.Builder().build(); // new-foo\n    }\n}\n",
+            ),
+        ],
+        checks: &[
+            NoOut("Foo.Builder.build", "bar-def"),
+            NoOut("Bar.Builder.build", "foo-def"),
+            Has("Foo.Builder.build", "// inherited-foo", "exact"),
+            Not("Bar.Builder.build", "// inherited-foo", ""),
+            Has("Foo.Builder.build", "// on-foo", "exact"),
+            Not("Bar.Builder.build", "// on-foo", ""),
+            Has("Foo.Builder.build", "// chain-foo", "exact"),
+            Not("Bar.Builder.build", "// chain-foo", ""),
+            Has("Foo.Builder.build", "// new-foo", "exact"),
+            Not("Bar.Builder.build", "// new-foo", ""),
+            Has("Bar.Builder.build", "// on-bar", "exact"),
+            Not("Foo.Builder.build", "// on-bar", ""),
+            Has("Bar.Builder.build", "// chain-bar", "exact"),
+            Not("Foo.Builder.build", "// chain-bar", ""),
+        ],
+    },
+    // A class declared in a method overrides like any other.
+    Case {
+        lang: "java-local-class-overrides",
+        files: &[
+            (
+                "a/Base.java",
+                "package a;\npublic class Base { public void save() {} }\n",
+            ),
+            (
+                "a/App.java",
+                "package a;\nclass App {\n    void run() {\n        class Local extends Base { public void save() {} } // local-def\n        new Local().save();\n    }\n}\n",
+            ),
+        ],
+        checks: &[Def("Base.save", "a/App.java:4")],
+    },
+    // `new alpha.Base() { .. }` in a package with a `Base` of its own.
+    Case {
+        lang: "java-anonymous-of-a-qualified-twin",
+        files: &[
+            (
+                "alpha/Base.java",
+                "package alpha;\npublic class Base { public void save() {} }\n",
+            ),
+            (
+                "beta/Base.java",
+                "package beta;\npublic class Base { public void save() {} }\n",
+            ),
+            (
+                "beta/App.java",
+                "package beta;\nclass App {\n    alpha.Base f = new alpha.Base() {\n        public void save() {}\n    };\n}\n",
+            ),
+        ],
+        checks: &[
+            Def("alpha.Base.save", "beta/App.java:4"),
+            NoOut("beta.Base.save", "beta/App.java"),
+        ],
+    },
+    // CommonJS passes an import on in forms that are not recorded as exports.
+    Case {
+        lang: "js-commonjs-barrel-forms",
+        files: &[
+            (
+                "helper.js",
+                "class Tool { go() { return 1; } }\nmodule.exports = { Tool };\n",
+            ),
+            (
+                "a.js",
+                "const { Tool } = require('./helper');\nconst V = 1;\nmodule.exports.V = V;\nObject.assign(module.exports, { Tool });\n",
+            ),
+            (
+                "b.js",
+                "const { Tool } = require('./helper');\nconst V = 1;\nmodule.exports = Object.freeze({ Tool });\nmodule.exports.V = V;\n",
+            ),
+            (
+                "use_a.js",
+                "const { Tool } = require('./a');\nnew Tool().go(); // by-assign\n",
+            ),
+            (
+                "use_b.js",
+                "const { Tool } = require('./b');\nnew Tool().go(); // by-freeze\n",
+            ),
+        ],
+        checks: &[
+            Has("Tool.go", "// by-assign", "exact"),
+            Has("Tool.go", "// by-freeze", "exact"),
+        ],
+    },
+    // A namespace's own `using` comes before the global namespace; another project's global type
+    // decides nothing.
+    Case {
+        lang: "cs-global-twin-and-usings",
+        files: &[
+            (
+                "src/App.csproj",
+                "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n",
+            ),
+            (
+                "tools/Seed.csproj",
+                "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n",
+            ),
+            (
+                "src/Repo.cs",
+                "namespace Alpha { public class Repo { public virtual void Save() {} } }\n",
+            ),
+            (
+                "src/In.cs",
+                "namespace App;\nusing Alpha;\nclass In : Repo {\n    public override void Save() {}\n    void Run(Repo x) {\n        x.Save(); // inside\n    }\n}\n",
+            ),
+            (
+                "src/Top.cs",
+                "using Alpha;\nnamespace Top {\n    class Svc {\n        void Run(Repo x) {\n            x.Save(); // file-level\n        }\n    }\n}\n",
+            ),
+            (
+                "tools/Program.cs",
+                "public class Repo { public virtual void Save() {} }\n",
+            ),
+        ],
+        checks: &[
+            Has("Alpha.Repo.Save", "// inside", "exact"),
+            Def("Alpha.Repo.Save", "src/In.cs:4"),
+            Has("Alpha.Repo.Save", "// file-level", "probable"),
+            NoOut("global.Repo.Save", "src/In.cs"),
+        ],
+    },
+    // A struct's qualified interface.
+    Case {
+        lang: "cs-struct-of-a-qualified-twin",
+        files: &[
+            (
+                "A.cs",
+                "namespace Alpha { public interface IRepo { void Save(); } }\n",
+            ),
+            (
+                "B.cs",
+                "namespace Beta {\n    public interface IRepo { void Save(); }\n    struct St : Alpha.IRepo {\n        public void Save() {}\n    }\n}\n",
+            ),
+        ],
+        checks: &[
+            Def("Alpha.IRepo.Save", "B.cs:4"),
+            NoOut("Beta.IRepo.Save", "B.cs:4"),
+        ],
+    },
+    // An alias only the bundler knows may mean any of the twins.
+    Case {
+        lang: "ts-twin-base-through-a-bundler-alias",
+        files: &[
+            ("package.json", "{ \"name\": \"app\" }\n"),
+            (
+                "src/models/base.ts",
+                "export class Base { save(): void {} }\n",
+            ),
+            (
+                "src/legacy/base.ts",
+                "export class Base { save(): void {} }\n",
+            ),
+            (
+                "src/app/b.ts",
+                "import { Base } from '@models/base';\nexport class B extends Base {\n  save(): void {}\n}\n",
+            ),
+        ],
+        checks: &[Def("src/models/base.ts Base.save", "src/app/b.ts:3")],
+    },
+    // Dart: an import prefix is no path.
+    Case {
+        lang: "dart-import-prefix-named-as-a-twins-directory",
+        files: &[
+            ("pubspec.yaml", "name: app\n"),
+            ("lib/alpha/base.dart", "class Base { void save() {} }\n"),
+            ("lib/beta/base.dart", "class Base { void save() {} }\n"),
+            (
+                "lib/b.dart",
+                "import 'alpha/base.dart' as beta;\nclass B extends beta.Base {\n  @override\n  void save() {}\n}\n",
+            ),
+        ],
+        checks: &[Def("lib/alpha/base.dart Base.save", "lib/b.dart")],
     },
     // A barrel passes on what its modules export, not what they import for themselves.
     Case {

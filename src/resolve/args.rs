@@ -700,9 +700,6 @@ pub(super) struct CsOverload {
     pub(super) queried: bool,
     /// Only code inside its own type may call it.
     pub(super) private: bool,
-    /// Java: another nested type of the same name and package also declares this method, so
-    /// the receiver is only known as "a `Builder` of this package".
-    pub(super) split: bool,
 }
 
 /// How one overload takes a call: per argument the parameter type it lands in, whether that is

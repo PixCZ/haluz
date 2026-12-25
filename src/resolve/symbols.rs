@@ -303,7 +303,15 @@ impl QuerySession {
                         matches!(facts.lang, LangId::CSharp | LangId::Java)
                             && !sym_owner.contains('$')
                             && !eq_name(sym_owner, owner, ci)
-                            && enclosing_function(facts, idx).is_some()
+                            && enclosing_function(facts, idx).is_some_and(|f| {
+                                // A type declared inside that function has members of its own.
+                                let f = facts.symbols[f].span;
+                                !facts.types.iter().any(|t| {
+                                    t.name == sym_owner
+                                        && f.start_byte <= t.span.start_byte
+                                        && t.span.end_byte <= f.end_byte
+                                })
+                            })
                     };
                     if !matches_owner || inner() {
                         continue;

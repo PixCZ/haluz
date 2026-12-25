@@ -15,7 +15,6 @@ use crate::search::par_map;
 pub(super) struct CallScope<'a> {
     owner_type: Option<&'a str>,
     arg_types: Option<&'a [String]>,
-    overloads: &'a [CsOverload],
     pub(super) defs: &'a [MatchedDef],
     exact_types: &'a HashSet<String>,
     hierarchy_types: &'a HashSet<String>,
@@ -124,17 +123,9 @@ impl QuerySession {
             }
         }
 
-        // A Java method's: for its callers in Kotlin and Scala; Java's own are the rules'.
-        let java = self.cs_overloads(LangId::Java, symbol, arg_types, defs);
-        let overloads = if !java.is_empty() {
-            java
-        } else {
-            self.cs_overloads(LangId::CSharp, symbol, arg_types, defs)
-        };
         let scope = CallScope {
             owner_type,
             arg_types,
-            overloads: &overloads,
             defs,
             exact_types,
             hierarchy_types,
@@ -365,13 +356,16 @@ impl QuerySession {
             match &named {
                 Some(named) => def_files.extend(named.iter().cloned()),
                 None => {
-                    let known: Vec<Option<String>> = (def_files.iter())
-                        .map(|(p, b)| Some(self.home_at(p, lang, *b)))
+                    // Of one package's twins the declaring one is meant: `Finder.Query`.
+                    let known: Vec<String> = (def_files.iter())
+                        .map(|(p, b)| self.home_at(p, lang, *b))
                         .collect();
                     let at: Vec<(PathBuf, usize)> = (self.files.iter())
                         .flat_map(|(p, f)| f.types.iter().enumerate().map(move |(j, t)| (p, j, t)))
                         .filter(|(_, _, t)| Some(t.name.as_str()) == owner)
-                        .filter(|(p, j, _)| !known.contains(&self.type_home(p, *j)))
+                        .filter(|(p, _, t)| {
+                            !known.contains(&self.home_at(p, lang, t.span.start_byte))
+                        })
                         .map(|(p, _, t)| (p.clone(), t.span.start_byte))
                         .collect();
                     def_files.extend(at);
@@ -488,9 +482,6 @@ impl QuerySession {
                         Some(true) => {}
                     }
                 }
-                if overloads.iter().any(|o| o.split) {
-                    c.confidence = c.confidence.max(Confidence::Probable);
-                }
                 true
             });
         }
@@ -580,7 +571,6 @@ impl QuerySession {
         let &CallScope {
             owner_type,
             arg_types,
-            overloads,
             defs,
             exact_types,
             hierarchy_types,
@@ -947,9 +937,6 @@ impl QuerySession {
                     if arg_conf > confidence {
                         confidence = arg_conf;
                     }
-                    if overloads.iter().any(|o| o.split) {
-                        confidence = confidence.max(Confidence::Probable);
-                    }
                 }
                 None => {
                     return CallVerdict::Drop(false);
@@ -968,9 +955,7 @@ impl QuerySession {
     /// C# and Java: what a signature query (`Ov.F(A)`) competes among: every same-named method
     /// (and, for Java, constructor) of the queried symbols' type, in its files (also another
     /// `partial` part), for Java the non-private methods of ancestors it does not override, and
-    /// C# extension methods of their static class. Two same-named nested Java types of one
-    /// package are told apart only by file and span (`split` marks the ambiguity).
-    // shortcut: nested same-named Java types of one package are not told apart (`probable` under each).
+    /// C# extension methods of their static class.
     // shortcut: a type's parts and ancestors count only when their files are loaded; C#
     // inherited overloads are not rivals (§12.6.4.2 removes base methods when a derived one applies).
     fn cs_overloads(
@@ -999,7 +984,6 @@ impl QuerySession {
                 .iter()
                 .any(|d| d.path == f.path && d.def.span == s.span),
             private: lang == LangId::CSharp && cs_private(f, s),
-            split: false,
         };
         // Same type: one file and one declaring type; C# `partial` parts: equal homes.
         let same_type = |d: &MatchedDef, f: &FileFacts, s: &SymbolDef| {
@@ -1009,13 +993,9 @@ impl QuerySession {
             (d.path == f.path
                 && self.owner_type(&d.path, o, Some(&d.def.span))
                     == self.owner_type(&f.path, o, Some(&s.span)))
-                || (lang == LangId::CSharp && {
-                    let (h1, h2) = (
-                        self.owner_home(&d.path, o, Some(&d.def.span)),
-                        self.owner_home(&f.path, o, Some(&s.span)),
-                    );
-                    h1.is_some() && h1 == h2
-                })
+                || self
+                    .owner_home(&d.path, o, Some(&d.def.span))
+                    .is_some_and(|h| Some(h) == self.owner_home(&f.path, o, Some(&s.span)))
         };
         let mut own: Vec<(&FileFacts, &SymbolDef)> = members()
             .filter(|(f, s)| {
@@ -1026,18 +1006,6 @@ impl QuerySession {
                 })
             })
             .collect();
-        let split = lang == LangId::Java
-            && members().any(|(f, s)| {
-                defs.iter().any(|d| {
-                    d.def.kind == s.kind
-                        && cs_declaring(&d.def) == cs_declaring(s)
-                        && !same_type(d, f, s)
-                        && cs_declaring(s).is_some_and(|o| {
-                            let h = self.owner_home(&d.path, o, Some(&d.def.span));
-                            h.is_some() && h == self.owner_home(&f.path, o, Some(&s.span))
-                        })
-                })
-            });
         let mut inherited = Vec::new();
         let owner = cs_declaring(&defs[0].def);
         if lang == LangId::Java
@@ -1055,12 +1023,7 @@ impl QuerySession {
                 .collect();
         }
         own.extend(inherited);
-        own.into_iter()
-            .map(|(f, s)| CsOverload {
-                split,
-                ..make(f, s)
-            })
-            .collect()
+        own.into_iter().map(|(f, s)| make(f, s)).collect()
     }
 
     /// Methods used as values (`r.Get(path, h.List)`, `this::save`): listed only where the

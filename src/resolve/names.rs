@@ -722,11 +722,14 @@ impl QuerySession {
             return Some((file.to_path_buf(), name.to_string()));
         }
         let lang = facts.lang;
-        // What a module imports for itself it does not export; JavaScript has forms of
-        // exporting that are not recorded.
-        let exports = &facts.generics.ts_exports;
-        let passes = exports.iter().any(|(_, l)| l == name)
-            || lang == LangId::JavaScript && exports.is_empty();
+        // What a module imports for itself it does not export. CommonJS exports in forms that
+        // are not recorded (`Object.assign(module.exports, { Tool })`).
+        let es_module = || {
+            (self.sources.get(file).map_or("", String::as_str).lines())
+                .any(|l| (l.strip_prefix("export")).is_some_and(|r| r.starts_with([' ', '{', '*'])))
+        };
+        let passes = facts.generics.ts_exports.iter().any(|(_, l)| l == name)
+            || lang == LangId::JavaScript && !es_module();
         let mut imports = facts.imports.clone();
         imports.retain(|i| i.local_name != name || passes);
         let local = facts
