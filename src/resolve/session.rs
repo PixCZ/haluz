@@ -1023,7 +1023,12 @@ impl QuerySession {
                     && w.chars().all(|c| c.is_alphanumeric() || c == '_')
                     && !(lang == LangId::CSharp && args::cs_keyword_type(w))
             };
-            let mut new: Vec<String> = (wants.into_iter())
+            // Go: `store.Request` beside the file's own `Request`: pinned outside while unread.
+            let unread_go = (wants.iter().chain(&aliases))
+                .filter(|_| lang == LangId::Go && only.asks.is_some())
+                .filter_map(|w| Some(w.strip_suffix(rules::LIB)?.strip_suffix('@')?.to_string()))
+                .collect::<Vec<_>>();
+            let mut new: Vec<String> = (wants.into_iter().chain(unread_go))
                 .filter(|w| ident(w) && asked.insert(w.clone()))
                 .collect();
             // Java: Lombok declares `XBuilder` and `XBuilderImpl` with the class `X`.
@@ -1500,7 +1505,7 @@ impl QuerySession {
                 .filter(|(p, f)| f.lang == LangId::Dart && !seen.contains(*p))
                 .map(|(p, _)| p.clone())
                 .collect();
-            let mut want: Vec<PathBuf> = Vec::new();
+            let (mut want, mut again): (Vec<PathBuf>, bool) = (Vec::new(), false);
             for p in todo {
                 let all = imports || part_libs.contains(&p);
                 let dirs: Vec<(String, String)> = (self.files.get(&p).into_iter())
@@ -1511,8 +1516,9 @@ impl QuerySession {
                 for (local, uri) in dirs {
                     let t = self.dart_uri(&p, &uri);
                     if let Some(t) = t.filter(|t| !t.as_os_str().is_empty()) {
-                        if all && local == "*partof" {
-                            part_libs.insert(t.clone());
+                        if all && local == "*partof" && part_libs.insert(t.clone()) {
+                            // Loaded for its declarations by an earlier run: follow it now.
+                            again |= seen.remove(&t);
                         }
                         want.push(t);
                     }
@@ -1522,7 +1528,7 @@ impl QuerySession {
             want.retain(|p| !self.files.contains_key(p));
             want.sort_unstable();
             want.dedup();
-            if want.is_empty() {
+            if want.is_empty() && !again {
                 return added;
             }
             let room = MAX_RULE_FILES.saturating_sub(loaded + added);

@@ -605,6 +605,7 @@ pub(super) fn walk(
                 written_return: (node.child_by_field_name("type"))
                     .map(|t| node_text(t, src).to_string())
                     .filter(|t| return_type.as_ref().is_some_and(|r| r.raw != *t)),
+                written_on: None,
                 on_field: false,
             };
             facts.symbols.push(SymbolDef {

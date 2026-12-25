@@ -52,7 +52,6 @@ pub(super) use self::facts::{type_source, written_super};
 pub(super) use self::go::go_pkg;
 pub(super) use self::homes::{ANY, DartLib, FileCtx, Homes, LIB};
 pub(super) use self::rust::{alias_home, calls_std, module_homes, names_variant};
-pub(super) use self::types::{tuple_elem, wrapper_arg};
 
 /// Whether a collection, optional, string or the like of a language's library has a member of
 /// this name, by the lists kept for the element types; a list kept for one language stands for

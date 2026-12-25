@@ -1744,11 +1744,7 @@ impl<'a> Builder<'a> {
             }
             match &s.owner_type {
                 Some(o) => {
-                    // Dart: `extension E on p.T` keeps the import prefix the extractor's name drops.
-                    let on = (f.types.iter())
-                        .find(|t| self.dart && s.trait_name.as_ref() == Some(&t.name))
-                        .and_then(|t| dart_written(self.type_text(t).split('{').next()?, o));
-                    let o = match on {
+                    let o = match &s.decl.written_on {
                         Some(on) => self.t_head(on),
                         None => self.t(o),
                     };
@@ -1761,9 +1757,9 @@ impl<'a> Builder<'a> {
                         if self.dart {
                             self.i.fn_in.push((dir, cls, cls));
                         }
-                        if self.dart || cs {
-                            self.i.ext_sym.insert(id);
-                        }
+                    }
+                    if s.decl.written_on.is_some() || cs && ext.is_some() {
+                        self.i.ext_sym.insert(id);
                     }
                     self.i.sym_owner.push((id, o));
                     if cs {

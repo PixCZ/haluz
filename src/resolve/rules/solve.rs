@@ -148,12 +148,17 @@ pub(super) fn solve(
     let field_by_o: Relation<(Id, (Id, Id))> =
         Relation::from_iter(inp.field.iter().map(|&(o, fl, t)| (o, (fl, t))));
     // Java, C#: a field hides the same-named fields of the supertypes (JLS 8.3); a Dart field or
-    // getter overrides theirs.
+    // getter of a written type overrides theirs.
     // FieldT(o, f, t) <- Flag(nominal | dart), Sub(o, s), Field(s, f, t), !Own(o, f),
     //     !(Sub(o, x), Sub(x, s), Own(x, f)).
-    let own_field: HashSet<(Id, Id)> = (inp.field.iter().map(|&(o, fl, _)| (o, fl)))
-        .chain(inp.field_init.iter().map(|&(o, fl, _)| (o, fl)))
-        .chain(defines.iter().copied().filter(|_| k.dart))
+    let own_field: HashSet<(Id, Id)> = (inp.field_init.iter().map(|&(o, fl, _)| (o, fl)))
+        .filter(|_| !k.dart)
+        .chain(inp.field.iter().map(|&(o, fl, _)| (o, fl)))
+        .chain(
+            (inp.method.iter())
+                .filter(|x| k.dart && x.2 != k.empty)
+                .map(|x| (x.0, x.1)),
+        )
         .collect();
     let hidden_field = |o: Id, s: Id, fl: Id| {
         (k.nominal || k.dart)
@@ -499,13 +504,16 @@ pub(super) fn solve(
         }
     }
     // ExprType(e, t) <- Need(e), ESuper(e), !ETy(e, _), EAt(e, s, _), SymOwner(s, o),
-    //     Super(o, t), !(Flag(nominal), TraitDef(t)).
+    //     Super(o, t), !(Flag(nominal), TraitDef(t)), (Dart: t is not an `implements` of o).
     // (Java's `Iface.super` is typed by its `ETy`; plain `super` is the superclass, JLS 15.11.2.)
-    let typed_super: HashSet<Id> = inp.e_ty.iter().map(|&(e, _)| e).collect();
-    for &e in (inp.e_super.iter()).filter(|e| needed(e) && !typed_super.contains(*e)) {
+    let typed: HashSet<Id> = inp.e_ty.iter().map(|&(e, _)| e).collect();
+    for &e in (inp.e_super.iter()).filter(|e| needed(e) && !typed.contains(*e)) {
         if let Some(&(s, _)) = e_at.get(&e) {
             for ow in owner_of(s) {
-                let class = |t: &Id| !(k.nominal && set(&trait_def, *t));
+                let class = |t: &Id| match inp.heritage.get(&ow) {
+                    Some((bases, mixins)) => bases.contains(t) || mixins.contains(t),
+                    None => !(k.nominal && set(&trait_def, *t)),
+                };
                 seeds.extend(get(&supers, ow).filter(class).map(|t| (e, t)));
             }
         }
@@ -585,10 +593,14 @@ pub(super) fn solve(
         // any declaration of the name (a library no loaded file answers).
         // ExprType(e, r) <- Flag(dart), Need(e), ECallFree(e, m), EFile(e, fi), Sees(fi, d),
         //     FnIn(d, m, r), (!r.is_empty()), !(EAt(e, s, _), SymOwner(s, o), Method(o, m, _, _)).
-        let own = |&(t, m2, ..): &(Id, Id, Id, Id)| {
+        let ext = |s: Id| inp.ext_sym.contains(&s);
+        let on_this = |&&(t, m2, ..): &&(Id, Id, Id, Id)| {
             m2 == mm && (e_at.get(&e)).is_some_and(|&(s, _)| owner_of(s).any(|o| o == t))
         };
-        if k.dart && !inp.method.iter().any(own) {
+        let own = |x: &&(Id, Id, Id, Id)| {
+            on_this(x) && (!ext(x.3) || e_at.get(&e).is_some_and(|&(s, _)| ext(s)))
+        };
+        if k.dart && inp.method.iter().find(own).is_none() {
             let fi = inp.e_file.get(e as usize).copied();
             let rs: Vec<Id> = (fi.into_iter().flat_map(|fi| get(&sees, fi)))
                 .flat_map(|d| fn_in_ret(d, mm))
@@ -598,8 +610,11 @@ pub(super) fn solve(
                 continue;
             }
         }
-        // ExprType(e, r) <- Need(e), ECallFree(e, m), FnDef(m, r), (!r.is_empty()).
-        seeds.extend(fn_ret(mm).map(|r| (e, r)));
+        // ExprType(e, r) <- Need(e), ECallFree(e, m), FnDef(m, r), (!r.is_empty()),
+        //     !(Flag(dart), EAt(e, s, _), SymOwner(s, o), MethodOf(o, m, _, _)).
+        if !k.dart || method_of.iter().find(on_this).is_none() {
+            seeds.extend(fn_ret(mm).map(|r| (e, r)));
+        }
         // Rust: `f::<A>()` returning its `i`-th type parameter is an `A`.
         // ExprType(e, a) <- Flag(4), Need(e), ECallFree(e, m), FnRetParam(m, i), ETyArg(e, i, a).
         for &(_, i) in inp.fn_ret_param.iter().filter(|p| p.0 == mm) {
@@ -761,7 +776,7 @@ pub(super) fn solve(
     );
     let need_made: Relation<(Id, Id)> = Relation::from_iter(
         (need_call.iter())
-            .filter(|(_, (_, mm))| *mm == k.create)
+            .filter(|(b, (_, mm))| *mm == k.create && typed.contains(b))
             .map(|&(b, (e, _))| (b, e)),
     );
     let with_args: Relation<Id> = Relation::from_iter(
@@ -1677,9 +1692,13 @@ pub(super) fn solve(
     // C++: `p.reset()` on a smart pointer or optional calls its own method, a library type's.
     // RecvTy(c, w) <- Flag(5), DotCall(c), CallRecv(c, e), ExprType(e, t), Wrapper(t, w).
     // C++: `it.key()` is the iterator's own method; `it->run()` is its element's.
-    // no RecvTy(c, _) <- DotCall(c), CallRecv(c, e), Bound(e, v), ECall(v, _, i), IterMethod(i).
+    // no RecvTy(c, _) <- DotCall(c), CallRecv(c, e), Bound(e, v), ECall(v, b, i), IterMethod(i),
+    //     !(ExprType(b, t), Defines(head(t), i)).
     let iters: HashSet<Id> = (inp.e_call.iter())
-        .filter(|(_, _, i)| k.iter_methods.contains(i))
+        .filter(|(_, b, i)| {
+            let mut heads = get(&expr_type, *b).flat_map(|t| get(&f.head, t));
+            k.iter_methods.contains(i) && !heads.any(|h| set(&defines, (h, *i)))
+        })
         .map(|&(v, ..)| v)
         .collect();
     let on_iter = |c, e| k.dot_calls.contains(&c) && get(&bound, e).any(|v| iters.contains(&v));

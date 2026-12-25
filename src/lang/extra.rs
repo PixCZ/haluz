@@ -1672,11 +1672,14 @@ pub(super) fn walk_dart(
                     ..Default::default()
                 });
             }
+            let written = (node.child_by_field_name("class"))
+                .and_then(|t| node_text(t, src).split(['<', '?']).next());
             if let (Some(on), Some(body)) = (on, node.child_by_field_name("body")) {
                 let from = facts.symbols.len();
                 walk_dart(body, src, Some(&on), None, facts);
                 for s in facts.symbols.iter_mut().skip(from) {
                     s.trait_name = ext.clone();
+                    s.decl.written_on = written.map(str::to_string);
                 }
             }
             return;

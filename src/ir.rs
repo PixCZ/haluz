@@ -1127,6 +1127,8 @@ pub struct Decl {
     pub written_params: Vec<String>,
     /// C#, Java: the result type as written (`T` where `return_type` holds its bound).
     pub written_return: Option<String>,
+    /// Dart: an extension member's `on` type as written (`p.T`; `owner_type` drops the prefix).
+    pub written_on: Option<String>,
     /// Kotlin: a member property, which its type's `fields` hold too.
     pub on_field: bool,
 }

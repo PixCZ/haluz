@@ -19863,6 +19863,87 @@ struct Screen: View {
             Out("Anon", "1 call(s) on builtin types"),
         ],
     },
+    // Dart: `super` is no interface; a setter or an untyped member keeps the inherited type; a function
+    // no import reaches is not what an inherited method's bare call names.
+    Case {
+        lang: "dart-callee-inherited",
+        files: &[
+            ("pubspec.yaml", "name: app\n"),
+            (
+                "lib/other.dart",
+                "class Baz { void run() {} }\nBaz make() => Baz();\n",
+            ),
+            (
+                "lib/fn.dart",
+                "class Foo { void run() {} }\nclass A { Foo make() => Foo(); }\nclass B extends A {\n  void t1() { make().run(); }\n  void t2() { var m = make(); m.run(); }\n}\nclass C {\n  Foo make() => Foo();\n  void t3() { make().run(); }\n}\n",
+            ),
+            ("lib/m.dart", "class Order { void go() {} }\n"),
+            ("lib/n.dart", "class Order { void go() {} }\n"),
+            (
+                "lib/e.dart",
+                "import 'm.dart' as m;\nimport 'n.dart';\nextension on m.Order { void ee() { go(); } }\nextension G<T extends m.Order> on Order { void eg() { go(); } }\n",
+            ),
+            (
+                "lib/f.dart",
+                "class Fld { void act() {} }\nclass A { Fld get x => Fld(); set x(Fld v) {} Fld get z => Fld(); }\nclass S extends A { @override set x(Fld v) {} @override get z => super.z; }\nvoid s1(S b) { b.x.act(); }\nvoid s2(S b) { b.z.act(); }\n",
+            ),
+            (
+                "lib/s.dart",
+                "abstract class Port { void send() {} }\nclass Base { void send() {} }\nclass One extends Base implements Port { void send() { super.send(); } }\n",
+            ),
+        ],
+        checks: &[
+            Has("Base.send", "super.send()", "exact: Base"),
+            Not("Port.send", "super.send()", ""),
+            Out("One.send", "- Base.send()"),
+            Has("Foo.run", "make().run()", "exact: Foo"),
+            Not("Baz.run", "make().run()", ""),
+            Out("s1", "act():1"),
+            Out("s2", "act():1"),
+            Out("ee", "lib/m.dart: Order.go():1"),
+            NoOut("ee", "lib/n.dart"),
+            Out("eg", "lib/n.dart: Order.go():1"),
+            NoOut("eg", "lib/m.dart: Order"),
+        ],
+    },
+    // C++: a repository's own `begin()` gives no iterator, its `create()` no smart pointer.
+    Case {
+        lang: "cpp-callee-own-names",
+        files: &[(
+            "a.cpp",
+            "struct Tx { void commit() {} void rollback() {} };\nstruct Db { Tx begin() { return Tx(); } };\nstruct Other { void commit() {} };\nvoid work(Db& db) {\n    auto tx = db.begin();\n    tx.commit();\n}\nvoid work2(Db& db) {\n    Tx tx = db.begin();\n    tx.commit();\n}\n#include <memory>\nstruct Widget;\nstruct Factory {\n    void run() {}\n    Widget* create();\n};\nstruct Widget { void run() {} };\nvoid make(std::shared_ptr<Factory> f) {\n    auto w = f->create();\n    w->run();\n}\n",
+        )],
+        checks: &[
+            Has("Tx.commit", "tx.commit()", "exact: Tx"),
+            Out("make", "Widget.run()"),
+            NoOut("make", "Factory.run()"),
+            Not("Factory.run", "w->run()", ""),
+        ],
+    },
+    // Go: two packages' `Request` beside the file's own.
+    Case {
+        lang: "go-callee-own-twin",
+        files: &[
+            ("go.mod", "module ex.com/app\n"),
+            (
+                "store/s.go",
+                "package store\ntype Request struct{}\nfunc (r Request) Send() {}\ntype Conn struct{}\nfunc (c Conn) Close() {}\nfunc (r Request) Conn() Conn { return Conn{} }\n",
+            ),
+            (
+                "cache/s.go",
+                "package cache\ntype Request struct{}\nfunc (r Request) Send() {}\n",
+            ),
+            (
+                "a/a.go",
+                "package a\nimport (\n	\"ex.com/app/store\"\n	\"ex.com/app/cache\"\n)\ntype Request struct{}\nfunc (r Request) Send() {}\nfunc Z6(s store.Request, c cache.Request) { s.Send(); c.Send() }\nfunc Z2(s store.Request) { s.Send() }\nfunc Z1(r Request, s store.Request, c cache.Request) { r.Send(); s.Send(); c.Send() }\ntype W struct { req store.Request }\nfunc (w W) Z7() { w.req.Conn().Close() }\nfunc Z8(s store.Request) { s.Conn().Close() }\n",
+            ),
+        ],
+        checks: &[
+            Out("Z6", "store/s.go: Request.Send()"),
+            Out("Z6", "cache/s.go: Request.Send()"),
+            Out("Z7", "Conn.Close()"),
+        ],
+    },
     // Dart: the same; an extension keeps the prefix of its type, an overriding getter hides the base's.
     Case {
         lang: "dart-callee-rules",
