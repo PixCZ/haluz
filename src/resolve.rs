@@ -726,9 +726,6 @@ struct QuerySession {
     receiver_memo: HashMap<u64, MemoEntry>,
     /// The expressions the rules were asked to type (by hash), and the types with their reasons.
     rule_types: HashMap<u64, Option<(String, String)>>,
-    /// Dart: the files whose imports a run of the rules followed, or that it loaded for their
-    /// declarations only: a later run follows its own asked files.
-    dart_seen: HashSet<PathBuf>,
     /// Return types taken from every loaded same-named method agreeing, the receiver unknown.
     blind_hits: usize,
     /// Times a resolution stopped at `MAX_RESOLVE_DEPTH`. An answer reached past such a stop holds

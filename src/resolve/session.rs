@@ -232,7 +232,6 @@ impl QuerySession {
             members: HashMap::new(),
             rule_scan: None,
             rule_types: HashMap::new(),
-            dart_seen: HashSet::new(),
             rules_cut: false,
             rules_unjudged: false,
         }
@@ -398,7 +397,6 @@ impl QuerySession {
             self.named_types.clear();
             self.members.clear();
             self.rule_types.clear();
-            self.dart_seen.clear();
             self.receiver_memo.clear();
         }
         self.focus = name.map(str::to_string);
@@ -929,14 +927,20 @@ impl QuerySession {
         let mut tried: HashSet<PathBuf> = HashSet::new();
         let mut ctx_memo = HashMap::new();
         let mut loaded = seeds.len();
-        let mut dart_seen = std::mem::take(&mut self.dart_seen);
-        dart_seen.retain(|p| only.asks.is_some_and(|a| a.iter().all(|(q, _)| q != p)));
+        let mut dart_seen = HashSet::new();
+        // Dart: a run that types receivers reads the asked files, what they see and what it
+        // looks up, not every file the query loaded (generated ones hold thousands of members).
+        let mut scope: Option<HashSet<PathBuf>> = (only.asks)
+            .filter(|_| lang == LangId::Dart)
+            .map(|a| a.iter().map(|(p, _)| p.clone()).collect());
         for round in 1.. {
             if lang == LangId::Dart {
-                loaded += self.dart_closure(&mut dart_seen, loaded);
+                loaded += self.dart_closure(&mut dart_seen, scope.as_mut(), loaded);
             }
             let paths: Vec<PathBuf> = (self.files.iter())
-                .filter(|(_, f)| fam.contains(&f.lang))
+                .filter(|(p, f)| {
+                    fam.contains(&f.lang) && scope.as_ref().is_none_or(|s| s.contains(*p))
+                })
                 .map(|(p, _)| p.clone())
                 .collect();
             let ctx = self.rule_file_ctx(&paths, &mut ctx_memo);
@@ -1052,7 +1056,10 @@ impl QuerySession {
                     self.rules_cut = true;
                 } else {
                     missing = self.rule_declaring(&new, &new_aliases, &ex, rust);
-                    missing.retain(|p| !self.files.contains_key(p));
+                    missing.retain(|p| match &scope {
+                        Some(s) => !s.contains(p),
+                        None => !self.files.contains_key(p),
+                    });
                     if loaded + missing.len() > MAX_RULE_FILES {
                         self.rules_cut = true;
                         missing.truncate(MAX_RULE_FILES - loaded);
@@ -1067,11 +1074,13 @@ impl QuerySession {
                 self.rules_cut = true;
             }
             if missing.is_empty() {
-                self.dart_seen = dart_seen;
                 return (hits, unresolved);
             }
             loaded += missing.len();
             self.load_files_parallel(&missing);
+            if let Some(s) = &mut scope {
+                s.extend(missing);
+            }
         }
         (Vec::new(), Vec::new())
     }
@@ -1494,8 +1503,14 @@ impl QuerySession {
     /// pinned: a part's library, a library's parts, a file's imports, and the exports and parts
     /// of each library loaded so (not its imports, unless it is a part's library: it is read
     /// for its declarations only).
-    /// Returns how many files it loaded; `seen` holds the files followed already.
-    pub(super) fn dart_closure(&mut self, seen: &mut HashSet<PathBuf>, loaded: usize) -> usize {
+    /// Returns how many files it loaded; `seen` holds the files followed already. With a `scope`
+    /// only its files are followed, and what they lead to joins it.
+    pub(super) fn dart_closure(
+        &mut self,
+        seen: &mut HashSet<PathBuf>,
+        mut scope: Option<&mut HashSet<PathBuf>>,
+        loaded: usize,
+    ) -> usize {
         let mut added = 0;
         let mut imports = true;
         // A followed part's library: its imports are the part's too.
@@ -1503,6 +1518,7 @@ impl QuerySession {
         loop {
             let todo: Vec<PathBuf> = (self.files.iter())
                 .filter(|(p, f)| f.lang == LangId::Dart && !seen.contains(*p))
+                .filter(|(p, _)| scope.as_ref().is_none_or(|s| s.contains(*p)))
                 .map(|(p, _)| p.clone())
                 .collect();
             let (mut want, mut again): (Vec<PathBuf>, bool) = (Vec::new(), false);
@@ -1524,6 +1540,9 @@ impl QuerySession {
                     }
                 }
                 seen.insert(p);
+            }
+            for p in &want {
+                again |= scope.as_mut().is_some_and(|s| s.insert(p.clone()));
             }
             want.retain(|p| !self.files.contains_key(p));
             want.sort_unstable();
@@ -1735,13 +1754,21 @@ impl QuerySession {
             );
             pat = format!("{pat}|{spec}");
         }
-        // Dart: `mixin M`, `extension E on`, a top-level `Ret name(` and `final T name =`.
-        if ex.contains(&"dart") && !names.is_empty() {
-            let more = format!(
-                r"(?m-u)\b(?:mixin|extension)\s+(?:{0})\b|^[\w<>?,\s]*\b(?:{0})\s*[(=;]|^(?:final|var|const|late)\s+(?:[\w<>?,]+\s+)?(?:{0})\b",
-                esc(names)
+        // Dart: also `mixin M`, `extension E on`, `typedef T =`, and of a wanted name a top-level
+        // `Ret name(` and `final T name =`. `x as String` is a cast there and declares nothing.
+        if ex.contains(&"dart") {
+            pat = format!(
+                r"{}|\b(?:mixin|extension|typedef)\s+(?:{})\b",
+                pat.replace("|as|", "|"),
+                esc(&[names, aliases].concat())
             );
-            pat = format!("{pat}|{more}");
+            if !names.is_empty() {
+                let more = format!(
+                    r"^[\w<>?,\s]*\b(?:{0})\s*[(=;]|^(?:final|var|const|late)\s+(?:[\w<>?,]+\s+)?(?:{0})\b",
+                    esc(names)
+                );
+                pat = format!("{pat}|{more}");
+            }
         }
         filter_paths_matching(&scan.files, &pat, MAX_SCAN_FILES).unwrap_or_default()
     }

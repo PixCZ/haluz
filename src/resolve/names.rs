@@ -337,7 +337,7 @@ impl QuerySession {
         symbol: &str,
         def_files: &HashSet<PathBuf>,
     ) -> HashMap<PathBuf, Vec<String>> {
-        self.dart_closure(&mut HashSet::new(), 0);
+        self.dart_closure(&mut HashSet::new(), None, 0);
         let homes: HashSet<String> = (def_files.iter().map(|f| self.dart_libraries(f).0)).collect();
         let is_home = |p: &Path| homes.contains(p.to_string_lossy().as_ref());
         let mut reach = HashMap::new();
