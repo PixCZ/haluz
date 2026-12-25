@@ -124,7 +124,8 @@ fn walk(
         // text as written.
         "interface_type" => {
             let name = node_text(node, src);
-            if !facts.types.iter().any(|t| t.name == name) {
+            // `interface{}` is `any`: no type to list.
+            if node.named_child_count() > 0 && !facts.types.iter().any(|t| t.name == name) {
                 let supertypes = interface_members(node, src, name, facts);
                 facts.types.push(TypeDef {
                     name: name.to_string(),

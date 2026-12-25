@@ -886,14 +886,14 @@ impl QuerySession {
         if find_repo_root(&self.root, None).is_some_and(|repo| repo != self.root) {
             return None;
         }
-        let python =
-            |d: &MatchedDef| (self.files.get(&d.path)).is_some_and(|f| f.lang == LangId::Python);
-        if names
-            .clone()
-            .any(|n| tables::PY_BUILTIN_METHODS.contains(&n))
-            && defs.iter().any(python)
-        {
-            return None;
+        for (lang, builtin) in [
+            (LangId::Python, tables::PY_BUILTIN_METHODS),
+            (LangId::Ruby, tables::RUBY_BUILTIN_METHODS),
+        ] {
+            let of = |d: &MatchedDef| self.files.get(&d.path).is_some_and(|f| f.lang == lang);
+            if names.clone().any(|n| builtin.contains(&n)) && defs.iter().any(of) {
+                return None;
+            }
         }
         let mut out = HashSet::new();
         for (path, f) in &self.files {
@@ -1227,9 +1227,6 @@ impl QuerySession {
                     (&up_tokens, &down_tokens)
                 };
                 for td in &facts.types {
-                    if IGNORED_UNIVERSAL_TYPES.contains(&td.name.as_str()) {
-                        continue;
-                    }
                     if td
                         .supertypes
                         .iter()
@@ -1805,6 +1802,10 @@ impl QuerySession {
                     };
                     if let Some(kind) = match_kind {
                         let line = line_from_byte(src, loc.decl_byte);
+                        // `let x =` above `Store {}`.
+                        let line = line_in(line, loc.scope_span.end_line, &local_names)
+                            .filter(|_| kind == "new")
+                            .unwrap_or(line);
                         if seen.insert((path.clone(), line)) {
                             usages.push(MatchedCall {
                                 path: path.clone(),
@@ -1851,6 +1852,7 @@ impl QuerySession {
                     let end = head.find(|c: char| !(is_ident_dollar(c) || matches!(c, '.' | '\\')));
                     &head[..end.unwrap_or(head.len())]
                 };
+                let mut in_args = false;
                 let reason = match &call.receiver {
                     Some(ReceiverExpr::Constructed(t))
                         if written(t) && local_names.iter().any(|n| eq_name(&normalize_type_name(t), n, ci)) =>
@@ -1896,6 +1898,7 @@ impl QuerySession {
                         matches!(a, ArgExpr::Constructed(t) if written(t) && local_names.iter().any(|n| eq_name(&normalize_type_name(t), n, ci)))
                     }) =>
                     {
+                        in_args = true;
                         Some("new")
                     }
                     _ => None,
@@ -1906,6 +1909,14 @@ impl QuerySession {
                 // `shopConf / .port()`: the field search lists the variable where it stands.
                 let line = match kind {
                     "variable" => line_from_byte(src, call.byte_offset),
+                    // `use(` above `new Store()`; `new Store()` above `.open()`.
+                    "new" | "static" => {
+                        let (from, to) = match in_args {
+                            true => (call.line, src.lines().count()),
+                            false => (line_from_byte(src, call.byte_offset), call.line),
+                        };
+                        line_in(from, to, &local_names).unwrap_or(call.line)
+                    }
                     _ => call.line,
                 };
                 let change = facts.lang == LangId::Sql && is_sql_change(kind);

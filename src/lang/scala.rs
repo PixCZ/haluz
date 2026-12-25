@@ -397,6 +397,13 @@ fn walk(
                     }
                 }
             }
+            for cp in node.children_by_field_name("class_parameters", &mut node.walk()) {
+                for value in
+                    (named(cp).iter()).filter_map(|p| p.child_by_field_name("default_value"))
+                {
+                    walk(value, src, Some(&type_name), None, facts, bare);
+                }
+            }
             // Enum cases are static fields of the enum (`Color.Red.paint()`).
             if node.kind() == "enum_definition"
                 && let Some(body) = node.child_by_field_name("body")
@@ -508,9 +515,15 @@ fn walk(
             // `(implicit s: Session)`: not among `params`, which arguments are counted against.
             let mut cursor = node.walk();
             let lists = node.children_by_field_name("parameters", &mut cursor);
-            for p in lists.skip(1).flat_map(named) {
-                if let (Some(n), Some(t)) =
-                    (p.child_by_field_name("name"), p.child_by_field_name("type"))
+            for (i, p) in
+                (lists.enumerate()).flat_map(|(i, l)| named(l).into_iter().map(move |p| (i, p)))
+            {
+                if let Some(value) = p.child_by_field_name("default_value") {
+                    walk(value, src, cur_type, Some(sym_idx), facts, bare);
+                }
+                if i > 0
+                    && let (Some(n), Some(t)) =
+                        (p.child_by_field_name("name"), p.child_by_field_name("type"))
                 {
                     let ty = TypeSource::Explicit(TypeRef::from_raw(node_text(t, src)));
                     let at = (p.start_byte(), code_span(node));

@@ -100,6 +100,27 @@ pub(super) const PY_BUILTIN_METHODS: &[&str] = &[
     "symmetric_difference_update", "union",
 ];
 
+/// The methods of Ruby's own `Array`, `Hash`, `String` and `Enumerable` that a class of the
+/// repository may define as well: `query.merge!(x)` need not be its `merge!`.
+#[rustfmt::skip]
+pub(super) const RUBY_BUILTIN_METHODS: &[&str] = &[
+    "all?", "any?", "append", "at", "capitalize", "center", "chars", "chomp", "chunk", "clear",
+    "collect", "compact", "concat", "count", "cycle", "default", "delete", "delete_at", "delete_if",
+    "detect", "difference", "dig", "downcase", "drop", "each", "each_key", "each_pair",
+    "each_slice", "each_value", "each_with_index", "each_with_object", "empty?", "encode",
+    "end_with?", "entries", "except", "fetch", "fill", "filter", "filter_map", "find", "find_all",
+    "find_index", "first", "flat_map", "flatten", "gsub", "has_key?", "has_value?", "include?",
+    "index", "inject", "insert", "intersection", "invert", "join", "keep_if", "key", "key?", "keys",
+    "last", "length", "lines", "map", "match", "match?", "max", "max_by", "member?", "merge",
+    "merge!", "min", "min_by", "minmax", "next", "none?", "one?", "pack", "partition", "pop",
+    "prepend", "product", "push", "reduce", "reject", "reject!", "replace", "reverse", "rotate",
+    "sample", "scan", "select", "select!", "shift", "shuffle", "size", "slice", "slice!", "sort",
+    "sort!", "sort_by", "sort_by!", "split", "squeeze", "start_with?", "store", "strip", "sub",
+    "sum", "swapcase", "take", "take_while", "tally", "transform_keys", "transform_values",
+    "transpose", "union", "uniq", "uniq!", "unpack", "unshift", "upcase", "update", "value?",
+    "values", "values_at", "zip",
+];
+
 /// Spring Data / MyBatis-Plus repositories: the library's own methods are not in the repo, so
 /// `interface Users extends JpaRepository<User, Long>` would leave `users.findById(1).get()`
 /// untyped. (type names, type parameters, (method, return type) over those parameters.)

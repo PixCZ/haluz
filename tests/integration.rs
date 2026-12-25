@@ -10926,3 +10926,20 @@ fn impact_of_a_key_of_several_words_finds_the_quoted_text() {
     assert!(text.contains("5 `Link`"), "{text}");
     assert!(!text.contains("`store`"), "{text}");
 }
+
+#[test]
+fn members_cut_by_max_results_are_counted_for_a_qualified_type() {
+    let fx = TempFixture::new("cut_members");
+    let class = "class Stories\n  def a\n  end\n  def b\n  end\n  def c\n  end\nend\n";
+    fx.write("stories.rb", class);
+    fx.write("mod.rb", &format!("module Mod\n{class}end\n"));
+    let req = ExploreRequest {
+        query: "Mod::Stories".to_string(),
+        path: fx.path().to_path_buf(),
+        max_results: 2,
+        include_source: false,
+    };
+    let out = explore(&req).expect("explore");
+    assert!(out.contains("(+1 more members)"), "{out}");
+    assert!(!out.contains("stories.rb:1"), "{out}");
+}

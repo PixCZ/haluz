@@ -992,7 +992,20 @@ pub(super) fn explore_at_root_once(
                             })
                         });
                         nested.total_types = nested.types.len();
-                        nested.total_defs = nested.types.len() + nested.defs.len();
+                        // `max_results` cut the members of all the types together.
+                        let members = |(p, from, to): &(String, usize, usize)| {
+                            let f = session.files.get(&path_under(&session.root, p));
+                            f.map_or(0, |f| {
+                                (f.symbols.iter())
+                                    .filter(|s| s.owner_type.as_ref() == Some(&symbol))
+                                    .filter(|s| {
+                                        *from <= s.span.start_line && s.span.end_line <= *to
+                                    })
+                                    .count()
+                            })
+                        };
+                        nested.total_defs = nested.types.len()
+                            + (nested.defs.len()).max(kept.iter().map(members).sum());
                         nested.truncated_defs.clear();
                     }
                 }

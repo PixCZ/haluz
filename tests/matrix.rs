@@ -28639,6 +28639,255 @@ public class Use {
             Def("next_one", "t.ddl:3"),
         ],
     },
+    Case {
+        lang: "line-java",
+        files: &[(
+            "A.java",
+            r#"class Err { Err(String m) {} Err go() { return this; } }
+class A {
+  Object g(Object o) { return o; }
+  void f() {
+    Object x = // wrong
+      new Err("x"); // right
+    g( // wrong
+      new Err("z")); // right
+    new Err("y") // right
+      .go(); // wrong
+  }
+}
+"#,
+        )],
+        checks: &[
+            NoOut("Err", "A.java:5"),
+            NoOut("Err", "A.java:7"),
+            NoOut("Err", "A.java:10"),
+            Out("Err", "A.java:6 in"),
+            Out("Err", "A.java:8 in"),
+            Out("Err", "A.java:9 in"),
+        ],
+    },
+    Case {
+        lang: "line-cs",
+        files: &[(
+            "A.cs",
+            r#"class Err { public Err(string m) {} }
+class A {
+  object G(object o) => o;
+  object F() {
+    return G( // wrong
+      new Err("x")); // right
+  }
+}
+"#,
+        )],
+        checks: &[NoOut("Err", "A.cs:5"), Out("Err", "A.cs:6 in")],
+    },
+    Case {
+        lang: "line-ts",
+        files: &[(
+            "a.ts",
+            r#"class Err { constructor(m: string) {} go() { return this; } }
+function g(o: any) { return o; }
+function f() {
+  const x = // wrong
+    new Err("x"); // right
+  new Err("y") // right
+    .go(); // wrong
+  return g( // wrong
+    new Err("z")); // right
+}
+"#,
+        )],
+        checks: &[
+            NoOut("Err", "a.ts:4"),
+            NoOut("Err", "a.ts:7"),
+            NoOut("Err", "a.ts:8"),
+            Out("Err", "a.ts:5 in"),
+            Out("Err", "a.ts:6 in"),
+            Out("Err", "a.ts:9 in"),
+        ],
+    },
+    Case {
+        lang: "line-kotlin",
+        files: &[(
+            "A.kt",
+            r#"class Err(val m: String) { fun go() = this }
+fun g(o: Any) = o
+fun f(): Any {
+  val x = // wrong
+    Err("x") // right
+  Err("y") // right
+    .go() // wrong
+  return g( // wrong
+    Err("z")) // right
+}
+"#,
+        )],
+        checks: &[
+            NoOut("Err", "A.kt:4"),
+            NoOut("Err", "A.kt:7"),
+            NoOut("Err", "A.kt:8"),
+            Out("Err", "A.kt:5 in"),
+            Out("Err", "A.kt:6 in"),
+            Out("Err", "A.kt:9 in"),
+        ],
+    },
+    Case {
+        lang: "line-rust",
+        files: &[(
+            "src/a.rs",
+            r#"pub struct Err { m: i32 }
+impl Err { fn go(&self) {} }
+fn g(e: i32, o: Err) {}
+fn f() {
+    let x = // wrong
+        Err { m: 1 }; // right
+    Err { m: 2 } // right
+        .go(); // wrong
+    g( // wrong
+        1,
+        Err { m: 3 }, // right
+    );
+}
+"#,
+        )],
+        checks: &[
+            NoOut("Err", "src/a.rs:5"),
+            NoOut("Err", "src/a.rs:8"),
+            NoOut("Err", "src/a.rs:9"),
+            Out("Err", "src/a.rs:6 in"),
+            Out("Err", "src/a.rs:7 in"),
+            Out("Err", "src/a.rs:11 in"),
+        ],
+    },
+    Case {
+        lang: "line-go",
+        files: &[(
+            "a.go",
+            r#"package a
+
+type Group struct{ X int }
+
+func many(a int, g []Group) {}
+func one(g Group)          {}
+func f() {
+	many( // wrong
+		1,
+		[]Group{ // right
+			{X: 1},
+		},
+	)
+	one( // wrong
+		Group{X: 1}, // right
+	)
+}
+"#,
+        )],
+        checks: &[
+            NoOut("Group", "a.go:8"),
+            NoOut("Group", "a.go:14"),
+            Out("Group", "a.go:10 in"),
+            Out("Group", "a.go:15 in"),
+        ],
+    },
+    Case {
+        lang: "line-scala",
+        files: &[(
+            "A.scala",
+            r#"class Err(m: String)
+object P {
+  def f(): Any =
+    Left( // wrong
+      new Err("x") // right
+    )
+}
+"#,
+        )],
+        checks: &[NoOut("Err", "A.scala:4"), Out("Err", "A.scala:5 in")],
+    },
+    Case {
+        lang: "ignored-name",
+        files: &[
+            (
+                "Cmd.scala",
+                r#"package a
+abstract class Cmd { def run(o: Int): Unit }
+abstract class CmdHelp extends Cmd
+"#,
+            ),
+            (
+                "Default.scala",
+                r#"package a
+class Default extends CmdHelp {
+  override def run(o: Int): Unit = println(o)
+}
+"#,
+            ),
+            (
+                "Jobs.java",
+                r#"class Job { void go() {} }
+class Slow extends Job { }
+class Task extends Slow { void go() {} }
+class Night extends Task { void go() {} }
+"#,
+            ),
+        ],
+        checks: &[Def("Cmd.run", "[Default]"), Def("Job.go", "[Task]")],
+    },
+    Case {
+        lang: "scala-default-value",
+        files: &[(
+            "Settings.scala",
+            r#"trait Settings { def load(): Int = 1 }
+class Up(size: Int = Conf.limit(2)) extends Settings {
+  def go(max: Int = load())(min: Int = Conf.limit(1)) = max
+}
+object Conf { def limit(n: Int): Int = n }
+"#,
+        )],
+        checks: &[
+            Has("Settings.load", "load())", "hierarchy"),
+            Has("Conf.limit", "Conf.limit(1)", "exact"),
+            Has("Conf.limit", "Conf.limit(2)", "exact"),
+        ],
+    },
+    Case {
+        lang: "go-empty-interface",
+        files: &[(
+            "a.go",
+            r#"package a
+
+func plain(x interface{}) {}
+func some(x interface{ Close() error }) {}
+"#,
+        )],
+        checks: &[
+            NoOut("a.go", "type interface{}"),
+            Out("a.go", "type interface{ Close() error }"),
+        ],
+    },
+    Case {
+        lang: "ruby-builtin-name",
+        files: &[(
+            "topic.rb",
+            r#"class Topic
+  def merge!(story)
+  end
+  def absorb!(story)
+  end
+end
+def run(query, topic)
+  query.merge!(a: 1) # lib
+  topic.absorb!(2) # own
+end
+"#,
+        )],
+        checks: &[
+            Not("Topic.merge!", "# lib", ""),
+            Out("Topic.merge!", "topic.rb:8"),
+            Has("Topic.absorb!", "# own", "probable"),
+        ],
+    },
 ];
 
 fn defs_section(out: &str) -> &str {
