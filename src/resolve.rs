@@ -33,6 +33,7 @@ mod entry;
 mod format;
 mod hierarchy;
 mod infer;
+mod java_types;
 mod kotlin;
 mod mentions;
 mod modes;
@@ -741,6 +742,10 @@ struct QuerySession {
     dart_uris: HashMap<(PathBuf, String), Option<PathBuf>>,
     /// Loaded types by case-folded name, with the homes of names several share.
     named_types: HashMap<String, twins::NamedTypes>,
+    /// C#: the directories with a project file, once asked for.
+    cs_projects: OnceCell<HashSet<PathBuf>>,
+    /// Java: what the headers of the loaded types name.
+    java_supers: java_types::JavaSupers,
     /// Loaded symbols by case-folded name: (file, index into its `symbols`), sorted, so a lookup
     /// reads only the files that declare the name, in `files` order.
     members: HashMap<String, Vec<(PathBuf, usize)>>,

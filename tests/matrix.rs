@@ -20163,6 +20163,314 @@ end
             Not("Foo.Builder.build", "// chain-bar", ""),
         ],
     },
+    // JLS 8.5, 6.6: a private member type and another package's package-private one are not
+    // inherited.
+    Case {
+        lang: "java-member-type-not-inherited",
+        files: &[
+            (
+                "a/Foo.java",
+                "package a;\npublic class Foo { private static class Entry { void go() {} } static class Pkg { void go() {} } }\n",
+            ),
+            (
+                "c/U.java",
+                "package c;\nimport a.Foo;\nimport b.Entry;\nimport b.Pkg;\nclass U extends Foo { void z(Entry e) { e.go(); } // priv-imp\n void p(Pkg e) { e.go(); } // pkgpriv-imp\n}\n",
+            ),
+            (
+                "b/Entry.java",
+                "package b;\npublic class Entry { public void go() {} }\n",
+            ),
+            (
+                "b/Pkg.java",
+                "package b;\npublic class Pkg { public void go() {} }\n",
+            ),
+        ],
+        checks: &[
+            Not("Foo.Entry.go", "// priv-imp", ""),
+            Has("b.Entry.go", "// priv-imp", "exact"),
+            Not("Foo.Pkg.go", "// pkgpriv-imp", ""),
+            Has("b.Pkg.go", "// pkgpriv-imp", "exact"),
+        ],
+    },
+    // A private member type hides nothing from a subclass, inside its own class it does.
+    Case {
+        lang: "java-private-member-type",
+        files: &[
+            (
+                "a/Node.java",
+                "package a;\npublic class Node { void go() {} }\n",
+            ),
+            (
+                "a/Foo.java",
+                "package a;\npublic class Foo {\n  private static class Node { void go() {} }\n  void x(Node n) { n.go(); } // in-foo\n}\n",
+            ),
+            (
+                "a/Sub.java",
+                "package a;\npublic class Sub extends Foo {\n  void y(Node n) { n.go(); } // in-sub\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("Foo.Node.go", "// in-foo", "exact"),
+            Not("Foo.Node.go", "// in-sub", ""),
+            Has("a.Node.go", "// in-sub", "exact"),
+            Not("a.Node.go", "// in-foo", ""),
+        ],
+    },
+    // Two classes `Base`: each class inherits from the one its own file means.
+    Case {
+        lang: "java-member-type-of-a-twin-base",
+        files: &[
+            (
+                "a/Builder.java",
+                "package a;\npublic class Builder { public void build() {} }\n",
+            ),
+            ("a/Base.java", "package a;\npublic class Base { }\n"),
+            (
+                "a/Foo.java",
+                "package a;\npublic class Foo extends Base {\n  void y(Builder b) { b.build(); } // in-a\n}\n",
+            ),
+            (
+                "b/Base.java",
+                "package b;\npublic class Base { public static class Builder { public void build() {} } }\n",
+            ),
+            (
+                "b/Bar.java",
+                "package b;\npublic class Bar extends Base {\n  void y(Builder b) { b.build(); } // in-b\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("a.Builder.build", "// in-a", "exact"),
+            Not("b.Base.Builder.build", "// in-a", ""),
+            Has("b.Base.Builder.build", "// in-b", "exact"),
+        ],
+    },
+    // `Mid` names neither the member nor its type: its file is read for what it extends.
+    Case {
+        lang: "java-member-type-through-an-unread-class",
+        files: &[
+            (
+                "a/Builder.java",
+                "package a;\npublic class Builder { public void build() {} }\n",
+            ),
+            (
+                "a/Foo.java",
+                "package a;\npublic class Foo { public static class Builder { public void build() {} } }\n",
+            ),
+            (
+                "a/Leaf.java",
+                "package a;\npublic class Leaf extends Mid {\n  void y(Builder b) { b.build(); } // in-leaf\n}\n",
+            ),
+            (
+                "a/Mid.java",
+                "package a;\npublic class Mid extends Foo { }\n",
+            ),
+        ],
+        checks: &[
+            Has("Foo.Builder.build", "// in-leaf", "exact"),
+            Not("a.Builder.build", "// in-leaf", ""),
+        ],
+    },
+    // A member type named through a subclass, by its qualifier and by an import.
+    Case {
+        lang: "java-member-type-through-a-subclass",
+        files: &[
+            (
+                "a/Bar.java",
+                "package a;\npublic class Bar { public static class Builder { public void build() {} } }\n",
+            ),
+            (
+                "a/Foo.java",
+                "package a;\npublic class Foo { public static class Builder { public void build() {} } }\n",
+            ),
+            (
+                "a/Sub.java",
+                "package a;\npublic class Sub extends Foo { }\n",
+            ),
+            (
+                "a/Same.java",
+                "package a;\npublic class Same {\n  void y(Sub.Builder b) { b.build(); } // same-pkg-sub\n}\n",
+            ),
+            (
+                "c/Use.java",
+                "package c;\nimport a.Sub;\npublic class Use {\n  void y(Sub.Builder b) { b.build(); } // via-sub\n  void z(a.Sub.Builder b) { b.build(); } // fq-sub\n  void w() { new Sub.Builder().build(); } // new-sub\n}\n",
+            ),
+            (
+                "c/Leaf.java",
+                "package c;\nimport a.Sub;\npublic class Leaf extends Sub {\n  void y(Builder b) { b.build(); } // in-leaf\n}\n",
+            ),
+            (
+                "c/St.java",
+                "package c;\nimport static a.Sub.Builder;\npublic class St {\n  void y(Builder b) { b.build(); } // static-sub\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("Foo.Builder.build", "// same-pkg-sub", "exact"),
+            Not("Bar.Builder.build", "// same-pkg-sub", ""),
+            Has("Foo.Builder.build", "// via-sub", "exact"),
+            Not("Bar.Builder.build", "// via-sub", ""),
+            Has("Foo.Builder.build", "// fq-sub", "exact"),
+            Not("Bar.Builder.build", "// fq-sub", ""),
+            Has("Foo.Builder.build", "// new-sub", "exact"),
+            Not("Bar.Builder.build", "// new-sub", ""),
+            Has("Foo.Builder.build", "// in-leaf", "exact"),
+            Not("Bar.Builder.build", "// in-leaf", ""),
+            Has("Foo.Builder.build", "// static-sub", "exact"),
+            Not("Bar.Builder.build", "// static-sub", ""),
+        ],
+    },
+    // JLS 8.1.4: a header is outside its class, whose member type `Item` it does not mean; a field
+    // is inside.
+    Case {
+        lang: "java-header-is-outside-the-class",
+        files: &[
+            (
+                "a/Order.java",
+                "package a;\npublic class Order extends Item {\n  public void save() {} // order-save\n  static class Item { public void save() {} }\n  static void s(Item i) { i.save(); } // inner-item\n}\n",
+            ),
+            (
+                "a/Item.java",
+                "package a;\npublic class Item { public void save() {} }\n",
+            ),
+        ],
+        checks: &[
+            Def("a.Item.save", "a/Order.java:3"),
+            NoOut("Order.Item.save", "order-save"),
+            Has("Order.Item.save", "// inner-item", "exact"),
+            Not("a.Item.save", "// inner-item", ""),
+        ],
+    },
+    // An interface's field of its member type, inherited types of enums and anonymous classes.
+    Case {
+        lang: "java-member-type-of-an-interface",
+        files: &[
+            (
+                "a/Abs.java",
+                "package a;\npublic abstract class Abs<T> implements Api<T> { }\n",
+            ),
+            (
+                "a/Impl.java",
+                "package a;\npublic class Impl extends Abs<String> {\n  void y(Opts o) { o.set(); } // impl-opts\n  void z() { DEF.set(); } // const\n  Object an = new Abs<Integer>() { void k(Opts o) { o.set(); } }; // anon-inside\n}\n",
+            ),
+            (
+                "a/Other.java",
+                "package a;\npublic class Other { public static class Opts { public void set() {} } }\n",
+            ),
+            (
+                "a/Api.java",
+                "package a;\npublic interface Api<T> { class Opts { public void set() {} } Opts DEF = new Opts(); }\n",
+            ),
+            (
+                "c/Direct.java",
+                "package c;\nimport a.Api;\nclass Direct implements Api<String> {\n  void k(Opts o) { o.set(); } // direct\n}\n",
+            ),
+            (
+                "c/En.java",
+                "package c;\nimport a.Api;\nenum En implements Api<String> {\n  A { void k(Opts o) { o.set(); } // enum-body\n  },\n  B(new Opts()) { };\n  En(Opts... o) {}\n  En() {}\n}\n",
+            ),
+            (
+                "c/Anon.java",
+                "package c;\nimport a.*;\nclass Anon {\n  Object x = new Abs<String>() {\n    void k(Opts o) { o.set(); } // anon\n  };\n  void z() { Api.DEF.set(); } // api-const\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("Api.Opts.set", "// impl-opts", "exact"),
+            Not("Other.Opts.set", "// impl-opts", ""),
+            Has("Api.Opts.set", "// const", "exact"),
+            Not("Other.Opts.set", "// const", ""),
+            Has("Api.Opts.set", "// anon-inside", "exact"),
+            Not("Other.Opts.set", "// anon-inside", ""),
+            Has("Api.Opts.set", "// direct", "exact"),
+            Not("Other.Opts.set", "// direct", ""),
+            Has("Api.Opts.set", "// enum-body", "exact"),
+            Not("Other.Opts.set", "// enum-body", ""),
+            Has("Api.Opts.set", "// anon", "exact"),
+            Not("Other.Opts.set", "// anon", ""),
+            Has("Api.Opts.set", "// api-const", "exact"),
+            Not("Other.Opts.set", "// api-const", ""),
+        ],
+    },
+    // JLS 7.5.1: `import a.Entry` is no member type of a class of `a`; `Map.Entry` is not `Foo.Entry`.
+    Case {
+        lang: "java-imports-name-no-member-type",
+        files: &[
+            (
+                "a/Foo.java",
+                "package a;\npublic class Foo { public static class Entry { public void go() {} } }\n",
+            ),
+            (
+                "c/W.java",
+                "package c;\nimport a.*;\nclass W { void z(Map.Entry e) { e.go(); } // map-entry\n}\n",
+            ),
+            (
+                "c/V.java",
+                "package c;\nimport a.Entry;\nclass V { void z(Entry e) { e.go(); } // a-entry-generated\n}\n",
+            ),
+            (
+                "b/Bar.java",
+                "package b;\npublic class Bar { public static class Entry { public void go() {} } }\n",
+            ),
+        ],
+        checks: &[
+            Not("Foo.Entry.go", "// map-entry", ""),
+            Not("Foo.Entry.go", "// a-entry-generated", ""),
+        ],
+    },
+    // C# §7.8.2: a namespace's `using` is its own; the next namespace of the file reads on to the
+    // global type.
+    Case {
+        lang: "cs-using-of-one-namespace-block",
+        files: &[
+            (
+                "App.csproj",
+                "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework><OutputType>Library</OutputType></PropertyGroup></Project>\n",
+            ),
+            (
+                "Two.cs",
+                "namespace One {\n  using Alpha;\n  class A { void Run(Repo x) { x.Save(); } // one-alpha\n  }\n}\nnamespace Two {\n  class B { void Run(Repo x) { x.Save(); } // two-global\n  }\n}\n",
+            ),
+            (
+                "G.cs",
+                "public class Repo { public virtual void Save() {} }\n",
+            ),
+            (
+                "Repo.cs",
+                "namespace Alpha { public class Repo { public virtual void Save() {} } }\n",
+            ),
+        ],
+        checks: &[
+            Has("Alpha.Repo.Save", "// one-alpha", "exact"),
+            Not("Alpha.Repo.Save", "// two-global", ""),
+            Has("global.Repo.Save", "// two-global", "exact"),
+        ],
+    },
+    // A `global using` opens `Alpha`; the global `Repo` is another project's, so nothing tells.
+    Case {
+        lang: "cs-global-using",
+        files: &[
+            (
+                "tools/T.csproj",
+                "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework><OutputType>Library</OutputType></PropertyGroup></Project>\n",
+            ),
+            (
+                "tools/Program.cs",
+                "public class Repo { public virtual void Save() {} }\n",
+            ),
+            (
+                "src/App.csproj",
+                "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework><OutputType>Library</OutputType></PropertyGroup></Project>\n",
+            ),
+            (
+                "src/Svc.cs",
+                "namespace Top {\n  class Svc { void Run(Repo x) { x.Save(); } // global-using\n  }\n}\n",
+            ),
+            ("src/Usings.cs", "global using Alpha;\n"),
+            (
+                "src/Repo.cs",
+                "namespace Alpha { public class Repo { public virtual void Save() {} } }\n",
+            ),
+        ],
+        checks: &[Has("Alpha.Repo.Save", "// global-using", "probable")],
+    },
     // A class declared in a method overrides like any other.
     Case {
         lang: "java-local-class-overrides",

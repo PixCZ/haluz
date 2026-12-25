@@ -1592,9 +1592,9 @@ impl<'a> Builder<'a> {
             for fd in &t.fields {
                 let name = self.s.id(&fd.name);
                 if let Some(tr) = &fd.type_ref {
-                    // C#: a nested type's name is read inside the type (§7.8.2).
+                    // A nested type's name is read inside the type (C# §7.8.2, JLS 6.4.1).
                     let head = self.at;
-                    if cs {
+                    if self.nominal {
                         self.at = fd.span.start_byte;
                     }
                     let ty = self.t(&tr.raw);

@@ -225,6 +225,8 @@ impl QuerySession {
             go_pkg: None,
             dart_uris: HashMap::new(),
             named_types: HashMap::new(),
+            cs_projects: OnceCell::new(),
+            java_supers: Default::default(),
             members: HashMap::new(),
             rule_scan: None,
             rule_types: HashMap::new(),
@@ -920,6 +922,7 @@ impl QuerySession {
         }
         self.load_files_parallel(&seeds);
         let (mut asked, mut asked_alias) = (HashSet::new(), HashSet::new());
+        let mut tried: HashSet<PathBuf> = HashSet::new();
         let mut ctx_memo = HashMap::new();
         let mut loaded = seeds.len();
         let mut dart_seen = HashSet::new();
@@ -1041,6 +1044,13 @@ impl QuerySession {
                         missing.truncate(MAX_RULE_FILES - loaded);
                     }
                 }
+            }
+            // Java: the unread types above those whose member types a pinned name may be.
+            let unread = self.take_java_unread();
+            if round < MAX_RULE_ROUNDS && loaded + missing.len() + unread.len() <= MAX_RULE_FILES {
+                missing.extend(unread.into_iter().filter(|p| tried.insert(p.clone())));
+            } else if !unread.is_empty() {
+                self.rules_cut = true;
             }
             if missing.is_empty() {
                 return (hits, unresolved);
