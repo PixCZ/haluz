@@ -4707,6 +4707,24 @@ fn impact_of_a_stored_procedure_counts_the_code_that_names_it() {
     );
 }
 
+/// `impact` says where a template haluz does not parse mentions the target, as a query does.
+#[test]
+fn impact_reports_mentions_in_templates_it_does_not_parse() {
+    let fx = TempFixture::new("impact_unparsed_mentions");
+    fx.write("user.rb", "class User\n  def full_name; end\nend\n");
+    fx.write("views/show.html.erb", "<p>\n<%= @user.full_name %>\n</p>\n");
+    fx.write("views/list.haml", "%p= @user.full_name\n");
+    let res = haluz::impact::run_impact_query("impact User.full_name", fx.path(), 50, None)
+        .unwrap()
+        .format_text();
+    assert!(
+        res.contains(
+            "2 line(s) in 2 file(s) haluz does not parse mention that name: views/list.haml:1, views/show.html.erb:2"
+        ),
+        "{res}"
+    );
+}
+
 #[test]
 fn impact_transitive_callers_and_indirect_tests() {
     let fx = TempFixture::new("impact_bfs");

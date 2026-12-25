@@ -1210,7 +1210,6 @@ const GAPS: &[Case] = &[
                 "> Note: 2 line(s) in 2 file(s) haluz does not parse mention `full_name`: views/list.haml:1, views/show.html.erb:2\n",
             ),
             Out("User.full_name", "views/show.html.erb:2"),
-            Out("impact User.full_name", "views/show.html.erb:2"),
             NoOut("nick", "does not parse"),
             NoOut("bio", "does not parse"),
         ],
