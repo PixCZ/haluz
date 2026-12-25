@@ -182,7 +182,7 @@ impl LangId {
     pub fn typed_by_rules(self) -> bool {
         matches!(
             self,
-            LangId::Java | LangId::CSharp | LangId::TypeScript | LangId::JavaScript
+            LangId::Java | LangId::CSharp | LangId::TypeScript | LangId::JavaScript | LangId::Rust
         )
     }
 
@@ -1265,6 +1265,9 @@ pub struct Generics {
     pub rust_struct_fields: Vec<(usize, String)>,
     /// Rust: `impl Tr for X { type N = T; }`: X, Tr, N, T.
     pub rust_assoc: Vec<(String, String, String, String)>,
+    /// Rust: `type Res<T, ..> = Result<T, ..>`: an alias whose first type parameter is the first
+    /// argument of the type it names, and that type's name.
+    pub rust_wraps: Vec<(String, String)>,
     /// Rust: the calls the source does not write (see [`RustImplied`]).
     pub rust_implied: Vec<RustImplied>,
     /// Rust: the byte of a `*x` whose operand is no reference; `true`: an owned value.

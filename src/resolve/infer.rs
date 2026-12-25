@@ -47,7 +47,15 @@ impl QuerySession {
     ) -> Option<(String, String)> {
         let file_path = facts.path.as_path();
         if names::typed(facts) {
-            return self.rule_type(facts, call, recv);
+            let found = self.rule_type(facts, call, recv);
+            // Rust's `io::stdin()`, `FLAGS.iter()`: a module or a constant the rules know no
+            // type of is still named.
+            let named = facts.lang == LangId::Rust
+                && matches!(recv, ReceiverExpr::Ident(n) if !n.contains(char::is_lowercase)
+                    || facts.imports.iter().any(|i| i.local_name == *n));
+            if found.is_some() || !named {
+                return found;
+            }
         }
         if self.too_deep(depth) {
             return None;

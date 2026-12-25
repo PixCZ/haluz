@@ -1027,6 +1027,27 @@ impl QuerySession {
                                 Some(p) => raw[p.len() + 1..].to_string(),
                                 None => raw,
                             });
+                            // A collection's own method, or another generic type's: Rust's
+                            // `RefCell<Log>.borrow_mut()`. Not where the repository type in a
+                            // wrapper inherits it (`if let Some(x) = opt { x.base() }`).
+                            let mut holder = value.filter(|raw| {
+                                infer::is_collection(raw)
+                                    || raw.contains('<') && normalize_type_name(raw) != ty
+                            });
+                            if let Some(raw) = &holder
+                                && (!infer::is_collection(raw)
+                                    || rules::is_wrapper(&normalize_type_name(raw)))
+                            {
+                                let files = self.files_for_type(&ty, &facts);
+                                self.load_files_parallel(&files);
+                                let of = match &pin {
+                                    Some(p) => format!("{p}.{ty}"),
+                                    None => ty.clone(),
+                                };
+                                let found = self.callee_lookup(&facts, call, Some(&of), false);
+                                let (hits, candidate) = callees::pick_callee(found);
+                                holder = holder.filter(|_| hits.is_empty() || candidate);
+                            }
                             let collection = (!on_element
                                 && !asked
                                 && self.is_collection_receiver(call.scope(&facts), recv))
@@ -1050,7 +1071,7 @@ impl QuerySession {
                                     })
                             })
                             .flatten()
-                            .or_else(|| value.filter(|raw| infer::is_collection(raw)));
+                            .or(holder);
                             let display_ty = collection.as_deref().unwrap_or(ty.as_str());
                             let locally_imported_type = collection.is_none()
                                 && facts.imports.iter().any(|i| {
@@ -1064,7 +1085,8 @@ impl QuerySession {
                                         .files
                                         .values()
                                         .any(|f| f.types.iter().any(|t| t.name == ty)));
-                            let is_builtin = collection.is_some()
+                            let is_builtin = (collection.is_some()
+                                && (!asked || infer::is_collection(display_ty)))
                                 || IGNORED_UNIVERSAL_TYPES.contains(&display_ty)
                                 || TypeRef::from_raw(display_ty).unwrapped.is_some()
                                 || TRIVIAL_CALLEE_NAMES.contains(&call.callee_name.as_str());

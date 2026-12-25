@@ -107,6 +107,17 @@ fn walk<'t>(
                 node.child_by_field_name("name"),
                 node.child_by_field_name("type"),
             ) {
+                // `type Res<T> = Result<T, Error>` passes its own argument on.
+                let own = decl_type_params(node.child_by_field_name("type_parameters"), src);
+                let args = t.child_by_field_name("type_arguments").map(named);
+                let first = (args.iter().flatten()).find(|a| a.kind() != "lifetime");
+                if first
+                    .zip(own.first())
+                    .is_some_and(|(a, p)| node_text(*a, src) == p.0)
+                {
+                    let of = normalize_type_name(node_text(t, src));
+                    (facts.generics.rust_wraps).push((node_text(n, src).to_string(), of));
+                }
                 type_alias_import(facts, node_text(n, src), node_text(t, src));
             }
         }

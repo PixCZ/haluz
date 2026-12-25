@@ -898,6 +898,15 @@ impl<'a> Homes<'a> {
             let mut out = Vec::new();
             if let Ok(m) = self.meant.try_borrow() {
                 for x in &comp {
+                    // `type Res<T> = Result<T, Error>` leads to a wrapper no file declares.
+                    let of = (self.files.get(x.0).into_iter())
+                        .flat_map(|f| &f.0.generics.rust_wraps)
+                        .find(|(a, w)| {
+                            a == x.1
+                                && WRAPPERS.contains(&w.as_str())
+                                && !self.repo.contains(w.as_str())
+                        });
+                    out.extend(of.map(|(_, w)| (w.as_str(), x.0)));
                     if self.decl.contains(x) {
                         out.push((x.1, x.0));
                     }
@@ -969,6 +978,13 @@ impl<'a> Homes<'a> {
             .first()
             .map(|m| m.0)
             .or(im.map(|i| i.original_name.as_str()))?;
+        // `type Res<E> = Result<View, E>`: `Res<Fail>` holds no `Fail`.
+        if ms.is_empty()
+            && WRAPPERS.contains(&orig)
+            && im.is_some_and(|i| i.module_path == orig && i.original_name == orig)
+        {
+            return None;
+        }
         let ext = self.ctx.get(fi).is_some_and(|c| c.external.contains(n));
         if ext && !self.decl.contains(&(fi, n)) && self.repo.contains(orig) {
             return Some(format!("{orig}@{LIB}"));

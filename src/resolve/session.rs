@@ -1090,7 +1090,12 @@ impl QuerySession {
     /// Types the receivers of the sites among `asks` in the languages the rules type
     /// ([`LangId::typed_by_rules`]), in one run for each.
     pub(super) fn type_by_rules(&mut self, asks: Vec<rules::Ask>) {
-        for lang in [LangId::Java, LangId::CSharp, LangId::TypeScript] {
+        for lang in [
+            LangId::Java,
+            LangId::CSharp,
+            LangId::TypeScript,
+            LangId::Rust,
+        ] {
             let of = |(p, _): &&rules::Ask| {
                 let l = self.files.get(p).map(|f| names::code_lang(f.lang));
                 l == Some(lang) || lang.is_ts_js() && l.is_some_and(LangId::is_ts_js)
@@ -1176,7 +1181,7 @@ impl QuerySession {
                 }
                 _ => ty,
             };
-            let how = how.trim_end_matches(')').to_string();
+            let how = how.strip_suffix(')').unwrap_or(how).to_string();
             // Of several types (an intersection's bounds) the first.
             if let Some(t @ None) = keys.get(i).and_then(|k| self.rule_types.get_mut(k)) {
                 *t = Some((ty, how));

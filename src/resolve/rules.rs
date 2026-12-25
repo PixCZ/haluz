@@ -1264,6 +1264,14 @@ pub(super) fn callers<'a>(
         v.sort_unstable_by(|a, b| b.cmp(a));
         v.into_iter().collect()
     };
+    // `Name@fk<..>` with the file's key for its number, as the session names homes.
+    let keyed = |t: &str| {
+        let (n, rest) = t.split_once('@')?;
+        let (h, args) = rest.split_at(rest.find(['<', '[']).unwrap_or(rest.len()));
+        let c = only?.ctx.get(h.parse::<usize>().ok()?)?;
+        Some(format!("{n}@{}{args}", c.key))
+    };
+    let keyed = |t: &str| keyed(t).unwrap_or_else(|| t.to_string());
     // `Name@fk` shows as the type its home qualifies, a marker pin as the bare name.
     let shown = |x: Id| {
         if let Some(w) = written.get(text(x)) {
@@ -1342,7 +1350,12 @@ pub(super) fn callers<'a>(
         .filter_map(|(c, l, x, how)| {
             let &(fi, ci) = sites.get(c as usize)?;
             if asks.is_some() {
-                return Some((fi, ci, label(l), format!("{} ({})", text(x), how_text(how))));
+                return Some((
+                    fi,
+                    ci,
+                    label(l),
+                    format!("{} ({})", keyed(text(x)), how_text(how)),
+                ));
             }
             let reason = match (only.is_some(), l) {
                 _ if let Some(by) = by.get(&c) => match (by, l) {

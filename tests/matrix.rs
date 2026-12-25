@@ -19754,6 +19754,81 @@ struct Screen: View {
             Out("open", "src/io/reader.h: Reader.peek():6"),
         ],
     },
+    // Rust: a callee's receiver is typed by the rules that type its callers.
+    Case {
+        lang: "rust-callee-rules",
+        files: &[
+            (
+                "src/job.rs",
+                "use crate::ctx::Ctx;\nuse web::{Data, FLAGS};\nuse std::cell::RefCell;\npub struct Log;\npub fn d_run(c: Data<Ctx>, log: &RefCell<Log>) {\n    c.pool();\n    log.borrow_mut();\n    FLAGS.iter();\n    for f in make() {\n        f.flag();\n    }\n}\nfn make() -> Vec<Box<dyn crate::ctx::Flag>> { Vec::new() }\n",
+            ),
+            (
+                "src/ctx.rs",
+                "pub struct Ctx;\nimpl Ctx {\n    pub fn pool(&self) {}\n}\npub trait Flag {\n    fn flag(&self);\n}\n",
+            ),
+            (
+                "src/twin.rs",
+                "pub struct Data;\nimpl Data {\n    pub fn pool(&self) {}\n}\n",
+            ),
+        ],
+        checks: &[
+            Out("d_run", "src/ctx.rs: Ctx.pool():3, Flag.flag():6"),
+            NoOut("d_run", "src/twin.rs"),
+            Out("d_run", "RefCell<Log>.borrow_mut()"),
+            Out("d_run", "FLAGS.iter()"),
+        ],
+    },
+    // Rust: a field of a type whose name another file declares too.
+    Case {
+        lang: "rust-field-of-twin",
+        files: &[
+            (
+                "src/a.rs",
+                "pub struct Hit {\n    pub f_off: u64,\n}\npub fn a_make() -> Hit {\n    Hit { f_off: 1 }\n}\npub fn a_read() -> u64 {\n    let h = a_make();\n    h.f_off\n}\n",
+            ),
+            (
+                "src/b.rs",
+                "pub struct Hit {\n    pub f_off: u64,\n}\nimpl Hit {\n    pub fn b_read(&self) -> u64 {\n        self.f_off\n    }\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("f_off", "Hit { f_off: 1 }", "exact: access: src.a.Hit"),
+            Has("f_off", "h.f_off", "exact: access: src.a.Hit"),
+            Has("f_off", "self.f_off", "exact: access: src.b.Hit"),
+        ],
+    },
+    // Rust: a value behind the repository's own alias of `Result`.
+    Case {
+        lang: "rust-result-alias",
+        files: &[
+            ("src/err.rs", "pub type MyResult<T> = Result<T, u8>;\n"),
+            (
+                "src/a.rs",
+                "use crate::err::MyResult;\npub struct View {\n    pub f_ban: u8,\n}\nimpl View {\n    pub async fn read(p: u8) -> MyResult<Self> { todo!() }\n    pub fn v_go(&self) {}\n}\npub async fn v_use() {\n    let v = View::read(1).await?;\n    v.f_ban;\n    v.v_go();\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("f_ban", "v.f_ban", "exact: access: View"),
+            Has("v_go", "v.v_go()", "exact: View"),
+            Out("v_use", "View.read():6, View.v_go():7"),
+        ],
+    },
+    // Rust: an alias that puts another type first, one named like a wrapper, and a trait's
+    // default method on what a pattern or a guard holds.
+    Case {
+        lang: "rust-alias-order",
+        files: &[(
+            "src/a.rs",
+            "use std::sync::Mutex;\npub struct View;\nimpl View {\n    pub fn v_go(&self) {}\n}\npub struct Fail;\nimpl Fail {\n    pub fn v_go(&self) {}\n}\npub type Res<E> = Result<View, E>;\npub type Task = View;\npub trait Base {\n    fn b_def(&self) {}\n}\nimpl Base for View {}\nfn m1() -> Res<Fail> { todo!() }\npub fn o_use() {\n    let one = m1().unwrap();\n    one.v_go();\n}\npub fn o_task(two: &Task) {\n    two.v_go();\n}\npub fn o_some(s: Option<View>) {\n    if let Some(x) = s {\n        x.b_def();\n    }\n}\npub fn o_guard(s: &Mutex<View>) {\n    let g = s.lock().unwrap();\n    g.b_def();\n}\n",
+        )],
+        checks: &[
+            Not("v_go", "one.v_go()", "exact: Fail"),
+            NoOut("o_use", "Fail.v_go()"),
+            Has("View.v_go", "two.v_go()", "exact: View"),
+            Out("o_some", "Base.b_def():13"),
+            Out("o_guard", "Base.b_def():13"),
+        ],
+    },
     // Go: a qualified type is its package's, never a repository type of the same name.
     Case {
         lang: "go-callee-library-twin",
