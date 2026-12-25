@@ -150,11 +150,11 @@ impl QuerySession {
 
     /// JLS 6.3: the local class `name` seen at `at`: after its declaration, in its method.
     // shortcut: its block is taken to be the whole method.
-    pub(super) fn java_local(&self, f: &FileFacts, name: &str, at: usize) -> Option<usize> {
+    pub(super) fn java_local(&self, f: &FileFacts, name: &str, at: usize) -> Option<(usize, Span)> {
         (self.java_locals(f).iter().rev())
             .filter(|(_, m)| m.start_byte <= at && at < m.end_byte)
-            .map(|(i, _)| *i)
-            .find(|i| f.types[*i].name == name && f.types[*i].span.start_byte <= at)
+            .find(|(i, _)| f.types[*i].name == name && f.types[*i].span.start_byte <= at)
+            .copied()
     }
 
     /// A simple name, looked up from the innermost class around `at` outward.
@@ -163,15 +163,17 @@ impl QuerySession {
         let at = at.filter(|a| *a < usize::MAX / 2);
         let own = |i: &usize| f.types[*i].name == name;
         if let Some(a) = at {
-            if let Some(i) = self.java_local(f, name, a) {
-                return JavaType::Type(f, i);
-            }
+            let local = self.java_local(f, name, a);
             // A type's header, pinned at its start, is outside it.
             let mut around: Vec<usize> = (0..f.types.len())
                 .filter(|i| f.types[*i].span.start_byte < a && a < f.types[*i].span.end_byte)
                 .collect();
             around.sort_by_key(|i| std::cmp::Reverse(f.types[*i].span.start_byte));
             for i in around {
+                // A method's local class is nearer than the members of the class around both.
+                if let Some((l, _)) = local.filter(|(_, m)| within(m, &f.types[i].span)) {
+                    return JavaType::Type(f, l);
+                }
                 if own(&i) {
                     return JavaType::Type(f, i);
                 }
@@ -293,11 +295,16 @@ impl QuerySession {
         }
         // shortcut: a type in a file of another name is not found until something loads it.
         let dir: PathBuf = package.split('.').collect();
-        // Kotlin's sources may leave out the start of the package: `com.acme.a` in `src/a`.
         let last = package.rsplit('.').next().unwrap_or(package);
-        let beside = |p: &&PathBuf| match package {
-            GLOBAL => p.parent() == f.path.parent(),
-            _ => p.parent().is_some_and(|d| d.ends_with(last)),
+        let beside = |p: &&PathBuf| {
+            p.parent().is_some_and(|d| match package {
+                GLOBAL => f.path.parent() == Some(d),
+                // Kotlin may leave out the start of the package: `com.acme.a` in `src/a`.
+                _ => {
+                    d.ends_with(&dir)
+                        || p.extension().is_some_and(|x| x == "kt") && d.ends_with(last)
+                }
+            })
         };
         (self
             .files_by_name

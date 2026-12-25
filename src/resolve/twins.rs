@@ -925,15 +925,19 @@ impl QuerySession {
     /// and the file's `using`s.
     fn cs_home(&self, f: &FileFacts, name: &str, cands: &[String], at: usize) -> Option<String> {
         // §15.2.3: a type's own parameter `class Box<Thing>` hides every type of that name.
+        let src = self.sources.get(&f.path).map_or("", String::as_str);
         let hides = |t: &TypeDef| {
             (t.span.start_byte..t.span.end_byte).contains(&at)
+                // Not the plain `Box` beside a `Box<Thing>`.
+                && rules::type_source(src, t)
+                    .split_once(t.name.as_str())
+                    .is_some_and(|(_, rest)| rest.trim_start().starts_with('<'))
                 && (f.generics.params.iter())
                     .any(|(n, ps)| *n == t.name && ps.iter().any(|p| p == name))
         };
         if f.types.iter().any(hides) {
             return None;
         }
-        let src = self.sources.get(&f.path).map_or("", String::as_str);
         // As `cs_space` places a definition a diff removed.
         let last = f.generics.cs_spaces.last().filter(|_| at >= usize::MAX / 2);
         let at = last.map_or(at, |s| s.0);

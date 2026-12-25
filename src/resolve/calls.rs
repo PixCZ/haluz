@@ -1223,21 +1223,21 @@ impl QuerySession {
                     }),
                     Some(recv) => {
                         self.resolve_receiver_type(&facts, r, recv, 0)
+                            // A library's same-named type: none of the repo's methods.
+                            .filter(|(ty, _)| match pin_of(ty) {
+                                None => {
+                                    let base = normalize_type_name(ty);
+                                    self.names_repo_type(&facts, &base) != Some(false)
+                                }
+                                pin => pin != Some(LIBRARY),
+                            })
                             .map(|(ty, how)| match self.inherited_from(&ty, symbol) {
                                 Some(up) => (up, format!("{how}, inherited by {}", shown(&ty))),
                                 None => (ty, how),
                             })
                             .and_then(|(ty, how)| {
                                 let base = normalize_type_name(&ty);
-                                let pin = pin_of(&ty);
-                                // A library's same-named type: none of the repo's methods.
-                                if pin == Some(LIBRARY)
-                                    || pin.is_none()
-                                        && self.names_repo_type(&facts, &base) == Some(false)
-                                {
-                                    return None;
-                                }
-                                let home = pin.filter(|p| !is_marker(p));
+                                let home = pin_of(&ty).filter(|p| !is_marker(p));
                                 let defined_in = |d: &MatchedDef| {
                                     d.def
                                         .owner_type
@@ -1267,7 +1267,7 @@ impl QuerySession {
                                         })
                                 } else if !defs.iter().filter(is_fn).any(defined_in) {
                                     None
-                                } else if pin == Some(UNDECIDED) {
+                                } else if pin_of(&ty) == Some(UNDECIDED) {
                                     Some((
                                         Confidence::Probable,
                                         format!("method ref: {base} ({how})"),
@@ -1368,8 +1368,16 @@ impl QuerySession {
         }
     }
 
-    /// The nearest type above `ty` that declares `symbol`, pinned; `None` when `ty` does itself,
-    /// or nothing above it.
+    /// Loads the files named as type `base` when no loaded one declares it.
+    fn load_type(&mut self, base: &str) {
+        if self.named_type_defs(base).is_empty() {
+            let files = self.files_named(base);
+            self.load_files_parallel(&files);
+        }
+    }
+
+    /// The nearest type above `ty` that declares `symbol`, pinned, a class before an interface
+    /// (JLS 8.4.8); `None` when `ty` does itself, or nothing above it.
     fn inherited_from(&mut self, ty: &str, symbol: &str) -> Option<String> {
         let mut seen: HashSet<String> = HashSet::new();
         let mut todo = std::collections::VecDeque::from([ty.to_string()]);
@@ -1388,10 +1396,12 @@ impl QuerySession {
             if declares {
                 return (seen.len() > 1).then_some(ty);
             }
-            if self.named_type_defs(&base).is_empty() {
-                let files = self.files_named(&base);
-                self.load_files_parallel(&files);
+            // Each twin has its own supertypes.
+            if pin_of(&ty) == Some(UNDECIDED) {
+                continue;
             }
+            self.load_type(&base);
+            let mut above: Vec<String> = Vec::new();
             for (f, t) in self.named_type_defs(&base) {
                 let ours = |p| self.in_home(&f.path, &base, Some(&t.span), p);
                 if !home.is_none_or(ours) {
@@ -1399,11 +1409,20 @@ impl QuerySession {
                 }
                 let src = self.sources.get(&f.path).map_or("", String::as_str);
                 let text = rules::type_source(src, t);
-                todo.extend(t.supertypes.iter().map(|sup| {
+                above.extend(t.supertypes.iter().map(|sup| {
                     let raw = rules::written_super(text, &t.name, sup).unwrap_or(sup);
                     let name = resolve_import_alias(f, sup);
                     self.pin(f, raw, name, Some(t.span.start_byte))
                 }));
+            }
+            for sup in above.into_iter().rev() {
+                let base = normalize_type_name(&sup);
+                self.load_type(&base);
+                let mut defs = self.named_type_defs(&base).into_iter();
+                match defs.any(|(_, t)| t.kind == TypeKind::Interface) {
+                    true => todo.push_back(sup),
+                    false => todo.push_front(sup),
+                }
             }
         }
         None

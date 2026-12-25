@@ -957,7 +957,8 @@ impl QuerySession {
                     .max();
                 let local = (lang == LangId::Java)
                     .then(|| self.java_local(f, tok, at))
-                    .flatten();
+                    .flatten()
+                    .map(|(i, _)| i);
                 let key = (fi, around, local, tok.to_string());
                 let hit = (pins.try_borrow().ok()).and_then(|m| m.get(&key).cloned());
                 if let Some(hit) = hit {

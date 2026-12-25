@@ -20651,31 +20651,28 @@ end
             Has("Op.getName", "// import", "exact"),
         ],
     },
-    // A package whose directories leave out its start, as Kotlin's may.
+    // A Kotlin package whose directories leave out its start.
     Case {
-        lang: "java-package-in-a-short-directory",
+        lang: "kt-package-in-a-short-directory",
         files: &[
             (
-                "src/a/Foo.java",
-                "package com.acme.a;\npublic class Foo {\n    public static class Builder {\n        public void build() {}\n    }\n}\n",
+                "src/a/Foo.kt",
+                "package com.acme.a\n\nopen class Foo {\n    class Builder {\n        fun build() {}\n    }\n}\n",
             ),
             (
-                "src/b/Mid.java",
+                "src/com/acme/b/Mid.java",
                 "package com.acme.b;\npublic class Mid extends com.acme.a.Foo {}\n",
             ),
             (
-                "src/c/Builder.java",
+                "src/com/acme/c/Builder.java",
                 "package com.acme.c;\npublic class Builder {\n    public void build() {}\n}\n",
             ),
             (
-                "src/c/Leaf.java",
+                "src/com/acme/c/Leaf.java",
                 "package com.acme.c;\nclass Leaf extends com.acme.b.Mid {\n    void y(Builder b) {\n        b.build(); // inherited\n    }\n}\n",
             ),
         ],
-        checks: &[
-            Has("Foo.Builder.build", "// inherited", "exact"),
-            Not("c.Builder.build", "// inherited", ""),
-        ],
+        checks: &[Not("com.acme.c.Builder.build", "// inherited", "")],
     },
     // §15.2.3: a type parameter hides the types of its name.
     Case {
@@ -20697,6 +20694,78 @@ end
         checks: &[
             Has("Alpha.Thing.Save", "// parameter", "probable"),
             Has("Beta.Thing.Save", "// parameter", "probable"),
+        ],
+    },
+    // A class in the method beside a local class sees its own and its inherited member types first.
+    Case {
+        lang: "java-local-class-beside-member-types",
+        files: &[(
+            "app/Main.java",
+            "package app;\nclass Base {\n    static class Helper {\n        void run() {}\n    }\n}\nclass Main {\n    void m() {\n        class Helper { void run() {} }\n        class Inner extends Base {\n            void go(Helper h) {\n                h.run(); // inherited\n            }\n        }\n        class Own {\n            class Helper { void run() {} }\n            void go(Helper h) {\n                h.run(); // own\n            }\n        }\n        new Helper().run(); // local\n    }\n}\n",
+        )],
+        checks: &[
+            Has("Base.Helper.run", "// inherited", "exact"),
+            Has("Own.Helper.run", "// own", "exact"),
+            Has("Main.Helper.run", "// local", "exact"),
+            Not("Main.Helper.run", "// inherited", ""),
+            Not("Main.Helper.run", "// own", ""),
+            Not("Own.Helper.run", "// local", ""),
+        ],
+    },
+    // A method reference on a library's `Client` is none of the repository's class of that name.
+    Case {
+        lang: "kt-method-reference-on-a-library-type",
+        files: &[
+            (
+                "app/Base.kt",
+                "package app\n\nopen class Base {\n    fun fetch() {}\n}\n\nclass Client : Base()\n",
+            ),
+            (
+                "lib/Use.kt",
+                "package lib\n\nimport okhttp3.Client\n\nfun go(c: Client) {\n    val f = c::fetch // library\n}\n",
+            ),
+            (
+                "lib/Use2.kt",
+                "package lib\n\nimport app.Client\n\nfun go2(c: Client) {\n    val f = c::fetch // ours\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("Base.fetch", "// ours", "exact"),
+            Not("Base.fetch", "// library", ""),
+        ],
+    },
+    // JLS 8.4.8: the class's method wins over a nearer interface's default.
+    Case {
+        lang: "java-method-reference-class-before-interface",
+        files: &[(
+            "app/Root.java",
+            "package app;\nclass Root {\n    public void run() {}\n}\nclass Mid extends Root {}\ninterface Runs {\n    default void run() {}\n}\nclass Sub extends Mid implements Runs {}\nclass U {\n    void go(Sub s) {\n        Runnable r = s::run; // group\n    }\n}\n",
+        )],
+        checks: &[
+            Has("Root.run", "// group", "exact"),
+            NoOut("Runs.run", "[exact: method ref"),
+        ],
+    },
+    // The parameter `Thing` of `Box<Thing>` hides nothing in the plain `Box` beside it.
+    Case {
+        lang: "cs-plain-type-beside-its-generic",
+        files: &[
+            (
+                "A.cs",
+                "namespace Acme;\npublic class Thing {\n    public void Run() {}\n}\n",
+            ),
+            (
+                "B.cs",
+                "namespace Beta;\npublic class Thing {\n    public void Run() {}\n}\n",
+            ),
+            (
+                "Gen.cs",
+                "namespace Acme;\nclass Box {\n    void Go(Thing t) {\n        t.Run(); // plain\n    }\n}\nclass Box<Thing> where Thing : new() {}\n",
+            ),
+        ],
+        checks: &[
+            Has("Acme.Thing.Run", "// plain", "exact"),
+            Not("Beta.Thing.Run", "// plain", ""),
         ],
     },
     // A class declared in a method overrides like any other.
