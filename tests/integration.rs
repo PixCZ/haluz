@@ -6500,6 +6500,21 @@ fn named_file_too_large_to_read_is_reported() {
     }
 }
 
+/// Fields stand on their type's row in an outline, so they push no method out.
+#[test]
+fn outline_fields_leave_the_methods_in() {
+    let fx = TempFixture::new("outline_fields_room");
+    let fields: String = (0..250).map(|i| format!("  int f{i};\n")).collect();
+    let methods: String = (0..150).map(|i| format!("  void m{i}() {{}}\n")).collect();
+    fx.write("A.java", &format!("class A {{\n{fields}{methods}}}\n"));
+    let out = run_explore(fx.path(), "A.java");
+    assert!(out.contains("f199:201, ... (+50 more)\n"), "{out}");
+    assert!(out.contains("- 401 `void m149()"), "{out}");
+    // Beside the lines asked for, the names would repeat them.
+    let out = run_explore(fx.path(), "A.java:2-3");
+    assert!(out.contains("int f1;") && !out.contains("fields:"), "{out}");
+}
+
 /// A scan that skips a source file (over 2 MB, UTF-16) says so in the answer, `impact` too, once
 /// when the query names the file; a skipped image is no source.
 #[test]

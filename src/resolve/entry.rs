@@ -176,6 +176,10 @@ fn explore_line_range(
         .retain(|t| t.start_line <= to && from <= t.end_line);
     res.defs
         .retain(|d| d.start_line <= to && from <= d.end_line);
+    for t in &mut res.types {
+        // Beside the lines themselves the names would only repeat them.
+        (t.fields).retain(|f| !req.include_source && from <= f.line && f.line <= to);
+    }
     res.calls.clear();
     res.test_calls.clear();
     res.total_defs = res.types.len() + res.defs.len();

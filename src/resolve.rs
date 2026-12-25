@@ -179,6 +179,12 @@ pub struct ExploreRequest {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct FieldResult {
+    pub name: String,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct TypeResult {
     pub path: String,
     pub name: String,
@@ -190,6 +196,9 @@ pub struct TypeResult {
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub source_truncated_lines: usize,
+    /// In a file's outline: its fields.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<FieldResult>,
 }
 
 #[derive(Debug, Clone, Serialize)]

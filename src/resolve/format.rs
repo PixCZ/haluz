@@ -115,6 +115,16 @@ impl ExploreResult {
                     td.name,
                     sups
                 );
+                if !td.fields.is_empty() {
+                    let names: Vec<String> = (td.fields.iter().take(MIN_OUTLINE_RESULTS))
+                        .map(|f| format!("{}:{}", f.name, f.line))
+                        .collect();
+                    let more = match td.fields.len() - names.len() {
+                        0 => String::new(),
+                        n => format!(", ... (+{n} more)"),
+                    };
+                    let _ = writeln!(out, "  fields: {}{more}", names.join(", "));
+                }
             }
             if self.result_kind != ResultKind::TypeUsages {
                 // An outline's rows come in runs of one owner: its name once, on its own line
@@ -693,6 +703,7 @@ impl QuerySession {
                 end_line: td.span.end_line,
                 source,
                 source_truncated_lines,
+                fields: Vec::new(),
             });
         }
 

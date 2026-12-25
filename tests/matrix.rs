@@ -1217,6 +1217,250 @@ const GAPS: &[Case] = &[
             NoOut("bio", "does not parse"),
         ],
     },
+    // A file's outline lists the fields of its types, whatever the language.
+    Case {
+        lang: "outline-fields-java",
+        files: &[(
+            "A.java",
+            "class A {\n    private int count, total;\n    @Inject\n    private String name;\n    void go() {}\n}\nrecord P(int x) {}\n",
+        )],
+        checks: &[
+            Out("A.java", "fields: count:2, total:2, name:4"),
+            NoOut("A.java", "x:"),
+        ],
+    },
+    Case {
+        lang: "outline-fields-typescript",
+        files: &[(
+            "a.ts",
+            "export class A {\n  private count = 0;\n  constructor(private svc: Svc, plain: string) {}\n  go(): void {}\n}\nexport interface Opts { url: string; retry?: number }\nexport enum Color { Red }\n",
+        )],
+        checks: &[
+            Out("a.ts", "fields: count:2, svc:3"),
+            Out("a.ts", "fields: url:6, retry:6"),
+            NoOut("a.ts", "plain"),
+            NoOut("a.ts", "Red"),
+        ],
+    },
+    Case {
+        lang: "outline-fields-angular",
+        files: &[(
+            "a.component.ts",
+            "@Component({selector: 'app-a', template: ''})\nexport class AComponent {\n  @Input() title: string;\n  private svc = inject(Svc);\n}\n",
+        )],
+        checks: &[Out("a.component.ts", "fields: title:3, svc:4")],
+    },
+    Case {
+        lang: "outline-fields-javascript",
+        files: &[(
+            "a.js",
+            "class A {\n  static max = 3;\n  constructor() {\n    this.name = '';\n  }\n}\n",
+        )],
+        checks: &[Out("a.js", "fields: max:2, name:4")],
+    },
+    Case {
+        lang: "outline-fields-svelte",
+        files: &[(
+            "a.svelte",
+            "<script lang=\"ts\">\nclass V {\n  count = 0;\n}\n</script>\n",
+        )],
+        checks: &[Out("a.svelte", "fields: count:3")],
+    },
+    Case {
+        lang: "outline-fields-vue",
+        files: &[("a.vue", "<script>\nclass V {\n  count = 0;\n}\n</script>\n")],
+        checks: &[Out("a.vue", "fields: count:3")],
+    },
+    Case {
+        lang: "outline-fields-php",
+        files: &[(
+            "A.php",
+            "<?php\nclass A {\n    const MAX = 3;\n    protected ?string $name;\n    public function __construct(private Svc $svc) {}\n}\n",
+        )],
+        checks: &[Out("A.php", "fields: MAX:3, name:4, svc:5")],
+    },
+    Case {
+        lang: "outline-fields-python",
+        files: &[(
+            "a.py",
+            "class A:\n    MAX = 3\n    def __init__(self, svc):\n        self.svc = svc\n",
+        )],
+        checks: &[Out("a.py", "fields: MAX:2, svc:4")],
+    },
+    Case {
+        lang: "outline-fields-go",
+        files: &[(
+            "a.go",
+            "package a\n\ntype A struct {\n\tCount int\n\tName, Other string\n}\n",
+        )],
+        checks: &[Out("a.go", "fields: Count:4, Name:5, Other:5")],
+    },
+    Case {
+        lang: "outline-fields-rust",
+        files: &[(
+            "a.rs",
+            "pub struct A {\n    pub count: u32,\n    name: String,\n}\npub enum E { X(u8) }\n",
+        )],
+        checks: &[Out("a.rs", "fields: count:2, name:3"), NoOut("a.rs", "X:")],
+    },
+    Case {
+        lang: "outline-fields-c",
+        files: &[("a.c", "struct S { int a; char *b; };\n")],
+        checks: &[Out("a.c", "fields: a:1, b:1")],
+    },
+    Case {
+        lang: "outline-fields-cpp",
+        files: &[(
+            "a.cpp",
+            "class A {\npublic:\n  std::string name;\n  int other;\n  void go();\n};\n",
+        )],
+        checks: &[Out("a.cpp", "fields: name:3, other:4")],
+    },
+    Case {
+        lang: "outline-fields-dart",
+        files: &[(
+            "a.dart",
+            "class A {\n  int count = 0;\n  final String name;\n  void go() {}\n}\n",
+        )],
+        checks: &[Out("a.dart", "fields: count:2, name:3")],
+    },
+    Case {
+        lang: "outline-fields-scala",
+        files: &[(
+            "A.scala",
+            "class A(val svc: Svc, plain: Int) {\n  def go(): Unit = {}\n}\ncase class D(a: Int)\n",
+        )],
+        checks: &[
+            Out("A.scala", "fields: svc:1"),
+            Out("A.scala", "fields: a:4"),
+            NoOut("A.scala", "plain"),
+        ],
+    },
+    Case {
+        lang: "outline-fields-vb",
+        files: &[(
+            "A.vb",
+            "Public Class A\n    Private count As Integer\nEnd Class\n",
+        )],
+        checks: &[Out("A.vb", "fields: count:2")],
+    },
+    Case {
+        lang: "outline-fields-proto",
+        files: &[("a.proto", "message M {\n  string name = 1;\n}\n")],
+        checks: &[Out("a.proto", "fields: name:2")],
+    },
+    Case {
+        lang: "outline-fields-sql",
+        files: &[(
+            "a.sql",
+            "CREATE TABLE users (\n  id INT,\n  name TEXT\n);\n",
+        )],
+        checks: &[Out("a.sql", "fields: id:2, name:3")],
+    },
+    Case {
+        lang: "outline-fields-kotlin",
+        files: &[(
+            "A.kt",
+            "class A(private val svc: Svc, plain: Int) {\n    val count = 0\n}\n",
+        )],
+        checks: &[
+            Out("A.kt", "- 1 `private val svc: Svc`"),
+            Out("A.kt", "- 2 `val count = 0`"),
+            NoOut("A.kt", "plain"),
+        ],
+    },
+    Case {
+        lang: "outline-fields-decorated-ts",
+        files: &[(
+            "a.ts",
+            "export class A {\n  @Column({\n    name: \"title\",\n  })\n  title: string;\n  @Input()\n  ref: Ref;\n  constructor(\n    @Inject(TOKEN)\n    private readonly svc: Svc,\n  ) {}\n}\n",
+        )],
+        checks: &[Out("a.ts", "fields: title:5, ref:7, svc:10")],
+    },
+    Case {
+        lang: "outline-fields-decorated-php",
+        files: &[(
+            "A.php",
+            "<?php\nclass A {\n    public function __construct(\n        #[Autowire]\n        private Svc $svc,\n    ) {}\n}\nenum E: string {\n    case ONE = 'a';\n    const LAST = 1;\n}\n",
+        )],
+        checks: &[
+            Out("A.php", "fields: svc:5"),
+            Out("A.php", "fields: LAST:10"),
+            NoOut("A.php", "ONE"),
+        ],
+    },
+    Case {
+        lang: "outline-fields-lombok",
+        files: &[(
+            "User.java",
+            "import lombok.Data;\n@Data\npublic class User {\n    private String name;\n}\n",
+        )],
+        checks: &[
+            Out("User.java", "fields: name:4\n"),
+            Out("User.java", "method getName"),
+        ],
+    },
+    Case {
+        lang: "outline-fields-java-record",
+        files: &[(
+            "R.java",
+            "@JsonPropertyOrder({\"x\"})\npublic record R(int x) {}\n",
+        )],
+        checks: &[Out("R.java", "- 1-2 `type R`"), NoOut("R.java", "fields:")],
+    },
+    Case {
+        lang: "outline-fields-kotlin-parameters",
+        files: &[("A.kt", "class A(cb: () -> Unit = {}, plain: Int)\n")],
+        checks: &[Out("A.kt", "`type A`"), NoOut("A.kt", "plain")],
+    },
+    Case {
+        lang: "outline-fields-scala-parameters",
+        files: &[(
+            "A.scala",
+            "class A(cb: () => Unit = { () => }, plain: Int)\ncase class D(a: Int)(hidden: Int)\n",
+        )],
+        checks: &[
+            Out("A.scala", "fields: a:2"),
+            NoOut("A.scala", "plain"),
+            NoOut("A.scala", "hidden"),
+        ],
+    },
+    Case {
+        lang: "outline-fields-python-self",
+        files: &[(
+            "a.py",
+            "class A:\n    name: str\n    count = 0\n    def __init__(self, name):\n        self.name = name\n        self.count = 1\n        self.late = 2\n",
+        )],
+        checks: &[Out("a.py", "fields: name:2, count:3, late:7\n")],
+    },
+    Case {
+        lang: "outline-fields-commented-ts",
+        files: &[(
+            "a.ts",
+            "class A {\n  @Input()\n  // don't rename title\n  title: string;\n  @ViewChild(\"x\")\n  /* the el's ref */\n  el: ElementRef;\n}\n",
+        )],
+        checks: &[Out("a.ts", "fields: title:4, el:7\n")],
+    },
+    Case {
+        lang: "outline-fields-scala-lists",
+        files: &[(
+            "A.scala",
+            "enum Planet(val mass: Double, r: Double) {\n  case Earth extends Planet(1, 2)\n}\ncase class C(close: String = \")\", n: Int)\ncase class  G[T <: (Int, Int)](h: T)(hidden: Int)\n",
+        )],
+        checks: &[
+            Out("A.scala", "fields: mass:1\n"),
+            Out("A.scala", "fields: close:4, n:4\n"),
+            Out("A.scala", "fields: h:5\n"),
+        ],
+    },
+    Case {
+        lang: "outline-fields-beside-method",
+        files: &[(
+            "B.java",
+            "class B { private int size; int size() { return size; } }\n",
+        )],
+        checks: &[Out("B.java", "fields: size:1\n")],
+    },
     // Names a list does not find are answered as they are alone: the only similar name, the note.
     Case {
         lang: "missing-names-of-a-list",

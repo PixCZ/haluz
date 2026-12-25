@@ -7,9 +7,112 @@ use super::*;
 use crate::ir::{FieldDef, MOD_SELECTOR, fold_case};
 use crate::lang::compact_text;
 use crate::lang::web::{LAZY_IMPORT, defines_component, is_component};
+use crate::text::word_hits;
 
 /// How many calls on a receiver of unknown type one answer lists as guesses of the asked member.
 const MAX_SOLE_ROWS: usize = 20;
+
+/// Whether `f`, a field of `td`, is a member: a primary constructor's parameters, which stand
+/// before the class body, are none unless they declare one, as a Scala case class's
+/// first list does. A Java record's line shows its own; Kotlin has symbols for them.
+fn is_member(facts: &FileFacts, src: &str, td: &TypeDef, f: &FieldDef) -> bool {
+    let head = src.get(td.span.start_byte..f.span.start_byte);
+    let own = src.get(f.span.start_byte..f.span.end_byte).unwrap_or("");
+    match facts.lang {
+        LangId::Java => !own.starts_with('('),
+        LangId::Kotlin => false,
+        LangId::Scala => {
+            let declared = own.split(['=', ':']).next().unwrap_or("");
+            let words: Vec<&str> = head.unwrap_or("").split_whitespace().collect();
+            let case_class = words
+                .windows(3)
+                .any(|w| w[0] == "case" && w[1] == "class" && w[2].starts_with(&td.name));
+            // Between two parameters of one list there is no `)`.
+            let first_list = || {
+                (td.fields.windows(2))
+                    .take_while(|w| w[0].span.start_byte < f.span.start_byte)
+                    .filter_map(|w| src.get(w[0].span.end_byte..w[1].span.start_byte))
+                    .all(|gap| !gap.contains(')'))
+            };
+            declared
+                .split_whitespace()
+                .any(|w| w == "val" || w == "var")
+                || case_class && first_list()
+        }
+        _ => true,
+    }
+}
+
+/// The line that names `f`, below the decorators its span may start with.
+fn field_line(src: &str, f: &FieldDef) -> usize {
+    let start = f.span.start_line;
+    if start == f.span.end_line {
+        return start;
+    }
+    let own = src.get(f.span.start_byte..f.span.end_byte).unwrap_or("");
+    let (mut depth, mut quote, mut seen, mut prev) = (0, None, 0, ' ');
+    // Not the name in a decorator's arguments (`@Column({ name: "title" })`), as one, or in a
+    // comment, which is read as a quote that ends with its line or `*/`.
+    let at = word_hits(own, &f.name, false, false).find(|&at| {
+        for c in own.get(seen..at).unwrap_or("").chars() {
+            match (quote, c) {
+                (Some('/'), '/') if prev != '*' => {}
+                (Some(q), _) if q == c => quote = None,
+                (Some(_), _) => {}
+                (None, '/') if prev == '/' => quote = Some('\n'),
+                (None, '*') if prev == '/' => quote = Some('/'),
+                (None, '"' | '\'' | '`') => quote = Some(c),
+                (None, '(' | '[' | '{') => depth += 1,
+                (None, ')' | ']' | '}') => depth -= 1,
+                _ => {}
+            }
+            prev = c;
+        }
+        seen = at;
+        depth == 0 && quote.is_none() && !own.get(..at).is_some_and(|h| h.ends_with('@'))
+    });
+    let above = at.and_then(|at| own.get(..at));
+    start + above.map_or(0, |h| h.matches('\n').count())
+}
+
+/// The fields of `td` that no symbol of its file speaks for, for its row in an outline.
+fn outline_fields(facts: &FileFacts, src: &str, td: &TypeDef) -> Vec<FieldResult> {
+    // C# fields have rows of their own (`symbolless_members`).
+    if facts.lang == LangId::CSharp {
+        return Vec::new();
+    }
+    // An enum's own row stands for its values, whose type is the enum.
+    let value = |f: &FieldDef| {
+        td.kind == TypeKind::Enum
+            && (!matches!(
+                facts.lang,
+                LangId::Java | LangId::Php | LangId::Dart | LangId::Scala
+            ) || f.type_ref.as_ref().is_some_and(|t| t.base == td.name))
+    };
+    let has_row = |f: &FieldDef| {
+        (facts.symbols.iter()).any(|s| {
+            s.span.start_line == f.span.start_line
+                && s.span.start_byte < f.span.end_byte
+                && f.span.start_byte < s.span.end_byte
+                && s.name == f.name
+        })
+    };
+    let mut fields: Vec<FieldResult> = (td.fields.iter())
+        .filter(|f| !value(f) && is_member(facts, src, td, f))
+        .filter(|f| !has_row(f))
+        .map(|f| FieldResult {
+            name: f.name.clone(),
+            line: field_line(src, f),
+        })
+        .collect();
+    fields.sort_by_key(|f| f.line);
+    if facts.lang == LangId::Python {
+        // `name: str` in the class and `self.name = name` in a method are one attribute.
+        let mut seen = HashSet::new();
+        fields.retain(|f| seen.insert(f.name.clone()));
+    }
+    fields
+}
 
 impl QuerySession {
     pub(super) fn explore_file_outline(
@@ -138,6 +241,10 @@ impl QuerySession {
         // locations only.
         res.include_source = include_source;
         res.outline = true;
+        let src = self.sources.get(file_path).map_or("", String::as_str);
+        for (row, td) in res.types.iter_mut().zip(&facts.types) {
+            row.fields = outline_fields(facts, src, td);
+        }
         res.outline_file = Some(file_path.to_path_buf());
         // Where the line is the content (a selector, a column, a heading, a key's value), it stays.
         res.names_only = !include_source
@@ -189,7 +296,7 @@ impl QuerySession {
     }
 
     /// The members of `td` its file has no symbol for: a C# entity is made of them.
-    // shortcut: C# only; other languages' outlines and `## Members` still leave fields out.
+    // shortcut: C# only; other outlines name fields on the type's row, `## Members` leaves them out.
     pub(super) fn symbolless_members(&self, facts: &FileFacts, td: &TypeDef) -> Vec<MatchedDef> {
         if facts.lang != LangId::CSharp {
             return Vec::new();
