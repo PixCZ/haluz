@@ -436,7 +436,7 @@ pub(super) fn extract_quoted_phrases(trimmed: &str) -> Option<Vec<String>> {
 
 /// Quoted text, or 3+ words whose words after the first are plain lowercase, reads as a
 /// message (`Working outside of application context`) rather than a list of identifiers.
-pub(super) fn looks_like_sentence(raw: &str) -> bool {
+pub(crate) fn looks_like_sentence(raw: &str) -> bool {
     let t = raw.trim();
     if extract_quoted_phrases(t).is_some() {
         return true;

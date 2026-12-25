@@ -9930,9 +9930,7 @@ fn long_chains_and_deep_nesting_resolve_without_blowup() {
         ("vb", "B.Run", "exact: B (inferred via Attr())"),
     ];
     for (dir, query, tag) in cases {
-        // shortcut: not `cs`, whose 60-link chain is extracted on the calling thread (trees under
-        // `SHALLOW_TREE_DEPTH`), which overflows 1 MiB unoptimized; lift once that path is sized.
-        let mut cmd = if cfg!(unix) && dir != "cs" {
+        let mut cmd = if cfg!(unix) {
             let mut c = Command::new("sh");
             c.args(["-c", "ulimit -s 1024 && exec \"$0\" \"$@\""])
                 .arg(haluz_bin());
@@ -10817,4 +10815,96 @@ fn a_name_repeated_in_a_deep_expression_is_read_fast() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("a.js"), "{text}");
     assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+}
+
+/// Trees an extractor recurses through on whichever thread reads the file: a parse worker (three
+/// files name the word) and the one reading a diff's old side. A debug build ran out of stack.
+#[test]
+fn nested_expressions_do_not_overflow_a_worker_stack() {
+    let fx = TempFixture::new("nested_exprs");
+    let plus = " + \"a\"".repeat(150);
+    let deep = [
+        (
+            "rs",
+            format!("fn f(a: Target) {{ a{}; }}\n", ".b()".repeat(80)),
+        ),
+        (
+            "go",
+            format!("package x\n\nfunc f(t Target) string {{ return \"a\"{plus} }}\n"),
+        ),
+        (
+            "java",
+            format!("class Deep {{\n  String f(Target t) {{ return \"a\"{plus}; }}\n}}\n"),
+        ),
+    ];
+    for (ext, text) in &deep {
+        for i in 0..3 {
+            fx.write(&format!("{ext}/d{i}.{ext}"), text);
+        }
+    }
+    let java = &deep[2].1;
+    let line = java.lines().nth(1).expect("the method");
+    let diff = format!(
+        "--- a/java/d0.java\n+++ b/java/d0.java\n@@ -1,3 +1,3 @@\n class Deep {{\n-{}\n+{line}\n }}\n",
+        line.replace("Target t", "Other t"),
+    );
+    fx.write("x.diff", &diff);
+    for query in ["rs/d0.rs f", "Target", "impact diff:x.diff"] {
+        let out = Command::new(haluz_bin())
+            .args(["-q", query, "--no-source", "--path"])
+            .arg(fx.path())
+            .output()
+            .expect("run haluz");
+        assert!(out.status.success(), "{query}: {:?}", out.status);
+    }
+}
+
+/// Hundreds of overloads of one signature were compared pair by pair for each call: minutes here.
+#[test]
+fn same_signature_builders_are_resolved_fast() {
+    let fx = TempFixture::new("many_builders");
+    let classes: String = (0..400)
+        .map(|i| {
+            format!(
+                "class C{i} {{\n  static class Builder {{ Builder name(String s) {{ return this; }} }}\n  \
+                 static void use() {{ new C{i}.Builder().name(\"x\"); }}\n}}\n"
+            )
+        })
+        .collect();
+    fx.write("Many.java", &format!("package p;\n{classes}"));
+    let start = std::time::Instant::now();
+    let out = Command::new(haluz_bin())
+        .args(["-q", "Builder.name(String)", "--no-source", "--path"])
+        .arg(fx.path())
+        .output()
+        .expect("run haluz");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("400 def(s), 400 call(s)"), "{text}");
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+}
+
+/// A translation key of several words is one text, not a list of names: its use was missed and
+/// uses of its words listed. The matrix does not run `impact`, so the case is here.
+#[test]
+fn impact_of_a_key_of_several_words_finds_the_quoted_text() {
+    let fx = TempFixture::new("spaced_key");
+    for lang in ["en", "cs"] {
+        fx.write(
+            &format!("i18n/{lang}.json"),
+            "{\n  \"New API key\": \"x\"\n}\n",
+        );
+    }
+    fx.write(
+        "app.tsx",
+        "export function page() {\n  return t(\"New API key\");\n}\nexport function Link() {\n  return <Trans>New API key</Trans>;\n}\nexport function store(key: string) {\n  return key; // a renew api keyring\n}\nstore(\"a\");\n",
+    );
+    let out = Command::new(haluz_bin())
+        .args(["-q", "impact i18n/en.json:2", "--path"])
+        .arg(fx.path())
+        .output()
+        .expect("run haluz");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("2 `page`"), "{text}");
+    assert!(text.contains("5 `Link`"), "{text}");
+    assert!(!text.contains("`store`"), "{text}");
 }

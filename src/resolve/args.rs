@@ -238,29 +238,23 @@ impl QuerySession {
             if applicable.is_empty() {
                 continue;
             }
-            let more_specific = |m1: &CsOverload, m2: &CsOverload| -> bool {
-                if args.is_empty() {
-                    return false;
-                }
-                let fits = |a: &CsOverload, b: &CsOverload| {
-                    (0..args.len()).all(|i| {
-                        let (Some(pa), Some(pb)) = (
-                            param_raw(&a.def, i, var_phase),
-                            param_raw(&b.def, i, var_phase),
-                        ) else {
-                            return false;
-                        };
-                        self.java_conv(pa, pb, false) == Some(true)
-                    })
-                };
-                fits(m1, m2) && !fits(m2, m1)
+            // Overloads of the same parameter types (`name(String)` of every nested `Builder`)
+            // are compared once: whether a queried one has them, and whether another does.
+            let mut kinds: BTreeMap<Vec<Option<&str>>, (bool, bool)> = BTreeMap::new();
+            for o in applicable {
+                let raws = (0..args.len()).map(|i| param_raw(&o.def, i, var_phase));
+                let (q, r) = kinds.entry(raws.collect()).or_default();
+                *q |= o.queried;
+                *r |= !o.queried;
+            }
+            let fits = |a: &[Option<&str>], b: &[Option<&str>]| {
+                a.iter().zip(b).all(|(a, b)| {
+                    matches!((a, b), (Some(a), Some(b)) if self.java_conv(a, b, false) == Some(true))
+                })
             };
-            let top = applicable
-                .iter()
-                .filter(|m| !applicable.iter().any(|other| more_specific(other, m)));
-            let (q, r) = top.fold((false, false), |(q, r), o| {
-                (q || o.queried, r || !o.queried)
-            });
+            let top = (kinds.iter())
+                .filter(|(m, _)| !kinds.keys().any(|other| fits(other, m) && !fits(m, other)));
+            let (q, r) = top.fold((false, false), |(q, r), (_, k)| (q || k.0, r || k.1));
             return match (q, r) {
                 (true, false) => Some(true),
                 (false, true) => Some(false),

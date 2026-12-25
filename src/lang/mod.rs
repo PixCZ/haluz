@@ -1445,15 +1445,18 @@ fn parse_read(
     Some((path.to_path_buf(), content, facts))
 }
 
-/// Tree levels the extractors may recurse through on a parse worker's default 2 MiB stack.
-const SHALLOW_TREE_DEPTH: usize = 200;
-/// Stack per tree level of a deeper tree: the walks recurse once or twice per level, with frames
-/// several times larger in an unoptimized build. Only touched pages are committed.
+/// Stack per tree level: the walks recurse once or twice per level, with frames several times
+/// larger in an unoptimized build. Only touched pages are committed.
 const STACK_PER_LEVEL: usize = if cfg!(debug_assertions) {
     64 << 10
 } else {
     16 << 10
 };
+/// Tree levels the extractors may recurse through on the calling thread: every thread but the
+/// main one has the default 2 MiB of stack.
+const SHALLOW_TREE_DEPTH: usize = (2 << 20) / STACK_PER_LEVEL;
+/// Tree levels whose stacks may add up over the parse workers.
+const SHARED_STACK_DEPTH: usize = 200;
 
 /// Tree levels past which a file is skipped like an unreadable one: extraction touches about
 /// 4 KiB of stack per level (50k levels took 220 MB, a 2 MB file of one million nested
@@ -1486,7 +1489,7 @@ fn extract_tree(layer: &LanguageLayer, path: &Path, src: &[u8], tree: &Tree) -> 
         crate::vfs::note_too_deep(path);
         return None;
     }
-    let _one_at_a_time = DEEP_STACK.lock();
+    let _one_at_a_time = (depth > SHARED_STACK_DEPTH).then(|| DEEP_STACK.lock());
     let facts = std::thread::scope(|scope| {
         std::thread::Builder::new()
             .stack_size((depth * STACK_PER_LEVEL).saturating_add(8 << 20))

@@ -60,10 +60,11 @@ pub(crate) use sql::is_sql_change;
 pub use callees::{CalleeDef, ChangedFile, MAX_CALLEE_LOOKUPS, resolve_callees};
 pub(crate) use callees::{short_name, write_located};
 
+pub(crate) use query::looks_like_sentence;
 use query::{
     ParsedQuery, attribute_phrases, extract_query_tokens, extract_quoted_phrases, is_identifier,
-    is_prose, looks_like_file_path, looks_like_sentence, opens_with_filler, parse_query,
-    query_names, skipped_fillers, starts_uppercase,
+    is_prose, looks_like_file_path, opens_with_filler, parse_query, query_names, skipped_fillers,
+    starts_uppercase,
 };
 use tables::{
     BUILTIN_RECEIVER_TYPES, COLLECTION_OWN_METHODS, CS_FRAMEWORK_TYPES, CsFramework,

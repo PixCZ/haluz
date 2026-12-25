@@ -173,6 +173,9 @@ struct ScanCache {
     extensions: Vec<String>,
     corpus: Option<Arc<CachedCorpus>>,
     hits: HashMap<(String, String), Vec<PathBuf>>,
+    /// Corpora of files `corpus` lacks (dotfiles, text no layer reads), by extensions and
+    /// whether hidden files count; `None` for one searched once so far.
+    others: HashMap<(Vec<String>, bool), Option<Arc<CachedCorpus>>>,
 }
 
 static SCAN_CACHE: Mutex<Option<HashMap<ThreadId, ScanCache>>> = Mutex::new(None);
@@ -238,6 +241,7 @@ pub fn open_scan_cache(root: &Path, extensions: &[&str]) -> ScanCacheGuard {
                 extensions: norm,
                 corpus: None,
                 hits: HashMap::new(),
+                others: HashMap::new(),
             },
         );
     }
@@ -345,7 +349,7 @@ fn cache_ensure_corpus(root: &Path, snapshot: &CacheStateSnapshot) -> Arc<Cached
         return corpus.clone();
     }
     let ext_refs: Vec<&str> = snapshot.cache_exts.iter().map(String::as_str).collect();
-    let loaded = load_corpus(root, &ext_refs);
+    let loaded = load_corpus(root, &ext_refs, false, 0);
     cache_store_corpus(root, loaded)
 }
 
@@ -459,9 +463,53 @@ fn read_batch(paths: &[PathBuf]) -> Vec<Option<Vec<u8>>> {
     read
 }
 
-fn load_corpus(root: &Path, extensions: &[&str]) -> Arc<CachedCorpus> {
-    let paths = collect_source_files(root, extensions, false);
-    let budget_used = AtomicUsize::new(0);
+/// The files the scan cache's own corpus does not cover. The first search reads them from disk,
+/// as most queries make only one; the next keeps them in memory: an impact run looks up dozens
+/// of config keys, each once walked and opened the whole tree.
+fn other_corpus(root: &Path, extensions: &[&str], hidden: bool) -> Arc<CachedCorpus> {
+    let tid = std::thread::current().id();
+    let key = (normalize_exts(extensions), hidden);
+    let mut again = false;
+    let mut held = 0;
+    if let Ok(mut guard) = SCAN_CACHE.lock()
+        && let Some(cache) = guard.as_mut().and_then(|m| m.get_mut(&tid))
+        && cache.root == root
+    {
+        match cache.others.get(&key) {
+            Some(Some(corpus)) => return corpus.clone(),
+            Some(None) => {
+                again = true;
+                held = (cache.others.values().flatten().chain(&cache.corpus))
+                    .flat_map(|c| &c.chunks)
+                    .map(Vec::len)
+                    .sum();
+            }
+            None => {
+                cache.others.insert(key.clone(), None);
+            }
+        }
+    }
+    if !again {
+        let walked = collect_source_files(root, extensions, hidden).into_iter();
+        return Arc::new(CachedCorpus {
+            files: walked.map(|p| (p, CachedFile::OnDisk)).collect(),
+            chunks: Vec::new(),
+        });
+    }
+    let corpus = load_corpus(root, extensions, hidden, held);
+    if let Ok(mut guard) = SCAN_CACHE.lock()
+        && let Some(cache) = guard.as_mut().and_then(|m| m.get_mut(&tid))
+    {
+        cache.others.insert(key, Some(corpus.clone()));
+    }
+    corpus
+}
+
+/// Reads the files into memory while they and the `held` bytes already there fit
+/// `MAX_CACHE_BYTES`.
+fn load_corpus(root: &Path, extensions: &[&str], hidden: bool, held: usize) -> Arc<CachedCorpus> {
+    let paths = collect_source_files(root, extensions, hidden);
+    let budget_used = AtomicUsize::new(held);
     let batches: Vec<(usize, &[PathBuf])> = paths.chunks(batch_len()).enumerate().collect();
     let read = par_map(&batches, |(chunk_idx, batch)| {
         let mut bytes = Vec::new();
@@ -824,11 +872,7 @@ fn all_candidate_files(
         let corpus = cache_ensure_corpus(root, &snapshot);
         scan_corpus_groups(&corpus, snapshot.ext_filter(extensions), &groups, 1)
     } else {
-        let walked = collect_source_files(root, extensions, hidden).into_iter();
-        let corpus = CachedCorpus {
-            files: walked.map(|p| (p, CachedFile::OnDisk)).collect(),
-            chunks: Vec::new(),
-        };
+        let corpus = other_corpus(root, extensions, hidden);
         scan_corpus_groups(&corpus, None, &groups, 1)
     };
     let files = hits.pop().unwrap_or_default();
@@ -1110,6 +1154,26 @@ mod tests {
         assert_eq!(word_edges("$fetch"), ("", r"\b"));
         assert_eq!(word_edges("fetch"), (r"\b", r"\b"));
         assert_eq!(word_edges("x->"), (r"\b", ""));
+    }
+
+    /// An impact run on a translation file read the whole tree from disk for each of its keys.
+    #[test]
+    fn scan_cache_keeps_hidden_files_from_the_second_search_on() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("haluz-hidden-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let file = dir.join(".conf.json");
+        std::fs::write(&file, r#"{"alpha": 1, "beta": 2, "gamma": 3}"#)
+            .map_err(|e| e.to_string())?;
+        with_scan_cache(&dir, &["json"], || -> Result<(), String> {
+            let find = |key| find_candidate_files_in(&dir, key, &["json"], 10, true);
+            assert_eq!(find("alpha")?.files, vec![file.clone()]);
+            assert_eq!(find("beta")?.files, vec![file.clone()]);
+            std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
+            assert_eq!(find("gamma")?.files, vec![file.clone()]);
+            assert!(find("delta")?.files.is_empty());
+            Ok(())
+        })
     }
 
     #[test]

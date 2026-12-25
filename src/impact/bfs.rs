@@ -540,6 +540,18 @@ pub(super) fn patterns_for_target(query_name: &str) -> Vec<String> {
     }
 }
 
+/// The query for `name` of file `rel`. A config key of several words (`"New API key"` of a
+/// translation) is a text the code quotes or marks up, not a list of names; a lookup takes one
+/// that reads as a sentence for a text by itself.
+// shortcut: a key with a quote or backtick in it is still looked up word by word.
+fn query_in(rel: &str, name: &str) -> String {
+    let text = name.contains(char::is_whitespace) && !name.contains(['"', '\'', '`']);
+    if text && !looks_like_sentence(name) && path_lang(rel).is_some_and(|l| l.is_config()) {
+        return format!("'\"{name}\"' \"'{name}'\" \"`{name}`\" \">{name}<\"");
+    }
+    format!("{rel} {name}")
+}
+
 pub(super) fn init_target_bfs(
     mut seed: TargetSeed,
     root: &Path,
@@ -558,7 +570,7 @@ pub(super) fn init_target_bfs(
         .map(|o| o.key.as_str())
         .filter(|k| vfs::is_file(&root.join(k)));
     let hop1_query = match known_rel.as_deref().or(home) {
-        Some(rel) => format!("{rel} {name}"),
+        Some(rel) => query_in(rel, name),
         None => name.to_string(),
     };
     let ctor = ctor_owner.is_some();

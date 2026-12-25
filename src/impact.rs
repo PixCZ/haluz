@@ -11,8 +11,8 @@ use crate::lang::{all_extensions, for_path, parse_file, parse_files_parallel, wi
 use crate::resolve::{
     CallResult, CalleeDef, DefResult, ExploreRequest, ExploreResult, UNKNOWN_RECEIVER,
     Unclassified, count_unparsed, explore_in_root, find_repo_root, for_impact,
-    ident_boundary_pattern, is_broad_directory, is_sql_change, path_under, plain_path,
-    resolve_callees, slashed, with_overload_misses, with_removed_defs,
+    ident_boundary_pattern, is_broad_directory, is_sql_change, looks_like_sentence, path_under,
+    plain_path, resolve_callees, slashed, with_overload_misses, with_removed_defs,
 };
 use crate::sandbox::{missing_within_root, validate_path_within_root};
 use crate::search::{
