@@ -1117,7 +1117,9 @@ pub(super) fn walk_swift(
                 );
             }
         }
+        "pattern" => swift_cases(node, src, cur_type, cur_sym, facts),
         "if_statement" | "guard_statement" | "while_statement" => {
+            swift_cases(node, src, cur_type, cur_sym, facts);
             swift_conditions(node, src, cur_sym, facts);
         }
         "for_statement" | "switch_entry" | "catch_block" => {
@@ -1343,6 +1345,29 @@ fn swift_bounds(node: Node<'_>, src: &[u8]) -> Vec<(String, TypeRef)> {
             Some((node_text(name, src).to_string(), swift_type(bound, src)))
         })
         .collect()
+}
+
+/// `case .paid(let x)`, `case R.paid(let x)`, whose name stands right in the pattern or the
+/// condition; a case without values is found as a member read (`.none`).
+fn swift_cases(
+    node: Node<'_>,
+    src: &[u8],
+    cur_type: Option<&str>,
+    cur_sym: Option<usize>,
+    facts: &mut FileFacts,
+) {
+    let is = |n: Option<Node<'_>>, kind: &str| n.is_some_and(|n| n.kind() == kind);
+    for name in named(node) {
+        if is(name.prev_sibling(), ".") && is(name.next_sibling(), "(") {
+            let mut call = plain_call(name, src, cur_type, cur_sym, name);
+            let of = name.prev_sibling().and_then(|dot| dot.prev_sibling());
+            call.receiver = Some(match of.filter(|t| t.kind() == "user_type") {
+                Some(t) => ReceiverExpr::Ident(normalize_type_name(node_text(t, src))),
+                None => ReceiverExpr::Implicit,
+            });
+            facts.calls.push(call);
+        }
+    }
 }
 
 /// The names pattern `node` binds: `let x`, `(a, b)` and `let .f(x)` where `binds` or a `let`

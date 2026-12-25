@@ -996,12 +996,17 @@ pub(super) fn explore_at_root_once(
                         let members = |(p, from, to): &(String, usize, usize)| {
                             let f = session.files.get(&path_under(&session.root, p));
                             f.map_or(0, |f| {
-                                (f.symbols.iter())
-                                    .filter(|s| s.owner_type.as_ref() == Some(&symbol))
-                                    .filter(|s| {
-                                        *from <= s.span.start_line && s.span.end_line <= *to
-                                    })
-                                    .count()
+                                let of = |s: &&SymbolDef| s.owner_type.as_ref() == Some(&symbol);
+                                let fields = (f.types.iter())
+                                    .filter(|t| t.name == symbol && t.span.start_line == *from)
+                                    .map(|t| session.symbolless_members(f, t).len());
+                                fields.sum::<usize>()
+                                    + (f.symbols.iter())
+                                        .filter(of)
+                                        .filter(|s| {
+                                            *from <= s.span.start_line && s.span.end_line <= *to
+                                        })
+                                        .count()
                             })
                         };
                         nested.total_defs = nested.types.len()

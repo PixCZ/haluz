@@ -120,6 +120,9 @@ impl QuerySession {
                 if let Some(ty) = self.self_typed(facts, call) {
                     return Some((ty, "self type".to_string()));
                 }
+                if let Some(object) = self.scala_opened(facts, call) {
+                    return Some((object, "import".to_string()));
+                }
                 let owner = outer_declaring(facts, inner, &call.callee_name)
                     .unwrap_or_else(|| inner.clone());
                 let owner = self.pin(facts, &owner.clone(), owner, Some(call.byte_offset));
@@ -1756,6 +1759,91 @@ pub(super) fn callback_param_via_aliases(
             .find(|(n, _)| eq_name(n, &name, ci))?;
         callback_param_via_aliases(facts, value, idx, ci, depth + 1)
     })
+}
+
+/// Scala: the objects whose member `name` the imports of `src` bring in, each with the import's
+/// place and whether it names the member: `Dir` of `import a.Dir._`, `import a.Dir.{name, x}`.
+fn scala_import_objects<'s>(src: &'s str, name: &str) -> Vec<(usize, bool, &'s str)> {
+    let found = src.match_indices("import ").filter_map(|(at, kw)| {
+        let line_start = src[..at].rfind('\n').map_or(0, |i| i + 1);
+        if !src[line_start..at]
+            .trim_end_matches([' ', '\t', '{', ';'])
+            .is_empty()
+        {
+            return None;
+        }
+        let text = &src[at + kw.len()..];
+        let line = text.split(['\n', ';']).next()?.trim();
+        let (path, picks) = match line.split_once(".{") {
+            Some((path, _)) => (path, text.split_once('{')?.1.split('}').next()?),
+            None => line
+                .split_once("//")
+                .map_or(line, |(l, _)| l)
+                .trim()
+                .rsplit_once('.')?,
+        };
+        let picks = || picks.split(',').map(str::trim);
+        // `{path => _, _}`, `{path => p}`: the name is gone.
+        let renamed = |p: &str| {
+            p.strip_prefix(name)
+                .is_some_and(|r| r.starts_with([' ', '=']))
+        };
+        let named = picks().any(|p| p == name);
+        let whole = picks().any(|p| matches!(p, "_" | "*")) && !picks().any(renamed);
+        (named || whole).then(|| (at, named, path.rsplit('.').next().unwrap_or(path)))
+    });
+    found.collect()
+}
+
+impl QuerySession {
+    /// Scala: the object whose member the bare `path` of `call` is after `import Dir._` or
+    /// `import Dir.path`; `None` when something nearer has the name: a local, a type around the
+    /// call or a supertype of one.
+    fn scala_opened(&self, facts: &FileFacts, call: &CallSite) -> Option<String> {
+        let (name, at) = (call.callee_name.as_str(), call.byte_offset);
+        let src = (self.sources.get(&facts.path)).filter(|_| facts.lang == LangId::Scala)?;
+        let (before, text) = src.split_at_checked(at)?;
+        if !text.starts_with(name) || before.ends_with('.') {
+            return None;
+        }
+        let holds = |s: &Span, at: usize| s.start_byte <= at && at < s.end_byte;
+        let owners: Vec<&str> = (self.named_members(name))
+            .filter_map(|(_, s)| s.owner_type.as_deref())
+            .collect();
+        let has = |t: &str| owners.iter().any(|o| *o == t || self.is_subtype_of(t, o));
+        let around = || facts.types.iter().filter(|t| holds(&t.span, at));
+        let anonymous = || facts.anonymous.iter().filter(|(s, _)| holds(s, at));
+        let bound = |s: &SymbolDef| {
+            s.params.iter().any(|p| p.name == name)
+                || find_visible_local(&s.locals, name, at, false).is_some()
+        };
+        if around().any(|t| has(&t.name) || t.fields.iter().any(|f| f.name == name))
+            || anonymous().any(|(_, t)| has(t))
+            || (facts.symbols.iter()).any(|s| holds(&s.span, at) && bound(s))
+        {
+            return None;
+        }
+        // An import counts in the innermost block that holds it; the nearest one wins.
+        let block = |import: usize| {
+            let types = facts.types.iter().map(|t| &t.span);
+            (types.chain(facts.symbols.iter().map(|s| &s.span)))
+                .filter(|s| holds(s, import))
+                .min_by_key(|s| s.end_byte - s.start_byte)
+        };
+        let (.., object) = scala_import_objects(src, name)
+            .into_iter()
+            .filter(|(import, _, object)| {
+                *import < at && has(object) && block(*import).is_none_or(|b| holds(b, at))
+            })
+            .max_by_key(|(import, named, _)| (block(*import).map(|b| b.start_byte), *named))?;
+        // An inherited member wins, and a supertype may be a library's.
+        match around().any(|t| !t.supertypes.is_empty() || !t.self_types.is_empty())
+            || anonymous().next().is_some()
+        {
+            true => Some(format!("{UNDECIDED}.{object}")),
+            false => Some(object.to_string()),
+        }
+    }
 }
 
 /// C#: a bare `Helper()` inside a nested class that does not declare `Helper` calls the one the

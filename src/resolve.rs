@@ -24,7 +24,7 @@ use crate::search::{
     find_candidate_files, find_candidate_files_in, is_non_prod_path, open_scan_cache, regex_escape,
     scan_cached, scan_owner_and_symbol, word_lines, word_pattern,
 };
-use crate::text::{has_word, is_ident, is_ident_dollar, line_of};
+use crate::text::{has_word, is_ident, is_ident_dollar, line_of, word_hits};
 
 mod args;
 mod callees;
@@ -755,6 +755,8 @@ struct QuerySession {
     go_tree: Option<origin::GoTree>,
     /// Go: the package the query's owner names (`store.New`), while its member is asked for.
     go_pkg: Option<session::GoPkg>,
+    /// The types related to the query's owner, where others share a name of theirs.
+    related: Option<twins::Kin>,
     /// Dart: the file a directive's URI names, by (directory, URI): a barrel's exports are
     /// followed for every file importing it.
     dart_uris: HashMap<(PathBuf, String), Option<PathBuf>>,

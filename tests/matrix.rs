@@ -28888,6 +28888,251 @@ end
             Has("Topic.absorb!", "# own", "probable"),
         ],
     },
+    Case {
+        lang: "kotlin-same-name",
+        files: &[
+            (
+                "a/Account.kt",
+                r#"package a
+interface Account { val id: Int }
+"#,
+            ),
+            (
+                "b/Ui.kt",
+                r#"package b
+open class Account(val idx: Int) { fun displayName() = 1 }
+fun show(x: Account) = x.displayName() // b
+"#,
+            ),
+            (
+                "core/Legacy.kt",
+                r#"package core
+import a.Account
+class Legacy : Account // displayName
+class Other : b.Account(1)
+"#,
+            ),
+        ],
+        checks: &[
+            NoOut("Legacy.displayName", "[Account]"),
+            Not("Legacy.displayName", "// b", ""),
+            Out("Other.displayName", "[Account]"),
+            Has("Other.displayName", "// b", "hierarchy"),
+        ],
+    },
+    Case {
+        lang: "scala-same-name",
+        files: &[
+            (
+                "A.scala",
+                r#"package a
+trait Account { def id: Int = 1 }
+"#,
+            ),
+            (
+                "B.scala",
+                r#"package b
+class Account(val idx: Int) { def displayName() = 1 }
+"#,
+            ),
+            (
+                "C.scala",
+                r#"package core
+import a.Account
+class Legacy extends Account // displayName
+class Other extends b.Account(1)
+"#,
+            ),
+        ],
+        checks: &[
+            NoOut("Legacy.displayName", "[Account]"),
+            Out("Other.displayName", "[Account]"),
+        ],
+    },
+    Case {
+        lang: "scala-import-object",
+        files: &[
+            (
+                "A.scala",
+                r#"package a
+object Dir {
+  val Home = "x"
+  def path = "y"
+  def join(n: Int) = "z"
+}
+object Other { def path = 1; def join(n: Int) = 2 }
+trait Base { def path = 3 }
+"#,
+            ),
+            (
+                "B.scala",
+                r#"package b
+import a.Dir._
+object U {
+  def k = path // want
+  def m = join(1) // want-call
+  def h = Home // want-home
+  def s(path: Int) = path // no
+}
+"#,
+            ),
+            (
+                "C.scala",
+                r#"package b
+import a.Dir.{path, join}
+object V {
+  def k = path // named
+  def m = join(1) // named-call
+}
+"#,
+            ),
+            (
+                "D.scala",
+                r#"package b
+import a.Dir._
+class W extends a.Base {
+  def k = path // inherited
+}
+class X {
+  def path = 1
+  def k = path // own
+}
+class Z extends Lib {
+  def k = path // library parent
+}
+class T {
+  def k = this.path // own this
+}
+object Outer {
+  def path = 1
+  class In { def k = path } // outer
+}
+class Held(join: Int => Int) { def k = join(1) } // held
+class Given { def k(join: Int => Int) = join(1) } // given
+trait Mixed { self: Lib => def k = path } // self type
+object Late { val x = new Lib { def run() = println(path) } } // library anonymous
+"#,
+            ),
+            (
+                "F.scala",
+                r#"package b
+object One {
+  import a.Dir._
+  def k = path // block one
+}
+object Two {
+  import a.Other._
+  def k = path // block two
+}
+"#,
+            ),
+            (
+                "E.scala",
+                r#"package b
+import a.Other._
+object Y { def k = path; def m = join(1) } // other
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Dir.path", "// want", "exact"),
+            Has("Dir.path", "// named", "exact"),
+            Has("Dir.path", "// library parent", "probable"),
+            Has("Dir.join", "// want-call", "exact"),
+            Has("Dir.join", "// named-call", "exact"),
+            Has("Dir.Home", "// want-home", "exact"),
+            Not("Dir.path", "// no", ""),
+            Not("Dir.path", "// inherited", ""),
+            Not("Dir.path", "// own", ""),
+            Not("Dir.path", "// other", ""),
+            Not("Dir.path", "// own this", ""),
+            Not("Dir.path", "// outer", ""),
+            Not("Dir.join", "// held", ""),
+            Not("Dir.join", "// given", ""),
+            Has("Dir.path", "// self type", "probable"),
+            Has("Dir.path", "// library anonymous", "probable"),
+            Has("Dir.path", "// block one", "exact"),
+            Not("Dir.path", "// block two", ""),
+            Has("Other.path", "// block two", "exact"),
+            Has("Base.path", "// inherited", "hierarchy"),
+            Has("Other.path", "// other", "exact"),
+        ],
+    },
+    Case {
+        lang: "android-resource",
+        files: &[
+            (
+                "res/values/strings.xml",
+                r#"<resources>
+  <string name="app_title">Mail</string>
+</resources>
+"#,
+            ),
+            (
+                "res/values-cs/strings.xml",
+                r#"<resources>
+  <string name="app_title">Posta</string>
+</resources>
+"#,
+            ),
+            (
+                "Ui.kt",
+                r#"package a
+class Ui(val app_title: String) {
+  fun f(c: Context) = c.getString(R.string.app_title) // use
+  fun h(u: Ui) = u.app_title // field
+  fun i(c: Context) = c.getString(R.string.app_title_long) // long
+  fun j(c: Context) = c.getString(android.R.string.app_title) // sdk
+}
+"#,
+            ),
+            (
+                "res/layout/main.xml",
+                r#"<LinearLayout>
+  <TextView android:text="@string/app_title"/>
+</LinearLayout>
+"#,
+            ),
+        ],
+        checks: &[
+            Def("R.string.app_title", "values-cs/strings.xml"),
+            Has("R.string.app_title", "// use", "exact"),
+            Not("R.string.app_title", "// field", ""),
+            Not("R.string.app_title", "// long", ""),
+            Not("R.string.app_title", "// sdk", ""),
+            Has("R.string.app_title", "@string/app_title", "exact"),
+        ],
+    },
+    Case {
+        lang: "swift-case-pattern",
+        files: &[(
+            "a.swift",
+            r#"enum R { case paid(Int); case shared(Int) }
+enum Q { case shared(Int) }
+func f(_ r: R) {
+  switch r {
+  case .paid(let x): print(x) // switch
+  case .shared(let y): print(y) // twin
+  }
+  if case .paid(let v) = r { print(v) } // if
+  guard case let .paid(w) = r else { return } // guard
+  for case .paid(let k) in [r] { print(k) } // for
+  if case R.shared(let v) = r { print(v) } // written
+  if case Lib.State.paid(let v) = s { print(v) } // library
+}
+"#,
+        )],
+        checks: &[
+            Has("R.paid", "// switch", "probable"),
+            Has("R.paid", "// if", "probable"),
+            Has("R.paid", "// guard", "probable"),
+            Has("R.paid", "// for", "probable"),
+            Out("R.shared", "a.swift:6"),
+            Has("R.shared", "// written", "exact"),
+            Not("Q.shared", "// written", ""),
+            Not("R.paid", "// library", ""),
+        ],
+    },
 ];
 
 fn defs_section(out: &str) -> &str {

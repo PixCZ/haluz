@@ -328,7 +328,7 @@ impl QuerySession {
             // A type names all its supertypes in its head.
             let head = matches!(
                 names::code_lang(f.lang),
-                LangId::Java | LangId::CSharp | LangId::TypeScript
+                LangId::Java | LangId::Kotlin | LangId::Scala | LangId::CSharp | LangId::TypeScript
             );
             for (i, t) in f.types.iter().enumerate() {
                 for sup in &t.supertypes {

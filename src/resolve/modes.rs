@@ -629,6 +629,9 @@ impl QuerySession {
         include_source: bool,
     ) -> Result<Option<ExploreResult>, String> {
         let q = key.trim();
+        // Android's `R.string.title` is `<string name="title">`.
+        let android = q.strip_prefix("R.").filter(|k| k.contains('.'));
+        let q = android.unwrap_or(q);
         let key_like = q.len() >= 2
             && q.chars()
                 .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '-' | '@' | '/' | '*'));
@@ -672,6 +675,9 @@ impl QuerySession {
         if defs.is_empty() && calls.is_empty() {
             return Ok(None);
         }
+        if android.is_some() {
+            calls = self.android_uses(q)?;
+        }
         // `.base: &base` is a key and an anchor on one line: list it once, as the name asked for.
         defs.sort_by_key(|d| d.def.name != q);
         let mut seen: HashSet<(PathBuf, usize)> = HashSet::new();
@@ -687,6 +693,9 @@ impl QuerySession {
                 ..Answer::default()
             },
         );
+        if android.is_some() {
+            return Ok(Some(res));
+        }
         // `@Value("${server.port}")`: the key as text in the code; a plain word (`version`) only
         // as a placeholder or a whole string.
         let text = if q.contains('.') {
@@ -700,6 +709,48 @@ impl QuerySession {
             res.absorb(lit);
         }
         Ok(Some(res))
+    }
+
+    /// The lines with `R.string.title` or `@string/title` for the resource `string.title`: not
+    /// `R.string.title_long`, nor the SDK's `android.R.string.title`.
+    fn android_uses(&mut self, resource: &str) -> Result<Vec<MatchedCall>, String> {
+        let uses = [
+            format!("R.{resource}"),
+            format!("@{}", resource.replacen('.', "/", 1)),
+        ];
+        let whole = |line: &str| {
+            let own = |of: &String| {
+                word_hits(line, of, false, false).any(|at| !line[..at].ends_with("android."))
+            };
+            uses.iter().any(own)
+        };
+        let pat = uses.each_ref().map(|u| regex_escape(u)).join("|");
+        let mut exts = all_extensions();
+        exts.push("xml");
+        let scan = find_candidate_files(&self.root, &pat, &exts, MAX_SCAN_FILES)?;
+        self.note_truncated(scan.total_matched.saturating_sub(scan.files.len()));
+        self.load_files_parallel(&scan.files);
+        let mut calls = Vec::new();
+        for path in &scan.files {
+            let (Some(facts), Some(src)) = (self.files.get(path), self.sources.get(path)) else {
+                continue;
+            };
+            let mut end = 0;
+            for (i, text) in src.split_inclusive('\n').enumerate() {
+                let start = end;
+                end += text.len();
+                if !whole(text) {
+                    continue;
+                }
+                let around = (facts.symbols.iter().enumerate())
+                    .filter(|(_, s)| (s.span.start_line..=s.span.end_line).contains(&(i + 1)))
+                    .min_by_key(|(_, s)| s.span.end_line - s.span.start_line);
+                let site = CallSite::new(resource, None, around.map(|(at, _)| at), i + 1, start);
+                let label = enclosing_label(facts, &site);
+                calls.push(self.match_at(path, &site, label, Confidence::Exact, "literal match"));
+            }
+        }
+        Ok(calls)
     }
 
     /// `load_json save_json`, `Limiter.process soft_limit`: each name gets the lookup it would get

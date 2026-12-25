@@ -613,8 +613,11 @@ impl QuerySession {
             module
         // The contextual type of `.name()` is unknown: keep it only if the owner defines it.
         } else if owner_type.is_some() && matches!(call.receiver, Some(ReceiverExpr::Implicit)) {
-            if defs.is_empty() || !implicit_ok {
+            if defs.is_empty() || !self.reachable_from(facts.lang, defs) {
                 return CallVerdict::Drop(false);
+            }
+            if !implicit_ok {
+                return CallVerdict::Drop(true);
             }
             confidence = Confidence::Probable;
             "implicit member".to_string()
@@ -698,6 +701,13 @@ impl QuerySession {
                             })
                     })
                 })
+            {
+                return CallVerdict::Drop(false);
+            }
+            // That walk may have told which twin is related.
+            if twin_super
+                && let (Some(p), Some(kin)) = (pin.filter(|p| !is_marker(p)), &self.related)
+                && !kin.may_be(&resolved_base, p)
             {
                 return CallVerdict::Drop(false);
             }
@@ -1710,6 +1720,7 @@ impl QuerySession {
                         if let Some(owner) = facts
                             .imports
                             .iter()
+                            .filter(|_| facts.lang != LangId::Scala)
                             .find(|i| i.local_name == symbol)
                             .and_then(|i| i.module_path.rsplit('.').nth(1))
                         {

@@ -224,6 +224,7 @@ impl QuerySession {
             ts_packages: None,
             go_tree: None,
             go_pkg: None,
+            related: None,
             dart_uris: HashMap::new(),
             named_types: HashMap::new(),
             cs_projects: OnceCell::new(),

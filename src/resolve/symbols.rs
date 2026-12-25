@@ -585,7 +585,8 @@ impl QuerySession {
             defs.retain(meant);
             field_defs.retain(meant);
         }
-        if let Some(kin) = &kin {
+        self.related = kin;
+        if let Some(kin) = &self.related {
             let related = |d: &MatchedDef| {
                 (d.def.owner_type.as_deref()).is_none_or(|o| {
                     Some(o) == owner_type

@@ -10942,4 +10942,21 @@ fn members_cut_by_max_results_are_counted_for_a_qualified_type() {
     let out = explore(&req).expect("explore");
     assert!(out.contains("(+1 more members)"), "{out}");
     assert!(!out.contains("stories.rb:1"), "{out}");
+
+    // Fields and properties count too.
+    fx.write(
+        "a.cs",
+        "class Out {\n  public class In {\n    int f;\n    int g;\n    public int P { get; set; }\n    void M() {}\n  }\n}\n",
+    );
+    let cut = |max_results| {
+        let req = ExploreRequest {
+            query: "Out.In".to_string(),
+            path: fx.path().to_path_buf(),
+            max_results,
+            include_source: false,
+        };
+        explore(&req).expect("explore")
+    };
+    assert!(cut(2).contains("(+2 more members)"), "{}", cut(2));
+    assert!(!cut(50).contains("more members"), "{}", cut(50));
 }
