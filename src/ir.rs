@@ -189,6 +189,7 @@ impl LangId {
                 | LangId::Rust
                 | LangId::Go
                 | LangId::Cpp
+                | LangId::Dart
         )
     }
 

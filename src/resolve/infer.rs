@@ -50,7 +50,7 @@ impl QuerySession {
             let found = self.rule_type(facts, call, recv);
             // Rust's `io::stdin()`, `FLAGS.iter()`, Go's `fmt.Errorf()`: a module or a constant the
             // rules know no type of is still named.
-            let named = matches!(facts.lang, LangId::Rust | LangId::Go)
+            let named = matches!(facts.lang, LangId::Rust | LangId::Go | LangId::Dart)
                 && matches!(recv, ReceiverExpr::Ident(n) if !n.contains(char::is_lowercase)
                     || facts.imports.iter().any(|i| i.local_name == *n));
             if found.is_some() || !named {

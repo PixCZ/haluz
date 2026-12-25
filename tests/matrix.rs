@@ -19863,6 +19863,37 @@ struct Screen: View {
             Out("Anon", "1 call(s) on builtin types"),
         ],
     },
+    // Dart: the same; an extension keeps the prefix of its type, an overriding getter hides the base's.
+    Case {
+        lang: "dart-callee-rules",
+        files: &[
+            ("pubspec.yaml", "name: app\n"),
+            (
+                "lib/a.dart",
+                "class Dto {\n  void save() {}\n}\nclass Item {\n  void run() {}\n  Item next() => this;\n}\nclass Special extends Item {\n  void only() {}\n}\n",
+            ),
+            ("lib/b.dart", "class Dto {\n  int id = 0;\n}\n"),
+            (
+                "lib/ext.dart",
+                "import 'package:app/a.dart';\nimport 'package:app/b.dart' as rust;\nextension RustDto on rust.Dto {\n  Dto toDart() => Dto();\n  void both() {\n    toDart().save();\n  }\n}\n",
+            ),
+            (
+                "lib/base.dart",
+                "import 'package:app/a.dart';\nclass Base {\n  Item get item => Item();\n}\nclass Derived extends Base {\n  @override\n  Special get item => Special();\n  static Item make() => Item();\n  void made() {\n    make().next().run();\n  }\n}\n",
+            ),
+            (
+                "lib/use.dart",
+                "import 'package:app/b.dart';\nimport 'package:app/base.dart';\nimport 'package:app/ext.dart';\nvoid convert(Dto file) {\n  final d = file.toDart();\n  d.save();\n}\nvoid override(Derived d) {\n  d.item.only();\n}\n",
+            ),
+        ],
+        checks: &[
+            Out("convert", "toDart():4"),
+            Has("lib/a.dart Dto.save", "d.save()", "exact: lib.a.Dto"),
+            Has("lib/a.dart Dto.save", "toDart().save()", "exact: lib.a.Dto"),
+            Out("override", "only():9"),
+            Out("made", "run():5"),
+        ],
+    },
     // C++: a callee's receiver is typed by the rules that type its callers.
     Case {
         lang: "cpp-callee-rules",

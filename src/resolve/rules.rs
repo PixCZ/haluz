@@ -499,7 +499,7 @@ pub(super) fn callers<'a>(
                 .is_some_and(|r| r.starts_with(name));
             let ext = (c.enclosing_symbol.and_then(|i| f.symbols.get(i)))
                 .and_then(|s| s.trait_name.as_deref())
-                .filter(|_| lexical);
+                .filter(|_| lexical && asks.is_none());
             let own = |s: &SymbolDef| match ext {
                 Some(e) => s.trait_name.as_deref() == Some(e),
                 None => s.trait_name.is_none() && s.owner_type == c.enclosing_type,

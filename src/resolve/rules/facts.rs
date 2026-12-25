@@ -1744,7 +1744,14 @@ impl<'a> Builder<'a> {
             }
             match &s.owner_type {
                 Some(o) => {
-                    let o = self.t(o);
+                    // Dart: `extension E on p.T` keeps the import prefix the extractor's name drops.
+                    let on = (f.types.iter())
+                        .find(|t| self.dart && s.trait_name.as_ref() == Some(&t.name))
+                        .and_then(|t| dart_written(self.type_text(t).split('{').next()?, o));
+                    let o = match on {
+                        Some(on) => self.t_head(on),
+                        None => self.t(o),
+                    };
                     let ext = s.trait_name.as_ref().filter(|_| !s.decl.has(MOD_EXPLICIT));
                     if let Some(cls) = ext {
                         let cls = self.s.id(cls);

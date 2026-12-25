@@ -232,6 +232,7 @@ impl QuerySession {
             members: HashMap::new(),
             rule_scan: None,
             rule_types: HashMap::new(),
+            dart_seen: HashSet::new(),
             rules_cut: false,
             rules_unjudged: false,
         }
@@ -397,6 +398,7 @@ impl QuerySession {
             self.named_types.clear();
             self.members.clear();
             self.rule_types.clear();
+            self.dart_seen.clear();
             self.receiver_memo.clear();
         }
         self.focus = name.map(str::to_string);
@@ -927,7 +929,8 @@ impl QuerySession {
         let mut tried: HashSet<PathBuf> = HashSet::new();
         let mut ctx_memo = HashMap::new();
         let mut loaded = seeds.len();
-        let mut dart_seen = HashSet::new();
+        let mut dart_seen = std::mem::take(&mut self.dart_seen);
+        dart_seen.retain(|p| only.asks.is_some_and(|a| a.iter().all(|(q, _)| q != p)));
         for round in 1.. {
             if lang == LangId::Dart {
                 loaded += self.dart_closure(&mut dart_seen, loaded);
@@ -1059,6 +1062,7 @@ impl QuerySession {
                 self.rules_cut = true;
             }
             if missing.is_empty() {
+                self.dart_seen = dart_seen;
                 return (hits, unresolved);
             }
             loaded += missing.len();
@@ -1097,6 +1101,7 @@ impl QuerySession {
             LangId::Rust,
             LangId::Go,
             LangId::Cpp,
+            LangId::Dart,
         ] {
             let of = |(p, _): &&rules::Ask| {
                 let l = self.files.get(p).map(|f| names::code_lang(f.lang));

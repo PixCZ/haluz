@@ -147,14 +147,16 @@ pub(super) fn solve(
     // FieldT(o, f, t) <- Sub(o, s), Field(s, f, t).
     let field_by_o: Relation<(Id, (Id, Id))> =
         Relation::from_iter(inp.field.iter().map(|&(o, fl, t)| (o, (fl, t))));
-    // Java, C#: a field hides the same-named fields of the supertypes (JLS 8.3).
-    // FieldT(o, f, t) <- Flag(nominal), Sub(o, s), Field(s, f, t), !Own(o, f),
+    // Java, C#: a field hides the same-named fields of the supertypes (JLS 8.3); a Dart field or
+    // getter overrides theirs.
+    // FieldT(o, f, t) <- Flag(nominal | dart), Sub(o, s), Field(s, f, t), !Own(o, f),
     //     !(Sub(o, x), Sub(x, s), Own(x, f)).
     let own_field: HashSet<(Id, Id)> = (inp.field.iter().map(|&(o, fl, _)| (o, fl)))
         .chain(inp.field_init.iter().map(|&(o, fl, _)| (o, fl)))
+        .chain(defines.iter().copied().filter(|_| k.dart))
         .collect();
     let hidden_field = |o: Id, s: Id, fl: Id| {
-        k.nominal
+        (k.nominal || k.dart)
             && (own_field.contains(&(o, fl))
                 || get(&sub, o)
                     .any(|x| x != s && set(&sub, (x, s)) && own_field.contains(&(x, fl))))
@@ -582,8 +584,11 @@ pub(super) fn solve(
         // Dart: `f()`, `Foo()` is a function or class of a library the file sees; with none,
         // any declaration of the name (a library no loaded file answers).
         // ExprType(e, r) <- Flag(dart), Need(e), ECallFree(e, m), EFile(e, fi), Sees(fi, d),
-        //     FnIn(d, m, r), (!r.is_empty()).
-        if k.dart {
+        //     FnIn(d, m, r), (!r.is_empty()), !(EAt(e, s, _), SymOwner(s, o), Method(o, m, _, _)).
+        let own = |&(t, m2, ..): &(Id, Id, Id, Id)| {
+            m2 == mm && (e_at.get(&e)).is_some_and(|&(s, _)| owner_of(s).any(|o| o == t))
+        };
+        if k.dart && !inp.method.iter().any(own) {
             let fi = inp.e_file.get(e as usize).copied();
             let rs: Vec<Id> = (fi.into_iter().flat_map(|fi| get(&sees, fi)))
                 .flat_map(|d| fn_in_ret(d, mm))
@@ -613,13 +618,13 @@ pub(super) fn solve(
         if set(&type_decl, mm) {
             seeds.push((e, mm));
         }
-        // C++: a bare call in a method is `this->m()`, the class's own or inherited method.
-        // ExprType(e, r) <- Flag(5), Need(e), ECallFree(e, m), EAt(e, s, _), SymOwner(s, o),
+        // C++, Dart: a bare call in a method is `this->m()`, the class's own or inherited method.
+        // ExprType(e, r) <- Flag(5 | dart), Need(e), ECallFree(e, m), EAt(e, s, _), SymOwner(s, o),
         //     MethodOf(o, m, r, _), (!r.is_empty()).
         // Java, C#: the same; with none, a method of a type of the file (an outer class's).
         // ExprType(e, r) <- Flag(nominal), Need(e), ECallFree(e, m), EAt(e, s, _), SymOwner(s, o),
         //     !MethodOf(o, m, _, _), EFile(e, fi), TypeIn(fi, t), Method(t, m, r, _), (!r.is_empty()).
-        if (k.cxx || k.nominal)
+        if (k.cxx || k.nominal || k.dart)
             && let Some(&(s, _)) = e_at.get(&e)
         {
             let before = seeds.len();

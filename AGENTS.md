@@ -61,13 +61,12 @@ Paths are under `src/resolve/`. The switches are `rules_mode` and `typed_by_rule
 `rules/facts.rs` builds the input of `solve.rs` and `terms.rs`. `kotlin.rs`, `ruby.rs`, `vb.rs`
 and `java_types.rs` hold what only that language needs.
 
-| Languages              | Callers                                       | Other types (callees, arguments) |
-| ---------------------- | --------------------------------------------- | -------------------------------- |
-| Dart                   | `rules/solve.rs`                              | `infer.rs`                       |
-| Rust, Go, C++, Java    | `rules/solve.rs`                              | `rules/solve.rs`                 |
-| C#                     | `rules/solve.rs`, types from `rules/terms.rs` | `rules/terms.rs`                 |
-| TypeScript, JavaScript | `rules/ts.rs`, `rules/ts/`                    | `rules/ts.rs`, `rules/ts/`       |
-| C and all others       | `calls.rs`                                    | `infer.rs`                       |
+| Languages                 | Callers                                       | Other types (callees, arguments) |
+| ------------------------- | --------------------------------------------- | -------------------------------- |
+| Rust, Go, C++, Java, Dart | `rules/solve.rs`                              | `rules/solve.rs`                 |
+| C#                        | `rules/solve.rs`, types from `rules/terms.rs` | `rules/terms.rs`                 |
+| TypeScript, JavaScript    | `rules/ts.rs`, `rules/ts/`                    | `rules/ts.rs`, `rules/ts/`       |
+| C and all others          | `calls.rs`                                    | `infer.rs`                       |
 
 ## What Is Worth Changing
 
