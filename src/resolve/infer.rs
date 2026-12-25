@@ -117,6 +117,9 @@ impl QuerySession {
             }
             ReceiverExpr::This => {
                 let inner = call.enclosing_type.as_ref()?;
+                if let Some(ty) = self.self_typed(facts, call) {
+                    return Some((ty, "self type".to_string()));
+                }
                 let owner = outer_declaring(facts, inner, &call.callee_name)
                     .unwrap_or_else(|| inner.clone());
                 let owner = self.pin(facts, &owner.clone(), owner, Some(call.byte_offset));
@@ -155,6 +158,20 @@ impl QuerySession {
                 let ty = self.resolve_field_type(&ty, field, file_path)?;
                 Some((ty, format!("field .{field}")))
             }
+            ReceiverExpr::Element(inner) if facts.lang == LangId::Scala => {
+                let raw = self.scala_written(call.scope(facts), inner, depth + 1)?;
+                let (of, arg) = raw.trim().strip_suffix(']')?.split_once('[')?;
+                let tr = TypeRef::from_raw(arg);
+                // A type of the repo may pass its functions anything, and an element may be no
+                // type's name: `Option[Hook]`, `A with B`, a type parameter, an alias.
+                if self.in_repo(facts, &normalize_type_name(of))
+                    || tr.unwrapped.is_some()
+                    || !self.in_repo(facts, &tr.base)
+                {
+                    return None;
+                }
+                Some((self.pinned_type(facts, &tr, None), "element".to_string()))
+            }
             ReceiverExpr::Element(inner) => {
                 let declared = |this: &Self, r: &ReceiverExpr| {
                     this.receiver_declared_type(call.scope(facts), r)
@@ -186,6 +203,11 @@ impl QuerySession {
             | ReceiverExpr::Unknown => None,
             ReceiverExpr::Ident(name) => {
                 let (ty, how) = self.resolve_ident_type(call.scope(facts), name, depth)?;
+                if how == "this/self"
+                    && let Some(ty) = self.self_typed(facts, call)
+                {
+                    return Some((ty, "self type".to_string()));
+                }
                 if how == "super" && !call.callee_name.is_empty() {
                     return Some((self.nearest_declaring(&ty, &call.callee_name, facts), how));
                 }
@@ -262,10 +284,129 @@ impl QuerySession {
                 method,
                 arg_count,
             } => {
-                let ret = self.resolve_call_return_type(call.scope(facts), receiver.as_deref(), method, *arg_count, depth + 1)?;
-                Some((ret, format!("inferred via {method}()")))
+                let at = call.scope(facts);
+                let mut ret = self.resolve_call_return_type(at, receiver.as_deref(), method, *arg_count, depth + 1);
+                if ret.is_none() && facts.lang == LangId::Scala && receiver.is_none() && starts_uppercase(method) {
+                    ret = self.scala_applied(facts, method);
+                }
+                Some((ret?, format!("inferred via {method}()")))
             }
         }
+    }
+
+    /// Scala: the type of `self: Issues with Other =>` that has the member a call on `this` names,
+    /// unless a class around the call declares it closer.
+    fn self_typed(&mut self, facts: &FileFacts, call: &CallSite) -> Option<String> {
+        let mut around: Vec<(&Span, &str, &[String])> = (facts.types.iter())
+            .map(|t| (&t.span, t.name.as_str(), &t.self_types[..]))
+            .chain((facts.anonymous.iter()).map(|(span, of)| (span, of.as_str(), &[][..])))
+            .filter(|(span, ..)| (span.start_byte..span.end_byte).contains(&call.byte_offset))
+            .collect();
+        let sym = call.enclosing_symbol.and_then(|i| facts.symbols.get(i));
+        if around.iter().all(|(.., own)| own.is_empty())
+            || sym.is_some_and(|s| {
+                find_visible_local(&s.locals, &call.callee_name, call.byte_offset, false).is_some()
+                    || s.params.iter().any(|p| p.name == call.callee_name)
+            })
+        {
+            return None;
+        }
+        around.sort_by_key(|(span, ..)| span.end_byte - span.start_byte);
+        for (_, name, self_types) in around {
+            if self.has_member(facts, name, &call.callee_name) {
+                return None;
+            }
+            for of in self_types {
+                if self.has_member(facts, of, &call.callee_name) {
+                    return Some(self.pinned_name(facts, of));
+                }
+            }
+        }
+        None
+    }
+
+    /// Scala: `Registry()` is a `Registry` where every `apply` the repo writes for it returns one.
+    // shortcut: a case class writes no `apply`, and `Plain(1).m()` stays unknown.
+    fn scala_applied(&mut self, facts: &FileFacts, name: &str) -> Option<String> {
+        self.in_repo(facts, name);
+        let made: Vec<_> = (self.named_members("apply"))
+            .filter(|(_, s)| s.owner_type.as_deref() == Some(name))
+            .map(|(_, s)| s.return_type.as_ref().is_some_and(|t| t.base == name))
+            .collect();
+        (made.contains(&true) && !made.contains(&false)).then(|| self.pinned_name(facts, name))
+    }
+
+    /// Whether the repo declares a type `ty`; loads its files.
+    pub(super) fn in_repo(&mut self, facts: &FileFacts, ty: &str) -> bool {
+        let files = self.files_for_type(ty, facts);
+        self.load_files_parallel(&files);
+        !self.named_type_defs(ty).is_empty()
+    }
+
+    /// Whether the repo's type `ty` declares or inherits `member`.
+    fn has_member(&mut self, facts: &FileFacts, ty: &str, member: &str) -> bool {
+        self.in_repo(facts, ty);
+        let owners: HashSet<String> = std::iter::once(facts)
+            .flat_map(|f| &f.symbols)
+            .chain(self.named_members(member).map(|(_, s)| s))
+            .filter(|s| s.name == member)
+            .filter_map(|s| s.owner_type.clone())
+            .collect();
+        (owners.iter()).any(|o| self.is_subtype_of(ty, o))
+    }
+
+    /// Scala: the type of `recv` as its declaration writes it (`Seq[Hook]`), through members
+    /// without parentheses and the calls that keep the elements.
+    fn scala_written(&mut self, at: Scope<'_>, recv: &ReceiverExpr, depth: u8) -> Option<String> {
+        let facts = at.facts;
+        if self.too_deep(depth) {
+            return None;
+        }
+        if let Some(raw) = self.receiver_declared_type(at, recv) {
+            return Some(raw);
+        }
+        let before;
+        let called = matches!(recv, ReceiverExpr::CallChain { arg_count: 1.., .. });
+        let (of, member) = match recv {
+            ReceiverExpr::Ident(n) => (&ReceiverExpr::This, n),
+            ReceiverExpr::FieldChain(parts) => {
+                let (last, rest) = parts.split_last()?;
+                before = match rest {
+                    [one] => ReceiverExpr::Ident(one.clone()),
+                    _ => ReceiverExpr::FieldChain(rest.to_vec()),
+                };
+                (&before, last)
+            }
+            ReceiverExpr::Field(of, member) => (&**of, member),
+            ReceiverExpr::CallChain {
+                receiver, method, ..
+            } => (receiver.as_deref().unwrap_or(&ReceiverExpr::This), method),
+            _ => return None,
+        };
+        let sym = at.sym.and_then(|i| facts.symbols.get(i));
+        if matches!(of, ReceiverExpr::This)
+            && sym.is_some_and(|s| find_visible_local(&s.locals, member, at.byte, false).is_some())
+        {
+            return None;
+        }
+        if SCALA_KEEPS_ELEMENTS.contains(&member.as_str()) {
+            return self.scala_written(at, of, depth + 1);
+        }
+        let site = CallSite::new(member, at.owner, at.sym, 0, at.byte);
+        let (ty, _) = self.resolve_receiver_type(facts, &site, of, depth + 1)?;
+        let ty = normalize_type_name(&ty);
+        self.in_repo(facts, &ty);
+        // `groups(0)` of a `def groups: Seq[Seq[Hook]]` is an element of what it returns.
+        let field = (!called).then(|| self.member_raw(facts, &ty, member));
+        field.flatten().or_else(|| {
+            std::iter::once(facts)
+                .flat_map(|f| &f.symbols)
+                .chain(self.named_members(member).map(|(_, s)| s))
+                .filter(|s| s.name == *member && s.owner_type.as_deref() == Some(ty.as_str()))
+                .filter(|s| !called || !s.params.is_empty())
+                .find_map(|s| s.return_type.as_ref())
+                .map(|t| t.raw.clone())
+        })
     }
 
     /// The repo type `name` denotes in `from`: declared there, or imported from the repo file

@@ -77,7 +77,7 @@ impl QuerySession {
             });
         // C# extension methods queried through their static class (`ServiceRegistrar.Fill`) are
         // called on the extended type (`interfaces.Fill(t)`), which the def records as its owner.
-        let ext_types: Vec<&str> = defs
+        let mut ext_types: Vec<&str> = defs
             .iter()
             .filter(|d| {
                 self.files.get(&d.path).is_some_and(|f| {
@@ -89,6 +89,11 @@ impl QuerySession {
             })
             .filter_map(|d| d.def.owner_type.as_deref())
             .collect();
+        // Swift `extension View { func f() }` of a library's `View`: what conforms to it there is
+        // not known.
+        if let Some(owner) = owner_type.filter(|o| self.swift_extends_library(o)) {
+            ext_types.push(owner);
+        }
         // A free function named with its file (`src/main.rs print_help`, impact's lookups).
         let home = self.prefer_path.clone().filter(|p| {
             owner_type.is_none()
@@ -149,8 +154,8 @@ impl QuerySession {
                 continue;
             };
             let ci = facts.lang.is_case_insensitive();
-            // Only C#/VB calls can reach an extension method.
-            let ext_types: &[&str] = if facts.lang.is_cs_vb() {
+            // Only C#/VB and Swift calls can reach an extension method.
+            let ext_types: &[&str] = if facts.lang.is_cs_vb() || facts.lang == LangId::Swift {
                 &ext_types
             } else {
                 &[]
@@ -614,6 +619,7 @@ impl QuerySession {
             confidence = Confidence::Probable;
             "implicit member".to_string()
         } else if !ext_types.is_empty()
+            && facts.lang != LangId::Swift
             && let Some(recv) = &call.receiver
             && self.resolve_receiver_type(facts, call, recv, 0).is_none()
         {
@@ -802,19 +808,24 @@ impl QuerySession {
                 // walk the hierarchy of the extended type if recall matters.
                 let maybe = !on
                     && !ext_types.is_empty()
-                    && self
-                        .files
-                        .values()
-                        .flat_map(|f| &f.types)
-                        .find(|t| eq_name(&t.name, &resolved_base, ci))
-                        .is_none_or(|t| {
-                            t.supertypes.iter().any(|s| {
-                                let s = normalize_type_name(s);
-                                ext_types.iter().any(|e| eq_name(e, &s, ci))
+                    && if facts.lang == LangId::Swift {
+                        self.swift_may_conform(facts, &resolved_base, &call.callee_name, ext_types)
+                    } else {
+                        (self.files.values().flat_map(|f| &f.types))
+                            .find(|t| eq_name(&t.name, &resolved_base, ci))
+                            .is_none_or(|t| {
+                                t.supertypes.iter().any(|s| {
+                                    let s = normalize_type_name(s);
+                                    ext_types.iter().any(|e| eq_name(e, &s, ci))
+                                })
                             })
-                        });
+                    };
                 if !on && !maybe {
-                    return CallVerdict::Drop(false);
+                    // `T` of `Box[T <: Hook]` stands for a type the call does not say.
+                    let param = matches!(facts.lang, LangId::Scala | LangId::Swift)
+                        && is_type_param(&resolved_base)
+                        && self.named_type_defs(&resolved_base).is_empty();
+                    return CallVerdict::Drop(param && self.reachable_from(facts.lang, defs));
                 }
                 if on {
                     format!("extension on {resolved_base} ({how})")
@@ -959,6 +970,41 @@ impl QuerySession {
             }
             None => CallVerdict::Drop(false),
         }
+    }
+
+    /// Whether the loaded Swift files only extend `ty`, a library's type.
+    fn swift_extends_library(&self, ty: &str) -> bool {
+        let defs = self.named_type_defs(ty);
+        !defs.is_empty() && defs.iter().all(|(_, t)| t.is_extension)
+    }
+
+    /// Whether a Swift `ty` may have `method` from an extension of a library's protocol or class:
+    /// no type of the repo it is or inherits from declares one, and a library's is among them.
+    fn swift_may_conform(
+        &mut self,
+        facts: &FileFacts,
+        ty: &str,
+        method: &str,
+        ext: &[&str],
+    ) -> bool {
+        let (mut left, mut seen, mut library) = (vec![ty.to_string()], HashSet::new(), false);
+        while let Some(t) = left.pop() {
+            if !seen.insert(t.clone()) {
+                continue;
+            }
+            // The hierarchy of the query covers only the types of the files loaded with it.
+            if ext.contains(&t.as_str()) {
+                return true;
+            }
+            self.in_repo(facts, &t);
+            if self.declares_method(facts, &t, method) {
+                return false;
+            }
+            let defs = self.named_type_defs(&t);
+            library |= defs.iter().all(|(_, d)| d.is_extension);
+            left.extend(defs.iter().flat_map(|(_, d)| d.supertypes.iter().cloned()));
+        }
+        library
     }
 
     /// C# and Java: what a signature query (`Ov.F(A)`) competes among: every same-named method

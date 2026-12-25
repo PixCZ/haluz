@@ -421,7 +421,12 @@ fn walk(
                 supertypes,
                 fields,
                 span: code_span(node),
-                schema: None,
+                self_types: (node.child_by_field_name("body").into_iter())
+                    .flat_map(named)
+                    .filter(|n| n.kind() == "self_type")
+                    .flat_map(|n| joined_types(n, src))
+                    .collect(),
+                ..Default::default()
             });
             facts.symbols.extend(values);
             if let Some(body) = node.child_by_field_name("body") {
@@ -569,12 +574,12 @@ fn walk(
                 } else {
                     vec![p]
                 };
-                for b in binders {
-                    let source = b
-                        .child_by_field_name("type")
-                        .map_or(TypeSource::Opaque, |t| {
-                            TypeSource::Explicit(TypeRef::from_raw(node_text(t, src)))
-                        });
+                for (i, b) in binders.into_iter().enumerate() {
+                    let source = match b.child_by_field_name("type") {
+                        Some(t) => TypeSource::Explicit(TypeRef::from_raw(node_text(t, src))),
+                        None => given_param(node, i, src)
+                            .map_or(TypeSource::Opaque, TypeSource::Receiver),
+                    };
                     let name = b.child_by_field_name("name").unwrap_or(b);
                     let at = (node.start_byte(), node_span(node));
                     bind(name, source, at, src, cur_sym, facts);
@@ -664,6 +669,12 @@ fn walk(
             facts
                 .calls
                 .extend(constructor_call(node, ty, args, src, cur_type, cur_sym));
+            if let (Some(ty), Some(body)) = (ty, named(node).pop())
+                && body.kind() == "template_body"
+            {
+                let of = joined_types(ty, src).into_iter();
+                facts.anonymous.extend(of.map(|t| (node_span(body), t)));
+            }
         }
         _ => {}
     }
@@ -680,6 +691,17 @@ fn walk(
             walk(cursor.node(), src, cur_type, cur_sym, facts, bare);
         }
         more = cursor.goto_next_sibling();
+    }
+}
+
+/// The types of `self: A with B =>` and `self: A & B =>`.
+fn joined_types(node: Node<'_>, src: &[u8]) -> Vec<String> {
+    match node.kind() {
+        "self_type" | "compound_type" | "infix_type" => (named(node).into_iter())
+            .flat_map(|n| joined_types(n, src))
+            .collect(),
+        "identifier" | "operator_identifier" | "refinement" => Vec::new(),
+        _ => vec![normalize_type_name(node_text(node, src))],
     }
 }
 
@@ -787,7 +809,34 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
         "instance_expression" => {
             created_type(node).map(|t| ReceiverExpr::Constructed(written_type(t, src)))
         }
-        "field_expression" => field_chain(node, src, "value", "field"),
+        "field_expression" => {
+            let mut root = node;
+            while root.kind() == "field_expression" {
+                root = unwrap_parens(root.child_by_field_name("value")?);
+            }
+            if matches!(root.kind(), "this" | "identifier") {
+                return field_chain(node, src, "value", "field");
+            }
+            // `_.svc`, `load().svc`: a field of an expression, not one named alone.
+            let of = parse_receiver(node.child_by_field_name("value")?, src)?;
+            let field = node_text(node.child_by_field_name("field")?, src);
+            Some(ReceiverExpr::Field(Arc::new(of), field.to_string()))
+        }
+        "wildcard" => {
+            // `_.created(1)`: the function is the whole argument the `_` stands in.
+            let mut function = node;
+            while let around = function.parent()?
+                && !matches!(around.kind(), "arguments" | "block")
+            {
+                // In `_ + _.cents` the first `_` is the first parameter.
+                // shortcut: a `_` further in may be either, and stays unknown.
+                if around.start_byte() != node.start_byte() {
+                    return None;
+                }
+                function = around;
+            }
+            given_param(function, 0, src)
+        }
         "call_expression" => {
             let func = callee_of(node)?;
             let arg_count = named_child_count(node.child_by_field_name("arguments"));
@@ -803,6 +852,64 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
                 _ => None,
             }
         }
+        _ => None,
+    }
+}
+
+/// The methods of a collection or an `Option` that pass one element to their function.
+const ELEMENT_METHODS: &[&str] = &[
+    "count",
+    "dropWhile",
+    "exists",
+    "filter",
+    "filterNot",
+    "find",
+    "flatMap",
+    "forall",
+    "foreach",
+    "groupBy",
+    "map",
+    "maxBy",
+    "minBy",
+    "partition",
+    "sortBy",
+    "span",
+    "takeWhile",
+    "tapEach",
+    "withFilter",
+];
+
+/// What parameter `index` of the function `node` stands for, where it is the argument of a
+/// collection's method: an element (`xs.foreach(f)`), or what a fold starts with
+/// (`xs.foldLeft(z)(f)`).
+fn given_param(node: Node<'_>, index: usize, src: &[u8]) -> Option<ReceiverExpr> {
+    let args = node.parent()?;
+    let call = args.parent()?;
+    if call.kind() != "call_expression" || call.child_by_field_name("arguments") != Some(args) {
+        return None;
+    }
+    let mut callee = callee_of(call)?;
+    let mut start = None;
+    if callee.kind() == "call_expression" {
+        // `foldLeft[Base](new Sub)` passes a `Base`.
+        if callee.child_by_field_name("function")?.kind() == "generic_function" {
+            return None;
+        }
+        start = (callee.child_by_field_name("arguments")).and_then(|a| a.named_child(0));
+        callee = callee_of(callee)?;
+    }
+    if callee.kind() != "field_expression" {
+        return None;
+    }
+    let method = node_text(callee.child_by_field_name("field")?, src);
+    let of = parse_receiver(callee.child_by_field_name("value")?, src);
+    let element = of.map(|xs| ReceiverExpr::Element(Arc::new(xs)));
+    match (method, start, index) {
+        ("foldLeft", Some(z), 0) | ("foldRight", Some(z), 1) => parse_receiver(z, src),
+        ("foldLeft", Some(_), 1)
+        | ("foldRight" | "fold", Some(_), 0)
+        | ("sortWith" | "reduce" | "reduceLeft" | "reduceRight", None, 0 | 1) => element,
+        (m, None, 0) if ELEMENT_METHODS.contains(&m) => element,
         _ => None,
     }
 }

@@ -820,6 +820,10 @@ pub struct TypeDef {
     /// SQL: the schema a table or view is created in (`dbo` of `CREATE TABLE dbo.Orders`).
     /// VB: the namespace written around the type.
     pub schema: Option<String>,
+    /// Scala: the types of `self: Issues with Other =>`, whose members `this` has as well.
+    pub self_types: Vec<String>,
+    /// Swift: an `extension` of a type declared elsewhere, in the repo or a library.
+    pub is_extension: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1385,6 +1389,8 @@ pub struct FileFacts {
     pub imports: Vec<Import>,
     pub types: Vec<TypeDef>,
     pub symbols: Vec<SymbolDef>,
+    /// Scala: the body of a `new T { .. }` and its `T`.
+    pub anonymous: Vec<(Span, String)>,
     pub calls: Vec<CallSite>,
     /// Methods used as values, not called (`r.Get(path, h.List)`, `this::save`,
     /// `arr.map(this.onClick)`). Kept apart from `calls` because `foo(x.length)` looks the
@@ -1609,6 +1615,7 @@ impl FileFacts {
             imports: Vec::new(),
             types: Vec::new(),
             symbols: Vec::new(),
+            anonymous: Vec::new(),
             calls: Vec::new(),
             method_refs: Vec::new(),
             top_locals: Vec::new(),

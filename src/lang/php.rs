@@ -164,7 +164,7 @@ pub(super) fn walk(
                 supertypes,
                 fields,
                 span: node_span(node),
-                schema: None,
+                ..Default::default()
             });
             if let Some(attributes) = node.child_by_field_name("attributes") {
                 walk(attributes, src, Some(&type_name), None, facts);

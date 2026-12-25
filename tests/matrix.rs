@@ -13664,7 +13664,7 @@ class Shop(c: Cart) {
             Has("Cart.total", "// n-interp", "exact"),
             Has("Cart.total", "// n-cond", "exact"),
             Has("Cart.load", "// n-infix", "exact"),
-            Not("Cart.total", "// n-lambda", "exact"),
+            Has("Cart.total", "// n-lambda", "exact"),
             Not("Cart.total", "// n-local", ""),
             Not("Other.total", "// n-cond", ""),
         ],
@@ -13716,7 +13716,7 @@ class Reg(hooks: List[IssueHook]) {
         checks: &[
             Has("IssueHook.created", "// h-placeholder", ""),
             Has("IssueHook.created", "// h-named", ""),
-            Not("IssueHook.created", "// h-placeholder", "exact"),
+            Has("IssueHook.created", "// h-placeholder", "exact"),
         ],
     },
     Case {
@@ -19367,6 +19367,280 @@ class Loader {
             ),
         ],
         checks: &[Has("Door.open", "// v-alias", "exact")],
+    },
+    Case {
+        lang: "scala-self-type",
+        files: &[
+            (
+                "Issues.scala",
+                r#"trait Issues { def getIssue(i: Int): Int = i; def close(i: Int): Unit = () }
+trait Other { def note(): Unit = () }
+trait Accounts { def getIssue(i: Int): Int = 0 }
+"#,
+            ),
+            (
+                "Merge.scala",
+                r#"trait Merge { self: Issues with Other =>
+  def a = getIssue(1) // st-with
+  def close(i: Int): Unit = ()
+  def b = close(1) // st-own
+  def c = note() // st-second
+}
+trait Merge3 { this: Issues & Other =>
+  def a = this.getIssue(2) // st-this
+}
+trait Alone {
+  def a = getIssue(3) // st-none
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Issues.getIssue", "// st-with", "exact"),
+            Has("Issues.getIssue", "// st-this", "exact"),
+            Has("Other.note", "// st-second", "exact"),
+            Not("Accounts.getIssue", "// st-with", ""),
+            Not("Accounts.getIssue", "// st-this", ""),
+            Not("Issues.close", "// st-own", ""),
+            Has("Merge.close", "// st-own", "exact"),
+            Not("Issues.getIssue", "// st-none", "exact"),
+        ],
+    },
+    Case {
+        lang: "scala-element-of-a-collection",
+        files: &[
+            (
+                "Hook.scala",
+                r#"trait Hook { def created(i: Int): Unit = () }
+trait Repo { def created(i: Int): Unit = () }
+class Reg { def hooks: Seq[Hook] = Nil; val repos: Seq[Repo] = Nil; def nested: Seq[Option[Hook]] = Nil }
+object Reg { def apply(): Reg = new Reg }
+class Plugins
+object Plugins { def apply(): Reg = new Reg }
+"#,
+            ),
+            (
+                "Use.scala",
+                r#"class Use(r: Reg) {
+  def a() = r.hooks.foreach(_.created(1)) // el-wildcard
+  def b() = r.hooks.foreach(h => h.created(2)) // el-named
+  def c() = r.repos.foreach(_.created(3)) // el-other
+  def d() = r.hooks.filter(_ != null).foreach(_.created(4)) // el-kept
+  def e() = r.nested.foreach(_.created(5)) // el-nested
+  def f() = Reg().hooks.foreach(_.created(6)) // el-apply
+  def g() = Plugins().hooks.foreach(_.created(7)) // el-factory
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Hook.created", "// el-wildcard", "exact"),
+            Has("Hook.created", "// el-named", "exact"),
+            Has("Hook.created", "// el-kept", "exact"),
+            Has("Hook.created", "// el-apply", "exact"),
+            Not("Hook.created", "// el-other", ""),
+            Has("Repo.created", "// el-other", "exact"),
+            Not("Repo.created", "// el-wildcard", ""),
+            Out("Hook.created", "- Use.scala:6, 8"),
+        ],
+    },
+    Case {
+        lang: "scala-type-parameter-receiver",
+        files: &[(
+            "Box.scala",
+            r#"trait Hook { def created(i: Int): Unit = () }
+case class Part[T](global: T)
+class Box[T <: Hook](xs: Seq[T], one: T) {
+  def a() = xs.foreach(_.created(4)) // tp-element
+  def b() = one.created(5) // tp-param
+}
+class Use(p: Part[Hook]) {
+  def c() = Seq(1).foldLeft(p.global)((acc, x) => { acc.created(3); acc }) // tp-start
+}
+"#,
+        )],
+        // Not known to be a `Hook`, yet not left out in silence.
+        checks: &[
+            Has("Hook.created", "// tp-element", "probable"),
+            Has("Hook.created", "// tp-param", "probable"),
+            Has("Hook.created", "// tp-start", "probable"),
+        ],
+    },
+    Case {
+        lang: "scala-element-not-a-plain-type",
+        files: &[
+            (
+                "Page.scala",
+                "class Page[T] { def foreach(f: Repo => Unit): Unit = () }\n",
+            ),
+            (
+                "Lib.scala",
+                r#"trait Hook { def created(i: Int): Unit = () }
+trait Repo { def created(i: Int): Unit = () }
+class R { def groups: Seq[Seq[Hook]] = Nil; def load(i: Int): Seq[Hook] = Nil }
+object T { type Handler = Hook }
+"#,
+            ),
+            (
+                "Use.scala",
+                r#"class Use(r: R, pg: Page[Hook], gs: Seq[Seq[Hook]]) {
+  def a() = r.load(0).foreach(_.created(1)) // np-load
+  def b() = pg.foreach(_.created(2))
+  def c() = r.groups(0).foreach(_.created(3))
+  def d() = gs(0).foreach(_.created(4))
+  def e[Elem <: Hook](xs: Seq[Elem]) = xs.foreach(_.created(5))
+  def f(xs: Seq[_ <: Hook]) = xs.foreach(_.created(6))
+  def g(xs: Seq[Hook with Repo]) = xs.foreach(_.created(7))
+  def h(xs: Seq[T.Handler]) = xs.foreach(_.created(8))
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("Hook.created", "// np-load", "exact"),
+            Out("Hook.created", "- Use.scala:3, 4, 5, 6, 7, 8, 9"),
+            Out("Hook.created", "1 call(s)"),
+        ],
+    },
+    Case {
+        lang: "scala-fold-start-and-shadowed-self-type",
+        files: &[(
+            "Main.scala",
+            r#"class Other { def m(i: Int): Unit = () }
+class Base { def m(i: Int): Unit = () }
+class Sub extends Base
+class Fact { def m(i: Int): Unit = () }
+object Fact { def apply(): Other = new Other }
+class LibF { def m(i: Int): Unit = () }
+object LibF extends LibFactory[Other]
+class Use {
+  def a(xs: Seq[Base]) = xs.foldLeft(Fact())((a, b) => a.m(1)) // fs-apply
+  def b(xs: Seq[Base]) = xs.foldLeft[Base](new Sub)((a, b) => a.m(2)) // fs-typed
+  def c() = LibF().m(3) // fs-library
+}
+trait Issues { def getIssue(i: Int): Int = 0 }
+trait Accounts { def getIssue(i: Int): Int = 0 }
+trait Merge { self: Issues =>
+  def a = new Accounts { def b = getIssue(1) } // ss-anonymous
+  def c(getIssue: Int => Int) = getIssue(2) // ss-param
+  def d = new Runnable { def run() = getIssue(3) } // ss-outer
+}
+"#,
+        )],
+        checks: &[
+            Not("Fact.m", "// fs-apply", "exact"),
+            Not("Sub.m", "// fs-typed", "exact"),
+            Not("LibF.m", "// fs-library", "exact"),
+            Not("Issues.getIssue", "// ss-anonymous", ""),
+            Not("Issues.getIssue", "// ss-param", ""),
+            Has("Issues.getIssue", "// ss-outer", "exact"),
+        ],
+    },
+    Case {
+        lang: "scala-fold",
+        files: &[(
+            "Opt.scala",
+            r#"class Opt { def orElse(o: Opt): Opt = o }
+class Req { def orElse(o: Req): Req = o }
+object Use {
+  def a(xs: Seq[Opt]) = xs.foldLeft(new Opt)(_.orElse(_)) // fo-wildcard
+  def b(xs: Seq[Opt]) = xs.foldLeft(new Opt)((a, b) => a.orElse(b)) // fo-named
+  def c(xs: Seq[Opt]) = xs.foldLeft(new Req)((a, b) => a.orElse(a)) // fo-start
+  def d(xs: Seq[Opt]) = xs.foldLeft(new Req)((a, b) => { b.orElse(b); a }) // fo-element
+}
+"#,
+        )],
+        checks: &[
+            Has("Opt.orElse", "// fo-wildcard", "exact"),
+            Has("Opt.orElse", "// fo-named", "exact"),
+            Not("Opt.orElse", "// fo-start", ""),
+            Has("Req.orElse", "// fo-start", "exact"),
+            Has("Opt.orElse", "// fo-element", "exact"),
+            Not("Req.orElse", "// fo-element", ""),
+        ],
+    },
+    Case {
+        lang: "swift-library-extension",
+        files: &[
+            (
+                "Env.swift",
+                r#"import SwiftUI
+extension View { func withEnv() -> some View { self } }
+"#,
+            ),
+            (
+                "Types.swift",
+                r#"import SwiftUI
+struct Screen: View { var body: some View { Text("a") } }
+enum Ed { struct Main: View { var body: some View { Text("b") } } }
+struct Own: View { func withEnv() -> Int { 1 } }
+struct Plain { }
+"#,
+            ),
+            (
+                "Use.swift",
+                r#"import SwiftUI
+struct Root: View {
+  var items: [Text]
+  var body: some View {
+    Text("x").withEnv() // le-library
+    Screen().withEnv() // le-repo
+    Ed.Main().withEnv() // le-nested
+    items[0].withEnv() // le-unread
+    withEnv() // le-self
+    Own().withEnv() // le-own
+    Plain().withEnv() // le-plain
+  }
+}
+"#,
+            ),
+        ],
+        checks: &[
+            Has("View.withEnv", "// le-library", ""),
+            Not("View.withEnv", "// le-library", "exact"),
+            Has("View.withEnv", "// le-repo", ""),
+            Has("View.withEnv", "// le-nested", ""),
+            Has("View.withEnv", "// le-unread", "probable"),
+            Has("View.withEnv", "// le-self", ""),
+            Not("View.withEnv", "// le-own", "exact"),
+            Not("View.withEnv", "// le-plain", ""),
+            Has("Own.withEnv", "// le-own", "exact"),
+        ],
+    },
+    Case {
+        lang: "swift-environment-and-nested-type",
+        files: &[(
+            "App.swift",
+            r#"import SwiftUI
+class Client { func post() {} }
+class Poster { func post() {} }
+enum Ed { class Store { func save() {} } }
+class Disk { func save() {} }
+struct Screen: View {
+  @Environment(Client.self) private var client
+  @Environment(Poster.self) var poster
+  @Environment(\.dismiss) private var other
+  func go() {
+    client.post() // en-type
+    poster.post() // en-other
+    other.post() // en-key
+    let s = Ed.Store()
+    s.save() // ns-local
+    let d = Disk()
+    d.save() // ns-other
+  }
+}
+"#,
+        )],
+        checks: &[
+            Has("Client.post", "// en-type", "exact"),
+            Not("Client.post", "// en-other", ""),
+            Has("Poster.post", "// en-other", "exact"),
+            Not("Client.post", "// en-key", "exact"),
+            Has("Store.save", "// ns-local", "exact"),
+            Not("Store.save", "// ns-other", ""),
+            Not("Disk.save", "// ns-local", ""),
+        ],
     },
 ];
 

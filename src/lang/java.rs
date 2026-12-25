@@ -448,7 +448,7 @@ pub(super) fn walk(
                 supertypes,
                 fields,
                 span: node_span(node),
-                schema: None,
+                ..Default::default()
             });
             // 8.10.3: each component without an explicit accessor gets one.
             if node.kind() == "record_declaration"
@@ -1008,7 +1008,7 @@ pub(super) fn walk(
                     supertypes: base.iter().cloned().collect(),
                     fields,
                     span: node_span(body),
-                    schema: None,
+                    ..Default::default()
                 });
                 if let Some(base) = base {
                     facts.generics.supers.push((anon.clone(), base, Vec::new()));

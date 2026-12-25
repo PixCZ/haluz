@@ -421,7 +421,7 @@ pub(super) fn walk(
                 supertypes,
                 fields,
                 span: node_span(node),
-                schema: None,
+                ..Default::default()
             });
 
             if let Some(body) = body {

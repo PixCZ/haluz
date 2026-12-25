@@ -659,6 +659,12 @@ pub(super) const SCALA_OPTION_METHODS: &[&str] = &[
     "zip",
 ];
 
+/// The methods of Scala's collections and `Option` that give one of the same elements.
+pub(super) const SCALA_KEEPS_ELEMENTS: &[&str] = &[
+    "distinct", "drop", "filter", "find", "reverse", "sortBy", "sorted", "tail", "take", "toList",
+    "toSeq", "toSet",
+];
+
 /// Library methods that keep a collection's element type (see `resolve_call_return_type`).
 pub(super) const ELEMENT_PRESERVING_METHODS: &[&str] = &[
     // Java streams / collections / Optional

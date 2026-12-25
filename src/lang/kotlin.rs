@@ -196,7 +196,7 @@ fn walk(
                 supertypes,
                 fields,
                 span: node_span(node),
-                schema: None,
+                ..Default::default()
             });
 
             let ty = Some(type_name.as_str());

@@ -1006,7 +1006,9 @@ pub(super) fn walk_swift(
                 supertypes,
                 fields,
                 span: node_span(node),
-                schema: None,
+                is_extension: (node.child_by_field_name("declaration_kind"))
+                    .is_some_and(|k| k.kind() == "extension"),
+                ..Default::default()
             });
             if let Some(b) = body {
                 walk_swift(b, src, Some(&tname), None, facts);
@@ -1170,9 +1172,8 @@ pub(super) fn walk_swift(
             {
                 let callee = node_text(suf, src).trim_start_matches('.').to_string();
                 let line = suf.start_position().row + 1;
-                let recv = chain_receiver(obj, src, "target", "suffix");
                 facts.calls.push(CallSite {
-                    receiver: recv,
+                    receiver: Some(swift_receiver(obj, src)),
                     ..CallSite::new(callee, cur_type, cur_sym, line, node.start_byte())
                 });
             } else if let Some(target) = callee
@@ -1258,6 +1259,7 @@ fn swift_members(node: Node<'_>, src: &[u8], owner: &str) -> Vec<(String, Option
         }
         "property_declaration" => (swift_props(node, src).into_iter())
             .flat_map(|(pat, tr, _)| {
+                let tr = tr.or_else(|| swift_environment(node, src));
                 let ids = swift_bound(pat, true);
                 // `let (a, b): (A, B)`: the written type is no single name's.
                 let tr = tr.filter(|_| ids.len() == 1);
@@ -1266,6 +1268,55 @@ fn swift_members(node: Node<'_>, src: &[u8], owner: &str) -> Vec<(String, Option
             .collect(),
         _ => Vec::new(),
     }
+}
+
+/// `@Environment(Client.self) var client`: a `Client`. `@Environment(\.theme)` names no type.
+fn swift_environment(property: Node<'_>, src: &[u8]) -> Option<TypeRef> {
+    let of = (named(property).into_iter())
+        .filter(|m| m.kind() == "modifiers")
+        .flat_map(named)
+        .filter(|a| a.kind() == "attribute")
+        .find_map(|a| match named(a)[..] {
+            [name, of] if node_text(name, src) == "Environment" => Some(of),
+            _ => None,
+        })?;
+    Some(TypeRef::from_raw(node_text(of, src).strip_suffix(".self")?))
+}
+
+/// The receiver of a member: an expression of a form not read is `Unknown`, never none.
+fn swift_receiver(node: Node<'_>, src: &[u8]) -> ReceiverExpr {
+    let parse = || {
+        // `client!`, `(x as! Client)`
+        let inner = match node.kind() {
+            "postfix_expression" => node.child_by_field_name("target"),
+            "tuple_expression" if named_child_count(Some(node)) == 1 => node.named_child(0),
+            _ => None,
+        };
+        if let Some(inner) = inner {
+            return Some(swift_receiver(inner, src));
+        }
+        if let Some(chain) = chain_receiver(node, src, "target", "suffix") {
+            return Some(chain);
+        }
+        match swift_infer(node, src)? {
+            TypeSource::Explicit(t) => Some(ReceiverExpr::Cast(t.raw)),
+            TypeSource::Constructed(t) => Some(ReceiverExpr::Constructed(t)),
+            TypeSource::FieldAccess { receiver, field } => {
+                Some(ReceiverExpr::Field(Arc::new(receiver), field))
+            }
+            TypeSource::CallReturn {
+                receiver,
+                method,
+                arg_count,
+            } => Some(ReceiverExpr::call(
+                receiver.map(Arc::new),
+                method,
+                arg_count,
+            )),
+            _ => None,
+        }
+    };
+    memo_receiver(node, src, 0, parse).unwrap_or(ReceiverExpr::Unknown)
 }
 
 /// A written type; `any P` and `some P` are used as a `P`.
@@ -1404,7 +1455,7 @@ fn swift_infer(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
     if node.kind() == "navigation_expression" {
         let suffix = node.child_by_field_name("suffix")?;
         return Some(TypeSource::field(
-            chain_receiver(node.child_by_field_name("target")?, src, "target", "suffix")?,
+            swift_receiver(node.child_by_field_name("target")?, src),
             node_text(suffix, src).trim_start_matches('.'),
         ));
     }
@@ -1412,6 +1463,13 @@ fn swift_infer(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
     if node.kind() == "as_expression" {
         let ty = node.child_by_field_name("name")?;
         return Some(TypeSource::Explicit(swift_type(ty, src)));
+    }
+    // `items[0]` parses as a call.
+    if node.kind() == "call_expression"
+        && let Some(args) = node.named_child(1)
+        && node_text(args, src).starts_with('[')
+    {
+        return None;
     }
     // `Storage.create(5)`: the return type of a call on a receiver.
     if node.kind() == "call_expression"
@@ -1422,11 +1480,12 @@ fn swift_infer(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
             nav.child_by_field_name("suffix"),
         )
     {
-        return Some(TypeSource::call(
-            chain_receiver(obj, src, "target", "suffix"),
-            node_text(suf, src).trim_start_matches('.'),
-            0,
-        ));
+        // `Ed.Store()`: a type named through its outer one.
+        let name = node_text(suf, src).trim_start_matches('.');
+        if name.starts_with(char::is_uppercase) {
+            return Some(TypeSource::Constructed(node_text(nav, src).to_string()));
+        }
+        return Some(TypeSource::call(Some(swift_receiver(obj, src)), name, 0));
     }
     if node.kind() == "call_expression"
         && let Some(first) = node.named_child(0)
@@ -1567,7 +1626,7 @@ pub(super) fn walk_dart(
                 supertypes,
                 fields,
                 span: node_span(node),
-                schema: None,
+                ..Default::default()
             });
             if let Some(body) = node.child_by_field_name("body") {
                 walk_dart(body, src, Some(&tname), None, facts);

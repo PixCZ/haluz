@@ -1128,6 +1128,7 @@ impl<'a> Scan<'a> {
                 supertypes: Vec::new(),
                 span: whole,
                 schema: d.schema,
+                ..Default::default()
             });
         }
         let owners = Owners::new(facts);
