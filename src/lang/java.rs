@@ -12,7 +12,7 @@ use crate::ir::{
     split_top_level,
 };
 use crate::lang::{
-    bind_typed_params, bound_in, call_at, callback_param_locals, compact_signature,
+    bind_typed_params, bound_in, call_at, callback_param_locals, cast_receiver, compact_signature,
     constructor_call, decl_type_params, element_lambda_locals, field_chain, find_enclosing_scope,
     memo_receiver, method_ref, named, named_child_count, node_span, node_text, parse_literal,
     project_element, read_args, resolve_bounded_type_ref, unwrap_parens, written_params,
@@ -2000,7 +2000,7 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
         "this" => Some(ReceiverExpr::This),
         "cast_expression" => node
             .child_by_field_name("type")
-            .map(|t| ReceiverExpr::Cast(normalize_type_name(node_text(t, src)))),
+            .map(|t| cast_receiver(t, src)),
         // `arr[0].save()`: arrays unwrap to their element type.
         // 15.10.3: one index into a one-dimension `new T[] {..}` yields `T`; reject multi-dim.
         "array_access" => {
@@ -2054,9 +2054,7 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
                 .is_some_and(|f| matches!(f.kind(), "this" | "super")) =>
         {
             let outer = node.child_by_field_name("object")?;
-            Some(ReceiverExpr::Cast(normalize_type_name(node_text(
-                outer, src,
-            ))))
+            Some(cast_receiver(outer, src))
         }
         "field_access" => {
             let mut root = node;

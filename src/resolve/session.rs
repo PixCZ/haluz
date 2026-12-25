@@ -1108,6 +1108,7 @@ impl QuerySession {
             langs: &[],
             headers: false,
             meant: None,
+            named: None,
             pin: None,
             owners: &[],
             signed: false,

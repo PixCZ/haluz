@@ -20058,6 +20058,124 @@ end
             Not("Setting.title", "# captured", ""),
         ],
     },
+    // A same-named type of another package is neither a relative nor the receiver asked about.
+    Case {
+        lang: "cs-twin-base-of-another-namespace",
+        files: &[
+            (
+                "Alpha/Order.cs",
+                "namespace Alpha;\npublic interface Saver { void Next(); }\npublic class Order : Saver {\n    public void Next() { } // alpha-def\n}\n",
+            ),
+            (
+                "Gamma/Order.cs",
+                "namespace Gamma;\npublic class Order : Alpha.Saver {\n    public void Next() {\n        void Next() { } // local-def\n    }\n    public Item Load() => null;\n}\npublic class Item : Order { }\n",
+            ),
+            (
+                "App/Use.cs",
+                "using GOrder = Gamma.Order;\nnamespace App;\npublic class Use {\n    public object any;\n    public void Go(Alpha.Order a, GOrder g) {\n        a.Next(); // on-alpha\n        g.Next(); // on-gamma\n        ((Alpha.Order)any).Next(); // cast-alpha\n        ((Gamma.Order)any).Next(); // cast-gamma\n        g.Load().Next(); // on-item\n    }\n}\n",
+            ),
+        ],
+        checks: &[
+            NoOut("Gamma.Order.Next", "Alpha/Order.cs:4"),
+            Has("Gamma.Order.Next", "// on-gamma", "exact"),
+            Has("Gamma.Order.Next", "// cast-gamma", "exact"),
+            Has("Gamma.Order.Next", "// on-item", "exact"),
+            Not("Gamma.Order.Next", "// on-alpha", ""),
+            Not("Gamma.Order.Next", "// cast-alpha", ""),
+            Has("Alpha.Order.Next", "// cast-alpha", "exact"),
+            Not("Alpha.Order.Next", "// cast-gamma", ""),
+            NoOut("Gamma.Item.Next", "Gamma/Order.cs:4"),
+        ],
+    },
+    Case {
+        lang: "java-twin-base-of-another-package",
+        files: &[
+            (
+                "alpha/Repo.java",
+                "package alpha;\npublic class Repo {\n    public int save() { return 0; } // alpha-def\n}\n",
+            ),
+            (
+                "alpha/Item.java",
+                "package alpha;\npublic class Item extends Repo {\n    public int save() { return 1; }\n}\n",
+            ),
+            (
+                "beta/Item.java",
+                "package beta;\npublic class Item {\n    public int save() { return 2; } // beta-def\n}\n",
+            ),
+            (
+                "beta/Repo.java",
+                "package beta;\npublic class Repo extends Item {\n}\n",
+            ),
+            (
+                "app/Use.java",
+                "package app;\npublic class Use {\n    beta.Repo b;\n    beta.Item bi;\n    alpha.Repo a;\n    void go(Object any, boolean c) {\n        b.save(); // on-beta-repo\n        bi.save(); // on-beta-item\n        a.save(); // on-alpha-repo\n        ((alpha.Repo) any).save(); // cast-alpha\n        ((beta.Repo) any).save(); // cast-beta\n        (c ? ((alpha.Repo) any) : ((alpha.Repo) any)).save(); // either-alpha\n    }\n}\n",
+            ),
+        ],
+        checks: &[
+            NoOut("alpha.Repo.save", "beta/Item.java"),
+            NoOut("beta.Repo.save", "alpha/"),
+            Has("alpha.Repo.save", "// on-alpha-repo", "exact"),
+            Has("alpha.Repo.save", "// cast-alpha", "exact"),
+            Has("alpha.Repo.save", "// either-alpha", "exact"),
+            Not("alpha.Repo.save", "// on-beta-repo", ""),
+            Not("alpha.Repo.save", "// on-beta-item", ""),
+            Not("alpha.Repo.save", "// cast-beta", ""),
+            Has("beta.Repo.save", "// cast-beta", "exact"),
+            Not("alpha.Item.save", "// on-beta-item", ""),
+            Not("beta.Item.save", "// on-alpha-repo", ""),
+        ],
+    },
+    // A barrel passes on what its modules export, not what they import for themselves.
+    Case {
+        lang: "ts-twin-base-of-another-module",
+        files: &[
+            (
+                "alpha/order.ts",
+                "import { Saver } from './saver.js';\nexport class Order implements Saver {\n  find(): number { return 1; }\n}\n",
+            ),
+            (
+                "alpha/saver.ts",
+                "export interface Saver {\n  find(): number;\n}\n",
+            ),
+            (
+                "alpha/item.ts",
+                "export class Item {\n  find(): number { return 2; }\n}\n",
+            ),
+            (
+                "alpha/index.ts",
+                "export * from './order.js';\nexport * from './item.js';\n",
+            ),
+            (
+                "beta/repo.ts",
+                "import { Order } from '../alpha/index.js';\nexport class Repo {\n  keep(p: Order): void {}\n}\n",
+            ),
+            (
+                "beta/order.ts",
+                "import { Item } from '../alpha/index.js';\nexport class Order extends Item {}\n",
+            ),
+            (
+                "beta/index.ts",
+                "export * from './repo.js';\nexport * from './order.js';\nexport { Item as Thing } from '../alpha/item.js';\n",
+            ),
+            (
+                "app/use.ts",
+                "import { Order as BetaOrder, Thing } from '../beta/index.js';\nimport * as Alpha from '../alpha/index.js';\nimport * as Beta from '../beta/index.js';\nexport function go(b: BetaOrder, a: Alpha.Order, any: unknown, c: boolean, t: Thing) {\n  b.find(); // on-beta\n  a.find(); // on-alpha\n  (any as Alpha.Order).find(); // cast-alpha\n  (any as Beta.Order).find(); // cast-beta\n  if (any instanceof Alpha.Order) any.find(); // is-alpha\n  (c ? new Alpha.Order() : a).find(); // either-alpha\n  const list = [new Alpha.Order()];\n  list[0].find(); // listed-alpha\n  t.find(); // on-item\n}\n",
+            ),
+        ],
+        checks: &[
+            NoOut("alpha/order.ts Order.find", "alpha/item.ts"),
+            NoOut("beta/order.ts Order.find", "alpha/order.ts:3"),
+            Has("alpha/order.ts Order.find", "// on-alpha", "exact"),
+            Has("alpha/order.ts Order.find", "// cast-alpha", "exact"),
+            Has("alpha/order.ts Order.find", "// is-alpha", "exact"),
+            Has("alpha/order.ts Order.find", "// either-alpha", "exact"),
+            Has("alpha/order.ts Order.find", "// listed-alpha", "exact"),
+            Not("alpha/order.ts Order.find", "// on-beta", ""),
+            Not("alpha/order.ts Order.find", "// cast-beta", ""),
+            Has("Item.find", "// on-beta", ""),
+            Has("Item.find", "// on-item", "exact"),
+        ],
+    },
     // `self.class_name` is no `self.class`; macros in `class << self` and a concern's scope are the class's.
     Case {
         lang: "ruby-class-side-of-macros",

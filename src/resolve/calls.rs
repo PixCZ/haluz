@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use super::rules::ts::Meant;
 use super::sql::is_checked_or_renamed;
 use super::*;
+use crate::ir::MOD_EXPLICIT;
 use crate::lang::go::FieldUse;
 use crate::lang::php;
 use crate::lang::web::is_component;
@@ -334,33 +335,48 @@ impl QuerySession {
         {
             return (0, Vec::new());
         }
-        // Java: the owner's name is pinned where its own definitions are; an inherited one's
+        // Java, C#: the owner's name is pinned where its own definitions are; an inherited one's
         // file (a supertype's) may mean another type by that name.
+        let nominal = matches!(lang, LangId::Java | LangId::CSharp);
         let own = |d: &&MatchedDef| {
-            lang != LangId::Java || owner.is_none() || d.def.owner_type.as_deref() == owner
+            let extension = d.def.trait_name.is_some() && !d.def.decl.has(MOD_EXPLICIT);
+            !nominal
+                || owner.is_none()
+                || d.def.owner_type.as_deref() == owner
+                || lang == LangId::CSharp && extension
         };
         let mut def_files: Vec<(PathBuf, usize)> = (defs.iter().filter(own))
             .map(|d| (d.path.clone(), d.def.span.start_byte))
             .collect();
-        // Java: an owner (or its twin) that only inherits the member: where the type itself is
-        // declared. (Of one package's twins the declaring one is meant: `Finder.Query`.)
-        if owner.is_some() && !(defs.iter()).all(|d| own(&d)) {
-            let known: Vec<Option<String>> = (def_files.iter())
-                .map(|(p, b)| Some(self.home_at(p, lang, *b)))
-                .collect();
-            let mut at: Vec<(PathBuf, usize, bool)> = (self.files.iter())
+        // The declarations of the twin the query names.
+        let named = meant.map(|m| -> Vec<(PathBuf, usize)> {
+            (self.files.iter())
                 .flat_map(|(p, f)| f.types.iter().enumerate().map(move |(j, t)| (p, j, t)))
-                .filter(|(_, _, t)| Some(t.name.as_str()) == owner)
-                .filter(|(p, j, _)| !known.contains(&self.type_home(p, *j)))
-                .map(|(p, j, t)| {
-                    let named = meant.is_some() && self.type_home(p, j).as_deref() == meant;
-                    (p.clone(), t.span.start_byte, named)
+                .filter(|(p, j, t)| {
+                    Some(t.name.as_str()) == owner && self.type_home(p, *j).as_deref() == Some(m)
                 })
-                .collect();
-            if at.iter().any(|x| x.2) {
-                at.retain(|x| x.2);
+                .map(|(p, _, t)| (p.clone(), t.span.start_byte))
+                .collect()
+        });
+        let named = named.filter(|v| !v.is_empty());
+        // An owner (or its twin) that only inherits the member: where the type itself is
+        // declared.
+        if nominal && owner.is_some() && !(defs.iter()).all(|d| own(&d)) {
+            match &named {
+                Some(named) => def_files.extend(named.iter().cloned()),
+                None => {
+                    let known: Vec<Option<String>> = (def_files.iter())
+                        .map(|(p, b)| Some(self.home_at(p, lang, *b)))
+                        .collect();
+                    let at: Vec<(PathBuf, usize)> = (self.files.iter())
+                        .flat_map(|(p, f)| f.types.iter().enumerate().map(move |(j, t)| (p, j, t)))
+                        .filter(|(_, _, t)| Some(t.name.as_str()) == owner)
+                        .filter(|(p, j, _)| !known.contains(&self.type_home(p, *j)))
+                        .map(|(p, _, t)| (p.clone(), t.span.start_byte))
+                        .collect();
+                    def_files.extend(at);
+                }
             }
-            def_files.extend(at.into_iter().map(|(p, b, _)| (p, b)));
         }
         let owners: Vec<String> = (defs.iter())
             .filter_map(|d| d.def.owner_type.clone())
@@ -381,6 +397,7 @@ impl QuerySession {
             langs,
             headers,
             meant,
+            named: named.as_deref(),
             pin: None,
             fits: None,
             owners: &owners,

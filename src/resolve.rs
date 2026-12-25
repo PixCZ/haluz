@@ -661,8 +661,14 @@ struct Answer<'a> {
     kind: ResultKind,
 }
 
-/// Candidate files of a qualified query, the owner's exact types and its hierarchy.
-type OwnerScope = (Vec<PathBuf>, HashSet<String>, HashSet<String>);
+/// Candidate files of a qualified query, the owner's exact types, its hierarchy and, where types
+/// share a name, which of them belong to it.
+type OwnerScope = (
+    Vec<PathBuf>,
+    HashSet<String>,
+    HashSet<String>,
+    Option<twins::Kin>,
+);
 
 /// A memoized receiver type, the least depth it holds for, and whether it leaned on a blind
 /// return-type agreement.

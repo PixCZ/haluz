@@ -135,7 +135,7 @@ impl QuerySession {
                 let resolved = self.pin(
                     facts,
                     t,
-                    resolve_import_alias(facts, t),
+                    resolve_import_alias(facts, &normalize_type_name(t)),
                     written_at(facts, call.byte_offset),
                 );
                 Some((resolved, "cast".to_string()))

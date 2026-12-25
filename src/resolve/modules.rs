@@ -288,7 +288,7 @@ impl QuerySession {
     }
 
     /// `ImportBinds`: the declarations the export `name` of a module is, as `from` names it.
-    fn ts_bind(&mut self, from: &Path, spec: &str, name: &str) -> Bound {
+    pub(super) fn ts_bind(&mut self, from: &Path, spec: &str, name: &str) -> Bound {
         let (files, external) = match spec.starts_with(['.', '/']) {
             true => (self.ts_module(from, spec), false),
             false => self.ts_package(from, spec, name),

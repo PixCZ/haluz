@@ -48,6 +48,7 @@ use crate::resolve::twins::match_ns;
 use crate::resolve::{Confidence, in_module, module_dir_name};
 
 pub(super) use self::dart::dart_combinator;
+pub(super) use self::facts::written_super;
 pub(super) use self::go::go_pkg;
 pub(super) use self::homes::{ANY, DartLib, FileCtx, Homes, LIB};
 pub(super) use self::rust::{alias_home, calls_std, module_homes, names_variant};
@@ -200,6 +201,8 @@ pub(super) struct Only<'a> {
     pub(super) headers: bool,
     /// The twin the query names (`billing.Client.send`): its home, a C++ namespace.
     pub(super) meant: Option<&'a str>,
+    /// The declarations of the owner's twin the query names, when it names one.
+    pub(super) named: Option<&'a [(PathBuf, usize)]>,
     /// Java, C#: what the type name written in file `fi` at a byte means, pinned to its home
     /// (`QuerySession::rule_pin`); `None` when it stays as written.
     pub(super) pin: Option<PinFn<'a>>,

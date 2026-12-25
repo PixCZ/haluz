@@ -230,7 +230,16 @@ impl<'a> Ts<'a> {
         let mut own = HashSet::new();
         if let Some(o) = owner {
             let named: Vec<usize> = (0..self.decls.len())
-                .filter(|d| self.decls[*d].name == o)
+                .filter(|d| {
+                    let d = &self.decls[*d];
+                    let meant = |(f, t): &(usize, usize)| {
+                        let f = self.facts(*f);
+                        let at = f.types[*t].span.start_byte;
+                        only.named
+                            .is_none_or(|v| v.iter().any(|(p, b)| *p == f.path && *b == at))
+                    };
+                    d.name == o && (d.parts.is_empty() || d.parts.iter().any(meant))
+                })
                 .collect();
             for d in named {
                 let t = match self.decls[d].kind {

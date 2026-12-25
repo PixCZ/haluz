@@ -11,10 +11,10 @@ use crate::ir::{
 };
 use crate::lang::java::push_type_use;
 use crate::lang::{
-    bind_typed_params, bound_in, call_at, callback_param_locals, compact_signature, compact_text,
-    constructor_call, find_enclosing_scope, memo_receiver, method_ref, named, named_child_count,
-    no_ws, node_span, node_text, parse_literal, resolve_bounded_type_ref, unwrap_parens,
-    written_params, written_type,
+    bind_typed_params, bound_in, call_at, callback_param_locals, cast_receiver, compact_signature,
+    compact_text, constructor_call, find_enclosing_scope, memo_receiver, method_ref, named,
+    named_child_count, no_ws, node_span, node_text, parse_literal, resolve_bounded_type_ref,
+    unwrap_parens, written_params, written_type,
 };
 
 pub(super) fn extract(tree: &Tree, source: &[u8], facts: &mut FileFacts) {
@@ -1360,7 +1360,7 @@ fn var_pattern_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
         return None;
     }
     let receiver = match rec.child_by_field_name("type") {
-        Some(t) => ReceiverExpr::Cast(normalize_type_name(node_text(t, src))),
+        Some(t) => cast_receiver(t, src),
         None => parse_receiver(is.child_by_field_name("expression")?, src)?,
     };
     Some(TypeSource::field(receiver, node_text(name, src)))
@@ -1736,9 +1736,7 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
                 None => ReceiverExpr::call(receiver, method, arg_count),
             })
         }
-        "cast_expression" | "as_expression" => {
-            cast_type(node).map(|t| ReceiverExpr::Cast(normalize_type_name(node_text(t, src))))
-        }
+        "cast_expression" | "as_expression" => cast_type(node).map(|t| cast_receiver(t, src)),
         // `e with { .. }` has the type of `e`; the initializers come after it.
         "with_expression" => parse_receiver(node.named_child(0)?, src),
         "switch_expression" => switch_value(node, src),
@@ -2294,7 +2292,7 @@ fn arm_value(arm: Node<'_>, value: Node<'_>, src: &[u8]) -> ReceiverExpr {
         .flatten()
         .filter(|(t, _)| t.kind() != "implicit_type" && node_text(*t, src) != "var");
     if let Some((t, d)) = typed {
-        let base = ReceiverExpr::Cast(normalize_type_name(node_text(t, src)));
+        let base = cast_receiver(t, src);
         match parse_receiver(value, src) {
             Some(ReceiverExpr::Ident(i)) if i == node_text(d, src) => return base,
             Some(ReceiverExpr::FieldChain(parts)) if parts[0] == node_text(d, src) => {

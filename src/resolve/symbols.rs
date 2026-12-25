@@ -225,11 +225,11 @@ impl QuerySession {
         self.rule_scan = None;
         self.files_by_name.clear();
         self.files_by_dir.clear();
-        let (mut candidates, exact_types, hierarchy_types) = if let Some(owner) = owner_type {
-            self.owner_candidates(owner, symbol)?
+        let (mut candidates, exact_types, hierarchy_types, kin) = if let Some(owner) = owner_type {
+            self.owner_candidates(raw_query, owner, symbol)?
         } else {
             let candidates = self.symbol_candidates(symbol, arg_types.is_some())?;
-            (candidates, HashSet::new(), HashSet::new())
+            (candidates, HashSet::new(), HashSet::new(), None)
         };
 
         // Go `store.New`, `state.Store`: the bare name's answer, within that package.
@@ -296,7 +296,16 @@ impl QuerySession {
                                 .is_some_and(|n| eq_name(n, owner, ci)))
                         || (sym.owner_type.is_none()
                             && owner_module.as_deref().is_some_and(|m| in_module(path, m)));
-                    if !matches_owner {
+                    // C# local functions and some Java anonymous classes' methods are recorded
+                    // with the class around them, not as `Outer$1`'s: no members a relative of
+                    // it inherits or overrides.
+                    let inner = || {
+                        matches!(facts.lang, LangId::CSharp | LangId::Java)
+                            && !sym_owner.contains('$')
+                            && !eq_name(sym_owner, owner, ci)
+                            && enclosing_function(facts, idx).is_some()
+                    };
+                    if !matches_owner || inner() {
                         continue;
                     }
                 }
@@ -460,6 +469,17 @@ impl QuerySession {
             };
             defs.retain(meant);
             field_defs.retain(meant);
+        }
+        if let Some(kin) = &kin {
+            let related = |d: &MatchedDef| {
+                (d.def.owner_type.as_deref()).is_none_or(|o| {
+                    Some(o) == owner_type
+                        || (self.owner_home(&d.path, o, Some(&d.def.span)))
+                            .is_none_or(|home| kin.may_be(o, &home))
+                })
+            };
+            defs.retain(related);
+            field_defs.retain(related);
         }
         let (mut calls, mut filtered_out, mut unresolved) = self.match_symbol_calls(
             &candidates,
@@ -905,6 +925,7 @@ impl QuerySession {
     /// found by file name (`files_named`), as a content walk would double the query time.
     pub(super) fn owner_candidates(
         &mut self,
+        raw_query: &str,
         owner: &str,
         symbol: &str,
     ) -> Result<OwnerScope, String> {
@@ -1124,6 +1145,14 @@ impl QuerySession {
             down = next_down;
         }
 
+        // The walk above went by name alone.
+        let meant = self.twins(raw_query, owner, symbol).map(|t| t.meant);
+        let kin = self.kin(owner, meant.as_deref(), &hierarchy);
+        if let Some(kin) = &kin {
+            hierarchy.retain(|t| kin.has(t));
+            below.retain(|t| kin.has(t));
+        }
+
         // C#: a base class's method may implement a derived class's interface (§19.6.5).
         let ifaces = self.cs_mapped_interfaces(owner, symbol, &below);
         if !ifaces.is_empty() {
@@ -1255,7 +1284,7 @@ impl QuerySession {
         }
         symbol_candidates.sort();
         symbol_candidates.dedup();
-        Ok((symbol_candidates, exact, hierarchy))
+        Ok((symbol_candidates, exact, hierarchy, kin))
     }
 
     /// The selectors and pipe names Angular decorators in the loaded files give a class.

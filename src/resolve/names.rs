@@ -722,7 +722,13 @@ impl QuerySession {
             return Some((file.to_path_buf(), name.to_string()));
         }
         let lang = facts.lang;
-        let imports = facts.imports.clone();
+        // What a module imports for itself it does not export; JavaScript has forms of
+        // exporting that are not recorded.
+        let exports = &facts.generics.ts_exports;
+        let passes = exports.iter().any(|(_, l)| l == name)
+            || lang == LangId::JavaScript && exports.is_empty();
+        let mut imports = facts.imports.clone();
+        imports.retain(|i| i.local_name != name || passes);
         let local = facts
             .generics
             .ts_exports

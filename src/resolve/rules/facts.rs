@@ -31,7 +31,11 @@ use crate::text::is_ident;
 
 /// Java, C#: supertype `sup` as the header of type `name`, whose text is `body`, writes it with a
 /// qualifier (`Outer.Base`), if it does; type arguments and record components are no supertypes.
-fn written_super<'s>(body: &'s str, name: &str, sup: &str) -> Option<&'s str> {
+pub(in crate::resolve) fn written_super<'s>(
+    body: &'s str,
+    name: &str,
+    sup: &str,
+) -> Option<&'s str> {
     // The first `name` after a declaring keyword, in one pass: a class body can be long.
     let at = (body.match_indices(name))
         .find(|(i, _)| {

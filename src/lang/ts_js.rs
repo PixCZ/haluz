@@ -212,12 +212,16 @@ pub(super) fn walk(
         }
         // `export { RATE } from './calc'`, `export * from './calc'`: the module passes them on.
         "export_statement" if node.child_by_field_name("source").is_some() => {
+            let before = facts.imports.len();
             extract_imports(
                 node,
                 src,
                 &mut facts.imports,
                 facts.lang == LangId::TypeScript,
             );
+            let passed = facts.imports[before..].iter().map(|i| &i.local_name);
+            (facts.generics.ts_exports)
+                .extend(passed.filter(|n| *n != "*").map(|n| (n.clone(), n.clone())));
             return;
         }
         "class_declaration"
@@ -799,7 +803,7 @@ pub(super) fn walk(
                     bin.child_by_field_name("right"),
                 )
                 && l.kind() == "identifier"
-                && r.kind() == "identifier"
+                && matches!(r.kind(), "identifier" | "member_expression")
             {
                 facts.symbols[sym_idx].locals.push(LocalBinding::new(
                     node_text(l, src),
@@ -818,7 +822,7 @@ pub(super) fn walk(
                 {
                     let rest: Vec<String> = ts_union_members(&raw)
                         .into_iter()
-                        .filter(|p| normalize_type_name(p) != tested)
+                        .filter(|p| normalize_type_name(p) != normalize_type_name(tested))
                         .collect();
                     if !rest.is_empty() {
                         facts.symbols[sym_idx].locals.push(bound_in(
@@ -2525,6 +2529,20 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
                 src,
             ))
         }
+        // `[new A(), new B()]`: an array of what it creates.
+        "array" => {
+            let made: Option<Vec<String>> = (named(node).into_iter())
+                .filter(|e| e.kind() != "comment")
+                .map(|e| created_type(Some(e).filter(|e| e.kind() == "new_expression")?, src))
+                .collect();
+            let mut made = made.filter(|v| !v.is_empty())?;
+            made.sort_unstable();
+            made.dedup();
+            Some(TypeSource::Constructed(format!(
+                "Array<{}>",
+                made.join(" | ")
+            )))
+        }
         // Not `Explicit`: a later assignment replaces it.
         k if is_jsx(k) => Some(TypeSource::Receiver(ReceiverExpr::Cast(
             JSX_ELEMENT.to_string(),
@@ -2605,7 +2623,7 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
     match node.kind() {
         // `(o as Storage).m()`, `(<Storage>o).m()`; `(s as any)` keeps the receiver `s`.
         "as_expression" | "type_assertion" => match cast_type(node, src) {
-            Some(t) => Some(ReceiverExpr::Cast(normalize_type_name(&t))),
+            Some(t) => Some(ReceiverExpr::Cast(t)),
             None => named(node)
                 .into_iter()
                 .find(|c| c.kind() != "type_arguments")
@@ -2614,6 +2632,13 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
         "satisfies_expression" | "non_null_expression" => node
             .named_child(0)
             .and_then(|inner| parse_receiver(inner, src)),
+        "ternary_expression" => either_receiver(node, "consequence", "alternative", src),
+        "binary_expression"
+            if (node.child_by_field_name("operator"))
+                .is_some_and(|o| matches!(o.kind(), "??" | "||")) =>
+        {
+            either_receiver(node, "left", "right", src)
+        }
         // `xs[0].m()`: digit index keeps the position for tuples; string literal keeps quoted key
         // for index signatures / properties; other indices read the collection.
         "subscript_expression" => {
@@ -2656,6 +2681,8 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
                     | "non_null_expression"
                     | "subscript_expression"
                     | "await_expression"
+                    | "ternary_expression"
+                    | "binary_expression"
             ) {
                 let obj = node.child_by_field_name("object")?;
                 let prop = node_text(node.child_by_field_name("property")?, src);
@@ -2700,6 +2727,15 @@ fn parse_receiver_uncached(node: Node<'_>, src: &[u8]) -> Option<ReceiverExpr> {
         k if is_jsx(k) => Some(ReceiverExpr::Cast(JSX_ELEMENT.to_string())),
         _ => None,
     }
+}
+
+/// `(c ? a : b).m()`, `(a ?? b).m()`: either value, neither known without the other.
+fn either_receiver(node: Node<'_>, a: &str, b: &str, src: &[u8]) -> Option<ReceiverExpr> {
+    let side = |f: &str| {
+        let of = parse_receiver(node.child_by_field_name(f)?, src)?;
+        Some(Arc::new(of))
+    };
+    Some(ReceiverExpr::Either(side(a)?, side(b)?))
 }
 
 fn parse_args(args: Node<'_>, src: &[u8], ts: bool) -> Vec<ArgExpr> {

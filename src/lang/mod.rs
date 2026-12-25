@@ -1712,6 +1712,15 @@ pub fn written_type(n: Node<'_>, src: &[u8]) -> String {
     }
 }
 
+/// A cast's type as written, with its qualifier and type arguments (Java `A & B`: the first).
+pub fn cast_receiver(n: Node<'_>, src: &[u8]) -> ReceiverExpr {
+    let text = node_text(n, src).trim();
+    ReceiverExpr::Cast(match text.contains('&') {
+        true => normalize_type_name(text),
+        false => text.to_string(),
+    })
+}
+
 /// Resolves a generic type parameter (e.g. `D` in `<D extends JRDataSource>`) to its upper bound.
 pub fn resolve_bounded_type_ref(raw: &str, bounds: &HashMap<String, String>) -> TypeRef {
     let norm = normalize_type_name(raw);
