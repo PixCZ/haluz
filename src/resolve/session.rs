@@ -65,7 +65,7 @@ const GO_STD: &[&str] = &[
 ];
 
 /// The pin of each type name by file, start of the innermost type around it, and name.
-type PinMemo = HashMap<(usize, Option<(usize, bool)>, String), Option<String>>;
+type PinMemo = HashMap<(usize, Option<(usize, bool)>, Option<usize>, String), Option<String>>;
 
 /// A call the rules answer: its file and index among its calls, the label and the reason.
 pub(super) type RuleRow = (PathBuf, usize, Confidence, String);
@@ -948,14 +948,17 @@ impl QuerySession {
                 if ctx.get(fi).is_some_and(|c| c.external.contains(tok)) {
                     return Some(format!("{tok}@{}", rules::LIB));
                 }
-                // The answer depends on `at` only by the innermost type around it, and whether
-                // it is the type's own start (its header is read outside it).
+                // The answer depends on `at` only by the innermost type around it, whether it is
+                // the type's own start (its header is read outside it), and Java's local classes.
                 let f = facts.get(fi)?.0;
                 let around = (f.types.iter())
                     .filter(|t| t.span.start_byte <= at && at < t.span.end_byte)
                     .map(|t| (t.span.start_byte, t.span.start_byte == at))
                     .max();
-                let key = (fi, around, tok.to_string());
+                let local = (lang == LangId::Java)
+                    .then(|| self.java_local(f, tok, at))
+                    .flatten();
+                let key = (fi, around, local, tok.to_string());
                 let hit = (pins.try_borrow().ok()).and_then(|m| m.get(&key).cloned());
                 if let Some(hit) = hit {
                     return hit;
@@ -1215,12 +1218,7 @@ impl QuerySession {
             // through the facts it is given (a Rust holder scan adds `p` itself anyway).
             if let Some(f) = self.files.remove(p) {
                 // `type A = Order` (a path of one segment) names what its target names here.
-                // Java: `import org.slf4j.Logger;` names no `Logger` of the repository's.
-                let java = f.lang == LangId::Java;
-                let used = |i: &&Import| {
-                    i.local_name != "*"
-                        && (i.module_path.contains("::") || java && i.module_path.contains('.'))
-                };
+                let used = |i: &&Import| i.local_name != "*" && i.module_path.contains("::");
                 for im in f.imports.iter().filter(used) {
                     let root = im.module_path.split("::").next().unwrap_or("");
                     if matches!(root, "std" | "core" | "alloc")

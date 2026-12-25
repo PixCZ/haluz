@@ -7,9 +7,9 @@ use tree_sitter::Node;
 
 use crate::ir::{
     ArgExpr, CallSite, Decl, FieldDef, FileFacts, Import, LocalBinding, MOD_DEFAULT, MOD_NO_BODY,
-    MOD_PRIVATE, MOD_PROTECTED, MOD_PUBLIC, MOD_STATIC, ParamDef, ReceiverExpr, Span, SymbolDef,
-    SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, TypeUse, normalize_type_name,
-    split_top_level,
+    MOD_PRIVATE, MOD_PROTECTED, MOD_PUBLIC, MOD_STATIC, ParamDef, PrimitiveType, ReceiverExpr,
+    Span, SymbolDef, SymbolKind, TypeDef, TypeKind, TypeRef, TypeSource, TypeUse,
+    normalize_type_name, split_top_level,
 };
 use crate::lang::{
     bind_typed_params, bound_in, call_at, callback_param_locals, cast_receiver, compact_signature,
@@ -1959,7 +1959,7 @@ fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
         "cast_expression" => node
             .child_by_field_name("type")
             .map(|t| TypeSource::Explicit(TypeRef::from_raw(node_text(t, src)))),
-        _ => parse_literal(node).map(TypeSource::Literal),
+        _ => java_literal(node, src).map(TypeSource::Literal),
     }
 }
 
@@ -2384,6 +2384,16 @@ fn parse_args(args: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
             node_text(arg.child_by_field_name("name")?, src),
             named_child_count(arg.child_by_field_name("arguments")),
         )),
-        _ => None,
+        _ => java_literal(arg, src).map(ArgExpr::Literal),
+    })
+}
+
+/// JLS 3.10.1, 3.10.2: `5L` is a `long`, a real number without `f` a `double`.
+fn java_literal(node: Node<'_>, src: &[u8]) -> Option<PrimitiveType> {
+    let ends = |c: [char; 2]| node_text(node, src).ends_with(c);
+    Some(match parse_literal(node)? {
+        PrimitiveType::Int if ends(['l', 'L']) => PrimitiveType::Long,
+        PrimitiveType::Float if !ends(['f', 'F']) => PrimitiveType::Double,
+        p => p,
     })
 }

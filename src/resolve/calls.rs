@@ -988,7 +988,7 @@ impl QuerySession {
                 .filter(|(f, s)| f.lang == lang && admissible(s.kind) && s.name == symbol)
         };
         let make = |f: &FileFacts, s: &SymbolDef| CsOverload {
-            def: s.clone(),
+            def: args::cs_unaliased(f, s).into_owned(),
             queried: defs
                 .iter()
                 .any(|d| d.path == f.path && d.def.span == s.span),
@@ -1223,6 +1223,10 @@ impl QuerySession {
                     }),
                     Some(recv) => {
                         self.resolve_receiver_type(&facts, r, recv, 0)
+                            .map(|(ty, how)| match self.inherited_from(&ty, symbol) {
+                                Some(up) => (up, format!("{how}, inherited by {}", shown(&ty))),
+                                None => (ty, how),
+                            })
                             .and_then(|(ty, how)| {
                                 let base = normalize_type_name(&ty);
                                 let pin = pin_of(&ty);
@@ -1362,6 +1366,47 @@ impl QuerySession {
                 calls.push(self.match_at(path, r, enclosing, confidence, reason));
             }
         }
+    }
+
+    /// The nearest type above `ty` that declares `symbol`, pinned; `None` when `ty` does itself,
+    /// or nothing above it.
+    fn inherited_from(&mut self, ty: &str, symbol: &str) -> Option<String> {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut todo = std::collections::VecDeque::from([ty.to_string()]);
+        while let Some(ty) = todo.pop_front() {
+            if pin_of(&ty) == Some(LIBRARY) || !seen.insert(ty.clone()) {
+                continue;
+            }
+            let base = normalize_type_name(&ty);
+            let home = pin_of(&ty).filter(|p| !is_marker(p));
+            let declares = self.named_members(symbol).any(|(f, s)| {
+                let ci = f.lang.is_case_insensitive();
+                eq_name(&s.name, symbol, ci)
+                    && (s.owner_type.as_deref()).is_some_and(|o| eq_name(o, &base, ci))
+                    && home.is_none_or(|p| self.in_home(&f.path, &base, Some(&s.span), p))
+            });
+            if declares {
+                return (seen.len() > 1).then_some(ty);
+            }
+            if self.named_type_defs(&base).is_empty() {
+                let files = self.files_named(&base);
+                self.load_files_parallel(&files);
+            }
+            for (f, t) in self.named_type_defs(&base) {
+                let ours = |p| self.in_home(&f.path, &base, Some(&t.span), p);
+                if !home.is_none_or(ours) {
+                    continue;
+                }
+                let src = self.sources.get(&f.path).map_or("", String::as_str);
+                let text = rules::type_source(src, t);
+                todo.extend(t.supertypes.iter().map(|sup| {
+                    let raw = rules::written_super(text, &t.name, sup).unwrap_or(sup);
+                    let name = resolve_import_alias(f, sup);
+                    self.pin(f, raw, name, Some(t.span.start_byte))
+                }));
+            }
+        }
+        None
     }
 
     /// Reads and writes of a field query's member (`s.name`, `this.name`, `a.b.name`,

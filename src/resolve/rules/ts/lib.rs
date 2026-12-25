@@ -200,7 +200,9 @@ pub(super) fn boxed_name(n: &str) -> &str {
 
 pub(super) fn literal(p: PrimitiveType) -> Ty {
     match p {
-        PrimitiveType::Int | PrimitiveType::Float => named("number"),
+        PrimitiveType::Int | PrimitiveType::Long | PrimitiveType::Float | PrimitiveType::Double => {
+            named("number")
+        }
         PrimitiveType::String | PrimitiveType::Char => named("string"),
         PrimitiveType::Bool => named("boolean"),
         PrimitiveType::Null => Ty::Nil,

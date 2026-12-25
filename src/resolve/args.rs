@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::ir::{MOD_EXPLICIT, MOD_INTERNAL, MOD_PROTECTED, MOD_PUBLIC, cs_delegate_sig};
+use std::borrow::Cow;
 
 impl QuerySession {
     pub(super) fn match_call_args(
@@ -99,8 +100,7 @@ impl QuerySession {
             return None;
         }
         // `resolve_arg_type` returns `PrimitiveType::canonical_name`: `string` -> `String`,
-        // `bool` -> `boolean`; a floating literal reads `float` (the extractor does not tell
-        // `1.0` from `1.0f`).
+        // `bool` -> `boolean`.
         let norm = |s: &str| match normalize_type_name(s).as_str() {
             "string" => "String".to_string(),
             "bool" => "boolean".to_string(),
@@ -124,9 +124,8 @@ impl QuerySession {
             (true, false) => Some(
                 loose
                     && java_boxed(a).is_some_and(|b| {
-                        b == p
-                            || matches!(p, "Object" | "Serializable" | "Comparable")
-                            || (p == "Number" && a != "boolean" && a != "char")
+                        let sups = JAVA_SUPERS.iter().find(|(n, _)| *n == b);
+                        b == p || p == "Object" || sups.is_some_and(|(_, s)| s.contains(&p))
                     }),
             ),
             (false, true) => Some(loose && java_unboxed(a).is_some_and(|u| java_widens(u, p))),
@@ -139,6 +138,7 @@ impl QuerySession {
                     Some(sups.contains(&p))
                 } else if self.is_unrelated_unknown(a, p)
                     || (JAVA_OPEN.contains(&p) && self.files_declaring(a).is_empty())
+                    || self.java_extends_outside(a, p)
                 {
                     None
                 } else {
@@ -146,6 +146,13 @@ impl QuerySession {
                 }
             }
         }
+    }
+
+    /// Whether type `a` of the repository has a supertype that is not loaded, through which it may
+    /// be a `p`: `class Names extends ArrayList<String>` is a `List`. No type extends a final one.
+    fn java_extends_outside(&self, a: &str, p: &str) -> bool {
+        let closed = JAVA_SUPERS.iter().any(|(n, _)| *n == p) && !JAVA_OPEN.contains(&p);
+        !closed && self.files_declaring(p).is_empty() && self.cs_subtype(a, p).is_none()
     }
 
     /// Whether an argument of `call` whose type its text gives (a literal, `new T()`) converts to
@@ -713,6 +720,31 @@ pub(super) fn cs_declaring(s: &SymbolDef) -> Option<&str> {
     s.trait_name.as_deref().or(s.owner_type.as_deref())
 }
 
+/// `s` of file `f` with the types its parameters name by a `using X = Ns.T;` alias.
+pub(super) fn cs_unaliased<'s>(f: &FileFacts, s: &'s SymbolDef) -> Cow<'s, SymbolDef> {
+    let alias = |t: &TypeRef| {
+        let bare = normalize_type_name(&t.raw);
+        (f.lang == LangId::CSharp)
+            .then_some(&f.imports)?
+            .iter()
+            .find(|i| {
+                i.local_name == bare
+                    && i.local_name != i.original_name
+                    && t.raw.starts_with(bare.as_str())
+            })
+    };
+    let mut out = Cow::Borrowed(s);
+    for (i, p) in s.params.iter().enumerate() {
+        if let Some(t) = &p.type_ref
+            && let Some(a) = alias(t)
+        {
+            let raw = format!("{}{}", a.module_path, &t.raw[a.local_name.len()..]);
+            out.to_mut().params[i].type_ref = Some(TypeRef::from_raw(&raw));
+        }
+    }
+    out
+}
+
 /// One C# overload a signature query (`Ov.F(A)`) competes among.
 #[derive(Clone)]
 pub(super) struct CsOverload {
@@ -1198,7 +1230,7 @@ impl QuerySession {
         if cs_private(g, s) && !within_type(facts, call, cs_declaring(s)) {
             return Some(false);
         }
-        match self.cs_fit(call, s, types) {
+        match self.cs_fit(call, &cs_unaliased(g, s), types) {
             Some(fit) => fit.sure.then_some(true),
             None => Some(false),
         }

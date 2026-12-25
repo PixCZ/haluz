@@ -20471,6 +20471,234 @@ end
         ],
         checks: &[Has("Alpha.Repo.Save", "// global-using", "probable")],
     },
+    // `beta.Order`, which the import names, is read though only `alpha.Order` was: the chain goes
+    // on through what its method returns.
+    Case {
+        lang: "java-import-of-an-unread-twin",
+        files: &[
+            (
+                "alpha/Item.java",
+                "package alpha;\npublic class Item {\n    public Repo load(Item p0) { return null; }\n}\n",
+            ),
+            (
+                "alpha/Repo.java",
+                "package alpha;\npublic class Repo {\n}\n",
+            ),
+            (
+                "alpha/Order.java",
+                "package alpha;\npublic class Order {\n    public Item order;\n    public Item item;\n    public Item get() { return order; }\n}\n",
+            ),
+            (
+                "beta/Order.java",
+                "package beta;\npublic class Order extends alpha.Repo {\n    public static alpha.Order find() { return null; }\n    public alpha.Order inst() { return null; }\n}\n",
+            ),
+            (
+                "app/User1.java",
+                "import beta.Order;\nimport alpha.Item;\npublic class User1 {\n    public void run2(Order p) {\n        Order.find().order.load(new Item()); // static-order\n        Order.find().item.load(new Item()); // static-item\n        Order.find().get().load(new Item()); // static-get\n        p.inst().order.load(new Item()); // inst-order\n        alpha.Order o = Order.find();\n        o.order.load(new Item()); // local-order\n    }\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("alpha.Item.load", "// static-order", "exact"),
+            Has("alpha.Item.load", "// static-item", "exact"),
+            Has("alpha.Item.load", "// static-get", "exact"),
+            Has("alpha.Item.load", "// inst-order", "exact"),
+            Has("alpha.Item.load", "// local-order", "exact"),
+        ],
+    },
+    // A method group of a value whose class inherits the method, and one it overrides.
+    Case {
+        lang: "cs-method-group-of-a-subclass",
+        files: &[
+            (
+                "Order.cs",
+                "namespace Alpha;\npublic class Order {\n    public virtual void Load() {}\n}\n",
+            ),
+            (
+                "Repo.cs",
+                "namespace Alpha;\npublic class Repo : Order {}\n",
+            ),
+            (
+                "Own.cs",
+                "namespace Alpha;\npublic class Own : Order {\n    public new void Load() {}\n}\n",
+            ),
+            (
+                "Use.cs",
+                "using System;\nusing ARepo = Alpha.Repo;\nclass Use {\n    void Go(Alpha.Repo p, ARepo q, Alpha.Own o) {\n        Action a = p.Load; // sub\n        Run(q.Load); // alias\n        Action b = o.Load; // hidden\n    }\n    void Run(Action a) {}\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("Alpha.Order.Load", "// sub", "exact"),
+            Has("Alpha.Order.Load", "// alias", "exact"),
+            Has("Alpha.Order.Load", "// hidden", "hierarchy"),
+        ],
+    },
+    // A parameter's type written by an alias of its file takes a subclass of the type it names.
+    Case {
+        lang: "cs-parameter-type-by-alias",
+        files: &[
+            (
+                "Item.cs",
+                "namespace Alpha;\npublic class Item {\n    public static Repo Next(Item p) => null;\n}\npublic class Repo : Item {}\n",
+            ),
+            (
+                "Repo.cs",
+                "using ARepo = Alpha.Repo;\nnamespace Beta {\n    public class Repo : Alpha.Item {\n        public virtual int Next(ARepo p) => 0;\n    }\n    public class Item : Alpha.Repo {}\n}\n",
+            ),
+            (
+                "Use.cs",
+                "class Use {\n    void Go(Beta.Item p, Beta.Repo r) {\n        r.Next(p); // by-alias\n    }\n}\n",
+            ),
+        ],
+        checks: &[Has("Beta.Repo.Next", "// by-alias", "exact")],
+    },
+    // JLS 3.10: `3.0` is a `double`, `5L` a `long`: they box to a `Double`, a `Long`.
+    Case {
+        lang: "java-literal-widths",
+        files: &[
+            (
+                "p/A.java",
+                "package p;\nclass A {\n    void real(Double d) {}\n    void whole(Long l) {}\n    void tag(java.lang.constant.Constable c) {}\n}\nclass B extends A {}\n",
+            ),
+            (
+                "p/U.java",
+                "package p;\nclass U {\n    void go(B b) {\n        b.real(3.0); // real\n        b.whole(5L); // whole\n        b.tag(1); // tag\n    }\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("A.real", "// real", "exact"),
+            Has("A.whole", "// whole", "exact"),
+            Has("A.tag", "// tag", "exact"),
+        ],
+    },
+    // A class of the repository that extends a library class may be any library interface.
+    Case {
+        lang: "java-library-supertypes-of-an-argument",
+        files: &[
+            (
+                "p/A.java",
+                "package p;\nimport java.util.*;\nclass A {\n    void all(List<String> l) {}\n    void text(String s) {}\n}\nclass B extends A {\n    void text(Names n) {}\n}\nclass Names extends ArrayList<String> {}\n",
+            ),
+            (
+                "p/U.java",
+                "package p;\nclass U {\n    void go(B b) {\n        b.all(new Names()); // all\n        b.text(new Names()); // names\n    }\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("A.all", "// all", "exact"),
+            Not("A.text", "// names", ""),
+        ],
+    },
+    // JLS 6.3: a local class is seen in its method only, and is no member of the class around it.
+    Case {
+        lang: "java-local-class",
+        files: &[
+            (
+                "p/Node.java",
+                "package p;\nclass Node {\n    void go() {}\n}\n",
+            ),
+            (
+                "p/Loc.java",
+                "package p;\nclass Loc {\n    void a() {\n        Node early = null;\n        early.go(); // early\n        class Node { void go() {} }\n        new Node().go(); // local\n    }\n    void b(Node n) {\n        n.go(); // package\n    }\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("p.Node.go", "// package", "exact"),
+            Has("p.Node.go", "// early", "exact"),
+            Not("p.Node.go", "// local", ""),
+            Has("Loc.Node.go", "// local", "exact"),
+            Not("Loc.Node.go", "// package", ""),
+        ],
+    },
+    // `e.Fake`, a file of its own, is read though the repository's other `Fake`s are nested ones.
+    Case {
+        lang: "java-top-level-type-beside-nested-twins",
+        files: &[
+            (
+                "m/Op.java",
+                "package m;\npublic interface Op {\n    String getName();\n}\n",
+            ),
+            (
+                "m/Meta.java",
+                "package m;\npublic interface Meta extends Op {}\n",
+            ),
+            (
+                "e/Fake.java",
+                "package e;\npublic class Fake extends Abs {}\n",
+            ),
+            (
+                "e/Abs.java",
+                "package e;\npublic class Abs {\n    public m.Op getMetadata() { return null; }\n}\n",
+            ),
+            (
+                "e/T1.java",
+                "package e;\nclass T1 {\n    static class Fake {\n        m.Meta getMetadata() { return null; }\n    }\n    void q(Fake f) {\n        f.getMetadata().getName(); // nested\n    }\n}\n",
+            ),
+            (
+                "e/T2.java",
+                "package e;\nclass T2 {\n    static class Fake {\n        m.Meta getMetadata() { return null; }\n    }\n}\n",
+            ),
+            (
+                "g/Gc.java",
+                "package g;\nimport e.*;\nclass Gc {\n    void a(Fake f) {\n        f.getMetadata().getName(); // star\n    }\n}\n",
+            ),
+            (
+                "g/Gi.java",
+                "package g;\nimport e.Fake;\nclass Gi {\n    void a(Fake f) {\n        f.getMetadata().getName(); // import\n    }\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("Op.getName", "// star", "exact"),
+            Has("Op.getName", "// import", "exact"),
+        ],
+    },
+    // A package whose directories leave out its start, as Kotlin's may.
+    Case {
+        lang: "java-package-in-a-short-directory",
+        files: &[
+            (
+                "src/a/Foo.java",
+                "package com.acme.a;\npublic class Foo {\n    public static class Builder {\n        public void build() {}\n    }\n}\n",
+            ),
+            (
+                "src/b/Mid.java",
+                "package com.acme.b;\npublic class Mid extends com.acme.a.Foo {}\n",
+            ),
+            (
+                "src/c/Builder.java",
+                "package com.acme.c;\npublic class Builder {\n    public void build() {}\n}\n",
+            ),
+            (
+                "src/c/Leaf.java",
+                "package com.acme.c;\nclass Leaf extends com.acme.b.Mid {\n    void y(Builder b) {\n        b.build(); // inherited\n    }\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("Foo.Builder.build", "// inherited", "exact"),
+            Not("c.Builder.build", "// inherited", ""),
+        ],
+    },
+    // §15.2.3: a type parameter hides the types of its name.
+    Case {
+        lang: "cs-type-parameter-named-as-a-type",
+        files: &[
+            (
+                "A.cs",
+                "namespace Alpha;\npublic class Thing {\n    public void Save() {}\n}\n",
+            ),
+            (
+                "B.cs",
+                "namespace Beta;\npublic class Thing {\n    public void Save() {}\n}\n",
+            ),
+            (
+                "U.cs",
+                "namespace Alpha;\nclass Gx<Thing> where Thing : Beta.Thing {\n    void R(Thing t) {\n        t.Save(); // parameter\n    }\n}\n",
+            ),
+        ],
+        checks: &[
+            Has("Alpha.Thing.Save", "// parameter", "probable"),
+            Has("Beta.Thing.Save", "// parameter", "probable"),
+        ],
+    },
     // A class declared in a method overrides like any other.
     Case {
         lang: "java-local-class-overrides",

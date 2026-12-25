@@ -870,7 +870,11 @@ impl SymbolKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrimitiveType {
     Int,
+    /// Java `5L`; elsewhere an integer of any width is an `Int`.
+    Long,
     Float,
+    /// Java `1.0`; elsewhere a real number of any width is a `Float`.
+    Double,
     String,
     Bool,
     Char,
@@ -881,7 +885,9 @@ impl PrimitiveType {
     pub fn canonical_name(self) -> &'static str {
         match self {
             PrimitiveType::Int => "int",
+            PrimitiveType::Long => "long",
             PrimitiveType::Float => "float",
+            PrimitiveType::Double => "double",
             PrimitiveType::String => "string",
             PrimitiveType::Bool => "bool",
             PrimitiveType::Char => "char",

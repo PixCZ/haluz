@@ -150,7 +150,7 @@ fn key_segment(s: &str) -> String {
 
 /// The written spelling of `name` in the type text `raw`: its qualifier and local name
 /// (`legacy.User` -> `legacy`, `User`; `LegacyUser`, an alias, as is). Plain `name` if absent.
-fn written_parts(facts: &FileFacts, raw: &str, name: &str) -> (Option<String>, String) {
+pub(super) fn written_parts(facts: &FileFacts, raw: &str, name: &str) -> (Option<String>, String) {
     let ci = facts.lang.is_case_insensitive();
     let alias_of = |local: &str| {
         facts
@@ -924,6 +924,15 @@ impl QuerySession {
     /// namespace outward, a namespace's own `using`s after its types; then the global namespace
     /// and the file's `using`s.
     fn cs_home(&self, f: &FileFacts, name: &str, cands: &[String], at: usize) -> Option<String> {
+        // §15.2.3: a type's own parameter `class Box<Thing>` hides every type of that name.
+        let hides = |t: &TypeDef| {
+            (t.span.start_byte..t.span.end_byte).contains(&at)
+                && (f.generics.params.iter())
+                    .any(|(n, ps)| *n == t.name && ps.iter().any(|p| p == name))
+        };
+        if f.types.iter().any(hides) {
+            return None;
+        }
         let src = self.sources.get(&f.path).map_or("", String::as_str);
         // As `cs_space` places a definition a diff removed.
         let last = f.generics.cs_spaces.last().filter(|_| at >= usize::MAX / 2);
@@ -1003,19 +1012,8 @@ impl QuerySession {
         if resolved.is_empty() || !resolved.chars().all(is_ident_dollar) {
             return resolved;
         }
-        // JLS 6.5.5.2: `java.lang.Thread` is the type of package `java.lang`; a repo type of the
-        // same simple name declared elsewhere (a member type `Main.Thread`) is not it.
         if names::code_lang(facts.lang) == LangId::Java
-            && let (Some(q), _) = written_parts(facts, raw, &resolved)
-            && q.starts_with(|c: char| c.is_ascii_lowercase())
-            && let Some(e) = self.named_types.get(&fold_case(&resolved))
-            && !e.entries.is_empty()
-            && e.entries.iter().all(|(p, j, _, _)| {
-                self.type_home(p, *j)
-                    .is_none_or(|h| q != h && !q.starts_with(&format!("{h}.")))
-            })
-            // `a.Sub.Builder`, inherited from another class.
-            && (self.java_home(facts, Some(&q), &resolved, at)).is_none_or(|h| h == LIBRARY)
+            && self.java_elsewhere(facts, raw, &resolved, at)
         {
             return format!("{LIBRARY}.{resolved}");
         }
