@@ -214,6 +214,7 @@ fn member_value(
     for name in names {
         if let Some(owner) = &mut owner {
             owner.fields.push(FieldDef {
+                written: None,
                 init: init.clone(),
                 name: name.clone(),
                 type_ref: type_ref.clone(),

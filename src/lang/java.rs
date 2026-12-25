@@ -1807,16 +1807,22 @@ fn extract_fields(
     let type_ref = node
         .child_by_field_name("type")
         .map(|t| resolve_bounded_type_ref(node_text(t, src), type_bounds));
+    let written = (node.child_by_field_name("type"))
+        .map(|t| node_text(t, src).to_string())
+        .filter(|t| type_ref.as_ref().is_some_and(|r| r.raw != *t));
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         if child.kind() == "variable_declarator"
             && let Some(name_node) = child.child_by_field_name("name")
         {
-            fields.push(FieldDef::new(
-                node_text(name_node, src),
-                type_ref.clone(),
-                node_span(child),
-            ));
+            fields.push(FieldDef {
+                written: written.clone(),
+                ..FieldDef::new(
+                    node_text(name_node, src),
+                    type_ref.clone(),
+                    node_span(child),
+                )
+            });
         }
     }
 }

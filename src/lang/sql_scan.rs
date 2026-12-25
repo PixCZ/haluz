@@ -943,6 +943,7 @@ impl<'a> Scan<'a> {
         (self.items(open + 1, close).into_iter())
             .filter(|&(a, _)| self.is_column(a))
             .map(|(a, b)| FieldDef {
+                written: None,
                 init: None,
                 name: unquote_ident(&self.slice(a, a)),
                 type_ref: self.type_at(a + 1, b),

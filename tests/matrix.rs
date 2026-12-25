@@ -19906,6 +19906,74 @@ struct Screen: View {
             NoOut("eg", "lib/m.dart: Order"),
         ],
     },
+    // Java: a field typed by its class's type parameter is what the subclass binds it to.
+    Case {
+        lang: "java-inherited-field-of-a-type-parameter",
+        files: &[
+            (
+                "src/p/dao/BaseDao.java",
+                "package p.dao;\nimport lib.BaseMapper;\npublic abstract class BaseDao<E, M extends BaseMapper<E>> {\n    protected M mapper;\n    protected E entity;\n    public M getMapper() { return mapper; }\n    void own() { mapper.selectAll(); }\n}\n",
+            ),
+            (
+                "src/p/dao/MidDao.java",
+                "package p.dao;\nimport p.m.Session;\nimport lib.BaseMapper;\npublic class MidDao<M extends BaseMapper<Session>> extends BaseDao<Session, M> { }\n",
+            ),
+            (
+                "src/p/dao/SessionDao.java",
+                "package p.dao;\nimport p.m.Session;\nimport p.m.SessionMapper;\npublic class SessionDao extends BaseDao<Session, SessionMapper> {\n    void a() { mapper.byUser(1); }\n    void b() { this.mapper.byUser(2); }\n    void c() { getMapper().byUser(3); }\n    void d() { entity.close(); }\n    void e() { mapper.selectById(4); }\n}\n",
+            ),
+            (
+                "src/p/dao/LeafDao.java",
+                "package p.dao;\nimport p.m.OtherMapper;\npublic class LeafDao extends MidDao<OtherMapper> {\n    void f() { mapper.byUser(5); }\n    void g(SessionDao s) { s.mapper.byUser(6); s.entity.close(); }\n}\n",
+            ),
+            (
+                "src/p/m/Session.java",
+                "package p.m;\npublic class Session { public void close() {} }\n",
+            ),
+            (
+                "src/p/m/SessionMapper.java",
+                "package p.m;\nimport lib.BaseMapper;\npublic interface SessionMapper extends BaseMapper<Session> { void byUser(int id); }\n",
+            ),
+            (
+                "src/p/m/OtherMapper.java",
+                "package p.m;\nimport lib.BaseMapper;\npublic interface OtherMapper extends BaseMapper<String> { void byUser(int id); }\n",
+            ),
+        ],
+        checks: &[
+            Has(
+                "SessionMapper.byUser",
+                "{ mapper.byUser(1)",
+                "exact: SessionMapper",
+            ),
+            Has(
+                "SessionMapper.byUser",
+                "this.mapper.byUser(2)",
+                "exact: SessionMapper",
+            ),
+            Has(
+                "SessionMapper.byUser",
+                "s.mapper.byUser(6)",
+                "exact: SessionMapper",
+            ),
+            Not("SessionMapper.byUser", "mapper.byUser(5)", ""),
+            Has(
+                "OtherMapper.byUser",
+                "mapper.byUser(5)",
+                "exact: OtherMapper",
+            ),
+            Not("OtherMapper.byUser", "mapper.byUser(1)", ""),
+            Out(
+                "src/p/dao/SessionDao.java a",
+                "SessionMapper.java: byUser():3",
+            ),
+            Out(
+                "src/p/dao/SessionDao.java e",
+                "- SessionMapper.selectById()",
+            ),
+            Out("src/p/dao/LeafDao.java f", "OtherMapper.java: byUser():3"),
+            Out("BaseDao.own", "- BaseMapper.selectAll()"),
+        ],
+    },
     // C++: a repository's own `begin()` gives no iterator, its `create()` no smart pointer.
     Case {
         lang: "cpp-callee-own-names",

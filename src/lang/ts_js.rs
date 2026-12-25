@@ -352,6 +352,7 @@ pub(super) fn walk(
                                 // `scene: App["scene"]`: the type of `App`'s field.
                                 if let Some(init) = ann.and_then(|t| indexed_access(t, src)) {
                                     fields.push(FieldDef {
+                                        written: None,
                                         init: Some(init),
                                         name: node_text(fname, src).to_string(),
                                         type_ref: None,
@@ -363,6 +364,7 @@ pub(super) fn walk(
                                     .map(|t| TypeRef::from_raw(strip_type_colon(node_text(t, src))))
                                     .or_else(|| value.and_then(|v| constructed_type(v, src)));
                                 fields.push(FieldDef {
+                                    written: None,
                                     // Kept with an inferred `type_ref` too: a later assignment of
                                     // another value makes the field's type unknown.
                                     init: value
@@ -387,6 +389,7 @@ pub(super) fn walk(
                         "method_definition" if is_accessor(member, "get") => {
                             if let Some(n) = member.child_by_field_name("name") {
                                 fields.push(FieldDef {
+                                    written: None,
                                     // `get log() { return this.s.get(); }`: typed by its return.
                                     init: member
                                         .child_by_field_name("body")
@@ -694,6 +697,7 @@ pub(super) fn walk(
                             f.init = Some(all);
                         }
                         None => td.fields.push(FieldDef {
+                            written: None,
                             init: Some(source),
                             name: name.to_string(),
                             type_ref,

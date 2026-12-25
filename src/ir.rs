@@ -787,6 +787,8 @@ pub struct Import {
 pub struct FieldDef {
     pub name: String,
     pub type_ref: Option<TypeRef>,
+    /// Java: the type as written (`M`) where `type_ref` holds that type parameter's bound.
+    pub written: Option<String>,
     pub span: Span,
     /// An untyped field's initializer (`svc = inject(UserService)`, `x = makeX()`), resolved in
     /// the declaring class when the field's type is asked for.
@@ -1467,6 +1469,7 @@ impl FieldDef {
         Self {
             name: name.into(),
             type_ref,
+            written: None,
             span,
             init: None,
         }

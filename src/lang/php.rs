@@ -119,6 +119,7 @@ pub(super) fn walk(
                                 && let Some(n) = el.named_child(0)
                             {
                                 fields.push(FieldDef {
+                                    written: None,
                                     init: el.named_child(1).and_then(|v| infer_expr_source(v, src)),
                                     name: node_text(n, src).to_string(),
                                     type_ref: tr.clone(),

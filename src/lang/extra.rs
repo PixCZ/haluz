@@ -987,6 +987,7 @@ pub(super) fn walk_swift(
                     swift_members(m, src, &tname)
                         .into_iter()
                         .map(|(n, t)| FieldDef {
+                            written: None,
                             init: None,
                             name: n,
                             type_ref: t,
@@ -1962,6 +1963,7 @@ fn dart_fields(decl: Node<'_>, src: &[u8], out: &mut Vec<FieldDef>) {
                 .filter(|_| type_ref.is_none())
                 .and_then(|v| dart_infer(v, src));
             out.push(FieldDef {
+                written: None,
                 init,
                 name: node_text(name, src).to_string(),
                 type_ref,
@@ -2832,6 +2834,7 @@ pub(super) fn walk_zig(
                         && let Some(fn_node) = ch.child_by_field_name("name")
                     {
                         fields.push(FieldDef {
+                            written: None,
                             init: None,
                             name: node_text(fn_node, src).to_string(),
                             // An enum value `.red` is a `Color`.

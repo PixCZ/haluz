@@ -1597,9 +1597,13 @@ impl<'a> Builder<'a> {
                     if self.nominal {
                         self.at = fd.span.start_byte;
                     }
-                    let ty = self.t(&tr.raw);
+                    // Java: `M mapper` of `Dao<M extends Base>` is the bound, and what a subclass
+                    // binds `M` to (as a method's `written_return`).
+                    for w in std::iter::once(&tr.raw).chain(&fd.written) {
+                        let ty = self.t(w);
+                        self.i.field.push((tn, name, ty));
+                    }
                     self.at = head;
-                    self.i.field.push((tn, name, ty));
                 } else if let Some(init) = &fd.init {
                     let v = self.source(init, top, fd.span.start_byte);
                     self.i.field_init.push((tn, name, v));

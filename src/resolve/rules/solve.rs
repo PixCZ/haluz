@@ -3404,11 +3404,11 @@ pub(super) fn solve(
                 .map(|h| (h, fl)),
         );
     }
-    // C++: a bare name nothing here declares may be a field a type further up declares.
-    // Ask(o, n) <- Flag(5), Need(e), EName(e, n), !HasLocal(e), !ParamHit(e), !HasField(e),
+    // C++, Java, C#: a bare name nothing here declares may be a field a type further up declares.
+    // Ask(o, n) <- Flag(5 | nominal), Need(e), EName(e, n), !HasLocal(e), !ParamHit(e), !HasField(e),
     //     EAt(e, s, _), SymOwner(s, o).
     let unknown = (inp.e_name.iter())
-        .filter(|&&(e, n)| k.cxx && needed(&e) && bare_name(e) && !is_type_name(n));
+        .filter(|&&(e, n)| (k.cxx || k.nominal) && needed(&e) && bare_name(e) && !is_type_name(n));
     for &(e, n) in unknown {
         let at = e_at.get(&e).into_iter();
         ask.extend(at.flat_map(|&(s, _)| owner_of(s)).map(|o| (o, n)));
