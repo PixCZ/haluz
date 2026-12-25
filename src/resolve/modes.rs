@@ -723,6 +723,7 @@ impl QuerySession {
         {
             return Ok(Some(text));
         }
+        self.phrase_missed = sentence;
         // Two capitalized words (`UserService Save` in C#/Go) first read as owner + member;
         // otherwise they are two independent names (`Scan Finding`).
         if let [owner, member] = names.as_slice()
@@ -749,8 +750,10 @@ impl QuerySession {
         let mut found = 0;
         for name in &names {
             let alone = req.with_query(name.clone());
-            let Ok(mut res) = explore_at_root(&alone, &self.root, self.prefer_path.as_deref())
-            else {
+            let outer = NO_SUGGESTIONS.replace(true);
+            let res = explore_at_root(&alone, &self.root, self.prefer_path.as_deref());
+            NO_SUGGESTIONS.set(outer);
+            let Ok(mut res) = res else {
                 missing.push(name.clone());
                 continue;
             };
@@ -816,6 +819,7 @@ impl QuerySession {
     ) -> Result<ExploreResult, String> {
         let literal_first = looks_like_sentence(raw_query);
         if literal_first
+            && !self.phrase_missed
             && let Some(res) =
                 self.try_literal_phrase_search(raw_query, None, max_results, include_source)?
         {

@@ -1248,6 +1248,10 @@ struct QuerySkips {
     hidden_root: Option<PathBuf>,
     excluded: BTreeSet<PathBuf>,
     too_deep: BTreeSet<PathBuf>,
+    /// Source files a scan could not read: over the size cap, binary or UTF-16, no access.
+    unread: BTreeSet<PathBuf>,
+    /// Unread files the request names: the answer may tell why on its own.
+    unread_named: BTreeSet<PathBuf>,
 }
 
 static QUERY_SKIPS: Mutex<QuerySkips> = Mutex::new(QuerySkips {
@@ -1257,28 +1261,65 @@ static QUERY_SKIPS: Mutex<QuerySkips> = Mutex::new(QuerySkips {
     hidden_root: None,
     excluded: BTreeSet::new(),
     too_deep: BTreeSet::new(),
+    unread: BTreeSet::new(),
+    unread_named: BTreeSet::new(),
 });
 
-fn note_skip(path: &Path, too_deep: bool) {
+fn note_skip(path: &Path, set: impl FnOnce(&mut QuerySkips) -> &mut BTreeSet<PathBuf>) {
     if let Ok(mut s) = QUERY_SKIPS.lock()
         && s.active > 0
     {
-        let set = if too_deep {
-            &mut s.too_deep
-        } else {
-            &mut s.excluded
-        };
-        set.insert(path.to_path_buf());
+        set(&mut s).insert(path.to_path_buf());
     }
 }
 
 fn note_excluded(path: &Path) {
-    note_skip(path, false);
+    note_skip(path, |s| &mut s.excluded);
 }
 
 /// Records a file whose tree is too deep to extract, for `was_too_deep`.
 pub fn note_too_deep(path: &Path) {
-    note_skip(path, true);
+    note_skip(path, |s| &mut s.too_deep);
+}
+
+/// Records a source file a scan could not read. One `--exclude` hides is not named.
+pub fn note_unread(path: &Path) {
+    if !hidden_by_exclude(path) {
+        note_skip(path, |s| &mut s.unread);
+    }
+}
+
+pub fn note_unread_named(path: &Path) {
+    note_skip(path, |s| &mut s.unread_named);
+}
+
+/// The answer's note of the source files its scans could not read, relative to `base`; a file the
+/// request names is left out when `told` has the reason.
+pub fn unread_note(base: &Path, told: Option<&str>) -> Option<String> {
+    const SHOWN: usize = 3;
+    let s = QUERY_SKIPS.lock().ok()?;
+    let is_told = |p: &PathBuf| {
+        let name = p.file_name().unwrap_or(p.as_os_str()).to_string_lossy();
+        s.unread_named.contains(p)
+            && told.is_some_and(|t| t.contains(&format!("`{name}` not read")))
+    };
+    let names: Vec<String> = (s.unread.iter().filter(|p| !is_told(p)))
+        .map(|p| {
+            format!(
+                "`{}`",
+                crate::resolve::slashed(p.strip_prefix(base).unwrap_or(p))
+            )
+        })
+        .collect();
+    let more = match names.len().checked_sub(SHOWN) {
+        None | Some(0) => String::new(),
+        Some(n) => format!(" and {n} more"),
+    };
+    let shown = names.get(..SHOWN).unwrap_or(&names).join(", ");
+    (!names.is_empty()).then(|| {
+        let mb = crate::search::MAX_FILE_BYTES >> 20;
+        format!("not read (over {mb} MB, binary or no access): {shown}{more}")
+    })
 }
 
 pub fn was_too_deep(path: &Path) -> bool {
@@ -1313,6 +1354,8 @@ pub fn with_query_cache<R>(query: impl FnOnce() -> R) -> R {
             s.hidden_root = None;
             s.excluded.clear();
             s.too_deep.clear();
+            s.unread.clear();
+            s.unread_named.clear();
         }
     }
     #[cfg(target_os = "windows")]

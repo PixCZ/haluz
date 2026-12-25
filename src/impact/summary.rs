@@ -18,7 +18,7 @@ pub(super) struct Totals {
 }
 
 pub(super) fn summarize_targets(
-    states: Vec<TargetBfsState>,
+    mut states: Vec<TargetBfsState>,
     type_changes: &[((String, Option<String>), Change)],
     set: &SeedSet,
     changed_file_set: &HashSet<String>,
@@ -26,6 +26,7 @@ pub(super) fn summarize_targets(
     max_results: usize,
 ) -> Totals {
     type Site = (String, usize);
+    count_unparsed(states.iter_mut().filter_map(|s| s.unclassified.as_mut()));
     let mut target_impacts: Vec<TargetImpact> = Vec::with_capacity(states.len());
     // A type's direct subtypes, looked up once for all its changed methods.
     let mut subtypes: HashMap<(String, String), Vec<(String, String)>> = HashMap::new();

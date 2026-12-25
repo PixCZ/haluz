@@ -10,9 +10,9 @@ use crate::ir::{
 use crate::lang::{all_extensions, for_path, parse_file, parse_files_parallel, with_kept_parses};
 use crate::resolve::{
     CallResult, CalleeDef, DefResult, ExploreRequest, ExploreResult, UNKNOWN_RECEIVER,
-    Unclassified, explore_in_root, find_repo_root, for_impact, ident_boundary_pattern,
-    is_broad_directory, is_sql_change, path_under, plain_path, resolve_callees, slashed,
-    with_overload_misses, with_removed_defs,
+    Unclassified, count_unparsed, explore_in_root, find_repo_root, for_impact,
+    ident_boundary_pattern, is_broad_directory, is_sql_change, path_under, plain_path,
+    resolve_callees, slashed, with_overload_misses, with_removed_defs,
 };
 use crate::sandbox::{missing_within_root, validate_path_within_root};
 use crate::search::{
@@ -421,11 +421,13 @@ pub fn analyze_impact_with_ceiling(
             }
             None => run(),
         };
-        let mut res = res.map_err(|e| match vfs::exclude_note() {
-            Some(note) => format!("{e} ({note})"),
-            None => e,
-        })?;
-        res.notes.extend(vfs::exclude_note());
+        let skipped = [vfs::exclude_note(), vfs::unread_note(&root, None)];
+        let skipped = skipped.into_iter().flatten();
+        let mut res = match res {
+            Ok(res) => res,
+            Err(e) => return Err(skipped.fold(e, |e, note| format!("{e} ({note})"))),
+        };
+        res.notes.extend(skipped);
         Ok(res)
     })
 }

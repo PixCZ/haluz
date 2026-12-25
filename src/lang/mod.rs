@@ -1010,10 +1010,10 @@ fn arg_methods(a: &crate::ir::ArgExpr, out: &mut std::collections::HashSet<Strin
 
 type ParsedFile = (PathBuf, String, FileFacts);
 
-/// Source bytes whose parses one `impact` keeps.
+/// Source bytes whose parses one query keeps.
 const MAX_KEPT_BYTES: usize = 16 * 1024 * 1024;
 
-/// The files an `impact` has parsed, untrimmed, and the size of their sources.
+/// The files a query has parsed, untrimmed, and the size of their sources.
 #[derive(Default)]
 struct Kept(HashMap<PathBuf, ParsedFile>, usize);
 
@@ -1021,8 +1021,8 @@ thread_local! {
     static KEPT: Cell<Option<Kept>> = const { Cell::new(None) };
 }
 
-/// Runs `f`, the lookups of one `impact`, which ask for one name after another in much the same
-/// files: each file is parsed once (up to `MAX_KEPT_BYTES`).
+/// Runs `f`, the lookups of one query (an `impact`, a list of names), which ask for one name after
+/// another in much the same files: each file is parsed once (up to `MAX_KEPT_BYTES`).
 pub(crate) fn with_kept_parses<T>(f: impl FnOnce() -> T) -> T {
     let outer = KEPT.replace(Some(Kept::default()));
     let out = f();

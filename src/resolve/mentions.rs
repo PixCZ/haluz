@@ -11,6 +11,29 @@ pub struct Unclassified {
     told: HashSet<(PathBuf, usize)>,
     /// The scan for the name stopped at its cap, or the query was cut short.
     capped: bool,
+    /// The directory searched.
+    root: PathBuf,
+    /// Where `root` lies below the directory the answer's paths are relative to (`app/`).
+    pub(super) prefix: String,
+    /// Those in files haluz does not parse (`count_unparsed`).
+    unparsed: BTreeSet<(PathBuf, usize)>,
+}
+
+/// Looks the names up in the files haluz does not parse, once per answer: a lookup inside
+/// `impact` needs no such text.
+pub(crate) fn count_unparsed<'u>(names: impl Iterator<Item = &'u mut Unclassified>) {
+    let mut by_root: BTreeMap<PathBuf, Vec<&mut Unclassified>> = BTreeMap::new();
+    for u in names {
+        by_root.entry(u.root.clone()).or_default().push(u);
+    }
+    for (root, mut of_root) in by_root {
+        let names: Vec<String> = of_root.iter().map(|u| u.name.clone()).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let lines = crate::search::unparsed_lines(&root, &names);
+        for (u, lines) in of_root.iter_mut().zip(lines) {
+            u.unparsed = lines;
+        }
+    }
 }
 
 impl Unclassified {
@@ -39,13 +62,50 @@ impl Unclassified {
 
     /// How many lines are left, and in how many files.
     pub(crate) fn count(&self) -> (usize, usize) {
-        let files: BTreeSet<&PathBuf> = self.left().map(|(path, _)| path).collect();
-        (self.left().count(), files.len())
+        let left = || self.left().chain(&self.unparsed);
+        let files: BTreeSet<&PathBuf> = left().map(|(path, _)| path).collect();
+        (left().count(), files.len())
     }
 
-    /// `37 more line(s) in 12 file(s) mention {what}, unclassified; try "handler"`.
+    /// `37 more line(s) in 12 file(s) mention {what}, unclassified; try "handler"`, and where the
+    /// files haluz does not parse mention it.
     pub(crate) fn note(&self, what: &str) -> Option<String> {
-        let (lines, files) = self.count();
+        let notes: Vec<String> = (self.parsed_note(what).into_iter())
+            .chain(self.unparsed_note(what))
+            .collect();
+        (!notes.is_empty()).then(|| notes.join("; "))
+    }
+
+    /// `2 line(s) in 1 file(s) haluz does not parse mention {what}: app/show.html.erb:3`.
+    fn unparsed_note(&self, what: &str) -> Option<String> {
+        const SHOWN: usize = 3;
+        let mut first: BTreeMap<&Path, usize> = BTreeMap::new();
+        for (path, line) in &self.unparsed {
+            first.entry(path).or_insert(*line);
+        }
+        let at: Vec<String> = (first.iter().take(SHOWN))
+            .map(|(p, line)| {
+                let rel = slashed(p.strip_prefix(&self.root).unwrap_or(p));
+                format!("{}{rel}:{line}", self.prefix)
+            })
+            .collect();
+        let more = match first.len().saturating_sub(SHOWN) {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        (!at.is_empty()).then(|| {
+            format!(
+                "{} line(s) in {} file(s) haluz does not parse mention {what}: {}{more}",
+                self.unparsed.len(),
+                first.len(),
+                at.join(", ")
+            )
+        })
+    }
+
+    fn parsed_note(&self, what: &str) -> Option<String> {
+        let files: BTreeSet<&PathBuf> = self.left().map(|(path, _)| path).collect();
+        let (lines, files) = (self.left().count(), files.len());
         let least = if self.capped { "at least " } else { "" };
         // A quoted text under three characters is not searched as text.
         let ask = match self.name.len() {
@@ -64,7 +124,8 @@ impl ExploreResult {
     /// Of `A.save B.save` each answer accounts for lines of the one name.
     pub(super) fn absorb_unclassified(&mut self, other: Vec<Unclassified>) {
         for o in other {
-            match self.unclassified.iter_mut().find(|u| u.name == o.name) {
+            let same = |u: &&mut Unclassified| u.name == o.name && u.root == o.root;
+            match self.unclassified.iter_mut().find(same) {
                 Some(u) => {
                     u.lines.extend(o.lines);
                     u.told.extend(o.told);
@@ -80,8 +141,9 @@ impl ExploreResult {
     }
 
     pub(super) fn count_unclassified(&mut self) {
+        count_unparsed(self.unclassified.iter_mut());
         let names = || self.unclassified.iter();
-        let files: HashSet<&PathBuf> = (names().flat_map(Unclassified::left))
+        let files: HashSet<&PathBuf> = (names().flat_map(|u| u.left().chain(&u.unparsed)))
             .map(|(path, _)| path)
             .collect();
         self.unclassified_files = files.len();
@@ -106,6 +168,9 @@ impl QuerySession {
             lines: word_lines(files, name, loaded),
             told: HashSet::new(),
             capped: *capped || crate::search::cancelled(),
+            root: self.root.clone(),
+            prefix: String::new(),
+            unparsed: BTreeSet::new(),
         };
         for d in defs {
             left.account_def(&d.path, &d.def.name, &d.def.span);
@@ -170,6 +235,9 @@ mod tests {
             lines: BTreeSet::from([1, 4].map(|line| (PathBuf::from("a.rs"), line))),
             told: HashSet::new(),
             capped: true,
+            root: PathBuf::new(),
+            prefix: String::new(),
+            unparsed: BTreeSet::new(),
         };
         let note = "at least 2 more line(s) in 1 file(s) mention `run`, unclassified; try \"run\"";
         assert_eq!(left.note("`run`").as_deref(), Some(note));

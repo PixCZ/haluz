@@ -517,7 +517,7 @@ fn suggestible(facts: &FileFacts) -> impl Iterator<Item = &str> {
 
 impl QuerySession {
     pub(super) fn suggest_similar_names(&mut self, ident: &str) -> Vec<String> {
-        if ident.len() < 2 {
+        if ident.len() < 2 || NO_SUGGESTIONS.get() {
             return Vec::new();
         }
         let exts = all_extensions();

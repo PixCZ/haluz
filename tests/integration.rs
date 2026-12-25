@@ -6500,6 +6500,64 @@ fn named_file_too_large_to_read_is_reported() {
     }
 }
 
+/// A scan that skips a source file (over 2 MB, UTF-16) says so in the answer, `impact` too, once
+/// when the query names the file; a skipped image is no source.
+#[test]
+fn source_files_a_scan_could_not_read_are_named() {
+    let fx = TempFixture::new("scan_unread");
+    let filler = "// filler xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n";
+    fx.write(
+        "big.js",
+        &format!("function bigFn() {{}}\nbigFn();\n{}", filler.repeat(40_000)),
+    );
+    fx.write("wide.js", "w\0i\0d\0e\0");
+    fx.write("logo.png", "\0\0");
+    fx.write("a.js", "function small() {}\nsmall();\n");
+    let note = "not read (over 2 MB, binary or no access): `big.js`, `wide.js`\n";
+    // In a process of its own: overlapping queries of one share what they skipped.
+    let ask = |query: &str, path: &str, more: &[&str]| {
+        let out = Command::new(haluz_bin())
+            .args(["-q", query, "--no-source", "--path"])
+            .arg(fx.path().join(path))
+            .args(more)
+            .output()
+            .expect("run haluz");
+        let text = [out.stdout, out.stderr].concat();
+        String::from_utf8_lossy(&text).into_owned()
+    };
+    for query in ["bigFn", "small", "small bigFn", "impact small"] {
+        let text = ask(query, "", &[]);
+        assert!(text.contains(note), "{query}: {text}");
+    }
+    let missed = ask("impact bigFn", "", &[]);
+    assert!(missed.contains(note.trim_end()), "{missed}");
+    let named = ask("big.js bigFn", "", &[]);
+    assert_eq!(named.matches("`big.js`").count(), 1, "{named}");
+
+    // Another file of that name is not the one told of, and `--exclude` keeps names to itself.
+    fx.write(".git/HEAD", "");
+    fx.write("sub/big.js", "\0");
+    fx.write("sub/b.js", "function below() {}\n");
+    fx.write("sub/v.erb", "<%= below %>\n");
+    let named = ask("big.js bigFn", "", &[]);
+    assert!(named.contains("`sub/big.js`"), "{named}");
+    let below = ask("below", "sub", &[]);
+    assert!(below.contains("access): `sub/big.js`"), "{below}");
+    assert!(below.contains("mention `below`: sub/v.erb:1"), "{below}");
+    for query in ["below", "impact below"] {
+        let text = ask(
+            query,
+            "",
+            &["--exclude", "sub/big.js", "--exclude", "*.erb"],
+        );
+        assert!(text.contains("sub/b.js"), "{query}: {text}");
+        assert!(
+            !text.contains("sub/big.js") && !text.contains(".erb"),
+            "{query}: {text}"
+        );
+    }
+}
+
 /// A `path` naming a file pins it as a query naming it does: an excluded or ignored file keeps
 /// its own definitions.
 #[test]

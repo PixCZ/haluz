@@ -15,9 +15,16 @@ pub fn explore_structured_with_ceiling(
     ceiling: Option<&Path>,
 ) -> Result<ExploreResult, String> {
     crate::vfs::with_query_cache(|| {
-        let mut res = explore_with_retry(req, ceiling)?.of_one_name();
+        // The names of a list, and what is tried for one not found, read many of the same files.
+        let root = crate::vfs::canonicalize(&req.path).unwrap_or_else(|_| req.path.clone());
+        let _cache = open_scan_cache(&root, &all_extensions());
+        let lookup = || explore_with_retry(req, ceiling);
+        let mut res = crate::lang::with_kept_parses(lookup)?.of_one_name();
         res.count_unclassified();
-        if let Some(note) = crate::vfs::exclude_note() {
+        // Relative to what the answer's paths are.
+        let base = find_repo_root(&root, ceiling).unwrap_or(root);
+        let unread = crate::vfs::unread_note(&base, res.scope_note.as_deref());
+        for note in [crate::vfs::exclude_note(), unread].into_iter().flatten() {
             res.scope_note = Some(match res.scope_note.take() {
                 Some(prev) => format!("{prev}; {note}"),
                 None => note,
@@ -577,6 +584,7 @@ pub(super) fn explore_at_root(
 /// Says so in the answer when the file a query or `path` names could not be read.
 pub(super) fn note_unread_file(res: &mut ExploreResult, file: &Path) {
     if let Some(note) = crate::search::unread_file_note(file) {
+        crate::vfs::note_unread_named(file);
         res.scope_note = Some(match res.scope_note.take() {
             Some(prev) => format!("{note}; {prev}"),
             None => note,

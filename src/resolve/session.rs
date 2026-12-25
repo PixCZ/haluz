@@ -207,6 +207,7 @@ impl QuerySession {
             naming: (Vec::new(), false),
             prefer_path: None,
             only_home: false,
+            phrase_missed: false,
             declaring_scanned: HashSet::new(),
             overload_misses: KEEP_OVERLOAD_MISSES.with(Cell::get).then(Vec::new),
             receiver_memo: HashMap::new(),

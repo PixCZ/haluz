@@ -1189,6 +1189,53 @@ const GAPS: &[Case] = &[
             Has("Movie.VTitle", "vtitle = \"a\"", "exact"),
         ],
     },
+    // A template haluz does not parse is not passed over: the note names it. Prose is no use.
+    Case {
+        lang: "mentions-in-files-not-parsed",
+        files: &[
+            (
+                "user.rb",
+                "class User\n  def full_name; end\n  def nick; end\n  def bio; end\nend\n",
+            ),
+            ("views/show.html.erb", "<p>\n<%= @user.full_name %>\n</p>\n"),
+            (
+                "views/list.haml",
+                "%p= @user.full_name\n%b= @user.nickname\n",
+            ),
+            ("NOTES.txt", "bio is shown\n"),
+            ("LICENSE", "bio\n"),
+            ("server.key", "bio\n"),
+        ],
+        checks: &[
+            Out(
+                "full_name",
+                "> Note: 2 line(s) in 2 file(s) haluz does not parse mention `full_name`: views/list.haml:1, views/show.html.erb:2\n",
+            ),
+            Out("User.full_name", "views/show.html.erb:2"),
+            Out("impact User.full_name", "views/show.html.erb:2"),
+            NoOut("nick", "does not parse"),
+            NoOut("bio", "does not parse"),
+        ],
+    },
+    // Names a list does not find are answered as they are alone: the only similar name, the note.
+    Case {
+        lang: "missing-names-of-a-list",
+        files: &[(
+            "a.rs",
+            "pub struct ClickUpClient;\npub fn found_one() {}\nfn u() {\n    found_one();\n}\n",
+        )],
+        checks: &[
+            Out("found_one ClickUp nosuchaa", "type ClickUpClient"),
+            Out(
+                "found_one ClickUp nosuchaa",
+                "> Note: not found: `nosuchaa`",
+            ),
+            Out(
+                "nosuchaa nosuchbb",
+                "> Note: not found: `nosuchaa`, `nosuchbb`",
+            ),
+        ],
+    },
     // `!` before a call or a field read is the whole expression's: the receiver stays the same.
     Case {
         lang: "negated-call-and-field",

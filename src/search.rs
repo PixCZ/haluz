@@ -7,7 +7,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::ThreadId;
 
 use grep_regex::RegexMatcherBuilder;
-use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkMatch, sinks::UTF8};
+use grep_searcher::{
+    BinaryDetection, Searcher, SearcherBuilder, Sink, SinkMatch,
+    sinks::{Lossy, UTF8},
+};
 use ignore::WalkState;
 
 use crate::lang::{for_path, read_source_utf8_or_cp1250};
@@ -347,8 +350,24 @@ fn cache_ensure_corpus(root: &Path, snapshot: &CacheStateSnapshot) -> Arc<Cached
 }
 
 fn collect_source_files(root: &Path, extensions: &[&str], hidden: bool) -> Vec<PathBuf> {
+    collect_files(root, hidden, extensions, |p| path_has_ext(p, extensions))
+}
+
+/// The walked files `wanted` takes, sorted; the Windows broker walks for `extensions` (all files
+/// when empty).
+fn collect_files(
+    root: &Path,
+    hidden: bool,
+    extensions: &[&str],
+    wanted: impl Fn(&Path) -> bool + Sync,
+) -> Vec<PathBuf> {
     let mut files = if crate::vfs::is_broker_active() {
-        crate::vfs::walk_files_to_read(root, hidden, extensions)
+        let mut files = match extensions {
+            [] => crate::vfs::walk_files(root, hidden, &[]),
+            _ => crate::vfs::walk_files_to_read(root, hidden, extensions),
+        };
+        files.retain(|p| wanted(p));
+        files
     } else {
         let collected: Mutex<Vec<PathBuf>> = Mutex::default();
         let walker = crate::vfs::walk_builder(root, hidden)
@@ -363,7 +382,8 @@ fn collect_source_files(root: &Path, extensions: &[&str], hidden: bool) -> Vec<P
                 let Ok(entry) = entry else {
                     return WalkState::Continue;
                 };
-                if is_supported_source_file(&entry, extensions)
+                if is_unminified_file(&entry)
+                    && wanted(entry.path())
                     && let Ok(mut g) = collected.lock()
                 {
                     g.push(entry.path().to_path_buf());
@@ -428,6 +448,17 @@ fn append_cached_bytes(
     }
 }
 
+/// The bytes of `paths`; a source file that cannot be read is noted for the answer.
+fn read_batch(paths: &[PathBuf]) -> Vec<Option<Vec<u8>>> {
+    let read = crate::vfs::read_files_batch(paths, MAX_FILE_BYTES);
+    for (path, bytes) in paths.iter().zip(&read) {
+        if bytes.as_ref().is_none_or(|b| b.contains(&0)) && for_path(path).is_some() {
+            crate::vfs::note_unread(path);
+        }
+    }
+    read
+}
+
 fn load_corpus(root: &Path, extensions: &[&str]) -> Arc<CachedCorpus> {
     let paths = collect_source_files(root, extensions, false);
     let budget_used = AtomicUsize::new(0);
@@ -436,7 +467,7 @@ fn load_corpus(root: &Path, extensions: &[&str]) -> Arc<CachedCorpus> {
         let mut bytes = Vec::new();
         let mut states = vec![CachedFile::OnDisk; batch.len()];
         if !cancelled() {
-            let contents = crate::vfs::read_files_batch(batch, MAX_FILE_BYTES);
+            let contents = read_batch(batch);
             for (state, file) in states.iter_mut().zip(contents) {
                 *state = file.map_or(CachedFile::Skip, |f| {
                     append_cached_bytes(&mut bytes, *chunk_idx, &f, &budget_used)
@@ -582,7 +613,7 @@ fn scan_files<T: Send>(
             .filter(|(_, state)| matches!(state, CachedFile::OnDisk))
             .map(|(p, _)| p.to_path_buf())
             .collect();
-        let mut read = crate::vfs::read_files_batch(&on_disk, MAX_FILE_BYTES).into_iter();
+        let mut read = read_batch(&on_disk).into_iter();
         for (path, state) in *batch {
             let from_disk;
             let bytes = match state {
@@ -879,6 +910,82 @@ pub fn word_lines<'s>(
     lines
 }
 
+/// Extensions of files haluz does not parse whose text is no code either: media, archives,
+/// binaries, prose and data, and keys, which an answer must not point into. Any other counts as
+/// code, so an unknown one is not passed over.
+const NOT_CODE_EXTENSIONS: &[&str] = &[
+    "7z", "a", "adoc", "asc", "avif", "bin", "bmp", "bz2", "cer", "class", "crt", "csv", "dat",
+    "db", "diff", "dll", "dylib", "env", "eot", "exe", "gif", "gpg", "gz", "heic", "icns", "ico",
+    "jar", "jks", "jpeg", "jpg", "key", "keystore", "lib", "lock", "log", "map", "mov", "mp3",
+    "mp4", "o", "obj", "ogg", "otf", "p12", "patch", "pdf", "pem", "pfx", "png", "po", "pot",
+    "psd", "pub", "pyc", "rar", "rst", "snap", "so", "sqlite", "svg", "tar", "tgz", "tif", "tiff",
+    "tsv", "ttf", "txt", "war", "wasm", "wav", "webm", "webp", "woff", "woff2", "xz", "zip", "zst",
+];
+
+/// The same for files without an extension; a `Makefile` or a script in `bin/` counts.
+const NOT_CODE_NAMES: &[&str] = &[
+    "authors",
+    "changelog",
+    "changes",
+    "contributors",
+    "copying",
+    "copyright",
+    "id_dsa",
+    "id_ecdsa",
+    "id_ed25519",
+    "id_rsa",
+    "licence",
+    "license",
+    "news",
+    "notice",
+    "readme",
+    "todo",
+    "version",
+];
+
+fn is_unparsed_code(path: &Path) -> bool {
+    let named = |n: &std::ffi::OsStr| NOT_CODE_NAMES.iter().any(|x| n.eq_ignore_ascii_case(x));
+    for_path(path).is_none()
+        && !path_has_ext(path, NOT_CODE_EXTENSIONS)
+        && !path.file_name().is_some_and(named)
+}
+
+/// For each of `names`, the lines holding it as a whole word in the files under `root` that haluz
+/// does not parse (`.erb`, `.cshtml`, `.twig`).
+pub fn unparsed_lines(root: &Path, names: &[&str]) -> Vec<BTreeSet<(PathBuf, usize)>> {
+    let mut lines = vec![BTreeSet::new(); names.len()];
+    let matchers: Vec<(usize, Matcher)> = (names.iter().enumerate())
+        .filter_map(|(i, name)| Some((i, Matcher::new(&word_pattern(name)).ok()?)))
+        .collect();
+    // A `path` naming such a file does not open it.
+    if crate::vfs::is_file(root) {
+        return lines;
+    }
+    let paths = collect_files(root, false, &[], is_unparsed_code);
+    let files: Vec<_> = (paths.iter())
+        .map(|p| (p.as_path(), CachedFile::OnDisk))
+        .collect();
+    let found = scan_files(&files, &[], |searcher, path, buf| {
+        let mut hits = Vec::new();
+        for (i, matcher) in matchers.iter().filter(|_| !buf.contains(&0)) {
+            let sink = Lossy(|n, row| {
+                if word_hits(row, names[*i], false, false).next().is_some() {
+                    hits.push((*i, n as usize));
+                }
+                Ok(true)
+            });
+            let _ = searcher.search_slice(matcher.at(path), buf, sink);
+        }
+        (!hits.is_empty()).then_some(hits)
+    });
+    for (path, hits) in found {
+        for (i, line) in hits {
+            lines[i].insert((path.clone(), line));
+        }
+    }
+    lines
+}
+
 /// Those of `paths` that match `pattern`, production code first, `max_files` at most.
 pub fn filter_paths_matching(
     paths: &[PathBuf],
@@ -921,7 +1028,7 @@ fn path_has_ext(path: &Path, extensions: &[&str]) -> bool {
         .any(|allowed| allowed.eq_ignore_ascii_case(ext))
 }
 
-fn is_supported_source_file(entry: &ignore::DirEntry, extensions: &[&str]) -> bool {
+fn is_unminified_file(entry: &ignore::DirEntry) -> bool {
     if !entry.file_type().is_some_and(|ft| ft.is_file()) {
         return false;
     }
@@ -932,7 +1039,7 @@ fn is_supported_source_file(entry: &ignore::DirEntry, extensions: &[&str]) -> bo
     {
         return false;
     }
-    path_has_ext(entry.path(), extensions)
+    true
 }
 
 fn ends_with_ci(s: &str, suffix: &str) -> bool {

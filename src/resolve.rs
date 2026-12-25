@@ -54,7 +54,7 @@ mod vb;
 use args::*;
 pub use entry::*;
 use infer::*;
-pub(crate) use mentions::{Unclassified, path_under};
+pub(crate) use mentions::{Unclassified, count_unparsed, path_under};
 pub(crate) use sql::is_sql_change;
 
 pub use callees::{CalleeDef, ChangedFile, MAX_CALLEE_LOOKUPS, resolve_callees};
@@ -100,6 +100,9 @@ thread_local! {
     /// Set by `impact` around the lookup of a removed overload or a changed signature: see
     /// `with_overload_misses`.
     static KEEP_OVERLOAD_MISSES: Cell<bool> = const { Cell::new(false) };
+    /// Set around the first lookup of each name of a list: one not found is asked for again alone,
+    /// and only that answer suggests names.
+    static NO_SUGGESTIONS: Cell<bool> = const { Cell::new(false) };
     /// Set by `impact` around its lookups: see `for_impact`.
     static FOR_IMPACT: Cell<bool> = const { Cell::new(false) };
     /// Set by `impact` while it looks its targets up: see `with_removed_defs`.
@@ -559,6 +562,9 @@ impl ExploreResult {
         for c in &mut self.callee_defs {
             add(&mut c.path);
         }
+        for u in &mut self.unclassified {
+            u.prefix = format!("{prefix}/");
+        }
     }
 }
 
@@ -698,6 +704,8 @@ struct QuerySession {
     prefer_path: Option<PathBuf>,
     /// Rust `module::function` and an alias: only the definitions in `prefer_path` are asked for.
     only_home: bool,
+    /// `explore_terms` searched the query as a phrase and found none.
+    phrase_missed: bool,
     /// Declaration patterns callee lookups already scanned for: one scan per type or name.
     declaring_scanned: HashSet<String>,
     /// `Some` under `with_overload_misses`: the calls kept aside.
