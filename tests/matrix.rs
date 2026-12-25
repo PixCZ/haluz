@@ -19863,6 +19863,47 @@ struct Screen: View {
             Out("Anon", "1 call(s) on builtin types"),
         ],
     },
+    // C++: a callee's receiver is typed by the rules that type its callers.
+    Case {
+        lang: "cpp-callee-rules",
+        files: &[
+            (
+                "cmd.h",
+                "#pragma once\nclass Command\n{\npublic:\n    QList<QOption> options;\n};\n",
+            ),
+            (
+                "dbcmd.h",
+                "#pragma once\n#include \"cmd.h\"\nclass DbCommand : public Command\n{\npublic:\n    DbCommand();\n};\n",
+            ),
+            (
+                "show.h",
+                "#pragma once\n#include \"dbcmd.h\"\nclass Show : public DbCommand\n{\npublic:\n    void fill();\n};\n",
+            ),
+            (
+                "show.cpp",
+                "#include \"show.h\"\nvoid Show::fill()\n{\n    options.append(1);\n}\n",
+            ),
+            (
+                "db.h",
+                "#pragma once\nclass Group\n{\npublic:\n    void rename();\n    void key();\n};\nclass Db\n{\npublic:\n    QSharedPointer<Group> root() const;\n    void data();\n};\n",
+            ),
+            (
+                "use.cpp",
+                "#include \"db.h\"\nvoid chain(Db* db)\n{\n    db->root()->rename();\n}\nvoid made()\n{\n    auto d = QSharedPointer<Db>::create();\n    d->root();\n}\nvoid pointers()\n{\n    QScopedPointer<Db> p;\n    p.data();\n    QPointer<QCheckBox> box;\n    box->hide();\n}\nvoid iterate(QHash<QString, Group> m)\n{\n    for (auto it = m.constBegin(); it != m.constEnd(); ++it) {\n        it.key();\n        it->rename();\n    }\n}\nvoid pick(QList<Group> all)\n{\n    all.key();\n}\n",
+            ),
+        ],
+        checks: &[
+            Out("fill", "QList.append()"),
+            Out("chain", "rename():5"),
+            Out("made", "root():11"),
+            Out("pointers", "QScopedPointer.data()"),
+            Out("pointers", "QCheckBox.hide()"),
+            Out("iterate", "rename():5"),
+            NoOut("iterate", "key():6"),
+            Out("pick", "QList.key()"),
+            Not("Group.key", "all.key()", ""),
+        ],
+    },
     // Go: a qualified type is its package's, never a repository type of the same name.
     Case {
         lang: "go-callee-library-twin",

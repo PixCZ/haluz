@@ -1096,6 +1096,7 @@ impl QuerySession {
             LangId::TypeScript,
             LangId::Rust,
             LangId::Go,
+            LangId::Cpp,
         ] {
             let of = |(p, _): &&rules::Ask| {
                 let l = self.files.get(p).map(|f| names::code_lang(f.lang));

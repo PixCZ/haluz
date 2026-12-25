@@ -2141,6 +2141,8 @@ pub(super) struct Consts {
     /// Java, C#: the type names pinned outside the repository (`T@_lib`).
     pub(super) lib_heads: HashSet<Id>,
     pub(super) elem_methods: HashSet<Id>,
+    /// C++: `begin()`, `constFind()`: gives an iterator, typed as its element.
+    pub(super) iter_methods: HashSet<Id>,
     /// C++: the names `create`, `second` and `operator->`.
     pub(super) create: Id,
     pub(super) second: Id,

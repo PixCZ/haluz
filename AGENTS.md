@@ -63,8 +63,8 @@ and `java_types.rs` hold what only that language needs.
 
 | Languages              | Callers                                       | Other types (callees, arguments) |
 | ---------------------- | --------------------------------------------- | -------------------------------- |
-| C++, Dart              | `rules/solve.rs`                              | `infer.rs`                       |
-| Rust, Go, Java         | `rules/solve.rs`                              | `rules/solve.rs`                 |
+| Dart                   | `rules/solve.rs`                              | `infer.rs`                       |
+| Rust, Go, C++, Java    | `rules/solve.rs`                              | `rules/solve.rs`                 |
 | C#                     | `rules/solve.rs`, types from `rules/terms.rs` | `rules/terms.rs`                 |
 | TypeScript, JavaScript | `rules/ts.rs`, `rules/ts/`                    | `rules/ts.rs`, `rules/ts/`       |
 | C and all others       | `calls.rs`                                    | `infer.rs`                       |

@@ -1360,7 +1360,7 @@ pub(super) fn solve(
         // C++: `QSharedPointer<Db>::create()` of an outside template is one; `it->second` of a
         // map's iterator or a pair, which has the map's or the pair's type here, is its value.
         // ExprType(e, t) <- Flag(5), Need(e), ECall(e, b, "create"), ExprType(b, t),
-        //     !TypeDecl(head(t)).
+        //     (!TypeDecl(head(t)) or Wrapper(t, _)).
         // ExprType(e, t) <- Flag(5), Need(e), EField(e, b, "second"), ExprType(b, t),
         //     !FieldT(head(t), "second", _).
         // A template's method that gives the template (`static Ptr<T> create()`, whose result
@@ -1372,6 +1372,7 @@ pub(super) fn solve(
             et.from_join(&same_at, &f.head_pair, |&(t, _), &e, _| (e, t));
             made_at.from_join(&et, &need_made, |_, &t, &e| (t, e));
             et.from_antijoin(&made_at, &declared_t, |&t, &e| (e, t));
+            et.from_join(&made_at, &f.wrapper, |&t, &e, _| (e, t));
             second_at.from_join(&et, &need_second, |_, &t, &e| (t, e));
             et.from_antijoin(&second_at, &own_second, |&t, &e| (e, t));
         }
@@ -1670,8 +1671,16 @@ pub(super) fn solve(
     //     (!h.is_empty()), !(DotCall(c), Wrapper(t, _)).
     // C++: `p.reset()` on a smart pointer or optional calls its own method, a library type's.
     // RecvTy(c, w) <- Flag(5), DotCall(c), CallRecv(c, e), ExprType(e, t), Wrapper(t, w).
-    let recv_by_e: Relation<(Id, Id)> =
-        Relation::from_iter(inp.call_recv.iter().map(|&(c, e)| (e, c)));
+    // C++: `it.key()` is the iterator's own method; `it->run()` is its element's.
+    // no RecvTy(c, _) <- DotCall(c), CallRecv(c, e), Bound(e, v), ECall(v, _, i), IterMethod(i).
+    let iters: HashSet<Id> = (inp.e_call.iter())
+        .filter(|(_, _, i)| k.iter_methods.contains(i))
+        .map(|&(v, ..)| v)
+        .collect();
+    let on_iter = |c, e| k.dot_calls.contains(&c) && get(&bound, e).any(|v| iters.contains(&v));
+    let recv_by_e: Relation<(Id, Id)> = Relation::from_iter(
+        (inp.call_recv.iter().filter(|&&(c, e)| !on_iter(c, e))).map(|&(c, e)| (e, c)),
+    );
     let recv_t = Relation::from_join(&recv_by_e, &expr_type, |_, &c, &t| (t, c));
     let mut recv_ty: Vec<(Id, Id)> = Vec::new();
     // C++: `p->m()` on a repository's own smart pointer (a template with an `operator->`) calls
@@ -1719,6 +1728,14 @@ pub(super) fn solve(
             (recv_t.iter().copied())
                 .filter(|&(t, c)| !get(&f.head, t).any(|h| set(&type_decl, h) && !arrow(c, h)))
                 .filter(|&(_, c)| !k.own_coll.contains(&name_of_call(c)))
+                // C++: `v.value()` is the collection's own; only a variable filled from one
+                // (`for (auto& x : v)`) may be its element.
+                .filter(|&(_, c)| {
+                    !k.dot_calls.contains(&c)
+                        || recv_of
+                            .get(&c)
+                            .is_some_and(|&e| get(&bound, e).next().is_some())
+                })
                 // Rust: an implied site's receiver is written out.
                 .filter(|&(_, c)| !k.trait_supers || !inp.implied.contains_key(&c))
                 .filter(|&(_, c)| {
@@ -3362,6 +3379,15 @@ pub(super) fn solve(
                 .filter(|&h| !known.contains(&(h, fl)))
                 .map(|h| (h, fl)),
         );
+    }
+    // C++: a bare name nothing here declares may be a field a type further up declares.
+    // Ask(o, n) <- Flag(5), Need(e), EName(e, n), !HasLocal(e), !ParamHit(e), !HasField(e),
+    //     EAt(e, s, _), SymOwner(s, o).
+    let unknown = (inp.e_name.iter())
+        .filter(|&&(e, n)| k.cxx && needed(&e) && bare_name(e) && !is_type_name(n));
+    for &(e, n) in unknown {
+        let at = e_at.get(&e).into_iter();
+        ask.extend(at.flat_map(|&(s, _)| owner_of(s)).map(|o| (o, n)));
     }
     // Java: the types a bare call may be on, until one of them is seen to have the member.
     // Ask(t, m) <- Flag(types), Lex(c, ts, is), CallName(c, m), !(x in ts + is, HasM(x, m)),

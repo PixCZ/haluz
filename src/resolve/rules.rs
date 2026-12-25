@@ -147,7 +147,7 @@ fn bare_written(src: &str, c: &CallSite, name: &str) -> bool {
 
 /// Whether the rules' type functions see through a type of this name (`Box<T>` reads as `T`).
 pub(super) fn is_wrapper(name: &str) -> bool {
-    types::WRAPPERS.contains(&name)
+    types::WRAPPERS.contains(&name) || types::CXX_WRAPPERS.contains(&name)
 }
 
 /// Whether the rules decide the call sites of `f`: a file of `langs`, or with `headers` a C
@@ -373,7 +373,7 @@ pub(super) fn callers<'a>(
         .map(|i| i.local_name.as_str())
         .collect();
     let mut shadowed: HashSet<Id> = HashSet::new();
-    let foreign = match cxx && name == owner {
+    let foreign = match cxx && name == owner && !name.is_empty() {
         true => foreign_ns(files, owner),
         false => HashSet::new(),
     };
@@ -1022,6 +1022,9 @@ pub(super) fn callers<'a>(
         lib_heads: HashSet::new(),
         elem_methods: (ELEM_METHODS.iter())
             .chain(CXX_ELEM_METHODS.iter().filter(|_| cxx))
+            .map(|p| b.s.id(p))
+            .collect(),
+        iter_methods: (["begin", "cbegin", "constBegin", "constFind"].iter())
             .map(|p| b.s.id(p))
             .collect(),
         create: b.s.id("create"),

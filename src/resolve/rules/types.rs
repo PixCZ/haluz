@@ -43,7 +43,16 @@ pub(super) const WRAPPERS: &[&str] = &[
 ];
 /// C++'s own: a class of the repository named like another language's wrapper (`Box<T>`,
 /// `Result<T>`) has its own methods.
-pub(super) const CXX_WRAPPERS: &[&str] = &["shared_ptr", "unique_ptr", "weak_ptr", "optional"];
+pub(super) const CXX_WRAPPERS: &[&str] = &[
+    "shared_ptr",
+    "unique_ptr",
+    "weak_ptr",
+    "optional",
+    "QSharedPointer",
+    "QScopedPointer",
+    "QWeakPointer",
+    "QPointer",
+];
 pub(super) const PASSTHROUGH: &[&str] = &[
     "unwrap",
     "expect",

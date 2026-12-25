@@ -188,6 +188,7 @@ impl LangId {
                 | LangId::JavaScript
                 | LangId::Rust
                 | LangId::Go
+                | LangId::Cpp
         )
     }
 

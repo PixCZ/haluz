@@ -1030,9 +1030,12 @@ impl QuerySession {
                             // A collection's own method, or another generic type's: Rust's
                             // `RefCell<Log>.borrow_mut()`. Not where the repository type in a
                             // wrapper inherits it (`if let Some(x) = opt { x.base() }`).
+                            // C++ tells `p.reset()` from `p->run()`: the type is already the right one.
                             let mut holder = value.filter(|raw| {
-                                infer::is_collection(raw)
-                                    || raw.contains('<') && normalize_type_name(raw) != ty
+                                let base = normalize_type_name(raw);
+                                !(facts.lang == LangId::Cpp && rules::is_wrapper(&base))
+                                    && (infer::is_collection(raw)
+                                        || raw.contains('<') && base != ty)
                             });
                             if let Some(raw) = &holder
                                 && (!infer::is_collection(raw)

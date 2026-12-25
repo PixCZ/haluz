@@ -35,14 +35,15 @@ pub(super) fn cxx_scopes(src: &str) -> CxxScopes {
         }
         i
     };
-    // A (qualified) name from `i`: its end and its text, dotted.
+    // A (qualified) name from `i`: its end and its text.
     let name_at = |i: usize| {
         let mut j = i;
         while b.get(j).is_some_and(|&c| ident(c) || c == b':') {
             j += 1;
         }
-        (j, src.get(i..j).unwrap_or("").replace("::", "."))
+        (j, src.get(i..j).unwrap_or(""))
     };
+    let dotted = |n: &str| n.replace("::", ".");
     let mut out = CxxScopes::default();
     // Per open brace: the namespace block it opens, and the first `using` written inside it.
     let mut open: Vec<(Option<usize>, usize)> = Vec::new();
@@ -87,13 +88,13 @@ pub(super) fn cxx_scopes(src: &str) -> CxxScopes {
                 i = line_end(i);
                 // Only an `#if`'s first branch counts: each branch may open or close the same
                 // brace. From `#else` on, to the line break before the matching `#endif`.
-                if matches!(word.as_str(), "else" | "elif" | "elifdef" | "elifndef") {
+                if matches!(word, "else" | "elif" | "elifdef" | "elifndef") {
                     let mut depth = 0usize;
                     while i < b.len() {
                         let k = skip_ws(i);
                         if b.get(k) == Some(&b'#') {
                             let (_, w) = name_at(skip_ws(k + 1));
-                            match w.as_str() {
+                            match w {
                                 "if" | "ifdef" | "ifndef" => depth += 1,
                                 "endif" if depth == 0 => break,
                                 "endif" => depth -= 1,
@@ -161,26 +162,26 @@ pub(super) fn cxx_scopes(src: &str) -> CxxScopes {
             b';' => pending = None,
             _ if ident(c) && (i == 0 || !b.get(i - 1).copied().is_some_and(ident)) => {
                 let (j, word) = name_at(i);
-                match word.as_str() {
+                match word {
                     "namespace" => {
                         let (k, n) = name_at(skip_ws(j));
                         let eq = skip_ws(k);
                         if b.get(eq) == Some(&b'=') {
                             // `namespace ab = a::b;`
                             let (k2, to) = name_at(skip_ws(eq + 1));
-                            out.ns_aliases.push((i, n, to));
+                            out.ns_aliases.push((i, dotted(n), dotted(to)));
                             i = k2;
                             continue;
                         }
                         // An anonymous namespace's braces are plain ones.
-                        pending = (!n.is_empty()).then_some((i, n));
+                        pending = (!n.is_empty()).then(|| (i, dotted(n)));
                         i = k;
                     }
                     "using" => {
                         let (k, w) = name_at(skip_ws(j));
                         if w == "namespace" {
                             let (k2, n) = name_at(skip_ws(k));
-                            out.usings.push((i, n, usize::MAX));
+                            out.usings.push((i, dotted(n), usize::MAX));
                             i = k2;
                         } else {
                             i = j;
