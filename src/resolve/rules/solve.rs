@@ -914,6 +914,15 @@ pub(super) fn solve(
             }
             super_args.extend(more);
         }
+        // SuperArg(h, d2, i2, x) <- Flag(nominal), Sub(h, d), SuperArg(d, d2, i2, x),
+        //     !TypeParam(d, _, x).    (`Low extends Mid`, `Mid extends Top<Post>`)
+        let below: Vec<_> = (inp.super_arg.iter())
+            .filter(|&&(d, _, _, x)| !inp.type_param.iter().any(|t| t.0 == d && t.2 == x))
+            .flat_map(|&(d, d2, i2, x)| get(&sub_by_s, d).map(move |h| (h, d2, i2, x)))
+            .collect();
+        super_args.extend(below);
+        super_args.sort_unstable();
+        super_args.dedup();
     }
     let super_arg: Relation<((Id, Id, usize), Id)> =
         Relation::from_iter(super_args.iter().map(|&(t, s, i, a)| ((t, s, i), a)));

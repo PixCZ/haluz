@@ -1624,9 +1624,16 @@ impl<'a> Builder<'a> {
             }
         }
         for (t, ps) in &f.generics.params {
+            if let Some(td) = (f.types.iter()).find(|x| self.nominal && x.name == *t) {
+                self.at = td.span.start_byte;
+            }
             let t = self.t(t);
             for (i, p) in ps.iter().enumerate() {
-                let p = self.s.id(p);
+                // Java: marked where a class has its name (`PARAM`), as the members' types are.
+                let p = match self.nominal && !self.is_cs() {
+                    true => self.t(p),
+                    false => self.s.id(p),
+                };
                 self.i.type_param.push((t, i, p));
             }
         }

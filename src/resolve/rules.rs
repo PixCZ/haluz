@@ -50,7 +50,7 @@ use crate::resolve::{Confidence, in_module, module_dir_name};
 pub(super) use self::dart::dart_combinator;
 pub(super) use self::facts::{type_source, written_super};
 pub(super) use self::go::go_pkg;
-pub(super) use self::homes::{ANY, DartLib, FileCtx, Homes, LIB};
+pub(super) use self::homes::{ANY, DartLib, FileCtx, Homes, LIB, PARAM};
 pub(super) use self::rust::{alias_home, calls_std, module_homes, names_variant};
 
 /// Whether a collection, optional, string or the like of a language's library has a member of

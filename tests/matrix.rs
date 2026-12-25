@@ -19974,6 +19974,76 @@ struct Screen: View {
             Out("BaseDao.own", "- BaseMapper.selectAll()"),
         ],
     },
+    // Java: a type parameter shadows a class of its name (`Repo<Entity extends BaseEntity>` beside
+    // a class `Entity`), and a subclass of `Mid extends Top<Svc2>` reads `Top`'s field as `Svc2`.
+    Case {
+        lang: "java-type-parameter-named-like-a-class",
+        files: &[
+            (
+                "src/p/a/Entity.java",
+                "package p.a;\npublic class Entity { public void save() {} public void extra() {} }\n",
+            ),
+            (
+                "src/p/b/BaseEntity.java",
+                "package p.b;\npublic class BaseEntity { public void save() {} }\n",
+            ),
+            (
+                "src/p/b/Plain.java",
+                "package p.b;\npublic class Plain<Entity> { Entity current; void pl() { current.save(); } }\n",
+            ),
+            (
+                "src/p/b/Repo.java",
+                "package p.b;\npublic class Repo<Entity extends BaseEntity> {\n    protected Entity current;\n    public Entity get() { return current; }\n    void r() { current.save(); get().save(); this.current.save(); }\n}\n",
+            ),
+            (
+                "src/p/b/User.java",
+                "package p.b;\npublic class User extends BaseEntity { public void save() {} }\n",
+            ),
+            (
+                "src/p/b/UserRepo.java",
+                "package p.b;\npublic class UserRepo extends Repo<User> { void ur() { current.save(); get().save(); this.current.save(); } }\n",
+            ),
+            (
+                "src/p/c/Client.java",
+                "package p.c;\nimport p.b.*;\npublic class Client { void c(UserRepo u, Repo<User> r) { u.current.save(); r.current.save(); u.get().save(); } }\n",
+            ),
+            (
+                "src/p/Low5.java",
+                "package p;\npublic class Low5 extends Mid { void only() { val.go(); } }\n",
+            ),
+            (
+                "src/p/Mid.java",
+                "package p;\npublic class Mid extends Top<Svc2> { }\n",
+            ),
+            (
+                "src/p/Svc.java",
+                "package p;\npublic class Svc { public void go() {} }\n",
+            ),
+            (
+                "src/p/Svc2.java",
+                "package p;\npublic class Svc2 extends Svc { public void go() {} }\n",
+            ),
+            (
+                "src/p/Top.java",
+                "package p;\npublic class Top<T extends Svc> { protected Svc svc; protected T val; }\n",
+            ),
+        ],
+        checks: &[
+            Not("Entity.save", "current.save()", ""),
+            Has(
+                "BaseEntity.save",
+                "void r() { current.save()",
+                "exact: BaseEntity",
+            ),
+            Has("User.save", "void ur() { current.save()", "exact: User"),
+            Has("User.save", "u.get().save()", "exact: User"),
+            Out("src/p/b/Repo.java r", "BaseEntity.java: save():2"),
+            NoOut("src/p/b/Repo.java r", "a/Entity.java"),
+            Out("src/p/b/UserRepo.java ur", "User.java: save():2"),
+            Has("Svc2.go", "val.go()", "exact: Svc2"),
+            Out("Low5.only", "Svc2.java: go():2"),
+        ],
+    },
     // C++: a repository's own `begin()` gives no iterator, its `create()` no smart pointer.
     Case {
         lang: "cpp-callee-own-names",

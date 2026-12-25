@@ -35,6 +35,8 @@ use crate::resolve::twins::{GLOBAL, match_ns};
 /// Pin suffixes: a repository type's name taken from another crate, a twin nothing decides.
 pub(in crate::resolve) const LIB: &str = "_lib";
 pub(in crate::resolve) const ANY: &str = "_any";
+/// Java: a class's type parameter that a repository type shares its name with.
+pub(in crate::resolve) const PARAM: &str = "_param";
 
 /// What the session tells the rules-only mode about one file: its home key (`twins.rs`), the
 /// names its `use` items take from another crate (`origin.rs`), and the names a path's first

@@ -957,6 +957,22 @@ impl QuerySession {
                 if ctx.get(fi).is_some_and(|c| c.external.contains(tok)) {
                     return Some(format!("{tok}@{}", rules::LIB));
                 }
+                // JLS 6.4.1: a type parameter shadows the type of its name in the whole class.
+                let param = lang == LangId::Java
+                    && self.named_types.contains_key(&crate::ir::fold_case(tok))
+                    && facts.get(fi).is_some_and(|(f, _)| {
+                        (f.generics
+                            .params
+                            .iter()
+                            .filter(|(_, ps)| ps.iter().any(|p| p == tok)))
+                        .any(|(n, _)| {
+                            (f.types.iter().filter(|t| t.name == *n))
+                                .any(|t| t.span.start_byte <= at && at < t.span.end_byte)
+                        })
+                    });
+                if param {
+                    return Some(format!("{tok}@{}", rules::PARAM));
+                }
                 // The answer depends on `at` only by the innermost type around it, whether it is
                 // the type's own start (its header is read outside it), and Java's local classes.
                 let f = facts.get(fi)?.0;
