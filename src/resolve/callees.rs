@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+use super::names::code_lang;
 use super::{QuerySession, arity_fits, eq_name, in_module, is_module_import, module_dir_name};
 use crate::ir::{
     CallSite, FileFacts, LangId, ReceiverExpr, Span, SymbolDef, SymbolKind, normalize_type_name,
@@ -21,6 +22,8 @@ use crate::search::{
 pub const MAX_CALLEE_LOOKUPS: usize = 30;
 /// Files opened per type or name when looking for a definition outside the loaded ones.
 const MAX_CALLEE_FILES: usize = 8;
+/// Files opened for the definitions of all calls an overview lists.
+const MAX_OVERVIEW_FILES: usize = 60;
 /// Definitions shown for a call that does not tell them apart; more means no answer.
 const MAX_CALLEE_CANDIDATES: usize = 3;
 /// Ancestors searched for an inherited method.
@@ -191,6 +194,9 @@ impl QuerySession {
         };
         if let Some((ty, _)) = self.resolve_receiver_type(facts, call, recv, 0) {
             let base = normalize_type_name(&ty);
+            if self.go_library_type(facts, &ty) {
+                return Err(());
+            }
             // A library's type named like the repo's runs none of its methods.
             return match super::pin_of(&ty) {
                 Some(super::LIBRARY) => Err(()),
@@ -272,7 +278,77 @@ impl QuerySession {
             self.load_declaring(facts, &name, &free_pattern(&name, facts.lang));
             hits = self.free_or_constructor(facts, &name, module.as_deref(), arity);
         }
+        if call.receiver.is_none() {
+            hits.retain_mut(|h| self.bare_name_reaches(facts, call, h));
+        }
         hits
+    }
+
+    /// Whether a call without receiver can run `hit`: a library's function (`use tokio::spawn`)
+    /// or a local closure (`cancel()`) shares its name with some function of the repository.
+    fn bare_name_reaches(
+        &mut self,
+        facts: &FileFacts,
+        call: &CallSite,
+        hit: &mut CalleeHit,
+    ) -> bool {
+        let (path, name) = (&hit.path, call.callee_name.as_str());
+        if *path == facts.path {
+            return true;
+        }
+        let near = path.parent() == facts.path.parent();
+        // `db::notify()`, Go's literal `structs.Reply{}`: the qualifier is in the text alone.
+        let text = self
+            .sources
+            .get(&facts.path)
+            .and_then(|s| s.get(call.byte_offset..));
+        let head = text.and_then(|t| {
+            let end = t.find(|c: char| !c.is_alphanumeric() && c != '_')?;
+            (t[end..].starts_with("::") || t[end..].starts_with('.')).then(|| t[..end].to_string())
+        });
+        let local = head.as_deref().unwrap_or(name);
+        let imp = (facts.imports.iter())
+            .find(|i| i.local_name == local && (head.is_some() || i.original_name != "*"));
+        let module = imp.map(|i| i.module_path.trim_matches(['"', '\'', '`']));
+        let open = near || facts.imports.iter().any(|i| i.original_name == "*");
+        match (code_lang(facts.lang), module) {
+            (LangId::Go, _) => {
+                let package = head.as_deref().unwrap_or(".");
+                let dirs = self.go_packages(&facts.path);
+                let imported = match dirs.iter().find(|(l, _)| l == package) {
+                    // Elsewhere in the repository: `type Info = shim.Info` stands for it.
+                    Some((_, Some(d))) if !d.as_os_str().is_empty() => {
+                        hit.fits &= path.parent() == Some(d);
+                        true
+                    }
+                    Some((_, None)) => false,
+                    _ => (head.as_deref()).is_some_and(|h| self.in_package(path, h)),
+                };
+                imported || near && package == "."
+            }
+            (LangId::Rust, None) if head.is_none() => open,
+            (LangId::Rust, _) => {
+                let first = module.and_then(|m| m.split("::").find(|s| !s.is_empty()));
+                self.rust_repo_head(first.unwrap_or(local))
+            }
+            (LangId::Python, None) => open,
+            (LangId::Python, _) => self.names_repo_type(facts, name) != Some(false),
+            // An auto-import, or a name bound in the function: a guess. A script without
+            // imports shares its globals.
+            (LangId::TypeScript | LangId::JavaScript, None) => {
+                hit.fits &= open || facts.imports.is_empty();
+                true
+            }
+            (LangId::TypeScript | LangId::JavaScript, Some(m)) => {
+                m.starts_with('.')
+                    || !m.starts_with("node:") && self.npm_declares(&facts.path, m) != Some(false)
+            }
+            (LangId::Java | LangId::Kotlin | LangId::Php, Some(m)) => {
+                (self.sources.get(path).and_then(|src| source_package(src)))
+                    .is_none_or(|pkg| m.trim_start_matches('\\').starts_with(pkg))
+            }
+            _ => true,
+        }
     }
 
     /// `name` declared by `start` or, failing that, its nearest ancestor that declares it.
@@ -451,8 +527,22 @@ impl QuerySession {
     /// Keeps the hits nearest to the caller: its own file, else a file it imports `name` from,
     /// else its directory (a Java/Go package), else all.
     fn keep_nearest(&self, facts: &FileFacts, name: &str, hits: &mut Vec<CalleeHit>) {
-        if hits.len() <= 1 {
-            return;
+        // C, C++: the definition, not its prototype as well (`reader.h` beside `reader.cpp`).
+        if twins::family(facts.lang) == LangId::Cpp {
+            let body = |h: &CalleeHit| {
+                (self.sources.get(&h.path))
+                    .and_then(|src| src.get(h.span.start_byte..h.span.end_byte))
+                    .is_some_and(|text| text.contains('{'))
+            };
+            let defined: Vec<CalleeHit> = hits.iter().filter(|h| body(h)).cloned().collect();
+            hits.retain(|h| {
+                let beside = h.path.parent() == facts.path.parent();
+                let pair = |d: &CalleeHit| {
+                    d.path.parent() == h.path.parent()
+                        || !beside && d.path.file_stem() == h.path.file_stem()
+                };
+                body(h) || !defined.iter().any(|d| d.fits == h.fits && pair(d))
+            });
         }
         let imported: Vec<PathBuf> = facts
             .imports
@@ -475,10 +565,14 @@ impl QuerySession {
         hits.retain(|h| rank(&h.path) == best);
     }
 
-    /// Loaded files and `facts` itself, which a caller may hold outside `self.files`.
+    /// Loaded files of `facts`' language family (and `.proto`, whose types are generated), and
+    /// `facts` itself, which a caller may hold outside `self.files`.
     fn visible_files<'a>(&'a self, facts: &'a FileFacts) -> impl Iterator<Item = &'a FileFacts> {
         let own = (!self.files.contains_key(&facts.path)).then_some(facts);
-        own.into_iter().chain(self.files.values())
+        let fam = twins::family(facts.lang);
+        own.into_iter()
+            .chain(self.files.values())
+            .filter(move |f| f.lang == LangId::Proto || twins::family(f.lang) == fam)
     }
 
     /// Opens up to `MAX_CALLEE_FILES` files with a line matching `pattern` (a declaration),
@@ -500,16 +594,22 @@ impl QuerySession {
         .unwrap_or_default();
         let mut found =
             filter_paths_matching(&mentions, pattern, super::MAX_SCAN_FILES).unwrap_or_default();
-        let shared = |p: &Path| {
-            p.components()
-                .zip(facts.path.components())
-                .take_while(|(a, b)| a == b)
-                .count()
-        };
-        found.sort_by_key(|p| std::cmp::Reverse(shared(p)));
+        found.sort_by_key(|p| std::cmp::Reverse(shared_dirs(&facts.path, p)));
         found.truncate(MAX_CALLEE_FILES);
         self.load_files_parallel(&found);
     }
+}
+
+/// A Go module's major version (`v2`).
+fn is_version(s: &str) -> bool {
+    (s.strip_prefix('v')).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Leading path components `a` and `b` have in common.
+fn shared_dirs(a: &Path, b: &Path) -> usize {
+    (a.components().zip(b.components()))
+        .take_while(|(a, b)| a == b)
+        .count()
 }
 
 /// The module directory `facts` imports as `name` (`import utils`, `import * as api`). A
@@ -733,6 +833,87 @@ pub fn resolve_callees(root: &Path, files: Vec<ChangedFile>) -> (Vec<(PathBuf, C
 }
 
 impl QuerySession {
+    /// Opens the files declaring what the calls of `by_path`'s symbols run (the receivers' types,
+    /// functions called bare) in one scan, nearest to the callers first: a file named after
+    /// neither (`Comment` in `tables.rs`) stays unseen otherwise.
+    fn load_callee_files(&mut self, by_path: &HashMap<&PathBuf, Vec<usize>>) {
+        let mut names: BTreeSet<String> = BTreeSet::new();
+        let mut langs: Vec<LangId> = Vec::new();
+        for (path, syms) in by_path {
+            let Some(facts) = self.files.get(*path).cloned() else {
+                continue;
+            };
+            langs.extend(rules::family(code_lang(facts.lang)).0);
+            langs.push(code_lang(facts.lang));
+            for call in (facts.calls.iter())
+                .filter(|c| c.enclosing_symbol.is_some_and(|s| syms.contains(&s)))
+                .filter(|c| !TRIVIAL_CALLEE_NAMES.contains(&c.callee_name.as_str()))
+            {
+                let name = match &call.receiver {
+                    // TypeScript's `const { t } = useTranslation()`: a local, no function of
+                    // the repository.
+                    None if twins::family(facts.lang) == LangId::TypeScript
+                        && !facts.imports.is_empty()
+                        && !(facts.imports.iter()).any(|i| i.local_name == call.callee_name) =>
+                    {
+                        continue;
+                    }
+                    None => call.callee_name.clone(),
+                    Some(r) => match self.resolve_receiver_type(&facts, call, r, 0) {
+                        Some((ty, _)) => normalize_type_name(&ty),
+                        None => continue,
+                    },
+                };
+                let name = name.rsplit(['.', ':']).next().unwrap_or(&name);
+                if is_identifier(name) && !IGNORED_UNIVERSAL_TYPES.contains(&name) {
+                    names.insert(name.to_string());
+                }
+            }
+        }
+        if names.is_empty() {
+            return;
+        }
+        let ex: Vec<&str> = (crate::lang::all_languages().iter())
+            .filter(|l| langs.contains(&l.id))
+            .flat_map(|l| l.extensions.iter().copied())
+            .collect();
+        let names: Vec<String> = names.into_iter().collect();
+        let rust = langs.iter().all(|l| *l == LangId::Rust);
+        // Its cuts are not of the query's own files, which the note speaks of.
+        let truncated = self.truncated_files;
+        let mut files = self.rule_declaring(&names, &[], &ex, rust);
+        // C, C++: a definition has no keyword (`int flush(int n) {`, `int Reader::read() {`).
+        if langs.contains(&LangId::Cpp) {
+            let alt: Vec<String> = names.iter().map(|n| regex_escape(n)).collect();
+            let alt = alt.join("|");
+            let body =
+                format!(r"(?m-u)^[A-Za-z_][^;=(]*\b(?:{alt})(?:::~?\w+)?\s*\([^;{{]*(?:\{{|$)");
+            let scan = find_candidate_files(&self.root, &body, &ex, super::MAX_SCAN_FILES);
+            files.extend(scan.map(|s| s.files).unwrap_or_default());
+        }
+        self.truncated_files = truncated;
+        files.retain(|p| !self.files.contains_key(p));
+        files.sort_by_cached_key(|p| {
+            let near = by_path.keys().map(|from| shared_dirs(from, p)).max();
+            (std::cmp::Reverse(near), p.clone())
+        });
+        files.dedup();
+        files.truncate(MAX_OVERVIEW_FILES);
+        self.load_files_parallel(&files);
+    }
+
+    /// Go: `ty` is written with a package (`sync.Mutex`) no loaded declaration of that name is
+    /// in, so it is a library's.
+    fn go_library_type(&self, facts: &FileFacts, ty: &str) -> bool {
+        let base = normalize_type_name(ty);
+        facts.lang == LangId::Go
+            // `acme.io/app/v2` names no package: its directory's own clause does.
+            && pin_of(ty).filter(|p| !is_marker(p) && !is_version(p)).is_some_and(|p| {
+                let homes = self.files_declaring(&base);
+                !homes.is_empty() && !homes.iter().any(|f| self.in_home(f, &base, None, p))
+            })
+    }
+
     /// Callee labels, repository ones first, and where the repository ones are defined when a
     /// loaded file declares them (no extra walk; see `callee_lookup`).
     /// Outgoing calls of `defs`: all labels (repository ones first), the definitions found for
@@ -783,6 +964,7 @@ impl QuerySession {
             })
             .collect();
         self.type_by_rules(asks);
+        self.load_callee_files(&by_path);
 
         for path in ordered_paths {
             let Some(facts) = self.files.get(path).cloned() else {
@@ -812,14 +994,18 @@ impl QuerySession {
                         if let Some((ty, _)) = self.resolve_receiver_type(&facts, call, recv, 0) {
                             // A twin's pin picks its callee; the name itself is compared below.
                             let base = normalize_type_name(&ty);
+                            let go_library = self.go_library_type(&facts, &ty);
                             let twin_pin = pin_of(&ty)
                                 .filter(|p| {
-                                    is_marker(p) || self.twin_homes(&base, Some(&facts)).is_some()
+                                    !go_library
+                                        && (is_marker(p)
+                                            || self.twin_homes(&base, Some(&facts)).is_some())
                                 })
                                 .map(str::to_string);
                             let ty = if twin_pin.is_some() { base } else { ty };
                             // `import { Logger } from '@nestjs/common'` beside a repo `Logger`.
-                            library = twin_pin.as_deref() == Some(LIBRARY)
+                            library = go_library
+                                || twin_pin.as_deref() == Some(LIBRARY)
                                 || (twin_pin.is_none()
                                     && self.names_repo_type(&facts, &normalize_type_name(&ty))
                                         == Some(false));

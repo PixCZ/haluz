@@ -800,7 +800,7 @@ fn decl_pattern(names: &[String], as_trait: bool, rust: bool) -> String {
     let alt = alt.join("|");
     if !rust {
         // A binding declares a name only where a value follows: `const Widget& w` uses one.
-        let kw = "class|interface|struct|record|enum|trait|type|object|module|namespace|func|def|\
+        let kw = "class|interface|struct|record|enum|trait|type|object|module|namespace|func|fun|def|\
                   function|fn|as|Class|Interface|Structure|Module|Enum|Function|Sub|Property|\
                   typedef";
         let bound = "const|let|var|using";
@@ -1372,7 +1372,7 @@ impl QuerySession {
     /// Go: the package directory each import of the Go file `p` names, by its local name (`.`
     /// for a dot import, which the facts leave out); `None` outside the root's modules, the
     /// empty path where nothing tells (see below).
-    fn go_packages(&mut self, p: &Path) -> Vec<(String, Option<PathBuf>)> {
+    pub(super) fn go_packages(&mut self, p: &Path) -> Vec<(String, Option<PathBuf>)> {
         let module = self.go_module(p);
         let mut specs: Vec<(String, String)> = (self.files.get(p).into_iter())
             .flat_map(|f| &f.imports)

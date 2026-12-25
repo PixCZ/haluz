@@ -301,6 +301,28 @@ impl QuerySession {
             .map(|(_, own)| *own)
     }
 
+    /// Whether a Rust path starting with `head` stays in the repository: a module or a crate of
+    /// that name is there (a facade crate re-exports what another defines).
+    pub(super) fn rust_repo_head(&mut self, head: &str) -> bool {
+        if matches!(head, "crate" | "self" | "super") {
+            return true;
+        }
+        let key = (String::new(), head.to_string());
+        if let Some(&hit) = self.holder_crates.get(&key) {
+            return hit;
+        }
+        let dashed = head.replace('_', "-");
+        let files = cached_source_files(&self.root, &["rs"]).unwrap_or_default();
+        let hit = files.iter().any(|p| {
+            let rel = p.strip_prefix(&self.root).unwrap_or(p);
+            in_module(rel, head) || in_module(rel, &dashed)
+        }) || files
+            .iter()
+            .any(|p| self.crate_name(p).is_some_and(|n| n == head || n == dashed));
+        self.holder_crates.insert(key, hit);
+        hit
+    }
+
     /// The package name of the nearest `Cargo.toml` above `path` inside the root.
     pub(super) fn crate_name(&mut self, path: &Path) -> Option<String> {
         let dirs: Vec<PathBuf> = path

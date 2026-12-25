@@ -19642,6 +19642,176 @@ struct Screen: View {
             Not("Disk.save", "// ns-local", ""),
         ],
     },
+    // `## Callees` finds a definition whose file is not named after its type or function.
+    Case {
+        lang: "callee-files",
+        files: &[
+            (
+                "src/job.rs",
+                "use crate::db::Comment;\nuse crate::db::notify;\nuse tokio::spawn;\npub fn r_run(c: &Comment) {\n    c.update(1);\n    notify(2);\n    spawn(3);\n}\n",
+            ),
+            (
+                "src/db/tables.rs",
+                "pub struct Comment;\nimpl Comment {\n    pub fn update(&self, n: i32) {}\n}\npub fn notify(n: i32) {}\n",
+            ),
+            ("src/other/pool.rs", "pub fn spawn(n: i32) {}\n"),
+            (
+                "src/path.rs",
+                "use crate::db;\nuse facade::helper;\nuse crate::other::*;\npub fn r_path() {\n    db::notify(1);\n    helper(2);\n    tokio::spawn(3);\n}\n",
+            ),
+            ("facade/src/lib.rs", "pub use core_impl::helper;\n"),
+            ("core_impl/src/tools.rs", "pub fn helper(n: i32) {}\n"),
+            (
+                "ts/run.ts",
+                "import { helper } from 'lib/helper';\nimport { useT } from './t';\nexport function t_run() {\n  const { t } = useT();\n  helper(1);\n  t(2);\n}\n",
+            ),
+            (
+                "tsconfig.json",
+                "{ \"compilerOptions\": { \"baseUrl\": \"ts\" } }\n",
+            ),
+            ("ts/lib/helper.ts", "export function helper(n: number) {}\n"),
+            ("ts/date.test.ts", "export function t(n: number) {}\n"),
+            (
+                "kt/Run.kt",
+                "package a\nimport b.make\nimport lib.b.res.text\nfun k_run() {\n  make(1)\n  text(2)\n}\n",
+            ),
+            (
+                "kt/b/Utils.kt",
+                "package b\nfun make(n: Int) {}\nfun text(n: Int) {}\n",
+            ),
+            (
+                "c/run.c",
+                "#include \"api.h\"\nint c_run(void) {\n  return flush_it(1);\n}\n",
+            ),
+            ("c/util/api.h", "int flush_it(int n);\n"),
+            ("c/util/impl.c", "int flush_it(int n) { return n; }\n"),
+            (
+                "app/Jobs/Sync.php",
+                "<?php\nnamespace App\\Jobs;\nuse App\\Data\\Song;\nclass Sync {\n  public function p_run(Song $s) {\n    $s->play(1);\n  }\n}\n",
+            ),
+            (
+                "app/Data/models.php",
+                "<?php\nnamespace App\\Data;\nclass Song {\n  public function play($n) {}\n}\n",
+            ),
+            (
+                "ios/Screen.swift",
+                "class Screen {\n  func s_run(c: Client) {\n    c.fetch(1)\n  }\n}\n",
+            ),
+            (
+                "ios/net/Http.swift",
+                "class Client {\n  func fetch(_ n: Int) {}\n}\n",
+            ),
+            (
+                "py/job.py",
+                "from py.data.tables import Song\nfrom django.shortcuts import render\ndef y_run(s: Song):\n    s.play(1)\n    render(2)\n",
+            ),
+            (
+                "py/data/tables.py",
+                "class Song:\n    def play(self, n):\n        pass\n",
+            ),
+            ("py/other/views.py", "def render(n):\n    pass\n"),
+        ],
+        checks: &[
+            Out("r_run", "src/db/tables.rs: Comment.update():3, notify():5"),
+            NoOut("r_run", "other/pool.rs"),
+            Out("p_run", "app/Data/models.php: Song.play():4"),
+            Out("s_run", "ios/net/Http.swift: Client.fetch():2"),
+            Out("y_run", "py/data/tables.py: Song.play():2"),
+            NoOut("y_run", "other/views.py"),
+            // A qualified path is judged by its head, a facade crate by its own name.
+            Out("r_path", "src/db/tables.rs: notify():5"),
+            Out("r_path", "core_impl/src/tools.rs: helper():1"),
+            NoOut("r_path", "other/pool.rs"),
+            Out("t_run", "ts/lib/helper.ts: helper():1"),
+            NoOut("t_run", "date.test.ts"),
+            Out("k_run", "kt/b/Utils.kt: make():2"),
+            NoOut("k_run", "text():3"),
+            Out("c_run", "c/util/impl.c: flush_it():1"),
+        ],
+    },
+    // C++: a header's prototypes are no candidates beside the definitions.
+    Case {
+        lang: "cpp-callee-prototype",
+        files: &[
+            (
+                "src/open.cpp",
+                "#include \"io/reader.h\"\nint open(Reader* r) {\n  r->read(1);\n  r->read(1, 2);\n  r->peek(1);\n  return flush(3);\n}\n",
+            ),
+            (
+                "src/io/reader.h",
+                "class Reader {\n public:\n  int read(int a);\n  int read(int a, int b);\n  int read(long a);\n  int peek(int a);\n};\nint flush(int n);\n",
+            ),
+            (
+                "src/io/reader.cpp",
+                "#include \"reader.h\"\nint Reader::read(int a) { return a; }\nint Reader::read(int a, int b) { return b; }\nint Reader::read(long a) { return 1; }\nint flush(int n) { return n; }\n",
+            ),
+        ],
+        checks: &[
+            Out(
+                "open",
+                "src/io/reader.cpp: Reader.read():2, :4 [candidates], Reader.read():3, flush():5",
+            ),
+            Out("open", "src/io/reader.h: Reader.peek():6"),
+        ],
+    },
+    // Go: a qualified type is its package's, never a repository type of the same name.
+    Case {
+        lang: "go-callee-library-twin",
+        files: &[
+            ("go.mod", "module acme.io/app\n"),
+            (
+                "cert/cert.go",
+                "package cert\n\nimport (\n\t\"sync\"\n\n\tlk \"acme.io/app/lib/mutex\"\n\t\"acme.io/app/lib/queue-go\"\n\thclog \"github.com/hashicorp/go-hclog\"\n)\n\ntype Cert struct {\n\ta sync.Mutex\n\tb lk.Mutex\n\tc queue.Queue\n\tlog hclog.Logger\n}\n\nfunc (c *Cert) Std() {\n\tc.a.Lock()\n\tc.log.Error(1)\n}\n\nfunc (c *Cert) Own() {\n\tc.b.Lock()\n\tc.c.Push(1)\n}\n",
+            ),
+            (
+                "cert/lits.go",
+                "package cert\n\nimport (\n\t\"net/http\"\n\n\tmx \"acme.io/app/lib/mutex\"\n\t\"acme.io/app/lib/queue-go\"\n)\n\nfunc Lits(ctx C) {\n\t_ = &queue.Queue{}\n\t_ = http.Server{}\n\t_ = mx.Mutex{}\n\t_, cancel := with(ctx)\n\tcancel()\n}\n",
+            ),
+            ("web/cancel.go", "package web\n\nfunc cancel() {}\n"),
+            ("ver/go.mod", "module acme.io/ver/v2\n"),
+            (
+                "ver/client.go",
+                "package ver\n\ntype Client struct{}\n\nfunc (c *Client) Do(n int) {}\n",
+            ),
+            (
+                "ver/cmd/run.go",
+                "package main\n\nimport root \"acme.io/ver/v2\"\n\ntype H struct {\n\tr *root.Client\n}\n\nfunc (h *H) RunV() {\n\th.r.Do(1)\n}\n",
+            ),
+            ("web/cancel.js", "function cancel() {}\n"),
+            (
+                "lib/mutex/impl.go",
+                "package mutex\n\ntype Mutex struct{}\n\nfunc (m *Mutex) Lock() {}\n",
+            ),
+            (
+                "lib/queue-go/impl.go",
+                "package queue\n\ntype Queue struct{}\n\nfunc (q *Queue) Push(n int) {}\n",
+            ),
+            (
+                "rpc/handler.go",
+                "package rpc\n\ntype Logger interface {\n\tError(n int)\n}\n\ntype Server struct{}\n",
+            ),
+            (
+                "web/recovery.go",
+                "package web\n\ntype Logger interface {\n\tError(n int)\n}\n",
+            ),
+        ],
+        checks: &[
+            Out("Cert.Std", "sync.Mutex.Lock()"),
+            NoOut("Cert.Std", "lib/mutex"),
+            NoOut("Cert.Std", "rpc/handler.go"),
+            NoOut("Cert.Std", "web/recovery.go"),
+            Out("Cert.Own", "lib/mutex/impl.go: Mutex.Lock():5"),
+            // A literal of another package, and a closure named like some function.
+            Out("Lits", "lib/queue-go/impl.go: Queue():3"),
+            Out("Lits", "lib/mutex/impl.go: Mutex():3"),
+            // `v2` ends the module's path and names no package.
+            Out("H.RunV", "ver/client.go: Client.Do():5"),
+            NoOut("Lits", "handler.go"),
+            NoOut("Lits", "cancel.go"),
+            NoOut("Lits", "cancel.js"),
+            Out("Cert.Own", "lib/queue-go/impl.go: Queue.Push():5"),
+        ],
+    },
 ];
 
 const HIERARCHY: &[Case] = &[
