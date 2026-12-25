@@ -206,7 +206,8 @@ pub(super) struct Only<'a> {
     /// Java, C#: what the type name written in file `fi` at a byte means, pinned to its home
     /// (`QuerySession::rule_pin`); `None` when it stays as written.
     pub(super) pin: Option<PinFn<'a>>,
-    /// C#: whether the call takes the method (`QuerySession::rule_fit`); `None` when open.
+    /// Java, C#: whether the call takes the method (`QuerySession::rule_fit`, `java_unfit`);
+    /// `None` when open.
     pub(super) fits: Option<FitFn<'a>>,
     /// The owners of the query's definitions: Java lists a queried field's Lombok builder
     /// setter (`PostBuilder.content` for `Post.content`), so that type is a queried owner too.
@@ -1067,7 +1068,7 @@ pub(super) fn callers<'a>(
             .collect(),
         dart,
         nominal,
-        csharp: nominal && only.is_some_and(|o| o.fits.is_some()),
+        csharp: nominal && files.iter().any(|(f, _)| f.lang == LangId::CSharp),
         object_virtual: matches!(name, "ToString" | "GetHashCode" | "Equals"),
         queried,
         lex_open,
@@ -1123,7 +1124,7 @@ pub(super) fn callers<'a>(
                 && (traits.contains(s) || !types.contains(s))
         });
     }
-    // Fits(c, s) <- Flag(csharp), Call(c, m), Method(_, m, _, s), (`rule_fit` of the two).
+    // Fits(c, s) <- Flag(nominal), Call(c, m), Method(_, m, _, s), (`rule_fit`, `java_unfit`).
     let fits = |c: Id, s: Id, args: &[Option<String>]| -> Option<bool> {
         let judge = only.and_then(|o| o.fits)?;
         let &(fi, ci) = sites.get(c as usize)?;

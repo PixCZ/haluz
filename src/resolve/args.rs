@@ -148,6 +148,27 @@ impl QuerySession {
         }
     }
 
+    /// Whether an argument of `call` whose type its text gives (a literal, `new T()`) converts to
+    /// no parameter of Java method `s` of file `g` in its place.
+    pub(super) fn java_unfit(&self, call: &CallSite, g: &FileFacts, s: &SymbolDef) -> bool {
+        let type_param = |t: &str| {
+            s.decl.type_params.iter().any(|(n, _)| n == t)
+                || (g.generics.params.iter()).any(|(_, ps)| ps.iter().any(|p| p == t))
+        };
+        (call.args.iter().zip(&s.params))
+            .filter(|(_, p)| !p.is_variadic)
+            .any(|(a, p)| {
+                let a = match a {
+                    ArgExpr::Literal(l) => l.canonical_name(),
+                    ArgExpr::Constructed(t) => t,
+                    _ => return false,
+                };
+                (p.type_ref.as_ref())
+                    .filter(|t| !type_param(&t.raw))
+                    .is_some_and(|t| self.java_conv(a, &t.raw, true) == Some(false))
+            })
+    }
+
     /// JLS 15.12.2: the overload a Java call binds to: `Some(true)` a queried one, `Some(false)`
     /// another, `None` undecided.
     // shortcut: a variadic method is not tried in phases 1-2 (an array argument for `T...`);

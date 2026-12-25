@@ -402,22 +402,31 @@ impl QuerySession {
         };
         let (mut found, unresolved) = self.rule_calls(owner, symbol, lang, q);
         // Java: a call on a subtype or supertype of the owner that no listed definition of
-        // the name can take, by its argument count, is none of the queried method's (a
+        // the name can take, by its arguments, is none of the queried method's (a
         // same-named method of a supertype from elsewhere), as the hand-written matcher has
         // it; a call on the owner itself stays (impact lists the callers a new signature breaks).
         if lang == LangId::Java {
-            let named: Vec<&MatchedDef> = (defs.iter())
+            let impact = self.overload_misses.is_some();
+            let mut named: Vec<&MatchedDef> = (defs.iter())
                 .filter(|d| d.def.name == symbol && d.def.kind != SymbolKind::Variable)
                 .collect();
+            // Listed declarations of its relatives take calls that never run the owner's own.
+            let own = |d: &MatchedDef| d.def.owner_type.as_deref() == owner;
+            if !impact && named.iter().any(|d| own(d)) {
+                named.retain(|d| own(d));
+            }
             found.retain(|(ci, c)| {
-                let argc = (self.files.get(&c.path))
-                    .and_then(|f| f.calls.get(*ci))
-                    .map(|k| k.args.len());
+                let call = self.files.get(&c.path).and_then(|f| f.calls.get(*ci));
+                let takes = |k: &CallSite, d: &MatchedDef| {
+                    let unfit =
+                        || (self.files.get(&d.path)).is_some_and(|g| self.java_unfit(k, g, &d.def));
+                    arity_fits(&d.def, k.args.len()) && (impact || !unfit())
+                };
                 let through =
                     c.confidence == Confidence::Hierarchy || c.reason.starts_with("inherited by ");
                 named.is_empty()
                     || !through
-                    || argc.is_none_or(|n| named.iter().any(|d| arity_fits(&d.def, n)))
+                    || call.is_none_or(|k| named.iter().any(|d| takes(k, d)))
             });
         }
         // C++ overloads: a query's argument types keep the calls that can take them, as the

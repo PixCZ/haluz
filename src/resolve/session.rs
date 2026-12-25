@@ -965,12 +965,18 @@ impl QuerySession {
             };
             let fits = |fi: usize, ci: usize, fj: usize, si: usize, args: &[Option<String>]| {
                 let (f, g) = (facts.get(fi)?.0, facts.get(fj)?.0);
-                self.rule_fit(f, f.calls.get(ci)?, g, g.symbols.get(si)?, args)
+                let (call, s) = (f.calls.get(ci)?, g.symbols.get(si)?);
+                match lang {
+                    LangId::Java => self.java_unfit(call, g, s).then_some(false),
+                    _ => self.rule_fit(f, call, g, s, args),
+                }
             };
             let o = rules::Only {
                 ctx: &ctx,
                 pin: matches!(lang, LangId::Java | LangId::CSharp).then_some(&pin),
-                fits: (lang == LangId::CSharp).then_some(&fits),
+                // (Java: `impact` lists the calls a new signature breaks.)
+                fits: (lang == LangId::CSharp || lang == LangId::Java && !only.any_count)
+                    .then_some(&fits),
                 ..only
             };
             let rules::Callers {

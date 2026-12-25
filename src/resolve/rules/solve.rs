@@ -246,12 +246,23 @@ pub(super) fn solve(
         Relation::from_iter(inp.method.iter().map(|&(ow, mm, r, s)| (ow, (mm, r, s))));
     // Rules-only: an impl's own method overrides the trait's default.
     // MethodOf(t, m, r, s) <- Flag(only), Sub(t, tr), Method(tr, m, r, s), !Defines(t, m).
+    // Java, C#: an inherited overload of another number of parameters stays beside the type's own
+    // (JLS 8.4.9): `load()` beside `load(String)`.
+    // MethodOf(t, m, r, s) <- Flag(nominal), Sub(t, tr), Method(tr, m, r, s), Arity(s, n, _),
+    //     !(Method(t, m, _, s2), Takes(s2, n)).
+    let own_syms: Relation<((Id, Id), Id)> = Relation::from_iter(
+        (inp.method.iter().filter(|_| k.nominal)).map(|&(o, mm, _, s)| ((o, mm), s)),
+    );
+    let beside = |t: Id, mm: Id, s: Id| {
+        (inp.arity.get(&s).filter(|_| k.nominal))
+            .is_some_and(|(n, _)| !get(&own_syms, (t, mm)).any(|s2| takes(s2, Some(n))))
+    };
     let method_of: Relation<(Id, Id, Id, Id)> = Relation::from_iter(
         inp.method.iter().copied().chain(
             Relation::from_join(&sub_by_s, &method_by_o, |_, &t, &(mm, r, s)| (t, mm, r, s))
                 .iter()
                 .copied()
-                .filter(|&(t, mm, _, _)| !k.only || !set(&defines, (t, mm))),
+                .filter(|&(t, mm, _, s)| !k.only || !set(&defines, (t, mm)) || beside(t, mm, s)),
         ),
     );
 
@@ -2400,7 +2411,7 @@ pub(super) fn solve(
         takes(s, inp.call_argc.get(&c))
             && !(below && inp.private_sym.contains(&s))
             && !inp.explicit_of.contains_key(&s)
-            && (!k.csharp || fits(c, s) != Some(false))
+            && fits(c, s) != Some(false)
     };
     let declares_for = |c: Id, t: Id, below: bool| of_m(t).iter().any(|&s| candidate(c, s, below));
     // NonVirt(t) <- Method(t, m, _, _), !(Method(t, m, _, s), !StaticSym(s), !PrivateSym(s)).

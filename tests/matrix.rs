@@ -21770,6 +21770,21 @@ class Dog extends Animal implements Speaker { public void speak() { super.speak(
             Not("Speaker.speak", "super.speak()", ""),
         ],
     },
+    // `load()` of a supertype stays beside the type's own `load(String)`; a call of the supertype
+    // whose argument the queried method cannot take never runs it.
+    Case {
+        lang: "java-inherited-overloads-beside-own",
+        files: &[(
+            "A.java",
+            "class Item { void go() { } }\nclass Base {\n    Item load() { return null; }\n    void save(Base b) { }\n}\nclass Mid extends Base {\n    String load(String a) { return null; }\n}\nclass Leaf extends Mid {\n    void save(String s) { }\n}\nclass Use {\n    void u(Mid m, Base b) {\n        m.load().go(); // inherited-overload\n        b.save(new Base()); // base-only\n        b.save(null); // open\n    }\n}\n",
+        )],
+        checks: &[
+            Has("Item.go", "// inherited-overload", "exact"),
+            Not("Leaf.save", "// base-only", ""),
+            Has("Base.save", "// base-only", "exact"),
+            Has("Leaf.save", "// open", "hierarchy"),
+        ],
+    },
     // An overload of another type of the hierarchy: the one that takes the arguments' number,
     // and `probable` where only their types tell the two apart.
     Case {
@@ -21786,6 +21801,7 @@ class Sub extends Base {
   private void log(String s) { }
   static Base of(String s) { return null; }
   void f() { log(42); }
+  void g() { log(Ext.any()); }
 }
 class Use { void u(Sub sub) { sub.run(1, 2); Sub.of(5); } }
 "#,
@@ -21793,8 +21809,11 @@ class Use { void u(Sub sub) { sub.run(1, 2); Sub.of(5); } }
         checks: &[
             Not("Sub.run", "sub.run(1, 2)", ""),
             Has("Base.run", "sub.run(1, 2)", "exact"),
-            Has("Base.log", "log(42)", "probable"),
-            Has("Base.of", "Sub.of(5)", "probable"),
+            Has("Base.log", "log(42)", "exact"),
+            Not("Sub.log", "log(42)", ""),
+            Has("Base.log", "log(Ext.any())", "probable"),
+            Has("Base.of", "Sub.of(5)", "exact"),
+            Not("Sub.of", "Sub.of(5)", ""),
         ],
     },
     Case {
