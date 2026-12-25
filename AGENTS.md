@@ -39,18 +39,47 @@ Core invariants:
 
 ## Structure
 
-| Path                   | Purpose                                                                          |
-| ---------------------- | -------------------------------------------------------------------------------- |
-| `src/main.rs`          | CLI & MCP stdio entrypoint (`mcp`, `--query`, `impact`, `sandbox-check`)         |
-| `src/search.rs`        | Parallel ripgrep walk (`ignore`) + short-circuit matcher (`grep-searcher`)       |
-| `src/ir.rs`            | Normalized semantic IR (types, supertypes, fields, imports, symbols, calls)      |
-| `src/lang/`            | `LanguageLayer` per language (Tree-sitter + VB.NET); `config.rs` = config keys   |
-| `src/resolve.rs`       | Ephemeral `QuerySession`, type/overload/hierarchy resolver, compact output       |
-| `src/impact.rs`        | Blast-radius analysis (transitive callers, tests); `impact/diff.rs` = diff parse |
-| `src/sandbox.rs`       | macOS Seatbelt & Linux Landlock sandboxes + `run_sandbox_self_check`             |
-| `src/bin/haluz-setup/` | Separate installer binary (`install`, `setup`, `uninstall`)                      |
-| `tests/`               | `integration.rs`, `matrix.rs` (`GAPS`), `coverage.rs` (spec maps in `coverage/`) |
-| `scripts/`             | `check.sh` (gate), `prune-target.sh`; releasing: `packaging/RELEASING.md`        |
+| Path                   | Purpose                                                                                |
+| ---------------------- | -------------------------------------------------------------------------------------- |
+| `src/main.rs`          | CLI & MCP stdio entrypoint (`mcp`, `--query`, `impact`, `sandbox-check`)               |
+| `src/search.rs`        | Parallel ripgrep walk (`ignore`) + short-circuit matcher (`grep-searcher`)             |
+| `src/vfs.rs`           | Capped file reads, UNC / device path checks, Windows read-only broker                  |
+| `src/ir.rs`            | Normalized semantic IR (types, supertypes, fields, imports, symbols, calls)            |
+| `src/lang/`            | `LanguageLayer` per language (Tree-sitter + VB.NET); `config.rs` = config keys         |
+| `src/resolve.rs`       | Ephemeral `QuerySession`; entry points in `resolve/entry.rs`                           |
+| `src/resolve/`         | Symbols, hierarchy, callers (`calls.rs`), typing (`infer.rs`), output (`format.rs`)    |
+| `src/resolve/rules/`   | Receiver-typing rules: see "Which code types a call"                                   |
+| `src/impact.rs`        | Blast-radius analysis (transitive callers, tests); steps in `src/impact/`              |
+| `src/sandbox.rs`       | macOS Seatbelt & Linux Landlock sandboxes + `run_sandbox_self_check`                   |
+| `src/bin/haluz-setup/` | Separate installer binary (`install`, `setup`, `uninstall`)                            |
+| `tests/`               | `integration.rs`, `matrix.rs` (`GAPS`), `coverage.rs` (spec maps), `impact_changes.rs` |
+| `scripts/`             | `check.sh` (gate), `prune-target.sh`; releasing: `packaging/RELEASING.md`              |
+
+### Which code types a call
+
+Paths are under `src/resolve/`. The switches are `rules_mode` and `typed_by_rules` in `src/ir.rs`;
+`rules/facts.rs` builds the input of `solve.rs` and `terms.rs`. `kotlin.rs`, `ruby.rs`, `vb.rs`
+and `java_types.rs` hold what only that language needs.
+
+| Languages              | Callers                                       | Other types (callees, arguments) |
+| ---------------------- | --------------------------------------------- | -------------------------------- |
+| Rust, C++, Go, Dart    | `rules/solve.rs`                              | `infer.rs`                       |
+| Java                   | `rules/solve.rs`                              | `rules/solve.rs`                 |
+| C#                     | `rules/solve.rs`, types from `rules/terms.rs` | `rules/terms.rs`                 |
+| TypeScript, JavaScript | `rules/ts.rs`, `rules/ts/`                    | `rules/ts.rs`, `rules/ts/`       |
+| C and all others       | `calls.rs`                                    | `infer.rs`                       |
+
+## What Is Worth Changing
+
+- A change must give the MCP client a better answer: fewer silent misses, fewer wrong `exact`,
+  fewer follow-up `Read`s, no crash, less waiting. Saving lines alone is no reason for a rewrite.
+- Admit what is unknown instead of guessing: a receiver of unknown type is counted in the header,
+  a skipped file or unread template gets a note. `exact` stays strict.
+- Types from installed packages are out of scope: haluz reads the repository only.
+- Put a language's special case in its extractor or a general IR field first; branch on a language
+  in `rules/solve.rs` only when neither can express it.
+- Ask the owner before moving a language to another typing engine, replacing `datafrog` or
+  rewriting the extractors.
 
 ## Working Mode: Write Less Code
 

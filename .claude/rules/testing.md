@@ -3,10 +3,14 @@
 ## Verification Gate
 
 - Run `./scripts/check.sh` after code changes:
-  1. Zero-network check (`src/` excluding `src/sandbox.rs`, and `cargo tree`)
-  2. `cargo fmt -- --check`
-  3. `cargo clippy --all-targets -- -D warnings`
-  4. `cargo test`
+  1. Zero-network and supply-chain check of the sources and dependencies
+     (`scripts/check-supply-chain.py`)
+  2. `package.json` version equals `Cargo.toml`; npx launcher tests (skipped without `node`)
+  3. `cargo fmt -- --check`
+  4. `cargo clippy --all-targets -- -D warnings`
+  5. `cargo test`, the spec coverage maps and their README table included
+  6. Supply-chain probe of the built `haluz` and `haluz-setup`
+  7. Local fixtures (`.claude/local/eval/gaps.py`), when present
 - Run `cargo build --release --locked` when verifying optimized binary output (`target/release/haluz`
   and `target/release/haluz-setup`).
 - Before every release, check dependency updates (`cargo update --dry-run --verbose` and
