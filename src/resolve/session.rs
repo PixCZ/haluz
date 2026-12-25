@@ -1095,6 +1095,7 @@ impl QuerySession {
             LangId::CSharp,
             LangId::TypeScript,
             LangId::Rust,
+            LangId::Go,
         ] {
             let of = |(p, _): &&rules::Ask| {
                 let l = self.files.get(p).map(|f| names::code_lang(f.lang));
@@ -1159,7 +1160,7 @@ impl QuerySession {
                 self.twin_homes(n, facts).is_some()
             };
             let ty = match ty.split_once('@') {
-                Some((n, _)) if n.contains('<') => unpinned(ty),
+                Some((n, _)) if n.contains(['<', '[']) => unpinned(ty),
                 Some((n, rest)) => {
                     let end = rest.find(['<', '[']).unwrap_or(rest.len());
                     let (home, args) = rest.split_at(end);

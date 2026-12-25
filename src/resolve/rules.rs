@@ -26,7 +26,7 @@ mod types;
 mod tests;
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use self::cxx::{
@@ -1264,14 +1264,58 @@ pub(super) fn callers<'a>(
         v.sort_unstable_by(|a, b| b.cmp(a));
         v.into_iter().collect()
     };
+    // Go: a type with its package (`http.Request`), a library's as the site's file writes it, else
+    // as every file does: one pin stands for the same name in two libraries.
+    let packaged = |fi: usize, t: &str| {
+        let h = homes.as_ref().filter(|_| go)?;
+        let star = t.len() - t.trim_start_matches('*').len();
+        let end = t.find(['[', '<']).unwrap_or(t.len());
+        let (n, args) = (t.get(star..end)?, &t[end..]);
+        if n.ends_with(LIB) || n.ends_with(ANY) {
+            let pins = h.pinned.try_borrow().ok()?;
+            // By the package's own name (`import flag "github.com/spf13/pflag"`), unless the
+            // repository has a type of that name in such a package.
+            let own = |i: usize, tok: &str| {
+                let (q, n) = tok.rsplit_once('.')?;
+                let im = h.imports_of(i, q).first()?;
+                let pkg = crate::lang::go::assumed_name(&im.module_path);
+                let taken = (files.iter().enumerate()).any(|(k, (_, src))| {
+                    h.decl.contains(&(k, n))
+                        && super::origin::go_package_clause(src).as_deref() == Some(pkg)
+                });
+                (!taken).then(|| format!("{pkg}.{n}"))
+            };
+            let of = |i: usize| -> BTreeSet<String> {
+                (pins.get(&i).into_iter().flatten())
+                    .filter(|(tok, out)| out.as_deref() == Some(n) && tok.contains('.'))
+                    .map(|(tok, _)| own(i, tok).unwrap_or_else(|| tok.clone()))
+                    .collect()
+            };
+            let mut toks = of(fi);
+            if toks.is_empty() {
+                toks = pins.keys().flat_map(|&i| of(i)).collect();
+            }
+            return (toks.len() == 1).then(|| toks.pop_first().map(|w| w + args))?;
+        }
+        let fk = match n.split_once('@') {
+            Some((_, h)) => h.parse::<usize>().ok()?,
+            None => (0..files.len()).find(|&i| h.decl.contains(&(i, n)))?,
+        };
+        let ((of, src), n) = (*files.get(fk)?, n.split('@').next()?);
+        let pkg = super::origin::go_package_clause(src)?;
+        (of.path.parent() != files.get(fi)?.0.path.parent()).then(|| format!("{pkg}.{n}{args}"))
+    };
     // `Name@fk<..>` with the file's key for its number, as the session names homes.
-    let keyed = |t: &str| {
+    let keyed = |fi: usize, t: &str| {
+        if let Some(t) = packaged(fi, t) {
+            return Some(t);
+        }
         let (n, rest) = t.split_once('@')?;
         let (h, args) = rest.split_at(rest.find(['<', '[']).unwrap_or(rest.len()));
         let c = only?.ctx.get(h.parse::<usize>().ok()?)?;
         Some(format!("{n}@{}{args}", c.key))
     };
-    let keyed = |t: &str| keyed(t).unwrap_or_else(|| t.to_string());
+    let keyed = |fi: usize, t: &str| keyed(fi, t).unwrap_or_else(|| t.to_string());
     // `Name@fk` shows as the type its home qualifies, a marker pin as the bare name.
     let shown = |x: Id| {
         if let Some(w) = written.get(text(x)) {
@@ -1350,11 +1394,15 @@ pub(super) fn callers<'a>(
         .filter_map(|(c, l, x, how)| {
             let &(fi, ci) = sites.get(c as usize)?;
             if asks.is_some() {
+                // Go: `t interface { mock.TestingT; .. }` has no name to show.
+                if go && text(x).contains('{') {
+                    return None;
+                }
                 return Some((
                     fi,
                     ci,
                     label(l),
-                    format!("{} ({})", keyed(text(x)), how_text(how)),
+                    format!("{} ({})", keyed(fi, text(x)), how_text(how)),
                 ));
             }
             let reason = match (only.is_some(), l) {

@@ -182,7 +182,12 @@ impl LangId {
     pub fn typed_by_rules(self) -> bool {
         matches!(
             self,
-            LangId::Java | LangId::CSharp | LangId::TypeScript | LangId::JavaScript | LangId::Rust
+            LangId::Java
+                | LangId::CSharp
+                | LangId::TypeScript
+                | LangId::JavaScript
+                | LangId::Rust
+                | LangId::Go
         )
     }
 

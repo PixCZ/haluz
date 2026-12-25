@@ -19829,6 +19829,40 @@ struct Screen: View {
             Out("o_guard", "Base.b_def():13"),
         ],
     },
+    // Go: a callee's receiver is typed by the rules that type its callers, with its package.
+    Case {
+        lang: "go-callee-rules",
+        files: &[
+            ("go.mod", "module acme.io/app\n"),
+            (
+                "srv/srv.go",
+                "package srv\n\nimport (\n\t\"strings\"\n\n\t\"acme.io/app/auth\"\n)\n\ntype Srv struct {\n\tres auth.Resolver\n}\n\ntype byName []*Item\n\nfunc (b byName) Less(i, j int) bool { return b[i].Label() }\n\ntype Item struct{}\n\nfunc (i *Item) Label() bool { return true }\n\nfunc (s *Srv) Handle() {\n\tr, err := s.res.Resolve()\n\tr.Allow().Check()\n\tb := strings.Builder{}\n\tb.String()\n\tflags().VisitAll()\n}\n\nfunc Anon(t interface {\n\tCleanup()\n}) {\n\tt.Cleanup()\n}\n",
+            ),
+            (
+                "srv/flags.go",
+                "package srv\n\nimport flag \"github.com/spf13/pflag\"\n\nfunc flags() *flag.FlagSet { return nil }\n",
+            ),
+            (
+                "auth/auth.go",
+                "package auth\n\ntype Resolver interface {\n\tResolve() (Result, error)\n}\n\ntype Result struct{}\n\nfunc (r Result) Allow() *Gate { return nil }\n\ntype Gate struct{}\n\nfunc (g *Gate) Check() {}\n",
+            ),
+            (
+                "idx/builder.go",
+                "package idx\n\ntype Builder struct{}\n\nfunc (b *Builder) String() string { return \"\" }\n",
+            ),
+        ],
+        checks: &[
+            Out(
+                "Handle",
+                "Resolver.Resolve():4, Gate.Check():13, Result.Allow():9",
+            ),
+            Out("Handle", "strings.Builder.String()"),
+            NoOut("Handle", "idx/builder.go"),
+            Out("Handle", "pflag.FlagSet.VisitAll()"),
+            Out("Less", "Item.Label()"),
+            Out("Anon", "1 call(s) on builtin types"),
+        ],
+    },
     // Go: a qualified type is its package's, never a repository type of the same name.
     Case {
         lang: "go-callee-library-twin",
