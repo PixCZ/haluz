@@ -834,11 +834,11 @@ fn extract_statements(line_starts: &[usize], stmts: &[LogicalStmt], facts: &mut 
             && toks[idx].kind == TokKind::Ident
             && !is_control_or_block_kw(&toks[idx].text)
         {
+            let known = facts.types[tf.type_idx].fields.len();
             extract_field_decls(&toks[idx..], span, &mut facts.types[tf.type_idx]);
             // Read by its bare name anywhere, so a symbol too, as other languages' globals.
-            if tf.kind_kw == "module"
-                && let Some(f) = facts.types[tf.type_idx].fields.last()
-            {
+            let module = tf.kind_kw == "module";
+            for f in (facts.types[tf.type_idx].fields.iter().skip(known)).filter(|_| module) {
                 facts.symbols.push(SymbolDef {
                     name: f.name.clone(),
                     owner_type: Some(tf.name.clone()),
@@ -1362,22 +1362,33 @@ fn find_matching_paren(toks: &[Tok], open_idx: usize) -> Option<usize> {
 }
 
 fn extract_field_decls(toks: &[Tok], span: Span, td: &mut TypeDef) {
-    // Handle `FieldName As [New] Type` or `FieldName = New Type(...)`
-    let Some(name_tok) = toks.first() else {
-        return;
-    };
-    if name_tok.kind != TokKind::Ident {
-        return;
+    let decls = split_commas(toks);
+    for (n, decl) in decls.iter().enumerate() {
+        let Some(name_tok) = decl.first().filter(|t| t.kind == TokKind::Ident) else {
+            return;
+        };
+        let type_ref = field_type(typing_decl(&decls[n..]).unwrap_or(decl));
+        td.fields
+            .push(FieldDef::new(name_tok.text.clone(), type_ref, span));
     }
+}
+
+/// `a` of `a, b As Order` has the type of the next name that writes one.
+fn typing_decl<'t>(decls: &[&'t [Tok]]) -> Option<&'t [Tok]> {
+    (decls.iter().copied()).find(|d| d.iter().any(|t| is_kw(t, "As") || is_punct(t, "=")))
+}
+
+/// The type in `FieldName As [New] Type` or `FieldName = New Type(...)`.
+fn field_type(toks: &[Tok]) -> Option<TypeRef> {
     let mut j = 1usize;
     if toks.get(j).is_some_and(|t| is_punct(t, "("))
         && let Some(close) = find_matching_paren(toks, j)
     {
         j = close + 1;
     }
-    let type_ref = if let Some((tr, _)) = parse_as_type_after(toks, j) {
+    if let Some((tr, _)) = parse_as_type_after(toks, j) {
         Some(tr)
-    } else if let Some(eq_pos) = toks[j..].iter().position(|t| is_punct(t, "=")) {
+    } else if let Some(eq_pos) = toks.get(j..)?.iter().position(|t| is_punct(t, "=")) {
         match infer_rhs_source(&toks[j + eq_pos + 1..]) {
             Some(TypeSource::Constructed(t)) => Some(TypeRef::from_raw(&t)),
             Some(TypeSource::Explicit(tr)) => Some(tr),
@@ -1385,9 +1396,7 @@ fn extract_field_decls(toks: &[Tok], span: Span, td: &mut TypeDef) {
         }
     } else {
         None
-    };
-    td.fields
-        .push(FieldDef::new(name_tok.text.clone(), type_ref, span));
+    }
 }
 
 /// `Dim a, b As Order, c = New Cart`: each name with its type, `Opaque` where none is known.
@@ -1403,10 +1412,7 @@ fn extract_local_decls(toks: &[Tok], sym_idx: usize, facts: &mut FileFacts) {
         {
             j = close + 1;
         }
-        // `a` of `a, b As Order` has the type of the next name that writes one.
-        let typed = (decls[n..].iter())
-            .find(|d| d.iter().any(|t| is_kw(t, "As") || is_punct(t, "=")))
-            .and_then(|d| parse_as_type_after(d, 1));
+        let typed = typing_decl(&decls[n..]).and_then(|d| parse_as_type_after(d, 1));
         let source = if let Some((tr, _)) = typed {
             TypeSource::Explicit(tr)
         } else {

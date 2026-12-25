@@ -438,38 +438,38 @@ fn extract_field_or_proto(
 ) {
     let type_node = member.child_by_field_name("type");
     let type_str = type_node.map(|t| node_text(t, src)).unwrap_or("");
-    let Some(decl) = member.child_by_field_name("declarator") else {
-        return;
-    };
-    if let Some((fn_decl, scope, name)) = unwrap_fn_declarator(decl, src) {
-        // `Foo* Foo::instance(nullptr);` gives a static field its value; no prototype is qualified.
-        if owner.is_none() && scope.is_some() {
-            return;
-        }
-        let owner = owner.map(str::to_string);
-        let params = fn_decl
-            .child_by_field_name("parameters")
-            .map(|p| extract_params(p, src))
-            .unwrap_or_default();
-        let return_type = type_node.map(|t| result_type(t, owner.as_deref(), src));
-        facts.symbols.push(SymbolDef {
-            kind: fn_kind(owner.as_deref(), &name),
-            name,
-            owner_type: owner,
-            params,
-            return_type,
-            signature: compact_signature(src, member, None),
-            span: node_span(member),
-            ..Default::default()
-        });
-    } else if !type_str.is_empty() {
-        let name = extract_declarator_ident(decl, src);
-        if !name.is_empty() {
-            fields.push(FieldDef::new(
+    let mut cursor = member.walk();
+    for decl in member.children_by_field_name("declarator", &mut cursor) {
+        if let Some((fn_decl, scope, name)) = unwrap_fn_declarator(decl, src) {
+            // `Foo* Foo::instance(nullptr);` gives a static field its value; no prototype is qualified.
+            if owner.is_none() && scope.is_some() {
+                continue;
+            }
+            let owner = owner.map(str::to_string);
+            let params = fn_decl
+                .child_by_field_name("parameters")
+                .map(|p| extract_params(p, src))
+                .unwrap_or_default();
+            let return_type = type_node.map(|t| result_type(t, owner.as_deref(), src));
+            facts.symbols.push(SymbolDef {
+                kind: fn_kind(owner.as_deref(), &name),
                 name,
-                Some(TypeRef::from_raw(type_str)),
-                node_span(member),
-            ));
+                owner_type: owner,
+                params,
+                return_type,
+                signature: compact_signature(src, member, None),
+                span: node_span(member),
+                ..Default::default()
+            });
+        } else if !type_str.is_empty() {
+            let name = extract_declarator_ident(decl, src);
+            if !name.is_empty() {
+                fields.push(FieldDef::new(
+                    name,
+                    Some(TypeRef::from_raw(type_str)),
+                    node_span(member),
+                ));
+            }
         }
     }
 }

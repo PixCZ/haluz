@@ -1477,7 +1477,7 @@ impl QuerySession {
     /// of each library loaded so (not its imports, unless it is a part's library: it is read
     /// for its declarations only).
     /// Returns how many files it loaded; `seen` holds the files followed already.
-    fn dart_closure(&mut self, seen: &mut HashSet<PathBuf>, loaded: usize) -> usize {
+    pub(super) fn dart_closure(&mut self, seen: &mut HashSet<PathBuf>, loaded: usize) -> usize {
         let mut added = 0;
         let mut imports = true;
         // A followed part's library: its imports are the part's too.
@@ -1526,7 +1526,7 @@ impl QuerySession {
     /// Dart: the library of file `p` (its defining file's path) and the libraries it sees: its
     /// own, unprefixed, then each import of the library's defining file with what that
     /// library exports, the combinators on the way composed.
-    fn dart_libraries(&mut self, p: &Path) -> (String, Vec<rules::DartLib>) {
+    pub(super) fn dart_libraries(&mut self, p: &Path) -> (String, Vec<rules::DartLib>) {
         let part_of = (self.files.get(p).into_iter())
             .flat_map(|f| &f.imports)
             .find(|i| i.local_name == "*partof")

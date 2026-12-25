@@ -397,8 +397,12 @@ pub(super) fn walk(
 
             let mut fields = Vec::new();
             if let Some(body) = node.child_by_field_name("body") {
-                let mut bcursor = body.walk();
-                for member in body.named_children(&mut bcursor) {
+                // An enum's members stand in a node of their own behind its constants.
+                let members = (named(body).into_iter()).flat_map(|m| match m.kind() {
+                    "enum_body_declarations" => named(m),
+                    _ => vec![m],
+                });
+                for member in members {
                     if matches!(member.kind(), "field_declaration" | "constant_declaration") {
                         extract_fields(member, src, &class_bounds, &mut fields);
                     }

@@ -1133,7 +1133,19 @@ fn extract_call(
 
 /// What a call or a member access applies to.
 fn operand(node: Node<'_>) -> Node<'_> {
-    unwrap_parens(past_prefix(node))
+    past_assertion(past_prefix(node))
+}
+
+/// `x` of `x!!` and `(x!!)`: the same value, not null.
+fn past_assertion(node: Node<'_>) -> Node<'_> {
+    let mut node = unwrap_parens(node);
+    while node.kind() == "unary_expression"
+        && node.child(1).is_some_and(|op| op.kind() == "!!")
+        && let Some(value) = node.child(0)
+    {
+        node = unwrap_parens(past_prefix(value));
+    }
+    node
 }
 
 fn find_value_args(call: Node<'_>) -> Option<Node<'_>> {
@@ -1143,7 +1155,7 @@ fn find_value_args(call: Node<'_>) -> Option<Node<'_>> {
 }
 
 fn infer_expr_source(node: Node<'_>, src: &[u8]) -> Option<TypeSource> {
-    let node = unwrap_parens(node);
+    let node = past_assertion(node);
     match node.kind() {
         "call_expression" => parse_receiver(node, src)?.value(),
         "navigation_expression" => Some(TypeSource::field(
@@ -1216,7 +1228,7 @@ fn collect_chain(node: Node<'_>, src: &[u8], out: &mut Vec<String>) {
 }
 
 fn parse_args(args: Node<'_>, src: &[u8]) -> Vec<ArgExpr> {
-    let value = |n| unwrap_parens(unwrap_kind(n, "value_argument"));
+    let value = |n| past_assertion(unwrap_kind(n, "value_argument"));
     read_args(args, value, |arg| match arg.kind() {
         "identifier" => Some(ArgExpr::Ident(node_text(arg, src).to_string())),
         "call_expression" => arg

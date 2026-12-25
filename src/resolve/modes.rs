@@ -3,6 +3,7 @@
 
 use super::sql::{sql_change, sql_statements};
 use super::*;
+use crate::lang::web::is_component;
 
 impl QuerySession {
     pub(super) fn explore_single_ident(
@@ -42,8 +43,18 @@ impl QuerySession {
             if outside(path) {
                 continue;
             }
+            // A Vue component's options object, not a class in its file: the component's own row
+            // stands for it.
+            let options = |td: &TypeDef| {
+                is_component(path)
+                    && (self
+                        .sources
+                        .get(path)
+                        .and_then(|s| s.get(td.span.start_byte..)))
+                    .is_some_and(|s| s.starts_with('{'))
+            };
             for td in &facts.types {
-                if eq_name(&td.name, ident, ci) {
+                if eq_name(&td.name, ident, ci) && !options(td) {
                     type_defs.push((path.clone(), td.clone()));
                 }
             }

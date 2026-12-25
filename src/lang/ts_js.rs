@@ -10,7 +10,8 @@ use crate::ir::{
     TypeSource, normalize_type_name, ts_union_members,
 };
 use crate::lang::web::{
-    extract_angular_decorator, extract_class_values, extract_returned_locals, is_test_hook_attr,
+    compact_ws, extract_angular_decorator, extract_class_values, extract_returned_locals,
+    is_component, is_test_hook_attr, pascal_case,
 };
 use crate::lang::{
     NESTED_FN_KINDS, bind_typed_params, body_returns, bound_in, branch_region, call_at,
@@ -157,6 +158,32 @@ pub(super) fn walk(
             node.start_byte(),
             node.end_byte(),
         ));
+    }
+    if cur_sym.is_none()
+        && let Some(wrapped) = default_object(node, src)
+        && let Some(name) = file_type(node, src, facts)
+    {
+        // As `const api = { .. }; export default api`.
+        let mut root = node;
+        while let Some(p) = root.parent() {
+            root = p;
+        }
+        facts.top_locals.push(LocalBinding::new(
+            name.clone(),
+            node.start_byte(),
+            node_span(root),
+            TypeSource::Constructed(name.clone()),
+        ));
+        for (_, l) in (facts.generics.ts_exports.iter_mut()).filter(|(e, _)| e == "default") {
+            l.clone_from(&name);
+        }
+        let options =
+            wrapped || is_component(&facts.path) || option(node, "methods", src).is_some();
+        match options {
+            true => walk_component(node, &name, src, facts),
+            false => walk_const_object(node, &name, src, None, facts),
+        }
+        return;
     }
     match node.kind() {
         "import_statement" => {
@@ -1724,6 +1751,9 @@ fn is_const_object_member(pair: Node<'_>, src: &[u8]) -> bool {
             break;
         }
     }
+    if p.is_some_and(|n| matches!(n.kind(), "export_statement" | "arguments")) {
+        return true;
+    }
     let Some(decl) = p.filter(|n| n.kind() == "variable_declarator") else {
         return false;
     };
@@ -1758,6 +1788,171 @@ fn walk_const_object(
             walk_const_object(child, &format!("{name}.{key}"), src, outer_type, facts);
         } else {
             walk(member, src, outer_type, None, facts);
+        }
+    }
+}
+
+/// The literal of `export default { .. }` (or of `export default defineComponent({ .. })`, then
+/// `true`).
+pub(super) fn default_object(node: Node<'_>, src: &[u8]) -> Option<bool> {
+    let mut up = (node.parent()).filter(|_| node.kind() == "object")?;
+    let mut wrapped = false;
+    loop {
+        up = match up.kind() {
+            "parenthesized_expression" | "satisfies_expression" | "as_expression" => up.parent()?,
+            "arguments" if !wrapped => {
+                let call = up.parent()?;
+                let of = node_text(call.child_by_field_name("function")?, src);
+                wrapped = matches!(of, "defineComponent" | "defineNuxtComponent" | "Vue.extend");
+                call.parent().filter(|_| wrapped)?
+            }
+            "export_statement" => return Some(wrapped),
+            _ => return None,
+        };
+    }
+}
+
+/// The name the type of a default-exported literal goes by, the file's; none for a literal
+/// without functions, or when the file declares or imports the name.
+fn file_type(obj: Node<'_>, src: &[u8], facts: &FileFacts) -> Option<String> {
+    if !has_fn_member(obj, src) && !is_component(&facts.path) {
+        return None;
+    }
+    let stem = facts.path.file_stem()?.to_str()?;
+    let name = match !is_component(&facts.path) && stem.chars().all(is_ident_dollar) {
+        true => stem.to_string(),
+        false => pascal_case(&stem.replace('.', "-")),
+    };
+    // A declaration of the name keeps it, one after the export too.
+    let mut root = obj;
+    while let Some(p) = root.parent() {
+        root = p;
+    }
+    let declares = |n: Node<'_>| {
+        n.child_by_field_name("name")
+            .is_some_and(|n| node_text(n, src) == name)
+    };
+    let taken = facts.imports.iter().any(|i| i.local_name == name)
+        || named(root).into_iter().any(|n| {
+            let n = n.child_by_field_name("declaration").unwrap_or(n);
+            declares(n) || named(n).into_iter().any(declares)
+        });
+    (!taken).then_some(name)
+}
+
+/// The value of the option `key` of a component, a method's own node.
+fn option<'a>(obj: Node<'a>, key: &str, src: &[u8]) -> Option<Node<'a>> {
+    named(obj).into_iter().find_map(|m| match m.kind() {
+        "method_definition" => {
+            (m.child_by_field_name("name")).filter(|n| node_text(*n, src) == key)?;
+            Some(m)
+        }
+        _ if plain_key(m, src) == Some(key) => m.child_by_field_name("value"),
+        _ => None,
+    })
+}
+
+/// Records a Vue component's options object as the type `this` is in its functions: the members
+/// of `methods` and `computed`, and what `data()` returns, are its own.
+fn walk_component(obj: Node<'_>, name: &str, src: &[u8], facts: &mut FileFacts) {
+    let text = |n: Node<'_>| node_text(n, src).trim_matches(['\'', '"']).to_string();
+    let mut fields = Vec::new();
+    let data = option(obj, "data", src).and_then(|d| match d.kind() {
+        "object" => Some(d),
+        _ => Some(unwrap_await_and_parens(
+            body_return(d.child_by_field_name("body")?, src)?.0,
+        )),
+    });
+    for m in data.map(named).unwrap_or_default() {
+        let key =
+            (m.child_by_field_name("key")).or(Some(m).filter(|m| m.kind().contains("shorthand")));
+        let Some(key) = key.map(text) else {
+            continue;
+        };
+        let ty = (m.child_by_field_name("value")).map(|v| written_value(v, src));
+        let ty = ty.filter(|t| t != "any").map(|t| TypeRef::from_raw(&t));
+        fields.push(FieldDef::new(key.clone(), ty.clone(), node_span(m)));
+        // A symbol as a prop is: the template reads it by its bare name.
+        facts.symbols.push(SymbolDef {
+            name: key,
+            owner_type: Some(name.to_string()),
+            kind: SymbolKind::Variable,
+            return_type: ty,
+            signature: compact_ws(node_text(m, src)),
+            span: node_span(m),
+            ..Default::default()
+        });
+    }
+    let computed = option(obj, "computed", src);
+    for m in computed.map(named).unwrap_or_default() {
+        let key = m
+            .child_by_field_name("key")
+            .or(m.child_by_field_name("name"));
+        fields.extend(key.map(|k| FieldDef::new(text(k), None, node_span(m))));
+    }
+    // `extends: Base`, `mixins: [a, b]`.
+    let mixins = option(obj, "mixins", src).map(named).unwrap_or_default();
+    let supertypes = (mixins.into_iter().chain(option(obj, "extends", src)))
+        .filter(|n| n.kind() == "identifier")
+        .map(text)
+        .collect();
+    facts.types.push(TypeDef {
+        name: name.to_string(),
+        kind: TypeKind::Class,
+        span: node_span(obj),
+        supertypes,
+        fields,
+        ..Default::default()
+    });
+    for m in named(obj) {
+        let key = plain_key(m, src).unwrap_or_default();
+        let group = (m.child_by_field_name("value")).filter(|v| v.kind() == "object");
+        let group = match (key, group) {
+            ("methods" | "computed", Some(group)) => group,
+            // Their functions have another `this`.
+            ("filters" | "directives", Some(group)) if has_fn_member(group, src) => {
+                walk_const_object(group, &format!("{name}.{key}"), src, None, facts);
+                continue;
+            }
+            ("components", Some(group)) => {
+                for c in named(group) {
+                    match (plain_key(c, src), c.child_by_field_name("value")) {
+                        (Some(inner), Some(v)) if v.kind() == "object" => {
+                            walk_component(v, &format!("{name}.{inner}"), src, facts);
+                        }
+                        _ => walk(c, src, None, None, facts),
+                    }
+                }
+                continue;
+            }
+            // A component file records its events already (`component_members`).
+            ("emits", Some(group)) if is_component(&facts.path) => {
+                for f in named(group) {
+                    let f = f.child_by_field_name("value").unwrap_or(f);
+                    if let Some(body) = f.child_by_field_name("body") {
+                        walk(body, src, None, None, facts);
+                    }
+                }
+                continue;
+            }
+            _ => {
+                let own = is_const_object_fn_member(m).then_some(name);
+                walk(m, src, own, None, facts);
+                continue;
+            }
+        };
+        for f in named(group) {
+            let from = facts.symbols.len();
+            let own = is_const_object_fn_member(f).then_some(name);
+            walk(f, src, own, None, facts);
+            // Read as a property: `this.total`.
+            if let Some(s) = facts
+                .symbols
+                .get_mut(from)
+                .filter(|_| own.is_some() && Some(group) == computed)
+            {
+                s.kind = SymbolKind::Variable;
+            }
         }
     }
 }

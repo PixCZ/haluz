@@ -209,7 +209,7 @@ impl QuerySession {
         let to = |d: &MatchedDef| {
             self.files
                 .get(&d.path)
-                .is_some_and(|f| lang.can_call(f.lang))
+                .is_some_and(|f| lang.can_call(names::code_lang(f.lang)))
         };
         defs.is_empty() || defs.iter().any(to)
     }

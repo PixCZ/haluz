@@ -753,9 +753,24 @@ fn component_members<'a>(
         let mut c = n.walk();
         n.named_children(&mut c).collect::<Vec<_>>()
     };
+    // Props or events: `defineProps(..)`, or the `props` option of the component.
+    let macro_event = |n: Node<'a>| match callee(n) {
+        Some("defineProps") => Some(false),
+        Some("defineEmits") => Some(true),
+        Some(_) => None,
+        None => {
+            n.parent()
+                .filter(|o| ts_js::default_object(*o, src).is_some())?;
+            let key = n.child_by_field_name("key").map(text)?;
+            ["props", "emits"]
+                .iter()
+                .position(|k| *k == key)
+                .map(|i| i == 1)
+        }
+    };
     match node.kind() {
-        "call_expression" if matches!(callee(node), Some("defineProps" | "defineEmits")) => {
-            let event = callee(node) == Some("defineEmits");
+        "call_expression" | "pair" if macro_event(node).is_some() => {
+            let event = macro_event(node) == Some(true);
             let typed = node
                 .child_by_field_name("type_arguments")
                 .and_then(|t| t.named_child(0))
@@ -791,7 +806,8 @@ fn component_members<'a>(
             }
             let arg = node
                 .child_by_field_name("arguments")
-                .and_then(|a| a.named_child(0));
+                .and_then(|a| a.named_child(0))
+                .or_else(|| node.child_by_field_name("value"));
             for m in arg.map(kids).unwrap_or_default() {
                 let name = match (arg.map(|a| a.kind()), m.kind()) {
                     (Some("array"), "string")

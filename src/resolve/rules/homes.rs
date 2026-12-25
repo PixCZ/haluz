@@ -67,7 +67,7 @@ pub(in crate::resolve) struct DartLib {
 }
 
 impl DartLib {
-    pub(super) fn admits(&self, n: &str) -> bool {
+    pub(in crate::resolve) fn admits(&self, n: &str) -> bool {
         self.show.as_ref().is_none_or(|s| s.iter().any(|x| x == n))
             && !self.hide.iter().any(|x| x == n)
     }

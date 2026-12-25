@@ -194,7 +194,8 @@ fn collect_pascal_class(
         }
         match child.kind() {
             "declField" | "declProp" => {
-                if let Some(n) = child.child_by_field_name("name") {
+                let mut names = child.walk();
+                for n in (child.children_by_field_name("name", &mut names)).filter(Node::is_named) {
                     fields.push(FieldDef::new(
                         node_text(n, src),
                         child

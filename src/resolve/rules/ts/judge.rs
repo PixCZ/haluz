@@ -8,7 +8,7 @@ use crate::ir::{
     CallSite, FileFacts, LangId, LocalBinding, MOD_NO_BODY, MOD_RETURNED, ReceiverExpr, Span,
     SymbolDef, SymbolKind, TypeDef, TypeKind, TypeSource,
 };
-use crate::lang::web::is_component;
+use crate::lang::web::{defines_component, is_component};
 use crate::resolve::Confidence;
 use crate::resolve::rules::{Hit, Only, bare_written, decided};
 use crate::resolve::tables::BUILTIN_RECEIVER_TYPES;
@@ -950,7 +950,10 @@ impl<'a> Ts<'a> {
                 let script = !s.signature.starts_with(['.', '#', '<']);
                 *g != at.f
                     && is_component(&d.path)
-                    && (s.kind == SymbolKind::Function && s.owner_type.is_none() && script)
+                    && match &s.owner_type {
+                        Some(o) => s.kind == SymbolKind::Method && defines_component(&d.path, o),
+                        None => s.kind == SymbolKind::Function && script,
+                    }
             });
         Some(match handed {
             true => probable("slot prop"),
@@ -987,7 +990,10 @@ impl<'a> Ts<'a> {
             .filter(|i| {
                 let s = &f.symbols[*i];
                 s.name == name
-                    && s.kind == SymbolKind::Variable
+                    && (s.kind == SymbolKind::Variable
+                        || s.kind == SymbolKind::Method
+                            && (s.owner_type.as_ref())
+                                .is_some_and(|o| defines_component(&f.path, o)))
                     // One of an element the use is not in.
                     && !(f.generics.ts_template.iter())
                         .any(|(n, d, _)| n == name && *d == s.span.start_byte)

@@ -1178,10 +1178,8 @@ const GAPS: &[Case] = &[
                 "> Note: 2 more line(s) in 1 file(s) mention `r_item`",
             ),
             NoOut("r_used", "unclassified"),
-            Out(
-                "DKind.dicon",
-                "> Note: 2 more line(s) in 1 file(s) mention `dicon`",
-            ),
+            Has("DKind.dicon", "String d1", "exact"),
+            Has("DKind.dicon", "String d2", "exact"),
             Out(
                 "Movie.VTitle",
                 "> Note: 1 more line(s) in 1 file(s) mention `VTitle`",
@@ -1216,6 +1214,211 @@ const GAPS: &[Case] = &[
             NoOut("nick", "does not parse"),
             NoOut("bio", "does not parse"),
         ],
+    },
+    // `x!!` has the type of `x`.
+    Case {
+        lang: "kotlin-not-null-assertion",
+        files: &[(
+            "a.kt",
+            "class R { fun f() {} }\nclass A(val r: R?) {\n    fun go(p: R?) {\n        p!!.f()\n        r!!.f()\n        (p!!).f()\n        take(p!!)\n    }\n}\nfun take(r: R) {}\n",
+        )],
+        checks: &[
+            Out("R.f", "- a.kt:4 in"),
+            NoOut("R.f", "[probable"),
+            Out("R.f", "- a.kt:5 in"),
+            Out("R.f", "- a.kt:6 in"),
+        ],
+    },
+    Case {
+        lang: "java-enum-body-members",
+        files: &[(
+            "S.java",
+            "enum S {\n    A, B;\n    private final String label = \"\";\n    static int MAX = 3;\n    String text() { return label; }\n}\n",
+        )],
+        checks: &[
+            Out("S.label", "- S.java:3"),
+            Out("S.label", "- S.java:5 in"),
+            NoOut("S.label", "[probable"),
+            Out("S.java", "fields: label:3, MAX:4"),
+        ],
+    },
+    // Every name of `R a, *b;` is a field.
+    Case {
+        lang: "cpp-field-declarators",
+        files: &[(
+            "a.cpp",
+            "struct R { void f(); };\nstruct A {\n  R a, *b;\n  R c, d;\n  void go() {\n    b->f();\n    d.f();\n  }\n};\n",
+        )],
+        checks: &[
+            Out("R.f", "- a.cpp:6 in"),
+            NoOut("R.f", "[probable"),
+            Out("R.f", "- a.cpp:7 in"),
+            Out("a.cpp", "fields: a:3, b:3, c:4, d:4"),
+        ],
+    },
+    Case {
+        lang: "vb-names-of-one-as",
+        files: &[(
+            "A.vb",
+            "Class R\n  Public Sub F()\n  End Sub\nEnd Class\nClass A\n  Private a, b As R\n  Sub Go()\n    a.F()\n    b.F()\n  End Sub\nEnd Class\nModule G\n  Public x, y As R\nEnd Module\n",
+        )],
+        checks: &[
+            Out("R.F", "- A.vb:8 in"),
+            NoOut("R.F", "[probable"),
+            Out("R.F", "- A.vb:9 in"),
+            Out("G.x", "- A.vb:13"),
+            Out("G.y", "- A.vb:13"),
+        ],
+    },
+    Case {
+        lang: "pascal-names-of-one-field",
+        files: &[(
+            "a.pas",
+            "unit a;\ninterface\ntype\n  TR = class\n    procedure F;\n  end;\n  TA = class\n    FA, FB: TR;\n    procedure Go;\n  end;\nimplementation\nprocedure TR.F;\nbegin\nend;\nprocedure TA.Go;\nbegin\n  FA.F;\n  FB.F;\nend;\nend.\n",
+        )],
+        checks: &[
+            Out("a.pas", "fields: FA:8, FB:8"),
+            Out("TR.F", "- a.pas:17 in"),
+            NoOut("TR.F", "[probable"),
+            Out("TR.F", "- a.pas:18 in"),
+        ],
+    },
+    Case {
+        lang: "dart-members-and-extension-types",
+        files: &[(
+            "a.dart",
+            "class A {\n  @override\n  final int id = 1;\n  var total = 0;\n  int get size => total;\n  void m() {}\n}\nextension type Id(int raw) {\n  int twice() => raw * 2;\n}\nvoid f(A a, Id i) {\n  print(a.size);\n  i.twice();\n}\n",
+        )],
+        checks: &[
+            Out("a.dart", "fields: id:3, total:4"),
+            Out("A.size", "- a.dart:12 in"),
+            NoOut("A.size", "[probable"),
+            Out("Id", "- a.dart:8"),
+            Out("Id.twice", "- a.dart:13 in"),
+            NoOut("Id.twice", "[probable"),
+        ],
+    },
+    // A library's variables, seen through imports, exports with combinators, prefixes and parts.
+    Case {
+        lang: "dart-top-level-variables",
+        files: &[
+            ("pubspec.yaml", "name: acme\n"),
+            (
+                "lib/conf.dart",
+                "part 'part.dart';\nint counter = 0;\nconst kMax = 3, kMin = 1;\nfinal A shared = A();\nint get level => 2;\nclass A {\n  int kMin = 0;\n  void m() {\n    print(kMax);\n    print(kMin);\n    counter = 1;\n  }\n}\n",
+            ),
+            (
+                "lib/part.dart",
+                "part of 'conf.dart';\nvoid inPart() {\n  print(kMax);\n}\n",
+            ),
+            ("lib/all.dart", "export 'conf.dart' hide counter;\n"),
+            (
+                "lib/use.dart",
+                "import 'all.dart';\nimport 'package:acme/conf.dart' as c;\nvoid f(int level) {\n  print('$kMax');\n  print(counter);\n  c.counter++;\n  shared.m();\n  print(level);\n}\nvoid g() {\n  final kMax = 2;\n  print(kMax);\n  print(level);\n  foo(kMin: 1);\n}\n",
+            ),
+            (
+                "lib/other.dart",
+                "import 'package:other/conf.dart';\nvoid h() {\n  print(kMax);\n}\n",
+            ),
+        ],
+        checks: &[
+            Out("counter", "- lib/conf.dart:2"),
+            Out("kMin", "- lib/conf.dart:3"),
+            Out("kMax", "- lib/conf.dart:9 in"),
+            NoOut("kMax", "[probable"),
+            Out("kMax", "- lib/part.dart:3 in"),
+            Out("kMax", "- lib/use.dart:4 in"),
+            NoOut("kMax", "- lib/use.dart:12 in"),
+            NoOut("kMax", "- lib/other.dart:3 in"),
+            NoOut("kMin", "- lib/conf.dart:10 in"),
+            NoOut("kMin", "- lib/use.dart:14 in"),
+            Out("counter", "write (same file)"),
+            Out("counter", "- lib/use.dart:6 in"),
+            NoOut("counter", "[probable"),
+            NoOut("counter", "- lib/use.dart:5 in"),
+            Out("shared", "- lib/use.dart:7 in"),
+            NoOut("shared", "[probable"),
+            Out("level", "- lib/use.dart:13 in"),
+            NoOut("level", "[probable"),
+            NoOut("level", "- lib/use.dart:8 in"),
+        ],
+    },
+    // A default-exported object literal is a type named after its file.
+    Case {
+        lang: "vue-options-api",
+        files: &[
+            (
+                "Counter.vue",
+                "<template><button @click=\"increment\">{{ count }}</button></template>\n<script>\nimport api from './api'\nexport default {\n  props: ['step'],\n  data() { return { count: 0 } },\n  computed: {\n    double() { return this.count * 2 },\n  },\n  methods: {\n    increment() {\n      this.log()\n      api.ping()\n    },\n    log() { return this.double },\n  },\n  mounted() { this.increment() },\n}\n</script>\n",
+            ),
+            (
+                "Def.vue",
+                "<script lang=\"ts\">\nexport default defineComponent({\n  methods: {\n    load() { this.reset() },\n    reset() {},\n  },\n})\n</script>\n",
+            ),
+            (
+                "api.js",
+                "export default {\n  ping() { return this.pong(); },\n  pong: () => 1,\n};\n",
+            ),
+            ("App.vue", "<template><Counter/></template>\n"),
+        ],
+        checks: &[
+            Out("Counter.increment", "- Counter.vue:11"),
+            Out("Counter.increment", "- Counter.vue:17 in"),
+            NoOut("Counter.increment", "[probable"),
+            Out("Counter.log", "- Counter.vue:12 in"),
+            NoOut("Counter.log", "[probable"),
+            Out("Counter.count", "- Counter.vue:6"),
+            Out("Counter.count", "- Counter.vue:8 in"),
+            NoOut("Counter.count", "[probable"),
+            Out("Counter.double", "- Counter.vue:15 in"),
+            NoOut("Counter.double", "[probable"),
+            Out("Counter.step", "- Counter.vue:5"),
+            Out("Def.reset", "- Def.vue:4 in"),
+            NoOut("Def.reset", "[probable"),
+            Out("api.ping", "- Counter.vue:13 in"),
+            NoOut("api.ping", "[probable"),
+            Out("api.pong", "- api.js:2 in"),
+            NoOut("api.pong", "[probable"),
+            Out("Counter", "- App.vue:1 in"),
+            NoOut("Counter", "[probable"),
+            Out("Counter", "1 def(s)"),
+        ],
+    },
+    // Inner components and filters have another `this`; a name declared after the export is taken.
+    Case {
+        lang: "vue-options-review",
+        files: &[
+            (
+                "N.vue",
+                "<template><p @click=\"hit\">{{ total }}</p>\n<slot :hit=\"hit\"/></template>\n<script>\nexport default {\n  components: { inner: { methods: {\n    deep() { this.hit() } } } },\n  filters: {\n    up(v) { return this.hit() } },\n  emits: { save: (x) => true },\n  data() { return { total: 0 } },\n  methods: {\n    hit() {},\n    cb() { this.hit() },\n  },\n}\n</script>\n",
+            ),
+            (
+                "P.vue",
+                "<template><N ref=\"f\" v-slot=\"{ hit }\">\n<b @click=\"hit\">x</b></N></template>\n<script>\nexport default {\n  methods: { go() { this.$refs.f.hit() } },\n}\n</script>\n",
+            ),
+            (
+                "late.js",
+                "export default { late, go() { return late() } };\nfunction late() {}\n",
+            ),
+            ("use.js", "import x from './late';\nx.go();\n"),
+        ],
+        checks: &[
+            Out("N.hit", "- N.vue:13 in"),
+            Out("N.hit", "- N.vue:1 in"),
+            NoOut("N.hit", "- N.vue:6 in"),
+            NoOut("N.hit", "- N.vue:8 in"),
+            Out("N.hit", "- P.vue:5"),
+            Out("hit", "[probable: slot prop]"),
+            Out("save", "1 def(s)"),
+            Out("N.total", "- N.vue:1 in"),
+            Out("go", "- use.js:2 in"),
+            Out("late", "1 def(s)"),
+        ],
+    },
+    Case {
+        lang: "dart-setter-alone",
+        files: &[("a.dart", "set only(int v) {}\nvoid f() {\n  only = 3;\n}\n")],
+        checks: &[Out("only", "- a.dart:3 in"), NoOut("only", "[probable")],
     },
     // A file's outline lists the fields of its types, whatever the language.
     Case {
@@ -19083,9 +19286,9 @@ class Loader {
         checks: &[
             Has("legacy", "// d-cjs", "exact"),
             Has("ping", "// d-named", "exact"),
-            // An anonymous default object is no module: its member stays a guess, also
-            // beside an object that happens to be named like the import.
-            Has("ping", "// d-anon", "probable"),
+            // An anonymous default object is a type named after its file, not the object that
+            // happens to be named like the import.
+            Has("ping", "// d-anon", "exact"),
         ],
     },
     // Templates: `.user-card` asks for the class and `<user-card>` for the tag; the bare

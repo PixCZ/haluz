@@ -1466,10 +1466,17 @@ pub(super) fn walk_dart(
     facts: &mut FileFacts,
 ) {
     match node.kind() {
-        "class_declaration" | "mixin_declaration" | "enum_declaration" => {
-            let Some(n) = node.child_by_field_name("name") else {
+        "class_declaration"
+        | "mixin_declaration"
+        | "enum_declaration"
+        | "extension_type_declaration" => {
+            let Some(mut n) = node.child_by_field_name("name") else {
                 return;
             };
+            // `extension type Id._(int value)`: the constructor's name stands behind.
+            if n.kind() == "extension_type_name" {
+                n = n.named_child(0).unwrap_or(n);
+            }
             let tname = node_text(n, src).to_string();
             let mut types = Vec::new();
             for ch in named(node) {
@@ -1533,11 +1540,22 @@ pub(super) fn walk_dart(
                         ));
                         continue;
                     }
-                    let Some(decl) = member.named_child(0) else {
-                        continue;
-                    };
-                    dart_fields(decl, src, false, &mut fields);
+                    let decl = (named(member).into_iter()).find(|k| k.kind() != "annotation");
+                    if let Some(decl) = decl {
+                        dart_fields(decl, src, &mut fields);
+                    }
                 }
+            }
+            // `extension type Id(int value)`: a field of its own.
+            if let Some(rep) = node.child_by_field_name("representation")
+                && let Some(n) = rep.child_by_field_name("name")
+            {
+                let ty = rep.child_by_field_name("type");
+                fields.push(FieldDef::new(
+                    node_text(n, src),
+                    ty.map(|t| TypeRef::from_raw(node_text(t, src))),
+                    node_span(rep),
+                ));
             }
             facts.types.push(TypeDef {
                 name: tname.clone(),
@@ -1598,7 +1616,20 @@ pub(super) fn walk_dart(
         // from a bare call.
         "top_level_variable_declaration" | "getter_declaration" if cur_type.is_none() => {
             let mut vars = Vec::new();
-            dart_fields(node, src, true, &mut vars);
+            dart_fields(node, src, &mut vars);
+            // The symbol of a getter; one of a variable holds its initializer's closures.
+            let mut sym = dart_symbol(node, src, None, facts);
+            if sym.is_none() && !vars.is_empty() {
+                sym = Some(facts.symbols.len());
+                facts.symbols.extend(vars.iter().map(|v| SymbolDef {
+                    name: v.name.clone(),
+                    kind: SymbolKind::Variable,
+                    return_type: v.type_ref.clone(),
+                    signature: compact_signature(src, node, None),
+                    span: node_span(node),
+                    ..Default::default()
+                }));
+            }
             for v in vars {
                 let source = match (v.type_ref, v.init) {
                     (Some(t), _) => TypeSource::Explicit(t),
@@ -1612,8 +1643,12 @@ pub(super) fn walk_dart(
                     source,
                 ));
             }
+            for ch in named(node) {
+                walk_dart(ch, src, cur_type, sym, facts);
+            }
+            return;
         }
-        "method_declaration" | "function_declaration" | "declaration" => {
+        "method_declaration" | "function_declaration" | "setter_declaration" | "declaration" => {
             if let Some(sym_idx) = dart_symbol(node, src, cur_type, facts) {
                 for ch in named(node) {
                     walk_dart(ch, src, cur_type, Some(sym_idx), facts);
@@ -1810,9 +1845,9 @@ pub(super) fn walk_dart(
     }
 }
 
-/// The fields a class member `decl` declares into `out`: typed ones, untyped ones with their
-/// value (with `untyped`, every one), and getters (read like fields: `repo.current.save()`).
-fn dart_fields(decl: Node<'_>, src: &[u8], untyped: bool, out: &mut Vec<FieldDef>) {
+/// The fields a class member `decl` declares into `out`, untyped ones with their value if its
+/// type is known, and getters (read like fields: `repo.current.save()`).
+fn dart_fields(decl: Node<'_>, src: &[u8], out: &mut Vec<FieldDef>) {
     if let Some(g) = dart_signature(decl).filter(|s| s.kind() == "getter_signature") {
         if let Some(name) = g.child_by_field_name("name") {
             out.push(FieldDef::new(
@@ -1839,9 +1874,6 @@ fn dart_fields(decl: Node<'_>, src: &[u8], untyped: bool, out: &mut Vec<FieldDef
             let init = (id.child_by_field_name("value"))
                 .filter(|_| type_ref.is_none())
                 .and_then(|v| dart_infer(v, src));
-            if type_ref.is_none() && init.is_none() && !untyped {
-                continue;
-            }
             out.push(FieldDef {
                 init,
                 name: node_text(name, src).to_string(),
@@ -1867,9 +1899,10 @@ fn dart_signature(node: Node<'_>) -> Option<Node<'_>> {
         "declaration" => named(node)
             .into_iter()
             .find(|k| k.kind().ends_with("_signature"))?,
-        "method_declaration" | "function_declaration" | "getter_declaration" => {
-            node.child_by_field_name("signature")?
-        }
+        "method_declaration"
+        | "function_declaration"
+        | "getter_declaration"
+        | "setter_declaration" => node.child_by_field_name("signature")?,
         _ => return None,
     };
     match sig.kind() {
@@ -1913,7 +1946,11 @@ fn dart_symbol(
     facts.symbols.push(SymbolDef {
         name: node_text(n, src).to_string(),
         owner_type: cur_type.map(str::to_string),
-        kind: SymbolKind::function(cur_type.is_some()),
+        // An accessor is read and written like a field, never called.
+        kind: match fsig.kind() {
+            "getter_signature" | "setter_signature" => SymbolKind::Variable,
+            _ => SymbolKind::function(cur_type.is_some()),
+        },
         params,
         return_type,
         signature: compact_signature(src, node, body.map(|b| b.start_byte())),

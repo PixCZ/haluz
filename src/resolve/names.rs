@@ -23,6 +23,7 @@ fn covered(lang: LangId) -> bool {
             | LangId::Php
             | LangId::Kotlin
             | LangId::Bash
+            | LangId::Dart
     )
 }
 
@@ -46,6 +47,8 @@ const VALUE_KINDS: &[&str] = &[
     "shorthand_property_identifier",
     "shorthand_field_identifier",
     "simple_identifier",
+    // Dart `"$x"`.
+    "identifier_dollar_escaped",
     "name",
     "variable_name",
 ];
@@ -60,7 +63,8 @@ fn is_value_def(d: &SymbolDef) -> bool {
     };
     d.kind == SymbolKind::Variable
         && d.owner_type.is_none()
-        && !tail.starts_with('(')
+        // Dart: a setter is written to.
+        && (!tail.starts_with('(') || head.split_whitespace().last() == Some("set"))
         && !head.split(|c: char| !(is_ident(c) || c == '!')).any(|w| {
             matches!(
                 w,
@@ -129,6 +133,7 @@ impl QuerySession {
         if targets.is_empty() {
             return (Vec::new(), unsearched);
         }
+        let in_dart = (targets.iter()).any(|d| lang_of(&d.path) == Some(LangId::Dart));
         let def_files: HashSet<PathBuf> = targets.iter().map(|d| d.path.clone()).collect();
         let spans: Vec<(PathBuf, Span)> = targets
             .iter()
@@ -141,9 +146,14 @@ impl QuerySession {
         }
         let via = self.name_sources(candidates, symbol, &def_files);
         let mut unexplained = Vec::new();
+        let dart = match in_dart {
+            true => self.dart_reach(candidates, symbol, &def_files),
+            false => HashMap::new(),
+        };
         for path in candidates {
+            let sees = dart.get(path).map_or(&[][..], Vec::as_slice);
             let lines =
-                self.module_name_uses_in(path, symbol, &def_files, &via, &spans, true, calls);
+                self.module_name_uses_in(path, symbol, &def_files, &via, sees, &spans, true, calls);
             unexplained.extend(lines.into_iter().map(|line| (path.clone(), line)));
         }
         if temp_index {
@@ -192,7 +202,7 @@ impl QuerySession {
         }
         let via = self.name_sources(candidates, symbol, &def_files);
         for path in candidates {
-            self.module_name_uses_in(path, symbol, &def_files, &via, &spans, false, calls);
+            self.module_name_uses_in(path, symbol, &def_files, &via, &[], &spans, false, calls);
         }
         // `from .loader import load as load_config` in a package's `__init__.py`: the package
         // offers the function by that name.
@@ -223,7 +233,7 @@ impl QuerySession {
             self.index_source_files(scan.files.iter().chain(candidates).cloned().collect());
             let via = self.name_sources(&scan.files, &alias, &files);
             for path in scan.files.iter().filter(|p| !files.contains(*p)) {
-                self.module_name_uses_in(path, &alias, &files, &via, &[], false, calls);
+                self.module_name_uses_in(path, &alias, &files, &via, &[], &[], false, calls);
             }
         }
         if temp_index {
@@ -319,7 +329,33 @@ impl QuerySession {
         }
     }
 
-    // `values`: the name is a constant or variable, else a Python function or class.
+    /// Dart: the prefixes (`""`: none) under which each of `files` sees the top-level `symbol` of
+    /// `def_files`, by its library's imports, their exports and combinators.
+    fn dart_reach(
+        &mut self,
+        files: &[PathBuf],
+        symbol: &str,
+        def_files: &HashSet<PathBuf>,
+    ) -> HashMap<PathBuf, Vec<String>> {
+        self.dart_closure(&mut HashSet::new(), 0);
+        let homes: HashSet<String> = (def_files.iter().map(|f| self.dart_libraries(f).0)).collect();
+        let is_home = |p: &Path| homes.contains(p.to_string_lossy().as_ref());
+        let mut reach = HashMap::new();
+        for path in files {
+            let (lib, seen) = self.dart_libraries(path);
+            let seen = (seen.into_iter())
+                .filter(|l| l.file.as_deref().is_some_and(is_home) && l.admits(symbol))
+                // `_name` is its own library's.
+                .filter(|_| !symbol.starts_with('_') || homes.contains(&lib))
+                .map(|l| l.prefix)
+                .collect();
+            reach.insert(path.clone(), seen);
+        }
+        reach
+    }
+
+    // `values`: the name is a constant or variable, else a Python function or class. `dart`: see
+    // `dart_reach`.
     #[expect(clippy::too_many_arguments, reason = "one scan, two kinds of name")]
     fn module_name_uses_in(
         &self,
@@ -327,6 +363,7 @@ impl QuerySession {
         symbol: &str,
         def_files: &HashSet<PathBuf>,
         via: &HashSet<PathBuf>,
+        dart: &[String],
         def_spans: &[(PathBuf, Span)],
         values: bool,
         calls: &mut Vec<MatchedCall>,
@@ -355,6 +392,8 @@ impl QuerySession {
             && def_files.iter().any(|d| d.parent() == path.parent())
         {
             names.push((symbol, Confidence::Exact, "same package".to_string()));
+        } else if dart.iter().any(String::is_empty) {
+            names.push((symbol, Confidence::Exact, "import".to_string()));
         }
         let mut rebound = false;
         let mut glob = None;
@@ -406,11 +445,21 @@ impl QuerySession {
             return Vec::new();
         };
         let root = tree.root_node();
-        // `$x` is another name than `x` in PHP and JS, while Bash's `$MAX` reads `MAX`.
-        let word = |c: char| is_ident(c) || (c == '$' && lang != LangId::Bash);
+        // `$x` is another name than `x` in PHP and JS, while Bash's `$MAX` and Dart's `"$max"`
+        // read `MAX` and `max`.
+        let word =
+            |c: char| is_ident(c) || (c == '$' && !matches!(lang, LangId::Bash | LangId::Dart));
         let mut scan: Vec<&str> = vec![symbol];
         scan.extend(names.iter().map(|n| n.0).filter(|n| *n != symbol));
-        let mut heads: HashMap<String, Option<(Confidence, String)>> = HashMap::new();
+        let mut heads: HashMap<String, Option<(Confidence, String)>> = (dart.iter())
+            .filter(|p| !p.is_empty())
+            .map(|p| {
+                (
+                    p.clone(),
+                    Some((Confidence::Exact, format!("import as {p}"))),
+                )
+            })
+            .collect();
         let mut uses: Vec<Use> = Vec::new();
         for name in scan {
             for (at, _) in src.match_indices(name) {
@@ -434,7 +483,14 @@ impl QuerySession {
                 {
                     continue;
                 }
-                let role = if pattern { Role::Decl } else { role(node) };
+                let role = match lang {
+                    LangId::Dart => match dart_role(node) {
+                        Some(r) => r,
+                        None => continue,
+                    },
+                    _ if pattern => Role::Decl,
+                    _ => role(node),
+                };
                 let how = match head_before(&src[..at]) {
                     _ if role == Role::Decl => None,
                     Some(head) => {
@@ -529,7 +585,7 @@ impl QuerySession {
             .collect();
         // Another same-named definition nested here (`mod other { const CAP }`) hides the name
         // inside its module.
-        let hidden: Vec<(usize, usize)> = facts
+        let mut hidden: Vec<(usize, usize)> = facts
             .symbols
             .iter()
             .filter(|s| s.name == symbol && s.owner_type.is_none())
@@ -547,6 +603,14 @@ impl QuerySession {
                     .map(|c| (c.span.start_byte, c.span.end_byte))
             })
             .collect();
+        // Dart: a class's own member hides it too; an inherited one does not.
+        let own_member = |t: &&TypeDef| {
+            t.fields.iter().any(|f| f.name == symbol)
+                || (facts.symbols.iter())
+                    .any(|s| s.name == symbol && s.owner_type.as_ref() == Some(&t.name))
+        };
+        let classes = facts.types.iter().filter(|_| lang == LangId::Dart);
+        hidden.extend((classes.filter(own_member)).map(|t| (t.span.start_byte, t.span.end_byte)));
         let decl_ats: HashSet<usize> = decls.iter().map(|(at, _)| *at).collect();
         // Lines with a call of the name already: a second use there is the same site.
         let mut call_lines: HashSet<usize> = calls
@@ -1163,6 +1227,21 @@ fn skipped_context<'t>(root: Node<'t>, node: Node<'t>, src: &str, end: usize) ->
         n = p.child_with_descendant(node);
     }
     false
+}
+
+/// Dart: `role`, or none for a label (`f(max: 1)`, `break outer`).
+fn dart_role(node: Node<'_>) -> Option<Role> {
+    let parent = node.parent()?;
+    let kind = parent.kind();
+    let field = field_of(parent, node);
+    match kind {
+        "label" | "labeled_statement" | "break_statement" | "continue_statement" => None,
+        "assignable_expression" if matches!(field, None | Some("property")) => Some(Role::Write),
+        "annotation" => Some(Role::Read),
+        "formal_parameter" | "catch_clause" => Some(Role::Decl),
+        _ if field == Some("name") => Some(Role::Decl),
+        _ => Some(Role::Read),
+    }
 }
 
 /// The field `child` fills in `parent` (`name`, `left`, `value`, ...).
